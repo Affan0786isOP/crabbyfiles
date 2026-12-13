@@ -246,8 +246,8 @@ impl App {
                         list_x + list_w * 0.44,
                         right - 390.0 - (list_x + list_w * 0.44),
                     ),
-                    SortKey::Size => (right - 198.0, 70.0),
-                    SortKey::Modified => (right - 128.0, 110.0),
+                    SortKey::Size => (right - 380.0, 84.0),
+                    SortKey::Modified => (right - 280.0, 160.0),
                 };
                 Rect::new(x, header_y + 4.0, width.max(40.0), HEADER_H - 8.0)
             }

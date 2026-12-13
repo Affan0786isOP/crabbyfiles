@@ -73,14 +73,33 @@ All registration is per-user (`HKCU`), never `HKLM`:
 - **Thumbnail + preview handlers** — CLSID registration and
   `SystemFileAssociations\<ext>\ShellEx\...` entries for
   jpg/jpeg/png/gif/webp/bmp, pointing at `crabby_shell.dll`
-  beside the exe. **That DLL does not ship yet**: Explorer
-  thumbnail/preview handlers are in-proc COM servers and cannot
-  live in the main executable. `crates/platform/src/windows_com.rs`
-  contains the hand-declared COM skeleton (IThumbnailProvider +
-  IInitializeWithStream + class factory, `GetThumbnail` still
-  `E_NOTIMPL`); shipping needs a small `cdylib` crate, real
-  thumbnail rendering, and IID verification against the Windows
-  SDK headers. Until then Explorer ignores the registration.
+  beside the exe. The DLL **ships** (installer and portable zip
+  both include it; keep it beside `crabbyfiles.exe`): Explorer
+  handlers are in-proc COM servers and cannot live in the main
+  executable, so `crates/shell-dll` (`crabby-shell-dll` cdylib)
+  re-exports `DllGetClassObject` / `DllCanUnloadNow` /
+  `DllRegisterServer` / `DllUnregisterServer` from
+  `crates/platform/src/windows_com.rs` and wires in the
+  `render` image decoder. `GetThumbnail` is implemented: it
+  reads the `IStream` Explorer hands over (32 MiB cap), decodes
+  PNG/JPEG/GIF/WebP/BMP with our own codecs, scales to fit the
+  requested size, and returns a 32bpp top-down `HBITMAP`
+  (premultiplied BGRA, `WTSAT_ARGB`); undecodable files return
+  `E_FAIL` so Explorer falls back to its own handler. The
+  **preview handler object is still `E_NOTIMPL`** on create, so
+  the preview pane registration is inert for now. If
+  `crabby_shell.dll` is missing beside the exe, the Settings
+  thumbnail toggle is hidden (already-registered handlers can
+  still be turned off) and Explorer ignores the registration.
+  Registration can also be done directly, per-user, with
+  `regsvr32 crabby_shell.dll` / `regsvr32 /u crabby_shell.dll`.
+  Caveats: this has still never run on real Windows — IIDs
+  should be verified against the SDK headers
+  (`thumbcache.h`, `shobjidl_core.h`) on a Windows box, and
+  because release builds use `panic=abort`, a decoder panic on
+  a malformed image would take Explorer down with it (the
+  decoders are `Result`-based and size-capped, but the DLL is
+  in-proc by design).
 - **Known folders** — sidebar places resolve through
   `SHGetKnownFolderPath` (Profile/Desktop/Documents/Downloads/
   Pictures/Music/Videos), so folder redirection and OneDrive

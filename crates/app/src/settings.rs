@@ -958,14 +958,28 @@ fn trusted_row_top(r: &Rect, i: usize) -> f32 {
     r.top() + TRUSTED_CARD_TOP + i as f32 * TRUSTED_ROW_H
 }
 
+/// Can the thumbnail/preview handler toggle be used? Only on
+/// Windows with `crabby_shell.dll` beside the exe — registering
+/// handlers that point at a missing DLL is inert, so the toggle
+/// is hidden (the row subtitle explains why). If handlers are
+/// already registered, the toggle stays available so they can
+/// still be turned off after the DLL is removed.
+fn shell_handlers_toggle_available(currently_on: bool) -> bool {
+    currently_on || (cfg!(windows) && platform::shell::shell_dll_present())
+}
+
 /// Shared layout for drawing + hit-testing: every rect returned here is
 /// exactly the rect the painter draws for that control.
+/// `handlers_toggle` gates the thumbnail-handler toggle (see
+/// [`shell_handlers_toggle_available`]); when false the act is
+/// absent, so no toggle is drawn or hit-tested.
 fn layout(
     section: usize,
     w: f32,
     h: f32,
     trusted_count: usize,
     rtl: bool,
+    handlers_toggle: bool,
 ) -> (Rect, Vec<(Act, Rect)>) {
     let r = dialog_rect(w, h);
     let mut acts: Vec<(Act, Rect)> = Vec::new();
@@ -1114,7 +1128,9 @@ fn layout(
             // System: shell integration toggles.
             acts.push((Act::ToggleShellDefault, toggle_rect(section, 0, &r)));
             acts.push((Act::ToggleShellMenus, toggle_rect(section, 1, &r)));
-            acts.push((Act::ToggleShellHandlers, toggle_rect(section, 2, &r)));
+            if handlers_toggle {
+                acts.push((Act::ToggleShellHandlers, toggle_rect(section, 2, &r)));
+            }
             seg(
                 &mut acts,
                 3,
@@ -1300,8 +1316,14 @@ impl App {
                 self.apply_shell_settings();
             }
             Act::ToggleShellHandlers => {
-                self.settings.shell_handlers = !self.settings.shell_handlers;
-                self.apply_shell_settings();
+                // No crabby_shell.dll beside the exe (or not
+                // Windows): the toggle is hidden in layout();
+                // ignore the act too, except turning an existing
+                // registration off.
+                if shell_handlers_toggle_available(self.settings.shell_handlers) {
+                    self.settings.shell_handlers = !self.settings.shell_handlers;
+                    self.apply_shell_settings();
+                }
             }
             Act::GpuMode(mode) => {
                 self.settings.gpu_mode = mode;
@@ -1341,7 +1363,14 @@ impl App {
             return false;
         };
         let trusted_count = self.nearby_net.trust.lock().unwrap().devices().len();
-        let (r, acts) = layout(dlg.section, w, h, trusted_count, i18n::is_rtl());
+        let (r, acts) = layout(
+            dlg.section,
+            w,
+            h,
+            trusted_count,
+            i18n::is_rtl(),
+            shell_handlers_toggle_available(self.settings.shell_handlers),
+        );
         let pt = Point::new(x, y);
         if !r.contains(pt) {
             self.close_settings();
@@ -1627,7 +1656,14 @@ impl App {
         p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::from_argb_u32(0x4d00_0000));
         let trusted_count = self.nearby_net.trust.lock().unwrap().devices().len();
         let rtl = i18n::is_rtl();
-        let (r, acts) = layout(dlg.section, w, h, trusted_count, rtl);
+        let (r, acts) = layout(
+            dlg.section,
+            w,
+            h,
+            trusted_count,
+            rtl,
+            shell_handlers_toggle_available(self.settings.shell_handlers),
+        );
         // Right-align helper for RTL text (draw x is the left edge).
         let align = |s: &str, size: f32, left: f32, right: f32| {
             if rtl {
@@ -2686,8 +2722,8 @@ mod tests {
 
     #[test]
     fn settings_layout_mirrors_for_rtl() {
-        let (r, ltr) = layout(0, 1200.0, 800.0, 2, false);
-        let (r2, rtl) = layout(0, 1200.0, 800.0, 2, true);
+        let (r, ltr) = layout(0, 1200.0, 800.0, 2, false, true);
+        let (r2, rtl) = layout(0, 1200.0, 800.0, 2, true, true);
         assert_eq!(r.left(), r2.left());
         assert_eq!(ltr.len(), rtl.len());
         for ((act, a), (act2, b)) in ltr.iter().zip(rtl.iter()) {
@@ -2719,6 +2755,29 @@ mod tests {
             .unwrap()
             .1;
         assert!(light.left() > system.left());
+    }
+
+    #[test]
+    fn thumbnail_toggle_hidden_without_shell_dll() {
+        // Section 4 = System. Without crabby_shell.dll beside
+        // the exe the handler toggle act must be absent (nothing
+        // drawn, nothing hit-tested); with it, present.
+        let (_, without) = layout(4, 1200.0, 800.0, 0, false, false);
+        assert!(!without
+            .iter()
+            .any(|(act, _)| *act == Act::ToggleShellHandlers));
+        // Other System toggles are unaffected.
+        assert!(without
+            .iter()
+            .any(|(act, _)| *act == Act::ToggleShellDefault));
+        let (_, with) = layout(4, 1200.0, 800.0, 0, false, true);
+        assert!(with.iter().any(|(act, _)| *act == Act::ToggleShellHandlers));
+        // Already-registered handlers can always be turned off;
+        // off + no DLL (this test binary's dir has none, and
+        // non-Windows never qualifies) is unavailable.
+        assert!(shell_handlers_toggle_available(true));
+        #[cfg(not(windows))]
+        assert!(!shell_handlers_toggle_available(false));
     }
 
     #[test]

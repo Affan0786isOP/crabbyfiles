@@ -7,6 +7,94 @@
 //! rename, grid/list views, hidden toggle, sortable columns.
 //! No dependencies above the OS.
 
+// GUI subsystem on Windows: no console window flashes up when
+// launched from Explorer. CLI use (--help etc.) still works:
+// `attach_parent_console_if_cli` below reattaches to the
+// launching terminal's console when arguments are present.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+/// With the GUI subsystem, a launch from a terminal starts with
+/// no console and invalid std handles, so `--help` would print
+/// nowhere. When CLI arguments are present, attach to the parent
+/// process's console and point the std handles at it. Existing
+/// valid handles (redirection to a file/pipe) are left alone, and
+/// with no parent console (launched from Explorer) this is a
+/// no-op. Must run before anything prints.
+#[cfg(windows)]
+fn attach_parent_console_if_cli() {
+    use std::ffi::c_void;
+    if std::env::args_os().len() <= 1 {
+        return;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX; // -1 as DWORD
+    const STD_INPUT_HANDLE: i32 = -10;
+    const STD_OUTPUT_HANDLE: i32 = -11;
+    const STD_ERROR_HANDLE: i32 = -12;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const OPEN_EXISTING: u32 = 3;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(process_id: u32) -> i32;
+        fn GetStdHandle(std_handle: i32) -> *mut c_void;
+        fn SetStdHandle(std_handle: i32, handle: *mut c_void) -> i32;
+        fn GetFileType(file: *mut c_void) -> u32;
+        fn CreateFileW(
+            file_name: *const u16,
+            desired_access: u32,
+            share_mode: u32,
+            security_attributes: *mut c_void,
+            creation_disposition: u32,
+            flags_and_attributes: u32,
+            template_file: *mut c_void,
+        ) -> *mut c_void;
+    }
+    unsafe fn handle_valid(handle: *mut c_void) -> bool {
+        // Null / INVALID_HANDLE_VALUE, or a handle GetFileType
+        // can't classify (FILE_TYPE_UNKNOWN with an error), means
+        // there is nowhere for output to go.
+        !handle.is_null() && handle != usize::MAX as *mut c_void && GetFileType(handle) != 0
+    }
+    unsafe {
+        if handle_valid(GetStdHandle(STD_OUTPUT_HANDLE)) {
+            return; // already have somewhere to print (incl. redirection)
+        }
+        if AttachConsole(ATTACH_PARENT_PROCESS) == 0 {
+            return; // no parent console (e.g. Explorer launch)
+        }
+        // AttachConsole only fills in std handles that were null;
+        // set any still-invalid ones explicitly via CONIN$/CONOUT$
+        // so Rust's stdio (which reads GetStdHandle) sees them.
+        for (std_handle, device, access) in [
+            (STD_INPUT_HANDLE, "CONIN$", GENERIC_READ),
+            (STD_OUTPUT_HANDLE, "CONOUT$", GENERIC_WRITE),
+            (STD_ERROR_HANDLE, "CONOUT$", GENERIC_WRITE),
+        ] {
+            if handle_valid(GetStdHandle(std_handle)) {
+                continue;
+            }
+            let name: Vec<u16> = device.encode_utf16().chain(std::iter::once(0)).collect();
+            let handle = CreateFileW(
+                name.as_ptr(),
+                access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            );
+            if handle_valid(handle) {
+                SetStdHandle(std_handle, handle);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_parent_console_if_cli() {}
+
 use crabby_core::ops;
 use crabby_core::{
     format_size, list_directory, places, sort_entries, spawn_loader, Entry, LoadEvent, Loader,
@@ -681,6 +769,9 @@ struct App {
     /// Focused text field rect from the last draw, reported to the
     /// IME for candidate-window placement (`set_text_input_rect`).
     ime_anchor: RefCell<Option<Rect>>,
+    /// Last title pushed to the OS window; dedupes `set_title`
+    /// so the main loop can sync it every iteration cheaply.
+    last_window_title: Option<String>,
 }
 
 impl App {
@@ -801,6 +892,7 @@ impl App {
             composition: None,
             candidates: None,
             ime_anchor: RefCell::new(None),
+            last_window_title: None,
         };
         app.reload();
         let plugin_status = app.reload_plugins();
@@ -912,6 +1004,20 @@ impl App {
         let title = self.tab_ref().title();
         if let Some(id) = self.tabs.active_id() {
             self.tabs.rename(id, title);
+        }
+    }
+
+    /// Push "<folder> — CrabbyFiles" to the OS window when it
+    /// changed. Called once before the event loop and after each
+    /// event drain, which covers startup, navigation, history,
+    /// and tab/pane switches without threading the window through
+    /// every navigate path; the dedupe keeps it off the per-frame
+    /// path (no platform call when the folder did not change).
+    fn sync_window_title(&mut self, window: &mut dyn Window) {
+        let title = window_title_for(&self.tab_ref().current);
+        if self.last_window_title.as_deref() != Some(title.as_str()) {
+            window.set_title(&title);
+            self.last_window_title = Some(title);
         }
     }
 
@@ -1456,21 +1562,54 @@ fn search_rect(w: f32) -> Rect {
     let x = if i18n::is_rtl() { 16.0 } else { w - 252.0 };
     Rect::new(x, toolbar_y() + 11.0, 236.0, 36.0)
 }
-fn tab_rects(app: &App, w: f32) -> Vec<(u64, Rect, Rect)> {
-    // (id, tab rect, close rect)
-    let n = app.tabs.tabs().len().max(1) as f32;
-    let tw = ((w - 640.0) / n).clamp(100.0, 200.0);
-    app.tabs
-        .tabs()
-        .iter()
-        .enumerate()
-        .map(|(i, t)| {
-            let r = if i18n::is_rtl() {
+/// Width of the top-bar button cluster opposite the tabs
+/// (sum of the label widths in `features::top_buttons`, plus its
+/// 10px edge margin and a 6px gap). Tabs must shrink to leave
+/// room for it *and* the "+" button: with the old fixed reserve
+/// the "+" slid under the cluster from the third tab on at the
+/// default window width, and clicks there hit cluster buttons
+/// (they are hit-tested first).
+const TOP_BUTTONS_RESERVE: f32 = 664.0 + 16.0;
+
+/// Tab strip rects for `count` tabs (pure; `rtl` passed in so
+/// geometry is unit-testable without the global locale).
+fn tab_strip_rects(count: usize, w: f32, rtl: bool) -> Vec<Rect> {
+    let n = count.max(1) as f32;
+    // Strip + gaps + "+" button (32 + 6) fit between the 10px
+    // edge margin and the top-button cluster.
+    let avail = w - TOP_BUTTONS_RESERVE - 10.0 - 38.0 - (n - 1.0) * 4.0;
+    let tw = (avail / n).clamp(48.0, 200.0);
+    (0..count.max(1))
+        .map(|i| {
+            if rtl {
                 Rect::new(w - 10.0 - tw - i as f32 * (tw + 4.0), 6.0, tw, TABS_H - 8.0)
             } else {
                 Rect::new(10.0 + i as f32 * (tw + 4.0), 6.0, tw, TABS_H - 8.0)
-            };
-            let close = if i18n::is_rtl() {
+            }
+        })
+        .collect()
+}
+
+fn new_tab_rect_for(count: usize, w: f32, rtl: bool) -> Rect {
+    let rects = tab_strip_rects(count, w, rtl);
+    let x = if rtl {
+        rects.last().map(|r| r.left() - 38.0).unwrap_or(w - 42.0)
+    } else {
+        rects.last().map(|r| r.right() + 6.0).unwrap_or(10.0)
+    };
+    Rect::new(x, 6.0, 32.0, TABS_H - 8.0)
+}
+
+fn tab_rects(app: &App, w: f32) -> Vec<(u64, Rect, Rect)> {
+    // (id, tab rect, close rect)
+    let rtl = i18n::is_rtl();
+    let rects = tab_strip_rects(app.tabs.tabs().len(), w, rtl);
+    app.tabs
+        .tabs()
+        .iter()
+        .zip(rects)
+        .map(|(t, r)| {
+            let close = if rtl {
                 Rect::new(r.left() + 6.0, r.top() + 5.0, 20.0, 20.0)
             } else {
                 Rect::new(r.right() - 26.0, r.top() + 5.0, 20.0, 20.0)
@@ -1480,19 +1619,113 @@ fn tab_rects(app: &App, w: f32) -> Vec<(u64, Rect, Rect)> {
         .collect()
 }
 fn new_tab_rect(app: &App, w: f32) -> Rect {
-    let rects = tab_rects(app, w);
-    let x = if i18n::is_rtl() {
-        rects
-            .last()
-            .map(|(_, r, _)| r.left() - 38.0)
-            .unwrap_or(w - 42.0)
+    new_tab_rect_for(app.tabs.tabs().len(), w, i18n::is_rtl())
+}
+
+/// OS window title for a folder: "<folder> — CrabbyFiles"
+/// (full path for roots, plain app name when there is neither).
+fn window_title_for(path: &Path) -> String {
+    let folder = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string());
+    if folder.is_empty() {
+        "CrabbyFiles".to_string()
     } else {
-        rects
-            .last()
-            .map(|(_, r, _)| r.right() + 6.0)
-            .unwrap_or(10.0)
-    };
-    Rect::new(x, 6.0, 32.0, TABS_H - 8.0)
+        format!("{folder} — CrabbyFiles")
+    }
+}
+
+/// List-view column geometry shared by the header labels, the
+/// row cells, and the sort click zones, so they cannot drift
+/// apart. `size_end_x` is where right-aligned size values end;
+/// the other fields are label/value left edges.
+struct ListColumns {
+    type_x: f32,
+    size_x: f32,
+    mod_x: f32,
+    size_end_x: f32,
+}
+
+fn list_columns(list_x: f32, right: f32, rtl: bool) -> ListColumns {
+    let list_w = right - list_x;
+    if rtl {
+        // Pill sits at list_x+12..+96 (see hidden_rect); Modified
+        // starts clear of it, then Size, then Type, Name at right.
+        let mod_x = list_x + 112.0;
+        let size_x = list_x + 212.0;
+        let type_x = (list_x + list_w * 0.30).max(size_x + 110.0);
+        ListColumns {
+            type_x,
+            size_x,
+            mod_x,
+            size_end_x: type_x - 16.0,
+        }
+    } else {
+        // Pill sits at right-96..right-12; Modified/Size end well
+        // before it instead of running underneath.
+        let mod_x = right - 280.0;
+        let size_x = right - 380.0;
+        let type_x = (list_x + list_w * 0.58)
+            .min(size_x - 140.0)
+            .max(list_x + 220.0);
+        ListColumns {
+            type_x,
+            size_x,
+            mod_x,
+            size_end_x: mod_x - 16.0,
+        }
+    }
+}
+
+/// Which column a header click at `x` sorts by; zones are the
+/// column spans from `list_columns` (the pill is hit-tested
+/// before this, so its span never sorts).
+fn sort_key_at(x: f32, list_x: f32, right: f32, rtl: bool) -> SortKey {
+    let cols = list_columns(list_x, right, rtl);
+    if rtl {
+        if x < cols.size_x {
+            SortKey::Modified
+        } else if x < cols.type_x {
+            SortKey::Size
+        } else if x < (list_x + (right - list_x) * 0.56).max(cols.type_x + 140.0) {
+            SortKey::Type
+        } else {
+            SortKey::Name
+        }
+    } else if x < cols.type_x {
+        SortKey::Name
+    } else if x < cols.size_x {
+        SortKey::Type
+    } else if x < cols.mod_x {
+        SortKey::Size
+    } else {
+        SortKey::Modified
+    }
+}
+
+/// Ctrl/Cmd+T/W/L, split out of `on_key` so the mapping is
+/// unit-testable without constructing the whole `App`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabShortcut {
+    NewTab,
+    CloseTab,
+    FocusAddress,
+}
+
+fn tab_shortcut(key: Key, mods: Modifiers) -> Option<TabShortcut> {
+    if !mods.primary() {
+        return None;
+    }
+    match key {
+        Key::Char(c) => match c.to_ascii_lowercase() {
+            't' => Some(TabShortcut::NewTab),
+            'w' => Some(TabShortcut::CloseTab),
+            'l' => Some(TabShortcut::FocusAddress),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 fn grid_cols(avail_w: f32) -> usize {
     (((avail_w - 24.0) / CELL_W).floor() as usize).max(1)
@@ -1916,20 +2149,16 @@ impl App {
             );
         } else if self.view == ViewMode::List {
             let arrow = if self.sort_asc { " ↑" } else { " ↓" };
+            let cols = list_columns(list_x, right, rtl);
             let (name_x, type_x, size_x, mod_x) = if rtl {
                 (
                     right - 58.0 - text.width(&i18n::t("col.name"), 13.0),
-                    list_x + list_w * 0.30,
-                    list_x + 150.0,
-                    list_x + 18.0,
+                    cols.type_x,
+                    cols.size_x,
+                    cols.mod_x,
                 )
             } else {
-                (
-                    list_x + 58.0,
-                    list_x + list_w * 0.58,
-                    right - 230.0,
-                    right - 160.0,
-                )
+                (list_x + 58.0, cols.type_x, cols.size_x, cols.mod_x)
             };
             for (label, key, x) in [
                 (i18n::t("col.name"), SortKey::Name, name_x),
@@ -2149,7 +2378,15 @@ impl App {
                 entry.is_dir,
                 t,
             );
-            let fitted_name = text.fit(&entry.name, t.font_size, list_w * 0.5);
+            let cols = list_columns(list_x, w, rtl);
+            // Keep the name clear of the Type column (which moved
+            // left with Size/Modified to clear the Hidden pill).
+            let name_avail = if rtl {
+                (w - 52.0 - (cols.type_x + 100.0)).max(40.0)
+            } else {
+                (cols.type_x - (list_x + 52.0) - 12.0).max(40.0)
+            };
+            let fitted_name = text.fit(&entry.name, t.font_size, name_avail.min(list_w * 0.5));
             if self.rename.as_ref().map(|(p, _)| p) == Some(&entry.path) {
                 let field = &self.rename.as_ref().unwrap().1;
                 let fx = if rtl { w - 48.0 - 340.0 } else { list_x + 48.0 };
@@ -2182,11 +2419,7 @@ impl App {
             text.draw(
                 p,
                 &i18n::kind_label(entry.kind),
-                if rtl {
-                    list_x + list_w * 0.30
-                } else {
-                    list_x + list_w * 0.58
-                },
+                cols.type_x,
                 y + 24.0,
                 13.0,
                 t.text_muted,
@@ -2197,22 +2430,11 @@ impl App {
                 i18n::fmt_size(entry.size)
             };
             let sw = text.width(&size, 13.0);
-            text.draw(
-                p,
-                &size,
-                if rtl {
-                    list_x + 150.0 - sw
-                } else {
-                    w - 150.0 - sw
-                },
-                y + 24.0,
-                13.0,
-                t.text_muted,
-            );
+            text.draw(p, &size, cols.size_end_x - sw, y + 24.0, 13.0, t.text_muted);
             text.draw(
                 p,
                 &i18n::fmt_date(entry.modified_unix),
-                if rtl { list_x + 18.0 } else { w - 120.0 },
+                cols.mod_x,
                 y + 24.0,
                 13.0,
                 t.text_muted,
@@ -2841,26 +3063,7 @@ impl App {
                 if self.view == ViewMode::List {
                     let right = self.content_right(w);
                     let list_x = self.content_left(w);
-                    let list_w = right - list_x;
-                    let key = if i18n::is_rtl() {
-                        if x > list_x + list_w * 0.56 {
-                            SortKey::Name
-                        } else if x > list_x + 230.0 {
-                            SortKey::Type
-                        } else if x > list_x + 120.0 {
-                            SortKey::Size
-                        } else {
-                            SortKey::Modified
-                        }
-                    } else if x < list_x + list_w * 0.44 {
-                        SortKey::Name
-                    } else if x < right - 390.0 {
-                        SortKey::Type
-                    } else if x < right - 120.0 {
-                        SortKey::Size
-                    } else {
-                        SortKey::Modified
-                    };
+                    let key = sort_key_at(x, list_x, right, i18n::is_rtl());
                     self.kb_focus = Some(FocusTarget::Sort(key));
                     if self.sort_key == key {
                         self.sort_asc = !self.sort_asc;
@@ -2928,8 +3131,7 @@ impl App {
                     });
                     if let Some(entry) = entry {
                         let now = Instant::now();
-                        let double = matches!(&self.last_click, Some((p, t)) if *p == entry.path && now.duration_since(*t) < Duration::from_millis(450));
-                        self.last_click = Some((entry.path.clone(), now));
+                        let double = register_click(&mut self.last_click, entry.path.clone(), now);
                         if (double || self.settings.single_click) && !mods.primary() && !mods.shift
                         {
                             self.open_entry(&entry);
@@ -3100,6 +3302,22 @@ impl App {
             return false;
         }
         // Global shortcuts
+        if let Some(shortcut) = tab_shortcut(key, mods) {
+            match shortcut {
+                TabShortcut::NewTab => self.new_tab(),
+                TabShortcut::CloseTab => {
+                    if let Some(id) = self.tabs.active_id() {
+                        self.close_tab(id);
+                    }
+                }
+                TabShortcut::FocusAddress => {
+                    self.focus = Focus::Address;
+                    self.sync_address();
+                    self.address.select_all();
+                }
+            }
+            return false;
+        }
         if mods.primary() {
             if let Key::Char(c) = key {
                 match c.to_ascii_lowercase() {
@@ -3116,12 +3334,6 @@ impl App {
                         self.set_view(mode);
                         return false;
                     }
-                    'l' => {
-                        self.focus = Focus::Address;
-                        self.sync_address();
-                        self.address.select_all();
-                        return false;
-                    }
                     'f' if mods.shift => {
                         self.open_global_search(None);
                         return false;
@@ -3129,16 +3341,6 @@ impl App {
                     'f' => {
                         self.focus = Focus::Search;
                         self.search.select_all();
-                        return false;
-                    }
-                    't' => {
-                        self.new_tab();
-                        return false;
-                    }
-                    'w' => {
-                        if let Some(id) = self.tabs.active_id() {
-                            self.close_tab(id);
-                        }
                         return false;
                     }
                     'a' if self.focus == Focus::None => {
@@ -3491,6 +3693,11 @@ fn describe_undo(action: &ops::UndoAction) -> String {
 }
 
 fn main() {
+    // Before anything else: reattach to the terminal for CLI use
+    // (GUI subsystem starts console-less), then opt into
+    // Per-Monitor-V2 DPI awareness before any window can exist.
+    attach_parent_console_if_cli();
+    platform::enable_dpi_awareness();
     // Pre-rename environment hooks: UNIFY_* still works, mapped to
     // the CRABBY_* names (explicit CRABBY_* values win).
     for (key, value) in std::env::vars_os() {
@@ -3548,13 +3755,27 @@ fn main() {
     if let Some(status) = startup_status {
         app.tab().status = status;
     }
-    if unclean && app.wizard.is_none() {
+    // Previous session: after an unclean exit the user chooses
+    // (crash prompt); on a normal relaunch just reopen where
+    // they left off — unless the shell asked for specific
+    // folders/a new window, or a CRABBY_* debug/screenshot hook
+    // (or EXPLORER_START_DIR) wants a deterministic start.
+    let has_launch_paths = !launch.paths.is_empty() || launch.select.is_some() || launch.new_window;
+    let env_hook = std::env::vars_os().any(|(key, _)| {
+        key.to_str()
+            .is_some_and(|k| k.starts_with("CRABBY_") || k == "EXPLORER_START_DIR")
+    });
+    if app.wizard.is_none() && (unclean || crash::restore_on_startup(has_launch_paths, env_hook)) {
         if let Ok(session) = crabby_core::Session::load(&session_path) {
-            if !session.tabs.is_empty() {
-                app.crash_prompt = Some(crash::CrashPrompt {
-                    session,
-                    crash_log: crash::latest_crash_log(&settings::crash_dir()),
-                });
+            if !session.tabs.is_empty() || !session.panes.is_empty() {
+                if unclean {
+                    app.crash_prompt = Some(crash::CrashPrompt {
+                        session,
+                        crash_log: crash::latest_crash_log(&settings::crash_dir()),
+                    });
+                } else {
+                    app.restore_session(session);
+                }
             }
         }
     }
@@ -3798,6 +4019,7 @@ fn main() {
     let mut last_session_save = Instant::now() - Duration::from_secs(2);
     #[cfg(unix)]
     let a11y_enabled = std::env::var_os("CRABBY_A11Y_DISABLE").is_none();
+    app.sync_window_title(&mut *window);
     'outer: loop {
         // Coalesce queued events (key repeat / wheel floods) so one
         // redraw serves the whole burst instead of one per event.
@@ -4009,6 +4231,8 @@ fn main() {
         if app.poll_terminal(width as f32, height as f32, &text) {
             dirty = true;
         }
+        // Folder/tab may have changed above; deduped inside.
+        app.sync_window_title(&mut *window);
         if dirty {
             #[cfg(unix)]
             if a11y_enabled {
@@ -4134,6 +4358,28 @@ fn main() {
     let _ = Path::new("");
 }
 
+/// Double-click window. Windows' own default is 500 ms
+/// (GetDoubleClickTime) and users may set it slower; our old
+/// 450 ms, measured when the click is *processed* (a busy frame
+/// can delay that), made real double-clicks need a third click.
+/// 650 ms matches a relaxed system setting without making two
+/// deliberate single clicks feel like a double.
+pub(crate) const DOUBLE_CLICK_MS: u64 = 650;
+
+/// Register a click on `key`; true when it completes a
+/// double-click. A completed double-click resets the tracker so
+/// a third click starts a fresh pair instead of re-opening.
+pub(crate) fn register_click(
+    last: &mut Option<(PathBuf, Instant)>,
+    key: PathBuf,
+    now: Instant,
+) -> bool {
+    let double = matches!(last, Some((p, t)) if *p == key
+        && now.duration_since(*t) < Duration::from_millis(DOUBLE_CLICK_MS));
+    *last = if double { None } else { Some((key, now)) };
+    double
+}
+
 #[cfg(test)]
 mod perf_tests {
     use super::*;
@@ -4155,11 +4401,169 @@ mod perf_tests {
     }
 
     #[test]
+    fn list_columns_clear_hidden_pill() {
+        // Default window: sidebar 232, content right edge 1180.
+        let (list_x, right) = (SIDEBAR_W, 1180.0);
+        let cols = list_columns(list_x, right, false);
+        let pill = Rect::new(right - 96.0, 0.0, 84.0, 26.0); // hidden_rect LTR
+        assert_eq!((cols.size_x, cols.mod_x), (right - 380.0, right - 280.0));
+        // Header labels (~75px worst case) and row dates (~70px)
+        // end before the pill; size values end before Modified.
+        assert!(cols.mod_x + 80.0 < pill.left(), "modified under pill");
+        assert!(cols.size_end_x < cols.mod_x);
+        assert!(cols.type_x + 100.0 <= cols.size_x, "type/size overlap");
+        // Sort zones follow the columns, pill span excluded by
+        // hit-test order in on_mouse_down.
+        assert_eq!(
+            sort_key_at(list_x + 60.0, list_x, right, false),
+            SortKey::Name
+        );
+        assert_eq!(
+            sort_key_at(cols.type_x + 4.0, list_x, right, false),
+            SortKey::Type
+        );
+        assert_eq!(
+            sort_key_at(cols.size_x + 4.0, list_x, right, false),
+            SortKey::Size
+        );
+        assert_eq!(
+            sort_key_at(cols.mod_x + 4.0, list_x, right, false),
+            SortKey::Modified
+        );
+
+        // RTL mirror: pill at the left, Modified starts after it.
+        let (list_x, right) = (0.0, 1180.0 - SIDEBAR_W);
+        let cols = list_columns(list_x, right, true);
+        let pill = Rect::new(list_x + 12.0, 0.0, 84.0, 26.0); // hidden_rect RTL
+        assert!(cols.mod_x > pill.right(), "rtl modified under pill");
+        assert!(cols.mod_x < cols.size_x && cols.size_x < cols.type_x);
+        assert!(cols.size_end_x > cols.size_x);
+        assert_eq!(
+            sort_key_at(cols.mod_x + 4.0, list_x, right, true),
+            SortKey::Modified
+        );
+        assert_eq!(
+            sort_key_at(cols.size_x + 4.0, list_x, right, true),
+            SortKey::Size
+        );
+        assert_eq!(
+            sort_key_at(cols.type_x + 4.0, list_x, right, true),
+            SortKey::Type
+        );
+        assert_eq!(
+            sort_key_at(right - 60.0, list_x, right, true),
+            SortKey::Name
+        );
+    }
+
+    #[test]
+    fn new_tab_button_hit_geometry() {
+        // "+" sits right after the last tab, never under the
+        // top-button cluster (which starts at w-674), LTR + RTL.
+        for rtl in [false, true] {
+            for count in 1..=6 {
+                let nt = new_tab_rect_for(count, 1180.0, rtl);
+                assert!(nt.contains(nt.center()), "center hits: {rtl} {count}");
+                for tab in tab_strip_rects(count, 1180.0, rtl) {
+                    assert!(
+                        nt.right() <= tab.left() || nt.left() >= tab.right(),
+                        "+ overlaps tab: rtl={rtl} count={count}"
+                    );
+                }
+                if rtl {
+                    assert!(nt.left() >= 674.0, "+ under cluster: count={count}");
+                } else {
+                    assert!(
+                        nt.right() <= 1180.0 - 674.0,
+                        "+ under cluster: count={count}"
+                    );
+                }
+            }
+        }
+        // First tab keeps the full 200px width at default size.
+        assert_eq!(tab_strip_rects(1, 1180.0, false)[0].width(), 200.0);
+    }
+
+    #[test]
+    fn ctrl_tab_shortcuts() {
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        assert_eq!(
+            tab_shortcut(Key::Char('t'), ctrl),
+            Some(TabShortcut::NewTab)
+        );
+        assert_eq!(
+            tab_shortcut(Key::Char('T'), ctrl),
+            Some(TabShortcut::NewTab)
+        );
+        assert_eq!(
+            tab_shortcut(Key::Char('w'), ctrl),
+            Some(TabShortcut::CloseTab)
+        );
+        assert_eq!(
+            tab_shortcut(Key::Char('l'), ctrl),
+            Some(TabShortcut::FocusAddress)
+        );
+        // No modifier / unrelated keys do nothing.
+        assert_eq!(tab_shortcut(Key::Char('t'), Modifiers::NONE), None);
+        assert_eq!(tab_shortcut(Key::Char('x'), ctrl), None);
+        assert_eq!(tab_shortcut(Key::Enter, ctrl), None);
+    }
+
+    #[test]
+    fn window_title_names_folder() {
+        assert_eq!(
+            window_title_for(Path::new("/home/roshan/Documents")),
+            "Documents — CrabbyFiles"
+        );
+        assert_eq!(window_title_for(Path::new("/")), "/ — CrabbyFiles");
+        assert_eq!(window_title_for(Path::new("")), "CrabbyFiles");
+    }
+
+    #[test]
     fn name_matches_ascii_and_unicode() {
         assert!(name_matches("Report.PDF", "report"));
         assert!(name_matches("file-000123.txt", "000123"));
         assert!(!name_matches("file.txt", "xyz"));
         assert!(!name_matches("a.txt", "longer-query"));
         assert!(name_matches("Über.txt", "über"));
+    }
+    #[test]
+    fn double_click_timing() {
+        let t0 = Instant::now();
+        let folder = PathBuf::from("/home/user/Documents");
+        let other = PathBuf::from("/home/user/Pictures");
+        let mut last = None;
+        // Single click: select only.
+        assert!(!register_click(&mut last, folder.clone(), t0));
+        // Second click at a relaxed human pace (past the old
+        // 450 ms and Windows' 500 ms default) still opens.
+        assert!(register_click(
+            &mut last,
+            folder.clone(),
+            t0 + Duration::from_millis(600)
+        ));
+        // Third click starts a fresh pair, does not re-open.
+        assert!(!register_click(
+            &mut last,
+            folder.clone(),
+            t0 + Duration::from_millis(700)
+        ));
+        // Too slow: two singles.
+        assert!(!register_click(
+            &mut last,
+            folder.clone(),
+            t0 + Duration::from_millis(700 + DOUBLE_CLICK_MS + 50)
+        ));
+        // Different folder within the window: not a double.
+        let t1 = t0 + Duration::from_secs(5);
+        assert!(!register_click(&mut last, folder, t1));
+        assert!(!register_click(
+            &mut last,
+            other,
+            t1 + Duration::from_millis(200)
+        ));
     }
 }

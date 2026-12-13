@@ -18,7 +18,9 @@ pub mod dnd;
 pub mod ime;
 pub mod shell;
 pub mod wayland;
-#[cfg(windows)]
+// COM handler logic is compiled on every OS (only the HBITMAP /
+// registry FFI inside is `cfg(windows)`) so vtables, refcounting
+// and stream reading are unit-tested on Linux CI-less dev too.
 pub mod windows_com;
 
 #[cfg(target_os = "macos")]
@@ -328,6 +330,17 @@ pub trait Window {
     fn start_file_drag(&mut self, _paths: &[std::path::PathBuf]) -> bool {
         false
     }
+}
+
+/// Opt into Per-Monitor-V2 DPI awareness on Windows. Call as the
+/// very first thing in `main`, before any window (or anything that
+/// might create one) exists; the process DPI context can only be
+/// set once and only before the first window. No-op on other
+/// platforms, where per-window scale is reported through
+/// [`Event::ScaleChanged`] / [`Window::scale_factor`] instead.
+pub fn enable_dpi_awareness() {
+    #[cfg(windows)]
+    windows::enable_dpi_awareness();
 }
 
 pub fn create_window(config: &WindowConfig) -> Result<Box<dyn Window>, PlatformError> {

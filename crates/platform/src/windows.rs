@@ -265,6 +265,12 @@ const VK_DOWN: usize = 0x28;
 const VK_DELETE: usize = 0x2E;
 const VK_LWIN: i32 = 0x5B;
 const VK_RWIN: i32 = 0x5C;
+const VK_LSHIFT: usize = 0xA0;
+const VK_RSHIFT: usize = 0xA1;
+const VK_LCONTROL: usize = 0xA2;
+const VK_RCONTROL: usize = 0xA3;
+const VK_LMENU: usize = 0xA4;
+const VK_RMENU: usize = 0xA5;
 
 // System cursor resource ids (MAKEINTRESOURCE)
 const IDC_ARROW: usize = 32512;
@@ -449,6 +455,11 @@ fn wide(s: &str) -> Vec<u16> {
 /// starting on old Windows instead of failing to import.
 struct DpiFns {
     set_context: Option<unsafe extern "system" fn(isize) -> BOOL>,
+    /// `SetThreadDpiAwarenessContext` returns the previous context
+    /// (null on failure), unlike the process variant's BOOL.
+    set_thread_context: Option<unsafe extern "system" fn(isize) -> isize>,
+    get_thread_context: Option<unsafe extern "system" fn() -> isize>,
+    contexts_equal: Option<unsafe extern "system" fn(isize, isize) -> BOOL>,
     get_dpi_for_window: Option<unsafe extern "system" fn(HWND) -> UINT>,
     get_dpi_for_system: Option<unsafe extern "system" fn() -> UINT>,
     adjust_rect_for_dpi:
@@ -467,6 +478,9 @@ fn dpi_fns() -> &'static DpiFns {
             GetProcAddress(user32, c.as_ptr() as *const u8)
         };
         let set_context = proc("SetProcessDpiAwarenessContext");
+        let set_thread_context = proc("SetThreadDpiAwarenessContext");
+        let get_thread_context = proc("GetThreadDpiAwarenessContext");
+        let contexts_equal = proc("AreDpiAwarenessContextsEqual");
         let get_window = proc("GetDpiForWindow");
         let get_system = proc("GetDpiForSystem");
         let adjust = proc("AdjustWindowRectExForDpi");
@@ -475,6 +489,21 @@ fn dpi_fns() -> &'static DpiFns {
                 None
             } else {
                 Some(std::mem::transmute(set_context))
+            },
+            set_thread_context: if set_thread_context.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute(set_thread_context))
+            },
+            get_thread_context: if get_thread_context.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute(get_thread_context))
+            },
+            contexts_equal: if contexts_equal.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute(contexts_equal))
             },
             get_dpi_for_window: if get_window.is_null() {
                 None
@@ -495,18 +524,93 @@ fn dpi_fns() -> &'static DpiFns {
     })
 }
 
-/// Opt into Per-Monitor-V2 DPI awareness (call before creating any
-/// window). Falls back to system-DPI awareness on old Windows.
-fn enable_dpi_awareness() {
-    unsafe {
-        if let Some(set_context) = dpi_fns().set_context {
-            // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4.
-            if set_context(-4) != FALSE {
-                return;
+/// DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2.
+const DPI_CONTEXT_PER_MONITOR_V2: isize = -4;
+
+/// Whether this thread's DPI awareness context is already
+/// Per-Monitor-V2 (e.g. set by an application manifest, or by an
+/// earlier call). `None` when the verification APIs are absent
+/// (pre-Windows-10-1607).
+fn thread_is_per_monitor_v2() -> Option<bool> {
+    let fns = dpi_fns();
+    match (fns.get_thread_context, fns.contexts_equal) {
+        (Some(get), Some(equal)) => {
+            Some(unsafe { equal(get(), DPI_CONTEXT_PER_MONITOR_V2) != FALSE })
+        }
+        _ => None,
+    }
+}
+
+/// Opt into Per-Monitor-V2 DPI awareness. Call as the very first
+/// thing in `main`, before creating any window (or doing anything
+/// that might create one): the process context can only be set
+/// once, before the first window, and setting it late (e.g. only
+/// inside `WinWindow::new`, after other startup work) risks the
+/// process being locked into unaware/system awareness and Windows
+/// bitmap-scaling the window. Idempotent; `WinWindow::new` calls
+/// it again as a safety net. Falls back to system-DPI awareness
+/// on old Windows. Failures are logged to stderr.
+pub fn enable_dpi_awareness() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        // Already Per-Monitor-V2 (manifest): setting the process
+        // context again would fail with ERROR_ACCESS_DENIED, which
+        // is not an error worth logging.
+        if thread_is_per_monitor_v2() == Some(true) {
+            return;
+        }
+        let fns = dpi_fns();
+        let mut process_ok = false;
+        if let Some(set_context) = fns.set_context {
+            if set_context(DPI_CONTEXT_PER_MONITOR_V2) != FALSE {
+                process_ok = true;
+            } else {
+                eprintln!(
+                    "crabbyfiles: SetProcessDpiAwarenessContext(Per-Monitor-V2) \
+                     failed (error {}); trying thread context",
+                    GetLastError()
+                );
             }
         }
-        SetProcessDPIAware();
-    }
+        // Also set the thread context explicitly: this is the
+        // thread that creates the window, and the thread context
+        // is what determines the window's DPI behavior even if the
+        // process-level call was rejected.
+        if let Some(set_thread_context) = fns.set_thread_context {
+            if set_thread_context(DPI_CONTEXT_PER_MONITOR_V2) == 0 {
+                eprintln!(
+                    "crabbyfiles: SetThreadDpiAwarenessContext(Per-Monitor-V2) \
+                     failed (error {})",
+                    GetLastError()
+                );
+            }
+        }
+        match thread_is_per_monitor_v2() {
+            Some(true) => {}
+            Some(false) => {
+                eprintln!(
+                    "crabbyfiles: DPI awareness is not Per-Monitor-V2; \
+                     Windows may bitmap-scale the window"
+                );
+                if !process_ok && SetProcessDPIAware() == FALSE {
+                    eprintln!(
+                        "crabbyfiles: SetProcessDPIAware fallback also failed (error {})",
+                        GetLastError()
+                    );
+                }
+            }
+            // Verification APIs absent: pre-1607 Windows. Best
+            // effort is system-DPI awareness.
+            None => {
+                if !process_ok && SetProcessDPIAware() == FALSE {
+                    eprintln!(
+                        "crabbyfiles: SetProcessDPIAware failed (error {})",
+                        GetLastError()
+                    );
+                }
+            }
+        }
+    });
 }
 
 fn system_dpi() -> u32 {
@@ -562,10 +666,25 @@ fn current_modifiers() -> Modifiers {
     }
 }
 
-fn modifiers_from_mouse_wparam(w_param: WPARAM) -> Modifiers {
+/// Modifiers from `GetKeyState` merged with the modifier state
+/// tracked from `WM_KEYDOWN`/`WM_KEYUP` in the window procedure.
+/// The tracked half matters for synthetic input: a posted
+/// `WM_KEYDOWN` (automation, `PostMessage`) does not update the
+/// key state `GetKeyState` reads, so Ctrl+T posted that way would
+/// otherwise arrive with no ctrl modifier and never match a
+/// shortcut.
+fn modifiers(state: &WindowState) -> Modifiers {
     let mut m = current_modifiers();
-    m.shift = w_param & MK_SHIFT != 0;
-    m.ctrl = w_param & MK_CONTROL != 0;
+    m.shift |= state.shift_down;
+    m.ctrl |= state.ctrl_down;
+    m.alt |= state.alt_down;
+    m
+}
+
+fn modifiers_from_mouse_wparam(state: &WindowState, w_param: WPARAM) -> Modifiers {
+    let mut m = modifiers(state);
+    m.shift |= w_param & MK_SHIFT != 0;
+    m.ctrl |= w_param & MK_CONTROL != 0;
     m
 }
 
@@ -696,6 +815,15 @@ struct WindowState {
     frame_height: u32,
     /// Pending high surrogate from WM_CHAR (UTF-16 code units).
     pending_surrogate: Option<u16>,
+    /// Modifier keys tracked from WM_KEYDOWN/WM_KEYUP. Posted
+    /// (synthetic) key messages don't update the state
+    /// `GetKeyState` reads, so without this a posted Ctrl+T looks
+    /// like a plain "t". Merged into every event's modifiers;
+    /// cleared on focus loss so a key released while another
+    /// window had focus can't stick.
+    ctrl_down: bool,
+    shift_down: bool,
+    alt_down: bool,
 }
 
 impl WindowState {
@@ -714,6 +842,9 @@ impl WindowState {
             frame_width: 0,
             frame_height: 0,
             pending_surrogate: None,
+            ctrl_down: false,
+            shift_down: false,
+            alt_down: false,
         }
     }
 }
@@ -810,7 +941,11 @@ unsafe extern "system" fn wnd_proc(
     if msg == WM_NCCREATE {
         let create = &*(l_param as *const CreateStructW);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lp_create_params as isize);
-        return TRUE as LRESULT;
+        // Must still run the default procedure: it is what copies
+        // the window title out of CREATESTRUCTW (and does the rest
+        // of non-client setup). Returning TRUE directly left the
+        // title bar blank.
+        return DefWindowProcW(hwnd, msg, w_param, l_param);
     }
     let Some(state) = state_from_hwnd(hwnd) else {
         return DefWindowProcW(hwnd, msg, w_param, l_param);
@@ -904,6 +1039,12 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_KILLFOCUS => {
+            // A modifier released while another window has focus
+            // never delivers its WM_KEYUP here; don't let the
+            // tracked state stick.
+            state.ctrl_down = false;
+            state.shift_down = false;
+            state.alt_down = false;
             state.queue.push_back(Event::Focus(false));
             0
         }
@@ -920,7 +1061,7 @@ unsafe extern "system" fn wnd_proc(
             state.queue.push_back(Event::MouseMove {
                 x,
                 y,
-                modifiers: modifiers_from_mouse_wparam(w_param),
+                modifiers: modifiers_from_mouse_wparam(state, w_param),
             });
             0
         }
@@ -937,7 +1078,7 @@ unsafe extern "system" fn wnd_proc(
                 x,
                 y,
                 button,
-                modifiers: modifiers_from_mouse_wparam(w_param),
+                modifiers: modifiers_from_mouse_wparam(state, w_param),
             });
             TRUE as LRESULT // required for XBUTTON messages
         }
@@ -954,7 +1095,7 @@ unsafe extern "system" fn wnd_proc(
                 x,
                 y,
                 button,
-                modifiers: modifiers_from_mouse_wparam(w_param),
+                modifiers: modifiers_from_mouse_wparam(state, w_param),
             });
             TRUE as LRESULT
         }
@@ -979,7 +1120,7 @@ unsafe extern "system" fn wnd_proc(
                 y,
                 delta_x,
                 delta_y,
-                modifiers: modifiers_from_mouse_wparam(w_param & 0xFFFF),
+                modifiers: modifiers_from_mouse_wparam(state, w_param & 0xFFFF),
             });
             0
         }
@@ -990,12 +1131,29 @@ unsafe extern "system" fn wnd_proc(
                 return DefWindowProcW(hwnd, msg, w_param, l_param);
             }
             let pressed = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            // Track modifiers from the messages themselves (before
+            // computing this event's modifiers, so Ctrl's own
+            // keydown reports ctrl and its keyup doesn't). Posted
+            // key messages don't update GetKeyState, so this is
+            // the only way a synthetic Ctrl+T carries ctrl.
+            match w_param {
+                v if v == VK_CONTROL as usize || v == VK_LCONTROL || v == VK_RCONTROL => {
+                    state.ctrl_down = pressed;
+                }
+                v if v == VK_SHIFT as usize || v == VK_LSHIFT || v == VK_RSHIFT => {
+                    state.shift_down = pressed;
+                }
+                v if v == VK_MENU as usize || v == VK_LMENU || v == VK_RMENU => {
+                    state.alt_down = pressed;
+                }
+                _ => {}
+            }
             // Let Alt+F4 etc. reach DefWindowProc so WM_CLOSE still fires,
             // but report the key first.
             state.queue.push_back(Event::Key {
                 key: key_from_vk(w_param),
                 pressed,
-                modifiers: current_modifiers(),
+                modifiers: modifiers(state),
             });
             if msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP {
                 DefWindowProcW(hwnd, msg, w_param, l_param)
@@ -1004,6 +1162,34 @@ unsafe extern "system" fn wnd_proc(
             }
         }
         WM_CHAR => {
+            // Ctrl+letter arrives as a control character
+            // (Ctrl+A=0x01 .. Ctrl+Z=0x1A). For real input the
+            // shortcut already fired from WM_KEYDOWN (GetKeyState
+            // shows ctrl down, and/or the tracked state does), so
+            // emitting here too would double-fire. But synthetic
+            // input that posts only WM_CHAR (or whose posted
+            // WM_KEYDOWNs carried no key state) never fired it:
+            // when neither GetKeyState nor the tracked state shows
+            // ctrl, this WM_CHAR is the only evidence of the
+            // chord, so emit the shortcut from here. Backspace /
+            // Tab / Enter (0x08/0x09/0x0D, also Ctrl+H/I/M) are
+            // excluded: they are editing keys, handled via their
+            // virtual keys, not letter shortcuts. Shift can't be
+            // recovered from the control character itself
+            // (Ctrl+Shift+F is also 0x06); it is taken from
+            // GetKeyState/tracked state when available.
+            if (0x01..=0x1A).contains(&w_param) && !matches!(w_param, 0x08 | 0x09 | 0x0D) {
+                if !key_down(VK_CONTROL) && !state.ctrl_down {
+                    let mut mods = modifiers(state);
+                    mods.ctrl = true;
+                    state.queue.push_back(Event::Key {
+                        key: Key::Char((b'a' + (w_param as u8 - 1)) as char),
+                        pressed: true,
+                        modifiers: mods,
+                    });
+                }
+                return 0;
+            }
             // wParam is a UTF-16 code unit; assemble surrogate pairs.
             let unit = w_param as u16;
             let text = if (0xD800..0xDC00).contains(&unit) {
@@ -1267,6 +1453,11 @@ impl WinWindow {
                     "CreateWindowExW failed (error {err})"
                 )));
             }
+            // Belt and braces: WM_NCCREATE now defers to
+            // DefWindowProcW, which sets the title from
+            // CREATESTRUCTW, but set it explicitly too so the
+            // title bar can never come up blank.
+            SetWindowTextW(hwnd, title.as_ptr());
             DragAcceptFiles(hwnd, TRUE);
             // Record the real client size and per-window DPI (the
             // window may have opened on a non-primary monitor).

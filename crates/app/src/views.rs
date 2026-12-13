@@ -443,8 +443,7 @@ impl App {
                         self.sync_columns();
                     } else {
                         let now = Instant::now();
-                        let double = matches!(&self.last_click, Some((p, t)) if *p == entry.path && now.duration_since(*t) < Duration::from_millis(450));
-                        self.last_click = Some((entry.path.clone(), now));
+                        let double = register_click(&mut self.last_click, entry.path.clone(), now);
                         self.select_column_entry(&entry);
                         if double && !entry.is_dir {
                             self.open_entry(&entry);

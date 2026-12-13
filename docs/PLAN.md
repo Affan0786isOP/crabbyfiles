@@ -57,7 +57,7 @@ Last audited: 2026-12-13 (overnight QA; 478 tests green, ~100.4k lines Rust).
       paste-as-file, shell context menus + default-handler registration
       (Linux verified; Windows registry plan implemented)
 - [~] thumbnails: own decoders, async; OS thumbnail providers not used;
-      Windows thumbnail/preview COM handlers are a skeleton (DLL not shipped)
+      Windows thumbnail COM handler ships as `crabby_shell.dll` (preview handler still `E_NOTIMPL`); never run on real Windows
 - [ ] IME composition in our engine; HiDPI/fractional scaling
 - [~] Wayland: clipboard/drag/drop implemented, mock-verified only
 - Accept: behaves as a native citizen on Windows and Linux desktops —

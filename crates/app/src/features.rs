@@ -970,8 +970,7 @@ impl App {
                     self.select_click(vi, mods);
                     if let Some(entry) = entry {
                         let now = Instant::now();
-                        let double = matches!(&self.last_click, Some((p, t)) if *p == entry.path && now.duration_since(*t) < Duration::from_millis(450));
-                        self.last_click = Some((entry.path.clone(), now));
+                        let double = register_click(&mut self.last_click, entry.path.clone(), now);
                         if (double || self.settings.single_click) && !mods.primary() && !mods.shift
                         {
                             self.open_entry(&entry);
@@ -2638,7 +2637,7 @@ impl App {
                         idx.update(&roots, &options, &progress, &cancel)
                     };
                     updated.map(|stats| {
-                        let msg = i18n::tf(
+                        let mut msg = i18n::tf(
                             "index.ready_delta",
                             &[
                                 ("count", &i18n::fmt_int(idx.len() as i64)),
@@ -2648,12 +2647,15 @@ impl App {
                                 ("changed", &i18n::fmt_int(stats.changed as i64)),
                             ],
                         );
+                        if stats.truncated {
+                            msg.push_str(&i18n::t("index.capped"));
+                        }
                         (idx, msg)
                     })
                 }
                 None => crabby_core::FileIndex::build_with(&roots, &options, &progress, &cancel)
                     .map(|(idx, stats)| {
-                        let msg = i18n::tf(
+                        let mut msg = i18n::tf(
                             "index.ready_size",
                             &[
                                 ("count", &i18n::fmt_int(idx.len() as i64)),
@@ -2661,6 +2663,9 @@ impl App {
                                 ("size", &i18n::fmt_size(stats.total_bytes)),
                             ],
                         );
+                        if stats.truncated {
+                            msg.push_str(&i18n::t("index.capped"));
+                        }
                         (idx, msg)
                     }),
             };
@@ -3508,8 +3513,7 @@ impl App {
                 }
                 if let Some(entry) = entry {
                     let now = Instant::now();
-                    let double = matches!(&self.last_click, Some((p, t)) if *p == entry.path && now.duration_since(*t) < Duration::from_millis(450));
-                    self.last_click = Some((entry.path.clone(), now));
+                    let double = register_click(&mut self.last_click, entry.path.clone(), now);
                     if double {
                         self.open_global_result();
                     }
