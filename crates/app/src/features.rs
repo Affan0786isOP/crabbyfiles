@@ -357,6 +357,8 @@ impl App {
         }
     }
 
+    /// Draw an image scaled to fit, via the painter (CPU bilinear
+    /// blit or GPU image-atlas quad, depending on the frame path).
     pub(crate) fn blit(
         p: &mut Painter,
         img: &Image,
@@ -365,75 +367,7 @@ impl App {
         max_w: f32,
         max_h: f32,
     ) -> f32 {
-        if img.width == 0 || img.height == 0 {
-            return 0.0;
-        }
-        let scale = (max_w / img.width as f32)
-            .min(max_h / img.height as f32)
-            .min(1.0);
-        let dw = ((img.width as f32 * scale) as u32).max(1);
-        let dh = ((img.height as f32 * scale) as u32).max(1);
-        // Bilinear-sample directly into the framebuffer: allocating a
-        // scaled copy of the image on every frame was a major cost
-        // in gallery/preview redraws.
-        let fb = p.framebuffer();
-        let fw = fb.width() as i32;
-        let fh = fb.height() as i32;
-        let (ox, oy) = (x as i32, y as i32);
-        let x_ratio = img.width as f32 / dw as f32;
-        let y_ratio = img.height as f32 / dh as f32;
-        let pixels = fb.pixels_mut();
-        for dy in 0..dh as i32 {
-            let fy = oy + dy;
-            if fy < 0 || fy >= fh {
-                continue;
-            }
-            let sy = (dy as f32 + 0.5) * y_ratio - 0.5;
-            let y0 = sy.floor().max(0.0) as u32;
-            let y1 = (y0 + 1).min(img.height - 1);
-            let fy_frac = (sy - y0 as f32).clamp(0.0, 1.0);
-            let row0 = (y0 * img.width) as usize;
-            let row1 = (y1 * img.width) as usize;
-            let dst_row = (fy * fw) as usize;
-            for dx in 0..dw as i32 {
-                let fx = ox + dx;
-                if fx < 0 || fx >= fw {
-                    continue;
-                }
-                let sx = (dx as f32 + 0.5) * x_ratio - 0.5;
-                let x0 = sx.floor().max(0.0) as u32;
-                let x1 = (x0 + 1).min(img.width - 1);
-                let fx_frac = (sx - x0 as f32).clamp(0.0, 1.0);
-                let c00 = img.pixels[row0 + x0 as usize];
-                let c10 = img.pixels[row0 + x1 as usize];
-                let c01 = img.pixels[row1 + x0 as usize];
-                let c11 = img.pixels[row1 + x1 as usize];
-                let mut px = 0u32;
-                for shift in [24, 16, 8, 0] {
-                    let v00 = ((c00 >> shift) & 0xff) as f32;
-                    let v10 = ((c10 >> shift) & 0xff) as f32;
-                    let v01 = ((c01 >> shift) & 0xff) as f32;
-                    let v11 = ((c11 >> shift) & 0xff) as f32;
-                    let top = v00 + (v10 - v00) * fx_frac;
-                    let bottom = v01 + (v11 - v01) * fx_frac;
-                    let v = (top + (bottom - top) * fy_frac).round().clamp(0.0, 255.0) as u32;
-                    px |= v << shift;
-                }
-                let a = px >> 24;
-                if a == 0 {
-                    continue;
-                }
-                let i = dst_row + fx as usize;
-                pixels[i] = if a == 255 {
-                    px
-                } else {
-                    Color::from_argb_u32(px)
-                        .blend_over(Color::from_argb_u32(pixels[i]))
-                        .to_argb_u32()
-                };
-            }
-        }
-        dh as f32
+        p.image_scaled(img, x, y, max_w, max_h)
     }
 
     pub(crate) fn draw_preview_pane(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
@@ -463,7 +397,7 @@ impl App {
             t.border,
         );
         text.draw(
-            p.framebuffer(),
+            p,
             &i18n::t("top.preview"),
             x + 18.0,
             top + 30.0,
@@ -473,7 +407,7 @@ impl App {
         let cache = self.preview_cache.borrow();
         let Some(prev) = cache.as_ref() else {
             text.draw(
-                p.framebuffer(),
+                p,
                 &i18n::t("preview.select"),
                 x + 18.0,
                 top + 62.0,
@@ -484,7 +418,7 @@ impl App {
         };
         let mut y = top + 58.0;
         text.draw(
-            p.framebuffer(),
+            p,
             &text.fit(&prev.title, 16.0, PREVIEW_W - 36.0),
             x + 18.0,
             y,
@@ -516,7 +450,7 @@ impl App {
             );
             for (i, line) in prev.lines.iter().take(12).enumerate() {
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     &text.fit(line, 12.0, PREVIEW_W - 52.0),
                     x + 26.0,
                     y + 24.0 + i as f32 * 18.0,
@@ -530,20 +464,13 @@ impl App {
             if y > bottom - 24.0 {
                 break;
             }
-            text.draw(
-                p.framebuffer(),
-                label,
-                x + 18.0,
-                y + 14.0,
-                12.0,
-                t.text_muted,
-            );
+            text.draw(p, label, x + 18.0, y + 14.0, 12.0, t.text_muted);
             let v = text.fit(value, 12.5, PREVIEW_W - 118.0);
-            text.draw(p.framebuffer(), &v, x + 104.0, y + 14.0, 12.5, t.text);
+            text.draw(p, &v, x + 104.0, y + 14.0, 12.5, t.text);
             y += 24.0;
         }
         text.draw(
-            p.framebuffer(),
+            p,
             "Space: quick look",
             x + 18.0,
             bottom - 16.0,
@@ -574,7 +501,7 @@ impl App {
         let cache = self.preview_cache.borrow();
         let Some(prev) = cache.as_ref() else {
             text.draw(
-                p.framebuffer(),
+                p,
                 "Nothing selected",
                 r.left() + 28.0,
                 r.top() + 48.0,
@@ -584,7 +511,7 @@ impl App {
             return;
         };
         text.draw(
-            p.framebuffer(),
+            p,
             &text.fit(&prev.title, 20.0, bw - 56.0),
             r.left() + 28.0,
             r.top() + 44.0,
@@ -601,7 +528,7 @@ impl App {
                     break;
                 }
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     &text.fit(line, 13.5, bw - 56.0),
                     r.left() + 28.0,
                     y + 14.0,
@@ -616,16 +543,9 @@ impl App {
             if y > r.bottom() - 44.0 {
                 break;
             }
+            text.draw(p, label, r.left() + 28.0, y + 14.0, 12.5, t.text_muted);
             text.draw(
-                p.framebuffer(),
-                label,
-                r.left() + 28.0,
-                y + 14.0,
-                12.5,
-                t.text_muted,
-            );
-            text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(value, 12.5, bw - 170.0),
                 r.left() + 130.0,
                 y + 14.0,
@@ -635,7 +555,7 @@ impl App {
             y += 23.0;
         }
         text.draw(
-            p.framebuffer(),
+            p,
             "Space or Esc to close",
             r.left() + 28.0,
             r.bottom() - 20.0,
@@ -732,7 +652,7 @@ impl App {
                 );
             }
             text.draw(
-                p.framebuffer(),
+                p,
                 lab,
                 r.left() + 8.0,
                 r.center().y + 5.0,
@@ -741,7 +661,7 @@ impl App {
             );
             if !last {
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     if i18n::is_rtl() { "‹" } else { "›" },
                     if i18n::is_rtl() {
                         r.left() - 9.0
@@ -843,14 +763,7 @@ impl App {
                         if on { t.accent } else { t.text_muted },
                     );
                 }
-                text.draw(
-                    p.framebuffer(),
-                    &label,
-                    gx + 22.0,
-                    r.center().y + 4.5,
-                    12.5,
-                    t.text,
-                );
+                text.draw(p, &label, gx + 22.0, r.center().y + 4.5, 12.5, t.text);
             }
         }
     }
@@ -890,7 +803,7 @@ impl App {
             t.surface,
         );
         text.draw(
-            p.framebuffer(),
+            p,
             &text.fit(
                 &state.current.display().to_string(),
                 12.5,
@@ -948,14 +861,7 @@ impl App {
             );
             let fitted = text.fit(&entry.name, 13.5, rect.width() - 130.0);
             let name_w = text.width(&fitted, 13.5);
-            text.draw(
-                p.framebuffer(),
-                &fitted,
-                rect.left() + 46.0,
-                y + 24.0,
-                13.5,
-                t.text,
-            );
+            text.draw(p, &fitted, rect.left() + 46.0, y + 24.0, 13.5, t.text);
             let used = self.draw_entry_marks(
                 p,
                 text,
@@ -977,7 +883,7 @@ impl App {
             };
             let sw = text.width(&size, 12.5);
             text.draw(
-                p.framebuffer(),
+                p,
                 &size,
                 rect.right() - 14.0 - sw,
                 y + 24.0,
@@ -1335,7 +1241,7 @@ impl App {
         );
         if matches.is_empty() {
             text.draw(
-                p.framebuffer(),
+                p,
                 "No matching commands",
                 r.left() + 24.0,
                 r.top() + 92.0,
@@ -1354,18 +1260,11 @@ impl App {
                     t.surface_selected,
                 );
             }
-            text.draw(
-                p.framebuffer(),
-                label,
-                r.left() + 24.0,
-                y + 23.0,
-                14.0,
-                t.text,
-            );
+            text.draw(p, label, r.left() + 24.0, y + 23.0, 14.0, t.text);
             if !shortcut.is_empty() {
                 let sw = text.width(shortcut, 12.0);
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     shortcut,
                     r.right() - 24.0 - sw,
                     y + 23.0,
@@ -1416,7 +1315,7 @@ impl App {
         p.rounded_rect(r, 14.0, t.surface);
         p.border(r, 14.0, 1.0, t.border);
         text.draw(
-            p.framebuffer(),
+            p,
             &format!("Batch rename {} item(s)", batch.paths.len()),
             r.left() + 24.0,
             r.top() + 40.0,
@@ -1431,7 +1330,7 @@ impl App {
             true,
         );
         text.draw(
-            p.framebuffer(),
+            p,
             "Placeholders: {name} {ext} {n} {n:03} {date} {parent}",
             r.left() + 24.0,
             r.top() + 116.0,
@@ -1447,7 +1346,7 @@ impl App {
                 .unwrap_or_default();
             let line = format!("{old}  →  {}", plan.new_name);
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(&line, 13.0, bw - 140.0),
                 r.left() + 24.0,
                 y,
@@ -1455,18 +1354,11 @@ impl App {
                 if plan.conflict { t.danger } else { t.text },
             );
             if plan.conflict {
-                text.draw(
-                    p.framebuffer(),
-                    "conflict",
-                    r.right() - 84.0,
-                    y,
-                    12.0,
-                    t.danger,
-                );
+                text.draw(p, "conflict", r.right() - 84.0, y, 12.0, t.danger);
             }
         }
         text.draw(
-            p.framebuffer(),
+            p,
             "Enter: rename    Esc: cancel",
             r.left() + 24.0,
             r.bottom() - 18.0,
@@ -1520,7 +1412,7 @@ impl App {
         let r = self.content_overlay_rect(w, h);
         p.fill_rect(r, t.surface);
         text.draw(
-            p.framebuffer(),
+            p,
             "Duplicate finder",
             r.left() + 20.0,
             r.top() + 36.0,
@@ -1529,7 +1421,7 @@ impl App {
         );
         let wasted: u64 = groups.iter().map(|g| g.wasted_bytes()).sum();
         text.draw(
-            p.framebuffer(),
+            p,
             &format!(
                 "{} group(s) · {} reclaimable · Esc to close",
                 groups.len(),
@@ -1542,7 +1434,7 @@ impl App {
         );
         if groups.is_empty() {
             text.draw(
-                p.framebuffer(),
+                p,
                 "No duplicates found in this folder.",
                 r.left() + 20.0,
                 r.top() + 96.0,
@@ -1560,7 +1452,7 @@ impl App {
         for g in groups {
             if y > r.top() + 60.0 {
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     &format!(
                         "{} × {}  ({} wasted)",
                         g.paths.len(),
@@ -1577,7 +1469,7 @@ impl App {
             for path in &g.paths {
                 if y > r.top() + 60.0 && y < r.bottom() {
                     text.draw(
-                        p.framebuffer(),
+                        p,
                         &text.fit(&path.display().to_string(), 12.5, r.width() - 64.0),
                         r.left() + 40.0,
                         y,
@@ -1601,7 +1493,7 @@ impl App {
         p.fill_rect(r, t.surface);
         let total: u64 = items.iter().map(|i| i.1).sum();
         text.draw(
-            p.framebuffer(),
+            p,
             &format!(
                 "Disk usage — {} total · click a folder to open · Esc to close",
                 format_size(total)
@@ -1714,7 +1606,7 @@ impl App {
             );
             if tile.width() > 74.0 && tile.height() > 40.0 {
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     &text.fit(name, 12.5, tile.width() - 16.0),
                     tile.left() + 9.0,
                     tile.top() + 22.0,
@@ -1722,7 +1614,7 @@ impl App {
                     Color::WHITE,
                 );
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     &format_size(*size),
                     tile.left() + 9.0,
                     tile.top() + 42.0,
@@ -1964,7 +1856,7 @@ impl App {
         p.rounded_rect(r, 14.0, t.surface);
         p.border(r, 14.0, 1.0, t.border);
         text.draw(
-            p.framebuffer(),
+            p,
             "Share nearby",
             r.left() + 24.0,
             r.top() + 42.0,
@@ -1972,7 +1864,7 @@ impl App {
             t.text,
         );
         text.draw(
-            p.framebuffer(),
+            p,
             "Nearby devices (mDNS)",
             r.left() + 24.0,
             r.top() + 72.0,
@@ -1989,7 +1881,7 @@ impl App {
         p.border(list, 10.0, 1.0, t.border);
         if self.nearby_net.devices.is_empty() {
             text.draw(
-                p.framebuffer(),
+                p,
                 "Searching for nearby devices…",
                 r.left() + 40.0,
                 r.top() + 116.0,
@@ -2001,7 +1893,7 @@ impl App {
                 None => "No devices found yet — enter the receiver address below.".to_string(),
             };
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(&note, 12.0, Self::nearby_left_w(r) - 32.0),
                 r.left() + 40.0,
                 r.top() + 140.0,
@@ -2035,7 +1927,7 @@ impl App {
                     )
                 };
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     &text.fit(&label, 13.5, row.width() - 20.0),
                     row.left() + 10.0,
                     row.center().y + 5.0,
@@ -2045,7 +1937,7 @@ impl App {
             }
             if self.nearby_net.devices.len() > 3 {
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     &format!("… and {} more", self.nearby_net.devices.len() - 3),
                     r.left() + 40.0,
                     r.top() + 196.0,
@@ -2072,7 +1964,7 @@ impl App {
             None => "○ Receive files (off) — click to listen".to_string(),
         };
         text.draw(
-            p.framebuffer(),
+            p,
             &text.fit(&recv_label, 13.0, recv.width() - 20.0),
             recv.left() + 12.0,
             recv.center().y + 5.0,
@@ -2092,7 +1984,7 @@ impl App {
             )
         };
         text.draw(
-            p.framebuffer(),
+            p,
             &text.fit(&send_note, 13.0, Self::nearby_left_w(r)),
             r.left() + 24.0,
             r.top() + 258.0,
@@ -2107,7 +1999,7 @@ impl App {
             !dlg.pin_focus,
         );
         text.draw(
-            p.framebuffer(),
+            p,
             "PIN (Tab to edit, ↑/↓ pick device)",
             r.left() + 24.0,
             r.top() + 328.0,
@@ -2126,7 +2018,7 @@ impl App {
             },
         );
         text.draw(
-            p.framebuffer(),
+            p,
             "Send",
             send.left() + 52.0,
             send.center().y + 5.0,
@@ -2140,7 +2032,7 @@ impl App {
         self.draw_nearby_qr(p, text, r);
         self.draw_nearby_progress(p, text, r);
         text.draw(
-            p.framebuffer(),
+            p,
             "Enter: send    Esc: close (receiver keeps listening)",
             r.left() + 24.0,
             r.bottom() - 18.0,
@@ -2157,7 +2049,7 @@ impl App {
         p.rounded_rect(panel, 10.0, t.background);
         p.border(panel, 10.0, 1.0, t.border);
         text.draw(
-            p.framebuffer(),
+            p,
             "Pairing QR",
             panel.left() + 14.0,
             panel.top() + 26.0,
@@ -2166,7 +2058,7 @@ impl App {
         );
         let Some(info) = self.nearby_net.pairing_info() else {
             text.draw(
-                p.framebuffer(),
+                p,
                 "Turn on Receive to",
                 panel.left() + 14.0,
                 panel.top() + 64.0,
@@ -2174,7 +2066,7 @@ impl App {
                 t.text,
             );
             text.draw(
-                p.framebuffer(),
+                p,
                 "show a pairing code",
                 panel.left() + 14.0,
                 panel.top() + 86.0,
@@ -2182,7 +2074,7 @@ impl App {
                 t.text,
             );
             text.draw(
-                p.framebuffer(),
+                p,
                 "others can scan.",
                 panel.left() + 14.0,
                 panel.top() + 108.0,
@@ -2224,7 +2116,7 @@ impl App {
         }
         let caption_y = card_rect.bottom() + 24.0;
         text.draw(
-            p.framebuffer(),
+            p,
             &text.fit(
                 &format!("Scan to pair · PIN {}", info.pin),
                 12.5,
@@ -2236,7 +2128,7 @@ impl App {
             t.text,
         );
         text.draw(
-            p.framebuffer(),
+            p,
             &text.fit(
                 &format!("key {}", info.fingerprint),
                 11.5,
@@ -2249,7 +2141,7 @@ impl App {
         );
         if let Some(addr) = &info.addr {
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(addr, 11.5, panel.width() - 28.0),
                 panel.left() + 14.0,
                 caption_y + 40.0,
@@ -2283,7 +2175,7 @@ impl App {
             progress.files_total
         );
         text.draw(
-            p.framebuffer(),
+            p,
             &text.fit(&label, 12.5, strip.width() - 240.0),
             strip.left() + 14.0,
             strip.top() + 20.0,
@@ -2305,7 +2197,7 @@ impl App {
         );
         p.rounded_rect(filled, 5.0, t.accent);
         text.draw(
-            p.framebuffer(),
+            p,
             &format!(
                 "{}%  {} / {}",
                 (progress.fraction() * 100.0) as u32,
@@ -2327,7 +2219,7 @@ impl App {
         };
         let tw = text.width(pause_label, 13.0);
         text.draw(
-            p.framebuffer(),
+            p,
             pause_label,
             pause.left() + (pause.width() - tw) / 2.0,
             pause.center().y + 5.0,
@@ -2339,7 +2231,7 @@ impl App {
         p.border(cancel, 9.0, 1.0, t.border);
         let tw = text.width("Cancel", 13.0);
         text.draw(
-            p.framebuffer(),
+            p,
             "Cancel",
             cancel.left() + (cancel.width() - tw) / 2.0,
             cancel.center().y + 5.0,
@@ -2365,7 +2257,7 @@ impl App {
         p.rounded_rect(r, 14.0, t.surface);
         p.border(r, 14.0, 1.0, t.border);
         text.draw(
-            p.framebuffer(),
+            p,
             "Incoming nearby transfer",
             r.left() + 24.0,
             r.top() + 42.0,
@@ -2373,7 +2265,7 @@ impl App {
             t.text,
         );
         text.draw(
-            p.framebuffer(),
+            p,
             &format!("From {} ({})", prompt.sender_name, prompt.sender_platform),
             r.left() + 24.0,
             r.top() + 74.0,
@@ -2381,7 +2273,7 @@ impl App {
             t.text,
         );
         text.draw(
-            p.framebuffer(),
+            p,
             &format!(
                 "{} file(s), {} total",
                 prompt.files.len(),
@@ -2394,7 +2286,7 @@ impl App {
         );
         for (i, (name, size)) in prompt.files.iter().take(5).enumerate() {
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(
                     &format!("• {name} ({})", format_size(*size)),
                     13.0,
@@ -2426,7 +2318,7 @@ impl App {
             ),
         };
         text.draw(
-            p.framebuffer(),
+            p,
             &text.fit(&trust_line, 12.5, r.width() - 48.0),
             r.left() + 24.0,
             r.bottom() - 116.0,
@@ -2442,7 +2334,7 @@ impl App {
             "PIN does NOT match — this transfer will be rejected.".to_string()
         };
         text.draw(
-            p.framebuffer(),
+            p,
             &pin_line,
             r.left() + 24.0,
             r.bottom() - 92.0,
@@ -2454,7 +2346,7 @@ impl App {
             },
         );
         text.draw(
-            p.framebuffer(),
+            p,
             &format!("Save into {}", self.tab_ref().current.display()),
             r.left() + 24.0,
             r.bottom() - 68.0,
@@ -2465,7 +2357,7 @@ impl App {
         let accept = Rect::new(r.right() - 164.0, r.bottom() - 56.0, 140.0, 40.0);
         p.rounded_rect(reject, 9.0, t.surface_hover);
         text.draw(
-            p.framebuffer(),
+            p,
             "Reject",
             reject.left() + 44.0,
             reject.center().y + 5.0,
@@ -2487,7 +2379,7 @@ impl App {
         let accept_label = if mismatch { "Trust new key" } else { "Accept" };
         let label_w = text.width(accept_label, 14.0);
         text.draw(
-            p.framebuffer(),
+            p,
             accept_label,
             accept.left() + (accept.width() - label_w) / 2.0,
             accept.center().y + 5.0,
@@ -2911,7 +2803,7 @@ impl App {
             .map(|name| format!("★ {name}"))
             .unwrap_or_else(|| "Search everywhere".to_string());
         text.draw(
-            p.framebuffer(),
+            p,
             &text.fit(&heading, 19.0, r.width() * 0.4),
             r.left() + 24.0,
             r.top() + 38.0,
@@ -2938,7 +2830,7 @@ impl App {
         };
         let mw = text.width(&meta, 12.5);
         text.draw(
-            p.framebuffer(),
+            p,
             &text.fit(&meta, 12.5, r.width() * 0.55),
             (r.right() - 24.0 - mw).max(r.left() + 240.0),
             r.top() + 38.0,
@@ -2953,7 +2845,7 @@ impl App {
             true,
         );
         text.draw(
-            p.framebuffer(),
+            p,
             "Operators: content:word · content:\"exact phrase\" · ext:pdf · size:>1mb · dm:today · folder: · !exclude",
             r.left() + 24.0,
             r.top() + 118.0,
@@ -2969,14 +2861,7 @@ impl App {
             } else {
                 "No matches in the index."
             };
-            text.draw(
-                p.framebuffer(),
-                msg,
-                r.left() + 24.0,
-                top + 28.0,
-                14.0,
-                t.text_muted,
-            );
+            text.draw(p, msg, r.left() + 24.0, top + 28.0, 14.0, t.text_muted);
         }
         let visible = self.global_visible_rows(r);
         let first = self.global_first_row(r);
@@ -3009,7 +2894,7 @@ impl App {
                 .map(|p| p.display().to_string())
                 .unwrap_or_default();
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(&entry.name, 14.5, r.width() - 300.0),
                 r.left() + 60.0,
                 y + 21.0,
@@ -3020,14 +2905,7 @@ impl App {
                 Some(snippet) => {
                     let avail = r.width() - 300.0;
                     let shown = text.fit(&snippet.text, 12.0, avail);
-                    text.draw(
-                        p.framebuffer(),
-                        &shown,
-                        r.left() + 60.0,
-                        y + 39.0,
-                        12.0,
-                        t.text_muted,
-                    );
+                    text.draw(p, &shown, r.left() + 60.0, y + 39.0, 12.0, t.text_muted);
                     // Highlight the matched span (when it survived
                     // fitting) in the accent color.
                     let m_start = snippet.match_start.min(shown.len());
@@ -3039,7 +2917,7 @@ impl App {
                     {
                         let before_w = text.width(&shown[..m_start], 12.0);
                         text.draw(
-                            p.framebuffer(),
+                            p,
                             &shown[m_start..m_end],
                             r.left() + 60.0 + before_w,
                             y + 39.0,
@@ -3050,7 +2928,7 @@ impl App {
                 }
                 None => {
                     text.draw(
-                        p.framebuffer(),
+                        p,
                         &text.fit(&parent, 12.0, r.width() - 300.0),
                         r.left() + 60.0,
                         y + 39.0,
@@ -3062,7 +2940,7 @@ impl App {
             let size = format_size(entry.size);
             let sw = text.width(&size, 13.0);
             text.draw(
-                p.framebuffer(),
+                p,
                 &size,
                 r.right() - 150.0 - sw,
                 y + 28.0,
@@ -3070,7 +2948,7 @@ impl App {
                 t.text_muted,
             );
             text.draw(
-                p.framebuffer(),
+                p,
                 &crabby_core::entry::format_date(entry.modified_unix),
                 r.right() - 126.0,
                 y + 28.0,
@@ -3081,7 +2959,7 @@ impl App {
         p.pop_clip();
         if let Some(name_field) = &global.save_name {
             text.draw(
-                p.framebuffer(),
+                p,
                 "Save as collection:",
                 r.left() + 24.0,
                 r.bottom() - 62.0,
@@ -3097,7 +2975,7 @@ impl App {
             );
         }
         text.draw(
-            p.framebuffer(),
+            p,
             if global.save_name.is_some() {
                 "Enter save collection · Esc cancel"
             } else {
@@ -3112,7 +2990,7 @@ impl App {
             let note = format!("showing first {}", global.results.len());
             let nw = text.width(&note, 12.0);
             text.draw(
-                p.framebuffer(),
+                p,
                 &note,
                 r.right() - 24.0 - nw,
                 r.bottom() - 16.0,

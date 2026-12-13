@@ -1,33 +1,75 @@
-//! Anti-aliased 2D painter over a [`Framebuffer`].
+//! Anti-aliased 2D painter, in two modes with one API:
 //!
-//! Shapes are rasterized with signed-distance fields: for each pixel in the
-//! shape's bounding box we compute the signed distance to the edge and turn
-//! it into coverage (`clamp(0.5 - distance)`), which gives clean 1px
-//! anti-aliased edges at any position, including fractional coordinates.
+//! - CPU mode ([`Painter::new`]): shapes are rasterized into a
+//!   [`Framebuffer`] with signed-distance fields — for each pixel in
+//!   the shape's bounding box we compute the signed distance to the
+//!   edge and turn it into coverage (`clamp(0.5 - distance)`), which
+//!   gives clean 1px anti-aliased edges at any position, including
+//!   fractional coordinates. This is the always-works baseline.
+//! - Recording mode ([`Painter::recording`]): the same calls append
+//!   GPU quads to a [`Scene`](crate::scene::Scene) display list
+//!   (SDF quads, glyph-atlas quads, image-atlas quads) for the Vulkan
+//!   presenter, with CPU replay as the identical-output fallback.
+//!
+//! Draw code does not know which mode it is in.
 
+use crabby_text::AlphaBitmap;
 use foundation::{Color, Point, Rect};
 
 use crate::framebuffer::Framebuffer;
+use crate::image::Image;
+use crate::scene::Scene;
 
-/// Draws shapes into a framebuffer, honoring a clip rectangle.
+enum Target<'a> {
+    Cpu(&'a mut Framebuffer),
+    Scene(&'a mut Scene),
+}
+
+/// Draws shapes into a framebuffer or records them into a scene,
+/// honoring a clip rectangle.
 pub struct Painter<'a> {
-    fb: &'a mut Framebuffer,
+    target: Target<'a>,
+    width: u32,
+    height: u32,
     clip: Rect,
     clip_stack: Vec<Rect>,
 }
 
 impl<'a> Painter<'a> {
     pub fn new(fb: &'a mut Framebuffer) -> Self {
-        let clip = Rect::new(0.0, 0.0, fb.width() as f32, fb.height() as f32);
+        let (width, height) = (fb.width(), fb.height());
+        let clip = Rect::new(0.0, 0.0, width as f32, height as f32);
         Self {
-            fb,
+            target: Target::Cpu(fb),
+            width,
+            height,
             clip,
             clip_stack: Vec::new(),
         }
     }
 
-    pub fn framebuffer(&mut self) -> &mut Framebuffer {
-        self.fb
+    /// Record into a scene display list instead of rasterizing.
+    pub fn recording(scene: &'a mut Scene) -> Self {
+        let (width, height) = (scene.width(), scene.height());
+        let clip = Rect::new(0.0, 0.0, width as f32, height as f32);
+        Self {
+            target: Target::Scene(scene),
+            width,
+            height,
+            clip,
+            clip_stack: Vec::new(),
+        }
+    }
+
+    pub fn is_recording(&self) -> bool {
+        matches!(self.target, Target::Scene(_))
+    }
+
+    fn fb(&mut self) -> &mut Framebuffer {
+        match &mut self.target {
+            Target::Cpu(fb) => fb,
+            Target::Scene(_) => unreachable!("CPU rasterizer in recording mode"),
+        }
     }
 
     pub fn clip(&self) -> Rect {
@@ -49,7 +91,7 @@ impl<'a> Painter<'a> {
 
     /// Set the clip directly (intersected with the framebuffer bounds).
     pub fn set_clip(&mut self, rect: Rect) {
-        let bounds = Rect::new(0.0, 0.0, self.fb.width() as f32, self.fb.height() as f32);
+        let bounds = Rect::new(0.0, 0.0, self.width as f32, self.height as f32);
         self.clip = bounds.intersect(rect).unwrap_or(Rect::ZERO);
     }
 
@@ -72,7 +114,7 @@ impl<'a> Painter<'a> {
         {
             return;
         }
-        self.fb.set_pixel(x, y, color.scale_alpha(coverage));
+        self.fb().set_pixel(x, y, color.scale_alpha(coverage));
     }
 
     /// Rasterize a shape defined by a signed-distance function.
@@ -111,20 +153,24 @@ impl<'a> Painter<'a> {
                     continue;
                 }
                 if let Some(s) = span_start.take() {
-                    self.fb.fill_span(y, s, x, color);
+                    self.fb().fill_span(y, s, x, color);
                 }
                 if coverage > 0.0 {
-                    self.fb.set_pixel(x, y, color.scale_alpha(coverage));
+                    self.fb().set_pixel(x, y, color.scale_alpha(coverage));
                 }
             }
             if let Some(s) = span_start {
-                self.fb.fill_span(y, s, cx1, color);
+                self.fb().fill_span(y, s, cx1, color);
             }
         }
     }
 
     /// Filled rectangle with anti-aliased edges.
     pub fn fill_rect(&mut self, rect: Rect, color: Color) {
+        if let Target::Scene(scene) = &mut self.target {
+            scene.fill_rect(rect, color, self.clip);
+            return;
+        }
         if rect.is_empty() {
             return;
         }
@@ -141,7 +187,7 @@ impl<'a> Painter<'a> {
                 let x1 = region.right().floor() as i32;
                 let y1 = region.bottom().floor() as i32;
                 for y in y0..y1 {
-                    self.fb.fill_span(y, x0, x1, color);
+                    self.fb().fill_span(y, x0, x1, color);
                 }
                 return;
             }
@@ -153,6 +199,10 @@ impl<'a> Painter<'a> {
     /// Filled rounded rectangle with anti-aliased edges.
     /// `radius` is clamped to half the smaller side.
     pub fn rounded_rect(&mut self, rect: Rect, radius: f32, color: Color) {
+        if let Target::Scene(scene) = &mut self.target {
+            scene.rounded_rect(rect, radius, color, self.clip);
+            return;
+        }
         if rect.is_empty() {
             return;
         }
@@ -166,6 +216,10 @@ impl<'a> Painter<'a> {
 
     /// Stroked rounded-rectangle border, drawn inside `rect`.
     pub fn border(&mut self, rect: Rect, radius: f32, width: f32, color: Color) {
+        if let Target::Scene(scene) = &mut self.target {
+            scene.border(rect, radius, width, color, self.clip);
+            return;
+        }
         if rect.is_empty() || width <= 0.0 {
             return;
         }
@@ -182,6 +236,10 @@ impl<'a> Painter<'a> {
 
     /// Straight line segment with round caps, anti-aliased.
     pub fn line(&mut self, from: Point, to: Point, width: f32, color: Color) {
+        if let Target::Scene(scene) = &mut self.target {
+            scene.line(from, to, width, color, self.clip);
+            return;
+        }
         if width <= 0.0 {
             return;
         }
@@ -194,6 +252,10 @@ impl<'a> Painter<'a> {
 
     /// Filled circle with anti-aliased edge.
     pub fn circle(&mut self, center: Point, radius: f32, color: Color) {
+        if let Target::Scene(scene) = &mut self.target {
+            scene.circle(center, radius, color, self.clip);
+            return;
+        }
         if radius <= 0.0 {
             return;
         }
@@ -212,6 +274,10 @@ impl<'a> Painter<'a> {
 
     /// Stroked circle outline.
     pub fn circle_border(&mut self, center: Point, radius: f32, width: f32, color: Color) {
+        if let Target::Scene(scene) = &mut self.target {
+            scene.circle_border(center, radius, width, color, self.clip);
+            return;
+        }
         if radius <= 0.0 || width <= 0.0 {
             return;
         }
@@ -233,6 +299,10 @@ impl<'a> Painter<'a> {
     /// the nearest edge. Used for vector icons (folder tabs, play
     /// triangles, document folds, chevrons).
     pub fn polygon(&mut self, points: &[Point], color: Color) {
+        if let Target::Scene(scene) = &mut self.target {
+            scene.polygon(points, color, self.clip);
+            return;
+        }
         if points.len() < 3 || color.a == 0 {
             return;
         }
@@ -276,36 +346,54 @@ impl<'a> Painter<'a> {
     /// surfaces the subtle top-light depth of WinUI/Mica materials
     /// instead of flat fills.
     pub fn rounded_rect_gradient(&mut self, rect: Rect, radius: f32, top: Color, bottom: Color) {
+        if let Target::Scene(scene) = &mut self.target {
+            scene.gradient(rect, radius, top, bottom, self.clip);
+            return;
+        }
         if rect.is_empty() || rect.height() <= 0.0 {
             return;
         }
-        // Per-row bands clipped to the rounded rect's exact
-        // horizontal extent at that row, so corners stay clean.
+        // True SDF coverage with a per-row color lerp — the same
+        // model the GPU gradient quad evaluates (per-vertex color
+        // interpolation + SDF factor), so CPU and GPU corners match.
+        // (The old row-band approximation cut corners differently.)
         let r = clamp_radius(rect, radius);
-        let y0 = rect.top().floor() as i32;
-        let y1 = rect.bottom().ceil() as i32;
-        for y in y0..y1 {
+        let region = match rect.inflate(1.0).intersect(self.clip) {
+            Some(region) => region,
+            None => return,
+        };
+        let cx0 = (region.left().floor() as i32).max((self.clip.left() - 0.5).ceil() as i32);
+        let cy0 = (region.top().floor() as i32).max((self.clip.top() - 0.5).ceil() as i32);
+        let cx1 = (region.right().ceil() as i32).min((self.clip.right() - 0.5).ceil() as i32);
+        let cy1 = (region.bottom().ceil() as i32).min((self.clip.bottom() - 0.5).ceil() as i32);
+        for y in cy0..cy1 {
             let cy = y as f32 + 0.5;
-            if cy < rect.top() || cy >= rect.bottom() {
+            let t = ((cy - rect.top()) / rect.height()).clamp(0.0, 1.0);
+            let color = top.lerp(bottom, t);
+            if color.a == 0 {
                 continue;
             }
-            let dy = (rect.top() + r - cy).max(cy - (rect.bottom() - r)).max(0.0);
-            let inset = if dy > 0.0 {
-                r - (r * r - dy * dy).max(0.0).sqrt()
-            } else {
-                0.0
-            };
-            let t = ((cy - rect.top()) / rect.height()).clamp(0.0, 1.0);
-            let c = top.lerp(bottom, t);
-            self.fill_rect(
-                Rect::new(
-                    rect.left() + inset,
-                    y as f32,
-                    rect.width() - inset * 2.0,
-                    1.0,
-                ),
-                c,
-            );
+            let opaque = color.is_opaque();
+            let mut span_start: Option<i32> = None;
+            for x in cx0..cx1 {
+                let d = rounded_rect_sdf(x as f32 + 0.5, cy, rect, r);
+                let coverage = (0.5 - d).clamp(0.0, 1.0);
+                if opaque && coverage >= 1.0 {
+                    if span_start.is_none() {
+                        span_start = Some(x);
+                    }
+                    continue;
+                }
+                if let Some(start) = span_start.take() {
+                    self.fb().fill_span(y, start, x, color);
+                }
+                if coverage > 0.0 {
+                    self.fb().set_pixel(x, y, color.scale_alpha(coverage));
+                }
+            }
+            if let Some(start) = span_start {
+                self.fb().fill_span(y, start, cx1, color);
+            }
         }
     }
 
@@ -316,6 +404,10 @@ impl<'a> Painter<'a> {
     /// Draw the shadow before the shape itself. `offset` shifts the shadow,
     /// `blur` is the falloff radius in pixels.
     pub fn shadow(&mut self, rect: Rect, radius: f32, offset: Point, blur: f32, color: Color) {
+        if let Target::Scene(scene) = &mut self.target {
+            scene.shadow(rect, radius, offset, blur, color, self.clip);
+            return;
+        }
         if rect.is_empty() || blur <= 0.0 || color.a == 0 {
             return;
         }
@@ -343,6 +435,134 @@ impl<'a> Painter<'a> {
                 }
             }
         }
+    }
+
+    /// Blend a glyph coverage bitmap at integer position. Ignores
+    /// the clip rectangle (legacy text-blit semantics; layout code
+    /// fits/clips text). In recording mode this becomes a
+    /// glyph-atlas quad.
+    pub fn glyph(&mut self, bmp: &AlphaBitmap, x: i32, y: i32, color: Color) {
+        if let Target::Scene(scene) = &mut self.target {
+            scene.glyph(bmp, x, y, color);
+            return;
+        }
+        if bmp.width == 0 || bmp.height == 0 || color.a == 0 {
+            return;
+        }
+        let fb = self.fb();
+        let fw = fb.width() as i32;
+        let fh = fb.height() as i32;
+        let x0 = x.max(0);
+        let x1 = (x + bmp.width as i32).min(fw);
+        if x1 <= x0 {
+            return;
+        }
+        let pixels = fb.pixels_mut();
+        for row in 0..bmp.height as i32 {
+            let fy = y + row;
+            if fy < 0 || fy >= fh {
+                continue;
+            }
+            let src_row = (row as u32 * bmp.width) as usize;
+            let dst_row = (fy * fw) as usize;
+            for fx in x0..x1 {
+                let cov = bmp.data[src_row + (fx - x) as usize];
+                if cov == 0 {
+                    continue;
+                }
+                let a = (u32::from(cov) * u32::from(color.a) / 255) as u8;
+                if a == 0 {
+                    continue;
+                }
+                let i = dst_row + fx as usize;
+                pixels[i] = if a == 255 {
+                    color.to_argb_u32()
+                } else {
+                    Color::rgba(color.r, color.g, color.b, a)
+                        .blend_over(Color::from_argb_u32(pixels[i]))
+                        .to_argb_u32()
+                };
+            }
+        }
+    }
+
+    /// Draw `img` scaled to fit `max_w`x`max_h` (never up) with
+    /// bilinear sampling; returns the drawn height. Ignores the clip
+    /// rectangle (legacy thumbnail-blit semantics). In recording
+    /// mode this becomes an image-atlas quad sampled by the GPU.
+    pub fn image_scaled(&mut self, img: &Image, x: f32, y: f32, max_w: f32, max_h: f32) -> f32 {
+        if let Target::Scene(scene) = &mut self.target {
+            return scene.image_scaled(img, x, y, max_w, max_h);
+        }
+        if img.width == 0 || img.height == 0 {
+            return 0.0;
+        }
+        let scale = (max_w / img.width as f32)
+            .min(max_h / img.height as f32)
+            .min(1.0);
+        let dw = ((img.width as f32 * scale) as u32).max(1);
+        let dh = ((img.height as f32 * scale) as u32).max(1);
+        // Bilinear-sample directly into the framebuffer: allocating a
+        // scaled copy of the image on every frame was a major cost
+        // in gallery/preview redraws.
+        let fb = self.fb();
+        let fw = fb.width() as i32;
+        let fh = fb.height() as i32;
+        let (ox, oy) = (x as i32, y as i32);
+        let x_ratio = img.width as f32 / dw as f32;
+        let y_ratio = img.height as f32 / dh as f32;
+        let pixels = fb.pixels_mut();
+        for dy in 0..dh as i32 {
+            let fy = oy + dy;
+            if fy < 0 || fy >= fh {
+                continue;
+            }
+            let sy = (dy as f32 + 0.5) * y_ratio - 0.5;
+            let y0 = sy.floor().max(0.0) as u32;
+            let y1 = (y0 + 1).min(img.height - 1);
+            let fy_frac = (sy - y0 as f32).clamp(0.0, 1.0);
+            let row0 = (y0 * img.width) as usize;
+            let row1 = (y1 * img.width) as usize;
+            let dst_row = (fy * fw) as usize;
+            for dx in 0..dw as i32 {
+                let fx = ox + dx;
+                if fx < 0 || fx >= fw {
+                    continue;
+                }
+                let sx = (dx as f32 + 0.5) * x_ratio - 0.5;
+                let x0 = sx.floor().max(0.0) as u32;
+                let x1 = (x0 + 1).min(img.width - 1);
+                let fx_frac = (sx - x0 as f32).clamp(0.0, 1.0);
+                let c00 = img.pixels[row0 + x0 as usize];
+                let c10 = img.pixels[row0 + x1 as usize];
+                let c01 = img.pixels[row1 + x0 as usize];
+                let c11 = img.pixels[row1 + x1 as usize];
+                let mut px = 0u32;
+                for shift in [24, 16, 8, 0] {
+                    let v00 = ((c00 >> shift) & 0xff) as f32;
+                    let v10 = ((c10 >> shift) & 0xff) as f32;
+                    let v01 = ((c01 >> shift) & 0xff) as f32;
+                    let v11 = ((c11 >> shift) & 0xff) as f32;
+                    let top = v00 + (v10 - v00) * fx_frac;
+                    let bottom = v01 + (v11 - v01) * fx_frac;
+                    let v = (top + (bottom - top) * fy_frac).round().clamp(0.0, 255.0) as u32;
+                    px |= v << shift;
+                }
+                let a = px >> 24;
+                if a == 0 {
+                    continue;
+                }
+                let i = dst_row + fx as usize;
+                pixels[i] = if a == 255 {
+                    px
+                } else {
+                    Color::from_argb_u32(px)
+                        .blend_over(Color::from_argb_u32(pixels[i]))
+                        .to_argb_u32()
+                };
+            }
+        }
+        dh as f32
     }
 }
 

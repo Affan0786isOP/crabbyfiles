@@ -276,7 +276,7 @@ impl App {
             t.accent,
         );
         text.draw(
-            p.framebuffer(),
+            p,
             "Speed test",
             r.left() + 62.0,
             r.top() + 44.0,
@@ -287,7 +287,7 @@ impl App {
             "Folder open · search · small-file copy — on this machine, warm cache, synthetic fixtures"
         );
         text.draw(
-            p.framebuffer(),
+            p,
             &text.fit(&subtitle, 12.5, r.width() - 48.0),
             r.left() + 24.0,
             r.top() + 68.0,
@@ -299,9 +299,9 @@ impl App {
         let content_w = r.width() - 48.0;
         if dlg.running {
             let y = r.top() + 104.0;
-            text.draw(p.framebuffer(), &dlg.stage, content_x, y, 16.0, t.text);
+            text.draw(p, &dlg.stage, content_x, y, 16.0, t.text);
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(&dlg.detail, 13.0, content_w),
                 content_x,
                 y + 28.0,
@@ -321,7 +321,7 @@ impl App {
                 .map(|s| speed_fmt_duration(s.elapsed()))
                 .unwrap_or_default();
             text.draw(
-                p.framebuffer(),
+                p,
                 &format!(
                     "{}% · {} elapsed · fixtures are in a temp folder and deleted after",
                     (dlg.fraction * 100.0).round() as i32,
@@ -384,7 +384,7 @@ impl App {
                 p.rounded_rect(card, 10.0, t.background);
                 p.border(card, 10.0, 1.0, t.border);
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     &text.fit(label, 13.5, content_w - 190.0),
                     card.left() + 16.0,
                     card.top() + 28.0,
@@ -393,7 +393,7 @@ impl App {
                 );
                 let vw = text.width(value, 24.0);
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     value,
                     card.right() - 16.0 - vw,
                     card.top() + 34.0,
@@ -401,7 +401,7 @@ impl App {
                     t.accent,
                 );
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     &text.fit(detail, 12.0, content_w - 32.0),
                     card.left() + 16.0,
                     card.top() + 52.0,
@@ -448,7 +448,7 @@ impl App {
             let mut ny = y + 8.0;
             for note in &notes {
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     &text.fit(note, 12.0, content_w),
                     content_x,
                     ny,
@@ -459,7 +459,7 @@ impl App {
             }
             if dlg.copied {
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     "Copied — methodology included.",
                     content_x,
                     r.bottom() - 76.0,
@@ -483,7 +483,7 @@ impl App {
                     while end < rest.len() && !rest.is_char_boundary(end) {
                         end += 1;
                     }
-                    text.draw(p.framebuffer(), &rest[..end], content_x, y, 13.0, t.danger);
+                    text.draw(p, &rest[..end], content_x, y, 13.0, t.danger);
                     rest = &rest[end..];
                     y += 22.0;
                 }
@@ -517,7 +517,7 @@ impl App {
             for line in &lines {
                 if !line.is_empty() {
                     text.draw(
-                        p.framebuffer(),
+                        p,
                         &text.fit(line, 13.5, content_w),
                         content_x,
                         y,
@@ -550,7 +550,7 @@ impl App {
         }
         self.draw_segment(p, text, close, "Close", false);
         text.draw(
-            p.framebuffer(),
+            p,
             if dlg.running {
                 "Esc cancels"
             } else if dlg.report.is_some() {

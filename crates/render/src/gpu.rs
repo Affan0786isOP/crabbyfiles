@@ -169,6 +169,56 @@ pub enum GpuQuad {
         uv: [f32; 4],
         color: [f32; 4],
     },
+    /// Stroked rounded-rectangle border drawn inside `rect`, matching
+    /// `Painter::border`: the stroke is centered on the path inset by
+    /// `width / 2`, SDF ring coverage `clamp(0.5 - (|d| - width/2))`.
+    Border {
+        rect: [f32; 4],
+        radius: f32,
+        width: f32,
+        color: [f32; 4],
+    },
+    /// Straight line segment with round caps, matching `Painter::line`
+    /// (a capsule: an SDF rounded rect in segment-local coordinates).
+    Line {
+        from: [f32; 2],
+        to: [f32; 2],
+        width: f32,
+        color: [f32; 4],
+    },
+    /// Vertical linear gradient inside a rounded rectangle, matching
+    /// `Painter::rounded_rect_gradient` (per-vertex color interpolation
+    /// gives the same per-row lerp at pixel centers).
+    Gradient {
+        rect: [f32; 4],
+        radius: f32,
+        top: [f32; 4],
+        bottom: [f32; 4],
+    },
+    /// Soft drop shadow for a rounded rectangle, matching
+    /// `Painter::shadow`: smoothstep falloff over `blur` px from the
+    /// shape shifted by `offset`.
+    Shadow {
+        rect: [f32; 4],
+        radius: f32,
+        offset: [f32; 2],
+        blur: f32,
+        color: [f32; 4],
+    },
+}
+
+/// A run of quads sharing one scissor (clip) rectangle, for
+/// [`GpuPresenter::present_quads_batched`] /
+/// [`render_quads_offscreen_batched`]. `clip` is `[x, y, width, height]`
+/// in pixels (already intersected with the frame); quads are
+/// `quads[start..start + count]` of the slice passed alongside.
+/// Batches draw in order, so painter's-algorithm ordering across
+/// different clips is preserved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuadBatch {
+    pub clip: [i32; 4],
+    pub start: u32,
+    pub count: u32,
 }
 
 /// An RGBA8 image uploaded as a sampled texture for
@@ -260,6 +310,10 @@ fn validate_render_inputs(
     let mut needs_atlas = false;
     let mut needs_image = false;
     for quad in quads {
+        // (rect for size checks, one color for finiteness checks);
+        // every other float field is checked in its arm.
+        let finite = |values: &[f32]| values.iter().all(|c| c.is_finite());
+        let rect_buf: &[f32; 4] = &[0.0, 0.0, 1.0, 1.0];
         let (rect, color) = match quad {
             GpuQuad::RoundedRect {
                 rect,
@@ -273,15 +327,62 @@ fn validate_render_inputs(
             }
             GpuQuad::Glyph { rect, uv, color } => {
                 needs_atlas = true;
-                if uv.iter().any(|c| !c.is_finite()) {
+                if !finite(uv) {
                     return Err(GpuError::InvalidInput("glyph uv is not finite".into()));
                 }
                 (rect, color)
             }
             GpuQuad::Image { rect, uv, color } => {
                 needs_image = true;
-                if uv.iter().any(|c| !c.is_finite()) {
-                    return Err(GpuError::InvalidInput("glyph uv is not finite".into()));
+                if !finite(uv) {
+                    return Err(GpuError::InvalidInput("image uv is not finite".into()));
+                }
+                (rect, color)
+            }
+            GpuQuad::Border {
+                rect,
+                radius,
+                width,
+                color,
+            } => {
+                if !finite(&[*radius, *width]) || *width < 0.0 {
+                    return Err(GpuError::InvalidInput("border width is invalid".into()));
+                }
+                (rect, color)
+            }
+            GpuQuad::Line {
+                from,
+                to,
+                width,
+                color,
+            } => {
+                if !finite(from) || !finite(to) || !width.is_finite() || *width < 0.0 {
+                    return Err(GpuError::InvalidInput("line values are invalid".into()));
+                }
+                // Size check below uses rect[2..4]; a line's extent is
+                // derived, so hand it a synthetic non-negative size.
+                (rect_buf, color)
+            }
+            GpuQuad::Gradient {
+                rect,
+                radius,
+                top,
+                bottom,
+            } => {
+                if !radius.is_finite() || !finite(bottom) {
+                    return Err(GpuError::InvalidInput("gradient values are invalid".into()));
+                }
+                (rect, top)
+            }
+            GpuQuad::Shadow {
+                rect,
+                radius,
+                offset,
+                blur,
+                color,
+            } => {
+                if !finite(&[*radius, *blur]) || !finite(offset) || *blur < 0.0 {
+                    return Err(GpuError::InvalidInput("shadow values are invalid".into()));
                 }
                 (rect, color)
             }
@@ -351,51 +452,261 @@ struct Vertex {
 /// Expand quads to a triangle list. SDF quads are inflated by 1px so the
 /// anti-aliased fringe (coverage reaches 0 at 0.5px outside the edge)
 /// is not clipped by the quad bounds; `local`/`half` still describe the
-/// un-inflated shape so the fragment SDF is exact.
+/// un-inflated shape so the fragment SDF is exact. Shadow quads inflate
+/// by the blur radius instead. Modes: 0 SDF rounded rect, 1 glyph,
+/// 2 image, 3 border ring (`uv.x` = half stroke width, local/half/
+/// radius describe the stroke path), 4 shadow (`uv.x` = blur).
 #[cfg_attr(not(unix), allow(dead_code))]
 fn build_vertices(quads: &[GpuQuad]) -> Vec<Vertex> {
+    // One quad's worth of vertices from explicit corners: each corner
+    // is (pos, local, uv, color); `half`/`params` are shared.
+    fn push_quad(
+        vertices: &mut Vec<Vertex>,
+        corners: [([f32; 2], [f32; 2], [f32; 2], [f32; 4]); 4],
+        half: [f32; 2],
+        params: [f32; 2],
+    ) {
+        for index in [0usize, 1, 2, 0, 2, 3] {
+            let (pos, local, uv, color) = corners[index];
+            vertices.push(Vertex {
+                pos,
+                local,
+                half,
+                color,
+                uv,
+                params,
+            });
+        }
+    }
+    // Axis-aligned quad over `rect` inflated by `inflate`, with
+    // per-corner colors (TL, TR, BR, BL) and uv corners.
+    #[allow(clippy::too_many_arguments)]
+    fn push_rect(
+        vertices: &mut Vec<Vertex>,
+        rect: [f32; 4],
+        inflate: f32,
+        uv: [f32; 4],
+        colors: [[f32; 4]; 4],
+        half: [f32; 2],
+        params: [f32; 2],
+    ) {
+        if rect[2] <= 0.0 || rect[3] <= 0.0 {
+            // Degenerate quad: build_vertices always emits exactly 6
+            // vertices per quad so QuadBatch ranges map to vertex
+            // ranges by multiplication.
+            push_quad(
+                vertices,
+                [([0.0; 2], [0.0; 2], [0.0; 2], [0.0; 4]); 4],
+                [0.0; 2],
+                [0.0, 0.0],
+            );
+            return;
+        }
+        let (x0, y0) = (rect[0] - inflate, rect[1] - inflate);
+        let (x1, y1) = (rect[0] + rect[2] + inflate, rect[1] + rect[3] + inflate);
+        let (cx, cy) = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        let pos = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+        let uvs = [
+            [uv[0], uv[1]],
+            [uv[2], uv[1]],
+            [uv[2], uv[3]],
+            [uv[0], uv[3]],
+        ];
+        let mut corners = [([0.0; 2], [0.0; 2], [0.0; 2], [0.0; 4]); 4];
+        for i in 0..4 {
+            corners[i] = (pos[i], [pos[i][0] - cx, pos[i][1] - cy], uvs[i], colors[i]);
+        }
+        push_quad(vertices, corners, half, params);
+    }
+    fn clamp_radius(rect: [f32; 4], radius: f32) -> f32 {
+        radius.max(0.0).min(rect[2] / 2.0).min(rect[3] / 2.0)
+    }
+
     let mut vertices = Vec::with_capacity(quads.len() * 6);
     for quad in quads {
-        let (rect, radius, uv, mode, color) = match *quad {
+        match *quad {
             GpuQuad::RoundedRect {
                 rect,
                 radius,
                 color,
             } => {
-                let r = radius.max(0.0).min(rect[2] / 2.0).min(rect[3] / 2.0);
-                (rect, r, [0.0; 4], 0.0, color)
+                let r = clamp_radius(rect, radius);
+                push_rect(
+                    &mut vertices,
+                    rect,
+                    1.0,
+                    [0.0; 4],
+                    [color; 4],
+                    [rect[2] / 2.0, rect[3] / 2.0],
+                    [r, 0.0],
+                );
             }
-            GpuQuad::Glyph { rect, uv, color } => (rect, 0.0, uv, 1.0, color),
-            GpuQuad::Image { rect, uv, color } => (rect, 0.0, uv, 2.0, color),
-        };
-        if rect[2] == 0.0 || rect[3] == 0.0 {
-            continue;
-        }
-        let inflate = if mode == 0.0 { 1.0 } else { 0.0 };
-        let x0 = rect[0] - inflate;
-        let y0 = rect[1] - inflate;
-        let x1 = rect[0] + rect[2] + inflate;
-        let y1 = rect[1] + rect[3] + inflate;
-        let cx = rect[0] + rect[2] / 2.0;
-        let cy = rect[1] + rect[3] / 2.0;
-        let half = [rect[2] / 2.0, rect[3] / 2.0];
-        // Corners: TL, TR, BR, BL.
-        let corners = [
-            ([x0, y0], [uv[0], uv[1]]),
-            ([x1, y0], [uv[2], uv[1]]),
-            ([x1, y1], [uv[2], uv[3]]),
-            ([x0, y1], [uv[0], uv[3]]),
-        ];
-        for index in [0usize, 1, 2, 0, 2, 3] {
-            let (pos, uv) = corners[index];
-            vertices.push(Vertex {
-                pos,
-                local: [pos[0] - cx, pos[1] - cy],
-                half,
+            GpuQuad::Glyph { rect, uv, color } => {
+                push_rect(
+                    &mut vertices,
+                    rect,
+                    0.0,
+                    uv,
+                    [color; 4],
+                    [rect[2] / 2.0, rect[3] / 2.0],
+                    [0.0, 1.0],
+                );
+            }
+            GpuQuad::Image { rect, uv, color } => {
+                push_rect(
+                    &mut vertices,
+                    rect,
+                    0.0,
+                    uv,
+                    [color; 4],
+                    [rect[2] / 2.0, rect[3] / 2.0],
+                    [0.0, 2.0],
+                );
+            }
+            GpuQuad::Border {
+                rect,
+                radius,
+                width,
                 color,
-                uv,
-                params: [radius, mode],
-            });
+            } => {
+                if width <= 0.0 {
+                    push_quad(
+                        &mut vertices,
+                        [([0.0; 2], [0.0; 2], [0.0; 2], [0.0; 4]); 4],
+                        [0.0; 2],
+                        [0.0, 0.0],
+                    );
+                    continue;
+                }
+                // Mirror Painter::border: stroke centered on the path
+                // inset by half the width.
+                let half_w = width / 2.0;
+                let r = clamp_radius(rect, radius);
+                let path = [
+                    rect[0] + half_w,
+                    rect[1] + half_w,
+                    rect[2] - width,
+                    rect[3] - width,
+                ];
+                let path_r = (r - half_w).max(0.0);
+                // Quad covers the path inflated past the stroke's
+                // outer edge plus the AA fringe; local/half describe
+                // the path, uv.x carries the half stroke width.
+                push_rect(
+                    &mut vertices,
+                    path,
+                    half_w + 1.0,
+                    [half_w, 0.0, half_w, 0.0],
+                    [color; 4],
+                    [path[2] / 2.0, path[3] / 2.0],
+                    [path_r, 3.0],
+                );
+            }
+            GpuQuad::Line {
+                from,
+                to,
+                width,
+                color,
+            } => {
+                if width <= 0.0 {
+                    push_quad(
+                        &mut vertices,
+                        [([0.0; 2], [0.0; 2], [0.0; 2], [0.0; 4]); 4],
+                        [0.0; 2],
+                        [0.0, 0.0],
+                    );
+                    continue;
+                }
+                // Capsule = rounded rect in segment-local space:
+                // half = [len/2 + width/2, width/2], radius = width/2,
+                // so the cap circles center on the segment endpoints.
+                let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
+                let len = (dx * dx + dy * dy).sqrt();
+                let half_w = width / 2.0;
+                let (ux, uy) = if len > 0.0 {
+                    (dx / len, dy / len)
+                } else {
+                    (1.0, 0.0)
+                };
+                let (nx, ny) = (-uy, ux);
+                let ext = half_w + 1.0; // cap radius + AA fringe
+                let center = [(from[0] + to[0]) / 2.0, (from[1] + to[1]) / 2.0];
+                let half = [len / 2.0 + half_w, half_w];
+                // Corners in local space: TL, TR, BR, BL where local
+                // x runs along the segment, y across it.
+                let local_corners = [
+                    [-half[0] - ext, -ext],
+                    [half[0] + ext, -ext],
+                    [half[0] + ext, ext],
+                    [-half[0] - ext, ext],
+                ];
+                let mut corners = [([0.0; 2], [0.0; 2], [0.0; 2], color); 4];
+                for (i, local) in local_corners.iter().enumerate() {
+                    corners[i].0 = [
+                        center[0] + ux * local[0] + nx * local[1],
+                        center[1] + uy * local[0] + ny * local[1],
+                    ];
+                    corners[i].1 = *local;
+                }
+                push_quad(&mut vertices, corners, half, [half_w, 0.0]);
+            }
+            GpuQuad::Gradient {
+                rect,
+                radius,
+                top,
+                bottom,
+            } => {
+                let r = clamp_radius(rect, radius);
+                // The quad inflates 1px for the AA fringe; extrapolate
+                // the corner colors by one pixel of slope so
+                // interpolation at pixel centers matches the CPU
+                // per-row lerp exactly.
+                let slope = if rect[3] > 0.0 { 1.0 / rect[3] } else { 0.0 };
+                let mut top_v = top;
+                let mut bottom_v = bottom;
+                for ch in 0..4 {
+                    let d = (bottom[ch] - top[ch]) * slope;
+                    top_v[ch] -= d;
+                    bottom_v[ch] += d;
+                }
+                push_rect(
+                    &mut vertices,
+                    rect,
+                    1.0,
+                    [0.0; 4],
+                    [top_v, top_v, bottom_v, bottom_v],
+                    [rect[2] / 2.0, rect[3] / 2.0],
+                    [r, 0.0],
+                );
+            }
+            GpuQuad::Shadow {
+                rect,
+                radius,
+                offset,
+                blur,
+                color,
+            } => {
+                if blur <= 0.0 {
+                    push_quad(
+                        &mut vertices,
+                        [([0.0; 2], [0.0; 2], [0.0; 2], [0.0; 4]); 4],
+                        [0.0; 2],
+                        [0.0, 0.0],
+                    );
+                    continue;
+                }
+                let r = clamp_radius(rect, radius);
+                let shifted = [rect[0] + offset[0], rect[1] + offset[1], rect[2], rect[3]];
+                push_rect(
+                    &mut vertices,
+                    shifted,
+                    blur,
+                    [blur, 0.0, blur, 0.0],
+                    [color; 4],
+                    [rect[2] / 2.0, rect[3] / 2.0],
+                    [r, 4.0],
+                );
+            }
         }
     }
     vertices
@@ -428,7 +739,45 @@ pub fn render_quads_offscreen_image(
     image: Option<&GpuImage>,
 ) -> Result<OffscreenRender> {
     validate_render_inputs(width, height, clear, quads, atlas, image)?;
-    imp::render_quads(width, height, clear, quads, atlas, image)
+    imp::render_quads(width, height, clear, quads, None, atlas, image)
+}
+
+/// [`render_quads_offscreen_image`] with per-batch scissor clips
+/// (see [`QuadBatch`]). Batches must partition `quads` in order.
+pub fn render_quads_offscreen_batched(
+    width: u32,
+    height: u32,
+    clear: [f32; 4],
+    quads: &[GpuQuad],
+    batches: &[QuadBatch],
+    atlas: Option<&GlyphAtlas>,
+    image: Option<&GpuImage>,
+) -> Result<OffscreenRender> {
+    validate_render_inputs(width, height, clear, quads, atlas, image)?;
+    validate_batches(quads.len(), batches)?;
+    imp::render_quads(width, height, clear, quads, Some(batches), atlas, image)
+}
+
+fn validate_batches(quad_count: usize, batches: &[QuadBatch]) -> Result<()> {
+    let mut next = 0u32;
+    for batch in batches {
+        if batch.start != next || batch.start + batch.count > quad_count as u32 {
+            return Err(GpuError::InvalidInput(format!(
+                "quad batch start {} count {} does not partition {quad_count} quads",
+                batch.start, batch.count
+            )));
+        }
+        if batch.clip[2] < 0 || batch.clip[3] < 0 {
+            return Err(GpuError::InvalidInput("quad batch clip is negative".into()));
+        }
+        next += batch.count;
+    }
+    if next != quad_count as u32 {
+        return Err(GpuError::InvalidInput(format!(
+            "quad batches cover {next} of {quad_count} quads"
+        )));
+    }
+    Ok(())
 }
 
 /// Persistent GPU presenter: surface + swapchain + pipeline, created
@@ -472,7 +821,35 @@ impl GpuPresenter {
     ) -> Result<()> {
         validate_render_inputs(width, height, clear, quads, atlas, image)?;
         self.inner
-            .present_quads(width, height, clear, quads, atlas, image)
+            .present_quads(width, height, clear, quads, None, atlas, image)
+    }
+
+    /// Present one quad frame with per-batch scissor clips (see
+    /// [`QuadBatch`]). This is the scene path the app uses: every UI
+    /// surface is a quad, clips ride along as batches. Atlas/image
+    /// textures whose bytes are unchanged since the previous frame
+    /// are not re-uploaded.
+    #[allow(clippy::too_many_arguments)]
+    pub fn present_quads_batched(
+        &mut self,
+        width: u32,
+        height: u32,
+        clear: [f32; 4],
+        quads: &[GpuQuad],
+        batches: &[QuadBatch],
+        atlas: Option<&GlyphAtlas>,
+        image: Option<&GpuImage>,
+    ) -> Result<()> {
+        validate_render_inputs(width, height, clear, quads, atlas, image)?;
+        validate_batches(quads.len(), batches)?;
+        self.inner
+            .present_quads(width, height, clear, quads, Some(batches), atlas, image)
+    }
+
+    /// Texture bytes uploaded by the most recent present (atlas +
+    /// image, after unchanged-texture skipping; vertex data excluded).
+    pub fn last_upload_bytes(&self) -> u64 {
+        self.inner.last_upload_bytes()
     }
 
     /// Present a CPU-composited ARGB8888 framebuffer (`width*height`
@@ -524,29 +901,36 @@ pub fn clear_offscreen(width: u32, height: u32, color: [f32; 4]) -> Result<Clear
 //   }
 //
 // Fragment (premultiplied output; blend state is ONE /
-// ONE_MINUS_SRC_ALPHA for both color and alpha):
+// ONE_MINUS_SRC_ALPHA for both color and alpha). Assembled offline
+// with spirv-as from the assembly kept in
+// `crates/render/src/shaders/quad.frag.spvasm`; the build itself
+// needs no shader compiler. GLSL equivalent:
 //   layout(set=0, binding=0) uniform sampler2D atlas;
 //   layout(location=0) out vec4 out_color;
 //   void main() {
+//       vec2 q = abs(v_local) - (v_half - v_params.x);
+//       float d = length(max(q, 0.0))
+//               + min(max(q.x, q.y), 0.0) - v_params.x;
 //       float factor;
-//       if (v_params.y < 0.5) {           // SDF rounded rect
-//           vec2 q = abs(v_local) - (v_half - v_params.x);
-//           float d = length(max(q, 0.0))
-//                   + min(max(q.x, q.y), 0.0) - v_params.x;
+//       if (v_params.y < 0.5) {           // SDF rounded rect / line
 //           factor = clamp(0.5 - d, 0.0, 1.0);
-//       } else {                          // glyph coverage
+//       } else if (v_params.y < 1.5) {    // glyph coverage
 //           factor = texture(atlas, v_uv).r;
-//       }
-//       if (v_params.y >= 1.5) {          // RGBA image texture
+//       } else if (v_params.y < 2.5) {    // RGBA image texture
 //           vec4 tex = texture(atlas, v_uv);
 //           float a = tex.a * v_color.a;
 //           out_color = vec4(tex.rgb * a * v_color.rgb, a);
 //           return;
+//       } else if (v_params.y < 3.5) {    // border ring, uv.x = half width
+//           factor = clamp(0.5 - (abs(d) - v_uv.x), 0.0, 1.0);
+//       } else {                          // shadow, uv.x = blur
+//           float t = clamp(1.0 - d / v_uv.x, 0.0, 1.0);
+//           factor = t * t * (3.0 - 2.0 * t);
 //       }
 //       float alpha = v_color.a * factor;
 //       out_color = vec4(v_color.rgb * alpha, alpha);
 //   }
-
+//
 #[cfg_attr(not(unix), allow(dead_code))]
 const VERT_SPV: &[u32] = &[
     0x07230203, 0x00010000, 0x00000000, 0x0000003c, 0x00000000, 0x00020011, 0x00000001, 0x0003000e,
@@ -591,68 +975,82 @@ const VERT_SPV: &[u32] = &[
 
 #[cfg_attr(not(unix), allow(dead_code))]
 const FRAG_SPV: &[u32] = &[
-    0x07230203, 0x00010000, 0x00000000, 0x00000056, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
-    0x00000011, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
-    0x000b000f, 0x00000004, 0x00000019, 0x6e69616d, 0x00000000, 0x00000012, 0x00000013, 0x00000014,
-    0x00000015, 0x00000016, 0x00000017, 0x00030010, 0x00000019, 0x00000007, 0x00040047, 0x00000012,
-    0x0000001e, 0x00000000, 0x00040047, 0x00000013, 0x0000001e, 0x00000001, 0x00040047, 0x00000014,
-    0x0000001e, 0x00000002, 0x00040047, 0x00000015, 0x0000001e, 0x00000003, 0x00040047, 0x00000016,
-    0x0000001e, 0x00000004, 0x00040047, 0x00000017, 0x0000001e, 0x00000000, 0x00040047, 0x00000018,
-    0x00000022, 0x00000000, 0x00040047, 0x00000018, 0x00000021, 0x00000000, 0x00020013, 0x00000001,
-    0x00020014, 0x00000002, 0x00030016, 0x00000003, 0x00000020, 0x00040017, 0x00000004, 0x00000003,
-    0x00000002, 0x00040017, 0x00000005, 0x00000003, 0x00000004, 0x00040017, 0x00000045, 0x00000003,
-    0x00000003, 0x00040017, 0x00000054, 0x00000002, 0x00000004, 0x00040020, 0x00000006, 0x00000001,
-    0x00000004, 0x00040020, 0x00000007, 0x00000001, 0x00000005, 0x00040020, 0x00000008, 0x00000003,
-    0x00000005, 0x00090019, 0x00000009, 0x00000003, 0x00000001, 0x00000000, 0x00000000, 0x00000000,
-    0x00000001, 0x00000000, 0x0003001b, 0x0000000a, 0x00000009, 0x00040020, 0x0000000b, 0x00000000,
-    0x0000000a, 0x0004002b, 0x00000003, 0x0000000c, 0x00000000, 0x0004002b, 0x00000003, 0x0000000d,
-    0x3f000000, 0x0004002b, 0x00000003, 0x0000000e, 0x3f800000, 0x0005002c, 0x00000004, 0x0000000f,
-    0x0000000c, 0x0000000c, 0x0004002b, 0x00000003, 0x00000046, 0x3fc00000, 0x00030021, 0x00000010,
-    0x00000001, 0x0004003b, 0x00000006, 0x00000012, 0x00000001, 0x0004003b, 0x00000006, 0x00000013,
-    0x00000001, 0x0004003b, 0x00000007, 0x00000014, 0x00000001, 0x0004003b, 0x00000006, 0x00000015,
-    0x00000001, 0x0004003b, 0x00000006, 0x00000016, 0x00000001, 0x0004003b, 0x00000008, 0x00000017,
-    0x00000003, 0x0004003b, 0x0000000b, 0x00000018, 0x00000000, 0x00050036, 0x00000001, 0x00000019,
-    0x00000000, 0x00000010, 0x000200f8, 0x0000001a, 0x0004003d, 0x0000000a, 0x00000031, 0x00000018,
-    0x0004003d, 0x00000004, 0x00000032, 0x00000015, 0x00050057, 0x00000005, 0x00000033, 0x00000031,
-    0x00000032, 0x0004003d, 0x00000004, 0x0000001b, 0x00000016, 0x00050051, 0x00000003, 0x0000001c,
-    0x0000001b, 0x00000001, 0x000500b8, 0x00000002, 0x0000001d, 0x0000001c, 0x0000000d, 0x000300f7,
-    0x0000001e, 0x00000000, 0x000400fa, 0x0000001d, 0x0000001f, 0x00000030, 0x000200f8, 0x0000001f,
-    0x0004003d, 0x00000004, 0x00000020, 0x00000012, 0x0006000c, 0x00000004, 0x00000021, 0x00000011,
-    0x00000004, 0x00000020, 0x0004003d, 0x00000004, 0x00000022, 0x00000013, 0x00050051, 0x00000003,
-    0x00000023, 0x0000001b, 0x00000000, 0x00050050, 0x00000004, 0x00000024, 0x00000023, 0x00000023,
-    0x00050083, 0x00000004, 0x00000025, 0x00000022, 0x00000024, 0x00050083, 0x00000004, 0x00000026,
-    0x00000021, 0x00000025, 0x0007000c, 0x00000004, 0x00000027, 0x00000011, 0x00000028, 0x00000026,
-    0x0000000f, 0x00050094, 0x00000003, 0x00000028, 0x00000027, 0x00000027, 0x0006000c, 0x00000003,
-    0x00000029, 0x00000011, 0x0000001f, 0x00000028, 0x00050051, 0x00000003, 0x0000002a, 0x00000026,
-    0x00000000, 0x00050051, 0x00000003, 0x0000002b, 0x00000026, 0x00000001, 0x0007000c, 0x00000003,
-    0x0000002c, 0x00000011, 0x00000028, 0x0000002a, 0x0000002b, 0x0007000c, 0x00000003, 0x0000002d,
-    0x00000011, 0x00000025, 0x0000002c, 0x0000000c, 0x00050081, 0x00000003, 0x0000002e, 0x00000029,
-    0x0000002d, 0x00050083, 0x00000003, 0x0000002f, 0x0000002e, 0x00000023, 0x00050083, 0x00000003,
-    0x0000003c, 0x0000000d, 0x0000002f, 0x0008000c, 0x00000003, 0x0000003d, 0x00000011, 0x0000002b,
-    0x0000003c, 0x0000000c, 0x0000000e, 0x000200f9, 0x0000001e, 0x000200f8, 0x00000030, 0x00050051,
-    0x00000003, 0x00000034, 0x00000033, 0x00000000, 0x000200f9, 0x0000001e, 0x000200f8, 0x0000001e,
-    0x000700f5, 0x00000003, 0x00000035, 0x0000003d, 0x0000001f, 0x00000034, 0x00000030, 0x0004003d,
-    0x00000005, 0x00000036, 0x00000014, 0x00050051, 0x00000003, 0x00000037, 0x00000036, 0x00000003,
-    0x00050085, 0x00000003, 0x00000038, 0x00000037, 0x00000035, 0x00050051, 0x00000003, 0x0000003e,
-    0x00000036, 0x00000000, 0x00050085, 0x00000003, 0x0000003f, 0x0000003e, 0x00000038, 0x00050051,
-    0x00000003, 0x00000040, 0x00000036, 0x00000001, 0x00050085, 0x00000003, 0x00000041, 0x00000040,
-    0x00000038, 0x00050051, 0x00000003, 0x00000042, 0x00000036, 0x00000002, 0x00050085, 0x00000003,
-    0x00000043, 0x00000042, 0x00000038, 0x00070050, 0x00000005, 0x00000044, 0x0000003f, 0x00000041,
-    0x00000043, 0x00000038, 0x000500be, 0x00000002, 0x00000047, 0x0000001c, 0x00000046, 0x0008004f,
-    0x00000045, 0x0000004c, 0x00000033, 0x00000033, 0x00000000, 0x00000001, 0x00000002, 0x00050051,
-    0x00000003, 0x0000004d, 0x00000033, 0x00000003, 0x00050085, 0x00000003, 0x0000004e, 0x0000004d,
-    0x00000037, 0x0005008e, 0x00000045, 0x0000004f, 0x0000004c, 0x0000004e, 0x0008004f, 0x00000045,
-    0x00000050, 0x00000036, 0x00000036, 0x00000000, 0x00000001, 0x00000002, 0x00050085, 0x00000045,
-    0x00000051, 0x0000004f, 0x00000050, 0x00050050, 0x00000005, 0x00000052, 0x00000051, 0x0000004e,
-    0x00070050, 0x00000054, 0x00000055, 0x00000047, 0x00000047, 0x00000047, 0x00000047, 0x000600a9,
-    0x00000005, 0x00000053, 0x00000055, 0x00000052, 0x00000044, 0x0003003e, 0x00000017, 0x00000053,
+    0x07230203, 0x00010000, 0x00070000, 0x00000063, 0x00000000, 0x00020011, 0x00000001, 0x0006000b,
+    0x00000001, 0x4c534c47, 0x6474732e, 0x3035342e, 0x00000000, 0x0003000e, 0x00000000, 0x00000001,
+    0x000b000f, 0x00000004, 0x00000002, 0x6e69616d, 0x00000000, 0x00000003, 0x00000004, 0x00000005,
+    0x00000006, 0x00000007, 0x00000008, 0x00030010, 0x00000002, 0x00000007, 0x00040047, 0x00000003,
+    0x0000001e, 0x00000000, 0x00040047, 0x00000004, 0x0000001e, 0x00000001, 0x00040047, 0x00000005,
+    0x0000001e, 0x00000002, 0x00040047, 0x00000006, 0x0000001e, 0x00000003, 0x00040047, 0x00000007,
+    0x0000001e, 0x00000004, 0x00040047, 0x00000008, 0x0000001e, 0x00000000, 0x00040047, 0x00000009,
+    0x00000022, 0x00000000, 0x00040047, 0x00000009, 0x00000021, 0x00000000, 0x00020013, 0x0000000a,
+    0x00020014, 0x0000000b, 0x00030016, 0x0000000c, 0x00000020, 0x00040017, 0x0000000d, 0x0000000c,
+    0x00000002, 0x00040017, 0x0000000e, 0x0000000c, 0x00000003, 0x00040017, 0x0000000f, 0x0000000c,
+    0x00000004, 0x00040017, 0x00000010, 0x0000000b, 0x00000004, 0x00040020, 0x00000011, 0x00000001,
+    0x0000000d, 0x00040020, 0x00000012, 0x00000001, 0x0000000f, 0x00040020, 0x00000013, 0x00000003,
+    0x0000000f, 0x00090019, 0x00000014, 0x0000000c, 0x00000001, 0x00000000, 0x00000000, 0x00000000,
+    0x00000001, 0x00000000, 0x0003001b, 0x00000015, 0x00000014, 0x00040020, 0x00000016, 0x00000000,
+    0x00000015, 0x0004002b, 0x0000000c, 0x00000017, 0x00000000, 0x0004002b, 0x0000000c, 0x00000018,
+    0x3f000000, 0x0004002b, 0x0000000c, 0x00000019, 0x3f800000, 0x0004002b, 0x0000000c, 0x0000001a,
+    0x3fc00000, 0x0004002b, 0x0000000c, 0x0000001b, 0x40200000, 0x0004002b, 0x0000000c, 0x0000001c,
+    0x40600000, 0x0004002b, 0x0000000c, 0x0000001d, 0x40400000, 0x0004002b, 0x0000000c, 0x0000001e,
+    0x40000000, 0x0005002c, 0x0000000d, 0x0000001f, 0x00000017, 0x00000017, 0x00030021, 0x00000020,
+    0x0000000a, 0x0004003b, 0x00000011, 0x00000003, 0x00000001, 0x0004003b, 0x00000011, 0x00000004,
+    0x00000001, 0x0004003b, 0x00000012, 0x00000005, 0x00000001, 0x0004003b, 0x00000011, 0x00000006,
+    0x00000001, 0x0004003b, 0x00000011, 0x00000007, 0x00000001, 0x0004003b, 0x00000013, 0x00000008,
+    0x00000003, 0x0004003b, 0x00000016, 0x00000009, 0x00000000, 0x00050036, 0x0000000a, 0x00000002,
+    0x00000000, 0x00000020, 0x000200f8, 0x00000021, 0x0004003d, 0x00000015, 0x00000022, 0x00000009,
+    0x0004003d, 0x0000000d, 0x00000023, 0x00000006, 0x00050057, 0x0000000f, 0x00000024, 0x00000022,
+    0x00000023, 0x0004003d, 0x0000000d, 0x00000025, 0x00000007, 0x00050051, 0x0000000c, 0x00000026,
+    0x00000025, 0x00000000, 0x00050051, 0x0000000c, 0x00000027, 0x00000025, 0x00000001, 0x0004003d,
+    0x0000000d, 0x00000028, 0x00000003, 0x0006000c, 0x0000000d, 0x00000029, 0x00000001, 0x00000004,
+    0x00000028, 0x0004003d, 0x0000000d, 0x0000002a, 0x00000004, 0x00050050, 0x0000000d, 0x0000002b,
+    0x00000026, 0x00000026, 0x00050083, 0x0000000d, 0x0000002c, 0x0000002a, 0x0000002b, 0x00050083,
+    0x0000000d, 0x0000002d, 0x00000029, 0x0000002c, 0x0007000c, 0x0000000d, 0x0000002e, 0x00000001,
+    0x00000028, 0x0000002d, 0x0000001f, 0x00050094, 0x0000000c, 0x0000002f, 0x0000002e, 0x0000002e,
+    0x0006000c, 0x0000000c, 0x00000030, 0x00000001, 0x0000001f, 0x0000002f, 0x00050051, 0x0000000c,
+    0x00000031, 0x0000002d, 0x00000000, 0x00050051, 0x0000000c, 0x00000032, 0x0000002d, 0x00000001,
+    0x0007000c, 0x0000000c, 0x00000033, 0x00000001, 0x00000028, 0x00000031, 0x00000032, 0x0007000c,
+    0x0000000c, 0x00000034, 0x00000001, 0x00000025, 0x00000033, 0x00000017, 0x00050081, 0x0000000c,
+    0x00000035, 0x00000030, 0x00000034, 0x00050083, 0x0000000c, 0x00000036, 0x00000035, 0x00000026,
+    0x00050083, 0x0000000c, 0x00000037, 0x00000018, 0x00000036, 0x0008000c, 0x0000000c, 0x00000038,
+    0x00000001, 0x0000002b, 0x00000037, 0x00000017, 0x00000019, 0x00050051, 0x0000000c, 0x00000039,
+    0x00000024, 0x00000000, 0x00050051, 0x0000000c, 0x0000003a, 0x00000023, 0x00000000, 0x0007000c,
+    0x0000000c, 0x0000003b, 0x00000001, 0x00000028, 0x0000003a, 0x00000018, 0x0006000c, 0x0000000c,
+    0x0000003c, 0x00000001, 0x00000004, 0x00000036, 0x00050083, 0x0000000c, 0x0000003d, 0x0000003c,
+    0x0000003b, 0x00050083, 0x0000000c, 0x0000003e, 0x00000018, 0x0000003d, 0x0008000c, 0x0000000c,
+    0x0000003f, 0x00000001, 0x0000002b, 0x0000003e, 0x00000017, 0x00000019, 0x00050088, 0x0000000c,
+    0x00000040, 0x00000036, 0x0000003b, 0x00050083, 0x0000000c, 0x00000041, 0x00000019, 0x00000040,
+    0x0008000c, 0x0000000c, 0x00000042, 0x00000001, 0x0000002b, 0x00000041, 0x00000017, 0x00000019,
+    0x00050085, 0x0000000c, 0x00000043, 0x00000042, 0x00000042, 0x00050085, 0x0000000c, 0x00000044,
+    0x0000001e, 0x00000042, 0x00050083, 0x0000000c, 0x00000045, 0x0000001d, 0x00000044, 0x00050085,
+    0x0000000c, 0x00000046, 0x00000043, 0x00000045, 0x000500b8, 0x0000000b, 0x00000047, 0x00000027,
+    0x00000018, 0x000500b8, 0x0000000b, 0x00000048, 0x00000027, 0x0000001a, 0x000500b8, 0x0000000b,
+    0x00000049, 0x00000027, 0x0000001c, 0x000600a9, 0x0000000c, 0x0000004a, 0x00000049, 0x0000003f,
+    0x00000046, 0x000600a9, 0x0000000c, 0x0000004b, 0x00000048, 0x00000039, 0x0000004a, 0x000600a9,
+    0x0000000c, 0x0000004c, 0x00000047, 0x00000038, 0x0000004b, 0x0004003d, 0x0000000f, 0x0000004d,
+    0x00000005, 0x00050051, 0x0000000c, 0x0000004e, 0x0000004d, 0x00000003, 0x00050085, 0x0000000c,
+    0x0000004f, 0x0000004e, 0x0000004c, 0x00050051, 0x0000000c, 0x00000050, 0x0000004d, 0x00000000,
+    0x00050051, 0x0000000c, 0x00000051, 0x0000004d, 0x00000001, 0x00050051, 0x0000000c, 0x00000052,
+    0x0000004d, 0x00000002, 0x00050085, 0x0000000c, 0x00000053, 0x00000050, 0x0000004f, 0x00050085,
+    0x0000000c, 0x00000054, 0x00000051, 0x0000004f, 0x00050085, 0x0000000c, 0x00000055, 0x00000052,
+    0x0000004f, 0x00070050, 0x0000000f, 0x00000056, 0x00000053, 0x00000054, 0x00000055, 0x0000004f,
+    0x0008004f, 0x0000000e, 0x00000057, 0x00000024, 0x00000024, 0x00000000, 0x00000001, 0x00000002,
+    0x00050051, 0x0000000c, 0x00000058, 0x00000024, 0x00000003, 0x00050085, 0x0000000c, 0x00000059,
+    0x00000058, 0x0000004e, 0x0005008e, 0x0000000e, 0x0000005a, 0x00000057, 0x00000059, 0x0008004f,
+    0x0000000e, 0x0000005b, 0x0000004d, 0x0000004d, 0x00000000, 0x00000001, 0x00000002, 0x00050085,
+    0x0000000e, 0x0000005c, 0x0000005a, 0x0000005b, 0x00050050, 0x0000000f, 0x0000005d, 0x0000005c,
+    0x00000059, 0x000500be, 0x0000000b, 0x0000005e, 0x00000027, 0x0000001a, 0x000500b8, 0x0000000b,
+    0x0000005f, 0x00000027, 0x0000001b, 0x000500a7, 0x0000000b, 0x00000060, 0x0000005e, 0x0000005f,
+    0x00070050, 0x00000010, 0x00000061, 0x00000060, 0x00000060, 0x00000060, 0x00000060, 0x000600a9,
+    0x0000000f, 0x00000062, 0x00000061, 0x0000005d, 0x00000056, 0x0003003e, 0x00000008, 0x00000062,
     0x000100fd, 0x00010038,
 ];
 
 #[cfg(not(any(unix, windows)))]
 mod imp {
     use super::{
-        ClearResult, DeviceInfo, GlyphAtlas, GpuError, GpuImage, GpuQuad, NativeSurface, Result,
+        ClearResult, DeviceInfo, GlyphAtlas, GpuError, GpuImage, GpuQuad, NativeSurface, QuadBatch,
+        Result,
     };
 
     pub struct Presenter;
@@ -668,12 +1066,17 @@ mod imp {
         pub fn extent(&self) -> (u32, u32) {
             (0, 0)
         }
+        pub fn last_upload_bytes(&self) -> u64 {
+            0
+        }
+        #[allow(clippy::too_many_arguments)]
         pub fn present_quads(
             &mut self,
             _w: u32,
             _h: u32,
             _c: [f32; 4],
             _q: &[GpuQuad],
+            _b: Option<&[QuadBatch]>,
             _a: Option<&GlyphAtlas>,
             _i: Option<&GpuImage>,
         ) -> Result<()> {
@@ -700,11 +1103,13 @@ mod imp {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn render_quads(
         _w: u32,
         _h: u32,
         _clear: [f32; 4],
         _quads: &[GpuQuad],
+        _batches: Option<&[QuadBatch]>,
         _atlas: Option<&GlyphAtlas>,
         _image: Option<&GpuImage>,
     ) -> Result<ClearResult> {
@@ -718,7 +1123,7 @@ mod imp {
 mod imp {
     use super::{
         build_vertices, ClearResult, DeviceInfo, GlyphAtlas, GpuError, GpuImage, GpuQuad,
-        NativeSurface, QueueFamilyInfo, Result, Vertex, FRAG_SPV, VERT_SPV,
+        NativeSurface, QuadBatch, QueueFamilyInfo, Result, Vertex, FRAG_SPV, VERT_SPV,
     };
     use std::ffi::{c_char, c_void, CString};
     use std::ptr;
@@ -1747,6 +2152,7 @@ mod imp {
         cmd_bind_descriptor_sets: FnCmdBindDescriptorSets,
         cmd_push_constants: FnCmdPushConstants,
         cmd_draw: FnCmdDraw,
+        cmd_set_scissor: FnCmdSetScissor,
     }
 
     fn instance_fn<T>(get: FnGetInstanceProcAddr, instance: Instance, name: &str) -> Result<T> {
@@ -2245,6 +2651,7 @@ mod imp {
             cmd_bind_descriptor_sets: device_fn(get, device, "vkCmdBindDescriptorSets")?,
             cmd_push_constants: device_fn(get, device, "vkCmdPushConstants")?,
             cmd_draw: device_fn(get, device, "vkCmdDraw")?,
+            cmd_set_scissor: device_fn(get, device, "vkCmdSetScissor")?,
         })
     }
 
@@ -2619,11 +3026,61 @@ mod imp {
         Ok(dev.track(ResourceKind::ShaderModule, module))
     }
 
+    /// Record quad draws honoring batch scissors, rebinding the
+    /// texture only when a run switches between atlas and image
+    /// quads (mode 2). `draw_run(image_run, first_vertex, count)`
+    /// binds the right descriptor set and draws.
+    fn record_quad_draws(
+        vertices: &[Vertex],
+        batches: Option<&[QuadBatch]>,
+        width: u32,
+        height: u32,
+        mut set_scissor: impl FnMut(Rect2D),
+        mut draw_run: impl FnMut(bool, u32, u32),
+    ) {
+        let full = [QuadBatch {
+            clip: [0, 0, width as i32, height as i32],
+            start: 0,
+            count: (vertices.len() / 6) as u32,
+        }];
+        let batches = batches.unwrap_or(&full);
+        for batch in batches {
+            if batch.count == 0 {
+                continue;
+            }
+            let x0 = batch.clip[0].clamp(0, width as i32);
+            let y0 = batch.clip[1].clamp(0, height as i32);
+            let x1 = (batch.clip[0] + batch.clip[2]).clamp(x0, width as i32);
+            let y1 = (batch.clip[1] + batch.clip[3]).clamp(y0, height as i32);
+            if x1 <= x0 || y1 <= y0 {
+                continue;
+            }
+            set_scissor(Rect2D {
+                offset: [x0, y0],
+                extent: [(x1 - x0) as u32, (y1 - y0) as u32],
+            });
+            let mut start = batch.start as usize * 6;
+            let end_limit = (batch.start + batch.count) as usize * 6;
+            while start < end_limit {
+                let image_run = (1.5..2.5).contains(&vertices[start].params[1]);
+                let mut end = start + 6;
+                while end < end_limit && (1.5..2.5).contains(&vertices[end].params[1]) == image_run
+                {
+                    end += 6;
+                }
+                draw_run(image_run, start as u32, (end - start) as u32);
+                start = end;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn render_quads(
         width: u32,
         height: u32,
         clear: [f32; 4],
         quads: &[GpuQuad],
+        batches: Option<&[QuadBatch]>,
         atlas: Option<&GlyphAtlas>,
         image: Option<&GpuImage>,
     ) -> Result<ClearResult> {
@@ -3092,6 +3549,15 @@ mod imp {
             p_attachments: &blend_attachment,
             blend_constants: [0.0; 4],
         };
+        // Scissor is dynamic so QuadBatch clips can be applied.
+        let dynamic_states = [1u32]; // scissor
+        let dynamic_state = PipelineDynamicStateCreateInfo {
+            s_type: ST_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+            p_next: ptr::null(),
+            flags: 0,
+            dynamic_state_count: 1,
+            p_dynamic_states: dynamic_states.as_ptr(),
+        };
         let pipeline_info = GraphicsPipelineCreateInfo {
             s_type: ST_GRAPHICS_PIPELINE_CREATE_INFO,
             p_next: ptr::null(),
@@ -3106,7 +3572,7 @@ mod imp {
             p_multisample_state: &multisample,
             p_depth_stencil_state: &depth_stencil,
             p_color_blend_state: &color_blend,
-            p_dynamic_state: ptr::null(),
+            p_dynamic_state: &dynamic_state as *const _ as *const c_void,
             layout: pipeline_layout,
             render_pass,
             subpass: 0,
@@ -3243,33 +3709,31 @@ mod imp {
         if !vertices.is_empty() {
             let offset: u64 = 0;
             (dev.fns.cmd_bind_vertex_buffers)(cmd, 0, 1, &vertex_buffer, &offset);
-            // Draw in quad order, rebinding the texture only when a run
-            // switches between atlas/glyph and image quads.
-            let mut start = 0usize;
-            while start < vertices.len() {
-                let image_run = vertices[start].params[1] >= 1.5;
-                let mut end = start + 6;
-                while end < vertices.len() && (vertices[end].params[1] >= 1.5) == image_run {
-                    end += 6;
-                }
-                let set = if image_run {
-                    img_descriptor_set
-                } else {
-                    descriptor_set
-                };
-                (dev.fns.cmd_bind_descriptor_sets)(
-                    cmd,
-                    PIPELINE_BIND_GRAPHICS,
-                    pipeline_layout,
-                    0,
-                    1,
-                    &set,
-                    0,
-                    ptr::null(),
-                );
-                (dev.fns.cmd_draw)(cmd, (end - start) as u32, 1, start as u32, 0);
-                start = end;
-            }
+            record_quad_draws(
+                &vertices,
+                batches,
+                width,
+                height,
+                |scissor| (dev.fns.cmd_set_scissor)(cmd, 0, 1, &scissor),
+                |image_run, first, count| {
+                    let set = if image_run {
+                        img_descriptor_set
+                    } else {
+                        descriptor_set
+                    };
+                    (dev.fns.cmd_bind_descriptor_sets)(
+                        cmd,
+                        PIPELINE_BIND_GRAPHICS,
+                        pipeline_layout,
+                        0,
+                        1,
+                        &set,
+                        0,
+                        ptr::null(),
+                    );
+                    (dev.fns.cmd_draw)(cmd, count, 1, first, 0);
+                },
+            );
         }
         (dev.fns.cmd_end_render_pass)(cmd);
 
@@ -3539,6 +4003,10 @@ mod imp {
         atlas_tex: Option<Texture>,
         image_tex: Option<Texture>,
         recreate: bool,
+        /// Content hash of each texture slot as last uploaded;
+        /// unchanged textures skip the upload (and its barriers).
+        tex_hash: [Option<u64>; 2],
+        last_upload_bytes: u64,
     }
 
     impl Presenter {
@@ -3834,6 +4302,8 @@ mod imp {
                 atlas_tex: None,
                 image_tex: None,
                 recreate: true,
+                tex_hash: [None, None],
+                last_upload_bytes: 0,
             };
             guard.surface = NULL_HANDLE; // ownership moved
             presenter.ensure_swapchain(width, height)?;
@@ -4182,9 +4652,15 @@ mod imp {
             Ok(())
         }
 
+        pub fn last_upload_bytes(&self) -> u64 {
+            self.last_upload_bytes
+        }
+
         /// Ensure `slot` holds a texture of the given shape and stage
-        /// `bytes` for upload in the next command buffer. Returns the
-        /// texture view; upload commands are recorded by the caller.
+        /// `bytes` for upload in the next command buffer. Returns
+        /// whether an upload must be recorded: false when the texture
+        /// already holds exactly these bytes (hash match), which is
+        /// the common case for the glyph atlas across frames.
         fn prepare_texture(
             &mut self,
             slot: usize,
@@ -4192,7 +4668,37 @@ mod imp {
             height: u32,
             format: u32,
             bytes: &[u8],
-        ) -> Result<()> {
+        ) -> Result<bool> {
+            // FNV-1a over shape + bytes, 8 bytes at a time.
+            let mut hash = 0xcbf2_9ce4_8422_2325u64;
+            let mut mix = |value: u64| {
+                hash ^= value;
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            };
+            mix(u64::from(width) | (u64::from(height) << 32));
+            mix(u64::from(format) | ((bytes.len() as u64) << 32));
+            let mut chunks = bytes.chunks_exact(8);
+            for chunk in &mut chunks {
+                mix(u64::from_le_bytes(chunk.try_into().expect("8 bytes")));
+            }
+            for &byte in chunks.remainder() {
+                mix(u64::from(byte));
+            }
+            let shape_matches = {
+                let current = if slot == 0 {
+                    &self.atlas_tex
+                } else {
+                    &self.image_tex
+                };
+                current
+                    .as_ref()
+                    .map(|t| t.width == width && t.height == height && t.format == format)
+                    .unwrap_or(false)
+            };
+            if shape_matches && self.tex_hash[slot] == Some(hash) {
+                return Ok(false);
+            }
+            self.tex_hash[slot] = Some(hash);
             let current = if slot == 0 {
                 &mut self.atlas_tex
             } else {
@@ -4257,7 +4763,7 @@ mod imp {
                 p_texel_buffer_view: ptr::null(),
             };
             (self.dev.fns.update_descriptor_sets)(self.dev.device, 1, &write, 0, ptr::null());
-            Ok(())
+            Ok(true)
         }
 
         fn record_upload(&self, cmd: CommandBuffer, slot: usize) {
@@ -4300,12 +4806,14 @@ mod imp {
             );
         }
 
+        #[allow(clippy::too_many_arguments)]
         pub fn present_quads(
             &mut self,
             width: u32,
             height: u32,
             clear: [f32; 4],
             quads: &[GpuQuad],
+            batches: Option<&[QuadBatch]>,
             atlas: Option<&GlyphAtlas>,
             image: Option<&GpuImage>,
         ) -> Result<()> {
@@ -4319,14 +4827,20 @@ mod imp {
                 Some(image) => (image.width, image.height, image.rgba.as_slice()),
                 None => (1, 1, dummy_rgba.as_slice()),
             };
-            self.present_internal(
+            let result = self.present_internal(
                 width,
                 height,
                 clear,
                 quads,
+                batches,
                 (aw, ah, FORMAT_R8_UNORM, ab),
                 (iw, ih, FORMAT_R8G8B8A8_UNORM, ib),
-            )
+            );
+            if result.is_err() {
+                // An upload may not have executed; force re-upload.
+                self.tex_hash = [None, None];
+            }
+            result
         }
 
         pub fn present_framebuffer(
@@ -4346,22 +4860,29 @@ mod imp {
                 color: [1.0, 1.0, 1.0, 1.0],
             }];
             let dummy_alpha = [0u8; 1];
-            self.present_internal(
+            let result = self.present_internal(
                 width,
                 height,
                 [0.0, 0.0, 0.0, 1.0],
                 &quad,
+                None,
                 (1, 1, FORMAT_R8_UNORM, &dummy_alpha),
                 (width, height, FORMAT_B8G8R8A8_UNORM, bytes),
-            )
+            );
+            if result.is_err() {
+                self.tex_hash = [None, None];
+            }
+            result
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn present_internal(
             &mut self,
             width: u32,
             height: u32,
             clear: [f32; 4],
             quads: &[GpuQuad],
+            batches: Option<&[QuadBatch]>,
             atlas: (u32, u32, u32, &[u8]),
             image: (u32, u32, u32, &[u8]),
         ) -> Result<()> {
@@ -4411,8 +4932,11 @@ mod imp {
                 (self.fns.reset_fences)(self.dev.device, 1, &self.fence),
             )?;
 
-            self.prepare_texture(0, atlas.0, atlas.1, atlas.2, atlas.3)?;
-            self.prepare_texture(1, image.0, image.1, image.2, image.3)?;
+            let upload_atlas = self.prepare_texture(0, atlas.0, atlas.1, atlas.2, atlas.3)?;
+            let upload_image = self.prepare_texture(1, image.0, image.1, image.2, image.3)?;
+            self.last_upload_bytes = (if upload_atlas { atlas.3.len() } else { 0 }
+                + if upload_image { image.3.len() } else { 0 })
+                as u64;
 
             // Vertex buffer (growable, host-visible).
             let vertex_bytes: &[u8] = unsafe {
@@ -4455,8 +4979,12 @@ mod imp {
                 "vkBeginCommandBuffer",
                 (self.dev.fns.begin_command_buffer)(self.cmd, &begin),
             )?;
-            self.record_upload(self.cmd, 0);
-            self.record_upload(self.cmd, 1);
+            if upload_atlas {
+                self.record_upload(self.cmd, 0);
+            }
+            if upload_image {
+                self.record_upload(self.cmd, 1);
+            }
 
             let a = clear[3].clamp(0.0, 1.0);
             let clear_premultiplied = [
@@ -4511,27 +5039,33 @@ mod imp {
                     &self.vertex_buffer,
                     &offset,
                 );
-                let mut start = 0usize;
-                while start < vertices.len() {
-                    let image_run = vertices[start].params[1] >= 1.5;
-                    let mut end = start + 6;
-                    while end < vertices.len() && (vertices[end].params[1] >= 1.5) == image_run {
-                        end += 6;
-                    }
-                    let set = self.descriptor_sets[if image_run { 1 } else { 0 }];
-                    (self.dev.fns.cmd_bind_descriptor_sets)(
-                        self.cmd,
-                        PIPELINE_BIND_GRAPHICS,
-                        self.pipeline_layout,
-                        0,
-                        1,
-                        &set,
-                        0,
-                        ptr::null(),
-                    );
-                    (self.dev.fns.cmd_draw)(self.cmd, (end - start) as u32, 1, start as u32, 0);
-                    start = end;
-                }
+                // Borrow split: closures need dev/cmd/sets while
+                // record_quad_draws walks the batches.
+                let dev_fns = &self.dev.fns;
+                let cmd = self.cmd;
+                let layout = self.pipeline_layout;
+                let sets = self.descriptor_sets;
+                record_quad_draws(
+                    &vertices,
+                    batches,
+                    extent.0,
+                    extent.1,
+                    |scissor| (self.fns.cmd_set_scissor)(cmd, 0, 1, &scissor),
+                    |image_run, first, count| {
+                        let set = sets[if image_run { 1 } else { 0 }];
+                        (dev_fns.cmd_bind_descriptor_sets)(
+                            cmd,
+                            PIPELINE_BIND_GRAPHICS,
+                            layout,
+                            0,
+                            1,
+                            &set,
+                            0,
+                            ptr::null(),
+                        );
+                        (dev_fns.cmd_draw)(cmd, count, 1, first, 0);
+                    },
+                );
             }
             (self.dev.fns.cmd_end_render_pass)(self.cmd);
             check(
@@ -5212,13 +5746,16 @@ mod tests {
                 color: [0.0, 0.0, 0.0, 1.0],
             },
             GpuQuad::RoundedRect {
-                rect: [0.0, 0.0, 0.0, 5.0], // empty: skipped
+                rect: [0.0, 0.0, 0.0, 5.0], // empty: degenerate
                 radius: 1.0,
                 color: [0.0; 4],
             },
         ];
         let vertices = build_vertices(&quads);
-        assert_eq!(vertices.len(), 12);
+        // Exactly 6 vertices per quad (batch ranges rely on it);
+        // the empty quad is degenerate with zero alpha.
+        assert_eq!(vertices.len(), 18);
+        assert!(vertices[12..].iter().all(|v| v.color[3] == 0.0));
         // SDF quad inflated by 1px; local/half describe the true shape.
         assert_eq!(vertices[0].pos, [9.0, 9.0]);
         assert_eq!(vertices[0].local, [-11.0, -6.0]);
@@ -5379,6 +5916,103 @@ mod tests {
             }
         }
         eprintln!("gpu vs cpu: max channel diff {max_diff}, {differing} pixels differ at all");
+    }
+
+    #[test]
+    fn render_border_line_shadow_gradient_match_cpu() {
+        use crate::{Framebuffer, Painter};
+        use foundation::{Color, Point, Rect};
+        // The slice-2 quad types vs the CPU painter, pixel by pixel.
+        let (w, h) = (120u32, 90u32);
+        let quads = [
+            GpuQuad::Shadow {
+                rect: [20.0, 20.0, 60.0, 40.0],
+                radius: 8.0,
+                offset: [0.0, 4.0],
+                blur: 12.0,
+                color: [0.0, 0.0, 0.0, 120.0 / 255.0],
+            },
+            GpuQuad::Gradient {
+                rect: [20.0, 20.0, 60.0, 40.0],
+                radius: 8.0,
+                top: [1.0, 1.0, 1.0, 1.0],
+                bottom: [200.0 / 255.0, 210.0 / 255.0, 230.0 / 255.0, 1.0],
+            },
+            GpuQuad::Border {
+                rect: [20.0, 20.0, 60.0, 40.0],
+                radius: 8.0,
+                width: 1.5,
+                color: [90.0 / 255.0, 90.0 / 255.0, 90.0 / 255.0, 1.0],
+            },
+            GpuQuad::Line {
+                from: [25.0, 55.0],
+                to: [75.0, 30.0],
+                width: 3.0,
+                color: [200.0 / 255.0, 40.0 / 255.0, 40.0 / 255.0, 1.0],
+            },
+        ];
+        let result = match render_quads_offscreen(
+            w,
+            h,
+            [240.0 / 255.0, 240.0 / 255.0, 240.0 / 255.0, 1.0],
+            &quads,
+            None,
+        ) {
+            Ok(result) => result,
+            Err(GpuError::Unsupported(why)) => {
+                eprintln!("skipping GPU quad-type comparison: {why}");
+                return;
+            }
+            Err(other) => panic!("render should succeed or be Unsupported, got {other}"),
+        };
+        let mut fb = Framebuffer::new(w, h);
+        fb.fill(Color::rgb(240, 240, 240));
+        {
+            let mut p = Painter::new(&mut fb);
+            p.shadow(
+                Rect::new(20.0, 20.0, 60.0, 40.0),
+                8.0,
+                Point::new(0.0, 4.0),
+                12.0,
+                Color::rgba(0, 0, 0, 120),
+            );
+            p.rounded_rect_gradient(
+                Rect::new(20.0, 20.0, 60.0, 40.0),
+                8.0,
+                Color::WHITE,
+                Color::rgb(200, 210, 230),
+            );
+            p.border(
+                Rect::new(20.0, 20.0, 60.0, 40.0),
+                8.0,
+                1.5,
+                Color::rgb(90, 90, 90),
+            );
+            p.line(
+                Point::new(25.0, 55.0),
+                Point::new(75.0, 30.0),
+                3.0,
+                Color::rgb(200, 40, 40),
+            );
+        }
+        let mut max_diff = 0i32;
+        for y in 0..h as i32 {
+            for x in 0..w as i32 {
+                let gpu = result.pixels[(y as u32 * w + x as u32) as usize];
+                let cpu = fb.get_pixel(x, y);
+                let cpu = [cpu.r, cpu.g, cpu.b, cpu.a];
+                let diff = (0..4)
+                    .map(|ch| (i32::from(gpu[ch]) - i32::from(cpu[ch])).abs())
+                    .max()
+                    .unwrap();
+                if diff > 4 {
+                    eprintln!("  diff {diff} at ({x},{y}): gpu {gpu:?} cpu {cpu:?}");
+                }
+                max_diff = max_diff.max(diff);
+            }
+        }
+        eprintln!("quad types gpu vs cpu: max channel diff {max_diff}");
+        assert!(max_diff <= 4, "max channel diff {max_diff}");
     }
 
     #[test]

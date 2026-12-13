@@ -1332,7 +1332,7 @@ impl App {
         let (header_y, rows) = self.network_sidebar_rows(h);
         let header = i18n::t("sidebar.network");
         text.draw(
-            p.framebuffer(),
+            p,
             &header,
             sidebar_text_x(text, &header, 11.0, self.win_w, 18.0),
             header_y + 12.0,
@@ -1382,7 +1382,7 @@ impl App {
             );
             let fitted = text.fit(&label, t.font_size, r.width() - 48.0);
             text.draw(
-                p.framebuffer(),
+                p,
                 &fitted,
                 if rtl {
                     r.right() - 42.0 - text.width(&fitted, t.font_size)
@@ -1413,7 +1413,7 @@ impl App {
         if s.entries.is_empty() {
             let msg = "This folder is empty";
             text.draw(
-                p.framebuffer(),
+                p,
                 msg,
                 list_x + (list_w - text.width(msg, 14.0)) / 2.0,
                 top + 64.0,
@@ -1445,7 +1445,7 @@ impl App {
                 },
             );
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(&e.name, t.font_size, (list_w * 0.44 - 74.0).max(40.0)),
                 list_x + 58.0,
                 y + row_h / 2.0 + 5.0,
@@ -1453,7 +1453,7 @@ impl App {
                 t.text,
             );
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(
                     e.kind_label(),
                     13.0,
@@ -1470,7 +1470,7 @@ impl App {
                 format_size(e.size)
             };
             text.draw(
-                p.framebuffer(),
+                p,
                 &size,
                 right - 230.0,
                 y + row_h / 2.0 + 5.0,
@@ -1479,7 +1479,7 @@ impl App {
             );
             if e.modified_unix > 0 {
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     &crabby_core::entry::format_date(e.modified_unix),
                     right - 160.0,
                     y + row_h / 2.0 + 5.0,
@@ -1507,7 +1507,7 @@ impl App {
         p.rounded_rect(r, 8.0, t.surface);
         p.border(r, 8.0, 1.0, t.border);
         text.draw(
-            p.framebuffer(),
+            p,
             &text.fit("Connect to network location", 20.0, r.width() - 48.0),
             r.left() + 24.0,
             r.top() + 44.0,
@@ -1515,7 +1515,7 @@ impl App {
             t.text,
         );
         text.draw(
-            p.framebuffer(),
+            p,
             "Protocol",
             r.left() + 24.0,
             r.top() + 76.0,
@@ -1541,7 +1541,7 @@ impl App {
             }
             let tw = text.width(proto.label(), 13.0);
             text.draw(
-                p.framebuffer(),
+                p,
                 proto.label(),
                 chip.left() + (chip.width() - tw) / 2.0,
                 chip.center().y + 5.0,
@@ -1557,14 +1557,7 @@ impl App {
         ];
         for i in 0..3 {
             let fr = Self::dlg_field_rect(r, i);
-            text.draw(
-                p.framebuffer(),
-                labels[i],
-                fr.left(),
-                fr.top() - 8.0,
-                12.5,
-                t.text_muted,
-            );
+            text.draw(p, labels[i], fr.left(), fr.top() - 8.0, 12.5, t.text_muted);
             if i == 2 {
                 // Masked password field.
                 p.rounded_rect(fr, 6.0, t.control);
@@ -1580,7 +1573,7 @@ impl App {
                     "•".repeat(dlg.password.text().chars().count().min(40))
                 };
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     &text.fit(&shown, t.font_size, fr.width() - 24.0),
                     fr.left() + 12.0,
                     fr.center().y + 5.0,
@@ -1624,7 +1617,7 @@ impl App {
             );
         }
         text.draw(
-            p.framebuffer(),
+            p,
             &text.fit(
                 "Save connection (password is not saved)",
                 13.5,
@@ -1639,7 +1632,7 @@ impl App {
             // Own line between the save row and the buttons; it used
             // to sit on top of the checkbox row.
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(&dlg.error, 12.5, r.width() - 48.0),
                 r.left() + 24.0,
                 r.bottom() - 72.0,
@@ -1651,7 +1644,7 @@ impl App {
         p.rounded_rect(cancel, 6.0, t.control);
         p.border(cancel, 6.0, 1.0, t.border);
         text.draw(
-            p.framebuffer(),
+            p,
             "Cancel",
             cancel.center().x - text.width("Cancel", 13.5) / 2.0,
             cancel.center().y + 5.0,
@@ -1661,7 +1654,7 @@ impl App {
         let btn = Self::connect_btn_rect(r);
         p.rounded_rect(btn, 6.0, t.accent);
         text.draw(
-            p.framebuffer(),
+            p,
             "Connect",
             btn.center().x - text.width("Connect", 13.5) / 2.0,
             btn.center().y + 5.0,

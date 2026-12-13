@@ -1042,7 +1042,7 @@ impl App {
         if s.rows.is_empty() {
             let msg = "This folder is empty";
             text.draw(
-                p.framebuffer(),
+                p,
                 msg,
                 list_x + (list_w - text.width(msg, 14.0)) / 2.0,
                 top + 64.0,
@@ -1090,7 +1090,7 @@ impl App {
                 row.name.clone()
             };
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(&label, t.font_size, (list_w * 0.44 - 74.0).max(40.0)),
                 list_x + 58.0,
                 y + row_h / 2.0 + 5.0,
@@ -1098,7 +1098,7 @@ impl App {
                 t.text,
             );
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(
                     row.kind_label(),
                     13.0,
@@ -1111,7 +1111,7 @@ impl App {
             );
             let size = format_size(row.size);
             text.draw(
-                p.framebuffer(),
+                p,
                 &size,
                 right - 230.0,
                 y + row_h / 2.0 + 5.0,
@@ -1121,7 +1121,7 @@ impl App {
             if let Some(modified) = row.modified_unix {
                 if modified > 0 {
                     text.draw(
-                        p.framebuffer(),
+                        p,
                         &crabby_core::entry::format_date(modified),
                         right - 160.0,
                         y + row_h / 2.0 + 5.0,

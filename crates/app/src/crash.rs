@@ -279,7 +279,7 @@ impl App {
         p.rounded_rect(r, 16.0, t.surface);
         p.border(r, 16.0, 1.0, t.border);
         text.draw(
-            p.framebuffer(),
+            p,
             "Restore previous session?",
             r.left() + 24.0,
             r.top() + 44.0,
@@ -300,7 +300,7 @@ impl App {
         lines.push("No crash data is ever sent anywhere.".to_string());
         for (i, line) in lines.iter().enumerate() {
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(line, 13.0, r.width() - 48.0),
                 r.left() + 24.0,
                 r.top() + 76.0 + i as f32 * 24.0,

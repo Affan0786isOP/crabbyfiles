@@ -1,0 +1,126 @@
+; CrabbyFiles quad fragment shader (SPIR-V 1.0, Vulkan).
+; Inputs: location 0 local (px rel. quad center), 1 half size (px),
+; 2 color (straight RGBA), 3 uv, 4 params [radius, mode].
+; Modes: 0 SDF rounded rect, 1 glyph atlas alpha, 2 RGBA image,
+; 3 SDF border ring (uv.x = half stroke width; local/half/radius
+; describe the stroke path), 4 SDF shadow (uv.x = blur radius).
+; Output is premultiplied; blend state ONE / ONE_MINUS_SRC_ALPHA.
+               OpCapability Shader
+         %glsl = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Fragment %main "main" %v_local %v_half %v_color %v_uv %v_params %out_color
+               OpExecutionMode %main OriginUpperLeft
+               OpDecorate %v_local Location 0
+               OpDecorate %v_half Location 1
+               OpDecorate %v_color Location 2
+               OpDecorate %v_uv Location 3
+               OpDecorate %v_params Location 4
+               OpDecorate %out_color Location 0
+               OpDecorate %atlas DescriptorSet 0
+               OpDecorate %atlas Binding 0
+       %void = OpTypeVoid
+       %bool = OpTypeBool
+      %float = OpTypeFloat 32
+    %v2float = OpTypeVector %float 2
+    %v3float = OpTypeVector %float 3
+    %v4float = OpTypeVector %float 4
+     %v4bool = OpTypeVector %bool 4
+%ptr_in_v2 = OpTypePointer Input %v2float
+%ptr_in_v4 = OpTypePointer Input %v4float
+%ptr_out_v4 = OpTypePointer Output %v4float
+      %image = OpTypeImage %float 2D 0 0 0 1 Unknown
+%sampled_image = OpTypeSampledImage %image
+%ptr_uniform_sampled = OpTypePointer UniformConstant %sampled_image
+   %float_0 = OpConstant %float 0
+ %float_0_5 = OpConstant %float 0.5
+   %float_1 = OpConstant %float 1
+ %float_1_5 = OpConstant %float 1.5
+ %float_2_5 = OpConstant %float 2.5
+ %float_3_5 = OpConstant %float 3.5
+   %float_3 = OpConstant %float 3
+   %float_2 = OpConstant %float 2
+     %vec2_0 = OpConstantComposite %v2float %float_0 %float_0
+   %fn_type = OpTypeFunction %void
+    %v_local = OpVariable %ptr_in_v2 Input
+     %v_half = OpVariable %ptr_in_v2 Input
+    %v_color = OpVariable %ptr_in_v4 Input
+       %v_uv = OpVariable %ptr_in_v2 Input
+   %v_params = OpVariable %ptr_in_v2 Input
+  %out_color = OpVariable %ptr_out_v4 Output
+      %atlas = OpVariable %ptr_uniform_sampled UniformConstant
+       %main = OpFunction %void None %fn_type
+      %entry = OpLabel
+    %sampler = OpLoad %sampled_image %atlas
+         %uv = OpLoad %v2float %v_uv
+        %tex = OpImageSampleImplicitLod %v4float %sampler %uv
+     %params = OpLoad %v2float %v_params
+     %radius = OpCompositeExtract %float %params 0
+       %mode = OpCompositeExtract %float %params 1
+      %local = OpLoad %v2float %v_local
+   %abs_local = OpExtInst %v2float %glsl FAbs %local
+       %half = OpLoad %v2float %v_half
+  %radius_v2 = OpCompositeConstruct %v2float %radius %radius
+ %half_minus_r = OpFSub %v2float %half %radius_v2
+          %q = OpFSub %v2float %abs_local %half_minus_r
+      %q_max = OpExtInst %v2float %glsl FMax %q %vec2_0
+       %dot_q = OpDot %float %q_max %q_max
+    %outside = OpExtInst %float %glsl Sqrt %dot_q
+        %q_x = OpCompositeExtract %float %q 0
+        %q_y = OpCompositeExtract %float %q 1
+     %q_max_xy = OpExtInst %float %glsl FMax %q_x %q_y
+     %inside = OpExtInst %float %glsl FMin %q_max_xy %float_0
+       %d_pre = OpFAdd %float %outside %inside
+          %d = OpFSub %float %d_pre %radius
+; mode 0: clamp(0.5 - d)
+    %cov_pre = OpFSub %float %float_0_5 %d
+      %cov0 = OpExtInst %float %glsl FClamp %cov_pre %float_0 %float_1
+; mode 1: glyph coverage
+      %cov1 = OpCompositeExtract %float %tex 0
+; mode 3: clamp(0.5 - (abs(d) - uv.x))
+      %aux_raw = OpCompositeExtract %float %uv 0
+       %aux = OpExtInst %float %glsl FMax %aux_raw %float_0_5
+      %abs_d = OpExtInst %float %glsl FAbs %d
+   %ring_pre = OpFSub %float %abs_d %aux
+   %ring_cov = OpFSub %float %float_0_5 %ring_pre
+      %cov3 = OpExtInst %float %glsl FClamp %ring_cov %float_0 %float_1
+; mode 4: shadow smoothstep falloff, t = clamp(1 - d/blur)
+    %d_over_blur = OpFDiv %float %d %aux
+     %t_pre = OpFSub %float %float_1 %d_over_blur
+         %t = OpExtInst %float %glsl FClamp %t_pre %float_0 %float_1
+      %t_sq = OpFMul %float %t %t
+      %two_t = OpFMul %float %float_2 %t
+ %three_minus = OpFSub %float %float_3 %two_t
+      %cov4 = OpFMul %float %t_sq %three_minus
+; select factor by mode
+   %is_mode0 = OpFOrdLessThan %bool %mode %float_0_5
+   %is_mode1 = OpFOrdLessThan %bool %mode %float_1_5
+   %is_mode3 = OpFOrdLessThan %bool %mode %float_3_5
+     %sel_34 = OpSelect %float %is_mode3 %cov3 %cov4
+     %sel_134 = OpSelect %float %is_mode1 %cov1 %sel_34
+     %factor = OpSelect %float %is_mode0 %cov0 %sel_134
+      %color = OpLoad %v4float %v_color
+    %color_a = OpCompositeExtract %float %color 3
+      %alpha = OpFMul %float %color_a %factor
+    %color_r = OpCompositeExtract %float %color 0
+    %color_g = OpCompositeExtract %float %color 1
+    %color_b = OpCompositeExtract %float %color 2
+        %out_r = OpFMul %float %color_r %alpha
+        %out_g = OpFMul %float %color_g %alpha
+        %out_b = OpFMul %float %color_b %alpha
+   %sdf_out = OpCompositeConstruct %v4float %out_r %out_g %out_b %alpha
+; mode 2: image texture tinted by color
+    %tex_rgb = OpVectorShuffle %v3float %tex %tex 0 1 2
+      %tex_a = OpCompositeExtract %float %tex 3
+    %img_alpha = OpFMul %float %tex_a %color_a
+   %img_premul = OpVectorTimesScalar %v3float %tex_rgb %img_alpha
+  %color_rgb = OpVectorShuffle %v3float %color %color 0 1 2
+    %img_rgb = OpFMul %v3float %img_premul %color_rgb
+    %img_out = OpCompositeConstruct %v4float %img_rgb %img_alpha
+   %is_image_lo = OpFOrdGreaterThanEqual %bool %mode %float_1_5
+   %is_image_hi = OpFOrdLessThan %bool %mode %float_2_5
+   %is_image = OpLogicalAnd %bool %is_image_lo %is_image_hi
+ %is_image_v4 = OpCompositeConstruct %v4bool %is_image %is_image %is_image %is_image
+     %result = OpSelect %v4float %is_image_v4 %img_out %sdf_out
+               OpStore %out_color %result
+               OpReturn
+               OpFunctionEnd

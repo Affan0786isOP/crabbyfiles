@@ -3,14 +3,20 @@
 //! create a Vulkan presenter for the window; any failure (no loader,
 //! no device, native Wayland raw-protocol backend, surface lost)
 //! falls back to CPU presentation for the rest of the session and is
-//! reported once on stderr / in the status line. The app still
-//! CPU-composites each frame; the presenter uploads it as a texture
-//! and presents through the swapchain (vsync, no XPutImage). The
-//! quad-batching API (`render::gpu::GpuPresenter::present_quads`) is
-//! ready for draw code that emits quads directly.
+//! reported once on stderr / in the status line.
+//!
+//! Frames arrive as a recorded [`Scene`]: backgrounds, rows, borders,
+//! icon strokes, shadows, and gradients are SDF quads, text is
+//! glyph-atlas quads, thumbnails and polygon icon shapes are
+//! image-atlas quads — one batched, scissored draw sequence through
+//! the swapchain (vsync, no full-frame upload, no XPutImage).
+//! Unchanged atlas textures are not re-uploaded. On any failure the
+//! caller replays the same scene onto the CPU framebuffer, so the
+//! frame is identical either way.
 
 use platform::{NativeHandle, Window};
 use render::gpu::{GpuPresenter, NativeSurface};
+use render::Scene;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum GpuMode {
@@ -61,16 +67,20 @@ impl GpuPresent {
         }
     }
 
-    /// Present `pixels` (ARGB8888) via GPU when enabled/available.
-    /// Returns true when the GPU presented the frame; false means the
-    /// caller should CPU-present. `mode` is re-read each frame so a
-    /// Settings change takes effect live (turning off drops the
-    /// presenter; turning on retries creation).
-    pub(crate) fn present(
+    /// Texture bytes uploaded by the most recent GPU present.
+    pub(crate) fn last_upload_bytes(&self) -> u64 {
+        self.presenter
+            .as_ref()
+            .map(|p| p.last_upload_bytes())
+            .unwrap_or(0)
+    }
+
+    /// Create the presenter on first use. Returns false when GPU
+    /// presentation is off/unavailable (caller CPU-presents).
+    fn ensure_presenter(
         &mut self,
         window: &dyn Window,
         mode: GpuMode,
-        pixels: &[u32],
         width: u32,
         height: u32,
     ) -> bool {
@@ -81,50 +91,76 @@ impl GpuPresent {
             self.tried = false;
             return false;
         }
-        if self.presenter.is_none() {
-            if self.tried {
+        if self.presenter.is_some() {
+            return true;
+        }
+        if self.tried {
+            return false;
+        }
+        self.tried = true;
+        let surface = match window.native_handle() {
+            Some(NativeHandle::Xlib { display, window }) => NativeSurface::Xlib { display, window },
+            Some(NativeHandle::Wayland { display, surface }) => {
+                NativeSurface::Wayland { display, surface }
+            }
+            Some(NativeHandle::Win32 { hwnd, hinstance }) => {
+                NativeSurface::Win32 { hwnd, hinstance }
+            }
+            None => {
+                self.status = "GPU unavailable: this window backend has no native surface".into();
+                eprintln!("crabbyfiles: {}", self.status);
                 return false;
             }
-            self.tried = true;
-            let surface = match window.native_handle() {
-                Some(NativeHandle::Xlib { display, window }) => {
-                    NativeSurface::Xlib { display, window }
-                }
-                Some(NativeHandle::Wayland { display, surface }) => {
-                    NativeSurface::Wayland { display, surface }
-                }
-                Some(NativeHandle::Win32 { hwnd, hinstance }) => {
-                    NativeSurface::Win32 { hwnd, hinstance }
-                }
-                None => {
-                    self.status =
-                        "GPU unavailable: this window backend has no native surface".into();
-                    eprintln!("crabbyfiles: {}", self.status);
-                    return false;
-                }
-            };
-            match GpuPresenter::new(surface, width, height) {
-                Ok(presenter) => {
-                    self.status = format!("GPU presentation on {}", presenter.device_name());
-                    eprintln!("crabbyfiles: {}", self.status);
-                    self.presenter = Some(presenter);
-                }
-                Err(err) => {
-                    self.status = format!("GPU unavailable ({err}); using CPU presentation");
-                    eprintln!("crabbyfiles: {}", self.status);
-                    return false;
-                }
+        };
+        match GpuPresenter::new(surface, width, height) {
+            Ok(presenter) => {
+                self.status = format!("GPU quad compositing on {}", presenter.device_name());
+                eprintln!("crabbyfiles: {}", self.status);
+                self.presenter = Some(presenter);
+                true
+            }
+            Err(err) => {
+                self.status = format!("GPU unavailable ({err}); using CPU presentation");
+                eprintln!("crabbyfiles: {}", self.status);
+                false
             }
         }
-        let presenter = self.presenter.as_mut().expect("created above");
-        match presenter.present_framebuffer(pixels, width, height) {
+    }
+
+    fn note_failure(&mut self, err: &render::gpu::GpuError) {
+        self.status = format!("GPU presentation failed ({err}); using CPU presentation");
+        eprintln!("crabbyfiles: {}", self.status);
+        self.presenter = None;
+        // Stay on CPU for the session; toggling the setting
+        // off/on retries (see ensure_presenter resetting tried).
+    }
+
+    /// Present a recorded scene as GPU quads. Returns true when the
+    /// GPU presented the frame; false means the caller should replay
+    /// the scene on the CPU and present that. `mode` is re-read each
+    /// frame so a Settings change takes effect live.
+    pub(crate) fn present_scene(
+        &mut self,
+        window: &dyn Window,
+        mode: GpuMode,
+        scene: &Scene,
+    ) -> bool {
+        if !self.ensure_presenter(window, mode, scene.width(), scene.height()) {
+            return false;
+        }
+        let presenter = self.presenter.as_mut().expect("ensured above");
+        match presenter.present_quads_batched(
+            scene.width(),
+            scene.height(),
+            [0.0, 0.0, 0.0, 1.0],
+            scene.quads(),
+            scene.batches(),
+            scene.glyph_atlas(),
+            scene.image_atlas(),
+        ) {
             Ok(()) => true,
             Err(err) => {
-                self.status = format!("GPU presentation failed ({err}); using CPU presentation");
-                eprintln!("crabbyfiles: {}", self.status);
-                self.presenter = None;
-                // Stay on CPU for the session; toggling the setting
-                // off/on retries (see mode==Off branch resetting tried).
+                self.note_failure(&err);
                 false
             }
         }

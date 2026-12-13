@@ -15,7 +15,7 @@ use crabby_core::{
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, Modifiers, MouseButton, Window, WindowConfig};
-use render::{Framebuffer, Painter};
+use render::{Framebuffer, Painter, Scene};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -118,49 +118,6 @@ struct TextRenderer {
     /// cannot render (Arabic, CJK, ...): shaped runs + bidi reorder.
     fallback: RefCell<Option<crabby_text::FontDatabase>>,
     glyph_cache: RefCell<HashMap<(usize, u16, u32), AlphaBitmap>>,
-}
-
-/// Blend a glyph coverage bitmap into the framebuffer at integer
-/// position, writing pixels directly (no per-pixel bounds/index math
-/// beyond row clipping).
-fn blit_glyph(fb: &mut Framebuffer, bmp: &AlphaBitmap, x: i32, y: i32, color: Color) {
-    if bmp.width == 0 || bmp.height == 0 || color.a == 0 {
-        return;
-    }
-    let fw = fb.width() as i32;
-    let fh = fb.height() as i32;
-    let x0 = x.max(0);
-    let x1 = (x + bmp.width as i32).min(fw);
-    if x1 <= x0 {
-        return;
-    }
-    let pixels = fb.pixels_mut();
-    for row in 0..bmp.height as i32 {
-        let fy = y + row;
-        if fy < 0 || fy >= fh {
-            continue;
-        }
-        let src_row = (row as u32 * bmp.width) as usize;
-        let dst_row = (fy * fw) as usize;
-        for fx in x0..x1 {
-            let cov = bmp.data[src_row + (fx - x) as usize];
-            if cov == 0 {
-                continue;
-            }
-            let a = (cov as u32 * color.a as u32 / 255) as u8;
-            if a == 0 {
-                continue;
-            }
-            let i = dst_row + fx as usize;
-            pixels[i] = if a == 255 {
-                color.to_argb_u32()
-            } else {
-                Color::rgba(color.r, color.g, color.b, a)
-                    .blend_over(Color::from_argb_u32(pixels[i]))
-                    .to_argb_u32()
-            };
-        }
-    }
 }
 
 fn load_mono_font() -> Option<Font> {
@@ -296,7 +253,7 @@ impl TextRenderer {
 
     fn draw_shaped(
         &self,
-        fb: &mut Framebuffer,
+        p: &mut Painter,
         text: &str,
         x: f32,
         baseline: f32,
@@ -329,29 +286,15 @@ impl TextRenderer {
             }
             let cache = self.glyph_cache.borrow();
             let bmp = &cache[&key];
-            blit_glyph(
-                fb,
-                bmp,
-                pen as i32 + bmp.left,
-                baseline as i32 - bmp.top,
-                color,
-            );
+            p.glyph(bmp, pen as i32 + bmp.left, baseline as i32 - bmp.top, color);
             drop(cache);
             pen += adv;
         }
     }
 
-    fn draw(
-        &self,
-        fb: &mut Framebuffer,
-        text: &str,
-        x: f32,
-        baseline: f32,
-        size: f32,
-        color: Color,
-    ) {
+    fn draw(&self, p: &mut Painter, text: &str, x: f32, baseline: f32, size: f32, color: Color) {
         if self.needs_shaping(text) {
-            self.draw_shaped(fb, text, x, baseline, size, color);
+            self.draw_shaped(p, text, x, baseline, size, color);
             return;
         }
         let Some(font) = &self.font else { return };
@@ -366,13 +309,7 @@ impl TextRenderer {
             }
             let (bmp, adv) = &cache[&key];
             let adv = *adv;
-            blit_glyph(
-                fb,
-                bmp,
-                pen as i32 + bmp.left,
-                baseline as i32 - bmp.top,
-                color,
-            );
+            p.glyph(bmp, pen as i32 + bmp.left, baseline as i32 - bmp.top, color);
             drop(cache);
             pen += adv;
         }
@@ -386,7 +323,7 @@ impl TextRenderer {
     }
     fn draw_mono(
         &self,
-        fb: &mut Framebuffer,
+        p: &mut Painter,
         text: &str,
         x: f32,
         baseline: f32,
@@ -405,13 +342,7 @@ impl TextRenderer {
                 cache.insert(key, font.rasterize(font.glyph_id(ch), size));
             }
             let bmp = &cache[&key];
-            blit_glyph(
-                fb,
-                bmp,
-                pen as i32 + bmp.left,
-                baseline as i32 - bmp.top,
-                color,
-            );
+            p.glyph(bmp, pen as i32 + bmp.left, baseline as i32 - bmp.top, color);
             drop(cache);
             pen += cell;
         }
@@ -484,15 +415,7 @@ impl TextDraw for TextRenderer {
         size: f32,
         color: Color,
     ) {
-        TextRenderer::draw(
-            self,
-            painter.framebuffer(),
-            text,
-            x,
-            y_baseline,
-            size,
-            color,
-        );
+        TextRenderer::draw(self, painter, text, x, y_baseline, size, color);
     }
 }
 
@@ -1536,14 +1459,7 @@ impl App {
         let inner_w = rect.width() - 24.0;
         let baseline = rect.center().y + 5.0;
         if field.text().is_empty() {
-            text.draw(
-                p.framebuffer(),
-                &field.placeholder,
-                inner_x,
-                baseline,
-                size,
-                t.text_muted,
-            );
+            text.draw(p, &field.placeholder, inner_x, baseline, size, t.text_muted);
         } else {
             // horizontal scroll so the cursor stays visible
             let cursor_w = text.width(&field.text()[..field.cursor()], size);
@@ -1564,14 +1480,7 @@ impl App {
                     );
                 }
             }
-            text.draw(
-                p.framebuffer(),
-                field.text(),
-                inner_x - shift,
-                baseline,
-                size,
-                t.text,
-            );
+            text.draw(p, field.text(), inner_x - shift, baseline, size, t.text);
             if focused {
                 let cx = inner_x + cursor_w - shift;
                 p.fill_rect(
@@ -1610,11 +1519,12 @@ impl App {
         sidebar_x(self.win_w)
     }
 
-    fn draw(&self, fb: &mut Framebuffer, text: &TextRenderer) {
+    /// Paint one frame through `p` — CPU rasterizer or scene
+    /// recorder; draw code is identical either way.
+    fn draw(&self, painter: &mut Painter, w: f32, h: f32, text: &TextRenderer) {
         let t = &self.theme;
-        let (w, h) = (fb.width() as f32, fb.height() as f32);
         let tab = self.tab_ref();
-        let mut p = Painter::new(fb);
+        let mut p = painter;
         p.clear(t.background);
 
         // Tabs bar
@@ -1636,14 +1546,7 @@ impl App {
                 .map(|x| x.title.clone())
                 .unwrap_or_default();
             let label = text.fit(&title, 13.0, r.width() - 44.0);
-            text.draw(
-                p.framebuffer(),
-                &label,
-                r.left() + 12.0,
-                r.center().y + 5.0,
-                13.0,
-                t.text,
-            );
+            text.draw(p, &label, r.left() + 12.0, r.center().y + 5.0, 13.0, t.text);
             icons::glyph(
                 &mut p,
                 Rect::new(close.left() + 4.0, close.top() + 4.0, 12.0, 12.0),
@@ -1739,7 +1642,7 @@ impl App {
         );
         let qa = i18n::t("sidebar.quick_access");
         text.draw(
-            p.framebuffer(),
+            p,
             &qa,
             sidebar_text_x(text, &qa, 11.0, w, 18.0),
             side_top + 30.0,
@@ -1783,7 +1686,7 @@ impl App {
             } else {
                 sx + 52.0
             };
-            text.draw(p.framebuffer(), &label, lx, y + 24.0, t.font_size, t.text);
+            text.draw(p, &label, lx, y + 24.0, t.font_size, t.text);
         }
         self.draw_pinned_sidebar(&mut p, text, h);
         self.draw_network_sidebar(&mut p, text, h);
@@ -1801,7 +1704,7 @@ impl App {
         );
         if let Some(label) = self.archive_header_label() {
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(&label, 13.0, list_w - 140.0),
                 list_x + 18.0,
                 header_y + 25.0,
@@ -1815,7 +1718,7 @@ impl App {
                 if s.dir.is_empty() { "/".to_string() } else { format!("/{}", s.dir) }
             );
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(&label, 13.0, list_w - 140.0),
                 list_x + 18.0,
                 header_y + 25.0,
@@ -1850,7 +1753,7 @@ impl App {
                 } else {
                     label.to_string()
                 };
-                text.draw(p.framebuffer(), &s, x, header_y + 25.0, 13.0, t.text_muted);
+                text.draw(p, &s, x, header_y + 25.0, 13.0, t.text_muted);
             }
         } else {
             let label = match self.view {
@@ -1864,14 +1767,7 @@ impl App {
             } else {
                 list_x + 18.0
             };
-            text.draw(
-                p.framebuffer(),
-                &label,
-                lx,
-                header_y + 25.0,
-                13.0,
-                t.text_muted,
-            );
+            text.draw(p, &label, lx, header_y + 25.0, 13.0, t.text_muted);
         }
         // Hidden-files toggle at header right (view switcher is in the
         // top bar: List / Grid / Columns / Gallery).
@@ -1905,17 +1801,10 @@ impl App {
                     icons::Glyph::Eye,
                     if on { t.accent } else { t.text_muted },
                 );
-                text.draw(
-                    p.framebuffer(),
-                    &label,
-                    r.left() + 24.0,
-                    r.center().y + 4.0,
-                    12.0,
-                    t.text,
-                );
+                text.draw(p, &label, r.left() + 24.0, r.center().y + 4.0, 12.0, t.text);
             } else {
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     &label,
                     r.left() + (r.width() - tw) / 2.0,
                     r.center().y + 4.0,
@@ -2007,14 +1896,7 @@ impl App {
         } else {
             16.0
         };
-        text.draw(
-            p.framebuffer(),
-            &left_fit,
-            left_x,
-            sy + 22.0,
-            12.5,
-            t.text_muted,
-        );
+        text.draw(p, &left_fit, left_x, sy + 22.0, 12.5, t.text_muted);
         let right = if let Some(s) = &self.archive.session {
             format!("{} ({})", s.display, archive_ui::format_label(s.format))
         } else if let Some(s) = &self.network.session {
@@ -2026,7 +1908,7 @@ impl App {
         };
         let rw = text.width(&right, 12.5);
         text.draw(
-            p.framebuffer(),
+            p,
             &right,
             if rtl { 16.0 } else { w - rw - 16.0 },
             sy + 22.0,
@@ -2089,7 +1971,7 @@ impl App {
                     list_x + 52.0
                 };
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     &fitted_name,
                     nx,
                     y + self.row_h() / 2.0 + t.font_size * 0.36,
@@ -2108,7 +1990,7 @@ impl App {
                 self.draw_git_badge(p, text, entry, marks_x + used + 4.0, y + self.row_h() / 2.0);
             }
             text.draw(
-                p.framebuffer(),
+                p,
                 entry.kind.label(),
                 if rtl {
                     list_x + list_w * 0.30
@@ -2126,7 +2008,7 @@ impl App {
             };
             let sw = text.width(&size, 13.0);
             text.draw(
-                p.framebuffer(),
+                p,
                 &size,
                 if rtl {
                     list_x + 150.0 - sw
@@ -2138,7 +2020,7 @@ impl App {
                 t.text_muted,
             );
             text.draw(
-                p.framebuffer(),
+                p,
                 &i18n::fmt_date(entry.modified_unix),
                 if rtl { list_x + 18.0 } else { w - 120.0 },
                 y + 24.0,
@@ -2199,14 +2081,7 @@ impl App {
                 } else {
                     let name = text.fit(&entry.name, t.font_size - 1.5, CELL_W - 18.0);
                     let tw = text.width(&name, t.font_size - 1.5);
-                    text.draw(
-                        p.framebuffer(),
-                        &name,
-                        cell.center().x - tw / 2.0,
-                        y + 80.0,
-                        12.5,
-                        t.text,
-                    );
+                    text.draw(p, &name, cell.center().x - tw / 2.0, y + 80.0, 12.5, t.text);
                     self.draw_entry_marks(p, text, entry, cell.center().x - 24.0, y + 92.0);
                     self.draw_git_badge(p, text, entry, cell.right() - 22.0, y + 14.0);
                 }
@@ -3603,9 +3478,15 @@ fn main() {
     // Swapped with `fb` after each present (draw repaints fully),
     // so keeping it costs no copy.
     let mut prev_fb = Framebuffer::new(0, 0);
+    // Hash of the last GPU-presented scene: identical scenes skip
+    // the present entirely (the swapchain already shows them).
+    // Reset on resize/expose and whenever a CPU frame is presented.
+    let mut prev_scene_hash: Option<u64> = None;
     let perf_log = std::env::var_os("CRABBY_PERF_LOG").is_some();
+    let gpu_stats_log = std::env::var_os("CRABBY_GPU_STATS").is_some();
     let (mut perf_frames, mut perf_draw, mut perf_present, mut perf_damage) =
         (0u64, Duration::ZERO, Duration::ZERO, 0f64);
+    let (mut perf_quads, mut perf_upload) = (0u64, 0u64);
     let mut last_session_save = Instant::now() - Duration::from_secs(2);
     #[cfg(unix)]
     let a11y_enabled = std::env::var_os("CRABBY_A11Y_DISABLE").is_none();
@@ -3632,6 +3513,7 @@ fn main() {
                     fb.resize(w, h);
                     // Also fires on Expose: force a full present.
                     prev_fb = Framebuffer::new(0, 0);
+                    prev_scene_hash = None;
                     dirty = true;
                 }
                 Some(Event::MouseDown {
@@ -3803,25 +3685,84 @@ fn main() {
             if a11y_enabled {
                 a11y_shared.set(app.build_a11y_tree(width as f32, height as f32));
             }
-            app.win_w = fb.width() as f32;
+            app.win_w = width as f32;
             let draw_start = Instant::now();
-            app.draw(&mut fb, &text);
-            // Damage region vs the previous presented frame: present
-            // only what changed (selection moves, status updates),
-            // and skip the present entirely for identical frames.
-            let damage = damage_region(&prev_fb, fb.pixels(), width, height);
-            let present_start = Instant::now();
-            if let Some(region) = damage {
-                // GPU presentation (Vulkan swapchain) when enabled and
-                // available; CPU damage-region present otherwise. The
-                // GPU path presents the whole frame (upload + quad).
-                let gpu_mode = gpu_present::GpuMode::effective(app.settings.gpu_mode);
-                if !gpu_present.present(&*window, gpu_mode, fb.pixels(), width, height) {
-                    window.present_region(fb.pixels(), width, height, region);
+            let gpu_mode = gpu_present::GpuMode::effective(app.settings.gpu_mode);
+            let mut presented_gpu = false;
+            let present_start;
+            if gpu_mode != gpu_present::GpuMode::Off {
+                // GPU path: record the frame as a scene of quads
+                // (SDF backgrounds/rows/borders/icon strokes, glyph
+                // atlas text, image atlas thumbnails/polygon icons)
+                // and present it through the Vulkan swapchain.
+                let mut scene = Scene::new(width, height);
+                {
+                    let mut p = Painter::recording(&mut scene);
+                    app.draw(&mut p, width as f32, height as f32, &text);
                 }
-                if perf_log {
-                    perf_damage +=
-                        (region.2 as f64 * region.3 as f64) / (width as f64 * height as f64);
+                scene.finish();
+                present_start = Instant::now();
+                if scene.overflow() {
+                    // Atlas capacity exceeded (huge preview image):
+                    // redraw directly on the CPU this frame.
+                    eprintln!(
+                        "crabbyfiles: scene atlas overflow; CPU frame ({} quads)",
+                        scene.stats().quads
+                    );
+                    let mut p = Painter::new(&mut fb);
+                    app.draw(&mut p, width as f32, height as f32, &text);
+                } else {
+                    let hash = scene.content_hash();
+                    if prev_scene_hash == Some(hash) {
+                        presented_gpu = true; // identical: already on screen
+                    } else if gpu_present.present_scene(&*window, gpu_mode, &scene) {
+                        presented_gpu = true;
+                        prev_scene_hash = Some(hash);
+                        let stats = scene.stats();
+                        perf_quads += stats.quads as u64;
+                        perf_upload += gpu_present.last_upload_bytes();
+                        if gpu_stats_log {
+                            eprintln!(
+                                "gpu scene: quads={} sdf={} glyph={} image={} batches={} unique_glyphs={} polygon_tiles={} glyph_atlas={}B image_atlas={}B upload={}B",
+                                stats.quads,
+                                stats.sdf_quads,
+                                stats.glyph_quads,
+                                stats.image_quads,
+                                stats.batches,
+                                stats.unique_glyphs,
+                                stats.polygon_tiles,
+                                stats.glyph_atlas_bytes,
+                                stats.image_atlas_bytes,
+                                gpu_present.last_upload_bytes(),
+                            );
+                        }
+                    } else {
+                        // GPU unavailable/failed: replay the identical
+                        // scene on the CPU and damage-present it.
+                        scene.render_cpu(&mut fb);
+                    }
+                }
+            } else {
+                let mut p = Painter::new(&mut fb);
+                app.draw(&mut p, width as f32, height as f32, &text);
+                present_start = Instant::now();
+            }
+            if !presented_gpu {
+                prev_scene_hash = None;
+                // Damage region vs the previous presented frame:
+                // present only what changed (selection moves, status
+                // updates), skip identical frames entirely.
+                let damage = damage_region(&prev_fb, fb.pixels(), width, height);
+                if let Some(region) = damage {
+                    window.present_region(fb.pixels(), width, height, region);
+                    if perf_log {
+                        perf_damage +=
+                            (region.2 as f64 * region.3 as f64) / (width as f64 * height as f64);
+                    }
+                }
+                std::mem::swap(&mut fb, &mut prev_fb);
+                if fb.width() != width || fb.height() != height {
+                    fb.resize(width, height);
                 }
             }
             if perf_log {
@@ -3830,27 +3771,27 @@ fn main() {
                 perf_present += present_start.elapsed();
                 if perf_frames % 60 == 0 {
                     eprintln!(
-                        "perf: frames={} draw_avg_ms={:.2} present_avg_ms={:.2}",
+                        "perf: frames={} draw_avg_ms={:.2} present_avg_ms={:.2} quads_avg={:.0} upload_avg_kib={:.1}",
                         perf_frames,
                         perf_draw.as_secs_f64() * 1000.0 / perf_frames as f64,
                         perf_present.as_secs_f64() * 1000.0 / perf_frames as f64,
+                        perf_quads as f64 / perf_frames as f64,
+                        perf_upload as f64 / perf_frames as f64 / 1024.0,
                     );
                 }
-            }
-            std::mem::swap(&mut fb, &mut prev_fb);
-            if fb.width() != width || fb.height() != height {
-                fb.resize(width, height);
             }
             dirty = false;
         }
     }
     if perf_log && perf_frames > 0 {
         eprintln!(
-            "perf: frames={} draw_avg_ms={:.2} present_avg_ms={:.2} damage_avg_pct={:.1}",
+            "perf: frames={} draw_avg_ms={:.2} present_avg_ms={:.2} damage_avg_pct={:.1} quads_avg={:.0} upload_avg_kib={:.1}",
             perf_frames,
             perf_draw.as_secs_f64() * 1000.0 / perf_frames as f64,
             perf_present.as_secs_f64() * 1000.0 / perf_frames as f64,
             perf_damage * 100.0 / perf_frames as f64,
+            perf_quads as f64 / perf_frames as f64,
+            perf_upload as f64 / perf_frames as f64 / 1024.0,
         );
     }
     app.save_session_snapshot(width, height);

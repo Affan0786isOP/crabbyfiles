@@ -1039,7 +1039,7 @@ impl App {
         let label = text.fit(label, 13.5, rect.width() - 16.0);
         let tw = text.width(&label, 13.5);
         text.draw(
-            p.framebuffer(),
+            p,
             &label,
             rect.center().x - tw / 2.0,
             rect.center().y + 5.0,
@@ -1100,7 +1100,7 @@ impl App {
             );
         }
         text.draw(
-            p.framebuffer(),
+            p,
             label,
             rect.left() + 28.0,
             rect.center().y + 5.0,
@@ -1119,17 +1119,10 @@ impl App {
         value: &str,
     ) {
         let t = &self.theme;
-        text.draw(
-            p.framebuffer(),
-            label,
-            r.left() + 24.0,
-            y + 20.0,
-            13.0,
-            t.text_muted,
-        );
+        text.draw(p, label, r.left() + 24.0, y + 20.0, 13.0, t.text_muted);
         let vx = r.left() + 144.0;
         text.draw(
-            p.framebuffer(),
+            p,
             &text.fit(value, 13.5, r.right() - vx - 24.0),
             vx,
             y + 20.0,
@@ -1222,7 +1215,7 @@ impl App {
             self.draw_field(p, text, prop_name_rect(r), &dlg.name_field, dlg.tab == 0);
         } else {
             text.draw(
-                p.framebuffer(),
+                p,
                 &format!("{} items", dlg.paths.len()),
                 r.left() + 88.0,
                 r.top() + 50.0,
@@ -1236,7 +1229,7 @@ impl App {
         };
         let subtitle = format!("{} · {}", dlg.kind_label, size_label);
         text.draw(
-            p.framebuffer(),
+            p,
             &text.fit(&subtitle, 13.0, r.width() - 112.0),
             r.left() + 88.0,
             r.top() + 78.0,
@@ -1264,7 +1257,7 @@ impl App {
             }
             let tw = text.width(label, 13.5);
             text.draw(
-                p.framebuffer(),
+                p,
                 label,
                 tr.center().x - tw / 2.0,
                 tr.center().y + 5.0,
@@ -1293,7 +1286,7 @@ impl App {
             "Alt+Enter · Ctrl+1–4 switch tabs · Esc closes".to_string()
         };
         text.draw(
-            p.framebuffer(),
+            p,
             &text.fit(&status, 12.0, (r.width() - 288.0).max(40.0)),
             r.left() + 24.0,
             r.bottom() - 37.0,
@@ -1403,7 +1396,7 @@ impl App {
         }
         let ay = prop_attr_y(dlg, r);
         text.draw(
-            p.framebuffer(),
+            p,
             "ATTRIBUTES",
             r.left() + 24.0,
             ay - 8.0,
@@ -1435,7 +1428,7 @@ impl App {
             "Hidden renames with a leading dot; Read-only clears the owner write bit."
         };
         text.draw(
-            p.framebuffer(),
+            p,
             &text.fit(note, 12.0, r.width() - 48.0),
             r.left() + 24.0,
             ay + 52.0,
@@ -1455,7 +1448,7 @@ impl App {
         let top = prop_content_top(r);
         if !dlg.single() {
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit("Permissions are shown for single items. Select one item to view or change them.", 13.5, r.width() - 48.0),
                 r.left() + 24.0,
                 top + 24.0,
@@ -1505,7 +1498,7 @@ impl App {
             .enumerate()
             {
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     label,
                     r.left() + 170.0 + col as f32 * 110.0,
                     top + 104.0,
@@ -1515,7 +1508,7 @@ impl App {
             }
             for (row, label) in ["Owner", "Group", "Others"].iter().enumerate() {
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     label,
                     r.left() + 24.0,
                     top + 108.0 + row as f32 * 40.0 + 22.0,
@@ -1557,14 +1550,7 @@ impl App {
                     ""
                 }
             );
-            text.draw(
-                p.framebuffer(),
-                &mode_line,
-                r.left() + 24.0,
-                top + 312.0,
-                13.5,
-                t.text,
-            );
+            text.draw(p, &mode_line, r.left() + 24.0, top + 312.0, 13.5, t.text);
             let mut note = String::new();
             if dlg.is_symlink {
                 note.push_str("Showing the link target's permissions. ");
@@ -1576,7 +1562,7 @@ impl App {
             }
             if !note.is_empty() {
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     &text.fit(&note, 12.0, r.width() - 48.0),
                     r.left() + 24.0,
                     top + 338.0,
@@ -1588,7 +1574,7 @@ impl App {
         #[cfg(windows)]
         {
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(
                     "Windows file attributes (applied with SetFileAttributesW).",
                     13.5,
@@ -1618,7 +1604,7 @@ impl App {
                 );
             }
             text.draw(
-                p.framebuffer(),
+                p,
                 "NTFS ACL (owner / access entries) editing is not built yet.",
                 r.left() + 24.0,
                 top + 180.0,
@@ -1629,7 +1615,7 @@ impl App {
         #[cfg(not(any(unix, windows)))]
         {
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(
                     "Permissions editing is not supported on this platform yet.",
                     13.5,
@@ -1648,7 +1634,7 @@ impl App {
         let top = prop_content_top(r);
         if !dlg.single() || dlg.is_dir {
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(
                     "Hashes are computed for single files. Select one file to hash it.",
                     13.5,
@@ -1663,7 +1649,7 @@ impl App {
         }
         let size = dlg.stats.as_ref().map(|s| s.size).unwrap_or(0);
         text.draw(
-            p.framebuffer(),
+            p,
             &text.fit(
                 &format!(
                     "SHA-256 and MD5 of {} ({})",
@@ -1707,7 +1693,7 @@ impl App {
                 t.accent,
             );
             text.draw(
-                p.framebuffer(),
+                p,
                 &format!(
                     "{} / {} ({:.0}%)",
                     format_size(dlg.hash_done_bytes),
@@ -1725,14 +1711,7 @@ impl App {
             .enumerate()
         {
             let y = top + 118.0 + which as f32 * 74.0;
-            text.draw(
-                p.framebuffer(),
-                label,
-                r.left() + 24.0,
-                y + 14.0,
-                12.0,
-                t.text_muted,
-            );
+            text.draw(p, label, r.left() + 24.0, y + 14.0, 12.0, t.text_muted);
             let shown = if value.is_empty() {
                 if dlg.hash_state == HashState::Failed {
                     format!("Failed: {}", dlg.hash_error)
@@ -1743,7 +1722,7 @@ impl App {
                 (*value).clone()
             };
             text.draw_mono(
-                p.framebuffer(),
+                p,
                 &text.fit(&shown, 12.5, r.width() - 144.0),
                 r.left() + 24.0,
                 y + 40.0,
@@ -1760,7 +1739,7 @@ impl App {
             );
         }
         text.draw(
-            p.framebuffer(),
+            p,
             "VERIFY AGAINST A KNOWN DIGEST",
             r.left() + 24.0,
             top + 272.0,
@@ -1770,7 +1749,7 @@ impl App {
         self.draw_field(p, text, prop_verify_rect(r), &dlg.verify_field, true);
         if let Some(matches) = verify_digest(dlg.verify_field.text(), &dlg.sha256, &dlg.md5) {
             text.draw(
-                p.framebuffer(),
+                p,
                 if matches {
                     "✓ Match — digest verified"
                 } else {
@@ -1855,7 +1834,7 @@ impl App {
         let total_h = rows.len() as f32 * 30.0;
         if total_h > clip.height() {
             text.draw(
-                p.framebuffer(),
+                p,
                 "Scroll for more",
                 r.right() - 110.0,
                 clip.bottom() - 8.0,

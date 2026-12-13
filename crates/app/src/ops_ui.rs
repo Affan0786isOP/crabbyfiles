@@ -284,7 +284,7 @@ impl App {
         p.rounded_rect(r, 8.0, t.surface);
         p.border(r, 8.0, 1.0, t.border);
         text.draw(
-            p.framebuffer(),
+            p,
             "File operations",
             r.left() + 24.0,
             r.top() + 44.0,
@@ -301,7 +301,7 @@ impl App {
         draw_bar(p, bar, overall as f32, t.accent, t.surface_hover);
         let pct = format!("{}%", (overall * 100.0).round() as i64);
         text.draw(
-            p.framebuffer(),
+            p,
             &pct,
             r.right() - 24.0 - text.width(&pct, 12.0),
             r.top() + 44.0,
@@ -312,7 +312,7 @@ impl App {
         for (i, job) in self.ops.jobs.iter().enumerate() {
             let y = r.top() + 84.0 + i as f32 * 76.0;
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(&job.desc, 13.5, r.width() - 220.0),
                 r.left() + 24.0,
                 y + 16.0,
@@ -350,7 +350,7 @@ impl App {
                 "Queued…".to_string()
             };
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(&detail, 12.0, r.width() - 48.0),
                 r.left() + 24.0,
                 y + 38.0,
@@ -389,7 +389,7 @@ impl App {
             );
             let y = r.bottom() - 156.0;
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(
                     &format!("“{name}” already exists in the destination."),
                     14.0,
@@ -401,7 +401,7 @@ impl App {
                 t.text,
             );
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(
                     &format!(
                         "From {}  →  {}",
@@ -457,7 +457,7 @@ impl App {
                 );
             }
             text.draw(
-                p.framebuffer(),
+                p,
                 "Apply to all conflicts (A)",
                 apply.left() + 30.0,
                 apply.center().y + 5.0,
@@ -478,7 +478,7 @@ impl App {
                 false,
             );
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(
                     "Jobs run in the background; Esc hides this dialog.",
                     12.0,

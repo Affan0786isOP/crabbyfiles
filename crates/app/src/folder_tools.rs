@@ -457,16 +457,9 @@ impl App {
             true,
             true,
         );
+        text.draw(p, "Left", cx, r.top() + 88.0, 11.0, t.text_muted);
         text.draw(
-            p.framebuffer(),
-            "Left",
-            cx,
-            r.top() + 88.0,
-            11.0,
-            t.text_muted,
-        );
-        text.draw(
-            p.framebuffer(),
+            p,
             "Right",
             cx + field_w + 56.0,
             r.top() + 88.0,
@@ -526,7 +519,7 @@ impl App {
         let offset = ((dlg.scroll / 30.0).floor() as usize).min(visible.len().saturating_sub(1));
         if dlg.ran && visible.is_empty() {
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(
                     "No differences (identical files are hidden — tick “Show identical files” to see them).",
                     13.5,
@@ -549,14 +542,14 @@ impl App {
                 DiffKind::Changed => ("≠ changed", t.danger),
                 DiffKind::Same => ("= same", t.text_muted),
             };
-            text.draw(p.framebuffer(), symbol, cx + 10.0, y + 19.0, 12.5, color);
+            text.draw(p, symbol, cx + 10.0, y + 19.0, 12.5, color);
             let name = format!(
                 "{}{}",
                 entry.rel_path.display(),
                 if entry.is_dir { "/" } else { "" }
             );
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(&name, 13.0, (cw - 270.0).max(40.0)),
                 cx + 130.0,
                 y + 19.0,
@@ -576,7 +569,7 @@ impl App {
             );
             let sw = text.width(&sizes, 12.0);
             text.draw(
-                p.framebuffer(),
+                p,
                 &sizes,
                 r.right() - 34.0 - sw,
                 y + 19.0,
@@ -587,7 +580,7 @@ impl App {
         // Footer: status + plan + buttons.
         let fy = r.bottom() - 60.0;
         text.draw(
-            p.framebuffer(),
+            p,
             &text.fit(&dlg.status, 12.5, cw),
             cx,
             fy - 16.0,
@@ -609,7 +602,7 @@ impl App {
         );
         let plan = dlg.plan_summary();
         text.draw(
-            p.framebuffer(),
+            p,
             &text.fit(&plan, 13.0, (cw - 330.0).max(40.0)),
             cx + 126.0,
             fy + 23.0,
@@ -623,7 +616,7 @@ impl App {
             let label = "Yes, delete and sync";
             let tw = text.width(label, 13.5);
             text.draw(
-                p.framebuffer(),
+                p,
                 label,
                 exec_rect.left() + (exec_w - tw) / 2.0,
                 fy + 23.0,
@@ -987,7 +980,7 @@ impl App {
         match &dlg.plan {
             None => {
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     &text.fit(
                         "No plan yet — Preview shows every move before anything happens. Name collisions are unique-ified (\"file (1).ext\"), never overwritten.",
                         12.5,
@@ -1004,7 +997,7 @@ impl App {
                     ((dlg.scroll / 28.0).floor() as usize).min(plan.moves.len().saturating_sub(1));
                 if plan.moves.is_empty() {
                     text.draw(
-                        p.framebuffer(),
+                        p,
                         "Nothing matches these rules in this folder.",
                         cx,
                         list_top + 22.0,
@@ -1030,7 +1023,7 @@ impl App {
                         .display()
                         .to_string();
                     text.draw(
-                        p.framebuffer(),
+                        p,
                         &text.fit(&format!("{from}  →  {to}"), 13.0, cw - 170.0),
                         cx + 10.0,
                         y + 18.0,
@@ -1040,7 +1033,7 @@ impl App {
                     let rule = format!("[{}]", mv.rule);
                     let rw = text.width(&rule, 11.5);
                     text.draw(
-                        p.framebuffer(),
+                        p,
                         &rule,
                         r.right() - 34.0 - rw,
                         y + 18.0,
@@ -1052,7 +1045,7 @@ impl App {
         }
         let fy = r.bottom() - 60.0;
         text.draw(
-            p.framebuffer(),
+            p,
             &text.fit(&dlg.status, 12.5, cw),
             cx,
             fy - 16.0,

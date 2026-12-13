@@ -563,7 +563,7 @@ pub(crate) fn draw_modal_frame(
     p.rounded_rect(r, 8.0, t.surface);
     p.border(r, 8.0, 1.0, t.border);
     text.draw(
-        p.framebuffer(),
+        p,
         &text.fit(title, 20.0, r.width() - 48.0),
         r.left() + 24.0,
         r.top() + 44.0,
@@ -572,7 +572,7 @@ pub(crate) fn draw_modal_frame(
     );
     if !subtitle.is_empty() {
         text.draw(
-            p.framebuffer(),
+            p,
             &text.fit(subtitle, 13.0, r.width() - 48.0),
             r.left() + 24.0,
             r.top() + 68.0,
@@ -614,7 +614,7 @@ pub(crate) fn draw_button(
     let label = text.fit(label, 13.5, rect.width() - 16.0);
     let tw = text.width(&label, 13.5);
     text.draw(
-        p.framebuffer(),
+        p,
         &label,
         rect.left() + (rect.width() - tw) / 2.0,
         rect.center().y + 5.0,
@@ -652,14 +652,7 @@ pub(crate) fn draw_checkbox(
         );
     }
     if !label.is_empty() {
-        text.draw(
-            p.framebuffer(),
-            label,
-            x + 30.0,
-            y_center + 5.0,
-            13.5,
-            t.text,
-        );
+        text.draw(p, label, x + 30.0, y_center + 5.0, 13.5, t.text);
     }
 }
 
@@ -679,7 +672,7 @@ pub(crate) fn draw_segment(
     let label = text.fit(label, 13.0, rect.width() - 16.0);
     let tw = text.width(&label, 13.0);
     text.draw(
-        p.framebuffer(),
+        p,
         &label,
         rect.left() + (rect.width() - tw) / 2.0,
         rect.center().y + 5.0,
@@ -1166,7 +1159,7 @@ impl App {
             1 => {
                 let mut y = r.top() + 116.0;
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     "Coming from Windows File Explorer? Everything you know has an equivalent here:",
                     cx,
                     y,
@@ -1175,17 +1168,10 @@ impl App {
                 );
                 y += 30.0;
                 for (win, linux, note) in PATH_EQUIVALENTS {
+                    text.draw(p, &text.fit(win, 13.0, 272.0), cx, y, 13.0, t.text);
+                    text.draw(p, "→", cx + 282.0, y, 13.0, t.accent);
                     text.draw(
-                        p.framebuffer(),
-                        &text.fit(win, 13.0, 272.0),
-                        cx,
-                        y,
-                        13.0,
-                        t.text,
-                    );
-                    text.draw(p.framebuffer(), "→", cx + 282.0, y, 13.0, t.accent);
-                    text.draw(
-                        p.framebuffer(),
+                        p,
                         &text.fit(linux, 13.0, 205.0),
                         cx + 312.0,
                         y,
@@ -1193,7 +1179,7 @@ impl App {
                         t.text,
                     );
                     text.draw(
-                        p.framebuffer(),
+                        p,
                         &text.fit(note, 12.0, cw - 525.0),
                         cx + 525.0,
                         y,
@@ -1203,7 +1189,7 @@ impl App {
                     y += 34.0;
                 }
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     "Shortcuts, tabs, dual pane, and nearby sharing work identically on both systems.",
                     cx,
                     y + 12.0,
@@ -1218,7 +1204,7 @@ impl App {
                     ("Accent", y0 + 76.0),
                     ("Language", y0 + 168.0),
                 ] {
-                    text.draw(p.framebuffer(), label, cx, y + 23.0, 14.0, t.text);
+                    text.draw(p, label, cx, y + 23.0, 14.0, t.text);
                 }
                 for (i, (pref, label)) in [
                     (ThemePref::Light, "Light"),
@@ -1259,7 +1245,7 @@ impl App {
                     }
                     let tw = text.width(name, 10.5);
                     text.draw(
-                        p.framebuffer(),
+                        p,
                         name,
                         rect.center().x - tw / 2.0,
                         rect.bottom() + 16.0,
@@ -1293,7 +1279,7 @@ impl App {
                     );
                 }
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     "Applied immediately and saved. More options live in Settings (Ctrl+,).",
                     cx,
                     y0 + 300.0,
@@ -1304,7 +1290,7 @@ impl App {
             _ => {
                 let y0 = r.top() + 140.0;
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     "Open folders in CrabbyFiles by default, and add “Open in CrabbyFiles” to other file managers?",
                     cx,
                     r.top() + 112.0,
@@ -1340,9 +1326,9 @@ impl App {
                         .unwrap_or("custom"),
                     self.settings.language
                 );
-                text.draw(p.framebuffer(), &summary, cx, y0 + 150.0, 13.5, t.text);
+                text.draw(p, &summary, cx, y0 + 150.0, 13.5, t.text);
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     "Nothing is uploaded anywhere. Imports only read bookmark files on this machine.",
                     cx,
                     y0 + 180.0,
@@ -1415,7 +1401,7 @@ impl App {
         let mut y = r.top() + 92.0;
         for word in dlg.status.split_whitespace() {
             if text.width(&line, 12.5) + text.width(word, 12.5) > cw && !line.is_empty() {
-                text.draw(p.framebuffer(), &line, cx, y, 12.5, t.text_muted);
+                text.draw(p, &line, cx, y, 12.5, t.text_muted);
                 y += 18.0;
                 line = String::new();
                 if y > r.top() + 112.0 {
@@ -1428,7 +1414,7 @@ impl App {
             line.push_str(word);
         }
         if !line.is_empty() && y <= r.top() + 112.0 {
-            text.draw(p.framebuffer(), &line, cx, y, 12.5, t.text_muted);
+            text.draw(p, &line, cx, y, 12.5, t.text_muted);
         }
         let list_top = r.top() + 118.0;
         let rows = candidate_rows_visible(r);
@@ -1442,7 +1428,7 @@ impl App {
             let line1 = "No imported folders yet";
             let line2 = "Load a Windows .reg export below, or just press Next.";
             text.draw(
-                p.framebuffer(),
+                p,
                 line1,
                 panel.center().x - text.width(line1, 14.0) / 2.0,
                 panel.center().y - 6.0,
@@ -1450,7 +1436,7 @@ impl App {
                 t.text,
             );
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(line2, 12.5, cw - 48.0),
                 panel.center().x - text.width(&text.fit(line2, 12.5, cw - 48.0), 12.5) / 2.0,
                 panel.center().y + 18.0,
@@ -1474,7 +1460,7 @@ impl App {
             draw_checkbox(self, p, text, cx + 12.0, y + 19.0, cand.selected, "");
             let title = format!("{}  ·  {}", cand.label, cand.source);
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(&title, 13.5, 296.0),
                 cx + 48.0,
                 y + 24.0,
@@ -1497,7 +1483,7 @@ impl App {
                 format!("{detail}  ·  {}", cand.note)
             };
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(
                     &detail,
                     12.0,
@@ -1517,19 +1503,12 @@ impl App {
                 },
             );
             if !cand.exists() && cand.mapped.is_some() {
-                text.draw(
-                    p.framebuffer(),
-                    "not found",
-                    r.right() - 96.0,
-                    y + 24.0,
-                    12.0,
-                    t.danger,
-                );
+                text.draw(p, "not found", r.right() - 96.0, y + 24.0, 12.0, t.danger);
             }
         }
         if dlg.candidates.len() > rows {
             text.draw(
-                p.framebuffer(),
+                p,
                 &format!(
                     "Showing {}–{} of {} (scroll)",
                     offset + 1,
@@ -1623,7 +1602,7 @@ impl App {
         let (header_y, rows) = self.pinned_sidebar_rows(h);
         let header = "PINNED";
         text.draw(
-            p.framebuffer(),
+            p,
             header,
             sidebar_text_x(text, header, 11.0, self.win_w, 18.0),
             header_y + 12.0,
@@ -1646,7 +1625,7 @@ impl App {
                 sx + 24.0
             };
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(&label, 13.0, SIDEBAR_W - 48.0),
                 lx,
                 r.center().y + 5.0,

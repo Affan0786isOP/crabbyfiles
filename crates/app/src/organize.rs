@@ -272,7 +272,7 @@ impl App {
         if meta.rating > 0 {
             let stars = "★".repeat(meta.rating as usize);
             text.draw(
-                p.framebuffer(),
+                p,
                 &stars,
                 cx + 2.0,
                 cy + 4.5,
@@ -301,7 +301,7 @@ impl App {
         p.border(r, 4.0, 1.0, badge.color().with_alpha(160));
         let tw = text.width(badge.letter(), 10.5);
         text.draw(
-            p.framebuffer(),
+            p,
             badge.letter(),
             x + (16.0 - tw) / 2.0,
             cy + 3.5,
@@ -341,7 +341,7 @@ impl App {
         let (header_y, rows) = self.collections_sidebar_rows(h);
         let header = i18n::t("sidebar.saved_searches");
         text.draw(
-            p.framebuffer(),
+            p,
             &header,
             sidebar_text_x(text, &header, 11.0, self.win_w, 18.0),
             header_y + 12.0,
@@ -350,7 +350,7 @@ impl App {
         );
         if rows.is_empty() {
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit("Ctrl+Shift+F, then Ctrl+S", 11.5, SIDEBAR_W - 36.0),
                 18.0,
                 header_y + 36.0,
@@ -386,7 +386,7 @@ impl App {
                 Color::rgb(245, 158, 11),
             );
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(&collection.name, 13.0, r.width() - 66.0),
                 r.left() + 30.0,
                 r.center().y + 5.0,
@@ -395,7 +395,7 @@ impl App {
             );
             if r.contains(self.hover) {
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     "✕",
                     r.right() - 22.0,
                     r.center().y + 5.0,
@@ -465,7 +465,7 @@ impl App {
         let counts: HashMap<String, usize> = self.library.all_tags().into_iter().collect();
         let header = i18n::t("sidebar.tags");
         text.draw(
-            p.framebuffer(),
+            p,
             &header,
             sidebar_text_x(text, &header, 11.0, self.win_w, 18.0),
             header_y + 12.0,
@@ -474,7 +474,7 @@ impl App {
         );
         if rows.is_empty() {
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(&i18n::t("sidebar.tags_hint"), 11.5, SIDEBAR_W - 36.0),
                 18.0,
                 header_y + 36.0,
@@ -502,7 +502,7 @@ impl App {
             match &tag {
                 None => {
                     text.draw(
-                        p.framebuffer(),
+                        p,
                         &format!("✕  {}", i18n::t("sidebar.all_items")),
                         r.left() + 12.0,
                         r.center().y + 5.0,
@@ -518,7 +518,7 @@ impl App {
                     );
                     let label = format!("{}  ({})", tag, counts.get(tag).copied().unwrap_or(0));
                     text.draw(
-                        p.framebuffer(),
+                        p,
                         &text.fit(&label, 13.0, r.width() - 44.0),
                         r.left() + 30.0,
                         r.center().y + 5.0,
@@ -687,7 +687,7 @@ impl App {
         p.rounded_rect(r, 8.0, t.surface);
         p.border(r, 8.0, 1.0, t.border);
         text.draw(
-            p.framebuffer(),
+            p,
             "Tags & Rating",
             r.left() + 24.0,
             r.top() + 44.0,
@@ -703,7 +703,7 @@ impl App {
             format!("{} items selected", dlg.paths.len())
         };
         text.draw(
-            p.framebuffer(),
+            p,
             &text.fit(&sub, 13.0, r.width() - 48.0),
             r.left() + 24.0,
             r.top() + 68.0,
@@ -711,7 +711,7 @@ impl App {
             t.text_muted,
         );
         text.draw(
-            p.framebuffer(),
+            p,
             "COLOR LABEL",
             r.left() + 24.0,
             r.top() + 96.0,
@@ -728,7 +728,7 @@ impl App {
         let none_r = Self::tag_swatch_rect(r, LABELS.len());
         p.circle_border(none_r.center(), 13.0, 1.5, t.border);
         text.draw(
-            p.framebuffer(),
+            p,
             "✕",
             none_r.center().x - text.width("✕", 12.0) / 2.0,
             none_r.center().y + 4.0,
@@ -739,7 +739,7 @@ impl App {
             p.circle_border(none_r.center(), 16.5, 2.5, t.accent);
         }
         text.draw(
-            p.framebuffer(),
+            p,
             "RATING",
             r.left() + 24.0,
             r.top() + 176.0,
@@ -751,7 +751,7 @@ impl App {
             let filled = (i as u8) < dlg.rating;
             let glyph = if filled { "★" } else { "☆" };
             text.draw(
-                p.framebuffer(),
+                p,
                 glyph,
                 sr.center().x - text.width(glyph, 28.0) / 2.0,
                 sr.center().y + 10.0,
@@ -765,7 +765,7 @@ impl App {
         }
         if dlg.rating > 0 {
             text.draw(
-                p.framebuffer(),
+                p,
                 "click again to clear",
                 r.left() + 252.0,
                 r.top() + 214.0,
@@ -774,7 +774,7 @@ impl App {
             );
         }
         text.draw(
-            p.framebuffer(),
+            p,
             "TAGS (COMMA SEPARATED, EMPTY CLEARS)",
             r.left() + 24.0,
             r.top() + 256.0,
@@ -787,7 +787,7 @@ impl App {
         let cancel = Rect::new(r.right() - 24.0 - 258.0, r.bottom() - 60.0, 110.0, 36.0);
         p.rounded_rect(apply, 6.0, t.accent);
         text.draw(
-            p.framebuffer(),
+            p,
             "Apply",
             apply.center().x - text.width("Apply", 13.5) / 2.0,
             apply.center().y + 5.0,
@@ -797,7 +797,7 @@ impl App {
         p.rounded_rect(cancel, 6.0, t.control);
         p.border(cancel, 6.0, 1.0, t.border);
         text.draw(
-            p.framebuffer(),
+            p,
             "Cancel",
             cancel.center().x - text.width("Cancel", 13.5) / 2.0,
             cancel.center().y + 5.0,
@@ -972,7 +972,7 @@ impl App {
             }
         );
         text.draw(
-            p.framebuffer(),
+            p,
             &text.fit(&title, 14.5, (r.width() - 360.0).max(60.0)),
             r.left() + 16.0,
             r.top() + 30.0,
@@ -992,7 +992,7 @@ impl App {
                 p.border(br, 6.0, 1.0, t.border);
             }
             text.draw(
-                p.framebuffer(),
+                p,
                 label,
                 br.center().x - text.width(label, 12.5) / 2.0,
                 br.center().y + 4.5,
@@ -1002,7 +1002,7 @@ impl App {
         }
         if self.shelf.is_empty() {
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(
                     "Drag files here (or right-click → Add to Shelf) to collect them across folders, then drag them out or Copy Here.",
                     13.0,
@@ -1045,7 +1045,7 @@ impl App {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.display().to_string());
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(&name, 12.5, cr.width() - 42.0),
                 cr.left() + 34.0,
                 cr.center().y + 4.5,
@@ -1059,7 +1059,7 @@ impl App {
         }
         if shown < self.shelf.len() {
             text.draw(
-                p.framebuffer(),
+                p,
                 &format!(
                     "+ {} more (Copy Here acts on all)",
                     self.shelf.len() - shown
@@ -1293,14 +1293,7 @@ impl App {
             4.0,
             t.accent.with_alpha(60),
         );
-        text.draw(
-            p.framebuffer(),
-            &label,
-            r.left() + 30.0,
-            r.center().y + 4.5,
-            12.5,
-            t.text,
-        );
+        text.draw(p, &label, r.left() + 30.0, r.center().y + 4.5, 12.5, t.text);
     }
 
     // ---- paste clipboard as file ----------------------------------------------

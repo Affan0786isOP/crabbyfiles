@@ -205,7 +205,7 @@ impl App {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| col.dir.display().to_string());
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(&title, 12.5, rect.width() - 24.0),
                 rect.left() + 12.0,
                 rect.top() + 20.0,
@@ -275,14 +275,7 @@ impl App {
                 } else {
                     let fitted = text.fit(&entry.name, 13.0, rect.width() - 76.0);
                     let name_w = text.width(&fitted, 13.0);
-                    text.draw(
-                        p.framebuffer(),
-                        &fitted,
-                        rect.left() + 40.0,
-                        y + 20.0,
-                        13.0,
-                        t.text,
-                    );
+                    text.draw(p, &fitted, rect.left() + 40.0, y + 20.0, 13.0, t.text);
                     let used = self.draw_entry_marks(
                         p,
                         text,
@@ -339,7 +332,7 @@ impl App {
         let Some(prev) = cache.as_ref() else { return };
         let mut y = rect.top() + 34.0;
         text.draw(
-            p.framebuffer(),
+            p,
             &text.fit(&prev.title, 16.0, rect.width() - 36.0),
             rect.left() + 18.0,
             y,
@@ -371,7 +364,7 @@ impl App {
             );
             for (i, line) in prev.lines.iter().take(14).enumerate() {
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     &text.fit(line, 12.0, rect.width() - 52.0),
                     rect.left() + 26.0,
                     y + 24.0 + i as f32 * 18.0,
@@ -385,23 +378,9 @@ impl App {
             if y > rect.bottom() - 24.0 {
                 break;
             }
-            text.draw(
-                p.framebuffer(),
-                label,
-                rect.left() + 18.0,
-                y + 14.0,
-                12.0,
-                t.text_muted,
-            );
+            text.draw(p, label, rect.left() + 18.0, y + 14.0, 12.0, t.text_muted);
             let v = text.fit(value, 12.5, rect.width() - 118.0);
-            text.draw(
-                p.framebuffer(),
-                &v,
-                rect.left() + 104.0,
-                y + 14.0,
-                12.5,
-                t.text,
-            );
+            text.draw(p, &v, rect.left() + 104.0, y + 14.0, 12.5, t.text);
             y += 24.0;
         }
     }
@@ -561,7 +540,7 @@ impl App {
         let tab = self.tab_ref();
         let Some((sel_vi, entry)) = self.gallery_entry() else {
             text.draw(
-                p.framebuffer(),
+                p,
                 "This folder is empty.",
                 main.center().x - 70.0,
                 main.center().y,
@@ -629,7 +608,7 @@ impl App {
                     p.border(Rect::new(box_x, box_y, box_w, box_h), 10.0, 1.0, t.border);
                     for (i, line) in prev.lines.iter().take(lines).enumerate() {
                         text.draw(
-                            p.framebuffer(),
+                            p,
                             &text.fit(line, 12.5, box_w - 36.0),
                             box_x + 18.0,
                             box_y + 26.0 + i as f32 * 19.0,
@@ -654,7 +633,7 @@ impl App {
                     };
                     let tw = text.width(&label, 15.0);
                     text.draw(
-                        p.framebuffer(),
+                        p,
                         &label,
                         card.center().x - tw / 2.0,
                         card.top() + 196.0,
@@ -667,7 +646,7 @@ impl App {
         // Caption: name, meta, counter, prev/next hints
         let name = text.fit(&entry.name, 17.0, card.width() - 220.0);
         text.draw(
-            p.framebuffer(),
+            p,
             &name,
             card.left() + 24.0,
             card.bottom() - 38.0,
@@ -685,7 +664,7 @@ impl App {
             )
         };
         text.draw(
-            p.framebuffer(),
+            p,
             &meta,
             card.left() + 24.0,
             card.bottom() - 16.0,
@@ -695,7 +674,7 @@ impl App {
         let counter = format!("{} / {}", sel_vi + 1, tab.visible.len());
         let cw = text.width(&counter, 13.0);
         text.draw(
-            p.framebuffer(),
+            p,
             &counter,
             card.right() - 24.0 - cw,
             card.bottom() - 38.0,
@@ -703,7 +682,7 @@ impl App {
             t.text_muted,
         );
         text.draw(
-            p.framebuffer(),
+            p,
             "‹ ›  or ← →",
             card.right() - 24.0 - text.width("‹ ›  or ← →", 12.0),
             card.bottom() - 16.0,
@@ -791,7 +770,7 @@ impl App {
                     let label = format!(".{}", e.extension);
                     let tw = text.width(&label, 10.5);
                     text.draw(
-                        p.framebuffer(),
+                        p,
                         &label,
                         tile.center().x - tw / 2.0,
                         tile.top() + 66.0,
@@ -803,7 +782,7 @@ impl App {
             let name = text.fit(&e.name, 11.0, tile.width() - 8.0);
             let tw = text.width(&name, 11.0);
             text.draw(
-                p.framebuffer(),
+                p,
                 &name,
                 tile.center().x - tw / 2.0,
                 tile.bottom() - 8.0,
@@ -974,7 +953,7 @@ impl App {
             format!("Terminal — {}", self.terminal.grid.title)
         };
         text.draw(
-            p.framebuffer(),
+            p,
             &text.fit(&title, 12.5, 320.0),
             rect.left() + 14.0,
             rect.top() + 20.0,
@@ -982,7 +961,7 @@ impl App {
             t.text,
         );
         text.draw(
-            p.framebuffer(),
+            p,
             &text.fit(&self.terminal.status, 12.0, (w - 520.0).max(80.0)),
             rect.left() + 340.0,
             rect.top() + 20.0,
@@ -996,7 +975,7 @@ impl App {
             p.rounded_rect(r, 6.0, t.background);
             let tw = text.width(label, 12.0);
             text.draw(
-                p.framebuffer(),
+                p,
                 label,
                 r.center().x - tw / 2.0,
                 r.center().y + 4.0,
@@ -1031,16 +1010,9 @@ impl App {
                 if cell.ch != ' ' {
                     let mut buf = [0u8; 4];
                     let s = cell.ch.encode_utf8(&mut buf);
-                    text.draw_mono(p.framebuffer(), s, x, y + CELL_H - 4.0, FONT_SIZE, cell.fg);
+                    text.draw_mono(p, s, x, y + CELL_H - 4.0, FONT_SIZE, cell.fg);
                     if cell.bold {
-                        text.draw_mono(
-                            p.framebuffer(),
-                            s,
-                            x + 0.7,
-                            y + CELL_H - 4.0,
-                            FONT_SIZE,
-                            cell.fg,
-                        );
+                        text.draw_mono(p, s, x + 0.7, y + CELL_H - 4.0, FONT_SIZE, cell.fg);
                     }
                 }
             }
@@ -1058,7 +1030,7 @@ impl App {
                     if cell.ch != ' ' {
                         let mut buf = [0u8; 4];
                         text.draw_mono(
-                            p.framebuffer(),
+                            p,
                             cell.ch.encode_utf8(&mut buf),
                             x,
                             y + CELL_H - 4.0,
@@ -1101,7 +1073,7 @@ impl App {
                 t.surface_selected,
             );
             text.draw(
-                p.framebuffer(),
+                p,
                 &label,
                 rect.right() - tw - 26.0,
                 rect.top() + TERM_HEADER_H + 23.0,

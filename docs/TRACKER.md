@@ -12,10 +12,40 @@ Updated: 2026-12-13
 | 4 Explorer Core | Done (VM) | ops queue/undo/batch rename/duplicates/sync/tags/shelf/terminal/properties |
 | 5 Native Integration | Partial | XDND drag-out, INCR/primary clipboard, shell menus/default handler; IME + HiDPI pending; Windows runtime untested |
 | 6 Search/Preview/Archives/Network/Nearby | Mostly done | index+content search, archives as folders, SMB/WebDAV/FTP/HTTPS, encrypted nearby + QR/trust; OCR/SFTP/NFS pending |
-| 7 GPU/A11y/i18n/Plugins | Partial | Vulkan offscreen pipeline, AT-SPI runtime, 7-lang i18n+RTL, WASM plugins; no GPU presentation/UIA/Orca verification yet |
+| 7 GPU/A11y/i18n/Plugins | Partial | Vulkan quad compositing of the full UI (slice 2), AT-SPI runtime, 7-lang i18n+RTL, WASM plugins; real-GPU/Windows/Wayland-present + UIA/Orca verification pending |
 | 8 Release | In progress | packaging, signed updates, crash/session, fuzzing, perf pass; real-hardware validation + signing + license pending |
 
 ## Log
+- 2026-12-13: **Slice 2 — GPU quad compositing.** The app no longer
+  CPU-composites when GPU acceleration is on: draw code paints
+  through a dual-mode `Painter` (CPU rasterizer or scene recorder,
+  `crates/render/src/scene.rs`), and the Vulkan presenter draws the
+  recorded scene as quads — SDF rounded rects/borders/capsule
+  lines/circles/gradients/shadows (fragment shader gained
+  border-ring + shadow modes, assembly in
+  `crates/render/src/shaders/quad.frag.spvasm`), glyph-atlas quads
+  for all text (per-frame dedup packing), image-atlas quads for
+  thumbnails/previews and for filled polygons (folder/page icons:
+  each unique shape CPU-rasterized once into an atlas tile, 28
+  tiles for a 15-item list view, not per row). Clips are scissored
+  quad batches in painter's order; legacy clip semantics preserved
+  (shapes clipped, glyph/image blits not). CPU fallback replays
+  the identical scene pixel-exactly (unit-tested vs direct CPU
+  painting); atlas overflow (image wider than the 2048px atlas)
+  redraws that frame on CPU. Atlas uploads are content-hash
+  skipped when unchanged; identical scenes skip present. CPU
+  gradient painter unified to true SDF corners to match GPU.
+  Verified Xvfb/lavapipe: 986-quad list scene (181 SDF / 758
+  glyph / 47 image, 33 batches), first upload 262,144 B then 0 B
+  on hover frames (was 3.59 MB/frame full-frame upload), GPU vs
+  CPU screenshot max channel diff 2 / RMSE 0.066, scene recording
+  1.21 ms vs 4.41 ms CPU raster (present 8.24 ms on software
+  Vulkan vs 0.32 ms CPU damage present — lavapipe is slower
+  end-to-end; real-GPU numbers unmeasured). Gallery/menu/settings
+  surfaces screenshot-verified on the GPU path;
+  `docs/screenshot-slice2.png`, details in PERFORMANCE.md.
+  505 workspace tests green (was 500), `cargo fmt` clean,
+  windows-gnu check passes. Not committed/pushed per instructions.
 - 2026-12-13: **Slice 1 — speed test, grouped menus, hover animation.**
   (a) Built-in speed test (palette, background-menu Tools group,
   `CRABBY_SPEEDTEST=run` hook): synthetic 100,000-entry folder open

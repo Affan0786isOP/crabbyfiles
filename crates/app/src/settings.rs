@@ -1443,7 +1443,7 @@ impl App {
         let label = text.fit(label, size, rect.width() - 16.0);
         let tw = text.width(&label, size);
         text.draw(
-            p.framebuffer(),
+            p,
             &label,
             rect.left() + (rect.width() - tw) / 2.0,
             rect.center().y + size * 0.36,
@@ -1473,7 +1473,7 @@ impl App {
         let label = text.fit(label, t.font_size, LABEL_W);
         if note.is_empty() {
             text.draw(
-                p.framebuffer(),
+                p,
                 &label,
                 x,
                 card.center().y + t.font_size * 0.36,
@@ -1481,16 +1481,9 @@ impl App {
                 t.text,
             );
         } else {
+            text.draw(p, &label, x, card.center().y - 4.0, t.font_size, t.text);
             text.draw(
-                p.framebuffer(),
-                &label,
-                x,
-                card.center().y - 4.0,
-                t.font_size,
-                t.text,
-            );
-            text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(note, 11.5, LABEL_W),
                 x,
                 card.center().y + 16.0,
@@ -1513,7 +1506,7 @@ impl App {
         let t = &self.theme;
         for (i, (line, emphasised)) in lines.iter().enumerate() {
             text.draw(
-                p.framebuffer(),
+                p,
                 &text.fit(line, 12.5, card.width() - CARD_PAD * 2.0),
                 card.left() + CARD_PAD,
                 card.top() + first_baseline + i as f32 * pitch,
@@ -1558,7 +1551,7 @@ impl App {
         );
         p.border(r, 8.0, 1.0, t.border);
         text.draw(
-            p.framebuffer(),
+            p,
             &i18n::t("settings.title"),
             r.left() + 24.0,
             r.top() + 38.0,
@@ -1566,7 +1559,7 @@ impl App {
             t.text,
         );
         text.draw(
-            p.framebuffer(),
+            p,
             if portable_mode() {
                 "Portable mode"
             } else {
@@ -1598,7 +1591,7 @@ impl App {
                     );
                 }
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     &section_label(*i),
                     rect.left() + 16.0,
                     rect.center().y + t.font_size * 0.36,
@@ -1616,7 +1609,7 @@ impl App {
                 );
                 let tw = text.width("×", 16.0);
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     "×",
                     rect.center().x - tw / 2.0,
                     rect.center().y + 6.0,
@@ -1632,7 +1625,7 @@ impl App {
             t.border,
         );
         text.draw(
-            p.framebuffer(),
+            p,
             "Saves automatically",
             r.left() + 24.0,
             r.bottom() - 36.0,
@@ -1640,7 +1633,7 @@ impl App {
             t.text_muted,
         );
         text.draw(
-            p.framebuffer(),
+            p,
             "Esc closes",
             r.left() + 24.0,
             r.bottom() - 20.0,
@@ -1649,7 +1642,7 @@ impl App {
         );
         let (cx, cw) = content_geom(&r);
         text.draw(
-            p.framebuffer(),
+            p,
             &section_label(dlg.section),
             cx,
             r.top() + 42.0,
@@ -1709,7 +1702,7 @@ impl App {
                 let value = format!("{}", s.font_size);
                 let vw = text.width(&value, t.font_size + 1.0);
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     &value,
                     kx + 56.0 - vw / 2.0,
                     cy + (t.font_size + 1.0) * 0.36,
@@ -1717,7 +1710,7 @@ impl App {
                     t.text,
                 );
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     &text.fit("The quick brown fox", t.font_size, control_w(cw) - 128.0),
                     kx + 128.0,
                     cy + t.font_size * 0.36,
@@ -1747,7 +1740,7 @@ impl App {
                                 p.circle_border(center, 20.0, 2.0, t.accent);
                                 let tw = text.width("✓", 13.0);
                                 text.draw(
-                                    p.framebuffer(),
+                                    p,
                                     "✓",
                                     center.x - tw / 2.0,
                                     center.y + 5.0,
@@ -1762,7 +1755,7 @@ impl App {
                             }
                             let tw = text.width(name, 11.0);
                             text.draw(
-                                p.framebuffer(),
+                                p,
                                 name,
                                 rect.center().x - tw / 2.0,
                                 rect.top() + 56.0,
@@ -1803,7 +1796,7 @@ impl App {
                             p.border(*rect, 6.0, 1.0, t.border);
                             let size = (t.font_size - 1.0).min(13.5);
                             text.draw(
-                                p.framebuffer(),
+                                p,
                                 &text.fit(&label, size, rect.width() - 44.0),
                                 rect.left() + 12.0,
                                 rect.center().y + size * 0.36,
@@ -1812,7 +1805,7 @@ impl App {
                             );
                             let tw = text.width("›", 16.0);
                             text.draw(
-                                p.framebuffer(),
+                                p,
                                 "›",
                                 rect.right() - 12.0 - tw,
                                 rect.center().y + 6.0,
@@ -1922,7 +1915,7 @@ impl App {
                     Visibility::Hidden => "Not announced. Others can still send via address + PIN.",
                 };
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     &text.fit(note, 12.5, cw),
                     cx,
                     row_top(2, 3, &r) + 20.0,
@@ -1930,7 +1923,7 @@ impl App {
                     t.text_muted,
                 );
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     &format!(
                         "Your key fingerprint: {}",
                         self.nearby_net.identity.fingerprint()
@@ -1944,7 +1937,7 @@ impl App {
                 // grouped in one card with hairline row dividers.
                 let devices: Vec<_> = self.nearby_net.trust.lock().unwrap().devices().to_vec();
                 text.draw(
-                    p.framebuffer(),
+                    p,
                     &i18n::t("settings.trusted_devices"),
                     cx,
                     trusted_row_top(&r, 0) - 16.0,
@@ -1961,7 +1954,7 @@ impl App {
                 self.draw_card(p, trusted_card);
                 if devices.is_empty() {
                     text.draw(
-                        p.framebuffer(),
+                        p,
                         "None yet — accepting a transfer trusts that device's key.",
                         cx + CARD_PAD,
                         trusted_card.center().y + 5.0,
@@ -1983,7 +1976,7 @@ impl App {
                     let auto_w = text.width(auto_label, 12.0);
                     let label = format!("{}  ·  key {}", device.name, device.fingerprint());
                     text.draw(
-                        p.framebuffer(),
+                        p,
                         &text.fit(
                             &label,
                             13.0,
@@ -1995,7 +1988,7 @@ impl App {
                         t.text,
                     );
                     text.draw(
-                        p.framebuffer(),
+                        p,
                         auto_label,
                         toggle_x - 8.0 - auto_w,
                         y + TRUSTED_ROW_H / 2.0 + 4.0,
@@ -2005,7 +1998,7 @@ impl App {
                 }
                 if devices.len() > TRUSTED_SHOWN {
                     text.draw(
-                        p.framebuffer(),
+                        p,
                         &format!("… and {} more", devices.len() - TRUSTED_SHOWN),
                         cx,
                         trusted_card.bottom() + 20.0,
@@ -2291,7 +2284,7 @@ impl App {
             )
         };
         text.draw(
-            p.framebuffer(),
+            p,
             &text.fit(&title, 16.0, bw - 48.0),
             r.left() + 24.0,
             r.top() + 44.0,
@@ -2299,7 +2292,7 @@ impl App {
             t.text,
         );
         text.draw(
-            p.framebuffer(),
+            p,
             &i18n::t("dialog.trash_restore"),
             r.left() + 24.0,
             r.top() + 74.0,
@@ -2318,7 +2311,7 @@ impl App {
         let label = i18n::t("dialog.move_to_trash");
         let tw = text.width(&label, 13.0);
         text.draw(
-            p.framebuffer(),
+            p,
             &label,
             confirm.left() + (confirm.width() - tw) / 2.0,
             confirm.center().y + 5.0,

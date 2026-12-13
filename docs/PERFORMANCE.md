@@ -157,38 +157,76 @@ in-flight loads. The 100k-folder settle above no longer blocks the
 UI thread: first batch paints after ~1024 entries, sorting happens
 once on completion.
 
-## GPU presentation (2026-12-13)
+## GPU quad compositing (2026-12-13, slice 2)
 
-`render::gpu::GpuPresenter` is a persistent Vulkan presenter:
-instance/device/pipeline created once, surface + swapchain
-(`VK_KHR_xlib_surface` on X11, `VK_KHR_win32_surface` on Windows,
-`VK_KHR_wayland_surface` for callers with libwayland handles),
-MAILBOX present mode when offered else FIFO (vsync), swapchain
-recreated on resize/out-of-date, one frame in flight. Frames are
-one batched draw of quads — SDF rounded rects, glyph-atlas quads,
-RGBA image quads — with texture rebinding only on run switches.
-The app currently CPU-composites and presents via
-`present_framebuffer` (upload as B8G8R8A8 texture + full-screen
-image quad); `present_quads` is the API for draw code that emits
-quads directly. Control: Settings → System → GPU acceleration
-(Auto/On/Off, persisted `system.gpu`), overridden by
-`CRABBY_GPU=0|1|auto`. Any failure falls back to CPU presentation
-for the session with a status line. Native Wayland sessions use
-CPU presentation: the raw wire-protocol client has no libwayland
-`wl_display*`/`wl_surface*` to hand Vulkan (XWayland works).
+The app no longer CPU-composites when GPU acceleration is on. Draw
+code paints through a dual-mode `Painter`: CPU mode rasterizes into
+the framebuffer (the baseline), recording mode appends to a
+`render::Scene` display list that the Vulkan presenter draws as
+quads. What is a quad, exactly:
 
-Verified under Xvfb on Mesa lavapipe (software Vulkan): app logs
-"GPU presentation on llvmpipe", screenshots with GPU on/off are
-pixel-identical (RMSE 0), `docs/screenshot-gpu-present.png`.
-Frame times in that VM (shared CPU, other builds running, so draw
-times are inflated): present averaged 2.16 ms/frame GPU
-(full-frame upload + swapchain) vs 0.06 ms CPU for small
-hover-damage regions — CPU damage presents are cheaper for tiny
-updates on software Vulkan; the GPU path wins on full frames,
-vsync/no tearing, and real hardware where upload + quad draw is
-near-free while CPU compositing still dominates. Windows surface
-code type-checks and links into the mingw `.exe`; not yet run on
-Windows or a real GPU.
+- **SDF quads**: backgrounds, rows, tabs, buttons, fields, dialogs,
+  menus (rounded rects), borders/focus rings (SDF ring mode),
+  icon strokes and chevrons (capsule lines), circles, gradients,
+  and drop shadows (smoothstep SDF mode). The fragment shader
+  gained border/shadow modes; assembly source is kept in
+  `crates/render/src/shaders/quad.frag.spvasm`, assembled offline
+  into embedded SPIR-V (the build needs no shader compiler).
+- **Glyph-atlas quads**: all text. Unique glyph bitmaps are packed
+  (deduplicated) into an R8 atlas per frame.
+- **Image-atlas quads**: thumbnails/previews/gallery images
+  (GPU bilinear sampling) and filled polygons — folder/page icon
+  shapes have no SDF form, so each *unique* shape is CPU-rasterized
+  once into an atlas tile (28 tiles for the list view below, not
+  one per row) and drawn as a 1:1 image quad.
+- Clips ride along as scissored quad batches in painter's order.
+  Legacy semantics preserved: shape ops honor the painter clip,
+  glyph/image blits ignore it (as the CPU blits always have).
+- **CPU fallback is identical**: the same scene replays onto the
+  framebuffer (`Scene::render_cpu`, pixel-identical to direct CPU
+  painting, unit-tested) when Vulkan is unavailable, presentation
+  fails, or an atlas overflows (e.g. a preview image wider than
+  the 2048px image atlas redraws that frame on the CPU). The CPU
+  gradient painter was unified to true SDF coverage (it previously
+  approximated corners with row bands) so CPU/GPU corners match.
+- **Uploads**: only the two atlases, and only when their bytes
+  changed since the previous frame (content-hash skip in the
+  presenter). Identical scenes skip the present entirely. The old
+  full-frame upload path (`present_framebuffer`, 3.59 MB/frame at
+  1180x760) is no longer used by the app.
+
+Control: Settings → System → GPU acceleration (Auto/On/Off,
+persisted `system.gpu`), overridden by `CRABBY_GPU=0|1|auto`;
+`CRABBY_GPU_STATS=1` logs scene composition per presented frame.
+Native Wayland sessions still use CPU presentation (no libwayland
+handles for Vulkan; XWayland works). Windows/macOS GPU paths are
+type-checked only (windows-gnu check passes), not run.
+
+Verified under Xvfb on Mesa lavapipe (software Vulkan), 1180x760,
+15-item fixture folder, list view with preview pane:
+
+- Scene: 986 quads (181 SDF, 758 glyph, 47 image), 33 clip
+  batches, 156 unique glyphs, 28 polygon tiles. First-frame upload
+  262,144 B (32 KiB glyph atlas + 224 KiB image atlas — shelf
+  packing waste included); hover-fade frames after that upload
+  **0 B** (atlases unchanged, only quad colors move).
+- GPU vs CPU screenshot of the same frame: max channel diff 2,
+  RMSE 0.066, 0.43% of pixels differ at all (float GPU blending vs
+  integer CPU blending at AA edges). `docs/screenshot-slice2.png`
+  (entry context menu over the list, GPU path).
+- Interaction flood (60 Down + 60 wheel, `--delay 16`, release,
+  this shared-CPU VM): scene recording ("draw") averaged
+  **1.21 ms/frame vs 4.41 ms** CPU rasterization; present averaged
+  8.24 ms GPU vs 0.32 ms CPU damage-region present, and process
+  CPU over the flood was 1.31 s vs 0.64 s. That present cost is
+  lavapipe rasterizing ~1,000 SDF/glyph quads on the CPU plus
+  vsync — on real hardware the quad draw is near-free and the
+  3.6x cheaper draw is the win, but that is unmeasured here and
+  the numbers above are the honest VM ones: software Vulkan is
+  slower end-to-end than the CPU painter for this UI, exactly as
+  with the previous full-frame-upload presenter (2.16 ms present
+  for one quad). `CRABBY_PERF_LOG=1` now also reports
+  `quads_avg`/`upload_avg_kib`.
 
 ## Built-in speed test (2026-12-13)
 
