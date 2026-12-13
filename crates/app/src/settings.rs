@@ -437,6 +437,11 @@ pub(crate) struct AppSettings {
     pub shell_handlers: bool,
     /// GPU presentation (Settings → System): auto/on/off.
     pub gpu_mode: crate::gpu_present::GpuMode,
+    /// SMB security policy (Settings → System). Signing/encryption
+    /// are always used when the server enables/requires them; these
+    /// additionally refuse connections that cannot do them.
+    pub smb_require_signing: bool,
+    pub smb_require_encryption: bool,
     /// Migration wizard has been completed or skipped.
     pub wizard_done: bool,
     /// No settings file existed at load (true first run). Not persisted.
@@ -472,6 +477,8 @@ impl Default for AppSettings {
             shell_context_menus: false,
             shell_handlers: false,
             gpu_mode: crate::gpu_present::GpuMode::Auto,
+            smb_require_signing: false,
+            smb_require_encryption: false,
             wizard_done: false,
             first_run: false,
         }
@@ -579,6 +586,10 @@ impl AppSettings {
                 .get_string("system.gpu")
                 .and_then(crate::gpu_present::GpuMode::from_id)
                 .unwrap_or(d.gpu_mode),
+            smb_require_signing: cfg.get_bool("network.smb_require_signing").unwrap_or(false),
+            smb_require_encryption: cfg
+                .get_bool("network.smb_require_encryption")
+                .unwrap_or(false),
             wizard_done: cfg.get_bool("migration.wizard_done").unwrap_or(false),
             first_run: false,
         }
@@ -646,7 +657,22 @@ impl AppSettings {
             ConfigValue::Bool(self.shell_handlers),
         );
         cfg.set("system.gpu", s(self.gpu_mode.id()));
+        cfg.set(
+            "network.smb_require_signing",
+            ConfigValue::Bool(self.smb_require_signing),
+        );
+        cfg.set(
+            "network.smb_require_encryption",
+            ConfigValue::Bool(self.smb_require_encryption),
+        );
         cfg.set("migration.wizard_done", ConfigValue::Bool(self.wizard_done));
+    }
+
+    pub(crate) fn smb_options(&self) -> crabby_core::SmbOptions {
+        crabby_core::SmbOptions {
+            require_signing: self.smb_require_signing,
+            require_encryption: self.smb_require_encryption,
+        }
     }
 
     pub(crate) fn shell_options(&self) -> platform::shell::ShellOptions {
@@ -839,6 +865,8 @@ enum Act {
     ToggleShellMenus,
     ToggleShellHandlers,
     GpuMode(crate::gpu_present::GpuMode),
+    ToggleSmbSigning,
+    ToggleSmbEncryption,
     Close,
 }
 
@@ -1080,6 +1108,8 @@ fn layout(section: usize, w: f32, h: f32, trusted_count: usize) -> (Rect, Vec<(A
                     Act::GpuMode(crate::gpu_present::GpuMode::Off),
                 ],
             );
+            acts.push((Act::ToggleSmbSigning, toggle_rect(section, 4, &r)));
+            acts.push((Act::ToggleSmbEncryption, toggle_rect(section, 5, &r)));
         }
         _ => {
             // About: update controls above the info card.
@@ -1242,6 +1272,12 @@ impl App {
             }
             Act::GpuMode(mode) => {
                 self.settings.gpu_mode = mode;
+            }
+            Act::ToggleSmbSigning => {
+                self.settings.smb_require_signing = !self.settings.smb_require_signing;
+            }
+            Act::ToggleSmbEncryption => {
+                self.settings.smb_require_encryption = !self.settings.smb_require_encryption;
             }
             Act::ToggleUpdateCheck => {
                 self.settings.update_check_on_startup = !self.settings.update_check_on_startup;
@@ -1651,7 +1687,7 @@ impl App {
         );
         let s = &self.settings;
         // Setting cards behind the rows of this section.
-        let row_count = [7usize, 5, 3, 3, 4, 3][dlg.section.min(5)];
+        let row_count = [7usize, 5, 3, 3, 6, 3][dlg.section.min(5)];
         for i in 0..row_count {
             self.draw_card(p, card_rect(dlg.section, i, &r));
         }
@@ -2129,7 +2165,15 @@ impl App {
                     "GPU acceleration",
                     "Vulkan swapchain presentation",
                 );
-                let info = Rect::new(cx, row_top(4, 4, &r), cw, 104.0);
+                self.draw_row_label(p, text, card(4), "SMB signing", "Require for all shares");
+                self.draw_row_label(
+                    p,
+                    text,
+                    card(5),
+                    "SMB encryption",
+                    "Require SMB 3.x encryption",
+                );
+                let info = Rect::new(cx, row_top(4, 6, &r), cw, 88.0);
                 self.draw_card(p, info);
                 let explanation: Vec<String> = if cfg!(windows) {
                     vec![
@@ -2151,10 +2195,14 @@ impl App {
                         .into(),
                     false,
                 ));
-                self.draw_card_lines(p, text, info, &lines, 30.0, 22.0);
+                self.draw_card_lines(p, text, info, &lines, 24.0, 20.0);
                 for (act, rect) in &acts {
                     match act {
                         Act::ToggleShellDefault => self.draw_toggle(p, *rect, s.shell_default),
+                        Act::ToggleSmbSigning => self.draw_toggle(p, *rect, s.smb_require_signing),
+                        Act::ToggleSmbEncryption => {
+                            self.draw_toggle(p, *rect, s.smb_require_encryption)
+                        }
                         Act::ToggleShellMenus => self.draw_toggle(p, *rect, s.shell_context_menus),
                         Act::ToggleShellHandlers => self.draw_toggle(p, *rect, s.shell_handlers),
                         Act::GpuMode(mode) => {
@@ -2378,6 +2426,8 @@ mod tests {
             confirm_delete: true,
             single_click: true,
             reduce_motion: true,
+            smb_require_signing: true,
+            smb_require_encryption: true,
             device_name: "Roshan-PC".into(),
             visibility: Visibility::Hidden,
             receive_folder: "~/Downloads/Incoming".into(),
@@ -2397,6 +2447,10 @@ mod tests {
         assert!(back.show_hidden && back.confirm_delete && back.single_click);
         assert!(back.reduce_motion);
         assert!(text.contains("reduce_motion"));
+        assert!(back.smb_require_signing && back.smb_require_encryption);
+        assert!(text.contains("smb_require_signing"));
+        assert!(back.smb_options().require_signing);
+        assert!(back.smb_options().require_encryption);
         assert_eq!(back.device_name, "Roshan-PC");
         assert_eq!(back.visibility, Visibility::Hidden);
         assert_eq!(back.receive_folder, "~/Downloads/Incoming");

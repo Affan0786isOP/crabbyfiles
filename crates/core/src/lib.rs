@@ -33,7 +33,9 @@
 //! - [`net`]: HTTP/1.1 + HTTPS (own TLS 1.3) + WebDAV + FTP clients
 //! - [`library`]: tags/ratings/comments, collections, session, recents/
 //!   favorites, folder compare/sync, auto-organize rules
-//! - [`smb`]: SMB2 client basics + NTLMSSP/NTLMv2 (no signing/encryption)
+//! - [`smb`]: SMB2/3 client + NTLMSSP/NTLMv2, message signing
+//!   (HMAC-SHA256 / AES-CMAC / AES-GMAC, 3.1.1 preauth integrity)
+//!   and SMB 3.x encryption (AES-128-CCM/GCM transform header)
 //! - [`update`]: signed release manifest (Ed25519), verified download,
 //!   staged replace-on-restart; no server/key configured yet
 
@@ -145,7 +147,8 @@ pub use sftp::{
     HostKeyInfo, KnownHost, SftpAttrs, SftpAuth, SftpClient, SftpEntry, SftpError, SftpOptions,
 };
 pub use smb::{
-    DirEntry as SmbDirEntry, NtlmCredentials, ServerInfo as SmbServerInfo, SmbClient, SmbError,
+    Cipher as SmbCipher, DirEntry as SmbDirEntry, NtlmCredentials, ServerInfo as SmbServerInfo,
+    SigningAlgorithm as SmbSigningAlgorithm, SmbClient, SmbError, SmbOptions,
 };
 pub use update::{
     apply_staged_update, build_signed_manifest, check_for_update, cleanup_old_exe,

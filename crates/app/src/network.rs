@@ -11,9 +11,11 @@
 //!
 //! Honest limits: operations run synchronously on the UI thread (a slow
 //! server will pause the window; core timeouts bound this), HTTP(S)
-//! listings are read-only autoindex parsing, SMB has no signing/
-//! encryption (core limit — servers requiring signing will reject us),
-//! and uploads/downloads are whole-file in memory.
+//! listings are read-only autoindex parsing, and uploads/downloads
+//! are whole-file in memory. SMB signing (incl. 3.1.1 preauth
+//! integrity) and SMB 3.x encryption are implemented in core and
+//! used whenever the server enables/requires them; Settings →
+//! System can additionally require them for every share.
 
 use crate::*;
 use crabby_core::net::{percent_decode, percent_encode, DavClient, DavEntry, FtpClient, FtpEntry};
@@ -23,7 +25,7 @@ use crabby_core::sftp::{
     SftpOptions,
 };
 use crabby_core::smb::{self, CreateRequest, DirEntry as SmbDirEntry};
-use crabby_core::{HttpClient, NtlmCredentials, SmbClient, Url};
+use crabby_core::{HttpClient, NtlmCredentials, SmbClient, SmbOptions, Url};
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -837,7 +839,37 @@ fn load_ed25519_auth() -> Result<SftpAuth, ConnectError> {
 
 /// Connect (blocking) and list the root. `password` is used in memory
 /// only and never persisted.
-fn connect(conn: &SavedConnection, password: &str) -> Result<RemoteSession, ConnectError> {
+/// One-line SMB security summary for the status bar, e.g.
+/// "SMB 3.1.1 · signed (AES-128-CMAC) · encrypted (AES-128-GCM)".
+fn smb_security_summary(
+    dialect: u16,
+    signing_active: bool,
+    signing_algorithm: Option<crabby_core::SmbSigningAlgorithm>,
+    encryption_active: bool,
+    cipher: Option<crabby_core::SmbCipher>,
+) -> String {
+    let mut parts = vec![format!("SMB {}", smb::dialect::name(dialect))];
+    if encryption_active {
+        parts.push(format!(
+            "encrypted ({})",
+            cipher.map(|c| c.name()).unwrap_or("SMB 3.x")
+        ));
+    } else if signing_active {
+        parts.push(format!(
+            "signed ({})",
+            signing_algorithm.map(|a| a.name()).unwrap_or("signing")
+        ));
+    } else {
+        parts.push("unsigned".to_string());
+    }
+    parts.join(" · ")
+}
+
+fn connect(
+    conn: &SavedConnection,
+    password: &str,
+    smb_options: SmbOptions,
+) -> Result<RemoteSession, ConnectError> {
     let url = normalize_url(conn.protocol, &conn.url);
     let parsed = Url::parse(&url).map_err(|e| format!("Bad URL: {e}"))?;
     let username = if conn.username.is_empty() {
@@ -907,7 +939,7 @@ fn connect(conn: &SavedConnection, password: &str) -> Result<RemoteSession, Conn
             } else {
                 445
             };
-            let mut smb = SmbClient::connect(&parsed.host, port)
+            let mut smb = SmbClient::connect_with_options(&parsed.host, port, smb_options)
                 .map_err(|e| format!("SMB connect failed: {e}"))?;
             smb.negotiate()
                 .map_err(|e| format!("SMB negotiate failed: {e}"))?;
@@ -996,6 +1028,16 @@ fn connect(conn: &SavedConnection, password: &str) -> Result<RemoteSession, Conn
             (Client::Sftp(Box::new(client)), root_prefix)
         }
     };
+    let security = match &client {
+        Client::Smb(smb) => smb_security_summary(
+            smb.server.as_ref().map(|s| s.dialect).unwrap_or(0),
+            smb.signing_active(),
+            smb.signing_algorithm(),
+            smb.encryption_active(),
+            smb.cipher(),
+        ),
+        _ => String::new(),
+    };
     let (display_url, _) = strip_url_credentials(&url);
     let mut session = RemoteSession {
         name: conn.name.clone(),
@@ -1010,7 +1052,11 @@ fn connect(conn: &SavedConnection, password: &str) -> Result<RemoteSession, Conn
         root_prefix,
     };
     let entries = session.list("")?;
-    session.status = format!("{} items", entries.len());
+    session.status = if security.is_empty() {
+        format!("{} items", entries.len())
+    } else {
+        format!("{} items · {security}", entries.len())
+    };
     session.entries = entries;
     Ok(session)
 }
@@ -1122,7 +1168,7 @@ impl App {
             url: clean_url,
             username,
         };
-        match connect(&conn, &password) {
+        match connect(&conn, &password, self.settings.smb_options()) {
             Ok(session) => self.network_connected(conn, password, save, session),
             Err(ConnectError::HostKeyUnknown {
                 info,
@@ -1184,7 +1230,11 @@ impl App {
             }
             return;
         }
-        match connect(&pending.conn, &pending.password) {
+        match connect(
+            &pending.conn,
+            &pending.password,
+            self.settings.smb_options(),
+        ) {
             Ok(session) => {
                 self.network_connected(pending.conn, pending.password, pending.save, session)
             }
@@ -1212,7 +1262,7 @@ impl App {
             return;
         };
         if let Some(password) = self.network.session_passwords.get(&conn.key()).cloned() {
-            match connect(&conn, &password) {
+            match connect(&conn, &password, self.settings.smb_options()) {
                 Ok(session) => {
                     self.tab().status = format!("Connected to {}", session.url);
                     self.archive.session = None;
@@ -1266,7 +1316,7 @@ impl App {
         // Debug hook only: password from the environment so SFTP
         // screenshots/tests can connect without typing. Never saved.
         let password = std::env::var("CRABBY_NETWORK_PASSWORD").unwrap_or_default();
-        match connect(&conn, &password) {
+        match connect(&conn, &password, self.settings.smb_options()) {
             Ok(session) => {
                 self.tab().status = format!("Connected to {}", session.url);
                 self.archive.session = None;
@@ -2375,6 +2425,35 @@ mod tests {
         let mapped = smb_to_remote(&smb);
         assert!(mapped[0].is_dir);
         assert_eq!(mapped[0].modified_unix, 1577836800);
+    }
+
+    #[test]
+    fn smb_security_summary_text() {
+        use crabby_core::{SmbCipher, SmbSigningAlgorithm};
+        assert_eq!(
+            smb_security_summary(
+                smb::dialect::SMB_3_1_1,
+                true,
+                Some(SmbSigningAlgorithm::AesCmac),
+                true,
+                Some(SmbCipher::Aes128Gcm),
+            ),
+            "SMB 3.1.1 · encrypted (AES-128-GCM)"
+        );
+        assert_eq!(
+            smb_security_summary(
+                smb::dialect::SMB_3_0_2,
+                true,
+                Some(SmbSigningAlgorithm::AesCmac),
+                false,
+                Some(SmbCipher::Aes128Ccm),
+            ),
+            "SMB 3.0.2 · signed (AES-128-CMAC)"
+        );
+        assert_eq!(
+            smb_security_summary(smb::dialect::SMB_2_1, false, None, false, None),
+            "SMB 2.1 · unsigned"
+        );
     }
 
     #[test]

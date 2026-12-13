@@ -68,13 +68,15 @@ Last audited: 2026-12-13 (overnight QA; 478 tests green, ~100.4k lines Rust).
       Quick Look previews + metadata (EXIF/ID3/FLAC/PDF/text/hex)
 - [x] archives as folders: ZIP/TAR/gzip/xz/bzip2/zstd/7z (incl. LZMA),
       RAR5 stored entries; compress/extract in app
-- [x] network: SMB2/NTLMv2, WebDAV, FTP, SFTP (own SSH transport), HTTP(S) browsing in app;
+- [x] network: SMB2/3 + NTLMv2 (signing incl. 3.1.1 preauth integrity,
+      SMB3 AES-128-CCM/GCM encryption), WebDAV, FTP, SFTP (own SSH
+      transport), HTTP(S) browsing in app;
       TLS 1.3 all suites/groups + HRR, chain verification, HTTPS
 - [x] nearby sharing: mDNS discovery, Noise XXpsk0 encrypted transfer,
       trusted devices (TOFU), QR pairing, progress/pause/resume;
       Android companion skeleton (source only, uncompiled)
 - [ ] OCR/semantic search; NFS; RAR compressed entries (unpublished
-      algorithm); SMB signing/encryption + Kerberos
+      algorithm); SMB Kerberos + AES-256 ciphers
 - Accept: feature catalogue parity checks pass — **mostly met;
   exceptions listed above**
 

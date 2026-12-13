@@ -147,7 +147,12 @@ operating system.
   local files, Esc disconnects. HTTP listings are read-only. Saved
   connections appear in the sidebar; **passwords are kept in memory for
   the session only and never written to disk**, so reconnecting after a
-  restart asks again.
+  restart asks again. SMB connections are signed whenever the server
+  enables signing (including servers that require it) and encrypted
+  when the session or share requires SMB 3.x encryption; the status
+  line shows the dialect and signed/encrypted state. Settings →
+  System can require SMB signing and/or encryption for every share,
+  refusing connections that cannot do them.
 - **Nearby sharing** — right-click → *Share Nearby…*: pick a nearby device,
   confirm the matching PIN on both ends, and transfer files over your
   local network at full speed, end-to-end encrypted. Works Windows↔Linux.

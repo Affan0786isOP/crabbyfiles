@@ -16,6 +16,54 @@ Updated: 2026-12-13
 | 8 Release | In progress | packaging, signed updates, crash/session, fuzzing, perf pass; real-hardware validation + signing + license pending |
 
 ## Log
+- 2026-12-13: **Slice 4 — SMB signing + SMB 3.x encryption.**
+  Foundation gained AES-CMAC (RFC 4493) and AES-CCM (RFC 3610) in
+  `crates/foundation/src/aes.rs` (vectors cross-checked with
+  OpenSSL EVP/CLI). Core SMB (`crates/core/src/smb.rs`) now signs
+  and verifies every post-auth message when the server enables or
+  requires signing (or `SmbOptions::require_signing` is set, which
+  fails the connection if the server does not enable it):
+  HMAC-SHA256 on 2.0.2/2.1 (session key directly), AES-128-CMAC
+  on 3.0/3.0.2 and by default 3.1.1, negotiated AES-GMAC /
+  HMAC-SHA256 on 3.1.1 (signing-context IDs corrected:
+  HMAC=0x0000, CMAC=0x0001, GMAC=0x0002). Keys come from the
+  SP 800-108 counter-mode KDF over the NTLM exported session key
+  (3.0.x fixed labels/contexts incl. `ServerIn `/`ServerOut`;
+  3.1.1 labels with the SHA-512 preauth-integrity hash — chained
+  over negotiate + session-setup legs except the final response —
+  as context). Microsoft's published 3.1.1 preauth test vectors
+  verify the hash chain and signing-key derivation exactly. The
+  final session-setup response must be signed (non-guest) and the
+  3.1.1 tree connect is signed/encrypted, proving the preauth
+  hash matched; guest/null sessions proceed unsigned only when
+  signing is neither server- nor client-required. Encryption:
+  AES-128-CCM (3.0/3.0.2, 3.1.1 option) and AES-128-GCM (3.1.1)
+  transform header (AAD = header bytes 20..52), per-direction KDF
+  keys, applied on session flag, share flag, or
+  `require_encryption`; plaintext responses where encryption is
+  in force and any signature/AEAD tampering are integrity errors.
+  NTLMSSP MIC is now computed/sent (MsvAvFlags bit + HMAC-MD5 over
+  negotiate‖challenge‖authenticate), and SMB randomness uses the
+  OS RNG on all platforms (BCryptGenRandom on Windows; previously
+  a weak time-seeded fallback off Linux). App: Settings → System
+  "SMB signing" / "SMB encryption" require toggles (persisted
+  `network.smb_require_signing` / `network.smb_require_encryption`,
+  screenshot `docs/screenshot-slice4.png`), status line shows
+  dialect + signed/encrypted state. Verified against a
+  signing/encryption-aware mock server (preauth chain, MIC and
+  client-signature verification, request decryption server-side):
+  3.0.2 CMAC, 3.1.1 signing-required, HMAC/GMAC/no-context
+  algorithm selection, session GCM + share CCM + client-required
+  encryption E2E, five tamper-rejection cases, guest/require
+  policy. 532 workspace tests green (was 519; +2 foundation,
+  +10 core SMB, +1 app), `cargo fmt` clean, windows-gnu
+  all-targets check passes; clippy component not installed.
+  Limits: no real Samba/Windows server in the VM (no smbd/
+  smbclient installed), so interop is mock + published vectors
+  only; no AES-256 ciphers (NTLM session key is 128-bit), no
+  Kerberos, multichannel/binding/reauth, compression, or
+  FSCTL_VALIDATE_NEGOTIATE_INFO downgrade check for ≤3.0.2.
+  Not committed/pushed per instructions.
 - 2026-12-13: **Slice 3 — SFTP client with own SSH transport.**
   `crates/core/src/sftp.rs` (~3,100 lines incl. tests): SSH-2 binary
   packet protocol, `curve25519-sha256` kex (existing X25519),

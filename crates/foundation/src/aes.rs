@@ -1,9 +1,11 @@
-//! AES (FIPS 197) block encryption and AES-GCM AEAD (NIST SP 800-38D),
-//! implemented from the specifications, std only.
+//! AES (FIPS 197) block encryption, AES-GCM AEAD (NIST SP 800-38D),
+//! AES-CMAC (RFC 4493), and AES-CCM AEAD (RFC 3610), implemented from
+//! the specifications, std only.
 //!
-//! Only the forward cipher is implemented: GCM is a counter-mode
-//! construction, so decryption also only needs block encryption.
-//! Key sizes 128, 192, and 256 bits are supported; TLS uses 128/256.
+//! Only the forward cipher is implemented: GCM/CCM are counter-mode
+//! constructions and CMAC is a CBC-MAC, so decryption also only needs
+//! block encryption. Key sizes 128, 192, and 256 bits are supported;
+//! TLS uses 128/256, SMB 3.x signing/encryption uses 128 (CMAC/CCM/GCM).
 //!
 //! Honest limits: this is a straightforward table-free implementation
 //! (the S-box is computed from GF(2^8) arithmetic, GHASH multiplication
@@ -291,6 +293,182 @@ pub fn aes_gcm_decrypt(
     Some(gctr(&aes, nonce, ciphertext))
 }
 
+// ------------------------------------------------------------------ CMAC
+
+/// Double a 128-bit block in GF(2^128) with the CMAC polynomial
+/// x^128 + x^7 + x^2 + x + 1 (RFC 4493 §2.3, `dbl`).
+fn cmac_dbl(block: &[u8; 16]) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    let mut carry = 0u8;
+    for i in (0..16).rev() {
+        out[i] = (block[i] << 1) | carry;
+        carry = block[i] >> 7;
+    }
+    if carry != 0 {
+        out[15] ^= 0x87; // Rb
+    }
+    out
+}
+
+/// AES-CMAC (RFC 4493): 16-byte tag over `msg`. This is the SMB 3.0 /
+/// 3.0.2 (and default 3.1.1) message-signing MAC. `None` if the key
+/// length is not 16/24/32.
+pub fn aes_cmac(key: &[u8], msg: &[u8]) -> Option<[u8; 16]> {
+    let aes = Aes::new(key)?;
+    // Subkeys K1, K2 from L = AES_K(0^128).
+    let l = aes.encrypt_block(&[0u8; 16]);
+    let k1 = cmac_dbl(&l);
+    let k2 = cmac_dbl(&k1);
+    // Last block: complete blocks use K1; a partial (or empty) final
+    // block is 10*-padded and uses K2.
+    let (body, last) = if !msg.is_empty() && msg.len() % 16 == 0 {
+        let (body, last) = msg.split_at(msg.len() - 16);
+        let mut block = [0u8; 16];
+        block.copy_from_slice(last);
+        for i in 0..16 {
+            block[i] ^= k1[i];
+        }
+        (body, block)
+    } else {
+        let split = msg.len() / 16 * 16;
+        let (body, rest) = msg.split_at(split);
+        let mut block = [0u8; 16];
+        block[..rest.len()].copy_from_slice(rest);
+        block[rest.len()] = 0x80;
+        for i in 0..16 {
+            block[i] ^= k2[i];
+        }
+        (body, block)
+    };
+    let mut x = [0u8; 16];
+    for chunk in body.chunks_exact(16) {
+        for i in 0..16 {
+            x[i] ^= chunk[i];
+        }
+        x = aes.encrypt_block(&x);
+    }
+    for i in 0..16 {
+        x[i] ^= last[i];
+    }
+    Some(aes.encrypt_block(&x))
+}
+
+// ------------------------------------------------------------------- CCM
+
+/// AES-CCM (RFC 3610) with an explicit tag length (even, 4..=16).
+/// Returns ciphertext || tag. Nonce must be 7..=13 bytes; SMB 3.x
+/// uses an 11-byte nonce and a 16-byte tag.
+fn aes_ccm_encrypt_tag(
+    key: &[u8],
+    nonce: &[u8],
+    plaintext: &[u8],
+    aad: &[u8],
+    tag_len: usize,
+) -> Option<Vec<u8>> {
+    let aes = Aes::new(key)?;
+    if !(7..=13).contains(&nonce.len()) || !(4..=16).contains(&tag_len) || tag_len % 2 != 0 {
+        return None;
+    }
+    let q = 15 - nonce.len(); // length-field size in bytes
+    if q < 8 && plaintext.len() as u64 >= 1u64 << (8 * q) {
+        return None;
+    }
+    let tag = ccm_cbc_mac(&aes, nonce, plaintext, aad, tag_len);
+    let mut out = ccm_ctr(&aes, nonce, plaintext);
+    // Tag is masked with S_0 = AES_K(counter block 0).
+    let s0 = aes.encrypt_block(&ccm_counter_block(nonce, 0));
+    out.extend(tag.iter().zip(s0.iter()).map(|(a, b)| a ^ b));
+    Some(out)
+}
+
+fn ccm_counter_block(nonce: &[u8], counter: u64) -> [u8; 16] {
+    let q = 15 - nonce.len();
+    let mut block = [0u8; 16];
+    block[0] = (q - 1) as u8; // flags: reserved 0, L' = q-1
+    block[1..1 + nonce.len()].copy_from_slice(nonce);
+    block[16 - q..].copy_from_slice(&counter.to_be_bytes()[8 - q..]);
+    block
+}
+
+fn ccm_ctr(aes: &Aes, nonce: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len());
+    for (i, chunk) in data.chunks(16).enumerate() {
+        let keystream = aes.encrypt_block(&ccm_counter_block(nonce, i as u64 + 1));
+        out.extend(chunk.iter().zip(keystream.iter()).map(|(a, b)| a ^ b));
+    }
+    out
+}
+
+/// CBC-MAC half of CCM: B_0 (flags/nonce/length), then the encoded
+/// AAD, then the plaintext, each zero-padded to a block boundary.
+fn ccm_cbc_mac(aes: &Aes, nonce: &[u8], plaintext: &[u8], aad: &[u8], tag_len: usize) -> Vec<u8> {
+    let q = 15 - nonce.len();
+    let mut b0 = [0u8; 16];
+    b0[0] =
+        (if aad.is_empty() { 0 } else { 0x40 }) | (((tag_len - 2) / 2) as u8) << 3 | (q - 1) as u8;
+    b0[1..1 + nonce.len()].copy_from_slice(nonce);
+    b0[16 - q..].copy_from_slice(&(plaintext.len() as u64).to_be_bytes()[8 - q..]);
+    let mut x = aes.encrypt_block(&b0);
+    let mut absorb = |data: &[u8]| {
+        for chunk in data.chunks(16) {
+            for (i, byte) in chunk.iter().enumerate() {
+                x[i] ^= byte;
+            }
+            x = aes.encrypt_block(&x);
+        }
+    };
+    if !aad.is_empty() {
+        // AAD length encoding (RFC 3610 §2.2).
+        let mut encoded = Vec::with_capacity(aad.len() + 10);
+        if aad.len() < 0xff00 {
+            encoded.extend_from_slice(&(aad.len() as u16).to_be_bytes());
+        } else if aad.len() <= u32::MAX as usize {
+            encoded.extend_from_slice(&[0xff, 0xfe]);
+            encoded.extend_from_slice(&(aad.len() as u32).to_be_bytes());
+        } else {
+            encoded.extend_from_slice(&[0xff, 0xff]);
+            encoded.extend_from_slice(&(aad.len() as u64).to_be_bytes());
+        }
+        encoded.extend_from_slice(aad);
+        absorb(&encoded);
+    }
+    absorb(plaintext);
+    x[..tag_len].to_vec()
+}
+
+/// AES-CCM seal with a 16-byte tag: ciphertext || tag. SMB 3.0/3.0.2
+/// encryption (and a 3.1.1 cipher option) uses this with an 11-byte
+/// nonce. `None` on bad key/nonce lengths.
+pub fn aes_ccm_encrypt(key: &[u8], nonce: &[u8], plaintext: &[u8], aad: &[u8]) -> Option<Vec<u8>> {
+    aes_ccm_encrypt_tag(key, nonce, plaintext, aad, 16)
+}
+
+/// AES-CCM open of ciphertext || 16-byte tag. `None` on
+/// authentication failure or bad key/nonce lengths.
+pub fn aes_ccm_decrypt(
+    key: &[u8],
+    nonce: &[u8],
+    ciphertext_and_tag: &[u8],
+    aad: &[u8],
+) -> Option<Vec<u8>> {
+    let aes = Aes::new(key)?;
+    if !(7..=13).contains(&nonce.len()) || ciphertext_and_tag.len() < 16 {
+        return None;
+    }
+    let (ciphertext, masked_tag) = ciphertext_and_tag.split_at(ciphertext_and_tag.len() - 16);
+    let plaintext = ccm_ctr(&aes, nonce, ciphertext);
+    let expected = ccm_cbc_mac(&aes, nonce, &plaintext, aad, 16);
+    let s0 = aes.encrypt_block(&ccm_counter_block(nonce, 0));
+    let mut diff = 0u8;
+    for i in 0..16 {
+        diff |= (expected[i] ^ s0[i]) ^ masked_tag[i];
+    }
+    if diff != 0 {
+        return None;
+    }
+    Some(plaintext)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -398,5 +576,88 @@ mod tests {
         assert!(aes_gcm_encrypt(&[0u8; 15], &[0u8; 12], b"x", b"").is_none());
         assert!(aes_gcm_encrypt(&[0u8; 16], &[0u8; 11], b"x", b"").is_none());
         assert!(aes_gcm_decrypt(&[0u8; 16], &[0u8; 12], &[0u8; 15], b"").is_none());
+    }
+
+    #[test]
+    fn rfc4493_cmac_vectors() {
+        // RFC 4493 §4 examples (AES-128), cross-checked with OpenSSL.
+        let key = unhex("2b7e151628aed2a6abf7158809cf4f3c");
+        let cases: &[(&str, &str)] = &[
+            ("", "bb1d6929e95937287fa37d129b756746"),
+            (
+                "6bc1bee22e409f96e93d7e117393172a",
+                "070a16b46b4d4144f79bdd9dd04a287c",
+            ),
+            (
+                "6bc1bee22e409f96e93d7e117393172a\
+                 ae2d8a571e03ac9c9eb76fac45af8e51\
+                 30c81c46a35ce411",
+                "dfa66747de9ae63030ca32611497c827",
+            ),
+            (
+                "6bc1bee22e409f96e93d7e117393172a\
+                 ae2d8a571e03ac9c9eb76fac45af8e51\
+                 30c81c46a35ce411e5fbc1191a0a52ef\
+                 f69f2445df4f9b17ad2b417be66c3710",
+                "51f0bebf7e3b9d92fc49741779363cfe",
+            ),
+        ];
+        for (msg, expected) in cases {
+            assert_eq!(
+                aes_cmac(&key, &unhex(msg)).unwrap().to_vec(),
+                unhex(expected),
+                "msg len {}",
+                msg.len() / 2
+            );
+        }
+        assert!(aes_cmac(&[0u8; 15], b"x").is_none());
+    }
+
+    #[test]
+    fn ccm_vectors() {
+        // RFC 3610 §8 example 1 (7-byte nonce, 4-byte tag), verified
+        // against OpenSSL EVP.
+        let sealed = aes_ccm_encrypt_tag(
+            &unhex("404142434445464748494a4b4c4d4e4f"),
+            &unhex("10111213141516"),
+            &unhex("20212223"),
+            &unhex("0001020304050607"),
+            4,
+        )
+        .unwrap();
+        assert_eq!(sealed, unhex("7162015b4dac255d"));
+        // SMB-shaped parameters (11-byte nonce, 16-byte tag, 20-byte
+        // AAD like a transform header tail); expected bytes produced
+        // by OpenSSL EVP_aes_128_ccm, not by this implementation.
+        let key: Vec<u8> = (0..16).collect();
+        let nonce = unhex("101112131415161718191a");
+        let aad: Vec<u8> = (0..20).collect();
+        let pt = b"hello smb3 encryption world!!";
+        let sealed = aes_ccm_encrypt(&key, &nonce, pt, &aad).unwrap();
+        assert_eq!(
+            sealed,
+            unhex(
+                "240a11b7af9d22c6ec3fc9064c00ecd7511cb13621fd0d80982ce222bc\
+                 1c27e19be8558ec87b98a3498f4eea36"
+            )
+        );
+        assert_eq!(aes_ccm_decrypt(&key, &nonce, &sealed, &aad).unwrap(), pt);
+        // Tampered ciphertext, tag, and AAD all fail; empty plaintext
+        // and empty AAD round-trip.
+        let mut bad = sealed.clone();
+        bad[0] ^= 1;
+        assert!(aes_ccm_decrypt(&key, &nonce, &bad, &aad).is_none());
+        let mut bad = sealed.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(aes_ccm_decrypt(&key, &nonce, &bad, &aad).is_none());
+        assert!(aes_ccm_decrypt(&key, &nonce, &sealed, b"wrong aad").is_none());
+        let sealed = aes_ccm_encrypt(&key, &nonce, b"", b"").unwrap();
+        assert_eq!(sealed.len(), 16);
+        assert_eq!(aes_ccm_decrypt(&key, &nonce, &sealed, b"").unwrap(), b"");
+        // Bad lengths.
+        assert!(aes_ccm_encrypt(&[0u8; 15], &nonce, b"x", b"").is_none());
+        assert!(aes_ccm_encrypt(&key, &[0u8; 6], b"x", b"").is_none());
+        assert!(aes_ccm_encrypt(&key, &[0u8; 14], b"x", b"").is_none());
+        assert!(aes_ccm_decrypt(&key, &nonce, &[0u8; 15], b"").is_none());
     }
 }

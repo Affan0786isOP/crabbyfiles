@@ -27,6 +27,14 @@ version (currently 0.1.0, pre-release).
   and baseline numbers in `docs/PERFORMANCE.md`.
 
 ### Added
+- **SMB signing and encryption** — SMB shares now sign messages
+  (AES-128-CMAC on SMB 3.x, HMAC-SHA256 on SMB 2.x, negotiated
+  AES-GMAC on 3.1.1, with 3.1.1 preauth-integrity key derivation)
+  whenever the server enables or requires signing, and use SMB 3.x
+  encryption (AES-128-GCM/CCM) when the session or share requires
+  it. Settings → System can require signing and/or encryption for
+  every share. Tampered or unexpectedly unsigned/unencrypted
+  responses are rejected.
 - **SFTP locations** — browse `sftp://user@server/path` over our own
   SSH-2 transport (curve25519-sha256, aes128-gcm@openssh.com,
   ed25519/ecdsa/rsa-sha2 host keys), with password,
