@@ -25,11 +25,13 @@ use unify_text::{AlphaBitmap, Font};
 mod a11y;
 mod features;
 mod nearby_net;
+mod settings;
 mod terminal;
 mod views;
 use a11y::FocusTarget;
-use features::{load_settings, BatchDlg, GlobalSearch, IndexMsg, NearbyDlg, Palette, PreviewData};
+use features::{BatchDlg, GlobalSearch, IndexMsg, NearbyDlg, Palette, PreviewData};
 use nearby_net::NearbyNet;
+use settings::{AppSettings, SettingsDlg};
 use terminal::TerminalPane;
 use views::Column;
 
@@ -38,9 +40,7 @@ const TOOLBAR_H: f32 = 58.0;
 const HEADER_H: f32 = 38.0;
 const STATUS_H: f32 = 34.0;
 const SIDEBAR_W: f32 = 232.0;
-const ROW_H: f32 = 36.0;
 const CELL_W: f32 = 118.0;
-const CELL_H: f32 = 108.0;
 const CLIP_MARKER: &str = "unify-explorer-clipboard-v1";
 
 fn load_font() -> Option<Font> {
@@ -337,6 +337,9 @@ struct App {
     dup_view: Option<Vec<unify_core::DuplicateGroup>>,
     treemap: Option<Vec<(String, u64, PathBuf, bool)>>,
     overlay_scroll: f32,
+    settings: AppSettings,
+    settings_dlg: Option<SettingsDlg>,
+    confirm_delete: Option<Vec<PathBuf>>,
 }
 
 impl App {
@@ -349,13 +352,9 @@ impl App {
         let id = tabs.open("Home");
         let mut states = HashMap::new();
         states.insert(id, TabState::new(start));
-        let settings = load_settings();
+        let settings = AppSettings::load();
         let mut app = Self {
-            theme: if settings.dark {
-                Theme::dark()
-            } else {
-                Theme::light()
-            },
+            theme: settings.theme(),
             places: places(),
             tabs,
             states,
@@ -364,7 +363,7 @@ impl App {
             search: TextField::new(ui::WidgetId(2), "Search this folder"),
             rename: None,
             menu: None,
-            show_hidden: false,
+            show_hidden: settings.show_hidden,
             view: settings.view,
             columns: Vec::new(),
             film_thumbs: RefCell::new(HashMap::new()),
@@ -385,7 +384,7 @@ impl App {
             batch: None,
             nearby: None,
             nearby_rx: None,
-            nearby_net: NearbyNet::new(),
+            nearby_net: NearbyNet::new(&settings.device_name, settings.visibility.announces()),
             kb_focus: None,
             index: None,
             index_status: String::new(),
@@ -394,10 +393,13 @@ impl App {
             dup_view: None,
             treemap: None,
             overlay_scroll: 0.0,
+            settings,
+            settings_dlg: None,
+            confirm_delete: None,
         };
         app.reload();
         app.start_indexing();
-        if settings.dual {
+        if app.settings.dual {
             app.toggle_dual();
         }
         app.sync_address();
@@ -423,6 +425,12 @@ impl App {
         &self.states[&id]
     }
 
+    pub(crate) fn row_h(&self) -> f32 {
+        self.theme.row_height
+    }
+    pub(crate) fn cell_h(&self) -> f32 {
+        self.settings.density.metrics().1
+    }
     fn sync_address(&mut self) {
         let p = self.tab_ref().current.display().to_string();
         self.address.set_text(p);
@@ -615,10 +623,24 @@ impl App {
     }
 
     fn trash_selected(&mut self) {
-        let entries = self.selected_entries();
+        let paths: Vec<PathBuf> = self
+            .selected_entries()
+            .iter()
+            .map(|e| e.path.clone())
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        if self.settings.confirm_delete {
+            self.confirm_delete = Some(paths);
+            return;
+        }
+        self.do_trash(&paths);
+    }
+    pub(crate) fn do_trash(&mut self, paths: &[PathBuf]) {
         let mut done = 0;
-        for e in &entries {
-            if ops::move_to_trash(&e.path).is_ok() {
+        for path in paths {
+            if ops::move_to_trash(path).is_ok() {
                 done += 1;
             }
         }
@@ -762,7 +784,7 @@ impl App {
             if focused { 2.0 } else { 1.0 },
             if focused { t.accent } else { t.border },
         );
-        let size = 14.0;
+        let size = t.font_size;
         let inner_x = rect.left() + 12.0;
         let inner_w = rect.width() - 24.0;
         let baseline = rect.center().y + 5.0;
@@ -956,7 +978,14 @@ impl App {
                 5.0,
                 t.accent.with_alpha(40),
             );
-            text.draw(p.framebuffer(), &place.label, 52.0, y + 24.0, 14.0, t.text);
+            text.draw(
+                p.framebuffer(),
+                &place.label,
+                52.0,
+                y + 24.0,
+                t.font_size,
+                t.text,
+            );
         }
         let card_y = h - STATUS_H - self.terminal.height() - 104.0;
         p.rounded_rect(
@@ -1167,22 +1196,29 @@ impl App {
         let tab = self.tab_ref();
         let list_x = SIDEBAR_W;
         let list_w = w - list_x;
-        let first = (tab.scroll / ROW_H).floor().max(0.0) as usize;
-        let visible = (content_h / ROW_H).ceil() as usize + 1;
+        let first = (tab.scroll / self.row_h()).floor().max(0.0) as usize;
+        let visible = (content_h / self.row_h()).ceil() as usize + 1;
         for vi in first..(first + visible).min(tab.visible.len()) {
             let Some(entry) = self.visible_entry(vi) else {
                 continue;
             };
-            let y = top + vi as f32 * ROW_H - tab.scroll;
+            let y = top + vi as f32 * self.row_h() - tab.scroll;
             if tab.selected.contains(&entry.path) {
-                p.fill_rect(Rect::new(list_x, y, list_w, ROW_H), t.surface_selected);
+                p.fill_rect(
+                    Rect::new(list_x, y, list_w, self.row_h()),
+                    t.surface_selected,
+                );
             }
             let icon = if entry.is_dir {
                 Color::rgb(245, 197, 66)
             } else {
                 t.accent.with_alpha(46)
             };
-            p.rounded_rect(Rect::new(list_x + 16.0, y + 6.0, 24.0, 24.0), 6.0, icon);
+            p.rounded_rect(
+                Rect::new(list_x + 16.0, y + (self.row_h() - 24.0) / 2.0, 24.0, 24.0),
+                6.0,
+                icon,
+            );
             if self.rename.as_ref().map(|(p, _)| p) == Some(&entry.path) {
                 let field = &self.rename.as_ref().unwrap().1;
                 self.draw_field(
@@ -1193,13 +1229,13 @@ impl App {
                     true,
                 );
             } else {
-                let name = text.fit(&entry.name, 14.0, list_w * 0.5);
+                let name = text.fit(&entry.name, t.font_size, list_w * 0.5);
                 text.draw(
                     p.framebuffer(),
                     &name,
                     list_x + 52.0,
-                    y + 24.0,
-                    14.0,
+                    y + self.row_h() / 2.0 + t.font_size * 0.36,
+                    t.font_size,
                     t.text,
                 );
             }
@@ -1234,7 +1270,7 @@ impl App {
                 t.text_muted,
             );
             p.fill_rect(
-                Rect::new(list_x, y + ROW_H - 1.0, list_w, 1.0),
+                Rect::new(list_x, y + self.row_h() - 1.0, list_w, 1.0),
                 t.border.with_alpha(90),
             );
         }
@@ -1244,8 +1280,8 @@ impl App {
         let t = &self.theme;
         let tab = self.tab_ref();
         let cols = grid_cols(w - SIDEBAR_W);
-        let first_row = (tab.scroll / CELL_H).floor().max(0.0) as usize;
-        let rows = (content_h / CELL_H).ceil() as usize + 1;
+        let first_row = (tab.scroll / self.cell_h()).floor().max(0.0) as usize;
+        let rows = (content_h / self.cell_h()).ceil() as usize + 1;
         for row in first_row..first_row + rows {
             for col in 0..cols {
                 let vi = row * cols + col;
@@ -1253,8 +1289,8 @@ impl App {
                     continue;
                 };
                 let x = SIDEBAR_W + 12.0 + col as f32 * CELL_W;
-                let y = top + 10.0 + row as f32 * CELL_H - tab.scroll;
-                let cell = Rect::new(x, y, CELL_W - 10.0, CELL_H - 10.0);
+                let y = top + 10.0 + row as f32 * self.cell_h() - tab.scroll;
+                let cell = Rect::new(x, y, CELL_W - 10.0, self.cell_h() - 10.0);
                 if tab.selected.contains(&entry.path) {
                     p.rounded_rect(cell, 10.0, t.surface_selected);
                 }
@@ -1278,8 +1314,8 @@ impl App {
                         true,
                     );
                 } else {
-                    let name = text.fit(&entry.name, 12.5, CELL_W - 18.0);
-                    let tw = text.width(&name, 12.5);
+                    let name = text.fit(&entry.name, t.font_size - 1.5, CELL_W - 18.0);
+                    let tw = text.width(&name, t.font_size - 1.5);
                     text.draw(
                         p.framebuffer(),
                         &name,
@@ -1317,13 +1353,13 @@ impl App {
         let vi = if self.is_grid() {
             let cols = grid_cols(self.content_right(w) - SIDEBAR_W);
             let col = ((x - SIDEBAR_W - 12.0) / CELL_W).floor();
-            let row = ((y - top - 10.0 + tab.scroll) / CELL_H).floor();
+            let row = ((y - top - 10.0 + tab.scroll) / self.cell_h()).floor();
             if col < 0.0 || row < 0.0 || col as usize >= cols {
                 return None;
             }
             row as usize * cols + col as usize
         } else {
-            ((y - top + tab.scroll) / ROW_H).floor() as usize
+            ((y - top + tab.scroll) / self.row_h()).floor() as usize
         };
         (vi < tab.visible.len()).then_some(vi)
     }
@@ -1376,6 +1412,7 @@ impl App {
                 MenuEntry::Separator,
                 item("properties", "Properties", ""),
                 item("refresh", "Refresh", "F5"),
+                item("settings", "Settings…", "Ctrl+,"),
             ]
         } else {
             vec![
@@ -1407,6 +1444,7 @@ impl App {
                 item("toggle-terminal", "Terminal", "Ctrl+`"),
                 MenuEntry::Separator,
                 item("copy-current-path", "Copy Current Path", ""),
+                item("settings", "Settings…", "Ctrl+,"),
             ]
         };
         let mut menu = ContextMenu::new(entries);
@@ -1452,6 +1490,7 @@ impl App {
                 }
             }
             "trash" => self.trash_selected(),
+            "settings" => self.open_settings(0),
             "properties" => self.show_properties(),
             "refresh" => {
                 self.reload();
@@ -1460,8 +1499,7 @@ impl App {
             "new-folder" => self.new_folder(),
             "paste" => window.request_clipboard_text(),
             "toggle-hidden" => {
-                self.show_hidden = !self.show_hidden;
-                self.refilter();
+                self.toggle_show_hidden();
             }
             "view-list" => self.set_view(ViewMode::List),
             "view-grid" => self.set_view(ViewMode::Grid),
@@ -1536,6 +1574,7 @@ impl App {
                         self.kb_focus = Some(FocusTarget::TopButton(id));
                         match id {
                             "theme" => self.toggle_theme(),
+                            "settings" => self.open_settings(0),
                             "preview" => self.toggle_preview(),
                             "dual" => self.toggle_dual(),
                             "terminal" => self.toggle_terminal(),
@@ -1631,8 +1670,7 @@ impl App {
                 let hidden_btn = hidden_rect(self.content_right(w));
                 if hidden_btn.contains(p) {
                     self.kb_focus = Some(FocusTarget::ToggleHidden);
-                    self.show_hidden = !self.show_hidden;
-                    self.refilter();
+                    self.toggle_show_hidden();
                     return;
                 }
                 if self.view == ViewMode::List {
@@ -1695,7 +1733,8 @@ impl App {
                         let now = Instant::now();
                         let double = matches!(&self.last_click, Some((p, t)) if *p == entry.path && now.duration_since(*t) < Duration::from_millis(450));
                         self.last_click = Some((entry.path.clone(), now));
-                        if double && !mods.primary() && !mods.shift {
+                        if (double || self.settings.single_click) && !mods.primary() && !mods.shift
+                        {
                             self.open_entry(&entry);
                         }
                     }
@@ -1775,9 +1814,9 @@ impl App {
         }
         // keep visible
         let (row_h, top) = if self.is_grid() {
-            (CELL_H, content_top())
+            (self.cell_h(), content_top())
         } else {
-            (ROW_H, content_top())
+            (self.row_h(), content_top())
         };
         let _ = top;
         let row = if self.is_grid() {
@@ -1865,6 +1904,10 @@ impl App {
                         self.toggle_terminal();
                         return false;
                     }
+                    ',' => {
+                        self.open_settings(0);
+                        return false;
+                    }
                     '1' | '2' | '3' | '4' if self.focus == Focus::None => {
                         let mode = ViewMode::ALL[(c as u8 - b'1') as usize];
                         self.set_view(mode);
@@ -1927,8 +1970,7 @@ impl App {
                         return false;
                     }
                     'h' => {
-                        self.show_hidden = !self.show_hidden;
-                        self.refilter();
+                        self.toggle_show_hidden();
                         return false;
                     }
                     'p' if mods.shift => {
@@ -2151,6 +2193,18 @@ fn main() {
     }
     if std::env::var_os("UNIFY_TERMINAL").is_some() {
         app.toggle_terminal();
+    }
+    if std::env::var_os("UNIFY_SETTINGS").is_some() {
+        let section = std::env::var("UNIFY_SETTINGS_SECTION")
+            .ok()
+            .and_then(|v| {
+                settings::SECTIONS
+                    .iter()
+                    .position(|s| s.eq_ignore_ascii_case(&v))
+                    .or_else(|| v.parse::<usize>().ok())
+            })
+            .unwrap_or(0);
+        app.open_settings(section);
     }
     if let Some(query) = std::env::var_os("UNIFY_GLOBAL_SEARCH") {
         app.open_global_search(Some(query.to_string_lossy().into_owned()));

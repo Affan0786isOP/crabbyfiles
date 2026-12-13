@@ -99,6 +99,35 @@ impl Theme {
     pub fn is_dark(&self) -> bool {
         self.kind == ThemeKind::Dark
     }
+
+    /// Recolor the accent family: accent itself, the selected-surface
+    /// tint (accent blended over the surface so selection follows the
+    /// chosen color in both light and dark), and accent text picked
+    /// for contrast against the accent.
+    pub fn with_accent(mut self, accent: Color) -> Self {
+        let accent = Color::rgb(accent.r, accent.g, accent.b);
+        self.accent = accent;
+        let tint_alpha = if self.is_dark() { 72 } else { 44 };
+        self.surface_selected = accent.with_alpha(tint_alpha).blend_over(self.surface);
+        self.accent_text = if accent.luminance() > 0.62 {
+            hex(0x1a2233)
+        } else {
+            Color::WHITE
+        };
+        self
+    }
+
+    /// Apply density/font metrics: row height, base font size, and a
+    /// spacing scale applied to the spacing tokens.
+    pub fn with_metrics(mut self, row_height: f32, font_size: f32, spacing_scale: f32) -> Self {
+        self.row_height = row_height;
+        self.font_size = font_size;
+        self.spacing_xs *= spacing_scale;
+        self.spacing_sm *= spacing_scale;
+        self.spacing_md *= spacing_scale;
+        self.spacing_lg *= spacing_scale;
+        self
+    }
 }
 
 #[cfg(test)]
@@ -113,5 +142,23 @@ mod tests {
         assert_eq!(l.row_height, d.row_height);
         assert!(l.accent.is_opaque() && d.accent.is_opaque());
         assert!(!l.is_dark() && d.is_dark());
+    }
+
+    #[test]
+    fn accent_recolors_selection_and_metrics_apply() {
+        let rose = Color::rgb(0xe1, 0x1d, 0x48);
+        let t = Theme::light()
+            .with_accent(rose)
+            .with_metrics(30.0, 13.0, 0.8);
+        assert_eq!(t.accent, rose);
+        assert_ne!(t.surface_selected, Theme::light().surface_selected);
+        // Selection tint leans toward the accent (red channel dominant).
+        assert!(t.surface_selected.r > t.surface_selected.b);
+        assert_eq!(t.accent_text, Color::WHITE);
+        let pale = Theme::dark().with_accent(Color::rgb(0xf5, 0xd0, 0xfe));
+        assert_ne!(pale.accent_text, Color::WHITE);
+        assert_eq!(t.row_height, 30.0);
+        assert_eq!(t.font_size, 13.0);
+        assert!(t.spacing_md < Theme::light().spacing_md);
     }
 }

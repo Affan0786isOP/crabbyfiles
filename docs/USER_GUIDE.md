@@ -90,6 +90,7 @@ operating system.
 | ↑ / ↓ (Shift extends) | Move selection |
 | Ctrl+1 / 2 / 3 / 4 | List / Grid / Columns / Gallery view |
 | Ctrl+` | Toggle terminal pane |
+| Ctrl+, | Settings |
 | ← / → | Move selection (grid/gallery); back / drill in (columns) |
 | Esc | Clear search / close dialog / quit |
 | Ctrl+Z / Ctrl+Y (in text fields) | Undo / redo |
@@ -98,9 +99,30 @@ In text fields: Home/End, Shift+arrows to select, Ctrl+A select all.
 
 ## Settings
 
-Settings live in `~/.config/unify-explorer/settings.toml` on Linux (theme,
-dual-pane, and view preferences persist there). Dark mode follows the
-in-app toggle and is remembered between runs.
+Press **Ctrl+,** (or the ⚙ button, the command palette, or right-click →
+*Settings…*). Changes apply immediately and save automatically:
+
+- **Appearance** — Light / Dark / System theme (System follows your OS),
+  accent color, density (Compact / Comfortable / Spacious), font size,
+  preview pane, dual pane.
+- **Behavior** — show hidden files, confirm before moving to trash,
+  open items with a single or double click.
+- **Nearby** — device name shown to nearby devices, visibility
+  (Everyone / Trusted only / Hidden — only Everyone announces on the
+  network; manual address + PIN always works), and the folder received
+  files land in (blank = the folder you're looking at).
+- **Index** — search-index roots and excluded folders (comma-separated,
+  `~` = home; blank roots = home), with *Apply & reindex*.
+- **About** — version, settings/data locations, portable-mode status.
+
+Settings live in `~/.config/unify-explorer/settings.toml` on Linux
+(`%APPDATA%\UnifyExplorer\settings.toml` on Windows); the search index
+and other data live in `~/.local/share/unify-explorer/`. Unknown keys in
+the file are preserved.
+
+**Portable mode:** put a `portable.txt` file beside the executable (or set
+`UNIFY_PORTABLE=1`) and config + data move to a `unify-explorer-data/`
+folder beside the executable instead — handy for a USB stick.
 
 ## Install
 

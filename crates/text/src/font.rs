@@ -187,10 +187,15 @@ impl Font {
         let (maxp, _) = table("maxp")?;
         let num_glyphs = r.u16(maxp + 4)?;
 
-        // Validate presence of tables we rely on later.
+        // Validate presence of tables we rely on later. Color-bitmap fonts
+        // (CBDT/CBLC, e.g. Noto Color Emoji) have no glyf outlines; they
+        // still load for cmap/advance/fallback purposes and rasterize to
+        // empty until CBDT decoding lands.
         table("hmtx")?;
-        table("loca")?;
-        table("glyf")?;
+        if !tables.contains_key(b"CBDT") {
+            table("loca")?;
+            table("glyf")?;
+        }
         let (cmap, _) = table("cmap")?;
         let (cmap_offset, cmap_format) = choose_cmap(&r, cmap)?;
 
@@ -227,6 +232,16 @@ impl Font {
         self.line_gap
     }
 
+    /// True if the font carries the given table (e.g. `b"fvar"`, `b"CBDT"`).
+    pub fn has_table(&self, tag: &[u8; 4]) -> bool {
+        self.tables.contains_key(tag)
+    }
+
+    /// True for color-bitmap fonts (CBDT/CBLC) with no glyf outlines.
+    pub fn is_color_bitmap(&self) -> bool {
+        self.has_table(b"CBDT")
+    }
+
     /// Raw bytes of a table by tag (GSUB/GPOS/kern for the shaping layer).
     pub(crate) fn table_data(&self, tag: &[u8; 4]) -> Option<&[u8]> {
         let (off, len) = self.tables.get(tag).copied()?;
@@ -247,6 +262,121 @@ impl Font {
             _ => None,
         };
         gid.unwrap_or(0)
+    }
+
+    /// True if `ch` maps to a real (non-.notdef) glyph.
+    pub fn has_glyph(&self, ch: char) -> bool {
+        self.glyph_id(ch) != 0
+    }
+
+    /// Code-point ranges covered by the chosen cmap subtable, sorted and
+    /// merged. Used by the fallback layer to pick a font without probing
+    /// every character. Format 4 segments whose glyphs are all .notdef
+    /// may over-report slightly; `has_glyph` is the exact check.
+    pub fn coverage(&self) -> Vec<(u32, u32)> {
+        let r = Reader::new(&self.data);
+        let mut ranges: Vec<(u32, u32)> = Vec::new();
+        match self.cmap_format {
+            4 => {
+                let sub = self.cmap_offset;
+                if let Ok(seg2) = r.u16(sub + 6) {
+                    let seg_count = (seg2 / 2) as usize;
+                    let end_codes = sub + 14;
+                    let start_codes = end_codes + 2 * seg_count + 2;
+                    for seg in 0..seg_count {
+                        if let (Ok(end), Ok(start)) =
+                            (r.u16(end_codes + seg * 2), r.u16(start_codes + seg * 2))
+                        {
+                            if start <= end && end != 0xFFFF {
+                                ranges.push((start as u32, end as u32));
+                            }
+                        }
+                    }
+                }
+            }
+            12 => {
+                let sub = self.cmap_offset;
+                if let Ok(num) = r.u32(sub + 12) {
+                    for i in 0..num as usize {
+                        let rec = sub + 16 + i * 12;
+                        if let (Ok(start), Ok(end)) = (r.u32(rec), r.u32(rec + 4)) {
+                            if start <= end {
+                                ranges.push((start, end));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        ranges.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+        for (s, e) in ranges {
+            match merged.last_mut() {
+                Some(last) if s <= last.1.saturating_add(1) => last.1 = last.1.max(e),
+                _ => merged.push((s, e)),
+            }
+        }
+        merged
+    }
+
+    /// A `name` table string by name ID (1 = family, 2 = subfamily,
+    /// 4 = full name, 6 = PostScript name, 16/17 = typographic family/
+    /// subfamily, 256+ = variation axes/instances). Prefers Windows
+    /// UTF-16BE English, then Unicode, then Mac Roman (ASCII subset).
+    pub fn name_string(&self, name_id: u16) -> Option<String> {
+        let name = self.table_data(b"name")?;
+        let r = Reader::new(name);
+        let count = r.u16(2).ok()? as usize;
+        let storage = r.u16(4).ok()? as usize;
+        let mut best: Option<(u32, String)> = None;
+        for i in 0..count {
+            let rec = 6 + i * 12;
+            let (platform, encoding, language, id, len, off) = (
+                r.u16(rec).ok()?,
+                r.u16(rec + 2).ok()?,
+                r.u16(rec + 4).ok()?,
+                r.u16(rec + 6).ok()?,
+                r.u16(rec + 8).ok()? as usize,
+                r.u16(rec + 10).ok()? as usize,
+            );
+            if id != name_id {
+                continue;
+            }
+            let bytes = name.get(storage + off..storage + off + len)?;
+            let (score, text) = match (platform, encoding) {
+                (3, 10) | (3, 1) | (0, _) => {
+                    let units: Vec<u16> = bytes
+                        .chunks_exact(2)
+                        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                        .collect();
+                    let score = if platform == 3 && language == 0x0409 {
+                        30
+                    } else if platform == 3 {
+                        20
+                    } else {
+                        10
+                    };
+                    (score, String::from_utf16_lossy(&units))
+                }
+                (1, 0) => (5, bytes.iter().map(|&b| b as char).collect()),
+                _ => continue,
+            };
+            if best.as_ref().map_or(true, |(s, _)| score > *s) {
+                best = Some((score, text));
+            }
+        }
+        best.map(|(_, t)| t)
+    }
+
+    /// Typographic family name (name ID 16, falling back to 1).
+    pub fn family_name(&self) -> Option<String> {
+        self.name_string(16).or_else(|| self.name_string(1))
+    }
+
+    /// Full font name (name ID 4).
+    pub fn full_name(&self) -> Option<String> {
+        self.name_string(4)
     }
 
     /// Horizontal advance width of a glyph, in font units.

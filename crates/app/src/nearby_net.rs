@@ -58,6 +58,7 @@ pub(crate) struct NearbyNet {
     announce: Arc<Mutex<Option<Announce>>>,
     pub receiver: Option<ReceiverState>,
     pub incoming: Option<IncomingPrompt>,
+    announce_enabled: bool,
 }
 
 pub(crate) struct ReceiverState {
@@ -88,6 +89,15 @@ impl IncomingPrompt {
     }
 }
 
+fn display_name(device_name: &str) -> String {
+    let name = device_name.trim();
+    if name.is_empty() {
+        format!("Unify Explorer ({})", host_name())
+    } else {
+        name.to_string()
+    }
+}
+
 fn host_name() -> String {
     std::env::var("HOSTNAME")
         .ok()
@@ -96,17 +106,12 @@ fn host_name() -> String {
 }
 
 impl NearbyNet {
-    pub fn new() -> Self {
+    pub fn new(device_name: &str, announce_enabled: bool) -> Self {
         // Persisted static key: the device fingerprint stays stable across
-        // restarts so peers can recognize this machine.
-        let name = format!("Unify Explorer ({})", host_name());
-        let identity_path = std::env::var_os("UNIFY_NEARBY_IDENTITY")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                unify_core::home_dir()
-                    .unwrap_or_else(|| PathBuf::from("."))
-                    .join(".config/unify-explorer/nearby-identity.key")
-            });
+        // restarts so peers can recognize this machine. The identity
+        // file lives in the config dir (portable-aware).
+        let name = display_name(device_name);
+        let identity_path = crate::settings::identity_path();
         let identity = LocalIdentity::load_or_create(&name, &identity_path)
             .unwrap_or_else(|_| LocalIdentity::generate(&name).expect("OS randomness"));
         let announce = Arc::new(Mutex::new(None));
@@ -126,6 +131,44 @@ impl NearbyNet {
             announce,
             receiver: None,
             incoming: None,
+            announce_enabled,
+        }
+    }
+
+    /// Settings: rename this device (announcements + handshake name).
+    pub fn set_device_name(&mut self, device_name: &str) {
+        let name = display_name(device_name);
+        if self.identity.device.name != name {
+            self.identity.device.name = name;
+            self.refresh_announce();
+        }
+    }
+
+    /// Settings: visibility. When disabled, stop announcing on the
+    /// LAN (receiver still listens; manual address + PIN still work).
+    pub fn set_announce_enabled(&mut self, enabled: bool) {
+        if self.announce_enabled != enabled {
+            self.announce_enabled = enabled;
+            self.refresh_announce();
+        }
+    }
+
+    fn refresh_announce(&mut self) {
+        let mut slot = self.announce.lock().unwrap();
+        match (&mut *slot, self.announce_enabled) {
+            (Some(a), true) => a.identity = self.identity.device.clone(),
+            (Some(_), false) => *slot = None,
+            (None, true) => {
+                if let Some(receiver) = &self.receiver {
+                    *slot = Some(Announce {
+                        identity: self.identity.device.clone(),
+                        host: host_name(),
+                        port: receiver.port,
+                        addr: local_ipv4(),
+                    });
+                }
+            }
+            (None, false) => {}
         }
     }
 
@@ -198,12 +241,14 @@ impl NearbyNet {
         std::thread::spawn(move || {
             receiver_loop(listener, thread_identity, thread_pin, thread_stop, tx)
         });
-        *self.announce.lock().unwrap() = Some(Announce {
-            identity: self.identity.device.clone(),
-            host: host_name(),
-            port,
-            addr: local_ipv4(),
-        });
+        if self.announce_enabled {
+            *self.announce.lock().unwrap() = Some(Announce {
+                identity: self.identity.device.clone(),
+                host: host_name(),
+                port,
+                addr: local_ipv4(),
+            });
+        }
         self.receiver = Some(ReceiverState {
             pin: pin.clone(),
             port,

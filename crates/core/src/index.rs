@@ -573,7 +573,10 @@ fn crawl(
     progress: &dyn Fn(usize),
     cancel: &AtomicBool,
 ) -> Result<(Vec<IndexedEntry>, CrawlStats, usize), IndexError> {
-    let skip: HashSet<&Path> = options.skip_paths.iter().map(|p| p.as_path()).collect();
+    // Exclusions prune whole subtrees: a path is skipped when it is
+    // an excluded path or lives under one.
+    let skip_paths: &[PathBuf] = &options.skip_paths;
+    let skipped = |path: &Path| skip_paths.iter().any(|root| path.starts_with(root));
     let mut entries: Vec<IndexedEntry> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut stats = CrawlStats::default();
@@ -604,7 +607,7 @@ fn crawl(
     }
 
     for root in roots {
-        if skip.contains(root.as_path()) {
+        if skipped(root) {
             continue;
         }
         match fs::symlink_metadata(root) {
@@ -637,7 +640,7 @@ fn crawl(
                         if !e.path.starts_with(&dir) {
                             break;
                         }
-                        if e.path == dir || skip.contains(e.path.as_path()) {
+                        if e.path == dir || skipped(&e.path) {
                             continue;
                         }
                         if seen.insert(e.path.clone()) {
@@ -665,7 +668,7 @@ fn crawl(
                 }
             };
             let path = item.path();
-            if skip.contains(path.as_path()) || seen.contains(&path) {
+            if skipped(&path) || seen.contains(&path) {
                 continue;
             }
             match item.metadata() {
@@ -897,6 +900,21 @@ mod tests {
         .unwrap();
         assert!(index.entry(&index_file).is_none());
         assert_eq!(stats.skipped, 1);
+
+        // Excluding a directory prunes its whole subtree.
+        let sub = dir.path().join("photos");
+        let opts = IndexOptions {
+            skip_paths: vec![sub.clone()],
+        };
+        let (index, _) = FileIndex::build_with(
+            &[dir.path().to_path_buf()],
+            &opts,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(index.entry(&sub).is_none());
+        assert!(index.entry(&sub.join("nested/dog.png")).is_none());
     }
 
     #[test]

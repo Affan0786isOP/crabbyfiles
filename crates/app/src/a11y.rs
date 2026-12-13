@@ -130,12 +130,12 @@ impl App {
     }
 
     fn scroll_row_into_view(&mut self, vi: usize, w: f32, h: f32) {
-        let content_h = (h - content_top() - STATUS_H).max(ROW_H);
+        let content_h = (h - content_top() - STATUS_H).max(self.row_h());
         let (y, row_h) = if self.is_grid() && !self.dual {
             let cols = grid_cols(self.content_right(w) - SIDEBAR_W).max(1);
-            ((vi / cols) as f32 * CELL_H, CELL_H)
+            ((vi / cols) as f32 * self.cell_h(), self.cell_h())
         } else {
-            (vi as f32 * ROW_H, ROW_H)
+            (vi as f32 * self.row_h(), self.row_h())
         };
         let tab = self.tab();
         if y < tab.scroll {
@@ -159,6 +159,7 @@ impl App {
                 "preview" => self.toggle_preview(),
                 "dual" => self.toggle_dual(),
                 "terminal" => self.toggle_terminal(),
+                "settings" => self.open_settings(0),
                 "view-list" => self.set_view(ViewMode::List),
                 "view-grid" => self.set_view(ViewMode::Grid),
                 "view-columns" => self.set_view(ViewMode::Columns),
@@ -199,10 +200,7 @@ impl App {
                 }
                 self.reload();
             }
-            FocusTarget::ToggleHidden => {
-                self.show_hidden = !self.show_hidden;
-                self.refilter();
-            }
+            FocusTarget::ToggleHidden => self.toggle_show_hidden(),
             FocusTarget::Row(_) => return false, // Enter/Space keep list meanings
         }
         let _ = window;
@@ -262,12 +260,12 @@ impl App {
         if self.dual {
             let (a, b) = self.pane_rects(w, h);
             let pane = if self.active_pane == 0 { a } else { b };
-            let y = pane.top() + vi as f32 * ROW_H - tab.scroll;
+            let y = pane.top() + vi as f32 * self.row_h() - tab.scroll;
             Some(Rect::new(
                 pane.left() + 4.0,
                 y + 2.0,
                 pane.width() - 8.0,
-                ROW_H - 4.0,
+                self.row_h() - 4.0,
             ))
         } else if self.view == ViewMode::Gallery {
             return self.gallery_tile_rect(vi, w, h);
@@ -275,15 +273,15 @@ impl App {
             let cols = grid_cols(self.content_right(w) - SIDEBAR_W).max(1);
             let (row, col) = (vi / cols, vi % cols);
             let x = SIDEBAR_W + 12.0 + col as f32 * CELL_W;
-            let y = top + 10.0 + row as f32 * CELL_H - tab.scroll;
-            Some(Rect::new(x, y, CELL_W - 10.0, CELL_H - 10.0))
+            let y = top + 10.0 + row as f32 * self.cell_h() - tab.scroll;
+            Some(Rect::new(x, y, CELL_W - 10.0, self.cell_h() - 10.0))
         } else {
-            let y = top + vi as f32 * ROW_H - tab.scroll;
+            let y = top + vi as f32 * self.row_h() - tab.scroll;
             Some(Rect::new(
                 SIDEBAR_W + 4.0,
                 y + 2.0,
                 self.content_right(w) - SIDEBAR_W - 8.0,
-                ROW_H - 4.0,
+                self.row_h() - 4.0,
             ))
         }
     }
@@ -380,6 +378,7 @@ impl App {
                 "preview" => ("Preview pane", self.preview_open),
                 "dual" => ("Dual pane", self.dual),
                 "terminal" => ("Terminal", self.terminal.open),
+                "settings" => ("Settings", self.settings_dlg.is_some()),
                 "view-list" => ("List view", self.view == ViewMode::List),
                 "view-grid" => ("Grid view", self.view == ViewMode::Grid),
                 "view-columns" => ("Column view", self.view == ViewMode::Columns),
@@ -485,14 +484,14 @@ impl App {
         let mut row_indices: Vec<usize> = Vec::new();
         if self.is_grid() && !self.dual {
             let cols = grid_cols(self.content_right(w) - SIDEBAR_W).max(1);
-            let first_row = (tab.scroll / CELL_H).floor().max(0.0) as usize;
-            let rows = (content_h / CELL_H).ceil() as usize + 1;
+            let first_row = (tab.scroll / self.cell_h()).floor().max(0.0) as usize;
+            let rows = (content_h / self.cell_h()).ceil() as usize + 1;
             for vi in first_row * cols..((first_row + rows) * cols).min(tab.visible.len()) {
                 row_indices.push(vi);
             }
         } else {
-            let first = (tab.scroll / ROW_H).floor().max(0.0) as usize;
-            let count = (content_h / ROW_H).ceil() as usize + 1;
+            let first = (tab.scroll / self.row_h()).floor().max(0.0) as usize;
+            let count = (content_h / self.row_h()).ceil() as usize + 1;
             for vi in first..(first + count).min(tab.visible.len()) {
                 row_indices.push(vi);
             }
@@ -560,6 +559,35 @@ impl App {
                     h - side_top - STATUS_H,
                 ),
             ));
+        }
+        if let Some(dlg) = &self.settings_dlg {
+            children.push(
+                b.node(
+                    Role::Dialog,
+                    format!(
+                        "Settings, {} section",
+                        crate::settings::SECTIONS[dlg.section]
+                    ),
+                    Rect::new((w - 880.0) / 2.0, (h - 620.0) / 2.0, 880.0, 620.0),
+                )
+                .state(A11yState {
+                    focused: true,
+                    ..Default::default()
+                }),
+            );
+        }
+        if self.confirm_delete.is_some() {
+            children.push(
+                b.node(
+                    Role::Dialog,
+                    "Confirm move to trash",
+                    Rect::new((w - 460.0) / 2.0, (h - 210.0) / 2.0, 460.0, 210.0),
+                )
+                .state(A11yState {
+                    focused: true,
+                    ..Default::default()
+                }),
+            );
         }
         if self.nearby.is_some() {
             children.push(

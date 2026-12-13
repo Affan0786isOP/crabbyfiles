@@ -3,7 +3,6 @@
 //! disk-usage treemap, nearby-share dialog. Std-only, on our own crates.
 
 use crate::*;
-use foundation::{Config, ConfigValue};
 use render::image::decode_image;
 use render::Image;
 use std::net::ToSocketAddrs;
@@ -88,6 +87,7 @@ pub(crate) const COMMANDS: &[(&str, &str, &str)] = &[
     ("sort-size", "Sort by Size", ""),
     ("sort-date", "Sort by Modified Date", ""),
     ("select-all", "Select All", "Ctrl+A"),
+    ("settings", "Settings…", "Ctrl+,"),
 ];
 
 fn fuzzy_score(query: &str, label: &str) -> Option<i32> {
@@ -125,69 +125,23 @@ fn fuzzy_score(query: &str, label: &str) -> Option<i32> {
     Some(score - l.len() as i32 / 4)
 }
 
-pub(crate) fn settings_path() -> PathBuf {
-    unify_core::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".config/unify-explorer/settings.toml")
-}
-
-pub(crate) struct Settings {
-    pub dark: bool,
-    pub preview: bool,
-    pub dual: bool,
-    pub view: ViewMode,
-}
-pub(crate) fn load_settings() -> Settings {
-    let cfg = std::fs::read_to_string(settings_path())
-        .ok()
-        .and_then(|s| Config::parse(&s).ok())
-        .unwrap_or_default();
-    Settings {
-        dark: cfg.get_string("appearance.theme") == Some("dark"),
-        preview: cfg.get_bool("appearance.preview_pane").unwrap_or(true),
-        dual: cfg.get_bool("appearance.dual_pane").unwrap_or(false),
-        view: cfg
-            .get_string("appearance.view")
-            .and_then(ViewMode::from_id)
-            .unwrap_or(ViewMode::List),
-    }
-}
-
 impl App {
-    pub(crate) fn save_settings(&self) {
-        let path = settings_path();
-        let mut cfg = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| Config::parse(&s).ok())
-            .unwrap_or_default();
-        cfg.set(
-            "appearance.theme",
-            ConfigValue::String(if self.theme.is_dark() {
-                "dark".into()
-            } else {
-                "light".into()
-            }),
-        );
-        cfg.set(
-            "appearance.preview_pane",
-            ConfigValue::Bool(self.preview_open),
-        );
-        cfg.set("appearance.dual_pane", ConfigValue::Bool(self.dual));
-        cfg.set(
-            "appearance.view",
-            ConfigValue::String(self.view.id().into()),
-        );
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(&path, cfg.serialize());
+    /// Persist current preferences (syncing the live preview/dual/view
+    /// state into the settings record first).
+    pub(crate) fn save_settings(&mut self) {
+        self.settings.preview = self.preview_open;
+        self.settings.dual = self.dual;
+        self.settings.view = self.view;
+        self.settings.show_hidden = self.show_hidden;
+        self.settings.save();
     }
     pub(crate) fn toggle_theme(&mut self) {
-        self.theme = if self.theme.is_dark() {
-            Theme::light()
+        self.settings.theme_pref = if self.theme.is_dark() {
+            crate::settings::ThemePref::Light
         } else {
-            Theme::dark()
+            crate::settings::ThemePref::Dark
         };
+        self.apply_appearance();
         self.save_settings();
         self.tab().status = format!(
             "{} theme (saved to {})",
@@ -196,7 +150,7 @@ impl App {
             } else {
                 "Light"
             },
-            settings_path().display()
+            crate::settings::settings_path().display()
         );
     }
     pub(crate) fn toggle_preview(&mut self) {
@@ -655,6 +609,7 @@ impl App {
     // ---- top buttons -----------------------------------------------------
     pub(crate) fn top_buttons(w: f32) -> Vec<(&'static str, Rect)> {
         let labels = [
+            ("settings", 44.0),
             ("terminal", 62.0),
             ("dual", 58.0),
             ("preview", 78.0),
@@ -680,6 +635,7 @@ impl App {
                 "preview" => ("Preview", self.preview_open),
                 "dual" => ("Dual", self.dual),
                 "terminal" => ("Term", self.terminal.open),
+                "settings" => ("\u{2699}", self.settings_dlg.is_some()),
                 "view-list" => ("List", self.view == ViewMode::List),
                 "view-grid" => ("Grid", self.view == ViewMode::Grid),
                 "view-columns" => ("Columns", self.view == ViewMode::Columns),
@@ -750,16 +706,16 @@ impl App {
             );
         }
         p.push_clip(rect);
-        let first = (state.scroll / ROW_H).floor().max(0.0) as usize;
-        let visible = (rect.height() / ROW_H).ceil() as usize + 1;
+        let first = (state.scroll / self.row_h()).floor().max(0.0) as usize;
+        let visible = (rect.height() / self.row_h()).ceil() as usize + 1;
         for vi in first..(first + visible).min(state.visible.len()) {
             let Some(entry) = state.visible.get(vi).and_then(|&i| state.entries.get(i)) else {
                 continue;
             };
-            let y = rect.top() + vi as f32 * ROW_H - state.scroll;
+            let y = rect.top() + vi as f32 * self.row_h() - state.scroll;
             if state.selected.contains(&entry.path) {
                 p.fill_rect(
-                    Rect::new(rect.left(), y, rect.width(), ROW_H),
+                    Rect::new(rect.left(), y, rect.width(), self.row_h()),
                     if active {
                         t.surface_selected
                     } else {
@@ -845,7 +801,7 @@ impl App {
             self.refilter();
             self.sync_address();
         }
-        let vi = ((y - rect.top() + self.tab_ref().scroll) / ROW_H).floor() as usize;
+        let vi = ((y - rect.top() + self.tab_ref().scroll) / self.row_h()).floor() as usize;
         match button {
             MouseButton::Right => {
                 if vi < self.tab_ref().visible.len() {
@@ -863,7 +819,8 @@ impl App {
                         let now = Instant::now();
                         let double = matches!(&self.last_click, Some((p, t)) if *p == entry.path && now.duration_since(*t) < Duration::from_millis(450));
                         self.last_click = Some((entry.path.clone(), now));
-                        if double && !mods.primary() && !mods.shift {
+                        if (double || self.settings.single_click) && !mods.primary() && !mods.shift
+                        {
                             self.open_entry(&entry);
                         }
                     }
@@ -876,6 +833,9 @@ impl App {
         true
     }
     pub(crate) fn on_wheel(&mut self, delta_y: f32, w: f32, h: f32) {
+        if self.settings_dlg.is_some() || self.confirm_delete.is_some() {
+            return;
+        }
         if self.terminal.open && self.terminal_rect(w, h).contains(self.hover) {
             self.terminal.scroll_by(if delta_y > 0.0 { -3 } else { 3 });
             return;
@@ -902,10 +862,10 @@ impl App {
             let pane = if self.hover.x < a.right() { 0 } else { 1 };
             let saved = self.active_pane;
             self.active_pane = pane;
-            let max = (self.tab_ref().visible.len() as f32 * ROW_H
+            let max = (self.tab_ref().visible.len() as f32 * self.row_h()
                 - (h - content_top() - STATUS_H - self.terminal.height()))
             .max(0.0);
-            self.tab().scroll = (self.tab_ref().scroll + delta_y * ROW_H).clamp(0.0, max);
+            self.tab().scroll = (self.tab_ref().scroll + delta_y * self.row_h()).clamp(0.0, max);
             self.active_pane = saved;
             return;
         }
@@ -913,12 +873,16 @@ impl App {
         let content_h = h - content_top() - STATUS_H - self.terminal.height();
         let cols = grid_cols(self.content_right(w) - SIDEBAR_W);
         let total = if self.is_grid() {
-            (tab.visible.len() as f32 / cols as f32).ceil() * CELL_H
+            (tab.visible.len() as f32 / cols as f32).ceil() * self.cell_h()
         } else {
-            tab.visible.len() as f32 * ROW_H
+            tab.visible.len() as f32 * self.row_h()
         };
         let max = (total - content_h).max(0.0);
-        let step = if self.is_grid() { CELL_H } else { ROW_H };
+        let step = if self.is_grid() {
+            self.cell_h()
+        } else {
+            self.row_h()
+        };
         self.tab().scroll = (self.tab_ref().scroll + delta_y * step).clamp(0.0, max);
     }
 
@@ -969,10 +933,7 @@ impl App {
             "new-folder" => self.new_folder(),
             "new-tab" => self.new_tab(),
             "refresh" => self.reload(),
-            "toggle-hidden" => {
-                self.show_hidden = !self.show_hidden;
-                self.refilter();
-            }
+            "toggle-hidden" => self.toggle_show_hidden(),
             "view-list" => self.set_view(ViewMode::List),
             "view-grid" => self.set_view(ViewMode::Grid),
             "view-columns" => self.set_view(ViewMode::Columns),
@@ -1005,6 +966,7 @@ impl App {
                 self.sort_asc = false;
                 self.reload();
             }
+            "settings" => self.open_settings(0),
             "select-all" => {
                 let paths: Vec<PathBuf> = self
                     .tab_ref()
@@ -1913,7 +1875,14 @@ impl App {
     pub(crate) fn answer_incoming(&mut self, accept: bool) {
         if let Some(prompt) = self.nearby_net.incoming.take() {
             let dest = if accept && prompt.pin_ok {
-                Some(self.tab_ref().current.clone())
+                let folder = self.settings.receive_folder.trim().to_string();
+                if folder.is_empty() {
+                    Some(self.tab_ref().current.clone())
+                } else {
+                    let path = crate::settings::expand_home(&folder);
+                    let _ = std::fs::create_dir_all(&path);
+                    Some(path)
+                }
             } else {
                 None
             };
@@ -1981,44 +1950,39 @@ impl App {
     }
 
     // ---- global search / persistent index --------------------------------
-    fn index_file_path() -> PathBuf {
-        if let Some(path) = std::env::var_os("UNIFY_INDEX_FILE") {
-            return PathBuf::from(path);
-        }
-        let home = unify_core::home_dir().unwrap_or_else(|| PathBuf::from("."));
-        if cfg!(windows) {
-            home.join("AppData/Local/UnifyExplorer/search-index.bin")
-        } else {
-            home.join(".local/share/unify-explorer/search-index.bin")
-        }
-    }
-
     /// Spawn the background indexer: load the persisted index and
     /// bring it up to date (incremental, or a full refresh when it
-    /// is more than a day old), or crawl home from scratch. The UI
-    /// thread only polls `index_rx`; searching works as soon as the
-    /// Ready message lands.
+    /// is more than a day old), or crawl the configured roots (home
+    /// by default) from scratch, honoring configured exclusions.
+    /// The UI thread only polls `index_rx`.
     pub(crate) fn start_indexing(&mut self) {
         if std::env::var_os("UNIFY_INDEX_DISABLE").is_some() {
             self.index_status = "Index disabled".into();
             return;
         }
-        let Some(root) = std::env::var_os("UNIFY_INDEX_ROOT")
-            .map(PathBuf::from)
-            .or_else(unify_core::home_dir)
-        else {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if let Some(root) = std::env::var_os("UNIFY_INDEX_ROOT") {
+            roots.push(PathBuf::from(root));
+        } else {
+            roots = self.settings.index_root_paths();
+            if roots.is_empty() {
+                if let Some(home) = unify_core::home_dir() {
+                    roots.push(home);
+                }
+            }
+        }
+        if roots.is_empty() {
             self.index_status = "Index unavailable (no home)".into();
             return;
-        };
-        let file = Self::index_file_path();
+        }
+        let file = crate::settings::index_path();
+        let mut skip_paths = self.settings.index_exclusion_paths();
+        skip_paths.push(file.clone());
         let (tx, rx) = channel::<IndexMsg>();
         self.index_rx = Some(rx);
         self.index_status = "Indexing…".into();
         std::thread::spawn(move || {
-            let options = unify_core::IndexOptions {
-                skip_paths: vec![file.clone()],
-            };
-            let roots = vec![root];
+            let options = unify_core::IndexOptions { skip_paths };
             let progress = |n: usize| {
                 let _ = tx.send(IndexMsg::Progress(n));
             };
@@ -2357,11 +2321,13 @@ impl App {
         self.draw_nearby(p, text, w, h);
         self.draw_palette(p, text, w, h);
         self.draw_global_search(p, text, w, h);
+        self.draw_settings(p, text, w, h);
+        self.draw_confirm_delete(p, text, w, h);
         self.draw_incoming(p, text, w, h);
     }
 
     // ---- overlay input ---------------------------------------------------
-    fn edit_field_key(field: &mut TextField, key: Key, mods: Modifiers) {
+    pub(crate) fn edit_field_key(field: &mut TextField, key: Key, mods: Modifiers) {
         match key {
             Key::Backspace => field.backspace(),
             Key::Delete => field.delete(),
@@ -2388,6 +2354,14 @@ impl App {
                 Key::Escape => self.answer_incoming(false),
                 _ => {}
             }
+            return Some(false);
+        }
+        if self.confirm_delete.is_some() {
+            self.confirm_delete_key(key);
+            return Some(false);
+        }
+        if self.settings_dlg.is_some() {
+            self.settings_key(key, mods);
             return Some(false);
         }
         if self.global.is_some() {
@@ -2536,6 +2510,12 @@ impl App {
         if self.nearby_net.incoming.is_some() {
             return true;
         }
+        if self.confirm_delete.is_some() {
+            return true;
+        }
+        if self.settings_dlg.is_some() {
+            return self.settings_text(s);
+        }
         if self.global.is_some() {
             if let Some(g) = &mut self.global {
                 g.field.insert(s);
@@ -2573,6 +2553,12 @@ impl App {
                 self.answer_incoming(false);
             }
             return true;
+        }
+        if self.confirm_delete.is_some() {
+            return self.confirm_delete_click(x, y, w, h);
+        }
+        if self.settings_dlg.is_some() {
+            return self.settings_click(x, y, w, h);
         }
         if self.global.is_some() {
             let r = Self::global_rect(w, h);

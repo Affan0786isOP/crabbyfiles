@@ -47,3 +47,5 @@ Updated: 2026-12-13
 - 2026-12-13 (offline): AT-SPI runtime server + D-Bus client; Vulkan SDF/glyph pipeline matching CPU painter (diff<=1). Local only.
 
 - 2026-12-13 (offline): bzip2 + zstd decoders; column/gallery views; embedded PTY terminal. Local only.
+
+- 2026-12-13 (offline): settings window, accents/density/font, portable mode; font fallback, variable fonts, Arabic/Indic shaping. Local only.

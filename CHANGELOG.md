@@ -7,6 +7,17 @@ version (currently 0.1.0, pre-release).
 ## [Unreleased]
 
 ### Added
+- Settings window (Ctrl+, / ⚙ button / command palette / context menu)
+  with Appearance (Light/Dark/System theme, 8 accent colors, density,
+  font size — all applied live to the theme, row heights, and text),
+  Behavior (hidden files, confirm-before-delete dialog, single/double
+  click to open), Nearby (device name, visibility controlling mDNS
+  announcements, receive folder), Index (roots/exclusions with
+  reindex; exclusions prune whole subtrees), and About (version,
+  paths, license note). Preferences persist in `settings.toml`
+  preserving unknown keys. Portable mode: `UNIFY_PORTABLE=1` or
+  `portable.txt` beside the executable keeps config + data in
+  `unify-explorer-data/` beside it.
 - Column (Miller) view and gallery view, completing a four-view switcher
   (List/Grid/Columns/Gallery in the top bar, Ctrl+1…4, context menu, and
   command palette; persisted in settings). Columns show the ancestor

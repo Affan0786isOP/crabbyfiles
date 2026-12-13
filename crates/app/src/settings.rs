@@ -1,0 +1,1560 @@
+//! Settings: persisted preferences, portable mode, and the Settings
+//! window (Ctrl+,). Everything is std-only; preferences live in a
+//! TOML-subset file parsed by `foundation::Config`, preserving any
+//! unknown keys already in the file.
+//!
+//! Portable mode: `UNIFY_PORTABLE=1` (or `true`/`yes`) in the
+//! environment, or a `portable.txt` file beside the executable, puts
+//! config + data in `unify-explorer-data/` beside the executable
+//! instead of the per-user config/data directories.
+
+use crate::*;
+use foundation::{Config, ConfigValue};
+use std::sync::OnceLock;
+
+// ---- preference enums ----------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ThemePref {
+    Light,
+    Dark,
+    System,
+}
+impl ThemePref {
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            ThemePref::Light => "light",
+            ThemePref::Dark => "dark",
+            ThemePref::System => "system",
+        }
+    }
+    fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "light" => Some(ThemePref::Light),
+            "dark" => Some(ThemePref::Dark),
+            "system" => Some(ThemePref::System),
+            _ => None,
+        }
+    }
+    pub(crate) fn is_dark(self) -> bool {
+        match self {
+            ThemePref::Light => false,
+            ThemePref::Dark => true,
+            ThemePref::System => system_dark(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Density {
+    Compact,
+    Comfortable,
+    Spacious,
+}
+impl Density {
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Density::Compact => "compact",
+            Density::Comfortable => "comfortable",
+            Density::Spacious => "spacious",
+        }
+    }
+    fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "compact" => Some(Density::Compact),
+            "comfortable" => Some(Density::Comfortable),
+            "spacious" => Some(Density::Spacious),
+            _ => None,
+        }
+    }
+    /// (list row height, grid cell height, spacing scale)
+    pub(crate) fn metrics(self) -> (f32, f32, f32) {
+        match self {
+            Density::Compact => (30.0, 92.0, 0.8),
+            Density::Comfortable => (36.0, 108.0, 1.0),
+            Density::Spacious => (44.0, 124.0, 1.25),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Visibility {
+    Everyone,
+    Trusted,
+    Hidden,
+}
+impl Visibility {
+    pub(crate) fn id(self) -> &'static str {
+        match self {
+            Visibility::Everyone => "everyone",
+            Visibility::Trusted => "trusted",
+            Visibility::Hidden => "hidden",
+        }
+    }
+    fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "everyone" => Some(Visibility::Everyone),
+            "trusted" => Some(Visibility::Trusted),
+            "hidden" => Some(Visibility::Hidden),
+            _ => None,
+        }
+    }
+    /// Only "everyone" announces on the LAN. Trusted-only and hidden
+    /// suppress mDNS announcements (manual address + PIN still work);
+    /// trusted-device pinning is not implemented yet, so trusted-only
+    /// currently behaves like hidden for discovery.
+    pub(crate) fn announces(self) -> bool {
+        self == Visibility::Everyone
+    }
+}
+
+pub(crate) const ACCENTS: &[(&str, &str)] = &[
+    ("Blue", "#2563EB"),
+    ("Violet", "#7C3AED"),
+    ("Teal", "#0F766E"),
+    ("Green", "#16A34A"),
+    ("Orange", "#EA580C"),
+    ("Rose", "#E11D48"),
+    ("Amber", "#D97706"),
+    ("Slate", "#475569"),
+];
+
+// ---- paths / portable mode ----------------------------------------------
+
+fn exe_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub(crate) fn portable_mode() -> bool {
+    portable_mode_in(std::env::var("UNIFY_PORTABLE").ok().as_deref(), &exe_dir())
+}
+
+/// Pure core of portable detection, for tests.
+pub(crate) fn portable_mode_in(env_value: Option<&str>, exe_dir: &Path) -> bool {
+    if let Some(v) = env_value {
+        let v = v.trim().to_ascii_lowercase();
+        if matches!(v.as_str(), "1" | "true" | "yes" | "on") {
+            return true;
+        }
+        if matches!(v.as_str(), "0" | "false" | "no" | "off") {
+            return false;
+        }
+    }
+    exe_dir.join("portable.txt").is_file()
+}
+
+fn home() -> PathBuf {
+    unify_core::home_dir().unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub(crate) fn config_dir() -> PathBuf {
+    if portable_mode() {
+        exe_dir().join("unify-explorer-data")
+    } else if cfg!(windows) {
+        home().join("AppData/Roaming/UnifyExplorer")
+    } else {
+        home().join(".config/unify-explorer")
+    }
+}
+
+pub(crate) fn data_dir() -> PathBuf {
+    if portable_mode() {
+        exe_dir().join("unify-explorer-data")
+    } else if cfg!(windows) {
+        home().join("AppData/Local/UnifyExplorer")
+    } else {
+        home().join(".local/share/unify-explorer")
+    }
+}
+
+pub(crate) fn settings_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("UNIFY_SETTINGS_FILE") {
+        return PathBuf::from(path);
+    }
+    config_dir().join("settings.toml")
+}
+
+pub(crate) fn identity_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("UNIFY_NEARBY_IDENTITY") {
+        return PathBuf::from(path);
+    }
+    config_dir().join("nearby-identity.key")
+}
+
+pub(crate) fn index_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("UNIFY_INDEX_FILE") {
+        return PathBuf::from(path);
+    }
+    data_dir().join("search-index.bin")
+}
+
+// ---- system theme --------------------------------------------------------
+
+pub(crate) fn system_dark() -> bool {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(detect_system_dark)
+}
+
+fn detect_system_dark() -> bool {
+    if let Ok(v) = std::env::var("UNIFY_SYSTEM_THEME") {
+        return v.trim().eq_ignore_ascii_case("dark");
+    }
+    #[cfg(windows)]
+    {
+        if let Some(dark) = windows_apps_dark() {
+            return dark;
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        // GNOME color-scheme, then GTK theme name as a fallback.
+        for args in [
+            ["get", "org.gnome.desktop.interface", "color-scheme"],
+            ["get", "org.gnome.desktop.interface", "gtk-theme"],
+        ] {
+            if let Ok(out) = std::process::Command::new("gsettings").args(args).output() {
+                let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+                if text.contains("prefer-dark") || text.contains("-dark") {
+                    return true;
+                }
+                if text.contains("prefer-light") || text.contains("default") {
+                    return false;
+                }
+            }
+        }
+        if let Ok(v) = std::env::var("GTK_THEME") {
+            return v.to_ascii_lowercase().contains("dark");
+        }
+    }
+    false
+}
+
+#[cfg(windows)]
+fn windows_apps_dark() -> Option<bool> {
+    // HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize
+    // AppsUseLightTheme: 0 = dark, 1 = light. Direct advapi32 FFI.
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegGetValueW(
+            hkey: isize,
+            sub_key: *const u16,
+            value: *const u16,
+            flags: u32,
+            ty: *mut u32,
+            data: *mut u8,
+            size: *mut u32,
+        ) -> i32;
+    }
+    const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+    const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
+    let sub = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    let name = wide("AppsUseLightTheme");
+    let mut data: u32 = 0;
+    let mut size: u32 = 4;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            sub.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            &mut data as *mut u32 as *mut u8,
+            &mut size,
+        )
+    };
+    (rc == 0).then_some(data == 0)
+}
+
+// ---- the settings record -------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub(crate) struct AppSettings {
+    pub theme_pref: ThemePref,
+    pub accent_hex: String,
+    pub density: Density,
+    pub font_size: i64,
+    pub preview: bool,
+    pub dual: bool,
+    pub view: ViewMode,
+    pub show_hidden: bool,
+    pub confirm_delete: bool,
+    pub single_click: bool,
+    pub device_name: String,
+    pub visibility: Visibility,
+    pub receive_folder: String,
+    pub index_roots: Vec<String>,
+    pub index_exclusions: Vec<String>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            theme_pref: ThemePref::Light,
+            accent_hex: ACCENTS[0].1.to_string(),
+            density: Density::Comfortable,
+            font_size: 14,
+            preview: true,
+            dual: false,
+            view: ViewMode::List,
+            show_hidden: false,
+            confirm_delete: false,
+            single_click: false,
+            device_name: String::new(),
+            visibility: Visibility::Everyone,
+            receive_folder: String::new(),
+            index_roots: Vec::new(),
+            index_exclusions: Vec::new(),
+        }
+    }
+}
+
+fn string_array(cfg: &Config, path: &str) -> Vec<String> {
+    cfg.get_array(path)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+impl AppSettings {
+    pub(crate) fn load() -> Self {
+        let cfg = std::fs::read_to_string(settings_path())
+            .ok()
+            .and_then(|s| Config::parse(&s).ok())
+            .unwrap_or_default();
+        Self::from_config(&cfg)
+    }
+
+    pub(crate) fn from_config(cfg: &Config) -> Self {
+        let d = AppSettings::default();
+        Self {
+            theme_pref: cfg
+                .get_string("appearance.theme")
+                .and_then(ThemePref::from_id)
+                .unwrap_or(d.theme_pref),
+            accent_hex: cfg
+                .get_string("appearance.accent")
+                .filter(|s| Color::from_hex(s).is_some())
+                .map(|s| s.to_string())
+                .unwrap_or(d.accent_hex),
+            density: cfg
+                .get_string("appearance.density")
+                .and_then(Density::from_id)
+                .unwrap_or(d.density),
+            font_size: cfg
+                .get_int("appearance.font_size")
+                .unwrap_or(d.font_size)
+                .clamp(11, 20),
+            preview: cfg.get_bool("appearance.preview_pane").unwrap_or(d.preview),
+            dual: cfg.get_bool("appearance.dual_pane").unwrap_or(d.dual),
+            view: cfg
+                .get_string("appearance.view")
+                .and_then(ViewMode::from_id)
+                .unwrap_or(d.view),
+            show_hidden: cfg
+                .get_bool("behavior.show_hidden")
+                .unwrap_or(d.show_hidden),
+            confirm_delete: cfg
+                .get_bool("behavior.confirm_delete")
+                .unwrap_or(d.confirm_delete),
+            single_click: cfg
+                .get_string("behavior.open_click")
+                .map(|s| s == "single")
+                .unwrap_or(d.single_click),
+            device_name: cfg
+                .get_string("nearby.device_name")
+                .unwrap_or_default()
+                .to_string(),
+            visibility: cfg
+                .get_string("nearby.visibility")
+                .and_then(Visibility::from_id)
+                .unwrap_or(d.visibility),
+            receive_folder: cfg
+                .get_string("nearby.receive_folder")
+                .unwrap_or_default()
+                .to_string(),
+            index_roots: string_array(cfg, "index.roots"),
+            index_exclusions: string_array(cfg, "index.exclusions"),
+        }
+    }
+
+    pub(crate) fn apply_to_config(&self, cfg: &mut Config) {
+        let s = |v: &str| ConfigValue::String(v.to_string());
+        cfg.set("appearance.theme", s(self.theme_pref.id()));
+        cfg.set("appearance.accent", s(&self.accent_hex));
+        cfg.set("appearance.density", s(self.density.id()));
+        cfg.set("appearance.font_size", ConfigValue::Integer(self.font_size));
+        cfg.set("appearance.preview_pane", ConfigValue::Bool(self.preview));
+        cfg.set("appearance.dual_pane", ConfigValue::Bool(self.dual));
+        cfg.set("appearance.view", s(self.view.id()));
+        cfg.set("behavior.show_hidden", ConfigValue::Bool(self.show_hidden));
+        cfg.set(
+            "behavior.confirm_delete",
+            ConfigValue::Bool(self.confirm_delete),
+        );
+        cfg.set(
+            "behavior.open_click",
+            s(if self.single_click {
+                "single"
+            } else {
+                "double"
+            }),
+        );
+        cfg.set("nearby.device_name", s(&self.device_name));
+        cfg.set("nearby.visibility", s(self.visibility.id()));
+        cfg.set("nearby.receive_folder", s(&self.receive_folder));
+        let arr = |items: &[String]| {
+            ConfigValue::Array(
+                items
+                    .iter()
+                    .map(|i| ConfigValue::String(i.clone()))
+                    .collect(),
+            )
+        };
+        cfg.set("index.roots", arr(&self.index_roots));
+        cfg.set("index.exclusions", arr(&self.index_exclusions));
+    }
+
+    /// Persist, preserving unknown keys already in the file.
+    pub(crate) fn save(&self) {
+        let path = settings_path();
+        let mut cfg = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| Config::parse(&s).ok())
+            .unwrap_or_default();
+        self.apply_to_config(&mut cfg);
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&path, cfg.serialize());
+    }
+
+    pub(crate) fn accent_color(&self) -> Color {
+        Color::from_hex(&self.accent_hex).unwrap_or(Color::rgb(0x25, 0x63, 0xeb))
+    }
+
+    pub(crate) fn theme(&self) -> Theme {
+        let base = if self.theme_pref.is_dark() {
+            Theme::dark()
+        } else {
+            Theme::light()
+        };
+        let (row, _cell, spacing) = self.density.metrics();
+        base.with_accent(self.accent_color())
+            .with_metrics(row, self.font_size as f32, spacing)
+    }
+
+    pub(crate) fn index_root_paths(&self) -> Vec<PathBuf> {
+        self.index_roots
+            .iter()
+            .map(|s| expand_home(s.trim()))
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect()
+    }
+    pub(crate) fn index_exclusion_paths(&self) -> Vec<PathBuf> {
+        self.index_exclusions
+            .iter()
+            .map(|s| expand_home(s.trim()))
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect()
+    }
+}
+
+pub(crate) fn expand_home(s: &str) -> PathBuf {
+    if s == "~" {
+        return home();
+    }
+    if let Some(rest) = s.strip_prefix("~/") {
+        return home().join(rest);
+    }
+    PathBuf::from(s)
+}
+
+pub(crate) fn split_paths(text: &str) -> Vec<String> {
+    text.split([',', ';', '\n'])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+// ---- Settings window ------------------------------------------------------
+
+pub(crate) const SECTIONS: [&str; 5] = ["Appearance", "Behavior", "Nearby", "Index", "About"];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum SettingsField {
+    DeviceName,
+    ReceiveFolder,
+    IndexRoots,
+    IndexExclusions,
+}
+
+pub(crate) struct SettingsDlg {
+    pub section: usize,
+    pub focus: Option<SettingsField>,
+    pub device_name: TextField,
+    pub receive_folder: TextField,
+    pub index_roots: TextField,
+    pub index_exclusions: TextField,
+}
+
+impl SettingsDlg {
+    fn new(settings: &AppSettings, section: usize) -> Self {
+        let field = |id: u32, placeholder: &str, value: &str| {
+            let mut f = TextField::new(ui::WidgetId(id), placeholder);
+            f.set_text(value.to_string());
+            f
+        };
+        Self {
+            section: section.min(SECTIONS.len() - 1),
+            focus: None,
+            device_name: field(
+                40,
+                "Device name (blank = computer name)",
+                &settings.device_name,
+            ),
+            receive_folder: field(
+                41,
+                "Receive folder (blank = current folder)",
+                &settings.receive_folder,
+            ),
+            index_roots: field(
+                42,
+                "Roots, comma-separated (blank = home)",
+                &settings.index_roots.join(", "),
+            ),
+            index_exclusions: field(
+                43,
+                "Excluded folders, comma-separated",
+                &settings.index_exclusions.join(", "),
+            ),
+        }
+    }
+    fn field_mut(&mut self, which: SettingsField) -> &mut TextField {
+        match which {
+            SettingsField::DeviceName => &mut self.device_name,
+            SettingsField::ReceiveFolder => &mut self.receive_folder,
+            SettingsField::IndexRoots => &mut self.index_roots,
+            SettingsField::IndexExclusions => &mut self.index_exclusions,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Act {
+    Section(usize),
+    Theme(ThemePref),
+    Accent(usize),
+    Density(Density),
+    FontDelta(i64),
+    TogglePreview,
+    ToggleDual,
+    ToggleHidden,
+    ToggleConfirm,
+    ClickMode(bool),
+    Visibility(Visibility),
+    Field(SettingsField),
+    Reindex,
+    Close,
+}
+
+fn dialog_rect(w: f32, h: f32) -> Rect {
+    let bw = 880.0f32.min(w - 32.0).max(320.0);
+    let bh = 620.0f32.min(h - 32.0).max(320.0);
+    Rect::new((w - bw) / 2.0, (h - bh) / 2.0, bw, bh)
+}
+
+/// Shared layout for drawing + hit-testing. Content rows start at
+/// `content_x`, each row is 52px tall starting below the title.
+fn layout(section: usize, w: f32, h: f32) -> (Rect, Vec<(Act, Rect)>) {
+    let r = dialog_rect(w, h);
+    let mut acts: Vec<(Act, Rect)> = Vec::new();
+    for i in 0..SECTIONS.len() {
+        acts.push((
+            Act::Section(i),
+            Rect::new(
+                r.left() + 14.0,
+                r.top() + 74.0 + i as f32 * 46.0,
+                168.0,
+                40.0,
+            ),
+        ));
+    }
+    acts.push((
+        Act::Close,
+        Rect::new(r.right() - 52.0, r.top() + 14.0, 38.0, 38.0),
+    ));
+    let cx = r.left() + 214.0;
+    let cw = r.width() - 214.0 - 28.0;
+    let row = |i: usize| r.top() + 84.0 + i as f32 * 58.0;
+    let seg = |acts: &mut Vec<(Act, Rect)>, i: usize, items: &[Act]| {
+        let seg_w = ((cw - 190.0) / items.len() as f32).min(150.0);
+        for (j, act) in items.iter().enumerate() {
+            acts.push((
+                *act,
+                Rect::new(cx + 190.0 + j as f32 * (seg_w + 6.0), row(i), seg_w, 38.0),
+            ));
+        }
+    };
+    match section {
+        0 => {
+            seg(
+                &mut acts,
+                0,
+                &[
+                    Act::Theme(ThemePref::Light),
+                    Act::Theme(ThemePref::Dark),
+                    Act::Theme(ThemePref::System),
+                ],
+            );
+            for i in 0..ACCENTS.len() {
+                acts.push((
+                    Act::Accent(i),
+                    Rect::new(cx + 190.0 + i as f32 * 52.0, row(1), 44.0, 44.0),
+                ));
+            }
+            seg(
+                &mut acts,
+                2,
+                &[
+                    Act::Density(Density::Compact),
+                    Act::Density(Density::Comfortable),
+                    Act::Density(Density::Spacious),
+                ],
+            );
+            acts.push((
+                Act::FontDelta(-1),
+                Rect::new(cx + 190.0, row(3), 44.0, 38.0),
+            ));
+            acts.push((Act::FontDelta(1), Rect::new(cx + 300.0, row(3), 44.0, 38.0)));
+            acts.push((
+                Act::TogglePreview,
+                Rect::new(cx + cw - 56.0, row(4) + 4.0, 52.0, 30.0),
+            ));
+            acts.push((
+                Act::ToggleDual,
+                Rect::new(cx + cw - 56.0, row(5) + 4.0, 52.0, 30.0),
+            ));
+        }
+        1 => {
+            acts.push((
+                Act::ToggleHidden,
+                Rect::new(cx + cw - 56.0, row(0) + 4.0, 52.0, 30.0),
+            ));
+            acts.push((
+                Act::ToggleConfirm,
+                Rect::new(cx + cw - 56.0, row(1) + 4.0, 52.0, 30.0),
+            ));
+            seg(&mut acts, 2, &[Act::ClickMode(false), Act::ClickMode(true)]);
+        }
+        2 => {
+            acts.push((
+                Act::Field(SettingsField::DeviceName),
+                Rect::new(cx + 190.0, row(0), cw - 190.0, 40.0),
+            ));
+            seg(
+                &mut acts,
+                1,
+                &[
+                    Act::Visibility(Visibility::Everyone),
+                    Act::Visibility(Visibility::Trusted),
+                    Act::Visibility(Visibility::Hidden),
+                ],
+            );
+            acts.push((
+                Act::Field(SettingsField::ReceiveFolder),
+                Rect::new(cx + 190.0, row(2), cw - 190.0, 40.0),
+            ));
+        }
+        3 => {
+            acts.push((
+                Act::Field(SettingsField::IndexRoots),
+                Rect::new(cx + 190.0, row(0), cw - 190.0, 40.0),
+            ));
+            acts.push((
+                Act::Field(SettingsField::IndexExclusions),
+                Rect::new(cx + 190.0, row(1), cw - 190.0, 40.0),
+            ));
+            acts.push((Act::Reindex, Rect::new(cx + 190.0, row(2), 190.0, 40.0)));
+        }
+        _ => {}
+    }
+    (r, acts)
+}
+
+impl App {
+    pub(crate) fn open_settings(&mut self, section: usize) {
+        self.settings_dlg = Some(SettingsDlg::new(&self.settings, section));
+        self.focus = Focus::None;
+    }
+    pub(crate) fn close_settings(&mut self) {
+        self.sync_settings_fields();
+        self.settings_dlg = None;
+        self.save_settings();
+    }
+    /// Pull text-field values into the settings record (live).
+    pub(crate) fn sync_settings_fields(&mut self) {
+        if let Some(dlg) = &self.settings_dlg {
+            self.settings.device_name = dlg.device_name.text().trim().to_string();
+            self.settings.receive_folder = dlg.receive_folder.text().trim().to_string();
+            self.settings.index_roots = split_paths(dlg.index_roots.text());
+            self.settings.index_exclusions = split_paths(dlg.index_exclusions.text());
+        }
+        self.nearby_net.set_device_name(&self.settings.device_name);
+        self.nearby_net
+            .set_announce_enabled(self.settings.visibility.announces());
+    }
+    pub(crate) fn apply_appearance(&mut self) {
+        self.theme = self.settings.theme();
+    }
+    pub(crate) fn set_show_hidden(&mut self, value: bool) {
+        self.show_hidden = value;
+        self.settings.show_hidden = value;
+        self.refilter();
+        self.save_settings();
+    }
+    pub(crate) fn toggle_show_hidden(&mut self) {
+        self.set_show_hidden(!self.show_hidden);
+    }
+
+    fn settings_act(&mut self, act: Act) {
+        match act {
+            Act::Section(i) => {
+                self.sync_settings_fields();
+                if let Some(dlg) = &mut self.settings_dlg {
+                    dlg.section = i;
+                    dlg.focus = None;
+                }
+            }
+            Act::Theme(pref) => {
+                self.settings.theme_pref = pref;
+                self.apply_appearance();
+            }
+            Act::Accent(i) => {
+                if let Some((_, hex)) = ACCENTS.get(i) {
+                    self.settings.accent_hex = hex.to_string();
+                    self.apply_appearance();
+                }
+            }
+            Act::Density(d) => {
+                self.settings.density = d;
+                self.apply_appearance();
+            }
+            Act::FontDelta(d) => {
+                self.settings.font_size = (self.settings.font_size + d).clamp(11, 20);
+                self.apply_appearance();
+            }
+            Act::TogglePreview => self.toggle_preview(),
+            Act::ToggleDual => self.toggle_dual(),
+            Act::ToggleHidden => self.toggle_show_hidden(),
+            Act::ToggleConfirm => {
+                self.settings.confirm_delete = !self.settings.confirm_delete;
+            }
+            Act::ClickMode(single) => self.settings.single_click = single,
+            Act::Visibility(v) => {
+                self.settings.visibility = v;
+                self.nearby_net.set_announce_enabled(v.announces());
+            }
+            Act::Field(which) => {
+                if let Some(dlg) = &mut self.settings_dlg {
+                    dlg.focus = Some(which);
+                    dlg.field_mut(which).select_all();
+                }
+                return; // no save needed for focus change
+            }
+            Act::Reindex => {
+                self.sync_settings_fields();
+                self.save_settings();
+                self.start_indexing();
+                self.tab().status = "Reindexing with new roots/exclusions…".into();
+                return;
+            }
+            Act::Close => {
+                self.close_settings();
+                return;
+            }
+        }
+        self.save_settings();
+    }
+
+    pub(crate) fn settings_click(&mut self, x: f32, y: f32, w: f32, h: f32) -> bool {
+        let Some(dlg) = &self.settings_dlg else {
+            return false;
+        };
+        let (r, acts) = layout(dlg.section, w, h);
+        let pt = Point::new(x, y);
+        if !r.contains(pt) {
+            self.close_settings();
+            return true;
+        }
+        for (act, rect) in acts {
+            if rect.contains(pt) {
+                self.settings_act(act);
+                return true;
+            }
+        }
+        if let Some(dlg) = &mut self.settings_dlg {
+            dlg.focus = None;
+        }
+        true
+    }
+
+    pub(crate) fn settings_key(&mut self, key: Key, mods: Modifiers) -> bool {
+        if self.settings_dlg.is_none() {
+            return false;
+        }
+        match key {
+            Key::Escape => {
+                self.close_settings();
+                return true;
+            }
+            Key::Tab => {
+                // Cycle text fields in this section, else sections.
+                let fields: &[SettingsField] = match self.settings_dlg.as_ref().map(|d| d.section) {
+                    Some(2) => &[SettingsField::DeviceName, SettingsField::ReceiveFolder],
+                    Some(3) => &[SettingsField::IndexRoots, SettingsField::IndexExclusions],
+                    _ => &[],
+                };
+                if fields.is_empty() {
+                    let cur = self.settings_dlg.as_ref().map(|d| d.section).unwrap_or(0);
+                    let next = if mods.shift {
+                        (cur + SECTIONS.len() - 1) % SECTIONS.len()
+                    } else {
+                        (cur + 1) % SECTIONS.len()
+                    };
+                    self.settings_act(Act::Section(next));
+                } else {
+                    let cur = self.settings_dlg.as_ref().and_then(|d| d.focus);
+                    let idx = cur
+                        .and_then(|f| fields.iter().position(|x| *x == f))
+                        .map(|i| {
+                            if mods.shift {
+                                (i + fields.len() - 1) % fields.len()
+                            } else {
+                                (i + 1) % fields.len()
+                            }
+                        })
+                        .unwrap_or(0);
+                    self.settings_act(Act::Field(fields[idx]));
+                }
+                return true;
+            }
+            Key::Enter => {
+                let section = self.settings_dlg.as_ref().map(|d| d.section);
+                self.sync_settings_fields();
+                self.save_settings();
+                if section == Some(3) {
+                    self.settings_act(Act::Reindex);
+                } else if let Some(dlg) = &mut self.settings_dlg {
+                    dlg.focus = None;
+                }
+                return true;
+            }
+            Key::Up | Key::Down
+                if self
+                    .settings_dlg
+                    .as_ref()
+                    .map(|d| d.focus.is_none())
+                    .unwrap_or(false) =>
+            {
+                let cur = self.settings_dlg.as_ref().map(|d| d.section).unwrap_or(0);
+                let next = if key == Key::Down {
+                    (cur + 1) % SECTIONS.len()
+                } else {
+                    (cur + SECTIONS.len() - 1) % SECTIONS.len()
+                };
+                self.settings_act(Act::Section(next));
+                return true;
+            }
+            _ => {}
+        }
+        // Editing keys go to the focused field.
+        let focus = self.settings_dlg.as_ref().and_then(|d| d.focus);
+        if let Some(which) = focus {
+            if let Some(dlg) = &mut self.settings_dlg {
+                Self::edit_field_key(dlg.field_mut(which), key, mods);
+            }
+            self.sync_settings_fields();
+            self.save_settings();
+        }
+        true
+    }
+
+    pub(crate) fn settings_text(&mut self, s: &str) -> bool {
+        let focus = self.settings_dlg.as_ref().and_then(|d| d.focus);
+        match focus {
+            Some(which) => {
+                if let Some(dlg) = &mut self.settings_dlg {
+                    dlg.field_mut(which).insert(s);
+                }
+                self.sync_settings_fields();
+                self.save_settings();
+                true
+            }
+            None => self.settings_dlg.is_some(),
+        }
+    }
+
+    // ---- drawing ---------------------------------------------------------
+    fn draw_toggle(&self, p: &mut Painter, rect: Rect, on: bool) {
+        let t = &self.theme;
+        p.rounded_rect(
+            rect,
+            rect.height() / 2.0,
+            if on { t.accent } else { t.surface_hover },
+        );
+        if !on {
+            p.border(rect, rect.height() / 2.0, 1.0, t.border);
+        }
+        let knob = rect.height() - 6.0;
+        let kx = if on {
+            rect.right() - knob - 3.0
+        } else {
+            rect.left() + 3.0
+        };
+        p.rounded_rect(
+            Rect::new(kx, rect.top() + 3.0, knob, knob),
+            knob / 2.0,
+            if on { t.accent_text } else { t.text_muted },
+        );
+    }
+    fn draw_segment(
+        &self,
+        p: &mut Painter,
+        text: &TextRenderer,
+        rect: Rect,
+        label: &str,
+        selected: bool,
+    ) {
+        let t = &self.theme;
+        p.rounded_rect(rect, 9.0, if selected { t.accent } else { t.surface_hover });
+        if !selected {
+            p.border(rect, 9.0, 1.0, t.border);
+        }
+        let size = t.font_size - 1.0;
+        let label = text.fit(label, size, rect.width() - 12.0);
+        let tw = text.width(&label, size);
+        text.draw(
+            p.framebuffer(),
+            &label,
+            rect.left() + (rect.width() - tw) / 2.0,
+            rect.center().y + size * 0.36,
+            size,
+            if selected { t.accent_text } else { t.text },
+        );
+    }
+    fn draw_row_label(
+        &self,
+        p: &mut Painter,
+        text: &TextRenderer,
+        cx: f32,
+        y: f32,
+        label: &str,
+        note: &str,
+    ) {
+        let t = &self.theme;
+        text.draw(p.framebuffer(), label, cx, y + 24.0, t.font_size, t.text);
+        if !note.is_empty() {
+            text.draw(
+                p.framebuffer(),
+                &text.fit(note, 11.5, 182.0),
+                cx,
+                y + 42.0,
+                11.5,
+                t.text_muted,
+            );
+        }
+    }
+
+    pub(crate) fn draw_settings(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
+        let Some(dlg) = &self.settings_dlg else {
+            return;
+        };
+        let t = &self.theme;
+        p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::from_argb_u32(0x6600_0000));
+        let (r, acts) = layout(dlg.section, w, h);
+        p.shadow(
+            r,
+            16.0,
+            Point::new(0.0, 10.0),
+            32.0,
+            Color::from_argb_u32(0x5500_0000),
+        );
+        p.rounded_rect(r, 16.0, t.surface);
+        p.border(r, 16.0, 1.0, t.border);
+        // Sidebar
+        p.fill_rect(
+            Rect::new(r.left(), r.top(), 196.0, r.height()),
+            t.background,
+        );
+        p.fill_rect(
+            Rect::new(r.left() + 196.0, r.top(), 1.0, r.height()),
+            t.border,
+        );
+        text.draw(
+            p.framebuffer(),
+            "Settings",
+            r.left() + 22.0,
+            r.top() + 42.0,
+            20.0,
+            t.text,
+        );
+        text.draw(
+            p.framebuffer(),
+            if portable_mode() {
+                "Portable mode"
+            } else {
+                "Ctrl+, anywhere"
+            },
+            r.left() + 22.0,
+            r.top() + 64.0,
+            11.5,
+            t.text_muted,
+        );
+        for (act, rect) in &acts {
+            if let Act::Section(i) = act {
+                let selected = *i == dlg.section;
+                if selected {
+                    p.rounded_rect(*rect, 9.0, t.surface_selected);
+                }
+                text.draw(
+                    p.framebuffer(),
+                    SECTIONS[*i],
+                    rect.left() + 14.0,
+                    rect.center().y + 5.0,
+                    t.font_size,
+                    if selected { t.accent } else { t.text },
+                );
+            }
+            if *act == Act::Close {
+                p.rounded_rect(*rect, 9.0, t.surface_hover);
+                text.draw(
+                    p.framebuffer(),
+                    "×",
+                    rect.center().x - 5.0,
+                    rect.center().y + 6.0,
+                    16.0,
+                    t.text,
+                );
+            }
+        }
+        let cx = r.left() + 214.0;
+        let cw = r.width() - 214.0 - 28.0;
+        text.draw(
+            p.framebuffer(),
+            SECTIONS[dlg.section],
+            cx,
+            r.top() + 42.0,
+            18.0,
+            t.text,
+        );
+        let row = |i: usize| r.top() + 84.0 + i as f32 * 58.0;
+        let s = &self.settings;
+        match dlg.section {
+            0 => {
+                self.draw_row_label(p, text, cx, row(0), "Theme", "System follows your OS");
+                self.draw_row_label(p, text, cx, row(1), "Accent color", "");
+                self.draw_row_label(p, text, cx, row(2), "Density", "Row height + spacing");
+                self.draw_row_label(p, text, cx, row(3), "Font size", "");
+                self.draw_row_label(p, text, cx, row(4), "Preview pane", "Ctrl+Shift+V");
+                self.draw_row_label(p, text, cx, row(5), "Dual pane", "F6 switches pane");
+                text.draw(
+                    p.framebuffer(),
+                    &format!("{}", s.font_size),
+                    cx + 252.0,
+                    row(3) + 25.0,
+                    t.font_size + 1.0,
+                    t.text,
+                );
+                text.draw(
+                    p.framebuffer(),
+                    "The quick brown fox",
+                    cx + 366.0,
+                    row(3) + 25.0,
+                    t.font_size,
+                    t.text_muted,
+                );
+                for (act, rect) in &acts {
+                    match act {
+                        Act::Theme(pref) => {
+                            let label = match pref {
+                                ThemePref::Light => "Light",
+                                ThemePref::Dark => "Dark",
+                                ThemePref::System => "System",
+                            };
+                            self.draw_segment(p, text, *rect, label, s.theme_pref == *pref);
+                        }
+                        Act::Accent(i) => {
+                            let (name, hex) = ACCENTS[*i];
+                            let color = Color::from_hex(hex).unwrap_or(t.accent);
+                            let circle = Rect::new(rect.left() + 4.0, rect.top() + 2.0, 36.0, 36.0);
+                            p.rounded_rect(circle, 18.0, color);
+                            if s.accent_hex.eq_ignore_ascii_case(hex) {
+                                p.border(circle.inflate(3.0), 19.0, 2.5, t.accent);
+                                text.draw(
+                                    p.framebuffer(),
+                                    "✓",
+                                    circle.center().x - 5.0,
+                                    circle.center().y + 5.0,
+                                    14.0,
+                                    Color::WHITE,
+                                );
+                            }
+                            let tw = text.width(name, 10.0);
+                            text.draw(
+                                p.framebuffer(),
+                                name,
+                                rect.center().x - tw / 2.0,
+                                rect.bottom() - 1.0,
+                                10.0,
+                                t.text_muted,
+                            );
+                        }
+                        Act::Density(d) => {
+                            let label = match d {
+                                Density::Compact => "Compact",
+                                Density::Comfortable => "Comfortable",
+                                Density::Spacious => "Spacious",
+                            };
+                            self.draw_segment(p, text, *rect, label, s.density == *d);
+                        }
+                        Act::FontDelta(d) => {
+                            self.draw_segment(
+                                p,
+                                text,
+                                *rect,
+                                if *d < 0 { "−" } else { "+" },
+                                false,
+                            );
+                        }
+                        Act::TogglePreview => self.draw_toggle(p, *rect, self.preview_open),
+                        Act::ToggleDual => self.draw_toggle(p, *rect, self.dual),
+                        _ => {}
+                    }
+                }
+            }
+            1 => {
+                self.draw_row_label(p, text, cx, row(0), "Show hidden files", "Ctrl+H");
+                self.draw_row_label(
+                    p,
+                    text,
+                    cx,
+                    row(1),
+                    "Confirm before delete",
+                    "Ask before moving to trash",
+                );
+                self.draw_row_label(p, text, cx, row(2), "Open items with", "");
+                text.draw(
+                    p.framebuffer(),
+                    if s.single_click {
+                        "Single click opens; Ctrl/Shift+click still selects."
+                    } else {
+                        "Double click opens; single click selects."
+                    },
+                    cx,
+                    row(3) + 22.0,
+                    12.5,
+                    t.text_muted,
+                );
+                for (act, rect) in &acts {
+                    match act {
+                        Act::ToggleHidden => self.draw_toggle(p, *rect, self.show_hidden),
+                        Act::ToggleConfirm => self.draw_toggle(p, *rect, s.confirm_delete),
+                        Act::ClickMode(single) => self.draw_segment(
+                            p,
+                            text,
+                            *rect,
+                            if *single {
+                                "Single click"
+                            } else {
+                                "Double click"
+                            },
+                            s.single_click == *single,
+                        ),
+                        _ => {}
+                    }
+                }
+            }
+            2 => {
+                self.draw_row_label(
+                    p,
+                    text,
+                    cx,
+                    row(0),
+                    "Device name",
+                    "Shown to nearby devices",
+                );
+                self.draw_row_label(p, text, cx, row(1), "Visibility", "Who can discover you");
+                self.draw_row_label(
+                    p,
+                    text,
+                    cx,
+                    row(2),
+                    "Receive folder",
+                    "Blank = current folder",
+                );
+                let note = match s.visibility {
+                    Visibility::Everyone => {
+                        "Announced on your local network while the receiver is on."
+                    }
+                    Visibility::Trusted => {
+                        "Not announced yet — trusted-device list is coming; use address + PIN."
+                    }
+                    Visibility::Hidden => "Not announced. Others can still send via address + PIN.",
+                };
+                text.draw(
+                    p.framebuffer(),
+                    &text.fit(note, 12.5, cw),
+                    cx,
+                    row(3) + 22.0,
+                    12.5,
+                    t.text_muted,
+                );
+                text.draw(
+                    p.framebuffer(),
+                    &format!(
+                        "Your key fingerprint: {}",
+                        self.nearby_net.identity.fingerprint()
+                    ),
+                    cx,
+                    row(3) + 48.0,
+                    12.5,
+                    t.text_muted,
+                );
+                for (act, rect) in &acts {
+                    match act {
+                        Act::Field(which) => {
+                            let field = match which {
+                                SettingsField::DeviceName => &dlg.device_name,
+                                SettingsField::ReceiveFolder => &dlg.receive_folder,
+                                _ => continue,
+                            };
+                            self.draw_field(p, text, *rect, field, dlg.focus == Some(*which));
+                        }
+                        Act::Visibility(v) => {
+                            let label = match v {
+                                Visibility::Everyone => "Everyone",
+                                Visibility::Trusted => "Trusted only",
+                                Visibility::Hidden => "Hidden",
+                            };
+                            self.draw_segment(p, text, *rect, label, s.visibility == *v);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            3 => {
+                self.draw_row_label(p, text, cx, row(0), "Index roots", "Blank = home folder");
+                self.draw_row_label(p, text, cx, row(1), "Exclusions", "Folders never indexed");
+                self.draw_row_label(p, text, cx, row(2), "Rebuild index", "");
+                text.draw(
+                    p.framebuffer(),
+                    &text.fit(
+                        "Comma-separated paths; ~ expands to your home folder.",
+                        12.5,
+                        cw,
+                    ),
+                    cx,
+                    row(3) + 22.0,
+                    12.5,
+                    t.text_muted,
+                );
+                text.draw(
+                    p.framebuffer(),
+                    &text.fit(&self.index_status, 12.5, cw),
+                    cx,
+                    row(3) + 48.0,
+                    12.5,
+                    t.text,
+                );
+                text.draw(
+                    p.framebuffer(),
+                    &text.fit(&format!("Index file: {}", index_path().display()), 11.5, cw),
+                    cx,
+                    row(4) + 22.0,
+                    11.5,
+                    t.text_muted,
+                );
+                for (act, rect) in &acts {
+                    match act {
+                        Act::Field(which) => {
+                            let field = match which {
+                                SettingsField::IndexRoots => &dlg.index_roots,
+                                SettingsField::IndexExclusions => &dlg.index_exclusions,
+                                _ => continue,
+                            };
+                            self.draw_field(p, text, *rect, field, dlg.focus == Some(*which));
+                        }
+                        Act::Reindex => self.draw_segment(p, text, *rect, "Apply & reindex", true),
+                        _ => {}
+                    }
+                }
+            }
+            _ => {
+                let lines: Vec<(String, f32, Color)> = vec![
+                    (
+                        format!("Unify Explorer {}", env!("CARGO_PKG_VERSION")),
+                        17.0,
+                        t.text,
+                    ),
+                    (
+                        "One file explorer for Windows and Linux — same look,".into(),
+                        13.5,
+                        t.text_muted,
+                    ),
+                    (
+                        "same behavior, wherever you switch.".into(),
+                        13.5,
+                        t.text_muted,
+                    ),
+                    (String::new(), 13.5, t.text_muted),
+                    (
+                        format!("Settings: {}", settings_path().display()),
+                        12.5,
+                        t.text_muted,
+                    ),
+                    (
+                        format!("Data: {}", data_dir().display()),
+                        12.5,
+                        t.text_muted,
+                    ),
+                    (
+                        format!(
+                            "Portable mode: {}",
+                            if portable_mode() {
+                                "on (config + data beside the executable)"
+                            } else {
+                                "off (add portable.txt beside the executable, or set UNIFY_PORTABLE=1)"
+                            }
+                        ),
+                        12.5,
+                        t.text_muted,
+                    ),
+                    (String::new(), 13.5, t.text_muted),
+                    (
+                        "Built entirely in Rust on our own UI engine —".into(),
+                        13.5,
+                        t.text_muted,
+                    ),
+                    (
+                        "no third-party crates, no dependencies above the OS.".into(),
+                        13.5,
+                        t.text_muted,
+                    ),
+                    (
+                        "License: not yet selected (private development build).".into(),
+                        13.5,
+                        t.text_muted,
+                    ),
+                ];
+                for (i, (line, size, color)) in lines.iter().enumerate() {
+                    text.draw(
+                        p.framebuffer(),
+                        &text.fit(line, *size, cw),
+                        cx,
+                        row(0) + 18.0 + i as f32 * 28.0,
+                        *size,
+                        *color,
+                    );
+                }
+            }
+        }
+        text.draw(
+            p.framebuffer(),
+            &text.fit("Saves automatically · Esc closes", 11.5, 172.0),
+            r.left() + 22.0,
+            r.bottom() - 20.0,
+            11.5,
+            t.text_muted,
+        );
+    }
+
+    // ---- confirm-delete dialog ------------------------------------------
+    pub(crate) fn draw_confirm_delete(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
+        let Some(paths) = &self.confirm_delete else {
+            return;
+        };
+        let t = &self.theme;
+        p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::from_argb_u32(0x6600_0000));
+        let (bw, bh) = (460.0f32.min(w - 32.0), 210.0);
+        let r = Rect::new((w - bw) / 2.0, (h - bh) / 2.0, bw, bh);
+        p.shadow(
+            r,
+            14.0,
+            Point::new(0.0, 8.0),
+            28.0,
+            Color::from_argb_u32(0x5500_0000),
+        );
+        p.rounded_rect(r, 14.0, t.surface);
+        p.border(r, 14.0, 1.0, t.border);
+        let title = if paths.len() == 1 {
+            format!(
+                "Move “{}” to trash?",
+                paths[0]
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            )
+        } else {
+            format!("Move {} items to trash?", paths.len())
+        };
+        text.draw(
+            p.framebuffer(),
+            &text.fit(&title, 16.0, bw - 48.0),
+            r.left() + 24.0,
+            r.top() + 44.0,
+            16.0,
+            t.text,
+        );
+        text.draw(
+            p.framebuffer(),
+            "You can restore them from the trash later.",
+            r.left() + 24.0,
+            r.top() + 74.0,
+            13.0,
+            t.text_muted,
+        );
+        let (cancel, confirm) = Self::confirm_rects(r);
+        self.draw_segment(p, text, cancel, "Cancel (Esc)", false);
+        p.rounded_rect(confirm, 9.0, t.danger);
+        let label = "Move to Trash";
+        let tw = text.width(label, 13.0);
+        text.draw(
+            p.framebuffer(),
+            label,
+            confirm.left() + (confirm.width() - tw) / 2.0,
+            confirm.center().y + 5.0,
+            13.0,
+            Color::WHITE,
+        );
+    }
+    fn confirm_rects(r: Rect) -> (Rect, Rect) {
+        (
+            Rect::new(r.left() + 24.0, r.bottom() - 64.0, 160.0, 42.0),
+            Rect::new(r.right() - 184.0, r.bottom() - 64.0, 160.0, 42.0),
+        )
+    }
+    pub(crate) fn confirm_delete_click(&mut self, x: f32, y: f32, w: f32, h: f32) -> bool {
+        if self.confirm_delete.is_none() {
+            return false;
+        }
+        let (bw, bh) = (460.0f32.min(w - 32.0), 210.0);
+        let r = Rect::new((w - bw) / 2.0, (h - bh) / 2.0, bw, bh);
+        let (cancel, confirm) = Self::confirm_rects(r);
+        let pt = Point::new(x, y);
+        if confirm.contains(pt) {
+            if let Some(paths) = self.confirm_delete.take() {
+                self.do_trash(&paths);
+            }
+        } else if cancel.contains(pt) || !r.contains(pt) {
+            self.confirm_delete = None;
+            self.tab().status = "Delete cancelled".into();
+        }
+        true
+    }
+    pub(crate) fn confirm_delete_key(&mut self, key: Key) -> bool {
+        if self.confirm_delete.is_none() {
+            return false;
+        }
+        match key {
+            Key::Enter => {
+                if let Some(paths) = self.confirm_delete.take() {
+                    self.do_trash(&paths);
+                }
+            }
+            Key::Escape => {
+                self.confirm_delete = None;
+                self.tab().status = "Delete cancelled".into();
+            }
+            _ => {}
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_round_trip_through_config() {
+        let mut s = AppSettings {
+            theme_pref: ThemePref::System,
+            accent_hex: "#E11D48".into(),
+            density: Density::Compact,
+            font_size: 16,
+            show_hidden: true,
+            confirm_delete: true,
+            single_click: true,
+            device_name: "Roshan-PC".into(),
+            visibility: Visibility::Hidden,
+            receive_folder: "~/Downloads/Incoming".into(),
+            index_roots: vec!["~/Documents".into(), "/data".into()],
+            index_exclusions: vec!["~/Documents/cache".into()],
+            ..AppSettings::default()
+        };
+        s.view = ViewMode::Gallery;
+        let mut cfg = Config::parse("[custom]\nkeep = \"me\"\n").unwrap();
+        s.apply_to_config(&mut cfg);
+        let text = cfg.serialize();
+        let back = AppSettings::from_config(&Config::parse(&text).unwrap());
+        assert_eq!(back.theme_pref, ThemePref::System);
+        assert_eq!(back.accent_hex, "#E11D48");
+        assert_eq!(back.density, Density::Compact);
+        assert_eq!(back.font_size, 16);
+        assert!(back.show_hidden && back.confirm_delete && back.single_click);
+        assert_eq!(back.device_name, "Roshan-PC");
+        assert_eq!(back.visibility, Visibility::Hidden);
+        assert_eq!(back.receive_folder, "~/Downloads/Incoming");
+        assert_eq!(back.index_roots, vec!["~/Documents", "/data"]);
+        assert_eq!(back.index_exclusions, vec!["~/Documents/cache"]);
+        assert_eq!(back.view, ViewMode::Gallery);
+        // Unknown keys survive a save cycle.
+        assert!(text.contains("keep = \"me\""));
+        // Invalid values fall back to defaults.
+        let bad =
+            Config::parse("[appearance]\ntheme = \"neon\"\naccent = \"junk\"\nfont_size = 99\n")
+                .unwrap();
+        let back = AppSettings::from_config(&bad);
+        assert_eq!(back.theme_pref, ThemePref::Light);
+        assert_eq!(back.font_size, 20);
+    }
+
+    #[test]
+    fn portable_detection() {
+        let dir = std::env::temp_dir().join(format!("unify-portable-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        assert!(!portable_mode_in(None, &dir));
+        assert!(portable_mode_in(Some("1"), &dir));
+        assert!(portable_mode_in(Some("true"), &dir));
+        assert!(!portable_mode_in(Some("0"), &dir));
+        std::fs::write(dir.join("portable.txt"), "").unwrap();
+        assert!(portable_mode_in(None, &dir));
+        assert!(!portable_mode_in(Some("0"), &dir)); // env can force off
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn theme_applies_accent_density_font() {
+        let s = AppSettings {
+            theme_pref: ThemePref::Dark,
+            accent_hex: "#E11D48".into(),
+            density: Density::Spacious,
+            font_size: 16,
+            ..AppSettings::default()
+        };
+        let t = s.theme();
+        assert!(t.is_dark());
+        assert_eq!(t.accent, Color::rgb(0xe1, 0x1d, 0x48));
+        assert_eq!(t.row_height, 44.0);
+        assert_eq!(t.font_size, 16.0);
+        assert_eq!(split_paths(" ~/a, /b ;~/c "), vec!["~/a", "/b", "~/c"]);
+    }
+}

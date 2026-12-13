@@ -1,7 +1,10 @@
 //! OpenType shaping basics (std only, from the OpenType spec):
 //!
-//! - GSUB ligature substitution (lookup type 4) for `liga`/`rlig` features:
-//!   e.g. f+i -> fi glyph when the font provides it.
+//! - GSUB ligature substitution (lookup type 4) for `liga`/`rlig`/`ccmp`
+//!   features: e.g. f+i -> fi, emoji ZWJ sequences -> single glyph.
+//! - GSUB single substitution (lookup type 1) for Arabic positional forms
+//!   (`isol`/`init`/`medi`/`fina`, see `complex`) and Indic reordering
+//!   basics (pre-base matra, reph).
 //! - Kerning from the legacy `kern` table (format 0) and GPOS PairPos
 //!   (lookup type 2, formats 1 and 2) under the `kern` feature.
 //!
@@ -10,6 +13,7 @@
 
 use std::collections::HashMap;
 
+use crate::complex::{arabic_forms, indic_reorder, is_arabic, is_indic};
 use crate::font::{Font, GlyphId};
 
 fn u16be(data: &[u8], off: usize) -> Option<u16> {
@@ -115,7 +119,7 @@ fn parse_gsub_ligatures(font: &Font) -> HashMap<Vec<GlyphId>, GlyphId> {
     let Some(gsub) = font.table_data(b"GSUB") else {
         return map;
     };
-    for lookup in feature_lookups(gsub, &[*b"liga", *b"rlig"]) {
+    for lookup in feature_lookups(gsub, &[*b"liga", *b"rlig", *b"ccmp"]) {
         for sub in lookup_subtables(gsub, lookup, 4) {
             // LigatureSubst format 1: format(2) coverage(2) setCount(2) sets...
             if u16be(gsub, sub) != Some(1) {
@@ -163,6 +167,44 @@ fn parse_gsub_ligatures(font: &Font) -> HashMap<Vec<GlyphId>, GlyphId> {
                         map.entry(seq).or_insert(lig_glyph);
                     }
                 }
+            }
+        }
+    }
+    map
+}
+
+/// GSUB single substitutions (lookup type 1, formats 1 and 2) for one
+/// feature: glyph -> replacement glyph.
+fn parse_gsub_single(font: &Font, feature: [u8; 4]) -> HashMap<GlyphId, GlyphId> {
+    let mut map = HashMap::new();
+    let Some(gsub) = font.table_data(b"GSUB") else {
+        return map;
+    };
+    for lookup in feature_lookups(gsub, &[feature]) {
+        for sub in lookup_subtables(gsub, lookup, 1) {
+            let Some(cov_off) = u16be(gsub, sub + 2).map(|v| sub + v as usize) else {
+                continue;
+            };
+            let coverage = parse_coverage(gsub, cov_off);
+            match u16be(gsub, sub) {
+                Some(1) => {
+                    // DeltaGlyphID added modulo 65536.
+                    if let Some(delta) = i16be(gsub, sub + 4) {
+                        for g in coverage {
+                            map.entry(g).or_insert(g.wrapping_add(delta as u16));
+                        }
+                    }
+                }
+                Some(2) => {
+                    if let Some(count) = u16be(gsub, sub + 4) {
+                        for i in 0..(count as usize).min(coverage.len()) {
+                            if let Some(repl) = u16be(gsub, sub + 6 + i * 2) {
+                                map.entry(coverage[i]).or_insert(repl);
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -361,6 +403,8 @@ pub struct Shaper {
     ligatures: HashMap<Vec<GlyphId>, GlyphId>,
     max_ligature_len: usize,
     kerning: HashMap<(GlyphId, GlyphId), i16>,
+    /// Arabic positional-form substitutions by feature tag.
+    forms: HashMap<[u8; 4], HashMap<GlyphId, GlyphId>>,
 }
 
 impl Shaper {
@@ -371,10 +415,18 @@ impl Shaper {
         // GPOS is authoritative in OpenType; legacy kern fills gaps.
         parse_gpos_kerning(font, &mut kerning);
         parse_kern_table(font, &mut kerning);
+        let mut forms = HashMap::new();
+        for feature in [*b"isol", *b"init", *b"medi", *b"fina"] {
+            let map = parse_gsub_single(font, feature);
+            if !map.is_empty() {
+                forms.insert(feature, map);
+            }
+        }
         Self {
             ligatures,
             max_ligature_len,
             kerning,
+            forms,
         }
     }
 
@@ -391,12 +443,41 @@ impl Shaper {
         self.ligatures.get(sequence).copied()
     }
 
-    /// Shape text: cmap -> ligature substitution (longest match) -> kerning.
+    /// Single-substitution result for a feature (e.g. Arabic `init` form
+    /// of a glyph), if the font provides one.
+    pub fn single_subst(&self, feature: [u8; 4], glyph: GlyphId) -> Option<GlyphId> {
+        self.forms.get(&feature)?.get(&glyph).copied()
+    }
+
+    /// True if the font has Arabic positional-form substitutions.
+    pub fn has_arabic_forms(&self) -> bool {
+        !self.forms.is_empty()
+    }
+
+    /// Shape text: complex-script preprocessing (Arabic positional forms,
+    /// Indic reordering) -> cmap -> ligature substitution (longest match)
+    /// -> kerning. Clusters are byte indices into `text`.
     pub fn shape(&self, font: &Font, text: &str) -> Vec<ShapedGlyph> {
-        let glyphs: Vec<(GlyphId, usize)> = text
-            .char_indices()
-            .map(|(i, c)| (font.glyph_id(c), i))
-            .collect();
+        let chars: Vec<(char, usize)> = text.char_indices().map(|(i, c)| (c, i)).collect();
+        // Indic visual reordering (i-matra / reph) at character level.
+        let chars = if chars.iter().any(|(c, _)| is_indic(*c)) {
+            indic_reorder(&chars)
+        } else {
+            chars
+        };
+        let mut glyphs: Vec<(GlyphId, usize)> =
+            chars.iter().map(|&(c, i)| (font.glyph_id(c), i)).collect();
+        // Arabic positional forms via GSUB single substitution.
+        if !self.forms.is_empty() && chars.iter().any(|(c, _)| is_arabic(*c)) {
+            let plain: Vec<char> = chars.iter().map(|c| c.0).collect();
+            for (idx, form) in arabic_forms(&plain).into_iter().enumerate() {
+                if let Some(form) = form {
+                    if let Some(repl) = self.single_subst(form.feature(), glyphs[idx].0) {
+                        glyphs[idx].0 = repl;
+                    }
+                }
+            }
+        }
         let mut substituted: Vec<(GlyphId, usize)> = Vec::with_capacity(glyphs.len());
         let mut i = 0;
         while i < glyphs.len() {
@@ -491,6 +572,36 @@ mod tests {
             kerned > 0.0 && kerned <= plain + 0.01,
             "kerned {kerned} plain {plain}"
         );
+    }
+
+    #[test]
+    fn arabic_positional_forms_with_real_font() {
+        let Ok(bytes) = std::fs::read("/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf")
+        else {
+            return;
+        };
+        let font = Font::load(bytes).unwrap();
+        let shaper = Shaper::from_font(&font);
+        assert!(
+            shaper.has_arabic_forms(),
+            "Noto Sans Arabic has init/medi/fina"
+        );
+        let beh = font.glyph_id('\u{0628}');
+        assert_ne!(beh, 0);
+        // Isolated beh vs initial beh (beh+beh) vs final beh.
+        let iso = shaper.shape(&font, "\u{0628}");
+        let pair = shaper.shape(&font, "\u{0628}\u{0628}");
+        assert_eq!(pair.len(), 2);
+        assert_ne!(pair[0].glyph, iso[0].glyph, "initial form differs");
+        assert_ne!(pair[1].glyph, iso[0].glyph, "final form differs");
+        assert_ne!(pair[0].glyph, pair[1].glyph);
+        // Medial: beh beh beh middle differs from initial/final.
+        let triple = shaper.shape(&font, "\u{0628}\u{0628}\u{0628}");
+        assert_ne!(triple[1].glyph, triple[0].glyph);
+        assert_ne!(triple[1].glyph, triple[2].glyph);
+        // Lam-alef ligature collapses to one glyph (rlig).
+        let lam_alef = shaper.shape(&font, "\u{0644}\u{0627}");
+        assert_eq!(lam_alef.len(), 1, "lam-alef ligature: {lam_alef:?}");
     }
 
     #[test]
