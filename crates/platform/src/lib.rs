@@ -17,11 +17,16 @@ pub mod dbus_client;
 pub mod dnd;
 pub mod ime;
 pub mod shell;
+pub mod single_instance;
 pub mod wayland;
 // COM handler logic is compiled on every OS (only the HBITMAP /
 // registry FFI inside is `cfg(windows)`) so vtables, refcounting
 // and stream reading are unit-tested on Linux CI-less dev too.
 pub mod windows_com;
+// Win32 mouse-message decoding is likewise pure and compiled on
+// every OS, so the CS_DBLCLKS double-click sequence is
+// unit-tested off Windows too.
+pub mod windows_mouse;
 
 #[cfg(target_os = "macos")]
 pub mod macos;
@@ -290,6 +295,13 @@ pub trait Window {
         self.present(framebuffer, width, height);
     }
     fn set_title(&mut self, title: &str);
+    /// Raise the window and give it focus (un-minimizing if
+    /// needed), e.g. when a second launch forwards to this
+    /// instance. Best effort: window managers may refuse or
+    /// only mark the window urgent (Wayland cannot self-focus
+    /// at all without an activation token, so it is a no-op
+    /// there; the forwarded tab still opens).
+    fn focus(&mut self) {}
     /// Logical window size (layout units).
     fn size(&self) -> (u32, u32);
     /// Device pixels per logical pixel for this window right now.

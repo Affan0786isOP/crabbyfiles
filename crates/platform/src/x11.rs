@@ -288,6 +288,8 @@ extern "C" {
     ) -> XID;
     fn XSelectInput(dpy: *mut Display, w: XID, mask: c_long) -> c_int;
     fn XMapWindow(dpy: *mut Display, w: XID) -> c_int;
+    fn XRaiseWindow(dpy: *mut Display, w: XID) -> c_int;
+    fn XSetInputFocus(dpy: *mut Display, focus: XID, revert_to: c_int, time: c_ulong) -> c_int;
     fn XStoreName(dpy: *mut Display, w: XID, name: *const c_char) -> c_int;
     fn XInternAtom(dpy: *mut Display, name: *const c_char, only_if_exists: c_int) -> Atom;
     fn XSetWMProtocols(dpy: *mut Display, w: XID, protocols: *mut Atom, count: c_int) -> c_int;
@@ -2434,6 +2436,41 @@ impl Window for X11Window {
                 XStoreName(self.display, self.window, c.as_ptr());
                 XFlush(self.display);
             }
+        }
+    }
+
+    fn focus(&mut self) {
+        // EWMH _NET_ACTIVE_WINDOW to the root window is the
+        // polite ask (the WM un-minimizes, switches workspace,
+        // and focuses, subject to its focus-stealing policy);
+        // map/raise/set-focus cover WMs without EWMH. Source
+        // indication 1 = application, timestamp CurrentTime.
+        let net_active = self.atom("_NET_ACTIVE_WINDOW");
+        unsafe {
+            XMapWindow(self.display, self.window);
+            XRaiseWindow(self.display, self.window);
+            let mut event = XEvent { pad: [0; 24] };
+            event.client = XClientMessageEvent {
+                kind: CLIENT_MESSAGE,
+                serial: 0,
+                send_event: 1,
+                display: self.display,
+                window: self.window,
+                message_type: net_active,
+                format: 32,
+                data: [1, 0, 0, 0, 0],
+            };
+            // SubstructureRedirectMask | SubstructureNotifyMask.
+            XSendEvent(
+                self.display,
+                self.root,
+                0,
+                (1 << 20) | (1 << 19),
+                &mut event,
+            );
+            // RevertToParent = 2, CurrentTime = 0.
+            XSetInputFocus(self.display, self.window, 2, 0);
+            XFlush(self.display);
         }
     }
 

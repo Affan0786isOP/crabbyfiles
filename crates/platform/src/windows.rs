@@ -32,10 +32,8 @@
 //! `Drop` after `DestroyWindow`.
 
 use crate::ime::{imm_target_clause, parse_candidate_list, utf16_to_byte, DeadKey};
-use crate::{
-    Composition, CursorShape, Event, Key, Modifiers, MouseButton, PlatformError, Window,
-    WindowConfig,
-};
+use crate::windows_mouse::mouse_button_message;
+use crate::{Composition, CursorShape, Event, Key, Modifiers, PlatformError, Window, WindowConfig};
 use foundation::ScaleFactor;
 use std::collections::VecDeque;
 use std::ffi::c_void;
@@ -189,15 +187,10 @@ const WM_CHAR: UINT = 0x0102;
 const WM_SYSKEYDOWN: UINT = 0x0104;
 const WM_SYSKEYUP: UINT = 0x0105;
 const WM_MOUSEMOVE: UINT = 0x0200;
-const WM_LBUTTONDOWN: UINT = 0x0201;
-const WM_LBUTTONUP: UINT = 0x0202;
-const WM_RBUTTONDOWN: UINT = 0x0204;
-const WM_RBUTTONUP: UINT = 0x0205;
-const WM_MBUTTONDOWN: UINT = 0x0207;
-const WM_MBUTTONUP: UINT = 0x0208;
+// WM_*BUTTONDOWN/UP/DBLCLK constants live in `windows_mouse`,
+// next to the pure decoder the window procedure dispatches
+// through (compiled and tested on every OS).
 const WM_MOUSEWHEEL: UINT = 0x020A;
-const WM_XBUTTONDOWN: UINT = 0x020B;
-const WM_XBUTTONUP: UINT = 0x020C;
 const WM_MOUSEHWHEEL: UINT = 0x020E;
 const WM_DROPFILES: UINT = 0x0233;
 const WM_DPICHANGED: UINT = 0x02E0;
@@ -230,6 +223,7 @@ const WS_OVERLAPPEDWINDOW: DWORD = 0x00CF_0000;
 const WS_VISIBLE: DWORD = 0x1000_0000;
 const CW_USEDEFAULT: i32 = i32::MIN;
 const SW_SHOW: i32 = 5;
+const SW_RESTORE: i32 = 9;
 const GWLP_USERDATA: i32 = -21;
 const PM_REMOVE: UINT = 0x0001;
 const QS_ALLINPUT: DWORD = 0x04FF;
@@ -305,6 +299,9 @@ extern "system" {
     fn DestroyWindow(hwnd: HWND) -> BOOL;
     fn ShowWindow(hwnd: HWND, cmd_show: i32) -> BOOL;
     fn UpdateWindow(hwnd: HWND) -> BOOL;
+    fn IsIconic(hwnd: HWND) -> BOOL;
+    fn BringWindowToTop(hwnd: HWND) -> BOOL;
+    fn SetForegroundWindow(hwnd: HWND) -> BOOL;
     fn SetWindowTextW(hwnd: HWND, text: *const u16) -> BOOL;
     fn GetClientRect(hwnd: HWND, rect: *mut Rect) -> BOOL;
     fn AdjustWindowRectEx(rect: *mut Rect, style: DWORD, menu: BOOL, ex_style: DWORD) -> BOOL;
@@ -1065,39 +1062,40 @@ unsafe extern "system" fn wnd_proc(
             });
             0
         }
-        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
-            SetCapture(hwnd);
-            let button = match msg {
-                WM_LBUTTONDOWN => MouseButton::Left,
-                WM_RBUTTONDOWN => MouseButton::Right,
-                WM_MBUTTONDOWN => MouseButton::Middle,
-                _ => MouseButton::Other(((w_param >> 16) & 0xFFFF) as u8),
-            };
+        // Every mouse-button message, decoded by the pure
+        // `windows_mouse` mapping. Crucially this includes
+        // WM_*BUTTONDBLCLK: the class style has CS_DBLCLKS, so
+        // Windows sends DBLCLK *instead of* the second DOWN of a
+        // double-click. When DBLCLK fell through to DefWindowProc
+        // the app saw press 1, then press 3 as its second down —
+        // three clicks to open a folder. DBLCLK decodes to an
+        // ordinary MouseDown, matching X11/Wayland/macOS, which
+        // deliver every press.
+        _ if mouse_button_message(msg, w_param).is_some() => {
+            let (button, pressed) = mouse_button_message(msg, w_param).unwrap();
+            if pressed {
+                SetCapture(hwnd);
+            } else {
+                ReleaseCapture();
+            }
             let (x, y) = state.logical(lo_word(l_param), hi_word(l_param));
-            state.queue.push_back(Event::MouseDown {
-                x,
-                y,
-                button,
-                modifiers: modifiers_from_mouse_wparam(state, w_param),
+            let modifiers = modifiers_from_mouse_wparam(state, w_param);
+            state.queue.push_back(if pressed {
+                Event::MouseDown {
+                    x,
+                    y,
+                    button,
+                    modifiers,
+                }
+            } else {
+                Event::MouseUp {
+                    x,
+                    y,
+                    button,
+                    modifiers,
+                }
             });
             TRUE as LRESULT // required for XBUTTON messages
-        }
-        WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => {
-            ReleaseCapture();
-            let button = match msg {
-                WM_LBUTTONUP => MouseButton::Left,
-                WM_RBUTTONUP => MouseButton::Right,
-                WM_MBUTTONUP => MouseButton::Middle,
-                _ => MouseButton::Other(((w_param >> 16) & 0xFFFF) as u8),
-            };
-            let (x, y) = state.logical(lo_word(l_param), hi_word(l_param));
-            state.queue.push_back(Event::MouseUp {
-                x,
-                y,
-                button,
-                modifiers: modifiers_from_mouse_wparam(state, w_param),
-            });
-            TRUE as LRESULT
         }
         WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
             // Wheel coords are screen-relative; delta is in 120ths of a
@@ -1383,6 +1381,10 @@ impl WinWindow {
             let class_name = wide("CrabbyFilesWindow");
             let class = WndClassExW {
                 cb_size: std::mem::size_of::<WndClassExW>() as UINT,
+                // CS_DBLCLKS: second press of a double-click arrives
+                // as WM_*BUTTONDBLCLK instead of WM_*BUTTONDOWN;
+                // `windows_mouse::mouse_button_message` decodes both
+                // to MouseDown so no press is lost.
                 style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
                 lpfn_wnd_proc: Some(wnd_proc),
                 cb_cls_extra: 0,
@@ -1574,6 +1576,21 @@ impl Window for WinWindow {
         let title = wide(title);
         unsafe {
             SetWindowTextW(self.hwnd, title.as_ptr());
+        }
+    }
+
+    fn focus(&mut self) {
+        unsafe {
+            if IsIconic(self.hwnd) != FALSE {
+                ShowWindow(self.hwnd, SW_RESTORE);
+            }
+            BringWindowToTop(self.hwnd);
+            // May be refused by foreground-lock rules; the
+            // secondary launch calls AllowSetForegroundWindow
+            // before forwarding, which is what normally lets
+            // this succeed. Worst case the taskbar button
+            // flashes, which still signals the user.
+            SetForegroundWindow(self.hwnd);
         }
     }
 
