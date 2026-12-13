@@ -15,7 +15,27 @@ crabbyfiles --unregister-shell  # remove everything
 crabbyfiles --shell-status      # print current registration
 crabbyfiles <folder>            # open a folder (shell double-click)
 crabbyfiles --select <file>     # open parent, select the file
+crabbyfiles --new-window        # force a separate instance/window
 ```
+
+## Single instance
+
+Launching CrabbyFiles again while it is already running does
+not start a second process (with a second indexer and working
+set): the new launch forwards its folders/`--select` target to
+the running instance, which opens them as new tabs and raises
+its window, and the new process exits. A bare relaunch just
+focuses the existing window.
+
+The guard is scoped by settings location, so an installed
+copy, each portable copy, and each `CRABBY_SETTINGS_FILE`
+profile run independently. `--new-window` (the launcher
+*New Window* action) or `CRABBY_ALLOW_MULTIPLE=1` forces a
+separate instance; `--help`/`--version` and the registration
+commands above always run standalone. Mechanism: named mutex
++ named pipe on Windows, `flock` lockfile + Unix socket in
+the runtime dir on Linux/macOS. If the guard cannot be set
+up, the app simply runs without it.
 
 ## Linux (implemented, tested)
 

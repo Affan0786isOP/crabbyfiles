@@ -1507,6 +1507,37 @@ impl Window for MacWindow {
         }
     }
 
+    fn focus(&mut self) {
+        unsafe {
+            // Un-minimize from the Dock, bring to front, and
+            // activate the app (we are not the active app when a
+            // second launch forwards to us).
+            msg!(
+                self.window,
+                sel("deminiaturize:"),
+                unsafe extern "C" fn(Id, Sel, Id),
+                NIL
+            );
+            msg!(
+                self.window,
+                sel("makeKeyAndOrderFront:"),
+                unsafe extern "C" fn(Id, Sel, Id),
+                NIL
+            );
+            let app: Id = msg!(
+                cls("NSApplication"),
+                sel("sharedApplication"),
+                unsafe extern "C" fn(Id, Sel) -> Id
+            );
+            msg!(
+                app,
+                sel("activateIgnoringOtherApps:"),
+                unsafe extern "C" fn(Id, Sel, Bool),
+                YES
+            );
+        }
+    }
+
     fn size(&self) -> (u32, u32) {
         self.size
     }

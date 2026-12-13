@@ -58,11 +58,18 @@ const fn make_table() -> [u32; 256] {
 const CRC_TABLE: [u32; 256] = make_table();
 
 pub fn crc32(data: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
+    crc32_update(0xFFFF_FFFF, data) ^ 0xFFFF_FFFF
+}
+
+/// Feed more bytes into a running CRC-32. Start from
+/// `0xFFFF_FFFF` and XOR with `0xFFFF_FFFF` at the end (as
+/// [`crc32`] does); used to CRC streamed data without holding
+/// it all in memory.
+pub(crate) fn crc32_update(mut crc: u32, data: &[u8]) -> u32 {
     for &b in data {
         crc = CRC_TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
     }
-    crc ^ 0xFFFF_FFFF
+    crc
 }
 
 // ---------- Inflate (RFC 1951) ----------

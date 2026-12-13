@@ -1568,17 +1568,32 @@ fn search_rect(w: f32) -> Rect {
 /// room for it *and* the "+" button: with the old fixed reserve
 /// the "+" slid under the cluster from the third tab on at the
 /// default window width, and clicks there hit cluster buttons
-/// (they are hit-tested first).
+/// (they were hit-tested first).
 const TOP_BUTTONS_RESERVE: f32 = 664.0 + 16.0;
+/// "+" (new tab) button size: wider than the old 32px and the
+/// full tab-bar height, so it is an easy target. This one rect
+/// is both the rendered rect and the hit rect (`new_tab_rect`
+/// feeds draw, hit-test, hover, and a11y alike) — they cannot
+/// drift apart.
+const NEW_TAB_W: f32 = 40.0;
+/// Gap between the last tab and the "+" button.
+const NEW_TAB_GAP: f32 = 4.0;
 
 /// Tab strip rects for `count` tabs (pure; `rtl` passed in so
 /// geometry is unit-testable without the global locale).
 fn tab_strip_rects(count: usize, w: f32, rtl: bool) -> Vec<Rect> {
     let n = count.max(1) as f32;
-    // Strip + gaps + "+" button (32 + 6) fit between the 10px
-    // edge margin and the top-button cluster.
-    let avail = w - TOP_BUTTONS_RESERVE - 10.0 - 38.0 - (n - 1.0) * 4.0;
-    let tw = (avail / n).clamp(48.0, 200.0);
+    // Strip + gaps + "+" button fit between the 10px edge margin
+    // and the top-button cluster. There is deliberately no
+    // minimum tab width: the old 48px floor made the strip (and
+    // the "+" after it) overflow under the cluster once
+    // `avail / n` dropped below it (12 tabs at the default
+    // width, fewer in a narrow window). Tabs shrink to fit
+    // exactly instead, so strip + "+" always end clear of the
+    // cluster; narrow tabs just lose their close button (see
+    // `tab_close_rect`).
+    let avail = w - TOP_BUTTONS_RESERVE - 10.0 - (NEW_TAB_GAP + NEW_TAB_W) - (n - 1.0) * 4.0;
+    let tw = (avail / n).clamp(0.0, 200.0);
     (0..count.max(1))
         .map(|i| {
             if rtl {
@@ -1593,11 +1608,33 @@ fn tab_strip_rects(count: usize, w: f32, rtl: bool) -> Vec<Rect> {
 fn new_tab_rect_for(count: usize, w: f32, rtl: bool) -> Rect {
     let rects = tab_strip_rects(count, w, rtl);
     let x = if rtl {
-        rects.last().map(|r| r.left() - 38.0).unwrap_or(w - 42.0)
+        rects
+            .last()
+            .map(|r| r.left() - NEW_TAB_GAP - NEW_TAB_W)
+            .unwrap_or(w - 10.0 - NEW_TAB_W)
     } else {
-        rects.last().map(|r| r.right() + 6.0).unwrap_or(10.0)
+        rects
+            .last()
+            .map(|r| r.right() + NEW_TAB_GAP)
+            .unwrap_or(10.0)
     };
-    Rect::new(x, 6.0, 32.0, TABS_H - 8.0)
+    // Full tab-bar height (y 0..TABS_H), not just the tab height.
+    Rect::new(x, 0.0, NEW_TAB_W, TABS_H)
+}
+
+/// Close-button rect inside a tab, or `Rect::ZERO` (no close
+/// button) when the tab is too narrow to hold one without it
+/// spilling onto the neighbouring tab / "+" button. Ctrl+W
+/// still closes such tabs.
+fn tab_close_rect(tab: Rect, rtl: bool) -> Rect {
+    if tab.width() < 48.0 {
+        return Rect::ZERO;
+    }
+    if rtl {
+        Rect::new(tab.left() + 6.0, tab.top() + 5.0, 20.0, 20.0)
+    } else {
+        Rect::new(tab.right() - 26.0, tab.top() + 5.0, 20.0, 20.0)
+    }
 }
 
 fn tab_rects(app: &App, w: f32) -> Vec<(u64, Rect, Rect)> {
@@ -1608,18 +1645,48 @@ fn tab_rects(app: &App, w: f32) -> Vec<(u64, Rect, Rect)> {
         .tabs()
         .iter()
         .zip(rects)
-        .map(|(t, r)| {
-            let close = if rtl {
-                Rect::new(r.left() + 6.0, r.top() + 5.0, 20.0, 20.0)
-            } else {
-                Rect::new(r.right() - 26.0, r.top() + 5.0, 20.0, 20.0)
-            };
-            (t.id, r, close)
-        })
+        .map(|(t, r)| (t.id, r, tab_close_rect(r, rtl)))
         .collect()
 }
 fn new_tab_rect(app: &App, w: f32) -> Rect {
     new_tab_rect_for(app.tabs.tabs().len(), w, i18n::is_rtl())
+}
+
+/// What a left click in the tab bar lands on (pure, so hit
+/// priority is unit-testable across widths/counts/directions).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TabBarHit {
+    NewTab,
+    TopButton(&'static str),
+    /// Index into the tab list.
+    TabClose(usize),
+    /// Index into the tab list.
+    Tab(usize),
+}
+
+fn tab_bar_hit(count: usize, w: f32, rtl: bool, p: Point) -> Option<TabBarHit> {
+    // "+" first: it is drawn last (on top of tabs and cluster),
+    // so it must also win the hit test wherever geometry ever
+    // overlaps (e.g. a window narrower than the cluster itself).
+    // Hit-testing the cluster first is what made "+" unclickable
+    // when it slid underneath it.
+    if new_tab_rect_for(count, w, rtl).contains(p) {
+        return Some(TabBarHit::NewTab);
+    }
+    for (id, r) in App::top_buttons_for(w, rtl) {
+        if r.contains(p) {
+            return Some(TabBarHit::TopButton(id));
+        }
+    }
+    for (i, r) in tab_strip_rects(count, w, rtl).into_iter().enumerate() {
+        if tab_close_rect(r, rtl).contains(p) {
+            return Some(TabBarHit::TabClose(i));
+        }
+        if r.contains(p) {
+            return Some(TabBarHit::Tab(i));
+        }
+    }
+    None
 }
 
 /// OS window title for a folder: "<folder> — CrabbyFiles"
@@ -1960,20 +2027,26 @@ impl App {
                 .unwrap_or_default();
             let label = text.fit(&title, 13.0, r.width() - 44.0);
             text.draw(p, &label, r.left() + 12.0, r.center().y + 5.0, 13.0, t.text);
-            icons::glyph(
-                &mut p,
-                Rect::new(close.left() + 4.0, close.top() + 4.0, 12.0, 12.0),
-                icons::Glyph::Close,
-                t.text_muted,
-            );
+            // Zero-size close rect = tab too narrow for a close
+            // button (see tab_close_rect); draw no glyph.
+            if close.width() > 0.0 {
+                icons::glyph(
+                    &mut p,
+                    Rect::new(close.left() + 4.0, close.top() + 4.0, 12.0, 12.0),
+                    icons::Glyph::Close,
+                    t.text_muted,
+                );
+            }
         }
         self.draw_top_buttons(&mut p, text, w);
+        // Drawn last (on top) and hit-tested first (tab_bar_hit);
+        // `nt` is the same rect for both.
         let nt = new_tab_rect(self, w);
         p.rounded_rect(nt, 8.0, t.background);
         self.draw_hover(&mut p, nt, 8.0, "new-tab".into(), nt.contains(self.hover));
         icons::glyph(
             &mut p,
-            Rect::new(nt.left() + 8.0, nt.top() + 7.0, 16.0, 16.0),
+            Rect::new(nt.center().x - 8.0, nt.center().y - 8.0, 16.0, 16.0),
             icons::Glyph::Plus,
             t.text_muted,
         );
@@ -2926,8 +2999,14 @@ impl App {
         }
         if y < TABS_H {
             if button == MouseButton::Left {
-                for (id, r) in Self::top_buttons(w) {
-                    if r.contains(p) {
+                // Pure hit test, "+" before the top-button
+                // cluster (see tab_bar_hit).
+                match tab_bar_hit(self.tabs.tabs().len(), w, i18n::is_rtl(), p) {
+                    Some(TabBarHit::NewTab) => {
+                        self.kb_focus = Some(FocusTarget::NewTab);
+                        self.new_tab();
+                    }
+                    Some(TabBarHit::TopButton(id)) => {
                         self.kb_focus = Some(FocusTarget::TopButton(id));
                         match id {
                             "theme" => self.toggle_theme(),
@@ -2941,23 +3020,19 @@ impl App {
                             "view-gallery" => self.set_view(ViewMode::Gallery),
                             _ => {}
                         }
-                        return;
                     }
-                }
-                for (id, r, close) in tab_rects(self, w) {
-                    if close.contains(p) {
-                        self.close_tab(id);
-                        return;
+                    Some(TabBarHit::TabClose(i)) => {
+                        if let Some(id) = self.tabs.tabs().get(i).map(|t| t.id) {
+                            self.close_tab(id);
+                        }
                     }
-                    if r.contains(p) {
-                        self.kb_focus = Some(FocusTarget::Tab(id));
-                        self.activate_tab(id);
-                        return;
+                    Some(TabBarHit::Tab(i)) => {
+                        if let Some(id) = self.tabs.tabs().get(i).map(|t| t.id) {
+                            self.kb_focus = Some(FocusTarget::Tab(id));
+                            self.activate_tab(id);
+                        }
                     }
-                }
-                if new_tab_rect(self, w).contains(p) {
-                    self.kb_focus = Some(FocusTarget::NewTab);
-                    self.new_tab();
+                    None => {}
                 }
             }
             return;
@@ -3720,6 +3795,38 @@ fn main() {
     // any window opens; only returns when there is nothing staged
     // (or the replace failed, reported in the status bar).
     let startup_status = update_ui::apply_staged_at_startup();
+    // Single instance: if this install is already running,
+    // forward the launch request (folders open as new tabs,
+    // window focused) and exit instead of spawning a second
+    // full process with its own indexer. Deliberately after
+    // the staged-update re-exec above (the re-exec'd child
+    // must be able to become the primary) and before session
+    // marking below (a forwarded launch must not disturb the
+    // running instance's crash/session state). `--new-window`,
+    // `CRABBY_ALLOW_MULTIPLE=1`, and debug hooks bypass; a
+    // guard that cannot be set up fails open.
+    let instance_key = shell_integration::instance_key(&settings::settings_path());
+    let mut single_instance = None;
+    if shell_integration::single_instance_bypass(&launch, &std::env::vars().collect::<Vec<_>>())
+        .is_none()
+    {
+        match platform::single_instance::acquire(&instance_key) {
+            platform::single_instance::Acquire::Primary(instance) => {
+                single_instance = Some(instance);
+            }
+            platform::single_instance::Acquire::Secondary => {
+                let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+                let payload = shell_integration::encode_launch(&launch, &cwd);
+                if platform::single_instance::forward(&instance_key, &payload) {
+                    eprintln!("crabbyfiles: already running; opened in the existing window");
+                } else {
+                    eprintln!("crabbyfiles: already running; could not forward the launch request");
+                }
+                std::process::exit(0);
+            }
+            platform::single_instance::Acquire::Unavailable => {}
+        }
+    }
     // Unclean previous exit? Offer the previous session back.
     let session_path = settings::session_path();
     let unclean = crash::previous_exit_unclean(&session_path)
@@ -4215,6 +4322,19 @@ fn main() {
         if app.poll_loader() {
             dirty = true;
         }
+        // Launches forwarded from a second process: open the
+        // requested folders as new tabs and raise the window.
+        // An empty/undecodable payload still means "user
+        // relaunched us", so focus either way.
+        if let Some(instance) = &mut single_instance {
+            for payload in instance.poll() {
+                if let Some(forwarded) = shell_integration::decode_launch(&payload) {
+                    app.open_launch_as_tabs(&forwarded);
+                }
+                window.focus();
+                dirty = true;
+            }
+        }
         if app.poll_speed_test() {
             dirty = true;
         }
@@ -4458,30 +4578,132 @@ mod perf_tests {
 
     #[test]
     fn new_tab_button_hit_geometry() {
-        // "+" sits right after the last tab, never under the
-        // top-button cluster (which starts at w-674), LTR + RTL.
+        // Across the supported range the "+" rect (the same rect
+        // that is drawn, hovered, and exposed to a11y) never
+        // overlaps a tab or a top-button-cluster button, is the
+        // full tab-bar height, and wins its own hit test —
+        // including its top/bottom edges. Cluster buttons and
+        // tabs remain hit-testable at their own centers/edges.
         for rtl in [false, true] {
-            for count in 1..=6 {
-                let nt = new_tab_rect_for(count, 1180.0, rtl);
-                assert!(nt.contains(nt.center()), "center hits: {rtl} {count}");
-                for tab in tab_strip_rects(count, 1180.0, rtl) {
-                    assert!(
-                        nt.right() <= tab.left() || nt.left() >= tab.right(),
-                        "+ overlaps tab: rtl={rtl} count={count}"
-                    );
-                }
-                if rtl {
-                    assert!(nt.left() >= 674.0, "+ under cluster: count={count}");
-                } else {
-                    assert!(
-                        nt.right() <= 1180.0 - 674.0,
-                        "+ under cluster: count={count}"
-                    );
+            for w in (800..=1920).step_by(40).map(|w| w as f32) {
+                for count in 1..=12 {
+                    let nt = new_tab_rect_for(count, w, rtl);
+                    assert_eq!(nt.width(), NEW_TAB_W, "rtl={rtl} w={w} count={count}");
+                    assert_eq!((nt.top(), nt.bottom()), (0.0, TABS_H));
+                    assert!(nt.left() >= 0.0 && nt.right() <= w, "off-window: {nt:?}");
+                    for tab in tab_strip_rects(count, w, rtl) {
+                        assert!(
+                            !nt.intersects(tab),
+                            "+ overlaps tab: rtl={rtl} w={w} count={count}"
+                        );
+                    }
+                    for (id, r) in App::top_buttons_for(w, rtl) {
+                        assert!(
+                            !nt.intersects(r),
+                            "+ overlaps cluster {id}: rtl={rtl} w={w} count={count}"
+                        );
+                        assert_eq!(
+                            tab_bar_hit(count, w, rtl, r.center()),
+                            Some(TabBarHit::TopButton(id)),
+                            "cluster {id} shadowed: rtl={rtl} w={w} count={count}"
+                        );
+                    }
+                    for p in [
+                        nt.center(),
+                        Point::new(nt.left() + 0.5, 0.5),
+                        Point::new(nt.right() - 0.5, TABS_H - 0.5),
+                    ] {
+                        assert_eq!(
+                            tab_bar_hit(count, w, rtl, p),
+                            Some(TabBarHit::NewTab),
+                            "+ not hit at {p:?}: rtl={rtl} w={w} count={count}"
+                        );
+                    }
+                    for (i, tab) in tab_strip_rects(count, w, rtl).into_iter().enumerate() {
+                        if tab.width() <= 0.0 {
+                            continue;
+                        }
+                        // Leading edge (away from the close button).
+                        let inset = (tab.width() / 4.0).min(2.0);
+                        let x = if rtl {
+                            tab.right() - inset
+                        } else {
+                            tab.left() + inset
+                        };
+                        assert_eq!(
+                            tab_bar_hit(count, w, rtl, Point::new(x, tab.center().y)),
+                            Some(TabBarHit::Tab(i)),
+                            "tab {i} not hit: rtl={rtl} w={w} count={count}"
+                        );
+                    }
                 }
             }
         }
         // First tab keeps the full 200px width at default size.
         assert_eq!(tab_strip_rects(1, 1180.0, false)[0].width(), 200.0);
+    }
+
+    #[test]
+    fn new_tab_wins_hit_test_even_when_geometry_overlaps() {
+        // Below the supported width the cluster alone is wider
+        // than the space opposite the tabs, so "+" geometrically
+        // overlaps it. "+" is drawn on top, so it must also be
+        // hit-tested first — the old cluster-first order is what
+        // made it unclickable.
+        for rtl in [false, true] {
+            let (count, w) = (12, 660.0);
+            let nt = new_tab_rect_for(count, w, rtl);
+            assert!(
+                App::top_buttons_for(w, rtl)
+                    .iter()
+                    .any(|(_, r)| r.contains(nt.center())),
+                "precondition: + under cluster rtl={rtl}"
+            );
+            assert_eq!(
+                tab_bar_hit(count, w, rtl, nt.center()),
+                Some(TabBarHit::NewTab),
+                "rtl={rtl}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_dblclk_sequence_opens_on_second_click() {
+        // End to end: the messages Windows posts for a physical
+        // double-click on a CS_DBLCLKS window (second press is
+        // WM_LBUTTONDBLCLK, not WM_LBUTTONDOWN), decoded by the
+        // platform mapping and fed to register_click, must open
+        // on the second click — the old dropped-DBLCLK behaviour
+        // needed a third.
+        use platform::windows_mouse::{
+            mouse_button_message, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        };
+        let folder = PathBuf::from("/home/user/Documents");
+        let t0 = Instant::now();
+        let mut last = None;
+        let mut downs = 0;
+        let mut opens = 0;
+        for (msg, ms) in [
+            (WM_LBUTTONDOWN, 0),
+            (WM_LBUTTONUP, 50),
+            (WM_LBUTTONDBLCLK, 300),
+            (WM_LBUTTONUP, 350),
+        ] {
+            if let Some((MouseButton::Left, true)) = mouse_button_message(msg, 0) {
+                downs += 1;
+                if register_click(&mut last, folder.clone(), t0 + Duration::from_millis(ms)) {
+                    opens += 1;
+                }
+            }
+        }
+        assert_eq!(downs, 2, "both physical presses delivered");
+        assert_eq!(opens, 1, "opened on the second click");
+        // A third click starts a fresh pair, does not re-open.
+        assert!(!register_click(
+            &mut last,
+            folder,
+            t0 + Duration::from_millis(500)
+        ));
     }
 
     #[test]

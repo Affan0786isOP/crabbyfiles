@@ -695,6 +695,12 @@ impl App {
 
     // ---- top buttons -----------------------------------------------------
     pub(crate) fn top_buttons(w: f32) -> Vec<(&'static str, Rect)> {
+        Self::top_buttons_for(w, i18n::is_rtl())
+    }
+    /// Pure form (`rtl` passed in) so tab-bar geometry tests can
+    /// check the "+" button against the real cluster rects in
+    /// both directions without the global locale.
+    pub(crate) fn top_buttons_for(w: f32, rtl: bool) -> Vec<(&'static str, Rect)> {
         let labels = [
             ("settings", 44.0),
             ("terminal", 78.0),
@@ -707,7 +713,7 @@ impl App {
             ("view-list", 56.0),
         ];
         let mut out = Vec::new();
-        if i18n::is_rtl() {
+        if rtl {
             // Mirrored: cluster hugs the left edge, order flipped.
             let mut x = 10.0;
             for (id, bw) in labels.into_iter().rev() {
@@ -2824,12 +2830,12 @@ impl App {
             .map(|hit| hit.entry.clone());
         let Some(entry) = entry else { return };
         self.global = None;
-        if entry.is_dir {
-            self.navigate(entry.path);
+        if entry.is_dir() {
+            self.navigate(entry.path.into_path_buf());
         } else if let Some(parent) = entry.path.parent().map(|p| p.to_path_buf()) {
             self.navigate(parent);
-            self.tab().selected = [entry.path.clone()].into_iter().collect();
-            self.tab().status = i18n::tf("search.revealed", &[("name", &entry.name)]);
+            self.tab().selected = [entry.path.to_path_buf()].into_iter().collect();
+            self.tab().status = i18n::tf("search.revealed", &[("name", &entry.name())]);
         }
     }
 
@@ -2973,7 +2979,7 @@ impl App {
                 p,
                 Rect::new(r.left() + 22.0, y + 10.0, 26.0, 26.0),
                 entry.kind,
-                entry.is_dir,
+                entry.is_dir(),
                 t,
             );
             let parent = entry
@@ -2983,7 +2989,7 @@ impl App {
                 .unwrap_or_default();
             text.draw(
                 p,
-                &text.fit(&entry.name, 14.5, r.width() - 300.0),
+                &text.fit(&entry.name(), 14.5, r.width() - 300.0),
                 r.left() + 60.0,
                 y + 21.0,
                 14.5,
@@ -3513,7 +3519,8 @@ impl App {
                 }
                 if let Some(entry) = entry {
                     let now = Instant::now();
-                    let double = register_click(&mut self.last_click, entry.path.clone(), now);
+                    let double =
+                        register_click(&mut self.last_click, entry.path.to_path_buf(), now);
                     if double {
                         self.open_global_result();
                     }

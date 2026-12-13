@@ -12,6 +12,15 @@
 //! `--register-shell` (context menus + default file manager),
 //! `--set-default`, `--unregister-shell`, `--shell-status`.
 //! See `docs/SHELL_INTEGRATION.md`.
+//!
+//! Launches are single-instance: a second launch forwards its
+//! [`Launch`] to the running instance (folders open as new
+//! tabs, window focused) and exits, instead of spawning a
+//! second full process. `--new-window` and
+//! `CRABBY_ALLOW_MULTIPLE=1` force a separate instance; see
+//! [`single_instance_bypass`]. The OS mechanism (named
+//! mutex/pipe on Windows, flock + Unix socket elsewhere) lives
+//! in `platform::single_instance`.
 
 use crate::*;
 use platform::shell::{self, ShellOptions};
@@ -150,11 +159,157 @@ pub(crate) fn handle_cli() -> Launch {
     }
 }
 
+// ---- single instance -----------------------------------------------------
+
+/// Scope of the single-instance guard: derived from the
+/// settings file path, so an installed copy, each portable
+/// copy (settings beside the exe), and each
+/// `CRABBY_SETTINGS_FILE` profile get their own instance,
+/// while repeat launches of the same install coalesce.
+/// FNV-1a is plenty here — this is a name, not a secret.
+pub(crate) fn instance_key(settings_path: &Path) -> String {
+    let mut text = settings_path.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        // Windows paths are case-insensitive; the same install
+        // reached via differently-cased paths must still match.
+        text = text.to_ascii_lowercase().replace('/', "\\");
+    }
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+/// `CRABBY_*` variables that configure the process/profile
+/// rather than requesting a one-off action. Their presence
+/// does not bypass the single-instance guard; any other
+/// `CRABBY_*` variable is a debug/screenshot hook
+/// (`CRABBY_SETTINGS`, `CRABBY_MENU`, ...) whose whole point
+/// is a fresh deterministic window, so it does.
+const CONFIG_ENV: &[&str] = &[
+    "CRABBY_PORTABLE",
+    "CRABBY_BACKEND",
+    "CRABBY_ALLOW_MULTIPLE",
+    "CRABBY_UPDATE_APPLIED",
+    "CRABBY_A11Y_DISABLE",
+    "CRABBY_SYSTEM_THEME",
+    "CRABBY_REDUCE_MOTION",
+    "CRABBY_SETTINGS_FILE",
+    "CRABBY_NEARBY_IDENTITY",
+    "CRABBY_TRUST_FILE",
+    "CRABBY_LIBRARY_FILE",
+    "CRABBY_UPDATE_STAGE_DIR",
+    "CRABBY_CRASH_DIR",
+    "CRABBY_SESSION_FILE",
+    "CRABBY_PLUGINS_DIR",
+    "CRABBY_INDEX_FILE",
+];
+
+fn env_truthy(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// Why this launch should skip the single-instance guard and
+/// run as its own instance, if it should. `--help`/`--version`
+/// and the registration commands never reach here (they exit
+/// in [`handle_cli`]).
+pub(crate) fn single_instance_bypass(
+    launch: &Launch,
+    env: &[(String, String)],
+) -> Option<&'static str> {
+    if launch.new_window {
+        return Some("--new-window");
+    }
+    for (key, value) in env {
+        if key == "CRABBY_ALLOW_MULTIPLE" && env_truthy(value) {
+            return Some("CRABBY_ALLOW_MULTIPLE");
+        }
+        if key == "EXPLORER_START_DIR"
+            || (key.starts_with("CRABBY_") && !CONFIG_ENV.contains(&key.as_str()))
+        {
+            return Some("debug hook");
+        }
+    }
+    None
+}
+
+/// Serialize a launch request for forwarding to the running
+/// instance. Relative paths are made absolute against the
+/// *secondary's* cwd first — the primary's cwd is unrelated.
+/// Records are length-prefixed so paths containing tabs or
+/// newlines survive.
+pub(crate) fn encode_launch(launch: &Launch, cwd: &Path) -> String {
+    fn absolutize(path: &Path, cwd: &Path) -> PathBuf {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            cwd.join(path)
+        }
+    }
+    let mut out = String::from("crabbyfiles-launch/1\n");
+    for path in &launch.paths {
+        let path = absolutize(path, cwd);
+        let text = path.to_string_lossy();
+        out.push_str(&format!("path {}\n{text}\n", text.len()));
+    }
+    if let Some(select) = &launch.select {
+        let select = absolutize(select, cwd);
+        let text = select.to_string_lossy();
+        out.push_str(&format!("select {}\n{text}\n", text.len()));
+    }
+    out
+}
+
+/// Parse a forwarded launch request. `None` on anything
+/// malformed (wrong version, truncated/unknown record); the
+/// caller still focuses the window in that case.
+pub(crate) fn decode_launch(payload: &str) -> Option<Launch> {
+    let mut rest = payload.strip_prefix("crabbyfiles-launch/1\n")?;
+    let mut launch = Launch::default();
+    while !rest.is_empty() {
+        let (header, after) = rest.split_once('\n')?;
+        let (kind, len) = header.split_once(' ')?;
+        let len: usize = len.parse().ok()?;
+        // `get` (not indexing): a crafted length could split a
+        // UTF-8 boundary and must not panic the primary.
+        let value = after.get(..len)?;
+        if !after.get(len..)?.starts_with('\n') {
+            return None;
+        }
+        match kind {
+            "path" => launch.paths.push(PathBuf::from(value)),
+            "select" => launch.select = Some(PathBuf::from(value)),
+            _ => return None,
+        }
+        if launch.paths.len() > 256 {
+            return None;
+        }
+        rest = &after[len + 1..];
+    }
+    Some(launch)
+}
+
 impl App {
     /// Open the folders/files the shell asked for. First folder
     /// reuses the initial tab; further folders get their own tabs.
     pub(crate) fn open_launch(&mut self, launch: &Launch) {
-        let mut first = true;
+        self.open_launch_inner(launch, true);
+    }
+
+    /// Open a launch forwarded from a second process: every
+    /// folder gets a new tab (the current tab is left alone),
+    /// matching "open in new tab" expectations for a relaunch.
+    pub(crate) fn open_launch_as_tabs(&mut self, launch: &Launch) {
+        self.open_launch_inner(launch, false);
+    }
+
+    fn open_launch_inner(&mut self, launch: &Launch, reuse_first: bool) {
+        let mut first = reuse_first;
         let mut missing: Vec<String> = Vec::new();
         let mut targets: Vec<(PathBuf, Option<PathBuf>)> =
             launch.paths.iter().map(|p| (p.clone(), None)).collect();
@@ -327,5 +482,123 @@ mod tests {
             Cli::Exit { code: 2, .. } => {}
             other => panic!("expected error exit, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn launch_payload_roundtrip() {
+        let cwd = Path::new("/home/user");
+        // Empty launch (icon relaunch): header only, decodes to
+        // a no-op launch the caller turns into focus-only.
+        assert_eq!(
+            decode_launch(&encode_launch(&Launch::default(), cwd)),
+            Some(Launch::default())
+        );
+        let launch = Launch {
+            paths: vec![
+                PathBuf::from("/abs/folder"),
+                PathBuf::from("relative/folder"),
+                // Tabs/newlines/unicode in names must survive.
+                PathBuf::from("/abs/we\tird\nname-ü"),
+            ],
+            select: Some(PathBuf::from("file.txt")),
+            new_window: false,
+        };
+        let decoded = decode_launch(&encode_launch(&launch, cwd)).unwrap();
+        assert_eq!(
+            decoded.paths,
+            vec![
+                PathBuf::from("/abs/folder"),
+                // Relative paths resolve against the sender's cwd.
+                PathBuf::from("/home/user/relative/folder"),
+                PathBuf::from("/abs/we\tird\nname-ü"),
+            ]
+        );
+        assert_eq!(decoded.select, Some(PathBuf::from("/home/user/file.txt")));
+        assert!(!decoded.new_window);
+    }
+
+    #[test]
+    fn launch_payload_rejects_garbage() {
+        for bad in [
+            "",
+            "hello\n",
+            "crabbyfiles-launch/2\n",
+            "crabbyfiles-launch/1\npath 5\nabc\n", // truncated value
+            "crabbyfiles-launch/1\nbogus 3\nabc\n",
+            "crabbyfiles-launch/1\npath x\nabc\n",
+            "crabbyfiles-launch/1\npath 3\nabc", // missing terminator
+            // Length splitting a UTF-8 boundary must not panic.
+            "crabbyfiles-launch/1\npath 1\nü\n",
+        ] {
+            assert_eq!(decode_launch(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn instance_key_scopes_by_settings_path() {
+        let a = instance_key(Path::new("/home/user/.config/crabbyfiles/settings.toml"));
+        assert_eq!(a.len(), 16);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
+        // Stable for the same install, different for a portable
+        // copy / other profile.
+        assert_eq!(
+            a,
+            instance_key(Path::new("/home/user/.config/crabbyfiles/settings.toml"))
+        );
+        assert_ne!(
+            a,
+            instance_key(Path::new("/media/usb/crabbyfiles-data/settings.toml"))
+        );
+    }
+
+    #[test]
+    fn single_instance_bypass_rules() {
+        let env = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect()
+        };
+        let plain = Launch::default();
+        assert_eq!(single_instance_bypass(&plain, &env(&[])), None);
+        // Config/profile variables do not bypass.
+        assert_eq!(
+            single_instance_bypass(
+                &plain,
+                &env(&[
+                    ("CRABBY_PORTABLE", "1"),
+                    ("CRABBY_BACKEND", "wayland"),
+                    ("CRABBY_SETTINGS_FILE", "/tmp/other/settings.toml"),
+                    ("CRABBY_UPDATE_APPLIED", "1"),
+                ])
+            ),
+            None
+        );
+        // Explicit opt-outs.
+        let new_window = Launch {
+            new_window: true,
+            ..Launch::default()
+        };
+        assert_eq!(
+            single_instance_bypass(&new_window, &env(&[])),
+            Some("--new-window")
+        );
+        assert_eq!(
+            single_instance_bypass(&plain, &env(&[("CRABBY_ALLOW_MULTIPLE", "1")])),
+            Some("CRABBY_ALLOW_MULTIPLE")
+        );
+        assert_eq!(
+            single_instance_bypass(&plain, &env(&[("CRABBY_ALLOW_MULTIPLE", "0")])),
+            None
+        );
+        // Debug/screenshot hooks get a fresh window.
+        assert_eq!(
+            single_instance_bypass(&plain, &env(&[("CRABBY_SETTINGS", "1")])),
+            Some("debug hook")
+        );
+        assert_eq!(
+            single_instance_bypass(&plain, &env(&[("EXPLORER_START_DIR", "/tmp")])),
+            Some("debug hook")
+        );
     }
 }

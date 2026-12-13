@@ -27,6 +27,14 @@ version (currently 0.1.0, pre-release).
   and baseline numbers in `docs/PERFORMANCE.md`.
 
 ### Added
+- **Single-instance guard** — relaunching CrabbyFiles while it
+  is running forwards the requested folders to the existing
+  window (new tabs + focus) and exits, instead of spawning a
+  second full process/indexer. Scoped by settings location, so
+  portable copies and `CRABBY_SETTINGS_FILE` profiles stay
+  independent; `--new-window` / `CRABBY_ALLOW_MULTIPLE=1` force
+  a separate instance. Named mutex + pipe on Windows, flock +
+  Unix socket on Linux/macOS, fail-open if setup fails.
 - **SMB signing and encryption** — SMB shares now sign messages
   (AES-128-CMAC on SMB 3.x, HMAC-SHA256 on SMB 2.x, negotiated
   AES-GMAC on 3.1.1, with 3.1.1 preauth-integrity key derivation)
