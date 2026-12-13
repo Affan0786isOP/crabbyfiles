@@ -6,10 +6,12 @@
 //! painting model later. No external dependencies.
 
 pub mod framebuffer;
+pub mod gif;
 pub mod gpu;
 pub mod image;
 pub mod jpeg;
 pub mod painter;
+pub mod webp;
 
 pub use framebuffer::Framebuffer;
 pub use image::{decode_image, Image, ImageError};

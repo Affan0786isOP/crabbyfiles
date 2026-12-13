@@ -98,12 +98,16 @@ impl std::error::Error for ImageError {}
 
 type Result<T> = std::result::Result<T, ImageError>;
 
-/// Decode by sniffing the format (PNG, JPEG, BMP, PPM/PGM).
+/// Decode by sniffing the format (PNG, JPEG, GIF, WebP, BMP, PPM/PGM).
 pub fn decode_image(data: &[u8]) -> Result<Image> {
     if data.starts_with(&[0xFF, 0xD8]) {
         crate::jpeg::decode_jpeg(data)
     } else if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
         decode_png(data)
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        crate::gif::decode_gif(data)
+    } else if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        crate::webp::decode_webp(data)
     } else if data.starts_with(b"BM") {
         decode_bmp(data)
     } else if data.len() >= 2 && data[0] == b'P' && (b'1'..=b'6').contains(&data[1]) {

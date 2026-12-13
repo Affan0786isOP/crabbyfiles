@@ -22,8 +22,12 @@ use unify_core::ops::{self, ConflictPolicy};
 use unify_core::{format_size, list_directory, places, sort_entries, Entry, Place, SortKey};
 use unify_text::{AlphaBitmap, Font};
 
+mod a11y;
 mod features;
+mod nearby_net;
+use a11y::FocusTarget;
 use features::{load_settings, BatchDlg, NearbyDlg, Palette, PreviewData};
+use nearby_net::NearbyNet;
 
 const TABS_H: f32 = 38.0;
 const TOOLBAR_H: f32 = 58.0;
@@ -210,6 +214,8 @@ struct App {
     batch: Option<BatchDlg>,
     nearby: Option<NearbyDlg>,
     nearby_rx: Option<std::sync::mpsc::Receiver<String>>,
+    nearby_net: NearbyNet,
+    kb_focus: Option<FocusTarget>,
     dup_view: Option<Vec<unify_core::DuplicateGroup>>,
     treemap: Option<Vec<(String, u64, PathBuf, bool)>>,
     overlay_scroll: f32,
@@ -257,6 +263,8 @@ impl App {
             batch: None,
             nearby: None,
             nearby_rx: None,
+            nearby_net: NearbyNet::new(),
+            kb_focus: None,
             dup_view: None,
             treemap: None,
             overlay_scroll: 0.0,
@@ -997,6 +1005,7 @@ impl App {
             }
         }
 
+        self.draw_focus_ring(&mut p, w, h);
         self.draw_overlays(&mut p, text, w, h);
         // Context menu on top
         if let Some(menu) = &self.menu {
@@ -1363,6 +1372,7 @@ impl App {
             if button == MouseButton::Left {
                 for (id, r) in Self::top_buttons(w) {
                     if r.contains(p) {
+                        self.kb_focus = Some(FocusTarget::TopButton(id));
                         match id {
                             "theme" => self.toggle_theme(),
                             "preview" => self.toggle_preview(),
@@ -1377,11 +1387,13 @@ impl App {
                         return;
                     }
                     if r.contains(p) {
+                        self.kb_focus = Some(FocusTarget::Tab(id));
                         self.activate_tab(id);
                         return;
                     }
                 }
                 if new_tab_rect(self, w).contains(p) {
+                    self.kb_focus = Some(FocusTarget::NewTab);
                     self.new_tab();
                 }
             }
@@ -1392,6 +1404,7 @@ impl App {
             if button == MouseButton::Left {
                 for i in 0..4 {
                     if nav_rect(i).contains(p) {
+                        self.kb_focus = Some(FocusTarget::Nav(i));
                         match i {
                             0 => self.go_history(-1),
                             1 => self.go_history(1),
@@ -1416,12 +1429,14 @@ impl App {
                             }
                         }
                     }
+                    self.kb_focus = Some(FocusTarget::Address);
                     self.focus = Focus::Address;
                     self.sync_address();
                     Self::field_click(&mut self.address, address_rect(w), x, text);
                     return;
                 }
                 if search_rect(w).contains(p) {
+                    self.kb_focus = Some(FocusTarget::Search);
                     self.focus = Focus::Search;
                     Self::field_click(&mut self.search, search_rect(w), x, text);
                     return;
@@ -1435,6 +1450,7 @@ impl App {
                 let idx = ((y - TABS_H - TOOLBAR_H - 48.0) / 42.0).floor();
                 if idx >= 0.0 {
                     if let Some(place) = self.places.get(idx as usize) {
+                        self.kb_focus = Some(FocusTarget::Place(idx as usize));
                         let path = place.path.clone();
                         self.navigate(path);
                     }
@@ -1447,11 +1463,13 @@ impl App {
             if button == MouseButton::Left {
                 let (grid_btn, hidden_btn) = toggle_rects(self.content_right(w));
                 if grid_btn.contains(p) {
+                    self.kb_focus = Some(FocusTarget::ToggleGrid);
                     self.grid = !self.grid;
                     self.tab().scroll = 0.0;
                     return;
                 }
                 if hidden_btn.contains(p) {
+                    self.kb_focus = Some(FocusTarget::ToggleHidden);
                     self.show_hidden = !self.show_hidden;
                     self.refilter();
                     return;
@@ -1468,6 +1486,7 @@ impl App {
                     } else {
                         SortKey::Modified
                     };
+                    self.kb_focus = Some(FocusTarget::Sort(key));
                     if self.sort_key == key {
                         self.sort_asc = !self.sort_asc;
                     } else {
@@ -1501,6 +1520,7 @@ impl App {
             }
             MouseButton::Left => {
                 if let Some(vi) = self.entry_at(x, y, w, h) {
+                    self.kb_focus = Some(FocusTarget::Row(vi));
                     let entry = self.visible_entry(vi).cloned();
                     self.select_click(vi, mods);
                     if let Some(entry) = entry {
@@ -1512,6 +1532,7 @@ impl App {
                         }
                     }
                 } else if !mods.primary() && !mods.shift {
+                    self.kb_focus = None;
                     self.tab().selected.clear();
                     self.tab().anchor = None;
                 }
@@ -1603,7 +1624,14 @@ impl App {
         }
     }
 
-    fn on_key(&mut self, key: Key, mods: Modifiers, w: f32, window: &mut dyn Window) -> bool {
+    fn on_key(
+        &mut self,
+        key: Key,
+        mods: Modifiers,
+        w: f32,
+        h: f32,
+        window: &mut dyn Window,
+    ) -> bool {
         // returns true to quit
         if let Some(quit) = self.overlay_key(key, mods, window) {
             return quit;
@@ -1637,6 +1665,14 @@ impl App {
             if key == Key::Escape || key == Key::Enter {
                 self.properties = None;
             }
+            return false;
+        }
+        // Keyboard focus traversal across tabs/toolbar/sidebar/list.
+        if key == Key::Tab && !mods.primary() {
+            if self.focus == Focus::Rename {
+                self.commit_rename();
+            }
+            self.cycle_focus(!mods.shift, w, h);
             return false;
         }
         // Global shortcuts
@@ -1798,9 +1834,8 @@ impl App {
         }
         match key {
             Key::F(6) => self.switch_pane(),
-            Key::Tab if self.dual => self.switch_pane(),
             Key::Space => {
-                if !self.selected_entries().is_empty() {
+                if !self.activate_kb_focus(window) && !self.selected_entries().is_empty() {
                     self.quicklook = true;
                 }
             }
@@ -1817,7 +1852,11 @@ impl App {
                 let cur = self.tab_ref().anchor.unwrap_or(0);
                 self.select_click(cur.saturating_sub(1), Modifiers::NONE);
             }
-            Key::Enter => self.open_selected(),
+            Key::Enter => {
+                if !self.activate_kb_focus(window) {
+                    self.open_selected();
+                }
+            }
             Key::Backspace => {
                 if let Some(parent) = self.tab_ref().current.parent().map(|p| p.to_path_buf()) {
                     self.navigate(parent);
@@ -1831,7 +1870,9 @@ impl App {
             }
             Key::F(5) => self.reload(),
             Key::Escape => {
-                if !self.search.text().is_empty() {
+                if self.kb_focus.is_some() {
+                    self.kb_focus = None;
+                } else if !self.search.text().is_empty() {
                     self.search.set_text("");
                     self.refilter();
                 } else {
@@ -1873,11 +1914,24 @@ fn main() {
         }
     };
     let mut app = App::new();
+    if std::env::var_os("UNIFY_NEARBY_RECEIVE").is_some() {
+        let status = app.nearby_net.toggle_receiver();
+        app.tab().status = status;
+    }
+    if std::env::var_os("UNIFY_NEARBY_OPEN").is_some() {
+        app.open_nearby();
+    }
     let text = TextRenderer {
         font: load_font(),
         cache: RefCell::new(HashMap::new()),
     };
     let (mut width, mut height) = window.size();
+    if std::env::var_os("UNIFY_A11Y_DUMP").is_some() {
+        print!(
+            "{}",
+            a11y::format_a11y_dump(&app.build_a11y_tree(width as f32, height as f32))
+        );
+    }
     let mut fb = Framebuffer::new(width, height);
     let mut dirty = true;
     loop {
@@ -1927,7 +1981,7 @@ fn main() {
                 pressed: true,
                 modifiers,
             }) => {
-                if app.on_key(key, modifiers, width as f32, &mut *window) {
+                if app.on_key(key, modifiers, width as f32, height as f32, &mut *window) {
                     break;
                 }
                 dirty = true;

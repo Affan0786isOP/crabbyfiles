@@ -1,0 +1,672 @@
+//! Accessibility tree built from live app state, AT-SPI payload dump,
+//! and keyboard focus traversal (Tab / Shift+Tab) with a visible ring.
+//!
+//! The tree uses `ui::accessibility` types; the dump runs every node
+//! through the `ui::atspi` payload builders so what we print is what a
+//! D-Bus bridge would serve. Set `UNIFY_A11Y_DUMP=1` to print the tree
+//! at startup and after each focus move.
+
+use crate::*;
+use ui::accessibility::{A11yNode, A11yState, A11yTreeBuilder, Role};
+use ui::atspi;
+
+/// One keyboard-focusable control, in traversal order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FocusTarget {
+    Tab(u64),
+    NewTab,
+    TopButton(&'static str),
+    Nav(usize),
+    Address,
+    Search,
+    Place(usize),
+    Sort(SortKey),
+    ToggleGrid,
+    ToggleHidden,
+    Row(usize),
+}
+
+const NAV_NAMES: [&str; 4] = ["Back", "Forward", "Up", "Refresh"];
+
+impl App {
+    fn nav_enabled(&self, i: usize) -> bool {
+        let tab = self.tab_ref();
+        match i {
+            0 => tab.hist_idx > 0,
+            1 => tab.hist_idx + 1 < tab.history.len(),
+            2 => tab.current.parent().is_some(),
+            _ => true,
+        }
+    }
+
+    /// Traversal order: tabs, window toggles, toolbar, sidebar places,
+    /// column header, then file rows.
+    pub(crate) fn focus_targets(&self) -> Vec<FocusTarget> {
+        let mut out: Vec<FocusTarget> = self
+            .tabs
+            .tabs()
+            .iter()
+            .map(|t| FocusTarget::Tab(t.id))
+            .collect();
+        out.push(FocusTarget::NewTab);
+        for (id, _) in Self::top_buttons(0.0) {
+            out.push(FocusTarget::TopButton(id));
+        }
+        for i in 0..4 {
+            if self.nav_enabled(i) {
+                out.push(FocusTarget::Nav(i));
+            }
+        }
+        out.push(FocusTarget::Address);
+        out.push(FocusTarget::Search);
+        for i in 0..self.places.len() {
+            out.push(FocusTarget::Place(i));
+        }
+        if !self.grid && !self.dual {
+            for key in [
+                SortKey::Name,
+                SortKey::Type,
+                SortKey::Size,
+                SortKey::Modified,
+            ] {
+                out.push(FocusTarget::Sort(key));
+            }
+        }
+        out.push(FocusTarget::ToggleGrid);
+        out.push(FocusTarget::ToggleHidden);
+        for vi in 0..self.tab_ref().visible.len() {
+            out.push(FocusTarget::Row(vi));
+        }
+        out
+    }
+
+    /// Move keyboard focus; returns the new target.
+    pub(crate) fn cycle_focus(&mut self, forward: bool, w: f32, h: f32) -> Option<FocusTarget> {
+        let targets = self.focus_targets();
+        if targets.is_empty() {
+            return None;
+        }
+        // When a text field has focus, traversal starts from that field.
+        let current = self.kb_focus.or(match self.focus {
+            Focus::Address => Some(FocusTarget::Address),
+            Focus::Search => Some(FocusTarget::Search),
+            _ => None,
+        });
+        let next = match current.and_then(|c| targets.iter().position(|t| *t == c)) {
+            Some(i) if forward => targets[(i + 1) % targets.len()],
+            Some(i) => targets[(i + targets.len() - 1) % targets.len()],
+            None if forward => targets[0],
+            None => targets[targets.len() - 1],
+        };
+        self.set_kb_focus(next, w, h);
+        Some(next)
+    }
+
+    pub(crate) fn set_kb_focus(&mut self, target: FocusTarget, w: f32, h: f32) {
+        self.kb_focus = Some(target);
+        match target {
+            FocusTarget::Address => {
+                self.focus = Focus::Address;
+                self.sync_address();
+                self.address.select_all();
+            }
+            FocusTarget::Search => {
+                self.focus = Focus::Search;
+                self.search.select_all();
+            }
+            FocusTarget::Row(vi) => {
+                self.focus = Focus::None;
+                self.select_click(vi, Modifiers::NONE);
+                self.scroll_row_into_view(vi, w, h);
+            }
+            _ => {
+                if matches!(self.focus, Focus::Address | Focus::Search) {
+                    self.focus = Focus::None;
+                    self.sync_address();
+                }
+            }
+        }
+        if std::env::var_os("UNIFY_A11Y_DUMP").is_some() {
+            print!("{}", format_a11y_dump(&self.build_a11y_tree(w, h)));
+        }
+    }
+
+    fn scroll_row_into_view(&mut self, vi: usize, w: f32, h: f32) {
+        let content_h = (h - content_top() - STATUS_H).max(ROW_H);
+        let (y, row_h) = if self.grid && !self.dual {
+            let cols = grid_cols(self.content_right(w) - SIDEBAR_W).max(1);
+            ((vi / cols) as f32 * CELL_H, CELL_H)
+        } else {
+            (vi as f32 * ROW_H, ROW_H)
+        };
+        let tab = self.tab();
+        if y < tab.scroll {
+            tab.scroll = y;
+        } else if y + row_h > tab.scroll + content_h {
+            tab.scroll = y + row_h - content_h;
+        }
+    }
+
+    /// Activate the keyboard-focused control (Enter / Space).
+    /// Returns true when handled.
+    pub(crate) fn activate_kb_focus(&mut self, window: &mut dyn Window) -> bool {
+        let Some(target) = self.kb_focus else {
+            return false;
+        };
+        match target {
+            FocusTarget::Tab(id) => self.activate_tab(id),
+            FocusTarget::NewTab => self.new_tab(),
+            FocusTarget::TopButton(id) => match id {
+                "theme" => self.toggle_theme(),
+                "preview" => self.toggle_preview(),
+                _ => self.toggle_dual(),
+            },
+            FocusTarget::Nav(i) => match i {
+                0 => self.go_history(-1),
+                1 => self.go_history(1),
+                2 => {
+                    if let Some(parent) = self.tab_ref().current.parent().map(|p| p.to_path_buf()) {
+                        self.navigate(parent);
+                    }
+                }
+                _ => self.reload(),
+            },
+            FocusTarget::Address => {
+                self.focus = Focus::Address;
+                self.sync_address();
+                self.address.select_all();
+            }
+            FocusTarget::Search => {
+                self.focus = Focus::Search;
+                self.search.select_all();
+            }
+            FocusTarget::Place(i) => {
+                if let Some(place) = self.places.get(i) {
+                    let path = place.path.clone();
+                    self.navigate(path);
+                }
+            }
+            FocusTarget::Sort(key) => {
+                if self.sort_key == key {
+                    self.sort_asc = !self.sort_asc;
+                } else {
+                    self.sort_key = key;
+                    self.sort_asc = true;
+                }
+                self.reload();
+            }
+            FocusTarget::ToggleGrid => {
+                self.grid = !self.grid;
+                self.tab().scroll = 0.0;
+            }
+            FocusTarget::ToggleHidden => {
+                self.show_hidden = !self.show_hidden;
+                self.refilter();
+            }
+            FocusTarget::Row(_) => return false, // Enter/Space keep list meanings
+        }
+        let _ = window;
+        true
+    }
+
+    pub(crate) fn focus_rect(&self, target: FocusTarget, w: f32, h: f32) -> Option<Rect> {
+        let rect = match target {
+            FocusTarget::Tab(id) => tab_rects(self, w)
+                .into_iter()
+                .find(|(tid, _, _)| *tid == id)
+                .map(|(_, r, _)| r)?,
+            FocusTarget::NewTab => new_tab_rect(self, w),
+            FocusTarget::TopButton(id) => Self::top_buttons(w)
+                .into_iter()
+                .find(|(bid, _)| *bid == id)
+                .map(|(_, r)| r)?,
+            FocusTarget::Nav(i) => nav_rect(i),
+            FocusTarget::Address => address_rect(w),
+            FocusTarget::Search => search_rect(w),
+            FocusTarget::Place(i) => {
+                let side_top = toolbar_y() + TOOLBAR_H;
+                Rect::new(
+                    10.0,
+                    side_top + 48.0 + i as f32 * 42.0,
+                    SIDEBAR_W - 20.0,
+                    36.0,
+                )
+            }
+            FocusTarget::Sort(key) => {
+                let right = self.content_right(w);
+                let list_w = right - SIDEBAR_W;
+                let header_y = toolbar_y() + TOOLBAR_H;
+                let (x, width) = match key {
+                    SortKey::Name => (SIDEBAR_W + 50.0, list_w * 0.44 - 50.0),
+                    SortKey::Type => (
+                        SIDEBAR_W + list_w * 0.44,
+                        right - 390.0 - (SIDEBAR_W + list_w * 0.44),
+                    ),
+                    SortKey::Size => (right - 198.0, 70.0),
+                    SortKey::Modified => (right - 128.0, 110.0),
+                };
+                Rect::new(x, header_y + 4.0, width.max(40.0), HEADER_H - 8.0)
+            }
+            FocusTarget::ToggleGrid => toggle_rects(self.content_right(w)).0,
+            FocusTarget::ToggleHidden => toggle_rects(self.content_right(w)).1,
+            FocusTarget::Row(vi) => return self.row_rect(vi, w, h),
+        };
+        Some(rect)
+    }
+
+    fn row_rect(&self, vi: usize, w: f32, h: f32) -> Option<Rect> {
+        let tab = self.tab_ref();
+        if vi >= tab.visible.len() {
+            return None;
+        }
+        let top = content_top();
+        if self.dual {
+            let (a, b) = self.pane_rects(w, h);
+            let pane = if self.active_pane == 0 { a } else { b };
+            let y = pane.top() + vi as f32 * ROW_H - tab.scroll;
+            Some(Rect::new(
+                pane.left() + 4.0,
+                y + 2.0,
+                pane.width() - 8.0,
+                ROW_H - 4.0,
+            ))
+        } else if self.grid {
+            let cols = grid_cols(self.content_right(w) - SIDEBAR_W).max(1);
+            let (row, col) = (vi / cols, vi % cols);
+            let x = SIDEBAR_W + 12.0 + col as f32 * CELL_W;
+            let y = top + 10.0 + row as f32 * CELL_H - tab.scroll;
+            Some(Rect::new(x, y, CELL_W - 10.0, CELL_H - 10.0))
+        } else {
+            let y = top + vi as f32 * ROW_H - tab.scroll;
+            Some(Rect::new(
+                SIDEBAR_W + 4.0,
+                y + 2.0,
+                self.content_right(w) - SIDEBAR_W - 8.0,
+                ROW_H - 4.0,
+            ))
+        }
+    }
+
+    /// Draw the visible keyboard focus ring (on top of content, under
+    /// menus/dialogs which draw after this in `draw`).
+    pub(crate) fn draw_focus_ring(&self, p: &mut Painter, w: f32, h: f32) {
+        let Some(target) = self.kb_focus else { return };
+        if self.menu.is_some() || self.palette.is_some() || self.nearby.is_some() {
+            return;
+        }
+        let Some(r) = self.focus_rect(target, w, h) else {
+            return;
+        };
+        // Clip row rings to the content area so a partially scrolled row
+        // does not paint over the header/status bar.
+        if matches!(target, FocusTarget::Row(_)) {
+            p.push_clip(Rect::new(
+                SIDEBAR_W,
+                content_top(),
+                self.content_right(w) - SIDEBAR_W,
+                h - content_top() - STATUS_H,
+            ));
+            p.border(r, 8.0, 2.5, self.theme.accent);
+            p.pop_clip();
+        } else {
+            p.border(r.inflate(1.5), 9.0, 2.5, self.theme.accent);
+        }
+    }
+
+    fn focused(&self, target: FocusTarget) -> bool {
+        self.kb_focus == Some(target)
+    }
+
+    /// Build the accessibility tree from current UI state.
+    pub(crate) fn build_a11y_tree(&self, w: f32, h: f32) -> A11yNode {
+        let mut b = A11yTreeBuilder::new();
+        let tab = self.tab_ref();
+        let title = format!("Unify Explorer — {}", tab.current.display());
+
+        // Tabs
+        let mut tab_children: Vec<A11yNode> = Vec::new();
+        for (id, r, _close) in tab_rects(self, w) {
+            let t = self.tabs.tabs().iter().find(|t| t.id == id);
+            let name = t.map(|t| t.title.clone()).unwrap_or_default();
+            tab_children.push(b.node(Role::Tab, name, r).state(A11yState {
+                selected: self.tabs.active_id() == Some(id),
+                focused: self.focused(FocusTarget::Tab(id)),
+                checked: t.map(|t| t.pinned).unwrap_or(false),
+                ..Default::default()
+            }));
+        }
+        tab_children.push(
+            b.node(Role::Button, "New tab", new_tab_rect(self, w))
+                .state(A11yState {
+                    focused: self.focused(FocusTarget::NewTab),
+                    ..Default::default()
+                }),
+        );
+        let tab_list = b
+            .node(Role::TabList, "Tabs", Rect::new(0.0, 0.0, w, TABS_H))
+            .children(tab_children);
+
+        // Toolbar: nav buttons, address, search, window toggles.
+        let mut toolbar_children: Vec<A11yNode> = Vec::new();
+        for i in 0..4 {
+            toolbar_children.push(b.node(Role::Button, NAV_NAMES[i], nav_rect(i)).state(
+                A11yState {
+                    disabled: !self.nav_enabled(i),
+                    focused: self.focused(FocusTarget::Nav(i)),
+                    ..Default::default()
+                },
+            ));
+        }
+        toolbar_children.push(
+            b.node(Role::TextField, "Address", address_rect(w))
+                .value(tab.current.display().to_string())
+                .state(A11yState {
+                    focused: self.focus == Focus::Address || self.focused(FocusTarget::Address),
+                    ..Default::default()
+                }),
+        );
+        toolbar_children.push(
+            b.node(Role::TextField, "Search this folder", search_rect(w))
+                .value(self.search.text().to_string())
+                .state(A11yState {
+                    focused: self.focus == Focus::Search || self.focused(FocusTarget::Search),
+                    ..Default::default()
+                }),
+        );
+        for (id, r) in Self::top_buttons(w) {
+            let (name, checked) = match id {
+                "theme" => ("Dark theme", self.theme.is_dark()),
+                "preview" => ("Preview pane", self.preview_open),
+                _ => ("Dual pane", self.dual),
+            };
+            toolbar_children.push(b.node(Role::CheckBox, name, r).state(A11yState {
+                checked,
+                focused: self.focused(FocusTarget::TopButton(id)),
+                ..Default::default()
+            }));
+        }
+        let toolbar = b
+            .node(
+                Role::Toolbar,
+                "Toolbar",
+                Rect::new(0.0, toolbar_y(), w, TOOLBAR_H),
+            )
+            .children(toolbar_children);
+
+        // Sidebar places
+        let side_top = toolbar_y() + TOOLBAR_H;
+        let place_children: Vec<A11yNode> = self
+            .places
+            .iter()
+            .enumerate()
+            .map(|(i, place)| {
+                let r = self
+                    .focus_rect(FocusTarget::Place(i), w, h)
+                    .unwrap_or(Rect::ZERO);
+                b.node(Role::ListItem, place.label.clone(), r)
+                    .value(place.path.display().to_string())
+                    .state(A11yState {
+                        selected: place.path == tab.current,
+                        focused: self.focused(FocusTarget::Place(i)),
+                        ..Default::default()
+                    })
+            })
+            .collect();
+        let sidebar = b
+            .node(
+                Role::List,
+                "Quick access",
+                Rect::new(0.0, side_top, SIDEBAR_W, h - side_top - STATUS_H),
+            )
+            .children(place_children);
+
+        // Column header + view toggles
+        let mut header_children: Vec<A11yNode> = Vec::new();
+        if !self.grid && !self.dual {
+            for (label, key) in [
+                ("Name", SortKey::Name),
+                ("Type", SortKey::Type),
+                ("Size", SortKey::Size),
+                ("Modified", SortKey::Modified),
+            ] {
+                let name = if self.sort_key == key {
+                    format!(
+                        "Sort by {label}, {}",
+                        if self.sort_asc {
+                            "ascending"
+                        } else {
+                            "descending"
+                        }
+                    )
+                } else {
+                    format!("Sort by {label}")
+                };
+                let r = self
+                    .focus_rect(FocusTarget::Sort(key), w, h)
+                    .unwrap_or(Rect::ZERO);
+                header_children.push(b.node(Role::Button, name, r).state(A11yState {
+                    selected: self.sort_key == key,
+                    focused: self.focused(FocusTarget::Sort(key)),
+                    ..Default::default()
+                }));
+            }
+        }
+        let (grid_btn, hidden_btn) = toggle_rects(self.content_right(w));
+        header_children.push(
+            b.node(Role::CheckBox, "Grid view", grid_btn)
+                .state(A11yState {
+                    checked: self.grid,
+                    focused: self.focused(FocusTarget::ToggleGrid),
+                    ..Default::default()
+                }),
+        );
+        header_children.push(
+            b.node(Role::CheckBox, "Show hidden files", hidden_btn)
+                .state(A11yState {
+                    checked: self.show_hidden,
+                    focused: self.focused(FocusTarget::ToggleHidden),
+                    ..Default::default()
+                }),
+        );
+        let header = b
+            .node(
+                Role::Group,
+                "Column header",
+                Rect::new(
+                    SIDEBAR_W,
+                    side_top,
+                    self.content_right(w) - SIDEBAR_W,
+                    HEADER_H,
+                ),
+            )
+            .children(header_children);
+
+        // File rows: viewport rows (virtualized), plus the focused row
+        // if it is scrolled out of view.
+        let content_h = (h - content_top() - STATUS_H).max(0.0);
+        let mut row_indices: Vec<usize> = Vec::new();
+        if self.grid && !self.dual {
+            let cols = grid_cols(self.content_right(w) - SIDEBAR_W).max(1);
+            let first_row = (tab.scroll / CELL_H).floor().max(0.0) as usize;
+            let rows = (content_h / CELL_H).ceil() as usize + 1;
+            for vi in first_row * cols..((first_row + rows) * cols).min(tab.visible.len()) {
+                row_indices.push(vi);
+            }
+        } else {
+            let first = (tab.scroll / ROW_H).floor().max(0.0) as usize;
+            let count = (content_h / ROW_H).ceil() as usize + 1;
+            for vi in first..(first + count).min(tab.visible.len()) {
+                row_indices.push(vi);
+            }
+        }
+        if let Some(FocusTarget::Row(vi)) = self.kb_focus {
+            if vi < tab.visible.len() && !row_indices.contains(&vi) {
+                row_indices.push(vi);
+                row_indices.sort_unstable();
+            }
+        }
+        let row_children: Vec<A11yNode> = row_indices
+            .iter()
+            .filter_map(|&vi| {
+                let entry = self.visible_entry(vi)?;
+                let value = if entry.is_dir {
+                    "Folder".to_string()
+                } else {
+                    format!("{}, {}", entry.kind.label(), format_size(entry.size))
+                };
+                let r = self.row_rect(vi, w, h).unwrap_or(Rect::ZERO);
+                Some(
+                    b.node(Role::ListItem, entry.name.clone(), r)
+                        .value(value)
+                        .state(A11yState {
+                            selected: tab.selected.contains(&entry.path),
+                            focused: self.focused(FocusTarget::Row(vi)),
+                            ..Default::default()
+                        }),
+                )
+            })
+            .collect();
+        let list = b
+            .node(
+                Role::List,
+                format!("Files in {}", tab.current.display()),
+                Rect::new(
+                    SIDEBAR_W,
+                    content_top(),
+                    self.content_right(w) - SIDEBAR_W,
+                    content_h,
+                ),
+            )
+            .children(row_children);
+
+        let status = b
+            .node(
+                Role::StatusBar,
+                format!("{} shown. {}", tab.visible.len(), tab.status),
+                Rect::new(0.0, h - STATUS_H, w, STATUS_H),
+            )
+            .value(tab.current.display().to_string());
+
+        let mut children = vec![tab_list, toolbar, sidebar, header, list];
+        if self.preview_open && w > 920.0 {
+            children.push(b.node(
+                Role::Group,
+                "Preview",
+                Rect::new(
+                    w - features::PREVIEW_W,
+                    side_top,
+                    features::PREVIEW_W,
+                    h - side_top - STATUS_H,
+                ),
+            ));
+        }
+        if self.nearby.is_some() {
+            children.push(
+                b.node(
+                    Role::Dialog,
+                    "Share nearby",
+                    Rect::new((w - 560.0) / 2.0, (h - 380.0) / 2.0, 560.0, 380.0),
+                )
+                .state(A11yState {
+                    focused: true,
+                    ..Default::default()
+                }),
+            );
+        }
+        if self.nearby_net.incoming.is_some() {
+            children.push(
+                b.node(
+                    Role::Dialog,
+                    "Incoming nearby transfer",
+                    Rect::new((w - 520.0) / 2.0, (h - 340.0) / 2.0, 520.0, 340.0),
+                )
+                .state(A11yState {
+                    focused: true,
+                    ..Default::default()
+                }),
+            );
+        }
+        children.push(status);
+
+        b.node(Role::Window, title, Rect::new(0.0, 0.0, w, h))
+            .state(A11yState {
+                focused: true,
+                ..Default::default()
+            })
+            .children(children)
+    }
+}
+
+/// Indented dump of the tree with AT-SPI payload summaries per node.
+pub(crate) fn format_a11y_dump(root: &A11yNode) -> String {
+    let mut out = String::from("unify-explorer accessibility tree (AT-SPI payloads)\n");
+    fn walk(node: &A11yNode, depth: usize, out: &mut String) {
+        let indent = "  ".repeat(depth);
+        let role = atspi::get_role_reply(node);
+        let role_name = atspi::get_role_name_reply(node);
+        let states: Vec<String> = atspi::states_for(node)
+            .iter()
+            .map(|s| format!("{:?}", s))
+            .collect();
+        let extents = atspi::get_extents_reply(node);
+        let interfaces = atspi::interfaces_for(node).join(",");
+        out.push_str(&format!(
+            "{indent}#{} {:?} atspi-role={:?} ({:?}) name={:?}",
+            node.id,
+            node.role,
+            role,
+            role_name,
+            atspi::get_name_reply(node),
+        ));
+        if let Some(value) = &node.value {
+            out.push_str(&format!(" value={value:?}"));
+        }
+        out.push_str(&format!(
+            " states=[{}] extents={:?} children={:?} interfaces=[{interfaces}]\n",
+            states.join(","),
+            extents,
+            atspi::get_child_count_reply(node),
+        ));
+        for child in &node.children {
+            walk(child, depth + 1, out);
+        }
+    }
+    walk(root, 0, &mut out);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dump_uses_atspi_payloads() {
+        let mut b = A11yTreeBuilder::new();
+        let item = b
+            .node(
+                Role::ListItem,
+                "file.txt",
+                Rect::new(240.0, 96.0, 600.0, 36.0),
+            )
+            .value("Text, 12 B")
+            .state(A11yState {
+                selected: true,
+                focused: true,
+                ..Default::default()
+            });
+        let root = b
+            .node(
+                Role::Window,
+                "Unify Explorer",
+                Rect::new(0.0, 0.0, 1180.0, 760.0),
+            )
+            .children(vec![item]);
+        let dump = format_a11y_dump(&root);
+        assert!(dump.contains("ListItem"), "{dump}");
+        assert!(dump.contains("file.txt"), "{dump}");
+        assert!(dump.contains("Selected"), "{dump}");
+        assert!(dump.contains("Focused"), "{dump}");
+        assert!(dump.contains("org.a11y.atspi.Accessible"), "{dump}");
+        assert!(dump.contains("org.a11y.atspi.Action"), "{dump}");
+    }
+}

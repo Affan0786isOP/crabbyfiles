@@ -9,7 +9,7 @@ use render::Image;
 use std::net::ToSocketAddrs;
 use std::sync::mpsc::channel;
 use unify_core::duplicates::find_duplicates_in;
-use unify_core::nearby::{generate_pin, send_files, DeviceIdentity};
+use unify_core::nearby::{generate_pin, send_files};
 use unify_core::preview::{metadata_for, preview_text_file};
 use unify_core::rename::{batch_rename, plan_batch_rename, RenameSpec};
 use unify_core::Kind;
@@ -37,6 +37,7 @@ pub(crate) struct NearbyDlg {
     pub pin: TextField,
     pub pin_focus: bool,
     pub paths: Vec<PathBuf>,
+    pub selected_device: Option<usize>,
 }
 
 pub(crate) const COMMANDS: &[(&str, &str, &str)] = &[
@@ -44,11 +45,12 @@ pub(crate) const COMMANDS: &[(&str, &str, &str)] = &[
     ("toggle-preview", "Toggle Preview Pane", "Ctrl+Shift+V"),
     ("toggle-theme", "Toggle Dark / Light Theme", ""),
     ("toggle-dual", "Toggle Dual Pane", "F6"),
-    ("switch-pane", "Switch Active Pane", "F6 / Tab"),
+    ("switch-pane", "Switch Active Pane", "F6"),
     ("batch-rename", "Batch Rename Selected…", ""),
     ("duplicates", "Find Duplicates in Folder", ""),
     ("treemap", "Disk Usage Treemap", ""),
     ("nearby", "Share Nearby…", ""),
+    ("nearby-receiver", "Toggle Nearby Receiver", ""),
     ("new-folder", "New Folder", "Ctrl+Shift+N"),
     ("new-tab", "New Tab", "Ctrl+T"),
     ("refresh", "Refresh", "F5"),
@@ -192,7 +194,7 @@ impl App {
         }
         self.save_settings();
         self.tab().status = if self.dual {
-            "Dual pane on — F6/Tab switches pane".into()
+            "Dual pane on — F6 switches pane, Tab moves focus".into()
         } else {
             "Dual pane off".into()
         };
@@ -874,6 +876,13 @@ impl App {
             "duplicates" => self.open_duplicates(),
             "treemap" => self.open_treemap(),
             "nearby" => self.open_nearby(),
+            "nearby-receiver" => {
+                let status = self.nearby_net.toggle_receiver();
+                self.tab().status = status;
+                if self.nearby.is_none() {
+                    self.open_nearby();
+                }
+            }
             "new-folder" => self.new_folder(),
             "new-tab" => self.new_tab(),
             "refresh" => self.reload(),
@@ -1443,6 +1452,35 @@ impl App {
     }
 
     // ---- nearby share ----------------------------------------------------
+    pub(crate) fn nearby_rect(w: f32, h: f32) -> Rect {
+        let bw = 560.0f32.min(w - 40.0);
+        Rect::new((w - bw) / 2.0, (h - 430.0) / 2.0, bw, 430.0)
+    }
+    fn nearby_device_row(r: Rect, i: usize) -> Rect {
+        Rect::new(
+            r.left() + 32.0,
+            r.top() + 90.0 + i as f32 * 30.0,
+            r.width() - 64.0,
+            28.0,
+        )
+    }
+    fn nearby_receiver_rect(r: Rect) -> Rect {
+        Rect::new(r.left() + 24.0, r.top() + 198.0, 300.0, 38.0)
+    }
+    fn nearby_addr_rect(r: Rect) -> Rect {
+        Rect::new(r.left() + 24.0, r.top() + 268.0, r.width() - 48.0, 40.0)
+    }
+    fn nearby_pin_rect(r: Rect) -> Rect {
+        Rect::new(r.left() + 24.0, r.top() + 338.0, 160.0, 40.0)
+    }
+    fn nearby_send_rect(r: Rect) -> Rect {
+        Rect::new(r.right() - 164.0, r.top() + 338.0, 140.0, 40.0)
+    }
+    pub(crate) fn incoming_rect(w: f32, h: f32) -> Rect {
+        let bw = 520.0f32.min(w - 40.0);
+        Rect::new((w - bw) / 2.0, (h - 340.0) / 2.0, bw, 340.0)
+    }
+
     pub(crate) fn open_nearby(&mut self) {
         let paths: Vec<PathBuf> = self
             .selected_entries()
@@ -1450,15 +1488,13 @@ impl App {
             .filter(|e| !e.is_dir)
             .map(|e| e.path.clone())
             .collect();
-        if paths.is_empty() {
-            self.tab().status = "Select file(s) to share nearby".into();
-            return;
-        }
         let mut addr = TextField::new(
             ui::WidgetId(12),
             "Receiver address, e.g. 192.168.1.20:48123",
         );
-        addr.set_text("");
+        if let Some(dev) = self.nearby_net.devices.first() {
+            addr.set_text(dev.addr.to_string());
+        }
         let mut pin = TextField::new(ui::WidgetId(13), "PIN");
         pin.set_text(generate_pin());
         self.nearby = Some(NearbyDlg {
@@ -1466,16 +1502,32 @@ impl App {
             pin,
             pin_focus: false,
             paths,
+            selected_device: if self.nearby_net.devices.is_empty() {
+                None
+            } else {
+                Some(0)
+            },
         });
         self.focus = Focus::None;
     }
+
+    fn nearby_pick_device(&mut self, idx: usize) {
+        if let Some(dev) = self.nearby_net.devices.get(idx) {
+            let addr = dev.addr.to_string();
+            if let Some(dlg) = &mut self.nearby {
+                dlg.selected_device = Some(idx);
+                dlg.addr.set_text(addr);
+                dlg.pin_focus = false;
+            }
+        }
+    }
+
     fn draw_nearby(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
         let Some(dlg) = &self.nearby else { return };
         let t = &self.theme;
         p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::from_argb_u32(0x6600_0000));
-        let bw = 560.0f32.min(w - 40.0);
-        let bh = 380.0;
-        let r = Rect::new((w - bw) / 2.0, (h - bh) / 2.0, bw, bh);
+        let r = Self::nearby_rect(w, h);
+        let bw = r.width();
         p.shadow(
             r,
             14.0,
@@ -1495,95 +1547,296 @@ impl App {
         );
         text.draw(
             p.framebuffer(),
-            "Nearby devices",
+            "Nearby devices (mDNS)",
             r.left() + 24.0,
-            r.top() + 76.0,
+            r.top() + 72.0,
             13.0,
             t.text_muted,
         );
+        let list = Rect::new(r.left() + 24.0, r.top() + 82.0, bw - 48.0, 98.0);
+        p.rounded_rect(list, 10.0, t.background);
+        p.border(list, 10.0, 1.0, t.border);
+        if self.nearby_net.devices.is_empty() {
+            text.draw(
+                p.framebuffer(),
+                "Searching for nearby devices…",
+                r.left() + 40.0,
+                r.top() + 116.0,
+                13.5,
+                t.text,
+            );
+            let note = match &self.nearby_net.discovery_error {
+                Some(e) => format!("Discovery unavailable: {e}"),
+                None => "No devices found yet — enter the receiver address below.".to_string(),
+            };
+            text.draw(
+                p.framebuffer(),
+                &text.fit(&note, 12.0, bw - 80.0),
+                r.left() + 40.0,
+                r.top() + 140.0,
+                12.0,
+                t.text_muted,
+            );
+        } else {
+            for (i, dev) in self.nearby_net.devices.iter().take(3).enumerate() {
+                let row = Self::nearby_device_row(r, i);
+                if dlg.selected_device == Some(i) {
+                    p.rounded_rect(row, 7.0, t.surface_selected);
+                } else if row.contains(self.hover) {
+                    p.rounded_rect(row, 7.0, t.surface_hover);
+                }
+                let label = format!("{}  ·  {}  ·  {}", dev.name, dev.platform, dev.addr);
+                text.draw(
+                    p.framebuffer(),
+                    &text.fit(&label, 13.5, row.width() - 20.0),
+                    row.left() + 10.0,
+                    row.center().y + 5.0,
+                    13.5,
+                    t.text,
+                );
+            }
+            if self.nearby_net.devices.len() > 3 {
+                text.draw(
+                    p.framebuffer(),
+                    &format!("… and {} more", self.nearby_net.devices.len() - 3),
+                    r.left() + 40.0,
+                    r.top() + 196.0,
+                    12.0,
+                    t.text_muted,
+                );
+            }
+        }
+        // Receiver toggle
+        let recv = Self::nearby_receiver_rect(r);
+        let receiver = &self.nearby_net.receiver;
         p.rounded_rect(
-            Rect::new(r.left() + 24.0, r.top() + 88.0, bw - 48.0, 54.0),
-            10.0,
-            t.background,
+            recv,
+            9.0,
+            if receiver.is_some() {
+                t.surface_selected
+            } else {
+                t.surface_hover
+            },
         );
-        p.border(
-            Rect::new(r.left() + 24.0, r.top() + 88.0, bw - 48.0, 54.0),
-            10.0,
-            1.0,
-            t.border,
-        );
+        p.border(recv, 9.0, 1.0, t.border);
+        let recv_label = match receiver {
+            Some(state) => format!("● Receiving on port {} — PIN {}", state.port, state.pin),
+            None => "○ Receive files (off) — click to listen".to_string(),
+        };
         text.draw(
             p.framebuffer(),
-            "Searching for nearby devices…",
-            r.left() + 40.0,
-            r.top() + 112.0,
-            13.5,
+            &text.fit(&recv_label, 13.0, recv.width() - 20.0),
+            recv.left() + 12.0,
+            recv.center().y + 5.0,
+            13.0,
             t.text,
         );
-        text.draw(
-            p.framebuffer(),
-            "No devices found yet — enter the receiver address below.",
-            r.left() + 40.0,
-            r.top() + 132.0,
-            12.0,
-            t.text_muted,
-        );
-        text.draw(
-            p.framebuffer(),
-            &format!(
+        let send_note = if dlg.paths.is_empty() {
+            "Select file(s) in the folder to send, or turn on Receive.".to_string()
+        } else {
+            format!(
                 "Sending {} file(s). The receiver must enter this PIN.",
                 dlg.paths.len()
-            ),
+            )
+        };
+        text.draw(
+            p.framebuffer(),
+            &send_note,
             r.left() + 24.0,
-            r.top() + 172.0,
+            r.top() + 258.0,
             13.0,
             t.text_muted,
         );
         self.draw_field(
             p,
             text,
-            Rect::new(r.left() + 24.0, r.top() + 188.0, bw - 48.0, 40.0),
+            Self::nearby_addr_rect(r),
             &dlg.addr,
             !dlg.pin_focus,
         );
         text.draw(
             p.framebuffer(),
-            "PIN (Tab to edit)",
+            "PIN (Tab to edit, ↑/↓ pick device)",
             r.left() + 24.0,
-            r.top() + 258.0,
+            r.top() + 328.0,
             12.5,
             t.text_muted,
         );
-        self.draw_field(
-            p,
-            text,
-            Rect::new(r.left() + 24.0, r.top() + 268.0, 160.0, 40.0),
-            &dlg.pin,
-            dlg.pin_focus,
+        self.draw_field(p, text, Self::nearby_pin_rect(r), &dlg.pin, dlg.pin_focus);
+        let send = Self::nearby_send_rect(r);
+        p.rounded_rect(
+            send,
+            9.0,
+            if dlg.paths.is_empty() {
+                t.surface_hover
+            } else {
+                t.accent
+            },
         );
-        let send = Rect::new(r.right() - 164.0, r.top() + 268.0, 140.0, 40.0);
-        p.rounded_rect(send, 9.0, t.accent);
         text.draw(
             p.framebuffer(),
             "Send",
             send.left() + 52.0,
             send.center().y + 5.0,
             14.0,
-            t.accent_text,
+            if dlg.paths.is_empty() {
+                t.text_muted
+            } else {
+                t.accent_text
+            },
         );
         text.draw(
             p.framebuffer(),
-            "Enter: send    Esc: cancel",
+            "Enter: send    Esc: close (receiver keeps listening)",
             r.left() + 24.0,
-            r.bottom() - 20.0,
+            r.bottom() - 18.0,
             12.0,
             t.text_muted,
         );
     }
+
+    fn draw_incoming(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
+        let Some(prompt) = &self.nearby_net.incoming else {
+            return;
+        };
+        let t = &self.theme;
+        p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::from_argb_u32(0x7700_0000));
+        let r = Self::incoming_rect(w, h);
+        p.shadow(
+            r,
+            14.0,
+            Point::new(0.0, 8.0),
+            28.0,
+            Color::from_argb_u32(0x5500_0000),
+        );
+        p.rounded_rect(r, 14.0, t.surface);
+        p.border(r, 14.0, 1.0, t.border);
+        text.draw(
+            p.framebuffer(),
+            "Incoming nearby transfer",
+            r.left() + 24.0,
+            r.top() + 42.0,
+            18.0,
+            t.text,
+        );
+        text.draw(
+            p.framebuffer(),
+            &format!("From {} ({})", prompt.sender_name, prompt.sender_platform),
+            r.left() + 24.0,
+            r.top() + 74.0,
+            14.0,
+            t.text,
+        );
+        text.draw(
+            p.framebuffer(),
+            &format!(
+                "{} file(s), {} total",
+                prompt.files.len(),
+                format_size(prompt.total_bytes)
+            ),
+            r.left() + 24.0,
+            r.top() + 98.0,
+            13.0,
+            t.text_muted,
+        );
+        for (i, (name, size)) in prompt.files.iter().take(5).enumerate() {
+            text.draw(
+                p.framebuffer(),
+                &text.fit(
+                    &format!("• {name} ({})", format_size(*size)),
+                    13.0,
+                    r.width() - 48.0,
+                ),
+                r.left() + 24.0,
+                r.top() + 128.0 + i as f32 * 22.0,
+                13.0,
+                t.text,
+            );
+        }
+        let pin_line = if prompt.pin_ok {
+            "PIN matches the one shown on this device.".to_string()
+        } else {
+            "PIN does NOT match — this transfer will be rejected.".to_string()
+        };
+        text.draw(
+            p.framebuffer(),
+            &pin_line,
+            r.left() + 24.0,
+            r.bottom() - 92.0,
+            13.0,
+            if prompt.pin_ok {
+                t.text_muted
+            } else {
+                t.danger
+            },
+        );
+        text.draw(
+            p.framebuffer(),
+            &format!("Save into {}", self.tab_ref().current.display()),
+            r.left() + 24.0,
+            r.bottom() - 68.0,
+            12.5,
+            t.text_muted,
+        );
+        let reject = Rect::new(r.left() + 24.0, r.bottom() - 56.0, 140.0, 40.0);
+        let accept = Rect::new(r.right() - 164.0, r.bottom() - 56.0, 140.0, 40.0);
+        p.rounded_rect(reject, 9.0, t.surface_hover);
+        text.draw(
+            p.framebuffer(),
+            "Reject",
+            reject.left() + 44.0,
+            reject.center().y + 5.0,
+            14.0,
+            t.text,
+        );
+        p.rounded_rect(
+            accept,
+            9.0,
+            if prompt.pin_ok {
+                t.accent
+            } else {
+                t.surface_hover
+            },
+        );
+        text.draw(
+            p.framebuffer(),
+            "Accept",
+            accept.left() + 42.0,
+            accept.center().y + 5.0,
+            14.0,
+            if prompt.pin_ok {
+                t.accent_text
+            } else {
+                t.text_muted
+            },
+        );
+    }
+
+    pub(crate) fn answer_incoming(&mut self, accept: bool) {
+        if let Some(prompt) = self.nearby_net.incoming.take() {
+            let dest = if accept && prompt.pin_ok {
+                Some(self.tab_ref().current.clone())
+            } else {
+                None
+            };
+            self.tab().status = if dest.is_some() {
+                "Nearby: receiving…".into()
+            } else {
+                "Nearby transfer declined".into()
+            };
+            prompt.answer(dest);
+        }
+    }
+
     pub(crate) fn nearby_send(&mut self) {
         let Some(dlg) = self.nearby.take() else {
             return;
         };
+        if dlg.paths.is_empty() {
+            self.tab().status = "Select file(s) to share nearby".into();
+            self.nearby = Some(dlg);
+            return;
+        }
         let addr_text = dlg.addr.text().trim().to_string();
         let pin = dlg.pin.text().trim().to_string();
         let paths = dlg.paths.clone();
@@ -1599,8 +1852,8 @@ impl App {
         let (tx, rx) = channel::<String>();
         self.nearby_rx = Some(rx);
         self.tab().status = format!("Nearby: sending {} file(s) to {addr}…", paths.len());
+        let identity = self.nearby_net.identity.clone();
         std::thread::spawn(move || {
-            let identity = DeviceIdentity::generate("Unify Explorer");
             let msg = match send_files(addr, &identity, &pin, &paths) {
                 Ok(()) => format!("Nearby: sent {} file(s), verified by receiver", paths.len()),
                 Err(e) => format!("Nearby send failed: {e:?}"),
@@ -1609,14 +1862,24 @@ impl App {
         });
     }
     pub(crate) fn poll_nearby(&mut self) -> bool {
+        let mut changed = false;
         if let Some(rx) = &self.nearby_rx {
             if let Ok(msg) = rx.try_recv() {
                 self.tab().status = msg;
                 self.nearby_rx = None;
-                return true;
+                changed = true;
             }
         }
-        false
+        let mut finished: Vec<String> = Vec::new();
+        if self.nearby_net.poll(|msg| finished.push(msg)) {
+            changed = true;
+        }
+        for msg in finished {
+            self.tab().status = msg;
+            self.reload();
+            changed = true;
+        }
+        changed
     }
 
     pub(crate) fn draw_overlays(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
@@ -1626,6 +1889,7 @@ impl App {
         self.draw_batch(p, text, w, h);
         self.draw_nearby(p, text, w, h);
         self.draw_palette(p, text, w, h);
+        self.draw_incoming(p, text, w, h);
     }
 
     // ---- overlay input ---------------------------------------------------
@@ -1650,6 +1914,14 @@ impl App {
         mods: Modifiers,
         window: &mut dyn Window,
     ) -> Option<bool> {
+        if self.nearby_net.incoming.is_some() {
+            match key {
+                Key::Enter => self.answer_incoming(true),
+                Key::Escape => self.answer_incoming(false),
+                _ => {}
+            }
+            return Some(false);
+        }
         if self.palette.is_some() {
             match key {
                 Key::Escape => self.palette = None,
@@ -1713,6 +1985,22 @@ impl App {
         if self.nearby.is_some() {
             match key {
                 Key::Escape => self.nearby = None,
+                Key::Down | Key::Up => {
+                    let n = self.nearby_net.devices.len();
+                    if n > 0 {
+                        let cur = self
+                            .nearby
+                            .as_ref()
+                            .and_then(|d| d.selected_device)
+                            .unwrap_or(0);
+                        let next = if key == Key::Down {
+                            (cur + 1) % n
+                        } else {
+                            (cur + n - 1) % n
+                        };
+                        self.nearby_pick_device(next);
+                    }
+                }
                 Key::Tab => {
                     if let Some(dlg) = &mut self.nearby {
                         dlg.pin_focus = !dlg.pin_focus;
@@ -1754,6 +2042,9 @@ impl App {
         None
     }
     pub(crate) fn overlay_text(&mut self, s: &str) -> bool {
+        if self.nearby_net.incoming.is_some() {
+            return true;
+        }
         if let Some(pal) = &mut self.palette {
             pal.field.insert(s);
             pal.sel = 0;
@@ -1774,6 +2065,17 @@ impl App {
         self.quicklook || self.dup_view.is_some() || self.treemap.is_some()
     }
     pub(crate) fn overlay_click(&mut self, x: f32, y: f32, w: f32, h: f32) -> bool {
+        if self.nearby_net.incoming.is_some() {
+            let r = Self::incoming_rect(w, h);
+            let accept = Rect::new(r.right() - 164.0, r.bottom() - 56.0, 140.0, 40.0);
+            let reject = Rect::new(r.left() + 24.0, r.bottom() - 56.0, 140.0, 40.0);
+            if accept.contains(Point::new(x, y)) {
+                self.answer_incoming(true);
+            } else if reject.contains(Point::new(x, y)) {
+                self.answer_incoming(false);
+            }
+            return true;
+        }
         if self.quicklook {
             self.quicklook = false;
             return true;
@@ -1782,22 +2084,27 @@ impl App {
             return true; // modal; keyboard driven
         }
         if self.nearby.is_some() {
-            let bw = 560.0f32.min(w - 40.0);
-            let r = Rect::new((w - bw) / 2.0, (h - 380.0) / 2.0, bw, 380.0);
-            let send = Rect::new(r.right() - 164.0, r.top() + 268.0, 140.0, 40.0);
-            if send.contains(Point::new(x, y)) {
+            let r = Self::nearby_rect(w, h);
+            let pt = Point::new(x, y);
+            if Self::nearby_send_rect(r).contains(pt) {
                 self.nearby_send();
-            } else if Rect::new(r.left() + 24.0, r.top() + 268.0, 160.0, 40.0)
-                .contains(Point::new(x, y))
-            {
+            } else if Self::nearby_receiver_rect(r).contains(pt) {
+                let status = self.nearby_net.toggle_receiver();
+                self.tab().status = status;
+            } else if Self::nearby_pin_rect(r).contains(pt) {
                 if let Some(dlg) = &mut self.nearby {
                     dlg.pin_focus = true;
                 }
-            } else if Rect::new(r.left() + 24.0, r.top() + 188.0, bw - 48.0, 40.0)
-                .contains(Point::new(x, y))
-            {
+            } else if Self::nearby_addr_rect(r).contains(pt) {
                 if let Some(dlg) = &mut self.nearby {
                     dlg.pin_focus = false;
+                }
+            } else {
+                for i in 0..self.nearby_net.devices.len().min(3) {
+                    if Self::nearby_device_row(r, i).contains(pt) {
+                        self.nearby_pick_device(i);
+                        break;
+                    }
                 }
             }
             return true;
