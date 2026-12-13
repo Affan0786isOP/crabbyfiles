@@ -207,30 +207,6 @@ const STRINGS: &[(&str, [&str; 7])] = &[
             "الكمبيوتر (/)",
         ],
     ),
-    (
-        "app.tagline1",
-        [
-            "Our UI, renderer and text.",
-            "Nuestra interfaz y texto.",
-            "Notre interface et texte.",
-            "Unsere UI und Textengine.",
-            "Наш интерфейс и текст.",
-            "独自のUIとテキスト。",
-            "واجهتنا ومحرّك النصوص.",
-        ],
-    ),
-    (
-        "app.tagline2",
-        [
-            "No dependencies above the OS.",
-            "Sin dependencias sobre el SO.",
-            "Aucune dépendance sur l'OS.",
-            "Keine Abhängigkeiten über dem OS.",
-            "Без зависимостей поверх ОС.",
-            "OS以上の依存なし。",
-            "لا تبعيات فوق نظام التشغيل.",
-        ],
-    ),
     // Toolbar / fields
     (
         "field.path",
