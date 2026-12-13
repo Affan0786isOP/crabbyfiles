@@ -6,6 +6,20 @@ version (currently 0.1.0, pre-release).
 
 ## [Unreleased]
 
+### Changed
+- **Performance pass** — allocation-free natural sort comparator and
+  unstable sort for large folders; small-selection and search
+  matching fast paths (no per-frame hashing/cloning of 100k paths);
+  thumbnail, gallery, and preview decoding moved to worker threads
+  with placeholders; text width/glyph caches and incremental
+  ellipsizing; damage-region presents (partial X11 `XPutImage`,
+  Wayland damage rect, identical frames skipped) with input-event
+  coalescing; painter span fills; session snapshot throttled to
+  1/s; a11y tree only built when the AT-SPI server is enabled; git
+  badges skip spawning git outside repositories. `UNIFY_PERF_LOG=1`
+  prints frame/draw/present/damage averages on exit. Methodology
+  and baseline numbers in `docs/PERFORMANCE.md`.
+
 ### Added
 - **Migration assistant, folder compare/sync, auto-organize** —
   first-run wizard (once, skippable, reopenable from the palette):

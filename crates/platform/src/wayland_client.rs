@@ -1984,6 +1984,16 @@ impl Window for WaylandWindow {
     }
 
     fn present(&mut self, framebuffer: &[u32], width: u32, height: u32) {
+        self.present_region(framebuffer, width, height, (0, 0, width, height));
+    }
+
+    fn present_region(
+        &mut self,
+        framebuffer: &[u32],
+        width: u32,
+        height: u32,
+        region: (u32, u32, u32, u32),
+    ) {
         if width == 0 || height == 0 {
             return;
         }
@@ -2039,11 +2049,17 @@ impl Window for WaylandWindow {
         w.int(0);
         w.int(0);
         self.send_best_effort(&Message::new(self.surface, op::SURFACE_ATTACH, w.finish()));
+        // Damage only the changed region; the buffer copy above stays
+        // full because buffers rotate and may hold an older frame.
+        let dx = region.0.min(width);
+        let dy = region.1.min(height);
+        let dw = region.2.min(width - dx).max(1);
+        let dh = region.3.min(height - dy).max(1);
         let mut w = ArgWriter::new();
-        w.int(0);
-        w.int(0);
-        w.int(width as i32);
-        w.int(height as i32);
+        w.int(dx as i32);
+        w.int(dy as i32);
+        w.int(dw as i32);
+        w.int(dh as i32);
         let damage_op = if self.compositor_version >= 4 {
             op::SURFACE_DAMAGE_BUFFER
         } else {

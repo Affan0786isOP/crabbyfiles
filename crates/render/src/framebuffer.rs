@@ -86,6 +86,22 @@ impl Framebuffer {
             self.pixels[i] = color.to_argb_u32();
         }
     }
+
+    /// Fill the horizontal span `x0..x1` on row `y` without blending.
+    /// Out-of-bounds parts are clipped. This is the painter's hot path:
+    /// one slice fill instead of per-pixel bounds checks.
+    pub fn fill_span(&mut self, y: i32, x0: i32, x1: i32, color: Color) {
+        if y < 0 || y >= self.height as i32 {
+            return;
+        }
+        let x0 = x0.max(0);
+        let x1 = x1.min(self.width as i32);
+        if x1 <= x0 {
+            return;
+        }
+        let row = y as usize * self.width as usize;
+        self.pixels[row + x0 as usize..row + x1 as usize].fill(color.to_argb_u32());
+    }
 }
 
 #[cfg(test)]

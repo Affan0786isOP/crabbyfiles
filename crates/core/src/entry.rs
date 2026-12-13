@@ -45,7 +45,15 @@ impl Kind {
     }
 
     pub fn from_extension(ext: &str) -> Kind {
-        match ext.to_ascii_lowercase().as_str() {
+        // Lowercase into a stack buffer: this runs per directory entry,
+        // and extensions are short. Longer inputs cannot match anyway.
+        let mut buf = [0u8; 16];
+        if ext.len() > buf.len() || !ext.is_ascii() {
+            return Kind::Other;
+        }
+        buf[..ext.len()].copy_from_slice(ext.as_bytes());
+        buf[..ext.len()].make_ascii_lowercase();
+        match std::str::from_utf8(&buf[..ext.len()]).unwrap_or("") {
             "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "svg" | "ico" | "tif" | "tiff"
             | "avif" | "heic" => Kind::Image,
             "mp4" | "mkv" | "avi" | "mov" | "webm" | "wmv" | "flv" | "m4v" => Kind::Video,
@@ -93,6 +101,10 @@ impl Entry {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        Entry::from_parts(path, name, meta)
+    }
+
+    fn from_parts(path: PathBuf, name: String, meta: &fs::Metadata) -> Entry {
         let is_symlink = meta.file_type().is_symlink();
         // For symlinks, report the target's dir-ness when resolvable.
         let is_dir = if is_symlink {
@@ -100,10 +112,10 @@ impl Entry {
         } else {
             meta.is_dir()
         };
-        let extension = path
-            .extension()
-            .map(|e| e.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
+        let extension = match name.rsplit_once('.') {
+            Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => ext.to_ascii_lowercase(),
+            _ => String::new(),
+        };
         let kind = if is_dir {
             Kind::Folder
         } else if is_symlink && extension.is_empty() {
@@ -187,7 +199,10 @@ pub fn list_directory(path: &Path) -> io::Result<Listing> {
         match item {
             Ok(dir_entry) => match dir_entry.metadata() {
                 // DirEntry::metadata does not traverse symlinks.
-                Ok(meta) => entries.push(Entry::from_metadata(dir_entry.path(), &meta)),
+                Ok(meta) => {
+                    let name = dir_entry.file_name().to_string_lossy().into_owned();
+                    entries.push(Entry::from_parts(dir_entry.path(), name, &meta));
+                }
                 Err(_) => skipped += 1,
             },
             Err(_) => skipped += 1,
@@ -225,48 +240,51 @@ impl SortKey {
 /// Natural-order string comparison: embedded digit runs compare numerically
 /// (`file2` < `file10`), case-insensitively.
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let a: Vec<char> = a.chars().collect();
-    let b: Vec<char> = b.chars().collect();
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        if a[i].is_ascii_digit() && b[j].is_ascii_digit() {
-            let start_i = i;
-            while i < a.len() && a[i].is_ascii_digit() {
-                i += 1;
-            }
-            let start_j = j;
-            while j < b.len() && b[j].is_ascii_digit() {
-                j += 1;
-            }
-            let num_a: String = a[start_i..i].iter().collect();
-            let num_b: String = b[start_j..j].iter().collect();
-            let trim_a = num_a.trim_start_matches('0');
-            let trim_b = num_b.trim_start_matches('0');
-            match trim_a.len().cmp(&trim_b.len()) {
-                Ordering::Equal => match trim_a.cmp(trim_b) {
-                    Ordering::Equal => continue,
-                    ord => return ord,
-                },
+    // Allocation-free: this is the sort comparator, so it runs
+    // O(n log n) times on large folders.
+    let (mut a, mut b) = (a, b);
+    loop {
+        let (Some(ca), Some(cb)) = (a.chars().next(), b.chars().next()) else {
+            break;
+        };
+        if ca.is_ascii_digit() && cb.is_ascii_digit() {
+            let run_a = a.bytes().take_while(u8::is_ascii_digit).count();
+            let run_b = b.bytes().take_while(u8::is_ascii_digit).count();
+            let trim_a = a[..run_a].trim_start_matches('0');
+            let trim_b = b[..run_b].trim_start_matches('0');
+            match trim_a
+                .len()
+                .cmp(&trim_b.len())
+                .then_with(|| trim_a.cmp(trim_b))
+            {
+                Ordering::Equal => {
+                    a = &a[run_a..];
+                    b = &b[run_b..];
+                    continue;
+                }
                 ord => return ord,
             }
         }
-        let ca = a[i].to_lowercase().next().unwrap_or(a[i]);
-        let cb = b[j].to_lowercase().next().unwrap_or(b[j]);
-        match ca.cmp(&cb) {
+        let la = ca.to_lowercase().next().unwrap_or(ca);
+        let lb = cb.to_lowercase().next().unwrap_or(cb);
+        match la.cmp(&lb) {
             Ordering::Equal => {
-                i += 1;
-                j += 1;
+                a = &a[ca.len_utf8()..];
+                b = &b[cb.len_utf8()..];
             }
             ord => return ord,
         }
     }
-    (a.len() - i).cmp(&(b.len() - j))
+    a.chars().count().cmp(&b.chars().count())
 }
 
 /// Sort entries in place. Folders always come first, regardless of key or
 /// direction (matching Explorer's "folders on top" expectation).
 pub fn sort_entries(entries: &mut [Entry], key: SortKey, ascending: bool) {
-    entries.sort_by(|a, b| {
+    // Unstable sort: names are unique within a folder, so ties are
+    // fully broken by the name comparison; avoids the stable sort's
+    // O(n/2) scratch allocation on huge folders.
+    entries.sort_unstable_by(|a, b| {
         match (a.is_dir, b.is_dir) {
             (true, false) => return Ordering::Less,
             (false, true) => return Ordering::Greater,

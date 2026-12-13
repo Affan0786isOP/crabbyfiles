@@ -860,11 +860,22 @@ impl Window for WinWindow {
     }
 
     fn present(&mut self, framebuffer: &[u32], width: u32, height: u32) {
+        self.present_region(framebuffer, width, height, (0, 0, width, height));
+    }
+
+    fn present_region(
+        &mut self,
+        framebuffer: &[u32],
+        width: u32,
+        height: u32,
+        region: (u32, u32, u32, u32),
+    ) {
         if width == 0 || height == 0 || framebuffer.len() < (width as usize) * (height as usize) {
             return;
         }
         let (client_w, client_h) = {
             let state = self.state();
+            // Retained frame stays complete for WM_PAINT repaints.
             state.frame.clear();
             state
                 .frame
@@ -876,6 +887,10 @@ impl Window for WinWindow {
         unsafe {
             let hdc = GetDC(self.hwnd);
             if !hdc.is_null() {
+                // Full blit: SetDIBitsToDevice sub-rectangle origin
+                // semantics differ for top-down DIBs and this path is
+                // not yet runtime-verified on Windows.
+                let _ = region;
                 blit(hdc, framebuffer, width, height, client_w, client_h);
                 ReleaseDC(self.hwnd, hdc);
             }

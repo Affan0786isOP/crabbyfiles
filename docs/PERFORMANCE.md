@@ -1,0 +1,129 @@
+# Performance
+
+Budgets (from the blueprint): idle ≤ 30 MiB, cold start ≤ 300 ms,
+100k-entry folders scroll at 60 fps on the CPU renderer, single
+self-contained executable.
+
+## How to measure
+
+`UNIFY_PERF_LOG=1` prints one line on exit:
+
+```
+perf: frames=N draw_avg_ms=X present_avg_ms=Y damage_avg_pct=Z
+```
+
+External harness (Xvfb, medians): spawn the release binary with a
+fresh `HOME`, `UNIFY_INDEX_DISABLE=1 UNIFY_WIZARD=0
+UNIFY_A11Y_DISABLE=1`, measure time to window, time to CPU
+quiescence ("settle" ≈ first frame + startup work), RSS/PSS from
+`/proc/<pid>/smaps_rollup`, idle CPU over 2 s, and process CPU for
+60 wheel-scroll / 60 Down-key events injected with xdotool
+(`--repeat 60 --delay 16`). Fixtures: 17-item folder, 100,000 empty
+`.txt` files, gallery over 55 PNG screenshots (~1180×760).
+
+## Baseline (2026-12-13, before this pass, release 3.55 MiB, Xvfb VM)
+
+| Scenario | Window | Settle | Startup CPU | RSS | PSS | Idle CPU/2s | Interact CPU |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Small folder startup | 6.5 ms | 27 ms | 0.010 s | 14.2 MiB | 12.4 MiB | 0.000 s | — |
+| Small scroll ×60 | 7.1 ms | 28 ms | 0.010 s | 14.2 MiB | 12.5 MiB | 0.000 s | 0.430 s |
+| 100k startup | 5.6 ms | 554 ms | 0.400 s | 43.0 MiB | 41.3 MiB | 0.000 s | — |
+| 100k scroll ×60 | 5.5 ms | 549 ms | 0.390 s | 40.9 MiB | 39.2 MiB | 0.000 s | 0.490 s |
+| 100k Down ×60 | 6.8 ms | 614 ms | 0.410 s | 43.9 MiB | 42.4 MiB | 0.000 s | 1.460 s |
+| Gallery 55 PNG startup | 6.4 ms | 150 ms | 0.050 s | 14.5 MiB | 12.8 MiB | 0.000 s | — |
+| Grid 100k startup | 5.6 ms | 532 ms | 0.390 s | 40.5 MiB | 38.7 MiB | 0.000 s | — |
+
+Window appears in ~6 ms because the window is created before the
+initial listing; "settle" is the honest first-frame number. Idle CPU
+is already zero (event-driven loop, 50 ms poll).
+
+## Hot spots found
+
+1. **Sort comparator allocated per comparison.** `natural_cmp`
+   collected both names into `Vec<char>` plus two `String`s for digit
+   runs; sorting 100k entries does ~1.7M comparisons. Stable sort
+   also allocated an O(n/2) scratch buffer.
+2. **`selected_entries()` hashed every visible path per call**, and
+   was called several times per frame (status bar, preview). Moving
+   selection in a 100k folder cost ~24 ms/key.
+3. **`refilter()` cloned every path into a `HashSet`** to prune the
+   selection — on every search keystroke — and lowercased every
+   name for matching.
+4. **Session snapshot written to disk on every dirty frame**, and
+   the accessibility tree rebuilt every frame even when the AT-SPI
+   server was disabled.
+5. **Synchronous thumbnail/preview decoding inside draw**: gallery
+   startup decoded ~12 images before first paint (150 ms settle);
+   preview built (including recursive folder size) on selection
+   change; filmstrip thumbnails were cloned per tile per frame;
+   `blit` allocated a bilinear-scaled copy of the image per frame.
+6. **Text**: `fit()` re-measured the prefix per character (O(n²)),
+   `width()` re-measured every string every frame, glyph drawing
+   did per-pixel bounds/index math and double cmap lookups.
+7. **Full-frame present every frame** (copy + `XPutImage` of
+   1180×760), even for a one-row selection change; one redraw per
+   input event during key/wheel floods.
+8. **Painter** SDF rasterizer plotted interior pixels one by one;
+   `fill_rect` fast path still wrote pixel by pixel.
+9. **Git badges** spawned `git rev-parse` on every navigation, even
+   outside repositories.
+
+## Optimizations in this pass
+
+- Allocation-free `natural_cmp`; `sort_unstable_by`; stack-buffer
+  extension classification; entry construction from `DirEntry`
+  name without re-deriving it from the path.
+- Small-selection fast path in `selected_entries` (name compare,
+  no hashing); `selected_count`/`single_selected_entry` for the
+  status bar and preview; selection pruning only on reload with
+  borrowed paths; allocation-free ASCII search matching; visible
+  buffer reuse.
+- Session snapshot throttled to 1/s (clean exit still saves);
+  a11y tree only built when the AT-SPI server is enabled.
+- Two thumbnail worker threads: filmstrip, gallery large image,
+  and preview data decode off the UI thread with placeholders and
+  stale-result dropping. No per-frame thumbnail clones; `blit`
+  bilinear-samples directly into the framebuffer.
+- Text width cache (bounded), incremental `fit`, glyph+advance
+  cache, direct glyph blitting, ASCII shaping fast path.
+- Damage-region present: frame diff bounding box, partial
+  `XPutImage` on X11, damage rect on Wayland, identical frames
+  skipped, expose/resize forces full present. Event coalescing:
+  queued input drained before redraw.
+- Painter interior span fills; `Framebuffer::fill_span`.
+- Git badge `.git` ancestor pre-check before spawning git.
+- `UNIFY_PERF_LOG=1` frame/draw/present/damage counters.
+
+## After (same harness, release 3.63 MiB)
+
+| Scenario | Window | Settle | Startup CPU | RSS | PSS | Idle CPU/2s | Interact CPU |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Small folder startup | 5.9 ms | 6 ms | 0.000 s | 14.4 MiB | 13.0 MiB | 0.000 s | — |
+| Small scroll ×60 | 5.7 ms | 46 ms | 0.020 s | 17.8 MiB | 16.3 MiB | 0.000 s | **0.250 s** (was 0.430) |
+| 100k startup | 5.7 ms | **351 ms** (was 554) | **0.270 s** (was 0.400) | **36.5 MiB** (was 43.0) | 35.0 MiB | 0.010 s | — |
+| 100k scroll ×60 | 6.4 ms | 395 ms | 0.280 s | 39.9 MiB | 38.4 MiB | 0.010 s | **0.270 s** (was 0.490) |
+| 100k Down ×60 | 6.4 ms | 336 ms | 0.260 s | 48.7 MiB | 47.2 MiB | 0.000 s | **0.600 s** (was 1.460) |
+| Gallery 55 PNG startup | 5.9 ms | 173 ms (was 150) | **0.030 s** (was 0.050) | 17.8 MiB | 16.4 MiB | 0.000 s | — |
+| Grid 100k startup | 6.6 ms | **374 ms** (was 532) | 0.270 s | 36.5 MiB | 35.1 MiB | 0.000 s | — |
+
+Notes and honest caveats:
+
+- 100k first frame is ~37% faster and uses ~15% less memory;
+  scroll redraw CPU roughly halved; selection movement in a 100k
+  folder is ~2.4× cheaper per key. Idle CPU remains zero.
+- Gallery "settle" (CPU quiescence) is slightly later because
+  thumbnail decoding now finishes on worker threads after first
+  paint instead of blocking it; startup CPU is lower and the
+  window is interactive immediately with icon placeholders.
+- RSS after interaction is a few MiB higher in small folders: the
+  retained previous frame for damage computation costs one extra
+  framebuffer (~3.4 MiB at 1180×760), plus width/glyph caches.
+  The 100k startup RSS still improved (no stable-sort scratch, no
+  path-clone sets).
+- Numbers are from a shared-CPU VM under Xvfb with software
+  rendering; treat ratios as indicative, not absolute. Real
+  Windows/Wayland present paths are not yet measured.
+- Remaining known costs: full redraw of the window contents per
+  frame (damage only limits the present), entry strings dominate
+  100k-folder memory, and synchronous listing of huge folders
+  still blocks navigation (~350 ms at 100k).

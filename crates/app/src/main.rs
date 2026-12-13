@@ -54,6 +54,19 @@ use settings::{AppSettings, SettingsDlg};
 use terminal::TerminalPane;
 use views::Column;
 
+/// Case-insensitive substring match for folder search. `query` is
+/// already lowercased. ASCII names/queries avoid allocation entirely.
+fn name_matches(name: &str, query: &str) -> bool {
+    if name.is_ascii() && query.is_ascii() {
+        let (n, q) = (name.as_bytes(), query.as_bytes());
+        if q.len() > n.len() {
+            return false;
+        }
+        return n.windows(q.len()).any(|w| w.eq_ignore_ascii_case(q));
+    }
+    name.to_lowercase().contains(query)
+}
+
 const TABS_H: f32 = 38.0;
 const TOOLBAR_H: f32 = 58.0;
 const HEADER_H: f32 = 38.0;
@@ -81,12 +94,61 @@ fn load_font() -> Option<Font> {
 struct TextRenderer {
     font: Option<Font>,
     mono: Option<Font>,
-    cache: RefCell<HashMap<(char, u32), AlphaBitmap>>,
+    /// Rasterized glyph + advance (px) per (char, size).
+    cache: RefCell<HashMap<(char, u32), (AlphaBitmap, f32)>>,
     mono_cache: RefCell<HashMap<(char, u32), AlphaBitmap>>,
+    /// Measured string widths per size: size -> text -> width.
+    /// Bounded; cleared wholesale when full.
+    width_cache: RefCell<HashMap<u32, HashMap<String, f32>>>,
+    /// Whether the primary font covers printable ASCII (checked once).
+    ascii_ok: RefCell<Option<bool>>,
     /// Lazily-built fallback database for scripts the primary font
     /// cannot render (Arabic, CJK, ...): shaped runs + bidi reorder.
     fallback: RefCell<Option<unify_text::FontDatabase>>,
     glyph_cache: RefCell<HashMap<(usize, u16, u32), AlphaBitmap>>,
+}
+
+/// Blend a glyph coverage bitmap into the framebuffer at integer
+/// position, writing pixels directly (no per-pixel bounds/index math
+/// beyond row clipping).
+fn blit_glyph(fb: &mut Framebuffer, bmp: &AlphaBitmap, x: i32, y: i32, color: Color) {
+    if bmp.width == 0 || bmp.height == 0 || color.a == 0 {
+        return;
+    }
+    let fw = fb.width() as i32;
+    let fh = fb.height() as i32;
+    let x0 = x.max(0);
+    let x1 = (x + bmp.width as i32).min(fw);
+    if x1 <= x0 {
+        return;
+    }
+    let pixels = fb.pixels_mut();
+    for row in 0..bmp.height as i32 {
+        let fy = y + row;
+        if fy < 0 || fy >= fh {
+            continue;
+        }
+        let src_row = (row as u32 * bmp.width) as usize;
+        let dst_row = (fy * fw) as usize;
+        for fx in x0..x1 {
+            let cov = bmp.data[src_row + (fx - x) as usize];
+            if cov == 0 {
+                continue;
+            }
+            let a = (cov as u32 * color.a as u32 / 255) as u8;
+            if a == 0 {
+                continue;
+            }
+            let i = dst_row + fx as usize;
+            pixels[i] = if a == 255 {
+                color.to_argb_u32()
+            } else {
+                Color::rgba(color.r, color.g, color.b, a)
+                    .blend_over(Color::from_argb_u32(pixels[i]))
+                    .to_argb_u32()
+            };
+        }
+    }
 }
 
 fn load_mono_font() -> Option<Font> {
@@ -111,6 +173,18 @@ impl TextRenderer {
     /// (CJK, Arabic, ...). Such text goes through the fallback
     /// database; everything else keeps the fast per-char path.
     fn needs_shaping(&self, text: &str) -> bool {
+        // Fast path: pure ASCII with a font that covers it (the
+        // overwhelmingly common case in file listings).
+        if text.is_ascii() {
+            let mut slot = self.ascii_ok.borrow_mut();
+            let ok = *slot.get_or_insert_with(|| match &self.font {
+                Some(font) => (33u8..127).all(|b| font.glyph_id(b as char) != 0),
+                None => true,
+            });
+            if ok {
+                return false;
+            }
+        }
         if unify_text::contains_rtl(text) {
             return true;
         }
@@ -243,20 +317,13 @@ impl TextRenderer {
             }
             let cache = self.glyph_cache.borrow();
             let bmp = &cache[&key];
-            for row in 0..bmp.height {
-                for col in 0..bmp.width {
-                    let cov = bmp.data[(row * bmp.width + col) as usize];
-                    if cov == 0 {
-                        continue;
-                    }
-                    let a = (cov as u32 * color.a as u32 / 255) as u8;
-                    fb.set_pixel(
-                        pen as i32 + bmp.left + col as i32,
-                        baseline as i32 - bmp.top + row as i32,
-                        Color::rgba(color.r, color.g, color.b, a),
-                    );
-                }
-            }
+            blit_glyph(
+                fb,
+                bmp,
+                pen as i32 + bmp.left,
+                baseline as i32 - bmp.top,
+                color,
+            );
             drop(cache);
             pen += adv;
         }
@@ -281,25 +348,21 @@ impl TextRenderer {
             let key = (ch, size as u32);
             let mut cache = self.cache.borrow_mut();
             if !cache.contains_key(&key) {
-                cache.insert(key, font.rasterize(font.glyph_id(ch), size));
+                let gid = font.glyph_id(ch);
+                let adv = font.advance(gid) * size / font.units_per_em() as f32;
+                cache.insert(key, (font.rasterize(gid, size), adv));
             }
-            let bmp = &cache[&key];
-            for row in 0..bmp.height {
-                for col in 0..bmp.width {
-                    let cov = bmp.data[(row * bmp.width + col) as usize];
-                    if cov == 0 {
-                        continue;
-                    }
-                    let a = (cov as u32 * color.a as u32 / 255) as u8;
-                    fb.set_pixel(
-                        pen as i32 + bmp.left + col as i32,
-                        baseline as i32 - bmp.top + row as i32,
-                        Color::rgba(color.r, color.g, color.b, a),
-                    );
-                }
-            }
+            let (bmp, adv) = &cache[&key];
+            let adv = *adv;
+            blit_glyph(
+                fb,
+                bmp,
+                pen as i32 + bmp.left,
+                baseline as i32 - bmp.top,
+                color,
+            );
             drop(cache);
-            pen += font.advance(font.glyph_id(ch)) * size / font.units_per_em() as f32;
+            pen += adv;
         }
     }
     fn mono_cell_w(&self, size: f32) -> f32 {
@@ -330,43 +393,65 @@ impl TextRenderer {
                 cache.insert(key, font.rasterize(font.glyph_id(ch), size));
             }
             let bmp = &cache[&key];
-            for row in 0..bmp.height {
-                for col in 0..bmp.width {
-                    let cov = bmp.data[(row * bmp.width + col) as usize];
-                    if cov == 0 {
-                        continue;
-                    }
-                    let a = (cov as u32 * color.a as u32 / 255) as u8;
-                    fb.set_pixel(
-                        pen as i32 + bmp.left + col as i32,
-                        baseline as i32 - bmp.top + row as i32,
-                        Color::rgba(color.r, color.g, color.b, a),
-                    );
-                }
-            }
+            blit_glyph(
+                fb,
+                bmp,
+                pen as i32 + bmp.left,
+                baseline as i32 - bmp.top,
+                color,
+            );
             drop(cache);
             pen += cell;
         }
     }
     fn width(&self, text: &str, size: f32) -> f32 {
-        if self.needs_shaping(text) {
-            return self.shaped_glyphs(text, size).iter().map(|g| g.2).sum();
+        let size_key = size.to_bits();
+        {
+            let cache = self.width_cache.borrow();
+            if let Some(w) = cache.get(&size_key).and_then(|m| m.get(text)) {
+                return *w;
+            }
         }
-        self.font
-            .as_ref()
-            .map(|f| f.measure(text, size))
-            .unwrap_or(0.0)
+        let w = if self.needs_shaping(text) {
+            self.shaped_glyphs(text, size).iter().map(|g| g.2).sum()
+        } else {
+            self.font
+                .as_ref()
+                .map(|f| f.measure(text, size))
+                .unwrap_or(0.0)
+        };
+        let mut cache = self.width_cache.borrow_mut();
+        let total: usize = cache.values().map(|m| m.len()).sum();
+        if total > 8192 {
+            cache.clear();
+        }
+        cache
+            .entry(size_key)
+            .or_default()
+            .insert(text.to_string(), w);
+        w
     }
-    /// Ellipsize to fit `max_w`.
+
+    fn char_width(&self, ch: char, size: f32) -> f32 {
+        let mut buf = [0u8; 4];
+        self.width(ch.encode_utf8(&mut buf), size)
+    }
+
+    /// Ellipsize to fit `max_w`. Single pass with accumulated widths
+    /// (the old version re-measured the prefix per character: O(n²)).
     fn fit(&self, text: &str, size: f32, max_w: f32) -> String {
         if self.width(text, size) <= max_w {
             return text.to_string();
         }
+        let ellipsis = self.width("…", size);
         let mut out = String::new();
+        let mut acc = 0.0f32;
         for ch in text.chars() {
-            if self.width(&out, size) + self.width("…", size) > max_w {
+            let cw = self.char_width(ch, size);
+            if acc + cw + ellipsis > max_w {
                 break;
             }
+            acc += cw;
             out.push(ch);
         }
         out.push('…');
@@ -483,6 +568,58 @@ impl ViewMode {
     ];
 }
 
+/// Background thumbnail/preview decoding. Decoding images (and
+/// walking folders for preview sizes) used to happen synchronously
+/// inside draw, stalling first paint and selection movement.
+pub(crate) enum ThumbJob {
+    Film(Entry),
+    Gallery(Entry),
+    Preview(Entry),
+}
+
+pub(crate) enum ThumbResult {
+    Film(PathBuf, Option<render::Image>),
+    Gallery(PathBuf, Option<render::Image>),
+    Preview(Box<PreviewData>),
+}
+
+fn spawn_thumb_workers() -> (
+    std::sync::mpsc::Sender<ThumbJob>,
+    std::sync::mpsc::Receiver<ThumbResult>,
+) {
+    let (job_tx, job_rx) = std::sync::mpsc::channel::<ThumbJob>();
+    let (res_tx, res_rx) = std::sync::mpsc::channel::<ThumbResult>();
+    let job_rx = std::sync::Arc::new(std::sync::Mutex::new(job_rx));
+    for _ in 0..2 {
+        let job_rx = job_rx.clone();
+        let res_tx = res_tx.clone();
+        std::thread::spawn(move || loop {
+            let job = {
+                let rx = job_rx.lock().unwrap();
+                rx.recv()
+            };
+            let Ok(job) = job else { return };
+            let result = match job {
+                ThumbJob::Film(entry) => {
+                    let img = views::load_image_thumb(&entry, 180, 140);
+                    ThumbResult::Film(entry.path, img)
+                }
+                ThumbJob::Gallery(entry) => {
+                    let img = views::load_image_thumb(&entry, 1600, 1100);
+                    ThumbResult::Gallery(entry.path, img)
+                }
+                ThumbJob::Preview(entry) => {
+                    ThumbResult::Preview(Box::new(App::build_preview(&entry)))
+                }
+            };
+            if res_tx.send(result).is_err() {
+                return;
+            }
+        });
+    }
+    (job_tx, res_rx)
+}
+
 struct App {
     theme: Theme,
     places: Vec<Place>,
@@ -498,6 +635,12 @@ struct App {
     columns: Vec<Column>,
     film_thumbs: RefCell<HashMap<PathBuf, Option<render::Image>>>,
     gallery_image: RefCell<Option<(PathBuf, Option<render::Image>)>>,
+    thumb_tx: std::sync::mpsc::Sender<ThumbJob>,
+    thumb_rx: std::sync::mpsc::Receiver<ThumbResult>,
+    /// Filmstrip paths with a decode in flight.
+    thumb_pending: RefCell<HashSet<PathBuf>>,
+    gallery_pending: RefCell<Option<PathBuf>>,
+    preview_pending: RefCell<Option<PathBuf>>,
     terminal: TerminalPane,
     sort_key: SortKey,
     sort_asc: bool,
@@ -564,6 +707,7 @@ impl App {
             .unwrap_or_else(|| PathBuf::from("/"));
         let settings = AppSettings::load();
         i18n::init(&settings.language);
+        let (thumb_tx, thumb_rx) = spawn_thumb_workers();
         let mut tabs = TabBar::new();
         let id = tabs.open(&i18n::t("place.home"));
         let mut states = HashMap::new();
@@ -583,6 +727,11 @@ impl App {
             columns: Vec::new(),
             film_thumbs: RefCell::new(HashMap::new()),
             gallery_image: RefCell::new(None),
+            thumb_tx,
+            thumb_rx,
+            thumb_pending: RefCell::new(HashSet::new()),
+            gallery_pending: RefCell::new(None),
+            preview_pending: RefCell::new(None),
             terminal: TerminalPane::new(),
             sort_key: SortKey::Name,
             sort_asc: true,
@@ -722,6 +871,41 @@ impl App {
         }
     }
 
+    /// Drain finished thumbnail/preview decodes. Returns true when
+    /// anything landed (caller redraws). Stale preview/gallery
+    /// results for a selection that has moved on are dropped.
+    fn poll_thumbs(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(result) = self.thumb_rx.try_recv() {
+            match result {
+                ThumbResult::Film(path, img) => {
+                    self.thumb_pending.borrow_mut().remove(&path);
+                    let mut thumbs = self.film_thumbs.borrow_mut();
+                    if thumbs.len() > 256 {
+                        thumbs.clear();
+                    }
+                    thumbs.insert(path, img);
+                    changed = true;
+                }
+                ThumbResult::Gallery(path, img) => {
+                    if self.gallery_pending.borrow().as_ref() == Some(&path) {
+                        *self.gallery_pending.borrow_mut() = None;
+                        *self.gallery_image.borrow_mut() = Some((path, img));
+                        changed = true;
+                    }
+                }
+                ThumbResult::Preview(data) => {
+                    if self.preview_pending.borrow().as_ref() == Some(&data.path) {
+                        *self.preview_pending.borrow_mut() = None;
+                        *self.preview_cache.borrow_mut() = Some(*data);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
+    }
+
     fn reload(&mut self) {
         let path = self.tab_ref().current.clone();
         match list_directory(&path) {
@@ -730,6 +914,13 @@ impl App {
                 let tab = self.tab();
                 tab.entries = listing.entries;
                 sort_entries(&mut tab.entries, key, asc);
+                if !tab.selected.is_empty() {
+                    // Prune selection to entries that still exist,
+                    // borrowing paths instead of cloning them.
+                    let live: HashSet<&Path> =
+                        tab.entries.iter().map(|e| e.path.as_path()).collect();
+                    tab.selected.retain(|p| live.contains(p.as_path()));
+                }
                 tab.status = format!("{} items", tab.entries.len());
             }
             Err(err) => {
@@ -751,20 +942,26 @@ impl App {
             .as_ref()
             .map(|tag| self.library.query_by_tag(tag).into_iter().collect());
         let tab = self.tab();
-        tab.visible = tab
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| show_hidden || !e.is_hidden)
-            .filter(|(_, e)| query.is_empty() || e.name.to_lowercase().contains(&query))
-            .filter(|(_, e)| match &tagged {
-                None => true,
-                Some(set) => set.contains(&e.path),
-            })
-            .map(|(i, _)| i)
-            .collect();
-        let live: HashSet<PathBuf> = tab.entries.iter().map(|e| e.path.clone()).collect();
-        tab.selected.retain(|p| live.contains(p));
+        // Reuse the visible buffer; search matches case-insensitively
+        // without lowercasing every name (ASCII fast path).
+        let mut visible = std::mem::take(&mut tab.visible);
+        visible.clear();
+        visible.extend(
+            tab.entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| show_hidden || !e.is_hidden)
+                .filter(|(_, e)| query.is_empty() || name_matches(&e.name, &query))
+                .filter(|(_, e)| match &tagged {
+                    None => true,
+                    Some(set) => set.contains(&e.path),
+                })
+                .map(|(i, _)| i),
+        );
+        tab.visible = visible;
+        // Selection pruning happens in reload(), where entries
+        // actually change; doing it here cloned every path in the
+        // folder into a HashSet on each search keystroke.
     }
 
     fn navigate(&mut self, path: PathBuf) {
@@ -816,12 +1013,59 @@ impl App {
     }
     fn selected_entries(&self) -> Vec<Entry> {
         let tab = self.tab_ref();
+        if tab.selected.is_empty() {
+            return Vec::new();
+        }
+        if tab.selected.len() <= 8 {
+            // Small selection (the common case): compare by file name
+            // first instead of hashing every visible path. Hashing
+            // 100k PathBufs per call made selection movement in huge
+            // folders cost tens of ms per frame.
+            let wanted: Vec<(&Path, Option<&str>)> = tab
+                .selected
+                .iter()
+                .map(|p| (p.as_path(), p.file_name().and_then(|n| n.to_str())))
+                .collect();
+            return tab
+                .visible
+                .iter()
+                .filter_map(|&i| tab.entries.get(i))
+                .filter(|e| {
+                    wanted.iter().any(|(p, name)| {
+                        name.map(|n| n == e.name).unwrap_or(true) && *p == e.path.as_path()
+                    })
+                })
+                .cloned()
+                .collect();
+        }
         tab.visible
             .iter()
             .filter_map(|&i| tab.entries.get(i))
             .filter(|e| tab.selected.contains(&e.path))
             .cloned()
             .collect()
+    }
+
+    /// Number of selected entries, without scanning the listing.
+    fn selected_count(&self) -> usize {
+        self.tab_ref().selected.len()
+    }
+
+    /// The single selected entry when exactly one is selected
+    /// (preview/status hot path). Uses the anchor when possible.
+    fn single_selected_entry(&self) -> Option<Entry> {
+        let tab = self.tab_ref();
+        if tab.selected.len() != 1 {
+            return None;
+        }
+        if let Some(vi) = tab.anchor {
+            if let Some(e) = self.visible_entry(vi) {
+                if tab.selected.contains(&e.path) {
+                    return Some(e.clone());
+                }
+            }
+        }
+        self.selected_entries().into_iter().next()
     }
 
     fn open_entry(&mut self, entry: &Entry) {
@@ -1517,7 +1761,12 @@ impl App {
         let sy = h - STATUS_H;
         p.fill_rect(Rect::new(0.0, sy, w, STATUS_H), t.surface);
         p.fill_rect(Rect::new(0.0, sy, w, 1.0), t.border);
-        let sel = self.selected_entries();
+        let sel_count = self.selected_count();
+        let sel_one = if sel_count == 1 {
+            self.single_selected_entry()
+        } else {
+            None
+        };
         let shown = |n: usize| i18n::tn("status.shown", n);
         let left = if let Some(s) = &self.archive.session {
             format!(
@@ -1528,24 +1777,24 @@ impl App {
             )
         } else if let Some(s) = &self.network.session {
             format!("{}    {}", shown(s.entries.len()), s.status)
-        } else if sel.is_empty() {
+        } else if sel_count == 0 {
             format!("{}    {}", shown(tab.visible.len()), tab.status)
-        } else if sel.len() == 1 {
+        } else if let Some(sel) = &sel_one {
             format!(
                 "{}    {} · {}",
                 shown(tab.visible.len()),
-                sel[0].name,
-                if sel[0].is_dir {
+                sel.name,
+                if sel.is_dir {
                     i18n::t("kind.folder")
                 } else {
-                    i18n::fmt_size(sel[0].size)
+                    i18n::fmt_size(sel.size)
                 }
             )
         } else {
             format!(
                 "{}    {}",
                 shown(tab.visible.len()),
-                i18n::tn("status.selected", sel.len())
+                i18n::tn("status.selected", sel_count)
             )
         };
         let left_fit = text.fit(&left, 12.5, w * 0.62);
@@ -1621,20 +1870,20 @@ impl App {
                 6.0,
                 icon,
             );
+            let fitted_name = text.fit(&entry.name, t.font_size, list_w * 0.5);
             if self.rename.as_ref().map(|(p, _)| p) == Some(&entry.path) {
                 let field = &self.rename.as_ref().unwrap().1;
                 let fx = if rtl { w - 48.0 - 340.0 } else { list_x + 48.0 };
                 self.draw_field(p, text, Rect::new(fx, y + 3.0, 340.0, 30.0), field, true);
             } else {
-                let name = text.fit(&entry.name, t.font_size, list_w * 0.5);
                 let nx = if rtl {
-                    w - 52.0 - text.width(&name, t.font_size)
+                    w - 52.0 - text.width(&fitted_name, t.font_size)
                 } else {
                     list_x + 52.0
                 };
                 text.draw(
                     p.framebuffer(),
-                    &name,
+                    &fitted_name,
                     nx,
                     y + self.row_h() / 2.0 + t.font_size * 0.36,
                     t.font_size,
@@ -1642,10 +1891,7 @@ impl App {
                 );
             }
             {
-                let name_w = text.width(
-                    &text.fit(&entry.name, t.font_size, list_w * 0.5),
-                    t.font_size,
-                );
+                let name_w = text.width(&fitted_name, t.font_size);
                 let marks_x = if rtl {
                     w - 58.0 - name_w - 60.0
                 } else {
@@ -2768,6 +3014,51 @@ impl App {
     }
 }
 
+/// Bounding box `(x, y, w, h)` of pixels that differ between the
+/// previous presented frame and the new one. `None` when identical
+/// (skip present); full frame when sizes differ / no previous frame.
+fn damage_region(
+    prev: &Framebuffer,
+    pixels: &[u32],
+    width: u32,
+    height: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    if prev.width() != width || prev.height() != height {
+        return Some((0, 0, width, height));
+    }
+    let old = prev.pixels();
+    let w = width as usize;
+    let (mut x0, mut y0) = (width, height);
+    let (mut x1, mut y1) = (0u32, 0u32);
+    for y in 0..height as usize {
+        let row = y * w;
+        let (old_row, new_row) = (&old[row..row + w], &pixels[row..row + w]);
+        if old_row == new_row {
+            continue;
+        }
+        let first = old_row
+            .iter()
+            .zip(new_row)
+            .position(|(a, b)| a != b)
+            .unwrap_or(0) as u32;
+        let last = w - old_row
+            .iter()
+            .rev()
+            .zip(new_row.iter().rev())
+            .position(|(a, b)| a != b)
+            .unwrap_or(0);
+        x0 = x0.min(first);
+        x1 = x1.max(last as u32);
+        y0 = y0.min(y as u32);
+        y1 = y1.max(y as u32 + 1);
+    }
+    if y1 == 0 {
+        None
+    } else {
+        Some((x0, y0, x1 - x0, y1 - y0))
+    }
+}
+
 fn main() {
     // Shell entry points first: --help / --register-shell etc.
     // exit before any window or update work.
@@ -2946,6 +3237,8 @@ fn main() {
         mono: load_mono_font(),
         cache: RefCell::new(HashMap::new()),
         mono_cache: RefCell::new(HashMap::new()),
+        width_cache: RefCell::new(HashMap::new()),
+        ascii_ok: RefCell::new(None),
         fallback: RefCell::new(None),
         glyph_cache: RefCell::new(HashMap::new()),
     };
@@ -2972,125 +3265,151 @@ fn main() {
     }
     let mut fb = Framebuffer::new(width, height);
     let mut dirty = true;
-    loop {
-        match window.next_event(Duration::from_millis(50)) {
-            Some(Event::Close) => break,
-            Some(Event::Resize {
-                width: w,
-                height: h,
-            }) => {
-                width = w;
-                height = h;
-                fb.resize(w, h);
-                dirty = true;
-            }
-            Some(Event::MouseDown {
-                x,
-                y,
-                button,
-                modifiers,
-            }) => {
-                app.on_mouse_down(
+    // Previous presented frame, for damage-region computation.
+    // Swapped with `fb` after each present (draw repaints fully),
+    // so keeping it costs no copy.
+    let mut prev_fb = Framebuffer::new(0, 0);
+    let perf_log = std::env::var_os("UNIFY_PERF_LOG").is_some();
+    let (mut perf_frames, mut perf_draw, mut perf_present, mut perf_damage) =
+        (0u64, Duration::ZERO, Duration::ZERO, 0f64);
+    let mut last_session_save = Instant::now() - Duration::from_secs(2);
+    #[cfg(unix)]
+    let a11y_enabled = std::env::var_os("UNIFY_A11Y_DISABLE").is_none();
+    'outer: loop {
+        // Coalesce queued events (key repeat / wheel floods) so one
+        // redraw serves the whole burst instead of one per event.
+        let mut event = window.next_event(Duration::from_millis(50));
+        let mut drained = 0usize;
+        loop {
+            match event {
+                Some(Event::Close) => break 'outer,
+                Some(Event::Resize {
+                    width: w,
+                    height: h,
+                }) => {
+                    width = w;
+                    height = h;
+                    fb.resize(w, h);
+                    // Also fires on Expose: force a full present.
+                    prev_fb = Framebuffer::new(0, 0);
+                    dirty = true;
+                }
+                Some(Event::MouseDown {
                     x,
                     y,
                     button,
                     modifiers,
-                    width as f32,
-                    height as f32,
-                    &text,
-                    &mut *window,
-                );
-                dirty = true;
-            }
-            Some(Event::MouseMove { x, y, .. }) => {
-                app.hover = Point::new(x as f32, y as f32);
-                app.drag_move(x as f32, y as f32, width as f32, height as f32);
-                if app.drag.as_ref().map(|d| d.active).unwrap_or(false) {
+                }) => {
+                    app.on_mouse_down(
+                        x,
+                        y,
+                        button,
+                        modifiers,
+                        width as f32,
+                        height as f32,
+                        &text,
+                        &mut *window,
+                    );
                     dirty = true;
                 }
-                if let Some(menu) = &mut app.menu {
-                    if menu.mouse_move(app.hover) {
+                Some(Event::MouseMove { x, y, .. }) => {
+                    app.hover = Point::new(x as f32, y as f32);
+                    app.drag_move(x as f32, y as f32, width as f32, height as f32);
+                    if app.drag.as_ref().map(|d| d.active).unwrap_or(false) {
+                        dirty = true;
+                    }
+                    if let Some(menu) = &mut app.menu {
+                        if menu.mouse_move(app.hover) {
+                            dirty = true;
+                        }
+                    }
+                }
+                Some(Event::MouseUp { x, y, .. }) => {
+                    app.drag_up(x as f32, y as f32, width as f32, height as f32);
+                    dirty = true;
+                }
+                Some(Event::PointerLeave) => {
+                    app.drag_pointer_leave();
+                }
+                Some(Event::DragFinished { accepted }) => {
+                    app.tab().status = if accepted {
+                        "Dropped in the other app".into()
+                    } else {
+                        "Drag cancelled".into()
+                    };
+                    dirty = true;
+                }
+                Some(Event::Wheel { delta_y, .. }) => {
+                    app.on_wheel(delta_y, width as f32, height as f32);
+                    dirty = true;
+                }
+                Some(Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                }) => {
+                    if app.on_key(key, modifiers, width as f32, height as f32, &mut *window) {
+                        break 'outer;
+                    }
+                    dirty = true;
+                }
+                Some(Event::Text(s)) => {
+                    app.on_text(&s);
+                    dirty = true;
+                }
+                Some(Event::PasteText(s)) => {
+                    if app.terminal.open && app.terminal.focused {
+                        app.terminal.send_text(&s);
+                    } else if app.paste_as_file_pending {
+                        app.paste_as_file_pending = false;
+                        if !app.paste_text_as_file(&s) {
+                            app.paste_text(&s);
+                        }
+                    } else if app.paste_text_as_file_pending {
+                        app.paste_text_as_file_pending = false;
+                        if !app.paste_text_as_file(&s) {
+                            app.paste_text(&s);
+                        }
+                    } else if app.focus == Focus::None {
+                        app.paste_text(&s);
+                    } else {
+                        app.on_text(&s);
+                    }
+                    dirty = true;
+                }
+                Some(Event::PasteImage { mime, bytes }) => {
+                    app.paste_image(&mime, &bytes, &mut *window);
+                    dirty = true;
+                }
+                Some(Event::DropFiles { paths, x, y }) => {
+                    if app.shelf_open
+                        && app
+                            .shelf_rect(width as f32, height as f32)
+                            .contains(Point::new(x as f32, y as f32))
+                    {
+                        organize::shelf_add(&mut app.shelf, &paths);
+                        dirty = true;
+                    } else {
+                        let text = paths
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        app.paste_text(&text);
                         dirty = true;
                     }
                 }
+                Some(_) => {}
+                None => {}
             }
-            Some(Event::MouseUp { x, y, .. }) => {
-                app.drag_up(x as f32, y as f32, width as f32, height as f32);
-                dirty = true;
+            drained += 1;
+            if drained >= 64 {
+                break;
             }
-            Some(Event::PointerLeave) => {
-                app.drag_pointer_leave();
+            event = window.next_event(Duration::ZERO);
+            if event.is_none() {
+                break;
             }
-            Some(Event::DragFinished { accepted }) => {
-                app.tab().status = if accepted {
-                    "Dropped in the other app".into()
-                } else {
-                    "Drag cancelled".into()
-                };
-                dirty = true;
-            }
-            Some(Event::Wheel { delta_y, .. }) => {
-                app.on_wheel(delta_y, width as f32, height as f32);
-                dirty = true;
-            }
-            Some(Event::Key {
-                key,
-                pressed: true,
-                modifiers,
-            }) => {
-                if app.on_key(key, modifiers, width as f32, height as f32, &mut *window) {
-                    break;
-                }
-                dirty = true;
-            }
-            Some(Event::Text(s)) => {
-                app.on_text(&s);
-                dirty = true;
-            }
-            Some(Event::PasteText(s)) => {
-                if app.terminal.open && app.terminal.focused {
-                    app.terminal.send_text(&s);
-                } else if app.paste_as_file_pending {
-                    app.paste_as_file_pending = false;
-                    if !app.paste_text_as_file(&s) {
-                        app.paste_text(&s);
-                    }
-                } else if app.paste_text_as_file_pending {
-                    app.paste_text_as_file_pending = false;
-                    if !app.paste_text_as_file(&s) {
-                        app.paste_text(&s);
-                    }
-                } else if app.focus == Focus::None {
-                    app.paste_text(&s);
-                } else {
-                    app.on_text(&s);
-                }
-                dirty = true;
-            }
-            Some(Event::PasteImage { mime, bytes }) => {
-                app.paste_image(&mime, &bytes, &mut *window);
-                dirty = true;
-            }
-            Some(Event::DropFiles { paths, x, y }) => {
-                if app.shelf_open
-                    && app
-                        .shelf_rect(width as f32, height as f32)
-                        .contains(Point::new(x as f32, y as f32))
-                {
-                    organize::shelf_add(&mut app.shelf, &paths);
-                    dirty = true;
-                    continue;
-                }
-                let text = paths
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                app.paste_text(&text);
-                dirty = true;
-            }
-            Some(_) => {}
-            None => {}
         }
         if let Some(paths) = app.pending_external_drag.take() {
             app.drag = None;
@@ -3114,24 +3433,91 @@ fn main() {
         if app.poll_update() {
             dirty = true;
         }
-        if dirty {
-            // Keep the crash-restore snapshot current (cheap, and
-            // only on frames that already redraw).
+        if app.poll_thumbs() {
+            dirty = true;
+        }
+        if dirty && last_session_save.elapsed() >= Duration::from_secs(1) {
+            // Keep the crash-restore snapshot current, throttled:
+            // writing it on every frame cost real time during
+            // scroll/selection floods. Clean exit saves again below.
             app.save_session_snapshot(width, height);
+            last_session_save = Instant::now();
         }
         if app.poll_terminal(width as f32, height as f32, &text) {
             dirty = true;
         }
         if dirty {
             #[cfg(unix)]
-            a11y_shared.set(app.build_a11y_tree(width as f32, height as f32));
+            if a11y_enabled {
+                a11y_shared.set(app.build_a11y_tree(width as f32, height as f32));
+            }
             app.win_w = fb.width() as f32;
+            let draw_start = Instant::now();
             app.draw(&mut fb, &text);
-            window.present(fb.pixels(), width, height);
+            // Damage region vs the previous presented frame: present
+            // only what changed (selection moves, status updates),
+            // and skip the present entirely for identical frames.
+            let damage = damage_region(&prev_fb, fb.pixels(), width, height);
+            let present_start = Instant::now();
+            if let Some(region) = damage {
+                window.present_region(fb.pixels(), width, height, region);
+                if perf_log {
+                    perf_damage +=
+                        (region.2 as f64 * region.3 as f64) / (width as f64 * height as f64);
+                }
+            }
+            if perf_log {
+                perf_frames += 1;
+                perf_draw += present_start - draw_start;
+                perf_present += present_start.elapsed();
+            }
+            std::mem::swap(&mut fb, &mut prev_fb);
+            if fb.width() != width || fb.height() != height {
+                fb.resize(width, height);
+            }
             dirty = false;
         }
+    }
+    if perf_log && perf_frames > 0 {
+        eprintln!(
+            "perf: frames={} draw_avg_ms={:.2} present_avg_ms={:.2} damage_avg_pct={:.1}",
+            perf_frames,
+            perf_draw.as_secs_f64() * 1000.0 / perf_frames as f64,
+            perf_present.as_secs_f64() * 1000.0 / perf_frames as f64,
+            perf_damage * 100.0 / perf_frames as f64,
+        );
     }
     app.save_session_snapshot(width, height);
     crash::mark_clean_exit(&settings::session_path());
     let _ = Path::new("");
+}
+
+#[cfg(test)]
+mod perf_tests {
+    use super::*;
+
+    #[test]
+    fn damage_region_bounds() {
+        let mut prev = Framebuffer::new(10, 8);
+        prev.fill(Color::BLACK);
+        // Identical frame: no present.
+        assert_eq!(damage_region(&prev, prev.pixels(), 10, 8), None);
+        // Two changed pixels define the bounding box.
+        let mut next = prev.pixels().to_vec();
+        next[2 * 10 + 3] = 0xffff_ffff;
+        next[5 * 10 + 7] = 0xffff_ffff;
+        assert_eq!(damage_region(&prev, &next, 10, 8), Some((3, 2, 5, 4)));
+        // Size mismatch: full frame.
+        let empty = Framebuffer::new(0, 0);
+        assert_eq!(damage_region(&empty, &next, 10, 8), Some((0, 0, 10, 8)));
+    }
+
+    #[test]
+    fn name_matches_ascii_and_unicode() {
+        assert!(name_matches("Report.PDF", "report"));
+        assert!(name_matches("file-000123.txt", "000123"));
+        assert!(!name_matches("file.txt", "xyz"));
+        assert!(!name_matches("a.txt", "longer-query"));
+        assert!(name_matches("Über.txt", "über"));
+    }
 }

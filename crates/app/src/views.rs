@@ -32,6 +32,17 @@ pub(crate) fn ancestor_chain(path: &Path) -> Vec<PathBuf> {
     chain
 }
 
+/// Decode + downscale an image entry. Runs on thumbnail worker
+/// threads, never on the UI thread.
+pub(crate) fn load_image_thumb(entry: &Entry, max_w: u32, max_h: u32) -> Option<Image> {
+    if entry.is_dir || !is_image_ext(&entry.extension) || entry.size > 64 * 1024 * 1024 {
+        return None;
+    }
+    let bytes = std::fs::read(&entry.path).ok()?;
+    let img = decode_image(&bytes).ok()?;
+    Some(img.thumbnail(max_w, max_h))
+}
+
 pub(crate) fn is_image_ext(ext: &str) -> bool {
     matches!(
         ext,
@@ -540,15 +551,6 @@ impl App {
         self.visible_entry(vi).cloned().map(|e| (vi, e))
     }
 
-    fn load_image_thumb(&self, entry: &Entry, max_w: u32, max_h: u32) -> Option<Image> {
-        if entry.is_dir || !is_image_ext(&entry.extension) || entry.size > 64 * 1024 * 1024 {
-            return None;
-        }
-        let bytes = std::fs::read(&entry.path).ok()?;
-        let img = decode_image(&bytes).ok()?;
-        Some(img.thumbnail(max_w, max_h))
-    }
-
     pub(crate) fn draw_gallery(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
         let t = &self.theme;
         let (main, strip) = self.gallery_layout(w, h);
@@ -573,16 +575,28 @@ impl App {
         );
         p.rounded_rect(card, 14.0, t.surface);
         p.border(card, 14.0, 1.0, t.border);
-        // Large image (cached), else preview lines / big icon.
+        // Large image (cached, decoded on a worker thread), else
+        // preview lines / big icon while it loads.
         {
-            let mut cache = self.gallery_image.borrow_mut();
-            if cache.as_ref().map(|(p, _)| p) != Some(&entry.path) {
-                let img = self.load_image_thumb(&entry, 1600, 1100);
-                *cache = Some((entry.path.clone(), img));
+            let cached = self
+                .gallery_image
+                .borrow()
+                .as_ref()
+                .map(|(p, _)| p == &entry.path)
+                .unwrap_or(false);
+            if !cached {
+                let mut pending = self.gallery_pending.borrow_mut();
+                if pending.as_ref() != Some(&entry.path) {
+                    *pending = Some(entry.path.clone());
+                    let _ = self.thumb_tx.send(ThumbJob::Gallery(entry.clone()));
+                }
             }
         }
         let cache = self.gallery_image.borrow();
-        let big = cache.as_ref().and_then(|(_, img)| img.as_ref());
+        let big = cache
+            .as_ref()
+            .filter(|(p, _)| p == &entry.path)
+            .and_then(|(_, img)| img.as_ref());
         let caption_h = 64.0;
         if let Some(img) = big {
             let avail_w = card.width() - 48.0;
@@ -726,18 +740,17 @@ impl App {
                 p.rounded_rect(tile, 10.0, t.surface_selected);
                 p.border(tile, 10.0, 2.0, t.accent);
             }
-            // Thumbnail (cached) or icon
-            let thumb = {
-                let mut thumbs = self.film_thumbs.borrow_mut();
-                if thumbs.len() > 256 {
-                    thumbs.clear();
+            // Thumbnail (cached, decoded on a worker thread) or icon
+            // placeholder while the decode is in flight.
+            if !self.film_thumbs.borrow().contains_key(&e.path) {
+                let mut pending = self.thumb_pending.borrow_mut();
+                if pending.insert(e.path.clone()) {
+                    let _ = self.thumb_tx.send(ThumbJob::Film(e.clone()));
                 }
-                thumbs
-                    .entry(e.path.clone())
-                    .or_insert_with(|| self.load_image_thumb(e, 180, 140))
-                    .clone()
-            };
-            if let Some(img) = &thumb {
+            }
+            let thumbs = self.film_thumbs.borrow();
+            let thumb = thumbs.get(&e.path).and_then(|t| t.as_ref());
+            if let Some(img) = thumb {
                 let avail_w = tile.width() - 12.0;
                 let avail_h = 62.0;
                 let scale = (avail_w / img.width as f32)

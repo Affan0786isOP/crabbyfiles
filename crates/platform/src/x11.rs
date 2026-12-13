@@ -1754,7 +1754,25 @@ impl Window for X11Window {
     }
 
     fn present(&mut self, framebuffer: &[u32], width: u32, height: u32) {
+        self.present_region(framebuffer, width, height, (0, 0, width, height));
+    }
+
+    fn present_region(
+        &mut self,
+        framebuffer: &[u32],
+        width: u32,
+        height: u32,
+        region: (u32, u32, u32, u32),
+    ) {
         if width == 0 || height == 0 || framebuffer.len() < (width * height) as usize {
+            return;
+        }
+        // Clamp the damage region to the frame.
+        let rx = region.0.min(width);
+        let ry = region.1.min(height);
+        let rw = region.2.min(width - rx);
+        let rh = region.3.min(height - ry);
+        if rw == 0 || rh == 0 {
             return;
         }
         unsafe {
@@ -1782,20 +1800,25 @@ impl Window for X11Window {
                     return;
                 }
             }
-            self.buffer
-                .copy_from_slice(&framebuffer[..(width * height) as usize]);
+            // Copy only the damaged rows into the XImage buffer;
+            // XPutImage then sends just that sub-rectangle.
+            for row in ry..ry + rh {
+                let src = (row * width + rx) as usize;
+                self.buffer[src..src + rw as usize]
+                    .copy_from_slice(&framebuffer[src..src + rw as usize]);
+            }
             (*self.image).data = self.buffer.as_mut_ptr() as *mut c_char;
             XPutImage(
                 self.display,
                 self.window,
                 self.gc,
                 self.image,
-                0,
-                0,
-                0,
-                0,
-                width,
-                height,
+                rx as c_int,
+                ry as c_int,
+                rx as c_int,
+                ry as c_int,
+                rw,
+                rh,
             );
             XFlush(self.display);
         }

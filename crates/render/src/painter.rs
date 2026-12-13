@@ -89,13 +89,36 @@ impl<'a> Painter<'a> {
         let y0 = region.top().floor() as i32;
         let x1 = region.right().ceil() as i32;
         let y1 = region.bottom().ceil() as i32;
-        for y in y0..y1 {
-            for x in x0..x1 {
+        // Pixel centers inside the clip: plot() re-checks this per
+        // pixel, so clamp the scan to it once. Centers are at x+0.5,
+        // so x must satisfy clip.left()-0.5 <= x < clip.right()-0.5.
+        let cx0 = x0.max((self.clip.left() - 0.5).ceil() as i32);
+        let cy0 = y0.max((self.clip.top() - 0.5).ceil() as i32);
+        let cx1 = x1.min((self.clip.right() - 0.5).ceil() as i32);
+        let cy1 = y1.min((self.clip.bottom() - 0.5).ceil() as i32);
+        let opaque = color.is_opaque();
+        for y in cy0..cy1 {
+            // Interior run of full-coverage pixels, flushed as one
+            // span fill (the common case for large shapes).
+            let mut span_start: Option<i32> = None;
+            for x in cx0..cx1 {
                 let d = sdf(x as f32 + 0.5, y as f32 + 0.5);
                 let coverage = (0.5 - d).clamp(0.0, 1.0);
-                if coverage > 0.0 {
-                    self.plot(x, y, color, coverage);
+                if opaque && coverage >= 1.0 {
+                    if span_start.is_none() {
+                        span_start = Some(x);
+                    }
+                    continue;
                 }
+                if let Some(s) = span_start.take() {
+                    self.fb.fill_span(y, s, x, color);
+                }
+                if coverage > 0.0 {
+                    self.fb.set_pixel(x, y, color.scale_alpha(coverage));
+                }
+            }
+            if let Some(s) = span_start {
+                self.fb.fill_span(y, s, cx1, color);
             }
         }
     }
@@ -118,9 +141,7 @@ impl<'a> Painter<'a> {
                 let x1 = region.right().floor() as i32;
                 let y1 = region.bottom().floor() as i32;
                 for y in y0..y1 {
-                    for x in x0..x1 {
-                        self.fb.set_pixel_raw(x, y, color);
-                    }
+                    self.fb.fill_span(y, x0, x1, color);
                 }
                 return;
             }

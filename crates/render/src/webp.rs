@@ -6,10 +6,17 @@
 //! distance mapping, the color cache, meta prefix codes, and all four
 //! transforms (predictor, cross-color, subtract-green, color indexing).
 //!
-//! Lossy WebP (VP8, with or without an ALPH alpha chunk) and animated
-//! WebP are reported as [`ImageError::Unsupported`] rather than being
-//! decoded incorrectly. An extended (VP8X) container wrapping a single
-//! VP8L image is decoded.
+//! Lossy WebP (VP8 key frames, RFC 6386) is decoded: boolean entropy
+//! decoder, segmentation, token partitions, intra prediction (16x16,
+//! chroma, and 4x4 B_PRED modes), coefficient decoding with the default
+//! and updated probability tables, dequantization, inverse WHT/DCT, and
+//! YUV 4:2:0 to RGB conversion. An ALPH chunk (raw or VP8L-compressed,
+//! with the horizontal/vertical/gradient alpha filters) supplies the
+//! alpha channel. Animated WebP (VP8X + ANIM/ANMF) is composited frame
+//! by frame with blending and disposal; [`decode_webp`] returns the
+//! first composited frame and [`decode_webp_animation`] all of them.
+//! The VP8 loop (deblocking) filter is not applied, so lossy output can
+//! differ from a reference decoder by a few counts at block edges.
 
 use crate::image::{Image, ImageError};
 
@@ -19,61 +26,289 @@ fn corrupt(msg: &'static str) -> ImageError {
     ImageError::Corrupt(msg)
 }
 
-/// Decode a WebP file (RIFF container) to ARGB8888 pixels.
-pub fn decode_webp(data: &[u8]) -> Result<Image> {
-    if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WEBP" {
-        return Err(corrupt("bad WebP RIFF header"));
-    }
-    let mut pos = 12usize;
-    let mut canvas: Option<(u32, u32)> = None;
-    let mut animated = false;
-    let mut lossless: Option<&[u8]> = None;
-    let mut lossy = false;
+/// One composited animation frame.
+#[derive(Debug, Clone)]
+pub struct WebpFrame {
+    pub image: Image,
+    pub delay_ms: u32,
+}
+
+/// A decoded WebP animation (or a single still image as one frame).
+#[derive(Debug, Clone)]
+pub struct WebpAnimation {
+    pub width: u32,
+    pub height: u32,
+    pub frames: Vec<WebpFrame>,
+    /// Loop count from the ANIM chunk; `None` loops forever. Still
+    /// images report `Some(1)`.
+    pub loop_count: Option<u32>,
+}
+
+fn chunks(data: &[u8]) -> Result<Vec<([u8; 4], &[u8])>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
     while pos + 8 <= data.len() {
-        let kind = &data[pos..pos + 4];
+        let kind: [u8; 4] = data[pos..pos + 4].try_into().unwrap();
         let size = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
         let start = pos + 8;
         if start + size > data.len() {
             return Err(corrupt("WebP chunk truncated"));
         }
-        let chunk = &data[start..start + size];
+        out.push((kind, &data[start..start + size]));
+        pos = start + size + (size & 1);
+    }
+    Ok(out)
+}
+
+fn read24(data: &[u8]) -> u32 {
+    data[0] as u32 | (data[1] as u32) << 8 | (data[2] as u32) << 16
+}
+
+/// Decode one still image from its sub-chunks (ALPH + VP8 / VP8L).
+fn decode_still(parts: &[([u8; 4], &[u8])], canvas: Option<(u32, u32)>) -> Result<Image> {
+    let mut alpha: Option<&[u8]> = None;
+    let mut image: Option<Image> = None;
+    for (kind, chunk) in parts {
+        match kind {
+            b"ALPH" => alpha = Some(chunk),
+            b"VP8L" => image = Some(decode_vp8l(chunk)?),
+            b"VP8 " => image = Some(decode_vp8(chunk)?),
+            _ => {}
+        }
+    }
+    let mut image = image.ok_or(corrupt("no WebP image chunk"))?;
+    if let Some((w, h)) = canvas {
+        if image.width != w || image.height != h {
+            return Err(corrupt("VP8X canvas size mismatch"));
+        }
+    }
+    if let Some(alph) = alpha {
+        let plane = decode_alpha(alph, image.width, image.height)?;
+        for (pixel, a) in image.pixels.iter_mut().zip(plane) {
+            *pixel = (*pixel & 0x00ff_ffff) | ((a as u32) << 24);
+        }
+    }
+    Ok(image)
+}
+
+/// Decode the ALPH chunk: one header byte (compression method in bits
+/// 0-1, filter in bits 2-3), then raw alpha bytes or a headerless VP8L
+/// stream whose green channel carries alpha.
+fn decode_alpha(data: &[u8], width: u32, height: u32) -> Result<Vec<u8>> {
+    let header = *data.first().ok_or(corrupt("empty ALPH chunk"))?;
+    let compression = header & 0x03;
+    let filter = (header >> 2) & 0x03;
+    let payload = &data[1..];
+    let mut plane: Vec<u8> = match compression {
+        0 => {
+            if payload.len() < width as usize * height as usize {
+                return Err(corrupt("raw ALPH chunk truncated"));
+            }
+            payload[..width as usize * height as usize].to_vec()
+        }
+        1 => {
+            let mut reader = BitReader::new(payload);
+            let image = decode_vp8l_payload(&mut reader, width, height)?;
+            image
+                .pixels
+                .iter()
+                .map(|p| ((p >> 8) & 0xff) as u8)
+                .collect()
+        }
+        _ => return Err(ImageError::Unsupported("ALPH compression method")),
+    };
+    // Undo the alpha prediction filter.
+    let w = width as usize;
+    match filter {
+        0 => {}
+        1 => {
+            for y in 0..height as usize {
+                for x in 1..w {
+                    let i = y * w + x;
+                    plane[i] = plane[i].wrapping_add(plane[i - 1]);
+                }
+            }
+        }
+        2 => {
+            for y in 1..height as usize {
+                for x in 0..w {
+                    let i = y * w + x;
+                    plane[i] = plane[i].wrapping_add(plane[i - w]);
+                }
+            }
+        }
+        _ => {
+            for y in 0..height as usize {
+                for x in 0..w {
+                    let i = y * w + x;
+                    let left = if x > 0 { plane[i - 1] as i32 } else { 0 };
+                    let above = if y > 0 { plane[i - w] as i32 } else { 0 };
+                    let above_left = if x > 0 && y > 0 {
+                        plane[i - w - 1] as i32
+                    } else {
+                        0
+                    };
+                    let pred = (left + above - above_left).clamp(0, 255) as u8;
+                    plane[i] = plane[i].wrapping_add(pred);
+                }
+            }
+        }
+    }
+    Ok(plane)
+}
+
+/// Decode a WebP file (RIFF container) to ARGB8888 pixels. Animated
+/// files yield the first composited frame; see
+/// [`decode_webp_animation`] for all frames.
+pub fn decode_webp(data: &[u8]) -> Result<Image> {
+    let anim = decode_webp_animation(data)?;
+    anim.frames
+        .into_iter()
+        .next()
+        .map(|f| f.image)
+        .ok_or(corrupt("no WebP frames"))
+}
+
+/// Decode a WebP file, compositing animation frames onto the canvas.
+pub fn decode_webp_animation(data: &[u8]) -> Result<WebpAnimation> {
+    if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WEBP" {
+        return Err(corrupt("bad WebP RIFF header"));
+    }
+    let parts = chunks(&data[12..])?;
+    let mut canvas: Option<(u32, u32)> = None;
+    let mut animated = false;
+    let mut background = 0u32;
+    let mut loop_count: Option<u32> = Some(1);
+    for (kind, chunk) in &parts {
         match kind {
             b"VP8X" => {
-                if size < 10 {
+                if chunk.len() < 10 {
                     return Err(corrupt("short VP8X chunk"));
                 }
-                // Flags: animation is bit 1 of the first byte.
                 if chunk[0] & 0x02 != 0 {
                     animated = true;
                 }
-                let w = 1 + (chunk[4] as u32 | (chunk[5] as u32) << 8 | (chunk[6] as u32) << 16);
-                let h = 1 + (chunk[7] as u32 | (chunk[8] as u32) << 8 | (chunk[9] as u32) << 16);
-                canvas = Some((w, h));
+                canvas = Some((read24(&chunk[4..]) + 1, read24(&chunk[7..]) + 1));
             }
-            b"VP8L" => lossless = Some(chunk),
-            b"VP8 " => lossy = true,
-            b"ANIM" | b"ANMF" => animated = true,
+            b"ANIM" => {
+                animated = true;
+                if chunk.len() >= 6 {
+                    // Background color is stored BGRA.
+                    background = (chunk[3] as u32) << 24
+                        | (chunk[2] as u32) << 16
+                        | (chunk[1] as u32) << 8
+                        | chunk[0] as u32;
+                    let loops = u16::from_le_bytes(chunk[4..6].try_into().unwrap()) as u32;
+                    loop_count = if loops == 0 { None } else { Some(loops) };
+                }
+            }
+            b"ANMF" => animated = true,
             _ => {}
         }
-        // Chunks are padded to even sizes.
-        pos = start + size + (size & 1);
     }
-    if animated {
-        return Err(ImageError::Unsupported("animated WebP"));
+    if !animated {
+        let image = decode_still(&parts, canvas)?;
+        return Ok(WebpAnimation {
+            width: image.width,
+            height: image.height,
+            frames: vec![WebpFrame { image, delay_ms: 0 }],
+            loop_count: Some(1),
+        });
     }
-    if let Some(payload) = lossless {
-        let image = decode_vp8l(payload)?;
-        if let Some((w, h)) = canvas {
-            if image.width != w || image.height != h {
-                return Err(corrupt("VP8X canvas size mismatch"));
+    let (width, height) = canvas.ok_or(corrupt("animated WebP without VP8X"))?;
+    if width as u64 * height as u64 > 100_000_000 {
+        return Err(ImageError::Unsupported("WebP canvas too large"));
+    }
+    // The canvas starts transparent; the ANIM background color is only
+    // used for disposal. Frames blend alpha-over unless their
+    // no-blend flag is set; disposal clears the frame rect to the
+    // background color after the frame is shown.
+    let mut canvas_pixels = vec![0u32; width as usize * height as usize];
+    let mut frames = Vec::new();
+    for (kind, chunk) in &parts {
+        if kind != b"ANMF" {
+            continue;
+        }
+        if chunk.len() < 16 {
+            return Err(corrupt("short ANMF chunk"));
+        }
+        let frame_x = read24(&chunk[0..]) * 2;
+        let frame_y = read24(&chunk[3..]) * 2;
+        let frame_w = read24(&chunk[6..]) + 1;
+        let frame_h = read24(&chunk[9..]) + 1;
+        let delay_ms = read24(&chunk[12..]);
+        let flags = chunk[15];
+        let dispose = flags & 0x01 != 0;
+        let no_blend = flags & 0x02 != 0;
+        let sub = chunks(&chunk[16..])?;
+        let frame = decode_still(&sub, Some((frame_w, frame_h)))?;
+        for y in 0..frame_h {
+            let cy = frame_y + y;
+            if cy >= height {
+                break;
+            }
+            for x in 0..frame_w {
+                let cx = frame_x + x;
+                if cx >= width {
+                    break;
+                }
+                let src = frame.pixel(x, y);
+                let dst = &mut canvas_pixels[(cy * width + cx) as usize];
+                *dst = if no_blend { src } else { blend_over(src, *dst) };
             }
         }
-        return Ok(image);
+        frames.push(WebpFrame {
+            image: Image::new(width, height, canvas_pixels.clone()),
+            delay_ms,
+        });
+        if dispose {
+            for y in 0..frame_h {
+                let cy = frame_y + y;
+                if cy >= height {
+                    break;
+                }
+                for x in 0..frame_w {
+                    let cx = frame_x + x;
+                    if cx < width {
+                        canvas_pixels[(cy * width + cx) as usize] = background;
+                    }
+                }
+            }
+        }
     }
-    if lossy {
-        return Err(ImageError::Unsupported("lossy WebP (VP8)"));
+    if frames.is_empty() {
+        return Err(corrupt("animated WebP without frames"));
     }
-    Err(corrupt("no WebP image chunk"))
+    Ok(WebpAnimation {
+        width,
+        height,
+        frames,
+        loop_count,
+    })
+}
+
+/// Alpha-over compositing of straight-alpha ARGB pixels.
+fn blend_over(src: u32, dst: u32) -> u32 {
+    let sa = (src >> 24) & 0xff;
+    if sa == 0xff {
+        return src;
+    }
+    if sa == 0 {
+        return dst;
+    }
+    let da = (dst >> 24) & 0xff;
+    let out_a = sa + da * (255 - sa) / 255;
+    if out_a == 0 {
+        return 0;
+    }
+    let mut out = out_a << 24;
+    for shift in [16, 8, 0] {
+        let s = (src >> shift) & 0xff;
+        let d = (dst >> shift) & 0xff;
+        let v = (s * sa + d * da * (255 - sa) / 255) / out_a;
+        out |= v.min(255) << shift;
+    }
+    out
 }
 
 // ------------------------------------------------------------ bit reader
@@ -658,6 +893,12 @@ fn decode_vp8l(data: &[u8]) -> Result<Image> {
     if reader.read(3)? != 0 {
         return Err(corrupt("bad VP8L version"));
     }
+    decode_vp8l_payload(&mut reader, width, height)
+}
+
+/// Decode a VP8L stream after its header (also used for ALPH data,
+/// which omits the signature and dimensions).
+fn decode_vp8l_payload(mut reader: &mut BitReader, width: u32, height: u32) -> Result<Image> {
     if width as u64 * height as u64 > 100_000_000 {
         return Err(ImageError::Unsupported("VP8L image too large"));
     }
@@ -873,6 +1114,1039 @@ fn decode_vp8l(data: &[u8]) -> Result<Image> {
     Ok(Image::new(width, height, pixels))
 }
 
+// ------------------------------------------------------------ VP8 lossy
+//
+// Key-frame decoding per RFC 6386. Probability tables are the spec
+// constants from sections 11.5, 13.4 and 13.5, stored as comma lists
+// beside this file and parsed at compile time.
+
+const fn parse_table<const N: usize>(text: &str) -> [u8; N] {
+    let bytes = text.as_bytes();
+    let mut out = [0u8; N];
+    let mut idx = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let mut value = 0u32;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                value = value * 10 + (bytes[i] - b'0') as u32;
+                i += 1;
+            }
+            out[idx] = value as u8;
+            idx += 1;
+        } else {
+            i += 1;
+        }
+    }
+    assert!(idx == N);
+    out
+}
+
+const KF_BMODE_PROB: [u8; 900] = parse_table(include_str!("vp8_bmode.txt"));
+const COEF_UPDATE_PROBS: [u8; 1056] = parse_table(include_str!("vp8_coef_update.txt"));
+const COEF_PROBS_DEFAULT: [u8; 1056] = parse_table(include_str!("vp8_coef_default.txt"));
+
+const DC_QLOOKUP: [i32; 128] = [
+    4, 5, 6, 7, 8, 9, 10, 10, 11, 12, 13, 14, 15, 16, 17, 17, 18, 19, 20, 20, 21, 21, 22, 22, 23,
+    23, 24, 25, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 37, 38, 39, 40, 41, 42, 43, 44,
+    45, 46, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67,
+    68, 69, 70, 71, 72, 73, 74, 75, 76, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 91,
+    93, 95, 96, 98, 100, 101, 102, 104, 106, 108, 110, 112, 114, 116, 118, 122, 124, 126, 128, 130,
+    132, 134, 136, 138, 140, 143, 145, 148, 151, 154, 157,
+];
+const AC_QLOOKUP: [i32; 128] = [
+    4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28,
+    29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52,
+    53, 54, 55, 56, 57, 58, 60, 62, 64, 66, 68, 70, 72, 74, 76, 78, 80, 82, 84, 86, 88, 90, 92, 94,
+    96, 98, 100, 102, 104, 106, 108, 110, 112, 114, 116, 119, 122, 125, 128, 131, 134, 137, 140,
+    143, 146, 149, 152, 155, 158, 161, 164, 167, 170, 173, 177, 181, 185, 189, 193, 197, 201, 205,
+    209, 213, 217, 221, 225, 229, 234, 239, 245, 249, 254, 259, 264, 269, 274, 279, 284,
+];
+
+const ZIGZAG: [usize; 16] = [0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15];
+const COEFF_BANDS: [usize; 16] = [0, 1, 2, 3, 6, 4, 5, 6, 6, 6, 6, 6, 6, 6, 6, 7];
+const CAT_PROBS: [&[u8]; 6] = [
+    &[159],
+    &[165, 145],
+    &[173, 148, 140],
+    &[176, 155, 140, 135],
+    &[180, 157, 141, 134, 130],
+    &[254, 254, 243, 230, 196, 177, 153, 140, 133, 130, 129],
+];
+const CAT_BASE: [i32; 6] = [5, 7, 11, 19, 35, 67];
+
+/// VP8 boolean entropy decoder (RFC 6386 section 7).
+struct BoolDecoder<'a> {
+    data: &'a [u8],
+    pos: usize,
+    range: u32,
+    value: u32,
+    count: i32,
+}
+
+impl<'a> BoolDecoder<'a> {
+    fn new(data: &'a [u8]) -> BoolDecoder<'a> {
+        let mut d = BoolDecoder {
+            data,
+            pos: 0,
+            range: 255,
+            value: 0,
+            count: -8,
+        };
+        for _ in 0..2 {
+            d.value = (d.value << 8) | d.next_byte() as u32;
+        }
+        d
+    }
+    fn next_byte(&mut self) -> u8 {
+        let b = self.data.get(self.pos).copied().unwrap_or(0);
+        self.pos += 1;
+        b
+    }
+    fn read_bool(&mut self, prob: u8) -> bool {
+        let split = 1 + (((self.range - 1) * prob as u32) >> 8);
+        let bit = if self.value >= (split << 8) {
+            self.range -= split;
+            self.value -= split << 8;
+            true
+        } else {
+            self.range = split;
+            false
+        };
+        while self.range < 128 {
+            self.value <<= 1;
+            self.range <<= 1;
+            self.count += 1;
+            if self.count == 0 {
+                self.count = -8;
+                self.value |= self.next_byte() as u32;
+            }
+        }
+        bit
+    }
+    fn literal(&mut self, bits: u32) -> u32 {
+        let mut v = 0u32;
+        for _ in 0..bits {
+            v = (v << 1) | self.read_bool(128) as u32;
+        }
+        v
+    }
+    fn flag(&mut self) -> bool {
+        self.read_bool(128)
+    }
+    /// Optional signed delta: flag, magnitude, sign.
+    fn delta(&mut self, bits: u32) -> i32 {
+        if self.flag() {
+            let mag = self.literal(bits) as i32;
+            if self.flag() {
+                -mag
+            } else {
+                mag
+            }
+        } else {
+            0
+        }
+    }
+    fn tree(&mut self, tree: &[i8], probs: &[u8]) -> u8 {
+        let mut node = 0i32;
+        loop {
+            let bit = self.read_bool(probs[(node >> 1) as usize]) as usize;
+            node = tree[node as usize + bit] as i32;
+            if node <= 0 {
+                return (-node) as u8;
+            }
+        }
+    }
+}
+
+const KF_YMODE_TREE: [i8; 8] = [-4, 2, 4, 6, 0, -1, -2, -3];
+const KF_YMODE_PROBS: [u8; 4] = [145, 156, 163, 128];
+const UV_MODE_TREE: [i8; 6] = [0, 2, -1, 4, -2, -3];
+const UV_MODE_PROBS: [u8; 3] = [142, 114, 183];
+const BMODE_TREE: [i8; 18] = [
+    0, 2, -1, 4, -2, 6, 8, 12, -3, 10, -5, -6, -4, 14, -7, 16, -8, -9,
+];
+const SEGMENT_TREE: [i8; 6] = [2, 4, 0, -1, -2, -3];
+
+#[derive(Clone, Copy, Default)]
+struct MbInfo {
+    segment: u8,
+    skip: bool,
+    y_mode: u8,
+    b_modes: [u8; 16],
+    uv_mode: u8,
+}
+
+#[allow(dead_code)] // filter fields parsed for completeness; loop filter not applied
+struct Vp8Header {
+    width: u32,
+    height: u32,
+    seg_enabled: bool,
+    seg_update_map: bool,
+    seg_abs: bool,
+    seg_quant: [i32; 4],
+    seg_probs: [u8; 3],
+    filter_level: i32,
+    seg_lf: [i32; 4],
+    num_partitions: usize,
+    quants: [(i32, i32); 3], // (dc, ac) for Y, Y2, UV at base qi
+    quant_deltas: [i32; 5],
+    base_qi: i32,
+    coef_probs: [u8; 1056],
+    skip_prob: Option<u8>,
+}
+
+impl Vp8Header {
+    fn quants_for(&self, segment: u8) -> [(i32, i32); 3] {
+        if !self.seg_enabled {
+            return self.quants;
+        }
+        let qi = if self.seg_abs {
+            self.seg_quant[segment as usize]
+        } else {
+            self.base_qi + self.seg_quant[segment as usize]
+        }
+        .clamp(0, 127);
+        quant_factors(qi, &self.quant_deltas)
+    }
+}
+
+fn quant_factors(qi: i32, deltas: &[i32; 5]) -> [(i32, i32); 3] {
+    let idx = |d: i32| (qi + d).clamp(0, 127) as usize;
+    let y_dc = DC_QLOOKUP[idx(deltas[0])];
+    let y_ac = AC_QLOOKUP[qi as usize];
+    let y2_dc = DC_QLOOKUP[idx(deltas[1])] * 2;
+    let y2_ac = (AC_QLOOKUP[idx(deltas[2])] * 155 / 100).max(8);
+    let uv_dc = DC_QLOOKUP[idx(deltas[3])].min(132);
+    let uv_ac = AC_QLOOKUP[idx(deltas[4])];
+    [(y_dc, y_ac), (y2_dc, y2_ac), (uv_dc, uv_ac)]
+}
+
+fn decode_vp8(data: &[u8]) -> Result<Image> {
+    if data.len() < 10 {
+        return Err(corrupt("short VP8 frame"));
+    }
+    let tag = data[0] as u32 | (data[1] as u32) << 8 | (data[2] as u32) << 16;
+    if tag & 1 != 0 {
+        return Err(ImageError::Unsupported("VP8 inter frame"));
+    }
+    let first_part_size = (tag >> 5) as usize;
+    if data[3..6] != [0x9d, 0x01, 0x2a] {
+        return Err(corrupt("bad VP8 start code"));
+    }
+    let width = (u16::from_le_bytes(data[6..8].try_into().unwrap()) & 0x3fff) as u32;
+    let height = (u16::from_le_bytes(data[8..10].try_into().unwrap()) & 0x3fff) as u32;
+    if width == 0 || height == 0 || width as u64 * height as u64 > 100_000_000 {
+        return Err(corrupt("bad VP8 dimensions"));
+    }
+    let part0_end = 10 + first_part_size;
+    if part0_end > data.len() {
+        return Err(corrupt("VP8 first partition truncated"));
+    }
+    let mut d = BoolDecoder::new(&data[10..part0_end]);
+    let _color_space = d.literal(1);
+    let _clamping = d.literal(1);
+    let mut header = Vp8Header {
+        width,
+        height,
+        seg_enabled: d.flag(),
+        seg_update_map: false,
+        seg_abs: false,
+        seg_quant: [0; 4],
+        seg_probs: [255; 3],
+        filter_level: 0,
+        seg_lf: [0; 4],
+        num_partitions: 1,
+        quants: [(0, 0); 3],
+        quant_deltas: [0; 5],
+        base_qi: 0,
+        coef_probs: COEF_PROBS_DEFAULT,
+        skip_prob: None,
+    };
+    if header.seg_enabled {
+        header.seg_update_map = d.flag();
+        let update_feature = d.flag();
+        if update_feature {
+            header.seg_abs = d.flag();
+            for seg in 0..4 {
+                if d.flag() {
+                    let mag = d.literal(7) as i32;
+                    header.seg_quant[seg] = if d.flag() { -mag } else { mag };
+                }
+            }
+            for seg in 0..4 {
+                if d.flag() {
+                    let mag = d.literal(6) as i32;
+                    header.seg_lf[seg] = if d.flag() { -mag } else { mag };
+                }
+            }
+        }
+        if header.seg_update_map {
+            for prob in &mut header.seg_probs {
+                if d.flag() {
+                    *prob = d.literal(8) as u8;
+                }
+            }
+        }
+    }
+    let _filter_type = d.literal(1);
+    header.filter_level = d.literal(6) as i32;
+    let _sharpness = d.literal(3);
+    if d.flag() {
+        // mode/ref loop-filter delta adjustments (parsed, unused: the
+        // loop filter itself is not applied).
+        if d.flag() {
+            for _ in 0..8 {
+                if d.flag() {
+                    let _mag = d.literal(6);
+                    let _sign = d.flag();
+                }
+            }
+        }
+    }
+    header.num_partitions = 1usize << d.literal(2);
+    header.base_qi = d.literal(7) as i32;
+    for delta in &mut header.quant_deltas {
+        *delta = d.delta(4);
+    }
+    header.quants = quant_factors(header.base_qi, &header.quant_deltas);
+    let _refresh_entropy = d.flag();
+    for i in 0..1056 {
+        if d.read_bool(COEF_UPDATE_PROBS[i]) {
+            header.coef_probs[i] = d.literal(8) as u8;
+        }
+    }
+    if d.flag() {
+        header.skip_prob = Some(d.literal(8) as u8);
+    }
+
+    // Token partitions follow the first partition, preceded by the
+    // 3-byte sizes of all but the last.
+    let nparts = header.num_partitions;
+    let mut partitions: Vec<BoolDecoder> = Vec::with_capacity(nparts);
+    {
+        let mut pos = part0_end;
+        let mut sizes = Vec::new();
+        for _ in 0..nparts.saturating_sub(1) {
+            if pos + 3 > data.len() {
+                return Err(corrupt("VP8 partition sizes truncated"));
+            }
+            sizes.push(read24(&data[pos..]) as usize);
+            pos += 3;
+        }
+        for size in sizes {
+            let end = pos.saturating_add(size).min(data.len());
+            partitions.push(BoolDecoder::new(&data[pos..end]));
+            pos = end;
+        }
+        partitions.push(BoolDecoder::new(&data[pos.min(data.len())..]));
+    }
+
+    let mb_cols = width.div_ceil(16) as usize;
+    let mb_rows = height.div_ceil(16) as usize;
+
+    // Macroblock modes from the first partition.
+    let mut mbs: Vec<MbInfo> = Vec::with_capacity(mb_cols * mb_rows);
+    let mut above_bmodes = vec![0u8; mb_cols * 4];
+    for _row in 0..mb_rows {
+        let mut left_bmodes = [0u8; 4];
+        for col in 0..mb_cols {
+            let mut mb = MbInfo::default();
+            if header.seg_enabled && header.seg_update_map {
+                mb.segment = d.tree(&SEGMENT_TREE, &header.seg_probs);
+            }
+            if let Some(prob) = header.skip_prob {
+                mb.skip = d.read_bool(prob);
+            }
+            mb.y_mode = d.tree(&KF_YMODE_TREE, &KF_YMODE_PROBS);
+            if mb.y_mode == 4 {
+                for i in 0..16 {
+                    let above = if i < 4 {
+                        above_bmodes[col * 4 + i]
+                    } else {
+                        mb.b_modes[i - 4]
+                    };
+                    let left = if i % 4 == 0 {
+                        left_bmodes[i / 4]
+                    } else {
+                        mb.b_modes[i - 1]
+                    };
+                    let probs = &KF_BMODE_PROB[(above as usize * 10 + left as usize) * 9..];
+                    mb.b_modes[i] = d.tree(&BMODE_TREE, &probs[..9]);
+                }
+            } else {
+                let implied = [0u8, 2, 3, 1][mb.y_mode as usize];
+                mb.b_modes = [implied; 16];
+            }
+            mb.uv_mode = d.tree(&UV_MODE_TREE, &UV_MODE_PROBS);
+            above_bmodes[col * 4..col * 4 + 4].copy_from_slice(&mb.b_modes[12..16]);
+            left_bmodes = [mb.b_modes[3], mb.b_modes[7], mb.b_modes[11], mb.b_modes[15]];
+            mbs.push(mb);
+        }
+    }
+
+    // Reconstruction planes at macroblock granularity.
+    let yw = mb_cols * 16;
+    let yh = mb_rows * 16;
+    let cw = mb_cols * 8;
+    let ch = mb_rows * 8;
+    let mut y_plane = vec![0u8; yw * yh];
+    let mut u_plane = vec![0u8; cw * ch];
+    let mut v_plane = vec![0u8; cw * ch];
+
+    // Non-zero coefficient contexts: above per column, left per row.
+    // Layout per macroblock column: Y x4, U x2, V x2, Y2 x1.
+    let mut above_ctx = vec![false; mb_cols * 9];
+    for row in 0..mb_rows {
+        let mut left_ctx = [false; 9];
+        for col in 0..mb_cols {
+            let mb = mbs[row * mb_cols + col];
+            let part = &mut partitions[row % nparts];
+            let quants = header.quants_for(mb.segment);
+            let mut coeffs = [[0i32; 16]; 25]; // 16 Y, 4 U, 4 V, Y2 at 24
+            if !mb.skip {
+                let base = col * 9;
+                if mb.y_mode != 4 {
+                    let ctx = above_ctx[base + 8] as usize + left_ctx[8] as usize;
+                    let nz = decode_block(part, &header.coef_probs, 1, 0, ctx, &mut coeffs[24]);
+                    above_ctx[base + 8] = nz;
+                    left_ctx[8] = nz;
+                }
+                for i in 0..16 {
+                    let (block_type, first) = if mb.y_mode == 4 { (3, 0) } else { (0, 1) };
+                    let ctx = above_ctx[base + i % 4] as usize + left_ctx[i / 4] as usize;
+                    let nz = decode_block(
+                        part,
+                        &header.coef_probs,
+                        block_type,
+                        first,
+                        ctx,
+                        &mut coeffs[i],
+                    );
+                    above_ctx[base + i % 4] = nz;
+                    left_ctx[i / 4] = nz;
+                }
+                for plane in 0..2 {
+                    for i in 0..4 {
+                        let slot = 4 + plane * 2 + i % 2;
+                        let ctx = above_ctx[base + slot] as usize
+                            + left_ctx[4 + plane * 2 + i / 2] as usize;
+                        let nz = decode_block(
+                            part,
+                            &header.coef_probs,
+                            2,
+                            0,
+                            ctx,
+                            &mut coeffs[16 + plane * 4 + i],
+                        );
+                        above_ctx[base + slot] = nz;
+                        left_ctx[4 + plane * 2 + i / 2] = nz;
+                    }
+                }
+            } else {
+                let base = col * 9;
+                for i in 0..8 {
+                    above_ctx[base + i] = false;
+                    left_ctx[i] = false;
+                }
+                // Y2 context persists across skipped/B_PRED macroblocks
+                // only when this macroblock has no Y2 block; a skipped
+                // non-B_PRED macroblock clears it.
+                if mb.y_mode != 4 {
+                    above_ctx[base + 8] = false;
+                    left_ctx[8] = false;
+                }
+            }
+            reconstruct_mb(
+                &mb,
+                &coeffs,
+                &quants,
+                col,
+                row,
+                &mut y_plane,
+                yw,
+                &mut u_plane,
+                &mut v_plane,
+                cw,
+            );
+        }
+    }
+
+    // YUV 4:2:0 (BT.601 limited range) to RGB, nearest chroma.
+    let mut pixels = Vec::with_capacity(width as usize * height as usize);
+    for y in 0..height as usize {
+        for x in 0..width as usize {
+            let yy = y_plane[y * yw + x] as i32;
+            let u = u_plane[(y / 2) * cw + x / 2] as i32 - 128;
+            let v = v_plane[(y / 2) * cw + x / 2] as i32 - 128;
+            let yv = (yy - 16).max(0) * 76309;
+            let r = (yv + 104597 * v + 32768) >> 16;
+            let g = (yv - 25675 * u - 53279 * v + 32768) >> 16;
+            let b = (yv + 132252 * u + 32768) >> 16;
+            pixels.push(
+                0xff00_0000
+                    | ((r.clamp(0, 255) as u32) << 16)
+                    | ((g.clamp(0, 255) as u32) << 8)
+                    | b.clamp(0, 255) as u32,
+            );
+        }
+    }
+    Ok(Image::new(width, height, pixels))
+}
+
+/// Decode one 4x4 coefficient block; returns whether it has any
+/// non-zero coefficient. Coefficients land in raster order.
+fn decode_block(
+    d: &mut BoolDecoder,
+    coef_probs: &[u8; 1056],
+    block_type: usize,
+    first: usize,
+    mut ctx: usize,
+    out: &mut [i32; 16],
+) -> bool {
+    let mut has_coeffs = false;
+    let mut prev_zero = false;
+    for n in first..16 {
+        let band = COEFF_BANDS[n];
+        let probs = &coef_probs[((block_type * 8 + band) * 3 + ctx) * 11..];
+        // Token tree: EOB is skipped right after a zero coefficient.
+        let token = if prev_zero || d.read_bool(probs[0]) {
+            if !d.read_bool(probs[1]) {
+                0 // DCT_0
+            } else if !d.read_bool(probs[2]) {
+                1
+            } else if !d.read_bool(probs[3]) {
+                if !d.read_bool(probs[4]) {
+                    2
+                } else if !d.read_bool(probs[5]) {
+                    3
+                } else {
+                    4
+                }
+            } else if !d.read_bool(probs[6]) {
+                if !d.read_bool(probs[7]) {
+                    10 // cat1
+                } else {
+                    11 // cat2
+                }
+            } else if !d.read_bool(probs[8]) {
+                if !d.read_bool(probs[9]) {
+                    12 // cat3
+                } else {
+                    13 // cat4
+                }
+            } else if !d.read_bool(probs[10]) {
+                14 // cat5
+            } else {
+                15 // cat6
+            }
+        } else {
+            return has_coeffs; // EOB
+        };
+        let value = match token {
+            0 => 0,
+            1..=4 => token,
+            cat => {
+                let cat = (cat - 10) as usize;
+                let mut extra = 0i32;
+                for &prob in CAT_PROBS[cat] {
+                    extra = extra * 2 + d.read_bool(prob) as i32;
+                }
+                CAT_BASE[cat] + extra
+            }
+        };
+        if value != 0 {
+            has_coeffs = true;
+            let signed = if d.read_bool(128) { -value } else { value };
+            out[ZIGZAG[n]] = signed;
+        }
+        ctx = match value {
+            0 => 0,
+            1 => 1,
+            _ => 2,
+        };
+        prev_zero = value == 0;
+    }
+    has_coeffs
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reconstruct_mb(
+    mb: &MbInfo,
+    coeffs: &[[i32; 16]; 25],
+    quants: &[(i32, i32); 3],
+    col: usize,
+    row: usize,
+    y_plane: &mut [u8],
+    yw: usize,
+    u_plane: &mut [u8],
+    v_plane: &mut [u8],
+    cw: usize,
+) {
+    // Dequantize; Y2 goes through the inverse WHT into Y DCs.
+    let mut blocks = [[0i32; 16]; 24];
+    if mb.y_mode != 4 {
+        let mut y2 = [0i32; 16];
+        for i in 0..16 {
+            y2[i] = coeffs[24][i] * if i == 0 { quants[1].0 } else { quants[1].1 };
+        }
+        let dcs = inverse_wht(&y2);
+        for i in 0..16 {
+            blocks[i][0] = dcs[i];
+        }
+    }
+    for i in 0..16 {
+        for j in 1..16 {
+            blocks[i][j] = coeffs[i][j] * quants[0].1;
+        }
+        if mb.y_mode == 4 {
+            blocks[i][0] = coeffs[i][0] * quants[0].0;
+        }
+    }
+    for i in 16..24 {
+        for j in 0..16 {
+            blocks[i][j] = coeffs[i][j] * if j == 0 { quants[2].0 } else { quants[2].1 };
+        }
+    }
+
+    // Luma prediction + residue, subblock by subblock so B_PRED sees
+    // reconstructed neighbors within the macroblock.
+    let (mx, my) = (col * 16, row * 16);
+    if mb.y_mode == 4 {
+        for i in 0..16 {
+            let (bx, by) = (mx + (i % 4) * 4, my + (i / 4) * 4);
+            let pred = predict_bpred(y_plane, yw, bx, by, mb.b_modes[i], col, row);
+            add_residue(y_plane, yw, bx, by, &pred, &blocks[i]);
+        }
+    } else {
+        let pred = predict_block(y_plane, yw, mx, my, 16, mb.y_mode);
+        for i in 0..16 {
+            let (bx, by) = (mx + (i % 4) * 4, my + (i / 4) * 4);
+            let mut sub = [0u8; 16];
+            for r in 0..4 {
+                for c in 0..4 {
+                    sub[r * 4 + c] = pred[(i / 4 * 4 + r) * 16 + i % 4 * 4 + c];
+                }
+            }
+            add_residue(y_plane, yw, bx, by, &sub, &blocks[i]);
+        }
+    }
+    // Chroma.
+    let (cx, cy) = (col * 8, row * 8);
+    for (plane, offset) in [(&mut *u_plane, 16usize), (&mut *v_plane, 20usize)] {
+        let pred = predict_block(plane, cw, cx, cy, 8, mb.uv_mode);
+        for i in 0..4 {
+            let (bx, by) = (cx + (i % 2) * 4, cy + (i / 2) * 4);
+            let mut sub = [0u8; 16];
+            for r in 0..4 {
+                for c in 0..4 {
+                    sub[r * 4 + c] = pred[(i / 2 * 4 + r) * 8 + i % 2 * 4 + c];
+                }
+            }
+            add_residue(plane, cw, bx, by, &sub, &blocks[offset + i]);
+        }
+    }
+}
+
+fn add_residue(
+    plane: &mut [u8],
+    stride: usize,
+    bx: usize,
+    by: usize,
+    pred: &[u8; 16],
+    coeffs: &[i32; 16],
+) {
+    let residue = inverse_dct(coeffs);
+    for r in 0..4 {
+        for c in 0..4 {
+            let v = pred[r * 4 + c] as i32 + residue[r * 4 + c];
+            plane[(by + r) * stride + bx + c] = v.clamp(0, 255) as u8;
+        }
+    }
+}
+
+/// 16x16 luma / 8x8 chroma prediction (DC, V, H, TM).
+fn predict_block(
+    plane: &[u8],
+    stride: usize,
+    x: usize,
+    y: usize,
+    size: usize,
+    mode: u8,
+) -> Vec<u8> {
+    let above: Vec<u8> = (0..size)
+        .map(|i| {
+            if y == 0 {
+                127
+            } else {
+                plane[(y - 1) * stride + x + i]
+            }
+        })
+        .collect();
+    let left: Vec<u8> = (0..size)
+        .map(|i| {
+            if x == 0 {
+                129
+            } else {
+                plane[(y + i) * stride + x - 1]
+            }
+        })
+        .collect();
+    let top_left = if x == 0 {
+        129
+    } else if y == 0 {
+        127
+    } else {
+        plane[(y - 1) * stride + x - 1]
+    } as i32;
+    let mut out = vec![0u8; size * size];
+    match mode {
+        0 => {
+            // DC: average of available above/left, 128 at the corner.
+            let dc = if x == 0 && y == 0 {
+                128
+            } else if y == 0 {
+                (left.iter().map(|&v| v as u32).sum::<u32>() + size as u32 / 2) / size as u32
+            } else if x == 0 {
+                (above.iter().map(|&v| v as u32).sum::<u32>() + size as u32 / 2) / size as u32
+            } else {
+                let sum: u32 = above.iter().chain(&left).map(|&v| v as u32).sum();
+                (sum + size as u32) / (2 * size as u32)
+            };
+            out.fill(dc as u8);
+        }
+        1 => {
+            for r in 0..size {
+                out[r * size..(r + 1) * size].copy_from_slice(&above);
+            }
+        }
+        2 => {
+            for r in 0..size {
+                out[r * size..(r + 1) * size].fill(left[r]);
+            }
+        }
+        _ => {
+            for r in 0..size {
+                for c in 0..size {
+                    out[r * size + c] =
+                        (left[r] as i32 + above[c] as i32 - top_left).clamp(0, 255) as u8;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 4x4 B_PRED prediction (RFC 6386 section 12.3).
+fn predict_bpred(
+    plane: &[u8],
+    stride: usize,
+    bx: usize,
+    by: usize,
+    mode: u8,
+    mb_col: usize,
+    mb_row: usize,
+) -> [u8; 16] {
+    // Above row A[0..8] (with top-right extension rules), left column
+    // L[0..4], and corner P.
+    let mut a = [127u8; 8];
+    if by > 0 {
+        for i in 0..8 {
+            let x = bx + i;
+            a[i] = if x < stride {
+                // Right-edge subblocks reuse the row above the
+                // macroblock's top-right, which is exactly the plane
+                // row above when by is inside the macroblock only for
+                // the top subblock row; for lower rows the spec says
+                // to use the pixels above subblock 3.
+                if i >= 4 && bx % 16 == 12 && by % 16 != 0 {
+                    if mb_row == 0 {
+                        // No row above the top macroblock row: the
+                        // spec fills above pixels with 127.
+                        127
+                    } else {
+                        plane[(mb_row * 16 - 1) * stride
+                            + (mb_col * 16 + 16 + (i - 4)).min(stride - 1)]
+                    }
+                } else {
+                    plane[(by - 1) * stride + x]
+                }
+            } else {
+                plane[(by - 1) * stride + stride - 1]
+            };
+        }
+        // Rightmost macroblock column: extra pixels replicate the
+        // last visible pixel of the row above the macroblock.
+        if bx % 16 == 12 && bx + 8 > stride {
+            let edge = if mb_row == 0 {
+                127
+            } else {
+                plane[(mb_row * 16 - 1) * stride + stride - 1]
+            };
+            for i in 4..8 {
+                if bx + i >= stride {
+                    a[i] = edge;
+                }
+            }
+        }
+    }
+    let mut l = [129u8; 4];
+    if bx > 0 {
+        for i in 0..4 {
+            l[i] = plane[(by + i) * stride + bx - 1];
+        }
+    }
+    let p = if bx == 0 {
+        129
+    } else if by == 0 {
+        127
+    } else {
+        plane[(by - 1) * stride + bx - 1]
+    };
+    // Edge array E: L[3],L[2],L[1],L[0],P,A[0..4].
+    let e = [l[3], l[2], l[1], l[0], p, a[0], a[1], a[2], a[3]];
+    let avg2 = |x: u8, y: u8| ((x as u32 + y as u32 + 1) >> 1) as u8;
+    let avg3 = |x: u8, y: u8, z: u8| ((x as u32 + 2 * y as u32 + z as u32 + 2) >> 2) as u8;
+    // avg3p over A (index -1 is P) and over E/L.
+    let a3 = |i: i32| -> u8 {
+        let get = |j: i32| -> u8 {
+            if j < 0 {
+                p
+            } else if j > 7 {
+                a[7]
+            } else {
+                a[j as usize]
+            }
+        };
+        avg3(get(i - 1), get(i), get(i + 1))
+    };
+    let e3 = |i: usize| avg3(e[i - 1], e[i], e[i + 1]);
+    let mut b = [0u8; 16];
+    let set = |b: &mut [u8; 16], r: usize, c: usize, v: u8| b[r * 4 + c] = v;
+    match mode {
+        0 => {
+            let sum: u32 = a[..4].iter().chain(&l).map(|&v| v as u32).sum();
+            b.fill(((sum + 4) >> 3) as u8);
+        }
+        1 => {
+            for r in 0..4 {
+                for c in 0..4 {
+                    set(
+                        &mut b,
+                        r,
+                        c,
+                        (l[r] as i32 + a[c] as i32 - p as i32).clamp(0, 255) as u8,
+                    );
+                }
+            }
+        }
+        2 => {
+            for c in 0..4 {
+                let v = a3(c as i32);
+                for r in 0..4 {
+                    set(&mut b, r, c, v);
+                }
+            }
+        }
+        3 => {
+            let vals = [
+                avg3(p, l[0], l[1]),
+                avg3(l[0], l[1], l[2]),
+                avg3(l[1], l[2], l[3]),
+                avg3(l[2], l[3], l[3]),
+            ];
+            for r in 0..4 {
+                for c in 0..4 {
+                    set(&mut b, r, c, vals[r]);
+                }
+            }
+        }
+        4 => {
+            // B_LD
+            let v = [
+                a3(1),
+                a3(2),
+                a3(3),
+                a3(4),
+                a3(5),
+                a3(6),
+                avg3(a[6], a[7], a[7]),
+            ];
+            for r in 0..4 {
+                for c in 0..4 {
+                    set(&mut b, r, c, v[r + c]);
+                }
+            }
+        }
+        5 => {
+            // B_RD
+            for r in 0..4 {
+                for c in 0..4 {
+                    set(&mut b, r, c, e3(4 + c as i32 as usize - r));
+                }
+            }
+        }
+        6 => {
+            // B_VR
+            set(&mut b, 3, 0, e3(2));
+            set(&mut b, 2, 0, e3(3));
+            let v = e3(4);
+            set(&mut b, 3, 1, v);
+            set(&mut b, 1, 0, v);
+            let v = avg2(e[4], e[5]);
+            set(&mut b, 2, 1, v);
+            set(&mut b, 0, 0, v);
+            let v = e3(5);
+            set(&mut b, 3, 2, v);
+            set(&mut b, 1, 1, v);
+            let v = avg2(e[5], e[6]);
+            set(&mut b, 2, 2, v);
+            set(&mut b, 0, 1, v);
+            let v = e3(6);
+            set(&mut b, 3, 3, v);
+            set(&mut b, 1, 2, v);
+            let v = avg2(e[6], e[7]);
+            set(&mut b, 2, 3, v);
+            set(&mut b, 0, 2, v);
+            set(&mut b, 1, 3, e3(7));
+            set(&mut b, 0, 3, avg2(e[7], e[8]));
+        }
+        7 => {
+            // B_VL
+            set(&mut b, 0, 0, avg2(a[0], a[1]));
+            set(&mut b, 1, 0, a3(1));
+            let v = avg2(a[1], a[2]);
+            set(&mut b, 2, 0, v);
+            set(&mut b, 0, 1, v);
+            let v = a3(2);
+            set(&mut b, 1, 1, v);
+            set(&mut b, 3, 0, v);
+            let v = avg2(a[2], a[3]);
+            set(&mut b, 2, 1, v);
+            set(&mut b, 0, 2, v);
+            let v = a3(3);
+            set(&mut b, 3, 1, v);
+            set(&mut b, 1, 2, v);
+            let v = avg2(a[3], a[4]);
+            set(&mut b, 2, 2, v);
+            set(&mut b, 0, 3, v);
+            let v = a3(4);
+            set(&mut b, 3, 2, v);
+            set(&mut b, 1, 3, v);
+            set(&mut b, 2, 3, a3(5));
+            set(&mut b, 3, 3, a3(6));
+        }
+        8 => {
+            // B_HD
+            set(&mut b, 3, 0, avg2(e[0], e[1]));
+            set(&mut b, 3, 1, e3(1));
+            let v = avg2(e[1], e[2]);
+            set(&mut b, 2, 0, v);
+            set(&mut b, 3, 2, v);
+            let v = e3(2);
+            set(&mut b, 2, 1, v);
+            set(&mut b, 3, 3, v);
+            let v = avg2(e[2], e[3]);
+            set(&mut b, 2, 2, v);
+            set(&mut b, 1, 0, v);
+            let v = e3(3);
+            set(&mut b, 2, 3, v);
+            set(&mut b, 1, 1, v);
+            let v = avg2(e[3], e[4]);
+            set(&mut b, 1, 2, v);
+            set(&mut b, 0, 0, v);
+            let v = e3(4);
+            set(&mut b, 1, 3, v);
+            set(&mut b, 0, 1, v);
+            set(&mut b, 0, 2, e3(5));
+            set(&mut b, 0, 3, e3(6));
+        }
+        _ => {
+            // B_HU
+            set(&mut b, 0, 0, avg2(l[0], l[1]));
+            set(&mut b, 0, 1, avg3(l[0], l[1], l[2]));
+            let v = avg2(l[1], l[2]);
+            set(&mut b, 0, 2, v);
+            set(&mut b, 1, 0, v);
+            let v = avg3(l[1], l[2], l[3]);
+            set(&mut b, 0, 3, v);
+            set(&mut b, 1, 1, v);
+            let v = avg2(l[2], l[3]);
+            set(&mut b, 1, 2, v);
+            set(&mut b, 2, 0, v);
+            let v = avg3(l[2], l[3], l[3]);
+            set(&mut b, 1, 3, v);
+            set(&mut b, 2, 1, v);
+            for r in 2..4 {
+                for c in 0..4 {
+                    if !(r == 2 && c < 2) {
+                        set(&mut b, r, c, l[3]);
+                    }
+                }
+            }
+        }
+    }
+    b
+}
+
+/// Inverse Walsh-Hadamard transform (RFC 6386 section 14.3).
+fn inverse_wht(input: &[i32; 16]) -> [i32; 16] {
+    let mut tmp = [0i32; 16];
+    for i in 0..4 {
+        let a1 = input[i] + input[12 + i];
+        let b1 = input[4 + i] + input[8 + i];
+        let c1 = input[4 + i] - input[8 + i];
+        let d1 = input[i] - input[12 + i];
+        tmp[i] = a1 + b1;
+        tmp[4 + i] = c1 + d1;
+        tmp[8 + i] = a1 - b1;
+        tmp[12 + i] = d1 - c1;
+    }
+    let mut out = [0i32; 16];
+    for r in 0..4 {
+        let ip = &tmp[r * 4..r * 4 + 4];
+        let a1 = ip[0] + ip[3];
+        let b1 = ip[1] + ip[2];
+        let c1 = ip[1] - ip[2];
+        let d1 = ip[0] - ip[3];
+        out[r * 4] = (a1 + b1 + 3) >> 3;
+        out[r * 4 + 1] = (c1 + d1 + 3) >> 3;
+        out[r * 4 + 2] = (a1 - b1 + 3) >> 3;
+        out[r * 4 + 3] = (d1 - c1 + 3) >> 3;
+    }
+    out
+}
+
+/// Inverse DCT (RFC 6386 section 14.4), exact integer arithmetic.
+fn inverse_dct(input: &[i32; 16]) -> [i32; 16] {
+    const COS: i32 = 20091; // sqrt(2)*cos(pi/8) - 1, 16.16 fixed point
+    const SIN: i32 = 35468; // sqrt(2)*sin(pi/8)
+    let mut tmp = [0i32; 16];
+    for i in 0..4 {
+        let a1 = input[i] + input[8 + i];
+        let b1 = input[i] - input[8 + i];
+        let c1 = ((input[4 + i] * SIN) >> 16) - (input[12 + i] + ((input[12 + i] * COS) >> 16));
+        let d1 = (input[4 + i] + ((input[4 + i] * COS) >> 16)) + ((input[12 + i] * SIN) >> 16);
+        tmp[i] = a1 + d1;
+        tmp[12 + i] = a1 - d1;
+        tmp[4 + i] = b1 + c1;
+        tmp[8 + i] = b1 - c1;
+    }
+    let mut out = [0i32; 16];
+    for r in 0..4 {
+        let ip = &tmp[r * 4..r * 4 + 4];
+        let a1 = ip[0] + ip[2];
+        let b1 = ip[0] - ip[2];
+        let c1 = ((ip[1] * SIN) >> 16) - (ip[3] + ((ip[3] * COS) >> 16));
+        let d1 = (ip[1] + ((ip[1] * COS) >> 16)) + ((ip[3] * SIN) >> 16);
+        out[r * 4] = (a1 + d1 + 4) >> 3;
+        out[r * 4 + 3] = (a1 - d1 + 4) >> 3;
+        out[r * 4 + 1] = (b1 + c1 + 4) >> 3;
+        out[r * 4 + 2] = (b1 - c1 + 4) >> 3;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1004,19 +2278,99 @@ mod tests {
         assert_eq!(image.pixel(63, 47), 0xfffc_ebdc);
     }
 
+    fn channel_sums(image: &Image) -> [u64; 4] {
+        let mut sums = [0u64; 4];
+        for &p in &image.pixels {
+            for (i, shift) in [24, 16, 8, 0].iter().enumerate() {
+                sums[i] += ((p >> shift) & 0xff) as u64;
+            }
+        }
+        sums
+    }
+
+    fn assert_close(image: &Image, x: u32, y: u32, expected: (i32, i32, i32, i32), tol: i32) {
+        let p = image.pixel(x, y);
+        let got = (
+            ((p >> 24) & 0xff) as i32,
+            ((p >> 16) & 0xff) as i32,
+            ((p >> 8) & 0xff) as i32,
+            (p & 0xff) as i32,
+        );
+        for (g, e) in [got.0, got.1, got.2, got.3]
+            .iter()
+            .zip([expected.0, expected.1, expected.2, expected.3])
+        {
+            assert!(
+                (g - e).abs() <= tol,
+                "at {x},{y}: got {got:?}, want {expected:?}"
+            );
+        }
+    }
+
     #[test]
-    fn lossy_is_unsupported() {
-        // PIL: lossy quality 80, plain VP8 and VP8X+ALPH+VP8.
+    fn lossy_vp8_decodes() {
+        // PIL: lossy quality 80, 64x48 gradient. Reference values are
+        // PIL/libwebp's decode; tolerance covers the missing loop
+        // filter and chroma upsampling differences.
         let data = fixture(include_str!("webp_fixture_lossy.hex"));
-        assert!(matches!(
-            decode_webp(&data),
-            Err(ImageError::Unsupported(_))
-        ));
+        let image = decode_webp(&data).unwrap();
+        assert_eq!((image.width, image.height), (64, 48));
+        assert_close(&image, 0, 0, (255, 1, 2, 6), 12);
+        assert_close(&image, 32, 24, (255, 127, 122, 112), 12);
+        assert_close(&image, 63, 47, (255, 255, 234, 216), 12);
+        let sums = channel_sums(&image);
+        for (got, want) in sums.iter().zip([783360u64, 386896, 360480, 337256]) {
+            assert!((*got as i64 - want as i64).abs() < 20000, "sums {sums:?}");
+        }
+    }
+
+    #[test]
+    fn lossy_vp8_with_alpha() {
+        // PIL: VP8X+ALPH+VP8, 40x30, alpha = x*6 exactly.
         let data = fixture(include_str!("webp_fixture_lossy_alpha.hex"));
-        assert!(matches!(
-            decode_webp(&data),
-            Err(ImageError::Unsupported(_))
-        ));
+        let image = decode_webp(&data).unwrap();
+        assert_eq!((image.width, image.height), (40, 30));
+        for y in 0..30u32 {
+            for x in 0..40u32 {
+                assert_eq!((image.pixel(x, y) >> 24) & 0xff, x * 6, "alpha at {x},{y}");
+            }
+        }
+        assert_close(&image, 39, 29, (234, 238, 228, 133), 12);
+        assert_close(&image, 20, 15, (120, 118, 119, 130), 12);
+    }
+
+    #[test]
+    fn animated_webp_composites() {
+        // PIL: 3 frames, 64x48, orange square moving right on blue,
+        // durations 100/200/300 ms, loop forever. Later frames are
+        // cropped sub-rectangles composited over the previous canvas.
+        let data = fixture(include_str!("webp_fixture_anim.hex"));
+        let anim = decode_webp_animation(&data).unwrap();
+        assert_eq!((anim.width, anim.height), (64, 48));
+        assert_eq!(anim.loop_count, None);
+        assert_eq!(anim.frames.len(), 3);
+        assert_eq!(
+            anim.frames.iter().map(|f| f.delay_ms).collect::<Vec<_>>(),
+            vec![100, 200, 300]
+        );
+        let want_sums = [
+            [783360u64, 155909, 148338, 534284],
+            [783360, 158193, 147056, 531060],
+            [783360, 159579, 147390, 529784],
+        ];
+        for (frame, want) in anim.frames.iter().zip(want_sums) {
+            assert_close(&frame.image, 0, 0, (255, 22, 42, 199), 12);
+            let sums = channel_sums(&frame.image);
+            for (got, w) in sums.iter().zip(want) {
+                assert!(
+                    (*got as i64 - w as i64).abs() < 20000,
+                    "sums {sums:?} want {want:?}"
+                );
+            }
+        }
+        // decode_webp returns the first frame.
+        let first = decode_webp(&data).unwrap();
+        assert_eq!(first.pixels, anim.frames[0].image.pixels);
     }
 
     #[test]
@@ -1037,6 +2391,22 @@ mod tests {
             let mut mutated = data.clone();
             mutated[i] ^= 0xff;
             let _ = decode_webp(&mutated);
+        }
+        // Same for lossy VP8 and animated files.
+        for name in [
+            include_str!("webp_fixture_lossy.hex"),
+            include_str!("webp_fixture_lossy_alpha.hex"),
+            include_str!("webp_fixture_anim.hex"),
+        ] {
+            let data = fixture(name);
+            for cut in [12, 20, 30, data.len() / 2, data.len() - 1] {
+                let _ = decode_webp(&data[..cut]);
+            }
+            for i in (12..data.len()).step_by(5) {
+                let mut mutated = data.clone();
+                mutated[i] ^= 0xff;
+                let _ = decode_webp_animation(&mutated);
+            }
         }
     }
 }

@@ -150,6 +150,11 @@ pub(crate) fn parse_porcelain_z(data: &[u8]) -> Vec<(PathBuf, GitBadge)> {
 /// Empty when git is absent or `dir` is not in a work tree.
 pub(crate) fn compute_git_badges(dir: &Path) -> HashMap<PathBuf, GitBadge> {
     let mut map: HashMap<PathBuf, GitBadge> = HashMap::new();
+    // Cheap pre-check: no .git in any ancestor means no work tree;
+    // avoid spawning git on every navigation outside repositories.
+    if !dir.ancestors().any(|a| a.join(".git").exists()) {
+        return map;
+    }
     let root = std::process::Command::new("git")
         .args(["rev-parse", "--show-toplevel"])
         .current_dir(dir)

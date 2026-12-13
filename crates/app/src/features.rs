@@ -246,7 +246,7 @@ impl App {
     }
 
     // ---- preview ---------------------------------------------------------
-    fn build_preview(entry: &Entry) -> PreviewData {
+    pub(crate) fn build_preview(entry: &Entry) -> PreviewData {
         let mut fields: Vec<(String, String)> = vec![("Type".into(), entry.kind.label().into())];
         let mut lines = Vec::new();
         let mut image = None;
@@ -325,16 +325,33 @@ impl App {
             fields,
         }
     }
+    /// Request a preview for the single selected entry if not already
+    /// cached or in flight. Decoding happens on a worker thread;
+    /// the pane shows a placeholder until `poll_thumbs` lands it.
     pub(crate) fn ensure_preview(&self) {
-        let sel = self.selected_entries();
-        let mut cache = self.preview_cache.borrow_mut();
-        match sel.first() {
-            Some(entry) if sel.len() == 1 => {
-                if cache.as_ref().map(|p| &p.path) != Some(&entry.path) {
-                    *cache = Some(Self::build_preview(entry));
+        match self.single_selected_entry() {
+            Some(entry) => {
+                let cached = self
+                    .preview_cache
+                    .borrow()
+                    .as_ref()
+                    .map(|p| p.path == entry.path)
+                    .unwrap_or(false);
+                if cached {
+                    return;
+                }
+                // Don't show the previous file's preview meanwhile.
+                *self.preview_cache.borrow_mut() = None;
+                let mut pending = self.preview_pending.borrow_mut();
+                if pending.as_ref() != Some(&entry.path) {
+                    *pending = Some(entry.path.clone());
+                    let _ = self.thumb_tx.send(ThumbJob::Preview(entry));
                 }
             }
-            _ => *cache = None,
+            None => {
+                *self.preview_cache.borrow_mut() = None;
+                *self.preview_pending.borrow_mut() = None;
+            }
         }
     }
 
@@ -346,32 +363,75 @@ impl App {
         max_w: f32,
         max_h: f32,
     ) -> f32 {
+        if img.width == 0 || img.height == 0 {
+            return 0.0;
+        }
         let scale = (max_w / img.width as f32)
             .min(max_h / img.height as f32)
             .min(1.0);
         let dw = ((img.width as f32 * scale) as u32).max(1);
         let dh = ((img.height as f32 * scale) as u32).max(1);
-        let scaled;
-        let img = if dw == img.width && dh == img.height {
-            img
-        } else {
-            scaled = img.scale_bilinear(dw, dh);
-            &scaled
-        };
+        // Bilinear-sample directly into the framebuffer: allocating a
+        // scaled copy of the image on every frame was a major cost
+        // in gallery/preview redraws.
         let fb = p.framebuffer();
-        for row in 0..img.height {
-            for col in 0..img.width {
-                let px = img.pixel(col, row);
-                if px >> 24 != 0 {
-                    fb.set_pixel(
-                        x as i32 + col as i32,
-                        y as i32 + row as i32,
-                        Color::from_argb_u32(px),
-                    );
+        let fw = fb.width() as i32;
+        let fh = fb.height() as i32;
+        let (ox, oy) = (x as i32, y as i32);
+        let x_ratio = img.width as f32 / dw as f32;
+        let y_ratio = img.height as f32 / dh as f32;
+        let pixels = fb.pixels_mut();
+        for dy in 0..dh as i32 {
+            let fy = oy + dy;
+            if fy < 0 || fy >= fh {
+                continue;
+            }
+            let sy = (dy as f32 + 0.5) * y_ratio - 0.5;
+            let y0 = sy.floor().max(0.0) as u32;
+            let y1 = (y0 + 1).min(img.height - 1);
+            let fy_frac = (sy - y0 as f32).clamp(0.0, 1.0);
+            let row0 = (y0 * img.width) as usize;
+            let row1 = (y1 * img.width) as usize;
+            let dst_row = (fy * fw) as usize;
+            for dx in 0..dw as i32 {
+                let fx = ox + dx;
+                if fx < 0 || fx >= fw {
+                    continue;
                 }
+                let sx = (dx as f32 + 0.5) * x_ratio - 0.5;
+                let x0 = sx.floor().max(0.0) as u32;
+                let x1 = (x0 + 1).min(img.width - 1);
+                let fx_frac = (sx - x0 as f32).clamp(0.0, 1.0);
+                let c00 = img.pixels[row0 + x0 as usize];
+                let c10 = img.pixels[row0 + x1 as usize];
+                let c01 = img.pixels[row1 + x0 as usize];
+                let c11 = img.pixels[row1 + x1 as usize];
+                let mut px = 0u32;
+                for shift in [24, 16, 8, 0] {
+                    let v00 = ((c00 >> shift) & 0xff) as f32;
+                    let v10 = ((c10 >> shift) & 0xff) as f32;
+                    let v01 = ((c01 >> shift) & 0xff) as f32;
+                    let v11 = ((c11 >> shift) & 0xff) as f32;
+                    let top = v00 + (v10 - v00) * fx_frac;
+                    let bottom = v01 + (v11 - v01) * fx_frac;
+                    let v = (top + (bottom - top) * fy_frac).round().clamp(0.0, 255.0) as u32;
+                    px |= v << shift;
+                }
+                let a = px >> 24;
+                if a == 0 {
+                    continue;
+                }
+                let i = dst_row + fx as usize;
+                pixels[i] = if a == 255 {
+                    px
+                } else {
+                    Color::from_argb_u32(px)
+                        .blend_over(Color::from_argb_u32(pixels[i]))
+                        .to_argb_u32()
+                };
             }
         }
-        img.height as f32
+        dh as f32
     }
 
     pub(crate) fn draw_preview_pane(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {

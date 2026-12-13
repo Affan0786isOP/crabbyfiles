@@ -215,6 +215,19 @@ pub trait Window {
     fn next_event(&mut self, timeout: Duration) -> Option<Event>;
     /// Present a `width*height` ARGB8888 framebuffer.
     fn present(&mut self, framebuffer: &[u32], width: u32, height: u32);
+    /// Present only the damaged sub-rectangle `(x, y, w, h)` of the
+    /// framebuffer; the rest of the window is assumed to already show
+    /// the previous frame. Backends that cannot do partial presents
+    /// fall back to a full present.
+    fn present_region(
+        &mut self,
+        framebuffer: &[u32],
+        width: u32,
+        height: u32,
+        _region: (u32, u32, u32, u32),
+    ) {
+        self.present(framebuffer, width, height);
+    }
     fn set_title(&mut self, title: &str);
     fn size(&self) -> (u32, u32);
     fn set_cursor(&mut self, _shape: CursorShape) {}
