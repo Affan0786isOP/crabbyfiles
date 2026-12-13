@@ -1,0 +1,22 @@
+name: Feature request
+description: Something you wish Unify Explorer did
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem are you trying to solve?
+      description: The workflow, not just the feature. Which OS(es) do you use?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would you like to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: How do you do this today?
+      description: Explorer/Finder/Nautilus/other tool behavior worth matching?

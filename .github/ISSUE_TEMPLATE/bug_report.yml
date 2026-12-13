@@ -1,0 +1,46 @@
+name: Bug report
+description: Something broke, froze, or behaved wrongly
+labels: [bug]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Unify Explorer version
+      placeholder: 0.1.0 (Settings → About)
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows 11
+        - Windows 10
+        - Linux (X11)
+        - Linux (Wayland)
+        - macOS (Apple Silicon)
+        - macOS (Intel)
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you did, what you expected, what actually happened.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open folder with …
+        2. Right-click …
+    validations:
+      required: true
+  - type: textarea
+    id: extra
+    attributes:
+      label: Anything else?
+      description: Screenshots, crash log (data dir → crashes/), folder size/file types involved. Please don't attach private files.
