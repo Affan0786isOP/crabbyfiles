@@ -1,0 +1,16 @@
+[plugin]
+id = "hello-plugin"
+name = "Hello Plugin"
+version = "0.1.0"
+author = "Unify Explorer examples"
+description = "Example Wasm plugin: copy selected path, count folder entries"
+entry = "plugin.wasm"
+permissions = ["ui.notify", "clipboard.write", "fs.read"]
+
+[command.copy-selected-path]
+title = "Copy Selected Path (Plugin)"
+requires = ["clipboard.write", "ui.notify"]
+
+[command.count-folder]
+title = "Count Folder Entries (Plugin)"
+requires = ["fs.read", "ui.notify"]

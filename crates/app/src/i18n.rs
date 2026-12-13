@@ -993,6 +993,18 @@ const STRINGS: &[(&str, [&str; 7])] = &[
         ],
     ),
     (
+        "settings.system",
+        [
+            "System",
+            "Sistema",
+            "Système",
+            "System",
+            "Система",
+            "システム",
+            "النظام",
+        ],
+    ),
+    (
         "settings.about",
         [
             "About",

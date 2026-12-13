@@ -7,6 +7,40 @@ version (currently 0.1.0, pre-release).
 ## [Unreleased]
 
 ### Added
+- **Wasm plugin runtime** — own std-only WebAssembly interpreter
+  (`ui::wasm`: MVP + sign-extension/multi-value/bulk-memory/
+  saturating-truncation, fuel-budgeted, bounds-checked) and a
+  capability-checked host ABI (`ui::plugin_wasm`: log, notify,
+  selected files, current folder, read-dir, clipboard, open,
+  refresh). Plugins are discovered from the config directory's
+  `plugins/` folder (optional `grants.toml` restricts permissions),
+  their commands appear in the command palette, and **Reload
+  Plugins** rescans without restarting. Example plugin in
+  `examples/hello-plugin/`; ABI documented in `docs/PLUGINS.md`.
+- Shell integration (Settings → System, all off by default,
+  fully reversible; headless `--register-shell` /
+  `--set-default` / `--unregister-shell` / `--shell-status`).
+  The app now honors command-line paths: folders open as tabs,
+  `--select <file>` opens the parent with the file selected,
+  `--new-window`, `--help`, `--version`. Linux: generated
+  `.desktop` entry with desktop actions, default-file-manager
+  registration via `mimeapps.list` (other entries preserved,
+  removal only if still ours), and "Open in Unify Explorer"
+  context menus for Nautilus (script), Dolphin (KIO service
+  menu), and Nemo (action); `install.sh --context-menus`
+  installs the same statically. Windows (type-checked for
+  `x86_64-pc-windows-gnu`, registry plan unit-tested, **not yet
+  runtime-tested** — no Windows machine in the dev VM):
+  per-user HKCU context menus (folder/background/drive/file),
+  default-folder-handler via ProgID + Default Programs
+  capabilities + per-user open-verb override, thumbnail/preview
+  handler registration pointing at a future `unify_shell.dll`
+  (COM skeleton in `platform::windows_com`, `GetThumbnail`
+  still `E_NOTIMPL`; Explorer ignores it until the DLL ships),
+  known folders via `SHGetKnownFolderPath` for sidebar places,
+  Delete to the real Recycle Bin via `SHFileOperationW`, and
+  `ShellExecuteW` for open-with-default-app. Details:
+  `docs/SHELL_INTEGRATION.md`.
 - Update mechanism, crash handler, and session restore. Updates:
   signed release manifest (Ed25519 over canonical JSON, verified
   with our own foundation code — signing added too, checked

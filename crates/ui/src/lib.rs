@@ -15,8 +15,10 @@ pub mod layout;
 pub mod list;
 pub mod menu;
 pub mod plugin;
+pub mod plugin_wasm;
 pub mod tabs;
 pub mod theme;
+pub mod wasm;
 pub mod widgets;
 
 pub use accessibility::{A11yNode, A11yState, A11yTreeBuilder, Role};
@@ -30,6 +32,7 @@ pub use plugin::{
     ActionContext, Capability, CommandRegistry, PermissionSet, PluginAction, PluginCommand,
     PluginError, PluginHost, PluginManifest, PluginOutcome, PluginRuntime,
 };
+pub use plugin_wasm::{discover_plugins, PluginLoadReport, PluginRun, WasmPlugin};
 pub use tabs::{Tab, TabBar};
 pub use theme::{Theme, ThemeKind};
 pub use widgets::{Button, ButtonState, Label, Node, TextField, Widget};

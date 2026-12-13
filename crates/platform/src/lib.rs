@@ -13,7 +13,10 @@ pub mod dbus;
 #[cfg(unix)]
 pub mod dbus_client;
 pub mod dnd;
+pub mod shell;
 pub mod wayland;
+#[cfg(windows)]
+pub mod windows_com;
 
 #[cfg(target_os = "linux")]
 pub mod wayland_client;

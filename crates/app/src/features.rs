@@ -124,6 +124,7 @@ pub(crate) const COMMANDS: &[(&str, &str, &str)] = &[
     ),
     ("arc-close", "Close Archive", "Esc"),
     ("check-updates", "Check for Updates", ""),
+    ("reload-plugins", "Reload Plugins", ""),
 ];
 
 fn fuzzy_score(query: &str, label: &str) -> Option<i32> {
@@ -1016,10 +1017,11 @@ impl App {
             return Vec::new();
         };
         let q = pal.field.text().trim().to_string();
-        let mut scored: Vec<(i32, usize)> = COMMANDS
+        let mut scored: Vec<(i32, usize)> = self
+            .palette_items()
             .iter()
             .enumerate()
-            .filter_map(|(i, (_, label, _))| fuzzy_score(&q, label).map(|s| (s, i)))
+            .filter_map(|(i, item)| fuzzy_score(&q, &item.label).map(|s| (s, i)))
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0));
         scored.into_iter().map(|(_, i)| i).collect()
@@ -1032,6 +1034,10 @@ impl App {
         self.focus = Focus::None;
     }
     pub(crate) fn run_command(&mut self, id: &str, window: &mut dyn Window) {
+        if let Some(namespaced) = id.strip_prefix("plugin:") {
+            self.run_plugin_command(namespaced, window);
+            return;
+        }
         match id {
             "global-search" => self.open_global_search(None),
             "quick-look" => {
@@ -1114,6 +1120,10 @@ impl App {
             }
             "settings" => self.open_settings(0),
             "check-updates" => self.check_for_updates(true),
+            "reload-plugins" => {
+                let status = self.reload_plugins();
+                self.tab().status = status;
+            }
             "compress-zip" => self.compress_selected(false),
             "compress-targz" => self.compress_selected(true),
             "open-archive" => {
@@ -1179,8 +1189,9 @@ impl App {
                 t.text_muted,
             );
         }
+        let items = self.palette_items();
         for (row, &ci) in matches.iter().take(10).enumerate() {
-            let (_, label, shortcut) = COMMANDS[ci];
+            let (label, shortcut) = (&items[ci].label, &items[ci].shortcut);
             let y = r.top() + 66.0 + row as f32 * 38.0;
             if row == pal.sel.min(matches.len().saturating_sub(1)) {
                 p.rounded_rect(
@@ -3095,7 +3106,8 @@ impl App {
                     let sel = self.palette.as_ref().map(|p| p.sel).unwrap_or(0);
                     self.palette = None;
                     if let Some(&ci) = matches.get(sel.min(matches.len().saturating_sub(1))) {
-                        self.run_command(COMMANDS[ci].0, window);
+                        let id = self.palette_items()[ci].id.clone();
+                        self.run_command(&id, window);
                     }
                 }
                 _ => {

@@ -5,8 +5,13 @@
 #   icons   -> ~/.local/share/icons/hicolor/{scalable,<size>x<size>}/apps/
 #
 # Usage:
-#   packaging/linux/install.sh [path-to-binary]
+#   packaging/linux/install.sh [path-to-binary] [--context-menus]
 #   packaging/linux/install.sh --uninstall
+#
+# --context-menus also installs "Open in Unify Explorer" entries
+# for Nautilus / Dolphin / Nemo. Making Unify Explorer the
+# default file manager is opt-in inside the app
+# (Settings -> System) or via `unify-explorer --register-shell`.
 # Binary defaults to target/release/unify-explorer in this repo.
 set -euo pipefail
 
@@ -25,7 +30,21 @@ refresh_caches() {
         gtk-update-icon-cache -q "$ICON_BASE" 2>/dev/null || true
 }
 
+CONTEXT_MENUS=0
+ARGS=()
+for arg in "$@"; do
+    if [[ "$arg" == "--context-menus" ]]; then
+        CONTEXT_MENUS=1
+    else
+        ARGS+=("$arg")
+    fi
+done
+set -- "${ARGS[@]:-}"
+
 if [[ "${1:-}" == "--uninstall" ]]; then
+    rm -f "$PREFIX/share/nautilus/scripts/Open in Unify Explorer"
+    rm -f "$PREFIX/share/kio/servicemenus/unify-explorer.desktop"
+    rm -f "$PREFIX/share/nemo/actions/unify-explorer.nemo_action"
     rm -f "$BIN_DIR/unify-explorer" "$APP_DIR/unify-explorer.desktop"
     rm -f "$ICON_BASE/scalable/apps/unify-explorer.svg"
     for size in $SIZES; do
@@ -58,6 +77,15 @@ for size in $SIZES; do
         install -Dm644 "$icon" "$ICON_BASE/${size}x${size}/apps/unify-explorer.png"
     fi
 done
+if [[ "$CONTEXT_MENUS" == "1" ]]; then
+    install -Dm755 "$SCRIPT_DIR/shell/Open in Unify Explorer" \
+        "$PREFIX/share/nautilus/scripts/Open in Unify Explorer"
+    install -Dm644 "$SCRIPT_DIR/shell/unify-explorer-servicemenu.desktop" \
+        "$PREFIX/share/kio/servicemenus/unify-explorer.desktop"
+    install -Dm644 "$SCRIPT_DIR/shell/unify-explorer.nemo_action" \
+        "$PREFIX/share/nemo/actions/unify-explorer.nemo_action"
+    echo "  context menus: Nautilus / Dolphin / Nemo"
+fi
 refresh_caches
 
 echo "Installed Unify Explorer to $PREFIX"

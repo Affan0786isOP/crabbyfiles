@@ -23,8 +23,10 @@ bundle.
 - Start Menu entry always; desktop icon opt-in.
 - Optional, opt-in, per-user folder context-menu entry
   ("Open with Unify Explorer"). It does **not** replace Explorer as the
-  default shell or default folder handler — that is deliberately out of scope
-  until the app is proven on real Windows hardware.
+  default shell. The default folder handler and the full context-menu set
+  are opt-in inside the app (Settings -> System) or via
+  `unify-explorer --register-shell`; see `docs/SHELL_INTEGRATION.md`.
+  That code is type-checked but not yet runtime-tested on Windows.
 - Uninstaller removes the app, shortcuts, and the context-menu keys.
   User settings (`%AppData%`-style config) are left alone.
 

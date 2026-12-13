@@ -1,0 +1,9 @@
+#!/bin/sh
+# unify-explorer-generated
+# Nautilus script: open the selection (or current folder) in
+# Unify Explorer. Installed to ~/.local/share/nautilus/scripts/
+first=$(printf '%s' "$NAUTILUS_SCRIPT_SELECTED_FILE_PATHS" | head -n 1)
+if [ -n "$first" ]; then
+    exec unify-explorer --select "$first"
+fi
+exec unify-explorer "$PWD"

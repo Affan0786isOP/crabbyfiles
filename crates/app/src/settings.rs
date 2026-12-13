@@ -219,6 +219,13 @@ pub(crate) fn session_path() -> PathBuf {
     data_dir().join("session.toml")
 }
 
+pub(crate) fn plugins_dir() -> PathBuf {
+    if let Some(path) = std::env::var_os("UNIFY_PLUGINS_DIR") {
+        return PathBuf::from(path);
+    }
+    config_dir().join("plugins")
+}
+
 pub(crate) fn index_path() -> PathBuf {
     if let Some(path) = std::env::var_os("UNIFY_INDEX_FILE") {
         return PathBuf::from(path);
@@ -328,6 +335,11 @@ pub(crate) struct AppSettings {
     pub language: String,
     pub update_check_on_startup: bool,
     pub update_manifest_url: String,
+    /// Shell integration (Settings → System). All off by default:
+    /// registration only happens when the user turns it on.
+    pub shell_default: bool,
+    pub shell_context_menus: bool,
+    pub shell_handlers: bool,
 }
 
 impl Default for AppSettings {
@@ -354,6 +366,9 @@ impl Default for AppSettings {
             // app must never phone home unasked (docs/PRIVACY.md).
             update_check_on_startup: false,
             update_manifest_url: String::new(),
+            shell_default: false,
+            shell_context_menus: false,
+            shell_handlers: false,
         }
     }
 }
@@ -443,6 +458,11 @@ impl AppSettings {
                 .get_string("updates.manifest_url")
                 .unwrap_or_default()
                 .to_string(),
+            shell_default: cfg.get_bool("shell.default_file_manager").unwrap_or(false),
+            shell_context_menus: cfg.get_bool("shell.context_menus").unwrap_or(false),
+            shell_handlers: cfg
+                .get_bool("shell.thumbnail_preview_handlers")
+                .unwrap_or(false),
         }
     }
 
@@ -491,6 +511,26 @@ impl AppSettings {
             ConfigValue::Bool(self.update_check_on_startup),
         );
         cfg.set("updates.manifest_url", s(&self.update_manifest_url));
+        cfg.set(
+            "shell.default_file_manager",
+            ConfigValue::Bool(self.shell_default),
+        );
+        cfg.set(
+            "shell.context_menus",
+            ConfigValue::Bool(self.shell_context_menus),
+        );
+        cfg.set(
+            "shell.thumbnail_preview_handlers",
+            ConfigValue::Bool(self.shell_handlers),
+        );
+    }
+
+    pub(crate) fn shell_options(&self) -> platform::shell::ShellOptions {
+        platform::shell::ShellOptions {
+            default_file_manager: self.shell_default,
+            context_menus: self.shell_context_menus,
+            thumbnail_preview_handlers: self.shell_handlers,
+        }
     }
 
     /// Persist, preserving unknown keys already in the file.
@@ -557,7 +597,14 @@ pub(crate) fn split_paths(text: &str) -> Vec<String> {
 
 // ---- Settings window ------------------------------------------------------
 
-pub(crate) const SECTIONS: [&str; 5] = ["Appearance", "Behavior", "Nearby", "Index", "About"];
+pub(crate) const SECTIONS: [&str; 6] = [
+    "Appearance",
+    "Behavior",
+    "Nearby",
+    "Index",
+    "System",
+    "About",
+];
 
 pub(crate) fn section_label(i: usize) -> String {
     i18n::t(
@@ -566,8 +613,9 @@ pub(crate) fn section_label(i: usize) -> String {
             "settings.behavior",
             "settings.nearby",
             "settings.index",
+            "settings.system",
             "settings.about",
-        ][i.min(4)],
+        ][i.min(5)],
     )
 }
 
@@ -582,6 +630,8 @@ pub(crate) enum SettingsField {
 
 pub(crate) struct SettingsDlg {
     pub section: usize,
+    /// Last shell-integration status / error (System section).
+    pub shell_status: String,
     pub focus: Option<SettingsField>,
     pub device_name: TextField,
     pub receive_folder: TextField,
@@ -599,6 +649,7 @@ impl SettingsDlg {
         };
         Self {
             section: section.min(SECTIONS.len() - 1),
+            shell_status: platform::shell::current_status().detail,
             focus: None,
             device_name: field(
                 40,
@@ -659,6 +710,9 @@ enum Act {
     Reindex,
     ToggleUpdateCheck,
     CheckUpdates,
+    ToggleShellDefault,
+    ToggleShellMenus,
+    ToggleShellHandlers,
     Close,
 }
 
@@ -807,6 +861,21 @@ fn layout(section: usize, w: f32, h: f32, trusted_count: usize) -> (Rect, Vec<(A
             ));
             acts.push((Act::Reindex, Rect::new(cx + 190.0, row(2), 190.0, 40.0)));
         }
+        4 => {
+            // System: shell integration toggles.
+            acts.push((
+                Act::ToggleShellDefault,
+                Rect::new(cx + cw - 56.0, row(0) + 4.0, 52.0, 30.0),
+            ));
+            acts.push((
+                Act::ToggleShellMenus,
+                Rect::new(cx + cw - 56.0, row(1) + 4.0, 52.0, 30.0),
+            ));
+            acts.push((
+                Act::ToggleShellHandlers,
+                Rect::new(cx + cw - 56.0, row(2) + 4.0, 52.0, 30.0),
+            ));
+        }
         _ => {
             // About: update controls above the info lines.
             acts.push((
@@ -851,6 +920,24 @@ impl App {
     }
     pub(crate) fn apply_appearance(&mut self) {
         self.theme = self.settings.theme();
+    }
+    /// Push the shell toggles to the OS registration; on failure
+    /// revert the toggles to what is actually registered.
+    fn apply_shell_settings(&mut self) {
+        let result = platform::shell::apply(self.settings.shell_options());
+        let (status, failed) = match result {
+            Ok(status) => (status, None),
+            Err(err) => (
+                platform::shell::current_status(),
+                Some(format!("Shell registration failed: {err}")),
+            ),
+        };
+        self.settings.shell_default = status.default_file_manager;
+        self.settings.shell_context_menus = status.context_menus;
+        self.settings.shell_handlers = status.thumbnail_preview_handlers;
+        if let Some(dlg) = &mut self.settings_dlg {
+            dlg.shell_status = failed.unwrap_or(status.detail);
+        }
     }
     pub(crate) fn set_show_hidden(&mut self, value: bool) {
         self.show_hidden = value;
@@ -935,6 +1022,18 @@ impl App {
                 }
                 return; // no save needed for focus change
             }
+            Act::ToggleShellDefault => {
+                self.settings.shell_default = !self.settings.shell_default;
+                self.apply_shell_settings();
+            }
+            Act::ToggleShellMenus => {
+                self.settings.shell_context_menus = !self.settings.shell_context_menus;
+                self.apply_shell_settings();
+            }
+            Act::ToggleShellHandlers => {
+                self.settings.shell_handlers = !self.settings.shell_handlers;
+                self.apply_shell_settings();
+            }
             Act::ToggleUpdateCheck => {
                 self.settings.update_check_on_startup = !self.settings.update_check_on_startup;
             }
@@ -996,7 +1095,7 @@ impl App {
                 let fields: &[SettingsField] = match self.settings_dlg.as_ref().map(|d| d.section) {
                     Some(2) => &[SettingsField::DeviceName, SettingsField::ReceiveFolder],
                     Some(3) => &[SettingsField::IndexRoots, SettingsField::IndexExclusions],
-                    Some(4) => &[SettingsField::UpdateUrl],
+                    Some(5) => &[SettingsField::UpdateUrl],
                     _ => &[],
                 };
                 if fields.is_empty() {
@@ -1618,6 +1717,78 @@ impl App {
                             &i18n::t("settings.apply_reindex"),
                             true,
                         ),
+                        _ => {}
+                    }
+                }
+            }
+            4 => {
+                self.draw_row_label(
+                    p,
+                    text,
+                    cx,
+                    row(0),
+                    "Default file manager",
+                    "Folders open here",
+                );
+                self.draw_row_label(
+                    p,
+                    text,
+                    cx,
+                    row(1),
+                    "Context menus",
+                    if cfg!(windows) {
+                        "In Windows Explorer"
+                    } else {
+                        "Nautilus / Dolphin / Nemo"
+                    },
+                );
+                self.draw_row_label(
+                    p,
+                    text,
+                    cx,
+                    row(2),
+                    "Thumbnail + preview handlers",
+                    if cfg!(windows) {
+                        "Needs unify_shell.dll (not shipped yet)"
+                    } else {
+                        "Windows only"
+                    },
+                );
+                let notes: Vec<String> = vec![
+                    dlg.shell_status.clone(),
+                    if cfg!(windows) {
+                        "Per-user registry only (HKCU). Default-handler uses the".into()
+                    } else {
+                        "Writes per-user files only: a .desktop entry,".into()
+                    },
+                    if cfg!(windows) {
+                        "per-user folder-open override; turning it off restores".into()
+                    } else {
+                        "mimeapps.list default, and Nautilus/Dolphin/Nemo".into()
+                    },
+                    if cfg!(windows) {
+                        "Windows Explorer exactly. Not yet tested on Windows.".into()
+                    } else {
+                        "context-menu entries. Turning off removes them.".into()
+                    },
+                    "Also available headlessly: --register-shell /".into(),
+                    "--unregister-shell / --shell-status.".into(),
+                ];
+                for (i, line) in notes.iter().enumerate() {
+                    text.draw(
+                        p.framebuffer(),
+                        &text.fit(line, 12.5, cw),
+                        cx,
+                        row(3) + 22.0 + i as f32 * 24.0,
+                        12.5,
+                        t.text_muted,
+                    );
+                }
+                for (act, rect) in &acts {
+                    match act {
+                        Act::ToggleShellDefault => self.draw_toggle(p, *rect, s.shell_default),
+                        Act::ToggleShellMenus => self.draw_toggle(p, *rect, s.shell_context_menus),
+                        Act::ToggleShellHandlers => self.draw_toggle(p, *rect, s.shell_handlers),
                         _ => {}
                     }
                 }

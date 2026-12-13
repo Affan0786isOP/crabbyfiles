@@ -217,8 +217,33 @@ Press **Ctrl+,** (or the ⚙ button, the command palette, or right-click →
   **trusted devices** list: per-device auto-accept toggle and Remove.
 - **Index** — search-index roots and excluded folders (comma-separated,
   `~` = home; blank roots = home), with *Apply & reindex*.
+- **System** — shell integration, all off by default and fully
+  reversible: *Default file manager* (folders open in Unify
+  Explorer), *Context menus* ("Open in Unify Explorer" in
+  Nautilus/Dolphin/Nemo on Linux, Windows Explorer on Windows),
+  and on Windows *Thumbnail + preview handlers* (registered, but
+  the handler DLL is not shipped yet, so Explorer ignores them
+  for now). The same registration is available headlessly:
+  `unify-explorer --register-shell`, `--unregister-shell`,
+  `--shell-status`. Details and exact files/registry keys:
+  `docs/SHELL_INTEGRATION.md`. On Windows, Delete moves items to
+  the real Recycle Bin.
 - **About** — version, update controls (below), settings/data
   locations, portable-mode status, crash-log location.
+
+## Plugins
+
+Plugins are WebAssembly modules with a TOML manifest, run in a
+built-in sandbox with capability permissions (a plugin can only do
+what it declares and you grant). Install by copying a plugin folder
+(`plugin.toml` + `plugin.wasm`) into
+`~/.config/unify-explorer/plugins/` (Windows:
+`%APPDATA%\UnifyExplorer\plugins\`; portable mode:
+`unify-explorer-data/plugins/`), then run **Reload Plugins** from
+the command palette. Plugin commands appear in the palette as
+"<Plugin Name>: <Command>". A `grants.toml` in the plugins folder
+can restrict each plugin's permissions. Full ABI and an example
+plugin: `docs/PLUGINS.md` and `examples/hello-plugin/`.
 
 ## Updates, crashes, and privacy
 
@@ -252,6 +277,7 @@ folder beside the executable instead — handy for a USB stick.
 ## Install
 
 - **Linux:** `cargo build --release && packaging/linux/install.sh`
-  (installs to `~/.local`; `--uninstall` removes it).
+  (installs to `~/.local`; `--uninstall` removes it;
+  `--context-menus` also adds Nautilus/Dolphin/Nemo entries).
 - **Windows:** see `packaging/windows/installer-notes.md`.
 - **macOS:** not supported yet — see `packaging/macos-notes.md`.

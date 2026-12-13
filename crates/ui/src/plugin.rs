@@ -494,6 +494,29 @@ impl PluginRuntime {
         self.granted = granted.intersect(&self.manifest.permissions);
     }
 
+    /// Verify a command exists and the grant covers its requirements,
+    /// returning the dispatch context. Runtimes that execute plugin
+    /// code themselves (Wasm) call this before running anything.
+    pub fn check_command(&self, command_id: &str, selection: Vec<String>) -> Result<ActionContext> {
+        let command = self
+            .manifest
+            .command(command_id)
+            .ok_or_else(|| PluginError::UnknownCommand(command_id.to_string()))?;
+        let missing = self.granted.missing(&command.requires);
+        if !missing.is_empty() {
+            return Err(PluginError::PermissionDenied {
+                plugin: self.manifest.id.clone(),
+                missing,
+            });
+        }
+        Ok(ActionContext {
+            plugin_id: self.manifest.id.clone(),
+            command_id: command_id.to_string(),
+            selection,
+            granted: self.granted.clone(),
+        })
+    }
+
     /// Invoke a command: verify it exists and the grant covers its
     /// requirements, then dispatch the resulting action to the host.
     /// `make_action` stands in for executing the plugin's entry point;

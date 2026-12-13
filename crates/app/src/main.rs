@@ -31,8 +31,10 @@ mod nearby_net;
 mod network;
 mod ops_ui;
 mod organize;
+mod plugins;
 mod properties;
 mod settings;
+mod shell_integration;
 mod terminal;
 mod update_ui;
 mod views;
@@ -539,6 +541,8 @@ struct App {
     ops: OpsUi,
     undo_stack: ops::UndoStack,
     update: update_ui::UpdateUi,
+    plugins: Vec<ui::WasmPlugin>,
+    plugin_errors: Vec<String>,
     crash_prompt: Option<crash::CrashPrompt>,
     /// Last known window width (for RTL sidebar geometry in
     /// helpers that don't receive `w`).
@@ -638,10 +642,16 @@ impl App {
             ops: OpsUi::new(),
             undo_stack: ops::UndoStack::new(),
             update: update_ui::UpdateUi::new(),
+            plugins: Vec::new(),
+            plugin_errors: Vec::new(),
             crash_prompt: None,
             win_w: 1180.0,
         };
         app.reload();
+        let plugin_status = app.reload_plugins();
+        if !app.plugins.is_empty() || !app.plugin_errors.is_empty() {
+            app.tab().status = plugin_status;
+        }
         app.start_indexing();
         if app.settings.dual {
             app.toggle_dual();
@@ -798,14 +808,7 @@ impl App {
         } else if self.try_open_archive(&entry.path.clone()) {
             // Browsing as a virtual folder (or an error was reported).
         } else {
-            #[cfg(target_os = "linux")]
-            let _ = std::process::Command::new("xdg-open")
-                .arg(&entry.path)
-                .spawn();
-            #[cfg(windows)]
-            let _ = std::process::Command::new("cmd")
-                .args(["/C", "start", "", &entry.path.display().to_string()])
-                .spawn();
+            let _ = platform::shell::open_path(&entry.path);
             self.tab().status = format!("Opening {}", entry.name);
         }
     }
@@ -882,6 +885,22 @@ impl App {
     }
     pub(crate) fn do_trash(&mut self, paths: &[PathBuf]) {
         self.tab().selected.clear();
+        #[cfg(windows)]
+        {
+            // Real Recycle Bin via SHFileOperationW (undoable from
+            // the Recycle Bin itself; not in our undo stack).
+            match platform::shell::recycle_paths(paths) {
+                Ok(()) => {
+                    self.reload();
+                    self.tab().status = format!("Moved {} item(s) to the Recycle Bin", paths.len());
+                }
+                Err(err) => {
+                    self.tab().status = format!("Recycle Bin failed: {err}");
+                }
+            }
+            return;
+        }
+        #[cfg(not(windows))]
         self.submit_op(unify_core::OpJob::new(
             unify_core::JobKind::Trash,
             paths.to_vec(),
@@ -2712,6 +2731,9 @@ impl App {
 }
 
 fn main() {
+    // Shell entry points first: --help / --register-shell etc.
+    // exit before any window or update work.
+    let launch = shell_integration::handle_cli();
     // Crash log first, so even startup panics are captured locally.
     crash::install_panic_hook(settings::crash_dir());
     // A verified staged update replaces the exe and re-execs before
@@ -2731,6 +2753,10 @@ fn main() {
         }
     };
     let mut app = App::new();
+    app.refresh_places_from_known_folders();
+    // Folders/files the shell asked us to open (double-click,
+    // context menu, launcher action).
+    app.open_launch(&launch);
     if let Some(status) = startup_status {
         app.tab().status = status;
     }

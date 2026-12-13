@@ -1,0 +1,8 @@
+[Nemo Action]
+# unify-explorer-generated
+Name=Open in Unify Explorer
+Comment=Open this location in Unify Explorer
+Exec="unify-explorer" --select %F
+Selection=any
+Extensions=any;
+Quote=double
