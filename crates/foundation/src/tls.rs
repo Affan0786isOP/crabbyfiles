@@ -1220,6 +1220,10 @@ pub struct Certificate {
     pub version: u8,
     pub serial: Vec<u8>,
     pub signature_algorithm: String,
+    /// Raw signatureAlgorithm parameters encoding (e.g. PSS params), if any.
+    pub signature_params: Option<Vec<u8>>,
+    /// signatureValue BIT STRING contents (unused-bits byte removed).
+    pub signature: Vec<u8>,
     pub issuer: Name,
     pub subject: Name,
     pub not_before: CertTime,
@@ -1313,9 +1317,18 @@ pub fn parse_certificate(der_bytes: &[u8]) -> Result<Certificate> {
     }
     let tbs = &parts[0];
     let signature_algorithm = parse_algorithm_oid(parts[1].content)?;
-    if parts[2].tag != 0x03 {
+    let signature_params = {
+        let alg_parts = der_children(parts[1].content)?;
+        if alg_parts.len() > 1 {
+            Some(alg_parts[1].raw.to_vec())
+        } else {
+            None
+        }
+    };
+    if parts[2].tag != 0x03 || parts[2].content.is_empty() || parts[2].content[0] != 0 {
         return Err(TlsError::Malformed("signature BIT STRING"));
     }
+    let signature = parts[2].content[1..].to_vec();
 
     let fields = der_children(tbs.content)?;
     let mut i = 0;
@@ -1365,6 +1378,8 @@ pub fn parse_certificate(der_bytes: &[u8]) -> Result<Certificate> {
         version,
         serial,
         signature_algorithm,
+        signature_params,
+        signature,
         issuer,
         subject,
         not_before,
@@ -1411,6 +1426,63 @@ pub fn parse_certificate(der_bytes: &[u8]) -> Result<Certificate> {
         i += 1;
     }
     Ok(cert)
+}
+
+/// Verify `cert`'s signature using the issuer certificate's public key.
+/// Supports sha256/384/512WithRSAEncryption, RSASSA-PSS (parameters from
+/// the certificate), ecdsa-with-SHA256/384/512 (P-256 issuer), and
+/// Ed25519. This checks the signature only — chain building, validity,
+/// and name constraints are the caller's job.
+pub fn verify_certificate_signature(issuer: &Certificate, cert: &Certificate) -> bool {
+    use crate::verify::{parse_pss_params, parse_spki, verify_ed25519, HashAlg};
+    let Some(spki) = parse_spki(&issuer.spki_raw) else {
+        return false;
+    };
+    let message = &cert.tbs_raw;
+    let signature = &cert.signature;
+    match cert.signature_algorithm.as_str() {
+        "1.2.840.113549.1.1.11" | "1.2.840.113549.1.1.12" | "1.2.840.113549.1.1.13" => {
+            let hash = match cert.signature_algorithm.as_str() {
+                "1.2.840.113549.1.1.11" => HashAlg::Sha256,
+                "1.2.840.113549.1.1.12" => HashAlg::Sha384,
+                _ => HashAlg::Sha512,
+            };
+            spki.rsa_key()
+                .map(|k| k.verify_pkcs1_v15(hash, message, signature))
+                .unwrap_or(false)
+        }
+        "1.2.840.113549.1.1.10" => {
+            let Some(params) = cert.signature_params.as_deref().and_then(parse_pss_params) else {
+                return false;
+            };
+            spki.rsa_key()
+                .map(|k| {
+                    k.verify_pss(
+                        params.hash,
+                        params.mgf_hash,
+                        Some(params.salt_len),
+                        message,
+                        signature,
+                    )
+                })
+                .unwrap_or(false)
+        }
+        "1.2.840.10045.4.3.2" | "1.2.840.10045.4.3.3" | "1.2.840.10045.4.3.4" => {
+            let hash = match cert.signature_algorithm.as_str() {
+                "1.2.840.10045.4.3.2" => HashAlg::Sha256,
+                "1.2.840.10045.4.3.3" => HashAlg::Sha384,
+                _ => HashAlg::Sha512,
+            };
+            spki.p256_key()
+                .map(|k| k.verify(hash, message, signature))
+                .unwrap_or(false)
+        }
+        "1.3.101.112" => spki
+            .ed25519_key()
+            .map(|k| verify_ed25519(&k, message, signature))
+            .unwrap_or(false),
+        _ => false,
+    }
 }
 
 /// Does `pattern` (a SAN dNSName, possibly `*.example.com`) match

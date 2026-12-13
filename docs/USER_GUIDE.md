@@ -1,0 +1,90 @@
+# Unify Explorer — User Guide
+
+Unify Explorer is a file explorer that looks and behaves the same on Windows
+and Linux, so switching systems doesn't mean relearning your file manager.
+It is a single self-contained program with no dependencies above the
+operating system.
+
+> Status: pre-release (0.1.0). The Linux build is the reference; the Windows
+> backend compiles but is still being verified on real hardware. See
+> `docs/ARCHITECTURE.md` for an honest status table.
+
+## Getting around
+
+- **Sidebar** — quick access to Home, Desktop, Documents, Downloads,
+  Pictures, Music, Videos, and the system root/drive.
+- **Toolbar** — Back, Forward, Up, Refresh; an editable address bar; and a
+  search box that filters the current folder as you type.
+- **Breadcrumbs** — click any segment of the path to jump there.
+- **Tabs** — open folders in tabs, pin the ones you live in, reopen closed
+  tabs, and pick up your session where you left off.
+- **Dual pane** — two folders side by side for copy/move workflows.
+- **Views** — details list or grid; click column headers (Name, Type, Size,
+  Modified) to sort; toggle hidden files; group and filter large folders.
+  Folders with 100,000 files stay scrollable — only visible rows are drawn.
+
+## Working with files
+
+- **Select** — click, Ctrl+click to toggle, Shift+click for a range,
+  Ctrl+A for all. Arrow keys move the selection.
+- **Open** — double-click or Enter.
+- **Copy / cut / paste** — Ctrl+C, Ctrl+X, Ctrl+V (also in the right-click
+  menu), with progress, conflict handling, and undo.
+- **Rename** — F2 for one file; **Batch Rename** (right-click) for patterns
+  like `{name}`, `{n:04}`, `{date}` with a live preview.
+- **Delete** — Del sends to the Trash/Recycle Bin, never straight to gone.
+- **New folder** — Ctrl+Shift+N.
+- **Preview** — a details/preview pane for images, text, media metadata
+  (EXIF/ID3/FLAC), PDFs, and hex; **Space** opens Quick Look.
+- **Archives** — browse and extract ZIP files; compress selections to ZIP.
+- **Find duplicates** — size-then-hash duplicate finder (right-click menu).
+- **Disk usage** — treemap view of what's eating space.
+- **Tags, ratings, collections** — organize beyond folders; saved searches
+  and smart collections update themselves.
+- **Search** — instant filename search with operators, e.g. `ext:pdf`,
+  `size:>10mb`, `dm:today`, `!exclude`, `a|b`.
+- **Network** — FTP, WebDAV, and HTTP locations alongside local folders.
+- **Nearby sharing** — right-click → *Share Nearby…*: pick a nearby device,
+  confirm the matching PIN on both ends, and transfer files/folders over
+  your local network at full speed, encrypted. Works Windows↔Linux.
+
+## Keyboard shortcuts
+
+| Shortcut | Action |
+|---|---|
+| Ctrl+L | Focus address bar (selects all) |
+| Ctrl+F | Focus search |
+| Ctrl+T / Ctrl+W | New tab / close tab |
+| Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
+| Ctrl+Shift+P | Command palette |
+| Ctrl+A | Select all |
+| Ctrl+C / Ctrl+X / Ctrl+V | Copy / cut / paste |
+| Ctrl+Shift+C | Copy path |
+| Ctrl+Shift+N | New folder |
+| Ctrl+H | Show/hide hidden files |
+| F2 | Rename |
+| F5 | Refresh |
+| F6 or Tab (dual pane) | Switch pane |
+| Space | Quick Look |
+| Enter | Open selection |
+| Backspace | Up one folder |
+| Delete | Move to Trash |
+| ↑ / ↓ (Shift extends) | Move selection |
+| ← / → (grid view) | Move selection |
+| Esc | Clear search / close dialog / quit |
+| Ctrl+Z / Ctrl+Y (in text fields) | Undo / redo |
+
+In text fields: Home/End, Shift+arrows to select, Ctrl+A select all.
+
+## Settings
+
+Settings live in `~/.config/unify-explorer/settings.toml` on Linux (theme,
+dual-pane, and view preferences persist there). Dark mode follows the
+in-app toggle and is remembered between runs.
+
+## Install
+
+- **Linux:** `cargo build --release && packaging/linux/install.sh`
+  (installs to `~/.local`; `--uninstall` removes it).
+- **Windows:** see `packaging/windows/installer-notes.md`.
+- **macOS:** not supported yet — see `packaging/macos-notes.md`.

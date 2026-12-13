@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Unify Explorer
+GenericName=File Manager
+Comment=Cross-platform file explorer for Windows and Linux, built entirely in Rust
+Exec=unify-explorer %F
+Icon=unify-explorer
+Terminal=false
+Categories=System;FileTools;FileManager;Utility;
+MimeType=inode/directory;
+Keywords=files;folders;explorer;file manager;unify;
+StartupNotify=true
+StartupWMClass=unify-explorer

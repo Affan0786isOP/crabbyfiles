@@ -1,0 +1,49 @@
+# Changelog
+
+All notable changes to Unify Explorer. Format loosely follows
+[Keep a Changelog](https://keepachangelog.com/); versions follow the crate
+version (currently 0.1.0, pre-release).
+
+## [Unreleased]
+
+### Added
+- Release/packaging slice: Linux desktop entry + per-user install script,
+  Windows Inno Setup script + installer notes, macOS notes, original icon
+  (SVG + stdlib PNG generator), user guide, architecture doc, release
+  checklist, this changelog.
+
+## [0.1.0] - 2026-12-13
+
+First complete development pass, spec-driven, in phase commits:
+
+### Added
+- **phase-0** — Project founded: full product blueprint, researched feature
+  catalogue, phased plan, work tracker, no-dependencies ADR.
+- **phase-1..4** — Engine crates, std-only: foundation (geometry/color),
+  platform (Linux X11 window/events/present via libX11 FFI), render (CPU
+  anti-aliased painter), text (TrueType parse/rasterize/segment), ui
+  (layout/widgets/theme/virtual list), core (enumeration, ops with
+  progress/cancel/undo, batch rename, duplicates, search index, async
+  loader), and the first app shell window. 84 tests, 413 KiB binary,
+  ~11 MiB idle RSS.
+- **phase-3/5/6** — Context menus, tabs, dialogs, animation, accessibility
+  tree; X11 clipboard + XDND drag-and-drop + cursor shapes; ZIP archives
+  with own inflate/deflate/CRC32 (zip-slip safe); nearby-sharing protocol
+  (mDNS discovery, PIN pairing, SHA-256-verified TCP transfer). 111 tests.
+- **phase-3/4/6** — Full app integration: live search, address editing,
+  multi-select, copy/cut/paste, trash, F2 rename, grid view, sortable
+  headers, history, tabs; image codecs (PNG/BMP/PPM) + thumbnails; crypto
+  (X25519, ChaCha20-Poly1305, HKDF, RFC vectors); TOML-subset config.
+  126 tests.
+- **phase-2/5/6** — Windows Win32 backend (compiles for windows-gnu),
+  Wayland wire codec; preview/metadata (EXIF/ID3/FLAC/PDF/text/hex),
+  freedesktop trash, inotify watcher; text shaping (GSUB/GPOS), bidi,
+  line breaking. 163 tests.
+- **phase-3/4/6/7** — Preview pane, Quick Look, dark mode (persisted), dual
+  pane, breadcrumbs, command palette, batch-rename dialog, duplicates view,
+  disk treemap, nearby-share dialog; FTP/WebDAV/HTTP clients; i18n; plugin
+  API. 185 tests.
+- **phase-6/7** — TLS 1.3 core (RFC 8448 vectors) + X.509 parser/hostname
+  verification; library (tags/ratings/comments, collections, session,
+  recents/favorites, folder compare/sync, auto-organize); parser fuzzing.
+  207 tests.
