@@ -10,6 +10,8 @@
 //! - [`sha256`]: self-contained SHA-256 implementation
 //! - [`duplicates`]: duplicate finder (size grouping, then hashing)
 //! - [`search`]: in-memory instant name index with query operators
+//! - [`index`]: persistent search index (own binary format,
+//!   incremental mtime-pruned updates, folder sizes)
 //! - [`archive`]: ZIP read/write, own CRC-32 + inflate/deflate, zip-slip safe
 //!   extract, plus magic-based dispatch across ZIP/TAR/gzip/7z
 //! - [`tar`]: TAR (ustar/pax/GNU, sparse) read/write + gzip
@@ -30,6 +32,7 @@
 pub mod archive;
 pub mod duplicates;
 pub mod entry;
+pub mod index;
 pub mod library;
 pub mod loader;
 pub mod lzma;
@@ -57,6 +60,7 @@ pub use entry::{
     folder_size, format_size, home_dir, list_directory, places, sort_entries, Entry, Kind, Listing,
     Place, SortKey,
 };
+pub use index::{CrawlStats, FileIndex, IndexError, IndexOptions, IndexedEntry, UpdateStats};
 pub use loader::{spawn_loader, LoadRequest, LoadResult, Loader};
 pub use lzma::{
     decode_lzma, decode_lzma2, decode_lzma_alone, decode_lzma_consumed, lzma2_dict_size, LzmaProps,

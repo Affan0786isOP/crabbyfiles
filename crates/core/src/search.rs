@@ -303,8 +303,30 @@ fn wildcard_match_inner(p: &[char], t: &[char]) -> bool {
     }
 }
 
+/// Borrowed fields a query matches against, so other index types
+/// (e.g. the persistent file index) can reuse the operators.
+pub(crate) struct MatchFields<'a> {
+    pub name: &'a str,
+    pub path: &'a Path,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified_unix: i64,
+    pub extension: &'a str,
+}
+
 impl Term {
     fn matches(&self, entry: &IndexEntry) -> bool {
+        self.matches_fields(&MatchFields {
+            name: &entry.name,
+            path: &entry.path,
+            is_dir: entry.is_dir,
+            size: entry.size,
+            modified_unix: entry.modified_unix,
+            extension: &entry.extension,
+        })
+    }
+
+    pub(crate) fn matches_fields(&self, entry: &MatchFields) -> bool {
         let name_lower = entry.name.to_ascii_lowercase();
         match self {
             Term::Substring(s) => name_lower.contains(s),
@@ -316,8 +338,8 @@ impl Term {
                 .replace('\\', "/")
                 .contains(s),
             Term::Exclude(s) => !name_lower.contains(s),
-            Term::Or(parts) => parts.iter().any(|t| t.matches(entry)),
-            Term::Ext(exts) => exts.iter().any(|e| e == &entry.extension),
+            Term::Or(parts) => parts.iter().any(|t| t.matches_fields(entry)),
+            Term::Ext(exts) => exts.iter().any(|e| e == entry.extension),
             Term::Size(filter) => match filter {
                 SizeFilter::GreaterThan(v) => entry.size > *v,
                 SizeFilter::LessThan(v) => entry.size < *v,
@@ -345,6 +367,10 @@ impl Term {
 impl Query {
     pub fn matches(&self, entry: &IndexEntry) -> bool {
         self.terms.iter().all(|t| t.matches(entry))
+    }
+
+    pub(crate) fn matches_fields(&self, fields: &MatchFields) -> bool {
+        self.terms.iter().all(|t| t.matches_fields(fields))
     }
 
     pub fn is_empty(&self) -> bool {

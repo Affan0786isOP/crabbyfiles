@@ -32,6 +32,20 @@ pub(crate) struct BatchDlg {
     pub field: TextField,
     pub paths: Vec<PathBuf>,
 }
+pub(crate) struct GlobalSearch {
+    pub field: TextField,
+    pub results: Vec<unify_core::IndexedEntry>,
+    pub total: usize,
+    pub sel: usize,
+}
+
+/// Messages from the background indexer thread.
+pub(crate) enum IndexMsg {
+    Progress(usize),
+    Ready(Box<unify_core::FileIndex>, String),
+    Failed(String),
+}
+
 pub(crate) struct NearbyDlg {
     pub addr: TextField,
     pub pin: TextField,
@@ -41,6 +55,11 @@ pub(crate) struct NearbyDlg {
 }
 
 pub(crate) const COMMANDS: &[(&str, &str, &str)] = &[
+    (
+        "global-search",
+        "Search Everywhere (Global)",
+        "Ctrl+Shift+F",
+    ),
     ("quick-look", "Quick Look", "Space"),
     ("toggle-preview", "Toggle Preview Pane", "Ctrl+Shift+V"),
     ("toggle-theme", "Toggle Dark / Light Theme", ""),
@@ -811,6 +830,12 @@ impl App {
         true
     }
     pub(crate) fn on_wheel(&mut self, delta_y: f32, w: f32, h: f32) {
+        if let Some(global) = &mut self.global {
+            let step = if delta_y > 0.0 { 1 } else { -1 };
+            let next = global.sel as isize + step;
+            global.sel = next.clamp(0, global.results.len().saturating_sub(1) as isize) as usize;
+            return;
+        }
         if self.dup_view.is_some() {
             self.overlay_scroll = (self.overlay_scroll + delta_y * 3.0).max(0.0);
             return;
@@ -863,6 +888,7 @@ impl App {
     }
     pub(crate) fn run_command(&mut self, id: &str, window: &mut dyn Window) {
         match id {
+            "global-search" => self.open_global_search(None),
             "quick-look" => {
                 if !self.selected_entries().is_empty() {
                     self.quicklook = true;
@@ -1896,6 +1922,375 @@ impl App {
         changed
     }
 
+    // ---- global search / persistent index --------------------------------
+    fn index_file_path() -> PathBuf {
+        if let Some(path) = std::env::var_os("UNIFY_INDEX_FILE") {
+            return PathBuf::from(path);
+        }
+        let home = unify_core::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        if cfg!(windows) {
+            home.join("AppData/Local/UnifyExplorer/search-index.bin")
+        } else {
+            home.join(".local/share/unify-explorer/search-index.bin")
+        }
+    }
+
+    /// Spawn the background indexer: load the persisted index and
+    /// bring it up to date (incremental, or a full refresh when it
+    /// is more than a day old), or crawl home from scratch. The UI
+    /// thread only polls `index_rx`; searching works as soon as the
+    /// Ready message lands.
+    pub(crate) fn start_indexing(&mut self) {
+        if std::env::var_os("UNIFY_INDEX_DISABLE").is_some() {
+            self.index_status = "Index disabled".into();
+            return;
+        }
+        let Some(root) = std::env::var_os("UNIFY_INDEX_ROOT")
+            .map(PathBuf::from)
+            .or_else(unify_core::home_dir)
+        else {
+            self.index_status = "Index unavailable (no home)".into();
+            return;
+        };
+        let file = Self::index_file_path();
+        let (tx, rx) = channel::<IndexMsg>();
+        self.index_rx = Some(rx);
+        self.index_status = "Indexing…".into();
+        std::thread::spawn(move || {
+            let options = unify_core::IndexOptions {
+                skip_paths: vec![file.clone()],
+            };
+            let roots = vec![root];
+            let progress = |n: usize| {
+                let _ = tx.send(IndexMsg::Progress(n));
+            };
+            let cancel = AtomicBool::new(false);
+            let loaded = unify_core::FileIndex::load(&file)
+                .ok()
+                .filter(|idx| idx.roots() == roots.as_slice());
+            let result = match loaded {
+                Some(mut idx) => {
+                    let age = unify_core::entry::now_unix() - idx.built_unix();
+                    let updated = if age > 86_400 {
+                        idx.refresh(&roots, &options, &progress, &cancel)
+                    } else {
+                        idx.update(&roots, &options, &progress, &cancel)
+                    };
+                    updated.map(|stats| {
+                        let msg = format!(
+                            "Index ready · {} entries (+{} −{} ~{})",
+                            idx.len(),
+                            stats.added,
+                            stats.removed,
+                            stats.changed
+                        );
+                        (idx, msg)
+                    })
+                }
+                None => unify_core::FileIndex::build_with(&roots, &options, &progress, &cancel)
+                    .map(|(idx, stats)| {
+                        let msg = format!(
+                            "Index ready · {} entries · {}",
+                            idx.len(),
+                            format_size(stats.total_bytes)
+                        );
+                        (idx, msg)
+                    }),
+            };
+            match result {
+                Ok((idx, msg)) => {
+                    let _ = idx.save(&file);
+                    let _ = tx.send(IndexMsg::Ready(Box::new(idx), msg));
+                }
+                Err(e) => {
+                    let _ = tx.send(IndexMsg::Failed(format!("Index failed: {e}")));
+                }
+            }
+        });
+    }
+
+    pub(crate) fn poll_index(&mut self) -> bool {
+        let mut changed = false;
+        loop {
+            let msg = match &self.index_rx {
+                Some(rx) => rx.try_recv(),
+                None => break,
+            };
+            match msg {
+                Ok(IndexMsg::Progress(n)) => {
+                    self.index_status = format!("Indexing… {n} entries");
+                    changed = true;
+                }
+                Ok(IndexMsg::Ready(idx, msg)) => {
+                    self.index = Some(*idx);
+                    self.index_status = msg;
+                    self.index_rx = None;
+                    if self.global.is_some() {
+                        self.run_global_query();
+                    }
+                    changed = true;
+                    break;
+                }
+                Ok(IndexMsg::Failed(msg)) => {
+                    self.index_status = msg;
+                    self.index_rx = None;
+                    changed = true;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        changed
+    }
+
+    pub(crate) fn open_global_search(&mut self, query: Option<String>) {
+        let mut field = TextField::new(
+            ui::WidgetId(20),
+            "Search everywhere — try ext:pdf size:>1mb dm:today",
+        );
+        if let Some(query) = query {
+            field.set_text(query);
+        }
+        self.global = Some(GlobalSearch {
+            field,
+            results: Vec::new(),
+            total: 0,
+            sel: 0,
+        });
+        self.focus = Focus::None;
+        self.run_global_query();
+    }
+
+    fn run_global_query(&mut self) {
+        let Some(global) = &mut self.global else {
+            return;
+        };
+        let query = global.field.text().to_string();
+        match &self.index {
+            Some(index) if !query.trim().is_empty() => {
+                let (results, total) = index.search_limit(&query, 500);
+                global.results = results.into_iter().cloned().collect();
+                global.total = total;
+            }
+            _ => {
+                global.results.clear();
+                global.total = 0;
+            }
+        }
+        global.sel = global.sel.min(global.results.len().saturating_sub(1));
+    }
+
+    /// Enter / double-click on a result: folders navigate, files
+    /// reveal in their parent folder.
+    fn open_global_result(&mut self) {
+        let entry = self
+            .global
+            .as_ref()
+            .and_then(|g| g.results.get(g.sel))
+            .cloned();
+        let Some(entry) = entry else { return };
+        self.global = None;
+        if entry.is_dir {
+            self.navigate(entry.path);
+        } else if let Some(parent) = entry.path.parent().map(|p| p.to_path_buf()) {
+            self.navigate(parent);
+            self.tab().selected = [entry.path.clone()].into_iter().collect();
+            self.tab().status = format!("Revealed {}", entry.name);
+        }
+    }
+
+    fn global_rect(w: f32, h: f32) -> Rect {
+        let bw = 880.0f32.min(w - 48.0);
+        let bh = 600.0f32.min(h - 64.0);
+        Rect::new((w - bw) / 2.0, (h - bh) / 2.0, bw, bh)
+    }
+    fn global_rows_top(r: Rect) -> f32 {
+        r.top() + 132.0
+    }
+    fn global_visible_rows(r: Rect) -> usize {
+        (((r.bottom() - 44.0) - Self::global_rows_top(r)) / 46.0)
+            .floor()
+            .max(1.0) as usize
+    }
+    fn global_first_row(&self, r: Rect) -> usize {
+        let sel = self.global.as_ref().map(|g| g.sel).unwrap_or(0);
+        let visible = Self::global_visible_rows(r);
+        sel.saturating_sub(visible - 1)
+    }
+    fn global_row_at(&self, _x: f32, y: f32, w: f32, h: f32) -> Option<usize> {
+        let r = Self::global_rect(w, h);
+        let top = Self::global_rows_top(r);
+        if y < top {
+            return None;
+        }
+        let row = self.global_first_row(r) + ((y - top) / 46.0).floor() as usize;
+        let len = self.global.as_ref().map(|g| g.results.len()).unwrap_or(0);
+        (row < len).then_some(row)
+    }
+
+    fn draw_global_search(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
+        let Some(global) = &self.global else { return };
+        let t = &self.theme;
+        p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::from_argb_u32(0x6600_0000));
+        let r = Self::global_rect(w, h);
+        p.shadow(
+            r,
+            16.0,
+            Point::new(0.0, 8.0),
+            32.0,
+            Color::from_argb_u32(0x5500_0000),
+        );
+        p.rounded_rect(r, 16.0, t.surface);
+        p.border(r, 16.0, 1.0, t.border);
+        text.draw(
+            p.framebuffer(),
+            "Search everywhere",
+            r.left() + 24.0,
+            r.top() + 38.0,
+            19.0,
+            t.text,
+        );
+        let root_label = self
+            .index
+            .as_ref()
+            .and_then(|idx| idx.roots().first())
+            .map(|root| root.display().to_string())
+            .unwrap_or_default();
+        let meta = if global.field.text().trim().is_empty() {
+            format!("{}    {}", self.index_status, root_label)
+        } else if self.index.is_none() {
+            self.index_status.clone()
+        } else {
+            format!(
+                "{} result{}    {}",
+                global.total,
+                if global.total == 1 { "" } else { "s" },
+                self.index_status
+            )
+        };
+        let mw = text.width(&meta, 12.5);
+        text.draw(
+            p.framebuffer(),
+            &text.fit(&meta, 12.5, r.width() * 0.55),
+            (r.right() - 24.0 - mw).max(r.left() + 240.0),
+            r.top() + 38.0,
+            12.5,
+            t.text_muted,
+        );
+        self.draw_field(
+            p,
+            text,
+            Rect::new(r.left() + 20.0, r.top() + 54.0, r.width() - 40.0, 42.0),
+            &global.field,
+            true,
+        );
+        text.draw(
+            p.framebuffer(),
+            "Operators: ext:pdf · size:>1mb · dm:today · folder: · !exclude · *.png · /path/",
+            r.left() + 24.0,
+            r.top() + 118.0,
+            12.0,
+            t.text_muted,
+        );
+        let top = Self::global_rows_top(r);
+        if global.results.is_empty() {
+            let msg = if self.index.is_none() {
+                "Index is still building — results will appear here."
+            } else if global.field.text().trim().is_empty() {
+                "Type to search your whole home folder instantly."
+            } else {
+                "No matches in the index."
+            };
+            text.draw(
+                p.framebuffer(),
+                msg,
+                r.left() + 24.0,
+                top + 28.0,
+                14.0,
+                t.text_muted,
+            );
+        }
+        let visible = Self::global_visible_rows(r);
+        let first = self.global_first_row(r);
+        p.push_clip(Rect::new(r.left(), top, r.width(), r.bottom() - 44.0 - top));
+        for (i, entry) in global.results.iter().enumerate().skip(first).take(visible) {
+            let y = top + (i - first) as f32 * 46.0;
+            if i == global.sel {
+                p.rounded_rect(
+                    Rect::new(r.left() + 10.0, y + 2.0, r.width() - 20.0, 42.0),
+                    9.0,
+                    t.surface_selected,
+                );
+            }
+            let icon = if entry.is_dir {
+                Color::rgb(245, 197, 66)
+            } else {
+                t.accent.with_alpha(46)
+            };
+            p.rounded_rect(Rect::new(r.left() + 22.0, y + 10.0, 26.0, 26.0), 7.0, icon);
+            let parent = entry
+                .path
+                .parent()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            text.draw(
+                p.framebuffer(),
+                &text.fit(&entry.name, 14.5, r.width() - 300.0),
+                r.left() + 60.0,
+                y + 21.0,
+                14.5,
+                t.text,
+            );
+            text.draw(
+                p.framebuffer(),
+                &text.fit(&parent, 12.0, r.width() - 300.0),
+                r.left() + 60.0,
+                y + 39.0,
+                12.0,
+                t.text_muted,
+            );
+            let size = format_size(entry.size);
+            let sw = text.width(&size, 13.0);
+            text.draw(
+                p.framebuffer(),
+                &size,
+                r.right() - 150.0 - sw,
+                y + 28.0,
+                13.0,
+                t.text_muted,
+            );
+            text.draw(
+                p.framebuffer(),
+                &unify_core::entry::format_date(entry.modified_unix),
+                r.right() - 126.0,
+                y + 28.0,
+                13.0,
+                t.text_muted,
+            );
+        }
+        p.pop_clip();
+        text.draw(
+            p.framebuffer(),
+            "↑↓ select · Enter open/reveal · Esc close",
+            r.left() + 24.0,
+            r.bottom() - 16.0,
+            12.0,
+            t.text_muted,
+        );
+        if global.total > global.results.len() {
+            let note = format!("showing first {}", global.results.len());
+            let nw = text.width(&note, 12.0);
+            text.draw(
+                p.framebuffer(),
+                &note,
+                r.right() - 24.0 - nw,
+                r.bottom() - 16.0,
+                12.0,
+                t.text_muted,
+            );
+        }
+    }
+
     pub(crate) fn draw_overlays(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
         self.draw_duplicates(p, text, w, h);
         self.draw_treemap(p, text, w, h);
@@ -1903,6 +2298,7 @@ impl App {
         self.draw_batch(p, text, w, h);
         self.draw_nearby(p, text, w, h);
         self.draw_palette(p, text, w, h);
+        self.draw_global_search(p, text, w, h);
         self.draw_incoming(p, text, w, h);
     }
 
@@ -1933,6 +2329,29 @@ impl App {
                 Key::Enter => self.answer_incoming(true),
                 Key::Escape => self.answer_incoming(false),
                 _ => {}
+            }
+            return Some(false);
+        }
+        if self.global.is_some() {
+            match key {
+                Key::Escape => self.global = None,
+                Key::Up => {
+                    if let Some(g) = &mut self.global {
+                        g.sel = g.sel.saturating_sub(1);
+                    }
+                }
+                Key::Down => {
+                    if let Some(g) = &mut self.global {
+                        g.sel = (g.sel + 1).min(g.results.len().saturating_sub(1));
+                    }
+                }
+                Key::Enter => self.open_global_result(),
+                _ => {
+                    if let Some(g) = &mut self.global {
+                        Self::edit_field_key(&mut g.field, key, mods);
+                    }
+                    self.run_global_query();
+                }
             }
             return Some(false);
         }
@@ -2059,6 +2478,13 @@ impl App {
         if self.nearby_net.incoming.is_some() {
             return true;
         }
+        if self.global.is_some() {
+            if let Some(g) = &mut self.global {
+                g.field.insert(s);
+            }
+            self.run_global_query();
+            return true;
+        }
         if let Some(pal) = &mut self.palette {
             pal.field.insert(s);
             pal.sel = 0;
@@ -2087,6 +2513,33 @@ impl App {
                 self.answer_incoming(true);
             } else if reject.contains(Point::new(x, y)) {
                 self.answer_incoming(false);
+            }
+            return true;
+        }
+        if self.global.is_some() {
+            let r = Self::global_rect(w, h);
+            let pt = Point::new(x, y);
+            if !r.contains(pt) {
+                self.global = None;
+                return true;
+            }
+            if let Some(row) = self.global_row_at(x, y, w, h) {
+                let entry = self
+                    .global
+                    .as_ref()
+                    .and_then(|g| g.results.get(row))
+                    .cloned();
+                if let Some(g) = &mut self.global {
+                    g.sel = row;
+                }
+                if let Some(entry) = entry {
+                    let now = Instant::now();
+                    let double = matches!(&self.last_click, Some((p, t)) if *p == entry.path && now.duration_since(*t) < Duration::from_millis(450));
+                    self.last_click = Some((entry.path.clone(), now));
+                    if double {
+                        self.open_global_result();
+                    }
+                }
             }
             return true;
         }

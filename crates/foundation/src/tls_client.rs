@@ -13,21 +13,22 @@
 //! against SANs. It does not check revocation (CRL/OCSP), name
 //! constraints, certificate policies, or SCTs.
 //!
-//! Honest limits: only `TLS_CHACHA20_POLY1305_SHA256` with X25519 (the
-//! ClientHello offers nothing else, so a server that cannot do those
-//! fails the handshake); CertificateVerify schemes are
-//! ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256/384/512, and ed25519
-//! (no P-384); certificate signatures by P-384 issuers or with SHA-1
-//! do not verify; no HelloRetryRequest, PSK resumption/0-RTT, client
-//! authentication, or renegotiation (TLS 1.2 is refused). EOF without
-//! `close_notify` is reported as a clean EOF by `Read` (check
-//! [`TlsStream::received_close_notify`] if truncation matters).
+//! All three TLS 1.3 cipher suites and both X25519 / secp256r1 groups
+//! are offered, and a HelloRetryRequest is answered. Honest limits:
+//! CertificateVerify schemes are ecdsa_secp256r1_sha256,
+//! rsa_pss_rsae_sha256/384/512, and ed25519 (no P-384); certificate
+//! signatures by P-384 issuers or with SHA-1 do not verify; no PSK
+//! resumption/0-RTT, client authentication, or renegotiation
+//! (TLS 1.2 is refused). EOF without `close_notify` is reported as a
+//! clean EOF by `Read` (check [`TlsStream::received_close_notify`]
+//! if truncation matters).
 
 use crate::tls::{
     content_type, encode_handshake, encode_record, finished_verify_data, handshake_type,
     hkdf_expand_label, parse_certificate_message, parse_certificate_verify,
     parse_handshake_messages, verify_certificate_signature, verify_finished, verify_hostname,
-    Certificate, KeySchedule, RecordProtector, RecordUnprotector, TlsClient, TlsError,
+    Certificate, CipherSuite, KeySchedule, RecordProtector, RecordUnprotector, ServerHelloOutcome,
+    TlsClient, TlsClientOptions, TlsError,
 };
 use crate::verify::{parse_spki, verify_ed25519, HashAlg};
 use std::fmt;
@@ -563,7 +564,7 @@ pub fn verify_certificate_verify(
     leaf: &Certificate,
     scheme: u16,
     signature: &[u8],
-    transcript_hash: &[u8; 32],
+    transcript_hash: &[u8],
 ) -> bool {
     let mut content = vec![0x20u8; 64];
     content.extend_from_slice(b"TLS 1.3, server CertificateVerify");
@@ -603,6 +604,8 @@ pub struct TlsConnectConfig {
     pub alpn: Vec<String>,
     pub roots: RootStore,
     pub timeout: Option<Duration>,
+    /// Cipher suites / groups to offer (default: everything).
+    pub options: TlsClientOptions,
 }
 
 impl TlsConnectConfig {
@@ -611,6 +614,7 @@ impl TlsConnectConfig {
             alpn: vec!["http/1.1".to_string()],
             roots,
             timeout: Some(Duration::from_secs(30)),
+            options: TlsClientOptions::default(),
         }
     }
 }
@@ -661,8 +665,10 @@ pub struct TlsStream {
     tcp: TcpStream,
     tx: RecordProtector,
     rx: RecordUnprotector,
-    tx_secret: [u8; 32],
-    rx_secret: [u8; 32],
+    suite: CipherSuite,
+    group: u16,
+    tx_secret: Vec<u8>,
+    rx_secret: Vec<u8>,
     plain: Vec<u8>,
     plain_pos: usize,
     /// Leftover post-handshake message bytes (NST / KeyUpdate).
@@ -727,6 +733,14 @@ impl TlsStream {
     pub fn alpn_protocol(&self) -> Option<&str> {
         self.alpn.as_deref()
     }
+    /// The negotiated cipher suite.
+    pub fn cipher_suite(&self) -> CipherSuite {
+        self.suite
+    }
+    /// The negotiated key-exchange group (e.g. `GROUP_X25519`).
+    pub fn negotiated_group(&self) -> u16 {
+        self.group
+    }
     pub fn server_name(&self) -> &str {
         &self.server_name
     }
@@ -772,17 +786,25 @@ impl TlsStream {
     }
 
     fn rotate_rx(&mut self) {
-        self.rx_secret = hkdf_expand_label(&self.rx_secret, "traffic upd", &[], 32)
-            .try_into()
-            .expect("32-byte secret");
-        self.rx = RecordUnprotector::new(&self.rx_secret);
+        self.rx_secret = hkdf_expand_label(
+            self.suite,
+            &self.rx_secret,
+            "traffic upd",
+            &[],
+            self.suite.hash_len(),
+        );
+        self.rx = RecordUnprotector::new(self.suite, &self.rx_secret);
     }
 
     fn rotate_tx(&mut self) {
-        self.tx_secret = hkdf_expand_label(&self.tx_secret, "traffic upd", &[], 32)
-            .try_into()
-            .expect("32-byte secret");
-        self.tx = RecordProtector::new(&self.tx_secret);
+        self.tx_secret = hkdf_expand_label(
+            self.suite,
+            &self.tx_secret,
+            "traffic upd",
+            &[],
+            self.suite.hash_len(),
+        );
+        self.tx = RecordProtector::new(self.suite, &self.tx_secret);
     }
 
     /// Process complete post-handshake messages in `hs_buf`.
@@ -986,7 +1008,7 @@ fn handshake(
     } else {
         Some(server_name.to_string())
     };
-    let mut client = TlsClient::new(sni, config.alpn.clone())?;
+    let mut client = TlsClient::with_options(sni, config.alpn.clone(), config.options.clone())?;
     tcp.write_all(&client.client_hello_record()?)?;
     tcp.flush()?;
 
@@ -1017,16 +1039,29 @@ fn handshake(
                 if messages.len() > 1 || consumed != hs_buf.len() {
                     return protocol("extra data with ServerHello");
                 }
-                schedule = client.accept_server_hello(&messages[0].raw)?;
                 hs_buf.clear();
-                break;
+                match client.accept_server_hello(&messages[0].raw)? {
+                    ServerHelloOutcome::Established(s) => {
+                        schedule = s;
+                        break;
+                    }
+                    ServerHelloOutcome::Retry { record, .. } => {
+                        // HelloRetryRequest: send ClientHello2 (a
+                        // middlebox-compat CCS may precede the real
+                        // ServerHello; the loop skips it) and keep
+                        // reading.
+                        tcp.write_all(&record)?;
+                        tcp.flush()?;
+                    }
+                }
             }
             other => return protocol(format!("unexpected record type {other} before ServerHello")),
         }
     }
 
-    let mut rx = RecordUnprotector::new(&schedule.server_handshake_traffic_secret);
-    let mut tx = RecordProtector::new(&schedule.client_handshake_traffic_secret);
+    let suite = schedule.suite;
+    let mut rx = RecordUnprotector::new(suite, &schedule.server_handshake_traffic_secret);
+    let mut tx = RecordProtector::new(suite, &schedule.client_handshake_traffic_secret);
 
     // --- Encrypted flight: EE, [CertRequest], Certificate, CV, Finished
     #[derive(PartialEq)]
@@ -1157,7 +1192,7 @@ fn handshake(
                             Ok(v) => v,
                             Err(e) => fail!(50, TlsClientError::Tls(e)),
                         };
-                        let transcript_hash = client.transcript().hash();
+                        let transcript_hash = client.transcript().hash(suite);
                         if !verify_certificate_verify(
                             &peer_certs[0],
                             scheme,
@@ -1176,8 +1211,9 @@ fn handshake(
                         expect = Expect::Finished;
                     }
                     (handshake_type::FINISHED, Expect::Finished) => {
-                        let transcript_hash = client.transcript().hash();
+                        let transcript_hash = client.transcript().hash(suite);
                         if let Err(e) = verify_finished(
+                            suite,
                             &schedule.server_handshake_traffic_secret,
                             &transcript_hash,
                             &message.body,
@@ -1186,7 +1222,7 @@ fn handshake(
                         }
                         client.transcript().update(&message.raw);
                         app_secrets =
-                            Some(schedule.application_secrets(&client.transcript().hash()));
+                            Some(schedule.application_secrets(&client.transcript().hash(suite)));
                         expect = Expect::Done;
                     }
                     (other, _) => {
@@ -1214,8 +1250,9 @@ fn handshake(
     let ccs = encode_record(content_type::CHANGE_CIPHER_SPEC, &[1])?;
     tcp.write_all(&ccs)?;
     let verify_data = finished_verify_data(
+        suite,
         &schedule.client_handshake_traffic_secret,
-        &client.transcript().hash(),
+        &client.transcript().hash(suite),
     );
     let finished = encode_handshake(handshake_type::FINISHED, &verify_data);
     let record = tx.encrypt(content_type::HANDSHAKE, &finished)?;
@@ -1224,8 +1261,10 @@ fn handshake(
 
     Ok(TlsStream {
         tcp,
-        tx: RecordProtector::new(&app.client_application_traffic_secret),
-        rx: RecordUnprotector::new(&app.server_application_traffic_secret),
+        tx: RecordProtector::new(suite, &app.client_application_traffic_secret),
+        rx: RecordUnprotector::new(suite, &app.server_application_traffic_secret),
+        suite,
+        group: client.negotiated_group().unwrap_or(0),
         tx_secret: app.client_application_traffic_secret,
         rx_secret: app.server_application_traffic_secret,
         plain: Vec::new(),
@@ -1369,6 +1408,24 @@ mod tests {
     /// request with `openssl s_server`. Skips when openssl is absent.
     /// `leaf_kind` is "rsa" (RSA-PSS CertificateVerify) or "ec" (ECDSA).
     fn openssl_server_roundtrip(leaf_kind: &str) {
+        openssl_server_roundtrip_opts(
+            leaf_kind,
+            &["-ciphersuites", "TLS_CHACHA20_POLY1305_SHA256"],
+            TlsClientOptions::default(),
+            CipherSuite::ChaCha20Poly1305Sha256,
+            None,
+        );
+    }
+
+    /// As above, with extra `s_server` arguments, client options, and
+    /// the expected negotiated suite / group.
+    fn openssl_server_roundtrip_opts(
+        leaf_kind: &str,
+        server_args: &[&str],
+        options: TlsClientOptions,
+        expected_suite: CipherSuite,
+        expected_group: Option<u16>,
+    ) {
         if std::process::Command::new("openssl")
             .arg("version")
             .stdout(std::process::Stdio::null())
@@ -1378,8 +1435,12 @@ mod tests {
             eprintln!("openssl not available; skipping");
             return;
         }
-        let dir =
-            std::env::temp_dir().join(format!("unify-tls-test-{}-{leaf_kind}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "unify-tls-test-{}-{leaf_kind}-{}-{}",
+            std::process::id(),
+            expected_suite.name(),
+            expected_group.unwrap_or(0)
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let run = |args: &[&str]| {
@@ -1518,14 +1579,9 @@ mod tests {
                 "-cert_chain",
                 "inter.crt",
                 "-tls1_3",
-                "-ciphersuites",
-                "TLS_CHACHA20_POLY1305_SHA256",
-                "-alpn",
-                "http/1.1",
-                "-www",
-                "-naccept",
-                "1",
             ])
+            .args(server_args)
+            .args(["-alpn", "http/1.1", "-www", "-naccept", "1"])
             .current_dir(&dir)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
@@ -1536,6 +1592,7 @@ mod tests {
         let roots = roots_with(&std::fs::read_to_string(dir.join("root.crt")).unwrap());
         let mut config = TlsConnectConfig::new(roots);
         config.timeout = Some(Duration::from_secs(10));
+        config.options = options;
 
         // s_server needs a moment to bind; retry only on connect-refused
         // (a refused connection does not consume the single accept).
@@ -1554,6 +1611,10 @@ mod tests {
         }
         let mut stream = stream.expect("server never accepted");
         assert_eq!(stream.alpn_protocol(), Some("http/1.1"));
+        assert_eq!(stream.cipher_suite(), expected_suite);
+        if let Some(group) = expected_group {
+            assert_eq!(stream.negotiated_group(), group);
+        }
         assert_eq!(stream.chain_subjects().len(), 3);
         stream
             .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
@@ -1578,6 +1639,63 @@ mod tests {
     #[test]
     fn openssl_server_ec_leaf() {
         openssl_server_roundtrip("ec");
+    }
+
+    #[test]
+    fn openssl_server_aes128_gcm_only() {
+        openssl_server_roundtrip_opts(
+            "rsa",
+            &["-ciphersuites", "TLS_AES_128_GCM_SHA256"],
+            TlsClientOptions::default(),
+            CipherSuite::Aes128GcmSha256,
+            None,
+        );
+    }
+
+    #[test]
+    fn openssl_server_aes256_gcm_sha384_only() {
+        openssl_server_roundtrip_opts(
+            "ec",
+            &["-ciphersuites", "TLS_AES_256_GCM_SHA384"],
+            TlsClientOptions::default(),
+            CipherSuite::Aes256GcmSha384,
+            None,
+        );
+    }
+
+    #[test]
+    fn openssl_server_p256_group_only() {
+        // Server only accepts secp256r1; we send that share up front,
+        // so no retry is needed.
+        openssl_server_roundtrip_opts(
+            "ec",
+            &["-groups", "P-256"],
+            TlsClientOptions::default(),
+            CipherSuite::Aes128GcmSha256,
+            Some(crate::tls::GROUP_SECP256R1),
+        );
+    }
+
+    #[test]
+    fn openssl_server_hello_retry_request() {
+        // We offer secp256r1 but send only an X25519 share; the
+        // server accepts only P-256, forcing a HelloRetryRequest.
+        let options = TlsClientOptions {
+            key_share_groups: vec![crate::tls::GROUP_X25519],
+            ..TlsClientOptions::default()
+        };
+        openssl_server_roundtrip_opts(
+            "rsa",
+            &[
+                "-groups",
+                "P-256",
+                "-ciphersuites",
+                "TLS_AES_256_GCM_SHA384",
+            ],
+            options,
+            CipherSuite::Aes256GcmSha384,
+            Some(crate::tls::GROUP_SECP256R1),
+        );
     }
 
     /// Live check against example.com with the system roots. Ignored by

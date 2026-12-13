@@ -3,17 +3,22 @@
 //!
 //! What is here:
 //! - Record layer encode/decode with length limits.
-//! - ClientHello construction: X25519 key share, `supported_versions`,
-//!   `supported_groups`, `signature_algorithms`, SNI, ALPN,
-//!   `psk_key_exchange_modes`. Only `TLS_CHACHA20_POLY1305_SHA256`
-//!   (0x1303) is offered, because that is the AEAD this crate implements.
-//! - ServerHello parsing (including HelloRetryRequest detection).
-//! - The full key schedule: HKDF-Extract / HKDF-Expand-Label /
-//!   Derive-Secret over a SHA-256 transcript hash, early / handshake /
-//!   master secrets, handshake and application traffic secrets,
-//!   traffic key+IV derivation, Finished key and verify_data.
-//! - AEAD record protection (ChaCha20-Poly1305) with per-record
-//!   sequence-number nonces and inner content-type handling.
+//! - ClientHello construction: X25519 and secp256r1 key shares,
+//!   `supported_versions`, `supported_groups`, `signature_algorithms`,
+//!   SNI, ALPN, `psk_key_exchange_modes`, and all three TLS 1.3 cipher
+//!   suites (`TLS_AES_128_GCM_SHA256`, `TLS_AES_256_GCM_SHA384`,
+//!   `TLS_CHACHA20_POLY1305_SHA256`).
+//! - ServerHello parsing and HelloRetryRequest handling: a retry for
+//!   the other supported group is answered with a second ClientHello
+//!   (cookie echoed when present), with the transcript replaced by
+//!   the synthetic `message_hash` message per RFC 8446 §4.4.1.
+//! - The full key schedule, hash-agile over SHA-256 / SHA-384:
+//!   HKDF-Extract / HKDF-Expand-Label / Derive-Secret, early /
+//!   handshake / master secrets, handshake and application traffic
+//!   secrets, traffic key+IV derivation, Finished key and verify_data.
+//! - AEAD record protection (AES-GCM or ChaCha20-Poly1305, per the
+//!   negotiated suite) with per-record sequence-number nonces and
+//!   inner content-type handling.
 //! - Handshake message framing plus Certificate / CertificateVerify /
 //!   Finished body parsers.
 //! - X.509 DER parsing: TBSCertificate fields, issuer/subject names,
@@ -22,15 +27,19 @@
 //!
 //! Chain building, CertificateVerify verification, and the socket
 //! driver live in [`crate::tls_client`]. What is NOT here:
-//! - HelloRetryRequest handling, PSK resumption / 0-RTT, client
-//!   authentication, AES-GCM cipher suites, and groups other than
-//!   X25519 (the ClientHello therefore offers only X25519 and only
-//!   signature schemes the verifier supports).
+//! - PSK resumption / 0-RTT, client authentication, and groups other
+//!   than X25519 / secp256r1 (the ClientHello therefore offers only
+//!   those two groups and only signature schemes the verifier
+//!   supports). A HelloRetryRequest asking for a second retry, a
+//!   group we already sent a share for, or an unoffered group/suite
+//!   is rejected.
 
+use crate::aes::{aes_gcm_decrypt, aes_gcm_encrypt};
 use crate::crypto::{
-    chacha20_poly1305_decrypt, chacha20_poly1305_encrypt, hmac_sha256, sha256, x25519, x25519_base,
-    Sha256,
+    chacha20_poly1305_decrypt, chacha20_poly1305_encrypt, hmac_sha256, hmac_sha384, sha256, sha384,
+    x25519, x25519_base, Sha256, Sha512,
 };
+use crate::p256::{p256_ecdh, p256_private_from_seed, p256_public_key};
 use std::fmt;
 
 // ------------------------------------------------------------------ errors
@@ -72,11 +81,115 @@ pub type Result<T> = std::result::Result<T, TlsError>;
 
 pub const TLS13: u16 = 0x0304;
 pub const LEGACY_VERSION: u16 = 0x0303;
-/// The only cipher suite offered: TLS_CHACHA20_POLY1305_SHA256.
+pub const CIPHER_AES_128_GCM_SHA256: u16 = 0x1301;
+pub const CIPHER_AES_256_GCM_SHA384: u16 = 0x1302;
 pub const CIPHER_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
 pub const GROUP_X25519: u16 = 0x001d;
 pub const GROUP_SECP256R1: u16 = 0x0017;
 pub const GROUP_SECP384R1: u16 = 0x0018;
+
+/// A TLS 1.3 cipher suite: AEAD + the hash the key schedule and
+/// transcript use (RFC 8446 §9.1, Appendix B.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CipherSuite {
+    Aes128GcmSha256,
+    Aes256GcmSha384,
+    ChaCha20Poly1305Sha256,
+}
+
+impl CipherSuite {
+    /// All suites this implementation can negotiate, in the order
+    /// offered by default (AES-128 first: it is the mandatory-to-
+    /// implement suite and the most widely preferred by servers).
+    pub const ALL: [CipherSuite; 3] = [
+        CipherSuite::Aes128GcmSha256,
+        CipherSuite::Aes256GcmSha384,
+        CipherSuite::ChaCha20Poly1305Sha256,
+    ];
+
+    pub fn from_u16(value: u16) -> Option<Self> {
+        match value {
+            CIPHER_AES_128_GCM_SHA256 => Some(Self::Aes128GcmSha256),
+            CIPHER_AES_256_GCM_SHA384 => Some(Self::Aes256GcmSha384),
+            CIPHER_CHACHA20_POLY1305_SHA256 => Some(Self::ChaCha20Poly1305Sha256),
+            _ => None,
+        }
+    }
+
+    pub fn to_u16(self) -> u16 {
+        match self {
+            Self::Aes128GcmSha256 => CIPHER_AES_128_GCM_SHA256,
+            Self::Aes256GcmSha384 => CIPHER_AES_256_GCM_SHA384,
+            Self::ChaCha20Poly1305Sha256 => CIPHER_CHACHA20_POLY1305_SHA256,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Aes128GcmSha256 => "TLS_AES_128_GCM_SHA256",
+            Self::Aes256GcmSha384 => "TLS_AES_256_GCM_SHA384",
+            Self::ChaCha20Poly1305Sha256 => "TLS_CHACHA20_POLY1305_SHA256",
+        }
+    }
+
+    /// Transcript / HKDF hash output length (32 or 48).
+    pub fn hash_len(self) -> usize {
+        match self {
+            Self::Aes256GcmSha384 => 48,
+            _ => 32,
+        }
+    }
+
+    /// AEAD key length (16 or 32).
+    pub fn key_len(self) -> usize {
+        match self {
+            Self::Aes128GcmSha256 => 16,
+            _ => 32,
+        }
+    }
+
+    /// One-shot suite hash.
+    pub fn hash(self, data: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Aes256GcmSha384 => sha384(data).to_vec(),
+            _ => sha256(data).to_vec(),
+        }
+    }
+
+    /// HMAC with the suite hash.
+    pub fn hmac(self, key: &[u8], data: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Aes256GcmSha384 => hmac_sha384(key, data).to_vec(),
+            _ => hmac_sha256(key, data).to_vec(),
+        }
+    }
+
+    fn aead_encrypt(self, key: &[u8], nonce: &[u8; 12], plaintext: &[u8], aad: &[u8]) -> Vec<u8> {
+        match self {
+            Self::ChaCha20Poly1305Sha256 => {
+                let key: &[u8; 32] = key.try_into().expect("32-byte ChaCha key");
+                chacha20_poly1305_encrypt(key, nonce, plaintext, aad)
+            }
+            _ => aes_gcm_encrypt(key, nonce, plaintext, aad).expect("AES-GCM key/nonce lengths"),
+        }
+    }
+
+    fn aead_decrypt(
+        self,
+        key: &[u8],
+        nonce: &[u8; 12],
+        ciphertext: &[u8],
+        aad: &[u8],
+    ) -> Option<Vec<u8>> {
+        match self {
+            Self::ChaCha20Poly1305Sha256 => {
+                let key: &[u8; 32] = key.try_into().ok()?;
+                chacha20_poly1305_decrypt(key, nonce, ciphertext, aad)
+            }
+            _ => aes_gcm_decrypt(key, nonce, ciphertext, aad),
+        }
+    }
+}
 
 pub mod content_type {
     pub const CHANGE_CIPHER_SPEC: u8 = 20;
@@ -247,12 +360,21 @@ pub struct ClientHelloParams {
     /// SNI host name; `None` omits the extension (e.g. IP literal).
     pub server_name: Option<String>,
     pub random: [u8; 32],
-    /// X25519 private key; the public share is derived from it.
-    pub private_key: [u8; 32],
     /// legacy_session_id (0..=32 bytes); empty is fine for TLS 1.3.
     pub session_id: Vec<u8>,
     /// ALPN protocol ids, e.g. `["h2", "http/1.1"]`; empty omits ALPN.
     pub alpn: Vec<String>,
+    /// Cipher suites to offer, in preference order. Must be non-empty.
+    pub cipher_suites: Vec<CipherSuite>,
+    /// supported_groups, in preference order.
+    pub supported_groups: Vec<u16>,
+    /// key_share entries: (group, public key exchange bytes). Groups
+    /// listed in `supported_groups` without a share are exactly what
+    /// a HelloRetryRequest can ask us to add.
+    pub key_shares: Vec<(u16, Vec<u8>)>,
+    /// Cookie from a HelloRetryRequest, echoed in the second
+    /// ClientHello (RFC 8446 §4.2.2); `None` in the first.
+    pub cookie: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -261,7 +383,6 @@ pub struct ClientHello {
     pub handshake: Vec<u8>,
     /// The handshake message inside a plaintext record, ready to send.
     pub record: Vec<u8>,
-    pub public_key: [u8; 32],
 }
 
 fn push_extension(out: &mut Vec<u8>, ext_type: u16, body: &[u8]) {
@@ -274,7 +395,12 @@ pub fn build_client_hello(params: &ClientHelloParams) -> Result<ClientHello> {
     if params.session_id.len() > 32 {
         return Err(TlsError::Malformed("session id longer than 32 bytes"));
     }
-    let public_key = x25519_base(&params.private_key);
+    if params.cipher_suites.is_empty() {
+        return Err(TlsError::Malformed("no cipher suites offered"));
+    }
+    if params.supported_groups.is_empty() {
+        return Err(TlsError::Malformed("no supported groups offered"));
+    }
 
     let mut extensions = Vec::new();
     // server_name (0): ServerNameList with one host_name entry.
@@ -291,13 +417,11 @@ pub fn build_client_hello(params: &ClientHelloParams) -> Result<ClientHello> {
         body.extend_from_slice(&list);
         push_extension(&mut extensions, 0, &body);
     }
-    // supported_groups (10): only X25519, the one group we can do.
-    // Advertising more would invite a HelloRetryRequest we cannot answer.
+    // supported_groups (10)
     {
-        let groups = [GROUP_X25519];
         let mut body = Vec::new();
-        body.extend_from_slice(&((groups.len() * 2) as u16).to_be_bytes());
-        for g in groups {
+        body.extend_from_slice(&((params.supported_groups.len() * 2) as u16).to_be_bytes());
+        for g in &params.supported_groups {
             body.extend_from_slice(&g.to_be_bytes());
         }
         push_extension(&mut extensions, 10, &body);
@@ -340,15 +464,24 @@ pub fn build_client_hello(params: &ClientHelloParams) -> Result<ClientHello> {
     push_extension(&mut extensions, 43, &[2, 0x03, 0x04]);
     // psk_key_exchange_modes (45): psk_dhe_ke.
     push_extension(&mut extensions, 45, &[1, 1]);
-    // key_share (51): one X25519 share.
-    {
-        let mut entry = Vec::new();
-        entry.extend_from_slice(&GROUP_X25519.to_be_bytes());
-        entry.extend_from_slice(&32u16.to_be_bytes());
-        entry.extend_from_slice(&public_key);
+    // cookie (44): only in the second ClientHello after a retry.
+    if let Some(cookie) = &params.cookie {
         let mut body = Vec::new();
-        body.extend_from_slice(&(entry.len() as u16).to_be_bytes());
-        body.extend_from_slice(&entry);
+        body.extend_from_slice(&(cookie.len() as u16).to_be_bytes());
+        body.extend_from_slice(cookie);
+        push_extension(&mut extensions, 44, &body);
+    }
+    // key_share (51)
+    if !params.key_shares.is_empty() {
+        let mut entries = Vec::new();
+        for (group, share) in &params.key_shares {
+            entries.extend_from_slice(&group.to_be_bytes());
+            entries.extend_from_slice(&(share.len() as u16).to_be_bytes());
+            entries.extend_from_slice(share);
+        }
+        let mut body = Vec::new();
+        body.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+        body.extend_from_slice(&entries);
         push_extension(&mut extensions, 51, &body);
     }
 
@@ -357,8 +490,10 @@ pub fn build_client_hello(params: &ClientHelloParams) -> Result<ClientHello> {
     body.extend_from_slice(&params.random);
     body.push(params.session_id.len() as u8);
     body.extend_from_slice(&params.session_id);
-    body.extend_from_slice(&2u16.to_be_bytes()); // cipher_suites length
-    body.extend_from_slice(&CIPHER_CHACHA20_POLY1305_SHA256.to_be_bytes());
+    body.extend_from_slice(&((params.cipher_suites.len() * 2) as u16).to_be_bytes());
+    for suite in &params.cipher_suites {
+        body.extend_from_slice(&suite.to_u16().to_be_bytes());
+    }
     body.push(1); // legacy_compression_methods length
     body.push(0); // null compression
     body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
@@ -366,11 +501,7 @@ pub fn build_client_hello(params: &ClientHelloParams) -> Result<ClientHello> {
 
     let handshake = encode_handshake(handshake_type::CLIENT_HELLO, &body);
     let record = encode_record(content_type::HANDSHAKE, &handshake)?;
-    Ok(ClientHello {
-        handshake,
-        record,
-        public_key,
-    })
+    Ok(ClientHello { handshake, record })
 }
 
 // ------------------------------------------------------------- ServerHello
@@ -385,6 +516,9 @@ pub struct ServerHello {
     /// key_exchange is empty and group is the requested group.
     pub key_share: Option<(u16, Vec<u8>)>,
     pub is_hello_retry_request: bool,
+    /// Cookie extension (44) from a HelloRetryRequest, to echo in the
+    /// second ClientHello.
+    pub cookie: Option<Vec<u8>>,
     pub extensions: Vec<(u16, Vec<u8>)>,
 }
 
@@ -406,6 +540,7 @@ pub fn parse_server_hello(body: &[u8]) -> Result<ServerHello> {
     let mut extensions = Vec::new();
     let mut supported_version = None;
     let mut key_share = None;
+    let mut cookie = None;
     if c.remaining() > 0 {
         let ext_bytes = c.vec_u16()?;
         let mut e = Cursor::new(ext_bytes);
@@ -428,6 +563,10 @@ pub fn parse_server_hello(body: &[u8]) -> Result<ServerHello> {
                         key_share = Some((group, k.vec_u16()?.to_vec()));
                     }
                 }
+                44 => {
+                    let mut k = Cursor::new(&ext_body);
+                    cookie = Some(k.vec_u16()?.to_vec());
+                }
                 _ => {}
             }
             extensions.push((ext_type, ext_body));
@@ -440,19 +579,24 @@ pub fn parse_server_hello(body: &[u8]) -> Result<ServerHello> {
         supported_version,
         key_share,
         is_hello_retry_request,
+        cookie,
         extensions,
     })
 }
 
 // ------------------------------------------------------------ key schedule
+//
+// Hash-agile: every function takes the negotiated CipherSuite, whose
+// hash (SHA-256 or SHA-384) sizes all secrets. Secrets are Vec<u8> of
+// suite.hash_len() bytes.
 
-/// HKDF-Extract (RFC 5869): HMAC with salt as key.
-pub fn hkdf_extract(salt: &[u8], ikm: &[u8]) -> [u8; 32] {
-    hmac_sha256(salt, ikm)
+/// HKDF-Extract (RFC 5869) with the suite hash: HMAC with salt as key.
+pub fn hkdf_extract(suite: CipherSuite, salt: &[u8], ikm: &[u8]) -> Vec<u8> {
+    suite.hmac(salt, ikm)
 }
 
 /// HKDF-Expand (RFC 5869) from an existing PRK.
-pub fn hkdf_expand(prk: &[u8; 32], info: &[u8], len: usize) -> Vec<u8> {
+pub fn hkdf_expand(suite: CipherSuite, prk: &[u8], info: &[u8], len: usize) -> Vec<u8> {
     let mut okm = Vec::with_capacity(len);
     let mut t: Vec<u8> = Vec::new();
     let mut counter = 1u8;
@@ -460,7 +604,7 @@ pub fn hkdf_expand(prk: &[u8; 32], info: &[u8], len: usize) -> Vec<u8> {
         let mut data = t.clone();
         data.extend_from_slice(info);
         data.push(counter);
-        t = hmac_sha256(prk, &data).to_vec();
+        t = suite.hmac(prk, &data);
         okm.extend_from_slice(&t);
         counter += 1;
     }
@@ -469,7 +613,13 @@ pub fn hkdf_expand(prk: &[u8; 32], info: &[u8], len: usize) -> Vec<u8> {
 }
 
 /// HKDF-Expand-Label (RFC 8446 §7.1): label is prefixed with "tls13 ".
-pub fn hkdf_expand_label(secret: &[u8; 32], label: &str, context: &[u8], len: usize) -> Vec<u8> {
+pub fn hkdf_expand_label(
+    suite: CipherSuite,
+    secret: &[u8],
+    label: &str,
+    context: &[u8],
+    len: usize,
+) -> Vec<u8> {
     let full_label = format!("tls13 {label}");
     let mut info = Vec::with_capacity(2 + 1 + full_label.len() + 1 + context.len());
     info.extend_from_slice(&(len as u16).to_be_bytes());
@@ -477,80 +627,91 @@ pub fn hkdf_expand_label(secret: &[u8; 32], label: &str, context: &[u8], len: us
     info.extend_from_slice(full_label.as_bytes());
     info.push(context.len() as u8);
     info.extend_from_slice(context);
-    hkdf_expand(secret, &info, len)
+    hkdf_expand(suite, secret, &info, len)
 }
 
-/// Derive-Secret(secret, label, transcript_hash) with 32-byte output.
-pub fn derive_secret(secret: &[u8; 32], label: &str, transcript_hash: &[u8; 32]) -> [u8; 32] {
-    hkdf_expand_label(secret, label, transcript_hash, 32)
-        .try_into()
-        .expect("32-byte expand")
+/// Derive-Secret(secret, label, transcript_hash), hash-length output.
+pub fn derive_secret(
+    suite: CipherSuite,
+    secret: &[u8],
+    label: &str,
+    transcript_hash: &[u8],
+) -> Vec<u8> {
+    hkdf_expand_label(suite, secret, label, transcript_hash, suite.hash_len())
 }
 
 /// Hash of the empty string, the transcript input for "derived" secrets.
-pub fn empty_hash() -> [u8; 32] {
-    sha256(b"")
+pub fn empty_hash(suite: CipherSuite) -> Vec<u8> {
+    suite.hash(b"")
 }
 
 /// Early secret: Extract(0, PSK or zeros).
-pub fn early_secret(psk: Option<&[u8]>) -> [u8; 32] {
-    let zeros = [0u8; 32];
-    hkdf_extract(&zeros, psk.unwrap_or(&zeros))
+pub fn early_secret(suite: CipherSuite, psk: Option<&[u8]>) -> Vec<u8> {
+    let zeros = vec![0u8; suite.hash_len()];
+    hkdf_extract(suite, &zeros, psk.unwrap_or(&zeros))
 }
 
 /// Handshake secret: Extract(Derive-Secret(early, "derived", ""), shared).
-pub fn handshake_secret(early: &[u8; 32], shared_secret: &[u8]) -> [u8; 32] {
-    let derived = derive_secret(early, "derived", &empty_hash());
-    hkdf_extract(&derived, shared_secret)
+pub fn handshake_secret(suite: CipherSuite, early: &[u8], shared_secret: &[u8]) -> Vec<u8> {
+    let derived = derive_secret(suite, early, "derived", &empty_hash(suite));
+    hkdf_extract(suite, &derived, shared_secret)
 }
 
 /// Master secret: Extract(Derive-Secret(handshake, "derived", ""), 0).
-pub fn master_secret(handshake: &[u8; 32]) -> [u8; 32] {
-    let derived = derive_secret(handshake, "derived", &empty_hash());
-    hkdf_extract(&derived, &[0u8; 32])
+pub fn master_secret(suite: CipherSuite, handshake: &[u8]) -> Vec<u8> {
+    let derived = derive_secret(suite, handshake, "derived", &empty_hash(suite));
+    hkdf_extract(suite, &derived, &vec![0u8; suite.hash_len()])
 }
 
-/// Running SHA-256 transcript hash over framed handshake messages.
+/// Running transcript hash over framed handshake messages. Both
+/// SHA-256 and SHA-384 are maintained in parallel because the suite
+/// (hence the hash) is only known once the ServerHello or
+/// HelloRetryRequest arrives, after ClientHello1 has been hashed.
 #[derive(Clone, Default)]
 pub struct Transcript {
-    hasher: Sha256,
+    sha256: Sha256,
+    sha384: Sha512,
 }
 
 impl Transcript {
     pub fn new() -> Self {
         Self {
-            hasher: Sha256::new(),
+            sha256: Sha256::new(),
+            sha384: Sha512::new_sha384(),
         }
     }
     pub fn update(&mut self, handshake_message: &[u8]) {
-        self.hasher.update(handshake_message);
+        self.sha256.update(handshake_message);
+        self.sha384.update(handshake_message);
     }
-    pub fn hash(&self) -> [u8; 32] {
-        self.hasher.clone().finalize()
+    pub fn hash(&self, suite: CipherSuite) -> Vec<u8> {
+        match suite {
+            CipherSuite::Aes256GcmSha384 => self.sha384.clone().finalize_sha384().to_vec(),
+            _ => self.sha256.clone().finalize().to_vec(),
+        }
     }
     /// Synthetic message_hash message replacing ClientHello1 after a
     /// HelloRetryRequest (RFC 8446 §4.4.1).
-    pub fn message_hash_message(&self) -> Vec<u8> {
-        encode_handshake(handshake_type::MESSAGE_HASH, &self.hash())
+    pub fn message_hash_message(&self, suite: CipherSuite) -> Vec<u8> {
+        encode_handshake(handshake_type::MESSAGE_HASH, &self.hash(suite))
     }
 }
 
 /// Traffic key + IV for one direction, derived from a traffic secret.
 #[derive(Clone)]
 pub struct TrafficKeys {
-    pub key: [u8; 32],
+    pub suite: CipherSuite,
+    pub key: Vec<u8>,
     pub iv: [u8; 12],
 }
 
 impl TrafficKeys {
-    pub fn from_secret(secret: &[u8; 32]) -> Self {
-        let key = hkdf_expand_label(secret, "key", &[], 32)
-            .try_into()
-            .expect("32-byte key");
-        let iv = hkdf_expand_label(secret, "iv", &[], 12)
+    pub fn from_secret(suite: CipherSuite, secret: &[u8]) -> Self {
+        let key = hkdf_expand_label(suite, secret, "key", &[], suite.key_len());
+        let iv = hkdf_expand_label(suite, secret, "iv", &[], 12)
             .try_into()
             .expect("12-byte iv");
-        Self { key, iv }
+        Self { suite, key, iv }
     }
 
     fn nonce(&self, sequence: u64) -> [u8; 12] {
@@ -564,29 +725,32 @@ impl TrafficKeys {
 }
 
 /// Finished key for a traffic secret.
-pub fn finished_key(traffic_secret: &[u8; 32]) -> [u8; 32] {
-    hkdf_expand_label(traffic_secret, "finished", &[], 32)
-        .try_into()
-        .expect("32-byte finished key")
+pub fn finished_key(suite: CipherSuite, traffic_secret: &[u8]) -> Vec<u8> {
+    hkdf_expand_label(suite, traffic_secret, "finished", &[], suite.hash_len())
 }
 
 /// Finished verify_data = HMAC(finished_key, transcript_hash).
-pub fn finished_verify_data(traffic_secret: &[u8; 32], transcript_hash: &[u8; 32]) -> [u8; 32] {
-    hmac_sha256(&finished_key(traffic_secret), transcript_hash)
+pub fn finished_verify_data(
+    suite: CipherSuite,
+    traffic_secret: &[u8],
+    transcript_hash: &[u8],
+) -> Vec<u8> {
+    suite.hmac(&finished_key(suite, traffic_secret), transcript_hash)
 }
 
 /// Constant-time check of a peer's Finished verify_data.
 pub fn verify_finished(
-    traffic_secret: &[u8; 32],
-    transcript_hash: &[u8; 32],
+    suite: CipherSuite,
+    traffic_secret: &[u8],
+    transcript_hash: &[u8],
     verify_data: &[u8],
 ) -> Result<()> {
-    let expected = finished_verify_data(traffic_secret, transcript_hash);
+    let expected = finished_verify_data(suite, traffic_secret, transcript_hash);
     if verify_data.len() != expected.len() {
         return Err(TlsError::BadFinished);
     }
     let mut diff = 0u8;
-    for i in 0..32 {
+    for i in 0..expected.len() {
         diff |= expected[i] ^ verify_data[i];
     }
     if diff != 0 {
@@ -597,59 +761,71 @@ pub fn verify_finished(
 
 /// The secrets of one handshake, derived in stages as the transcript
 /// grows. Application secrets need the transcript through the server
-/// Finished, so they are derived by a separate call.
+/// Finished, so they are derived by a separate call. All secrets are
+/// `suite.hash_len()` bytes.
 #[derive(Clone)]
 pub struct KeySchedule {
-    pub early_secret: [u8; 32],
-    pub handshake_secret: [u8; 32],
-    pub client_handshake_traffic_secret: [u8; 32],
-    pub server_handshake_traffic_secret: [u8; 32],
-    pub master_secret: [u8; 32],
+    pub suite: CipherSuite,
+    pub early_secret: Vec<u8>,
+    pub handshake_secret: Vec<u8>,
+    pub client_handshake_traffic_secret: Vec<u8>,
+    pub server_handshake_traffic_secret: Vec<u8>,
+    pub master_secret: Vec<u8>,
 }
 
 #[derive(Clone)]
 pub struct ApplicationSecrets {
-    pub client_application_traffic_secret: [u8; 32],
-    pub server_application_traffic_secret: [u8; 32],
-    pub exporter_master_secret: [u8; 32],
+    pub client_application_traffic_secret: Vec<u8>,
+    pub server_application_traffic_secret: Vec<u8>,
+    pub exporter_master_secret: Vec<u8>,
 }
 
 impl KeySchedule {
     /// From the (EC)DHE shared secret and Hash(ClientHello..ServerHello).
-    pub fn from_shared_secret(shared_secret: &[u8], transcript_hash_ch_sh: &[u8; 32]) -> Self {
-        let early = early_secret(None);
-        let handshake = handshake_secret(&early, shared_secret);
+    pub fn from_shared_secret(
+        suite: CipherSuite,
+        shared_secret: &[u8],
+        transcript_hash_ch_sh: &[u8],
+    ) -> Self {
+        let early = early_secret(suite, None);
+        let handshake = handshake_secret(suite, &early, shared_secret);
         Self {
-            early_secret: early,
+            suite,
             client_handshake_traffic_secret: derive_secret(
+                suite,
                 &handshake,
                 "c hs traffic",
                 transcript_hash_ch_sh,
             ),
             server_handshake_traffic_secret: derive_secret(
+                suite,
                 &handshake,
                 "s hs traffic",
                 transcript_hash_ch_sh,
             ),
-            master_secret: master_secret(&handshake),
+            master_secret: master_secret(suite, &handshake),
             handshake_secret: handshake,
+            early_secret: early,
         }
     }
 
     /// Application secrets from Hash(ClientHello..server Finished).
-    pub fn application_secrets(&self, transcript_hash_ch_sf: &[u8; 32]) -> ApplicationSecrets {
+    pub fn application_secrets(&self, transcript_hash_ch_sf: &[u8]) -> ApplicationSecrets {
         ApplicationSecrets {
             client_application_traffic_secret: derive_secret(
+                self.suite,
                 &self.master_secret,
                 "c ap traffic",
                 transcript_hash_ch_sf,
             ),
             server_application_traffic_secret: derive_secret(
+                self.suite,
                 &self.master_secret,
                 "s ap traffic",
                 transcript_hash_ch_sf,
             ),
             exporter_master_secret: derive_secret(
+                self.suite,
                 &self.master_secret,
                 "exp master",
                 transcript_hash_ch_sf,
@@ -658,8 +834,13 @@ impl KeySchedule {
     }
 
     /// Resumption master secret from Hash(ClientHello..client Finished).
-    pub fn resumption_master_secret(&self, transcript_hash_ch_cf: &[u8; 32]) -> [u8; 32] {
-        derive_secret(&self.master_secret, "res master", transcript_hash_ch_cf)
+    pub fn resumption_master_secret(&self, transcript_hash_ch_cf: &[u8]) -> Vec<u8> {
+        derive_secret(
+            self.suite,
+            &self.master_secret,
+            "res master",
+            transcript_hash_ch_cf,
+        )
     }
 }
 
@@ -673,14 +854,17 @@ pub struct RecordProtector {
 }
 
 impl RecordProtector {
-    pub fn new(traffic_secret: &[u8; 32]) -> Self {
+    pub fn new(suite: CipherSuite, traffic_secret: &[u8]) -> Self {
         Self {
-            keys: TrafficKeys::from_secret(traffic_secret),
+            keys: TrafficKeys::from_secret(suite, traffic_secret),
             sequence: 0,
         }
     }
     pub fn from_keys(keys: TrafficKeys) -> Self {
         Self { keys, sequence: 0 }
+    }
+    pub fn suite(&self) -> CipherSuite {
+        self.keys.suite
     }
     pub fn sequence(&self) -> u64 {
         self.sequence
@@ -710,7 +894,7 @@ impl RecordProtector {
         header.push(content_type::APPLICATION_DATA);
         header.extend_from_slice(&LEGACY_VERSION.to_be_bytes());
         header.extend_from_slice(&(ciphertext_len as u16).to_be_bytes());
-        let sealed = chacha20_poly1305_encrypt(
+        let sealed = self.keys.suite.aead_encrypt(
             &self.keys.key,
             &self.keys.nonce(self.sequence),
             &inner,
@@ -730,14 +914,17 @@ pub struct RecordUnprotector {
 }
 
 impl RecordUnprotector {
-    pub fn new(traffic_secret: &[u8; 32]) -> Self {
+    pub fn new(suite: CipherSuite, traffic_secret: &[u8]) -> Self {
         Self {
-            keys: TrafficKeys::from_secret(traffic_secret),
+            keys: TrafficKeys::from_secret(suite, traffic_secret),
             sequence: 0,
         }
     }
     pub fn from_keys(keys: TrafficKeys) -> Self {
         Self { keys, sequence: 0 }
+    }
+    pub fn suite(&self) -> CipherSuite {
+        self.keys.suite
     }
     pub fn sequence(&self) -> u64 {
         self.sequence
@@ -757,13 +944,16 @@ impl RecordUnprotector {
         if record.content_type != content_type::APPLICATION_DATA {
             return Err(TlsError::Malformed("encrypted record outer type"));
         }
-        let inner = chacha20_poly1305_decrypt(
-            &self.keys.key,
-            &self.keys.nonce(self.sequence),
-            &record.fragment,
-            header,
-        )
-        .ok_or(TlsError::BadRecordMac)?;
+        let inner = self
+            .keys
+            .suite
+            .aead_decrypt(
+                &self.keys.key,
+                &self.keys.nonce(self.sequence),
+                &record.fragment,
+                header,
+            )
+            .ok_or(TlsError::BadRecordMac)?;
         self.sequence += 1;
         // Strip zero padding; last non-zero byte is the content type.
         let mut end = inner.len();
@@ -857,57 +1047,166 @@ pub fn fill_random(buf: &mut [u8]) -> Result<()> {
     }
 }
 
-/// Minimal client handshake state: builds the ClientHello, then turns a
-/// ServerHello into the key schedule and record protectors. The caller
-/// owns the socket and the encrypted-flight processing.
+/// What the ClientHello offers. Defaults: all three cipher suites,
+/// supported_groups [x25519, secp256r1], key shares for both groups
+/// (so a HelloRetryRequest is only needed if a server insists on a
+/// group order it prefers to select itself, or for cookie-based
+/// stateless retry). Restricting `key_share_groups` to a subset of
+/// `supported_groups` is how a retry is provoked in tests.
+#[derive(Debug, Clone)]
+pub struct TlsClientOptions {
+    pub cipher_suites: Vec<CipherSuite>,
+    pub supported_groups: Vec<u16>,
+    pub key_share_groups: Vec<u16>,
+}
+
+impl Default for TlsClientOptions {
+    fn default() -> Self {
+        Self {
+            cipher_suites: CipherSuite::ALL.to_vec(),
+            supported_groups: vec![GROUP_X25519, GROUP_SECP256R1],
+            key_share_groups: vec![GROUP_X25519, GROUP_SECP256R1],
+        }
+    }
+}
+
+/// Outcome of feeding a ServerHello to [`TlsClient::accept_server_hello`].
+pub enum ServerHelloOutcome {
+    /// Negotiation complete; here is the key schedule.
+    Established(KeySchedule),
+    /// HelloRetryRequest: send this second ClientHello record, then
+    /// feed the next ServerHello to `accept_server_hello` again.
+    Retry { group: u16, record: Vec<u8> },
+}
+
+/// Minimal client handshake state: builds the ClientHello, answers a
+/// HelloRetryRequest with a second ClientHello, then turns the final
+/// ServerHello into the key schedule. The caller owns the socket and
+/// the encrypted-flight processing.
 pub struct TlsClient {
     server_name: Option<String>,
-    private_key: [u8; 32],
-    random: [u8; 32],
     alpn: Vec<String>,
+    options: TlsClientOptions,
+    x25519_private: [u8; 32],
+    p256_private: [u8; 32],
+    random: [u8; 32],
     transcript: Transcript,
-    client_hello_sent: bool,
+    /// Framed ClientHello1, kept so its hash can seed the synthetic
+    /// message_hash transcript after a HelloRetryRequest.
+    first_client_hello: Option<Vec<u8>>,
+    /// Groups for which a share was sent in the latest ClientHello.
+    sent_share_groups: Vec<u16>,
+    /// Set once a HelloRetryRequest has been answered: the suite and
+    /// group the final ServerHello must select (RFC 8446 §4.1.4).
+    retry: Option<(CipherSuite, u16)>,
+    negotiated_group: Option<u16>,
 }
 
 impl TlsClient {
     pub fn new(server_name: Option<String>, alpn: Vec<String>) -> Result<Self> {
-        let mut private_key = [0u8; 32];
-        let mut random = [0u8; 32];
-        fill_random(&mut private_key)?;
-        fill_random(&mut random)?;
-        Ok(Self::with_keys(server_name, alpn, private_key, random))
+        Self::with_options(server_name, alpn, TlsClientOptions::default())
     }
 
+    pub fn with_options(
+        server_name: Option<String>,
+        alpn: Vec<String>,
+        options: TlsClientOptions,
+    ) -> Result<Self> {
+        let mut x25519_private = [0u8; 32];
+        let mut p256_seed = [0u8; 32];
+        let mut random = [0u8; 32];
+        fill_random(&mut x25519_private)?;
+        fill_random(&mut p256_seed)?;
+        fill_random(&mut random)?;
+        Ok(Self::with_keys_and_options(
+            server_name,
+            alpn,
+            options,
+            x25519_private,
+            p256_private_from_seed(&p256_seed),
+            random,
+        ))
+    }
+
+    /// Deterministic constructor for tests. `p256_private` must be a
+    /// valid scalar; use [`crate::p256::p256_private_from_seed`] to
+    /// derive one from arbitrary bytes.
     pub fn with_keys(
         server_name: Option<String>,
         alpn: Vec<String>,
-        private_key: [u8; 32],
+        x25519_private: [u8; 32],
+        p256_private: [u8; 32],
+        random: [u8; 32],
+    ) -> Self {
+        Self::with_keys_and_options(
+            server_name,
+            alpn,
+            TlsClientOptions::default(),
+            x25519_private,
+            p256_private,
+            random,
+        )
+    }
+
+    pub fn with_keys_and_options(
+        server_name: Option<String>,
+        alpn: Vec<String>,
+        options: TlsClientOptions,
+        x25519_private: [u8; 32],
+        p256_private: [u8; 32],
         random: [u8; 32],
     ) -> Self {
         Self {
             server_name,
-            private_key,
-            random,
             alpn,
+            options,
+            x25519_private,
+            p256_private,
+            random,
             transcript: Transcript::new(),
-            client_hello_sent: false,
+            first_client_hello: None,
+            sent_share_groups: Vec::new(),
+            retry: None,
+            negotiated_group: None,
         }
     }
 
-    /// Build the ClientHello record and add it to the transcript.
-    pub fn client_hello_record(&mut self) -> Result<Vec<u8>> {
-        if self.client_hello_sent {
-            return Err(TlsError::Malformed("ClientHello already sent"));
+    fn key_share(&self, group: u16) -> Result<Vec<u8>> {
+        match group {
+            GROUP_X25519 => Ok(x25519_base(&self.x25519_private).to_vec()),
+            GROUP_SECP256R1 => p256_public_key(&self.p256_private)
+                .map(|k| k.to_vec())
+                .ok_or(TlsError::Malformed("invalid secp256r1 private key")),
+            _ => Err(TlsError::Unsupported("key share group")),
         }
-        let hello = build_client_hello(&ClientHelloParams {
+    }
+
+    fn build_hello(&self, share_groups: &[u16], cookie: Option<Vec<u8>>) -> Result<ClientHello> {
+        let mut key_shares = Vec::new();
+        for &group in share_groups {
+            key_shares.push((group, self.key_share(group)?));
+        }
+        build_client_hello(&ClientHelloParams {
             server_name: self.server_name.clone(),
             random: self.random,
-            private_key: self.private_key,
             session_id: Vec::new(),
             alpn: self.alpn.clone(),
-        })?;
+            cipher_suites: self.options.cipher_suites.clone(),
+            supported_groups: self.options.supported_groups.clone(),
+            key_shares,
+            cookie,
+        })
+    }
+
+    /// Build the first ClientHello record and add it to the transcript.
+    pub fn client_hello_record(&mut self) -> Result<Vec<u8>> {
+        if self.first_client_hello.is_some() {
+            return Err(TlsError::Malformed("ClientHello already sent"));
+        }
+        let hello = self.build_hello(&self.options.key_share_groups.clone(), None)?;
         self.transcript.update(&hello.handshake);
-        self.client_hello_sent = true;
+        self.sent_share_groups = self.options.key_share_groups.clone();
+        self.first_client_hello = Some(hello.handshake);
         Ok(hello.record)
     }
 
@@ -915,11 +1214,20 @@ impl TlsClient {
         &mut self.transcript
     }
 
-    /// Process the framed ServerHello handshake message: validates the
-    /// negotiation, computes the X25519 shared secret (rejecting the
-    /// all-zero small-order result), updates the transcript, and
-    /// returns the key schedule.
-    pub fn accept_server_hello(&mut self, handshake: &[u8]) -> Result<KeySchedule> {
+    /// The group selected by the final ServerHello, once established.
+    pub fn negotiated_group(&self) -> Option<u16> {
+        self.negotiated_group
+    }
+
+    /// Process one framed ServerHello handshake message. Either the
+    /// negotiation completes ([`ServerHelloOutcome::Established`]) or
+    /// it is a HelloRetryRequest and the caller must send the returned
+    /// second ClientHello and call this again with the next
+    /// ServerHello. Validates that the server only selects what was
+    /// offered, that a retry asks for an offered group we sent no
+    /// share for, and that the post-retry ServerHello keeps the
+    /// retry's suite and group.
+    pub fn accept_server_hello(&mut self, handshake: &[u8]) -> Result<ServerHelloOutcome> {
         let (messages, consumed) = parse_handshake_messages(handshake);
         if messages.len() != 1 || consumed != handshake.len() {
             return Err(TlsError::Malformed("expected one ServerHello message"));
@@ -929,33 +1237,107 @@ impl TlsClient {
             return Err(TlsError::Malformed("expected ServerHello"));
         }
         let hello = parse_server_hello(&message.body)?;
-        if hello.is_hello_retry_request {
-            return Err(TlsError::Unsupported("HelloRetryRequest"));
-        }
         if hello.supported_version != Some(TLS13) {
             return Err(TlsError::Unsupported("server did not select TLS 1.3"));
         }
-        if hello.cipher_suite != CIPHER_CHACHA20_POLY1305_SHA256 {
-            return Err(TlsError::Unsupported("cipher suite not offered"));
+        let suite = CipherSuite::from_u16(hello.cipher_suite)
+            .filter(|s| self.options.cipher_suites.contains(s))
+            .ok_or(TlsError::Unsupported("cipher suite not offered"))?;
+
+        if hello.is_hello_retry_request {
+            return self.answer_hello_retry_request(suite, &hello, &message.raw);
         }
+
+        if let Some((retry_suite, retry_group)) = self.retry {
+            if suite != retry_suite {
+                return Err(TlsError::Malformed(
+                    "cipher suite changed after HelloRetryRequest",
+                ));
+            }
+            let group = hello.key_share.as_ref().map(|(g, _)| *g);
+            if group != Some(retry_group) {
+                return Err(TlsError::Malformed(
+                    "key share group changed after HelloRetryRequest",
+                ));
+            }
+        }
+
         let (group, peer_public) = hello
             .key_share
             .ok_or(TlsError::Malformed("missing key_share"))?;
-        if group != GROUP_X25519 || peer_public.len() != 32 {
-            return Err(TlsError::Unsupported("key share group"));
+        if !self.sent_share_groups.contains(&group) {
+            return Err(TlsError::Unsupported(
+                "server selected a group we sent no share for",
+            ));
         }
-        let peer: [u8; 32] = peer_public
-            .try_into()
-            .map_err(|_| TlsError::Malformed("key share length"))?;
-        let shared = x25519(&self.private_key, &peer);
-        if shared == [0u8; 32] {
-            return Err(TlsError::Malformed("small-order peer key share"));
-        }
+        let shared = match group {
+            GROUP_X25519 => {
+                let peer: [u8; 32] = peer_public
+                    .try_into()
+                    .map_err(|_| TlsError::Malformed("key share length"))?;
+                let shared = x25519(&self.x25519_private, &peer);
+                if shared == [0u8; 32] {
+                    return Err(TlsError::Malformed("small-order peer key share"));
+                }
+                shared.to_vec()
+            }
+            GROUP_SECP256R1 => p256_ecdh(&self.p256_private, &peer_public)
+                .ok_or(TlsError::Malformed("invalid secp256r1 key share"))?
+                .to_vec(),
+            _ => return Err(TlsError::Unsupported("key share group")),
+        };
+        self.negotiated_group = Some(group);
         self.transcript.update(&message.raw);
-        Ok(KeySchedule::from_shared_secret(
-            &shared,
-            &self.transcript.hash(),
+        let transcript_hash = self.transcript.hash(suite);
+        Ok(ServerHelloOutcome::Established(
+            KeySchedule::from_shared_secret(suite, &shared, &transcript_hash),
         ))
+    }
+
+    fn answer_hello_retry_request(
+        &mut self,
+        suite: CipherSuite,
+        hello: &ServerHello,
+        raw: &[u8],
+    ) -> Result<ServerHelloOutcome> {
+        if self.retry.is_some() {
+            return Err(TlsError::Malformed("second HelloRetryRequest"));
+        }
+        let first_hello = self
+            .first_client_hello
+            .clone()
+            .ok_or(TlsError::Malformed("HelloRetryRequest before ClientHello"))?;
+        let (group, _) = hello
+            .key_share
+            .clone()
+            .ok_or(TlsError::Malformed("HelloRetryRequest without key_share"))?;
+        if !self.options.supported_groups.contains(&group) {
+            return Err(TlsError::Unsupported("HelloRetryRequest group not offered"));
+        }
+        if self.sent_share_groups.contains(&group) {
+            // RFC 8446 §4.1.4: the server must not ask for a group
+            // whose share was already in ClientHello1.
+            return Err(TlsError::Malformed(
+                "HelloRetryRequest for group already sent",
+            ));
+        }
+        // Transcript becomes message_hash(ClientHello1) || HRR || CH2.
+        let mut transcript = Transcript::new();
+        transcript.update(&first_hello);
+        let message_hash = transcript.message_hash_message(suite);
+        let mut transcript = Transcript::new();
+        transcript.update(&message_hash);
+        transcript.update(raw);
+        self.transcript = transcript;
+
+        let hello2 = self.build_hello(&[group], hello.cookie.clone())?;
+        self.transcript.update(&hello2.handshake);
+        self.sent_share_groups = vec![group];
+        self.retry = Some((suite, group));
+        Ok(ServerHelloOutcome::Retry {
+            group,
+            record: hello2.record,
+        })
     }
 }
 
@@ -1591,63 +1973,66 @@ mod tests {
             arr32("8bd4054fb55b9d63fdfbacf9f04b9f0d35e6d63f537563efd46272900f89492d")
         );
 
-        let early = early_secret(None);
+        let suite = CipherSuite::Aes128GcmSha256; // the trace's suite
+        let early = early_secret(suite, None);
         assert_eq!(
             early,
-            arr32("33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a")
+            arr32("33ad0a1c607ec03b09e6cd9893680ce210adf300aa1f2660e1b22e10f170f92a").to_vec()
         );
         assert_eq!(
-            derive_secret(&early, "derived", &empty_hash()),
+            derive_secret(suite, &early, "derived", &empty_hash(suite)),
             arr32("6f2615a108c702c5678f54fc9dbab69716c076189c48250cebeac3576c3611ba")
         );
-        let handshake = handshake_secret(&early, &shared);
+        let handshake = handshake_secret(suite, &early, &shared);
         assert_eq!(
             handshake,
-            arr32("1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac")
+            arr32("1dc826e93606aa6fdc0aadc12f741b01046aa6b99f691ed221a9f0ca043fbeac").to_vec()
         );
 
         let mut transcript = Transcript::new();
         transcript.update(&unhex(RFC8448_CLIENT_HELLO));
         transcript.update(&unhex(RFC8448_SERVER_HELLO));
-        let th = transcript.hash();
+        let th = transcript.hash(suite);
         assert_eq!(
             th,
-            arr32("860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8")
+            arr32("860c06edc07858ee8e78f0e7428c58edd6b43f2ca3e6e95f02ed063cf0e1cad8").to_vec()
         );
 
-        let schedule = KeySchedule::from_shared_secret(&shared, &th);
+        let schedule = KeySchedule::from_shared_secret(suite, &shared, &th);
         assert_eq!(schedule.handshake_secret, handshake);
         assert_eq!(
             schedule.client_handshake_traffic_secret,
-            arr32("b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21")
+            arr32("b3eddb126e067f35a780b3abf45e2d8f3b1a950738f52e9600746a0e27a55a21").to_vec()
         );
         assert_eq!(
             schedule.server_handshake_traffic_secret,
-            arr32("b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38")
+            arr32("b67b7d690cc16c4e75e54213cb2d37b4e9c912bcded9105d42befd59d391ad38").to_vec()
         );
         assert_eq!(
-            derive_secret(&handshake, "derived", &empty_hash()),
+            derive_secret(suite, &handshake, "derived", &empty_hash(suite)),
             arr32("43de77e0c77713859a944db9db2590b53190a65b3ee2e4f12dd7a0bb7ce254b4")
         );
         assert_eq!(
             schedule.master_secret,
-            arr32("18df06843d13a08bf2a449844c5f8a478001bc4d4c627984d5a41da8d0402919")
+            arr32("18df06843d13a08bf2a449844c5f8a478001bc4d4c627984d5a41da8d0402919").to_vec()
         );
 
-        // IV derivation matches the trace (key is 32 bytes for ChaCha20
-        // where the trace's AES-128 key is 16, so only IV is compared).
-        let server_keys = TrafficKeys::from_secret(&schedule.server_handshake_traffic_secret);
+        // Key/IV derivation matches the trace (AES-128: 16-byte key).
+        let server_keys =
+            TrafficKeys::from_secret(suite, &schedule.server_handshake_traffic_secret);
+        assert_eq!(server_keys.key.len(), 16);
         assert_eq!(server_keys.iv, unhex("5d313eb2671276ee13000b30").as_slice());
-        let client_keys = TrafficKeys::from_secret(&schedule.client_handshake_traffic_secret);
+        let client_keys =
+            TrafficKeys::from_secret(suite, &schedule.client_handshake_traffic_secret);
         assert_eq!(client_keys.iv, unhex("5bd3c71b836e0b76bb73265f").as_slice());
 
         assert_eq!(
-            finished_key(&schedule.server_handshake_traffic_secret),
-            arr32("008d3b66f816ea559f96b537e885c31fc068bf492c652f01f288a1d8cdc19fc8")
+            finished_key(suite, &schedule.server_handshake_traffic_secret),
+            arr32("008d3b66f816ea559f96b537e885c31fc068bf492c652f01f288a1d8cdc19fc8").to_vec()
         );
         assert_eq!(
-            finished_key(&schedule.client_handshake_traffic_secret),
-            arr32("b80ad01015fb2f0bd65ff7d4da5d6bf83f84821d1f87fdc7d3c75b5a7b42d9c4")
+            finished_key(suite, &schedule.client_handshake_traffic_secret),
+            arr32("b80ad01015fb2f0bd65ff7d4da5d6bf83f84821d1f87fdc7d3c75b5a7b42d9c4").to_vec()
         );
 
         // Application secrets + client Finished from the trace's
@@ -1656,31 +2041,38 @@ mod tests {
         let app = schedule.application_secrets(&th_sf);
         assert_eq!(
             app.client_application_traffic_secret,
-            arr32("9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5")
+            arr32("9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5").to_vec()
         );
         assert_eq!(
             app.server_application_traffic_secret,
-            arr32("a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643")
+            arr32("a11af9f05531f856ad47116b45a950328204b4f44bfb6b3a4b4f1f3fcb631643").to_vec()
         );
         assert_eq!(
             app.exporter_master_secret,
-            arr32("fe22f881176eda18eb8f44529e6792c50c9a3f89452f68d8ae311b4309d3cf50")
+            arr32("fe22f881176eda18eb8f44529e6792c50c9a3f89452f68d8ae311b4309d3cf50").to_vec()
         );
-        let verify_data = finished_verify_data(&schedule.client_handshake_traffic_secret, &th_sf);
+        let verify_data =
+            finished_verify_data(suite, &schedule.client_handshake_traffic_secret, &th_sf);
         assert_eq!(
             verify_data,
-            arr32("a8ec436d677634ae525ac1fcebe11a039ec17694fac6e98527b642f2edd5ce61")
+            arr32("a8ec436d677634ae525ac1fcebe11a039ec17694fac6e98527b642f2edd5ce61").to_vec()
         );
         assert!(verify_finished(
+            suite,
             &schedule.client_handshake_traffic_secret,
             &th_sf,
             &verify_data
         )
         .is_ok());
-        let mut bad = verify_data;
+        let mut bad = verify_data.clone();
         bad[0] ^= 1;
         assert_eq!(
-            verify_finished(&schedule.client_handshake_traffic_secret, &th_sf, &bad),
+            verify_finished(
+                suite,
+                &schedule.client_handshake_traffic_secret,
+                &th_sf,
+                &bad
+            ),
             Err(TlsError::BadFinished)
         );
 
@@ -1689,22 +2081,30 @@ mod tests {
         let rms = schedule.resumption_master_secret(&th_cf);
         assert_eq!(
             rms,
-            arr32("7df235f2031d2a051287d02b0241b0bfdaf86cc856231f2d5aba46c434ec196c")
+            arr32("7df235f2031d2a051287d02b0241b0bfdaf86cc856231f2d5aba46c434ec196c").to_vec()
         );
         assert_eq!(
-            hkdf_expand_label(&rms, "resumption", &[0, 0], 32),
+            hkdf_expand_label(suite, &rms, "resumption", &[0, 0], 32),
             unhex("4ecd0eb6ec3b4d87f5d6028f922ca4c5851a277fd41311c9e62d2c9492e1c4f3")
         );
     }
 
     #[test]
     fn client_hello_structure() {
+        let x25519_public = x25519_base(&[9u8; 32]);
+        let p256_public = p256_public_key(&p256_private_from_seed(&[10u8; 32])).unwrap();
         let hello = build_client_hello(&ClientHelloParams {
             server_name: Some("example.com".into()),
             random: [7u8; 32],
-            private_key: [9u8; 32],
             session_id: Vec::new(),
             alpn: vec!["h2".into(), "http/1.1".into()],
+            cipher_suites: CipherSuite::ALL.to_vec(),
+            supported_groups: vec![GROUP_X25519, GROUP_SECP256R1],
+            key_shares: vec![
+                (GROUP_X25519, x25519_public.to_vec()),
+                (GROUP_SECP256R1, p256_public.to_vec()),
+            ],
+            cookie: None,
         })
         .unwrap();
         assert_eq!(hello.handshake[0], handshake_type::CLIENT_HELLO);
@@ -1712,22 +2112,26 @@ mod tests {
         assert_eq!(consumed, hello.record.len());
         assert_eq!(record.content_type, content_type::HANDSHAKE);
         assert_eq!(record.fragment, hello.handshake);
-        // SNI, ALPN and the public key appear verbatim.
+        // SNI, ALPN and both public keys appear verbatim.
         let body = &hello.handshake[4..];
         assert!(body.windows(11).any(|w| w == b"example.com"));
         assert!(body.windows(2).any(|w| w == b"h2"));
-        assert!(body.windows(32).any(|w| w == hello.public_key));
+        assert!(body.windows(32).any(|w| w == x25519_public));
+        assert!(body.windows(65).any(|w| w == p256_public));
         // supported_versions offers exactly TLS 1.3.
         assert!(body
             .windows(7)
             .any(|w| w == [0x00, 0x2b, 0x00, 0x03, 0x02, 0x03, 0x04]));
-        // key_share extension carries group x25519 + 32-byte share.
+        // All three cipher suites offered, AES-128 first.
         assert!(body
-            .windows(6)
-            .any(|w| w == [0x00, 0x33, 0x00, 0x26, 0x00, 0x24]));
+            .windows(8)
+            .any(|w| w == [0x00, 0x06, 0x13, 0x01, 0x13, 0x02, 0x13, 0x03]));
+        // supported_groups [x25519, secp256r1]; key_share carries both.
+        assert!(body
+            .windows(8)
+            .any(|w| w == [0x00, 0x0a, 0x00, 0x06, 0x00, 0x04, 0x00, 0x1d]));
         assert!(body.windows(4).any(|w| w == [0x00, 0x1d, 0x00, 0x20]));
-        // Only the ChaCha20 suite is offered.
-        assert!(body.windows(2).any(|w| w == [0x13, 0x03]));
+        assert!(body.windows(4).any(|w| w == [0x00, 0x17, 0x00, 0x41]));
     }
 
     #[test]
@@ -1764,9 +2168,15 @@ mod tests {
 
     #[test]
     fn protected_record_round_trip() {
-        let secret = [42u8; 32];
-        let mut tx = RecordProtector::new(&secret);
-        let mut rx = RecordUnprotector::new(&secret);
+        for suite in CipherSuite::ALL {
+            protected_record_round_trip_suite(suite);
+        }
+    }
+
+    fn protected_record_round_trip_suite(suite: CipherSuite) {
+        let secret = vec![42u8; suite.hash_len()];
+        let mut tx = RecordProtector::new(suite, &secret);
+        let mut rx = RecordUnprotector::new(suite, &secret);
 
         let r1 = tx
             .encrypt(content_type::HANDSHAKE, b"finished-bytes")
@@ -1789,24 +2199,24 @@ mod tests {
         assert_eq!(rx.decrypt(&r3).unwrap().1, b"GET / HTTP/1.1");
 
         // Tampering fails authentication; wrong secret too.
-        let mut tx2 = RecordProtector::new(&secret);
+        let mut tx2 = RecordProtector::new(suite, &secret);
         let mut bad = tx2
             .encrypt(content_type::APPLICATION_DATA, b"secret")
             .unwrap();
         let n = bad.len();
         bad[n - 1] ^= 1;
-        let mut rx2 = RecordUnprotector::new(&secret);
+        let mut rx2 = RecordUnprotector::new(suite, &secret);
         assert_eq!(rx2.decrypt(&bad), Err(TlsError::BadRecordMac));
-        let good = RecordProtector::new(&secret)
+        let good = RecordProtector::new(suite, &secret)
             .encrypt(content_type::APPLICATION_DATA, b"secret")
             .unwrap();
-        let mut rx3 = RecordUnprotector::new(&[43u8; 32]);
+        let mut rx3 = RecordUnprotector::new(suite, &vec![43u8; suite.hash_len()]);
         assert_eq!(rx3.decrypt(&good), Err(TlsError::BadRecordMac));
         // Out-of-order delivery fails (sequence nonce mismatch).
-        let mut tx4 = RecordProtector::new(&secret);
+        let mut tx4 = RecordProtector::new(suite, &secret);
         let _first = tx4.encrypt(content_type::APPLICATION_DATA, b"one").unwrap();
         let second = tx4.encrypt(content_type::APPLICATION_DATA, b"two").unwrap();
-        let mut rx4 = RecordUnprotector::new(&secret);
+        let mut rx4 = RecordUnprotector::new(suite, &secret);
         assert_eq!(rx4.decrypt(&second), Err(TlsError::BadRecordMac));
     }
 
@@ -1848,49 +2258,87 @@ mod tests {
         assert_eq!(sig, vec![1, 2, 3]);
     }
 
-    #[test]
-    fn tls_client_accepts_server_hello() {
-        // Deterministic client + a synthetic ServerHello selecting our
-        // suite with a real X25519 share.
-        let mut client = TlsClient::with_keys(
-            Some("example.com".into()),
-            vec!["http/1.1".into()],
-            [11u8; 32],
-            [12u8; 32],
-        );
-        let record = client.client_hello_record().unwrap();
-        assert_eq!(record[0], content_type::HANDSHAKE);
-
-        let server_public = x25519_base(&[13u8; 32]);
+    /// Build a framed ServerHello (or HelloRetryRequest when
+    /// `retry_group` is set, with optional cookie).
+    fn server_hello(
+        suite: CipherSuite,
+        share: Option<(u16, Vec<u8>)>,
+        retry_group: Option<u16>,
+        cookie: Option<&[u8]>,
+    ) -> Vec<u8> {
         let mut body = Vec::new();
         body.extend_from_slice(&LEGACY_VERSION.to_be_bytes());
-        body.extend_from_slice(&[21u8; 32]);
+        if retry_group.is_some() {
+            body.extend_from_slice(&HELLO_RETRY_REQUEST_RANDOM);
+        } else {
+            body.extend_from_slice(&[21u8; 32]);
+        }
         body.push(0); // session id echo
-        body.extend_from_slice(&CIPHER_CHACHA20_POLY1305_SHA256.to_be_bytes());
+        body.extend_from_slice(&suite.to_u16().to_be_bytes());
         body.push(0);
         let mut extensions = Vec::new();
         push_extension(&mut extensions, 43, &[0x03, 0x04]);
-        let mut share = Vec::new();
-        share.extend_from_slice(&GROUP_X25519.to_be_bytes());
-        share.extend_from_slice(&32u16.to_be_bytes());
-        share.extend_from_slice(&server_public);
-        push_extension(&mut extensions, 51, &share);
+        if let Some(cookie) = cookie {
+            let mut ext = Vec::new();
+            ext.extend_from_slice(&(cookie.len() as u16).to_be_bytes());
+            ext.extend_from_slice(cookie);
+            push_extension(&mut extensions, 44, &ext);
+        }
+        if let Some(group) = retry_group {
+            push_extension(&mut extensions, 51, &group.to_be_bytes());
+        } else if let Some((group, key)) = share {
+            let mut ext = Vec::new();
+            ext.extend_from_slice(&group.to_be_bytes());
+            ext.extend_from_slice(&(key.len() as u16).to_be_bytes());
+            ext.extend_from_slice(&key);
+            push_extension(&mut extensions, 51, &ext);
+        }
         body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
         body.extend_from_slice(&extensions);
-        let sh = encode_handshake(handshake_type::SERVER_HELLO, &body);
+        encode_handshake(handshake_type::SERVER_HELLO, &body)
+    }
 
-        let schedule = client.accept_server_hello(&sh).unwrap();
+    fn test_client(options: TlsClientOptions) -> TlsClient {
+        TlsClient::with_keys_and_options(
+            Some("example.com".into()),
+            vec!["http/1.1".into()],
+            options,
+            [11u8; 32],
+            p256_private_from_seed(&[12u8; 32]),
+            [13u8; 32],
+        )
+    }
+
+    #[test]
+    fn tls_client_accepts_server_hello() {
+        // X25519 + ChaCha20, as before.
+        let mut client = test_client(TlsClientOptions::default());
+        let record = client.client_hello_record().unwrap();
+        assert_eq!(record[0], content_type::HANDSHAKE);
+        let suite = CipherSuite::ChaCha20Poly1305Sha256;
+        let sh = server_hello(
+            suite,
+            Some((GROUP_X25519, x25519_base(&[14u8; 32]).to_vec())),
+            None,
+            None,
+        );
+        let schedule = match client.accept_server_hello(&sh).unwrap() {
+            ServerHelloOutcome::Established(s) => s,
+            ServerHelloOutcome::Retry { .. } => panic!("unexpected retry"),
+        };
+        assert_eq!(schedule.suite, suite);
+        assert_eq!(client.negotiated_group(), Some(GROUP_X25519));
         // Server side derives the same schedule from the shared secret.
-        let client_public = x25519_base(&[11u8; 32]);
-        let shared = x25519(&[13u8; 32], &client_public);
-        let expected = KeySchedule::from_shared_secret(&shared, &client.transcript().hash());
+        let shared = x25519(&[14u8; 32], &x25519_base(&[11u8; 32]));
+        let expected =
+            KeySchedule::from_shared_secret(suite, &shared, &client.transcript().hash(suite));
         assert_eq!(
             schedule.client_handshake_traffic_secret,
             expected.client_handshake_traffic_secret
         );
-        // And protected records flow under the handshake secrets.
-        let mut server_tx = RecordProtector::new(&schedule.server_handshake_traffic_secret);
-        let mut client_rx = RecordUnprotector::new(&schedule.server_handshake_traffic_secret);
+        let mut server_tx = RecordProtector::new(suite, &schedule.server_handshake_traffic_secret);
+        let mut client_rx =
+            RecordUnprotector::new(suite, &schedule.server_handshake_traffic_secret);
         let sealed = server_tx
             .encrypt(content_type::HANDSHAKE, b"encrypted-extensions")
             .unwrap();
@@ -1898,6 +2346,214 @@ mod tests {
             client_rx.decrypt(&sealed).unwrap().1,
             b"encrypted-extensions"
         );
+    }
+
+    #[test]
+    fn tls_client_accepts_p256_aes256() {
+        // secp256r1 + TLS_AES_256_GCM_SHA384: 48-byte secrets, SHA-384
+        // transcript, AES-256 record protection.
+        let mut client = test_client(TlsClientOptions::default());
+        client.client_hello_record().unwrap();
+        let suite = CipherSuite::Aes256GcmSha384;
+        let server_private = p256_private_from_seed(&[15u8; 32]);
+        let sh = server_hello(
+            suite,
+            Some((
+                GROUP_SECP256R1,
+                p256_public_key(&server_private).unwrap().to_vec(),
+            )),
+            None,
+            None,
+        );
+        let schedule = match client.accept_server_hello(&sh).unwrap() {
+            ServerHelloOutcome::Established(s) => s,
+            ServerHelloOutcome::Retry { .. } => panic!("unexpected retry"),
+        };
+        assert_eq!(schedule.suite, suite);
+        assert_eq!(client.negotiated_group(), Some(GROUP_SECP256R1));
+        assert_eq!(schedule.master_secret.len(), 48);
+        let client_public = p256_public_key(&p256_private_from_seed(&[12u8; 32])).unwrap();
+        let shared = p256_ecdh(&server_private, &client_public).unwrap();
+        let expected =
+            KeySchedule::from_shared_secret(suite, &shared, &client.transcript().hash(suite));
+        assert_eq!(
+            schedule.server_handshake_traffic_secret,
+            expected.server_handshake_traffic_secret
+        );
+        let keys = TrafficKeys::from_secret(suite, &schedule.server_handshake_traffic_secret);
+        assert_eq!(keys.key.len(), 32);
+        // Finished verify_data is 48 bytes under SHA-384.
+        let th = client.transcript().hash(suite);
+        assert_eq!(th.len(), 48);
+        let vd = finished_verify_data(suite, &schedule.client_handshake_traffic_secret, &th);
+        assert_eq!(vd.len(), 48);
+        assert!(
+            verify_finished(suite, &schedule.client_handshake_traffic_secret, &th, &vd).is_ok()
+        );
+    }
+
+    #[test]
+    fn hello_retry_request_flow() {
+        // Offer both groups but only send an X25519 share; the server
+        // retries for secp256r1 with a cookie.
+        let options = TlsClientOptions {
+            key_share_groups: vec![GROUP_X25519],
+            ..TlsClientOptions::default()
+        };
+        let mut client = test_client(options);
+        let ch1_record = client.client_hello_record().unwrap();
+        let ch1 = decode_record(&ch1_record).unwrap().0.fragment;
+        let suite = CipherSuite::Aes128GcmSha256;
+        let hrr = server_hello(suite, None, Some(GROUP_SECP256R1), Some(b"cookie-bytes"));
+        let ch2_record = match client.accept_server_hello(&hrr).unwrap() {
+            ServerHelloOutcome::Retry { group, record } => {
+                assert_eq!(group, GROUP_SECP256R1);
+                record
+            }
+            ServerHelloOutcome::Established(_) => panic!("expected retry"),
+        };
+        let ch2 = decode_record(&ch2_record).unwrap().0.fragment;
+        // Cookie echoed, secp256r1 share present, x25519 share absent.
+        assert!(ch2.windows(12).any(|w| w == b"cookie-bytes"));
+        assert!(ch2.windows(4).any(|w| w == [0x00, 0x17, 0x00, 0x41]));
+        assert!(!ch2.windows(4).any(|w| w == [0x00, 0x1d, 0x00, 0x20]));
+
+        // A second HelloRetryRequest is illegal.
+        let mut client2 = test_client(TlsClientOptions {
+            key_share_groups: vec![GROUP_X25519],
+            ..TlsClientOptions::default()
+        });
+        client2.client_hello_record().unwrap();
+        assert!(matches!(
+            client2.accept_server_hello(&hrr),
+            Ok(ServerHelloOutcome::Retry { .. })
+        ));
+        assert!(client2.accept_server_hello(&hrr).is_err());
+
+        // Final ServerHello completes; transcript must equal
+        // message_hash(CH1) || HRR || CH2 || SH.
+        let server_private = p256_private_from_seed(&[16u8; 32]);
+        let sh = server_hello(
+            suite,
+            Some((
+                GROUP_SECP256R1,
+                p256_public_key(&server_private).unwrap().to_vec(),
+            )),
+            None,
+            None,
+        );
+        let schedule = match client.accept_server_hello(&sh).unwrap() {
+            ServerHelloOutcome::Established(s) => s,
+            ServerHelloOutcome::Retry { .. } => panic!("unexpected second retry"),
+        };
+        let mut expected_transcript = Transcript::new();
+        expected_transcript.update(&ch1);
+        let message_hash = expected_transcript.message_hash_message(suite);
+        let mut expected_transcript = Transcript::new();
+        expected_transcript.update(&message_hash);
+        expected_transcript.update(&hrr);
+        expected_transcript.update(&ch2);
+        expected_transcript.update(&sh);
+        assert_eq!(
+            client.transcript().hash(suite),
+            expected_transcript.hash(suite)
+        );
+        let client_public = p256_public_key(&p256_private_from_seed(&[12u8; 32])).unwrap();
+        let shared = p256_ecdh(&server_private, &client_public).unwrap();
+        // Schedule was derived from Hash(message_hash..SH); recompute
+        // the pre-SH transcript hash the same way.
+        let mut pre_sh = Transcript::new();
+        pre_sh.update(&message_hash);
+        pre_sh.update(&hrr);
+        pre_sh.update(&ch2);
+        pre_sh.update(&sh);
+        let expected = KeySchedule::from_shared_secret(suite, &shared, &pre_sh.hash(suite));
+        assert_eq!(
+            schedule.client_handshake_traffic_secret,
+            expected.client_handshake_traffic_secret
+        );
+    }
+
+    #[test]
+    fn negotiation_rejections() {
+        // Unoffered suite.
+        let options = TlsClientOptions {
+            cipher_suites: vec![CipherSuite::Aes128GcmSha256],
+            ..TlsClientOptions::default()
+        };
+        let mut client = test_client(options);
+        client.client_hello_record().unwrap();
+        let sh = server_hello(
+            CipherSuite::ChaCha20Poly1305Sha256,
+            Some((GROUP_X25519, x25519_base(&[14u8; 32]).to_vec())),
+            None,
+            None,
+        );
+        assert!(client.accept_server_hello(&sh).is_err());
+
+        // Server selects a group we sent no share for (without retry).
+        let options = TlsClientOptions {
+            key_share_groups: vec![GROUP_X25519],
+            ..TlsClientOptions::default()
+        };
+        let mut client = test_client(options);
+        client.client_hello_record().unwrap();
+        let server_private = p256_private_from_seed(&[15u8; 32]);
+        let sh = server_hello(
+            CipherSuite::Aes128GcmSha256,
+            Some((
+                GROUP_SECP256R1,
+                p256_public_key(&server_private).unwrap().to_vec(),
+            )),
+            None,
+            None,
+        );
+        assert!(client.accept_server_hello(&sh).is_err());
+
+        // Retry for a group whose share was already sent.
+        let mut client = test_client(TlsClientOptions::default());
+        client.client_hello_record().unwrap();
+        let hrr = server_hello(CipherSuite::Aes128GcmSha256, None, Some(GROUP_X25519), None);
+        assert!(client.accept_server_hello(&hrr).is_err());
+
+        // Retry for an unoffered group.
+        let options = TlsClientOptions {
+            supported_groups: vec![GROUP_X25519],
+            key_share_groups: vec![GROUP_X25519],
+            ..TlsClientOptions::default()
+        };
+        let mut client = test_client(options);
+        client.client_hello_record().unwrap();
+        let hrr = server_hello(
+            CipherSuite::Aes128GcmSha256,
+            None,
+            Some(GROUP_SECP256R1),
+            None,
+        );
+        assert!(client.accept_server_hello(&hrr).is_err());
+
+        // Invalid secp256r1 share (off-curve) and small-order X25519.
+        let mut client = test_client(TlsClientOptions::default());
+        client.client_hello_record().unwrap();
+        let mut bad_share = p256_public_key(&server_private).unwrap().to_vec();
+        bad_share[64] ^= 1;
+        let sh = server_hello(
+            CipherSuite::Aes128GcmSha256,
+            Some((GROUP_SECP256R1, bad_share)),
+            None,
+            None,
+        );
+        assert!(client.accept_server_hello(&sh).is_err());
+
+        let mut client = test_client(TlsClientOptions::default());
+        client.client_hello_record().unwrap();
+        let sh = server_hello(
+            CipherSuite::Aes128GcmSha256,
+            Some((GROUP_X25519, vec![0u8; 32])),
+            None,
+            None,
+        );
+        assert!(client.accept_server_hello(&sh).is_err());
     }
 
     // Self-signed RSA-2048 fixture generated with OpenSSL:

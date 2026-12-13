@@ -43,6 +43,11 @@ operating system.
   and smart collections update themselves.
 - **Search** — instant filename search with operators, e.g. `ext:pdf`,
   `size:>10mb`, `dm:today`, `!exclude`, `a|b`.
+- **Search everywhere** — Ctrl+Shift+F searches your whole home folder
+  from a persistent index that builds in the background on first launch
+  (watch the status bar) and updates incrementally after that. Folder
+  sizes are indexed too, so `size:>1gb folder:` finds space hogs.
+  Enter opens a folder or reveals a file in its parent.
 - **Network** — FTP, WebDAV, and HTTP locations alongside local folders.
 - **Nearby sharing** — right-click → *Share Nearby…*: pick a nearby device,
   confirm the matching PIN on both ends, and transfer files/folders over
@@ -53,7 +58,8 @@ operating system.
 | Shortcut | Action |
 |---|---|
 | Ctrl+L | Focus address bar (selects all) |
-| Ctrl+F | Focus search |
+| Ctrl+F | Focus search (current folder) |
+| Ctrl+Shift+F | Search everywhere (global index) |
 | Ctrl+T / Ctrl+W | New tab / close tab |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
 | Ctrl+Shift+P | Command palette |

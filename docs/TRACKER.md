@@ -41,3 +41,5 @@ Updated: 2026-12-13
 - 2026-12-13 (offline): TLS1.3 socket driver + chain verification + HTTPS in net (openssl s_server E2E); TAR/gzip full + 7z reader (stored/deflate/delta; LZMA pending). Local only.
 
 - 2026-12-13 (offline): LZMA/LZMA2 decoder + xz container; default .7z works. Nearby sharing v2 Noise XXpsk0 encrypted, persistent identity. Local only.
+
+- 2026-12-13 (offline): TLS all suites/groups + HRR (AES-GCM, P-256); persistent search index + global search Ctrl+Shift+F. Local only.

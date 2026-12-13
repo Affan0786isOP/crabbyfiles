@@ -7,6 +7,12 @@ version (currently 0.1.0, pre-release).
 ## [Unreleased]
 
 ### Added
+- Persistent search index (`core::index`): crawls home in a background
+  thread, stores path/size/mtime/kind + computed folder sizes in our own
+  CRC-checked binary format, incremental mtime-pruned updates (full
+  refresh when stale), Everything-style operators. App: Ctrl+Shift+F
+  global search overlay with results, index status in the status bar,
+  command-palette entry.
 - Nearby sharing encryption (protocol v2): Noise-style XXpsk0 handshake
   (X25519 static + ephemeral keys, PIN stretched and mixed as PSK,
   transcript-hash binding), ChaCha20-Poly1305 encrypted frames with

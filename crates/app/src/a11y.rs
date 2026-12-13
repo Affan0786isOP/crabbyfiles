@@ -573,6 +573,19 @@ impl App {
                 }),
             );
         }
+        if self.global.is_some() {
+            children.push(
+                b.node(
+                    Role::Dialog,
+                    "Search everywhere",
+                    Rect::new((w - 880.0) / 2.0, (h - 600.0) / 2.0, 880.0, 600.0),
+                )
+                .state(A11yState {
+                    focused: true,
+                    ..Default::default()
+                }),
+            );
+        }
         if self.nearby_net.incoming.is_some() {
             children.push(
                 b.node(

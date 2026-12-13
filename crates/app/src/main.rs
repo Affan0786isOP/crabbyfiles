@@ -26,7 +26,7 @@ mod a11y;
 mod features;
 mod nearby_net;
 use a11y::FocusTarget;
-use features::{load_settings, BatchDlg, NearbyDlg, Palette, PreviewData};
+use features::{load_settings, BatchDlg, GlobalSearch, IndexMsg, NearbyDlg, Palette, PreviewData};
 use nearby_net::NearbyNet;
 
 const TABS_H: f32 = 38.0;
@@ -216,6 +216,10 @@ struct App {
     nearby_rx: Option<std::sync::mpsc::Receiver<String>>,
     nearby_net: NearbyNet,
     kb_focus: Option<FocusTarget>,
+    index: Option<unify_core::FileIndex>,
+    index_status: String,
+    index_rx: Option<std::sync::mpsc::Receiver<IndexMsg>>,
+    global: Option<GlobalSearch>,
     dup_view: Option<Vec<unify_core::DuplicateGroup>>,
     treemap: Option<Vec<(String, u64, PathBuf, bool)>>,
     overlay_scroll: f32,
@@ -265,11 +269,16 @@ impl App {
             nearby_rx: None,
             nearby_net: NearbyNet::new(),
             kb_focus: None,
+            index: None,
+            index_status: String::new(),
+            index_rx: None,
+            global: None,
             dup_view: None,
             treemap: None,
             overlay_scroll: 0.0,
         };
         app.reload();
+        app.start_indexing();
         if settings.dual {
             app.toggle_dual();
         }
@@ -963,7 +972,11 @@ impl App {
             12.5,
             t.text_muted,
         );
-        let right = tab.current.display().to_string();
+        let right = if self.index_status.is_empty() {
+            tab.current.display().to_string()
+        } else {
+            format!("{}    {}", self.index_status, tab.current.display())
+        };
         let rw = text.width(&right, 12.5);
         text.draw(
             p.framebuffer(),
@@ -1685,6 +1698,10 @@ impl App {
                         self.address.select_all();
                         return false;
                     }
+                    'f' if mods.shift => {
+                        self.open_global_search(None);
+                        return false;
+                    }
                     'f' => {
                         self.focus = Focus::Search;
                         self.search.select_all();
@@ -1921,6 +1938,9 @@ fn main() {
     if std::env::var_os("UNIFY_NEARBY_OPEN").is_some() {
         app.open_nearby();
     }
+    if let Some(query) = std::env::var_os("UNIFY_GLOBAL_SEARCH") {
+        app.open_global_search(Some(query.to_string_lossy().into_owned()));
+    }
     let text = TextRenderer {
         font: load_font(),
         cache: RefCell::new(HashMap::new()),
@@ -2011,6 +2031,9 @@ fn main() {
             None => {}
         }
         if app.poll_nearby() {
+            dirty = true;
+        }
+        if app.poll_index() {
             dirty = true;
         }
         if dirty {
