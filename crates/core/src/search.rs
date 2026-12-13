@@ -9,6 +9,11 @@
 //! - `folder:` / `file:` kind filter, `empty:` empty files/folders marker
 //! - `!draft` exclude term, `a|b` OR within one term
 //! - `\downloads` (contains a path separator) matches against full path
+//! - `content:word`, `content:"exact phrase"` full-text content match
+//!   (a bare `"quoted phrase"` means the same). Content terms are
+//!   evaluated against file contents: the persistent index answers
+//!   them from its inverted index, this in-memory index by reading
+//!   candidate text files on demand.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -95,8 +100,18 @@ impl SearchIndex {
     /// Run a query; results sorted by name (natural order).
     pub fn search(&self, query_text: &str) -> Vec<&IndexEntry> {
         let query = parse_query(query_text);
-        let mut results: Vec<&IndexEntry> =
-            self.entries.iter().filter(|e| query.matches(e)).collect();
+        let phrases = query.content_phrases();
+        let mut results: Vec<&IndexEntry> = self
+            .entries
+            .iter()
+            .filter(|e| query.matches(e))
+            .filter(|e| {
+                phrases.is_empty()
+                    || (!e.is_dir
+                        && read_text_file(&e.path, MAX_CONTENT_BYTES)
+                            .is_some_and(|text| text_matches_phrases(&text, &phrases)))
+            })
+            .collect();
         results.sort_by(|a, b| crate::entry::natural_cmp(&a.name, &b.name));
         results
     }
@@ -115,6 +130,10 @@ enum Term {
     FoldersOnly,
     FilesOnly,
     EmptyOnly,
+    /// Full-text phrase: token sequence that must occur consecutively
+    /// (one token = plain word search). Evaluated by the content
+    /// index, not by name matching.
+    Content(Vec<String>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -238,6 +257,21 @@ fn parse_term(raw: &str) -> Option<Term> {
         return parts.into_iter().next();
     }
     let lower = raw.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("content:") {
+        let phrase = rest.trim_matches('"');
+        let tokens = content_tokens(phrase);
+        if !tokens.is_empty() {
+            return Some(Term::Content(tokens));
+        }
+        return None;
+    }
+    if lower.len() >= 2 && lower.starts_with('"') && lower.ends_with('"') {
+        let tokens = content_tokens(&lower[1..lower.len() - 1]);
+        if !tokens.is_empty() {
+            return Some(Term::Content(tokens));
+        }
+        return None;
+    }
     if let Some(exts) = lower.strip_prefix("ext:") {
         return Some(Term::Ext(
             exts.split(';')
@@ -272,8 +306,30 @@ fn parse_term(raw: &str) -> Option<Term> {
 }
 
 pub fn parse_query(text: &str) -> Query {
+    // Split on whitespace, keeping "quoted phrases" (possibly after
+    // an operator prefix like content:) in one token.
+    let mut raw_terms: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    for c in text.chars() {
+        match c {
+            '"' => {
+                in_quotes = !in_quotes;
+                current.push(c);
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if !current.is_empty() {
+                    raw_terms.push(std::mem::take(&mut current));
+                }
+            }
+            c => current.push(c),
+        }
+    }
+    if !current.is_empty() {
+        raw_terms.push(current);
+    }
     Query {
-        terms: text.split_whitespace().filter_map(parse_term).collect(),
+        terms: raw_terms.iter().filter_map(|t| parse_term(t)).collect(),
     }
 }
 
@@ -360,6 +416,10 @@ impl Term {
             Term::FoldersOnly => entry.is_dir,
             Term::FilesOnly => !entry.is_dir,
             Term::EmptyOnly => entry.size == 0,
+            // Deferred: content terms are checked against file
+            // contents by the caller (inverted index or on-demand
+            // read), never against the name.
+            Term::Content(_) => true,
         }
     }
 }
@@ -376,6 +436,371 @@ impl Query {
     pub fn is_empty(&self) -> bool {
         self.terms.is_empty()
     }
+
+    /// The `content:` phrases in this query (token sequences, AND
+    /// semantics). Empty when the query has no content terms.
+    pub fn content_phrases(&self) -> Vec<&[String]> {
+        self.terms
+            .iter()
+            .filter_map(|t| match t {
+                Term::Content(tokens) => Some(tokens.as_slice()),
+                _ => None,
+            })
+            .collect()
+    }
+}
+
+// ---- content tokenization --------------------------------------------------
+
+/// Largest file whose contents are indexed / searched (1 MiB).
+pub const MAX_CONTENT_BYTES: u64 = 1024 * 1024;
+
+/// One token occurrence in a document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ContentToken {
+    pub term: String,
+    /// Sequential position of the source word (phrase matching).
+    pub position: u32,
+    /// Byte range in the original text (snippet highlighting).
+    pub start: usize,
+    pub end: usize,
+    /// Camel-case sub-words share the position of their parent word
+    /// and are not part of the main token sequence.
+    pub sub_word: bool,
+}
+
+/// Tokenize text for content search: lowercase alphanumeric runs.
+/// `snake_case` splits on the underscore; `camelCase` additionally
+/// yields its sub-words at the same position, so `content:camel`
+/// finds `camelCase` while phrase positions stay word-accurate.
+pub(crate) fn tokenize_content(text: &str) -> Vec<ContentToken> {
+    let mut tokens = Vec::new();
+    let mut position = 0u32;
+    let mut word_start: Option<usize> = None;
+    let mut flush = |tokens: &mut Vec<ContentToken>, start: usize, end: usize| {
+        let word = &text[start..end];
+        if word.chars().count() > 64 {
+            position += 1;
+            return;
+        }
+        tokens.push(ContentToken {
+            term: word.to_lowercase(),
+            position,
+            start,
+            end,
+            sub_word: false,
+        });
+        // Camel-case sub-words: split before an uppercase letter that
+        // follows a lowercase letter or digit (XMLParser -> XML, Parser
+        // via the uppercase-run rule below).
+        let chars: Vec<(usize, char)> = word.char_indices().collect();
+        let mut part_start = 0usize;
+        let mut parts: Vec<(usize, usize)> = Vec::new();
+        for i in 1..chars.len() {
+            let (byte_i, c) = chars[i];
+            let prev = chars[i - 1].1;
+            let next_is_lower = chars.get(i + 1).is_some_and(|(_, n)| n.is_lowercase());
+            if c.is_uppercase()
+                && (prev.is_lowercase()
+                    || prev.is_ascii_digit()
+                    || next_is_lower && prev.is_uppercase())
+            {
+                parts.push((part_start, byte_i));
+                part_start = byte_i;
+            }
+        }
+        if part_start > 0 {
+            parts.push((part_start, word.len()));
+            for (s, e) in parts {
+                let part = &word[s..e];
+                if part.chars().count() >= 2 {
+                    tokens.push(ContentToken {
+                        term: part.to_lowercase(),
+                        position,
+                        start: start + s,
+                        end: start + e,
+                        sub_word: true,
+                    });
+                }
+            }
+        }
+        position += 1;
+    };
+    for (i, c) in text.char_indices() {
+        if c.is_alphanumeric() {
+            if word_start.is_none() {
+                word_start = Some(i);
+            }
+        } else if let Some(start) = word_start.take() {
+            flush(&mut tokens, start, i);
+        }
+    }
+    if let Some(start) = word_start {
+        flush(&mut tokens, start, text.len());
+    }
+    tokens
+}
+
+/// Main token sequence of a phrase/query string (no sub-words).
+pub(crate) fn content_tokens(text: &str) -> Vec<String> {
+    tokenize_content(text)
+        .into_iter()
+        .filter(|t| !t.sub_word)
+        .map(|t| t.term)
+        .collect()
+}
+
+/// Does `text` contain every phrase as consecutive tokens?
+pub(crate) fn text_matches_phrases(text: &str, phrases: &[&[String]]) -> bool {
+    let tokens = tokenize_content(text);
+    phrases.iter().all(|phrase| {
+        !phrase.is_empty()
+            && tokens.windows(phrase.len()).any(|window| {
+                window
+                    .iter()
+                    .zip(phrase.iter())
+                    .all(|(t, want)| &t.term == want)
+                    && window
+                        .windows(2)
+                        .all(|pair| pair[1].position == pair[0].position + 1)
+            })
+    })
+}
+
+/// Extensions whose contents are indexed (text, code, markdown,
+/// config, data). Extensionless files are sniffed instead.
+const TEXT_EXTENSIONS: &[&str] = &[
+    "txt",
+    "text",
+    "md",
+    "markdown",
+    "rst",
+    "org",
+    "adoc",
+    "tex",
+    "bib",
+    "log",
+    "rs",
+    "py",
+    "js",
+    "mjs",
+    "cjs",
+    "ts",
+    "tsx",
+    "jsx",
+    "java",
+    "c",
+    "h",
+    "cpp",
+    "cxx",
+    "cc",
+    "hpp",
+    "hh",
+    "cs",
+    "go",
+    "rb",
+    "php",
+    "swift",
+    "kt",
+    "kts",
+    "scala",
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "ps1",
+    "bat",
+    "cmd",
+    "html",
+    "htm",
+    "css",
+    "scss",
+    "sass",
+    "less",
+    "vue",
+    "svelte",
+    "json",
+    "jsonc",
+    "toml",
+    "yaml",
+    "yml",
+    "xml",
+    "csv",
+    "tsv",
+    "ini",
+    "cfg",
+    "conf",
+    "config",
+    "env",
+    "properties",
+    "sql",
+    "lua",
+    "pl",
+    "pm",
+    "r",
+    "jl",
+    "ex",
+    "exs",
+    "erl",
+    "hrl",
+    "hs",
+    "lhs",
+    "ml",
+    "mli",
+    "clj",
+    "cljs",
+    "vim",
+    "el",
+    "lisp",
+    "cl",
+    "dart",
+    "groovy",
+    "gradle",
+    "cmake",
+    "mk",
+    "diff",
+    "patch",
+    "gitignore",
+    "gitattributes",
+    "dockerignore",
+    "editorconfig",
+    "lock",
+];
+
+/// Well-known extensionless text files.
+const TEXT_FILENAMES: &[&str] = &[
+    "readme",
+    "license",
+    "licence",
+    "copying",
+    "notice",
+    "authors",
+    "changelog",
+    "makefile",
+    "dockerfile",
+    "cmakelists.txt",
+    "justfile",
+    "rakefile",
+    "gemfile",
+    "podfile",
+    "brewfile",
+    "vagrantfile",
+    ".gitignore",
+    ".gitattributes",
+    ".editorconfig",
+    ".env",
+];
+
+/// Should this file's contents be indexed, given its size?
+pub(crate) fn is_indexable_text(path: &Path, size: u64, max_bytes: u64) -> bool {
+    if size == 0 || size > max_bytes {
+        return false;
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if TEXT_FILENAMES.contains(&name.as_str()) {
+        return true;
+    }
+    match path.extension() {
+        Some(ext) => TEXT_EXTENSIONS.contains(&ext.to_string_lossy().to_ascii_lowercase().as_str()),
+        // Extensionless: index it, read_text_file sniffs for binary.
+        None => true,
+    }
+}
+
+/// Read a file as text for content search. `None` when it is too
+/// large, unreadable, or looks binary (NUL byte in the first 8 KiB).
+pub(crate) fn read_text_file(path: &Path, max_bytes: u64) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > max_bytes {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    if bytes[..bytes.len().min(8192)].contains(&0) {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// A content-match excerpt with the matched span marked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Snippet {
+    pub text: String,
+    /// Byte offset of the match inside `text`.
+    pub match_start: usize,
+    /// Byte length of the match inside `text`.
+    pub match_len: usize,
+}
+
+/// Build a one-line snippet around the earliest phrase match in
+/// `text`, or `None` when no phrase matches.
+pub fn make_snippet(text: &str, phrases: &[&[String]]) -> Option<Snippet> {
+    let tokens = tokenize_content(text);
+    let mut best: Option<(usize, usize)> = None; // byte range
+    for phrase in phrases {
+        if phrase.is_empty() || tokens.len() < phrase.len() {
+            continue;
+        }
+        for window in tokens.windows(phrase.len()) {
+            let hit = window
+                .iter()
+                .zip(phrase.iter())
+                .all(|(t, want)| &t.term == want)
+                && window
+                    .windows(2)
+                    .all(|pair| pair[1].position == pair[0].position + 1);
+            if hit {
+                let range = (window[0].start, window[window.len() - 1].end);
+                if best.is_none_or(|(s, _)| range.0 < s) {
+                    best = Some(range);
+                }
+                break;
+            }
+        }
+    }
+    let (match_start, match_end) = best?;
+    // Window of ~70 chars either side, snapped to char boundaries.
+    let mut lo = match_start.saturating_sub(70);
+    while lo > 0 && !text.is_char_boundary(lo) {
+        lo -= 1;
+    }
+    let mut hi = (match_end + 70).min(text.len());
+    while hi < text.len() && !text.is_char_boundary(hi) {
+        hi += 1;
+    }
+    // Collapse whitespace runs to single spaces, tracking where the
+    // match lands in the collapsed string.
+    let mut out = String::new();
+    let mut out_match_start = 0usize;
+    let mut out_match_end = 0usize;
+    let mut pending_space = false;
+    for (i, c) in text[lo..hi].char_indices() {
+        let abs = lo + i;
+        if c.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        if abs == match_start {
+            out_match_start = out.len();
+        }
+        out.push(c);
+        if abs + c.len_utf8() == match_end {
+            out_match_end = out.len();
+        }
+    }
+    let prefix = if lo > 0 { "…" } else { "" };
+    let suffix = if hi < text.len() { "…" } else { "" };
+    Some(Snippet {
+        text: format!("{prefix}{out}{suffix}"),
+        match_start: out_match_start + prefix.len(),
+        match_len: out_match_end.saturating_sub(out_match_start),
+    })
 }
 
 #[cfg(test)]
@@ -455,6 +880,56 @@ mod tests {
         assert!(index.search("dm:<2000-01-01").is_empty());
         assert!(!index.search("dm:>2000-01-01 file:").is_empty());
         assert!(!index.search("dm:2000-01-01..2999-01-01 file:").is_empty());
+    }
+
+    #[test]
+    fn content_word_and_phrase() {
+        let dir = TempDir::new("search-content");
+        dir.write(
+            "notes.md",
+            b"The quick brown fox jumps over the lazy dog.\n",
+        );
+        dir.write(
+            "code.rs",
+            b"fn parseQueryString() { let snake_case_value = 1; }\n",
+        );
+        dir.write("other.txt", b"quick red fox, brown bear\n");
+        let mut index = SearchIndex::new();
+        index.add_tree(dir.path());
+        assert_eq!(
+            names(index.search("content:quick")),
+            ["notes.md", "other.txt"]
+        );
+        assert_eq!(names(index.search("content:\"quick brown\"")), ["notes.md"]);
+        assert_eq!(names(index.search("\"quick brown fox\"")), ["notes.md"]);
+        // Phrase order matters; words alone do not make a phrase.
+        assert!(index.search("content:\"brown quick\"").is_empty());
+        // Camel-case and snake-case sub-words are findable.
+        assert_eq!(names(index.search("content:query")), ["code.rs"]);
+        assert_eq!(names(index.search("content:snake")), ["code.rs"]);
+        assert_eq!(names(index.search("content:parsequerystring")), ["code.rs"]);
+        // Content combines with name operators (AND).
+        assert_eq!(names(index.search("ext:md content:fox")), ["notes.md"]);
+        assert!(index.search("ext:txt content:\"quick brown\"").is_empty());
+    }
+
+    #[test]
+    fn tokenize_and_snippet() {
+        let tokens = content_tokens("Hello, XMLParser snake_case!");
+        assert_eq!(tokens, ["hello", "xmlparser", "snake", "case"]);
+        let text = format!(
+            "{} needle in a haystack {}",
+            "filler ".repeat(30),
+            "more ".repeat(30)
+        );
+        let query = parse_query("content:\"needle in a haystack\"");
+        let snippet = make_snippet(&text, &query.content_phrases()).unwrap();
+        assert!(snippet.text.starts_with('…'));
+        assert_eq!(
+            &snippet.text[snippet.match_start..snippet.match_start + snippet.match_len],
+            "needle in a haystack"
+        );
+        assert!(make_snippet("nothing here", &query.content_phrases()).is_none());
     }
 
     #[test]

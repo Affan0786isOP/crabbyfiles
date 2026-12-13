@@ -1,4 +1,5 @@
-//! Clipboard logic shared by backends: target negotiation + owned-content state.
+//! Clipboard logic shared by backends: target negotiation, owned-content
+//! state, and the ICCCM INCR incremental-transfer state machines.
 //! The X11 backend serves/consumes selections; this module is display-free.
 
 /// Targets we offer when we own the clipboard, in preference order.
@@ -65,6 +66,87 @@ impl OwnedClipboard {
     }
 }
 
+/// Payloads larger than this are served via INCR instead of one property
+/// change (ICCCM: owners must use INCR when the data exceeds the server's
+/// maximum request length; 256 KiB is safely below every server's limit
+/// while keeping ordinary pastes single-shot).
+pub const INCR_THRESHOLD: usize = 256 * 1024;
+/// Bytes per INCR chunk.
+pub const INCR_CHUNK: usize = 64 * 1024;
+
+/// Sending side of an INCR transfer. The owner first sets the property to
+/// type INCR with the total size, then, each time the requestor deletes
+/// the property, replaces it with the next chunk; a zero-length chunk
+/// ends the transfer.
+#[derive(Clone, Debug)]
+pub struct IncrSender {
+    data: Vec<u8>,
+    offset: usize,
+    sent_final: bool,
+}
+
+impl IncrSender {
+    pub fn new(data: Vec<u8>) -> Self {
+        Self {
+            data,
+            offset: 0,
+            sent_final: false,
+        }
+    }
+    /// Total size to announce in the initial INCR property.
+    pub fn total(&self) -> usize {
+        self.data.len()
+    }
+    /// Next chunk to write, or `None` once the terminating empty chunk
+    /// has been handed out.
+    pub fn next_chunk(&mut self) -> Option<&[u8]> {
+        if self.sent_final {
+            return None;
+        }
+        if self.offset >= self.data.len() {
+            self.sent_final = true;
+            return Some(&[]);
+        }
+        let end = (self.offset + INCR_CHUNK).min(self.data.len());
+        let chunk = &self.data[self.offset..end];
+        self.offset = end;
+        Some(chunk)
+    }
+    pub fn is_done(&self) -> bool {
+        self.sent_final
+    }
+}
+
+/// Receiving side of an INCR transfer: append chunks as they arrive;
+/// an empty chunk completes the transfer.
+#[derive(Clone, Debug, Default)]
+pub struct IncrReceiver {
+    data: Vec<u8>,
+    done: bool,
+}
+
+impl IncrReceiver {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Append one chunk. Returns true when the transfer is complete
+    /// (the chunk was the zero-length terminator).
+    pub fn push(&mut self, chunk: &[u8]) -> bool {
+        if chunk.is_empty() {
+            self.done = true;
+        } else if !self.done {
+            self.data.extend_from_slice(chunk);
+        }
+        self.done
+    }
+    pub fn is_done(&self) -> bool {
+        self.done
+    }
+    pub fn into_data(self) -> Vec<u8> {
+        self.data
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,5 +170,29 @@ mod tests {
         assert_eq!(c.serve("image/png"), None);
         c.clear();
         assert!(!c.owns());
+    }
+
+    #[test]
+    fn incr_round_trip() {
+        // Just over a chunk boundary, plus an exact-multiple size.
+        for size in [INCR_CHUNK + 1, INCR_CHUNK * 3, 1, 0] {
+            let data: Vec<u8> = (0..size).map(|i| (i % 251) as u8).collect();
+            let mut sender = IncrSender::new(data.clone());
+            assert_eq!(sender.total(), size);
+            let mut receiver = IncrReceiver::new();
+            let mut chunks = 0;
+            while let Some(chunk) = sender.next_chunk() {
+                assert!(chunk.len() <= INCR_CHUNK);
+                chunks += 1;
+                if receiver.push(chunk) {
+                    break;
+                }
+            }
+            assert!(receiver.is_done() && sender.is_done());
+            assert_eq!(receiver.into_data(), data);
+            // Full chunks + terminator (a partial chunk still needs one).
+            assert_eq!(chunks, size.div_ceil(INCR_CHUNK) + 1);
+            assert!(sender.next_chunk().is_none());
+        }
     }
 }

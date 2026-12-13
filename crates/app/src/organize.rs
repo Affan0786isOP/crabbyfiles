@@ -188,6 +188,8 @@ pub(crate) struct DragState {
     pub start: Point,
     pub active: bool,
     pub from_shelf: bool,
+    /// Handed off to the platform as an external drag (drag out).
+    pub external_started: bool,
 }
 
 const SHELF_H: f32 = 168.0;
@@ -304,15 +306,129 @@ impl App {
         20.0
     }
 
-    // ---- tags sidebar -------------------------------------------------------
-    /// (header_y, rows) where a row is (rect, Some(tag) or None for All).
-    pub(crate) fn tags_sidebar_rows(&self, h: f32) -> (f32, Vec<(Rect, Option<String>)>) {
+    // ---- saved searches / collections sidebar ------------------------------
+    /// (header_y, rows) where a row is (rect, collection index).
+    pub(crate) fn collections_sidebar_rows(&self, h: f32) -> (f32, Vec<(Rect, usize)>) {
         let (_, net_rows) = self.network_sidebar_rows(h);
         let net_bottom = net_rows
             .last()
             .map(|(r, _)| r.bottom())
             .unwrap_or(TABS_H + TOOLBAR_H + 48.0);
         let header_y = net_bottom + 14.0;
+        let card_y = h - STATUS_H - self.terminal.height() - 104.0;
+        let mut rows = Vec::new();
+        let mut y = header_y + 18.0;
+        for i in 0..self.library.collections.len() {
+            if y + 30.0 > card_y - 8.0 {
+                break;
+            }
+            rows.push((Rect::new(10.0, y, SIDEBAR_W - 20.0, 30.0), i));
+            y += 34.0;
+        }
+        (header_y, rows)
+    }
+
+    pub(crate) fn draw_collections_sidebar(&self, p: &mut Painter, text: &TextRenderer, h: f32) {
+        let t = &self.theme;
+        let (header_y, rows) = self.collections_sidebar_rows(h);
+        text.draw(
+            p.framebuffer(),
+            "SAVED SEARCHES",
+            18.0,
+            header_y + 12.0,
+            11.0,
+            t.text_muted,
+        );
+        if rows.is_empty() {
+            text.draw(
+                p.framebuffer(),
+                "Ctrl+Shift+F, then Ctrl+S",
+                18.0,
+                header_y + 36.0,
+                11.5,
+                t.text_muted.with_alpha(170),
+            );
+            return;
+        }
+        for (r, i) in rows {
+            let Some(collection) = self.library.collections.get(i) else {
+                continue;
+            };
+            let active = self
+                .global
+                .as_ref()
+                .and_then(|g| g.title.as_deref())
+                .is_some_and(|title| title == collection.name);
+            if active || r.contains(self.hover) {
+                p.rounded_rect(
+                    r,
+                    8.0,
+                    if active {
+                        t.surface_selected
+                    } else {
+                        t.surface_hover
+                    },
+                );
+            }
+            text.draw(
+                p.framebuffer(),
+                "★",
+                r.left() + 10.0,
+                r.top() + 20.0,
+                13.0,
+                Color::rgb(245, 158, 11),
+            );
+            text.draw(
+                p.framebuffer(),
+                &text.fit(&collection.name, 13.0, r.width() - 66.0),
+                r.left() + 30.0,
+                r.top() + 20.0,
+                13.0,
+                t.text,
+            );
+            if r.contains(self.hover) {
+                text.draw(
+                    p.framebuffer(),
+                    "✕",
+                    r.right() - 22.0,
+                    r.top() + 20.0,
+                    12.0,
+                    t.text_muted,
+                );
+            }
+        }
+    }
+
+    pub(crate) fn collections_sidebar_click(&mut self, x: f32, y: f32, h: f32) -> bool {
+        let (_, rows) = self.collections_sidebar_rows(h);
+        for (r, i) in rows {
+            if r.contains(Point::new(x, y)) {
+                let Some(collection) = self.library.collections.get(i).cloned() else {
+                    return true;
+                };
+                if x >= r.right() - 30.0 {
+                    // ✕ zone: delete the saved search.
+                    self.library.remove_collection(&collection.name);
+                    self.save_library();
+                    self.tab().status = format!("Removed saved search “{}”", collection.name);
+                } else {
+                    self.open_collection(&collection.name, &collection.query);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    // ---- tags sidebar -------------------------------------------------------
+    /// (header_y, rows) where a row is (rect, Some(tag) or None for All).
+    pub(crate) fn tags_sidebar_rows(&self, h: f32) -> (f32, Vec<(Rect, Option<String>)>) {
+        let (collections_header_y, collection_rows) = self.collections_sidebar_rows(h);
+        let collections_bottom = collection_rows
+            .last()
+            .map(|(r, _)| r.bottom())
+            .unwrap_or(collections_header_y + 40.0);
+        let header_y = collections_bottom + 14.0;
         let card_y = h - STATUS_H - self.terminal.height() - 104.0;
         let mut rows = Vec::new();
         let mut y = header_y + 18.0;
@@ -1060,6 +1176,7 @@ impl App {
                             start: Point::new(x, y),
                             active: false,
                             from_shelf: true,
+                            external_started: false,
                         });
                     }
                     _ => {}
@@ -1071,7 +1188,7 @@ impl App {
     }
 
     // ---- internal drag -------------------------------------------------------
-    pub(crate) fn drag_move(&mut self, x: f32, y: f32, h: f32) {
+    pub(crate) fn drag_move(&mut self, x: f32, y: f32, w: f32, h: f32) {
         let Some(drag) = &mut self.drag else { return };
         let dx = x - drag.start.x;
         let dy = y - drag.start.y;
@@ -1081,6 +1198,24 @@ impl App {
         // Dragging to the bottom edge reveals the shelf as a drop target.
         if drag.active && !drag.from_shelf && !self.shelf_open && y > h - STATUS_H - 56.0 {
             self.shelf_open = true;
+        }
+        // Pointer left the window mid-drag: hand off to an external
+        // drag so other apps can receive the files. The main loop
+        // performs the platform call (it owns the window).
+        if drag.active && !drag.external_started && (x < 0.0 || y < 0.0 || x >= w || y >= h) {
+            drag.external_started = true;
+            self.pending_external_drag = Some(drag.paths.clone());
+        }
+    }
+
+    /// Pointer left the surface (Wayland may report this instead of
+    /// out-of-bounds motion during a drag).
+    pub(crate) fn drag_pointer_leave(&mut self) {
+        if let Some(drag) = &mut self.drag {
+            if drag.active && !drag.external_started {
+                drag.external_started = true;
+                self.pending_external_drag = Some(drag.paths.clone());
+            }
         }
     }
 

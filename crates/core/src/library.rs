@@ -1595,6 +1595,15 @@ mod tests {
         // Root filter excludes matches outside the roots.
         let wrong_root = Collection::new("Nope", "report", vec![dir.path().join("pics")]);
         assert!(wrong_root.evaluate_in(&index).is_empty());
+
+        // Saved searches may use content: phrases.
+        dir.write("docs/plan.md", b"the launch checklist for spring\n");
+        let launch = Collection::new(
+            "Launch",
+            "content:\"launch checklist\"",
+            vec![dir.path().to_path_buf()],
+        );
+        assert_eq!(launch.evaluate(), vec![dir.path().join("docs/plan.md")]);
     }
 
     #[test]

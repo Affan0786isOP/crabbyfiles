@@ -20,11 +20,21 @@
 //! - [`FileIndex::refresh`] — full re-crawl, diffed against the
 //!   stored entries (added/removed/changed/unchanged counts).
 //!
-//! On-disk format v1 (all integers little-endian):
+//! Content search: small text/code/markdown files (see
+//! [`IndexOptions`]) are tokenized into an inverted index
+//! (term -> documents + token positions), so `content:word` and
+//! `content:"exact phrase"` queries answer from the index with a
+//! snippet around the match. Unchanged files reuse their stored
+//! tokens on update/refresh instead of being re-read.
+//!
+//! On-disk format v2 (all integers little-endian):
 //! `UNIFYIDX` magic, version u32, built_unix i64, roots, entries
 //! (path, size u64, modified i64 + nanos u32, kind u8, flags u8),
-//! CRC-32 trailer over everything before it. Saves are atomic
-//! (write temp sibling, rename). Paths are stored as lossy UTF-8.
+//! then content documents (entry index, text excerpt, per-term
+//! position lists), CRC-32 trailer over everything before it.
+//! Version 1 files (no content section) still load. Saves are
+//! atomic (write temp sibling, rename). Paths are stored as
+//! lossy UTF-8.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -34,10 +44,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::archive::crc32;
 use crate::entry::{natural_cmp, now_unix, Kind};
-use crate::search::{parse_query, MatchFields};
+use crate::search::{
+    is_indexable_text, make_snippet, parse_query, read_text_file, tokenize_content, MatchFields,
+    Snippet, MAX_CONTENT_BYTES,
+};
 
 const MAGIC: &[u8; 8] = b"UNIFYIDX";
-const VERSION: u32 = 1;
+const VERSION: u32 = 2;
+/// Text excerpt kept per content document for snippet generation
+/// (matches deeper in the file fall back to reading it).
+const EXCERPT_CHARS: usize = 8192;
+/// Positions stored per term per document (phrase matching beyond
+/// this many occurrences of one word is not attempted).
+const MAX_POSITIONS_PER_TERM: usize = 1024;
 const FLAG_DIR: u8 = 1;
 const FLAG_HIDDEN: u8 = 2;
 const FLAG_SYMLINK: u8 = 4;
@@ -127,6 +146,10 @@ pub struct CrawlStats {
     pub skipped: usize,
     /// Sum of all file sizes under the roots.
     pub total_bytes: u64,
+    /// Files whose contents were tokenized into the content index.
+    pub content_docs: usize,
+    /// Bytes of text tokenized (stored excerpts).
+    pub content_bytes: u64,
 }
 
 /// What an incremental update / refresh changed.
@@ -169,11 +192,43 @@ impl From<io::Error> for IndexError {
 }
 
 /// Crawl options.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct IndexOptions {
     /// Paths never indexed (e.g. the index file itself when it lives
     /// under a root).
     pub skip_paths: Vec<PathBuf>,
+    /// Tokenize small text/code/markdown files for `content:` search.
+    pub index_content: bool,
+    /// Largest file whose contents are indexed.
+    pub max_content_bytes: u64,
+}
+
+impl Default for IndexOptions {
+    fn default() -> Self {
+        IndexOptions {
+            skip_paths: Vec::new(),
+            index_content: true,
+            max_content_bytes: MAX_CONTENT_BYTES,
+        }
+    }
+}
+
+/// One document in the content index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ContentDoc {
+    path: PathBuf,
+    /// First [`EXCERPT_CHARS`] chars of the text, for snippets.
+    excerpt: String,
+    /// Term -> token positions, sorted by term.
+    terms: Vec<(String, Vec<u32>)>,
+}
+
+/// A search result: the entry plus a content snippet when the
+/// query had `content:` terms.
+#[derive(Debug, Clone)]
+pub struct SearchHit<'a> {
+    pub entry: &'a IndexedEntry,
+    pub snippet: Option<Snippet>,
 }
 
 /// A persistent, queryable index over one or more roots.
@@ -183,6 +238,11 @@ pub struct FileIndex {
     roots: Vec<PathBuf>,
     entries: Vec<IndexedEntry>,
     built_unix: i64,
+    /// Content documents, sorted by path.
+    content: Vec<ContentDoc>,
+    /// Inverted index: term -> (content doc index, positions).
+    /// Derived from `content`; rebuilt after build/load/update.
+    inverted: HashMap<String, Vec<(usize, Vec<u32>)>>,
 }
 
 impl FileIndex {
@@ -219,6 +279,26 @@ impl FileIndex {
             .map(|e| e.size)
             .sum()
     }
+    /// Files with indexed contents (searchable via `content:`).
+    pub fn content_doc_count(&self) -> usize {
+        self.content.len()
+    }
+    /// Distinct terms in the content index.
+    pub fn content_term_count(&self) -> usize {
+        self.inverted.len()
+    }
+
+    fn rebuild_inverted(&mut self) {
+        self.inverted.clear();
+        for (doc_idx, doc) in self.content.iter().enumerate() {
+            for (term, positions) in &doc.terms {
+                self.inverted
+                    .entry(term.clone())
+                    .or_default()
+                    .push((doc_idx, positions.clone()));
+            }
+        }
+    }
 
     /// Crawl `roots` from scratch.
     pub fn build(roots: &[PathBuf]) -> (FileIndex, CrawlStats) {
@@ -240,15 +320,19 @@ impl FileIndex {
         progress: &dyn Fn(usize),
         cancel: &AtomicBool,
     ) -> Result<(FileIndex, CrawlStats), IndexError> {
-        let (entries, stats, _) = crawl(roots, options, None, progress, cancel)?;
-        Ok((
-            FileIndex {
-                roots: roots.to_vec(),
-                entries,
-                built_unix: now_unix(),
-            },
-            stats,
-        ))
+        let (entries, mut stats, _) = crawl(roots, options, None, progress, cancel)?;
+        let content = build_content(&entries, options, None, cancel)?;
+        stats.content_docs = content.len();
+        stats.content_bytes = content.iter().map(|d| d.excerpt.len() as u64).sum();
+        let mut index = FileIndex {
+            roots: roots.to_vec(),
+            entries,
+            built_unix: now_unix(),
+            content,
+            inverted: HashMap::new(),
+        };
+        index.rebuild_inverted();
+        Ok((index, stats))
     }
 
     /// Incremental update: reuse subtrees of directories whose mtime
@@ -285,6 +369,7 @@ impl FileIndex {
         cancel: &AtomicBool,
     ) -> Result<UpdateStats, IndexError> {
         let old = std::mem::take(&mut self.entries);
+        let old_content = std::mem::take(&mut self.content);
         let crawled = crawl(
             roots,
             options,
@@ -295,11 +380,18 @@ impl FileIndex {
             },
             progress,
             cancel,
-        );
-        let (entries, crawl_stats, pruned) = match crawled {
+        )
+        .and_then(|(entries, crawl_stats, pruned)| {
+            // Unchanged files reuse their stored tokens; only new or
+            // edited text files are re-read.
+            let content = build_content(&entries, options, Some((&old, &old_content)), cancel)?;
+            Ok((entries, crawl_stats, pruned, content))
+        });
+        let (entries, crawl_stats, pruned, content) = match crawled {
             Ok(v) => v,
             Err(e) => {
                 self.entries = old; // stay usable on failure/cancel
+                self.content = old_content;
                 return Err(e);
             }
         };
@@ -324,6 +416,8 @@ impl FileIndex {
             .filter(|e| !new_paths.contains(e.path.as_path()))
             .count();
         self.entries = entries;
+        self.content = content;
+        self.rebuild_inverted();
         self.roots = roots.to_vec();
         self.built_unix = now_unix();
         Ok(stats)
@@ -338,8 +432,24 @@ impl FileIndex {
     /// Like [`FileIndex::search`] but caps returned results;
     /// also returns the total match count.
     pub fn search_limit(&self, query_text: &str, limit: usize) -> (Vec<&IndexedEntry>, usize) {
+        let (hits, total) = self.search_hits_limit(query_text, limit);
+        (hits.into_iter().map(|h| h.entry).collect(), total)
+    }
+
+    /// Search with content snippets. `content:` phrases are answered
+    /// from the inverted index (all phrases must match); results
+    /// are ranked by match count, then name. Without content terms
+    /// this is the plain name/operator search, sorted by name.
+    pub fn search_hits_limit(&self, query_text: &str, limit: usize) -> (Vec<SearchHit<'_>>, usize) {
         let query = parse_query(query_text);
-        let mut results: Vec<&IndexedEntry> = self
+        let phrases = query.content_phrases();
+        // path -> occurrence score, for content queries.
+        let content_scores: Option<HashMap<&Path, usize>> = if phrases.is_empty() {
+            None
+        } else {
+            Some(self.content_match_scores(&phrases))
+        };
+        let mut scored: Vec<(&IndexedEntry, usize)> = self
             .entries
             .iter()
             .filter(|e| {
@@ -352,11 +462,134 @@ impl FileIndex {
                     extension: &e.extension,
                 })
             })
+            .filter_map(|e| match &content_scores {
+                None => Some((e, 0)),
+                Some(scores) => scores.get(e.path.as_path()).map(|&s| (e, s)),
+            })
             .collect();
-        let total = results.len();
-        results.sort_by(|a, b| natural_cmp(&a.name, &b.name).then_with(|| a.path.cmp(&b.path)));
-        results.truncate(limit);
-        (results, total)
+        let total = scored.len();
+        if content_scores.is_some() {
+            scored.sort_by(|(a, sa), (b, sb)| {
+                sb.cmp(sa)
+                    .then_with(|| natural_cmp(&a.name, &b.name))
+                    .then_with(|| a.path.cmp(&b.path))
+            });
+        } else {
+            scored.sort_by(|(a, _), (b, _)| {
+                natural_cmp(&a.name, &b.name).then_with(|| a.path.cmp(&b.path))
+            });
+        }
+        scored.truncate(limit);
+        let hits = scored
+            .into_iter()
+            .enumerate()
+            .map(|(i, (entry, _))| SearchHit {
+                entry,
+                snippet: if phrases.is_empty() {
+                    None
+                } else {
+                    self.snippet_for(&entry.path, &phrases, i < 60)
+                },
+            })
+            .collect();
+        (hits, total)
+    }
+
+    /// Documents matching every phrase, with total occurrence count.
+    fn content_match_scores(&self, phrases: &[&[String]]) -> HashMap<&Path, usize> {
+        let mut scores: Option<HashMap<usize, usize>> = None;
+        for phrase in phrases {
+            let phrase_scores = self.phrase_scores(phrase);
+            scores = Some(match scores {
+                None => phrase_scores,
+                Some(mut acc) => {
+                    acc.retain(|doc, _| phrase_scores.contains_key(doc));
+                    for (doc, score) in &mut acc {
+                        *score += phrase_scores[doc];
+                    }
+                    acc
+                }
+            });
+            if scores.as_ref().is_some_and(|s| s.is_empty()) {
+                break;
+            }
+        }
+        scores
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(doc, score)| (self.content[doc].path.as_path(), score))
+            .collect()
+    }
+
+    /// Occurrences of one phrase per document (doc index -> count).
+    fn phrase_scores(&self, phrase: &[String]) -> HashMap<usize, usize> {
+        let mut out: HashMap<usize, usize> = HashMap::new();
+        if phrase.is_empty() {
+            return out;
+        }
+        let Some(first) = self.inverted.get(&phrase[0]) else {
+            return out;
+        };
+        if phrase.len() == 1 {
+            for (doc, positions) in first {
+                out.insert(*doc, positions.len());
+            }
+            return out;
+        }
+        // Posting lists for the remaining tokens, by document.
+        let mut rest: Vec<HashMap<usize, &Vec<u32>>> = Vec::new();
+        for term in &phrase[1..] {
+            let Some(postings) = self.inverted.get(term) else {
+                return out;
+            };
+            rest.push(postings.iter().map(|(d, p)| (*d, p)).collect());
+        }
+        for (doc, positions) in first {
+            let Some(others) = rest
+                .iter()
+                .map(|m| m.get(doc).copied())
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            let count = positions
+                .iter()
+                .filter(|&&start| {
+                    others
+                        .iter()
+                        .enumerate()
+                        .all(|(i, pos)| pos.binary_search(&(start + 1 + i as u32)).is_ok())
+                })
+                .count();
+            if count > 0 {
+                out.insert(*doc, count);
+            }
+        }
+        out
+    }
+
+    fn snippet_for(
+        &self,
+        path: &Path,
+        phrases: &[&[String]],
+        allow_file_read: bool,
+    ) -> Option<Snippet> {
+        if let Ok(i) = self
+            .content
+            .binary_search_by(|d| d.path.as_path().cmp(path))
+        {
+            if let Some(snippet) = make_snippet(&self.content[i].excerpt, phrases) {
+                return Some(snippet);
+            }
+        }
+        // Match is past the stored excerpt: read the file (bounded
+        // to the first hits so a keystroke never reads hundreds).
+        if allow_file_read {
+            if let Some(text) = read_text_file(path, MAX_CONTENT_BYTES) {
+                return make_snippet(&text, phrases);
+            }
+        }
+        None
     }
 
     /// Serialize to the binary format.
@@ -388,6 +621,30 @@ impl FileIndex {
             }
             out.push(flags);
         }
+        // Content documents (v2): entry index, excerpt, term positions.
+        let docs: Vec<(u32, &ContentDoc)> = self
+            .content
+            .iter()
+            .filter_map(|doc| {
+                self.entries
+                    .binary_search_by(|e| e.path.cmp(&doc.path))
+                    .ok()
+                    .map(|i| (i as u32, doc))
+            })
+            .collect();
+        out.extend_from_slice(&(docs.len() as u32).to_le_bytes());
+        for (entry_idx, doc) in docs {
+            out.extend_from_slice(&entry_idx.to_le_bytes());
+            write_str(&mut out, &doc.excerpt);
+            out.extend_from_slice(&(doc.terms.len() as u32).to_le_bytes());
+            for (term, positions) in &doc.terms {
+                write_str(&mut out, term);
+                out.extend_from_slice(&(positions.len() as u32).to_le_bytes());
+                for pos in positions {
+                    out.extend_from_slice(&pos.to_le_bytes());
+                }
+            }
+        }
         let crc = crc32(&out);
         out.extend_from_slice(&crc.to_le_bytes());
         out
@@ -412,7 +669,7 @@ impl FileIndex {
             return Err(IndexError::Corrupt("bad magic".into()));
         }
         let version = r.u32()?;
-        if version != VERSION {
+        if version != 1 && version != VERSION {
             return Err(IndexError::UnsupportedVersion(version));
         }
         let built_unix = r.i64()?;
@@ -451,15 +708,50 @@ impl FileIndex {
                 extension,
             });
         }
+        // Content documents (v2 only; v1 indexes load without them
+        // and gain content on the next update/refresh).
+        let mut content: Vec<ContentDoc> = Vec::new();
+        if version >= 2 {
+            let doc_count = r.count(50_000_000)?;
+            for _ in 0..doc_count {
+                let entry_idx = r.u32()? as usize;
+                let path = entries
+                    .get(entry_idx)
+                    .map(|e| e.path.clone())
+                    .ok_or_else(|| IndexError::Corrupt("content doc entry index".into()))?;
+                let excerpt = r.string()?;
+                let term_count = r.count(1_000_000)?;
+                let mut terms = Vec::with_capacity(term_count.min(100_000));
+                for _ in 0..term_count {
+                    let term = r.string()?;
+                    let pos_count = r.count(1_000_000)?;
+                    let mut positions = Vec::with_capacity(pos_count.min(100_000));
+                    for _ in 0..pos_count {
+                        positions.push(r.u32()?);
+                    }
+                    terms.push((term, positions));
+                }
+                content.push(ContentDoc {
+                    path,
+                    excerpt,
+                    terms,
+                });
+            }
+        }
         if r.pos != body.len() {
             return Err(IndexError::Corrupt("trailing bytes".into()));
         }
         entries.sort_by(|a, b| a.path.cmp(&b.path));
-        Ok(FileIndex {
+        content.sort_by(|a, b| a.path.cmp(&b.path));
+        let mut index = FileIndex {
             roots,
             entries,
             built_unix,
-        })
+            content,
+            inverted: HashMap::new(),
+        };
+        index.rebuild_inverted();
+        Ok(index)
     }
 
     /// Save atomically (temp sibling + rename), creating parent dirs.
@@ -479,6 +771,67 @@ impl FileIndex {
         let bytes = fs::read(path)?;
         Self::from_bytes(&bytes)
     }
+}
+
+/// Tokenize eligible text files into content documents. When `old`
+/// is given, files whose size/mtime/kind are unchanged reuse their
+/// stored document instead of being re-read.
+fn build_content(
+    entries: &[IndexedEntry],
+    options: &IndexOptions,
+    old: Option<(&[IndexedEntry], &[ContentDoc])>,
+    cancel: &AtomicBool,
+) -> Result<Vec<ContentDoc>, IndexError> {
+    if !options.index_content {
+        return Ok(Vec::new());
+    }
+    let old_docs: HashMap<&Path, &ContentDoc> = old
+        .map(|(_, docs)| docs.iter().map(|d| (d.path.as_path(), d)).collect())
+        .unwrap_or_default();
+    let old_entries: HashMap<&Path, &IndexedEntry> = old
+        .map(|(entries, _)| entries.iter().map(|e| (e.path.as_path(), e)).collect())
+        .unwrap_or_default();
+    let mut docs = Vec::new();
+    for (i, entry) in entries.iter().enumerate() {
+        if i % 512 == 0 && cancel.load(Ordering::Relaxed) {
+            return Err(IndexError::Cancelled);
+        }
+        if entry.is_dir
+            || entry.is_symlink
+            || !is_indexable_text(&entry.path, entry.size, options.max_content_bytes)
+        {
+            continue;
+        }
+        if let (Some(prev), Some(doc)) = (
+            old_entries.get(entry.path.as_path()),
+            old_docs.get(entry.path.as_path()),
+        ) {
+            if prev.same_state(entry) {
+                docs.push((*doc).clone());
+                continue;
+            }
+        }
+        let Some(text) = read_text_file(&entry.path, options.max_content_bytes) else {
+            continue;
+        };
+        let mut terms: HashMap<String, Vec<u32>> = HashMap::new();
+        for token in tokenize_content(&text) {
+            let positions = terms.entry(token.term).or_default();
+            if positions.len() < MAX_POSITIONS_PER_TERM && positions.last() != Some(&token.position)
+            {
+                positions.push(token.position);
+            }
+        }
+        let mut terms: Vec<(String, Vec<u32>)> = terms.into_iter().collect();
+        terms.sort_by(|a, b| a.0.cmp(&b.0));
+        docs.push(ContentDoc {
+            path: entry.path.clone(),
+            excerpt: text.chars().take(EXCERPT_CHARS).collect(),
+            terms,
+        });
+    }
+    docs.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(docs)
 }
 
 fn write_str(out: &mut Vec<u8>, s: &str) {
@@ -890,6 +1243,7 @@ mod tests {
         fs::write(&index_file, b"placeholder").unwrap();
         let opts = IndexOptions {
             skip_paths: vec![index_file.clone()],
+            ..Default::default()
         };
         let (index, stats) = FileIndex::build_with(
             &[dir.path().to_path_buf(), dir.path().join("does-not-exist")],
@@ -905,6 +1259,7 @@ mod tests {
         let sub = dir.path().join("photos");
         let opts = IndexOptions {
             skip_paths: vec![sub.clone()],
+            ..Default::default()
         };
         let (index, _) = FileIndex::build_with(
             &[dir.path().to_path_buf()],
@@ -915,6 +1270,149 @@ mod tests {
         .unwrap();
         assert!(index.entry(&sub).is_none());
         assert!(index.entry(&sub.join("nested/dog.png")).is_none());
+    }
+
+    fn content_sample() -> TempDir {
+        let dir = TempDir::new("index-content");
+        dir.write(
+            "notes/meeting.md",
+            b"# Meeting\nThe quarterly budget review moved to Friday. Budget budget.\n",
+        );
+        dir.write("notes/todo.txt", b"buy milk, review the budget once\n");
+        dir.write(
+            "src/main.rs",
+            b"fn quarterlyReport() { let budget_total = compute(); }\n",
+        );
+        dir.write("src/blob.bin", b"budget\0binary budget");
+        dir.write("photo.jpg", b"budget");
+        dir
+    }
+
+    #[test]
+    fn content_search_word_phrase_and_ranking() {
+        let dir = content_sample();
+        let (index, stats) = FileIndex::build(&[dir.path().to_path_buf()]);
+        // md + txt + rs indexed; .bin and .jpg are not text.
+        assert_eq!(stats.content_docs, 3);
+        assert_eq!(index.content_doc_count(), 3);
+        assert!(index.content_term_count() > 10);
+
+        // Word search ranks by occurrences: meeting.md (3) first.
+        let hits = names(index.search("content:budget"));
+        assert_eq!(hits, ["meeting.md", "main.rs", "todo.txt"]);
+        // Phrase must be consecutive tokens.
+        assert_eq!(
+            names(index.search("content:\"quarterly budget review\"")),
+            ["meeting.md"]
+        );
+        assert!(index.search("content:\"budget quarterly\"").is_empty());
+        // Camel-case sub-word + snake-case parts.
+        assert_eq!(
+            names(index.search("content:quarterly")),
+            ["main.rs", "meeting.md"]
+        );
+        assert_eq!(names(index.search("content:total")), ["main.rs"]);
+        // Combined with name operators.
+        assert_eq!(names(index.search("ext:md content:budget")), ["meeting.md"]);
+        assert!(index.search("content:budget folder:").is_empty());
+        assert!(index.search("content:nosuchword").is_empty());
+    }
+
+    #[test]
+    fn content_snippets_and_round_trip() {
+        let dir = content_sample();
+        let (index, _) = FileIndex::build(&[dir.path().to_path_buf()]);
+        let (hits, total) = index.search_hits_limit("content:\"budget review\"", 10);
+        assert_eq!(total, 1);
+        let snippet = hits[0].snippet.as_ref().expect("snippet");
+        assert_eq!(
+            &snippet.text[snippet.match_start..snippet.match_start + snippet.match_len],
+            "budget review"
+        );
+        // Name-only queries carry no snippet.
+        let (hits, _) = index.search_hits_limit("meeting", 10);
+        assert!(hits[0].snippet.is_none());
+
+        // v2 round-trip preserves content search.
+        let loaded = FileIndex::from_bytes(&index.to_bytes()).unwrap();
+        assert_eq!(loaded.content_doc_count(), 3);
+        assert_eq!(
+            names(loaded.search("content:\"quarterly budget\"")),
+            ["meeting.md"]
+        );
+
+        // A v1 file (entries only) still loads, without content.
+        let mut v1 = Vec::new();
+        v1.extend_from_slice(MAGIC);
+        v1.extend_from_slice(&1u32.to_le_bytes());
+        v1.extend_from_slice(&index.built_unix.to_le_bytes());
+        v1.extend_from_slice(&(index.roots.len() as u32).to_le_bytes());
+        for root in &index.roots {
+            write_str(&mut v1, &root.to_string_lossy());
+        }
+        v1.extend_from_slice(&(index.entries.len() as u32).to_le_bytes());
+        for e in &index.entries {
+            write_str(&mut v1, &e.path.to_string_lossy());
+            v1.extend_from_slice(&e.size.to_le_bytes());
+            v1.extend_from_slice(&e.modified_unix.to_le_bytes());
+            v1.extend_from_slice(&e.modified_nanos.to_le_bytes());
+            v1.push(kind_to_u8(e.kind));
+            let mut flags = 0u8;
+            if e.is_dir {
+                flags |= FLAG_DIR;
+            }
+            if e.is_hidden {
+                flags |= FLAG_HIDDEN;
+            }
+            if e.is_symlink {
+                flags |= FLAG_SYMLINK;
+            }
+            v1.push(flags);
+        }
+        let crc = crc32(&v1);
+        v1.extend_from_slice(&crc.to_le_bytes());
+        let loaded_v1 = FileIndex::from_bytes(&v1).unwrap();
+        assert_eq!(loaded_v1.len(), index.len());
+        assert_eq!(loaded_v1.content_doc_count(), 0);
+        assert!(loaded_v1.search("content:budget").is_empty());
+        assert_eq!(names(loaded_v1.search("meeting")), ["meeting.md"]);
+    }
+
+    #[test]
+    fn content_refresh_and_options() {
+        let dir = content_sample();
+        let roots = vec![dir.path().to_path_buf()];
+        let (mut index, _) = FileIndex::build(&roots);
+        let cancel = AtomicBool::new(false);
+
+        // Edit contents in place; refresh re-tokenizes the file.
+        fs::write(
+            dir.path().join("notes/todo.txt"),
+            b"the zebra migration plan\n",
+        )
+        .unwrap();
+        index
+            .refresh(&roots, &IndexOptions::default(), &|_| {}, &cancel)
+            .unwrap();
+        assert_eq!(names(index.search("content:zebra")), ["todo.txt"]);
+        assert!(!names(index.search("content:milk")).contains(&"todo.txt".to_string()));
+
+        // index_content off: no documents, content search empty.
+        let opts = IndexOptions {
+            index_content: false,
+            ..Default::default()
+        };
+        let (index, stats) = FileIndex::build_with(&roots, &opts, &|_| {}, &cancel).unwrap();
+        assert_eq!(stats.content_docs, 0);
+        assert!(index.search("content:budget").is_empty());
+
+        // Size cap excludes larger text files.
+        let opts = IndexOptions {
+            max_content_bytes: 10,
+            ..Default::default()
+        };
+        let (index, _) = FileIndex::build_with(&roots, &opts, &|_| {}, &cancel).unwrap();
+        assert_eq!(index.content_doc_count(), 0);
     }
 
     #[test]

@@ -34,11 +34,20 @@ pub(crate) struct BatchDlg {
     pub field: TextField,
     pub paths: Vec<PathBuf>,
 }
+#[derive(Clone)]
+pub(crate) struct GlobalHit {
+    pub entry: unify_core::IndexedEntry,
+    pub snippet: Option<unify_core::Snippet>,
+}
 pub(crate) struct GlobalSearch {
     pub field: TextField,
-    pub results: Vec<unify_core::IndexedEntry>,
+    pub results: Vec<GlobalHit>,
     pub total: usize,
     pub sel: usize,
+    /// Saved-search / collection name when opened from the sidebar.
+    pub title: Option<String>,
+    /// Ctrl+S save-as-collection name field, while editing.
+    pub save_name: Option<TextField>,
 }
 
 /// Messages from the background indexer thread.
@@ -100,6 +109,8 @@ pub(crate) const COMMANDS: &[(&str, &str, &str)] = &[
     ("add-shelf", "Add Selected to Shelf", ""),
     ("paste-file", "Paste Clipboard as File", "Ctrl+Alt+V"),
     ("clear-tag-filter", "Clear Tag Filter", ""),
+    ("save-search", "Save Search as Collection…", "Ctrl+S"),
+    ("collections", "Saved Searches / Collections", ""),
 ];
 
 fn fuzzy_score(query: &str, label: &str) -> Option<i32> {
@@ -1005,6 +1016,20 @@ impl App {
             "clear-tag-filter" => {
                 self.tag_filter = None;
                 self.refilter();
+            }
+            "save-search" => {
+                if self.global.is_none() {
+                    self.open_global_search(None);
+                }
+                self.begin_save_search();
+            }
+            "collections" => {
+                // Open the first saved search, or an empty global
+                // search ready to save as one.
+                match self.library.collections.first().cloned() {
+                    Some(c) => self.open_collection(&c.name, &c.query),
+                    None => self.open_global_search(None),
+                }
             }
             "settings" => self.open_settings(0),
             "network-connect" => self.open_network_dialog(None),
@@ -2362,7 +2387,10 @@ impl App {
         self.index_rx = Some(rx);
         self.index_status = "Indexing…".into();
         std::thread::spawn(move || {
-            let options = unify_core::IndexOptions { skip_paths };
+            let options = unify_core::IndexOptions {
+                skip_paths,
+                ..Default::default()
+            };
             let progress = |n: usize| {
                 let _ = tx.send(IndexMsg::Progress(n));
             };
@@ -2380,8 +2408,9 @@ impl App {
                     };
                     updated.map(|stats| {
                         let msg = format!(
-                            "Index ready · {} entries (+{} −{} ~{})",
+                            "Index ready · {} entries · {} content docs (+{} −{} ~{})",
                             idx.len(),
+                            idx.content_doc_count(),
                             stats.added,
                             stats.removed,
                             stats.changed
@@ -2392,8 +2421,9 @@ impl App {
                 None => unify_core::FileIndex::build_with(&roots, &options, &progress, &cancel)
                     .map(|(idx, stats)| {
                         let msg = format!(
-                            "Index ready · {} entries · {}",
+                            "Index ready · {} entries · {} content docs · {}",
                             idx.len(),
+                            stats.content_docs,
                             format_size(stats.total_bytes)
                         );
                         (idx, msg)
@@ -2446,9 +2476,18 @@ impl App {
     }
 
     pub(crate) fn open_global_search(&mut self, query: Option<String>) {
+        self.open_global_search_titled(query, None);
+    }
+
+    /// Open a saved search / smart folder from the sidebar.
+    pub(crate) fn open_collection(&mut self, name: &str, query: &str) {
+        self.open_global_search_titled(Some(query.to_string()), Some(name.to_string()));
+    }
+
+    fn open_global_search_titled(&mut self, query: Option<String>, title: Option<String>) {
         let mut field = TextField::new(
             ui::WidgetId(20),
-            "Search everywhere — try ext:pdf size:>1mb dm:today",
+            "Search everywhere — try content:\"exact phrase\" ext:pdf size:>1mb",
         );
         if let Some(query) = query {
             field.set_text(query);
@@ -2458,9 +2497,55 @@ impl App {
             results: Vec::new(),
             total: 0,
             sel: 0,
+            title,
+            save_name: None,
         });
         self.focus = Focus::None;
         self.run_global_query();
+    }
+
+    /// Ctrl+S in global search: name the current query and persist
+    /// it as a collection (saved search / smart folder).
+    pub(crate) fn begin_save_search(&mut self) {
+        let Some(global) = &mut self.global else {
+            return;
+        };
+        if global.field.text().trim().is_empty() {
+            return;
+        }
+        let mut field = TextField::new(ui::WidgetId(21), "Collection name");
+        let suggested = global
+            .title
+            .clone()
+            .unwrap_or_else(|| global.field.text().trim().chars().take(40).collect());
+        field.set_text(suggested);
+        field.select_all();
+        global.save_name = Some(field);
+    }
+
+    fn save_search(&mut self) {
+        let Some(global) = &self.global else { return };
+        let Some(name_field) = &global.save_name else {
+            return;
+        };
+        let name = name_field.text().trim().to_string();
+        let query = global.field.text().trim().to_string();
+        if name.is_empty() || query.is_empty() {
+            return;
+        }
+        let roots = self
+            .index
+            .as_ref()
+            .map(|idx| idx.roots().to_vec())
+            .unwrap_or_default();
+        self.library
+            .upsert_collection(unify_core::Collection::new(&name, &query, roots));
+        self.save_library();
+        if let Some(global) = &mut self.global {
+            global.title = Some(name.clone());
+            global.save_name = None;
+        }
+        self.tab().status = format!("Saved search “{name}” to the sidebar");
     }
 
     fn run_global_query(&mut self) {
@@ -2470,8 +2555,14 @@ impl App {
         let query = global.field.text().to_string();
         match &self.index {
             Some(index) if !query.trim().is_empty() => {
-                let (results, total) = index.search_limit(&query, 500);
-                global.results = results.into_iter().cloned().collect();
+                let (hits, total) = index.search_hits_limit(&query, 500);
+                global.results = hits
+                    .into_iter()
+                    .map(|hit| GlobalHit {
+                        entry: hit.entry.clone(),
+                        snippet: hit.snippet,
+                    })
+                    .collect();
                 global.total = total;
             }
             _ => {
@@ -2489,7 +2580,7 @@ impl App {
             .global
             .as_ref()
             .and_then(|g| g.results.get(g.sel))
-            .cloned();
+            .map(|hit| hit.entry.clone());
         let Some(entry) = entry else { return };
         self.global = None;
         if entry.is_dir {
@@ -2509,14 +2600,22 @@ impl App {
     fn global_rows_top(r: Rect) -> f32 {
         r.top() + 132.0
     }
-    fn global_visible_rows(r: Rect) -> usize {
-        (((r.bottom() - 44.0) - Self::global_rows_top(r)) / 46.0)
+    fn global_bottom_margin(&self) -> f32 {
+        // Extra room for the save-as-collection name field.
+        if self.global.as_ref().is_some_and(|g| g.save_name.is_some()) {
+            96.0
+        } else {
+            44.0
+        }
+    }
+    fn global_visible_rows(&self, r: Rect) -> usize {
+        (((r.bottom() - self.global_bottom_margin()) - Self::global_rows_top(r)) / 46.0)
             .floor()
             .max(1.0) as usize
     }
     fn global_first_row(&self, r: Rect) -> usize {
         let sel = self.global.as_ref().map(|g| g.sel).unwrap_or(0);
-        let visible = Self::global_visible_rows(r);
+        let visible = self.global_visible_rows(r);
         sel.saturating_sub(visible - 1)
     }
     fn global_row_at(&self, _x: f32, y: f32, w: f32, h: f32) -> Option<usize> {
@@ -2544,9 +2643,14 @@ impl App {
         );
         p.rounded_rect(r, 16.0, t.surface);
         p.border(r, 16.0, 1.0, t.border);
+        let heading = global
+            .title
+            .as_deref()
+            .map(|name| format!("★ {name}"))
+            .unwrap_or_else(|| "Search everywhere".to_string());
         text.draw(
             p.framebuffer(),
-            "Search everywhere",
+            &text.fit(&heading, 19.0, r.width() * 0.4),
             r.left() + 24.0,
             r.top() + 38.0,
             19.0,
@@ -2588,7 +2692,7 @@ impl App {
         );
         text.draw(
             p.framebuffer(),
-            "Operators: ext:pdf · size:>1mb · dm:today · folder: · !exclude · *.png · /path/",
+            "Operators: content:word · content:\"exact phrase\" · ext:pdf · size:>1mb · dm:today · folder: · !exclude",
             r.left() + 24.0,
             r.top() + 118.0,
             12.0,
@@ -2612,10 +2716,16 @@ impl App {
                 t.text_muted,
             );
         }
-        let visible = Self::global_visible_rows(r);
+        let visible = self.global_visible_rows(r);
         let first = self.global_first_row(r);
-        p.push_clip(Rect::new(r.left(), top, r.width(), r.bottom() - 44.0 - top));
-        for (i, entry) in global.results.iter().enumerate().skip(first).take(visible) {
+        p.push_clip(Rect::new(
+            r.left(),
+            top,
+            r.width(),
+            r.bottom() - self.global_bottom_margin() - top,
+        ));
+        for (i, hit) in global.results.iter().enumerate().skip(first).take(visible) {
+            let entry = &hit.entry;
             let y = top + (i - first) as f32 * 46.0;
             if i == global.sel {
                 p.rounded_rect(
@@ -2643,14 +2753,49 @@ impl App {
                 14.5,
                 t.text,
             );
-            text.draw(
-                p.framebuffer(),
-                &text.fit(&parent, 12.0, r.width() - 300.0),
-                r.left() + 60.0,
-                y + 39.0,
-                12.0,
-                t.text_muted,
-            );
+            match &hit.snippet {
+                Some(snippet) => {
+                    let avail = r.width() - 300.0;
+                    let shown = text.fit(&snippet.text, 12.0, avail);
+                    text.draw(
+                        p.framebuffer(),
+                        &shown,
+                        r.left() + 60.0,
+                        y + 39.0,
+                        12.0,
+                        t.text_muted,
+                    );
+                    // Highlight the matched span (when it survived
+                    // fitting) in the accent color.
+                    let m_start = snippet.match_start.min(shown.len());
+                    let m_end = (snippet.match_start + snippet.match_len).min(shown.len());
+                    if m_start < m_end
+                        && shown.is_char_boundary(m_start)
+                        && shown.is_char_boundary(m_end)
+                        && shown[..m_end] == snippet.text[..m_end]
+                    {
+                        let before_w = text.width(&shown[..m_start], 12.0);
+                        text.draw(
+                            p.framebuffer(),
+                            &shown[m_start..m_end],
+                            r.left() + 60.0 + before_w,
+                            y + 39.0,
+                            12.0,
+                            t.accent,
+                        );
+                    }
+                }
+                None => {
+                    text.draw(
+                        p.framebuffer(),
+                        &text.fit(&parent, 12.0, r.width() - 300.0),
+                        r.left() + 60.0,
+                        y + 39.0,
+                        12.0,
+                        t.text_muted,
+                    );
+                }
+            }
             let size = format_size(entry.size);
             let sw = text.width(&size, 13.0);
             text.draw(
@@ -2671,9 +2816,30 @@ impl App {
             );
         }
         p.pop_clip();
+        if let Some(name_field) = &global.save_name {
+            text.draw(
+                p.framebuffer(),
+                "Save as collection:",
+                r.left() + 24.0,
+                r.bottom() - 62.0,
+                12.5,
+                t.text,
+            );
+            self.draw_field(
+                p,
+                text,
+                Rect::new(r.left() + 160.0, r.bottom() - 84.0, r.width() - 184.0, 36.0),
+                name_field,
+                true,
+            );
+        }
         text.draw(
             p.framebuffer(),
-            "↑↓ select · Enter open/reveal · Esc close",
+            if global.save_name.is_some() {
+                "Enter save collection · Esc cancel"
+            } else {
+                "↑↓ select · Enter open/reveal · Ctrl+S save search · Esc close"
+            },
             r.left() + 24.0,
             r.bottom() - 16.0,
             12.0,
@@ -2758,8 +2924,28 @@ impl App {
             return self.network_key(key, mods);
         }
         if self.global.is_some() {
+            let saving = self.global.as_ref().is_some_and(|g| g.save_name.is_some());
+            if saving {
+                match key {
+                    Key::Escape => {
+                        if let Some(g) = &mut self.global {
+                            g.save_name = None;
+                        }
+                    }
+                    Key::Enter => self.save_search(),
+                    _ => {
+                        if let Some(g) = &mut self.global {
+                            if let Some(field) = &mut g.save_name {
+                                Self::edit_field_key(field, key, mods);
+                            }
+                        }
+                    }
+                }
+                return Some(false);
+            }
             match key {
                 Key::Escape => self.global = None,
+                Key::Char('s') if mods.primary() => self.begin_save_search(),
                 Key::Up => {
                     if let Some(g) = &mut self.global {
                         g.sel = g.sel.saturating_sub(1);
@@ -2933,10 +3119,17 @@ impl App {
             return self.network_text(s);
         }
         if self.global.is_some() {
+            let saving = self.global.as_ref().is_some_and(|g| g.save_name.is_some());
             if let Some(g) = &mut self.global {
-                g.field.insert(s);
+                if let Some(field) = &mut g.save_name {
+                    field.insert(s);
+                } else {
+                    g.field.insert(s);
+                }
             }
-            self.run_global_query();
+            if !saving {
+                self.run_global_query();
+            }
             return true;
         }
         if let Some(pal) = &mut self.palette {
@@ -2997,7 +3190,7 @@ impl App {
                     .global
                     .as_ref()
                     .and_then(|g| g.results.get(row))
-                    .cloned();
+                    .map(|hit| hit.entry.clone());
                 if let Some(g) = &mut self.global {
                     g.sel = row;
                 }

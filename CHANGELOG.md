@@ -7,6 +7,29 @@ version (currently 0.1.0, pre-release).
 ## [Unreleased]
 
 ### Added
+- Drag-and-drop out to other apps and full selection support in the
+  platform layer: X11 XDND drag source (modal pointer grab,
+  XdndEnter/Position/Status/Drop/Finished, `text/uri-list` selection
+  serving, accept/reject cursor), XDND target now reads
+  XdndTypeList and reports real drop coordinates; ICCCM INCR
+  incremental clipboard transfers in both directions (large pastes no
+  longer truncate); X11 PRIMARY selection. Wayland
+  `wl_data_device_manager` clipboard + drag source/target and
+  `zwp_primary_selection` primary selection, with pipe transfers.
+  The app hands an internal drag off to an external drag when the
+  pointer leaves the window (listing and shelf), middle-click pastes
+  the primary selection, and copy fills it. Windows drag source
+  (OLE) is not implemented yet.
+- Content search: the persistent index (format v2, v1 files still
+  load) tokenizes small text/code/markdown files into an inverted
+  index with token positions. `content:word` and
+  `content:"exact phrase"` in Search everywhere rank by match count
+  and show a highlighted snippet; camel-case/snake_case sub-words
+  are indexed too. Unchanged files reuse stored tokens on
+  update/refresh. Saved searches / collections: Ctrl+S in Search
+  everywhere persists the query as a sidebar smart folder
+  (click to re-run live, ✕ to remove; Documents/Large files/Images
+  seeded on first run), stored in `library.toml`.
 - Tags/labels/ratings UI: right-click *Tags & Rating…* dialog (7 color
   labels, 0–5 stars, comma-separated tags; multi-select with shared
   prefill), colored dots + stars in list/grid/column/dual views,

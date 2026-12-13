@@ -132,6 +132,14 @@ pub enum Event {
         x: i32,
         y: i32,
     },
+    /// Pointer left the window surface. During an internal drag this is
+    /// the cue to hand off to an external drag (`start_file_drag`).
+    PointerLeave,
+    /// An external drag started with `start_file_drag` finished;
+    /// `accepted` is whether a target took the drop.
+    DragFinished {
+        accepted: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -216,6 +224,22 @@ pub trait Window {
     /// back to requesting text.
     fn request_clipboard_image(&mut self) {
         self.request_clipboard_text();
+    }
+    /// Own the primary selection with `text` (X11 PRIMARY / Wayland
+    /// primary-selection protocol). No-op where unsupported.
+    fn set_primary_text(&mut self, _text: String) {}
+    /// Ask for primary-selection text; delivered as `Event::PasteText`.
+    fn request_primary_text(&mut self) {}
+    /// Start dragging `paths` out to other applications (XDND on X11,
+    /// `wl_data_device.start_drag` on Wayland). Call while the pointer
+    /// button is still held, typically as the pointer leaves the window
+    /// during an internal drag. Returns whether the drag was taken over
+    /// by the platform; completion arrives as `Event::DragFinished`.
+    /// The X11 backend runs the drag modally and only returns after the
+    /// drop/cancel; Wayland returns immediately. Backends without a
+    /// drag source (Windows, for now) return `false`.
+    fn start_file_drag(&mut self, _paths: &[std::path::PathBuf]) -> bool {
+        false
     }
 }
 

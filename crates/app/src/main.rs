@@ -358,6 +358,7 @@ struct App {
     shelf_open: bool,
     shelf_sel: HashSet<PathBuf>,
     drag: Option<DragState>,
+    pending_external_drag: Option<Vec<PathBuf>>,
     paste_as_file_pending: bool,
     paste_text_as_file_pending: bool,
     ops: OpsUi,
@@ -421,8 +422,26 @@ impl App {
             settings_dlg: None,
             confirm_delete: None,
             network: NetworkState::load(),
-            library: unify_core::library::LibraryStore::load(&settings::library_path())
-                .unwrap_or_default(),
+            library: {
+                let path = settings::library_path();
+                let mut store = unify_core::library::LibraryStore::load(&path).unwrap_or_default();
+                if !path.exists() && store.collections.is_empty() {
+                    // First run: seed a few smart folders so saved
+                    // searches are discoverable in the sidebar.
+                    for (name, query) in [
+                        ("Documents", "ext:pdf;docx;xlsx;pptx;md"),
+                        ("Large files", "size:>100mb file:"),
+                        ("Images", "ext:jpg;jpeg;png;gif;webp"),
+                    ] {
+                        store.upsert_collection(unify_core::Collection::new(
+                            name,
+                            query,
+                            Vec::new(),
+                        ));
+                    }
+                }
+                store
+            },
             library_path: settings::library_path(),
             tag_filter: None,
             tag_dlg: None,
@@ -431,6 +450,7 @@ impl App {
             shelf_open: false,
             shelf_sel: HashSet::new(),
             drag: None,
+            pending_external_drag: None,
             paste_as_file_pending: false,
             paste_text_as_file_pending: false,
             ops: OpsUi::new(),
@@ -618,6 +638,7 @@ impl App {
             return;
         }
         let mode = if cut { "cut" } else { "copy" };
+        window.set_primary_text(paths.join("\n"));
         window.set_clipboard_text(format!("{CLIP_MARKER}:{mode}\n{}", paths.join("\n")));
         self.tab().status = format!(
             "{} {} item(s) — Ctrl+V to paste",
@@ -1059,6 +1080,7 @@ impl App {
             );
         }
         self.draw_network_sidebar(&mut p, text, h);
+        self.draw_collections_sidebar(&mut p, text, h);
         self.draw_tags_sidebar(&mut p, text, h);
         let card_y = h - STATUS_H - self.terminal.height() - 104.0;
         p.rounded_rect(
@@ -1589,6 +1611,7 @@ impl App {
                     .iter()
                     .map(|e| e.path.display().to_string())
                     .collect();
+                window.set_primary_text(paths.join("\n"));
                 window.set_clipboard_text(paths.join("\n"));
                 self.tab().status = "Path copied".into();
             }
@@ -1598,10 +1621,12 @@ impl App {
                     .iter()
                     .map(|e| e.name.clone())
                     .collect();
+                window.set_primary_text(names.join("\n"));
                 window.set_clipboard_text(names.join("\n"));
                 self.tab().status = "Name copied".into();
             }
             "copy-current-path" => {
+                window.set_primary_text(self.tab_ref().current.display().to_string());
                 window.set_clipboard_text(self.tab_ref().current.display().to_string());
                 self.tab().status = "Current path copied".into();
             }
@@ -1670,6 +1695,12 @@ impl App {
     ) {
         let (x, y) = (x as f32, y as f32);
         let p = Point::new(x, y);
+        if button == MouseButton::Middle {
+            // X11/Wayland convention: middle-click pastes the primary
+            // selection.
+            window.request_primary_text();
+            return;
+        }
         if button == MouseButton::Left && self.overlay_click(x, y, w, h) {
             return;
         }
@@ -1783,6 +1814,9 @@ impl App {
             if button == MouseButton::Left && self.network_sidebar_click(x, y, h) {
                 return;
             }
+            if button == MouseButton::Left && self.collections_sidebar_click(x, y, h) {
+                return;
+            }
             if button == MouseButton::Left && self.tags_sidebar_click(x, y, h) {
                 return;
             }
@@ -1889,6 +1923,7 @@ impl App {
                         start: Point::new(x, y),
                         active: false,
                         from_shelf: false,
+                        external_started: false,
                     });
                     if let Some(entry) = entry {
                         let now = Instant::now();
@@ -2425,6 +2460,18 @@ fn main() {
     if let Some(query) = std::env::var_os("UNIFY_GLOBAL_SEARCH") {
         app.open_global_search(Some(query.to_string_lossy().into_owned()));
     }
+    if let Ok(name) = std::env::var("UNIFY_COLLECTION") {
+        // Debug hook: open a saved search by name (screenshots).
+        if let Some(c) = app
+            .library
+            .collections
+            .iter()
+            .find(|c| c.name.eq_ignore_ascii_case(&name))
+            .cloned()
+        {
+            app.open_collection(&c.name, &c.query);
+        }
+    }
     let text = TextRenderer {
         font: load_font(),
         mono: load_mono_font(),
@@ -2486,7 +2533,7 @@ fn main() {
             }
             Some(Event::MouseMove { x, y, .. }) => {
                 app.hover = Point::new(x as f32, y as f32);
-                app.drag_move(x as f32, y as f32, height as f32);
+                app.drag_move(x as f32, y as f32, width as f32, height as f32);
                 if app.drag.as_ref().map(|d| d.active).unwrap_or(false) {
                     dirty = true;
                 }
@@ -2498,6 +2545,17 @@ fn main() {
             }
             Some(Event::MouseUp { x, y, .. }) => {
                 app.drag_up(x as f32, y as f32, width as f32, height as f32);
+                dirty = true;
+            }
+            Some(Event::PointerLeave) => {
+                app.drag_pointer_leave();
+            }
+            Some(Event::DragFinished { accepted }) => {
+                app.tab().status = if accepted {
+                    "Dropped in the other app".into()
+                } else {
+                    "Drag cancelled".into()
+                };
                 dirty = true;
             }
             Some(Event::Wheel { delta_y, .. }) => {
@@ -2562,6 +2620,13 @@ fn main() {
             }
             Some(_) => {}
             None => {}
+        }
+        if let Some(paths) = app.pending_external_drag.take() {
+            app.drag = None;
+            if !window.start_file_drag(&paths) {
+                app.tab().status = "Dragging out is not supported on this platform yet".into();
+            }
+            dirty = true;
         }
         if app.poll_nearby() {
             dirty = true;

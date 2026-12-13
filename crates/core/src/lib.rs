@@ -69,7 +69,9 @@ pub use entry::{
     folder_size, format_size, home_dir, list_directory, places, sort_entries, Entry, Kind, Listing,
     Place, SortKey,
 };
-pub use index::{CrawlStats, FileIndex, IndexError, IndexOptions, IndexedEntry, UpdateStats};
+pub use index::{
+    CrawlStats, FileIndex, IndexError, IndexOptions, IndexedEntry, SearchHit, UpdateStats,
+};
 pub use loader::{spawn_loader, LoadRequest, LoadResult, Loader};
 pub use lzma::{
     decode_lzma, decode_lzma2, decode_lzma_alone, decode_lzma_consumed, lzma2_dict_size, LzmaProps,
@@ -92,7 +94,7 @@ pub use ops::{
 };
 pub use qr::{encode as qr_encode, encode_text as qr_encode_text, QrCode, QrError};
 pub use rename::{batch_rename, plan_batch_rename, RenamePlan, RenameSpec};
-pub use search::{parse_query, Query, SearchIndex};
+pub use search::{make_snippet, parse_query, Query, SearchIndex, Snippet, MAX_CONTENT_BYTES};
 pub use sevenzip::{extract_7z, is_7z, list_7z, read_7z_entry, SevenZipEntry};
 pub use sha256::{sha256_hex, Sha256};
 pub use tar::{

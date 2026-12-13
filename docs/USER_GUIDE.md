@@ -77,6 +77,13 @@ operating system.
   app onto it. Click chips to select a subset, right-click a chip to
   remove it, then **Copy Here** / **Move Here** into the current folder —
   or drag chips back out onto the listing to copy them there.
+- **Drag out to other apps** — drag selected files (or shelf chips)
+  past the window edge and drop them into another application (XDND on
+  X11, `wl_data_device` on Wayland); the cursor shows whether the
+  target accepts. Dropping files *in* from other apps works the same
+  way, including onto the shelf. Copying also fills the primary
+  selection, and middle-click pastes it. Large clipboard payloads use
+  incremental (INCR) transfers on X11.
 - **Paste clipboard as file** — Ctrl+Alt+V (or right-click menu) writes
   the clipboard into the current folder: an image becomes
   `Clipboard Image.png` (`.jpg`/`.bmp`/… by type), plain text becomes
@@ -88,6 +95,18 @@ operating system.
   (watch the status bar) and updates incrementally after that. Folder
   sizes are indexed too, so `size:>1gb folder:` finds space hogs.
   Enter opens a folder or reveals a file in its parent.
+- **Content search** — the index also tokenizes small text, code, and
+  markdown files (up to 1 MiB each), so `content:word` and
+  `content:"exact phrase"` search inside files, ranked by match count
+  with a highlighted snippet under each result. Camel-case and
+  snake_case names are split, so `content:query` finds
+  `parseQueryString`. Combine freely: `ext:md content:"launch plan"`.
+- **Saved searches / collections** — in Search everywhere, Ctrl+S
+  saves the current query as a named collection in the sidebar
+  *SAVED SEARCHES* section (a smart folder: it re-runs live against
+  the index every time you open it). Click to open, ✕ on hover to
+  remove. A few defaults (Documents, Large files, Images) are seeded
+  on first run. Collections persist in `library.toml` alongside tags.
 - **Network locations** — sidebar *NETWORK → Connect…* (or command
   palette) browses SMB shares (`smb://server/share`), WebDAV, FTP, and
   HTTP(S) directory listings in a virtual listing: Enter/double-click
@@ -116,6 +135,7 @@ operating system.
 | Ctrl+L | Focus address bar (selects all) |
 | Ctrl+F | Focus search (current folder) |
 | Ctrl+Shift+F | Search everywhere (global index) |
+| Ctrl+S (in Search everywhere) | Save search as collection |
 | Ctrl+T / Ctrl+W | New tab / close tab |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
 | Ctrl+Shift+P | Command palette |

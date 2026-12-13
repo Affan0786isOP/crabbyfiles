@@ -7,7 +7,12 @@
 //! `mmap` (fd passed with `SCM_RIGHTS`), and pointer/keyboard events
 //! translated into the unified [`Event`] model.
 //!
-//! Known limitations, honestly: no clipboard/data-device, no cursor
+//! Clipboard, primary selection, and drag-and-drop go through
+//! `wl_data_device_manager` / `zwp_primary_selection_device_manager_v1`
+//! when the compositor advertises them: selection source/offer, pipe
+//! transfers, drag source (`start_drag`) and drop target.
+//!
+//! Known limitations, honestly: no cursor
 //! theming (`set_cursor` is a no-op), no touch, no fractional scaling
 //! (buffer scale is fixed at 1), and key translation uses a small xkb
 //! keymap parser with a US-evdev fallback rather than full libxkbcommon
@@ -16,6 +21,7 @@
 
 #![allow(non_camel_case_types, dead_code)]
 
+use crate::dnd;
 use crate::wayland::{
     decode_handshake_event, decode_message, encode_bind, encode_get_registry, encode_sync,
     ArgReader, ArgWriter, Global, HandshakeEvent, IdAllocator, Message, WL_DISPLAY_ID,
@@ -91,6 +97,34 @@ extern "C" {
     ) -> *mut c_void;
     fn munmap(addr: *mut c_void, length: usize) -> c_int;
     fn close(fd: c_int) -> c_int;
+    fn pipe2(fds: *mut c_int, flags: c_int) -> c_int;
+    fn fcntl(fd: c_int, cmd: c_int, arg: c_int) -> c_int;
+    fn read(fd: c_int, buf: *mut c_void, count: usize) -> isize;
+}
+
+const O_CLOEXEC: c_int = 0o2000000;
+const O_NONBLOCK: c_int = 0o4000;
+const F_GETFL: c_int = 3;
+const F_SETFL: c_int = 4;
+
+fn set_nonblocking(fd: RawFd) {
+    unsafe {
+        let flags = fcntl(fd, F_GETFL, 0);
+        if flags >= 0 {
+            fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+        }
+    }
+}
+
+/// Write `bytes` to `fd` on a helper thread (selection/drag send events
+/// must not block the UI loop on a slow reader), then close it.
+fn write_fd_async(fd: RawFd, bytes: Vec<u8>) {
+    std::thread::spawn(move || {
+        use std::io::Write;
+        use std::os::unix::io::FromRawFd;
+        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+        let _ = file.write_all(&bytes);
+    });
 }
 
 fn cmsg_align(len: usize) -> usize {
@@ -285,7 +319,55 @@ mod op {
     pub const KEYBOARD_EVENT_KEY: u16 = 3;
     pub const KEYBOARD_EVENT_MODIFIERS: u16 = 4;
     pub const KEYBOARD_EVENT_REPEAT_INFO: u16 = 5;
+    // wl_data_device_manager
+    pub const DDM_CREATE_DATA_SOURCE: u16 = 0;
+    pub const DDM_GET_DATA_DEVICE: u16 = 1;
+    // wl_data_device requests / events
+    pub const DATA_DEVICE_START_DRAG: u16 = 0;
+    pub const DATA_DEVICE_SET_SELECTION: u16 = 1;
+    pub const DATA_DEVICE_EVENT_DATA_OFFER: u16 = 0;
+    pub const DATA_DEVICE_EVENT_ENTER: u16 = 1;
+    pub const DATA_DEVICE_EVENT_LEAVE: u16 = 2;
+    pub const DATA_DEVICE_EVENT_MOTION: u16 = 3;
+    pub const DATA_DEVICE_EVENT_DROP: u16 = 4;
+    pub const DATA_DEVICE_EVENT_SELECTION: u16 = 5;
+    // wl_data_offer requests / events
+    pub const DATA_OFFER_ACCEPT: u16 = 0;
+    pub const DATA_OFFER_RECEIVE: u16 = 1;
+    pub const DATA_OFFER_DESTROY: u16 = 2;
+    pub const DATA_OFFER_FINISH: u16 = 3;
+    pub const DATA_OFFER_SET_ACTIONS: u16 = 4;
+    pub const DATA_OFFER_EVENT_OFFER: u16 = 0;
+    // wl_data_source requests / events
+    pub const DATA_SOURCE_OFFER: u16 = 0;
+    pub const DATA_SOURCE_DESTROY: u16 = 1;
+    pub const DATA_SOURCE_SET_ACTIONS: u16 = 2;
+    pub const DATA_SOURCE_EVENT_TARGET: u16 = 0;
+    pub const DATA_SOURCE_EVENT_SEND: u16 = 1;
+    pub const DATA_SOURCE_EVENT_CANCELLED: u16 = 2;
+    pub const DATA_SOURCE_EVENT_DND_FINISHED: u16 = 4;
+    // zwp_primary_selection_device_manager_v1
+    pub const PSM_CREATE_SOURCE: u16 = 0;
+    pub const PSM_GET_DEVICE: u16 = 1;
+    // zwp_primary_selection_device
+    pub const PRIMARY_DEVICE_SET_SELECTION: u16 = 0;
+    pub const PRIMARY_DEVICE_EVENT_DATA_OFFER: u16 = 0;
+    pub const PRIMARY_DEVICE_EVENT_SELECTION: u16 = 1;
+    // zwp_primary_selection_offer
+    pub const PRIMARY_OFFER_RECEIVE: u16 = 0;
+    pub const PRIMARY_OFFER_DESTROY: u16 = 1;
+    pub const PRIMARY_OFFER_EVENT_OFFER: u16 = 0;
+    // zwp_primary_selection_source
+    pub const PRIMARY_SOURCE_OFFER: u16 = 0;
+    pub const PRIMARY_SOURCE_DESTROY: u16 = 1;
+    pub const PRIMARY_SOURCE_EVENT_SEND: u16 = 0;
+    pub const PRIMARY_SOURCE_EVENT_CANCELLED: u16 = 1;
 }
+
+/// wl_data_device_manager dnd_action bits.
+pub const DND_ACTION_COPY: u32 = 1;
+pub const DND_ACTION_MOVE: u32 = 2;
+const TEXT_MIMES: [&str; 2] = ["text/plain;charset=utf-8", "text/plain"];
 
 pub const SHM_FORMAT_ARGB8888: u32 = 0;
 pub const SHM_FORMAT_XRGB8888: u32 = 1;
@@ -612,6 +694,82 @@ struct ShmBuffer {
     busy: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OfferKind {
+    Selection,
+    Drag,
+    Primary,
+}
+
+struct OfferState {
+    kind: OfferKind,
+    mimes: Vec<String>,
+}
+
+#[derive(Clone)]
+enum SourceContent {
+    Text(String),
+    Files(Vec<PathBuf>),
+}
+
+impl SourceContent {
+    fn mimes(&self) -> &'static [&'static str] {
+        match self {
+            SourceContent::Text(_) => &TEXT_MIMES,
+            SourceContent::Files(_) => &["text/uri-list", "text/plain;charset=utf-8"],
+        }
+    }
+    fn bytes_for(&self, mime: &str) -> Option<Vec<u8>> {
+        match self {
+            SourceContent::Text(text) => {
+                if TEXT_MIMES.contains(&mime) || mime == "UTF8_STRING" {
+                    Some(text.as_bytes().to_vec())
+                } else {
+                    None
+                }
+            }
+            SourceContent::Files(paths) => {
+                if mime == "text/uri-list" {
+                    Some(dnd::encode_uri_list(paths).into_bytes())
+                } else if TEXT_MIMES.contains(&mime) {
+                    Some(
+                        paths
+                            .iter()
+                            .map(|p| p.display().to_string())
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                            .into_bytes(),
+                    )
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+struct SourceState {
+    id: u32,
+    content: SourceContent,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReadKind {
+    Text,
+    Image,
+    Drop,
+}
+
+struct PendingRead {
+    fd: RawFd,
+    buf: Vec<u8>,
+    kind: ReadKind,
+    /// Drop position, for ReadKind::Drop.
+    pos: (i32, i32),
+    /// Offer to finish+destroy after a drop read completes.
+    finish_offer: Option<u32>,
+}
+
 pub struct WaylandWindow {
     stream: UnixStream,
     inbuf: Vec<u8>,
@@ -645,6 +803,25 @@ pub struct WaylandWindow {
     repeat_key: Option<(Key, Instant)>,
     closed: bool,
     close_queued: bool,
+    // Data device (clipboard / drag-and-drop / primary selection).
+    data_device_manager: Option<u32>,
+    data_device_version: u32,
+    data_device: Option<u32>,
+    primary_manager: Option<u32>,
+    primary_device: Option<u32>,
+    offers: HashMap<u32, OfferState>,
+    selection_offer: Option<u32>,
+    primary_offer: Option<u32>,
+    drag_offer: Option<u32>,
+    drag_pos: (i32, i32),
+    selection_source: Option<SourceState>,
+    primary_source: Option<SourceState>,
+    drag_source: Option<SourceState>,
+    pending_reads: Vec<PendingRead>,
+    /// Last input serial (button/key/enter), required by set_selection
+    /// and start_drag.
+    last_serial: u32,
+    last_button_serial: u32,
 }
 
 impl WaylandWindow {
@@ -700,6 +877,22 @@ impl WaylandWindow {
             repeat_key: None,
             closed: false,
             close_queued: false,
+            data_device_manager: None,
+            data_device_version: 0,
+            data_device: None,
+            primary_manager: None,
+            primary_device: None,
+            offers: HashMap::new(),
+            selection_offer: None,
+            primary_offer: None,
+            drag_offer: None,
+            drag_pos: (0, 0),
+            selection_source: None,
+            primary_source: None,
+            drag_source: None,
+            pending_reads: Vec::new(),
+            last_serial: 0,
+            last_button_serial: 0,
         };
 
         // Registry handshake: get_registry + sync, collect globals until
@@ -728,6 +921,30 @@ impl WaylandWindow {
         if let Some(seat) = find("wl_seat") {
             let version = seat.version.min(5);
             win.seat = Some(win.bind(seat, version)?);
+        }
+        if let Some(ddm) = find("wl_data_device_manager") {
+            win.data_device_version = ddm.version.min(3);
+            win.data_device_manager = Some(win.bind(ddm, win.data_device_version)?);
+        }
+        if let Some(psm) = find("zwp_primary_selection_device_manager_v1") {
+            win.primary_manager = Some(win.bind(psm, 1)?);
+        }
+        // Data devices are per-seat.
+        if let (Some(manager), Some(seat)) = (win.data_device_manager, win.seat) {
+            let id = win.ids.alloc();
+            let mut w = ArgWriter::new();
+            w.new_id(id);
+            w.object(seat);
+            win.send(&Message::new(manager, op::DDM_GET_DATA_DEVICE, w.finish()))?;
+            win.data_device = Some(id);
+        }
+        if let (Some(manager), Some(seat)) = (win.primary_manager, win.seat) {
+            let id = win.ids.alloc();
+            let mut w = ArgWriter::new();
+            w.new_id(id);
+            w.object(seat);
+            win.send(&Message::new(manager, op::PSM_GET_DEVICE, w.finish()))?;
+            win.primary_device = Some(id);
         }
 
         // Surface + xdg toplevel.
@@ -889,12 +1106,44 @@ impl WaylandWindow {
         Ok(out)
     }
 
-    /// Read and dispatch events, waiting up to `timeout`.
+    /// Read and dispatch events, waiting up to `timeout`. Also wakes
+    /// for selection/drag pipe reads completing.
     fn pump(&mut self, timeout: Duration) -> Result<(), PlatformError> {
-        for msg in self.read_messages(timeout)? {
+        self.poll_any(timeout);
+        for msg in self.read_messages(Duration::ZERO)? {
             self.dispatch(msg);
         }
+        self.service_pending_reads();
         Ok(())
+    }
+
+    fn poll_any(&self, timeout: Duration) {
+        if self.closed && self.pending_reads.is_empty() {
+            if !timeout.is_zero() {
+                std::thread::sleep(timeout);
+            }
+            return;
+        }
+        let mut fds: Vec<PollFd> = Vec::with_capacity(1 + self.pending_reads.len());
+        if !self.closed {
+            fds.push(PollFd {
+                fd: self.stream.as_raw_fd(),
+                events: POLLIN as i16,
+                revents: 0,
+            });
+        }
+        for read in &self.pending_reads {
+            fds.push(PollFd {
+                fd: read.fd,
+                events: POLLIN as i16,
+                revents: 0,
+            });
+        }
+        if fds.is_empty() {
+            return;
+        }
+        let ms = timeout.as_millis().min(i32::MAX as u128) as c_int;
+        unsafe { poll(fds.as_mut_ptr(), fds.len() as c_ulong, ms) };
     }
 
     fn dispatch(&mut self, msg: Message) {
@@ -967,6 +1216,14 @@ impl WaylandWindow {
                     }
                 }
             }
+            (id, _) if Some(id) == self.data_device => {
+                self.dispatch_data_device(msg.opcode, &mut r)
+            }
+            (id, _) if Some(id) == self.primary_device => {
+                self.dispatch_primary_device(msg.opcode, &mut r)
+            }
+            (id, _) if self.offers.contains_key(&id) => self.dispatch_offer(id, msg.opcode, &mut r),
+            (id, _) if self.is_source(id) => self.dispatch_source(id, msg.opcode, &mut r),
             (id, _) if Some(id) == self.pointer => self.dispatch_pointer(msg.opcode, &mut r),
             (id, _) if Some(id) == self.keyboard => self.dispatch_keyboard(msg.opcode, &mut r),
             (id, op::BUFFER_EVENT_RELEASE) if self.buffers.iter().any(|b| b.id == id) => {
@@ -1015,11 +1272,18 @@ impl WaylandWindow {
     fn dispatch_pointer(&mut self, opcode: u16, r: &mut ArgReader) {
         match opcode {
             op::POINTER_EVENT_ENTER => {
-                let _serial = r.uint();
+                if let Some(serial) = r.uint() {
+                    self.last_serial = serial;
+                }
                 let _surface = r.object();
                 if let (Some(x), Some(y)) = (r.fixed(), r.fixed()) {
                     self.pointer_pos = (x.to_f64().round() as i32, y.to_f64().round() as i32);
                 }
+            }
+            op::POINTER_EVENT_LEAVE => {
+                let _serial = r.uint();
+                let _surface = r.object();
+                self.queue.push_back(Event::PointerLeave);
             }
             op::POINTER_EVENT_MOTION => {
                 let _time = r.uint();
@@ -1033,7 +1297,10 @@ impl WaylandWindow {
                 }
             }
             op::POINTER_EVENT_BUTTON => {
-                let _serial = r.uint();
+                if let Some(serial) = r.uint() {
+                    self.last_serial = serial;
+                    self.last_button_serial = serial;
+                }
                 let _time = r.uint();
                 if let (Some(button), Some(state)) = (r.uint(), r.uint()) {
                     let button = button_from_linux(button);
@@ -1098,6 +1365,9 @@ impl WaylandWindow {
                 }
             }
             op::KEYBOARD_EVENT_ENTER => {
+                if let Some(serial) = r.uint() {
+                    self.last_serial = serial;
+                }
                 self.queue.push_back(Event::Focus(true));
             }
             op::KEYBOARD_EVENT_LEAVE => {
@@ -1118,7 +1388,9 @@ impl WaylandWindow {
                 }
             }
             op::KEYBOARD_EVENT_KEY => {
-                let _serial = r.uint();
+                if let Some(serial) = r.uint() {
+                    self.last_serial = serial;
+                }
                 let _time = r.uint();
                 if let (Some(code), Some(state)) = (r.uint(), r.uint()) {
                     let pressed = state != 0;
@@ -1144,6 +1416,415 @@ impl WaylandWindow {
                 }
             }
             _ => {}
+        }
+    }
+
+    // ---- data device (clipboard / primary / drag-and-drop) ---------------
+
+    fn is_source(&self, id: u32) -> bool {
+        [
+            &self.selection_source,
+            &self.primary_source,
+            &self.drag_source,
+        ]
+        .iter()
+        .any(|s| s.as_ref().map(|s| s.id) == Some(id))
+    }
+
+    fn destroy_offer(&mut self, id: u32) {
+        if let Some(offer) = self.offers.remove(&id) {
+            let opcode = match offer.kind {
+                OfferKind::Primary => op::PRIMARY_OFFER_DESTROY,
+                _ => op::DATA_OFFER_DESTROY,
+            };
+            self.send_best_effort(&Message::new(id, opcode, Vec::new()));
+        }
+        if self.selection_offer == Some(id) {
+            self.selection_offer = None;
+        }
+        if self.primary_offer == Some(id) {
+            self.primary_offer = None;
+        }
+        if self.drag_offer == Some(id) {
+            self.drag_offer = None;
+        }
+    }
+
+    fn destroy_source(&mut self, source: SourceState) {
+        // wl_data_source.destroy and zwp_primary_selection_source.destroy
+        // are both opcode 1.
+        self.send_best_effort(&Message::new(
+            source.id,
+            op::DATA_SOURCE_DESTROY,
+            Vec::new(),
+        ));
+    }
+
+    fn create_source(&mut self, content: SourceContent, primary: bool) -> Option<SourceState> {
+        let manager = if primary {
+            self.primary_manager?
+        } else {
+            self.data_device_manager?
+        };
+        let id = self.ids.alloc();
+        let mut w = ArgWriter::new();
+        w.new_id(id);
+        let create_op = if primary {
+            op::PSM_CREATE_SOURCE
+        } else {
+            op::DDM_CREATE_DATA_SOURCE
+        };
+        self.send_best_effort(&Message::new(manager, create_op, w.finish()));
+        for mime in content.mimes() {
+            let mut w = ArgWriter::new();
+            w.string(Some(mime));
+            let offer_op = if primary {
+                op::PRIMARY_SOURCE_OFFER
+            } else {
+                op::DATA_SOURCE_OFFER
+            };
+            self.send_best_effort(&Message::new(id, offer_op, w.finish()));
+        }
+        Some(SourceState { id, content })
+    }
+
+    /// Start receiving `mime` from an offer over a pipe; completion is
+    /// delivered as an event by `service_pending_reads`.
+    fn receive_offer(
+        &mut self,
+        offer_id: u32,
+        mime: &str,
+        kind: ReadKind,
+        pos: (i32, i32),
+        finish_offer: Option<u32>,
+    ) -> bool {
+        let primary = self
+            .offers
+            .get(&offer_id)
+            .map(|o| o.kind == OfferKind::Primary)
+            .unwrap_or(false);
+        let mut fds = [0 as c_int; 2];
+        if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) } != 0 {
+            return false;
+        }
+        let (read_fd, write_fd) = (fds[0], fds[1]);
+        let mut w = ArgWriter::new();
+        w.string(Some(mime));
+        let opcode = if primary {
+            op::PRIMARY_OFFER_RECEIVE
+        } else {
+            op::DATA_OFFER_RECEIVE
+        };
+        let msg = Message::new(offer_id, opcode, w.finish());
+        if send_with_fd(&self.stream, &msg.to_bytes(), Some(write_fd)).is_err() {
+            unsafe {
+                close(read_fd);
+                close(write_fd);
+            }
+            self.mark_closed();
+            return false;
+        }
+        unsafe { close(write_fd) };
+        set_nonblocking(read_fd);
+        self.pending_reads.push(PendingRead {
+            fd: read_fd,
+            buf: Vec::new(),
+            kind,
+            pos,
+            finish_offer,
+        });
+        true
+    }
+
+    fn service_pending_reads(&mut self) {
+        let mut completed: Vec<PendingRead> = Vec::new();
+        let mut i = 0;
+        while i < self.pending_reads.len() {
+            let mut chunk = [0u8; 16384];
+            let n = unsafe {
+                read(
+                    self.pending_reads[i].fd,
+                    chunk.as_mut_ptr() as *mut c_void,
+                    chunk.len(),
+                )
+            };
+            if n > 0 {
+                self.pending_reads[i]
+                    .buf
+                    .extend_from_slice(&chunk[..n as usize]);
+                i += 1;
+            } else if n == 0 {
+                completed.push(self.pending_reads.remove(i));
+            } else {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::WouldBlock
+                    || err.kind() == io::ErrorKind::Interrupted
+                {
+                    i += 1;
+                } else {
+                    completed.push(self.pending_reads.remove(i));
+                }
+            }
+        }
+        for read in completed {
+            unsafe { close(read.fd) };
+            match read.kind {
+                ReadKind::Text => {
+                    self.queue.push_back(Event::PasteText(
+                        String::from_utf8_lossy(&read.buf).into_owned(),
+                    ));
+                }
+                ReadKind::Image => {
+                    self.queue.push_back(Event::PasteImage {
+                        mime: "image/png".into(),
+                        bytes: read.buf,
+                    });
+                }
+                ReadKind::Drop => {
+                    let paths = dnd::parse_uri_list(&String::from_utf8_lossy(&read.buf));
+                    self.queue.push_back(Event::DropFiles {
+                        paths,
+                        x: read.pos.0,
+                        y: read.pos.1,
+                    });
+                }
+            }
+            if let Some(offer_id) = read.finish_offer {
+                if self.data_device_version >= 3 {
+                    self.send_best_effort(&Message::new(
+                        offer_id,
+                        op::DATA_OFFER_FINISH,
+                        Vec::new(),
+                    ));
+                }
+                self.destroy_offer(offer_id);
+            }
+        }
+    }
+
+    fn dispatch_data_device(&mut self, opcode: u16, r: &mut ArgReader) {
+        match opcode {
+            op::DATA_DEVICE_EVENT_DATA_OFFER => {
+                if let Some(id) = r.new_id() {
+                    self.offers.insert(
+                        id,
+                        OfferState {
+                            kind: OfferKind::Selection,
+                            mimes: Vec::new(),
+                        },
+                    );
+                }
+            }
+            op::DATA_DEVICE_EVENT_ENTER => {
+                let serial = r.uint().unwrap_or(0);
+                self.last_serial = serial;
+                let _surface = r.object();
+                let x = r.fixed().map(|f| f.to_f64().round() as i32).unwrap_or(0);
+                let y = r.fixed().map(|f| f.to_f64().round() as i32).unwrap_or(0);
+                let offer_id = r.object().unwrap_or(0);
+                self.drag_pos = (x, y);
+                if offer_id != 0 {
+                    if let Some(offer) = self.offers.get_mut(&offer_id) {
+                        offer.kind = OfferKind::Drag;
+                    }
+                    self.drag_offer = Some(offer_id);
+                    let accepts = self
+                        .offers
+                        .get(&offer_id)
+                        .map(|o| o.mimes.iter().any(|m| m == "text/uri-list"))
+                        .unwrap_or(false);
+                    let mut w = ArgWriter::new();
+                    w.uint(serial);
+                    w.string(accepts.then_some("text/uri-list"));
+                    self.send_best_effort(&Message::new(
+                        offer_id,
+                        op::DATA_OFFER_ACCEPT,
+                        w.finish(),
+                    ));
+                    if self.data_device_version >= 3 {
+                        let mut w = ArgWriter::new();
+                        w.uint(DND_ACTION_COPY);
+                        w.uint(DND_ACTION_COPY);
+                        self.send_best_effort(&Message::new(
+                            offer_id,
+                            op::DATA_OFFER_SET_ACTIONS,
+                            w.finish(),
+                        ));
+                    }
+                }
+                self.queue.push_back(Event::DragOver { x, y });
+            }
+            op::DATA_DEVICE_EVENT_MOTION => {
+                let _time = r.uint();
+                let x = r.fixed().map(|f| f.to_f64().round() as i32).unwrap_or(0);
+                let y = r.fixed().map(|f| f.to_f64().round() as i32).unwrap_or(0);
+                self.drag_pos = (x, y);
+                self.queue.push_back(Event::DragOver { x, y });
+            }
+            op::DATA_DEVICE_EVENT_LEAVE => {
+                if let Some(id) = self.drag_offer.take() {
+                    self.destroy_offer(id);
+                }
+                self.queue.push_back(Event::DragLeave);
+            }
+            op::DATA_DEVICE_EVENT_DROP => {
+                let pos = self.drag_pos;
+                match self.drag_offer.take() {
+                    Some(id)
+                        if self
+                            .offers
+                            .get(&id)
+                            .map(|o| o.mimes.iter().any(|m| m == "text/uri-list"))
+                            .unwrap_or(false) =>
+                    {
+                        if !self.receive_offer(id, "text/uri-list", ReadKind::Drop, pos, Some(id)) {
+                            self.queue.push_back(Event::DropFiles {
+                                paths: Vec::new(),
+                                x: pos.0,
+                                y: pos.1,
+                            });
+                            self.destroy_offer(id);
+                        }
+                    }
+                    Some(id) => {
+                        self.queue.push_back(Event::DropFiles {
+                            paths: Vec::new(),
+                            x: pos.0,
+                            y: pos.1,
+                        });
+                        self.destroy_offer(id);
+                    }
+                    None => {}
+                }
+            }
+            op::DATA_DEVICE_EVENT_SELECTION => {
+                let offer_id = r.object().unwrap_or(0);
+                if let Some(old) = self.selection_offer.take() {
+                    if old != offer_id {
+                        self.destroy_offer(old);
+                    }
+                }
+                if offer_id != 0 {
+                    if let Some(offer) = self.offers.get_mut(&offer_id) {
+                        offer.kind = OfferKind::Selection;
+                    }
+                    self.selection_offer = Some(offer_id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn dispatch_primary_device(&mut self, opcode: u16, r: &mut ArgReader) {
+        match opcode {
+            op::PRIMARY_DEVICE_EVENT_DATA_OFFER => {
+                if let Some(id) = r.new_id() {
+                    self.offers.insert(
+                        id,
+                        OfferState {
+                            kind: OfferKind::Primary,
+                            mimes: Vec::new(),
+                        },
+                    );
+                }
+            }
+            op::PRIMARY_DEVICE_EVENT_SELECTION => {
+                let offer_id = r.object().unwrap_or(0);
+                if let Some(old) = self.primary_offer.take() {
+                    if old != offer_id {
+                        self.destroy_offer(old);
+                    }
+                }
+                if offer_id != 0 {
+                    self.primary_offer = Some(offer_id);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn dispatch_offer(&mut self, id: u32, opcode: u16, r: &mut ArgReader) {
+        // wl_data_offer.offer and zwp_primary_selection_offer.offer are
+        // both opcode 0 with a mime string.
+        if opcode == op::DATA_OFFER_EVENT_OFFER {
+            if let Some(Some(mime)) = r.string() {
+                if let Some(offer) = self.offers.get_mut(&id) {
+                    offer.mimes.push(mime);
+                }
+            }
+        }
+        // source_actions / action: informational, ignored.
+    }
+
+    fn dispatch_source(&mut self, id: u32, opcode: u16, r: &mut ArgReader) {
+        let is_primary = self.primary_source.as_ref().map(|s| s.id) == Some(id);
+        let is_drag = self.drag_source.as_ref().map(|s| s.id) == Some(id);
+        let send_op = if is_primary {
+            op::PRIMARY_SOURCE_EVENT_SEND
+        } else {
+            op::DATA_SOURCE_EVENT_SEND
+        };
+        let cancelled_op = if is_primary {
+            op::PRIMARY_SOURCE_EVENT_CANCELLED
+        } else {
+            op::DATA_SOURCE_EVENT_CANCELLED
+        };
+        if opcode == send_op {
+            let mime = r.string().flatten().unwrap_or_default();
+            if let Some(fd) = self.fds.pop_front() {
+                let content = if is_primary {
+                    self.primary_source.as_ref().map(|s| s.content.clone())
+                } else if is_drag {
+                    self.drag_source.as_ref().map(|s| s.content.clone())
+                } else {
+                    self.selection_source.as_ref().map(|s| s.content.clone())
+                };
+                match content.and_then(|c| c.bytes_for(&mime)) {
+                    Some(bytes) => write_fd_async(fd, bytes),
+                    None => unsafe {
+                        close(fd);
+                    },
+                }
+            }
+        } else if opcode == cancelled_op {
+            if is_drag {
+                if let Some(source) = self.drag_source.take() {
+                    self.destroy_source(source);
+                }
+                self.queue
+                    .push_back(Event::DragFinished { accepted: false });
+            } else if is_primary {
+                if let Some(source) = self.primary_source.take() {
+                    self.destroy_source(source);
+                }
+            } else if let Some(source) = self.selection_source.take() {
+                self.destroy_source(source);
+            }
+        } else if opcode == op::DATA_SOURCE_EVENT_DND_FINISHED && is_drag {
+            if let Some(source) = self.drag_source.take() {
+                self.destroy_source(source);
+            }
+            self.queue.push_back(Event::DragFinished { accepted: true });
+        }
+        // target / dnd_drop_performed / action: informational.
+    }
+
+    fn request_offer_text(&mut self, offer: Option<u32>) {
+        let mime = offer.and_then(|id| {
+            self.offers.get(&id).and_then(|o| {
+                TEXT_MIMES
+                    .iter()
+                    .find(|m| o.mimes.iter().any(|om| om == *m))
+                    .map(|m| (id, *m))
+            })
+        });
+        match mime {
+            Some((id, mime)) => {
+                if !self.receive_offer(id, mime, ReadKind::Text, (0, 0), None) {
+                    self.queue.push_back(Event::PasteText(String::new()));
+                }
+            }
+            None => self.queue.push_back(Event::PasteText(String::new())),
         }
     }
 
@@ -1391,14 +2072,130 @@ impl Window for WaylandWindow {
     fn size(&self) -> (u32, u32) {
         (self.width, self.height)
     }
-    // set_cursor / clipboard: not implemented on Wayland yet (no cursor
-    // theme / data-device); trait defaults are no-ops.
+    // set_cursor: not implemented on Wayland yet (no cursor theme);
+    // the trait default is a no-op.
+
+    fn set_clipboard_text(&mut self, text: String) {
+        let Some(device) = self.data_device else {
+            return;
+        };
+        let Some(source) = self.create_source(SourceContent::Text(text), false) else {
+            return;
+        };
+        let mut w = ArgWriter::new();
+        w.object(source.id);
+        w.uint(self.last_serial);
+        self.send_best_effort(&Message::new(
+            device,
+            op::DATA_DEVICE_SET_SELECTION,
+            w.finish(),
+        ));
+        if let Some(old) = self.selection_source.replace(source) {
+            self.destroy_source(old);
+        }
+    }
+
+    fn request_clipboard_text(&mut self) {
+        let offer = self.selection_offer;
+        self.request_offer_text(offer);
+    }
+
+    fn request_clipboard_image(&mut self) {
+        let offer = self.selection_offer.filter(|id| {
+            self.offers
+                .get(id)
+                .map(|o| o.mimes.iter().any(|m| m == "image/png"))
+                .unwrap_or(false)
+        });
+        match offer {
+            Some(id) => {
+                if !self.receive_offer(id, "image/png", ReadKind::Image, (0, 0), None) {
+                    self.queue.push_back(Event::PasteImage {
+                        mime: "image/png".into(),
+                        bytes: Vec::new(),
+                    });
+                }
+            }
+            None => self.queue.push_back(Event::PasteImage {
+                mime: "image/png".into(),
+                bytes: Vec::new(),
+            }),
+        }
+    }
+
+    fn set_primary_text(&mut self, text: String) {
+        let Some(device) = self.primary_device else {
+            return;
+        };
+        let Some(source) = self.create_source(SourceContent::Text(text), true) else {
+            return;
+        };
+        let mut w = ArgWriter::new();
+        w.object(source.id);
+        w.uint(self.last_serial);
+        self.send_best_effort(&Message::new(
+            device,
+            op::PRIMARY_DEVICE_SET_SELECTION,
+            w.finish(),
+        ));
+        if let Some(old) = self.primary_source.replace(source) {
+            self.destroy_source(old);
+        }
+    }
+
+    fn request_primary_text(&mut self) {
+        let offer = self.primary_offer;
+        self.request_offer_text(offer);
+    }
+
+    fn start_file_drag(&mut self, paths: &[PathBuf]) -> bool {
+        if paths.is_empty() {
+            return false;
+        }
+        let Some(device) = self.data_device else {
+            return false;
+        };
+        let Some(source) = self.create_source(SourceContent::Files(paths.to_vec()), false) else {
+            return false;
+        };
+        if self.data_device_version >= 3 {
+            let mut w = ArgWriter::new();
+            w.uint(DND_ACTION_COPY);
+            self.send_best_effort(&Message::new(
+                source.id,
+                op::DATA_SOURCE_SET_ACTIONS,
+                w.finish(),
+            ));
+        }
+        let serial = if self.last_button_serial != 0 {
+            self.last_button_serial
+        } else {
+            self.last_serial
+        };
+        let mut w = ArgWriter::new();
+        w.object(source.id);
+        w.object(self.surface);
+        w.object(0); // no drag icon surface
+        w.uint(serial);
+        self.send_best_effort(&Message::new(
+            device,
+            op::DATA_DEVICE_START_DRAG,
+            w.finish(),
+        ));
+        if let Some(old) = self.drag_source.replace(source) {
+            self.destroy_source(old);
+        }
+        true
+    }
 }
 
 impl Drop for WaylandWindow {
     fn drop(&mut self) {
         for fd in self.fds.drain(..) {
             unsafe { close(fd) };
+        }
+        for read in self.pending_reads.drain(..) {
+            unsafe { close(read.fd) };
         }
         if !self.closed {
             if self.toplevel != 0 {
@@ -1960,6 +2757,454 @@ mod tests {
         });
         let result = WaylandWindow::from_stream(client, &WindowConfig::default());
         assert!(result.is_err());
+        server_thread.join().unwrap();
+    }
+
+    #[derive(Default)]
+    struct DdState {
+        binds: HashMap<String, u32>,
+        data_device: u32,
+        primary_device: u32,
+        surface: u32,
+        sources: HashMap<u32, Vec<String>>, // source id -> offered mimes
+        selection_bytes: Vec<u8>,
+        primary_bytes: Vec<u8>,
+        drag_bytes: Vec<u8>,
+        drag_started: bool,
+        accepted_mime: Option<String>,
+        finished_offers: usize,
+    }
+
+    #[test]
+    fn mock_compositor_data_device() {
+        use std::io::Read;
+        let (client, server) = UnixStream::pair().unwrap();
+        let state = Arc::new(Mutex::new(DdState::default()));
+        let fake_state = state.clone();
+        let server_thread = std::thread::spawn(move || {
+            let stream = server;
+            let mut inbuf: Vec<u8> = Vec::new();
+            let mut fds: VecDeque<RawFd> = VecDeque::new();
+            let mut registry = 0u32;
+            let mut seat = 0u32;
+            let mut xdg_surface = 0u32;
+            let mut toplevel = 0u32;
+            let mut configured = false;
+            let send = |stream: &UnixStream, msg: &Message| {
+                send_with_fd(stream, &msg.to_bytes(), None).unwrap();
+            };
+            let read_pipe_async = |fd: RawFd, slot: fn(&mut DdState) -> &mut Vec<u8>| {
+                let state = fake_state.clone();
+                std::thread::spawn(move || {
+                    let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+                    let mut bytes = Vec::new();
+                    let _ = file.read_to_end(&mut bytes);
+                    *slot(&mut state.lock().unwrap()) = bytes;
+                });
+            };
+            loop {
+                let msg = loop {
+                    if let Some((msg, n)) = decode_message(&inbuf) {
+                        inbuf.drain(..n);
+                        break msg;
+                    }
+                    if !poll_readable(&stream, Duration::from_secs(5)) {
+                        return;
+                    }
+                    let mut buf = [0u8; 8192];
+                    match recv_chunk(&stream, &mut buf) {
+                        Ok((0, _)) => return,
+                        Ok((n, got)) => {
+                            inbuf.extend_from_slice(&buf[..n]);
+                            fds.extend(got);
+                        }
+                        Err(_) => return,
+                    }
+                };
+                let mut r = ArgReader::new(&msg.payload);
+                let (data_device, primary_device, surface) = {
+                    let st = fake_state.lock().unwrap();
+                    (st.data_device, st.primary_device, st.surface)
+                };
+                let binds = fake_state.lock().unwrap().binds.clone();
+                let id_of = |iface: &str| binds.get(iface).copied().unwrap_or(0);
+                match (msg.object_id, msg.opcode) {
+                    (WL_DISPLAY_ID, 1) => {
+                        registry = r.new_id().unwrap();
+                        for (name, iface, version) in [
+                            (1, "wl_compositor", 4),
+                            (2, "wl_shm", 1),
+                            (3, "wl_seat", 5),
+                            (4, "xdg_wm_base", 5),
+                            (5, "wl_data_device_manager", 3),
+                            (6, "zwp_primary_selection_device_manager_v1", 1),
+                        ] {
+                            let mut w = ArgWriter::new();
+                            w.uint(name);
+                            w.string(Some(iface));
+                            w.uint(version);
+                            send(&stream, &Message::new(registry, 0, w.finish()));
+                        }
+                    }
+                    (WL_DISPLAY_ID, 0) => {
+                        let callback = r.new_id().unwrap();
+                        let mut w = ArgWriter::new();
+                        w.uint(0);
+                        send(&stream, &Message::new(callback, 0, w.finish()));
+                    }
+                    (id, 0) if id == registry && registry != 0 => {
+                        let _name = r.uint().unwrap();
+                        let interface = r.string().unwrap().unwrap();
+                        let _version = r.uint().unwrap();
+                        let new_id = r.new_id().unwrap();
+                        fake_state
+                            .lock()
+                            .unwrap()
+                            .binds
+                            .insert(interface.clone(), new_id);
+                        if interface == "wl_seat" {
+                            seat = new_id;
+                            let mut w = ArgWriter::new();
+                            w.uint(SEAT_CAP_POINTER | SEAT_CAP_KEYBOARD);
+                            send(
+                                &stream,
+                                &Message::new(new_id, op::SEAT_EVENT_CAPABILITIES, w.finish()),
+                            );
+                        }
+                    }
+                    (id, op::DDM_GET_DATA_DEVICE) if id == id_of("wl_data_device_manager") => {
+                        let device = r.new_id().unwrap();
+                        let _seat = r.object().unwrap();
+                        fake_state.lock().unwrap().data_device = device;
+                        // Proactively offer a selection.
+                        let offer = 0xff00_0001;
+                        let mut w = ArgWriter::new();
+                        w.new_id(offer);
+                        send(
+                            &stream,
+                            &Message::new(device, op::DATA_DEVICE_EVENT_DATA_OFFER, w.finish()),
+                        );
+                        let mut w = ArgWriter::new();
+                        w.string(Some("text/plain;charset=utf-8"));
+                        send(
+                            &stream,
+                            &Message::new(offer, op::DATA_OFFER_EVENT_OFFER, w.finish()),
+                        );
+                        let mut w = ArgWriter::new();
+                        w.object(offer);
+                        send(
+                            &stream,
+                            &Message::new(device, op::DATA_DEVICE_EVENT_SELECTION, w.finish()),
+                        );
+                    }
+                    (id, op::PSM_GET_DEVICE)
+                        if id == id_of("zwp_primary_selection_device_manager_v1") =>
+                    {
+                        let device = r.new_id().unwrap();
+                        let _seat = r.object().unwrap();
+                        fake_state.lock().unwrap().primary_device = device;
+                        let offer = 0xff00_0002;
+                        let mut w = ArgWriter::new();
+                        w.new_id(offer);
+                        send(
+                            &stream,
+                            &Message::new(device, op::PRIMARY_DEVICE_EVENT_DATA_OFFER, w.finish()),
+                        );
+                        let mut w = ArgWriter::new();
+                        w.string(Some("text/plain;charset=utf-8"));
+                        send(
+                            &stream,
+                            &Message::new(offer, op::PRIMARY_OFFER_EVENT_OFFER, w.finish()),
+                        );
+                        let mut w = ArgWriter::new();
+                        w.object(offer);
+                        send(
+                            &stream,
+                            &Message::new(device, op::PRIMARY_DEVICE_EVENT_SELECTION, w.finish()),
+                        );
+                    }
+                    (id, op::DDM_CREATE_DATA_SOURCE) if id == id_of("wl_data_device_manager") => {
+                        let source = r.new_id().unwrap();
+                        fake_state
+                            .lock()
+                            .unwrap()
+                            .sources
+                            .insert(source, Vec::new());
+                    }
+                    (id, op::PSM_CREATE_SOURCE)
+                        if id == id_of("zwp_primary_selection_device_manager_v1") =>
+                    {
+                        let source = r.new_id().unwrap();
+                        fake_state
+                            .lock()
+                            .unwrap()
+                            .sources
+                            .insert(source, Vec::new());
+                    }
+                    (id, 0) if fake_state.lock().unwrap().sources.contains_key(&id) => {
+                        // data_source.offer / primary_source.offer
+                        if let Some(Some(mime)) = r.string() {
+                            fake_state
+                                .lock()
+                                .unwrap()
+                                .sources
+                                .get_mut(&id)
+                                .unwrap()
+                                .push(mime);
+                        }
+                    }
+                    (id, op::DATA_DEVICE_SET_SELECTION) if id == data_device && id != 0 => {
+                        let source = r.object().unwrap();
+                        let _serial = r.uint().unwrap();
+                        // Ask the client to send its clipboard over a pipe.
+                        let mut pipe = [0 as c_int; 2];
+                        assert_eq!(unsafe { pipe2(pipe.as_mut_ptr(), O_CLOEXEC) }, 0);
+                        let mut w = ArgWriter::new();
+                        w.string(Some("text/plain;charset=utf-8"));
+                        send_with_fd(
+                            &stream,
+                            &Message::new(source, op::DATA_SOURCE_EVENT_SEND, w.finish())
+                                .to_bytes(),
+                            Some(pipe[1]),
+                        )
+                        .unwrap();
+                        unsafe { close(pipe[1]) };
+                        read_pipe_async(pipe[0], |st| &mut st.selection_bytes);
+                    }
+                    (id, op::PRIMARY_DEVICE_SET_SELECTION) if id == primary_device && id != 0 => {
+                        let source = r.object().unwrap();
+                        let _serial = r.uint().unwrap();
+                        let mut pipe = [0 as c_int; 2];
+                        assert_eq!(unsafe { pipe2(pipe.as_mut_ptr(), O_CLOEXEC) }, 0);
+                        let mut w = ArgWriter::new();
+                        w.string(Some("text/plain;charset=utf-8"));
+                        send_with_fd(
+                            &stream,
+                            &Message::new(source, op::PRIMARY_SOURCE_EVENT_SEND, w.finish())
+                                .to_bytes(),
+                            Some(pipe[1]),
+                        )
+                        .unwrap();
+                        unsafe { close(pipe[1]) };
+                        read_pipe_async(pipe[0], |st| &mut st.primary_bytes);
+                        // Then simulate an incoming drag + drop.
+                        let offer = 0xff00_0003;
+                        let mut w = ArgWriter::new();
+                        w.new_id(offer);
+                        send(
+                            &stream,
+                            &Message::new(
+                                data_device,
+                                op::DATA_DEVICE_EVENT_DATA_OFFER,
+                                w.finish(),
+                            ),
+                        );
+                        let mut w = ArgWriter::new();
+                        w.string(Some("text/uri-list"));
+                        send(
+                            &stream,
+                            &Message::new(offer, op::DATA_OFFER_EVENT_OFFER, w.finish()),
+                        );
+                        let mut w = ArgWriter::new();
+                        w.uint(9); // serial
+                        w.object(surface);
+                        w.fixed(Fixed::from_int(10));
+                        w.fixed(Fixed::from_int(20));
+                        w.object(offer);
+                        send(
+                            &stream,
+                            &Message::new(data_device, op::DATA_DEVICE_EVENT_ENTER, w.finish()),
+                        );
+                        let mut w = ArgWriter::new();
+                        w.uint(100);
+                        w.fixed(Fixed::from_int(30));
+                        w.fixed(Fixed::from_int(40));
+                        send(
+                            &stream,
+                            &Message::new(data_device, op::DATA_DEVICE_EVENT_MOTION, w.finish()),
+                        );
+                        send(
+                            &stream,
+                            &Message::new(data_device, op::DATA_DEVICE_EVENT_DROP, Vec::new()),
+                        );
+                    }
+                    (id, op::DATA_DEVICE_START_DRAG) if id == data_device && id != 0 => {
+                        let source = r.object().unwrap();
+                        let _origin = r.object().unwrap();
+                        let _icon = r.object().unwrap();
+                        let _serial = r.uint().unwrap();
+                        fake_state.lock().unwrap().drag_started = true;
+                        let mut pipe = [0 as c_int; 2];
+                        assert_eq!(unsafe { pipe2(pipe.as_mut_ptr(), O_CLOEXEC) }, 0);
+                        let mut w = ArgWriter::new();
+                        w.string(Some("text/uri-list"));
+                        send_with_fd(
+                            &stream,
+                            &Message::new(source, op::DATA_SOURCE_EVENT_SEND, w.finish())
+                                .to_bytes(),
+                            Some(pipe[1]),
+                        )
+                        .unwrap();
+                        unsafe { close(pipe[1]) };
+                        read_pipe_async(pipe[0], |st| &mut st.drag_bytes);
+                        send(
+                            &stream,
+                            &Message::new(source, op::DATA_SOURCE_EVENT_DND_FINISHED, Vec::new()),
+                        );
+                    }
+                    (0xff00_0001, op::DATA_OFFER_RECEIVE)
+                    | (0xff00_0002, op::PRIMARY_OFFER_RECEIVE)
+                    | (0xff00_0003, op::DATA_OFFER_RECEIVE) => {
+                        let _mime = r.string().unwrap().unwrap();
+                        let fd = fds.pop_front().expect("receive fd");
+                        let content: &[u8] = match msg.object_id {
+                            0xff00_0001 => b"clipboard-from-compositor",
+                            0xff00_0002 => b"primary-from-compositor",
+                            _ => b"file:///tmp/dropped%20file.txt\r\n",
+                        };
+                        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+                        file.write_all(content).unwrap();
+                    }
+                    (0xff00_0003, op::DATA_OFFER_ACCEPT) => {
+                        let _serial = r.uint().unwrap();
+                        fake_state.lock().unwrap().accepted_mime = r.string().unwrap();
+                    }
+                    (0xff00_0003, op::DATA_OFFER_FINISH) => {
+                        fake_state.lock().unwrap().finished_offers += 1;
+                    }
+                    (id, op::COMPOSITOR_CREATE_SURFACE) if id == id_of("wl_compositor") => {
+                        let surface_id = r.new_id().unwrap();
+                        fake_state.lock().unwrap().surface = surface_id;
+                    }
+                    (id, op::WM_BASE_GET_XDG_SURFACE) if id == id_of("xdg_wm_base") => {
+                        xdg_surface = r.new_id().unwrap();
+                        let _surface = r.object().unwrap();
+                    }
+                    (id, op::XDG_SURFACE_GET_TOPLEVEL) if id == xdg_surface && id != 0 => {
+                        toplevel = r.new_id().unwrap();
+                    }
+                    (id, op::SURFACE_COMMIT) if id == surface && id != 0 => {
+                        if !configured {
+                            configured = true;
+                            let mut w = ArgWriter::new();
+                            w.int(800);
+                            w.int(600);
+                            w.array(&[]);
+                            send(
+                                &stream,
+                                &Message::new(toplevel, op::TOPLEVEL_EVENT_CONFIGURE, w.finish()),
+                            );
+                            let mut w = ArgWriter::new();
+                            w.uint(42);
+                            send(
+                                &stream,
+                                &Message::new(
+                                    xdg_surface,
+                                    op::XDG_SURFACE_EVENT_CONFIGURE,
+                                    w.finish(),
+                                ),
+                            );
+                        }
+                    }
+                    _ => {
+                        let _ = seat;
+                    }
+                }
+            }
+        });
+
+        let mut win = WaylandWindow::from_stream(client, &WindowConfig::default()).unwrap();
+        let wait_event = |win: &mut WaylandWindow| -> Event {
+            for _ in 0..40 {
+                match win.next_event(Duration::from_millis(250)) {
+                    Some(e @ Event::PasteText(_)) => return e,
+                    Some(_) => {}
+                    None => {}
+                }
+            }
+            panic!("timed out waiting for event");
+        };
+        // Pump the client while waiting: send events are dispatched
+        // from next_event. Stash a DropFiles if it arrives meanwhile
+        // (the fake sends the drop right after the primary selection).
+        let stashed_drop: Arc<Mutex<Option<(Vec<PathBuf>, i32, i32)>>> = Arc::new(Mutex::new(None));
+        let wait_until = |win: &mut WaylandWindow, what: &str, check: &dyn Fn(&DdState) -> bool| {
+            for _ in 0..100 {
+                if check(&state.lock().unwrap()) {
+                    return;
+                }
+                if let Some(Event::DropFiles { paths, x, y }) =
+                    win.next_event(Duration::from_millis(20))
+                {
+                    *stashed_drop.lock().unwrap() = Some((paths, x, y));
+                }
+            }
+            panic!("timed out waiting for {what}");
+        };
+
+        // Receive selection + primary from compositor offers.
+        win.request_clipboard_text();
+        assert_eq!(
+            wait_event(&mut win),
+            Event::PasteText("clipboard-from-compositor".into())
+        );
+        win.request_primary_text();
+        assert_eq!(
+            wait_event(&mut win),
+            Event::PasteText("primary-from-compositor".into())
+        );
+
+        // Own the clipboard; compositor pulls it over a pipe.
+        win.set_clipboard_text("hello clipboard".into());
+        wait_until(&mut win, "selection send", &|st| {
+            st.selection_bytes == b"hello clipboard"
+        });
+
+        // Own primary; that also triggers the fake's incoming drop.
+        win.set_primary_text("hello primary".into());
+        wait_until(&mut win, "primary send", &|st| {
+            st.primary_bytes == b"hello primary"
+        });
+        let mut dropped = stashed_drop.lock().unwrap().take();
+        for _ in 0..40 {
+            if dropped.is_some() {
+                break;
+            }
+            match win.next_event(Duration::from_millis(250)) {
+                Some(Event::DropFiles { paths, x, y }) => {
+                    dropped = Some((paths, x, y));
+                    break;
+                }
+                Some(_) => {}
+                None => {}
+            }
+        }
+        let (paths, x, y) = dropped.expect("drop delivered");
+        assert_eq!(paths, vec![PathBuf::from("/tmp/dropped file.txt")]);
+        assert_eq!((x, y), (30, 40));
+        wait_until(&mut win, "offer accept+finish", &|st| {
+            st.accepted_mime.as_deref() == Some("text/uri-list") && st.finished_offers == 1
+        });
+
+        // Drag out: compositor pulls uri-list, then dnd_finished.
+        assert!(win.start_file_drag(&[PathBuf::from("/tmp/dragged.txt")]));
+        let mut finished = None;
+        for _ in 0..40 {
+            match win.next_event(Duration::from_millis(250)) {
+                Some(Event::DragFinished { accepted }) => {
+                    finished = Some(accepted);
+                    break;
+                }
+                Some(_) => {}
+                None => {}
+            }
+        }
+        assert_eq!(finished, Some(true));
+        wait_until(&mut win, "drag send", &|st| {
+            st.drag_started && st.drag_bytes == b"file:///tmp/dragged.txt\r\n"
+        });
+
+        drop(win);
         server_thread.join().unwrap();
     }
 }
