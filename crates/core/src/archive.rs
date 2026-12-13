@@ -736,7 +736,7 @@ pub fn write_zip_file(path: &Path, files: &[(&str, &[u8])], compress: bool) -> R
     Ok(())
 }
 
-// ---------- format dispatch (ZIP / TAR / gzip / xz / 7z) ----------
+// ---------- format dispatch (ZIP / TAR / gzip / xz / bzip2 / zstd / 7z) ----------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArchiveFormat {
@@ -746,6 +746,10 @@ pub enum ArchiveFormat {
     Gzip,
     /// xz stream; may wrap a tar archive or a single file.
     Xz,
+    /// bzip2 stream; may wrap a tar archive or a single file.
+    Bzip2,
+    /// zstd stream; may wrap a tar archive or a single file.
+    Zstd,
     SevenZip,
 }
 
@@ -763,11 +767,44 @@ pub fn detect_format(data: &[u8]) -> Option<ArchiveFormat> {
         Some(ArchiveFormat::Gzip)
     } else if crate::xz::is_xz(data) {
         Some(ArchiveFormat::Xz)
+    } else if crate::bzip2::is_bzip2(data) {
+        Some(ArchiveFormat::Bzip2)
+    } else if crate::zstd::is_zstd(data) {
+        Some(ArchiveFormat::Zstd)
     } else if crate::tar::looks_like_tar(data) {
         Some(ArchiveFormat::Tar)
     } else {
         None
     }
+}
+
+/// Decompress a single-file wrapper format (gzip/xz/bzip2/zstd).
+/// Returns the inner bytes plus the stored filename/mtime when the
+/// format carries them (only gzip does).
+fn unwrap_single_file(
+    format: ArchiveFormat,
+    data: &[u8],
+) -> Result<(Vec<u8>, Option<String>, Option<i64>)> {
+    match format {
+        ArchiveFormat::Gzip => Ok((
+            crate::tar::gunzip(data)?,
+            crate::tar::gzip_filename(data),
+            crate::tar::gzip_mtime(data)
+                .filter(|&m| m != 0)
+                .map(|m| m as i64),
+        )),
+        ArchiveFormat::Xz => Ok((crate::xz::decode_xz(data)?, None, None)),
+        ArchiveFormat::Bzip2 => Ok((crate::bzip2::decode_bzip2(data)?, None, None)),
+        ArchiveFormat::Zstd => Ok((crate::zstd::decode_zstd(data)?, None, None)),
+        _ => Err(ArchiveError::Unsupported("archive format")),
+    }
+}
+
+fn is_single_file_wrapper(format: ArchiveFormat) -> bool {
+    matches!(
+        format,
+        ArchiveFormat::Gzip | ArchiveFormat::Xz | ArchiveFormat::Bzip2 | ArchiveFormat::Zstd
+    )
 }
 
 /// Format-neutral listing entry.
@@ -793,8 +830,8 @@ fn tar_entries(data: &[u8]) -> Result<Vec<ArchiveEntry>> {
         .collect())
 }
 
-/// List any supported archive. A gzip/xz stream wrapping a tar lists
-/// the tar's entries; a plain gzip/xz lists its single stored file.
+/// List any supported archive. A gzip/xz/bzip2/zstd stream wrapping a
+/// tar lists the tar's entries; a plain stream lists its single file.
 pub fn list_archive(data: &[u8]) -> Result<Vec<ArchiveEntry>> {
     match detect_format(data) {
         Some(ArchiveFormat::Zip) => Ok(list_zip(data)?
@@ -808,32 +845,16 @@ pub fn list_archive(data: &[u8]) -> Result<Vec<ArchiveEntry>> {
             })
             .collect()),
         Some(ArchiveFormat::Tar) => tar_entries(data),
-        Some(ArchiveFormat::Gzip) => {
-            let inner = crate::tar::gunzip(data)?;
+        Some(format) if is_single_file_wrapper(format) => {
+            let (inner, name, mtime) = unwrap_single_file(format, data)?;
             if crate::tar::looks_like_tar(&inner) {
                 tar_entries(&inner)
             } else {
                 Ok(vec![ArchiveEntry {
-                    name: crate::tar::gzip_filename(data).unwrap_or_else(|| "data".to_string()),
+                    name: name.unwrap_or_else(|| "data".to_string()),
                     size: inner.len() as u64,
                     is_dir: false,
-                    modified_unix: crate::tar::gzip_mtime(data)
-                        .filter(|&m| m != 0)
-                        .map(|m| m as i64),
-                    mode: None,
-                }])
-            }
-        }
-        Some(ArchiveFormat::Xz) => {
-            let inner = crate::xz::decode_xz(data)?;
-            if crate::tar::looks_like_tar(&inner) {
-                tar_entries(&inner)
-            } else {
-                Ok(vec![ArchiveEntry {
-                    name: "data".to_string(),
-                    size: inner.len() as u64,
-                    is_dir: false,
-                    modified_unix: None,
+                    modified_unix: mtime,
                     mode: None,
                 }])
             }
@@ -848,7 +869,7 @@ pub fn list_archive(data: &[u8]) -> Result<Vec<ArchiveEntry>> {
                 mode: e.attrib.map(|a| a >> 16),
             })
             .collect()),
-        None => Err(ArchiveError::Unsupported("archive format")),
+        _ => Err(ArchiveError::Unsupported("archive format")),
     }
 }
 
@@ -870,22 +891,8 @@ pub fn read_archive_entry(data: &[u8], index: usize) -> Result<Vec<u8>> {
                 .ok_or(ArchiveError::Invalid("archive entry index"))?;
             crate::tar::read_tar_entry(data, entry)
         }
-        Some(ArchiveFormat::Gzip) => {
-            let inner = crate::tar::gunzip(data)?;
-            if crate::tar::looks_like_tar(&inner) {
-                let entries = crate::tar::list_tar(&inner)?;
-                let entry = entries
-                    .get(index)
-                    .ok_or(ArchiveError::Invalid("archive entry index"))?;
-                crate::tar::read_tar_entry(&inner, entry)
-            } else if index == 0 {
-                Ok(inner)
-            } else {
-                Err(ArchiveError::Invalid("archive entry index"))
-            }
-        }
-        Some(ArchiveFormat::Xz) => {
-            let inner = crate::xz::decode_xz(data)?;
+        Some(format) if is_single_file_wrapper(format) => {
+            let (inner, _, _) = unwrap_single_file(format, data)?;
             if crate::tar::looks_like_tar(&inner) {
                 let entries = crate::tar::list_tar(&inner)?;
                 let entry = entries
@@ -905,7 +912,7 @@ pub fn read_archive_entry(data: &[u8], index: usize) -> Result<Vec<u8>> {
                 .ok_or(ArchiveError::Invalid("archive entry index"))?;
             crate::sevenzip::read_7z_entry(data, entry)
         }
-        None => Err(ArchiveError::Unsupported("archive format")),
+        _ => Err(ArchiveError::Unsupported("archive format")),
     }
 }
 
@@ -915,13 +922,13 @@ pub fn extract_archive(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
     match detect_format(data) {
         Some(ArchiveFormat::Zip) => extract_zip(data, dest),
         Some(ArchiveFormat::Tar) => crate::tar::extract_tar(data, dest),
-        Some(ArchiveFormat::Gzip) => {
-            let inner = crate::tar::gunzip(data)?;
+        Some(format) if is_single_file_wrapper(format) => {
+            let (inner, name, _) = unwrap_single_file(format, data)?;
             if crate::tar::looks_like_tar(&inner) {
                 crate::tar::extract_tar(&inner, dest)
             } else {
                 fs::create_dir_all(dest)?;
-                let name = crate::tar::gzip_filename(data).unwrap_or_else(|| "data".to_string());
+                let name = name.unwrap_or_else(|| "data".to_string());
                 let path = safe_join(dest, &name)?;
                 if let Some(parent) = path.parent() {
                     fs::create_dir_all(parent)?;
@@ -930,19 +937,8 @@ pub fn extract_archive(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
                 Ok(vec![path])
             }
         }
-        Some(ArchiveFormat::Xz) => {
-            let inner = crate::xz::decode_xz(data)?;
-            if crate::tar::looks_like_tar(&inner) {
-                crate::tar::extract_tar(&inner, dest)
-            } else {
-                fs::create_dir_all(dest)?;
-                let path = safe_join(dest, "data")?;
-                fs::write(&path, &inner)?;
-                Ok(vec![path])
-            }
-        }
         Some(ArchiveFormat::SevenZip) => crate::sevenzip::extract_7z(data, dest),
-        None => Err(ArchiveError::Unsupported("archive format")),
+        _ => Err(ArchiveError::Unsupported("archive format")),
     }
 }
 
@@ -1105,6 +1101,64 @@ mod tests {
         assert_eq!(
             read_archive_entry(&xz, 0).unwrap(),
             b"Hello hello hello, unify explorer! ".repeat(50)
+        );
+
+        // TAR.BZ2 (Python tarfile w:bz2) and plain bzip2 single file
+        let tbz = fixture(include_str!("bzip2_fixture_tar.hex"));
+        assert_eq!(detect_format(&tbz), Some(ArchiveFormat::Bzip2));
+        let entries = list_archive(&tbz).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "hello.txt");
+        assert_eq!(read_archive_entry(&tbz, 0).unwrap(), b"hello tar bz2\n");
+        assert_eq!(
+            read_archive_entry(&tbz, 1).unwrap(),
+            b"nested content ".repeat(20)
+        );
+        let dir = tempdir("dispatch-tbz");
+        let written = extract_archive(&tbz, &dir).unwrap();
+        assert_eq!(written.len(), 2);
+        assert_eq!(
+            fs::read(dir.join("dir/nested.txt")).unwrap(),
+            b"nested content ".repeat(20)
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        let bz = fixture(include_str!("bzip2_fixture_small.hex"));
+        let entries = list_archive(&bz).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "data");
+        assert_eq!(
+            read_archive_entry(&bz, 0).unwrap(),
+            b"hello zstd/bzip2 world\n"
+        );
+
+        // TAR.ZST (libzstd over a Python tar) and plain zstd single file
+        let tzst = fixture(include_str!("zstd_fixture_tar.hex"));
+        assert_eq!(detect_format(&tzst), Some(ArchiveFormat::Zstd));
+        let entries = list_archive(&tzst).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "hello.txt");
+        assert_eq!(read_archive_entry(&tzst, 0).unwrap(), b"hello tar zstd\n");
+        assert_eq!(
+            read_archive_entry(&tzst, 1).unwrap(),
+            b"nested content ".repeat(20)
+        );
+        let dir = tempdir("dispatch-tzst");
+        let written = extract_archive(&tzst, &dir).unwrap();
+        assert_eq!(written.len(), 2);
+        assert_eq!(
+            fs::read(dir.join("dir/nested.txt")).unwrap(),
+            b"nested content ".repeat(20)
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        let zst = fixture(include_str!("zstd_fixture_small.hex"));
+        let entries = list_archive(&zst).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "data");
+        assert_eq!(
+            read_archive_entry(&zst, 0).unwrap(),
+            b"hello zstd/bzip2 world\n"
         );
 
         assert_eq!(detect_format(b"random bytes, not an archive"), None);

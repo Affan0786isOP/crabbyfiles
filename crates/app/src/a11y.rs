@@ -21,7 +21,6 @@ pub(crate) enum FocusTarget {
     Search,
     Place(usize),
     Sort(SortKey),
-    ToggleGrid,
     ToggleHidden,
     Row(usize),
 }
@@ -62,7 +61,7 @@ impl App {
         for i in 0..self.places.len() {
             out.push(FocusTarget::Place(i));
         }
-        if !self.grid && !self.dual {
+        if self.view == ViewMode::List && !self.dual {
             for key in [
                 SortKey::Name,
                 SortKey::Type,
@@ -72,7 +71,6 @@ impl App {
                 out.push(FocusTarget::Sort(key));
             }
         }
-        out.push(FocusTarget::ToggleGrid);
         out.push(FocusTarget::ToggleHidden);
         for vi in 0..self.tab_ref().visible.len() {
             out.push(FocusTarget::Row(vi));
@@ -133,7 +131,7 @@ impl App {
 
     fn scroll_row_into_view(&mut self, vi: usize, w: f32, h: f32) {
         let content_h = (h - content_top() - STATUS_H).max(ROW_H);
-        let (y, row_h) = if self.grid && !self.dual {
+        let (y, row_h) = if self.is_grid() && !self.dual {
             let cols = grid_cols(self.content_right(w) - SIDEBAR_W).max(1);
             ((vi / cols) as f32 * CELL_H, CELL_H)
         } else {
@@ -159,7 +157,13 @@ impl App {
             FocusTarget::TopButton(id) => match id {
                 "theme" => self.toggle_theme(),
                 "preview" => self.toggle_preview(),
-                _ => self.toggle_dual(),
+                "dual" => self.toggle_dual(),
+                "terminal" => self.toggle_terminal(),
+                "view-list" => self.set_view(ViewMode::List),
+                "view-grid" => self.set_view(ViewMode::Grid),
+                "view-columns" => self.set_view(ViewMode::Columns),
+                "view-gallery" => self.set_view(ViewMode::Gallery),
+                _ => {}
             },
             FocusTarget::Nav(i) => match i {
                 0 => self.go_history(-1),
@@ -194,10 +198,6 @@ impl App {
                     self.sort_asc = true;
                 }
                 self.reload();
-            }
-            FocusTarget::ToggleGrid => {
-                self.grid = !self.grid;
-                self.tab().scroll = 0.0;
             }
             FocusTarget::ToggleHidden => {
                 self.show_hidden = !self.show_hidden;
@@ -247,8 +247,7 @@ impl App {
                 };
                 Rect::new(x, header_y + 4.0, width.max(40.0), HEADER_H - 8.0)
             }
-            FocusTarget::ToggleGrid => toggle_rects(self.content_right(w)).0,
-            FocusTarget::ToggleHidden => toggle_rects(self.content_right(w)).1,
+            FocusTarget::ToggleHidden => hidden_rect(self.content_right(w)),
             FocusTarget::Row(vi) => return self.row_rect(vi, w, h),
         };
         Some(rect)
@@ -270,7 +269,9 @@ impl App {
                 pane.width() - 8.0,
                 ROW_H - 4.0,
             ))
-        } else if self.grid {
+        } else if self.view == ViewMode::Gallery {
+            return self.gallery_tile_rect(vi, w, h);
+        } else if self.is_grid() {
             let cols = grid_cols(self.content_right(w) - SIDEBAR_W).max(1);
             let (row, col) = (vi / cols, vi % cols);
             let x = SIDEBAR_W + 12.0 + col as f32 * CELL_W;
@@ -377,7 +378,12 @@ impl App {
             let (name, checked) = match id {
                 "theme" => ("Dark theme", self.theme.is_dark()),
                 "preview" => ("Preview pane", self.preview_open),
-                _ => ("Dual pane", self.dual),
+                "dual" => ("Dual pane", self.dual),
+                "terminal" => ("Terminal", self.terminal.open),
+                "view-list" => ("List view", self.view == ViewMode::List),
+                "view-grid" => ("Grid view", self.view == ViewMode::Grid),
+                "view-columns" => ("Column view", self.view == ViewMode::Columns),
+                _ => ("Gallery view", self.view == ViewMode::Gallery),
             };
             toolbar_children.push(b.node(Role::CheckBox, name, r).state(A11yState {
                 checked,
@@ -422,7 +428,7 @@ impl App {
 
         // Column header + view toggles
         let mut header_children: Vec<A11yNode> = Vec::new();
-        if !self.grid && !self.dual {
+        if self.view == ViewMode::List && !self.dual {
             for (label, key) in [
                 ("Name", SortKey::Name),
                 ("Type", SortKey::Type),
@@ -451,15 +457,7 @@ impl App {
                 }));
             }
         }
-        let (grid_btn, hidden_btn) = toggle_rects(self.content_right(w));
-        header_children.push(
-            b.node(Role::CheckBox, "Grid view", grid_btn)
-                .state(A11yState {
-                    checked: self.grid,
-                    focused: self.focused(FocusTarget::ToggleGrid),
-                    ..Default::default()
-                }),
-        );
+        let hidden_btn = hidden_rect(self.content_right(w));
         header_children.push(
             b.node(Role::CheckBox, "Show hidden files", hidden_btn)
                 .state(A11yState {
@@ -483,9 +481,9 @@ impl App {
 
         // File rows: viewport rows (virtualized), plus the focused row
         // if it is scrolled out of view.
-        let content_h = (h - content_top() - STATUS_H).max(0.0);
+        let content_h = (h - content_top() - STATUS_H - self.terminal.height()).max(0.0);
         let mut row_indices: Vec<usize> = Vec::new();
-        if self.grid && !self.dual {
+        if self.is_grid() && !self.dual {
             let cols = grid_cols(self.content_right(w) - SIDEBAR_W).max(1);
             let first_row = (tab.scroll / CELL_H).floor().max(0.0) as usize;
             let rows = (content_h / CELL_H).ceil() as usize + 1;
@@ -548,7 +546,10 @@ impl App {
             .value(tab.current.display().to_string());
 
         let mut children = vec![tab_list, toolbar, sidebar, header, list];
-        if self.preview_open && w > 920.0 {
+        if self.preview_open
+            && w > 920.0
+            && !matches!(self.view, ViewMode::Columns | ViewMode::Gallery)
+        {
             children.push(b.node(
                 Role::Group,
                 "Preview",
@@ -597,6 +598,16 @@ impl App {
                     focused: true,
                     ..Default::default()
                 }),
+            );
+        }
+        if self.terminal.open {
+            children.push(
+                b.node(Role::TextField, "Terminal", self.terminal_rect(w, h))
+                    .value(self.terminal.status.clone())
+                    .state(A11yState {
+                        focused: self.terminal.focused,
+                        ..Default::default()
+                    }),
             );
         }
         children.push(status);

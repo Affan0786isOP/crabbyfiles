@@ -45,3 +45,5 @@ Updated: 2026-12-13
 - 2026-12-13 (offline): TLS all suites/groups + HRR (AES-GCM, P-256); persistent search index + global search Ctrl+Shift+F. Local only.
 
 - 2026-12-13 (offline): AT-SPI runtime server + D-Bus client; Vulkan SDF/glyph pipeline matching CPU painter (diff<=1). Local only.
+
+- 2026-12-13 (offline): bzip2 + zstd decoders; column/gallery views; embedded PTY terminal. Local only.

@@ -13,11 +13,13 @@
 //! - [`index`]: persistent search index (own binary format,
 //!   incremental mtime-pruned updates, folder sizes)
 //! - [`archive`]: ZIP read/write, own CRC-32 + inflate/deflate, zip-slip safe
-//!   extract, plus magic-based dispatch across ZIP/TAR/gzip/7z
+//!   extract, plus magic-based dispatch across ZIP/TAR/gzip/xz/bzip2/zstd/7z
 //! - [`tar`]: TAR (ustar/pax/GNU, sparse) read/write + gzip
 //! - [`lzma`]: LZMA1/LZMA2 decoder (range coder, rep matches, resets)
 //! - [`xz`]: xz container reader (blocks, index, CRC32/64/SHA-256 checks)
-//! - [`sevenzip`]: 7z reader (copy/LZMA/LZMA2/deflate/delta coders)
+//! - [`bzip2`]: bzip2 decoder (Huffman, inverse BWT, RLE stages, CRC)
+//! - [`zstd`]: zstd decoder (frames, Huffman literals, FSE sequences)
+//! - [`sevenzip`]: 7z reader (copy/LZMA/LZMA2/deflate/bzip2/delta coders)
 //! - [`nearby`]: nearby sharing (identity, mDNS, Noise-style XXpsk0
 //!   encrypted TCP transfer, PIN as PSK)
 //! - [`loader`]: background directory loading over a channel
@@ -30,6 +32,7 @@
 //! - [`smb`]: SMB2 client basics + NTLMSSP/NTLMv2 (no signing/encryption)
 
 pub mod archive;
+pub mod bzip2;
 pub mod duplicates;
 pub mod entry;
 pub mod index;
@@ -49,12 +52,14 @@ pub mod tar;
 pub mod trash;
 pub mod watch;
 pub mod xz;
+pub mod zstd;
 
 pub use archive::{
     crc32, deflate, detect_format, extract_archive, extract_zip, inflate, inflate_consumed,
     list_archive, list_zip, read_archive_entry, read_zip_entry, safe_join, write_zip_file,
     ArchiveEntry, ArchiveError, ArchiveFormat, ZipEntry, ZipWriter,
 };
+pub use bzip2::{decode_bzip2, is_bzip2};
 pub use duplicates::{find_duplicates, DuplicateGroup};
 pub use entry::{
     folder_size, format_size, home_dir, list_directory, places, sort_entries, Entry, Kind, Listing,
@@ -84,6 +89,7 @@ pub use tar::{
     TarKind, TarWriter,
 };
 pub use xz::{decode_xz, is_xz};
+pub use zstd::{decode_zstd, is_zstd};
 
 pub use preview::{
     detect_encoding, metadata_for, metadata_from_bytes, parse_exif, parse_flac, parse_id3v2,

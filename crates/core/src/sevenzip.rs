@@ -12,11 +12,12 @@
 //! - Coders: Copy (stored), LZMA and LZMA2 (via [`crate::lzma`],
 //!   including compressed chunks and encoded headers, so archives
 //!   created at default settings list and extract), Deflate (via
-//!   [`crate::archive::inflate`]), Delta filter
+//!   [`crate::archive::inflate`]), BZip2 (via [`crate::bzip2`]),
+//!   Delta filter
 //! - Per-file and per-folder CRC-32 verification when digests are present
 //!
 //! Not supported, reported as [`ArchiveError::Unsupported`] rather than
-//! guessed at: PPMD, BZip2, BCJ/BCJ2 and other branch filters,
+//! guessed at: PPMD, BCJ/BCJ2 and other branch filters,
 //! AES-256 encryption, external (out-of-band) folder/name data, and
 //! non-linear coder graphs such as BCJ2.
 //!
@@ -421,7 +422,6 @@ fn parse_streams_info(cur: &mut Cursor) -> Result<StreamsInfo> {
 fn coder_name(id: &[u8]) -> &'static str {
     match id {
         [0x03, 0x04, 0x01] => "PPMD compression in 7z",
-        [0x04, 0x02, 0x02] => "BZip2 compression in 7z",
         [0x04, 0x01, 0x09] => "Deflate64 compression in 7z",
         [0x03, 0x03, 0x01, 0x03] => "BCJ filter in 7z",
         [0x03, 0x03, 0x01, 0x1B] => "BCJ2 filter in 7z",
@@ -448,6 +448,10 @@ fn apply_coder(coder: &Coder, input: &[u8], expected_size: u64) -> Result<Vec<u8
             out
         }
         [0x04, 0x01, 0x08] => inflate(input)?, // Deflate
+        // BZip2; the packed stream is a complete bzip2 stream (the
+        // coder properties carry the block-size level, which the
+        // stream header already states).
+        [0x04, 0x02, 0x02] => crate::bzip2::decode_bzip2(input)?,
         [0x03] => {
             // Delta filter; props byte is delta-1.
             let delta = coder.props.first().copied().unwrap_or(0) as usize + 1;
@@ -1030,6 +1034,30 @@ mod tests {
             read_7z_entry(&data, &entries[0]).unwrap(),
             b"deflate coder content ".repeat(30)
         );
+    }
+
+    #[test]
+    fn bzip2_coder_fixture() {
+        // libarchive compression=bzip2: BZip2-coded folder(s).
+        let data = fixture(include_str!("sevenzip_fixture_bzip2.hex"));
+        let entries = list_7z(&data).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "bzip2-7z.txt");
+        assert_eq!(
+            read_7z_entry(&data, &entries[0]).unwrap(),
+            b"bzip2 coder inside 7z! ".repeat(40)
+        );
+        let mut text = b"The quick brown fox jumps over the lazy dog. ".repeat(200);
+        text.extend(b"Pack my box with five dozen liquor jugs!\n".repeat(50));
+        assert_eq!(read_7z_entry(&data, &entries[1]).unwrap(), text[..2000]);
+        let dir = tempdir("bzip2");
+        let written = extract_7z(&data, &dir).unwrap();
+        assert_eq!(written.len(), 2);
+        assert_eq!(
+            fs::read(dir.join("bzip2-7z.txt")).unwrap(),
+            b"bzip2 coder inside 7z! ".repeat(40)
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -74,7 +74,11 @@ pub(crate) const COMMANDS: &[(&str, &str, &str)] = &[
     ("new-tab", "New Tab", "Ctrl+T"),
     ("refresh", "Refresh", "F5"),
     ("toggle-hidden", "Toggle Hidden Files", "Ctrl+H"),
-    ("toggle-grid", "Toggle Grid / List View", ""),
+    ("view-list", "List View", "Ctrl+1"),
+    ("view-grid", "Grid View", "Ctrl+2"),
+    ("view-columns", "Column View (Miller)", "Ctrl+3"),
+    ("view-gallery", "Gallery View", "Ctrl+4"),
+    ("toggle-terminal", "Toggle Terminal", "Ctrl+`"),
     ("properties", "Properties", ""),
     ("copy-path", "Copy Path", "Ctrl+Shift+C"),
     ("trash", "Delete Selected to Trash", "Del"),
@@ -131,6 +135,7 @@ pub(crate) struct Settings {
     pub dark: bool,
     pub preview: bool,
     pub dual: bool,
+    pub view: ViewMode,
 }
 pub(crate) fn load_settings() -> Settings {
     let cfg = std::fs::read_to_string(settings_path())
@@ -141,6 +146,10 @@ pub(crate) fn load_settings() -> Settings {
         dark: cfg.get_string("appearance.theme") == Some("dark"),
         preview: cfg.get_bool("appearance.preview_pane").unwrap_or(true),
         dual: cfg.get_bool("appearance.dual_pane").unwrap_or(false),
+        view: cfg
+            .get_string("appearance.view")
+            .and_then(ViewMode::from_id)
+            .unwrap_or(ViewMode::List),
     }
 }
 
@@ -164,6 +173,10 @@ impl App {
             ConfigValue::Bool(self.preview_open),
         );
         cfg.set("appearance.dual_pane", ConfigValue::Bool(self.dual));
+        cfg.set(
+            "appearance.view",
+            ConfigValue::String(self.view.id().into()),
+        );
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -191,6 +204,9 @@ impl App {
         self.save_settings();
     }
     pub(crate) fn content_right(&self, w: f32) -> f32 {
+        if matches!(self.view, ViewMode::Columns | ViewMode::Gallery) && !self.dual {
+            return w;
+        }
         if self.preview_open && w > 920.0 {
             w - PREVIEW_W
         } else {
@@ -261,18 +277,14 @@ impl App {
             if !entry.extension.is_empty() {
                 fields.push(("Extension".into(), format!(".{}", entry.extension)));
             }
-            if matches!(
-                entry.extension.as_str(),
-                "png" | "bmp" | "ppm" | "pgm" | "pnm"
-            ) && entry.size <= 64 * 1024 * 1024
-            {
+            if crate::views::is_image_ext(&entry.extension) && entry.size <= 64 * 1024 * 1024 {
                 if let Ok(bytes) = std::fs::read(&entry.path) {
                     if let Ok(img) = decode_image(&bytes) {
                         fields.push((
                             "Dimensions".into(),
                             format!("{} × {} px", img.width, img.height),
                         ));
-                        image = Some(img.thumbnail(560, 420));
+                        image = Some(img.thumbnail(900, 700));
                     }
                 }
             }
@@ -327,7 +339,14 @@ impl App {
         }
     }
 
-    fn blit(p: &mut Painter, img: &Image, x: f32, y: f32, max_w: f32, max_h: f32) -> f32 {
+    pub(crate) fn blit(
+        p: &mut Painter,
+        img: &Image,
+        x: f32,
+        y: f32,
+        max_w: f32,
+        max_h: f32,
+    ) -> f32 {
         let scale = (max_w / img.width as f32)
             .min(max_h / img.height as f32)
             .min(1.0);
@@ -357,14 +376,17 @@ impl App {
     }
 
     pub(crate) fn draw_preview_pane(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
-        if !self.preview_open || w <= 920.0 {
+        if !self.preview_open
+            || w <= 920.0
+            || (matches!(self.view, ViewMode::Columns | ViewMode::Gallery) && !self.dual)
+        {
             return;
         }
         self.ensure_preview();
         let t = &self.theme;
         let x = w - PREVIEW_W;
         let top = TABS_H + TOOLBAR_H;
-        let bottom = h - STATUS_H;
+        let bottom = h - STATUS_H - self.terminal.height();
         p.fill_rect(Rect::new(x, top, PREVIEW_W, bottom - top), t.surface);
         p.fill_rect(Rect::new(x, top, 1.0, bottom - top), t.border);
         text.draw(
@@ -632,7 +654,16 @@ impl App {
 
     // ---- top buttons -----------------------------------------------------
     pub(crate) fn top_buttons(w: f32) -> Vec<(&'static str, Rect)> {
-        let labels = [("dual", 58.0), ("preview", 78.0), ("theme", 66.0)];
+        let labels = [
+            ("terminal", 62.0),
+            ("dual", 58.0),
+            ("preview", 78.0),
+            ("theme", 66.0),
+            ("view-gallery", 68.0),
+            ("view-columns", 76.0),
+            ("view-grid", 52.0),
+            ("view-list", 52.0),
+        ];
         let mut x = w - 10.0;
         let mut out = Vec::new();
         for (id, bw) in labels {
@@ -647,7 +678,12 @@ impl App {
             let (label, on) = match id {
                 "theme" => (if t.is_dark() { "Light" } else { "Dark" }, t.is_dark()),
                 "preview" => ("Preview", self.preview_open),
-                _ => ("Dual", self.dual),
+                "dual" => ("Dual", self.dual),
+                "terminal" => ("Term", self.terminal.open),
+                "view-list" => ("List", self.view == ViewMode::List),
+                "view-grid" => ("Grid", self.view == ViewMode::Grid),
+                "view-columns" => ("Columns", self.view == ViewMode::Columns),
+                _ => ("Gallery", self.view == ViewMode::Gallery),
             };
             p.rounded_rect(r, 8.0, if on { t.surface_selected } else { t.background });
             let tw = text.width(label, 12.5);
@@ -668,8 +704,18 @@ impl App {
         let top = content_top();
         let mid = SIDEBAR_W + (right - SIDEBAR_W) / 2.0;
         (
-            Rect::new(SIDEBAR_W, top, mid - SIDEBAR_W, h - top - STATUS_H),
-            Rect::new(mid, top, right - mid, h - top - STATUS_H),
+            Rect::new(
+                SIDEBAR_W,
+                top,
+                mid - SIDEBAR_W,
+                h - top - STATUS_H - self.terminal.height(),
+            ),
+            Rect::new(
+                mid,
+                top,
+                right - mid,
+                h - top - STATUS_H - self.terminal.height(),
+            ),
         )
     }
     fn draw_pane(
@@ -830,6 +876,17 @@ impl App {
         true
     }
     pub(crate) fn on_wheel(&mut self, delta_y: f32, w: f32, h: f32) {
+        if self.terminal.open && self.terminal_rect(w, h).contains(self.hover) {
+            self.terminal.scroll_by(if delta_y > 0.0 { -3 } else { 3 });
+            return;
+        }
+        if self.column_wheel(delta_y, w, h) {
+            return;
+        }
+        if self.view == ViewMode::Gallery && !self.dual {
+            self.gallery_step(if delta_y > 0.0 { 1 } else { -1 });
+            return;
+        }
         if let Some(global) = &mut self.global {
             let step = if delta_y > 0.0 { 1 } else { -1 };
             let next = global.sel as isize + step;
@@ -846,22 +903,22 @@ impl App {
             let saved = self.active_pane;
             self.active_pane = pane;
             let max = (self.tab_ref().visible.len() as f32 * ROW_H
-                - (h - content_top() - STATUS_H))
-                .max(0.0);
+                - (h - content_top() - STATUS_H - self.terminal.height()))
+            .max(0.0);
             self.tab().scroll = (self.tab_ref().scroll + delta_y * ROW_H).clamp(0.0, max);
             self.active_pane = saved;
             return;
         }
         let tab = self.tab_ref();
-        let content_h = h - content_top() - STATUS_H;
+        let content_h = h - content_top() - STATUS_H - self.terminal.height();
         let cols = grid_cols(self.content_right(w) - SIDEBAR_W);
-        let total = if self.grid {
+        let total = if self.is_grid() {
             (tab.visible.len() as f32 / cols as f32).ceil() * CELL_H
         } else {
             tab.visible.len() as f32 * ROW_H
         };
         let max = (total - content_h).max(0.0);
-        let step = if self.grid { CELL_H } else { ROW_H };
+        let step = if self.is_grid() { CELL_H } else { ROW_H };
         self.tab().scroll = (self.tab_ref().scroll + delta_y * step).clamp(0.0, max);
     }
 
@@ -916,10 +973,11 @@ impl App {
                 self.show_hidden = !self.show_hidden;
                 self.refilter();
             }
-            "toggle-grid" => {
-                self.grid = !self.grid;
-                self.tab().scroll = 0.0;
-            }
+            "view-list" => self.set_view(ViewMode::List),
+            "view-grid" => self.set_view(ViewMode::Grid),
+            "view-columns" => self.set_view(ViewMode::Columns),
+            "view-gallery" => self.set_view(ViewMode::Gallery),
+            "toggle-terminal" => self.toggle_terminal(),
             "properties" => self.show_properties(),
             "copy-path" => self.menu_action("copy-path", window),
             "trash" => self.trash_selected(),

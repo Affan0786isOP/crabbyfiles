@@ -7,6 +7,19 @@ version (currently 0.1.0, pre-release).
 ## [Unreleased]
 
 ### Added
+- Column (Miller) view and gallery view, completing a four-view switcher
+  (List/Grid/Columns/Gallery in the top bar, Ctrl+1…4, context menu, and
+  command palette; persisted in settings). Columns show the ancestor
+  chain with single-click drill-in, ←/→ navigation, per-column scrolling,
+  and a preview column for the selected file. Gallery shows a large
+  preview (image/text/icon) with caption and counter over a thumbnail
+  filmstrip; ←/→, edge chevrons, wheel, and tile clicks browse.
+- Embedded terminal pane (Ctrl+`): a real PTY (`forkpty`) running
+  `$SHELL` in the current folder, own ANSI/VT parser (SGR incl.
+  256-color/RGB, cursor movement, erase, scroll regions, alternate
+  screen, OSC title), 2,000-line scrollback, resize via TIOCSWINSZ,
+  restart/close controls. Linux only; other platforms show an honest
+  unavailable message.
 - AT-SPI runtime (`ui::atspi_server` + `platform::dbus_client`): D-Bus
   client connection (address parsing, SASL EXTERNAL, Hello, method
   calls; tested against a real `dbus-daemon`), a11y-bus discovery via

@@ -19,9 +19,21 @@ operating system.
 - **Tabs** — open folders in tabs, pin the ones you live in, reopen closed
   tabs, and pick up your session where you left off.
 - **Dual pane** — two folders side by side for copy/move workflows.
-- **Views** — details list or grid; click column headers (Name, Type, Size,
-  Modified) to sort; toggle hidden files; group and filter large folders.
-  Folders with 100,000 files stay scrollable — only visible rows are drawn.
+- **Views** — four of them, switchable in the top bar (or Ctrl+1…4) and
+  remembered between runs:
+  - **List** — details with sortable Name/Type/Size/Modified headers.
+  - **Grid** — icon tiles.
+  - **Columns** (Miller) — one column per folder level; click a folder to
+    drill in, ← goes back, and selecting a file shows its preview in the
+    last column.
+  - **Gallery** — a large preview with a filmstrip underneath; ←/→ (or the
+    edge chevrons, or the mouse wheel) browses, double-click opens.
+  Toggle hidden files from the header. Folders with 100,000 files stay
+  scrollable — only visible rows are drawn.
+- **Terminal** — Ctrl+` (or the *Term* button) opens a real shell in a
+  bottom pane, starting in the current folder, with colors and scrollback
+  (Shift+PageUp/PageDown or the wheel). Ctrl+` again hides it; the shell
+  keeps running. Linux only for now.
 
 ## Working with files
 
@@ -76,7 +88,9 @@ operating system.
 | Backspace | Up one folder |
 | Delete | Move to Trash |
 | ↑ / ↓ (Shift extends) | Move selection |
-| ← / → (grid view) | Move selection |
+| Ctrl+1 / 2 / 3 / 4 | List / Grid / Columns / Gallery view |
+| Ctrl+` | Toggle terminal pane |
+| ← / → | Move selection (grid/gallery); back / drill in (columns) |
 | Esc | Clear search / close dialog / quit |
 | Ctrl+Z / Ctrl+Y (in text fields) | Undo / redo |
 

@@ -25,9 +25,13 @@ use unify_text::{AlphaBitmap, Font};
 mod a11y;
 mod features;
 mod nearby_net;
+mod terminal;
+mod views;
 use a11y::FocusTarget;
 use features::{load_settings, BatchDlg, GlobalSearch, IndexMsg, NearbyDlg, Palette, PreviewData};
 use nearby_net::NearbyNet;
+use terminal::TerminalPane;
+use views::Column;
 
 const TABS_H: f32 = 38.0;
 const TOOLBAR_H: f32 = 58.0;
@@ -57,7 +61,25 @@ fn load_font() -> Option<Font> {
 
 struct TextRenderer {
     font: Option<Font>,
+    mono: Option<Font>,
     cache: RefCell<HashMap<(char, u32), AlphaBitmap>>,
+    mono_cache: RefCell<HashMap<(char, u32), AlphaBitmap>>,
+}
+
+fn load_mono_font() -> Option<Font> {
+    for path in [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
+        "C:\\Windows\\Fonts\\consola.ttf",
+        "C:\\Windows\\Fonts\\cour.ttf",
+    ] {
+        if let Ok(bytes) = std::fs::read(path) {
+            if let Ok(font) = Font::load(bytes) {
+                return Some(font);
+            }
+        }
+    }
+    None
 }
 
 impl TextRenderer {
@@ -95,6 +117,52 @@ impl TextRenderer {
             }
             drop(cache);
             pen += font.advance(font.glyph_id(ch)) * size / font.units_per_em() as f32;
+        }
+    }
+    fn mono_cell_w(&self, size: f32) -> f32 {
+        self.mono
+            .as_ref()
+            .or(self.font.as_ref())
+            .map(|f| f.advance(f.glyph_id('M')) * size / f.units_per_em() as f32)
+            .unwrap_or(size * 0.6)
+    }
+    fn draw_mono(
+        &self,
+        fb: &mut Framebuffer,
+        text: &str,
+        x: f32,
+        baseline: f32,
+        size: f32,
+        color: Color,
+    ) {
+        let Some(font) = self.mono.as_ref().or(self.font.as_ref()) else {
+            return;
+        };
+        let cell = self.mono_cell_w(size);
+        let mut pen = x;
+        for ch in text.chars() {
+            let key = (ch, size as u32);
+            let mut cache = self.mono_cache.borrow_mut();
+            if !cache.contains_key(&key) {
+                cache.insert(key, font.rasterize(font.glyph_id(ch), size));
+            }
+            let bmp = &cache[&key];
+            for row in 0..bmp.height {
+                for col in 0..bmp.width {
+                    let cov = bmp.data[(row * bmp.width + col) as usize];
+                    if cov == 0 {
+                        continue;
+                    }
+                    let a = (cov as u32 * color.a as u32 / 255) as u8;
+                    fb.set_pixel(
+                        pen as i32 + bmp.left + col as i32,
+                        baseline as i32 - bmp.top + row as i32,
+                        Color::rgba(color.r, color.g, color.b, a),
+                    );
+                }
+            }
+            drop(cache);
+            pen += cell;
         }
     }
     fn width(&self, text: &str, size: f32) -> f32 {
@@ -187,6 +255,48 @@ impl TabState {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ViewMode {
+    List,
+    Grid,
+    Columns,
+    Gallery,
+}
+
+impl ViewMode {
+    fn label(self) -> &'static str {
+        match self {
+            ViewMode::List => "List",
+            ViewMode::Grid => "Grid",
+            ViewMode::Columns => "Columns",
+            ViewMode::Gallery => "Gallery",
+        }
+    }
+    fn id(self) -> &'static str {
+        match self {
+            ViewMode::List => "list",
+            ViewMode::Grid => "grid",
+            ViewMode::Columns => "columns",
+            ViewMode::Gallery => "gallery",
+        }
+    }
+    fn from_id(id: &str) -> Option<ViewMode> {
+        match id {
+            "list" => Some(ViewMode::List),
+            "grid" => Some(ViewMode::Grid),
+            "columns" | "column" | "miller" => Some(ViewMode::Columns),
+            "gallery" => Some(ViewMode::Gallery),
+            _ => None,
+        }
+    }
+    const ALL: [ViewMode; 4] = [
+        ViewMode::List,
+        ViewMode::Grid,
+        ViewMode::Columns,
+        ViewMode::Gallery,
+    ];
+}
+
 struct App {
     theme: Theme,
     places: Vec<Place>,
@@ -198,7 +308,11 @@ struct App {
     rename: Option<(PathBuf, TextField)>,
     menu: Option<ContextMenu>,
     show_hidden: bool,
-    grid: bool,
+    view: ViewMode,
+    columns: Vec<Column>,
+    film_thumbs: RefCell<HashMap<PathBuf, Option<render::Image>>>,
+    gallery_image: RefCell<Option<(PathBuf, Option<render::Image>)>>,
+    terminal: TerminalPane,
     sort_key: SortKey,
     sort_asc: bool,
     properties: Option<Vec<String>>,
@@ -251,7 +365,11 @@ impl App {
             rename: None,
             menu: None,
             show_hidden: false,
-            grid: false,
+            view: settings.view,
+            columns: Vec::new(),
+            film_thumbs: RefCell::new(HashMap::new()),
+            gallery_image: RefCell::new(None),
+            terminal: TerminalPane::new(),
             sort_key: SortKey::Name,
             sort_asc: true,
             properties: None,
@@ -336,6 +454,7 @@ impl App {
         }
         self.refilter();
         self.sync_title();
+        self.sync_columns();
     }
 
     fn refilter(&mut self) {
@@ -602,7 +721,7 @@ fn search_rect(w: f32) -> Rect {
 fn tab_rects(app: &App, w: f32) -> Vec<(u64, Rect, Rect)> {
     // (id, tab rect, close rect)
     let n = app.tabs.tabs().len().max(1) as f32;
-    let tw = ((w - 330.0) / n).clamp(100.0, 200.0);
+    let tw = ((w - 640.0) / n).clamp(100.0, 200.0);
     app.tabs
         .tabs()
         .iter()
@@ -798,11 +917,21 @@ impl App {
         // Sidebar
         let side_top = ty + TOOLBAR_H;
         p.fill_rect(
-            Rect::new(0.0, side_top, SIDEBAR_W, h - side_top - STATUS_H),
+            Rect::new(
+                0.0,
+                side_top,
+                SIDEBAR_W,
+                h - side_top - STATUS_H - self.terminal.height(),
+            ),
             t.surface,
         );
         p.fill_rect(
-            Rect::new(SIDEBAR_W - 1.0, side_top, 1.0, h - side_top - STATUS_H),
+            Rect::new(
+                SIDEBAR_W - 1.0,
+                side_top,
+                1.0,
+                h - side_top - STATUS_H - self.terminal.height(),
+            ),
             t.border,
         );
         text.draw(
@@ -829,7 +958,7 @@ impl App {
             );
             text.draw(p.framebuffer(), &place.label, 52.0, y + 24.0, 14.0, t.text);
         }
-        let card_y = h - STATUS_H - 104.0;
+        let card_y = h - STATUS_H - self.terminal.height() - 104.0;
         p.rounded_rect(
             Rect::new(14.0, card_y, SIDEBAR_W - 28.0, 88.0),
             12.0,
@@ -876,13 +1005,13 @@ impl App {
             Rect::new(list_x, header_y + HEADER_H - 1.0, list_w, 1.0),
             t.border,
         );
-        if !self.grid {
+        if self.view == ViewMode::List {
             let arrow = if self.sort_asc { " ↑" } else { " ↓" };
             for (label, key, x) in [
                 ("Name", SortKey::Name, list_x + 58.0),
                 ("Type", SortKey::Type, list_x + list_w * 0.44),
-                ("Size", SortKey::Size, right - 190.0),
-                ("Modified", SortKey::Modified, right - 120.0),
+                ("Size", SortKey::Size, right - 230.0),
+                ("Modified", SortKey::Modified, right - 160.0),
             ] {
                 let s = if self.sort_key == key {
                     format!("{label}{arrow}")
@@ -892,21 +1021,25 @@ impl App {
                 text.draw(p.framebuffer(), &s, x, header_y + 25.0, 13.0, t.text_muted);
             }
         } else {
+            let label = match self.view {
+                ViewMode::Grid => "Grid view",
+                ViewMode::Columns => "Column view — click a folder to drill in, ← goes back",
+                ViewMode::Gallery => "Gallery view — ← → to browse, double-click to open",
+                ViewMode::List => "",
+            };
             text.draw(
                 p.framebuffer(),
-                "Grid view",
+                label,
                 list_x + 18.0,
                 header_y + 25.0,
                 13.0,
                 t.text_muted,
             );
         }
-        // toggle buttons at header right (drawn over Modified column edge is avoided by placing left of it in list mode)
-        let (grid_btn, hidden_btn) = toggle_rects(right);
-        for (r, label, on) in [
-            (grid_btn, if self.grid { "List" } else { "Grid" }, self.grid),
-            (hidden_btn, "Hidden", self.show_hidden),
-        ] {
+        // Hidden-files toggle at header right (view switcher is in the
+        // top bar: List / Grid / Columns / Gallery).
+        let hidden_btn = hidden_rect(right);
+        for (r, label, on) in [(hidden_btn, "Hidden", self.show_hidden)] {
             p.rounded_rect(
                 r,
                 7.0,
@@ -929,19 +1062,21 @@ impl App {
 
         // Content
         let top = content_top();
-        let content_h = h - top - STATUS_H;
+        let content_h = h - top - STATUS_H - self.terminal.height();
         if self.dual {
             self.draw_dual(&mut p, text, w, h);
         } else {
             p.push_clip(Rect::new(list_x, top, list_w, content_h));
-            if self.grid {
-                self.draw_grid(&mut p, text, right, top, content_h);
-            } else {
-                self.draw_list(&mut p, text, right, top, content_h);
+            match self.view {
+                ViewMode::Grid => self.draw_grid(&mut p, text, right, top, content_h),
+                ViewMode::Columns => self.draw_columns(&mut p, text, w, h),
+                ViewMode::Gallery => self.draw_gallery(&mut p, text, w, h),
+                ViewMode::List => self.draw_list(&mut p, text, right, top, content_h),
             }
             p.pop_clip();
         }
         self.draw_preview_pane(&mut p, text, w, h);
+        self.draw_terminal(&mut p, text, w, h);
 
         // Status bar
         let sy = h - STATUS_H;
@@ -1159,26 +1294,27 @@ impl App {
     }
 }
 
-fn toggle_rects(w: f32) -> (Rect, Rect) {
+fn hidden_rect(w: f32) -> Rect {
     let header_y = TABS_H + TOOLBAR_H;
-    // Place toggles just left of the Modified column in list mode; in grid
-    // mode they sit at the right edge. Fixed positions keep hit-testing simple:
-    // they overlay the header's right side, so shift Modified label is under
-    // them only on very narrow windows.
-    let hidden = Rect::new(w - 308.0, header_y + 6.0, 64.0, 26.0);
-    let grid = Rect::new(w - 376.0, header_y + 6.0, 56.0, 26.0);
-    (grid, hidden)
+    Rect::new(w - 76.0, header_y + 6.0, 64.0, 26.0)
 }
 
 // ---- input ---------------------------------------------------------------
 impl App {
     fn entry_at(&self, x: f32, y: f32, w: f32, h: f32) -> Option<usize> {
         let top = content_top();
-        if x < SIDEBAR_W || x >= self.content_right(w) || y < top || y >= h - STATUS_H {
+        if x < SIDEBAR_W
+            || x >= self.content_right(w)
+            || y < top
+            || y >= h - STATUS_H - self.terminal.height()
+        {
             return None;
         }
+        if self.view == ViewMode::Gallery && !self.dual {
+            return self.gallery_tile_at(x, y, w, h);
+        }
         let tab = self.tab_ref();
-        let vi = if self.grid {
+        let vi = if self.is_grid() {
             let cols = grid_cols(self.content_right(w) - SIDEBAR_W);
             let col = ((x - SIDEBAR_W - 12.0) / CELL_W).floor();
             let row = ((y - top - 10.0 + tab.scroll) / CELL_H).floor();
@@ -1255,12 +1391,20 @@ impl App {
                     MenuItem::new("toggle-hidden", "Show Hidden Files").checked(self.show_hidden),
                 ),
                 MenuEntry::Item(
-                    MenuItem::new(
-                        "toggle-grid",
-                        if self.grid { "List View" } else { "Grid View" },
-                    )
-                    .checked(self.grid),
+                    MenuItem::new("view-list", "List View").checked(self.view == ViewMode::List),
                 ),
+                MenuEntry::Item(
+                    MenuItem::new("view-grid", "Grid View").checked(self.view == ViewMode::Grid),
+                ),
+                MenuEntry::Item(
+                    MenuItem::new("view-columns", "Column View")
+                        .checked(self.view == ViewMode::Columns),
+                ),
+                MenuEntry::Item(
+                    MenuItem::new("view-gallery", "Gallery View")
+                        .checked(self.view == ViewMode::Gallery),
+                ),
+                item("toggle-terminal", "Terminal", "Ctrl+`"),
                 MenuEntry::Separator,
                 item("copy-current-path", "Copy Current Path", ""),
             ]
@@ -1319,10 +1463,11 @@ impl App {
                 self.show_hidden = !self.show_hidden;
                 self.refilter();
             }
-            "toggle-grid" => {
-                self.grid = !self.grid;
-                self.tab().scroll = 0.0;
-            }
+            "view-list" => self.set_view(ViewMode::List),
+            "view-grid" => self.set_view(ViewMode::Grid),
+            "view-columns" => self.set_view(ViewMode::Columns),
+            "view-gallery" => self.set_view(ViewMode::Gallery),
+            "toggle-terminal" => self.toggle_terminal(),
             "quick-look" | "batch-rename" | "nearby" | "duplicates" | "treemap" => {
                 self.run_command(id, window)
             }
@@ -1380,7 +1525,10 @@ impl App {
             }
             return;
         }
-        // Tabs
+        // Terminal pane claims its clicks (focus / close / restart).
+        if button == MouseButton::Left && self.terminal_click(x, y, w, h) {
+            return;
+        }
         if y < TABS_H {
             if button == MouseButton::Left {
                 for (id, r) in Self::top_buttons(w) {
@@ -1389,7 +1537,13 @@ impl App {
                         match id {
                             "theme" => self.toggle_theme(),
                             "preview" => self.toggle_preview(),
-                            _ => self.toggle_dual(),
+                            "dual" => self.toggle_dual(),
+                            "terminal" => self.toggle_terminal(),
+                            "view-list" => self.set_view(ViewMode::List),
+                            "view-grid" => self.set_view(ViewMode::Grid),
+                            "view-columns" => self.set_view(ViewMode::Columns),
+                            "view-gallery" => self.set_view(ViewMode::Gallery),
+                            _ => {}
                         }
                         return;
                     }
@@ -1474,20 +1628,14 @@ impl App {
         // Header: sort + toggles
         if y < content_top() {
             if button == MouseButton::Left {
-                let (grid_btn, hidden_btn) = toggle_rects(self.content_right(w));
-                if grid_btn.contains(p) {
-                    self.kb_focus = Some(FocusTarget::ToggleGrid);
-                    self.grid = !self.grid;
-                    self.tab().scroll = 0.0;
-                    return;
-                }
+                let hidden_btn = hidden_rect(self.content_right(w));
                 if hidden_btn.contains(p) {
                     self.kb_focus = Some(FocusTarget::ToggleHidden);
                     self.show_hidden = !self.show_hidden;
                     self.refilter();
                     return;
                 }
-                if !self.grid {
+                if self.view == ViewMode::List {
                     let right = self.content_right(w);
                     let list_w = right - SIDEBAR_W;
                     let key = if x < SIDEBAR_W + list_w * 0.44 {
@@ -1513,6 +1661,13 @@ impl App {
         }
         // Content
         self.focus = Focus::None;
+        self.terminal.focused = false;
+        if self.column_click(x, y, button, mods, w, h, text) {
+            return;
+        }
+        if self.gallery_click(x, y, button, w, h) {
+            return;
+        }
         if self.dual_click(x, y, button, mods, w, h, text) {
             return;
         }
@@ -1590,7 +1745,7 @@ impl App {
         if tab.visible.is_empty() {
             return;
         }
-        let step = if self.grid {
+        let step = if self.is_grid() {
             delta * grid_cols(self.content_right(w) - SIDEBAR_W) as isize
         } else {
             delta
@@ -1619,13 +1774,13 @@ impl App {
             self.select_click(next, Modifiers::NONE);
         }
         // keep visible
-        let (row_h, top) = if self.grid {
+        let (row_h, top) = if self.is_grid() {
             (CELL_H, content_top())
         } else {
             (ROW_H, content_top())
         };
         let _ = top;
-        let row = if self.grid {
+        let row = if self.is_grid() {
             next / grid_cols(self.content_right(w) - SIDEBAR_W)
         } else {
             next
@@ -1635,6 +1790,7 @@ impl App {
         if y < tab.scroll {
             tab.scroll = y;
         }
+        self.ensure_view_selection_visible(w, 760.0);
     }
 
     fn on_key(
@@ -1680,6 +1836,19 @@ impl App {
             }
             return false;
         }
+        // Terminal pane owns the keyboard while focused (Ctrl+` exits).
+        if self.terminal.open && self.terminal.focused {
+            if mods.primary() && matches!(key, Key::Char('`') | Key::Char('~')) {
+                self.toggle_terminal();
+                return false;
+            }
+            if self.terminal.send_key(key, mods) {
+                return false;
+            }
+            if matches!(key, Key::Char(_) | Key::Space) {
+                return false; // printable text arrives via on_text
+            }
+        }
         // Keyboard focus traversal across tabs/toolbar/sidebar/list.
         if key == Key::Tab && !mods.primary() {
             if self.focus == Focus::Rename {
@@ -1692,6 +1861,15 @@ impl App {
         if mods.primary() {
             if let Key::Char(c) = key {
                 match c.to_ascii_lowercase() {
+                    '`' | '~' => {
+                        self.toggle_terminal();
+                        return false;
+                    }
+                    '1' | '2' | '3' | '4' if self.focus == Focus::None => {
+                        let mode = ViewMode::ALL[(c as u8 - b'1') as usize];
+                        self.set_view(mode);
+                        return false;
+                    }
                     'l' => {
                         self.focus = Focus::Address;
                         self.sync_address();
@@ -1858,17 +2036,41 @@ impl App {
             }
             Key::Down => self.move_selection(1, mods.shift, w),
             Key::Up => self.move_selection(-1, mods.shift, w),
-            Key::Right if self.grid => {
-                let cur = self.tab_ref().anchor.unwrap_or(0);
-                self.select_click(
-                    (cur + 1).min(self.tab_ref().visible.len().saturating_sub(1)),
-                    Modifiers::NONE,
-                );
-            }
-            Key::Left if self.grid => {
-                let cur = self.tab_ref().anchor.unwrap_or(0);
-                self.select_click(cur.saturating_sub(1), Modifiers::NONE);
-            }
+            Key::Right => match self.view {
+                ViewMode::Grid => {
+                    let cur = self.tab_ref().anchor.unwrap_or(0);
+                    self.select_click(
+                        (cur + 1).min(self.tab_ref().visible.len().saturating_sub(1)),
+                        Modifiers::NONE,
+                    );
+                }
+                ViewMode::Gallery => self.gallery_step(1),
+                ViewMode::Columns => {
+                    if let Some(e) = self.selected_entries().into_iter().next() {
+                        if e.is_dir {
+                            self.navigate(e.path);
+                            self.sync_columns();
+                        }
+                    }
+                }
+                ViewMode::List => {}
+            },
+            Key::Left => match self.view {
+                ViewMode::Grid => {
+                    let cur = self.tab_ref().anchor.unwrap_or(0);
+                    self.select_click(cur.saturating_sub(1), Modifiers::NONE);
+                }
+                ViewMode::Gallery => self.gallery_step(-1),
+                ViewMode::Columns => {
+                    if let Some(parent) = self.tab_ref().current.parent().map(|p| p.to_path_buf()) {
+                        let child = self.tab_ref().current.clone();
+                        self.navigate(parent);
+                        self.tab().selected = HashSet::from([child]);
+                        self.sync_columns();
+                    }
+                }
+                ViewMode::List => {}
+            },
             Key::Enter => {
                 if !self.activate_kb_focus(window) {
                     self.open_selected();
@@ -1905,6 +2107,10 @@ impl App {
         if self.overlay_text(s) {
             return;
         }
+        if self.terminal.open && self.terminal.focused {
+            self.terminal.send_text(s);
+            return;
+        }
         match self.focus {
             Focus::Address => self.address.insert(s),
             Focus::Search => {
@@ -1938,12 +2144,22 @@ fn main() {
     if std::env::var_os("UNIFY_NEARBY_OPEN").is_some() {
         app.open_nearby();
     }
+    if let Some(view) = std::env::var_os("UNIFY_VIEW") {
+        if let Some(mode) = ViewMode::from_id(&view.to_string_lossy()) {
+            app.apply_view(mode, false);
+        }
+    }
+    if std::env::var_os("UNIFY_TERMINAL").is_some() {
+        app.toggle_terminal();
+    }
     if let Some(query) = std::env::var_os("UNIFY_GLOBAL_SEARCH") {
         app.open_global_search(Some(query.to_string_lossy().into_owned()));
     }
     let text = TextRenderer {
         font: load_font(),
+        mono: load_mono_font(),
         cache: RefCell::new(HashMap::new()),
+        mono_cache: RefCell::new(HashMap::new()),
     };
     let (mut width, mut height) = window.size();
     // AT-SPI bridge (Linux/Unix): serve the accessibility tree on the
@@ -2025,7 +2241,9 @@ fn main() {
                 dirty = true;
             }
             Some(Event::PasteText(s)) => {
-                if app.focus == Focus::None {
+                if app.terminal.open && app.terminal.focused {
+                    app.terminal.send_text(&s);
+                } else if app.focus == Focus::None {
                     app.paste_text(&s);
                 } else {
                     app.on_text(&s);
@@ -2048,6 +2266,9 @@ fn main() {
             dirty = true;
         }
         if app.poll_index() {
+            dirty = true;
+        }
+        if app.poll_terminal(width as f32, height as f32, &text) {
             dirty = true;
         }
         if dirty {
