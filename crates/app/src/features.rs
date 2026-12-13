@@ -111,6 +111,18 @@ pub(crate) const COMMANDS: &[(&str, &str, &str)] = &[
     ("clear-tag-filter", "Clear Tag Filter", ""),
     ("save-search", "Save Search as Collection…", "Ctrl+S"),
     ("collections", "Saved Searches / Collections", ""),
+    ("compress-zip", "Compress Selected to ZIP", ""),
+    ("compress-targz", "Compress Selected to TAR.GZ", ""),
+    ("open-archive", "Open Selected Archive", ""),
+    ("extract-here", "Extract Archive Here", ""),
+    ("extract-folder", "Extract Archive to Folder", ""),
+    ("arc-extract", "Extract Selected from Archive", "Ctrl+E"),
+    (
+        "arc-extract-all",
+        "Extract All from Archive",
+        "Ctrl+Shift+E",
+    ),
+    ("arc-close", "Close Archive", "Esc"),
 ];
 
 fn fuzzy_score(query: &str, label: &str) -> Option<i32> {
@@ -875,6 +887,13 @@ impl App {
         if self.settings_dlg.is_some() || self.confirm_delete.is_some() {
             return;
         }
+        if self.properties_wheel(delta_y) {
+            return;
+        }
+        if self.archive.session.is_some() && self.hover.x >= SIDEBAR_W {
+            self.archive_wheel(delta_y);
+            return;
+        }
         if self.network.session.is_some() && self.hover.x >= SIDEBAR_W {
             self.network_wheel(delta_y);
             return;
@@ -1032,6 +1051,21 @@ impl App {
                 }
             }
             "settings" => self.open_settings(0),
+            "compress-zip" => self.compress_selected(false),
+            "compress-targz" => self.compress_selected(true),
+            "open-archive" => {
+                if let Some(e) = self.selected_entries().into_iter().next() {
+                    self.try_open_archive(&e.path.clone());
+                }
+            }
+            "extract-here" | "extract-folder" => {
+                if let Some(e) = self.selected_entries().into_iter().next() {
+                    self.extract_archive_file(&e.path.clone(), id == "extract-folder");
+                }
+            }
+            "arc-extract" => self.archive_extract(false, false),
+            "arc-extract-all" => self.archive_extract(true, false),
+            "arc-close" => self.archive_close(),
             "network-connect" => self.open_network_dialog(None),
             "network-disconnect" => self.network_disconnect(),
             "select-all" => {
@@ -2872,6 +2906,7 @@ impl App {
         self.draw_incoming(p, text, w, h);
         self.draw_connect_dialog(p, text, w, h);
         self.draw_tag_dialog(p, text, w, h);
+        self.draw_properties(p, text, w, h);
         self.draw_ops(p, text, w, h);
     }
 
@@ -2914,6 +2949,10 @@ impl App {
         }
         if self.tag_dlg.is_some() {
             self.tag_dialog_key(key, mods);
+            return Some(false);
+        }
+        if self.properties.is_some() {
+            self.properties_key(key, mods);
             return Some(false);
         }
         if self.settings_dlg.is_some() {
@@ -3085,6 +3124,11 @@ impl App {
             }
             return Some(false);
         }
+        if self.archive.session.is_some() {
+            if let Some(quit) = self.archive_key(key, mods) {
+                return Some(quit);
+            }
+        }
         if self.network.session.is_some() {
             if let Some(quit) = self.network_key(key, mods) {
                 return Some(quit);
@@ -3111,6 +3155,9 @@ impl App {
         }
         if self.tag_dlg.is_some() {
             return self.tag_dialog_text(s);
+        }
+        if self.properties.is_some() {
+            return self.properties_text(s);
         }
         if self.settings_dlg.is_some() {
             return self.settings_text(s);
@@ -3151,7 +3198,14 @@ impl App {
         }
         self.quicklook || self.dup_view.is_some() || self.treemap.is_some()
     }
-    pub(crate) fn overlay_click(&mut self, x: f32, y: f32, w: f32, h: f32) -> bool {
+    pub(crate) fn overlay_click(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        window: &mut dyn Window,
+    ) -> bool {
         if self.ops_click(x, y, w, h) {
             return true;
         }
@@ -3171,6 +3225,9 @@ impl App {
         }
         if self.tag_dlg.is_some() {
             return self.tag_dialog_click(x, y, w, h);
+        }
+        if self.properties.is_some() {
+            return self.properties_click(x, y, w, h, window);
         }
         if self.settings_dlg.is_some() {
             return self.settings_click(x, y, w, h);

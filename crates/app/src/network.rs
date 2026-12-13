@@ -849,6 +849,7 @@ impl App {
                     store_saved(&self.network.saved);
                 }
                 self.tab().status = format!("Connected to {}", session.url);
+                self.archive.session = None;
                 self.network.session = Some(session);
                 self.network.dialog = None;
                 self.dual = false;
@@ -871,6 +872,7 @@ impl App {
             match connect(&conn, &password) {
                 Ok(session) => {
                     self.tab().status = format!("Connected to {}", session.url);
+                    self.archive.session = None;
                     self.network.session = Some(session);
                     self.dual = false;
                     return;
@@ -903,6 +905,7 @@ impl App {
         match connect(&conn, "") {
             Ok(session) => {
                 self.tab().status = format!("Connected to {}", session.url);
+                self.archive.session = None;
                 self.network.session = Some(session);
             }
             Err(e) => self.tab().status = e,

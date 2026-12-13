@@ -523,10 +523,43 @@ impl App {
                 )
             })
             .collect();
+        // Archive virtual folder replaces the file list when open.
+        let (row_children, list_label) = if let Some(session) = &self.archive.session {
+            let first = (session.scroll / self.row_h()).floor().max(0.0) as usize;
+            let count = (content_h / self.row_h()).ceil() as usize + 1;
+            let children: Vec<A11yNode> = (first..(first + count).min(session.rows.len()))
+                .map(|i| {
+                    let row = &session.rows[i];
+                    let value = if row.is_dir {
+                        format!("Folder, {} items", row.count)
+                    } else {
+                        format_size(row.size)
+                    };
+                    let r = Rect::new(
+                        SIDEBAR_W,
+                        content_top() + i as f32 * self.row_h() - session.scroll,
+                        self.content_right(w) - SIDEBAR_W,
+                        self.row_h(),
+                    );
+                    b.node(Role::ListItem, row.name.clone(), r)
+                        .value(value)
+                        .state(A11yState {
+                            selected: session.selected.contains(&row.full),
+                            ..Default::default()
+                        })
+                })
+                .collect();
+            (
+                children,
+                format!("Files in {}/{}", session.display, session.dir),
+            )
+        } else {
+            (row_children, format!("Files in {}", tab.current.display()))
+        };
         let list = b
             .node(
                 Role::List,
-                format!("Files in {}", tab.current.display()),
+                list_label,
                 Rect::new(
                     SIDEBAR_W,
                     content_top(),
@@ -569,6 +602,23 @@ impl App {
                         crate::settings::SECTIONS[dlg.section]
                     ),
                     Rect::new((w - 880.0) / 2.0, (h - 620.0) / 2.0, 880.0, 620.0),
+                )
+                .state(A11yState {
+                    focused: true,
+                    ..Default::default()
+                }),
+            );
+        }
+        if let Some(dlg) = &self.properties {
+            children.push(
+                b.node(
+                    Role::Dialog,
+                    format!(
+                        "Properties, {} tab, {}",
+                        crate::properties::PROP_TABS[dlg.tab],
+                        dlg.orig_name
+                    ),
+                    Rect::new((w - 660.0) / 2.0, (h - 584.0) / 2.0, 660.0, 584.0),
                 )
                 .state(A11yState {
                     focused: true,

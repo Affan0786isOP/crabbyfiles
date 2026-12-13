@@ -55,3 +55,5 @@ Updated: 2026-12-13
 - 2026-12-13 (offline): tags/labels/ratings UI, Git badges, drag shelf, paste-as-file; ops queue with progress/conflicts/verified copy/undo. Local only.
 
 - 2026-12-13 (offline): XDND drag source + INCR + Wayland data-device; content search + saved searches/collections. Local only.
+
+- 2026-12-13 (offline): archive browsing/compress/extract in app; full Properties dialog. Local only.

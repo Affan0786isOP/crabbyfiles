@@ -23,20 +23,24 @@ use unify_core::{format_size, list_directory, places, sort_entries, Entry, Place
 use unify_text::{AlphaBitmap, Font};
 
 mod a11y;
+mod archive_ui;
 mod features;
 mod nearby_net;
 mod network;
 mod ops_ui;
 mod organize;
+mod properties;
 mod settings;
 mod terminal;
 mod views;
 use a11y::FocusTarget;
+use archive_ui::ArchiveState;
 use features::{BatchDlg, GlobalSearch, IndexMsg, NearbyDlg, Palette, PreviewData};
 use nearby_net::NearbyNet;
 use network::NetworkState;
 use ops_ui::OpsUi;
 use organize::{DragState, GitBadge, TagDlg};
+use properties::PropertiesDlg;
 use settings::{AppSettings, SettingsDlg};
 use terminal::TerminalPane;
 use views::Column;
@@ -321,7 +325,7 @@ struct App {
     terminal: TerminalPane,
     sort_key: SortKey,
     sort_asc: bool,
-    properties: Option<Vec<String>>,
+    properties: Option<PropertiesDlg>,
     last_click: Option<(PathBuf, Instant)>,
     hover: Point,
     preview_open: bool,
@@ -349,6 +353,7 @@ struct App {
     settings_dlg: Option<SettingsDlg>,
     confirm_delete: Option<Vec<PathBuf>>,
     network: NetworkState,
+    archive: ArchiveState,
     library: unify_core::library::LibraryStore,
     library_path: PathBuf,
     tag_filter: Option<String>,
@@ -422,6 +427,7 @@ impl App {
             settings_dlg: None,
             confirm_delete: None,
             network: NetworkState::load(),
+            archive: ArchiveState::default(),
             library: {
                 let path = settings::library_path();
                 let mut store = unify_core::library::LibraryStore::load(&path).unwrap_or_default();
@@ -551,6 +557,7 @@ impl App {
 
     fn navigate(&mut self, path: PathBuf) {
         self.network.session = None;
+        self.archive.session = None;
         self.tag_filter = None;
         self.drag = None;
         {
@@ -609,6 +616,8 @@ impl App {
         if entry.is_dir {
             let path = entry.path.clone();
             self.navigate(path);
+        } else if self.try_open_archive(&entry.path.clone()) {
+            // Browsing as a virtual folder (or an error was reported).
         } else {
             #[cfg(target_os = "linux")]
             let _ = std::process::Command::new("xdg-open")
@@ -773,41 +782,6 @@ impl App {
             }
         }
         self.focus = Focus::None;
-    }
-
-    fn show_properties(&mut self) {
-        if let Some(e) = self.selected_entries().into_iter().next() {
-            self.properties = Some(vec![
-                e.name.clone(),
-                format!("Type: {}", e.kind.label()),
-                format!(
-                    "Size: {}",
-                    if e.is_dir {
-                        format_size(unify_core::folder_size(&e.path))
-                    } else {
-                        format_size(e.size)
-                    }
-                ),
-                format!(
-                    "Modified: {}",
-                    unify_core::entry::format_date(e.modified_unix)
-                ),
-                format!("Path: {}", e.path.display()),
-            ]);
-            if let Some(meta) = self.library.meta(&e.path).cloned() {
-                if let Some(lines) = &mut self.properties {
-                    if !meta.tags.is_empty() {
-                        lines.push(format!("Tags: {}", meta.tags.join(", ")));
-                    }
-                    if meta.rating > 0 {
-                        lines.push(format!("Rating: {}", "★".repeat(meta.rating as usize)));
-                    }
-                    if let Some(color) = &meta.color {
-                        lines.push(format!("Label: {color}"));
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -1129,7 +1103,16 @@ impl App {
             Rect::new(list_x, header_y + HEADER_H - 1.0, list_w, 1.0),
             t.border,
         );
-        if let Some(s) = &self.network.session {
+        if let Some(label) = self.archive_header_label() {
+            text.draw(
+                p.framebuffer(),
+                &text.fit(&label, 13.0, list_w - 140.0),
+                list_x + 18.0,
+                header_y + 25.0,
+                13.0,
+                t.text_muted,
+            );
+        } else if let Some(s) = &self.network.session {
             let label = format!(
                 "{}  ·  {}  ·  Enter open · Backspace up · Del delete · Ctrl+Shift+N new folder · Ctrl+V upload · Esc disconnect",
                 s.url,
@@ -1176,12 +1159,14 @@ impl App {
         }
         // Hidden-files toggle at header right (view switcher is in the
         // top bar: List / Grid / Columns / Gallery).
-        let hidden_btn = if self.network.session.is_some() {
+        let hidden_btn = if self.network.session.is_some() || self.archive.session.is_some() {
             Rect::new(right - 116.0, header_y + 6.0, 104.0, 26.0)
         } else {
             hidden_rect(right)
         };
-        let (hdr_label, hdr_on) = if self.network.session.is_some() {
+        let (hdr_label, hdr_on) = if self.archive.session.is_some() {
+            ("Close", false)
+        } else if self.network.session.is_some() {
             ("Disconnect", false)
         } else {
             ("Hidden", self.show_hidden)
@@ -1210,7 +1195,11 @@ impl App {
         // Content
         let top = content_top();
         let content_h = h - top - STATUS_H - self.terminal.height();
-        if self.network.session.is_some() {
+        if self.archive.session.is_some() {
+            p.push_clip(Rect::new(list_x, top, list_w, content_h));
+            self.draw_archive_listing(&mut p, text, right, top, content_h);
+            p.pop_clip();
+        } else if self.network.session.is_some() {
             p.push_clip(Rect::new(list_x, top, list_w, content_h));
             self.draw_network_listing(&mut p, text, right, top, content_h);
             p.pop_clip();
@@ -1235,7 +1224,14 @@ impl App {
         p.fill_rect(Rect::new(0.0, sy, w, STATUS_H), t.surface);
         p.fill_rect(Rect::new(0.0, sy, w, 1.0), t.border);
         let sel = self.selected_entries();
-        let left = if let Some(s) = &self.network.session {
+        let left = if let Some(s) = &self.archive.session {
+            format!(
+                "{} shown    {} selected    {}",
+                s.rows.len(),
+                s.selected.len(),
+                s.status
+            )
+        } else if let Some(s) = &self.network.session {
             format!("{} shown    {}", s.entries.len(), s.status)
         } else if sel.is_empty() {
             format!("{} shown    {}", tab.visible.len(), tab.status)
@@ -1261,7 +1257,9 @@ impl App {
             12.5,
             t.text_muted,
         );
-        let right = if let Some(s) = &self.network.session {
+        let right = if let Some(s) = &self.archive.session {
+            format!("{} ({})", s.display, archive_ui::format_label(s.format))
+        } else if let Some(s) = &self.network.session {
             format!("{} ({})", s.name, s.protocol.label())
         } else if self.index_status.is_empty() {
             tab.current.display().to_string()
@@ -1277,37 +1275,6 @@ impl App {
             12.5,
             t.text_muted,
         );
-
-        // Properties overlay
-        if let Some(lines) = &self.properties {
-            let bw = 420.0;
-            let bh = 52.0 + lines.len() as f32 * 26.0;
-            let r = Rect::new((w - bw) / 2.0, (h - bh) / 2.0, bw, bh);
-            p.shadow(
-                r,
-                14.0,
-                Point::new(0.0, 6.0),
-                24.0,
-                Color::from_argb_u32(0x5000_0000),
-            );
-            p.rounded_rect(r, 14.0, t.surface);
-            p.border(r, 14.0, 1.0, t.border);
-            for (i, line) in lines.iter().enumerate() {
-                let (size, color) = if i == 0 {
-                    (17.0, t.text)
-                } else {
-                    (13.5, t.text_muted)
-                };
-                text.draw(
-                    p.framebuffer(),
-                    &text.fit(line, size, bw - 44.0),
-                    r.left() + 22.0,
-                    r.top() + 38.0 + i as f32 * 26.0,
-                    size,
-                    color,
-                );
-            }
-        }
 
         self.draw_focus_ring(&mut p, w, h);
         self.draw_overlays(&mut p, text, w, h);
@@ -1535,7 +1502,7 @@ impl App {
             MenuEntry::Item(MenuItem::new(id, label).shortcut(shortcut))
         };
         let entries = if on_entry {
-            vec![
+            let mut v = vec![
                 item("open", "Open", "Enter"),
                 MenuEntry::Separator,
                 item("copy", "Copy", "Ctrl+C"),
@@ -1551,10 +1518,36 @@ impl App {
                 item("add-shelf", "Add to Shelf", "Ctrl+Shift+D"),
                 item("trash", "Delete to Trash", "Del"),
                 MenuEntry::Separator,
-                item("properties", "Properties", ""),
+                item("properties", "Properties", "Alt+Enter"),
                 item("refresh", "Refresh", "F5"),
                 item("settings", "Settings…", "Ctrl+,"),
-            ]
+            ];
+            // Archive actions: extract for a single archive file,
+            // compress for any selection.
+            let selected = self.selected_entries();
+            let mut archive_items = vec![MenuEntry::Separator];
+            if selected.len() == 1
+                && !selected[0].is_dir
+                && archive_ui::is_archive_name(&selected[0].name)
+            {
+                archive_items.push(item("open-archive", "Open Archive", ""));
+                archive_items.push(item("extract-here", "Extract Here", ""));
+                archive_items.push(MenuEntry::Item(MenuItem::new(
+                    "extract-folder",
+                    format!(
+                        "Extract to {}/",
+                        archive_ui::archive_stem(&selected[0].name)
+                    ),
+                )));
+            }
+            archive_items.push(item("compress-zip", "Compress to ZIP", ""));
+            archive_items.push(item("compress-targz", "Compress to TAR.GZ", ""));
+            // Insert before Properties (last three entries).
+            let mut tail = vec![MenuEntry::Separator];
+            tail.extend(v.split_off(v.len() - 3));
+            v.extend(archive_items);
+            v.extend(tail);
+            v
         } else {
             vec![
                 item("new-folder", "New Folder", "Ctrl+Shift+N"),
@@ -1656,6 +1649,36 @@ impl App {
             "view-columns" => self.set_view(ViewMode::Columns),
             "view-gallery" => self.set_view(ViewMode::Gallery),
             "toggle-terminal" => self.toggle_terminal(),
+            "compress-zip" => self.compress_selected(false),
+            "compress-targz" => self.compress_selected(true),
+            "open-archive" => {
+                if let Some(e) = self.selected_entries().into_iter().next() {
+                    self.try_open_archive(&e.path.clone());
+                }
+            }
+            "extract-here" | "extract-folder" => {
+                if let Some(e) = self.selected_entries().into_iter().next() {
+                    self.extract_archive_file(&e.path.clone(), id == "extract-folder");
+                }
+            }
+            "arc-open" => {
+                let idx = self.archive.session.as_ref().and_then(|s| {
+                    s.anchor
+                        .or_else(|| s.rows.iter().position(|r| s.selected.contains(&r.full)))
+                });
+                if let Some(idx) = idx {
+                    self.archive_key(Key::Enter, Modifiers::NONE);
+                    let _ = idx;
+                }
+            }
+            "arc-extract" => self.archive_extract(false, false),
+            "arc-extract-folder" => self.archive_extract(false, true),
+            "arc-extract-all" => self.archive_extract(true, false),
+            "arc-extract-all-folder" => self.archive_extract(true, true),
+            "arc-up" => {
+                self.archive_key(Key::Backspace, Modifiers::NONE);
+            }
+            "arc-close" => self.archive_close(),
             "quick-look" | "batch-rename" | "nearby" | "duplicates" | "treemap" => {
                 self.run_command(id, window)
             }
@@ -1701,11 +1724,7 @@ impl App {
             window.request_primary_text();
             return;
         }
-        if button == MouseButton::Left && self.overlay_click(x, y, w, h) {
-            return;
-        }
-        if self.properties.is_some() {
-            self.properties = None;
+        if button == MouseButton::Left && self.overlay_click(x, y, w, h, window) {
             return;
         }
         if let Some(menu) = &mut self.menu {
@@ -1835,7 +1854,8 @@ impl App {
         // Header: sort + toggles
         if y < content_top() {
             if button == MouseButton::Left {
-                let hidden_btn = if self.network.session.is_some() {
+                let hidden_btn = if self.network.session.is_some() || self.archive.session.is_some()
+                {
                     Rect::new(
                         self.content_right(w) - 116.0,
                         TABS_H + TOOLBAR_H + 6.0,
@@ -1845,6 +1865,10 @@ impl App {
                 } else {
                     hidden_rect(self.content_right(w))
                 };
+                if hidden_btn.contains(p) && self.archive.session.is_some() {
+                    self.archive_close();
+                    return;
+                }
                 if hidden_btn.contains(p) && self.network.session.is_some() {
                     self.network_disconnect();
                     return;
@@ -1881,6 +1905,12 @@ impl App {
         // Content
         self.focus = Focus::None;
         self.terminal.focused = false;
+        if self.archive.session.is_some()
+            && matches!(button, MouseButton::Left | MouseButton::Right)
+            && self.archive_click(x, y, button, mods, w, h, text)
+        {
+            return;
+        }
         if button == MouseButton::Left && self.network.session.is_some() {
             self.network_click(x, y, w, h);
             return;
@@ -2065,10 +2095,8 @@ impl App {
             self.menu = None;
             return false;
         }
-        if self.properties.is_some() {
-            if key == Key::Escape || key == Key::Enter {
-                self.properties = None;
-            }
+        if mods.alt && key == Key::Enter {
+            self.show_properties();
             return false;
         }
         // Terminal pane owns the keyboard while focused (Ctrl+` exits).
@@ -2403,6 +2431,21 @@ fn main() {
             app.apply_view(mode, false);
         }
     }
+    if let Some(path) = std::env::var_os("UNIFY_ARCHIVE") {
+        // Debug hook: open an archive as a virtual folder (screenshots).
+        let path = PathBuf::from(path);
+        if let Some(parent) = path.parent().map(|p| p.to_path_buf()) {
+            app.navigate(parent);
+        }
+        app.try_open_archive(&path);
+        if let Ok(dir) = std::env::var("UNIFY_ARCHIVE_DIR") {
+            if let Some(s) = &mut app.archive.session {
+                s.dir = dir;
+                s.rows = archive_ui::rows_for(&s.entries, &s.dir.clone());
+                s.status = format!("{} items", s.rows.len());
+            }
+        }
+    }
     if std::env::var_os("UNIFY_NETWORK").is_some() {
         app.open_network_dialog(None);
     }
@@ -2445,6 +2488,30 @@ fn main() {
             })
             .unwrap_or(0);
         app.open_settings(section);
+    }
+    if let Ok(tab_name) = std::env::var("UNIFY_PROPERTIES") {
+        // Debug hook: UNIFY_PROPERTIES=<general|permissions|hashes|details>
+        // opens Properties for the first visible entry (or the entry
+        // named by UNIFY_PROPERTIES_FILE) on that tab (screenshots).
+        let wanted = std::env::var("UNIFY_PROPERTIES_FILE").ok();
+        let entry = app
+            .tab_ref()
+            .visible
+            .iter()
+            .filter_map(|&i| app.tab_ref().entries.get(i))
+            .find(|e| wanted.as_deref().is_none_or(|name| e.name == name))
+            .cloned();
+        if let Some(entry) = entry {
+            app.tab().selected = HashSet::from([entry.path]);
+            let tab = properties::PROP_TABS
+                .iter()
+                .position(|t| t.eq_ignore_ascii_case(&tab_name))
+                .unwrap_or(0);
+            app.show_properties();
+            if let Some(dlg) = &mut app.properties {
+                dlg.tab = tab;
+            }
+        }
     }
     if let Ok(demo) = std::env::var("UNIFY_OPS_DEMO") {
         // Debug hook: UNIFY_OPS_DEMO=<src>:<dest-dir> queues a copy job
@@ -2635,6 +2702,9 @@ fn main() {
             dirty = true;
         }
         if app.poll_ops() {
+            dirty = true;
+        }
+        if app.poll_properties() {
             dirty = true;
         }
         if app.poll_terminal(width as f32, height as f32, &text) {

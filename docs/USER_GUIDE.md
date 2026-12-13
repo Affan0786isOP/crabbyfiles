@@ -55,7 +55,22 @@ operating system.
 - **New folder** — Ctrl+Shift+N.
 - **Preview** — a details/preview pane for images, text, media metadata
   (EXIF/ID3/FLAC), PDFs, and hex; **Space** opens Quick Look.
-- **Archives** — browse and extract ZIP files; compress selections to ZIP.
+- **Archives** — double-click a ZIP, TAR (`.tar`, `.tar.gz`, `.tar.xz`,
+  `.tar.bz2`, `.tar.zst`), 7z, or single-file `.gz`/`.xz`/`.bz2`/`.zst`
+  to browse it as a virtual folder: folders show aggregated sizes,
+  Enter/double-click opens a folder or extracts a file to temp and
+  opens it (nested archives open in place), Backspace goes up, Esc
+  closes, F5 re-reads the archive. Right-click inside for *Extract
+  Selected Here* (Ctrl+E), *Extract Selected to \<name\>/*, and
+  *Extract All* variants (Ctrl+Shift+E). In a normal folder,
+  right-click an archive for *Open Archive*, *Extract Here*, and
+  *Extract to \<name\>/*; right-click any selection for *Compress to
+  ZIP* or *Compress to TAR.GZ* (also in the command palette).
+  Extraction overwrites same-named files; symlink/device entries are
+  shown but never created. Archives are loaded into memory (512 MiB
+  limit) and compress/extract run synchronously, so very large
+  archives will pause the window. Encrypted archives and RAR are not
+  supported.
 - **Find duplicates** — size-then-hash duplicate finder (right-click menu).
 - **Disk usage** — treemap view of what's eating space.
 - **Tags, labels, ratings** — right-click → *Tags & Rating…* assigns a
@@ -67,6 +82,21 @@ operating system.
   items carrying it, click again (or *All items*) to clear. Metadata
   persists in the library sidecar (`library.toml` in the data dir,
   portable-mode aware) and follows renames.
+- **Properties** — Alt+Enter (or right-click → *Properties*) opens a
+  tabbed dialog. **General**: rename in place, type, location, size and
+  size-on-disk (folder totals compute in the background), created /
+  modified / accessed dates, link target, and Hidden / Read-only
+  checkboxes. **Permissions**: owner and group names, read/write/execute
+  checkboxes for owner/group/others plus setuid/setgid/sticky, the
+  octal and symbolic mode, and what you can actually do with the item
+  (Windows shows file-attribute checkboxes instead; ACL editing is not
+  built yet). **Hashes**: SHA-256 and MD5 computed in the background
+  with progress and cancel, copy buttons, and a verify field that
+  checks a pasted digest. **Details**: MIME type, embedded metadata
+  (EXIF / ID3 / FLAC / PDF), and your tags, rating, label, and comment.
+  Edits are pending until **Apply** (or Enter); Esc discards them.
+  Ctrl+1–4 switches tabs inside the dialog. Multi-select shows totals;
+  rename, permissions, and hashes apply to single items.
 - **Git badges** — in a Git work tree, changed items get a status pill
   (**M** modified, **A** added, **?** untracked, **R** renamed, **D**
   deleted, **U** conflict); folders aggregate the most severe badge
@@ -157,6 +187,7 @@ operating system.
 | Ctrl+, | Settings |
 | Ctrl+Shift+D | Toggle drag shelf |
 | Ctrl+Alt+V | Paste clipboard as file |
+| Alt+Enter | Properties dialog |
 | ← / → | Move selection (grid/gallery); back / drill in (columns) |
 | Esc | Clear search / close dialog / quit |
 | Ctrl+Z / Ctrl+Y | Undo / redo file operation (text fields: text undo) |

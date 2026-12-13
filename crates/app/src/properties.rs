@@ -1,0 +1,2116 @@
+//! Full Properties dialog: General / Permissions / Hashes / Details
+//! tabs for the current selection (Alt+Enter or context menu).
+//!
+//! - General: icon, editable name (rename on Apply), type, location,
+//!   size / size-on-disk (folder totals computed on a background
+//!   thread), created/modified/accessed dates, link target, and
+//!   Hidden / Read-only attribute checkboxes.
+//! - Permissions: Unix owner/group names (parsed from /etc/passwd and
+//!   /etc/group), rwx checkboxes for owner/group/others plus
+//!   setuid/setgid/sticky, octal + symbolic mode, effective-access
+//!   summary via `access(2)`. On Windows: file-attribute checkboxes
+//!   applied with `SetFileAttributesW` (ACL editing is not built yet).
+//! - Hashes: SHA-256 (core) and MD5 (streaming implementation below)
+//!   computed on a background thread with progress + cancel, copy
+//!   buttons, and a verify field that checks a pasted digest.
+//! - Details: embedded metadata from the core preview parsers
+//!   (EXIF/ID3/FLAC/PDF), MIME guess, and library tags/rating/label.
+//!
+//! Pending edits (name, mode, attributes) apply together via the
+//! Apply button or Enter; Esc discards them. Std-only throughout.
+
+use crate::*;
+use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
+
+pub(crate) const PROP_TABS: [&str; 4] = ["General", "Permissions", "Hashes", "Details"];
+
+// ---------------------------------------------------------------------------
+// Streaming MD5 (RFC 1321). Core's SMB module has a one-shot MD5; the
+// hash tab needs a streaming hasher for large files.
+// ---------------------------------------------------------------------------
+
+const MD5_S: [u32; 64] = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, //
+    5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, //
+    4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, //
+    6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+];
+const MD5_K: [u32; 64] = [
+    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+];
+
+pub(crate) struct Md5 {
+    state: [u32; 4],
+    buffer: [u8; 64],
+    buffer_len: usize,
+    total_len: u64,
+}
+
+impl Md5 {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476],
+            buffer: [0; 64],
+            buffer_len: 0,
+            total_len: 0,
+        }
+    }
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buffer_len > 0 {
+            let take = (64 - self.buffer_len).min(data.len());
+            self.buffer[self.buffer_len..self.buffer_len + take].copy_from_slice(&data[..take]);
+            self.buffer_len += take;
+            data = &data[take..];
+            if self.buffer_len == 64 {
+                let block = self.buffer;
+                self.compress(&block);
+                self.buffer_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            self.compress(&block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buffer[..data.len()].copy_from_slice(data);
+            self.buffer_len = data.len();
+        }
+    }
+    fn compress(&mut self, block: &[u8; 64]) {
+        let mut m = [0u32; 16];
+        for i in 0..16 {
+            m[i] = u32::from_le_bytes([
+                block[i * 4],
+                block[i * 4 + 1],
+                block[i * 4 + 2],
+                block[i * 4 + 3],
+            ]);
+        }
+        let (mut a, mut b, mut c, mut d) =
+            (self.state[0], self.state[1], self.state[2], self.state[3]);
+        for i in 0..64 {
+            let (f, g) = match i / 16 {
+                0 => ((b & c) | (!b & d), i),
+                1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                2 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | !d), (7 * i) % 16),
+            };
+            let tmp = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(
+                a.wrapping_add(f)
+                    .wrapping_add(MD5_K[i])
+                    .wrapping_add(m[g])
+                    .rotate_left(MD5_S[i]),
+            );
+            a = tmp;
+        }
+        self.state[0] = self.state[0].wrapping_add(a);
+        self.state[1] = self.state[1].wrapping_add(b);
+        self.state[2] = self.state[2].wrapping_add(c);
+        self.state[3] = self.state[3].wrapping_add(d);
+    }
+    pub(crate) fn finalize(mut self) -> [u8; 16] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.update(&[0x80]);
+        while self.buffer_len != 56 {
+            self.update(&[0]);
+        }
+        // Length bytes go through the block machinery directly so
+        // total_len bookkeeping is not disturbed.
+        self.buffer[56..64].copy_from_slice(&bit_len.to_le_bytes());
+        let block = self.buffer;
+        self.compress(&block);
+        let mut out = [0u8; 16];
+        for (i, word) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        out
+    }
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+// ---------------------------------------------------------------------------
+// Small pure helpers (unit-tested)
+// ---------------------------------------------------------------------------
+
+/// `rwxr-xr-x` style symbolic mode, with s/S/t/T for special bits.
+#[cfg(any(unix, test))]
+pub(crate) fn symbolic_mode(mode: u32, is_dir: bool) -> String {
+    let mut out = String::with_capacity(10);
+    out.push(if is_dir { 'd' } else { '-' });
+    let bits = [
+        (0o400, 'r'),
+        (0o200, 'w'),
+        (0o100, 'x'),
+        (0o040, 'r'),
+        (0o020, 'w'),
+        (0o010, 'x'),
+        (0o004, 'r'),
+        (0o002, 'w'),
+        (0o001, 'x'),
+    ];
+    for (i, (bit, ch)) in bits.iter().enumerate() {
+        let on = mode & bit != 0;
+        let ch = match i {
+            2 if mode & 0o4000 != 0 => {
+                if on {
+                    's'
+                } else {
+                    'S'
+                }
+            }
+            5 if mode & 0o2000 != 0 => {
+                if on {
+                    's'
+                } else {
+                    'S'
+                }
+            }
+            8 if mode & 0o1000 != 0 => {
+                if on {
+                    't'
+                } else {
+                    'T'
+                }
+            }
+            _ => {
+                if on {
+                    *ch
+                } else {
+                    '-'
+                }
+            }
+        };
+        out.push(ch);
+    }
+    out
+}
+
+/// Parse an /etc/passwd- or /etc/group-style file into id -> name.
+/// Lines are `name:passwd:id:...`; malformed lines are skipped.
+pub(crate) fn parse_id_names(text: &str) -> HashMap<u32, String> {
+    let mut out = HashMap::new();
+    for line in text.lines() {
+        let mut parts = line.split(':');
+        let (Some(name), Some(_), Some(id)) = (parts.next(), parts.next(), parts.next()) else {
+            continue;
+        };
+        if let Ok(id) = id.trim().parse::<u32>() {
+            out.entry(id).or_insert_with(|| name.to_string());
+        }
+    }
+    out
+}
+
+/// `2026-12-13 02:20 UTC` from Unix seconds (no tz database in std;
+/// labelled UTC honestly).
+pub(crate) fn format_datetime_utc(unix: i64) -> String {
+    if unix <= 0 {
+        return "—".to_string();
+    }
+    let secs = unix.rem_euclid(86_400);
+    format!(
+        "{} {:02}:{:02} UTC",
+        unify_core::entry::format_date(unix),
+        secs / 3600,
+        (secs % 3600) / 60
+    )
+}
+
+pub(crate) fn mime_guess(extension: &str, is_dir: bool) -> &'static str {
+    if is_dir {
+        return "inode/directory";
+    }
+    match extension {
+        "txt" | "log" => "text/plain",
+        "md" => "text/markdown",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "js" | "mjs" => "text/javascript",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "csv" => "text/csv",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "ico" => "image/x-icon",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "7z" => "application/x-7z-compressed",
+        "tar" => "application/x-tar",
+        "gz" => "application/gzip",
+        "bz2" => "application/x-bzip2",
+        "xz" => "application/x-xz",
+        "zst" => "application/zstd",
+        "mp3" => "audio/mpeg",
+        "flac" => "audio/flac",
+        "wav" => "audio/wav",
+        "ogg" => "audio/ogg",
+        "mp4" | "m4v" => "video/mp4",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "mov" => "video/quicktime",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "exe" | "dll" => "application/vnd.microsoft.portable-executable",
+        "sh" => "application/x-shellscript",
+        "rs" => "text/rust",
+        "py" => "text/x-python",
+        "" => "application/octet-stream",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Does a pasted digest match either computed hash? Whitespace and
+/// case are ignored; `None` when there is nothing to compare yet.
+pub(crate) fn verify_digest(input: &str, sha256: &str, md5: &str) -> Option<bool> {
+    let cleaned: String = input
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_lowercase();
+    if cleaned.is_empty() || (sha256.is_empty() && md5.is_empty()) {
+        return None;
+    }
+    Some(cleaned == sha256 || cleaned == md5)
+}
+
+// ---------------------------------------------------------------------------
+// Filesystem snapshot + background work
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+pub(crate) struct Stats {
+    pub size: u64,
+    pub on_disk: u64,
+    pub files: u64,
+    pub folders: u64,
+}
+
+fn on_disk_of(meta: &std::fs::Metadata) -> u64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // st_blocks is in 512-byte units on Linux and the BSDs.
+        return meta.blocks().saturating_mul(512);
+    }
+    #[cfg(not(unix))]
+    {
+        // No cluster-size query in std; round up to a typical 4 KiB
+        // cluster as an approximation (labelled as such in the UI).
+        meta.len().div_ceil(4096) * 4096
+    }
+}
+
+/// Recursive totals for one path (symlinks counted, not followed).
+pub(crate) fn compute_stats(path: &Path) -> Stats {
+    let mut stats = Stats::default();
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return stats;
+    };
+    if !meta.is_dir() {
+        stats.size = meta.len();
+        stats.on_disk = on_disk_of(&meta);
+        stats.files = 1;
+        return stats;
+    }
+    stats.folders = 1;
+    stats.on_disk = on_disk_of(&meta);
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for item in read.flatten() {
+            let Ok(m) = item.metadata() else { continue };
+            stats.on_disk = stats.on_disk.saturating_add(on_disk_of(&m));
+            if m.is_dir() && !m.file_type().is_symlink() {
+                stats.folders += 1;
+                stack.push(item.path());
+            } else {
+                stats.files += 1;
+                stats.size = stats.size.saturating_add(m.len());
+            }
+        }
+    }
+    stats
+}
+
+pub(crate) enum HashMsg {
+    Progress(u64),
+    Done { sha256: String, md5: String },
+    Error(String),
+    Cancelled,
+}
+
+fn hash_file(
+    path: &Path,
+    cancel: &AtomicBool,
+    tx: &Sender<HashMsg>,
+) -> Result<(String, String), String> {
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut sha = unify_core::Sha256::new();
+    let mut md5 = Md5::new();
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut done: u64 = 0;
+    let mut reported: u64 = 0;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".to_string());
+        }
+        let n = file.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        sha.update(&buf[..n]);
+        md5.update(&buf[..n]);
+        done += n as u64;
+        if done - reported >= 4 * 1024 * 1024 {
+            reported = done;
+            let _ = tx.send(HashMsg::Progress(done));
+        }
+    }
+    let _ = tx.send(HashMsg::Progress(done));
+    Ok((hex(&sha.finalize()), hex(&md5.finalize())))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HashState {
+    Idle,
+    Running,
+    Done,
+    Failed,
+}
+
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) struct PropertiesDlg {
+    pub paths: Vec<PathBuf>,
+    pub path: PathBuf,
+    pub tab: usize,
+    pub name_field: TextField,
+    pub orig_name: String,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub link_target: Option<PathBuf>,
+    pub kind_label: String,
+    pub extension: String,
+    pub created: Option<i64>,
+    pub modified: Option<i64>,
+    pub accessed: Option<i64>,
+    /// Folder/multi totals arrive asynchronously; single files are
+    /// filled in synchronously at open.
+    pub stats: Option<Stats>,
+    pub stats_rx: Option<Receiver<Stats>>,
+    /// Pending Unix mode (permissions + read-only checkbox share it).
+    pub mode: Option<u32>,
+    pub orig_mode: Option<u32>,
+    pub uid: Option<u32>,
+    pub gid: Option<u32>,
+    pub owner_name: Option<String>,
+    pub group_name: Option<String>,
+    pub can_read: bool,
+    pub can_write: bool,
+    pub can_execute: bool,
+    /// Pending Windows attributes (FILE_ATTRIBUTE_* bits).
+    pub win_attrs: u32,
+    pub orig_win_attrs: u32,
+    pub hash_state: HashState,
+    pub hash_done_bytes: u64,
+    pub sha256: String,
+    pub md5: String,
+    pub hash_error: String,
+    pub hash_rx: Option<Receiver<HashMsg>>,
+    pub hash_cancel: Option<Arc<AtomicBool>>,
+    pub verify_field: TextField,
+    pub details_kind: String,
+    pub details: Vec<(String, String)>,
+    pub details_scroll: f32,
+    pub status: String,
+}
+
+impl PropertiesDlg {
+    pub fn single(&self) -> bool {
+        self.paths.len() == 1
+    }
+    pub fn name_dirty(&self) -> bool {
+        self.single() && self.name_field.text().trim() != self.orig_name
+    }
+    pub fn mode_dirty(&self) -> bool {
+        self.mode != self.orig_mode
+    }
+    pub fn attrs_dirty(&self) -> bool {
+        self.win_attrs != self.orig_win_attrs
+    }
+    pub fn dirty(&self) -> bool {
+        self.name_dirty() || self.mode_dirty() || self.attrs_dirty()
+    }
+    /// Hidden state as currently edited (dotfile name on Unix,
+    /// FILE_ATTRIBUTE_HIDDEN on Windows).
+    pub fn hidden(&self) -> bool {
+        #[cfg(windows)]
+        {
+            return self.win_attrs & 0x2 != 0;
+        }
+        #[cfg(not(windows))]
+        {
+            let name = self.name_field.text().trim();
+            name.starts_with('.') && name.len() > 1
+        }
+    }
+    pub fn read_only(&self) -> bool {
+        #[cfg(windows)]
+        {
+            return self.win_attrs & 0x1 != 0;
+        }
+        #[cfg(not(windows))]
+        {
+            self.mode.map(|m| m & 0o200 == 0).unwrap_or(false)
+        }
+    }
+}
+
+fn time_unix(t: std::io::Result<std::time::SystemTime>) -> Option<i64> {
+    t.ok().and_then(|t| {
+        t.duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .map(|d| d.as_secs() as i64)
+    })
+}
+
+#[cfg(unix)]
+fn effective_access(path: &Path) -> (bool, bool, bool) {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn access(path: *const std::ffi::c_char, mode: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) else {
+        return (false, false, false);
+    };
+    unsafe {
+        (
+            access(cpath.as_ptr(), 4) == 0,
+            access(cpath.as_ptr(), 2) == 0,
+            access(cpath.as_ptr(), 1) == 0,
+        )
+    }
+}
+#[cfg(not(unix))]
+fn effective_access(_path: &Path) -> (bool, bool, bool) {
+    (true, true, false)
+}
+
+impl App {
+    pub(crate) fn show_properties(&mut self) {
+        let entries = self.selected_entries();
+        if entries.is_empty() {
+            self.tab().status = "Select an item to see its properties".into();
+            return;
+        }
+        let paths: Vec<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
+        self.open_properties(paths, 0);
+    }
+
+    pub(crate) fn open_properties(&mut self, paths: Vec<PathBuf>, tab: usize) {
+        let Some(path) = paths.first().cloned() else {
+            return;
+        };
+        let single = paths.len() == 1;
+        let entry = Entry::from_path(&path).ok();
+        let meta = std::fs::symlink_metadata(&path).ok();
+        // Permissions/owner describe the target for symlinks (chmod
+        // follows links too); everything else uses the link itself.
+        let target_meta = std::fs::metadata(&path).ok();
+        #[cfg(unix)]
+        let perm_meta = target_meta.as_ref().or(meta.as_ref());
+        #[cfg(not(unix))]
+        let _ = &target_meta;
+
+        let orig_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let mut name_field = TextField::new(ui::WidgetId(40), "Name");
+        name_field.set_text(orig_name.clone());
+
+        let is_dir = entry.as_ref().map(|e| e.is_dir).unwrap_or(false);
+        let is_symlink = meta
+            .as_ref()
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        let kind_label = if !single {
+            let folders = paths.iter().filter(|p| p.is_dir()).count();
+            format!(
+                "{} items ({} folder{}, {} file{})",
+                paths.len(),
+                folders,
+                if folders == 1 { "" } else { "s" },
+                paths.len() - folders,
+                if paths.len() - folders == 1 { "" } else { "s" }
+            )
+        } else {
+            entry
+                .as_ref()
+                .map(|e| {
+                    if e.extension.is_empty() {
+                        e.kind.label().to_string()
+                    } else {
+                        format!("{} (.{})", e.kind.label(), e.extension)
+                    }
+                })
+                .unwrap_or_else(|| "Unknown".to_string())
+        };
+
+        // Stats: single file synchronously, folder/multi in background.
+        let (stats, stats_rx) = if single && !is_dir {
+            (Some(compute_stats(&path)), None)
+        } else {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let roots = paths.clone();
+            std::thread::spawn(move || {
+                let mut total = Stats::default();
+                for root in &roots {
+                    let s = compute_stats(root);
+                    total.size = total.size.saturating_add(s.size);
+                    total.on_disk = total.on_disk.saturating_add(s.on_disk);
+                    total.files += s.files;
+                    total.folders += s.folders;
+                }
+                let _ = tx.send(total);
+            });
+            (None, Some(rx))
+        };
+
+        #[cfg(unix)]
+        let (mode, uid, gid) = {
+            use std::os::unix::fs::MetadataExt;
+            match perm_meta {
+                Some(m) => (Some(m.mode() & 0o7777), Some(m.uid()), Some(m.gid())),
+                None => (None, None, None),
+            }
+        };
+        #[cfg(not(unix))]
+        let (mode, uid, gid): (Option<u32>, Option<u32>, Option<u32>) = (None, None, None);
+
+        #[cfg(windows)]
+        let win_attrs = {
+            use std::os::windows::fs::MetadataExt;
+            meta.as_ref().map(|m| m.file_attributes()).unwrap_or(0)
+        };
+        #[cfg(not(windows))]
+        let win_attrs = 0u32;
+
+        let (owner_name, group_name) = match (uid, gid) {
+            (Some(u), Some(g)) => {
+                let users = std::fs::read_to_string("/etc/passwd")
+                    .map(|t| parse_id_names(&t))
+                    .unwrap_or_default();
+                let groups = std::fs::read_to_string("/etc/group")
+                    .map(|t| parse_id_names(&t))
+                    .unwrap_or_default();
+                (users.get(&u).cloned(), groups.get(&g).cloned())
+            }
+            _ => (None, None),
+        };
+
+        let (can_read, can_write, can_execute) = effective_access(&path);
+        let details_meta = if single && !is_dir {
+            unify_core::preview::metadata_for(&path)
+        } else {
+            None
+        };
+
+        let modified = if single {
+            meta.as_ref().and_then(|m| time_unix(m.modified()))
+        } else {
+            // Latest modification across the selection.
+            paths
+                .iter()
+                .filter_map(|p| std::fs::symlink_metadata(p).ok())
+                .filter_map(|m| time_unix(m.modified()))
+                .max()
+        };
+        self.properties = Some(PropertiesDlg {
+            paths,
+            path: path.clone(),
+            tab: tab.min(3),
+            name_field,
+            orig_name,
+            is_dir,
+            is_symlink,
+            link_target: if is_symlink {
+                std::fs::read_link(&path).ok()
+            } else {
+                None
+            },
+            kind_label,
+            extension: entry.map(|e| e.extension).unwrap_or_default(),
+            created: if single {
+                meta.as_ref().and_then(|m| time_unix(m.created()))
+            } else {
+                None
+            },
+            modified,
+            accessed: if single {
+                meta.as_ref().and_then(|m| time_unix(m.accessed()))
+            } else {
+                None
+            },
+            stats,
+            stats_rx,
+            mode,
+            orig_mode: mode,
+            uid,
+            gid,
+            owner_name,
+            group_name,
+            can_read,
+            can_write,
+            can_execute,
+            win_attrs,
+            orig_win_attrs: win_attrs,
+            hash_state: HashState::Idle,
+            hash_done_bytes: 0,
+            sha256: String::new(),
+            md5: String::new(),
+            hash_error: String::new(),
+            hash_rx: None,
+            hash_cancel: None,
+            verify_field: TextField::new(ui::WidgetId(41), "Paste an expected SHA-256 or MD5…"),
+            details_kind: details_meta
+                .as_ref()
+                .map(|m| m.kind.to_string())
+                .unwrap_or_default(),
+            details: details_meta.map(|m| m.fields).unwrap_or_default(),
+            details_scroll: 0.0,
+            status: String::new(),
+        });
+        self.focus = Focus::None;
+    }
+
+    /// Drain background stats/hash messages. Returns true if redraw.
+    pub(crate) fn poll_properties(&mut self) -> bool {
+        let Some(dlg) = &mut self.properties else {
+            return false;
+        };
+        let mut dirty = false;
+        if let Some(rx) = &dlg.stats_rx {
+            if let Ok(stats) = rx.try_recv() {
+                dlg.stats = Some(stats);
+                dlg.stats_rx = None;
+                dirty = true;
+            }
+        }
+        if let Some(rx) = &dlg.hash_rx {
+            loop {
+                match rx.try_recv() {
+                    Ok(HashMsg::Progress(n)) => {
+                        dlg.hash_done_bytes = n;
+                        dirty = true;
+                    }
+                    Ok(HashMsg::Done { sha256, md5 }) => {
+                        dlg.sha256 = sha256;
+                        dlg.md5 = md5;
+                        dlg.hash_state = HashState::Done;
+                        dlg.hash_rx = None;
+                        dlg.hash_cancel = None;
+                        dirty = true;
+                        break;
+                    }
+                    Ok(HashMsg::Error(e)) => {
+                        dlg.hash_error = e;
+                        dlg.hash_state = HashState::Failed;
+                        dlg.hash_rx = None;
+                        dlg.hash_cancel = None;
+                        dirty = true;
+                        break;
+                    }
+                    Ok(HashMsg::Cancelled) => {
+                        dlg.hash_state = HashState::Idle;
+                        dlg.hash_rx = None;
+                        dlg.hash_cancel = None;
+                        dirty = true;
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+        dirty
+    }
+
+    fn start_hash(&mut self) {
+        let Some(dlg) = &mut self.properties else {
+            return;
+        };
+        if dlg.is_dir || !dlg.single() || dlg.hash_state == HashState::Running {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let path = dlg.path.clone();
+        std::thread::spawn(move || match hash_file(&path, &flag, &tx) {
+            Ok((sha256, md5)) => {
+                let _ = tx.send(HashMsg::Done { sha256, md5 });
+            }
+            Err(e) if e == "cancelled" => {
+                let _ = tx.send(HashMsg::Cancelled);
+            }
+            Err(e) => {
+                let _ = tx.send(HashMsg::Error(e));
+            }
+        });
+        dlg.hash_state = HashState::Running;
+        dlg.hash_done_bytes = 0;
+        dlg.hash_error.clear();
+        dlg.hash_rx = Some(rx);
+        dlg.hash_cancel = Some(cancel);
+    }
+
+    /// Apply pending name/mode/attribute edits. Keeps the dialog open
+    /// with a status line (Explorer-style Apply).
+    fn apply_properties(&mut self) {
+        let Some(dlg) = &mut self.properties else {
+            return;
+        };
+        if !dlg.dirty() {
+            return;
+        }
+        let mut notes: Vec<String> = Vec::new();
+        // Rename first so later steps use the new path.
+        if dlg.name_dirty() {
+            let new_name = dlg.name_field.text().trim().to_string();
+            let old = dlg.path.clone();
+            match ops::rename_path(&old, &new_name) {
+                Ok(new_path) => {
+                    self.library.rename_path(&old, &new_path);
+                    self.save_library();
+                    self.undo_stack.push(ops::UndoAction::Rename {
+                        from: old,
+                        to: new_path.clone(),
+                    });
+                    if let Some(dlg) = &mut self.properties {
+                        dlg.paths = vec![new_path.clone()];
+                        dlg.path = new_path.clone();
+                        dlg.orig_name = new_name;
+                    }
+                    self.reload();
+                    self.tab().selected = HashSet::from([new_path]);
+                    notes.push("Renamed".to_string());
+                }
+                Err(e) => {
+                    if let Some(dlg) = &mut self.properties {
+                        dlg.status = format!("Rename failed: {e:?}");
+                    }
+                    return;
+                }
+            }
+        }
+        let Some(dlg) = &mut self.properties else {
+            return;
+        };
+        #[cfg(unix)]
+        if dlg.mode_dirty() {
+            if let Some(mode) = dlg.mode {
+                use std::os::unix::fs::PermissionsExt;
+                let perms = std::fs::Permissions::from_mode(mode);
+                match std::fs::set_permissions(&dlg.path, perms) {
+                    Ok(()) => {
+                        dlg.orig_mode = dlg.mode;
+                        let (r, w, x) = effective_access(&dlg.path);
+                        dlg.can_read = r;
+                        dlg.can_write = w;
+                        dlg.can_execute = x;
+                        notes.push(format!("Permissions set to {mode:04o}"));
+                    }
+                    Err(e) => {
+                        dlg.status = format!("chmod failed: {e}");
+                        return;
+                    }
+                }
+            }
+        }
+        #[cfg(windows)]
+        if dlg.attrs_dirty() {
+            match set_windows_attrs(&dlg.path, dlg.win_attrs) {
+                Ok(()) => {
+                    dlg.orig_win_attrs = dlg.win_attrs;
+                    notes.push("Attributes updated".to_string());
+                }
+                Err(e) => {
+                    dlg.status = format!("SetFileAttributes failed: {e}");
+                    return;
+                }
+            }
+        }
+        if let Some(dlg) = &mut self.properties {
+            dlg.status = if notes.is_empty() {
+                "No changes".to_string()
+            } else {
+                notes.join(" · ")
+            };
+        }
+        self.reload();
+    }
+
+    fn close_properties(&mut self) {
+        if let Some(dlg) = &self.properties {
+            if let Some(cancel) = &dlg.hash_cancel {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        self.properties = None;
+    }
+}
+
+#[cfg(windows)]
+fn set_windows_attrs(path: &Path, attrs: u32) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    extern "system" {
+        fn SetFileAttributesW(name: *const u16, attrs: u32) -> i32;
+    }
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let ok = unsafe { SetFileAttributesW(wide.as_ptr(), attrs) };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Layout (shared by drawing and hit-testing)
+// ---------------------------------------------------------------------------
+
+fn prop_rect(w: f32, h: f32) -> Rect {
+    let bw = 660.0f32.min(w - 32.0).max(320.0);
+    let bh = 584.0f32.min(h - 32.0).max(360.0);
+    Rect::new((w - bw) / 2.0, ((h - bh) / 2.0).max(12.0), bw, bh)
+}
+fn prop_tab_rect(r: Rect, i: usize) -> Rect {
+    let tw = (r.width() - 48.0) / 4.0;
+    Rect::new(
+        r.left() + 24.0 + i as f32 * tw,
+        r.top() + 94.0,
+        tw - 6.0,
+        36.0,
+    )
+}
+fn prop_name_rect(r: Rect) -> Rect {
+    Rect::new(r.left() + 92.0, r.top() + 20.0, r.width() - 116.0, 40.0)
+}
+fn prop_content_top(r: Rect) -> f32 {
+    r.top() + 146.0
+}
+fn prop_close_rect(r: Rect) -> Rect {
+    Rect::new(r.right() - 134.0, r.bottom() - 56.0, 110.0, 40.0)
+}
+fn prop_apply_rect(r: Rect) -> Rect {
+    Rect::new(r.right() - 256.0, r.bottom() - 56.0, 110.0, 40.0)
+}
+/// Y of the Attributes checkboxes on the General tab (depends on
+/// whether a link-target row is present).
+fn prop_attr_y(dlg: &PropertiesDlg, r: Rect) -> f32 {
+    let rows = if dlg.link_target.is_some() { 9 } else { 8 };
+    prop_content_top(r) + rows as f32 * 30.0 + 26.0
+}
+fn prop_attr_rect(dlg: &PropertiesDlg, r: Rect, i: usize) -> Rect {
+    // 0 = Hidden, 1 = Read-only
+    Rect::new(
+        r.left() + 24.0 + i as f32 * 170.0,
+        prop_attr_y(dlg, r),
+        160.0,
+        28.0,
+    )
+}
+#[cfg(unix)]
+fn prop_perm_rect(r: Rect, row: usize, col: usize) -> Rect {
+    // row: 0 owner, 1 group, 2 others; col: 0 read, 1 write, 2 execute
+    Rect::new(
+        r.left() + 170.0 + col as f32 * 110.0,
+        prop_content_top(r) + 108.0 + row as f32 * 40.0,
+        34.0,
+        34.0,
+    )
+}
+#[cfg(unix)]
+fn prop_special_rect(r: Rect, i: usize) -> Rect {
+    Rect::new(
+        r.left() + 24.0 + i as f32 * 150.0,
+        prop_content_top(r) + 252.0,
+        140.0,
+        28.0,
+    )
+}
+#[cfg(windows)]
+fn prop_win_attr_rect(r: Rect, i: usize) -> Rect {
+    Rect::new(
+        r.left() + 24.0 + (i % 2) as f32 * 220.0,
+        prop_content_top(r) + 60.0 + (i / 2) as f32 * 44.0,
+        200.0,
+        32.0,
+    )
+}
+fn prop_hash_button_rect(r: Rect) -> Rect {
+    Rect::new(r.left() + 24.0, prop_content_top(r) + 44.0, 170.0, 40.0)
+}
+fn prop_copy_rect(r: Rect, which: usize) -> Rect {
+    // 0 = SHA-256, 1 = MD5
+    Rect::new(
+        r.right() - 104.0,
+        prop_content_top(r) + 118.0 + which as f32 * 74.0,
+        80.0,
+        32.0,
+    )
+}
+fn prop_verify_rect(r: Rect) -> Rect {
+    Rect::new(
+        r.left() + 24.0,
+        prop_content_top(r) + 282.0,
+        r.width() - 48.0,
+        40.0,
+    )
+}
+
+#[cfg(unix)]
+fn current_uid() -> Option<u32> {
+    extern "C" {
+        fn getuid() -> u32;
+    }
+    Some(unsafe { getuid() })
+}
+
+impl App {
+    fn prop_button(
+        &self,
+        p: &mut Painter,
+        text: &TextRenderer,
+        rect: Rect,
+        label: &str,
+        primary: bool,
+        enabled: bool,
+    ) {
+        let t = &self.theme;
+        let bg = if primary && enabled {
+            t.accent
+        } else {
+            t.surface_hover
+        };
+        p.rounded_rect(rect, 9.0, bg);
+        if !primary {
+            p.border(rect, 9.0, 1.0, t.border);
+        }
+        let color = if primary && enabled {
+            t.accent_text
+        } else if enabled {
+            t.text
+        } else {
+            t.text_muted.with_alpha(120)
+        };
+        let tw = text.width(label, 13.5);
+        text.draw(
+            p.framebuffer(),
+            label,
+            rect.center().x - tw / 2.0,
+            rect.center().y + 5.0,
+            13.5,
+            color,
+        );
+    }
+
+    fn prop_checkbox(
+        &self,
+        p: &mut Painter,
+        text: &TextRenderer,
+        rect: Rect,
+        label: &str,
+        checked: bool,
+        enabled: bool,
+    ) {
+        let t = &self.theme;
+        let box_r = Rect::new(
+            rect.left(),
+            rect.top() + (rect.height() - 20.0) / 2.0,
+            20.0,
+            20.0,
+        );
+        p.rounded_rect(
+            box_r,
+            5.0,
+            if checked && enabled {
+                t.accent
+            } else {
+                t.background
+            },
+        );
+        p.border(
+            box_r,
+            5.0,
+            1.0,
+            if checked && enabled {
+                t.accent
+            } else {
+                t.border
+            },
+        );
+        if checked {
+            text.draw(
+                p.framebuffer(),
+                "✓",
+                box_r.left() + 4.0,
+                box_r.center().y + 5.0,
+                13.0,
+                if enabled { t.accent_text } else { t.text_muted },
+            );
+        }
+        text.draw(
+            p.framebuffer(),
+            label,
+            rect.left() + 28.0,
+            rect.center().y + 5.0,
+            13.5,
+            if enabled { t.text } else { t.text_muted },
+        );
+    }
+
+    fn prop_kv(
+        &self,
+        p: &mut Painter,
+        text: &TextRenderer,
+        r: Rect,
+        y: f32,
+        label: &str,
+        value: &str,
+    ) {
+        let t = &self.theme;
+        text.draw(
+            p.framebuffer(),
+            label,
+            r.left() + 24.0,
+            y + 20.0,
+            13.0,
+            t.text_muted,
+        );
+        let vx = r.left() + 150.0;
+        text.draw(
+            p.framebuffer(),
+            &text.fit(value, 13.5, r.right() - vx - 24.0),
+            vx,
+            y + 20.0,
+            13.5,
+            t.text,
+        );
+    }
+
+    pub(crate) fn draw_properties(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
+        let Some(dlg) = &self.properties else { return };
+        let t = &self.theme;
+        p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::from_argb_u32(0x6600_0000));
+        let r = prop_rect(w, h);
+        p.shadow(
+            r,
+            16.0,
+            Point::new(0.0, 10.0),
+            32.0,
+            Color::from_argb_u32(0x5500_0000),
+        );
+        p.rounded_rect(r, 16.0, t.surface);
+        p.border(r, 16.0, 1.0, t.border);
+
+        // Header: icon + name + subtitle
+        let icon_color = if dlg.is_dir {
+            Color::rgb(245, 197, 66)
+        } else {
+            t.accent.with_alpha(46)
+        };
+        let icon_r = Rect::new(r.left() + 24.0, r.top() + 18.0, 52.0, 52.0);
+        p.rounded_rect(icon_r, 12.0, icon_color);
+        let glyph = if dlg.is_dir {
+            "▸"
+        } else if dlg.is_symlink {
+            "↗"
+        } else {
+            "▤"
+        };
+        let gw = text.width(glyph, 24.0);
+        text.draw(
+            p.framebuffer(),
+            glyph,
+            icon_r.center().x - gw / 2.0,
+            icon_r.center().y + 9.0,
+            24.0,
+            if dlg.is_dir {
+                Color::rgb(120, 84, 0)
+            } else {
+                t.accent
+            },
+        );
+        if dlg.single() {
+            self.draw_field(p, text, prop_name_rect(r), &dlg.name_field, dlg.tab == 0);
+        } else {
+            text.draw(
+                p.framebuffer(),
+                &format!("{} items", dlg.paths.len()),
+                r.left() + 92.0,
+                r.top() + 46.0,
+                18.0,
+                t.text,
+            );
+        }
+        let size_label = match &dlg.stats {
+            Some(s) => format_size(s.size),
+            None => "computing size…".to_string(),
+        };
+        let subtitle = format!("{} · {}", dlg.kind_label, size_label);
+        text.draw(
+            p.framebuffer(),
+            &text.fit(&subtitle, 12.5, r.width() - 116.0),
+            r.left() + 92.0,
+            r.top() + 80.0,
+            12.5,
+            t.text_muted,
+        );
+
+        // Tabs
+        for (i, label) in PROP_TABS.iter().enumerate() {
+            let tr = prop_tab_rect(r, i);
+            let selected = dlg.tab == i;
+            p.rounded_rect(
+                tr,
+                9.0,
+                if selected {
+                    t.surface_selected
+                } else {
+                    t.surface_hover
+                },
+            );
+            if selected {
+                p.fill_rect(
+                    Rect::new(tr.left() + 10.0, tr.bottom() - 3.0, tr.width() - 20.0, 3.0),
+                    t.accent,
+                );
+            }
+            let tw = text.width(label, 13.5);
+            text.draw(
+                p.framebuffer(),
+                label,
+                tr.center().x - tw / 2.0,
+                tr.center().y + 5.0,
+                13.5,
+                if selected { t.accent } else { t.text },
+            );
+        }
+
+        match dlg.tab {
+            0 => self.draw_prop_general(p, text, r, dlg),
+            1 => self.draw_prop_permissions(p, text, r, dlg),
+            2 => self.draw_prop_hashes(p, text, r, dlg),
+            _ => self.draw_prop_details(p, text, r, dlg),
+        }
+
+        // Footer
+        p.fill_rect(
+            Rect::new(r.left(), r.bottom() - 68.0, r.width(), 1.0),
+            t.border,
+        );
+        let status = if !dlg.status.is_empty() {
+            dlg.status.clone()
+        } else if dlg.dirty() {
+            "Unsaved changes — Apply or press Enter".to_string()
+        } else {
+            "Alt+Enter · Ctrl+1–4 switch tabs · Esc closes".to_string()
+        };
+        text.draw(
+            p.framebuffer(),
+            &text.fit(&status, 12.0, r.width() - 300.0),
+            r.left() + 24.0,
+            r.bottom() - 32.0,
+            12.0,
+            t.text_muted,
+        );
+        self.prop_button(p, text, prop_apply_rect(r), "Apply", false, dlg.dirty());
+        self.prop_button(p, text, prop_close_rect(r), "Close", true, true);
+    }
+
+    fn draw_prop_general(
+        &self,
+        p: &mut Painter,
+        text: &TextRenderer,
+        r: Rect,
+        dlg: &PropertiesDlg,
+    ) {
+        let t = &self.theme;
+        let top = prop_content_top(r);
+        let location = if dlg.single() {
+            dlg.path
+                .parent()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "/".to_string())
+        } else {
+            let parent = dlg.paths[0].parent().map(|p| p.to_path_buf());
+            if dlg
+                .paths
+                .iter()
+                .all(|p| p.parent().map(|x| x.to_path_buf()) == parent)
+            {
+                parent
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "/".to_string())
+            } else {
+                "Various locations".to_string()
+            }
+        };
+        let (size_v, disk_v, contains_v) = match &dlg.stats {
+            Some(s) => (
+                format!("{} ({} bytes)", format_size(s.size), s.size),
+                format!(
+                    "{} ({} bytes{})",
+                    format_size(s.on_disk),
+                    s.on_disk,
+                    if cfg!(unix) { "" } else { ", approx." }
+                ),
+                format!(
+                    "{} file{}, {} folder{}",
+                    s.files,
+                    if s.files == 1 { "" } else { "s" },
+                    s.folders.saturating_sub(dlg.paths.len() as u64),
+                    if s.folders.saturating_sub(dlg.paths.len() as u64) == 1 {
+                        ""
+                    } else {
+                        "s"
+                    }
+                ),
+            ),
+            None => (
+                "Computing…".to_string(),
+                "Computing…".to_string(),
+                "Computing…".to_string(),
+            ),
+        };
+        let mut rows: Vec<(&str, String)> = vec![
+            ("Type", dlg.kind_label.clone()),
+            ("Location", location),
+            ("Size", size_v),
+            ("Size on disk", disk_v),
+            ("Contains", contains_v),
+            (
+                "Created",
+                dlg.created
+                    .map(format_datetime_utc)
+                    .unwrap_or_else(|| "—".into()),
+            ),
+            (
+                "Modified",
+                dlg.modified
+                    .map(format_datetime_utc)
+                    .unwrap_or_else(|| "—".into()),
+            ),
+            (
+                "Accessed",
+                dlg.accessed
+                    .map(format_datetime_utc)
+                    .unwrap_or_else(|| "—".into()),
+            ),
+        ];
+        if let Some(target) = &dlg.link_target {
+            rows.push(("Link target", target.display().to_string()));
+        }
+        for (i, (label, value)) in rows.iter().enumerate() {
+            self.prop_kv(p, text, r, top + i as f32 * 30.0, label, value);
+        }
+        let ay = prop_attr_y(dlg, r);
+        text.draw(
+            p.framebuffer(),
+            "ATTRIBUTES",
+            r.left() + 24.0,
+            ay - 8.0,
+            11.0,
+            t.text_muted,
+        );
+        let enabled = dlg.single();
+        self.prop_checkbox(
+            p,
+            text,
+            prop_attr_rect(dlg, r, 0),
+            "Hidden",
+            dlg.hidden(),
+            enabled,
+        );
+        self.prop_checkbox(
+            p,
+            text,
+            prop_attr_rect(dlg, r, 1),
+            "Read-only",
+            dlg.read_only(),
+            enabled,
+        );
+        let note = if !dlg.single() {
+            "Rename and attributes apply to single items; select one item to edit."
+        } else if cfg!(windows) {
+            "Hidden / Read-only set Windows file attributes on Apply."
+        } else {
+            "Hidden renames with a leading dot; Read-only clears the owner write bit."
+        };
+        text.draw(
+            p.framebuffer(),
+            note,
+            r.left() + 24.0,
+            ay + 52.0,
+            12.0,
+            t.text_muted,
+        );
+    }
+
+    fn draw_prop_permissions(
+        &self,
+        p: &mut Painter,
+        text: &TextRenderer,
+        r: Rect,
+        dlg: &PropertiesDlg,
+    ) {
+        let t = &self.theme;
+        let top = prop_content_top(r);
+        if !dlg.single() {
+            text.draw(
+                p.framebuffer(),
+                "Permissions are shown for single items. Select one item to view or change them.",
+                r.left() + 24.0,
+                top + 24.0,
+                13.5,
+                t.text_muted,
+            );
+            return;
+        }
+        #[cfg(unix)]
+        {
+            let owner = match (&dlg.owner_name, dlg.uid) {
+                (Some(name), Some(uid)) => format!("{name} ({uid})"),
+                (None, Some(uid)) => format!("uid {uid}"),
+                _ => "—".to_string(),
+            };
+            let group = match (&dlg.group_name, dlg.gid) {
+                (Some(name), Some(gid)) => format!("{name} ({gid})"),
+                (None, Some(gid)) => format!("gid {gid}"),
+                _ => "—".to_string(),
+            };
+            self.prop_kv(p, text, r, top, "Owner", &owner);
+            self.prop_kv(p, text, r, top + 30.0, "Group", &group);
+            let mut access: Vec<&str> = Vec::new();
+            if dlg.can_read {
+                access.push("read");
+            }
+            if dlg.can_write {
+                access.push("write");
+            }
+            if dlg.can_execute {
+                access.push(if dlg.is_dir { "search" } else { "execute" });
+            }
+            let access_v = if access.is_empty() {
+                "no access".to_string()
+            } else {
+                access.join(", ")
+            };
+            self.prop_kv(p, text, r, top + 60.0, "You can", &access_v);
+
+            let mode = dlg.mode.unwrap_or(0);
+            for (col, label) in [
+                "Read",
+                "Write",
+                if dlg.is_dir { "Search" } else { "Execute" },
+            ]
+            .iter()
+            .enumerate()
+            {
+                text.draw(
+                    p.framebuffer(),
+                    label,
+                    r.left() + 170.0 + col as f32 * 110.0,
+                    top + 104.0,
+                    12.0,
+                    t.text_muted,
+                );
+            }
+            for (row, label) in ["Owner", "Group", "Others"].iter().enumerate() {
+                text.draw(
+                    p.framebuffer(),
+                    label,
+                    r.left() + 24.0,
+                    top + 108.0 + row as f32 * 40.0 + 22.0,
+                    13.5,
+                    t.text,
+                );
+                for col in 0..3 {
+                    let bit = 0o400 >> (row * 3 + col);
+                    self.prop_checkbox(
+                        p,
+                        text,
+                        prop_perm_rect(r, row, col),
+                        "",
+                        mode & bit != 0,
+                        true,
+                    );
+                }
+            }
+            for (i, (label, bit)) in [("Setuid", 0o4000), ("Setgid", 0o2000), ("Sticky", 0o1000)]
+                .iter()
+                .enumerate()
+            {
+                self.prop_checkbox(
+                    p,
+                    text,
+                    prop_special_rect(r, i),
+                    label,
+                    mode & bit != 0,
+                    true,
+                );
+            }
+            let mode_line = format!(
+                "Mode: {:04o} · {}{}",
+                mode,
+                symbolic_mode(mode, dlg.is_dir),
+                if dlg.mode_dirty() {
+                    "  (pending — Apply to save)"
+                } else {
+                    ""
+                }
+            );
+            text.draw(
+                p.framebuffer(),
+                &mode_line,
+                r.left() + 24.0,
+                top + 312.0,
+                13.5,
+                t.text,
+            );
+            let mut note = String::new();
+            if dlg.is_symlink {
+                note.push_str("Showing the link target's permissions. ");
+            }
+            if let (Some(uid), Some(me)) = (dlg.uid, current_uid()) {
+                if uid != me && me != 0 {
+                    note.push_str("You don't own this item; the system may refuse changes.");
+                }
+            }
+            if !note.is_empty() {
+                text.draw(
+                    p.framebuffer(),
+                    &text.fit(&note, 12.0, r.width() - 48.0),
+                    r.left() + 24.0,
+                    top + 338.0,
+                    12.0,
+                    t.text_muted,
+                );
+            }
+        }
+        #[cfg(windows)]
+        {
+            text.draw(
+                p.framebuffer(),
+                "Windows file attributes (applied with SetFileAttributesW).",
+                r.left() + 24.0,
+                top + 24.0,
+                13.5,
+                t.text_muted,
+            );
+            for (i, (label, bit)) in [
+                ("Hidden", 0x2u32),
+                ("Read-only", 0x1),
+                ("System", 0x4),
+                ("Archive", 0x20),
+            ]
+            .iter()
+            .enumerate()
+            {
+                self.prop_checkbox(
+                    p,
+                    text,
+                    prop_win_attr_rect(r, i),
+                    label,
+                    dlg.win_attrs & bit != 0,
+                    true,
+                );
+            }
+            text.draw(
+                p.framebuffer(),
+                "NTFS ACL (owner / access entries) editing is not built yet.",
+                r.left() + 24.0,
+                top + 180.0,
+                12.0,
+                t.text_muted,
+            );
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            text.draw(
+                p.framebuffer(),
+                "Permissions editing is not supported on this platform yet.",
+                r.left() + 24.0,
+                top + 24.0,
+                13.5,
+                t.text_muted,
+            );
+        }
+    }
+
+    fn draw_prop_hashes(&self, p: &mut Painter, text: &TextRenderer, r: Rect, dlg: &PropertiesDlg) {
+        let t = &self.theme;
+        let top = prop_content_top(r);
+        if !dlg.single() || dlg.is_dir {
+            text.draw(
+                p.framebuffer(),
+                "Hashes are computed for single files. Select one file to hash it.",
+                r.left() + 24.0,
+                top + 24.0,
+                13.5,
+                t.text_muted,
+            );
+            return;
+        }
+        let size = dlg.stats.as_ref().map(|s| s.size).unwrap_or(0);
+        text.draw(
+            p.framebuffer(),
+            &format!(
+                "SHA-256 and MD5 of {} ({})",
+                dlg.orig_name,
+                format_size(size)
+            ),
+            r.left() + 24.0,
+            top + 20.0,
+            13.5,
+            t.text_muted,
+        );
+        let running = dlg.hash_state == HashState::Running;
+        self.prop_button(
+            p,
+            text,
+            prop_hash_button_rect(r),
+            if running {
+                "Cancel"
+            } else if dlg.hash_state == HashState::Done {
+                "Recompute"
+            } else {
+                "Compute hashes"
+            },
+            !running,
+            true,
+        );
+        if running {
+            let frac = if size > 0 {
+                (dlg.hash_done_bytes as f32 / size as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let bar = Rect::new(r.left() + 214.0, top + 56.0, r.width() - 238.0, 12.0);
+            p.rounded_rect(bar, 6.0, t.surface_hover);
+            p.rounded_rect(
+                Rect::new(bar.left(), bar.top(), bar.width() * frac, bar.height()),
+                6.0,
+                t.accent,
+            );
+            text.draw(
+                p.framebuffer(),
+                &format!(
+                    "{} / {} ({:.0}%)",
+                    format_size(dlg.hash_done_bytes),
+                    format_size(size),
+                    frac * 100.0
+                ),
+                bar.left(),
+                top + 88.0,
+                12.0,
+                t.text_muted,
+            );
+        }
+        for (which, (label, value)) in [("SHA-256", &dlg.sha256), ("MD5", &dlg.md5)]
+            .iter()
+            .enumerate()
+        {
+            let y = top + 118.0 + which as f32 * 74.0;
+            text.draw(
+                p.framebuffer(),
+                label,
+                r.left() + 24.0,
+                y + 14.0,
+                12.0,
+                t.text_muted,
+            );
+            let shown = if value.is_empty() {
+                if dlg.hash_state == HashState::Failed {
+                    format!("Failed: {}", dlg.hash_error)
+                } else {
+                    "—".to_string()
+                }
+            } else {
+                (*value).clone()
+            };
+            text.draw_mono(
+                p.framebuffer(),
+                &text.fit(&shown, 12.5, r.width() - 140.0),
+                r.left() + 24.0,
+                y + 40.0,
+                12.5,
+                t.text,
+            );
+            self.prop_button(
+                p,
+                text,
+                prop_copy_rect(r, which),
+                "Copy",
+                false,
+                !value.is_empty(),
+            );
+        }
+        text.draw(
+            p.framebuffer(),
+            "VERIFY AGAINST A KNOWN DIGEST",
+            r.left() + 24.0,
+            top + 272.0,
+            11.0,
+            t.text_muted,
+        );
+        self.draw_field(p, text, prop_verify_rect(r), &dlg.verify_field, true);
+        if let Some(matches) = verify_digest(dlg.verify_field.text(), &dlg.sha256, &dlg.md5) {
+            text.draw(
+                p.framebuffer(),
+                if matches {
+                    "✓ Match — digest verified"
+                } else {
+                    "✗ No match"
+                },
+                r.left() + 24.0,
+                top + 348.0,
+                13.5,
+                if matches {
+                    Color::rgb(22, 163, 74)
+                } else {
+                    t.danger
+                },
+            );
+        }
+    }
+
+    fn draw_prop_details(
+        &self,
+        p: &mut Painter,
+        text: &TextRenderer,
+        r: Rect,
+        dlg: &PropertiesDlg,
+    ) {
+        let t = &self.theme;
+        let top = prop_content_top(r);
+        let mut rows: Vec<(String, String)> = Vec::new();
+        if dlg.single() {
+            rows.push((
+                "MIME type".to_string(),
+                mime_guess(&dlg.extension, dlg.is_dir).to_string(),
+            ));
+            if !dlg.extension.is_empty() {
+                rows.push(("Extension".to_string(), format!(".{}", dlg.extension)));
+            }
+            if !dlg.details_kind.is_empty() {
+                rows.push(("Metadata".to_string(), dlg.details_kind.clone()));
+            }
+            rows.extend(dlg.details.iter().cloned());
+            if dlg.details.is_empty() {
+                rows.push((
+                    "Metadata".to_string(),
+                    "None recognized (EXIF / ID3 / FLAC / PDF parsers)".to_string(),
+                ));
+            }
+            if let Some(meta) = self.library.meta(&dlg.path) {
+                if !meta.tags.is_empty() {
+                    rows.push(("Tags".to_string(), meta.tags.join(", ")));
+                }
+                if meta.rating > 0 {
+                    rows.push((
+                        "Rating".to_string(),
+                        format!("{} ({}/5)", "★".repeat(meta.rating as usize), meta.rating),
+                    ));
+                }
+                if let Some(color) = &meta.color {
+                    rows.push(("Label".to_string(), color.clone()));
+                }
+                if !meta.comment.is_empty() {
+                    rows.push(("Comment".to_string(), meta.comment.clone()));
+                }
+            }
+        } else {
+            rows.push((
+                "Selection".to_string(),
+                format!(
+                    "{} items — details are shown for single items",
+                    dlg.paths.len()
+                ),
+            ));
+        }
+        let clip = Rect::new(r.left(), top, r.width(), r.bottom() - 68.0 - top);
+        p.push_clip(clip);
+        for (i, (label, value)) in rows.iter().enumerate() {
+            let y = top + i as f32 * 30.0 - dlg.details_scroll;
+            if y + 30.0 < top || y > clip.bottom() {
+                continue;
+            }
+            self.prop_kv(p, text, r, y, label, value);
+        }
+        p.pop_clip();
+        let total_h = rows.len() as f32 * 30.0;
+        if total_h > clip.height() {
+            text.draw(
+                p.framebuffer(),
+                "Scroll for more",
+                r.right() - 110.0,
+                clip.bottom() - 8.0,
+                11.0,
+                t.text_muted,
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Input
+// ---------------------------------------------------------------------------
+
+impl App {
+    pub(crate) fn properties_click(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        window: &mut dyn Window,
+    ) -> bool {
+        if self.properties.is_none() {
+            return false;
+        }
+        let r = prop_rect(w, h);
+        let pt = Point::new(x, y);
+        if !r.contains(pt) {
+            self.close_properties();
+            return true;
+        }
+        for i in 0..4 {
+            if prop_tab_rect(r, i).contains(pt) {
+                if let Some(dlg) = &mut self.properties {
+                    dlg.tab = i;
+                }
+                return true;
+            }
+        }
+        if prop_close_rect(r).contains(pt) {
+            self.close_properties();
+            return true;
+        }
+        if prop_apply_rect(r).contains(pt) {
+            self.apply_properties();
+            return true;
+        }
+        let Some(dlg) = &mut self.properties else {
+            return true;
+        };
+        match dlg.tab {
+            0 => {
+                if dlg.single() && prop_attr_rect(dlg, r, 0).contains(pt) {
+                    // Hidden toggle
+                    #[cfg(windows)]
+                    {
+                        dlg.win_attrs ^= 0x2;
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        let name = dlg.name_field.text().trim().to_string();
+                        let new = if name.starts_with('.') && name.len() > 1 {
+                            name[1..].to_string()
+                        } else {
+                            format!(".{name}")
+                        };
+                        dlg.name_field.set_text(new);
+                    }
+                } else if dlg.single() && prop_attr_rect(dlg, r, 1).contains(pt) {
+                    // Read-only toggle
+                    #[cfg(windows)]
+                    {
+                        dlg.win_attrs ^= 0x1;
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        if let Some(mode) = &mut dlg.mode {
+                            *mode ^= 0o200;
+                        }
+                    }
+                }
+            }
+            1 => {
+                if dlg.single() {
+                    #[cfg(unix)]
+                    {
+                        for row in 0..3 {
+                            for col in 0..3 {
+                                if prop_perm_rect(r, row, col).contains(pt) {
+                                    if let Some(mode) = &mut dlg.mode {
+                                        *mode ^= 0o400 >> (row * 3 + col);
+                                    }
+                                }
+                            }
+                        }
+                        for (i, bit) in [0o4000u32, 0o2000, 0o1000].iter().enumerate() {
+                            if prop_special_rect(r, i).contains(pt) {
+                                if let Some(mode) = &mut dlg.mode {
+                                    *mode ^= bit;
+                                }
+                            }
+                        }
+                    }
+                    #[cfg(windows)]
+                    {
+                        for (i, bit) in [0x2u32, 0x1, 0x4, 0x20].iter().enumerate() {
+                            if prop_win_attr_rect(r, i).contains(pt) {
+                                dlg.win_attrs ^= bit;
+                            }
+                        }
+                    }
+                }
+            }
+            2 => {
+                if prop_hash_button_rect(r).contains(pt) {
+                    let running = dlg.hash_state == HashState::Running;
+                    if running {
+                        if let Some(cancel) = &dlg.hash_cancel {
+                            cancel.store(true, Ordering::Relaxed);
+                        }
+                    } else {
+                        // start_hash needs &mut self; drop the borrow.
+                        let _ = dlg;
+                        self.start_hash();
+                        return true;
+                    }
+                } else if prop_copy_rect(r, 0).contains(pt) && !dlg.sha256.is_empty() {
+                    window.set_clipboard_text(dlg.sha256.clone());
+                    dlg.status = "SHA-256 copied".to_string();
+                } else if prop_copy_rect(r, 1).contains(pt) && !dlg.md5.is_empty() {
+                    window.set_clipboard_text(dlg.md5.clone());
+                    dlg.status = "MD5 copied".to_string();
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    pub(crate) fn properties_key(&mut self, key: Key, mods: Modifiers) -> bool {
+        if self.properties.is_none() {
+            return false;
+        }
+        match key {
+            Key::Escape => self.close_properties(),
+            Key::Enter => {
+                if self.properties.as_ref().map(|d| d.dirty()).unwrap_or(false) {
+                    self.apply_properties();
+                } else {
+                    self.close_properties();
+                }
+            }
+            Key::Char(c) if mods.primary() && ('1'..='4').contains(&c) => {
+                if let Some(dlg) = &mut self.properties {
+                    dlg.tab = (c as u8 - b'1') as usize;
+                }
+            }
+            Key::Tab if mods.primary() => {
+                if let Some(dlg) = &mut self.properties {
+                    dlg.tab = (dlg.tab + if mods.shift { 3 } else { 1 }) % 4;
+                }
+            }
+            Key::F(5) => {
+                // Refresh the snapshot, keeping the current tab.
+                if let Some(dlg) = &self.properties {
+                    let (paths, tab) = (dlg.paths.clone(), dlg.tab);
+                    self.open_properties(paths, tab);
+                }
+            }
+            _ => {
+                if let Some(dlg) = &mut self.properties {
+                    match dlg.tab {
+                        0 if dlg.single() => Self::edit_field_key(&mut dlg.name_field, key, mods),
+                        2 => Self::edit_field_key(&mut dlg.verify_field, key, mods),
+                        3 => match key {
+                            Key::Down => dlg.details_scroll += 30.0,
+                            Key::Up => dlg.details_scroll = (dlg.details_scroll - 30.0).max(0.0),
+                            _ => {}
+                        },
+                        _ => {}
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    pub(crate) fn properties_text(&mut self, s: &str) -> bool {
+        let Some(dlg) = &mut self.properties else {
+            return false;
+        };
+        match dlg.tab {
+            0 if dlg.single() => dlg.name_field.insert(s),
+            2 => dlg.verify_field.insert(s),
+            _ => {}
+        }
+        true
+    }
+
+    pub(crate) fn properties_wheel(&mut self, delta_y: f32) -> bool {
+        let Some(dlg) = &mut self.properties else {
+            return false;
+        };
+        if dlg.tab == 3 {
+            dlg.details_scroll = (dlg.details_scroll + delta_y * 3.0).max(0.0);
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn md5_hex(data: &[u8]) -> String {
+        let mut h = Md5::new();
+        h.update(data);
+        hex(&h.finalize())
+    }
+
+    #[test]
+    fn md5_rfc1321_vectors() {
+        assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(
+            md5_hex(b"message digest"),
+            "f96b697d7cb7938d525a2f31aaf161d0"
+        );
+        assert_eq!(
+            md5_hex(b"abcdefghijklmnopqrstuvwxyz"),
+            "c3fcd3d76192e4007dfb496cca67e13b"
+        );
+        assert_eq!(
+            md5_hex(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"),
+            "d174ab98d277d9f5a5611c2c9f419d9f"
+        );
+        assert_eq!(
+            md5_hex(&[b'a'; 1_000_000]),
+            "7707d6ae4e027c70eea2a935c2296f21"
+        );
+    }
+
+    #[test]
+    fn md5_streaming_matches_one_shot() {
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i * 31 % 251) as u8).collect();
+        let mut h = Md5::new();
+        for chunk in data.chunks(777) {
+            h.update(chunk);
+        }
+        assert_eq!(hex(&h.finalize()), md5_hex(&data));
+        // Cross-check against core's one-shot MD5 (SMB module).
+        assert_eq!(md5_hex(&data), hex(&unify_core::smb::md5(&data)));
+    }
+
+    #[test]
+    fn symbolic_modes() {
+        assert_eq!(symbolic_mode(0o755, false), "-rwxr-xr-x");
+        assert_eq!(symbolic_mode(0o644, false), "-rw-r--r--");
+        assert_eq!(symbolic_mode(0o700, true), "drwx------");
+        assert_eq!(symbolic_mode(0o4755, false), "-rwsr-xr-x");
+        assert_eq!(symbolic_mode(0o2755, true), "drwxr-sr-x");
+        assert_eq!(symbolic_mode(0o1777, true), "drwxrwxrwt");
+        assert_eq!(symbolic_mode(0o4644, false), "-rwSr--r--");
+        assert_eq!(symbolic_mode(0, false), "----------");
+    }
+
+    #[test]
+    fn passwd_group_parsing() {
+        let text = "root:x:0:0:root:/root:/bin/bash\n\
+                    daemon:x:1:1:daemon:/usr/sbin:/usr/sbin/nologin\n\
+                    broken line\n\
+                    roshan:x:1000:1000:Roshan:/home/roshan:/bin/bash\n\
+                    dup:x:1000:1000::/:/bin/false\n";
+        let map = parse_id_names(text);
+        assert_eq!(map.get(&0).map(|s| s.as_str()), Some("root"));
+        assert_eq!(map.get(&1000).map(|s| s.as_str()), Some("roshan"));
+        assert_eq!(map.len(), 3);
+    }
+
+    #[test]
+    fn datetime_and_mime() {
+        assert_eq!(format_datetime_utc(0), "—");
+        assert_eq!(format_datetime_utc(1_700_000_000), "2023-11-14 22:13 UTC");
+        assert_eq!(mime_guess("png", false), "image/png");
+        assert_eq!(mime_guess("", true), "inode/directory");
+        assert_eq!(mime_guess("unknownext", false), "application/octet-stream");
+    }
+
+    #[test]
+    fn verify_digest_matching() {
+        let sha = "a".repeat(64);
+        let md5 = "b".repeat(32);
+        assert_eq!(verify_digest("", &sha, &md5), None);
+        assert_eq!(verify_digest(&sha, "", ""), None);
+        assert_eq!(verify_digest(&sha.to_uppercase(), &sha, &md5), Some(true));
+        assert_eq!(verify_digest(&md5, &sha, &md5), Some(true));
+        assert_eq!(verify_digest("deadbeef", &sha, &md5), Some(false));
+        // Whitespace inside a pasted digest is tolerated.
+        let spaced = format!("{} {}", &sha[..32], &sha[32..]);
+        assert_eq!(verify_digest(&spaced, &sha, &md5), Some(true));
+    }
+
+    #[test]
+    fn stats_and_hash_on_real_files() {
+        let dir = std::env::temp_dir().join(format!("unify-props-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.txt"), b"hello").unwrap();
+        std::fs::write(dir.join("sub/b.txt"), b"world!").unwrap();
+        let stats = compute_stats(&dir);
+        assert_eq!(stats.size, 11);
+        assert_eq!(stats.files, 2);
+        assert_eq!(stats.folders, 2); // root + sub
+        assert!(stats.on_disk >= stats.size);
+
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let cancel = AtomicBool::new(false);
+        let (sha, md5) = hash_file(&dir.join("a.txt"), &cancel, &tx).unwrap();
+        assert_eq!(
+            sha,
+            "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824"
+        );
+        assert_eq!(md5, "5d41402abc4b2a76b9719d911017c592");
+
+        let cancel = AtomicBool::new(true);
+        assert!(hash_file(&dir.join("a.txt"), &cancel, &tx).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

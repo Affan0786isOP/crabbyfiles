@@ -1,0 +1,1262 @@
+//! Archive browsing: double-click a ZIP / TAR(.gz/.xz/.bz2/.zst) / 7z /
+//! single-file gzip/xz/bzip2/zstd to browse it as a virtual folder,
+//! extract selected items or everything (here, or into a named
+//! folder), open a file inside via a temp copy, and compress the
+//! current selection to ZIP or TAR.GZ from the context menu. All
+//! codecs are our own core implementations (`unify_core::archive` and
+//! friends); std-only, no dependencies above the OS.
+//!
+//! Honest limits: the whole archive is read into memory (the core
+//! archive API is slice-based), and compress/extract run
+//! synchronously on the UI thread, so very large archives will pause
+//! the window. Extraction overwrites same-named files without
+//! prompting (like `unzip -o`); symlink/device entries are shown but
+//! never created on disk. Encrypted archives and RAR are not
+//! supported by the core codecs and report an error status.
+
+use crate::*;
+use unify_core::archive::{
+    detect_format, extract_archive, list_archive, read_archive_entry, safe_join, ArchiveEntry,
+    ArchiveFormat, ZipWriter,
+};
+use unify_core::tar::{gzip, TarWriter};
+
+/// Largest archive we will load into memory for browsing.
+const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Compound extensions, longest first, stripped for display stems.
+const ARCHIVE_SUFFIXES: &[&str] = &[
+    ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tgz", ".txz", ".tbz2", ".tzst", ".zip", ".tar",
+    ".7z", ".gz", ".xz", ".bz2", ".zst",
+];
+
+/// Does this file name look like an archive we can browse? (Magic
+/// bytes are verified when opening; this is only the gate.)
+pub(crate) fn is_archive_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    ARCHIVE_SUFFIXES.iter().any(|s| lower.ends_with(s))
+}
+
+/// File name minus its archive suffix: `photos.tar.gz` -> `photos`.
+pub(crate) fn archive_stem(name: &str) -> String {
+    let lower = name.to_ascii_lowercase();
+    for suffix in ARCHIVE_SUFFIXES {
+        if lower.ends_with(suffix) && name.len() > suffix.len() {
+            return name[..name.len() - suffix.len()].to_string();
+        }
+    }
+    match name.rsplit_once('.') {
+        Some((stem, _)) if !stem.is_empty() => stem.to_string(),
+        _ => name.to_string(),
+    }
+}
+
+pub(crate) fn format_label(format: ArchiveFormat) -> &'static str {
+    match format {
+        ArchiveFormat::Zip => "ZIP",
+        ArchiveFormat::Tar => "TAR",
+        ArchiveFormat::Gzip => "gzip",
+        ArchiveFormat::Xz => "xz",
+        ArchiveFormat::Bzip2 => "bzip2",
+        ArchiveFormat::Zstd => "zstd",
+        ArchiveFormat::SevenZip => "7z",
+    }
+}
+
+/// Normalize an entry name to a safe relative path (`a/b/c`), or
+/// `None` for absolute / drive-letter / `..` names, which are never
+/// shown or extracted.
+pub(crate) fn normalize_entry_name(name: &str) -> Option<String> {
+    let replaced = name.replace('\\', "/");
+    let bytes = replaced.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for part in replaced.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => return None,
+            p => parts.push(p),
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn is_symlink_mode(mode: Option<u32>) -> bool {
+    mode.map(|m| m & 0o170000 == 0o120000).unwrap_or(false)
+}
+
+/// One row in the virtual folder listing.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ArchiveRow {
+    pub name: String,
+    /// Normalized full path inside the archive (`docs/readme.txt`).
+    pub full: String,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    /// File size, or the summed size of everything under a folder.
+    pub size: u64,
+    pub modified_unix: Option<i64>,
+    /// Index into the session's entry list for real file entries;
+    /// `None` for implicit folders.
+    pub index: Option<usize>,
+    /// Entries at or under this row (1 for a plain file).
+    pub count: usize,
+}
+
+impl ArchiveRow {
+    fn kind_label(&self) -> &'static str {
+        if self.is_dir {
+            "Folder"
+        } else if self.is_symlink {
+            "Link"
+        } else {
+            let ext = self
+                .name
+                .rsplit_once('.')
+                .map(|(_, e)| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            unify_core::Kind::from_extension(&ext).label()
+        }
+    }
+}
+
+/// Rows visible in virtual directory `dir` (`""` = archive root).
+/// Implicit folders (paths with no explicit directory entry) are
+/// synthesized and aggregate size/count/latest mtime of their
+/// contents. Unsafe entry names are skipped.
+pub(crate) fn rows_for(entries: &[ArchiveEntry], dir: &str) -> Vec<ArchiveRow> {
+    let prefix = if dir.is_empty() {
+        String::new()
+    } else {
+        format!("{dir}/")
+    };
+    let mut rows: Vec<ArchiveRow> = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let Some(norm) = normalize_entry_name(&entry.name) else {
+            continue;
+        };
+        let Some(rest) = norm.strip_prefix(&prefix) else {
+            continue;
+        };
+        if rest.is_empty() {
+            continue; // the directory entry for `dir` itself
+        }
+        let (child, deeper) = match rest.split_once('/') {
+            Some((child, _)) => (child, true),
+            None => (rest, false),
+        };
+        let full = format!("{prefix}{child}");
+        let is_dir = deeper || entry.is_dir;
+        if let Some(row) = rows.iter_mut().find(|r| r.full == full) {
+            row.count += 1;
+            if !entry.is_dir {
+                row.size += entry.size;
+            }
+            if entry.modified_unix > row.modified_unix {
+                row.modified_unix = entry.modified_unix;
+            }
+            if !deeper && !entry.is_dir {
+                row.index = Some(index);
+                row.is_symlink = is_symlink_mode(entry.mode);
+            }
+            continue;
+        }
+        rows.push(ArchiveRow {
+            name: child.to_string(),
+            full,
+            is_dir,
+            is_symlink: !is_dir && is_symlink_mode(entry.mode),
+            size: if entry.is_dir { 0 } else { entry.size },
+            modified_unix: entry.modified_unix,
+            index: if deeper || entry.is_dir {
+                None
+            } else {
+                Some(index)
+            },
+            count: 1,
+        });
+    }
+    rows.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    rows
+}
+
+/// `dir/stem.ext`, or `stem (2).ext` etc. when taken. `ext` includes
+/// the dot(s), e.g. `.zip` / `.tar.gz`, or is empty for a folder.
+pub(crate) fn unique_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    let mut candidate = dir.join(format!("{stem}{ext}"));
+    let mut n = 2;
+    while candidate.exists() {
+        candidate = dir.join(format!("{stem} ({n}){ext}"));
+        n += 1;
+    }
+    candidate
+}
+
+// ---- compress ------------------------------------------------------------
+
+/// One item to store: archive name, source path, is-dir.
+fn collect_for_compress(paths: &[PathBuf]) -> Result<Vec<(String, PathBuf, bool)>, String> {
+    fn walk(src: &Path, arc: &str, out: &mut Vec<(String, PathBuf, bool)>) -> Result<(), String> {
+        let meta = std::fs::symlink_metadata(src).map_err(|e| format!("{}: {e}", src.display()))?;
+        if meta.file_type().is_symlink() {
+            // Stored as the target's contents for files; symlinked
+            // folders are skipped rather than followed into cycles.
+            if src.is_dir() {
+                return Ok(());
+            }
+            out.push((arc.to_string(), src.to_path_buf(), false));
+            return Ok(());
+        }
+        if meta.is_dir() {
+            out.push((arc.to_string(), src.to_path_buf(), true));
+            let mut children: Vec<PathBuf> = std::fs::read_dir(src)
+                .map_err(|e| format!("{}: {e}", src.display()))?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .collect();
+            children.sort();
+            for child in children {
+                let name = child
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                walk(&child, &format!("{arc}/{name}"), out)?;
+            }
+        } else {
+            out.push((arc.to_string(), src.to_path_buf(), false));
+        }
+        Ok(())
+    }
+    let mut out = Vec::new();
+    for path in paths {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .ok_or_else(|| format!("Cannot compress {}", path.display()))?;
+        walk(path, &name, &mut out)?;
+    }
+    Ok(out)
+}
+
+fn mtime_of(path: &Path) -> i64 {
+    std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Compress `paths` (files/folders, stored under their own names)
+/// into a new ZIP at `dest`. Returns the number of entries stored.
+pub(crate) fn compress_zip(paths: &[PathBuf], dest: &Path) -> Result<usize, String> {
+    let items = collect_for_compress(paths)?;
+    let mut writer = ZipWriter::new();
+    for (arc, src, is_dir) in &items {
+        if *is_dir {
+            writer.add_dir(arc);
+        } else {
+            let bytes = std::fs::read(src).map_err(|e| format!("{}: {e}", src.display()))?;
+            writer.add_file(arc, &bytes, true);
+        }
+    }
+    let count = items.len();
+    std::fs::write(dest, writer.finish()).map_err(|e| format!("{}: {e}", dest.display()))?;
+    Ok(count)
+}
+
+/// Compress `paths` into a new TAR.GZ at `dest`.
+pub(crate) fn compress_tar_gz(paths: &[PathBuf], dest: &Path) -> Result<usize, String> {
+    let items = collect_for_compress(paths)?;
+    let mut writer = TarWriter::new();
+    for (arc, src, is_dir) in &items {
+        if *is_dir {
+            writer.add_dir(arc, 0o755, mtime_of(src));
+        } else {
+            let bytes = std::fs::read(src).map_err(|e| format!("{}: {e}", src.display()))?;
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::metadata(src)
+                    .map(|m| m.permissions().mode() & 0o777)
+                    .unwrap_or(0o644)
+            };
+            #[cfg(not(unix))]
+            let mode = 0o644;
+            writer.add_file(arc, &bytes, mode, mtime_of(src));
+        }
+    }
+    let count = items.len();
+    std::fs::write(dest, gzip(&writer.finish(), 0, None))
+        .map_err(|e| format!("{}: {e}", dest.display()))?;
+    Ok(count)
+}
+
+// ---- extract -------------------------------------------------------------
+
+/// Extract the selected rows (files and/or folder subtrees, given by
+/// normalized full path) from virtual directory `dir` into `dest`,
+/// preserving names below `dir`. Returns files written; symlink and
+/// unsafe entries are skipped. Existing files are overwritten.
+pub(crate) fn extract_selected(
+    data: &[u8],
+    entries: &[ArchiveEntry],
+    dir: &str,
+    selected: &HashSet<String>,
+    dest: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    std::fs::create_dir_all(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    let prefix = if dir.is_empty() {
+        String::new()
+    } else {
+        format!("{dir}/")
+    };
+    let mut written = Vec::new();
+    for (index, entry) in entries.iter().enumerate() {
+        let Some(norm) = normalize_entry_name(&entry.name) else {
+            continue;
+        };
+        let Some(rest) = norm.strip_prefix(&prefix) else {
+            continue;
+        };
+        let top = rest.split('/').next().unwrap_or("");
+        if !selected.contains(&format!("{prefix}{top}")) {
+            continue;
+        }
+        if is_symlink_mode(entry.mode) {
+            continue;
+        }
+        let path = safe_join(dest, rest).map_err(|e| e.to_string())?;
+        if entry.is_dir {
+            std::fs::create_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        } else {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("{}: {e}", parent.display()))?;
+            }
+            // Non-regular entries (tar devices/fifos) error here and
+            // are skipped rather than aborting the whole extract.
+            let Ok(bytes) = read_archive_entry(data, index) else {
+                continue;
+            };
+            std::fs::write(&path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+            written.push(path);
+        }
+    }
+    Ok(written)
+}
+
+/// Extract everything under `dest` via the core extractor (which
+/// streams sparse tar files and skips links/devices). A lone
+/// single-file entry keeps the name shown in the listing.
+pub(crate) fn extract_all(
+    data: &[u8],
+    entries: &[ArchiveEntry],
+    dest: &Path,
+) -> Result<Vec<PathBuf>, String> {
+    if entries.len() == 1 && !entries[0].is_dir {
+        let name = normalize_entry_name(&entries[0].name)
+            .ok_or_else(|| "Unsafe entry name".to_string())?;
+        std::fs::create_dir_all(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+        let path = safe_join(dest, &name).map_err(|e| e.to_string())?;
+        let bytes = read_archive_entry(data, 0).map_err(|e| e.to_string())?;
+        std::fs::write(&path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+        return Ok(vec![path]);
+    }
+    extract_archive(data, dest).map_err(|e| e.to_string())
+}
+
+// ---- session -------------------------------------------------------------
+
+pub(crate) struct ArchiveSession {
+    /// On-disk archive path (a temp copy for nested archives).
+    pub path: PathBuf,
+    /// Name shown in the header (the archive's file name).
+    pub display: String,
+    pub format: ArchiveFormat,
+    pub data: Vec<u8>,
+    pub entries: Vec<ArchiveEntry>,
+    /// Entries hidden because their names are unsafe.
+    pub skipped: usize,
+    /// Current virtual directory, `""` at the root.
+    pub dir: String,
+    pub rows: Vec<ArchiveRow>,
+    /// Selected rows by normalized full path.
+    pub selected: HashSet<String>,
+    pub anchor: Option<usize>,
+    pub scroll: f32,
+    pub status: String,
+}
+
+impl ArchiveSession {
+    fn refresh_rows(&mut self) {
+        self.rows = rows_for(&self.entries, &self.dir);
+        let live: HashSet<&str> = self.rows.iter().map(|r| r.full.as_str()).collect();
+        self.selected.retain(|s| live.contains(s.as_str()));
+        self.anchor = None;
+        self.scroll = 0.0;
+    }
+    fn parent_dir(&self) -> Option<String> {
+        if self.dir.is_empty() {
+            None
+        } else {
+            Some(
+                self.dir
+                    .rsplit_once('/')
+                    .map(|(p, _)| p.to_string())
+                    .unwrap_or_default(),
+            )
+        }
+    }
+    fn total_size(&self) -> u64 {
+        self.entries
+            .iter()
+            .filter(|e| !e.is_dir)
+            .map(|e| e.size)
+            .sum()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ArchiveState {
+    pub session: Option<ArchiveSession>,
+}
+
+impl App {
+    /// Try to open `path` as a browsable archive. Returns false when
+    /// it isn't one (caller falls back to the OS handler); errors in
+    /// a recognized archive are reported in the status bar.
+    pub(crate) fn try_open_archive(&mut self, path: &Path) -> bool {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if !is_archive_name(&name) {
+            return false;
+        }
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.len() > MAX_ARCHIVE_BYTES => {
+                self.tab().status = format!(
+                    "{name} is {} — too large to browse in memory (limit {})",
+                    format_size(meta.len()),
+                    format_size(MAX_ARCHIVE_BYTES)
+                );
+                return true;
+            }
+            _ => {}
+        }
+        let data = match std::fs::read(path) {
+            Ok(data) => data,
+            Err(e) => {
+                self.tab().status = format!("Cannot read {name}: {e}");
+                return true;
+            }
+        };
+        let Some(format) = detect_format(&data) else {
+            return false; // named like an archive, isn't one
+        };
+        self.open_archive_bytes(path.to_path_buf(), name, format, data);
+        true
+    }
+
+    fn open_archive_bytes(
+        &mut self,
+        path: PathBuf,
+        display: String,
+        format: ArchiveFormat,
+        data: Vec<u8>,
+    ) {
+        match list_archive(&data) {
+            Ok(mut entries) => {
+                // A plain .xz/.zst/... wrapping one unnamed file:
+                // show it under the archive's stem, not "data".
+                if entries.len() == 1 && entries[0].name == "data" {
+                    entries[0].name = archive_stem(&display);
+                }
+                let skipped = entries
+                    .iter()
+                    .filter(|e| normalize_entry_name(&e.name).is_none())
+                    .count();
+                let mut session = ArchiveSession {
+                    path,
+                    display: display.clone(),
+                    format,
+                    data,
+                    entries,
+                    skipped,
+                    dir: String::new(),
+                    rows: Vec::new(),
+                    selected: HashSet::new(),
+                    anchor: None,
+                    scroll: 0.0,
+                    status: String::new(),
+                };
+                session.refresh_rows();
+                session.status = format!(
+                    "{} archive · {} entries · {} uncompressed{}",
+                    format_label(format),
+                    session.entries.len(),
+                    format_size(session.total_size()),
+                    if skipped > 0 {
+                        format!(" · {skipped} unsafe name(s) hidden")
+                    } else {
+                        String::new()
+                    }
+                );
+                self.network.session = None;
+                self.archive.session = Some(session);
+                self.focus = Focus::None;
+                self.tab().status = format!("Browsing {display}");
+            }
+            Err(e) => {
+                self.tab().status = format!("Cannot open {display}: {e}");
+            }
+        }
+    }
+
+    pub(crate) fn archive_close(&mut self) {
+        if let Some(s) = self.archive.session.take() {
+            self.tab().status = format!("Closed {}", s.display);
+            self.reload();
+        }
+    }
+
+    fn archive_open_row(&mut self, idx: usize) {
+        let Some(session) = &self.archive.session else {
+            return;
+        };
+        let Some(row) = session.rows.get(idx).cloned() else {
+            return;
+        };
+        if row.is_dir {
+            if let Some(s) = &mut self.archive.session {
+                s.dir = row.full.clone();
+                s.selected.clear();
+                s.refresh_rows();
+                s.status = format!(
+                    "{} items{}",
+                    s.rows.len(),
+                    if s.skipped > 0 {
+                        format!(" · {} unsafe name(s) hidden", s.skipped)
+                    } else {
+                        String::new()
+                    }
+                );
+            }
+            return;
+        }
+        let Some(index) = row.index else {
+            return;
+        };
+        let bytes = match read_archive_entry(&session.data, index) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                if let Some(s) = &mut self.archive.session {
+                    s.status = format!("Cannot read {}: {e}", row.name);
+                }
+                return;
+            }
+        };
+        // A nested archive opens as its own virtual folder.
+        if is_archive_name(&row.name) {
+            if let Some(format) = detect_format(&bytes) {
+                let dir = std::env::temp_dir().join("unify-explorer-archive");
+                let _ = std::fs::create_dir_all(&dir);
+                let temp = dir.join(&row.name);
+                let _ = std::fs::write(&temp, &bytes);
+                self.open_archive_bytes(temp, row.name.clone(), format, bytes);
+                return;
+            }
+        }
+        // Otherwise extract to temp and hand to the OS handler.
+        let dir = std::env::temp_dir().join("unify-explorer-archive");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(&row.name);
+        match std::fs::write(&path, &bytes) {
+            Ok(()) => {
+                if let Some(s) = &mut self.archive.session {
+                    s.status = format!(
+                        "Extracted {} ({}) to temp, opening…",
+                        row.name,
+                        format_size(bytes.len() as u64)
+                    );
+                }
+                #[cfg(target_os = "linux")]
+                let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
+                #[cfg(windows)]
+                let _ = std::process::Command::new("cmd")
+                    .args(["/C", "start", "", &path.display().to_string()])
+                    .spawn();
+            }
+            Err(e) => {
+                if let Some(s) = &mut self.archive.session {
+                    s.status = format!("Save failed: {e}");
+                }
+            }
+        }
+    }
+
+    fn archive_up(&mut self) {
+        let parent = self.archive.session.as_ref().and_then(|s| s.parent_dir());
+        match parent {
+            Some(parent) => {
+                if let Some(s) = &mut self.archive.session {
+                    let child = s.dir.clone();
+                    s.dir = parent;
+                    s.refresh_rows();
+                    s.selected = HashSet::from([child]);
+                    s.status = format!("{} items", s.rows.len());
+                }
+            }
+            None => self.archive_close(),
+        }
+    }
+
+    /// Extract from the open session. `all` ignores the selection;
+    /// `to_folder` extracts into a new folder named after the
+    /// archive instead of beside it.
+    pub(crate) fn archive_extract(&mut self, all: bool, to_folder: bool) {
+        let Some(session) = &self.archive.session else {
+            return;
+        };
+        if !all && session.selected.is_empty() {
+            if let Some(s) = &mut self.archive.session {
+                s.status = "Select items to extract first".into();
+            }
+            return;
+        }
+        let base = session
+            .path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| self.tab_ref().current.clone());
+        let dest = if to_folder {
+            unique_path(&base, &archive_stem(&session.display), "")
+        } else {
+            base
+        };
+        let result = if all {
+            extract_all(&session.data, &session.entries, &dest)
+        } else {
+            extract_selected(
+                &session.data,
+                &session.entries,
+                &session.dir,
+                &session.selected,
+                &dest,
+            )
+        };
+        match result {
+            Ok(written) => {
+                let msg = format!("Extracted {} file(s) to {}", written.len(), dest.display());
+                if let Some(s) = &mut self.archive.session {
+                    s.status = msg.clone();
+                }
+                self.tab().status = msg;
+                // Keep the underlying folder listing fresh for when
+                // the archive is closed.
+                let selected: HashSet<PathBuf> = written.into_iter().collect();
+                self.reload();
+                if !selected.is_empty() {
+                    self.tab().selected = selected;
+                }
+            }
+            Err(e) => {
+                if let Some(s) = &mut self.archive.session {
+                    s.status = format!("Extract failed: {e}");
+                }
+            }
+        }
+    }
+
+    /// Extract a local archive file (context menu / palette) without
+    /// opening it first.
+    pub(crate) fn extract_archive_file(&mut self, path: &Path, to_folder: bool) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let data = match std::fs::read(path) {
+            Ok(data) => data,
+            Err(e) => {
+                self.tab().status = format!("Cannot read {name}: {e}");
+                return;
+            }
+        };
+        let entries = match list_archive(&data) {
+            Ok(mut entries) => {
+                if entries.len() == 1 && entries[0].name == "data" {
+                    entries[0].name = archive_stem(&name);
+                }
+                entries
+            }
+            Err(e) => {
+                self.tab().status = format!("Cannot extract {name}: {e}");
+                return;
+            }
+        };
+        let base = path
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| self.tab_ref().current.clone());
+        let dest = if to_folder {
+            unique_path(&base, &archive_stem(&name), "")
+        } else {
+            base
+        };
+        match extract_all(&data, &entries, &dest) {
+            Ok(written) => {
+                self.reload();
+                self.tab().selected = written.iter().cloned().collect();
+                self.tab().status = format!(
+                    "Extracted {} file(s) from {name} to {}",
+                    written.len(),
+                    dest.display()
+                );
+            }
+            Err(e) => self.tab().status = format!("Extract failed: {e}"),
+        }
+    }
+
+    /// Compress the current local selection to ZIP or TAR.GZ beside
+    /// the selection.
+    pub(crate) fn compress_selected(&mut self, tar_gz: bool) {
+        let selected = self.selected_entries();
+        if selected.is_empty() {
+            self.tab().status = "Select items to compress first".into();
+            return;
+        }
+        let paths: Vec<PathBuf> = selected.iter().map(|e| e.path.clone()).collect();
+        let stem = if selected.len() == 1 {
+            archive_stem(&selected[0].name)
+        } else {
+            "Archive".to_string()
+        };
+        let dir = self.tab_ref().current.clone();
+        let dest = unique_path(&dir, &stem, if tar_gz { ".tar.gz" } else { ".zip" });
+        let result = if tar_gz {
+            compress_tar_gz(&paths, &dest)
+        } else {
+            compress_zip(&paths, &dest)
+        };
+        match result {
+            Ok(count) => {
+                self.reload();
+                self.tab().selected = HashSet::from([dest.clone()]);
+                self.tab().status = format!(
+                    "Compressed {} item(s) into {} ({})",
+                    count,
+                    dest.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                    std::fs::metadata(&dest)
+                        .map(|m| format_size(m.len()))
+                        .unwrap_or_default()
+                );
+            }
+            Err(e) => self.tab().status = format!("Compress failed: {e}"),
+        }
+    }
+
+    // ---- input -------------------------------------------------------------
+    /// Some(quit) if the archive listing consumed the key.
+    pub(crate) fn archive_key(&mut self, key: Key, mods: Modifiers) -> Option<bool> {
+        if self.archive.session.is_none() || self.focus != Focus::None {
+            return None;
+        }
+        match key {
+            Key::Up | Key::Down => {
+                if let Some(s) = &mut self.archive.session {
+                    if !s.rows.is_empty() {
+                        let cur = s.anchor.unwrap_or(0) as isize;
+                        let next = if key == Key::Down { cur + 1 } else { cur - 1 };
+                        let next = next.clamp(0, s.rows.len() as isize - 1) as usize;
+                        if mods.shift {
+                            let anchor = s.anchor.unwrap_or(next);
+                            let (lo, hi) = (anchor.min(next), anchor.max(next));
+                            s.selected = s.rows[lo..=hi].iter().map(|r| r.full.clone()).collect();
+                        } else {
+                            s.selected = HashSet::from([s.rows[next].full.clone()]);
+                            s.anchor = Some(next);
+                        }
+                    }
+                }
+                Some(false)
+            }
+            Key::Enter => {
+                let idx = self.archive.session.as_ref().and_then(|s| {
+                    s.anchor
+                        .or_else(|| s.rows.iter().position(|r| s.selected.contains(&r.full)))
+                });
+                if let Some(idx) = idx {
+                    self.archive_open_row(idx);
+                }
+                Some(false)
+            }
+            Key::Backspace => {
+                self.archive_up();
+                Some(false)
+            }
+            Key::Escape => {
+                self.archive_close();
+                Some(false)
+            }
+            Key::F(5) => {
+                // Re-read the archive from disk (it may have changed).
+                if let Some(path) = self.archive.session.as_ref().map(|s| s.path.clone()) {
+                    let dir = self
+                        .archive
+                        .session
+                        .as_ref()
+                        .map(|s| s.dir.clone())
+                        .unwrap_or_default();
+                    if self.try_open_archive(&path) {
+                        if let Some(s) = &mut self.archive.session {
+                            // Keep the virtual folder if it still exists.
+                            let probe = rows_for(&s.entries, &dir);
+                            if dir.is_empty() || !probe.is_empty() {
+                                s.dir = dir;
+                                s.refresh_rows();
+                            }
+                            s.status = "Refreshed".into();
+                        }
+                    }
+                }
+                Some(false)
+            }
+            Key::Char('a' | 'A') if mods.primary() => {
+                if let Some(s) = &mut self.archive.session {
+                    s.selected = s.rows.iter().map(|r| r.full.clone()).collect();
+                }
+                Some(false)
+            }
+            Key::Char('e' | 'E') if mods.primary() => {
+                self.archive_extract(mods.shift, false);
+                Some(false)
+            }
+            _ => None,
+        }
+    }
+
+    fn archive_select_click(&mut self, idx: usize, mods: Modifiers) {
+        let Some(s) = &mut self.archive.session else {
+            return;
+        };
+        let Some(row) = s.rows.get(idx).cloned() else {
+            return;
+        };
+        if mods.shift {
+            let anchor = s.anchor.unwrap_or(idx);
+            let (lo, hi) = (anchor.min(idx), anchor.max(idx));
+            if !mods.primary() {
+                s.selected.clear();
+            }
+            let fulls: Vec<String> = s.rows[lo..=hi].iter().map(|r| r.full.clone()).collect();
+            s.selected.extend(fulls);
+        } else if mods.primary() {
+            if !s.selected.remove(&row.full) {
+                s.selected.insert(row.full.clone());
+            }
+            s.anchor = Some(idx);
+        } else {
+            s.selected = HashSet::from([row.full.clone()]);
+            s.anchor = Some(idx);
+        }
+    }
+
+    /// Content-area click while an archive is open.
+    pub(crate) fn archive_click(
+        &mut self,
+        x: f32,
+        y: f32,
+        button: MouseButton,
+        mods: Modifiers,
+        w: f32,
+        h: f32,
+        text: &TextRenderer,
+    ) -> bool {
+        if self.archive.session.is_none() || x < SIDEBAR_W || y < content_top() {
+            return false;
+        }
+        let row_h = self.row_h();
+        let top = content_top();
+        let scroll = self
+            .archive
+            .session
+            .as_ref()
+            .map(|s| s.scroll)
+            .unwrap_or(0.0);
+        let idx = ((y - top + scroll) / row_h).floor();
+        let row = if idx >= 0.0 {
+            self.archive
+                .session
+                .as_ref()
+                .and_then(|s| s.rows.get(idx as usize).cloned())
+        } else {
+            None
+        };
+        match (button, row) {
+            (MouseButton::Right, Some(row)) => {
+                let already = self
+                    .archive
+                    .session
+                    .as_ref()
+                    .map(|s| s.selected.contains(&row.full))
+                    .unwrap_or(false);
+                if !already {
+                    self.archive_select_click(idx as usize, Modifiers::NONE);
+                }
+                self.open_archive_menu(x, y, w, h, text, true);
+            }
+            (MouseButton::Right, None) => {
+                self.open_archive_menu(x, y, w, h, text, false);
+            }
+            (MouseButton::Left, Some(row)) => {
+                self.archive_select_click(idx as usize, mods);
+                let key = PathBuf::from(format!(
+                    "archive://{}/{}",
+                    self.archive
+                        .session
+                        .as_ref()
+                        .map(|s| s.display.clone())
+                        .unwrap_or_default(),
+                    row.full
+                ));
+                let now = Instant::now();
+                let double = matches!(&self.last_click, Some((p, t)) if *p == key && now.duration_since(*t) < Duration::from_millis(450));
+                self.last_click = Some((key, now));
+                if (double || self.settings.single_click) && !mods.primary() && !mods.shift {
+                    self.archive_open_row(idx as usize);
+                }
+            }
+            (MouseButton::Left, None) => {
+                if !mods.primary() && !mods.shift {
+                    if let Some(s) = &mut self.archive.session {
+                        s.selected.clear();
+                        s.anchor = None;
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    pub(crate) fn archive_wheel(&mut self, delta_y: f32) -> bool {
+        let row_h = self.row_h();
+        if let Some(s) = &mut self.archive.session {
+            let max = (s.rows.len() as f32 * row_h).max(0.0);
+            s.scroll = (s.scroll + delta_y * 3.0).clamp(0.0, max);
+            return true;
+        }
+        false
+    }
+
+    fn open_archive_menu(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        text: &TextRenderer,
+        on_row: bool,
+    ) {
+        let item = |id: &'static str, label: &str, shortcut: &str| {
+            MenuEntry::Item(MenuItem::new(id, label).shortcut(shortcut))
+        };
+        let stem = self
+            .archive
+            .session
+            .as_ref()
+            .map(|s| archive_stem(&s.display))
+            .unwrap_or_default();
+        let mut entries = Vec::new();
+        if on_row {
+            entries.push(item("arc-open", "Open", "Enter"));
+            entries.push(MenuEntry::Separator);
+            entries.push(item("arc-extract", "Extract Selected Here", "Ctrl+E"));
+            entries.push(MenuEntry::Item(MenuItem::new(
+                "arc-extract-folder",
+                format!("Extract Selected to {stem}/"),
+            )));
+            entries.push(MenuEntry::Separator);
+        }
+        entries.push(item("arc-extract-all", "Extract All Here", "Ctrl+Shift+E"));
+        entries.push(MenuEntry::Item(MenuItem::new(
+            "arc-extract-all-folder",
+            format!("Extract All to {stem}/"),
+        )));
+        entries.push(MenuEntry::Separator);
+        entries.push(item("arc-up", "Up One Folder", "Backspace"));
+        entries.push(item("arc-close", "Close Archive", "Esc"));
+        let mut menu = ContextMenu::new(entries);
+        menu.open_at(
+            Point::new(x, y),
+            Rect::new(0.0, 0.0, w, h),
+            text,
+            self.theme.font_size,
+        );
+        self.menu = Some(menu);
+    }
+
+    /// Header line shown above the virtual listing.
+    pub(crate) fn archive_header_label(&self) -> Option<String> {
+        self.archive.session.as_ref().map(|s| {
+            format!(
+                "{}  ·  /{}  ·  Enter open · Backspace up · Ctrl+E extract · Esc close",
+                s.display, s.dir
+            )
+        })
+    }
+
+    // ---- drawing -------------------------------------------------------------
+    pub(crate) fn draw_archive_listing(
+        &self,
+        p: &mut Painter,
+        text: &TextRenderer,
+        right: f32,
+        top: f32,
+        content_h: f32,
+    ) {
+        let Some(s) = &self.archive.session else {
+            return;
+        };
+        let t = &self.theme;
+        let list_x = SIDEBAR_W;
+        let list_w = right - list_x;
+        if s.rows.is_empty() {
+            text.draw(
+                p.framebuffer(),
+                "This folder is empty",
+                list_x + 24.0,
+                top + 40.0,
+                14.0,
+                t.text_muted,
+            );
+            return;
+        }
+        let row_h = self.row_h();
+        let first = (s.scroll / row_h).floor().max(0.0) as usize;
+        let visible = (content_h / row_h).ceil() as usize + 1;
+        for i in first..(first + visible).min(s.rows.len()) {
+            let row = &s.rows[i];
+            let y = top + i as f32 * row_h - s.scroll;
+            if s.selected.contains(&row.full) {
+                p.rounded_rect(
+                    Rect::new(list_x + 10.0, y + 2.0, list_w - 20.0, row_h - 4.0),
+                    8.0,
+                    t.surface_selected,
+                );
+            }
+            p.rounded_rect(
+                Rect::new(list_x + 18.0, y + (row_h - 22.0) / 2.0, 22.0, 22.0),
+                5.0,
+                if row.is_dir {
+                    Color::rgb(245, 197, 66)
+                } else {
+                    t.accent.with_alpha(46)
+                },
+            );
+            let label = if row.is_dir && row.count > 1 {
+                format!("{}  ({} items)", row.name, row.count)
+            } else {
+                row.name.clone()
+            };
+            text.draw(
+                p.framebuffer(),
+                &text.fit(&label, t.font_size, list_w * 0.42),
+                list_x + 58.0,
+                y + row_h / 2.0 + 5.0,
+                t.font_size,
+                t.text,
+            );
+            text.draw(
+                p.framebuffer(),
+                row.kind_label(),
+                list_x + list_w * 0.44,
+                y + row_h / 2.0 + 5.0,
+                13.0,
+                t.text_muted,
+            );
+            let size = format_size(row.size);
+            text.draw(
+                p.framebuffer(),
+                &size,
+                right - 230.0,
+                y + row_h / 2.0 + 5.0,
+                13.0,
+                t.text_muted,
+            );
+            if let Some(modified) = row.modified_unix {
+                if modified > 0 {
+                    text.draw(
+                        p.framebuffer(),
+                        &unify_core::entry::format_date(modified),
+                        right - 160.0,
+                        y + row_h / 2.0 + 5.0,
+                        13.0,
+                        t.text_muted,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(name: &str, size: u64, is_dir: bool) -> ArchiveEntry {
+        ArchiveEntry {
+            name: name.to_string(),
+            size,
+            is_dir,
+            modified_unix: Some(1_700_000_000),
+            mode: None,
+        }
+    }
+
+    fn tempdir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "unify-archive-ui-test-{}-{}",
+            std::process::id(),
+            tag
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn archive_names_and_stems() {
+        assert!(is_archive_name("a.ZIP"));
+        assert!(is_archive_name("a.tar.gz"));
+        assert!(is_archive_name("a.tgz"));
+        assert!(is_archive_name("a.7z"));
+        assert!(is_archive_name("a.zst"));
+        assert!(!is_archive_name("a.txt"));
+        assert!(!is_archive_name("zip"));
+        assert_eq!(archive_stem("photos.tar.gz"), "photos");
+        assert_eq!(archive_stem("photos.TAR.XZ"), "photos");
+        assert_eq!(archive_stem("a.b.zip"), "a.b");
+        assert_eq!(archive_stem("backup.tgz"), "backup");
+        assert_eq!(archive_stem("noext"), "noext");
+    }
+
+    #[test]
+    fn normalize_rejects_unsafe() {
+        assert_eq!(normalize_entry_name("a/b.txt").as_deref(), Some("a/b.txt"));
+        assert_eq!(normalize_entry_name("./a//b/").as_deref(), Some("a/b"));
+        assert_eq!(normalize_entry_name("a\\b.txt").as_deref(), Some("a/b.txt"));
+        assert_eq!(normalize_entry_name("../evil"), None);
+        assert_eq!(normalize_entry_name("a/../../evil"), None);
+        assert_eq!(normalize_entry_name("C:\\evil"), None);
+        assert_eq!(normalize_entry_name("/"), None);
+        // Absolute names are made relative, never escaping the root.
+        assert_eq!(
+            normalize_entry_name("/etc/passwd").as_deref(),
+            Some("etc/passwd")
+        );
+    }
+
+    #[test]
+    fn rows_synthesize_implicit_folders() {
+        let entries = vec![
+            entry("docs/readme.txt", 10, false),
+            entry("docs/deep/spec.md", 20, false),
+            entry("docs/", 0, true),
+            entry("top.txt", 5, false),
+            entry("../evil.txt", 99, false),
+            entry("img/logo.png", 7, false),
+        ];
+        let root = rows_for(&entries, "");
+        let names: Vec<&str> = root.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["docs", "img", "top.txt"]); // dirs first, unsafe hidden
+        let docs = &root[0];
+        assert!(docs.is_dir);
+        assert_eq!(docs.size, 30);
+        assert_eq!(docs.count, 3);
+        assert_eq!(docs.index, None);
+        let in_docs = rows_for(&entries, "docs");
+        let names: Vec<&str> = in_docs.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["deep", "readme.txt"]);
+        assert_eq!(in_docs[1].index, Some(0));
+        assert_eq!(in_docs[1].full, "docs/readme.txt");
+    }
+
+    #[test]
+    fn compress_and_extract_roundtrip() {
+        let dir = tempdir("roundtrip");
+        let src = dir.join("proj");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("a.txt"), b"hello hello hello").unwrap();
+        std::fs::write(src.join("sub/b.txt"), b"nested").unwrap();
+        let loose = dir.join("loose.md");
+        std::fs::write(&loose, b"# hi").unwrap();
+
+        for tar_gz in [false, true] {
+            let dest = dir.join(if tar_gz { "out.tar.gz" } else { "out.zip" });
+            let count = if tar_gz {
+                compress_tar_gz(&[src.clone(), loose.clone()], &dest).unwrap()
+            } else {
+                compress_zip(&[src.clone(), loose.clone()], &dest).unwrap()
+            };
+            assert_eq!(count, 5); // proj, proj/a.txt, proj/sub, proj/sub/b.txt, loose.md
+            let data = std::fs::read(&dest).unwrap();
+            assert!(detect_format(&data).is_some());
+            let entries = list_archive(&data).unwrap();
+            let root = rows_for(&entries, "");
+            let names: Vec<&str> = root.iter().map(|r| r.name.as_str()).collect();
+            assert_eq!(names, ["proj", "loose.md"]);
+
+            // Extract just the proj subtree from the root.
+            let out = dir.join(if tar_gz { "sel-tar" } else { "sel-zip" });
+            let selected = HashSet::from(["proj".to_string()]);
+            let written = extract_selected(&data, &entries, "", &selected, &out).unwrap();
+            assert_eq!(written.len(), 2);
+            assert_eq!(
+                std::fs::read(out.join("proj/sub/b.txt")).unwrap(),
+                b"nested"
+            );
+            assert!(!out.join("loose.md").exists());
+
+            // Extract one file from inside proj/.
+            let out2 = dir.join(if tar_gz { "one-tar" } else { "one-zip" });
+            let selected = HashSet::from(["proj/a.txt".to_string()]);
+            let written = extract_selected(&data, &entries, "proj", &selected, &out2).unwrap();
+            assert_eq!(written.len(), 1);
+            assert_eq!(
+                std::fs::read(out2.join("a.txt")).unwrap(),
+                b"hello hello hello"
+            );
+
+            // Extract all.
+            let out3 = dir.join(if tar_gz { "all-tar" } else { "all-zip" });
+            let written = extract_all(&data, &entries, &out3).unwrap();
+            assert_eq!(written.len(), 3);
+            assert!(out3.join("loose.md").exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unique_path_numbering() {
+        let dir = tempdir("unique");
+        assert_eq!(unique_path(&dir, "a", ".zip"), dir.join("a.zip"));
+        std::fs::write(dir.join("a.zip"), b"x").unwrap();
+        assert_eq!(unique_path(&dir, "a", ".zip"), dir.join("a (2).zip"));
+        std::fs::create_dir(dir.join("a")).unwrap();
+        assert_eq!(unique_path(&dir, "a", ""), dir.join("a (2)"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

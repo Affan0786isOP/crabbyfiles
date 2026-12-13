@@ -7,6 +7,41 @@ version (currently 0.1.0, pre-release).
 ## [Unreleased]
 
 ### Added
+- Full Properties dialog (Alt+Enter / context menu) with General,
+  Permissions, Hashes, and Details tabs, replacing the old text
+  overlay. General: icon, editable name (rename on Apply), type,
+  location, size / size-on-disk with background folder totals and
+  file/folder counts, created/modified/accessed dates, link target,
+  Hidden / Read-only checkboxes (dotfile rename + owner-write bit on
+  Unix, file attributes on Windows). Permissions: owner/group names
+  parsed from /etc/passwd and /etc/group, rwx checkboxes for
+  owner/group/others plus setuid/setgid/sticky, octal + symbolic
+  mode, effective-access summary via access(2); Windows gets
+  Hidden/Read-only/System/Archive attribute checkboxes applied with
+  SetFileAttributesW (NTFS ACL editing not built yet). Hashes:
+  SHA-256 and MD5 (new streaming MD5 in the app) computed on a
+  background thread with progress, cancel, copy buttons, and a
+  verify-against-known-digest field. Details: MIME guess, embedded
+  metadata from the core EXIF/ID3/FLAC/PDF parsers, and library
+  tags/rating/label/comment. Pending edits apply together via
+  Apply/Enter, Esc discards, Ctrl+1-4 switches tabs, F5 refreshes;
+  multi-select shows aggregate size/counts with single-item tabs
+  explained. The dialog is in the accessibility tree.
+- Archive browsing in the app: double-click ZIP / TAR(.gz/.xz/.bz2/.zst)
+  / 7z / single-file gzip/xz/bzip2/zstd to browse it as a virtual
+  folder (implicit folders synthesized with aggregated size/count,
+  unsafe `..`/drive-letter names hidden, multi-select, nested archives
+  open in place, files open via a temp extract, Backspace up / Esc
+  close / F5 re-read). Right-click inside: Extract Selected Here
+  (Ctrl+E), Extract Selected to `<name>/`, Extract All Here
+  (Ctrl+Shift+E), Extract All to `<name>/`. In a normal folder,
+  right-click an archive for Open Archive / Extract Here / Extract to
+  `<name>/`, and any selection for Compress to ZIP / Compress to
+  TAR.GZ (command-palette entries too; unique-ified output names,
+  recursive folder collection). Archive rows are in the accessibility
+  tree. Limits: whole archive in memory (512 MiB cap), synchronous
+  compress/extract, extraction overwrites same-named files, symlink/
+  device entries never created, no encrypted archives or RAR.
 - Drag-and-drop out to other apps and full selection support in the
   platform layer: X11 XDND drag source (modal pointer grab,
   XdndEnter/Position/Status/Drop/Finished, `text/uri-list` selection
