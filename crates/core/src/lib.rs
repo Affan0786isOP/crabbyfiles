@@ -10,22 +10,35 @@
 //! - [`sha256`]: self-contained SHA-256 implementation
 //! - [`duplicates`]: duplicate finder (size grouping, then hashing)
 //! - [`search`]: in-memory instant name index with query operators
+//! - [`archive`]: ZIP read/write, own CRC-32 + inflate/deflate, zip-slip safe extract
+//! - [`nearby`]: nearby-sharing protocol (identity, mDNS, PIN, TCP transfer)
 //! - [`loader`]: background directory loading over a channel
 
+pub mod archive;
 pub mod duplicates;
 pub mod entry;
 pub mod loader;
+pub mod nearby;
 pub mod ops;
 pub mod rename;
 pub mod search;
 pub mod sha256;
 
+pub use archive::{
+    crc32, deflate, extract_zip, inflate, list_zip, read_zip_entry, write_zip_file, ArchiveError,
+    ZipEntry, ZipWriter,
+};
 pub use duplicates::{find_duplicates, DuplicateGroup};
 pub use entry::{
     folder_size, format_size, home_dir, list_directory, places, sort_entries, Entry, Kind, Listing,
     Place, SortKey,
 };
 pub use loader::{spawn_loader, LoadRequest, LoadResult, Loader};
+pub use nearby::{
+    decode_header, decode_packet, derive_pin, encode_announcement, encode_discovery_query,
+    encode_header, generate_pin, receive_once, send_files, verify_pin, DeviceIdentity, DnsPacket,
+    FileMeta, NearbyError, TransferHeader, SERVICE_TYPE,
+};
 pub use ops::{
     copy_path, delete_path, move_path, ConflictPolicy, OpError, OpProgress, OpResult, UndoStack,
 };

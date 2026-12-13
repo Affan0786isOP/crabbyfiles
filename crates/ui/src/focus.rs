@@ -49,7 +49,10 @@ impl FocusManager {
         if self.order.is_empty() {
             return None;
         }
-        let next = match self.focused.and_then(|f| self.order.iter().position(|&x| x == f)) {
+        let next = match self
+            .focused
+            .and_then(|f| self.order.iter().position(|&x| x == f))
+        {
             None => {
                 if forward {
                     self.order[0]
@@ -59,7 +62,11 @@ impl FocusManager {
             }
             Some(i) => {
                 let n = self.order.len();
-                let j = if forward { (i + 1) % n } else { (i + n - 1) % n };
+                let j = if forward {
+                    (i + 1) % n
+                } else {
+                    (i + n - 1) % n
+                };
                 self.order[j]
             }
         };

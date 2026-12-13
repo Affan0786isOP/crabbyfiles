@@ -19,3 +19,5 @@ Updated: 2026-12-13
 - 2026-12-13: Project founded. Spec, feature catalogue, plan, tracker written.
   Monorepo scaffolded. Phase 1–4 crate work started in parallel.
 - 2026-12-13: All crates built std-only; 84 workspace tests green. App shell window renders sample folder (screenshot verified), 413 KiB binary, ~11 MiB RSS idle in VM — inside budgets.
+
+- 2026-12-13: ZIP archive (own inflate/deflate/CRC32, zip-slip safe, Python zipfile interop verified) + nearby-sharing protocol (mDNS discovery, PIN pairing, TCP transfer with SHA-256 verify, localhost E2E tested). UI: context menus, tabs, dialogs, animation, accessibility tree. Platform: X11 clipboard + XDND drag-and-drop + cursor shapes. 111 workspace tests green.

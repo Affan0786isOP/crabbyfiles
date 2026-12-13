@@ -14,7 +14,13 @@ pub struct VirtualList {
 
 impl VirtualList {
     pub fn new(item_count: usize, row_height: f32, viewport_height: f32) -> Self {
-        Self { item_count, row_height, viewport_height, scroll_offset: 0.0, overscan: 2 }
+        Self {
+            item_count,
+            row_height,
+            viewport_height,
+            scroll_offset: 0.0,
+            overscan: 2,
+        }
     }
 
     pub fn total_height(&self) -> f32 {

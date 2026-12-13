@@ -20,7 +20,12 @@ pub struct Edges {
 
 impl Edges {
     pub fn all(v: f32) -> Self {
-        Self { left: v, top: v, right: v, bottom: v }
+        Self {
+            left: v,
+            top: v,
+            right: v,
+            bottom: v,
+        }
     }
     pub fn horizontal(&self) -> f32 {
         self.left + self.right
@@ -63,7 +68,11 @@ impl LayoutNode {
     }
 
     pub fn container(direction: Direction, children: Vec<LayoutNode>) -> Self {
-        Self { direction, children, ..Self::leaf(Size::ZERO) }
+        Self {
+            direction,
+            children,
+            ..Self::leaf(Size::ZERO)
+        }
     }
 
     pub fn with_gap(mut self, gap: f32) -> Self {
@@ -100,7 +109,11 @@ impl LayoutNode {
         let mut cross = 0.0f32;
         for (i, child) in self.children.iter().enumerate() {
             let s = child.measure();
-            let (cm, cc) = if self.is_row() { (s.width, s.height) } else { (s.height, s.width) };
+            let (cm, cc) = if self.is_row() {
+                (s.width, s.height)
+            } else {
+                (s.height, s.width)
+            };
             main += cm;
             if i > 0 {
                 main += self.gap;
@@ -108,11 +121,20 @@ impl LayoutNode {
             cross = cross.max(cc);
         }
         let size = if self.is_row() {
-            Size::new(main + self.padding.horizontal(), cross + self.padding.vertical())
+            Size::new(
+                main + self.padding.horizontal(),
+                cross + self.padding.vertical(),
+            )
         } else {
-            Size::new(cross + self.padding.horizontal(), main + self.padding.vertical())
+            Size::new(
+                cross + self.padding.horizontal(),
+                main + self.padding.vertical(),
+            )
         };
-        Size::new(self.width.unwrap_or(size.width), self.height.unwrap_or(size.height))
+        Size::new(
+            self.width.unwrap_or(size.width),
+            self.height.unwrap_or(size.height),
+        )
     }
 
     /// Assign rects to this node and descendants inside `rect`.
@@ -151,9 +173,19 @@ impl LayoutNode {
                 size.height
             };
             let child_rect = if row {
-                Rect::new(cursor, inner.y(), main, child.height.unwrap_or(inner.height()))
+                Rect::new(
+                    cursor,
+                    inner.y(),
+                    main,
+                    child.height.unwrap_or(inner.height()),
+                )
             } else {
-                Rect::new(inner.x(), cursor, child.width.unwrap_or(inner.width()), main)
+                Rect::new(
+                    inner.x(),
+                    cursor,
+                    child.width.unwrap_or(inner.width()),
+                    main,
+                )
             };
             child.arrange(child_rect);
             cursor += main + self.gap;

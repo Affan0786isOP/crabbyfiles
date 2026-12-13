@@ -58,7 +58,11 @@ impl Button {
     }
 
     pub fn set_enabled(&mut self, enabled: bool) {
-        self.state = if enabled { ButtonState::Normal } else { ButtonState::Disabled };
+        self.state = if enabled {
+            ButtonState::Normal
+        } else {
+            ButtonState::Disabled
+        };
     }
 
     /// Returns true when a press completes (down then up inside) = click.
@@ -73,14 +77,22 @@ impl Button {
     pub fn mouse_up(&mut self, inside: bool) -> bool {
         let clicked = self.state == ButtonState::Pressed && inside;
         if self.state != ButtonState::Disabled {
-            self.state = if inside { ButtonState::Hover } else { ButtonState::Normal };
+            self.state = if inside {
+                ButtonState::Hover
+            } else {
+                ButtonState::Normal
+            };
         }
         clicked
     }
 
     pub fn hover(&mut self, inside: bool) {
         if matches!(self.state, ButtonState::Normal | ButtonState::Hover) {
-            self.state = if inside { ButtonState::Hover } else { ButtonState::Normal };
+            self.state = if inside {
+                ButtonState::Hover
+            } else {
+                ButtonState::Normal
+            };
         }
     }
 }
@@ -119,7 +131,12 @@ impl Label {
     pub fn new(id: WidgetId, text: impl Into<String>) -> Self {
         let text = text.into();
         let w = text.chars().count() as f32 * 8.0;
-        Self { id, text, muted: false, layout: LayoutNode::leaf(Size::new(w, 20.0)) }
+        Self {
+            id,
+            text,
+            muted: false,
+            layout: LayoutNode::leaf(Size::new(w, 20.0)),
+        }
     }
 }
 
@@ -172,7 +189,8 @@ impl TextField {
         self.cursor
     }
     pub fn selection(&self) -> Option<(usize, usize)> {
-        self.anchor.map(|a| (a.min(self.cursor), a.max(self.cursor)))
+        self.anchor
+            .map(|a| (a.min(self.cursor), a.max(self.cursor)))
     }
     pub fn selected_text(&self) -> &str {
         match self.selection() {
@@ -228,7 +246,12 @@ impl TextField {
             self.delete_selection();
             return;
         }
-        let prev = self.boundaries().iter().copied().filter(|&x| x < self.cursor).last();
+        let prev = self
+            .boundaries()
+            .iter()
+            .copied()
+            .filter(|&x| x < self.cursor)
+            .last();
         if let Some(prev) = prev {
             self.snapshot();
             self.text.replace_range(prev..self.cursor, "");
@@ -259,7 +282,13 @@ impl TextField {
         } else if self.anchor.is_none() {
             self.anchor = Some(self.cursor);
         }
-        if let Some(prev) = self.boundaries().iter().copied().filter(|&x| x < self.cursor).last() {
+        if let Some(prev) = self
+            .boundaries()
+            .iter()
+            .copied()
+            .filter(|&x| x < self.cursor)
+            .last()
+        {
             self.cursor = prev;
         }
     }
@@ -366,7 +395,10 @@ pub struct Node {
 
 impl Node {
     pub fn new(widget: Box<dyn Widget>) -> Self {
-        Self { widget, children: Vec::new() }
+        Self {
+            widget,
+            children: Vec::new(),
+        }
     }
     pub fn with_children(mut self, children: Vec<Node>) -> Self {
         self.children = children;

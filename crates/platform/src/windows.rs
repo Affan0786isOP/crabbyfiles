@@ -17,7 +17,11 @@ pub struct WinWindow {
 impl WinWindow {
     pub fn new(config: &WindowConfig) -> Result<Self, PlatformError> {
         // TODO(win32): create the actual HWND here.
-        Ok(Self { width: config.width, height: config.height, title: config.title.clone() })
+        Ok(Self {
+            width: config.width,
+            height: config.height,
+            title: config.title.clone(),
+        })
     }
 }
 

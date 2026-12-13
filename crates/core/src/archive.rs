@@ -1,0 +1,843 @@
+//! ZIP archive support implemented from the ZIP/DEFLATE specifications.
+//! Std only: own CRC-32, own inflate (RFC 1951) and own deflate compressor.
+
+use std::fmt;
+use std::fs;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Debug)]
+pub enum ArchiveError {
+    Io(io::Error),
+    Invalid(&'static str),
+    Unsupported(&'static str),
+    UnsafePath(String),
+    CrcMismatch { expected: u32, actual: u32 },
+}
+impl fmt::Display for ArchiveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "io error: {e}"),
+            Self::Invalid(m) => write!(f, "invalid archive: {m}"),
+            Self::Unsupported(m) => write!(f, "unsupported: {m}"),
+            Self::UnsafePath(p) => write!(f, "unsafe path in archive: {p}"),
+            Self::CrcMismatch { expected, actual } => {
+                write!(f, "crc mismatch: expected {expected:08x}, got {actual:08x}")
+            }
+        }
+    }
+}
+impl std::error::Error for ArchiveError {}
+impl From<io::Error> for ArchiveError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+pub type Result<T> = std::result::Result<T, ArchiveError>;
+
+// ---------- CRC-32 (IEEE 802.3, reflected) ----------
+const fn make_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut k = 0;
+        while k < 8 {
+            c = if c & 1 != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+            k += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+}
+const CRC_TABLE: [u32; 256] = make_table();
+
+pub fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc = CRC_TABLE[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+// ---------- Inflate (RFC 1951) ----------
+struct BitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    bit: u32,
+}
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            pos: 0,
+            bit: 0,
+        }
+    }
+    fn bits(&mut self, n: u32) -> Result<u32> {
+        let mut v = 0u32;
+        for i in 0..n {
+            if self.pos >= self.data.len() {
+                return Err(ArchiveError::Invalid("deflate stream truncated"));
+            }
+            let b = (self.data[self.pos] >> self.bit) & 1;
+            v |= (b as u32) << i;
+            self.bit += 1;
+            if self.bit == 8 {
+                self.bit = 0;
+                self.pos += 1;
+            }
+        }
+        Ok(v)
+    }
+    fn align_byte(&mut self) {
+        if self.bit != 0 {
+            self.bit = 0;
+            self.pos += 1;
+        }
+    }
+}
+
+struct Huffman {
+    counts: [u16; 16],
+    symbols: Vec<u16>,
+}
+impl Huffman {
+    fn new(lengths: &[u8]) -> Result<Self> {
+        let mut counts = [0u16; 16];
+        for &l in lengths {
+            if l > 15 {
+                return Err(ArchiveError::Invalid("huffman code too long"));
+            }
+            counts[l as usize] += 1;
+        }
+        counts[0] = 0;
+        // Validate not over-subscribed (allow single-code special case).
+        let mut left = 1i32;
+        for len in 1..16 {
+            left <<= 1;
+            left -= counts[len] as i32;
+            if left < 0 {
+                return Err(ArchiveError::Invalid("over-subscribed huffman code"));
+            }
+        }
+        let mut offsets = [0u16; 16];
+        for len in 1..15 {
+            offsets[len + 1] = offsets[len] + counts[len];
+        }
+        let total: usize = counts.iter().map(|&c| c as usize).sum();
+        let mut symbols = vec![0u16; total];
+        for (sym, &l) in lengths.iter().enumerate() {
+            if l != 0 {
+                symbols[offsets[l as usize] as usize] = sym as u16;
+                offsets[l as usize] += 1;
+            }
+        }
+        Ok(Self { counts, symbols })
+    }
+    fn decode(&self, br: &mut BitReader) -> Result<u16> {
+        let mut code = 0i32;
+        let mut first = 0i32;
+        let mut index = 0i32;
+        for len in 1..16 {
+            code |= br.bits(1)? as i32;
+            let count = self.counts[len] as i32;
+            if code - first < count {
+                return Ok(self.symbols[(index + (code - first)) as usize]);
+            }
+            index += count;
+            first = (first + count) << 1;
+            code <<= 1;
+        }
+        Err(ArchiveError::Invalid("invalid huffman code"))
+    }
+}
+
+const LENGTH_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+];
+const LENGTH_EXTRA: [u32; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const DIST_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const DIST_EXTRA: [u32; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+];
+
+fn inflate_block(
+    br: &mut BitReader,
+    lit: &Huffman,
+    dist: &Huffman,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    loop {
+        let sym = lit.decode(br)?;
+        match sym {
+            0..=255 => out.push(sym as u8),
+            256 => return Ok(()),
+            257..=285 => {
+                let i = (sym - 257) as usize;
+                if i >= 29 {
+                    return Err(ArchiveError::Invalid("bad length symbol"));
+                }
+                let len = LENGTH_BASE[i] as usize + br.bits(LENGTH_EXTRA[i])? as usize;
+                let dsym = dist.decode(br)? as usize;
+                if dsym >= 30 {
+                    return Err(ArchiveError::Invalid("bad distance symbol"));
+                }
+                let d = DIST_BASE[dsym] as usize + br.bits(DIST_EXTRA[dsym])? as usize;
+                if d > out.len() {
+                    return Err(ArchiveError::Invalid("distance too far back"));
+                }
+                let start = out.len() - d;
+                for k in 0..len {
+                    let b = out[start + k];
+                    out.push(b);
+                }
+            }
+            _ => return Err(ArchiveError::Invalid("bad literal/length symbol")),
+        }
+    }
+}
+
+pub fn inflate(data: &[u8]) -> Result<Vec<u8>> {
+    let mut br = BitReader::new(data);
+    let mut out = Vec::new();
+    loop {
+        let bfinal = br.bits(1)?;
+        let btype = br.bits(2)?;
+        match btype {
+            0 => {
+                br.align_byte();
+                if br.pos + 4 > data.len() {
+                    return Err(ArchiveError::Invalid("stored block truncated"));
+                }
+                let len = u16::from_le_bytes([data[br.pos], data[br.pos + 1]]) as usize;
+                let nlen = u16::from_le_bytes([data[br.pos + 2], data[br.pos + 3]]);
+                if len as u16 != !nlen {
+                    return Err(ArchiveError::Invalid("stored block length check"));
+                }
+                br.pos += 4;
+                if br.pos + len > data.len() {
+                    return Err(ArchiveError::Invalid("stored block truncated"));
+                }
+                out.extend_from_slice(&data[br.pos..br.pos + len]);
+                br.pos += len;
+            }
+            1 => {
+                let mut lit_lengths = [8u8; 288];
+                lit_lengths[144..256].fill(9);
+                lit_lengths[256..280].fill(7);
+                let lit = Huffman::new(&lit_lengths)?;
+                let dist = Huffman::new(&[5u8; 30])?;
+                inflate_block(&mut br, &lit, &dist, &mut out)?;
+            }
+            2 => {
+                let hlit = br.bits(5)? as usize + 257;
+                let hdist = br.bits(5)? as usize + 1;
+                let hclen = br.bits(4)? as usize + 4;
+                const ORDER: [usize; 19] = [
+                    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+                ];
+                let mut code_lengths = [0u8; 19];
+                for &idx in ORDER.iter().take(hclen) {
+                    code_lengths[idx] = br.bits(3)? as u8;
+                }
+                let code_huff = Huffman::new(&code_lengths)?;
+                let total = hlit + hdist;
+                let mut lengths = vec![0u8; total];
+                let mut i = 0;
+                while i < total {
+                    let sym = code_huff.decode(&mut br)?;
+                    match sym {
+                        0..=15 => {
+                            lengths[i] = sym as u8;
+                            i += 1;
+                        }
+                        16 => {
+                            if i == 0 {
+                                return Err(ArchiveError::Invalid("repeat with no previous"));
+                            }
+                            let prev = lengths[i - 1];
+                            let repeat = 3 + br.bits(2)? as usize;
+                            if i + repeat > total {
+                                return Err(ArchiveError::Invalid("code length repeat overflow"));
+                            }
+                            for _ in 0..repeat {
+                                lengths[i] = prev;
+                                i += 1;
+                            }
+                        }
+                        17 => {
+                            let repeat = 3 + br.bits(3)? as usize;
+                            if i + repeat > total {
+                                return Err(ArchiveError::Invalid("code length repeat overflow"));
+                            }
+                            i += repeat;
+                        }
+                        18 => {
+                            let repeat = 11 + br.bits(7)? as usize;
+                            if i + repeat > total {
+                                return Err(ArchiveError::Invalid("code length repeat overflow"));
+                            }
+                            i += repeat;
+                        }
+                        _ => return Err(ArchiveError::Invalid("bad code length symbol")),
+                    }
+                }
+                if lengths[256] == 0 {
+                    return Err(ArchiveError::Invalid("missing end-of-block code"));
+                }
+                let lit = Huffman::new(&lengths[..hlit])?;
+                let dist = Huffman::new(&lengths[hlit..])?;
+                inflate_block(&mut br, &lit, &dist, &mut out)?;
+            }
+            _ => return Err(ArchiveError::Invalid("reserved deflate block type")),
+        }
+        if bfinal == 1 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+// ---------- Deflate compressor (LZ77 + fixed Huffman) ----------
+struct BitWriter {
+    out: Vec<u8>,
+    cur: u32,
+    nbits: u32,
+}
+impl BitWriter {
+    fn new() -> Self {
+        Self {
+            out: Vec::new(),
+            cur: 0,
+            nbits: 0,
+        }
+    }
+    fn bits(&mut self, value: u32, n: u32) {
+        self.cur |= value << self.nbits;
+        self.nbits += n;
+        while self.nbits >= 8 {
+            self.out.push((self.cur & 0xFF) as u8);
+            self.cur >>= 8;
+            self.nbits -= 8;
+        }
+    }
+    /// Huffman codes are written most-significant bit first.
+    fn huff(&mut self, code: u32, n: u32) {
+        let mut rev = 0u32;
+        for i in 0..n {
+            rev |= ((code >> (n - 1 - i)) & 1) << i;
+        }
+        self.bits(rev, n);
+    }
+    fn finish(mut self) -> Vec<u8> {
+        if self.nbits > 0 {
+            self.out.push((self.cur & 0xFF) as u8);
+        }
+        self.out
+    }
+}
+
+fn fixed_lit_code(sym: u16) -> (u32, u32) {
+    match sym {
+        0..=143 => (0x30 + sym as u32, 8),
+        144..=255 => (0x190 + (sym as u32 - 144), 9),
+        256..=279 => (sym as u32 - 256, 7),
+        _ => (0xC0 + (sym as u32 - 280), 8),
+    }
+}
+
+pub fn deflate(data: &[u8]) -> Vec<u8> {
+    let mut bw = BitWriter::new();
+    bw.bits(1, 1); // BFINAL
+    bw.bits(1, 2); // BTYPE = fixed Huffman
+                   // Hash table of last position for 3-byte sequences.
+    const HASH_SIZE: usize = 1 << 15;
+    let mut table = vec![usize::MAX; HASH_SIZE];
+    let hash = |d: &[u8], i: usize| -> usize {
+        let v = (d[i] as usize) << 16 | (d[i + 1] as usize) << 8 | d[i + 2] as usize;
+        (v.wrapping_mul(0x9E37_79B1) >> 17) & (HASH_SIZE - 1)
+    };
+    let mut i = 0usize;
+    while i < data.len() {
+        let mut best_len = 0usize;
+        let mut best_dist = 0usize;
+        if i + 3 <= data.len() {
+            let h = hash(data, i);
+            let cand = table[h];
+            table[h] = i;
+            if cand != usize::MAX && i - cand <= 32768 {
+                let max_len = (data.len() - i).min(258);
+                let mut len = 0;
+                while len < max_len && data[cand + len] == data[i + len] {
+                    len += 1;
+                }
+                if len >= 3 {
+                    best_len = len;
+                    best_dist = i - cand;
+                }
+            }
+        }
+        if best_len >= 3 {
+            // length symbol
+            let mut sym = 285u16;
+            let mut extra_val = 0u32;
+            let mut extra_bits = 0u32;
+            for idx in 0..29 {
+                let base = LENGTH_BASE[idx] as usize;
+                let max = if idx == 28 {
+                    258
+                } else {
+                    LENGTH_BASE[idx + 1] as usize - 1
+                };
+                if best_len >= base && best_len <= max {
+                    sym = 257 + idx as u16;
+                    extra_bits = LENGTH_EXTRA[idx];
+                    extra_val = (best_len - base) as u32;
+                    break;
+                }
+            }
+            let (code, n) = fixed_lit_code(sym);
+            bw.huff(code, n);
+            if extra_bits > 0 {
+                bw.bits(extra_val, extra_bits);
+            }
+            // distance symbol (fixed: 5-bit codes)
+            let mut dsym = 0u32;
+            let mut dextra_val = 0u32;
+            let mut dextra_bits = 0u32;
+            for idx in 0..30 {
+                let base = DIST_BASE[idx] as usize;
+                let max = if idx == 29 {
+                    32768
+                } else {
+                    DIST_BASE[idx + 1] as usize - 1
+                };
+                if best_dist >= base && best_dist <= max {
+                    dsym = idx as u32;
+                    dextra_bits = DIST_EXTRA[idx];
+                    dextra_val = (best_dist - base) as u32;
+                    break;
+                }
+            }
+            bw.huff(dsym, 5);
+            if dextra_bits > 0 {
+                bw.bits(dextra_val, dextra_bits);
+            }
+            // Register positions inside the match sparsely for better ratio.
+            let end = i + best_len;
+            let mut j = i + 1;
+            while j + 3 <= data.len() && j < end {
+                table[hash(data, j)] = j;
+                j += 1;
+            }
+            i = end;
+        } else {
+            let (code, n) = fixed_lit_code(data[i] as u16);
+            bw.huff(code, n);
+            i += 1;
+        }
+    }
+    let (code, n) = fixed_lit_code(256);
+    bw.huff(code, n);
+    bw.finish()
+}
+
+// ---------- ZIP container ----------
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ZipEntry {
+    pub name: String,
+    pub method: u16,
+    pub compressed_size: u64,
+    pub uncompressed_size: u64,
+    pub crc32: u32,
+    pub is_dir: bool,
+    pub local_header_offset: u64,
+    pub external_attrs: u32,
+}
+
+fn u16le(d: &[u8], o: usize) -> Result<u16> {
+    d.get(o..o + 2)
+        .map(|s| u16::from_le_bytes([s[0], s[1]]))
+        .ok_or(ArchiveError::Invalid("truncated"))
+}
+fn u32le(d: &[u8], o: usize) -> Result<u32> {
+    d.get(o..o + 4)
+        .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+        .ok_or(ArchiveError::Invalid("truncated"))
+}
+
+pub fn list_zip(data: &[u8]) -> Result<Vec<ZipEntry>> {
+    if data.len() < 22 {
+        return Err(ArchiveError::Invalid("too small for zip"));
+    }
+    // Find End Of Central Directory (scan last 64KiB + comment).
+    let search_start = data.len().saturating_sub(22 + 65536);
+    let mut eocd = None;
+    for i in (search_start..=data.len() - 22).rev() {
+        if &data[i..i + 4] == b"PK\x05\x06" {
+            let comment_len = u16le(data, i + 20)? as usize;
+            if i + 22 + comment_len == data.len() {
+                eocd = Some(i);
+                break;
+            }
+        }
+    }
+    let eocd = eocd.ok_or(ArchiveError::Invalid("end of central directory not found"))?;
+    let total = u16le(data, eocd + 10)? as usize;
+    let cd_offset = u32le(data, eocd + 16)? as usize;
+    if total == 0xFFFF || cd_offset == 0xFFFF_FFFF {
+        return Err(ArchiveError::Unsupported("zip64"));
+    }
+    let mut entries = Vec::with_capacity(total);
+    let mut pos = cd_offset;
+    for _ in 0..total {
+        if data.get(pos..pos + 4) != Some(b"PK\x01\x02") {
+            return Err(ArchiveError::Invalid("bad central directory signature"));
+        }
+        let method = u16le(data, pos + 10)?;
+        let crc = u32le(data, pos + 16)?;
+        let compressed = u32le(data, pos + 20)? as u64;
+        let uncompressed = u32le(data, pos + 24)? as u64;
+        let name_len = u16le(data, pos + 28)? as usize;
+        let extra_len = u16le(data, pos + 30)? as usize;
+        let comment_len = u16le(data, pos + 32)? as usize;
+        let external_attrs = u32le(data, pos + 38)?;
+        let local_offset = u32le(data, pos + 42)? as u64;
+        if compressed == 0xFFFF_FFFF || uncompressed == 0xFFFF_FFFF || local_offset == 0xFFFF_FFFF {
+            return Err(ArchiveError::Unsupported("zip64"));
+        }
+        let name_bytes = data
+            .get(pos + 46..pos + 46 + name_len)
+            .ok_or(ArchiveError::Invalid("truncated entry name"))?;
+        let name = String::from_utf8_lossy(name_bytes).into_owned();
+        let is_dir = name.ends_with('/');
+        entries.push(ZipEntry {
+            name,
+            method,
+            compressed_size: compressed,
+            uncompressed_size: uncompressed,
+            crc32: crc,
+            is_dir,
+            local_header_offset: local_offset,
+            external_attrs,
+        });
+        pos += 46 + name_len + extra_len + comment_len;
+    }
+    Ok(entries)
+}
+
+pub fn read_zip_entry(data: &[u8], entry: &ZipEntry) -> Result<Vec<u8>> {
+    let pos = entry.local_header_offset as usize;
+    if data.get(pos..pos + 4) != Some(b"PK\x03\x04") {
+        return Err(ArchiveError::Invalid("bad local header signature"));
+    }
+    let name_len = u16le(data, pos + 26)? as usize;
+    let extra_len = u16le(data, pos + 28)? as usize;
+    let start = pos + 30 + name_len + extra_len;
+    let end = start + entry.compressed_size as usize;
+    let payload = data
+        .get(start..end)
+        .ok_or(ArchiveError::Invalid("truncated entry data"))?;
+    let out = match entry.method {
+        0 => payload.to_vec(),
+        8 => inflate(payload)?,
+        _ => return Err(ArchiveError::Unsupported("compression method")),
+    };
+    if out.len() as u64 != entry.uncompressed_size {
+        return Err(ArchiveError::Invalid("uncompressed size mismatch"));
+    }
+    let actual = crc32(&out);
+    if actual != entry.crc32 {
+        return Err(ArchiveError::CrcMismatch {
+            expected: entry.crc32,
+            actual,
+        });
+    }
+    Ok(out)
+}
+
+/// Reject absolute paths, drive letters, `..`, and empty names (zip-slip).
+pub fn safe_join(dest: &Path, entry_name: &str) -> Result<PathBuf> {
+    let normalized = entry_name.replace('\\', "/");
+    if normalized.starts_with('/') || normalized.is_empty() {
+        return Err(ArchiveError::UnsafePath(entry_name.to_string()));
+    }
+    let bytes = normalized.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        return Err(ArchiveError::UnsafePath(entry_name.to_string()));
+    }
+    let mut out = dest.to_path_buf();
+    for comp in Path::new(&normalized).components() {
+        match comp {
+            Component::Normal(part) => out.push(part),
+            Component::CurDir => {}
+            _ => return Err(ArchiveError::UnsafePath(entry_name.to_string())),
+        }
+    }
+    if out == dest && !entry_name.ends_with('/') {
+        return Err(ArchiveError::UnsafePath(entry_name.to_string()));
+    }
+    Ok(out)
+}
+
+pub fn extract_zip(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
+    fs::create_dir_all(dest)?;
+    let mut written = Vec::new();
+    for entry in list_zip(data)? {
+        // Reject symlinks (unix file type in external attributes).
+        let unix_mode = entry.external_attrs >> 16;
+        if unix_mode & 0o170000 == 0o120000 {
+            return Err(ArchiveError::UnsafePath(entry.name.clone()));
+        }
+        let path = safe_join(dest, &entry.name)?;
+        if entry.is_dir {
+            fs::create_dir_all(&path)?;
+        } else {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let bytes = read_zip_entry(data, &entry)?;
+            fs::write(&path, bytes)?;
+            written.push(path);
+        }
+    }
+    Ok(written)
+}
+
+pub struct ZipWriter {
+    entries: Vec<(String, u16, u32, Vec<u8>, u64)>, // name, method, crc, payload, uncompressed size
+}
+impl Default for ZipWriter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl ZipWriter {
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+    pub fn add_dir(&mut self, name: &str) {
+        let mut n = name.replace('\\', "/");
+        if !n.ends_with('/') {
+            n.push('/');
+        }
+        self.entries.push((n, 0, 0, Vec::new(), 0));
+    }
+    pub fn add_file(&mut self, name: &str, data: &[u8], compress: bool) {
+        let crc = crc32(data);
+        let (method, payload) = if compress && data.len() > 16 {
+            let deflated = deflate(data);
+            if deflated.len() < data.len() {
+                (8, deflated)
+            } else {
+                (0, data.to_vec())
+            }
+        } else {
+            (0, data.to_vec())
+        };
+        self.entries.push((
+            name.replace('\\', "/"),
+            method,
+            crc,
+            payload,
+            data.len() as u64,
+        ));
+    }
+    pub fn finish(self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, method, crc, payload, uncompressed) in &self.entries {
+            let offset = out.len() as u32;
+            let name_b = name.as_bytes();
+            // Local file header (DOS date 1980-01-01).
+            out.extend_from_slice(b"PK\x03\x04");
+            out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+            out.extend_from_slice(&0x0800u16.to_le_bytes()); // UTF-8 flag
+            out.extend_from_slice(&method.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // time
+            out.extend_from_slice(&0x21u16.to_le_bytes()); // date 1980-01-01
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(*uncompressed as u32).to_le_bytes());
+            out.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+            out.extend_from_slice(name_b);
+            out.extend_from_slice(payload);
+            // Central directory entry.
+            central.extend_from_slice(b"PK\x01\x02");
+            central.extend_from_slice(&20u16.to_le_bytes()); // version made by
+            central.extend_from_slice(&20u16.to_le_bytes());
+            central.extend_from_slice(&0x0800u16.to_le_bytes());
+            central.extend_from_slice(&method.to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes());
+            central.extend_from_slice(&0x21u16.to_le_bytes());
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(*uncompressed as u32).to_le_bytes());
+            central.extend_from_slice(&(name_b.len() as u16).to_le_bytes());
+            central.extend_from_slice(&0u16.to_le_bytes()); // extra
+            central.extend_from_slice(&0u16.to_le_bytes()); // comment
+            central.extend_from_slice(&0u16.to_le_bytes()); // disk
+            central.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+            let is_dir = name.ends_with('/');
+            let ext_attrs: u32 = if is_dir {
+                0o40775 << 16 | 0x10
+            } else {
+                0o100644 << 16
+            };
+            central.extend_from_slice(&ext_attrs.to_le_bytes());
+            central.extend_from_slice(&offset.to_le_bytes());
+            central.extend_from_slice(name_b);
+        }
+        let cd_offset = out.len() as u32;
+        let count = self.entries.len() as u16;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(b"PK\x05\x06");
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+}
+
+pub fn write_zip_file(path: &Path, files: &[(&str, &[u8])], compress: bool) -> Result<()> {
+    let mut writer = ZipWriter::new();
+    for (name, data) in files {
+        writer.add_file(name, data, compress);
+    }
+    fs::write(path, writer.finish())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tempdir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("unify-archive-test-{}-{}", std::process::id(), tag));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn crc32_known_vector() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(crc32(b""), 0);
+    }
+
+    #[test]
+    fn inflate_zlib_vector() {
+        // Raw DEFLATE stream produced by zlib level 9 for the text below.
+        let hex = "f348cdc9c957c840903a0aa5799969950aa9150539f945a9458a0a1ea34a46950c462500";
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect();
+        let out = inflate(&bytes).unwrap();
+        assert_eq!(out, b"Hello hello hello, unify explorer! ".repeat(20));
+    }
+
+    #[test]
+    fn deflate_roundtrip() {
+        for data in [
+            Vec::new(),
+            b"a".to_vec(),
+            b"abcabcabcabcabcabcabc".to_vec(),
+            (0..5000u32).map(|i| (i % 251) as u8).collect::<Vec<_>>(),
+            vec![7u8; 100_000],
+        ] {
+            let compressed = deflate(&data);
+            assert_eq!(inflate(&compressed).unwrap(), data);
+        }
+        let repetitive = vec![b'x'; 10_000];
+        assert!(
+            deflate(&repetitive).len() < 500,
+            "compressor should actually compress"
+        );
+    }
+
+    #[test]
+    fn zip_write_read_extract() {
+        let mut w = ZipWriter::new();
+        w.add_dir("docs");
+        w.add_file(
+            "docs/readme.txt",
+            b"hello unify ".repeat(50).as_slice(),
+            true,
+        );
+        w.add_file("bin.dat", &[0u8, 1, 2, 3, 255], false);
+        w.add_file("empty.txt", b"", true);
+        let zip = w.finish();
+        let entries = list_zip(&zip).unwrap();
+        assert_eq!(entries.len(), 4);
+        assert!(entries[0].is_dir);
+        assert_eq!(entries[1].method, 8);
+        assert_eq!(
+            read_zip_entry(&zip, &entries[1]).unwrap(),
+            b"hello unify ".repeat(50)
+        );
+        let dir = tempdir("extract");
+        let written = extract_zip(&zip, &dir).unwrap();
+        assert_eq!(written.len(), 3);
+        assert_eq!(
+            fs::read(dir.join("docs/readme.txt")).unwrap(),
+            b"hello unify ".repeat(50)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zip_slip_rejected() {
+        let mut w = ZipWriter::new();
+        w.add_file("../evil.txt", b"pwned", false);
+        let zip = w.finish();
+        let dir = tempdir("slip");
+        assert!(matches!(
+            extract_zip(&zip, &dir),
+            Err(ArchiveError::UnsafePath(_))
+        ));
+        assert!(!dir.parent().unwrap().join("evil.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+        assert!(safe_join(Path::new("/tmp/x"), "/etc/passwd").is_err());
+        assert!(safe_join(Path::new("/tmp/x"), "C:\\evil").is_err());
+        assert!(safe_join(Path::new("/tmp/x"), "a/../../b").is_err());
+        assert!(safe_join(Path::new("/tmp/x"), "a/b.txt").is_ok());
+    }
+
+    #[test]
+    fn corrupt_zip_rejected() {
+        assert!(list_zip(b"not a zip at all........").is_err());
+        let mut w = ZipWriter::new();
+        w.add_file("a.txt", b"some content here", false);
+        let mut zip = w.finish();
+        let entries = list_zip(&zip).unwrap();
+        // Corrupt payload byte -> CRC mismatch.
+        let pos = entries[0].local_header_offset as usize + 30 + 5;
+        zip[pos] ^= 0xFF;
+        assert!(matches!(
+            read_zip_entry(&zip, &entries[0]),
+            Err(ArchiveError::CrcMismatch { .. })
+        ));
+    }
+}

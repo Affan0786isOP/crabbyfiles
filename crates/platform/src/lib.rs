@@ -6,10 +6,13 @@
 use std::fmt;
 use std::time::Duration;
 
-#[cfg(target_os = "linux")]
-pub mod x11;
+pub mod clipboard;
+pub mod dnd;
+
 #[cfg(windows)]
 pub mod windows;
+#[cfg(target_os = "linux")]
+pub mod x11;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Modifiers {
@@ -20,7 +23,12 @@ pub struct Modifiers {
 }
 
 impl Modifiers {
-    pub const NONE: Self = Self { shift: false, ctrl: false, alt: false, meta: false };
+    pub const NONE: Self = Self {
+        shift: false,
+        ctrl: false,
+        alt: false,
+        meta: false,
+    };
     /// Primary shortcut modifier: Ctrl on Windows/Linux.
     pub fn primary(self) -> bool {
         self.ctrl || self.meta
@@ -58,17 +66,90 @@ pub enum Key {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
-    Resize { width: u32, height: u32 },
-    MouseMove { x: i32, y: i32, modifiers: Modifiers },
-    MouseDown { x: i32, y: i32, button: MouseButton, modifiers: Modifiers },
-    MouseUp { x: i32, y: i32, button: MouseButton, modifiers: Modifiers },
+    Resize {
+        width: u32,
+        height: u32,
+    },
+    MouseMove {
+        x: i32,
+        y: i32,
+        modifiers: Modifiers,
+    },
+    MouseDown {
+        x: i32,
+        y: i32,
+        button: MouseButton,
+        modifiers: Modifiers,
+    },
+    MouseUp {
+        x: i32,
+        y: i32,
+        button: MouseButton,
+        modifiers: Modifiers,
+    },
     /// Positive dy = scroll down (content moves up), in lines.
-    Wheel { x: i32, y: i32, delta_x: f32, delta_y: f32, modifiers: Modifiers },
-    Key { key: Key, pressed: bool, modifiers: Modifiers },
+    Wheel {
+        x: i32,
+        y: i32,
+        delta_x: f32,
+        delta_y: f32,
+        modifiers: Modifiers,
+    },
+    Key {
+        key: Key,
+        pressed: bool,
+        modifiers: Modifiers,
+    },
     /// Committed text input (after IME/keymap translation).
     Text(String),
     Focus(bool),
     Close,
+    /// Clipboard text delivered after `request_clipboard_text`.
+    PasteText(String),
+    /// Drag entered/hovering with file payload available.
+    DragOver {
+        x: i32,
+        y: i32,
+    },
+    DragLeave,
+    /// Files dropped on the window.
+    DropFiles {
+        paths: Vec<std::path::PathBuf>,
+        x: i32,
+        y: i32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CursorShape {
+    Default,
+    Pointer,
+    Text,
+    Move,
+    ResizeHorizontal,
+    ResizeVertical,
+    ResizeDiagonal,
+    NotAllowed,
+    Wait,
+    Crosshair,
+}
+
+impl CursorShape {
+    /// X11 font-cursor glyph id (cursorfont.h).
+    pub fn x11_font_cursor(self) -> u32 {
+        match self {
+            CursorShape::Default => 68,           // left_ptr
+            CursorShape::Pointer => 60,           // hand2
+            CursorShape::Text => 152,             // xterm
+            CursorShape::Move => 52,              // fleur
+            CursorShape::ResizeHorizontal => 108, // sb_h_double_arrow
+            CursorShape::ResizeVertical => 116,   // sb_v_double_arrow
+            CursorShape::ResizeDiagonal => 12,    // bottom_right_corner-ish (based_arrow_down alt)
+            CursorShape::NotAllowed => 0,         // X_cursor fallback
+            CursorShape::Wait => 150,             // watch
+            CursorShape::Crosshair => 34,         // crosshair
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -80,7 +161,11 @@ pub struct WindowConfig {
 
 impl Default for WindowConfig {
     fn default() -> Self {
-        Self { title: "Unify Explorer".into(), width: 1180, height: 760 }
+        Self {
+            title: "Unify Explorer".into(),
+            width: 1180,
+            height: 760,
+        }
     }
 }
 
@@ -107,6 +192,11 @@ pub trait Window {
     fn present(&mut self, framebuffer: &[u32], width: u32, height: u32);
     fn set_title(&mut self, title: &str);
     fn size(&self) -> (u32, u32);
+    fn set_cursor(&mut self, _shape: CursorShape) {}
+    /// Own the clipboard with `text` (served until another app takes it).
+    fn set_clipboard_text(&mut self, _text: String) {}
+    /// Ask for clipboard text; delivered as `Event::PasteText`.
+    fn request_clipboard_text(&mut self) {}
 }
 
 pub fn create_window(config: &WindowConfig) -> Result<Box<dyn Window>, PlatformError> {
@@ -131,7 +221,11 @@ mod tests {
 
     #[test]
     fn modifiers_primary() {
-        assert!(Modifiers { ctrl: true, ..Default::default() }.primary());
+        assert!(Modifiers {
+            ctrl: true,
+            ..Default::default()
+        }
+        .primary());
         assert!(!Modifiers::NONE.primary());
     }
 

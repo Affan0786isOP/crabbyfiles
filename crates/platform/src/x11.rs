@@ -3,7 +3,9 @@
 
 #![allow(non_camel_case_types, dead_code)]
 
-use crate::{Event, Key, Modifiers, MouseButton, PlatformError, Window, WindowConfig};
+use crate::clipboard::OwnedClipboard;
+use crate::dnd;
+use crate::{CursorShape, Event, Key, Modifiers, MouseButton, PlatformError, Window, WindowConfig};
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CString};
 use std::ptr;
@@ -25,6 +27,13 @@ const CONFIGURE_NOTIFY: c_int = 22;
 const CLIENT_MESSAGE: c_int = 33;
 const FOCUS_IN: c_int = 9;
 const FOCUS_OUT: c_int = 10;
+const SELECTION_CLEAR: c_int = 29;
+const SELECTION_REQUEST: c_int = 30;
+const SELECTION_NOTIFY: c_int = 31;
+const PROP_MODE_REPLACE: c_int = 0;
+const XA_ATOM: Atom = 4;
+const XA_STRING: Atom = 31;
+const CURRENT_TIME: c_ulong = 0;
 
 const EVENT_MASK: c_long = (1 << 0)   // KeyPress
     | (1 << 1)                        // KeyRelease
@@ -127,6 +136,45 @@ struct XClientMessageEvent {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+struct XSelectionClearEvent {
+    kind: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: *mut Display,
+    window: XID,
+    selection: Atom,
+    time: c_ulong,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XSelectionRequestEvent {
+    kind: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: *mut Display,
+    owner: XID,
+    requestor: XID,
+    selection: Atom,
+    target: Atom,
+    property: Atom,
+    time: c_ulong,
+}
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XSelectionEvent {
+    kind: c_int,
+    serial: c_ulong,
+    send_event: c_int,
+    display: *mut Display,
+    requestor: XID,
+    selection: Atom,
+    target: Atom,
+    property: Atom,
+    time: c_ulong,
+}
+
+#[repr(C)]
 union XEvent {
     kind: c_int,
     key: XKeyEvent,
@@ -134,6 +182,9 @@ union XEvent {
     motion: XMotionEvent,
     configure: XConfigureEvent,
     client: XClientMessageEvent,
+    selection_clear: XSelectionClearEvent,
+    selection_request: XSelectionRequestEvent,
+    selection: XSelectionEvent,
     pad: [c_long; 24],
 }
 
@@ -175,8 +226,15 @@ extern "C" {
     fn XDefaultVisual(dpy: *mut Display, screen: c_int) -> *mut Visual;
     fn XDefaultDepth(dpy: *mut Display, screen: c_int) -> c_int;
     fn XCreateSimpleWindow(
-        dpy: *mut Display, parent: XID, x: c_int, y: c_int, w: c_uint, h: c_uint,
-        border_width: c_uint, border: c_ulong, background: c_ulong,
+        dpy: *mut Display,
+        parent: XID,
+        x: c_int,
+        y: c_int,
+        w: c_uint,
+        h: c_uint,
+        border_width: c_uint,
+        border: c_ulong,
+        background: c_ulong,
     ) -> XID;
     fn XSelectInput(dpy: *mut Display, w: XID, mask: c_long) -> c_int;
     fn XMapWindow(dpy: *mut Display, w: XID) -> c_int;
@@ -186,25 +244,87 @@ extern "C" {
     fn XCreateGC(dpy: *mut Display, drawable: XID, mask: c_ulong, values: *mut c_void) -> GC;
     fn XFreeGC(dpy: *mut Display, gc: GC) -> c_int;
     fn XCreateImage(
-        dpy: *mut Display, visual: *mut Visual, depth: c_uint, format: c_int,
-        offset: c_int, data: *mut c_char, w: c_uint, h: c_uint,
-        bitmap_pad: c_int, bytes_per_line: c_int,
+        dpy: *mut Display,
+        visual: *mut Visual,
+        depth: c_uint,
+        format: c_int,
+        offset: c_int,
+        data: *mut c_char,
+        w: c_uint,
+        h: c_uint,
+        bitmap_pad: c_int,
+        bytes_per_line: c_int,
     ) -> *mut XImage;
     fn XDestroyImage(image: *mut XImage) -> c_int;
     fn XPutImage(
-        dpy: *mut Display, drawable: XID, gc: GC, image: *mut XImage,
-        src_x: c_int, src_y: c_int, dst_x: c_int, dst_y: c_int,
-        w: c_uint, h: c_uint,
+        dpy: *mut Display,
+        drawable: XID,
+        gc: GC,
+        image: *mut XImage,
+        src_x: c_int,
+        src_y: c_int,
+        dst_x: c_int,
+        dst_y: c_int,
+        w: c_uint,
+        h: c_uint,
     ) -> c_int;
     fn XPending(dpy: *mut Display) -> c_int;
     fn XNextEvent(dpy: *mut Display, event: *mut XEvent) -> c_int;
     fn XLookupString(
-        event: *mut XKeyEvent, buffer: *mut c_char, len: c_int,
-        keysym: *mut c_ulong, status: *mut c_void,
+        event: *mut XKeyEvent,
+        buffer: *mut c_char,
+        len: c_int,
+        keysym: *mut c_ulong,
+        status: *mut c_void,
     ) -> c_int;
     fn XFlush(dpy: *mut Display) -> c_int;
     fn XDestroyWindow(dpy: *mut Display, w: XID) -> c_int;
     fn XConnectionNumber(dpy: *mut Display) -> c_int;
+    fn XSetSelectionOwner(dpy: *mut Display, selection: Atom, owner: XID, time: c_ulong) -> c_int;
+    fn XGetSelectionOwner(dpy: *mut Display, selection: Atom) -> XID;
+    fn XConvertSelection(
+        dpy: *mut Display,
+        selection: Atom,
+        target: Atom,
+        property: Atom,
+        requestor: XID,
+        time: c_ulong,
+    ) -> c_int;
+    fn XChangeProperty(
+        dpy: *mut Display,
+        w: XID,
+        property: Atom,
+        ty: Atom,
+        format: c_int,
+        mode: c_int,
+        data: *const u8,
+        nelements: c_int,
+    ) -> c_int;
+    fn XGetWindowProperty(
+        dpy: *mut Display,
+        w: XID,
+        property: Atom,
+        offset: c_long,
+        length: c_long,
+        delete: c_int,
+        req_type: Atom,
+        actual_type: *mut Atom,
+        actual_format: *mut c_int,
+        nitems: *mut c_ulong,
+        bytes_after: *mut c_ulong,
+        prop: *mut *mut u8,
+    ) -> c_int;
+    fn XSendEvent(
+        dpy: *mut Display,
+        w: XID,
+        propagate: c_int,
+        mask: c_long,
+        event: *mut XEvent,
+    ) -> c_int;
+    fn XFree(data: *mut c_void) -> c_int;
+    fn XCreateFontCursor(dpy: *mut Display, shape: c_uint) -> XID;
+    fn XDefineCursor(dpy: *mut Display, w: XID, cursor: XID) -> c_int;
+    fn XFreeCursor(dpy: *mut Display, cursor: XID) -> c_int;
 }
 
 extern "C" {
@@ -245,6 +365,25 @@ pub(crate) fn key_from_keysym(sym: c_ulong) -> Key {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct Atoms {
+    clipboard: Atom,
+    utf8_string: Atom,
+    targets: Atom,
+    text: Atom,
+    unify_clipboard: Atom,
+    xdnd_aware: Atom,
+    xdnd_enter: Atom,
+    xdnd_position: Atom,
+    xdnd_status: Atom,
+    xdnd_leave: Atom,
+    xdnd_drop: Atom,
+    xdnd_finished: Atom,
+    xdnd_selection: Atom,
+    xdnd_action_copy: Atom,
+    uri_list: Atom,
+}
+
 pub struct X11Window {
     display: *mut Display,
     window: XID,
@@ -258,6 +397,11 @@ pub struct X11Window {
     image_h: u32,
     buffer: Vec<u32>,
     queue: VecDeque<Event>,
+    atoms: Atoms,
+    clipboard: OwnedClipboard,
+    xdnd_source: XID,
+    xdnd_accept: bool,
+    cursor: XID,
 }
 
 // The window is used from a single thread (the UI thread).
@@ -275,7 +419,15 @@ impl X11Window {
             let screen = XDefaultScreen(display);
             let root = XRootWindow(display, screen);
             let window = XCreateSimpleWindow(
-                display, root, 0, 0, config.width, config.height, 0, 0, 0xff_1e1e2e,
+                display,
+                root,
+                0,
+                0,
+                config.width,
+                config.height,
+                0,
+                0,
+                0xff_1e1e2e,
             );
             XSelectInput(display, window, EVENT_MASK);
             let mut win = Self {
@@ -291,7 +443,13 @@ impl X11Window {
                 image_h: 0,
                 buffer: Vec::new(),
                 queue: VecDeque::new(),
+                atoms: Atoms::default(),
+                clipboard: OwnedClipboard::new(),
+                xdnd_source: 0,
+                xdnd_accept: false,
+                cursor: 0,
             };
+            win.init_atoms();
             let protocols = CString::new("WM_PROTOCOLS").unwrap();
             let delete = CString::new("WM_DELETE_WINDOW").unwrap();
             win.wm_delete = XInternAtom(display, delete.as_ptr(), 0);
@@ -301,6 +459,168 @@ impl X11Window {
             XMapWindow(display, window);
             XFlush(display);
             Ok(win)
+        }
+    }
+
+    fn atom(&self, name: &str) -> Atom {
+        let c = CString::new(name).unwrap();
+        unsafe { XInternAtom(self.display, c.as_ptr(), 0) }
+    }
+
+    fn init_atoms(&mut self) {
+        self.atoms = Atoms {
+            clipboard: self.atom("CLIPBOARD"),
+            utf8_string: self.atom("UTF8_STRING"),
+            targets: self.atom("TARGETS"),
+            text: self.atom("TEXT"),
+            unify_clipboard: self.atom("UNIFY_CLIPBOARD"),
+            xdnd_aware: self.atom("XdndAware"),
+            xdnd_enter: self.atom("XdndEnter"),
+            xdnd_position: self.atom("XdndPosition"),
+            xdnd_status: self.atom("XdndStatus"),
+            xdnd_leave: self.atom("XdndLeave"),
+            xdnd_drop: self.atom("XdndDrop"),
+            xdnd_finished: self.atom("XdndFinished"),
+            xdnd_selection: self.atom("XdndSelection"),
+            xdnd_action_copy: self.atom("XdndActionCopy"),
+            uri_list: self.atom("text/uri-list"),
+        };
+        // Advertise XDND support (version in property).
+        let version = dnd::XDND_VERSION;
+        unsafe {
+            XChangeProperty(
+                self.display,
+                self.window,
+                self.atoms.xdnd_aware,
+                XA_ATOM,
+                32,
+                PROP_MODE_REPLACE,
+                &version as *const u32 as *const u8,
+                1,
+            );
+        }
+    }
+
+    fn target_name(&self, target: Atom) -> Option<&'static str> {
+        let a = &self.atoms;
+        if target == a.targets {
+            Some("TARGETS")
+        } else if target == a.utf8_string {
+            Some("UTF8_STRING")
+        } else if target == a.text {
+            Some("TEXT")
+        } else if target == XA_STRING {
+            Some("STRING")
+        } else {
+            None
+        }
+    }
+
+    fn serve_selection_request(&mut self, req: XSelectionRequestEvent) {
+        unsafe {
+            let mut property = req.property;
+            if property == 0 {
+                property = req.target;
+            }
+            let mut ok = false;
+            if req.selection == self.atoms.clipboard && self.clipboard.owns() {
+                if req.target == self.atoms.targets {
+                    let offered = [
+                        self.atoms.targets,
+                        self.atoms.utf8_string,
+                        self.atoms.text,
+                        XA_STRING,
+                    ];
+                    XChangeProperty(
+                        self.display,
+                        req.requestor,
+                        property,
+                        XA_ATOM,
+                        32,
+                        PROP_MODE_REPLACE,
+                        offered.as_ptr() as *const u8,
+                        offered.len() as c_int,
+                    );
+                    ok = true;
+                } else if let Some(name) = self.target_name(req.target) {
+                    if let Some(bytes) = self.clipboard.serve(name) {
+                        XChangeProperty(
+                            self.display,
+                            req.requestor,
+                            property,
+                            req.target,
+                            8,
+                            PROP_MODE_REPLACE,
+                            bytes.as_ptr(),
+                            bytes.len() as c_int,
+                        );
+                        ok = true;
+                    }
+                }
+            }
+            let mut notify = XEvent { pad: [0; 24] };
+            notify.selection = XSelectionEvent {
+                kind: SELECTION_NOTIFY,
+                serial: 0,
+                send_event: 1,
+                display: self.display,
+                requestor: req.requestor,
+                selection: req.selection,
+                target: req.target,
+                property: if ok { property } else { 0 },
+                time: req.time,
+            };
+            XSendEvent(self.display, req.requestor, 0, 0, &mut notify);
+            XFlush(self.display);
+        }
+    }
+
+    fn read_property(&self, property: Atom) -> Option<Vec<u8>> {
+        unsafe {
+            let mut actual_type: Atom = 0;
+            let mut actual_format: c_int = 0;
+            let mut nitems: c_ulong = 0;
+            let mut bytes_after: c_ulong = 0;
+            let mut prop: *mut u8 = ptr::null_mut();
+            let rc = XGetWindowProperty(
+                self.display,
+                self.window,
+                property,
+                0,
+                1 << 20,
+                1,
+                0,
+                &mut actual_type,
+                &mut actual_format,
+                &mut nitems,
+                &mut bytes_after,
+                &mut prop,
+            );
+            if rc != 0 || prop.is_null() {
+                return None;
+            }
+            let len = nitems as usize * (actual_format.max(8) as usize / 8);
+            let data = std::slice::from_raw_parts(prop, len).to_vec();
+            XFree(prop as *mut c_void);
+            Some(data)
+        }
+    }
+
+    fn send_client(&self, dest: XID, message_type: Atom, data: [c_long; 5]) {
+        unsafe {
+            let mut ev = XEvent { pad: [0; 24] };
+            ev.client = XClientMessageEvent {
+                kind: CLIENT_MESSAGE,
+                serial: 0,
+                send_event: 1,
+                display: self.display,
+                window: dest,
+                message_type,
+                format: 32,
+                data,
+            };
+            XSendEvent(self.display, dest, 0, 0, &mut ev);
+            XFlush(self.display);
         }
     }
 
@@ -321,7 +641,13 @@ impl X11Window {
                     let pressed = ev.kind == KEY_PRESS;
                     let mut buf = [0 as c_char; 32];
                     let mut keysym: c_ulong = 0;
-                    let n = XLookupString(&mut ev.key, buf.as_mut_ptr(), 32, &mut keysym, ptr::null_mut());
+                    let n = XLookupString(
+                        &mut ev.key,
+                        buf.as_mut_ptr(),
+                        32,
+                        &mut keysym,
+                        ptr::null_mut(),
+                    );
                     let modifiers = modifiers_from_state(ev.key.state);
                     self.queue.push_back(Event::Key {
                         key: key_from_keysym(keysym),
@@ -350,7 +676,11 @@ impl X11Window {
                                     _ => (1.0, 0.0),
                                 };
                                 self.queue.push_back(Event::Wheel {
-                                    x: b.x, y: b.y, delta_x: dx, delta_y: dy, modifiers,
+                                    x: b.x,
+                                    y: b.y,
+                                    delta_x: dx,
+                                    delta_y: dy,
+                                    modifiers,
                                 });
                             }
                         }
@@ -362,9 +692,19 @@ impl X11Window {
                                 other => MouseButton::Other(other as u8),
                             };
                             let e = if ev.kind == BUTTON_PRESS {
-                                Event::MouseDown { x: b.x, y: b.y, button, modifiers }
+                                Event::MouseDown {
+                                    x: b.x,
+                                    y: b.y,
+                                    button,
+                                    modifiers,
+                                }
                             } else {
-                                Event::MouseUp { x: b.x, y: b.y, button, modifiers }
+                                Event::MouseUp {
+                                    x: b.x,
+                                    y: b.y,
+                                    button,
+                                    modifiers,
+                                }
                             };
                             self.queue.push_back(e);
                         }
@@ -373,7 +713,9 @@ impl X11Window {
                 MOTION_NOTIFY => {
                     let m = ev.motion;
                     self.queue.push_back(Event::MouseMove {
-                        x: m.x, y: m.y, modifiers: modifiers_from_state(m.state),
+                        x: m.x,
+                        y: m.y,
+                        modifiers: modifiers_from_state(m.state),
                     });
                 }
                 CONFIGURE_NOTIFY => {
@@ -382,17 +724,103 @@ impl X11Window {
                     if (w, h) != (self.width, self.height) {
                         self.width = w;
                         self.height = h;
-                        self.queue.push_back(Event::Resize { width: w, height: h });
+                        self.queue.push_back(Event::Resize {
+                            width: w,
+                            height: h,
+                        });
                     }
                 }
                 EXPOSE => {
-                    self.queue.push_back(Event::Resize { width: self.width, height: self.height });
+                    self.queue.push_back(Event::Resize {
+                        width: self.width,
+                        height: self.height,
+                    });
                 }
                 FOCUS_IN => self.queue.push_back(Event::Focus(true)),
                 FOCUS_OUT => self.queue.push_back(Event::Focus(false)),
+                SELECTION_CLEAR => {
+                    if ev.selection_clear.selection == self.atoms.clipboard {
+                        self.clipboard.clear();
+                    }
+                }
+                SELECTION_REQUEST => {
+                    let req = ev.selection_request;
+                    self.serve_selection_request(req);
+                }
+                SELECTION_NOTIFY => {
+                    let sel = ev.selection;
+                    if sel.property != 0 {
+                        if let Some(bytes) = self.read_property(sel.property) {
+                            let text = String::from_utf8_lossy(&bytes).into_owned();
+                            if sel.selection == self.atoms.xdnd_selection {
+                                let paths = dnd::parse_uri_list(&text);
+                                self.queue.push_back(Event::DropFiles { paths, x: 0, y: 0 });
+                                if self.xdnd_source != 0 {
+                                    self.send_client(
+                                        self.xdnd_source,
+                                        self.atoms.xdnd_finished,
+                                        [
+                                            self.window as c_long,
+                                            1,
+                                            self.atoms.xdnd_action_copy as c_long,
+                                            0,
+                                            0,
+                                        ],
+                                    );
+                                    self.xdnd_source = 0;
+                                }
+                            } else if sel.selection == self.atoms.clipboard {
+                                self.queue.push_back(Event::PasteText(text));
+                            }
+                        }
+                    }
+                }
                 CLIENT_MESSAGE => {
-                    if ev.client.data[0] as Atom == self.wm_delete {
+                    let msg = ev.client;
+                    if msg.data[0] as Atom == self.wm_delete
+                        && msg.message_type != self.atoms.xdnd_enter
+                    {
                         self.queue.push_back(Event::Close);
+                    } else if msg.message_type == self.atoms.xdnd_enter {
+                        self.xdnd_source = msg.data[0] as XID;
+                        // Types are in data[2..5] (or a property if >3); accept uri-list.
+                        self.xdnd_accept = msg.data[2..5]
+                            .iter()
+                            .any(|&t| t as Atom == self.atoms.uri_list);
+                    } else if msg.message_type == self.atoms.xdnd_position {
+                        let (x, y) = (
+                            ((msg.data[2] >> 16) & 0xffff) as i32,
+                            (msg.data[2] & 0xffff) as i32,
+                        );
+                        if self.xdnd_source != 0 {
+                            self.send_client(
+                                self.xdnd_source,
+                                self.atoms.xdnd_status,
+                                [
+                                    self.window as c_long,
+                                    if self.xdnd_accept { 1 } else { 0 },
+                                    0,
+                                    0,
+                                    self.atoms.xdnd_action_copy as c_long,
+                                ],
+                            );
+                        }
+                        self.queue.push_back(Event::DragOver { x, y });
+                    } else if msg.message_type == self.atoms.xdnd_leave {
+                        self.xdnd_source = 0;
+                        self.queue.push_back(Event::DragLeave);
+                    } else if msg.message_type == self.atoms.xdnd_drop {
+                        {
+                            XConvertSelection(
+                                self.display,
+                                self.atoms.xdnd_selection,
+                                self.atoms.uri_list,
+                                self.atoms.unify_clipboard,
+                                self.window,
+                                msg.data[2] as c_ulong,
+                            );
+                            XFlush(self.display);
+                        }
                     }
                 }
                 _ => {}
@@ -446,9 +874,21 @@ impl Window for X11Window {
                     return;
                 }
             }
-            self.buffer.copy_from_slice(&framebuffer[..(width * height) as usize]);
+            self.buffer
+                .copy_from_slice(&framebuffer[..(width * height) as usize]);
             (*self.image).data = self.buffer.as_mut_ptr() as *mut c_char;
-            XPutImage(self.display, self.window, self.gc, self.image, 0, 0, 0, 0, width, height);
+            XPutImage(
+                self.display,
+                self.window,
+                self.gc,
+                self.image,
+                0,
+                0,
+                0,
+                0,
+                width,
+                height,
+            );
             XFlush(self.display);
         }
     }
@@ -465,6 +905,50 @@ impl Window for X11Window {
     fn size(&self) -> (u32, u32) {
         (self.width, self.height)
     }
+
+    fn set_cursor(&mut self, shape: CursorShape) {
+        unsafe {
+            let cursor = XCreateFontCursor(self.display, shape.x11_font_cursor());
+            if cursor != 0 {
+                XDefineCursor(self.display, self.window, cursor);
+                if self.cursor != 0 {
+                    XFreeCursor(self.display, self.cursor);
+                }
+                self.cursor = cursor;
+                XFlush(self.display);
+            }
+        }
+    }
+
+    fn set_clipboard_text(&mut self, text: String) {
+        self.clipboard.set(text);
+        unsafe {
+            XSetSelectionOwner(
+                self.display,
+                self.atoms.clipboard,
+                self.window,
+                CURRENT_TIME,
+            );
+            XFlush(self.display);
+            if XGetSelectionOwner(self.display, self.atoms.clipboard) != self.window {
+                self.clipboard.clear();
+            }
+        }
+    }
+
+    fn request_clipboard_text(&mut self) {
+        unsafe {
+            XConvertSelection(
+                self.display,
+                self.atoms.clipboard,
+                self.atoms.utf8_string,
+                self.atoms.unify_clipboard,
+                self.window,
+                CURRENT_TIME,
+            );
+            XFlush(self.display);
+        }
+    }
 }
 
 impl Drop for X11Window {
@@ -473,6 +957,9 @@ impl Drop for X11Window {
             if !self.image.is_null() {
                 (*self.image).data = ptr::null_mut();
                 XDestroyImage(self.image);
+            }
+            if self.cursor != 0 {
+                XFreeCursor(self.display, self.cursor);
             }
             XFreeGC(self.display, self.gc);
             XDestroyWindow(self.display, self.window);
