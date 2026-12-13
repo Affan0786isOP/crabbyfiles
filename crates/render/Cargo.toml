@@ -1,0 +1,9 @@
+[package]
+name = "render"
+version = "0.1.0"
+edition = "2021"
+description = "Software renderer for Unify Explorer: framebuffer and anti-aliased painter. No external dependencies."
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+foundation = { path = "../foundation" }

@@ -1,0 +1,224 @@
+//! Glyph rasterization: quadratic outlines → alpha coverage bitmap.
+//!
+//! Outlines are flattened to polygons (implied on-curve midpoints inserted,
+//! Bézier curves subdivided), then scanline-filled with the nonzero winding
+//! rule and 4×4 supersampling for antialiasing.
+
+use crate::font::{Font, GlyphId, Outline, Point};
+
+/// An 8-bit alpha-coverage bitmap for one glyph.
+///
+/// `left` is the x offset (in pixels) of the bitmap's left edge from the
+/// glyph origin; `top` is the distance (in pixels) from the baseline to the
+/// bitmap's top edge. To draw at pen position `(x, baseline_y)`, blit at
+/// `(x + left, baseline_y - top)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlphaBitmap {
+    pub width: u32,
+    pub height: u32,
+    pub left: i32,
+    pub top: i32,
+    /// Row-major coverage, `width * height` bytes, 0 = transparent.
+    pub data: Vec<u8>,
+}
+
+impl AlphaBitmap {
+    pub fn empty() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            left: 0,
+            top: 0,
+            data: Vec::new(),
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.width == 0 || self.height == 0
+    }
+    /// Coverage at pixel `(x, y)`, 0 when out of bounds.
+    pub fn at(&self, x: u32, y: u32) -> u8 {
+        if x >= self.width || y >= self.height {
+            return 0;
+        }
+        self.data[(y * self.width + x) as usize]
+    }
+}
+
+const SUPERSAMPLE: u32 = 4;
+
+impl Font {
+    /// Rasterize a glyph at `pixel_size` (em size in pixels) into an
+    /// alpha-coverage bitmap. Empty glyphs return an empty bitmap.
+    pub fn rasterize(&self, glyph: GlyphId, pixel_size: f32) -> AlphaBitmap {
+        if pixel_size <= 0.0 {
+            return AlphaBitmap::empty();
+        }
+        let outline = self.outline(glyph);
+        rasterize_outline(&outline, pixel_size / self.units_per_em() as f32)
+    }
+}
+
+/// Rasterize an outline given a font-units→pixels scale.
+pub fn rasterize_outline(outline: &Outline, scale: f32) -> AlphaBitmap {
+    let Some((x_min, y_min, x_max, y_max)) = outline.bounds() else {
+        return AlphaBitmap::empty();
+    };
+    let left = (x_min * scale).floor() as i32;
+    let right = (x_max * scale).ceil() as i32;
+    let top = (y_max * scale).ceil() as i32;
+    let bottom = (y_min * scale).floor() as i32;
+    let width = (right - left).max(0) as u32;
+    let height = (top - bottom).max(0) as u32;
+    if width == 0 || height == 0 {
+        return AlphaBitmap::empty();
+    }
+
+    // Flatten to polygons in bitmap pixel coordinates (y down).
+    let polygons: Vec<Vec<(f32, f32)>> = outline
+        .contours
+        .iter()
+        .map(|c| flatten_contour(&c.points, scale, left as f32, top as f32))
+        .filter(|p| p.len() >= 2)
+        .collect();
+    if polygons.is_empty() {
+        return AlphaBitmap::empty();
+    }
+
+    // Coverage accumulation at supersampled resolution.
+    let ss = SUPERSAMPLE;
+    let mut coverage = vec![0u16; (width * height) as usize];
+    let sub_rows = height * ss;
+    let mut crossings: Vec<(f32, i32)> = Vec::new();
+
+    for sub_y in 0..sub_rows {
+        let y = (sub_y as f32 + 0.5) / ss as f32;
+        crossings.clear();
+        for poly in &polygons {
+            let n = poly.len();
+            for i in 0..n {
+                let (x0, y0) = poly[i];
+                let (x1, y1) = poly[(i + 1) % n];
+                if y0 == y1 {
+                    continue;
+                }
+                // Half-open edge rule avoids double-counting vertices.
+                let (lo, hi, winding) = if y0 < y1 { (y0, y1, 1) } else { (y1, y0, -1) };
+                if y >= lo && y < hi {
+                    let t = (y - y0) / (y1 - y0);
+                    crossings.push((x0 + t * (x1 - x0), winding));
+                }
+            }
+        }
+        if crossings.is_empty() {
+            continue;
+        }
+        crossings.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+        let row = (sub_y / ss) as usize;
+        let mut winding = 0i32;
+        for pair in crossings.windows(2) {
+            winding += pair[0].1;
+            if winding == 0 {
+                continue;
+            }
+            let (xa, xb) = (pair[0].0, pair[1].0);
+            // Subpixels whose centers lie within [xa, xb).
+            let first = (xa * ss as f32 - 0.5).ceil() as i32;
+            let last = (xb * ss as f32 - 0.5).ceil() as i32; // exclusive
+            let mut sx = first.max(0);
+            let end = last.min((width * ss) as i32);
+            while sx < end {
+                coverage[row * width as usize + (sx as u32 / ss) as usize] += 1;
+                sx += 1;
+            }
+        }
+    }
+
+    let max = (ss * ss) as u32;
+    let data = coverage
+        .into_iter()
+        .map(|c| ((c as u32 * 255 + max / 2) / max) as u8)
+        .collect();
+    AlphaBitmap {
+        width,
+        height,
+        left,
+        top,
+        data,
+    }
+}
+
+/// Flatten one contour (with implied on-curve points) into a polygon in
+/// bitmap pixel coordinates: `px = x*scale - left`, `py = top - y*scale`.
+fn flatten_contour(points: &[Point], scale: f32, left: f32, top: f32) -> Vec<(f32, f32)> {
+    if points.is_empty() {
+        return Vec::new();
+    }
+    let conv = |p: Point| (p.x * scale - left, top - p.y * scale);
+
+    // Build the segment list: sequence of (start, Option<control>, end),
+    // inserting implied on-curve midpoints between consecutive off-curve
+    // points, and handling contours that start off-curve.
+    let n = points.len();
+    let first_on = points.iter().position(|p| p.on_curve);
+    let start_point = match first_on {
+        Some(i) => points[i],
+        None => Point {
+            x: (points[n - 1].x + points[0].x) / 2.0,
+            y: (points[n - 1].y + points[0].y) / 2.0,
+            on_curve: true,
+        },
+    };
+    let start_index = first_on.unwrap_or(0);
+
+    let mut polygon = vec![conv(start_point)];
+    let mut current = start_point;
+    let mut i = 0usize;
+    while i < n {
+        let p = points[(start_index + 1 + i) % n];
+        i += 1;
+        if p.on_curve {
+            polygon.push(conv(p));
+            current = p;
+        } else {
+            // Quadratic segment current -> p (control) -> next on-curve,
+            // or implied midpoint if the next point is also off-curve.
+            let next = points[(start_index + 1 + i) % n];
+            let end = if next.on_curve {
+                i += 1;
+                next
+            } else {
+                Point {
+                    x: (p.x + next.x) / 2.0,
+                    y: (p.y + next.y) / 2.0,
+                    on_curve: true,
+                }
+            };
+            subdivide_quadratic(conv(current), conv(p), conv(end), 0, &mut polygon);
+            current = end;
+        }
+    }
+    polygon
+}
+
+fn subdivide_quadratic(
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+    depth: u32,
+    out: &mut Vec<(f32, f32)>,
+) {
+    // Flatness: distance from control point to chord midpoint.
+    let mx = (p0.0 + p2.0) / 2.0;
+    let my = (p0.1 + p2.1) / 2.0;
+    let dx = p1.0 - mx;
+    let dy = p1.1 - my;
+    if depth >= 10 || dx * dx + dy * dy < 0.05 {
+        out.push(p2);
+        return;
+    }
+    let q0 = ((p0.0 + p1.0) / 2.0, (p0.1 + p1.1) / 2.0);
+    let q1 = ((p1.0 + p2.0) / 2.0, (p1.1 + p2.1) / 2.0);
+    let m = ((q0.0 + q1.0) / 2.0, (q0.1 + q1.1) / 2.0);
+    subdivide_quadratic(p0, q0, m, depth + 1, out);
+    subdivide_quadratic(m, q1, p2, depth + 1, out);
+}

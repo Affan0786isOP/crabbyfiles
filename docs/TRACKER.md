@@ -5,11 +5,11 @@ Updated: 2026-12-13
 | Phase | Status | Notes |
 |---|---|---|
 | Spec & blueprint | Done | BLUEPRINT.md, FEATURES.md |
-| GitHub repo | Blocked | App lacks repo-create permission; awaiting manual creation of private `unify-explorer` + app install, then push |
-| 1 Foundation + Platform | In progress | crates being built |
-| 2 Render + Text | In progress | crates being built |
-| 3 UI Engine | In progress | layout/widgets/theme started |
-| 4 Explorer Core | In progress | ops/search/duplicates started |
+| GitHub repo | Done | github.com/roshan1595/unify-explorer (private), access verified |
+| 1 Foundation + Platform | Done (Linux) | X11 window/events/present via libX11 FFI; Windows stub structured |
+| 2 Render + Text | Done (core) | CPU painter AA; TTF parse/raster/measure/segment |
+| 3 UI Engine | In progress | layout/widgets/theme/focus/virtual list + app shell window |
+| 4 Explorer Core | In progress | ops/undo/batch rename/duplicates/search index/loader |
 | 5 Native Integration | Pending | |
 | 6 Search/Preview/Archives/Network/Nearby | Pending | |
 | 7 GPU/A11y/i18n/Plugins | Pending | |
@@ -18,3 +18,4 @@ Updated: 2026-12-13
 ## Log
 - 2026-12-13: Project founded. Spec, feature catalogue, plan, tracker written.
   Monorepo scaffolded. Phase 1–4 crate work started in parallel.
+- 2026-12-13: All crates built std-only; 84 workspace tests green. App shell window renders sample folder (screenshot verified), 413 KiB binary, ~11 MiB RSS idle in VM — inside budgets.

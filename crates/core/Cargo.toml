@@ -1,0 +1,8 @@
+[package]
+name = "unify-core"
+version = "0.1.0"
+edition = "2021"
+description = "File engine for Unify Explorer: enumeration, operations, search. Std only, no external dependencies."
+license = "MIT OR Apache-2.0"
+
+[dependencies]

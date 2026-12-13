@@ -1,0 +1,117 @@
+//! Design tokens: one polished design system, light and dark.
+
+use foundation::Color;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemeKind {
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Theme {
+    pub kind: ThemeKind,
+    pub background: Color,
+    pub surface: Color,
+    pub surface_hover: Color,
+    pub surface_selected: Color,
+    pub border: Color,
+    pub text: Color,
+    pub text_muted: Color,
+    pub accent: Color,
+    pub accent_text: Color,
+    pub danger: Color,
+    pub spacing_xs: f32,
+    pub spacing_sm: f32,
+    pub spacing_md: f32,
+    pub spacing_lg: f32,
+    pub radius_sm: f32,
+    pub radius_md: f32,
+    pub radius_lg: f32,
+    pub row_height: f32,
+    pub font_size: f32,
+}
+
+const fn hex(v: u32) -> Color {
+    Color::from_argb_u32(0xff00_0000 | v)
+}
+
+impl Theme {
+    pub fn light() -> Self {
+        Self {
+            kind: ThemeKind::Light,
+            background: hex(0xf5f6f8),
+            surface: hex(0xffffff),
+            surface_hover: hex(0xeef1f6),
+            surface_selected: hex(0xdbeafe),
+            border: hex(0xd8dee9),
+            text: hex(0x1a2233),
+            text_muted: hex(0x64748b),
+            accent: hex(0x2563eb),
+            accent_text: hex(0xffffff),
+            danger: hex(0xdc2626),
+            ..Self::metrics(ThemeKind::Light)
+        }
+    }
+
+    pub fn dark() -> Self {
+        Self {
+            kind: ThemeKind::Dark,
+            background: hex(0x11141a),
+            surface: hex(0x1a1f28),
+            surface_hover: hex(0x232a36),
+            surface_selected: hex(0x1e3a5f),
+            border: hex(0x2c3442),
+            text: hex(0xe6ebf2),
+            text_muted: hex(0x94a3b8),
+            accent: hex(0x3b82f6),
+            accent_text: hex(0xffffff),
+            danger: hex(0xf87171),
+            ..Self::metrics(ThemeKind::Dark)
+        }
+    }
+
+    fn metrics(kind: ThemeKind) -> Self {
+        Self {
+            kind,
+            background: Color::TRANSPARENT,
+            surface: Color::TRANSPARENT,
+            surface_hover: Color::TRANSPARENT,
+            surface_selected: Color::TRANSPARENT,
+            border: Color::TRANSPARENT,
+            text: Color::TRANSPARENT,
+            text_muted: Color::TRANSPARENT,
+            accent: Color::TRANSPARENT,
+            accent_text: Color::TRANSPARENT,
+            danger: Color::TRANSPARENT,
+            spacing_xs: 4.0,
+            spacing_sm: 8.0,
+            spacing_md: 12.0,
+            spacing_lg: 16.0,
+            radius_sm: 4.0,
+            radius_md: 8.0,
+            radius_lg: 12.0,
+            row_height: 36.0,
+            font_size: 14.0,
+        }
+    }
+
+    pub fn is_dark(&self) -> bool {
+        self.kind == ThemeKind::Dark
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn light_dark_differ_and_metrics_shared() {
+        let (l, d) = (Theme::light(), Theme::dark());
+        assert_ne!(l.background, d.background);
+        assert_ne!(l.text, d.text);
+        assert_eq!(l.row_height, d.row_height);
+        assert!(l.accent.is_opaque() && d.accent.is_opaque());
+        assert!(!l.is_dark() && d.is_dark());
+    }
+}
