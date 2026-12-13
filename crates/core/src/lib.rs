@@ -10,13 +10,16 @@
 //! - [`sha256`]: self-contained SHA-256 implementation
 //! - [`duplicates`]: duplicate finder (size grouping, then hashing)
 //! - [`search`]: in-memory instant name index with query operators
-//! - [`archive`]: ZIP read/write, own CRC-32 + inflate/deflate, zip-slip safe extract
+//! - [`archive`]: ZIP read/write, own CRC-32 + inflate/deflate, zip-slip safe
+//!   extract, plus magic-based dispatch across ZIP/TAR/gzip/7z
+//! - [`tar`]: TAR (ustar/pax/GNU, sparse) read/write + gzip
+//! - [`sevenzip`]: 7z reader (stored/LZMA2-stored/deflate/delta coders)
 //! - [`nearby`]: nearby-sharing protocol (identity, mDNS, PIN, TCP transfer)
 //! - [`loader`]: background directory loading over a channel
 //! - [`preview`]: EXIF/ID3/FLAC/PDF metadata, text + hex preview
 //! - [`watch`]: inotify filesystem watcher (Linux)
 //! - [`trash`]: freedesktop trash spec (files/ + info/.trashinfo)
-//! - [`net`]: HTTP/1.1 + WebDAV + FTP clients
+//! - [`net`]: HTTP/1.1 + HTTPS (own TLS 1.3) + WebDAV + FTP clients
 //! - [`library`]: tags/ratings/comments, collections, session, recents/
 //!   favorites, folder compare/sync, auto-organize rules
 //! - [`smb`]: SMB2 client basics + NTLMSSP/NTLMv2 (no signing/encryption)
@@ -32,14 +35,17 @@ pub mod ops;
 pub mod preview;
 pub mod rename;
 pub mod search;
+pub mod sevenzip;
 pub mod sha256;
 pub mod smb;
+pub mod tar;
 pub mod trash;
 pub mod watch;
 
 pub use archive::{
-    crc32, deflate, extract_zip, inflate, list_zip, read_zip_entry, write_zip_file, ArchiveError,
-    ZipEntry, ZipWriter,
+    crc32, deflate, detect_format, extract_archive, extract_zip, inflate, inflate_consumed,
+    list_archive, list_zip, read_archive_entry, read_zip_entry, safe_join, write_zip_file,
+    ArchiveEntry, ArchiveError, ArchiveFormat, ZipEntry, ZipWriter,
 };
 pub use duplicates::{find_duplicates, DuplicateGroup};
 pub use entry::{
@@ -57,7 +63,13 @@ pub use ops::{
 };
 pub use rename::{batch_rename, plan_batch_rename, RenamePlan, RenameSpec};
 pub use search::{parse_query, Query, SearchIndex};
+pub use sevenzip::{extract_7z, is_7z, list_7z, read_7z_entry, SevenZipEntry};
 pub use sha256::{sha256_hex, Sha256};
+pub use tar::{
+    extract_tar, extract_tar_gz, gunzip, gzip, gzip_filename, gzip_mtime, is_gzip, list_tar,
+    list_tar_gz, looks_like_tar, read_tar_entry, write_tar_file, write_tar_gz_file, TarEntry,
+    TarKind, TarWriter,
+};
 
 pub use preview::{
     detect_encoding, metadata_for, metadata_from_bytes, parse_exif, parse_flac, parse_id3v2,

@@ -211,6 +211,13 @@ fn inflate_block(
 }
 
 pub fn inflate(data: &[u8]) -> Result<Vec<u8>> {
+    Ok(inflate_consumed(data)?.0)
+}
+
+/// Like [`inflate`], also returning how many input bytes the DEFLATE
+/// stream occupied (rounded up to a byte boundary). Needed by containers
+/// with a trailer after the stream, e.g. gzip members.
+pub fn inflate_consumed(data: &[u8]) -> Result<(Vec<u8>, usize)> {
     let mut br = BitReader::new(data);
     let mut out = Vec::new();
     loop {
@@ -308,7 +315,8 @@ pub fn inflate(data: &[u8]) -> Result<Vec<u8>> {
             break;
         }
     }
-    Ok(out)
+    let consumed = br.pos + usize::from(br.bit != 0);
+    Ok((out, consumed))
 }
 
 // ---------- Deflate compressor (LZ77 + fixed Huffman) ----------
@@ -728,6 +736,173 @@ pub fn write_zip_file(path: &Path, files: &[(&str, &[u8])], compress: bool) -> R
     Ok(())
 }
 
+// ---------- format dispatch (ZIP / TAR / gzip / 7z) ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchiveFormat {
+    Zip,
+    Tar,
+    /// Gzip stream; may wrap a tar archive or a single file.
+    Gzip,
+    SevenZip,
+}
+
+/// Detect the archive format from magic bytes (tar via ustar magic or a
+/// valid first-header checksum). Returns `None` for unrecognized data.
+pub fn detect_format(data: &[u8]) -> Option<ArchiveFormat> {
+    if data.starts_with(b"PK\x03\x04")
+        || data.starts_with(b"PK\x05\x06")
+        || data.starts_with(b"PK\x07\x08")
+    {
+        Some(ArchiveFormat::Zip)
+    } else if crate::sevenzip::is_7z(data) {
+        Some(ArchiveFormat::SevenZip)
+    } else if crate::tar::is_gzip(data) {
+        Some(ArchiveFormat::Gzip)
+    } else if crate::tar::looks_like_tar(data) {
+        Some(ArchiveFormat::Tar)
+    } else {
+        None
+    }
+}
+
+/// Format-neutral listing entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArchiveEntry {
+    pub name: String,
+    pub size: u64,
+    pub is_dir: bool,
+    pub modified_unix: Option<i64>,
+    pub mode: Option<u32>,
+}
+
+fn tar_entries(data: &[u8]) -> Result<Vec<ArchiveEntry>> {
+    Ok(crate::tar::list_tar(data)?
+        .into_iter()
+        .map(|e| ArchiveEntry {
+            is_dir: e.is_dir(),
+            name: e.name,
+            size: e.size,
+            modified_unix: Some(e.mtime),
+            mode: Some(e.mode),
+        })
+        .collect())
+}
+
+/// List any supported archive. A gzip stream wrapping a tar lists the
+/// tar's entries; a plain gzip lists its single stored file.
+pub fn list_archive(data: &[u8]) -> Result<Vec<ArchiveEntry>> {
+    match detect_format(data) {
+        Some(ArchiveFormat::Zip) => Ok(list_zip(data)?
+            .into_iter()
+            .map(|e| ArchiveEntry {
+                name: e.name,
+                size: e.uncompressed_size,
+                is_dir: e.is_dir,
+                modified_unix: None,
+                mode: Some(e.external_attrs >> 16),
+            })
+            .collect()),
+        Some(ArchiveFormat::Tar) => tar_entries(data),
+        Some(ArchiveFormat::Gzip) => {
+            let inner = crate::tar::gunzip(data)?;
+            if crate::tar::looks_like_tar(&inner) {
+                tar_entries(&inner)
+            } else {
+                Ok(vec![ArchiveEntry {
+                    name: crate::tar::gzip_filename(data).unwrap_or_else(|| "data".to_string()),
+                    size: inner.len() as u64,
+                    is_dir: false,
+                    modified_unix: crate::tar::gzip_mtime(data)
+                        .filter(|&m| m != 0)
+                        .map(|m| m as i64),
+                    mode: None,
+                }])
+            }
+        }
+        Some(ArchiveFormat::SevenZip) => Ok(crate::sevenzip::list_7z(data)?
+            .into_iter()
+            .map(|e| ArchiveEntry {
+                name: e.name,
+                size: e.size,
+                is_dir: e.is_dir,
+                modified_unix: e.mtime_unix,
+                mode: e.attrib.map(|a| a >> 16),
+            })
+            .collect()),
+        None => Err(ArchiveError::Unsupported("archive format")),
+    }
+}
+
+/// Read the entry at `index` (as returned by [`list_archive`]) from any
+/// supported archive.
+pub fn read_archive_entry(data: &[u8], index: usize) -> Result<Vec<u8>> {
+    match detect_format(data) {
+        Some(ArchiveFormat::Zip) => {
+            let entries = list_zip(data)?;
+            let entry = entries
+                .get(index)
+                .ok_or(ArchiveError::Invalid("archive entry index"))?;
+            read_zip_entry(data, entry)
+        }
+        Some(ArchiveFormat::Tar) => {
+            let entries = crate::tar::list_tar(data)?;
+            let entry = entries
+                .get(index)
+                .ok_or(ArchiveError::Invalid("archive entry index"))?;
+            crate::tar::read_tar_entry(data, entry)
+        }
+        Some(ArchiveFormat::Gzip) => {
+            let inner = crate::tar::gunzip(data)?;
+            if crate::tar::looks_like_tar(&inner) {
+                let entries = crate::tar::list_tar(&inner)?;
+                let entry = entries
+                    .get(index)
+                    .ok_or(ArchiveError::Invalid("archive entry index"))?;
+                crate::tar::read_tar_entry(&inner, entry)
+            } else if index == 0 {
+                Ok(inner)
+            } else {
+                Err(ArchiveError::Invalid("archive entry index"))
+            }
+        }
+        Some(ArchiveFormat::SevenZip) => {
+            let entries = crate::sevenzip::list_7z(data)?;
+            let entry = entries
+                .get(index)
+                .ok_or(ArchiveError::Invalid("archive entry index"))?;
+            crate::sevenzip::read_7z_entry(data, entry)
+        }
+        None => Err(ArchiveError::Unsupported("archive format")),
+    }
+}
+
+/// Extract any supported archive under `dest` (zip-slip safe in all
+/// formats). Returns the paths of files written.
+pub fn extract_archive(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
+    match detect_format(data) {
+        Some(ArchiveFormat::Zip) => extract_zip(data, dest),
+        Some(ArchiveFormat::Tar) => crate::tar::extract_tar(data, dest),
+        Some(ArchiveFormat::Gzip) => {
+            let inner = crate::tar::gunzip(data)?;
+            if crate::tar::looks_like_tar(&inner) {
+                crate::tar::extract_tar(&inner, dest)
+            } else {
+                fs::create_dir_all(dest)?;
+                let name = crate::tar::gzip_filename(data).unwrap_or_else(|| "data".to_string());
+                let path = safe_join(dest, &name)?;
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&path, &inner)?;
+                Ok(vec![path])
+            }
+        }
+        Some(ArchiveFormat::SevenZip) => crate::sevenzip::extract_7z(data, dest),
+        None => Err(ArchiveError::Unsupported("archive format")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -823,6 +998,42 @@ mod tests {
         assert!(safe_join(Path::new("/tmp/x"), "C:\\evil").is_err());
         assert!(safe_join(Path::new("/tmp/x"), "a/../../b").is_err());
         assert!(safe_join(Path::new("/tmp/x"), "a/b.txt").is_ok());
+    }
+
+    #[test]
+    fn dispatch_by_magic() {
+        // ZIP
+        let mut w = ZipWriter::new();
+        w.add_file("a.txt", b"zip content", true);
+        let zip = w.finish();
+        assert_eq!(detect_format(&zip), Some(ArchiveFormat::Zip));
+        assert_eq!(list_archive(&zip).unwrap()[0].name, "a.txt");
+        assert_eq!(read_archive_entry(&zip, 0).unwrap(), b"zip content");
+
+        // TAR and TAR.GZ via the tar writer
+        let mut tw = crate::tar::TarWriter::new();
+        tw.add_file("b.txt", b"tar content", 0o644, 0);
+        let tar = tw.finish();
+        assert_eq!(detect_format(&tar), Some(ArchiveFormat::Tar));
+        assert_eq!(read_archive_entry(&tar, 0).unwrap(), b"tar content");
+        let tgz = crate::tar::gzip(&tar, 0, None);
+        assert_eq!(detect_format(&tgz), Some(ArchiveFormat::Gzip));
+        assert_eq!(list_archive(&tgz).unwrap()[0].name, "b.txt");
+        assert_eq!(read_archive_entry(&tgz, 0).unwrap(), b"tar content");
+
+        // Plain gzip single file
+        let gz = crate::tar::gzip(b"solo", 0, Some("solo.txt"));
+        let entries = list_archive(&gz).unwrap();
+        assert_eq!(entries[0].name, "solo.txt");
+        assert_eq!(read_archive_entry(&gz, 0).unwrap(), b"solo");
+        let dir = tempdir("dispatch-gz");
+        let written = extract_archive(&gz, &dir).unwrap();
+        assert_eq!(fs::read(&written[0]).unwrap(), b"solo");
+        let _ = fs::remove_dir_all(&dir);
+
+        assert_eq!(detect_format(b"random bytes, not an archive"), None);
+        assert!(list_archive(b"random bytes, not an archive").is_err());
+        assert!(read_archive_entry(&zip, 99).is_err());
     }
 
     #[test]

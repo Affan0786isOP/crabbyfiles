@@ -2,10 +2,13 @@
 //! chunked transfer decoding, Basic auth), a WebDAV client built on it
 //! (PROPFIND/GET/PUT/DELETE/MKCOL), and an FTP client (passive mode).
 //!
-//! Everything is plain `TcpStream` + hand-rolled parsing. HTTPS is out of
-//! scope until our TLS stack lands; `https://` URLs return
-//! [`NetError::Unsupported`] rather than silently downgrading.
+//! `https://` URLs run over our own TLS 1.3 client
+//! ([`foundation::tls_client`]: ChaCha20-Poly1305 + X25519, chain
+//! validation against the system root bundle) rather than downgrading;
+//! a server that cannot do TLS 1.3 with that suite fails with
+//! [`NetError::Tls`].
 
+use foundation::tls_client::{RootStore, TlsConnectConfig, TlsStream};
 use std::fmt;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -16,8 +19,16 @@ pub enum NetError {
     Io(io::Error),
     Invalid(String),
     Unsupported(&'static str),
-    Http { status: u16, reason: String },
-    Ftp { code: u16, message: String },
+    /// TLS handshake / certificate validation failure.
+    Tls(String),
+    Http {
+        status: u16,
+        reason: String,
+    },
+    Ftp {
+        code: u16,
+        message: String,
+    },
 }
 
 impl fmt::Display for NetError {
@@ -26,6 +37,7 @@ impl fmt::Display for NetError {
             NetError::Io(e) => write!(f, "network io error: {e}"),
             NetError::Invalid(m) => write!(f, "invalid: {m}"),
             NetError::Unsupported(m) => write!(f, "unsupported: {m}"),
+            NetError::Tls(m) => write!(f, "tls: {m}"),
             NetError::Http { status, reason } => write!(f, "http {status} {reason}"),
             NetError::Ftp { code, message } => write!(f, "ftp {code} {message}"),
         }
@@ -281,6 +293,9 @@ pub struct HttpClient {
     pub timeout: Duration,
     pub user_agent: String,
     pub max_redirects: usize,
+    /// Trust roots for `https://`; `None` loads the system bundle
+    /// (cached per process). Set this to pin a private CA.
+    pub tls_roots: Option<RootStore>,
 }
 
 impl Default for HttpClient {
@@ -289,9 +304,15 @@ impl Default for HttpClient {
             timeout: Duration::from_secs(30),
             user_agent: "UnifyExplorer/0.1".to_string(),
             max_redirects: 10,
+            tls_roots: None,
         }
     }
 }
+
+/// Plain TCP and TLS streams behind one interface for request handling.
+trait ReadWrite: Read + Write {}
+impl ReadWrite for TcpStream {}
+impl ReadWrite for TlsStream {}
 
 /// Build a raw HTTP request. Pure, so request shape is unit-testable.
 pub fn build_http_request(
@@ -401,13 +422,23 @@ impl HttpClient {
         headers: &[(String, String)],
         body: Option<&[u8]>,
     ) -> Result<HttpResponse> {
-        if url.scheme == "https" {
-            return Err(NetError::Unsupported("https until our TLS stack lands"));
+        if url.scheme != "http" && url.scheme != "https" {
+            return Err(NetError::Unsupported("only http:// and https:// urls"));
         }
-        if url.scheme != "http" {
-            return Err(NetError::Unsupported("only http:// urls"));
-        }
-        let mut stream = connect(&url.host, url.port, self.timeout)?;
+        let tcp = connect(&url.host, url.port, self.timeout)?;
+        let mut stream: Box<dyn ReadWrite> = if url.scheme == "https" {
+            let roots = match &self.tls_roots {
+                Some(roots) => roots.clone(),
+                None => RootStore::system_cached().map_err(|e| NetError::Tls(e.to_string()))?,
+            };
+            let mut config = TlsConnectConfig::new(roots);
+            config.timeout = Some(self.timeout);
+            let tls = TlsStream::connect_over(tcp, &url.host, &config)
+                .map_err(|e| NetError::Tls(e.to_string()))?;
+            Box::new(tls)
+        } else {
+            Box::new(tcp)
+        };
         stream.write_all(&build_http_request(
             method,
             url,
@@ -1157,11 +1188,120 @@ mod tests {
     }
 
     #[test]
-    fn https_is_unsupported_not_downgraded() {
-        let err = HttpClient::default()
-            .get("https://example.com/")
-            .unwrap_err();
-        assert!(matches!(err, NetError::Unsupported(_)));
+    fn https_to_plain_http_server_fails_tls_not_downgraded() {
+        // A plaintext HTTP server must not satisfy an https:// URL.
+        let (base, _captured) =
+            mock_http(|_| b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec());
+        let https = base.replacen("http://", "https://", 1);
+        let mut client = HttpClient::default();
+        client.timeout = Duration::from_secs(5);
+        let err = client.get(&format!("{https}/")).unwrap_err();
+        assert!(matches!(err, NetError::Tls(_)), "{err}");
+    }
+
+    #[test]
+    fn https_get_against_openssl_server() {
+        // Full stack: our TLS 1.3 client + HTTP over it, against
+        // `openssl s_server` with a throwaway self-signed CA leaf
+        // pinned via tls_roots. Skips when openssl is absent.
+        if std::process::Command::new("openssl")
+            .arg("version")
+            .stdout(std::process::Stdio::null())
+            .status()
+            .is_err()
+        {
+            eprintln!("openssl not available; skipping");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("unify-https-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("ext.cnf"),
+            "[leaf]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,digitalSignature,keyCertSign\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n",
+        )
+        .unwrap();
+        let status = std::process::Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-keyout",
+                "leaf.key",
+                "-out",
+                "leaf.crt",
+                "-days",
+                "365",
+                "-nodes",
+                "-subj",
+                "/CN=localhost",
+                "-extensions",
+                "leaf",
+                "-config",
+                "ext.cnf",
+            ])
+            .current_dir(&dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut server = std::process::Command::new("openssl")
+            .args([
+                "s_server",
+                "-accept",
+                &port.to_string(),
+                "-cert",
+                "leaf.crt",
+                "-key",
+                "leaf.key",
+                "-tls1_3",
+                "-ciphersuites",
+                "TLS_CHACHA20_POLY1305_SHA256",
+                "-alpn",
+                "http/1.1",
+                "-www",
+                "-naccept",
+                "1",
+            ])
+            .current_dir(&dir)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let (roots, skipped) =
+            RootStore::from_pem_bundle(&std::fs::read(dir.join("leaf.crt")).unwrap());
+        assert_eq!(skipped, 0);
+        let mut client = HttpClient::default();
+        client.timeout = Duration::from_secs(10);
+        client.tls_roots = Some(roots);
+
+        let mut response = None;
+        for _ in 0..50 {
+            match client.get(&format!("https://localhost:{port}/")) {
+                Ok(r) => {
+                    response = Some(r);
+                    break;
+                }
+                Err(NetError::Io(e)) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(e) => panic!("https get failed: {e}"),
+            }
+        }
+        let response = response.expect("server never accepted");
+        assert_eq!(response.status, 200);
+        let _ = server.wait();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     const MULTISTATUS: &str = r#"<?xml version="1.0"?>

@@ -9,6 +9,7 @@ pub mod crypto;
 pub mod geometry;
 pub mod i18n;
 pub mod tls;
+pub mod tls_client;
 pub mod verify;
 
 pub use color::Color;

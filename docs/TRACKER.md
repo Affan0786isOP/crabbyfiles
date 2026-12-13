@@ -37,3 +37,5 @@ Updated: 2026-12-13
 - 2026-12-13 (offline): SMB2 client + NTLMv2 (MS-NLMP vector, mock E2E), D-Bus codec (real dbus-daemon verified) + AT-SPI mapping, Wayland event/opcode fixes, JPEG baseline+progressive decoder. Local only.
 
 - 2026-12-13 (offline): GIF + lossless WebP decoders; app a11y tree + Tab focus traversal + focus ring; nearby mDNS browsing + receiver mode with PIN accept (UDP blocked in VM, unit-tested). Local only.
+
+- 2026-12-13 (offline): TLS1.3 socket driver + chain verification + HTTPS in net (openssl s_server E2E); TAR/gzip full + 7z reader (stored/deflate/delta; LZMA pending). Local only.

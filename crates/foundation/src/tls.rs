@@ -20,14 +20,12 @@
 //!   validity, subjectPublicKeyInfo algorithm, SAN dNSName / iPAddress,
 //!   basicConstraints; hostname verification against SANs.
 //!
-//! What is NOT here yet (needed before real HTTPS can be trusted):
-//! - Certificate chain building / trust-anchor validation, and
-//!   CertificateVerify signature verification (needs RSA-PSS / ECDSA
-//!   verify). Parsing a certificate does not authenticate it.
+//! Chain building, CertificateVerify verification, and the socket
+//! driver live in [`crate::tls_client`]. What is NOT here:
 //! - HelloRetryRequest handling, PSK resumption / 0-RTT, client
-//!   authentication, KeyUpdate, alerts processing beyond framing,
-//!   AES-GCM cipher suites, and groups other than X25519.
-//! - A socket driver: callers move record bytes over TCP themselves.
+//!   authentication, AES-GCM cipher suites, and groups other than
+//!   X25519 (the ClientHello therefore offers only X25519 and only
+//!   signature schemes the verifier supports).
 
 use crate::crypto::{
     chacha20_poly1305_decrypt, chacha20_poly1305_encrypt, hmac_sha256, sha256, x25519, x25519_base,
@@ -293,9 +291,10 @@ pub fn build_client_hello(params: &ClientHelloParams) -> Result<ClientHello> {
         body.extend_from_slice(&list);
         push_extension(&mut extensions, 0, &body);
     }
-    // supported_groups (10)
+    // supported_groups (10): only X25519, the one group we can do.
+    // Advertising more would invite a HelloRetryRequest we cannot answer.
     {
-        let groups = [GROUP_X25519, GROUP_SECP256R1, GROUP_SECP384R1];
+        let groups = [GROUP_X25519];
         let mut body = Vec::new();
         body.extend_from_slice(&((groups.len() * 2) as u16).to_be_bytes());
         for g in groups {
@@ -305,16 +304,15 @@ pub fn build_client_hello(params: &ClientHelloParams) -> Result<ClientHello> {
     }
     // signature_algorithms (13)
     {
-        let schemes: [u16; 9] = [
+        // Only schemes CertificateVerify verification actually supports
+        // (see tls_client): no P-384, and rsa_pkcs1_* is not legal for
+        // TLS 1.3 CertificateVerify anyway.
+        let schemes: [u16; 5] = [
             0x0403, // ecdsa_secp256r1_sha256
             0x0804, // rsa_pss_rsae_sha256
             0x0805, // rsa_pss_rsae_sha384
             0x0806, // rsa_pss_rsae_sha512
-            0x0503, // ecdsa_secp384r1_sha384
             0x0807, // ed25519
-            0x0401, // rsa_pkcs1_sha256
-            0x0501, // rsa_pkcs1_sha384
-            0x0601, // rsa_pkcs1_sha512
         ];
         let mut body = Vec::new();
         body.extend_from_slice(&((schemes.len() * 2) as u16).to_be_bytes());
@@ -823,12 +821,40 @@ pub fn parse_certificate_verify(body: &[u8]) -> Result<(u16, Vec<u8>)> {
 
 // ------------------------------------------------------------ client state
 
-/// Fill `buf` from the OS randomness source. Linux/macOS read
-/// /dev/urandom; other platforms need their adapter wired in.
+/// Fill `buf` from the OS randomness source: /dev/urandom on Unix,
+/// BCryptGenRandom (system-preferred RNG) on Windows.
 pub fn fill_random(buf: &mut [u8]) -> Result<()> {
-    use std::io::Read;
-    let mut file = std::fs::File::open("/dev/urandom").map_err(|_| TlsError::NoRandomness)?;
-    file.read_exact(buf).map_err(|_| TlsError::NoRandomness)
+    #[cfg(windows)]
+    {
+        #[link(name = "bcrypt")]
+        extern "system" {
+            fn BCryptGenRandom(
+                algorithm: *mut std::ffi::c_void,
+                buffer: *mut u8,
+                buffer_len: u32,
+                flags: u32,
+            ) -> i32;
+        }
+        // BCRYPT_USE_SYSTEM_PREFERRED_RNG = 0x00000002, algorithm = NULL.
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                0x0000_0002,
+            )
+        };
+        if status != 0 {
+            return Err(TlsError::NoRandomness);
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::Read;
+        let mut file = std::fs::File::open("/dev/urandom").map_err(|_| TlsError::NoRandomness)?;
+        file.read_exact(buf).map_err(|_| TlsError::NoRandomness)
+    }
 }
 
 /// Minimal client handshake state: builds the ClientHello, then turns a
