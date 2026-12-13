@@ -1,26 +1,55 @@
 //! Nearby-sharing protocol core (Android Quick Share-style), std only.
 //!
 //! Layers: device identity, mDNS/DNS-SD discovery packets (pure encode/decode),
-//! PIN pairing, transfer framing, and a TCP sender/receiver. Encryption of the
-//! transport is a later layer; integrity is verified per file with SHA-256.
+//! PIN pairing, and an encrypted TCP transfer.
+//!
+//! Transport security (protocol v2): a Noise-style `XXpsk0` handshake
+//! (`Noise_XXpsk0_25519_ChaChaPoly_SHA256` symmetric state, our own framing)
+//! using foundation's X25519, ChaCha20-Poly1305, HMAC/HKDF-SHA256 and
+//! SHA-256. Both sides prove possession of a long-term static X25519 key
+//! (sent encrypted, XX-style), ephemeral keys give forward secrecy, the
+//! transcript hash `h` authenticates every handshake byte, and the pairing
+//! PIN is stretched and mixed in as the PSK before the first message, so a
+//! wrong PIN fails the handshake before any file metadata is exchanged.
+//! After `Split()`, every frame payload is ChaCha20-Poly1305-sealed with a
+//! per-direction counter nonce and the frame header as AAD. Every frame
+//! starts with a protocol-version byte; v1 (plaintext) peers are rejected.
+//! Per-file SHA-256 verification is kept as a second integrity layer.
+//!
+//! Honest limit: a 6-digit PIN is low-entropy. Stretching slows offline
+//! guessing against a captured handshake, but a PAKE would be needed to
+//! eliminate it; the short-lived PIN plus the receiver accept prompt are
+//! the practical mitigations.
 
 use crate::sha256::Sha256;
+use foundation::crypto::{
+    chacha20_poly1305_decrypt, chacha20_poly1305_encrypt, hmac_sha256, sha256 as sha256_once,
+    x25519, x25519_base,
+};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 pub const SERVICE_TYPE: &str = "_unify-share._tcp.local";
-const MAGIC: &[u8; 6] = b"UNIFY1";
+/// Wire protocol version, the first byte of every frame. v1 was plaintext
+/// and is no longer accepted.
+pub const PROTOCOL_VERSION: u8 = 2;
+const MAGIC: &[u8; 6] = b"UNIFY2";
 const CHUNK_SIZE: usize = 64 * 1024;
+const MAX_FRAME: usize = 64 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum NearbyError {
     Io(io::Error),
     Invalid(&'static str),
+    /// Handshake failed: wrong PIN, tampered handshake bytes, a small-order
+    /// peer key, or an old (plaintext v1) peer. Deliberately undifferentiated
+    /// on the wire.
+    Handshake(&'static str),
     Rejected,
     HashMismatch(String),
 }
@@ -29,6 +58,7 @@ impl fmt::Display for NearbyError {
         match self {
             Self::Io(e) => write!(f, "io error: {e}"),
             Self::Invalid(m) => write!(f, "invalid packet: {m}"),
+            Self::Handshake(m) => write!(f, "handshake failed: {m}"),
             Self::Rejected => write!(f, "transfer rejected by receiver"),
             Self::HashMismatch(n) => write!(f, "sha-256 mismatch for {n}"),
         }
@@ -42,60 +72,180 @@ impl From<io::Error> for NearbyError {
 }
 pub type Result<T> = std::result::Result<T, NearbyError>;
 
-fn random_bytes(out: &mut [u8]) {
-    if let Ok(mut f) = fs::File::open("/dev/urandom") {
-        if f.read_exact(out).is_ok() {
-            return;
-        }
-    }
-    // Fallback: time + pid seeded xorshift64*.
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos() as u64)
-        .unwrap_or(0);
-    let mut state = nanos ^ ((std::process::id() as u64) << 32) ^ 0x9E37_79B9_7F4A_7C15;
-    for chunk in out.chunks_mut(8) {
-        state ^= state >> 12;
-        state ^= state << 25;
-        state ^= state >> 27;
-        let v = state.wrapping_mul(0x2545_F491_4F6C_DD1D).to_le_bytes();
-        chunk.copy_from_slice(&v[..chunk.len()]);
-    }
+/// Fill from the OS RNG (foundation: /dev/urandom, BCryptGenRandom on
+/// Windows). Keys and PINs must never come from a weak fallback, so failure
+/// is an error, not a silent downgrade.
+fn random_bytes(out: &mut [u8]) -> Result<()> {
+    foundation::tls::fill_random(out)
+        .map_err(|_| NearbyError::Handshake("OS randomness unavailable"))
 }
 
 // ---------- Device identity ----------
+/// Long-term static X25519 keypair. The public key is the device's stable
+/// identity across sessions when the secret is persisted (see
+/// [`LocalIdentity::load_or_create`]); the fingerprint shown to users is
+/// derived from it.
+#[derive(Clone)]
+pub struct StaticKeypair {
+    secret: [u8; 32],
+    public: [u8; 32],
+}
+
+impl fmt::Debug for StaticKeypair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Never print the secret.
+        write!(f, "StaticKeypair({})", self.fingerprint())
+    }
+}
+
+impl StaticKeypair {
+    pub fn generate() -> Result<Self> {
+        let mut secret = [0u8; 32];
+        random_bytes(&mut secret)?;
+        Ok(Self::from_secret(secret))
+    }
+
+    pub fn from_secret(secret: [u8; 32]) -> Self {
+        let public = x25519_base(&secret);
+        Self { secret, public }
+    }
+
+    pub fn public_key(&self) -> [u8; 32] {
+        self.public
+    }
+
+    /// Raw secret, for persistence by the owner only.
+    pub fn secret_bytes(&self) -> [u8; 32] {
+        self.secret
+    }
+
+    /// Short human-comparable fingerprint of the public key, e.g.
+    /// "3f9a-c41d-77e0-1b2c". Stable for a given keypair.
+    pub fn fingerprint(&self) -> String {
+        fingerprint_of(&self.public)
+    }
+}
+
+fn fingerprint_of(public_key: &[u8; 32]) -> String {
+    let digest = sha256_once(public_key);
+    format!(
+        "{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7]
+    )
+}
+
+/// Public device identity: what discovery announces and what the peer
+/// learns (authenticated) during the handshake.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceIdentity {
     pub id: [u8; 16],
     pub name: String,
     pub platform: String,
+    pub public_key: [u8; 32],
 }
 impl DeviceIdentity {
-    pub fn generate(name: &str) -> Self {
+    pub fn new(name: &str, public_key: [u8; 32]) -> Self {
+        // The id is derived from the static key so discovery, the handshake
+        // and the fingerprint all name the same device across restarts.
+        let digest = sha256_once(&public_key);
         let mut id = [0u8; 16];
-        random_bytes(&mut id);
+        id.copy_from_slice(&digest[..16]);
         Self {
             id,
             name: name.to_string(),
             platform: std::env::consts::OS.to_string(),
+            public_key,
         }
     }
     pub fn id_hex(&self) -> String {
         self.id.iter().map(|b| format!("{b:02x}")).collect()
     }
-    /// Short human-comparable fingerprint, e.g. "3f9a-c41d".
+    /// Fingerprint of the static public key; see [`StaticKeypair::fingerprint`].
     pub fn fingerprint(&self) -> String {
-        format!(
-            "{:02x}{:02x}-{:02x}{:02x}",
-            self.id[0], self.id[1], self.id[2], self.id[3]
-        )
+        fingerprint_of(&self.public_key)
     }
+}
+
+/// This device: public identity plus the static secret that proves it.
+#[derive(Clone, Debug)]
+pub struct LocalIdentity {
+    pub device: DeviceIdentity,
+    pub keypair: StaticKeypair,
+}
+
+impl LocalIdentity {
+    /// Fresh ephemeral identity (new fingerprint every call).
+    pub fn generate(name: &str) -> Result<Self> {
+        let keypair = StaticKeypair::generate()?;
+        Ok(Self::from_keypair(name, keypair))
+    }
+
+    pub fn from_keypair(name: &str, keypair: StaticKeypair) -> Self {
+        Self {
+            device: DeviceIdentity::new(name, keypair.public_key()),
+            keypair,
+        }
+    }
+
+    /// Load the persisted static secret (hex) from `path`, creating and
+    /// storing a new one (owner-only permissions on Unix) if absent, so
+    /// the device fingerprint is stable across restarts.
+    pub fn load_or_create(name: &str, path: &Path) -> Result<Self> {
+        if let Ok(text) = fs::read_to_string(path) {
+            let secret = parse_hex32(text.trim())
+                .ok_or(NearbyError::Invalid("stored nearby identity is corrupt"))?;
+            return Ok(Self::from_keypair(name, StaticKeypair::from_secret(secret)));
+        }
+        let identity = Self::generate(name)?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let hex: String = identity
+            .keypair
+            .secret_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        write_secret_file(path, format!("{hex}\n").as_bytes())?;
+        Ok(identity)
+    }
+
+    pub fn fingerprint(&self) -> String {
+        self.keypair.fingerprint()
+    }
+}
+
+fn parse_hex32(text: &str) -> Option<[u8; 32]> {
+    if text.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&text[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn write_secret_file(path: &Path, contents: &[u8]) -> Result<()> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(contents)?;
+    Ok(())
 }
 
 // ---------- PIN pairing ----------
 pub fn generate_pin() -> String {
     let mut b = [0u8; 4];
-    random_bytes(&mut b);
+    // A PIN from a weak fallback would be worse than crashing; the OS RNG
+    // failing is not a recoverable state for pairing.
+    random_bytes(&mut b).expect("OS randomness unavailable");
+    // Rejection-free modulo bias is ~2^-22 here; irrelevant for a PIN.
     format!("{:06}", u32::from_le_bytes(b) % 1_000_000)
 }
 
@@ -121,11 +271,18 @@ pub fn verify_pin(expected: &str, presented: &str) -> bool {
     diff == 0
 }
 
-fn pin_hash(pin: &str) -> [u8; 32] {
-    let mut h = Sha256::new();
-    h.update(b"unify-pin:");
-    h.update(pin.as_bytes());
-    h.finalize()
+/// Stretch the 6-digit PIN into the 32-byte PSK mixed into the handshake.
+/// Iterated SHA-256 makes offline guessing against a captured handshake
+/// expensive (a PAKE would be needed to eliminate it entirely).
+fn pin_psk(pin: &str) -> [u8; 32] {
+    let mut state = sha256_once(&[b"unify-nearby-pin-psk-v2:".as_slice(), pin.as_bytes()].concat());
+    for _ in 0..50_000 {
+        let mut h = Sha256::new();
+        h.update(&state);
+        h.update(pin.as_bytes());
+        state = h.finalize();
+    }
+    state
 }
 
 // ---------- mDNS / DNS-SD packets ----------
@@ -292,7 +449,8 @@ pub fn encode_announcement(
         format!("id={}", identity.id_hex()),
         format!("name={}", identity.name),
         format!("platform={}", identity.platform),
-        "v=1".to_string(),
+        format!("fp={}", identity.fingerprint()),
+        format!("v={PROTOCOL_VERSION}"),
     ] {
         rdata.push(pair.len().min(255) as u8);
         rdata.extend_from_slice(&pair.as_bytes()[..pair.len().min(255)]);
@@ -438,7 +596,6 @@ pub struct FileMeta {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TransferHeader {
     pub sender: DeviceIdentity,
-    pub pin_hash: [u8; 32],
     pub files: Vec<FileMeta>,
 }
 
@@ -459,13 +616,41 @@ fn get_str(data: &[u8], pos: &mut usize) -> Result<String> {
     String::from_utf8(s.to_vec()).map_err(|_| NearbyError::Invalid("string not utf-8"))
 }
 
+fn encode_identity(out: &mut Vec<u8>, identity: &DeviceIdentity) {
+    out.extend_from_slice(&identity.id);
+    out.extend_from_slice(&identity.public_key);
+    put_str(out, &identity.name);
+    put_str(out, &identity.platform);
+}
+
+fn decode_identity(data: &[u8], pos: &mut usize) -> Result<DeviceIdentity> {
+    let take = |data: &[u8], pos: &mut usize, n: usize| -> Result<Vec<u8>> {
+        let end = pos
+            .checked_add(n)
+            .ok_or(NearbyError::Invalid("identity overflow"))?;
+        let bytes = data
+            .get(*pos..end)
+            .ok_or(NearbyError::Invalid("identity truncated"))?
+            .to_vec();
+        *pos = end;
+        Ok(bytes)
+    };
+    let id: [u8; 16] = take(data, pos, 16)?.try_into().unwrap();
+    let public_key: [u8; 32] = take(data, pos, 32)?.try_into().unwrap();
+    let name = get_str(data, pos)?;
+    let platform = get_str(data, pos)?;
+    Ok(DeviceIdentity {
+        id,
+        name,
+        platform,
+        public_key,
+    })
+}
+
 pub fn encode_header(header: &TransferHeader) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&header.sender.id);
-    put_str(&mut out, &header.sender.name);
-    put_str(&mut out, &header.sender.platform);
-    out.extend_from_slice(&header.pin_hash);
+    encode_identity(&mut out, &header.sender);
     out.extend_from_slice(&(header.files.len() as u32).to_be_bytes());
     for f in &header.files {
         put_str(&mut out, &f.name);
@@ -480,20 +665,7 @@ pub fn decode_header(data: &[u8]) -> Result<TransferHeader> {
         return Err(NearbyError::Invalid("bad transfer magic"));
     }
     let mut pos = 6;
-    let id_bytes = data
-        .get(pos..pos + 16)
-        .ok_or(NearbyError::Invalid("header truncated"))?;
-    let mut id = [0u8; 16];
-    id.copy_from_slice(id_bytes);
-    pos += 16;
-    let name = get_str(data, &mut pos)?;
-    let platform = get_str(data, &mut pos)?;
-    let pin_bytes = data
-        .get(pos..pos + 32)
-        .ok_or(NearbyError::Invalid("header truncated"))?;
-    let mut pin = [0u8; 32];
-    pin.copy_from_slice(pin_bytes);
-    pos += 32;
+    let sender = decode_identity(data, &mut pos)?;
     let count = be32(data, pos)? as usize;
     pos += 4;
     if count > 100_000 {
@@ -515,37 +687,47 @@ pub fn decode_header(data: &[u8]) -> Result<TransferHeader> {
         pos += 32;
         files.push(FileMeta { name, size, sha256 });
     }
-    Ok(TransferHeader {
-        sender: DeviceIdentity { id, name, platform },
-        pin_hash: pin,
-        files,
-    })
+    Ok(TransferHeader { sender, files })
 }
 
-const FRAME_HEADER: u8 = 1;
-const FRAME_CHUNK: u8 = 2;
-const FRAME_DONE: u8 = 3;
-const FRAME_ACCEPT: u8 = 4;
-const FRAME_REJECT: u8 = 5;
-const FRAME_ACK: u8 = 6;
+// ---------- Framing ----------
+// Wire frame: [version: u8][kind: u8][payload_len: u32 BE][payload].
+// Handshake payloads are Noise messages; after the handshake every payload
+// is ChaCha20-Poly1305 ciphertext||tag with [version, kind, len] as AAD.
 
-fn write_frame(stream: &mut TcpStream, kind: u8, payload: &[u8]) -> Result<()> {
-    stream.write_all(&[kind])?;
+pub const FRAME_HEADER: u8 = 1;
+pub const FRAME_CHUNK: u8 = 2;
+pub const FRAME_DONE: u8 = 3;
+pub const FRAME_ACCEPT: u8 = 4;
+pub const FRAME_REJECT: u8 = 5;
+pub const FRAME_ACK: u8 = 6;
+const FRAME_HANDSHAKE_1: u8 = 0x10;
+const FRAME_HANDSHAKE_2: u8 = 0x11;
+const FRAME_HANDSHAKE_3: u8 = 0x12;
+
+fn write_raw_frame(stream: &mut TcpStream, kind: u8, payload: &[u8]) -> Result<()> {
+    stream.write_all(&[PROTOCOL_VERSION, kind])?;
     stream.write_all(&(payload.len() as u32).to_be_bytes())?;
     stream.write_all(payload)?;
     Ok(())
 }
 
-fn read_frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>)> {
-    let mut head = [0u8; 5];
+fn read_raw_frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>)> {
+    let mut head = [0u8; 6];
     stream.read_exact(&mut head)?;
-    let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
-    if len > 64 * 1024 * 1024 {
+    if head[0] != PROTOCOL_VERSION {
+        // Includes v1 peers, whose first byte was a plaintext frame kind.
+        return Err(NearbyError::Handshake(
+            "unsupported protocol version (plaintext v1 is rejected)",
+        ));
+    }
+    let len = u32::from_be_bytes([head[2], head[3], head[4], head[5]]) as usize;
+    if len > MAX_FRAME {
         return Err(NearbyError::Invalid("frame too large"));
     }
     let mut payload = vec![0u8; len];
     stream.read_exact(&mut payload)?;
-    Ok((head[0], payload))
+    Ok((head[1], payload))
 }
 
 pub fn encode_chunk(file_index: u32, offset: u64, data: &[u8]) -> Vec<u8> {
@@ -565,6 +747,350 @@ pub fn decode_chunk(payload: &[u8]) -> Result<(u32, u64, &[u8])> {
     Ok((idx, offset, &payload[12..]))
 }
 
+// ---------- Noise-style XXpsk0 handshake ----------
+
+const PROTOCOL_NAME: &[u8] = b"Noise_XXpsk0_25519_ChaChaPoly_SHA256";
+const PROLOGUE: &[u8] = b"unify-nearby-v2";
+
+/// Noise HKDF (spec §4.3): HMAC-SHA256 chain keyed by the chaining key,
+/// *not* RFC 5869 HKDF. Returns `outputs` 32-byte values.
+fn noise_hkdf(chaining_key: &[u8; 32], ikm: &[u8], outputs: usize) -> Vec<[u8; 32]> {
+    let temp_key = hmac_sha256(chaining_key, ikm);
+    let mut out = Vec::with_capacity(outputs);
+    let mut previous: Vec<u8> = Vec::new();
+    for i in 1..=outputs {
+        let mut data = previous.clone();
+        data.push(i as u8);
+        let value = hmac_sha256(&temp_key, &data);
+        out.push(value);
+        previous = value.to_vec();
+    }
+    out
+}
+
+/// Noise symmetric state: chaining key, transcript hash, cipher key+nonce.
+struct SymmetricState {
+    ck: [u8; 32],
+    h: [u8; 32],
+    k: Option<[u8; 32]>,
+    n: u64,
+}
+
+fn noise_nonce(counter: u64) -> [u8; 12] {
+    let mut nonce = [0u8; 12];
+    nonce[4..].copy_from_slice(&counter.to_le_bytes());
+    nonce
+}
+
+impl SymmetricState {
+    fn initialize(psk: &[u8; 32]) -> Self {
+        // Protocol name is longer than the hash, so h = SHA256(name).
+        let h = sha256_once(PROTOCOL_NAME);
+        let mut state = Self {
+            ck: h,
+            h,
+            k: None,
+            n: 0,
+        };
+        state.mix_hash(PROLOGUE);
+        // XXpsk0: the PSK is mixed before the first message.
+        state.mix_key_and_hash(psk);
+        state
+    }
+
+    fn mix_hash(&mut self, data: &[u8]) {
+        let mut hasher = Sha256::new();
+        hasher.update(&self.h);
+        hasher.update(data);
+        self.h = hasher.finalize();
+    }
+
+    fn mix_key(&mut self, ikm: &[u8]) {
+        let out = noise_hkdf(&self.ck, ikm, 2);
+        self.ck = out[0];
+        self.k = Some(out[1]);
+        self.n = 0;
+    }
+
+    fn mix_key_and_hash(&mut self, ikm: &[u8]) {
+        let out = noise_hkdf(&self.ck, ikm, 3);
+        self.ck = out[0];
+        self.mix_hash(&out[1]);
+        self.k = Some(out[2]);
+        self.n = 0;
+    }
+
+    fn encrypt_and_hash(&mut self, plaintext: &[u8]) -> Vec<u8> {
+        let ciphertext = match &self.k {
+            Some(key) => {
+                let sealed =
+                    chacha20_poly1305_encrypt(key, &noise_nonce(self.n), plaintext, &self.h);
+                self.n += 1;
+                sealed
+            }
+            None => plaintext.to_vec(),
+        };
+        self.mix_hash(&ciphertext);
+        ciphertext
+    }
+
+    fn decrypt_and_hash(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>> {
+        let plaintext = match &self.k {
+            Some(key) => {
+                let opened =
+                    chacha20_poly1305_decrypt(key, &noise_nonce(self.n), ciphertext, &self.h)
+                        .ok_or(NearbyError::Handshake(
+                            "authentication failed (wrong PIN or tampered handshake)",
+                        ))?;
+                self.n += 1;
+                opened
+            }
+            None => ciphertext.to_vec(),
+        };
+        self.mix_hash(ciphertext);
+        Ok(plaintext)
+    }
+
+    /// `Split()`: (initiator->responder, responder->initiator) transport
+    /// keys, plus the final transcript hash for channel binding.
+    fn split(self) -> ([u8; 32], [u8; 32], [u8; 32]) {
+        let out = noise_hkdf(&self.ck, &[], 2);
+        (out[0], out[1], self.h)
+    }
+}
+
+fn dh(secret: &[u8; 32], peer_public: &[u8; 32]) -> Result<[u8; 32]> {
+    let shared = x25519(secret, peer_public);
+    if shared == [0u8; 32] {
+        return Err(NearbyError::Handshake("small-order peer public key"));
+    }
+    Ok(shared)
+}
+
+fn ephemeral() -> Result<([u8; 32], [u8; 32])> {
+    let mut secret = [0u8; 32];
+    random_bytes(&mut secret)?;
+    let public = x25519_base(&secret);
+    Ok((secret, public))
+}
+
+/// An established encrypted channel: AEAD-sealed frames with per-direction
+/// counter nonces. The peer's static key and identity were authenticated
+/// during the handshake.
+pub struct SecureChannel {
+    stream: TcpStream,
+    send_key: [u8; 32],
+    recv_key: [u8; 32],
+    send_counter: u64,
+    recv_counter: u64,
+    remote_static: [u8; 32],
+    remote_identity: DeviceIdentity,
+    handshake_hash: [u8; 32],
+}
+
+impl SecureChannel {
+    pub fn remote_static(&self) -> [u8; 32] {
+        self.remote_static
+    }
+
+    pub fn remote_identity(&self) -> &DeviceIdentity {
+        &self.remote_identity
+    }
+
+    /// Final Noise transcript hash; both sides derive the same value and
+    /// can compare it out of band for channel binding.
+    pub fn handshake_hash(&self) -> [u8; 32] {
+        self.handshake_hash
+    }
+
+    fn frame_aad(kind: u8, ciphertext_len: usize) -> [u8; 6] {
+        let mut aad = [0u8; 6];
+        aad[0] = PROTOCOL_VERSION;
+        aad[1] = kind;
+        aad[2..].copy_from_slice(&(ciphertext_len as u32).to_be_bytes());
+        aad
+    }
+
+    pub fn send_frame(&mut self, kind: u8, payload: &[u8]) -> Result<()> {
+        let ciphertext_len = payload.len() + 16;
+        let aad = Self::frame_aad(kind, ciphertext_len);
+        let sealed = chacha20_poly1305_encrypt(
+            &self.send_key,
+            &noise_nonce(self.send_counter),
+            payload,
+            &aad,
+        );
+        self.send_counter = self
+            .send_counter
+            .checked_add(1)
+            .ok_or(NearbyError::Invalid("frame counter exhausted"))?;
+        write_raw_frame(&mut self.stream, kind, &sealed)
+    }
+
+    pub fn recv_frame(&mut self) -> Result<(u8, Vec<u8>)> {
+        let (kind, sealed) = read_raw_frame(&mut self.stream)?;
+        let aad = Self::frame_aad(kind, sealed.len());
+        let payload = chacha20_poly1305_decrypt(
+            &self.recv_key,
+            &noise_nonce(self.recv_counter),
+            &sealed,
+            &aad,
+        )
+        .ok_or(NearbyError::Handshake(
+            "frame authentication failed (tampered or out of order)",
+        ))?;
+        self.recv_counter = self
+            .recv_counter
+            .checked_add(1)
+            .ok_or(NearbyError::Invalid("frame counter exhausted"))?;
+        Ok((kind, payload))
+    }
+}
+
+/// Initiator (sender) side of the XXpsk0 handshake:
+/// `-> psk, e` / `<- e, ee, s, es` / `-> s, se`, with each side's public
+/// identity as the encrypted payload of its static-key message.
+pub fn initiator_handshake(
+    mut stream: TcpStream,
+    local: &LocalIdentity,
+    pin: &str,
+) -> Result<SecureChannel> {
+    let mut state = SymmetricState::initialize(&pin_psk(pin));
+    let (e_secret, e_public) = ephemeral()?;
+
+    // -> psk, e
+    state.mix_hash(&e_public);
+    state.mix_key(&e_public); // PSK patterns also MixKey the ephemeral.
+    let mut msg1 = e_public.to_vec();
+    msg1.extend_from_slice(&state.encrypt_and_hash(&[]));
+    write_raw_frame(&mut stream, FRAME_HANDSHAKE_1, &msg1)?;
+
+    // <- e, ee, s, es
+    let (kind, msg2) = read_raw_frame(&mut stream)?;
+    if kind == FRAME_REJECT {
+        return Err(NearbyError::Rejected);
+    }
+    if kind != FRAME_HANDSHAKE_2 || msg2.len() < 32 + 48 + 16 {
+        return Err(NearbyError::Handshake("unexpected handshake message"));
+    }
+    let re_public: [u8; 32] = msg2[..32].try_into().unwrap();
+    state.mix_hash(&re_public);
+    state.mix_key(&re_public);
+    state.mix_key(&dh(&e_secret, &re_public)?); // ee
+    let rs_public: [u8; 32] = state
+        .decrypt_and_hash(&msg2[32..80])?
+        .try_into()
+        .map_err(|_| NearbyError::Handshake("bad static key"))?;
+    state.mix_key(&dh(&e_secret, &rs_public)?); // es
+    let identity_bytes = state.decrypt_and_hash(&msg2[80..])?;
+    let mut pos = 0;
+    let remote_identity = decode_identity(&identity_bytes, &mut pos)?;
+    if remote_identity.public_key != rs_public {
+        return Err(NearbyError::Handshake("identity does not match static key"));
+    }
+
+    // -> s, se
+    let mut msg3 = state.encrypt_and_hash(&local.keypair.public_key());
+    state.mix_key(&dh(&local.keypair.secret, &re_public)?); // se
+    let mut identity = Vec::new();
+    encode_identity(&mut identity, &local.device);
+    msg3.extend_from_slice(&state.encrypt_and_hash(&identity));
+    write_raw_frame(&mut stream, FRAME_HANDSHAKE_3, &msg3)?;
+
+    let (send_key, recv_key, handshake_hash) = state.split();
+    Ok(SecureChannel {
+        stream,
+        send_key,
+        recv_key,
+        send_counter: 0,
+        recv_counter: 0,
+        remote_static: rs_public,
+        remote_identity,
+        handshake_hash,
+    })
+}
+
+/// Responder (receiver) side of the handshake. A wrong PIN fails here,
+/// while decrypting the first message, before any metadata is exchanged.
+pub fn responder_handshake(
+    mut stream: TcpStream,
+    local: &LocalIdentity,
+    pin: &str,
+) -> Result<SecureChannel> {
+    match responder_handshake_inner(&mut stream, local, pin) {
+        Ok(channel) => Ok(channel),
+        Err(err) => {
+            // Best-effort plaintext reject so the sender learns it was
+            // refused (wrong PIN / old client) instead of a bare EOF. It
+            // carries no information beyond that.
+            let _ = write_raw_frame(&mut stream, FRAME_REJECT, &[]);
+            Err(err)
+        }
+    }
+}
+
+fn responder_handshake_inner(
+    stream: &mut TcpStream,
+    local: &LocalIdentity,
+    pin: &str,
+) -> Result<SecureChannel> {
+    let mut state = SymmetricState::initialize(&pin_psk(pin));
+
+    // <- psk, e
+    let (kind, msg1) = read_raw_frame(stream)?;
+    if kind != FRAME_HANDSHAKE_1 || msg1.len() != 32 + 16 {
+        return Err(NearbyError::Handshake("unexpected handshake message"));
+    }
+    let re_public: [u8; 32] = msg1[..32].try_into().unwrap();
+    state.mix_hash(&re_public);
+    state.mix_key(&re_public);
+    state.decrypt_and_hash(&msg1[32..])?; // verifies the PIN
+
+    // -> e, ee, s, es
+    let (e_secret, e_public) = ephemeral()?;
+    state.mix_hash(&e_public);
+    state.mix_key(&e_public);
+    state.mix_key(&dh(&e_secret, &re_public)?); // ee
+    let mut msg2 = e_public.to_vec();
+    msg2.extend_from_slice(&state.encrypt_and_hash(&local.keypair.public_key()));
+    state.mix_key(&dh(&local.keypair.secret, &re_public)?); // es
+    let mut identity = Vec::new();
+    encode_identity(&mut identity, &local.device);
+    msg2.extend_from_slice(&state.encrypt_and_hash(&identity));
+    write_raw_frame(stream, FRAME_HANDSHAKE_2, &msg2)?;
+
+    // <- s, se
+    let (kind, msg3) = read_raw_frame(stream)?;
+    if kind != FRAME_HANDSHAKE_3 || msg3.len() < 48 + 16 {
+        return Err(NearbyError::Handshake("unexpected handshake message"));
+    }
+    let rs_public: [u8; 32] = state
+        .decrypt_and_hash(&msg3[..48])?
+        .try_into()
+        .map_err(|_| NearbyError::Handshake("bad static key"))?;
+    state.mix_key(&dh(&e_secret, &rs_public)?); // se
+    let identity_bytes = state.decrypt_and_hash(&msg3[48..])?;
+    let mut pos = 0;
+    let remote_identity = decode_identity(&identity_bytes, &mut pos)?;
+    if remote_identity.public_key != rs_public {
+        return Err(NearbyError::Handshake("identity does not match static key"));
+    }
+
+    let (recv_key, send_key, handshake_hash) = state.split();
+    // The channel owns a clone of the socket; the caller keeps no handle.
+    let stream = stream.try_clone()?;
+    Ok(SecureChannel {
+        stream,
+        send_key,
+        recv_key,
+        send_counter: 0,
+        recv_counter: 0,
+        remote_static: rs_public,
+        remote_identity,
+        handshake_hash,
+    })
+}
+
 fn hash_file(path: &Path) -> Result<([u8; 32], u64)> {
     let mut file = fs::File::open(path)?;
     let mut hasher = Sha256::new();
@@ -581,10 +1107,11 @@ fn hash_file(path: &Path) -> Result<([u8; 32], u64)> {
     Ok((hasher.finalize(), size))
 }
 
-/// Send files to a receiver. Blocks until accepted/rejected and verified.
+/// Send files to a receiver over the encrypted channel. Blocks until
+/// accepted/rejected and verified.
 pub fn send_files(
     addr: SocketAddr,
-    identity: &DeviceIdentity,
+    local: &LocalIdentity,
     pin: &str,
     paths: &[PathBuf],
 ) -> Result<()> {
@@ -598,14 +1125,14 @@ pub fn send_files(
         files.push(FileMeta { name, size, sha256 });
     }
     let header = TransferHeader {
-        sender: identity.clone(),
-        pin_hash: pin_hash(pin),
+        sender: local.device.clone(),
         files,
     };
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))?;
+    let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))?;
     stream.set_read_timeout(Some(Duration::from_secs(120)))?;
-    write_frame(&mut stream, FRAME_HEADER, &encode_header(&header))?;
-    let (kind, _) = read_frame(&mut stream)?;
+    let mut channel = initiator_handshake(stream, local, pin)?;
+    channel.send_frame(FRAME_HEADER, &encode_header(&header))?;
+    let (kind, _) = channel.recv_frame()?;
     if kind == FRAME_REJECT {
         return Err(NearbyError::Rejected);
     }
@@ -621,16 +1148,12 @@ pub fn send_files(
             if n == 0 {
                 break;
             }
-            write_frame(
-                &mut stream,
-                FRAME_CHUNK,
-                &encode_chunk(idx as u32, offset, &buf[..n]),
-            )?;
+            channel.send_frame(FRAME_CHUNK, &encode_chunk(idx as u32, offset, &buf[..n]))?;
             offset += n as u64;
         }
     }
-    write_frame(&mut stream, FRAME_DONE, &[])?;
-    let (kind, _) = read_frame(&mut stream)?;
+    channel.send_frame(FRAME_DONE, &[])?;
+    let (kind, _) = channel.recv_frame()?;
     if kind != FRAME_ACK {
         return Err(NearbyError::Invalid("expected ack"));
     }
@@ -646,23 +1169,29 @@ fn safe_file_name(name: &str) -> Result<String> {
     Ok(base.to_string())
 }
 
-/// Accept one incoming transfer on `listener`, verify PIN and SHA-256 per
-/// file, write into `dest`. Returns written paths.
+/// Accept one incoming transfer on `listener`: run the encrypted
+/// handshake (wrong PIN fails it), then receive + SHA-256-verify files
+/// into `dest`. Returns written paths. Partial outputs are removed on
+/// any failure.
 pub fn receive_once(
     listener: &TcpListener,
     dest: &Path,
+    local: &LocalIdentity,
     expected_pin: &str,
 ) -> Result<Vec<PathBuf>> {
-    let (mut stream, _peer) = listener.accept()?;
+    let (stream, _peer) = listener.accept()?;
     stream.set_read_timeout(Some(Duration::from_secs(120)))?;
-    let (kind, payload) = read_frame(&mut stream)?;
+    let mut channel = responder_handshake(stream, local, expected_pin)?;
+    let (kind, payload) = channel.recv_frame()?;
     if kind != FRAME_HEADER {
         return Err(NearbyError::Invalid("expected header"));
     }
     let header = decode_header(&payload)?;
-    if header.pin_hash != pin_hash(expected_pin) {
-        let _ = write_frame(&mut stream, FRAME_REJECT, &[]);
-        return Err(NearbyError::Rejected);
+    if header.sender.public_key != channel.remote_static() {
+        let _ = channel.send_frame(FRAME_REJECT, &[]);
+        return Err(NearbyError::Handshake(
+            "header sender is not the handshake peer",
+        ));
     }
     fs::create_dir_all(dest)?;
     // Prepare output files (sanitized names, unique-ified).
@@ -678,22 +1207,12 @@ pub fn receive_once(
         let file = fs::File::create(&path)?;
         outputs.push((path, file, Sha256::new(), 0));
     }
-    write_frame(&mut stream, FRAME_ACCEPT, &[])?;
-    loop {
-        let (kind, payload) = read_frame(&mut stream)?;
-        match kind {
-            FRAME_CHUNK => {
-                let (idx, _offset, data) = decode_chunk(&payload)?;
-                let slot = outputs
-                    .get_mut(idx as usize)
-                    .ok_or(NearbyError::Invalid("chunk for unknown file"))?;
-                slot.1.write_all(data)?;
-                slot.2.update(data);
-                slot.3 += data.len() as u64;
-            }
-            FRAME_DONE => break,
-            _ => return Err(NearbyError::Invalid("unexpected frame")),
+    let result = receive_into(&mut channel, &mut outputs);
+    if let Err(err) = result {
+        for (path, ..) in &outputs {
+            let _ = fs::remove_file(path);
         }
+        return Err(err);
     }
     let mut written = Vec::new();
     for (i, (path, file, hasher, received)) in outputs.into_iter().enumerate() {
@@ -705,8 +1224,31 @@ pub fn receive_once(
         }
         written.push(path);
     }
-    write_frame(&mut stream, FRAME_ACK, &[])?;
+    channel.send_frame(FRAME_ACK, &[])?;
     Ok(written)
+}
+
+fn receive_into(
+    channel: &mut SecureChannel,
+    outputs: &mut [(PathBuf, fs::File, Sha256, u64)],
+) -> Result<()> {
+    channel.send_frame(FRAME_ACCEPT, &[])?;
+    loop {
+        let (kind, payload) = channel.recv_frame()?;
+        match kind {
+            FRAME_CHUNK => {
+                let (idx, _offset, data) = decode_chunk(&payload)?;
+                let slot = outputs
+                    .get_mut(idx as usize)
+                    .ok_or(NearbyError::Invalid("chunk for unknown file"))?;
+                slot.1.write_all(data)?;
+                slot.2.update(data);
+                slot.3 += data.len() as u64;
+            }
+            FRAME_DONE => return Ok(()),
+            _ => return Err(NearbyError::Invalid("unexpected frame")),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -723,10 +1265,12 @@ mod tests {
 
     #[test]
     fn identity_and_pin() {
-        let a = DeviceIdentity::generate("Roshan-PC");
-        let b = DeviceIdentity::generate("Roshan-PC");
-        assert_ne!(a.id, b.id);
-        assert_eq!(a.id_hex().len(), 32);
+        let a = LocalIdentity::generate("Roshan-PC").unwrap();
+        let b = LocalIdentity::generate("Roshan-PC").unwrap();
+        assert_ne!(a.device.id, b.device.id);
+        assert_ne!(a.fingerprint(), b.fingerprint());
+        assert_eq!(a.device.id_hex().len(), 32);
+        assert_eq!(a.device.fingerprint(), a.fingerprint());
         let pin = generate_pin();
         assert_eq!(pin.len(), 6);
         assert!(pin.chars().all(|c| c.is_ascii_digit()));
@@ -735,6 +1279,38 @@ mod tests {
         assert!(verify_pin("123456", "123456"));
         assert!(!verify_pin("123456", "123457"));
         assert!(!verify_pin("123456", "12345"));
+        assert_ne!(pin_psk("123456"), pin_psk("123457"));
+        assert_eq!(pin_psk("123456"), pin_psk("123456"));
+    }
+
+    #[test]
+    fn static_fingerprint_is_stable_and_persisted() {
+        // Same secret -> same public key and fingerprint, every time.
+        let secret = [7u8; 32];
+        let one = StaticKeypair::from_secret(secret);
+        let two = StaticKeypair::from_secret(secret);
+        assert_eq!(one.public_key(), two.public_key());
+        assert_eq!(one.fingerprint(), two.fingerprint());
+        assert_ne!(
+            one.fingerprint(),
+            StaticKeypair::from_secret([8u8; 32]).fingerprint()
+        );
+
+        // Persisted identity survives reload with the same fingerprint/id.
+        let dir = tempdir("identity");
+        let path = dir.join("nearby-identity.key");
+        let first = LocalIdentity::load_or_create("Roshan-PC", &path).unwrap();
+        let second = LocalIdentity::load_or_create("Roshan-PC", &path).unwrap();
+        assert_eq!(first.fingerprint(), second.fingerprint());
+        assert_eq!(first.device.id, second.device.id);
+        assert_eq!(first.device.public_key, second.device.public_key);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -744,9 +1320,10 @@ mod tests {
         assert_eq!(query.questions[0].name, SERVICE_TYPE);
         assert_eq!(query.questions[0].qtype, TYPE_PTR);
 
-        let identity = DeviceIdentity::generate("Roshan-PC");
+        let local = LocalIdentity::generate("Roshan-PC").unwrap();
+        let identity = &local.device;
         let packet = encode_announcement(
-            &identity,
+            identity,
             "roshan-pc",
             53317,
             Some(Ipv4Addr::new(192, 168, 1, 42)),
@@ -768,6 +1345,8 @@ mod tests {
             RecordData::Txt(map) => {
                 assert_eq!(map.get("id"), Some(&identity.id_hex()));
                 assert_eq!(map.get("name").map(String::as_str), Some("Roshan-PC"));
+                assert_eq!(map.get("fp"), Some(&identity.fingerprint()));
+                assert_eq!(map.get("v").map(String::as_str), Some("2"));
             }
             other => panic!("expected TXT, got {other:?}"),
         }
@@ -782,8 +1361,7 @@ mod tests {
     #[test]
     fn header_and_chunk_framing_roundtrip() {
         let header = TransferHeader {
-            sender: DeviceIdentity::generate("Laptop"),
-            pin_hash: pin_hash("042069"),
+            sender: LocalIdentity::generate("Laptop").unwrap().device,
             files: vec![FileMeta {
                 name: "a.txt".into(),
                 size: 3,
@@ -795,10 +1373,46 @@ mod tests {
         let (idx, offset, data) = decode_chunk(&chunk).unwrap();
         assert_eq!((idx, offset, data), (2, 4096, b"payload".as_slice()));
         assert!(decode_header(b"NOPE").is_err());
+        // A v1 header is not accepted by the v2 decoder.
+        let mut v1 = encode_header(&header);
+        v1[5] = b'1';
+        assert!(decode_header(&v1).is_err());
     }
 
     #[test]
-    fn tcp_transfer_end_to_end() {
+    fn handshake_authenticates_identities_and_binds_transcript() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let receiver_id = LocalIdentity::generate("Receiver").unwrap();
+        let receiver_public = receiver_id.keypair.public_key();
+        let responder = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut channel = responder_handshake(stream, &receiver_id, "123456").unwrap();
+            let (kind, payload) = channel.recv_frame().unwrap();
+            assert_eq!(kind, FRAME_HEADER);
+            assert_eq!(payload, b"secret header");
+            channel.send_frame(FRAME_ACK, b"ok").unwrap();
+            channel
+        });
+        let sender_id = LocalIdentity::generate("Sender").unwrap();
+        let sender_public = sender_id.keypair.public_key();
+        let stream = TcpStream::connect(addr).unwrap();
+        let mut channel = initiator_handshake(stream, &sender_id, "123456").unwrap();
+        assert_eq!(channel.remote_static(), receiver_public);
+        assert_eq!(channel.remote_identity().name, "Receiver");
+        channel.send_frame(FRAME_HEADER, b"secret header").unwrap();
+        let (kind, payload) = channel.recv_frame().unwrap();
+        assert_eq!((kind, payload.as_slice()), (FRAME_ACK, b"ok".as_slice()));
+
+        let responder_channel = responder.join().unwrap();
+        assert_eq!(responder_channel.remote_static(), sender_public);
+        assert_eq!(responder_channel.remote_identity().name, "Sender");
+        // Same transcript hash on both sides (channel binding).
+        assert_eq!(channel.handshake_hash(), responder_channel.handshake_hash());
+    }
+
+    #[test]
+    fn tcp_transfer_end_to_end_encrypted() {
         let src = tempdir("src");
         let dst = tempdir("dst");
         let f1 = src.join("hello.txt");
@@ -809,9 +1423,11 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let dst_clone = dst.clone();
-        let receiver = std::thread::spawn(move || receive_once(&listener, &dst_clone, "123456"));
-        let identity = DeviceIdentity::generate("Sender");
-        send_files(addr, &identity, "123456", &[f1, f2]).unwrap();
+        let receiver_id = LocalIdentity::generate("Receiver").unwrap();
+        let receiver =
+            std::thread::spawn(move || receive_once(&listener, &dst_clone, &receiver_id, "123456"));
+        let sender_id = LocalIdentity::generate("Sender").unwrap();
+        send_files(addr, &sender_id, "123456", &[f1, f2]).unwrap();
         let written = receiver.join().unwrap().unwrap();
         assert_eq!(written.len(), 2);
         assert_eq!(
@@ -824,7 +1440,7 @@ mod tests {
     }
 
     #[test]
-    fn tcp_transfer_wrong_pin_rejected() {
+    fn tcp_transfer_wrong_pin_fails_handshake() {
         let src = tempdir("src2");
         let dst = tempdir("dst2");
         let f1 = src.join("secret.txt");
@@ -832,15 +1448,128 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let dst_clone = dst.clone();
-        let receiver = std::thread::spawn(move || receive_once(&listener, &dst_clone, "999999"));
-        let identity = DeviceIdentity::generate("Sender");
-        let result = send_files(addr, &identity, "123456", &[f1]);
-        assert!(matches!(result, Err(NearbyError::Rejected)));
+        let receiver_id = LocalIdentity::generate("Receiver").unwrap();
+        let receiver =
+            std::thread::spawn(move || receive_once(&listener, &dst_clone, &receiver_id, "999999"));
+        let sender_id = LocalIdentity::generate("Sender").unwrap();
+        let result = send_files(addr, &sender_id, "123456", &[f1]);
+        assert!(matches!(result, Err(NearbyError::Rejected)), "{result:?}");
         assert!(matches!(
             receiver.join().unwrap(),
-            Err(NearbyError::Rejected)
+            Err(NearbyError::Handshake(_))
         ));
         assert!(!dst.join("secret.txt").exists());
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn plaintext_v1_peer_is_rejected() {
+        let dst = tempdir("dst-v1");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dst_clone = dst.clone();
+        let receiver_id = LocalIdentity::generate("Receiver").unwrap();
+        let receiver =
+            std::thread::spawn(move || receive_once(&listener, &dst_clone, &receiver_id, "123456"));
+        // Old v1 framing: [kind][len][UNIFY1 header...], no version byte.
+        let mut stream = TcpStream::connect(addr).unwrap();
+        let payload = b"UNIFY1old-plaintext-header";
+        stream.write_all(&[FRAME_HEADER]).unwrap();
+        stream
+            .write_all(&(payload.len() as u32).to_be_bytes())
+            .unwrap();
+        stream.write_all(payload).unwrap();
+        assert!(matches!(
+            receiver.join().unwrap(),
+            Err(NearbyError::Handshake(_))
+        ));
+        let _ = fs::remove_dir_all(&dst);
+    }
+
+    /// Forward frames between two sockets; optionally flip a byte in the
+    /// first chunk frame and record what chunk bytes looked like on the wire.
+    fn proxy_frames(
+        mut from: TcpStream,
+        mut to: TcpStream,
+        tamper_chunk: bool,
+        captured: std::sync::mpsc::Sender<Vec<u8>>,
+    ) {
+        let mut tampered = false;
+        loop {
+            let mut head = [0u8; 6];
+            if from.read_exact(&mut head).is_err() {
+                let _ = to.shutdown(std::net::Shutdown::Write);
+                return;
+            }
+            let len = u32::from_be_bytes([head[2], head[3], head[4], head[5]]) as usize;
+            let mut payload = vec![0u8; len];
+            if from.read_exact(&mut payload).is_err() {
+                return;
+            }
+            if head[1] == FRAME_CHUNK {
+                let _ = captured.send(payload.clone());
+                if tamper_chunk && !tampered {
+                    tampered = true;
+                    let last = payload.len() - 1;
+                    payload[last] ^= 0x01;
+                }
+            }
+            if to.write_all(&head).is_err() || to.write_all(&payload).is_err() {
+                return;
+            }
+        }
+    }
+
+    #[test]
+    fn tampered_frame_is_rejected_and_wire_is_encrypted() {
+        let src = tempdir("src3");
+        let dst = tempdir("dst3");
+        let marker = b"PLAINTEXT-MARKER-that-must-not-appear-on-the-wire";
+        let f1 = src.join("marked.bin");
+        fs::write(&f1, marker.repeat(40)).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let receiver_addr = listener.local_addr().unwrap();
+        let dst_clone = dst.clone();
+        let receiver_id = LocalIdentity::generate("Receiver").unwrap();
+        let receiver =
+            std::thread::spawn(move || receive_once(&listener, &dst_clone, &receiver_id, "123456"));
+
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let (capture_tx, capture_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let proxy = std::thread::spawn(move || {
+            let (client, _) = proxy_listener.accept().unwrap();
+            let server = TcpStream::connect(receiver_addr).unwrap();
+            let client_read = client.try_clone().unwrap();
+            let server_write = server.try_clone().unwrap();
+            let up = std::thread::spawn(move || {
+                proxy_frames(client_read, server_write, true, capture_tx)
+            });
+            let (sink_tx, _sink_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+            proxy_frames(server, client, false, sink_tx);
+            let _ = up.join();
+        });
+
+        let sender_id = LocalIdentity::generate("Sender").unwrap();
+        let result = send_files(proxy_addr, &sender_id, "123456", &[f1]);
+        assert!(result.is_err(), "tampered transfer must fail: {result:?}");
+        assert!(matches!(
+            receiver.join().unwrap(),
+            Err(NearbyError::Handshake(_))
+        ));
+        // Partial output was cleaned up.
+        assert!(!dst.join("marked.bin").exists());
+        // The chunk on the wire was ciphertext, not the file contents.
+        let captured = capture_rx.recv().unwrap();
+        assert!(
+            !captured
+                .windows(marker.len())
+                .any(|window| window == marker.as_slice()),
+            "file contents leaked in plaintext"
+        );
+        let _ = proxy.join();
         let _ = fs::remove_dir_all(&src);
         let _ = fs::remove_dir_all(&dst);
     }

@@ -39,3 +39,5 @@ Updated: 2026-12-13
 - 2026-12-13 (offline): GIF + lossless WebP decoders; app a11y tree + Tab focus traversal + focus ring; nearby mDNS browsing + receiver mode with PIN accept (UDP blocked in VM, unit-tested). Local only.
 
 - 2026-12-13 (offline): TLS1.3 socket driver + chain verification + HTTPS in net (openssl s_server E2E); TAR/gzip full + 7z reader (stored/deflate/delta; LZMA pending). Local only.
+
+- 2026-12-13 (offline): LZMA/LZMA2 decoder + xz container; default .7z works. Nearby sharing v2 Noise XXpsk0 encrypted, persistent identity. Local only.

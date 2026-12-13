@@ -1585,7 +1585,14 @@ impl App {
                 } else if row.contains(self.hover) {
                     p.rounded_rect(row, 7.0, t.surface_hover);
                 }
-                let label = format!("{}  ·  {}  ·  {}", dev.name, dev.platform, dev.addr);
+                let label = if dev.fingerprint.is_empty() {
+                    format!("{}  ·  {}  ·  {}", dev.name, dev.platform, dev.addr)
+                } else {
+                    format!(
+                        "{}  ·  {}  ·  {}  ·  key {}",
+                        dev.name, dev.platform, dev.addr, dev.fingerprint
+                    )
+                };
                 text.draw(
                     p.framebuffer(),
                     &text.fit(&label, 13.5, row.width() - 20.0),
@@ -1632,16 +1639,20 @@ impl App {
             t.text,
         );
         let send_note = if dlg.paths.is_empty() {
-            "Select file(s) in the folder to send, or turn on Receive.".to_string()
+            format!(
+                "Select file(s) to send, or Receive. Your key: {}",
+                self.nearby_net.identity.fingerprint()
+            )
         } else {
             format!(
-                "Sending {} file(s). The receiver must enter this PIN.",
-                dlg.paths.len()
+                "Sending {} file(s), end-to-end encrypted. Enter the receiver's PIN. Your key: {}",
+                dlg.paths.len(),
+                self.nearby_net.identity.fingerprint()
             )
         };
         text.draw(
             p.framebuffer(),
-            &send_note,
+            &text.fit(&send_note, 13.0, bw - 48.0),
             r.left() + 24.0,
             r.top() + 258.0,
             13.0,
@@ -1754,7 +1765,10 @@ impl App {
             );
         }
         let pin_line = if prompt.pin_ok {
-            "PIN matches the one shown on this device.".to_string()
+            format!(
+                "PIN verified · encrypted · sender key {}",
+                prompt.sender_fingerprint
+            )
         } else {
             "PIN does NOT match — this transfer will be rejected.".to_string()
         };

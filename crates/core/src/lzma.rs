@@ -1,0 +1,846 @@
+//! LZMA1 + LZMA2 decoder, std only. No encoder.
+//!
+//! Implemented from the LZMA specification (range coder, probability
+//! model with literal/match/rep states, length and distance slot
+//! coders) and the LZMA2 chunk format as used by 7z and xz:
+//!
+//! - [`decode_lzma`]: raw LZMA1 stream with 5-byte properties
+//!   (lc/lp/pb + dictionary size), decoded to a known size or to the
+//!   end marker when the size is unknown.
+//! - [`decode_lzma_alone`]: legacy `.lzma` container (13-byte header).
+//! - [`decode_lzma2`]: LZMA2 chunk stream: uncompressed chunks,
+//!   dictionary/state/property resets, compressed chunks sharing one
+//!   dictionary. A state reset resets the probability model, state
+//!   machine and rep distances but keeps the dictionary (verified
+//!   against liblzma with crafted chunks).
+//!
+//! Corrupt input (bad properties, truncated stream, distance beyond
+//! the dictionary history, end marker before the expected size) is
+//! reported as [`ArchiveError::Invalid`], never a panic. Output is
+//! capped at 4 GiB to bound memory on hostile input.
+
+use crate::archive::{ArchiveError, Result};
+
+const PROB_INIT: u16 = 1024;
+const PROB_TOTAL_BITS: u32 = 11;
+const PROB_MOVE_BITS: u32 = 5;
+const NUM_STATES: usize = 12;
+const NUM_POS_STATES: usize = 16; // 1 << pb, pb <= 4
+const END_POS_MODEL_INDEX: u32 = 14;
+const NUM_LEN_TO_POS_STATES: usize = 4;
+const MAX_OUTPUT: u64 = 4 << 30;
+
+/// LZMA properties: literal context bits, literal position bits,
+/// position bits, and dictionary size in bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LzmaProps {
+    pub lc: u8,
+    pub lp: u8,
+    pub pb: u8,
+    pub dict_size: u32,
+}
+
+impl LzmaProps {
+    /// Decode the packed lc/lp/pb byte: `(pb * 5 + lp) * 9 + lc`.
+    pub fn from_byte(byte: u8, dict_size: u32) -> Result<Self> {
+        if byte > 224 {
+            return Err(ArchiveError::Invalid("lzma properties byte"));
+        }
+        let lc = byte % 9;
+        let rest = byte / 9;
+        let lp = rest % 5;
+        let pb = rest / 5;
+        if lc + lp > 4 {
+            return Err(ArchiveError::Invalid("lzma lc+lp too large"));
+        }
+        Ok(Self {
+            lc,
+            lp,
+            pb,
+            dict_size,
+        })
+    }
+
+    /// Parse the 5-byte property block used by 7z and `.lzma`:
+    /// one lc/lp/pb byte plus little-endian dictionary size.
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < 5 {
+            return Err(ArchiveError::Invalid("lzma properties truncated"));
+        }
+        let dict_size = u32::from_le_bytes(bytes[1..5].try_into().unwrap());
+        Self::from_byte(bytes[0], dict_size)
+    }
+}
+
+/// Dictionary size for an LZMA2 dictionary-size property byte
+/// (7z coder properties and the xz LZMA2 filter properties).
+pub fn lzma2_dict_size(prop: u8) -> Result<u32> {
+    if prop > 40 {
+        return Err(ArchiveError::Invalid("lzma2 dictionary size property"));
+    }
+    if prop == 40 {
+        return Ok(u32::MAX);
+    }
+    Ok((2 | (prop as u32 & 1)) << (prop as u32 / 2 + 11))
+}
+
+// ---------- range decoder ----------
+
+struct RangeDecoder<'a> {
+    data: &'a [u8],
+    pos: usize,
+    range: u32,
+    code: u32,
+}
+
+impl<'a> RangeDecoder<'a> {
+    fn new(data: &'a [u8]) -> Result<Self> {
+        // First byte is always zero in a valid stream; the first
+        // five bytes prime the code value.
+        if data.len() < 5 {
+            return Err(ArchiveError::Invalid("lzma stream truncated"));
+        }
+        if data[0] != 0 {
+            return Err(ArchiveError::Invalid("lzma stream first byte nonzero"));
+        }
+        let mut code = 0u32;
+        for &b in &data[..5] {
+            code = (code << 8) | b as u32;
+        }
+        Ok(Self {
+            data,
+            pos: 5,
+            range: u32::MAX,
+            code,
+        })
+    }
+
+    fn normalize(&mut self) -> Result<()> {
+        if self.range < (1 << 24) {
+            let b = *self
+                .data
+                .get(self.pos)
+                .ok_or(ArchiveError::Invalid("lzma stream truncated"))?;
+            self.pos += 1;
+            self.range <<= 8;
+            self.code = (self.code << 8) | b as u32;
+        }
+        Ok(())
+    }
+
+    fn bit(&mut self, prob: &mut u16) -> Result<u32> {
+        let bound = (self.range >> PROB_TOTAL_BITS) * *prob as u32;
+        let bit = if self.code < bound {
+            self.range = bound;
+            *prob += ((1 << PROB_TOTAL_BITS) - *prob) >> PROB_MOVE_BITS;
+            0
+        } else {
+            self.code -= bound;
+            self.range -= bound;
+            *prob -= *prob >> PROB_MOVE_BITS;
+            1
+        };
+        self.normalize()?;
+        Ok(bit)
+    }
+
+    /// Binary-tree decode of `bits` bits; `probs` is indexed from 1.
+    fn bittree(&mut self, probs: &mut [u16], bits: u32) -> Result<u32> {
+        let mut m = 1usize;
+        for _ in 0..bits {
+            m = (m << 1) + self.bit(&mut probs[m])? as usize;
+        }
+        Ok(m as u32 - (1 << bits))
+    }
+
+    /// Reverse (LSB-first) binary-tree decode starting at `offset`.
+    fn rev_bittree(&mut self, probs: &mut [u16], offset: usize, bits: u32) -> Result<u32> {
+        let mut m = 1usize;
+        let mut value = 0u32;
+        for i in 0..bits {
+            let bit = self.bit(&mut probs[offset + m])?;
+            m = (m << 1) + bit as usize;
+            value |= bit << i;
+        }
+        Ok(value)
+    }
+
+    fn direct_bits(&mut self, bits: u32) -> Result<u32> {
+        let mut value = 0u32;
+        for _ in 0..bits {
+            self.range >>= 1;
+            value <<= 1;
+            if self.code >= self.range {
+                self.code -= self.range;
+                value |= 1;
+            }
+            self.normalize()?;
+        }
+        Ok(value)
+    }
+}
+
+// ---------- probability model ----------
+
+struct LenProbs {
+    choice: u16,
+    choice2: u16,
+    low: [[u16; 8]; NUM_POS_STATES],
+    mid: [[u16; 8]; NUM_POS_STATES],
+    high: [u16; 256],
+}
+
+impl LenProbs {
+    fn new() -> Self {
+        Self {
+            choice: PROB_INIT,
+            choice2: PROB_INIT,
+            low: [[PROB_INIT; 8]; NUM_POS_STATES],
+            mid: [[PROB_INIT; 8]; NUM_POS_STATES],
+            high: [PROB_INIT; 256],
+        }
+    }
+    fn decode(&mut self, rc: &mut RangeDecoder, pos_state: usize) -> Result<u32> {
+        if rc.bit(&mut self.choice)? == 0 {
+            rc.bittree(&mut self.low[pos_state], 3)
+        } else if rc.bit(&mut self.choice2)? == 0 {
+            Ok(8 + rc.bittree(&mut self.mid[pos_state], 3)?)
+        } else {
+            Ok(16 + rc.bittree(&mut self.high, 8)?)
+        }
+    }
+}
+
+struct Probs {
+    is_match: [u16; NUM_STATES * NUM_POS_STATES],
+    is_rep: [u16; NUM_STATES],
+    is_rep_g0: [u16; NUM_STATES],
+    is_rep_g1: [u16; NUM_STATES],
+    is_rep_g2: [u16; NUM_STATES],
+    is_rep_long: [u16; NUM_STATES * NUM_POS_STATES],
+    pos_slot: [[u16; 64]; NUM_LEN_TO_POS_STATES],
+    spec_pos: [u16; 128],
+    align: [u16; 16],
+    len: LenProbs,
+    rep_len: LenProbs,
+    literal: Vec<u16>,
+}
+
+impl Probs {
+    fn new(lc: u8, lp: u8) -> Self {
+        Self {
+            is_match: [PROB_INIT; NUM_STATES * NUM_POS_STATES],
+            is_rep: [PROB_INIT; NUM_STATES],
+            is_rep_g0: [PROB_INIT; NUM_STATES],
+            is_rep_g1: [PROB_INIT; NUM_STATES],
+            is_rep_g2: [PROB_INIT; NUM_STATES],
+            is_rep_long: [PROB_INIT; NUM_STATES * NUM_POS_STATES],
+            pos_slot: [[PROB_INIT; 64]; NUM_LEN_TO_POS_STATES],
+            spec_pos: [PROB_INIT; 128],
+            align: [PROB_INIT; 16],
+            len: LenProbs::new(),
+            rep_len: LenProbs::new(),
+            literal: vec![PROB_INIT; 0x300 << (lc + lp)],
+        }
+    }
+    fn reset(&mut self, lc: u8, lp: u8) {
+        *self = Self::new(lc, lp);
+    }
+}
+
+// ---------- decoder core (dictionary + state) ----------
+
+struct Core {
+    props: LzmaProps,
+    probs: Probs,
+    state: u32,
+    reps: [u32; 4],
+    out: Vec<u8>,
+    /// Offset in `out` where the current dictionary history starts.
+    dict_start: usize,
+}
+
+impl Core {
+    fn new(props: LzmaProps) -> Self {
+        Self {
+            probs: Probs::new(props.lc, props.lp),
+            props,
+            state: 0,
+            reps: [0; 4],
+            out: Vec::new(),
+            dict_start: 0,
+        }
+    }
+
+    fn reset_state(&mut self, props: Option<LzmaProps>) {
+        if let Some(p) = props {
+            self.props = p;
+        }
+        self.probs.reset(self.props.lc, self.props.lp);
+        self.state = 0;
+        self.reps = [0; 4];
+    }
+
+    fn reset_dict(&mut self) {
+        self.dict_start = self.out.len();
+    }
+
+    /// Bytes of dictionary history available for matches.
+    fn available(&self) -> usize {
+        let hist = self.out.len() - self.dict_start;
+        let dict = if self.props.dict_size == 0 {
+            4096
+        } else {
+            self.props.dict_size as usize
+        };
+        hist.min(dict)
+    }
+
+    /// Position within the (circular) dictionary, for pos_state and
+    /// literal position contexts.
+    fn dict_pos(&self) -> usize {
+        let pos = self.out.len() - self.dict_start;
+        let dict = if self.props.dict_size == 0 {
+            4096
+        } else {
+            self.props.dict_size as usize
+        };
+        pos % dict
+    }
+
+    fn copy_match(&mut self, len: usize, rep: u32) -> Result<()> {
+        if rep as usize >= self.available() {
+            return Err(ArchiveError::Invalid("lzma distance beyond dictionary"));
+        }
+        let dist = rep as usize + 1;
+        let start = self.out.len() - dist;
+        if dist >= len {
+            self.out.extend_from_within(start..start + len);
+        } else {
+            for i in 0..len {
+                let b = self.out[start + i];
+                self.out.push(b);
+            }
+        }
+        Ok(())
+    }
+
+    /// Decode one LZMA stream segment into `out`, stopping at
+    /// `target` total output length when given, else at the end
+    /// marker. Returns bytes consumed from `input`.
+    fn decode(&mut self, input: &[u8], target: Option<usize>) -> Result<usize> {
+        if let Some(t) = target {
+            if self.out.len() >= t {
+                return Ok(0);
+            }
+            if t as u64 > MAX_OUTPUT {
+                return Err(ArchiveError::Unsupported("lzma output too large"));
+            }
+        }
+        let mut rc = RangeDecoder::new(input)?;
+        let lc = self.props.lc as u32;
+        let lp_mask = (1usize << self.props.lp) - 1;
+        let pb_mask = (1usize << self.props.pb) - 1;
+        loop {
+            if let Some(t) = target {
+                if self.out.len() >= t {
+                    break;
+                }
+            } else if self.out.len() as u64 >= MAX_OUTPUT {
+                return Err(ArchiveError::Unsupported("lzma output too large"));
+            }
+            let dict_pos = self.dict_pos();
+            let pos_state = dict_pos & pb_mask;
+            let state = self.state as usize;
+            if rc.bit(&mut self.probs.is_match[(state << 4) + pos_state])? == 0 {
+                // Literal.
+                let prev = if self.out.len() > self.dict_start {
+                    *self.out.last().unwrap()
+                } else {
+                    0
+                };
+                let lit_state = ((dict_pos & lp_mask) << lc) + (prev as usize >> (8 - lc));
+                let base = 0x300 * lit_state;
+                let mut symbol = 1usize;
+                if self.state >= 7 {
+                    // Matched literal: bits are coded against the byte
+                    // at the current rep distance until they diverge.
+                    let rep = self.reps[0] as usize;
+                    if rep >= self.available() {
+                        return Err(ArchiveError::Invalid("lzma distance beyond dictionary"));
+                    }
+                    let mut match_byte = self.out[self.out.len() - rep - 1];
+                    loop {
+                        let match_bit = (match_byte >> 7) as usize;
+                        match_byte <<= 1;
+                        let bit = rc.bit(
+                            &mut self.probs.literal[base + 0x100 + (match_bit << 8) + symbol],
+                        )? as usize;
+                        symbol = (symbol << 1) | bit;
+                        if match_bit != bit || symbol >= 0x100 {
+                            break;
+                        }
+                    }
+                }
+                while symbol < 0x100 {
+                    let bit = rc.bit(&mut self.probs.literal[base + symbol])? as usize;
+                    symbol = (symbol << 1) | bit;
+                }
+                self.out.push(symbol as u8);
+                self.state = match self.state {
+                    0..=3 => 0,
+                    4..=9 => self.state - 3,
+                    _ => self.state - 6,
+                };
+                continue;
+            }
+            // Match or rep match.
+            let len: usize;
+            if rc.bit(&mut self.probs.is_rep[state])? == 1 {
+                if self.available() == 0 {
+                    return Err(ArchiveError::Invalid(
+                        "lzma rep match with empty dictionary",
+                    ));
+                }
+                if rc.bit(&mut self.probs.is_rep_g0[state])? == 0 {
+                    if rc.bit(&mut self.probs.is_rep_long[(state << 4) + pos_state])? == 0 {
+                        // Short rep: one byte at rep0.
+                        self.state = if self.state < 7 { 9 } else { 11 };
+                        let rep = self.reps[0];
+                        self.copy_match(1, rep)?;
+                        continue;
+                    }
+                    // Long rep at rep0.
+                } else {
+                    // Long rep at rep1/rep2/rep3: rotate it to rep0.
+                    let idx = if rc.bit(&mut self.probs.is_rep_g1[state])? == 0 {
+                        1
+                    } else if rc.bit(&mut self.probs.is_rep_g2[state])? == 0 {
+                        2
+                    } else {
+                        3
+                    };
+                    let dist = self.reps[idx];
+                    for i in (1..=idx).rev() {
+                        self.reps[i] = self.reps[i - 1];
+                    }
+                    self.reps[0] = dist;
+                }
+                len = self.probs.rep_len.decode(&mut rc, pos_state)? as usize + 2;
+                self.state = if self.state < 7 { 8 } else { 11 };
+            } else {
+                // New match: length, then distance slot + spec bits.
+                len = self.probs.len.decode(&mut rc, pos_state)? as usize + 2;
+                let len_slot = (len - 2).min(NUM_LEN_TO_POS_STATES - 1);
+                let slot = rc.bittree(&mut self.probs.pos_slot[len_slot], 6)?;
+                let rep = if slot < 4 {
+                    slot
+                } else {
+                    let num_direct = (slot >> 1) - 1;
+                    let base = (2 + (slot & 1)) << num_direct;
+                    if slot >= END_POS_MODEL_INDEX {
+                        let high = rc.direct_bits(num_direct - 4)?;
+                        let low = rc.rev_bittree(&mut self.probs.align, 0, 4)?;
+                        base + (high << 4) + low
+                    } else {
+                        base + rc.rev_bittree(
+                            &mut self.probs.spec_pos,
+                            (base - slot) as usize,
+                            num_direct,
+                        )?
+                    }
+                };
+                if rep == u32::MAX {
+                    // End marker.
+                    if let Some(t) = target {
+                        if self.out.len() < t {
+                            return Err(ArchiveError::Invalid(
+                                "lzma end marker before expected size",
+                            ));
+                        }
+                    }
+                    break;
+                }
+                self.reps[3] = self.reps[2];
+                self.reps[2] = self.reps[1];
+                self.reps[1] = self.reps[0];
+                self.reps[0] = rep;
+                self.state = if self.state < 7 { 7 } else { 10 };
+            }
+            if let Some(t) = target {
+                if self.out.len() + len > t {
+                    return Err(ArchiveError::Invalid("lzma output exceeds expected size"));
+                }
+            }
+            let rep = self.reps[0];
+            self.copy_match(len, rep)?;
+        }
+        Ok(rc.pos)
+    }
+}
+
+// ---------- public entry points ----------
+
+/// Decode a raw LZMA1 stream. With `expected_size`, decoding stops
+/// after that many bytes (end marker optional); without it, decoding
+/// runs to the end marker.
+pub fn decode_lzma(props: &LzmaProps, input: &[u8], expected_size: Option<u64>) -> Result<Vec<u8>> {
+    Ok(decode_lzma_consumed(props, input, expected_size)?.0)
+}
+
+/// Like [`decode_lzma`], also returning input bytes consumed.
+pub fn decode_lzma_consumed(
+    props: &LzmaProps,
+    input: &[u8],
+    expected_size: Option<u64>,
+) -> Result<(Vec<u8>, usize)> {
+    let mut core = Core::new(*props);
+    if let Some(size) = expected_size {
+        if size > MAX_OUTPUT {
+            return Err(ArchiveError::Unsupported("lzma output too large"));
+        }
+        core.out.reserve(size.min(64 << 20) as usize);
+    }
+    let consumed = core.decode(input, expected_size.map(|s| s as usize))?;
+    Ok((core.out, consumed))
+}
+
+/// Decode a legacy `.lzma` file: 5-byte properties, dictionary size,
+/// 8-byte uncompressed size (all-ones for unknown), then the stream.
+pub fn decode_lzma_alone(data: &[u8]) -> Result<Vec<u8>> {
+    if data.len() < 13 {
+        return Err(ArchiveError::Invalid("lzma alone header truncated"));
+    }
+    let props = LzmaProps::parse(&data[..5])?;
+    let size = u64::from_le_bytes(data[5..13].try_into().unwrap());
+    let expected = if size == u64::MAX { None } else { Some(size) };
+    decode_lzma(&props, &data[13..], expected)
+}
+
+/// Decode an LZMA2 chunk stream. `dict_prop` is the dictionary-size
+/// property byte from the container (7z coder properties / xz filter
+/// properties); pass `None` when the container does not carry one
+/// (raw LZMA2), in which case a large dictionary is assumed.
+/// Returns the decoded bytes and input bytes consumed (including the
+/// terminating zero control byte when present).
+pub fn decode_lzma2(
+    input: &[u8],
+    dict_prop: Option<u8>,
+    expected_size: Option<u64>,
+) -> Result<(Vec<u8>, usize)> {
+    if let Some(size) = expected_size {
+        if size > MAX_OUTPUT {
+            return Err(ArchiveError::Unsupported("lzma output too large"));
+        }
+    }
+    let dict_size = match dict_prop {
+        Some(p) => lzma2_dict_size(p)?,
+        None => u32::MAX,
+    };
+    // Placeholder properties until the first compressed chunk carries
+    // real ones; uncompressed chunks may precede it.
+    let mut core = Core::new(LzmaProps {
+        lc: 3,
+        lp: 0,
+        pb: 2,
+        dict_size,
+    });
+    if let Some(size) = expected_size {
+        core.out.reserve(size.min(64 << 20) as usize);
+    }
+    let mut have_props = false;
+    let mut pos = 0usize;
+    loop {
+        if let Some(size) = expected_size {
+            if core.out.len() as u64 >= size {
+                // Consume the terminator if it is next.
+                if input.get(pos) == Some(&0) {
+                    pos += 1;
+                }
+                break;
+            }
+        }
+        let control = *input
+            .get(pos)
+            .ok_or(ArchiveError::Invalid("lzma2 stream truncated"))?;
+        pos += 1;
+        match control {
+            0x00 => break,
+            0x01 | 0x02 => {
+                let size = read_u16be(input, pos)? as usize + 1;
+                pos += 2;
+                let end = pos
+                    .checked_add(size)
+                    .filter(|&e| e <= input.len())
+                    .ok_or(ArchiveError::Invalid("lzma2 stream truncated"))?;
+                if let Some(expected) = expected_size {
+                    if core.out.len() as u64 + size as u64 > expected {
+                        return Err(ArchiveError::Invalid("lzma2 output exceeds expected size"));
+                    }
+                } else if core.out.len() as u64 + size as u64 > MAX_OUTPUT {
+                    return Err(ArchiveError::Unsupported("lzma output too large"));
+                }
+                if control == 0x01 {
+                    core.reset_dict();
+                }
+                core.out.extend_from_slice(&input[pos..end]);
+                pos = end;
+            }
+            0x80..=0xFF => {
+                let unpacked =
+                    (((control & 0x1F) as usize) << 16) + read_u16be(input, pos)? as usize + 1;
+                let packed = read_u16be(input, pos + 2)? as usize + 1;
+                pos += 4;
+                let reset = (control >> 5) & 0x03;
+                let mut new_props = None;
+                if reset >= 2 {
+                    let byte = *input
+                        .get(pos)
+                        .ok_or(ArchiveError::Invalid("lzma2 stream truncated"))?;
+                    pos += 1;
+                    new_props = Some(LzmaProps::from_byte(byte, dict_size)?);
+                }
+                let end = pos
+                    .checked_add(packed)
+                    .filter(|&e| e <= input.len())
+                    .ok_or(ArchiveError::Invalid("lzma2 stream truncated"))?;
+                if !have_props && new_props.is_none() {
+                    return Err(ArchiveError::Invalid(
+                        "lzma2 compressed chunk before properties",
+                    ));
+                }
+                if reset >= 1 {
+                    core.reset_state(new_props);
+                    have_props = true;
+                }
+                if reset == 3 {
+                    core.reset_dict();
+                }
+                if let Some(expected) = expected_size {
+                    if core.out.len() as u64 + unpacked as u64 > expected {
+                        return Err(ArchiveError::Invalid("lzma2 output exceeds expected size"));
+                    }
+                }
+                let target = core.out.len() + unpacked;
+                core.decode(&input[pos..end], Some(target))?;
+                pos = end;
+            }
+            _ => return Err(ArchiveError::Invalid("lzma2 control byte")),
+        }
+    }
+    if let Some(expected) = expected_size {
+        if core.out.len() as u64 != expected {
+            return Err(ArchiveError::Invalid("lzma2 output size mismatch"));
+        }
+    }
+    Ok((core.out, pos))
+}
+
+fn read_u16be(data: &[u8], pos: usize) -> Result<u16> {
+    let bytes = data
+        .get(pos..pos + 2)
+        .ok_or(ArchiveError::Invalid("lzma2 stream truncated"))?;
+    Ok(u16::from_be_bytes(bytes.try_into().unwrap()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sha256::sha256_hex;
+
+    fn fixture(hex: &str) -> Vec<u8> {
+        let digits: Vec<u8> = hex.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        digits
+            .chunks(2)
+            .map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap())
+            .collect()
+    }
+
+    fn text() -> Vec<u8> {
+        b"Hello hello hello, unify explorer! ".repeat(50)
+    }
+
+    fn bin_data() -> Vec<u8> {
+        let mut v: Vec<u8> = (0..5000u32)
+            .map(|i| ((i * i + i / 7) % 256) as u8)
+            .collect();
+        v.extend_from_slice(&[0u8; 1000]);
+        for _ in 0..4 {
+            v.extend(0..=255u8);
+        }
+        v
+    }
+
+    #[test]
+    fn props_parsing() {
+        let p = LzmaProps::from_byte(0x5D, 1 << 23).unwrap();
+        assert_eq!((p.lc, p.lp, p.pb), (3, 0, 2));
+        assert!(LzmaProps::from_byte(225, 0).is_err());
+        // lc=4, lp=1 -> lc+lp=5 invalid: byte = (0*5+1)*9+4 = 13
+        assert!(LzmaProps::from_byte(13, 0).is_err());
+        assert_eq!(lzma2_dict_size(0).unwrap(), 4096);
+        assert_eq!(lzma2_dict_size(22).unwrap(), 8 << 20);
+        assert_eq!(lzma2_dict_size(40).unwrap(), u32::MAX);
+        assert!(lzma2_dict_size(41).is_err());
+    }
+
+    #[test]
+    fn alone_preset_and_custom() {
+        // Python lzma FORMAT_ALONE, preset 6 (unknown size in header,
+        // end marker terminates).
+        let data = fixture(include_str!("lzma_fixture_alone.hex"));
+        assert_eq!(decode_lzma_alone(&data).unwrap(), text());
+        // Custom lc=0 lp=2 pb=0, 64 KiB dictionary, binary data.
+        let data = fixture(include_str!("lzma_fixture_alone_custom.hex"));
+        let out = decode_lzma_alone(&data).unwrap();
+        assert_eq!(out.len(), 7024);
+        assert_eq!(
+            sha256_hex(&out),
+            "8537fe68d3fdc9ce7106cb8886ec9335bf47a425f95744d9f6896a3af18f4a40"
+        );
+        assert_eq!(out, bin_data());
+    }
+
+    #[test]
+    fn raw_lzma1_known_and_unknown_size() {
+        let data = fixture(include_str!("lzma_fixture_raw1.hex"));
+        let props = LzmaProps::from_byte(0x5D, 1 << 23).unwrap();
+        assert_eq!(
+            decode_lzma(&props, &data, Some(text().len() as u64)).unwrap(),
+            text()
+        );
+        // End marker present in the raw stream.
+        assert_eq!(decode_lzma(&props, &data, None).unwrap(), text());
+        // Wrong expected size is an error, not wrong output.
+        assert!(decode_lzma(&props, &data, Some(10)).is_err());
+        assert!(decode_lzma(&props, &data, Some(99999)).is_err());
+    }
+
+    #[test]
+    fn lzma2_small_and_resets() {
+        let data = fixture(include_str!("lzma_fixture_raw2.hex"));
+        let (out, consumed) = decode_lzma2(&data, None, Some(text().len() as u64)).unwrap();
+        assert_eq!(out, text());
+        assert_eq!(consumed, data.len());
+        let (out, _) = decode_lzma2(&data, Some(22), None).unwrap();
+        assert_eq!(out, text());
+
+        // State reset chunk (crafted, liblzma-verified): fresh
+        // probability model, matches reference the prior dictionary.
+        let data = fixture(include_str!("lzma_fixture_raw2_statereset.hex"));
+        let data1 = b"hello world, hello unify! ".repeat(100);
+        let mut expect = data1.clone();
+        expect.extend_from_slice(&(data1.repeat(2))[..5000]);
+        let (out, consumed) = decode_lzma2(&data, None, None).unwrap();
+        assert_eq!(out, expect);
+        assert_eq!(consumed, data.len());
+
+        // Property reset chunk (lc=0 lp=2 pb=0), literal payload.
+        let data = fixture(include_str!("lzma_fixture_raw2_propsreset.hex"));
+        let mut expect = data1.clone();
+        expect.extend_from_slice(
+            b"Props reset chunk with literal data! 12345 "
+                .repeat(3)
+                .as_slice(),
+        );
+        let (out, _) = decode_lzma2(&data, None, None).unwrap();
+        assert_eq!(out, expect);
+
+        // Dictionary reset mid-stream (two streams concatenated).
+        let data = fixture(include_str!("lzma_fixture_raw2_dictreset.hex"));
+        let mut expect = b"alpha ".repeat(100);
+        expect.extend_from_slice(b"beta ".repeat(100).as_slice());
+        let (out, _) = decode_lzma2(&data, Some(12), None).unwrap();
+        assert_eq!(out, expect);
+    }
+
+    #[test]
+    fn lzma2_multi_chunk_and_flush() {
+        // 2.6 MB unpacked across two chunks (second chunk no reset).
+        let data = fixture(include_str!("lzma_fixture_raw2_multi.hex"));
+        let (out, consumed) = decode_lzma2(&data, Some(18), Some(2_600_000)).unwrap();
+        assert_eq!(out.len(), 2_600_000);
+        assert_eq!(consumed, data.len());
+        assert_eq!(
+            sha256_hex(&out),
+            "fcf1c9b1156372572fb7d959237b1af22bf7a6562720424ae26b72a017916d14"
+        );
+        // Sync-flush chunk boundaries from liblzma.
+        let data = fixture(include_str!("lzma_fixture_raw2_flush.hex"));
+        let (out, _) = decode_lzma2(&data, Some(16), None).unwrap();
+        assert_eq!(out.len(), 59524);
+        assert_eq!(
+            sha256_hex(&out),
+            "b941b58904d3e929af17f24db1e7069b73f30a8bc05305a3604fdfd5c59418fb"
+        );
+        let mut expect = text().repeat(20);
+        expect.extend_from_slice(&bin_data());
+        expect.extend_from_slice(&text().repeat(10));
+        assert_eq!(out, expect);
+    }
+
+    #[test]
+    fn corrupt_inputs_error_not_panic() {
+        let props = LzmaProps::from_byte(0x5D, 1 << 23).unwrap();
+        assert!(decode_lzma(&props, b"", None).is_err());
+        assert!(decode_lzma(&props, &[0xFF; 32], None).is_err());
+        let data = fixture(include_str!("lzma_fixture_raw1.hex"));
+        assert!(decode_lzma(&props, &data[..10], None).is_err());
+        assert!(decode_lzma_alone(b"short").is_err());
+        let mut bad = fixture(include_str!("lzma_fixture_alone.hex"));
+        bad[0] = 0xFF; // invalid props byte
+        assert!(decode_lzma_alone(&bad).is_err());
+        // LZMA2: bad control byte, truncated chunk, bad dict prop,
+        // compressed chunk before any properties.
+        assert!(decode_lzma2(&[0x03, 0, 0], None, None).is_err());
+        assert!(decode_lzma2(&[0xE0, 0x00], None, None).is_err());
+        assert!(decode_lzma2(&[0x00], Some(41), None).is_err());
+        assert!(decode_lzma2(&[0x80, 0, 0, 0, 5, 0, 1, 2, 3, 4, 5, 0], None, None).is_err());
+        // Uncompressed chunks only.
+        let (out, consumed) =
+            decode_lzma2(&[0x01, 0, 2, b'a', b'b', b'c', 0x00], None, None).unwrap();
+        assert_eq!(out, b"abc");
+        assert_eq!(consumed, 7);
+    }
+
+    #[test]
+    fn mutations_never_panic() {
+        // Deterministic single-byte mutations and truncations of real
+        // streams: every call must return Ok or Err, never panic.
+        let alone = fixture(include_str!("lzma_fixture_alone.hex"));
+        let raw2 = fixture(include_str!("lzma_fixture_raw2.hex"));
+        let xz = fixture(include_str!("xz_fixture_crc64.hex"));
+        let mut state = 0x1234_5678u32;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        for _ in 0..2000 {
+            let (src, kind) = match next() % 3 {
+                0 => (&alone, 0),
+                1 => (&raw2, 1),
+                _ => (&xz, 2),
+            };
+            let mut mutated = src.clone();
+            let idx = (next() as usize) % mutated.len();
+            mutated[idx] ^= (next() % 255 + 1) as u8;
+            if next() % 4 == 0 {
+                mutated.truncate((next() as usize) % (mutated.len() + 1));
+            }
+            match kind {
+                0 => {
+                    let _ = decode_lzma_alone(&mutated);
+                }
+                1 => {
+                    let _ = decode_lzma2(&mutated, None, None);
+                    let _ = decode_lzma2(&mutated, Some(22), Some(1750));
+                }
+                _ => {
+                    let _ = crate::xz::decode_xz(&mutated);
+                }
+            }
+        }
+    }
+}

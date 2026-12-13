@@ -13,8 +13,11 @@
 //! - [`archive`]: ZIP read/write, own CRC-32 + inflate/deflate, zip-slip safe
 //!   extract, plus magic-based dispatch across ZIP/TAR/gzip/7z
 //! - [`tar`]: TAR (ustar/pax/GNU, sparse) read/write + gzip
-//! - [`sevenzip`]: 7z reader (stored/LZMA2-stored/deflate/delta coders)
-//! - [`nearby`]: nearby-sharing protocol (identity, mDNS, PIN, TCP transfer)
+//! - [`lzma`]: LZMA1/LZMA2 decoder (range coder, rep matches, resets)
+//! - [`xz`]: xz container reader (blocks, index, CRC32/64/SHA-256 checks)
+//! - [`sevenzip`]: 7z reader (copy/LZMA/LZMA2/deflate/delta coders)
+//! - [`nearby`]: nearby sharing (identity, mDNS, Noise-style XXpsk0
+//!   encrypted TCP transfer, PIN as PSK)
 //! - [`loader`]: background directory loading over a channel
 //! - [`preview`]: EXIF/ID3/FLAC/PDF metadata, text + hex preview
 //! - [`watch`]: inotify filesystem watcher (Linux)
@@ -29,6 +32,7 @@ pub mod duplicates;
 pub mod entry;
 pub mod library;
 pub mod loader;
+pub mod lzma;
 pub mod nearby;
 pub mod net;
 pub mod ops;
@@ -41,6 +45,7 @@ pub mod smb;
 pub mod tar;
 pub mod trash;
 pub mod watch;
+pub mod xz;
 
 pub use archive::{
     crc32, deflate, detect_format, extract_archive, extract_zip, inflate, inflate_consumed,
@@ -53,10 +58,14 @@ pub use entry::{
     Place, SortKey,
 };
 pub use loader::{spawn_loader, LoadRequest, LoadResult, Loader};
+pub use lzma::{
+    decode_lzma, decode_lzma2, decode_lzma_alone, decode_lzma_consumed, lzma2_dict_size, LzmaProps,
+};
 pub use nearby::{
     decode_header, decode_packet, derive_pin, encode_announcement, encode_discovery_query,
-    encode_header, generate_pin, receive_once, send_files, verify_pin, DeviceIdentity, DnsPacket,
-    FileMeta, NearbyError, TransferHeader, SERVICE_TYPE,
+    encode_header, generate_pin, initiator_handshake, receive_once, responder_handshake,
+    send_files, verify_pin, DeviceIdentity, DnsPacket, FileMeta, LocalIdentity, NearbyError,
+    SecureChannel, StaticKeypair, TransferHeader, PROTOCOL_VERSION, SERVICE_TYPE,
 };
 pub use ops::{
     copy_path, delete_path, move_path, ConflictPolicy, OpError, OpProgress, OpResult, UndoStack,
@@ -70,6 +79,7 @@ pub use tar::{
     list_tar_gz, looks_like_tar, read_tar_entry, write_tar_file, write_tar_gz_file, TarEntry,
     TarKind, TarWriter,
 };
+pub use xz::{decode_xz, is_xz};
 
 pub use preview::{
     detect_encoding, metadata_for, metadata_from_bytes, parse_exif, parse_flac, parse_id3v2,

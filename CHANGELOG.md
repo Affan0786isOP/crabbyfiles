@@ -7,6 +7,11 @@ version (currently 0.1.0, pre-release).
 ## [Unreleased]
 
 ### Added
+- Nearby sharing encryption (protocol v2): Noise-style XXpsk0 handshake
+  (X25519 static + ephemeral keys, PIN stretched and mixed as PSK,
+  transcript-hash binding), ChaCha20-Poly1305 encrypted frames with
+  counter nonces, persisted device identity with stable fingerprint.
+  Plaintext v1 peers are rejected.
 - Release/packaging slice: Linux desktop entry + per-user install script,
   Windows Inno Setup script + installer notes, macOS notes, original icon
   (SVG + stdlib PNG generator), user guide, architecture doc, release

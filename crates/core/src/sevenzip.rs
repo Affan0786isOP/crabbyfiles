@@ -9,17 +9,16 @@
 //! - Files info: names (UTF-16LE), empty-stream/empty-file/anti items,
 //!   creation/access/modification times (FILETIME), Windows attributes
 //!   (including the Unix mode stored in the high 16 bits)
-//! - Coders: Copy (stored), LZMA2 with stored (uncompressed) chunks,
-//!   Deflate (via [`crate::archive::inflate`]), Delta filter
+//! - Coders: Copy (stored), LZMA and LZMA2 (via [`crate::lzma`],
+//!   including compressed chunks and encoded headers, so archives
+//!   created at default settings list and extract), Deflate (via
+//!   [`crate::archive::inflate`]), Delta filter
 //! - Per-file and per-folder CRC-32 verification when digests are present
 //!
 //! Not supported, reported as [`ArchiveError::Unsupported`] rather than
-//! guessed at: LZMA and LZMA2-compressed chunks (so most `.7z` files
-//! created at default settings, whose headers are LZMA-compressed, cannot
-//! be listed yet), PPMD, BZip2, BCJ/BCJ2 and other branch filters,
+//! guessed at: PPMD, BZip2, BCJ/BCJ2 and other branch filters,
 //! AES-256 encryption, external (out-of-band) folder/name data, and
-//! non-linear coder graphs such as BCJ2. Stored archives (`7z a -mx=0`)
-//! and LZMA2 archives whose chunks happen to be stored read fully.
+//! non-linear coder graphs such as BCJ2.
 //!
 //! Extraction is zip-slip safe via [`crate::archive::safe_join`]; anti
 //! items (deletion markers) are skipped.
@@ -29,6 +28,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::archive::{crc32, inflate, safe_join, ArchiveError, Result};
+use crate::lzma::{decode_lzma, decode_lzma2, LzmaProps};
 
 const SIGNATURE: [u8; 6] = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C];
 const MAX_FILES: u64 = 1 << 24;
@@ -420,8 +420,6 @@ fn parse_streams_info(cur: &mut Cursor) -> Result<StreamsInfo> {
 
 fn coder_name(id: &[u8]) -> &'static str {
     match id {
-        [0x03, 0x01, 0x01] => "LZMA compression in 7z",
-        [0x21] => "LZMA2 compression in 7z",
         [0x03, 0x04, 0x01] => "PPMD compression in 7z",
         [0x04, 0x02, 0x02] => "BZip2 compression in 7z",
         [0x04, 0x01, 0x09] => "Deflate64 compression in 7z",
@@ -435,7 +433,20 @@ fn coder_name(id: &[u8]) -> &'static str {
 fn apply_coder(coder: &Coder, input: &[u8], expected_size: u64) -> Result<Vec<u8>> {
     let out = match coder.id.as_slice() {
         [0x00] => input.to_vec(), // Copy
-        [0x21] => decode_lzma2_stored(input)?,
+        [0x03, 0x01, 0x01] => {
+            // LZMA; properties are lc/lp/pb byte + dictionary size.
+            let props = LzmaProps::parse(&coder.props)?;
+            decode_lzma(&props, input, Some(expected_size))?
+        }
+        [0x21] => {
+            // LZMA2; the single property byte is the dictionary size.
+            let dict_prop = coder.props.first().copied();
+            let (out, consumed) = decode_lzma2(input, dict_prop, Some(expected_size))?;
+            if consumed != input.len() {
+                return Err(ArchiveError::Invalid("7z lzma2 trailing packed data"));
+            }
+            out
+        }
         [0x04, 0x01, 0x08] => inflate(input)?, // Deflate
         [0x03] => {
             // Delta filter; props byte is delta-1.
@@ -451,46 +462,6 @@ fn apply_coder(coder: &Coder, input: &[u8], expected_size: u64) -> Result<Vec<u8
     };
     if out.len() as u64 != expected_size {
         return Err(ArchiveError::Invalid("7z coder output size mismatch"));
-    }
-    Ok(out)
-}
-
-/// LZMA2 chunk stream, stored (uncompressed) chunks only.
-fn decode_lzma2_stored(input: &[u8]) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut pos = 0;
-    loop {
-        let control = *input
-            .get(pos)
-            .ok_or(ArchiveError::Invalid("lzma2 stream truncated"))?;
-        pos += 1;
-        match control {
-            0x00 => break,
-            0x01 | 0x02 => {
-                // Uncompressed chunk; 0x01 also resets the dictionary,
-                // which does not affect stored data.
-                let size = u16::from_be_bytes([
-                    *input
-                        .get(pos)
-                        .ok_or(ArchiveError::Invalid("lzma2 stream truncated"))?,
-                    *input
-                        .get(pos + 1)
-                        .ok_or(ArchiveError::Invalid("lzma2 stream truncated"))?,
-                ]) as usize
-                    + 1;
-                pos += 2;
-                let end = pos
-                    .checked_add(size)
-                    .filter(|&e| e <= input.len())
-                    .ok_or(ArchiveError::Invalid("lzma2 stream truncated"))?;
-                out.extend_from_slice(&input[pos..end]);
-                pos = end;
-            }
-            0x80..=0xFF => {
-                return Err(ArchiveError::Unsupported("LZMA2 compression in 7z"));
-            }
-            _ => return Err(ArchiveError::Invalid("lzma2 control byte")),
-        }
     }
     Ok(out)
 }
@@ -1062,11 +1033,70 @@ mod tests {
     }
 
     #[test]
-    fn lzma_compressed_is_unsupported_not_wrong() {
+    fn lzma2_compressed_fixture() {
         // libarchive compression=lzma2: the header itself is an
-        // LZMA2-compressed stream, so even listing is Unsupported.
+        // LZMA2-compressed stream, so listing exercises the decoder.
         let data = fixture(include_str!("sevenzip_fixture_lzma2.hex"));
-        assert!(matches!(list_7z(&data), Err(ArchiveError::Unsupported(_))));
+        let entries = list_7z(&data).unwrap();
+        let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "hello.txt",
+                "dir/data.bin",
+                "ünïcodé.txt",
+                "empty.txt",
+                "dir"
+            ]
+        );
+        assert_eq!(
+            read_7z_entry(&data, &entries[0]).unwrap(),
+            b"Hello, unify explorer!\n".repeat(10)
+        );
+        let expect: Vec<u8> = (0..256).map(|i| i as u8).collect::<Vec<_>>().repeat(4);
+        assert_eq!(read_7z_entry(&data, &entries[1]).unwrap(), expect);
+        assert_eq!(read_7z_entry(&data, &entries[2]).unwrap(), b"unicode\n");
+        assert_eq!(read_7z_entry(&data, &entries[3]).unwrap(), b"");
+        assert!(entries[4].is_dir);
+    }
+
+    #[test]
+    fn default_and_lzma_coder_fixtures() {
+        // libarchive default settings (LZMA2) and explicit
+        // compression=lzma2: three files in solid folders.
+        for hex in [
+            include_str!("sevenzip_fixture_default.hex"),
+            include_str!("sevenzip_fixture_lzma2b.hex"),
+        ] {
+            let data = fixture(hex);
+            let entries = list_7z(&data).unwrap();
+            assert_eq!(entries.len(), 3);
+            assert_eq!(
+                read_7z_entry(&data, &entries[0]).unwrap(),
+                b"Hello, unify explorer!\n".repeat(10)
+            );
+            let expect: Vec<u8> = (0..256).map(|i| i as u8).collect::<Vec<_>>().repeat(4);
+            assert_eq!(read_7z_entry(&data, &entries[1]).unwrap(), expect);
+            let mut notes = b"# Notes\n".to_vec();
+            notes.extend_from_slice(&b"lzma in 7z works\n".repeat(100));
+            assert_eq!(read_7z_entry(&data, &entries[2]).unwrap(), notes);
+            let dir = tempdir("default");
+            let written = extract_7z(&data, &dir).unwrap();
+            assert_eq!(written.len(), 3);
+            assert_eq!(fs::read(dir.join("notes.md")).unwrap(), notes);
+            let _ = fs::remove_dir_all(&dir);
+        }
+        // LZMA1 coder (spec-constructed archive, verified readable by
+        // libarchive): plain header, one LZMA folder.
+        let data = fixture(include_str!("sevenzip_fixture_lzma.hex"));
+        let entries = list_7z(&data).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "lzma1.txt");
+        assert_eq!(entries[0].mtime_unix, Some(1_700_000_000));
+        assert_eq!(
+            read_7z_entry(&data, &entries[0]).unwrap(),
+            b"LZMA1 coder inside 7z! ".repeat(40)
+        );
     }
 
     #[test]
