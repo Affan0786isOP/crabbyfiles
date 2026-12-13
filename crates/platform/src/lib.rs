@@ -8,11 +8,14 @@
 use std::fmt;
 use std::time::Duration;
 
+pub use ime::{Candidates, Composition};
+
 pub mod clipboard;
 pub mod dbus;
 #[cfg(unix)]
 pub mod dbus_client;
 pub mod dnd;
+pub mod ime;
 pub mod shell;
 pub mod wayland;
 #[cfg(windows)]
@@ -77,6 +80,10 @@ pub enum Key {
     Unknown(u32),
 }
 
+/// Unified window/input events. All coordinates and sizes are in
+/// *logical* pixels; only framebuffers handed to
+/// [`Window::present`] are in device pixels
+/// (`logical * `[`Window::scale_factor`]`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Resize {
@@ -115,6 +122,28 @@ pub enum Event {
     },
     /// Committed text input (after IME/keymap translation).
     Text(String),
+    /// IME composition (preedit/marked text) changed. `Some` is
+    /// shown underlined at the focused field's cursor; `None`
+    /// clears it (committed, cancelled, or focus lost). The commit
+    /// itself arrives separately as [`Event::Text`].
+    Preedit(Option<Composition>),
+    /// IME candidate list changed (conversion choices). Backends
+    /// whose IME draws its own candidate window never send this;
+    /// the app draws a popup when it arrives.
+    Candidates(Option<Candidates>),
+    /// The IME asks to delete text around the cursor (Wayland
+    /// `delete_surrounding_text`), in bytes before/after.
+    DeleteSurrounding {
+        before: u32,
+        after: u32,
+    },
+    /// Display scale factor changed (moved to another monitor,
+    /// fractional-scale update, DPI change). The app re-renders at
+    /// the new device-pixel size; a `Resize` with the (possibly
+    /// unchanged) logical size follows.
+    ScaleChanged {
+        scale: f32,
+    },
     Focus(bool),
     Close,
     /// Clipboard text delivered after `request_clipboard_text`.
@@ -242,7 +271,8 @@ pub trait Window {
     }
     /// Wait up to `timeout` for the next event; `None` on timeout.
     fn next_event(&mut self, timeout: Duration) -> Option<Event>;
-    /// Present a `width*height` ARGB8888 framebuffer.
+    /// Present a `width*height` ARGB8888 framebuffer in *device*
+    /// pixels (`size() * scale_factor()`).
     fn present(&mut self, framebuffer: &[u32], width: u32, height: u32);
     /// Present only the damaged sub-rectangle `(x, y, w, h)` of the
     /// framebuffer; the rest of the window is assumed to already show
@@ -258,7 +288,19 @@ pub trait Window {
         self.present(framebuffer, width, height);
     }
     fn set_title(&mut self, title: &str);
+    /// Logical window size (layout units).
     fn size(&self) -> (u32, u32);
+    /// Device pixels per logical pixel for this window right now.
+    /// Changes arrive as [`Event::ScaleChanged`].
+    fn scale_factor(&self) -> f32 {
+        1.0
+    }
+    /// Tell the IME where text is being edited: the focused field's
+    /// rect in logical pixels, or `None` when no text field is
+    /// focused (disables the text-input protocol / unsets XIM focus
+    /// so shortcuts are not intercepted). Called every frame by the
+    /// app; backends deduplicate.
+    fn set_text_input_rect(&mut self, _rect: Option<(f32, f32, f32, f32)>) {}
     fn set_cursor(&mut self, _shape: CursorShape) {}
     /// Own the clipboard with `text` (served until another app takes it).
     fn set_clipboard_text(&mut self, _text: String) {}

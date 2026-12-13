@@ -4,12 +4,33 @@
 //! both directions, XDND drop target *and* drag source (dragging files
 //! out to other apps runs a modal pointer-grab loop), and the usual
 //! window/input/present plumbing behind the `Window` trait.
+//!
+//! IME: XIM (`XOpenIM`/`XCreateIC`) with preedit callbacks when an
+//! input method is running (`XMODIFIERS=@im=…`, ibus/fcitx/…), so
+//! composition shows underlined in the focused field and the IM
+//! draws its own candidate window at the spot location we report.
+//! Without an IM, Xlib compose sequences (`XLookupString` +
+//! `XComposeStatus`, locale Compose file) and our own dead-key table
+//! handle ´+e → é style input, with the pending accent shown as
+//! preedit.
+//!
+//! HiDPI: the scale factor comes from `CRABBY_SCALE`, else the
+//! `Xft.dpi` X resource (GNOME/KDE set it to 96×scale, fractional
+//! included), else `GDK_SCALE`/`QT_SCALE_FACTOR`. The X window is
+//! created at device-pixel size; events are converted back to
+//! logical pixels. `RESOURCE_MANAGER` property changes (display
+//! scale changed in Settings) re-read `Xft.dpi` live.
 
 #![allow(non_camel_case_types, dead_code)]
 
 use crate::clipboard::{IncrReceiver, IncrSender, OwnedClipboard, INCR_THRESHOLD};
 use crate::dnd;
-use crate::{CursorShape, Event, Key, Modifiers, MouseButton, PlatformError, Window, WindowConfig};
+use crate::ime::{parse_xft_dpi, ComposeOutcome, ComposeState, DeadKey};
+use crate::{
+    Composition, CursorShape, Event, Key, Modifiers, MouseButton, PlatformError, Window,
+    WindowConfig,
+};
+use foundation::ScaleFactor;
 use std::collections::VecDeque;
 use std::ffi::{c_char, c_int, c_long, c_uint, c_ulong, c_void, CString};
 use std::path::PathBuf;
@@ -304,8 +325,43 @@ extern "C" {
         buffer: *mut c_char,
         len: c_int,
         keysym: *mut c_ulong,
-        status: *mut c_void,
+        status: *mut XComposeStatus,
     ) -> c_int;
+    fn XSupportsLocale() -> c_int;
+    fn XLookupKeysym(event: *mut XKeyEvent, index: c_int) -> c_ulong;
+    fn XChangeKeyboardMapping(
+        dpy: *mut Display,
+        first_keycode: c_int,
+        keysyms_per_keycode: c_int,
+        keysyms: *mut c_ulong,
+        num_codes: c_int,
+    ) -> c_int;
+    fn XSetLocaleModifiers(modifiers: *const c_char) -> *mut c_char;
+    fn XOpenIM(
+        dpy: *mut Display,
+        db: *mut c_void,
+        res_name: *mut c_char,
+        res_class: *mut c_char,
+    ) -> *mut c_void;
+    fn XCloseIM(im: *mut c_void) -> c_int;
+    fn XGetIMValues(im: *mut c_void, ...) -> *mut c_char;
+    fn XCreateIC(im: *mut c_void, ...) -> *mut c_void;
+    fn XDestroyIC(ic: *mut c_void);
+    fn XSetICValues(ic: *mut c_void, ...) -> *mut c_char;
+    fn XSetICFocus(ic: *mut c_void);
+    fn XUnsetICFocus(ic: *mut c_void);
+    fn XmbResetIC(ic: *mut c_void) -> *mut c_char;
+    fn XFilterEvent(event: *mut XEvent, window: XID) -> c_int;
+    fn Xutf8LookupString(
+        ic: *mut c_void,
+        event: *mut XKeyEvent,
+        buffer: *mut c_char,
+        len: c_int,
+        keysym: *mut c_ulong,
+        status: *mut c_int,
+    ) -> c_int;
+    fn XVaCreateNestedList(dummy: c_int, ...) -> *mut c_void;
+    fn XResizeWindow(dpy: *mut Display, w: XID, width: c_uint, height: c_uint) -> c_int;
     fn XFlush(dpy: *mut Display) -> c_int;
     fn XDestroyWindow(dpy: *mut Display, w: XID) -> c_int;
     fn XConnectionNumber(dpy: *mut Display) -> c_int;
@@ -400,6 +456,146 @@ extern "C" {
 
 extern "C" {
     fn poll(fds: *mut PollFd, nfds: c_ulong, timeout_ms: c_int) -> c_int;
+    fn setlocale(category: c_int, locale: *const c_char) -> *mut c_char;
+}
+
+const LC_ALL: c_int = 6;
+
+/// `XComposeStatus` for `XLookupString` compose sequences.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XComposeStatus {
+    compose_ptr: *mut c_void,
+    chars_matched: c_int,
+}
+
+/// `XPoint` for the XIM spot location.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct XPoint {
+    x: i16,
+    y: i16,
+}
+
+/// `XIMCallback`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct XimCallback {
+    client_data: *mut c_void,
+    callback: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void)>,
+}
+
+/// `XIMText`.
+#[repr(C)]
+struct XimText {
+    length: u16,
+    feedback: *mut c_ulong,
+    encoding_is_wchar: c_int,
+    string: *mut c_char, // union { char *multi_byte; wchar_t *wide_char; }
+}
+
+/// `XIMPreeditDrawCallbackStruct`.
+#[repr(C)]
+struct XimPreeditDraw {
+    caret: c_int,
+    chg_first: c_int,
+    chg_length: c_int,
+    text: *mut XimText,
+}
+
+/// `XIMStyles`.
+#[repr(C)]
+struct XimStyles {
+    count_styles: u16,
+    supported_styles: *mut c_ulong,
+}
+
+// XIM input-style bits (X11/Xlib.h).
+const XIM_PREEDIT_AREA: c_ulong = 0x0001;
+const XIM_PREEDIT_CALLBACKS: c_ulong = 0x0002;
+const XIM_PREEDIT_POSITION: c_ulong = 0x0004;
+const XIM_PREEDIT_NOTHING: c_ulong = 0x0008;
+const XIM_STATUS_NOTHING: c_ulong = 0x0400;
+// Xutf8LookupString status return values.
+const X_LOOKUP_NONE: c_int = 0;
+const X_LOOKUP_CHARS: c_int = 1;
+const X_LOOKUP_KEYSYM: c_int = 2;
+const X_LOOKUP_BOTH: c_int = 3;
+
+/// State shared with the XIM preedit callbacks. Heap-boxed so its
+/// address is stable when `X11Window` moves; callbacks fire from
+/// inside `XFilterEvent`/`Xutf8LookupString` on the UI thread and
+/// only queue events here, drained by `translate` afterwards.
+struct ImeShared {
+    queue: VecDeque<Event>,
+    composition: Composition,
+}
+
+unsafe extern "C" fn xim_preedit_start(
+    _ic: *mut c_void,
+    client_data: *mut c_void,
+    _call_data: *mut c_void,
+) {
+    let shared = &mut *(client_data as *mut ImeShared);
+    shared.composition = Composition::default();
+}
+
+unsafe extern "C" fn xim_preedit_done(
+    _ic: *mut c_void,
+    client_data: *mut c_void,
+    _call_data: *mut c_void,
+) {
+    let shared = &mut *(client_data as *mut ImeShared);
+    shared.composition = Composition::default();
+    shared.queue.push_back(Event::Preedit(None));
+}
+
+unsafe extern "C" fn xim_preedit_draw(
+    _ic: *mut c_void,
+    client_data: *mut c_void,
+    call_data: *mut c_void,
+) {
+    let shared = &mut *(client_data as *mut ImeShared);
+    if call_data.is_null() {
+        return;
+    }
+    let draw = &*(call_data as *const XimPreeditDraw);
+    let insert = if draw.text.is_null() {
+        String::new()
+    } else {
+        let text = &*draw.text;
+        if text.encoding_is_wchar != 0 {
+            // wchar_t is 32-bit on Linux; convert code points.
+            let wide = std::slice::from_raw_parts(text.string as *const u32, text.length as usize);
+            wide.iter()
+                .filter_map(|&cp| char::from_u32(cp))
+                .collect::<String>()
+        } else if text.string.is_null() {
+            String::new()
+        } else {
+            // Multi-byte in the locale encoding; UTF-8 locales (the
+            // norm) decode exactly, others lossily.
+            let bytes = std::slice::from_raw_parts(text.string as *const u8, text.length as usize);
+            String::from_utf8_lossy(bytes).into_owned()
+        }
+    };
+    shared
+        .composition
+        .apply_xim_edit(draw.chg_first, draw.chg_length, &insert, draw.caret);
+    let event = if shared.composition.is_empty() {
+        Event::Preedit(None)
+    } else {
+        Event::Preedit(Some(shared.composition.clone()))
+    };
+    shared.queue.push_back(event);
+}
+
+unsafe extern "C" fn xim_preedit_caret(
+    _ic: *mut c_void,
+    _client_data: *mut c_void,
+    _call_data: *mut c_void,
+) {
+    // Caret moves arrive with the next preedit-draw; nothing to do.
 }
 
 pub(crate) fn modifiers_from_state(state: c_uint) -> Modifiers {
@@ -462,6 +658,7 @@ struct Atoms {
     text_plain_utf8: Atom,
     incr: Atom,
     image_png: Atom,
+    resource_manager: Atom,
 }
 
 /// What a pending selection conversion should deliver when it completes.
@@ -496,8 +693,13 @@ pub struct X11Window {
     gc: GC,
     screen: c_int,
     wm_delete: Atom,
+    /// Logical size (layout units).
     width: u32,
     height: u32,
+    /// Device-pixel size of the X window.
+    phys_width: u32,
+    phys_height: u32,
+    scale: ScaleFactor,
     image: *mut XImage,
     image_w: u32,
     image_h: u32,
@@ -516,10 +718,80 @@ pub struct X11Window {
     /// Outgoing drag payload served on XdndSelection while dragging out.
     drag_paths: Vec<PathBuf>,
     cursor: XID,
+    /// Xlib compose-sequence state (no-IM path).
+    compose_status: XComposeStatus,
+    /// Dead-key fallback when neither XIM nor locale compose
+    /// consumed the key.
+    compose: ComposeState,
+    /// XIM handles (null when no input method is available).
+    xim: *mut c_void,
+    xic: *mut c_void,
+    /// Whether the chosen XIM style accepts a spot location.
+    xim_spot: bool,
+    ime_shared: Box<ImeShared>,
+    text_input_rect: Option<(f32, f32, f32, f32)>,
 }
 
 // The window is used from a single thread (the UI thread).
 unsafe impl Send for X11Window {}
+
+/// Read the `RESOURCE_MANAGER` root property (X resources string).
+fn read_resource_manager(display: *mut Display, root: XID) -> Option<String> {
+    unsafe {
+        let atom_name = CString::new("RESOURCE_MANAGER").unwrap();
+        let atom = XInternAtom(display, atom_name.as_ptr(), 1);
+        if atom == 0 {
+            return None;
+        }
+        let mut actual_type: Atom = 0;
+        let mut actual_format: c_int = 0;
+        let mut nitems: c_ulong = 0;
+        let mut bytes_after: c_ulong = 0;
+        let mut prop: *mut u8 = ptr::null_mut();
+        let rc = XGetWindowProperty(
+            display,
+            root,
+            atom,
+            0,
+            1 << 16,
+            0,
+            XA_STRING,
+            &mut actual_type,
+            &mut actual_format,
+            &mut nitems,
+            &mut bytes_after,
+            &mut prop,
+        );
+        if rc != 0 || prop.is_null() {
+            return None;
+        }
+        let bytes = std::slice::from_raw_parts(prop, nitems as usize).to_vec();
+        XFree(prop as *mut c_void);
+        Some(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+/// Display scale: `CRABBY_SCALE` override, else `Xft.dpi` from the
+/// X resources (96×scale, fractional), else `GDK_SCALE` /
+/// `QT_SCALE_FACTOR`, else 1.0.
+fn detect_scale(display: *mut Display, root: XID) -> ScaleFactor {
+    if let Some(scale) = foundation::env_scale_override() {
+        return scale;
+    }
+    if let Some(resources) = read_resource_manager(display, root) {
+        if let Some(scale) = parse_xft_dpi(&resources) {
+            return ScaleFactor::new(scale);
+        }
+    }
+    for var in ["GDK_SCALE", "QT_SCALE_FACTOR"] {
+        if let Ok(value) = std::env::var(var) {
+            if let Some(scale) = foundation::parse_scale_override(&value) {
+                return scale;
+            }
+        }
+    }
+    ScaleFactor::ONE
+}
 
 impl X11Window {
     pub fn new(config: &WindowConfig) -> Result<Self, PlatformError> {
@@ -530,20 +802,49 @@ impl X11Window {
                     "XOpenDisplay failed (DISPLAY unset?)".into(),
                 ));
             }
+            // Locale first: XIM and compose sequences need it. The
+            // C/POSIX locale has no compose table, so fall back to a
+            // UTF-8 locale for input purposes (app i18n is our own
+            // and unaffected).
+            let empty = CString::new("").unwrap();
+            let current = setlocale(LC_ALL, empty.as_ptr());
+            let current = if current.is_null() {
+                String::new()
+            } else {
+                std::ffi::CStr::from_ptr(current)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            if current == "C" || current == "POSIX" || XSupportsLocale() == 0 {
+                for candidate in ["C.UTF-8", "en_US.UTF-8"] {
+                    let c = CString::new(candidate).unwrap();
+                    if !setlocale(LC_ALL, c.as_ptr()).is_null() && XSupportsLocale() != 0 {
+                        break;
+                    }
+                }
+            }
+            if XSupportsLocale() != 0 {
+                XSetLocaleModifiers(empty.as_ptr());
+            }
             let screen = XDefaultScreen(display);
             let root = XRootWindow(display, screen);
+            let scale = detect_scale(display, root);
+            let (phys_width, phys_height) = scale.physical_size(config.width, config.height);
             let window = XCreateSimpleWindow(
                 display,
                 root,
                 0,
                 0,
-                config.width,
-                config.height,
+                phys_width,
+                phys_height,
                 0,
                 0,
                 0xff_1e1e2e,
             );
             XSelectInput(display, window, EVENT_MASK);
+            // Watch RESOURCE_MANAGER on the root for Xft.dpi changes
+            // (display-scale setting changed while running).
+            XSelectInput(display, root, 1 << 22); // PropertyChangeMask
             let mut win = Self {
                 display,
                 window,
@@ -552,6 +853,9 @@ impl X11Window {
                 wm_delete: 0,
                 width: config.width,
                 height: config.height,
+                phys_width,
+                phys_height,
+                scale,
                 image: ptr::null_mut(),
                 image_w: 0,
                 image_h: 0,
@@ -568,6 +872,19 @@ impl X11Window {
                 xdnd_drop_pos: (0, 0),
                 drag_paths: Vec::new(),
                 cursor: 0,
+                compose_status: XComposeStatus {
+                    compose_ptr: ptr::null_mut(),
+                    chars_matched: 0,
+                },
+                compose: ComposeState::default(),
+                xim: ptr::null_mut(),
+                xic: ptr::null_mut(),
+                xim_spot: false,
+                ime_shared: Box::new(ImeShared {
+                    queue: VecDeque::new(),
+                    composition: Composition::default(),
+                }),
+                text_input_rect: None,
             };
             win.init_atoms();
             let protocols = CString::new("WM_PROTOCOLS").unwrap();
@@ -575,10 +892,130 @@ impl X11Window {
             win.wm_delete = XInternAtom(display, delete.as_ptr(), 0);
             let _ = XInternAtom(display, protocols.as_ptr(), 0);
             XSetWMProtocols(display, window, &mut win.wm_delete, 1);
+            win.init_xim();
             win.set_title(&config.title);
             XMapWindow(display, window);
             XFlush(display);
             Ok(win)
+        }
+    }
+
+    /// Open the input method and create an input context with
+    /// preedit callbacks (preferred: we draw the composition
+    /// underlined in the field) or, failing that, preedit-position
+    /// (the IM draws it at our spot location). No IM running is
+    /// normal on plain X11 — compose/dead-key handling covers it.
+    fn init_xim(&mut self) {
+        unsafe {
+            let im = XOpenIM(
+                self.display,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            if im.is_null() {
+                return;
+            }
+            // Query supported styles.
+            let mut styles: *mut XimStyles = ptr::null_mut();
+            let query = CString::new("queryInputStyle").unwrap();
+            let failed = XGetIMValues(im, query.as_ptr(), &mut styles, ptr::null::<c_char>());
+            let mut supported: Vec<c_ulong> = Vec::new();
+            if failed.is_null() && !styles.is_null() {
+                let count = (*styles).count_styles as usize;
+                supported = std::slice::from_raw_parts((*styles).supported_styles, count).to_vec();
+                XFree(styles as *mut c_void);
+            }
+            let pick = |preedit: c_ulong| {
+                supported
+                    .iter()
+                    .copied()
+                    .find(|s| s & 0x000f == preedit && s & 0x0f00 != 0)
+            };
+            let style = pick(XIM_PREEDIT_CALLBACKS)
+                .or_else(|| pick(XIM_PREEDIT_POSITION))
+                .or_else(|| pick(XIM_PREEDIT_AREA))
+                .or_else(|| pick(XIM_PREEDIT_NOTHING))
+                .unwrap_or(XIM_PREEDIT_NOTHING | XIM_STATUS_NOTHING);
+            let client_data = &mut *self.ime_shared as *mut ImeShared as *mut c_void;
+            let cb = |f: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void)| XimCallback {
+                client_data,
+                callback: Some(f),
+            };
+            let start_cb = cb(xim_preedit_start);
+            let done_cb = cb(xim_preedit_done);
+            let draw_cb = cb(xim_preedit_draw);
+            let caret_cb = cb(xim_preedit_caret);
+            let name = |s: &str| CString::new(s).unwrap();
+            let (n_style, n_client, n_focus, n_preedit) = (
+                name("inputStyle"),
+                name("clientWindow"),
+                name("focusWindow"),
+                name("preeditAttributes"),
+            );
+            let (n_start, n_done, n_draw, n_caret) = (
+                name("preeditStartCallback"),
+                name("preeditDoneCallback"),
+                name("preeditDrawCallback"),
+                name("preeditCaretCallback"),
+            );
+            let nested = if style & XIM_PREEDIT_CALLBACKS != 0 {
+                XVaCreateNestedList(
+                    0,
+                    n_start.as_ptr(),
+                    &start_cb,
+                    n_done.as_ptr(),
+                    &done_cb,
+                    n_draw.as_ptr(),
+                    &draw_cb,
+                    n_caret.as_ptr(),
+                    &caret_cb,
+                    ptr::null::<c_char>(),
+                )
+            } else {
+                ptr::null_mut()
+            };
+            let ic = if nested.is_null() {
+                XCreateIC(
+                    im,
+                    n_style.as_ptr(),
+                    style,
+                    n_client.as_ptr(),
+                    self.window,
+                    n_focus.as_ptr(),
+                    self.window,
+                    ptr::null::<c_char>(),
+                )
+            } else {
+                let ic = XCreateIC(
+                    im,
+                    n_style.as_ptr(),
+                    style,
+                    n_client.as_ptr(),
+                    self.window,
+                    n_focus.as_ptr(),
+                    self.window,
+                    n_preedit.as_ptr(),
+                    nested,
+                    ptr::null::<c_char>(),
+                );
+                XFree(nested);
+                ic
+            };
+            if ic.is_null() {
+                XCloseIM(im);
+                return;
+            }
+            self.xim = im;
+            self.xic = ic;
+            self.xim_spot = style & (XIM_PREEDIT_POSITION | XIM_PREEDIT_AREA) != 0;
+        }
+    }
+
+    /// Drain events queued by XIM callbacks into the main queue.
+    fn drain_ime_queue(&mut self) {
+        while let Some(event) = self.ime_shared.queue.pop_front() {
+            self.queue.push_back(event);
         }
     }
 
@@ -613,6 +1050,7 @@ impl X11Window {
             text_plain_utf8: self.atom("text/plain;charset=utf-8"),
             incr: self.atom("INCR"),
             image_png: self.atom("image/png"),
+            resource_manager: self.atom("RESOURCE_MANAGER"),
         };
         // Advertise XDND support (version in property).
         let version = dnd::XDND_VERSION;
@@ -1065,6 +1503,38 @@ impl X11Window {
         }
     }
 
+    /// `Xft.dpi` changed (display scale setting): adopt the new
+    /// scale, resize the X window so the *logical* size stays the
+    /// same, and tell the app.
+    fn on_scale_maybe_changed(&mut self) {
+        if foundation::env_scale_override().is_some() {
+            return; // explicit override wins over the desktop setting
+        }
+        let Some(resources) = read_resource_manager(self.display, self.root) else {
+            return;
+        };
+        let Some(scale) = parse_xft_dpi(&resources).map(ScaleFactor::new) else {
+            return;
+        };
+        if (scale.get() - self.scale.get()).abs() < 0.001 {
+            return;
+        }
+        self.scale = scale;
+        let (pw, ph) = scale.physical_size(self.width, self.height);
+        self.phys_width = pw;
+        self.phys_height = ph;
+        unsafe {
+            XResizeWindow(self.display, self.window, pw, ph);
+            XFlush(self.display);
+        }
+        self.queue
+            .push_back(Event::ScaleChanged { scale: scale.get() });
+        self.queue.push_back(Event::Resize {
+            width: self.width,
+            height: self.height,
+        });
+    }
+
     fn root_to_window(&self, root_x: i32, root_y: i32) -> (i32, i32) {
         unsafe {
             let (mut wx, mut wy, mut child): (c_int, c_int, XID) = (root_x, root_y, 0);
@@ -1112,30 +1582,120 @@ impl X11Window {
 
     fn translate(&mut self, ev: &mut XEvent) {
         unsafe {
+            // The input method gets first look at every event; when
+            // it consumes one (composition keystrokes), preedit
+            // callbacks have queued the update and the raw key must
+            // not also reach the app.
+            let is_key = ev.kind == KEY_PRESS || ev.kind == KEY_RELEASE;
+            if !self.xic.is_null()
+                && (self.text_input_rect.is_some() || !is_key)
+                && XFilterEvent(ev, self.window) != 0
+            {
+                self.drain_ime_queue();
+                return;
+            }
             match ev.kind {
                 KEY_PRESS | KEY_RELEASE => {
                     let pressed = ev.kind == KEY_PRESS;
-                    let mut buf = [0 as c_char; 32];
-                    let mut keysym: c_ulong = 0;
-                    let n = XLookupString(
-                        &mut ev.key,
-                        buf.as_mut_ptr(),
-                        32,
-                        &mut keysym,
-                        ptr::null_mut(),
-                    );
                     let modifiers = modifiers_from_state(ev.key.state);
+                    let mut buf = [0 as c_char; 64];
+                    let mut keysym: c_ulong = 0;
+                    // With an input context, Xutf8LookupString runs
+                    // the IME: committed text comes back here,
+                    // composition via the preedit callbacks. Without
+                    // one, XLookupString + XComposeStatus runs the
+                    // locale compose sequences.
+                    let (n, lookup_status) =
+                        if !self.xic.is_null() && self.text_input_rect.is_some() && pressed {
+                            let mut status: c_int = X_LOOKUP_NONE;
+                            let n = Xutf8LookupString(
+                                self.xic,
+                                &mut ev.key,
+                                buf.as_mut_ptr(),
+                                64,
+                                &mut keysym,
+                                &mut status,
+                            );
+                            self.drain_ime_queue();
+                            (n, status)
+                        } else {
+                            let n = XLookupString(
+                                &mut ev.key,
+                                buf.as_mut_ptr(),
+                                64,
+                                &mut keysym,
+                                &mut self.compose_status,
+                            );
+                            (n, X_LOOKUP_BOTH)
+                        };
+                    if keysym == 0 {
+                        // Xutf8LookupString reports no keysym for
+                        // dead keys it does not compose; recover it
+                        // so the dead-key fallback below can run.
+                        keysym = XLookupKeysym(&mut ev.key, if modifiers.shift { 1 } else { 0 });
+                    }
+                    let text = if pressed
+                        && n > 0
+                        && lookup_status != X_LOOKUP_KEYSYM
+                        && lookup_status != X_LOOKUP_NONE
+                        && !modifiers.ctrl
+                        && !modifiers.alt
+                    {
+                        let bytes: Vec<u8> = buf[..n as usize].iter().map(|&b| b as u8).collect();
+                        String::from_utf8(bytes)
+                            .ok()
+                            .filter(|s| !s.is_empty() && s.chars().all(|c| !c.is_control()))
+                    } else {
+                        None
+                    };
+                    // Dead keys: when neither the IM nor locale
+                    // compose produced text, run our own compose
+                    // table and show the accent as preedit.
+                    if pressed && text.is_none() && !modifiers.ctrl && !modifiers.alt {
+                        if let Some(dead) = DeadKey::from_x11_keysym(keysym as u64) {
+                            match self.compose.dead_key(dead) {
+                                ComposeOutcome::Pending(comp) => {
+                                    self.queue.push_back(Event::Preedit(Some(comp)));
+                                }
+                                ComposeOutcome::Commit(s) => {
+                                    self.queue.push_back(Event::Preedit(None));
+                                    self.queue.push_back(Event::Text(s));
+                                }
+                                ComposeOutcome::Pass(_) => {}
+                            }
+                            return;
+                        }
+                    }
                     self.queue.push_back(Event::Key {
                         key: key_from_keysym(keysym),
                         pressed,
                         modifiers,
                     });
-                    if pressed && n > 0 && !modifiers.ctrl && !modifiers.alt {
-                        let bytes: Vec<u8> = buf[..n as usize].iter().map(|&b| b as u8).collect();
-                        if let Ok(s) = String::from_utf8(bytes) {
-                            if s.chars().all(|c| !c.is_control()) && !s.is_empty() {
-                                self.queue.push_back(Event::Text(s));
+                    if let Some(s) = text {
+                        // A pending dead key + this text: locale
+                        // compose already combined them when it
+                        // could; if our fallback is composing, the
+                        // text is the raw second character.
+                        if self.compose.is_composing() && s.chars().count() == 1 {
+                            match self.compose.character(s.chars().next().unwrap()) {
+                                ComposeOutcome::Commit(composed) => {
+                                    self.queue.push_back(Event::Preedit(None));
+                                    self.queue.push_back(Event::Text(composed));
+                                }
+                                _ => self.queue.push_back(Event::Text(s)),
                             }
+                        } else {
+                            self.queue.push_back(Event::Text(s));
+                        }
+                    } else if pressed && self.compose.is_composing() {
+                        // Non-text key (Escape, arrows…) cancels a
+                        // pending dead key.
+                        if matches!(
+                            key_from_keysym(keysym),
+                            Key::Escape | Key::Enter | Key::Tab | Key::Backspace
+                        ) {
+                            self.compose.cancel();
+                            self.queue.push_back(Event::Preedit(None));
                         }
                     }
                 }
@@ -1151,9 +1711,10 @@ impl X11Window {
                                     6 => (-1.0, 0.0),
                                     _ => (1.0, 0.0),
                                 };
+                                let (x, y) = self.scale.point_to_logical_i32(b.x, b.y);
                                 self.queue.push_back(Event::Wheel {
-                                    x: b.x,
-                                    y: b.y,
+                                    x,
+                                    y,
                                     delta_x: dx,
                                     delta_y: dy,
                                     modifiers,
@@ -1167,17 +1728,18 @@ impl X11Window {
                                 3 => MouseButton::Right,
                                 other => MouseButton::Other(other as u8),
                             };
+                            let (x, y) = self.scale.point_to_logical_i32(b.x, b.y);
                             let e = if ev.kind == BUTTON_PRESS {
                                 Event::MouseDown {
-                                    x: b.x,
-                                    y: b.y,
+                                    x,
+                                    y,
                                     button,
                                     modifiers,
                                 }
                             } else {
                                 Event::MouseUp {
-                                    x: b.x,
-                                    y: b.y,
+                                    x,
+                                    y,
                                     button,
                                     modifiers,
                                 }
@@ -1188,15 +1750,19 @@ impl X11Window {
                 }
                 MOTION_NOTIFY => {
                     let m = ev.motion;
+                    let (x, y) = self.scale.point_to_logical_i32(m.x, m.y);
                     self.queue.push_back(Event::MouseMove {
-                        x: m.x,
-                        y: m.y,
+                        x,
+                        y,
                         modifiers: modifiers_from_state(m.state),
                     });
                 }
                 CONFIGURE_NOTIFY => {
                     let c = ev.configure;
-                    let (w, h) = (c.width.max(1) as u32, c.height.max(1) as u32);
+                    let (pw, ph) = (c.width.max(1) as u32, c.height.max(1) as u32);
+                    self.phys_width = pw;
+                    self.phys_height = ph;
+                    let (w, h) = self.scale.logical_size(pw, ph);
                     if (w, h) != (self.width, self.height) {
                         self.width = w;
                         self.height = h;
@@ -1212,8 +1778,34 @@ impl X11Window {
                         height: self.height,
                     });
                 }
-                FOCUS_IN => self.queue.push_back(Event::Focus(true)),
-                FOCUS_OUT => self.queue.push_back(Event::Focus(false)),
+                FOCUS_IN => {
+                    if !self.xic.is_null() && self.text_input_rect.is_some() {
+                        XSetICFocus(self.xic);
+                    }
+                    self.queue.push_back(Event::Focus(true));
+                }
+                FOCUS_OUT => {
+                    if !self.xic.is_null() {
+                        XUnsetICFocus(self.xic);
+                        // Commit any pending composition on focus loss.
+                        let reset = XmbResetIC(self.xic);
+                        if !reset.is_null() {
+                            let text = std::ffi::CStr::from_ptr(reset)
+                                .to_string_lossy()
+                                .into_owned();
+                            XFree(reset as *mut c_void);
+                            if !text.is_empty() {
+                                self.queue.push_back(Event::Text(text));
+                            }
+                        }
+                        self.drain_ime_queue();
+                    }
+                    if self.compose.is_composing() {
+                        self.compose.cancel();
+                        self.queue.push_back(Event::Preedit(None));
+                    }
+                    self.queue.push_back(Event::Focus(false));
+                }
                 SELECTION_CLEAR => {
                     let selection = ev.selection_clear.selection;
                     if selection == self.atoms.clipboard {
@@ -1232,7 +1824,11 @@ impl X11Window {
                 }
                 PROPERTY_NOTIFY => {
                     let prop = ev.property;
-                    self.on_property_notify(prop);
+                    if prop.window == self.root && prop.atom == self.atoms.resource_manager {
+                        self.on_scale_maybe_changed();
+                    } else {
+                        self.on_property_notify(prop);
+                    }
                 }
                 LEAVE_NOTIFY => {
                     self.queue.push_back(Event::PointerLeave);
@@ -1259,7 +1855,8 @@ impl X11Window {
                         self.xdnd_accept = types.contains(&self.atoms.uri_list);
                     } else if msg.message_type == self.atoms.xdnd_position {
                         let (root_x, root_y) = dnd::unpack_position(msg.data[2]);
-                        let (x, y) = self.root_to_window(root_x, root_y);
+                        let (px, py) = self.root_to_window(root_x, root_y);
+                        let (x, y) = self.scale.point_to_logical_i32(px, py);
                         self.xdnd_drop_pos = (x, y);
                         if self.xdnd_source != 0 {
                             self.send_client(
@@ -1844,6 +2441,53 @@ impl Window for X11Window {
         (self.width, self.height)
     }
 
+    fn scale_factor(&self) -> f32 {
+        self.scale.get()
+    }
+
+    fn set_text_input_rect(&mut self, rect: Option<(f32, f32, f32, f32)>) {
+        if rect == self.text_input_rect {
+            return;
+        }
+        let was_active = self.text_input_rect.is_some();
+        self.text_input_rect = rect;
+        unsafe {
+            if self.xic.is_null() {
+                return;
+            }
+            match rect {
+                Some((x, y, _w, h)) => {
+                    if !was_active {
+                        XSetICFocus(self.xic);
+                    }
+                    if self.xim_spot {
+                        // Spot = caret baseline, device pixels.
+                        let spot = XPoint {
+                            x: (x * self.scale.get()) as i16,
+                            y: ((y + h) * self.scale.get()) as i16,
+                        };
+                        let n_spot = CString::new("spotLocation").unwrap();
+                        let n_preedit = CString::new("preeditAttributes").unwrap();
+                        let nested =
+                            XVaCreateNestedList(0, n_spot.as_ptr(), &spot, ptr::null::<c_char>());
+                        if !nested.is_null() {
+                            XSetICValues(
+                                self.xic,
+                                n_preedit.as_ptr(),
+                                nested,
+                                ptr::null::<c_char>(),
+                            );
+                            XFree(nested);
+                        }
+                    }
+                }
+                None => {
+                    XUnsetICFocus(self.xic);
+                }
+            }
+        }
+    }
+
     fn set_cursor(&mut self, shape: CursorShape) {
         unsafe {
             let cursor = XCreateFontCursor(self.display, shape.x11_font_cursor());
@@ -1920,6 +2564,12 @@ impl Window for X11Window {
 impl Drop for X11Window {
     fn drop(&mut self) {
         unsafe {
+            if !self.xic.is_null() {
+                XDestroyIC(self.xic);
+            }
+            if !self.xim.is_null() {
+                XCloseIM(self.xim);
+            }
             if !self.image.is_null() {
                 (*self.image).data = ptr::null_mut();
                 XDestroyImage(self.image);
@@ -2131,5 +2781,120 @@ mod tests {
         );
         mover.join().unwrap();
         target_thread.join().unwrap();
+    }
+    #[test]
+    fn xvfb_scale_xft_dpi_and_dead_key_compose() {
+        if std::process::Command::new("xdotool")
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_err()
+        {
+            return;
+        }
+        let Some(_xvfb) = start_xvfb(189) else { return };
+        let display = std::env::var("DISPLAY").unwrap();
+        std::env::remove_var("CRABBY_SCALE");
+        // Publish Xft.dpi=144 (150%) on the root window, like GNOME.
+        let probe = small_window("probe");
+        let set_dpi = |win: &X11Window, dpi: u32| unsafe {
+            let atom = win.atom("RESOURCE_MANAGER");
+            let value = format!("Xft.dpi:\t{dpi}\n");
+            XChangeProperty(
+                win.display,
+                win.root,
+                atom,
+                XA_STRING,
+                8,
+                PROP_MODE_REPLACE,
+                value.as_ptr(),
+                value.len() as c_int,
+            );
+            XFlush(win.display);
+        };
+        set_dpi(&probe, 144);
+        let mut win = small_window("scaled");
+        assert_eq!(win.scale_factor(), 1.5);
+        assert_eq!(win.size(), (200, 200)); // logical
+        assert_eq!((win.phys_width, win.phys_height), (300, 300));
+        // Presenting a device-pixel frame works.
+        win.present(&vec![0xff112233; 300 * 300], 300, 300);
+
+        let xdotool = |args: &[&str]| {
+            std::process::Command::new("xdotool")
+                .args(args)
+                .env("DISPLAY", &display)
+                .status()
+                .expect("xdotool runs");
+        };
+        // Pointer at device (150, 75) reports logical (100, 50).
+        xdotool(&["mousemove", "150", "75"]);
+        let mut motion = None;
+        for _ in 0..20 {
+            if let Some(Event::MouseMove { x, y, .. }) = win.next_event(Duration::from_millis(250))
+            {
+                motion = Some((x, y));
+            }
+            if motion == Some((100, 50)) {
+                break;
+            }
+        }
+        assert_eq!(motion, Some((100, 50)));
+
+        // Dead-key compose: ´ then e -> preedit ´, commit é.
+        win.set_text_input_rect(Some((10.0, 10.0, 180.0, 30.0)));
+        xdotool(&["mousemove", "50", "50", "click", "1"]);
+        std::thread::sleep(Duration::from_millis(200));
+        while win.next_event(Duration::from_millis(50)).is_some() {}
+        // Map an unused keycode to dead_acute permanently, like an
+        // international layout does. (xdotool's synthetic
+        // dead_acute uses a temporary keymap that is gone before
+        // delivery, and setxkbmap does not take effect on Xvfb.)
+        unsafe {
+            let mut keysym: c_ulong = 0xfe51; // dead_acute
+            XChangeKeyboardMapping(win.display, 200, 1, &mut keysym, 1);
+            XFlush(win.display);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        xdotool(&["key", "200"]);
+        std::thread::sleep(Duration::from_millis(200));
+        xdotool(&["key", "e"]);
+        let mut saw_preedit = false;
+        let mut committed = String::new();
+        let mut seen: Vec<String> = Vec::new();
+        for _ in 0..30 {
+            let ev = win.next_event(Duration::from_millis(250));
+            seen.push(format!("{ev:?}"));
+            match ev {
+                Some(Event::Preedit(Some(comp))) if comp.text == "´" => saw_preedit = true,
+                Some(Event::Text(t)) => {
+                    committed.push_str(&t);
+                    if committed.contains('é') {
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        // With an IM running, composition may happen inside it
+        // (preedit callbacks) or via our dead-key fallback (accent
+        // preedit); either way the commit must be é, never plain e.
+        assert_eq!(committed, "é", "saw_preedit={saw_preedit} seen={seen:?}");
+
+        // Live scale change: Xft.dpi 144 -> 96.
+        set_dpi(&probe, 96);
+        let mut scale_event = None;
+        for _ in 0..20 {
+            if let Some(Event::ScaleChanged { scale }) = win.next_event(Duration::from_millis(250))
+            {
+                scale_event = Some(scale);
+                break;
+            }
+        }
+        assert_eq!(scale_event, Some(1.0));
+        assert_eq!(win.scale_factor(), 1.0);
+        assert_eq!(win.size(), (200, 200)); // logical size preserved
+        drop(probe);
     }
 }

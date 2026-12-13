@@ -272,6 +272,31 @@ impl TextField {
         }
     }
 
+    /// Delete `before` bytes before and `after` bytes after the
+    /// cursor (IME delete-surrounding-text), snapped to grapheme
+    /// boundaries. One undo snapshot for the whole deletion.
+    pub fn delete_surrounding(&mut self, before: usize, after: usize) {
+        if before == 0 && after == 0 {
+            return;
+        }
+        self.snapshot();
+        self.anchor = None;
+        let start = self.snap(self.cursor.saturating_sub(before));
+        let end = {
+            let target = (self.cursor + after).min(self.text.len());
+            // Snap forward so a partial grapheme is fully removed.
+            self.boundaries()
+                .iter()
+                .copied()
+                .find(|&b| b >= target)
+                .unwrap_or(self.text.len())
+        };
+        if end > start {
+            self.text.replace_range(start..end, "");
+        }
+        self.cursor = start;
+    }
+
     pub fn move_left(&mut self, extend: bool) {
         if !extend {
             if let Some((s, _)) = self.selection() {
@@ -468,5 +493,26 @@ mod tests {
         f.set_text("aé"); // é may be 2 bytes
         f.set_cursor(2, false);
         assert!(f.text().is_char_boundary(f.cursor()));
+    }
+    #[test]
+    fn textfield_delete_surrounding() {
+        let mut f = TextField::new(WidgetId(4), "");
+        f.set_text("hello world");
+        f.set_cursor(5, false);
+        f.delete_surrounding(2, 3); // removes "lo wo"
+        assert_eq!(f.text(), "helrld");
+        assert_eq!(f.cursor(), 3);
+        f.undo();
+        assert_eq!(f.text(), "hello world");
+        // Byte counts landing inside a grapheme snap outward.
+        let mut g = TextField::new(WidgetId(5), "");
+        g.set_text("aé b"); // é = 2 bytes
+        g.set_cursor(3, false); // after é
+        g.delete_surrounding(1, 1); // 1 byte into é + the space
+        assert_eq!(g.text(), "ab");
+        assert_eq!(g.cursor(), 1);
+        // Clamped at the ends.
+        g.delete_surrounding(99, 99);
+        assert_eq!(g.text(), "");
     }
 }

@@ -8,12 +8,35 @@
 //! - the last presented frame is kept so `WM_PAINT` can repaint without
 //!   involving the app.
 //!
+//! HiDPI: the process opts into Per-Monitor-V2 DPI awareness
+//! (`SetProcessDpiAwarenessContext`, loaded dynamically so older
+//! Windows still starts), the window is sized in device pixels,
+//! `WM_DPICHANGED` adopts the suggested rect and reports the new
+//! scale, and all events are converted to logical pixels.
+//!
+//! IME: IMM32 composition (`WM_IME_COMPOSITION` with
+//! `GCS_COMPSTR`/`GCS_RESULTSTR`/cursor/attributes, candidate list
+//! via `ImmGetCandidateListW`). The system composition window is
+//! hidden (`WM_IME_SETCONTEXT`) because the app draws the preedit
+//! underlined in the field and renders candidates itself; the
+//! composition/candidate windows are positioned at the field via
+//! `ImmSetCompositionWindow`/`ImmSetCandidateWindow`. Modern TSF
+//! text services reach non-TSF apps through the CUAS bridge as
+//! these same IMM messages. Dead keys arrive as `WM_DEADCHAR` and
+//! show as accent preedit until `WM_CHAR` commits the composed
+//! character.
+//!
 //! Window state lives in a heap box whose pointer travels through
 //! `CREATESTRUCTW.lpCreateParams` into `GWLP_USERDATA` on `WM_NCCREATE`, so
 //! the window procedure can reach the event queue. The box is reclaimed in
 //! `Drop` after `DestroyWindow`.
 
-use crate::{CursorShape, Event, Key, Modifiers, MouseButton, PlatformError, Window, WindowConfig};
+use crate::ime::{imm_target_clause, parse_candidate_list, utf16_to_byte, DeadKey};
+use crate::{
+    Composition, CursorShape, Event, Key, Modifiers, MouseButton, PlatformError, Window,
+    WindowConfig,
+};
+use foundation::ScaleFactor;
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::ptr;
@@ -177,6 +200,27 @@ const WM_XBUTTONDOWN: UINT = 0x020B;
 const WM_XBUTTONUP: UINT = 0x020C;
 const WM_MOUSEHWHEEL: UINT = 0x020E;
 const WM_DROPFILES: UINT = 0x0233;
+const WM_DPICHANGED: UINT = 0x02E0;
+const WM_DEADCHAR: UINT = 0x0103;
+const WM_IME_SETCONTEXT: UINT = 0x0281;
+const WM_IME_NOTIFY: UINT = 0x0282;
+const WM_IME_CHAR: UINT = 0x0286;
+const WM_IME_STARTCOMPOSITION: UINT = 0x010D;
+const WM_IME_ENDCOMPOSITION: UINT = 0x010E;
+const WM_IME_COMPOSITION: UINT = 0x010F;
+// IMM composition-string flags (GCS_*).
+const GCS_COMPSTR: isize = 0x0008;
+const GCS_COMPATTR: isize = 0x0010;
+const GCS_CURSORPOS: isize = 0x0080;
+const GCS_RESULTSTR: isize = 0x0800;
+// WM_IME_NOTIFY codes.
+const IMN_CLOSECANDIDATE: usize = 0x0004;
+const IMN_OPENCANDIDATE: usize = 0x0005;
+const IMN_CHANGECANDIDATE: usize = 0x0003;
+// WM_IME_SETCONTEXT show-UI flags we clear (we draw our own).
+const ISC_SHOWUICOMPOSITIONWINDOW: isize = 0x8000_0000u32 as i32 as isize;
+const ISC_SHOWUIALLCANDIDATEWINDOW: isize = 0x0000_000F;
+const VK_PROCESSKEY: usize = 0xE5;
 
 // Styles / flags
 const CS_VREDRAW: UINT = 0x0001;
@@ -286,6 +330,16 @@ extern "system" {
     fn SetClipboardData(format: UINT, mem: HGLOBAL) -> HGLOBAL;
     fn GetClipboardData(format: UINT) -> HGLOBAL;
     fn IsClipboardFormatAvailable(format: UINT) -> BOOL;
+    fn SetWindowPos(
+        hwnd: HWND,
+        insert_after: HWND,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        flags: UINT,
+    ) -> BOOL;
+    fn SetProcessDPIAware() -> BOOL;
 }
 
 #[link(name = "gdi32")]
@@ -331,7 +385,47 @@ extern "system" {
     fn GlobalUnlock(mem: HGLOBAL) -> BOOL;
     fn GlobalFree(mem: HGLOBAL) -> HGLOBAL;
     fn GlobalSize(mem: HGLOBAL) -> usize;
+    fn LoadLibraryW(name: *const u16) -> HINSTANCE;
+    fn GetProcAddress(module: HINSTANCE, name: *const u8) -> *mut c_void;
 }
+
+type Himc = *mut c_void;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CompositionForm {
+    style: DWORD,
+    current_pos: Point,
+    area: Rect,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CandidateForm {
+    index: DWORD,
+    style: DWORD,
+    current_pos: Point,
+    area: Rect,
+}
+
+const CFS_POINT: DWORD = 0x0002;
+const CFS_CANDIDATEPOS: DWORD = 0x0040;
+const SWP_NOZORDER: UINT = 0x0004;
+const SWP_NOACTIVATE: UINT = 0x0010;
+
+#[link(name = "imm32")]
+extern "system" {
+    fn ImmGetContext(hwnd: HWND) -> Himc;
+    fn ImmReleaseContext(hwnd: HWND, himc: Himc) -> BOOL;
+    fn ImmGetCompositionStringW(himc: Himc, index: DWORD, buf: *mut c_void, len: DWORD) -> i32;
+    fn ImmGetCandidateListW(himc: Himc, index: DWORD, list: *mut c_void, len: DWORD) -> DWORD;
+    fn ImmSetCompositionWindow(himc: Himc, form: *const CompositionForm) -> BOOL;
+    fn ImmSetCandidateWindow(himc: Himc, form: *const CandidateForm) -> BOOL;
+    fn ImmNotifyIME(himc: Himc, action: DWORD, index: DWORD, value: DWORD) -> BOOL;
+}
+
+const NI_COMPOSITIONSTR: DWORD = 0x0015;
+const CPS_CANCEL: DWORD = 0x0004;
 
 #[link(name = "shell32")]
 extern "system" {
@@ -347,6 +441,104 @@ extern "system" {
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Dynamically-loaded DPI functions (Windows 10 1607+ for
+/// per-monitor-v2; absent on older systems, where we fall back to
+/// system-DPI awareness). Loading dynamically keeps the exe
+/// starting on old Windows instead of failing to import.
+struct DpiFns {
+    set_context: Option<unsafe extern "system" fn(isize) -> BOOL>,
+    get_dpi_for_window: Option<unsafe extern "system" fn(HWND) -> UINT>,
+    get_dpi_for_system: Option<unsafe extern "system" fn() -> UINT>,
+    adjust_rect_for_dpi:
+        Option<unsafe extern "system" fn(*mut Rect, DWORD, BOOL, DWORD, UINT) -> BOOL>,
+}
+
+fn dpi_fns() -> &'static DpiFns {
+    static FNS: std::sync::OnceLock<DpiFns> = std::sync::OnceLock::new();
+    FNS.get_or_init(|| unsafe {
+        let user32 = LoadLibraryW(wide("user32.dll").as_ptr());
+        let proc = |name: &str| -> *mut c_void {
+            if user32.is_null() {
+                return ptr::null_mut();
+            }
+            let c = std::ffi::CString::new(name).unwrap();
+            GetProcAddress(user32, c.as_ptr() as *const u8)
+        };
+        let set_context = proc("SetProcessDpiAwarenessContext");
+        let get_window = proc("GetDpiForWindow");
+        let get_system = proc("GetDpiForSystem");
+        let adjust = proc("AdjustWindowRectExForDpi");
+        DpiFns {
+            set_context: if set_context.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute(set_context))
+            },
+            get_dpi_for_window: if get_window.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute(get_window))
+            },
+            get_dpi_for_system: if get_system.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute(get_system))
+            },
+            adjust_rect_for_dpi: if adjust.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute(adjust))
+            },
+        }
+    })
+}
+
+/// Opt into Per-Monitor-V2 DPI awareness (call before creating any
+/// window). Falls back to system-DPI awareness on old Windows.
+fn enable_dpi_awareness() {
+    unsafe {
+        if let Some(set_context) = dpi_fns().set_context {
+            // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = -4.
+            if set_context(-4) != FALSE {
+                return;
+            }
+        }
+        SetProcessDPIAware();
+    }
+}
+
+fn system_dpi() -> u32 {
+    unsafe {
+        match dpi_fns().get_dpi_for_system {
+            Some(get) => {
+                let dpi = get();
+                if dpi == 0 {
+                    96
+                } else {
+                    dpi
+                }
+            }
+            None => 96,
+        }
+    }
+}
+
+fn window_dpi(hwnd: HWND) -> u32 {
+    unsafe {
+        match dpi_fns().get_dpi_for_window {
+            Some(get) => {
+                let dpi = get(hwnd);
+                if dpi == 0 {
+                    system_dpi()
+                } else {
+                    dpi
+                }
+            }
+            None => system_dpi(),
+        }
+    }
 }
 
 fn lo_word(v: isize) -> i32 {
@@ -487,8 +679,16 @@ unsafe fn blit(hdc: HDC, frame: &[u32], width: u32, height: u32, client_w: u32, 
 
 struct WindowState {
     queue: VecDeque<Event>,
+    /// Logical size (layout units).
     width: u32,
     height: u32,
+    /// Device-pixel client size.
+    phys_width: u32,
+    phys_height: u32,
+    scale: ScaleFactor,
+    /// IME composition in progress (preedit shown by the app).
+    composing: bool,
+    text_input_rect: Option<(f32, f32, f32, f32)>,
     cursor: CursorShape,
     /// Last presented frame, repainted on WM_PAINT.
     frame: Vec<u32>,
@@ -504,6 +704,11 @@ impl WindowState {
             queue: VecDeque::new(),
             width,
             height,
+            phys_width: width,
+            phys_height: height,
+            scale: ScaleFactor::ONE,
+            composing: false,
+            text_input_rect: None,
             cursor: CursorShape::Default,
             frame: Vec::new(),
             frame_width: 0,
@@ -511,6 +716,80 @@ impl WindowState {
             pending_surrogate: None,
         }
     }
+}
+
+impl WindowState {
+    fn logical(&self, x: i32, y: i32) -> (i32, i32) {
+        self.scale.point_to_logical_i32(x, y)
+    }
+}
+
+/// Read an IMM composition string (UTF-16) for `index` (GCS_*).
+unsafe fn imm_composition_string(himc: Himc, index: DWORD) -> Option<String> {
+    let bytes = ImmGetCompositionStringW(himc, index, ptr::null_mut(), 0);
+    if bytes <= 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; (bytes as usize).div_ceil(2)];
+    let written =
+        ImmGetCompositionStringW(himc, index, buf.as_mut_ptr() as *mut c_void, bytes as DWORD);
+    if written <= 0 {
+        return None;
+    }
+    buf.truncate((written as usize) / 2);
+    Some(String::from_utf16_lossy(&buf))
+}
+
+/// Read the current candidate list, if any.
+unsafe fn imm_candidates(himc: Himc) -> Option<crate::Candidates> {
+    let bytes = ImmGetCandidateListW(himc, 0, ptr::null_mut(), 0);
+    if bytes == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; bytes as usize];
+    let written = ImmGetCandidateListW(himc, 0, buf.as_mut_ptr() as *mut c_void, bytes);
+    if written == 0 {
+        return None;
+    }
+    buf.truncate(written as usize);
+    parse_candidate_list(&buf)
+}
+
+/// Position the IME composition/candidate windows at the focused
+/// field (device pixels), so the candidate popup appears under it.
+unsafe fn imm_position(hwnd: HWND, state: &WindowState) {
+    let Some((x, y, w, h)) = state.text_input_rect else {
+        return;
+    };
+    let himc = ImmGetContext(hwnd);
+    if himc.is_null() {
+        return;
+    }
+    let k = state.scale.get();
+    let pos = Point {
+        x: (x * k) as i32,
+        y: ((y + h) * k) as i32,
+    };
+    let area = Rect {
+        left: (x * k) as i32,
+        top: (y * k) as i32,
+        right: ((x + w) * k) as i32,
+        bottom: ((y + h) * k) as i32,
+    };
+    let comp = CompositionForm {
+        style: CFS_POINT,
+        current_pos: pos,
+        area,
+    };
+    ImmSetCompositionWindow(himc, &comp);
+    let cand = CandidateForm {
+        index: 0,
+        style: CFS_CANDIDATEPOS,
+        current_pos: pos,
+        area,
+    };
+    ImmSetCandidateWindow(himc, &cand);
+    ImmReleaseContext(hwnd, himc);
 }
 
 unsafe fn state_from_hwnd(hwnd: HWND) -> Option<&'static mut WindowState> {
@@ -538,17 +817,51 @@ unsafe extern "system" fn wnd_proc(
     };
     match msg {
         WM_SIZE => {
-            let (w, h) = (
+            let (pw, ph) = (
                 lo_word(l_param).max(0) as u32,
                 hi_word(l_param).max(0) as u32,
             );
-            if w > 0 && h > 0 && (w, h) != (state.width, state.height) {
-                state.width = w;
-                state.height = h;
-                state.queue.push_back(Event::Resize {
-                    width: w,
-                    height: h,
-                });
+            if pw > 0 && ph > 0 {
+                state.phys_width = pw;
+                state.phys_height = ph;
+                let (w, h) = state.scale.logical_size(pw, ph);
+                if (w, h) != (state.width, state.height) {
+                    state.width = w;
+                    state.height = h;
+                    state.queue.push_back(Event::Resize {
+                        width: w,
+                        height: h,
+                    });
+                }
+            }
+            0
+        }
+        WM_DPICHANGED => {
+            // Moved to a monitor with a different scale (or the
+            // scale setting changed): adopt the suggested window
+            // rect, report the new scale. WM_SIZE follows with the
+            // new device size.
+            let dpi = lo_word(w_param as isize).max(0) as u32;
+            if dpi > 0 {
+                let scale = ScaleFactor::from_dpi(dpi as f32);
+                if (scale.get() - state.scale.get()).abs() > 0.001 {
+                    state.scale = scale;
+                    state
+                        .queue
+                        .push_back(Event::ScaleChanged { scale: scale.get() });
+                }
+            }
+            if l_param != 0 {
+                let suggested = &*(l_param as *const Rect);
+                SetWindowPos(
+                    hwnd,
+                    ptr::null_mut(),
+                    suggested.left,
+                    suggested.top,
+                    suggested.right - suggested.left,
+                    suggested.bottom - suggested.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
             }
             0
         }
@@ -568,8 +881,8 @@ unsafe extern "system" fn wnd_proc(
                     &state.frame,
                     state.frame_width,
                     state.frame_height,
-                    state.width,
-                    state.height,
+                    state.phys_width,
+                    state.phys_height,
                 );
                 EndPaint(hwnd, &paint);
             }
@@ -603,9 +916,10 @@ unsafe extern "system" fn wnd_proc(
             }
         }
         WM_MOUSEMOVE => {
+            let (x, y) = state.logical(lo_word(l_param), hi_word(l_param));
             state.queue.push_back(Event::MouseMove {
-                x: lo_word(l_param),
-                y: hi_word(l_param),
+                x,
+                y,
                 modifiers: modifiers_from_mouse_wparam(w_param),
             });
             0
@@ -618,9 +932,10 @@ unsafe extern "system" fn wnd_proc(
                 WM_MBUTTONDOWN => MouseButton::Middle,
                 _ => MouseButton::Other(((w_param >> 16) & 0xFFFF) as u8),
             };
+            let (x, y) = state.logical(lo_word(l_param), hi_word(l_param));
             state.queue.push_back(Event::MouseDown {
-                x: lo_word(l_param),
-                y: hi_word(l_param),
+                x,
+                y,
                 button,
                 modifiers: modifiers_from_mouse_wparam(w_param),
             });
@@ -634,9 +949,10 @@ unsafe extern "system" fn wnd_proc(
                 WM_MBUTTONUP => MouseButton::Middle,
                 _ => MouseButton::Other(((w_param >> 16) & 0xFFFF) as u8),
             };
+            let (x, y) = state.logical(lo_word(l_param), hi_word(l_param));
             state.queue.push_back(Event::MouseUp {
-                x: lo_word(l_param),
-                y: hi_word(l_param),
+                x,
+                y,
                 button,
                 modifiers: modifiers_from_mouse_wparam(w_param),
             });
@@ -657,9 +973,10 @@ unsafe extern "system" fn wnd_proc(
             } else {
                 (lines, 0.0)
             };
+            let (x, y) = state.logical(pt.x, pt.y);
             state.queue.push_back(Event::Wheel {
-                x: pt.x,
-                y: pt.y,
+                x,
+                y,
                 delta_x,
                 delta_y,
                 modifiers: modifiers_from_mouse_wparam(w_param & 0xFFFF),
@@ -667,6 +984,11 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
+            if w_param == VK_PROCESSKEY {
+                // The IME is processing this key; composition
+                // messages carry the result. Don't fire shortcuts.
+                return DefWindowProcW(hwnd, msg, w_param, l_param);
+            }
             let pressed = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             // Let Alt+F4 etc. reach DefWindowProc so WM_CLOSE still fires,
             // but report the key first.
@@ -694,11 +1016,141 @@ unsafe extern "system" fn wnd_proc(
             };
             if let Some(c) = text {
                 if !c.is_control() {
+                    if state.composing {
+                        // Dead-key composition committed.
+                        state.composing = false;
+                        state.queue.push_back(Event::Preedit(None));
+                    }
                     state.queue.push_back(Event::Text(c.to_string()));
                 }
             }
             0
         }
+        WM_DEADCHAR => {
+            // Dead key: show the accent as preedit; the following
+            // WM_CHAR carries the composed character.
+            if let Some(c) = char::from_u32(w_param as u32) {
+                if let Some(dead) = DeadKey::from_dead_char(c) {
+                    state.composing = true;
+                    state.queue.push_back(Event::Preedit(Some(Composition::new(
+                        dead.accent().to_string(),
+                        dead.accent().len_utf8(),
+                    ))));
+                }
+            }
+            0
+        }
+        WM_IME_SETCONTEXT => {
+            // Hide the system composition + candidate windows: the
+            // app draws preedit underlined in the field and renders
+            // candidates itself.
+            let l = l_param & !ISC_SHOWUICOMPOSITIONWINDOW & !ISC_SHOWUIALLCANDIDATEWINDOW;
+            DefWindowProcW(hwnd, msg, w_param, l)
+        }
+        WM_IME_STARTCOMPOSITION => {
+            state.composing = true;
+            imm_position(hwnd, state);
+            0
+        }
+        WM_IME_ENDCOMPOSITION => {
+            state.composing = false;
+            state.queue.push_back(Event::Preedit(None));
+            state.queue.push_back(Event::Candidates(None));
+            0
+        }
+        WM_IME_COMPOSITION => {
+            let himc = ImmGetContext(hwnd);
+            if !himc.is_null() {
+                if l_param & GCS_RESULTSTR != 0 {
+                    if let Some(text) = imm_composition_string(himc, GCS_RESULTSTR as DWORD) {
+                        if !text.is_empty() {
+                            state.queue.push_back(Event::Preedit(None));
+                            state.queue.push_back(Event::Text(text));
+                        }
+                    }
+                }
+                if l_param & GCS_COMPSTR != 0 {
+                    let comp =
+                        imm_composition_string(himc, GCS_COMPSTR as DWORD).unwrap_or_default();
+                    if comp.is_empty() {
+                        state.queue.push_back(Event::Preedit(None));
+                    } else {
+                        // Cursor position is in UTF-16 code units.
+                        let cursor_units = if l_param & GCS_CURSORPOS != 0 {
+                            let pos = ImmGetCompositionStringW(
+                                himc,
+                                GCS_CURSORPOS as DWORD,
+                                ptr::null_mut(),
+                                0,
+                            );
+                            if pos < 0 {
+                                comp.encode_utf16().count()
+                            } else {
+                                pos as usize
+                            }
+                        } else {
+                            comp.encode_utf16().count()
+                        };
+                        let mut composition =
+                            Composition::new(comp.clone(), utf16_to_byte(&comp, cursor_units));
+                        if l_param & GCS_COMPATTR != 0 {
+                            let attr_bytes = ImmGetCompositionStringW(
+                                himc,
+                                GCS_COMPATTR as DWORD,
+                                ptr::null_mut(),
+                                0,
+                            );
+                            if attr_bytes > 0 {
+                                let mut attrs = vec![0u8; attr_bytes as usize];
+                                let written = ImmGetCompositionStringW(
+                                    himc,
+                                    GCS_COMPATTR as DWORD,
+                                    attrs.as_mut_ptr() as *mut c_void,
+                                    attr_bytes as DWORD,
+                                );
+                                if written > 0 {
+                                    attrs.truncate(written as usize);
+                                    composition.selection = imm_target_clause(&comp, &attrs);
+                                }
+                            }
+                        }
+                        state.queue.push_back(Event::Preedit(Some(composition)));
+                    }
+                }
+                ImmReleaseContext(hwnd, himc);
+            }
+            // Handled: not calling DefWindowProcW prevents a
+            // duplicate WM_IME_CHAR/WM_CHAR for the result string.
+            0
+        }
+        WM_IME_CHAR => {
+            // Committed character from an IME that bypassed
+            // WM_IME_COMPOSITION handling.
+            if let Some(c) = char::from_u32(w_param as u32) {
+                if !c.is_control() {
+                    state.queue.push_back(Event::Text(c.to_string()));
+                }
+            }
+            0
+        }
+        WM_IME_NOTIFY => match w_param {
+            IMN_OPENCANDIDATE | IMN_CHANGECANDIDATE => {
+                let himc = ImmGetContext(hwnd);
+                if !himc.is_null() {
+                    imm_position(hwnd, state);
+                    if let Some(candidates) = imm_candidates(himc) {
+                        state.queue.push_back(Event::Candidates(Some(candidates)));
+                    }
+                    ImmReleaseContext(hwnd, himc);
+                }
+                0
+            }
+            IMN_CLOSECANDIDATE => {
+                state.queue.push_back(Event::Candidates(None));
+                0
+            }
+            _ => DefWindowProcW(hwnd, msg, w_param, l_param),
+        },
         WM_DROPFILES => {
             let drop = w_param as HDROP;
             let count = DragQueryFileW(drop, 0xFFFF_FFFF, ptr::null_mut(), 0);
@@ -719,11 +1171,8 @@ unsafe extern "system" fn wnd_proc(
             DragQueryPoint(drop, &mut pt);
             DragFinish(drop);
             if !paths.is_empty() {
-                state.queue.push_back(Event::DropFiles {
-                    paths,
-                    x: pt.x,
-                    y: pt.y,
-                });
+                let (x, y) = state.logical(pt.x, pt.y);
+                state.queue.push_back(Event::DropFiles { paths, x, y });
             }
             0
         }
@@ -742,6 +1191,7 @@ pub struct WinWindow {
 
 impl WinWindow {
     pub fn new(config: &WindowConfig) -> Result<Self, PlatformError> {
+        enable_dpi_awareness();
         unsafe {
             let instance = GetModuleHandleW(ptr::null());
             let class_name = wide("CrabbyFilesWindow");
@@ -768,16 +1218,33 @@ impl WinWindow {
                 }
             }
 
-            // Size the window so the *client* area matches the config.
+            // Size the window so the *client* area matches the
+            // config's logical size at the system DPI; the real
+            // per-window DPI is read back after creation.
+            let dpi = system_dpi();
+            let scale = foundation::env_scale_override()
+                .unwrap_or_else(|| ScaleFactor::from_dpi(dpi as f32));
+            let (phys_w, phys_h) = scale.physical_size(config.width, config.height);
             let mut rect = Rect {
                 left: 0,
                 top: 0,
-                right: config.width as LONG,
-                bottom: config.height as LONG,
+                right: phys_w as LONG,
+                bottom: phys_h as LONG,
             };
-            AdjustWindowRectEx(&mut rect, WS_OVERLAPPEDWINDOW, FALSE, 0);
+            match dpi_fns().adjust_rect_for_dpi {
+                Some(adjust) => {
+                    adjust(&mut rect, WS_OVERLAPPEDWINDOW, FALSE, 0, dpi);
+                }
+                None => {
+                    AdjustWindowRectEx(&mut rect, WS_OVERLAPPEDWINDOW, FALSE, 0);
+                }
+            }
 
-            let state = Box::into_raw(Box::new(WindowState::new(config.width, config.height)));
+            let mut initial = WindowState::new(config.width, config.height);
+            initial.scale = scale;
+            initial.phys_width = phys_w;
+            initial.phys_height = phys_h;
+            let state = Box::into_raw(Box::new(initial));
             let title = wide(&config.title);
             let hwnd = CreateWindowExW(
                 0,
@@ -801,14 +1268,22 @@ impl WinWindow {
                 )));
             }
             DragAcceptFiles(hwnd, TRUE);
-            // Record the real client size (DPI / theme metrics may differ).
+            // Record the real client size and per-window DPI (the
+            // window may have opened on a non-primary monitor).
+            let dpi = window_dpi(hwnd);
+            if foundation::env_scale_override().is_none() {
+                (*state).scale = ScaleFactor::from_dpi(dpi as f32);
+            }
             let mut client = Rect::default();
             if GetClientRect(hwnd, &mut client) != FALSE {
-                let (w, h) = (
+                let (pw, ph) = (
                     (client.right - client.left).max(0) as u32,
                     (client.bottom - client.top).max(0) as u32,
                 );
-                if w > 0 && h > 0 {
+                if pw > 0 && ph > 0 {
+                    (*state).phys_width = pw;
+                    (*state).phys_height = ph;
+                    let (w, h) = (*state).scale.logical_size(pw, ph);
                     (*state).width = w;
                     (*state).height = h;
                 }
@@ -889,7 +1364,7 @@ impl Window for WinWindow {
                 .extend_from_slice(&framebuffer[..(width as usize) * (height as usize)]);
             state.frame_width = width;
             state.frame_height = height;
-            (state.width, state.height)
+            (state.phys_width, state.phys_height)
         };
         unsafe {
             let hdc = GetDC(self.hwnd);
@@ -914,6 +1389,38 @@ impl Window for WinWindow {
     fn size(&self) -> (u32, u32) {
         let state = unsafe { &*self.state };
         (state.width, state.height)
+    }
+
+    fn scale_factor(&self) -> f32 {
+        let state = unsafe { &*self.state };
+        state.scale.get()
+    }
+
+    fn set_text_input_rect(&mut self, rect: Option<(f32, f32, f32, f32)>) {
+        let hwnd = self.hwnd;
+        let state = self.state();
+        if rect == state.text_input_rect {
+            return;
+        }
+        state.text_input_rect = rect;
+        unsafe {
+            match rect {
+                Some(_) => imm_position(hwnd, state),
+                None => {
+                    // Field lost focus: cancel any composition.
+                    if state.composing {
+                        let himc = ImmGetContext(hwnd);
+                        if !himc.is_null() {
+                            ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+                            ImmReleaseContext(hwnd, himc);
+                        }
+                        state.composing = false;
+                        state.queue.push_back(Event::Preedit(None));
+                        state.queue.push_back(Event::Candidates(None));
+                    }
+                }
+            }
+        }
     }
 
     fn set_cursor(&mut self, shape: CursorShape) {

@@ -10,12 +10,44 @@ Updated: 2026-12-13
 | 2 Render + Text | Done (core) | CPU painter + damage present; PNG/JPEG/GIF/WebP/PDF; shaping/bidi/fallback/variable fonts |
 | 3 UI Engine | Done (VM) | widgets/theme/focus/menus/tabs/dialogs/a11y tree; 4 views, settings, wizard |
 | 4 Explorer Core | Done (VM) | ops queue/undo/batch rename/duplicates/sync/tags/shelf/terminal/properties |
-| 5 Native Integration | Partial | XDND drag-out, INCR/primary clipboard, shell menus/default handler; IME + HiDPI pending; Windows runtime untested |
+| 5 Native Integration | Partial | XDND drag-out, INCR/primary clipboard, shell menus/default handler; IME + HiDPI landed (slice 6, X11/Wayland-mock verified, Windows/macOS code-only); Windows runtime untested |
 | 6 Search/Preview/Archives/Network/Nearby | Mostly done | index+content search, archives as folders, SMB/WebDAV/FTP/SFTP/HTTPS, encrypted nearby + QR/trust; OCR/NFS pending |
 | 7 GPU/A11y/i18n/Plugins | Partial | Vulkan quad compositing of the full UI (slice 2), AT-SPI runtime, 7-lang i18n+RTL, WASM plugins; real-GPU/Windows/Wayland-present + UIA/Orca verification pending |
 | 8 Release | In progress | packaging, signed updates, crash/session, fuzzing, perf pass; real-hardware validation + signing + license pending |
 
 ## Log
+- 2026-12-13: **Slice 6 — IME + HiDPI polish.** Logical-pixel UI
+  everywhere; backends report `scale_factor()`, emit events in
+  logical pixels, take device-pixel framebuffers. Painter applies
+  the scale transform internally (CPU + GPU scene), glyphs
+  rasterize at device size (crisp text, no upscale). New
+  `foundation::ScaleFactor` (DPI/percent/Wayland-120ths math,
+  edge-snapped rects, `CRABBY_SCALE` override) and
+  `platform::ime` (Composition/Candidates, dead-key compose tables,
+  text-input-v3 double-buffer state, CANDIDATELIST + Xft.dpi
+  parsers, UTF-16 offset conversion). **X11:** XIM with preedit
+  callbacks (position/area/nothing fallbacks), spot location,
+  focus commit-on-loss, XComposeStatus + built-in dead-key compose
+  fallback; scale from `Xft.dpi` (live `RESOURCE_MANAGER` watch),
+  GDK/QT env. **Wayland:** `zwp_text_input_v3` (preedit/commit/
+  delete-surrounding, cursor rect), `wp_fractional_scale_v1` +
+  viewporter destination, integer buffer-scale fallback.
+  **Windows:** Per-Monitor-V2 DPI (dynamic load, `WM_DPICHANGED`),
+  IMM32 composition/candidates (TSF via CUAS bridge), app-drawn
+  candidate popup. **macOS:** `NSTextInputClient` marked text +
+  `doCommandBySelector`, backing-scale 1:1 device-pixel rendering.
+  App: composition underlined in every text field with selected-
+  clause highlight, candidate popup (numbered, click commits),
+  Escape cancels composition, delete-surrounding honored.
+  **Verified:** 558 tests green (+24: scale math, composition/
+  compose/candidate state, painter transform, delete-surrounding,
+  Xvfb Xft.dpi+dead-key integration, mock-compositor fractional
+  scale + text-input-v3 wire test); windows-gnu + both Apple
+  targets check clean; Windows exe links (IMM32 imported).
+  Screenshot `docs/screenshot-slice6.png` at 150% (1770x1140).
+  **Code-only / untested:** real IM servers (ibus/fcitx), real
+  Wayland compositor, Windows IMM/DPI runtime, macOS marked text
+  and Retina; Wayland surrounding text sent empty.
 - 2026-12-13: **Slice 5 — deeper i18n dialogs.** New catalog module
   `crates/app/src/i18n_dialogs.rs` (829 keys, all 7 languages
   en/es/fr/de/ru/ja/ar; total catalog 965 keys with the existing

@@ -12,22 +12,37 @@
 //! when the compositor advertises them: selection source/offer, pipe
 //! transfers, drag source (`start_drag`) and drop target.
 //!
+//! IME: `zwp_text_input_v3` when the compositor advertises it —
+//! preedit (underlined in the focused field), commit, and
+//! delete-surrounding with the protocol's double-buffered `done`
+//! serial semantics; the compositor/IME draws the candidate
+//! window at the cursor rectangle we report. Without text-input,
+//! dead keys from the keymap run through our compose table.
+//!
+//! HiDPI: `wp_fractional_scale_v1` + `wp_viewporter` for true
+//! fractional scaling (buffer at device pixels, viewport
+//! destination at logical size), falling back to integer
+//! `wl_output` scale / `preferred_buffer_scale` with
+//! `wl_surface.set_buffer_scale`. Coordinates in this protocol are
+//! already logical, so only the buffer size changes.
+//!
 //! Known limitations, honestly: no cursor
-//! theming (`set_cursor` is a no-op), no touch, no fractional scaling
-//! (buffer scale is fixed at 1), and key translation uses a small xkb
-//! keymap parser with a US-evdev fallback rather than full libxkbcommon
-//! (no compose/dead-key handling). X11 remains the default backend;
+//! theming (`set_cursor` is a no-op), no touch, and key translation
+//! uses a small xkb keymap parser with a US-evdev fallback rather
+//! than full libxkbcommon. X11 remains the default backend;
 //! select this one with `CRABBY_BACKEND=wayland`.
 
 #![allow(non_camel_case_types, dead_code)]
 
 use crate::dnd;
+use crate::ime::{ComposeOutcome, ComposeState, DeadKey, TextInputV3State};
 use crate::wayland::{
     decode_handshake_event, decode_message, encode_bind, encode_get_registry, encode_sync,
     ArgReader, ArgWriter, Global, HandshakeEvent, IdAllocator, Message, WL_DISPLAY_ID,
 };
 use crate::{Event, Key, Modifiers, MouseButton, PlatformError, Window, WindowConfig};
-use std::collections::{HashMap, VecDeque};
+use foundation::ScaleFactor;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CString};
 use std::io;
 use std::os::unix::io::{AsRawFd, RawFd};
@@ -288,7 +303,34 @@ mod op {
     pub const SURFACE_ATTACH: u16 = 1;
     pub const SURFACE_DAMAGE: u16 = 2;
     pub const SURFACE_COMMIT: u16 = 6;
+    pub const SURFACE_SET_BUFFER_SCALE: u16 = 8;
     pub const SURFACE_DAMAGE_BUFFER: u16 = 9;
+    pub const SURFACE_EVENT_ENTER: u16 = 0;
+    pub const SURFACE_EVENT_LEAVE: u16 = 1;
+    pub const SURFACE_EVENT_PREFERRED_BUFFER_SCALE: u16 = 2;
+    // wl_output events
+    pub const OUTPUT_EVENT_SCALE: u16 = 3;
+    // wp_fractional_scale_manager_v1 / wp_fractional_scale_v1
+    pub const FRACTIONAL_MANAGER_GET_FRACTIONAL_SCALE: u16 = 1;
+    pub const FRACTIONAL_SCALE_EVENT_PREFERRED_SCALE: u16 = 0;
+    // wp_viewporter / wp_viewport
+    pub const VIEWPORTER_GET_VIEWPORT: u16 = 1;
+    pub const VIEWPORT_SET_DESTINATION: u16 = 2;
+    // zwp_text_input_manager_v3 / zwp_text_input_v3 requests
+    pub const TEXT_INPUT_MANAGER_GET_TEXT_INPUT: u16 = 1;
+    pub const TEXT_INPUT_ENABLE: u16 = 1;
+    pub const TEXT_INPUT_DISABLE: u16 = 2;
+    pub const TEXT_INPUT_SET_SURROUNDING_TEXT: u16 = 3;
+    pub const TEXT_INPUT_SET_CONTENT_TYPE: u16 = 5;
+    pub const TEXT_INPUT_SET_CURSOR_RECTANGLE: u16 = 6;
+    pub const TEXT_INPUT_COMMIT: u16 = 7;
+    // zwp_text_input_v3 events
+    pub const TEXT_INPUT_EVENT_ENTER: u16 = 0;
+    pub const TEXT_INPUT_EVENT_LEAVE: u16 = 1;
+    pub const TEXT_INPUT_EVENT_PREEDIT_STRING: u16 = 2;
+    pub const TEXT_INPUT_EVENT_COMMIT_STRING: u16 = 3;
+    pub const TEXT_INPUT_EVENT_DELETE_SURROUNDING: u16 = 4;
+    pub const TEXT_INPUT_EVENT_DONE: u16 = 5;
     pub const SEAT_GET_POINTER: u16 = 0;
     pub const SEAT_GET_KEYBOARD: u16 = 1;
     pub const SEAT_RELEASE: u16 = 3;
@@ -822,6 +864,25 @@ pub struct WaylandWindow {
     /// and start_drag.
     last_serial: u32,
     last_button_serial: u32,
+    // HiDPI: outputs, fractional scale, viewporter.
+    outputs: HashMap<u32, i32>, // wl_output id -> integer scale
+    entered_outputs: HashSet<u32>,
+    preferred_buffer_scale: Option<i32>,
+    fractional_manager: Option<u32>,
+    fractional_scale: Option<u32>,
+    fractional_120: Option<u32>,
+    viewporter: Option<u32>,
+    viewport: Option<u32>,
+    scale: ScaleFactor,
+    last_buffer_scale: i32,
+    last_viewport_dest: Option<(u32, u32)>,
+    // IME: text-input-v3 + dead-key compose fallback.
+    text_input_manager: Option<u32>,
+    text_input: Option<u32>,
+    ti_state: TextInputV3State,
+    ti_enabled: bool,
+    ti_rect: Option<(f32, f32, f32, f32)>,
+    compose: ComposeState,
 }
 
 impl WaylandWindow {
@@ -893,6 +954,23 @@ impl WaylandWindow {
             pending_reads: Vec::new(),
             last_serial: 0,
             last_button_serial: 0,
+            outputs: HashMap::new(),
+            entered_outputs: HashSet::new(),
+            preferred_buffer_scale: None,
+            fractional_manager: None,
+            fractional_scale: None,
+            fractional_120: None,
+            viewporter: None,
+            viewport: None,
+            scale: foundation::env_scale_override().unwrap_or(ScaleFactor::ONE),
+            last_buffer_scale: 1,
+            last_viewport_dest: None,
+            text_input_manager: None,
+            text_input: None,
+            ti_state: TextInputV3State::new(),
+            ti_enabled: false,
+            ti_rect: None,
+            compose: ComposeState::default(),
         };
 
         // Registry handshake: get_registry + sync, collect globals until
@@ -913,7 +991,7 @@ impl WaylandWindow {
             PlatformError::NoDisplay("compositor does not advertise xdg_wm_base".into())
         })?;
 
-        win.compositor_version = compositor.version.min(4);
+        win.compositor_version = compositor.version.min(6);
         win.compositor = win.bind(compositor, win.compositor_version)?;
         win.shm = win.bind(shm, 1)?;
         let wm_version = wm_base.version.min(5);
@@ -928,6 +1006,21 @@ impl WaylandWindow {
         }
         if let Some(psm) = find("zwp_primary_selection_device_manager_v1") {
             win.primary_manager = Some(win.bind(psm, 1)?);
+        }
+        // Every wl_output (one per monitor) for integer scales.
+        for global in globals.iter().filter(|g| g.interface == "wl_output") {
+            let version = global.version.min(4);
+            let id = win.bind(global, version)?;
+            win.outputs.insert(id, 1);
+        }
+        if let Some(fsm) = find("wp_fractional_scale_manager_v1") {
+            win.fractional_manager = Some(win.bind(fsm, 1)?);
+        }
+        if let Some(vp) = find("wp_viewporter") {
+            win.viewporter = Some(win.bind(vp, 1)?);
+        }
+        if let Some(tim) = find("zwp_text_input_manager_v3") {
+            win.text_input_manager = Some(win.bind(tim, 1)?);
         }
         // Data devices are per-seat.
         if let (Some(manager), Some(seat)) = (win.data_device_manager, win.seat) {
@@ -956,6 +1049,43 @@ impl WaylandWindow {
             op::COMPOSITOR_CREATE_SURFACE,
             w.finish(),
         ))?;
+
+        if let Some(manager) = win.fractional_manager {
+            let id = win.ids.alloc();
+            let mut w = ArgWriter::new();
+            w.new_id(id);
+            w.object(win.surface);
+            win.send(&Message::new(
+                manager,
+                op::FRACTIONAL_MANAGER_GET_FRACTIONAL_SCALE,
+                w.finish(),
+            ))?;
+            win.fractional_scale = Some(id);
+        }
+        if let Some(viewporter) = win.viewporter {
+            let id = win.ids.alloc();
+            let mut w = ArgWriter::new();
+            w.new_id(id);
+            w.object(win.surface);
+            win.send(&Message::new(
+                viewporter,
+                op::VIEWPORTER_GET_VIEWPORT,
+                w.finish(),
+            ))?;
+            win.viewport = Some(id);
+        }
+        if let (Some(manager), Some(seat)) = (win.text_input_manager, win.seat) {
+            let id = win.ids.alloc();
+            let mut w = ArgWriter::new();
+            w.new_id(id);
+            w.object(seat);
+            win.send(&Message::new(
+                manager,
+                op::TEXT_INPUT_MANAGER_GET_TEXT_INPUT,
+                w.finish(),
+            ))?;
+            win.text_input = Some(id);
+        }
 
         win.xdg_surface = win.ids.alloc();
         let mut w = ArgWriter::new();
@@ -1216,6 +1346,39 @@ impl WaylandWindow {
                     }
                 }
             }
+            (id, op::SURFACE_EVENT_ENTER) if id == self.surface => {
+                if let Some(output) = r.object() {
+                    self.entered_outputs.insert(output);
+                    self.update_scale();
+                }
+            }
+            (id, op::SURFACE_EVENT_LEAVE) if id == self.surface => {
+                if let Some(output) = r.object() {
+                    self.entered_outputs.remove(&output);
+                    self.update_scale();
+                }
+            }
+            (id, op::SURFACE_EVENT_PREFERRED_BUFFER_SCALE) if id == self.surface => {
+                if let Some(scale) = r.int() {
+                    self.preferred_buffer_scale = Some(scale.max(1));
+                    self.update_scale();
+                }
+            }
+            (id, op::OUTPUT_EVENT_SCALE) if self.outputs.contains_key(&id) => {
+                if let Some(scale) = r.int() {
+                    self.outputs.insert(id, scale.max(1));
+                    self.update_scale();
+                }
+            }
+            (id, op::FRACTIONAL_SCALE_EVENT_PREFERRED_SCALE)
+                if Some(id) == self.fractional_scale =>
+            {
+                if let Some(numerator) = r.uint() {
+                    self.fractional_120 = Some(numerator);
+                    self.update_scale();
+                }
+            }
+            (id, _) if Some(id) == self.text_input => self.dispatch_text_input(msg.opcode, &mut r),
             (id, _) if Some(id) == self.data_device => {
                 self.dispatch_data_device(msg.opcode, &mut r)
             }
@@ -1237,6 +1400,97 @@ impl WaylandWindow {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Recompute the effective scale from fractional-scale /
+    /// preferred-buffer-scale / entered outputs (env override wins)
+    /// and notify the app when it changes.
+    fn update_scale(&mut self) {
+        let scale = if let Some(env) = foundation::env_scale_override() {
+            env
+        } else if let (Some(numerator), Some(_)) = (self.fractional_120, self.viewport) {
+            ScaleFactor::from_fractional_120(numerator)
+        } else if let Some(preferred) = self.preferred_buffer_scale {
+            ScaleFactor::from_integer(preferred)
+        } else {
+            let max_entered = self
+                .entered_outputs
+                .iter()
+                .filter_map(|id| self.outputs.get(id))
+                .copied()
+                .max();
+            match max_entered {
+                Some(s) => ScaleFactor::from_integer(s),
+                None => self.scale,
+            }
+        };
+        if (scale.get() - self.scale.get()).abs() > 0.001 {
+            self.scale = scale;
+            self.queue
+                .push_back(Event::ScaleChanged { scale: scale.get() });
+            self.queue.push_back(Event::Resize {
+                width: self.width,
+                height: self.height,
+            });
+        }
+    }
+
+    fn dispatch_text_input(&mut self, opcode: u16, r: &mut ArgReader) {
+        match opcode {
+            op::TEXT_INPUT_EVENT_ENTER => {
+                let _surface = r.object();
+                self.ti_state.enter();
+            }
+            op::TEXT_INPUT_EVENT_LEAVE => {
+                let _surface = r.object();
+                let update = self.ti_state.leave();
+                if update.preedit.is_some() {
+                    self.queue.push_back(Event::Preedit(None));
+                }
+            }
+            op::TEXT_INPUT_EVENT_PREEDIT_STRING => {
+                let text = r.string().unwrap_or(None);
+                let begin = r.int().unwrap_or(-1);
+                let end = r.int().unwrap_or(-1);
+                self.ti_state.preedit_string(text, begin, end);
+            }
+            op::TEXT_INPUT_EVENT_COMMIT_STRING => {
+                let text = r.string().unwrap_or(None);
+                self.ti_state.commit_string(text);
+            }
+            op::TEXT_INPUT_EVENT_DELETE_SURROUNDING => {
+                let before = r.uint().unwrap_or(0);
+                let after = r.uint().unwrap_or(0);
+                self.ti_state.delete_surrounding(before, after);
+            }
+            op::TEXT_INPUT_EVENT_DONE => {
+                let serial = r.uint().unwrap_or(0);
+                if let Some(update) = self.ti_state.done(serial) {
+                    if update.delete_before > 0 || update.delete_after > 0 {
+                        self.queue.push_back(Event::DeleteSurrounding {
+                            before: update.delete_before,
+                            after: update.delete_after,
+                        });
+                    }
+                    if let Some(commit) = update.commit {
+                        self.queue.push_back(Event::Text(commit));
+                    }
+                    if let Some(preedit) = update.preedit {
+                        self.queue.push_back(Event::Preedit(preedit));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Send a text-input request + commit (serial bookkeeping in
+    /// `ti_state`); no-op without text-input support.
+    fn text_input_commit(&mut self) {
+        if let Some(ti) = self.text_input {
+            self.ti_state.note_commit_sent();
+            self.send_best_effort(&Message::new(ti, op::TEXT_INPUT_COMMIT, Vec::new()));
         }
     }
 
@@ -1397,6 +1651,32 @@ impl WaylandWindow {
                     let key =
                         translate_key(&self.keymap, code, self.modifiers.shift, self.caps_lock);
                     let modifiers = self.modifiers;
+                    // Dead-key compose fallback when no IME is
+                    // driving text-input: show the accent as
+                    // preedit, commit the composed character.
+                    if pressed
+                        && !(self.ti_enabled && self.ti_state.active)
+                        && !modifiers.ctrl
+                        && !modifiers.alt
+                    {
+                        let sym = self
+                            .keymap
+                            .symbol(code, usize::from(modifiers.shift))
+                            .map(|s| s.to_string());
+                        if let Some(dead) = sym.as_deref().and_then(DeadKey::from_keysym_name) {
+                            match self.compose.dead_key(dead) {
+                                ComposeOutcome::Pending(comp) => {
+                                    self.queue.push_back(Event::Preedit(Some(comp)));
+                                }
+                                ComposeOutcome::Commit(text) => {
+                                    self.queue.push_back(Event::Preedit(None));
+                                    self.queue.push_back(Event::Text(text));
+                                }
+                                ComposeOutcome::Pass(_) => {}
+                            }
+                            return;
+                        }
+                    }
                     self.queue.push_back(Event::Key {
                         key,
                         pressed,
@@ -1832,12 +2112,27 @@ impl WaylandWindow {
         if modifiers.ctrl || modifiers.alt || modifiers.meta {
             return;
         }
+        // An active text-input IME commits text itself; forwarding
+        // the raw key as text too would double every character.
+        if self.ti_enabled && self.ti_state.active {
+            return;
+        }
         let text = match key {
             Key::Char(c) if !c.is_control() => Some(c.to_string()),
             Key::Space => Some(" ".to_string()),
             _ => None,
         };
         if let Some(text) = text {
+            if self.compose.is_composing() && text.chars().count() == 1 {
+                match self.compose.character(text.chars().next().unwrap()) {
+                    ComposeOutcome::Commit(composed) => {
+                        self.queue.push_back(Event::Preedit(None));
+                        self.queue.push_back(Event::Text(composed));
+                        return;
+                    }
+                    _ => {}
+                }
+            }
             self.queue.push_back(Event::Text(text));
         }
     }
@@ -2044,6 +2339,48 @@ impl Window for WaylandWindow {
         buf.busy = true;
         let buffer_id = buf.id;
 
+        // HiDPI: with a viewport, the buffer is device pixels and
+        // the destination is the logical size (fractional scaling);
+        // without one, set_buffer_scale tells the compositor the
+        // integer factor. Both are double-buffered surface state
+        // applied by the commit below.
+        if let Some(viewport) = self.viewport {
+            let dest = (self.width, self.height);
+            if self.last_viewport_dest != Some(dest) {
+                self.last_viewport_dest = Some(dest);
+                let mut w = ArgWriter::new();
+                w.int(dest.0 as i32);
+                w.int(dest.1 as i32);
+                self.send_best_effort(&Message::new(
+                    viewport,
+                    op::VIEWPORT_SET_DESTINATION,
+                    w.finish(),
+                ));
+            }
+            if self.last_buffer_scale != 1 && self.compositor_version >= 3 {
+                self.last_buffer_scale = 1;
+                let mut w = ArgWriter::new();
+                w.int(1);
+                self.send_best_effort(&Message::new(
+                    self.surface,
+                    op::SURFACE_SET_BUFFER_SCALE,
+                    w.finish(),
+                ));
+            }
+        } else if self.compositor_version >= 3 {
+            let buffer_scale = self.scale.integer_buffer_scale();
+            if self.last_buffer_scale != buffer_scale {
+                self.last_buffer_scale = buffer_scale;
+                let mut w = ArgWriter::new();
+                w.int(buffer_scale);
+                self.send_best_effort(&Message::new(
+                    self.surface,
+                    op::SURFACE_SET_BUFFER_SCALE,
+                    w.finish(),
+                ));
+            }
+        }
+
         let mut w = ArgWriter::new();
         w.object(buffer_id);
         w.int(0);
@@ -2087,6 +2424,69 @@ impl Window for WaylandWindow {
 
     fn size(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    fn scale_factor(&self) -> f32 {
+        self.scale.get()
+    }
+
+    fn set_text_input_rect(&mut self, rect: Option<(f32, f32, f32, f32)>) {
+        if rect == self.ti_rect {
+            return;
+        }
+        self.ti_rect = rect;
+        let Some(ti) = self.text_input else {
+            return;
+        };
+        match rect {
+            Some((x, y, w, h)) => {
+                if !self.ti_enabled {
+                    self.ti_enabled = true;
+                    self.send_best_effort(&Message::new(ti, op::TEXT_INPUT_ENABLE, Vec::new()));
+                    // Surrounding text unknown at this layer; the
+                    // app still honors delete-surrounding requests.
+                    let mut writer = ArgWriter::new();
+                    writer.string(Some(""));
+                    writer.uint(0);
+                    writer.uint(0);
+                    self.send_best_effort(&Message::new(
+                        ti,
+                        op::TEXT_INPUT_SET_SURROUNDING_TEXT,
+                        writer.finish(),
+                    ));
+                    let mut writer = ArgWriter::new();
+                    writer.uint(0); // hint: none
+                    writer.uint(0); // purpose: normal
+                    self.send_best_effort(&Message::new(
+                        ti,
+                        op::TEXT_INPUT_SET_CONTENT_TYPE,
+                        writer.finish(),
+                    ));
+                }
+                let mut writer = ArgWriter::new();
+                writer.int(x.round() as i32);
+                writer.int(y.round() as i32);
+                writer.int(w.round().max(1.0) as i32);
+                writer.int(h.round().max(1.0) as i32);
+                self.send_best_effort(&Message::new(
+                    ti,
+                    op::TEXT_INPUT_SET_CURSOR_RECTANGLE,
+                    writer.finish(),
+                ));
+                self.text_input_commit();
+            }
+            None => {
+                if self.ti_enabled {
+                    self.ti_enabled = false;
+                    self.send_best_effort(&Message::new(ti, op::TEXT_INPUT_DISABLE, Vec::new()));
+                    self.text_input_commit();
+                    if self.compose.is_composing() {
+                        self.compose.cancel();
+                        self.queue.push_back(Event::Preedit(None));
+                    }
+                }
+            }
+        }
     }
     // set_cursor: not implemented on Wayland yet (no cursor theme);
     // the trait default is a no-op.
@@ -2324,6 +2724,11 @@ mod tests {
         pool_pixels: Vec<u8>,
         got_pointer: bool,
         got_keyboard: bool,
+        viewport_dest: Option<(i32, i32)>,
+        buffer_scale: Option<i32>,
+        ti_enabled: bool,
+        ti_cursor_rect: Option<(i32, i32, i32, i32)>,
+        ti_commits: u32,
     }
 
     struct Fake {
@@ -2342,6 +2747,8 @@ mod tests {
         configured_sent: bool,
         attached: bool,
         events_sent: bool,
+        viewport: u32,
+        text_input: u32,
     }
 
     impl Fake {
@@ -2397,6 +2804,10 @@ mod tests {
                     self.global(2, "wl_shm", 1);
                     self.global(3, "wl_seat", 9);
                     self.global(4, "xdg_wm_base", 6);
+                    self.global(5, "wl_output", 4);
+                    self.global(6, "wp_fractional_scale_manager_v1", 1);
+                    self.global(7, "wp_viewporter", 1);
+                    self.global(8, "zwp_text_input_manager_v3", 1);
                 }
                 (WL_DISPLAY_ID, 0) => {
                     let callback = r.new_id().unwrap();
@@ -2470,6 +2881,105 @@ mod tests {
                     let _pool = r.new_id().unwrap();
                     let _size = r.int().unwrap();
                     self.pool_fd = self.fds.pop_front();
+                }
+                (id, op::FRACTIONAL_MANAGER_GET_FRACTIONAL_SCALE)
+                    if id == id_of("wp_fractional_scale_manager_v1") =>
+                {
+                    let fractional = r.new_id().unwrap();
+                    let _surface = r.object().unwrap();
+                    // Preferred scale 180/120 = 150%.
+                    let mut w = ArgWriter::new();
+                    w.uint(180);
+                    self.send(&Message::new(
+                        fractional,
+                        op::FRACTIONAL_SCALE_EVENT_PREFERRED_SCALE,
+                        w.finish(),
+                    ));
+                }
+                (id, op::VIEWPORTER_GET_VIEWPORT) if id == id_of("wp_viewporter") => {
+                    self.viewport = r.new_id().unwrap();
+                    let _surface = r.object().unwrap();
+                }
+                (id, op::VIEWPORT_SET_DESTINATION) if id == self.viewport && id != 0 => {
+                    let dest = (r.int().unwrap(), r.int().unwrap());
+                    self.state.lock().unwrap().viewport_dest = Some(dest);
+                }
+                (id, op::SURFACE_SET_BUFFER_SCALE) if id == self.surface && id != 0 => {
+                    self.state.lock().unwrap().buffer_scale = r.int();
+                }
+                (id, op::TEXT_INPUT_MANAGER_GET_TEXT_INPUT)
+                    if id == id_of("zwp_text_input_manager_v3") =>
+                {
+                    self.text_input = r.new_id().unwrap();
+                    let _seat = r.object().unwrap();
+                    let mut w = ArgWriter::new();
+                    w.object(self.surface);
+                    self.send(&Message::new(
+                        self.text_input,
+                        op::TEXT_INPUT_EVENT_ENTER,
+                        w.finish(),
+                    ));
+                }
+                (id, op::TEXT_INPUT_ENABLE) if id == self.text_input && id != 0 => {
+                    self.state.lock().unwrap().ti_enabled = true;
+                }
+                (id, op::TEXT_INPUT_DISABLE) if id == self.text_input && id != 0 => {
+                    self.state.lock().unwrap().ti_enabled = false;
+                }
+                (id, op::TEXT_INPUT_SET_CURSOR_RECTANGLE) if id == self.text_input && id != 0 => {
+                    let rect = (
+                        r.int().unwrap(),
+                        r.int().unwrap(),
+                        r.int().unwrap(),
+                        r.int().unwrap(),
+                    );
+                    self.state.lock().unwrap().ti_cursor_rect = Some(rect);
+                }
+                (id, op::TEXT_INPUT_COMMIT) if id == self.text_input && id != 0 => {
+                    let serial = {
+                        let mut st = self.state.lock().unwrap();
+                        st.ti_commits += 1;
+                        st.ti_commits
+                    };
+                    if serial == 1 {
+                        // Composition starts: preedit にほ.
+                        let mut w = ArgWriter::new();
+                        w.string(Some("にほ"));
+                        w.int(6);
+                        w.int(6);
+                        self.send(&Message::new(
+                            self.text_input,
+                            op::TEXT_INPUT_EVENT_PREEDIT_STRING,
+                            w.finish(),
+                        ));
+                    } else if serial == 2 {
+                        // Conversion commits 日本, preedit clears.
+                        let mut w = ArgWriter::new();
+                        w.string(Some("日本"));
+                        self.send(&Message::new(
+                            self.text_input,
+                            op::TEXT_INPUT_EVENT_COMMIT_STRING,
+                            w.finish(),
+                        ));
+                        let mut w = ArgWriter::new();
+                        w.string(None);
+                        w.int(-1);
+                        w.int(-1);
+                        self.send(&Message::new(
+                            self.text_input,
+                            op::TEXT_INPUT_EVENT_PREEDIT_STRING,
+                            w.finish(),
+                        ));
+                    }
+                    if serial <= 2 {
+                        let mut w = ArgWriter::new();
+                        w.uint(serial);
+                        self.send(&Message::new(
+                            self.text_input,
+                            op::TEXT_INPUT_EVENT_DONE,
+                            w.finish(),
+                        ));
+                    }
                 }
                 (id, op::SURFACE_ATTACH) if id == self.surface && id != 0 => {
                     let buffer = r.object().unwrap();
@@ -2655,6 +3165,8 @@ mod tests {
             configured_sent: false,
             attached: false,
             events_sent: false,
+            viewport: 0,
+            text_input: 0,
         };
         let server_thread = std::thread::spawn(move || fake.run());
 
@@ -2718,7 +3230,7 @@ mod tests {
         assert_eq!(events.last(), Some(&Event::Close));
 
         let state = state.lock().unwrap();
-        assert_eq!(state.binds["wl_compositor"].1, 4); // capped version
+        assert_eq!(state.binds["wl_compositor"].1, 6); // capped version
         assert_eq!(state.binds["wl_shm"].1, 1);
         assert_eq!(state.binds["xdg_wm_base"].1, 5);
         assert_eq!(state.binds["wl_seat"].1, 5);
@@ -2731,6 +3243,103 @@ mod tests {
         assert_eq!(state.damage, Some((0, 0, 2, 2)));
         let expected: Vec<u8> = frame.iter().flat_map(|p| p.to_le_bytes()).collect();
         assert_eq!(state.pool_pixels, expected);
+    }
+
+    #[test]
+    fn mock_compositor_fractional_scale_and_text_input() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let state = Arc::new(Mutex::new(FakeState::default()));
+        let fake = Fake {
+            stream: server,
+            inbuf: Vec::new(),
+            fds: VecDeque::new(),
+            state: state.clone(),
+            registry: 0,
+            surface: 0,
+            xdg_surface: 0,
+            toplevel: 0,
+            seat: 0,
+            pointer: 0,
+            keyboard: 0,
+            pool_fd: None,
+            configured_sent: false,
+            attached: false,
+            events_sent: false,
+            viewport: 0,
+            text_input: 0,
+        };
+        let server_thread = std::thread::spawn(move || fake.run());
+        let mut win = WaylandWindow::from_stream(client, &WindowConfig::default()).unwrap();
+        assert_eq!(win.size(), (800, 600)); // logical
+
+        // Fractional scale 180/120 arrives; app is told 1.5.
+        let mut saw_scale = false;
+        for _ in 0..20 {
+            match win.next_event(Duration::from_millis(500)) {
+                Some(Event::ScaleChanged { scale }) if (scale - 1.5).abs() < 0.001 => {
+                    saw_scale = true;
+                    break;
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        assert!(saw_scale, "ScaleChanged(1.5) from fractional scale");
+        assert_eq!(win.scale_factor(), 1.5);
+
+        // Focus a text field: enable + cursor rect + commit, IME
+        // answers with preedit.
+        win.set_text_input_rect(Some((100.0, 50.0, 300.0, 36.0)));
+        let mut saw_preedit = false;
+        for _ in 0..30 {
+            match win.next_event(Duration::from_millis(500)) {
+                Some(Event::Preedit(Some(comp))) if comp.text == "にほ" => {
+                    assert_eq!(comp.cursor, 6);
+                    saw_preedit = true;
+                    break;
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        assert!(saw_preedit, "preedit from text-input-v3");
+
+        // Cursor moves (commit 2): IME commits 日本, clears preedit.
+        win.set_text_input_rect(Some((101.0, 50.0, 300.0, 36.0)));
+        let mut committed = String::new();
+        let mut cleared = false;
+        let mut seen: Vec<String> = Vec::new();
+        for _ in 0..30 {
+            let ev = win.next_event(Duration::from_millis(500));
+            seen.push(format!("{ev:?}"));
+            match ev {
+                Some(Event::Text(t)) => committed.push_str(&t),
+                Some(Event::Preedit(None)) => cleared = true,
+                Some(_) => {}
+                None => break,
+            }
+            if committed == "日本" && cleared {
+                break;
+            }
+        }
+        assert_eq!(committed, "日本", "seen={seen:?}");
+        assert!(cleared);
+
+        win.set_text_input_rect(None);
+        // Present a device-pixel frame (800x600 logical at 150%);
+        // viewport destination must be the logical size. (After the
+        // text-input sequence: the fake sends close after present.)
+        let frame = vec![0xFF203040u32; 1200 * 900];
+        win.present(&frame, 1200, 900);
+        // Let the fake process disable + viewport messages.
+        std::thread::sleep(Duration::from_millis(200));
+        drop(win);
+        server_thread.join().unwrap();
+        let state = state.lock().unwrap();
+        assert_eq!(state.viewport_dest, Some((800, 600)));
+        assert_eq!(state.ti_cursor_rect, Some((101, 50, 300, 36)));
+        assert!(!state.ti_enabled);
+        assert_eq!(state.ti_commits, 3);
     }
 
     #[test]

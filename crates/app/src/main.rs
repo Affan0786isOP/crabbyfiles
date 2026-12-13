@@ -13,8 +13,11 @@ use crabby_core::{
     Place, SortKey,
 };
 use crabby_text::{AlphaBitmap, Font};
-use foundation::{Color, Point, Rect};
-use platform::{create_window, Event, Key, Modifiers, MouseButton, Window, WindowConfig};
+use foundation::{Color, Point, Rect, ScaleFactor};
+use platform::{
+    create_window, Candidates, Composition, Event, Key, Modifiers, MouseButton, Window,
+    WindowConfig,
+};
 use render::{Framebuffer, Painter, Scene};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -261,10 +264,14 @@ impl TextRenderer {
         size: f32,
         color: Color,
     ) {
+        // Layout/advances in logical pixels; glyphs rasterized at
+        // device size so HiDPI text is crisp, not upscaled.
+        let k = p.scale();
+        let device_size = size * k;
         let glyphs = self.shaped_glyphs(text, size);
         let mut pen = x;
         for (face, glyph, adv) in glyphs {
-            let key = (face, glyph, size as u32);
+            let key = (face, glyph, (device_size * 16.0).round() as u32);
             {
                 let mut cache = self.glyph_cache.borrow_mut();
                 if !cache.contains_key(&key) {
@@ -273,7 +280,7 @@ impl TextRenderer {
                         slot.as_mut()
                             .and_then(|db| db.face_mut(face))
                             .and_then(|f| f.load())
-                            .map(|(font, _)| font.rasterize(glyph, size))
+                            .map(|(font, _)| font.rasterize(glyph, device_size))
                             .unwrap_or(AlphaBitmap {
                                 width: 0,
                                 height: 0,
@@ -287,7 +294,12 @@ impl TextRenderer {
             }
             let cache = self.glyph_cache.borrow();
             let bmp = &cache[&key];
-            p.glyph(bmp, pen as i32 + bmp.left, baseline as i32 - bmp.top, color);
+            p.glyph_at(
+                bmp,
+                pen + bmp.left as f32 / k,
+                baseline - bmp.top as f32 / k,
+                color,
+            );
             drop(cache);
             pen += adv;
         }
@@ -299,18 +311,25 @@ impl TextRenderer {
             return;
         }
         let Some(font) = &self.font else { return };
+        let k = p.scale();
+        let device_size = size * k;
         let mut pen = x;
         for ch in text.chars() {
-            let key = (ch, size as u32);
+            let key = (ch, (device_size * 16.0).round() as u32);
             let mut cache = self.cache.borrow_mut();
             if !cache.contains_key(&key) {
                 let gid = font.glyph_id(ch);
                 let adv = font.advance(gid) * size / font.units_per_em() as f32;
-                cache.insert(key, (font.rasterize(gid, size), adv));
+                cache.insert(key, (font.rasterize(gid, device_size), adv));
             }
             let (bmp, adv) = &cache[&key];
             let adv = *adv;
-            p.glyph(bmp, pen as i32 + bmp.left, baseline as i32 - bmp.top, color);
+            p.glyph_at(
+                bmp,
+                pen + bmp.left as f32 / k,
+                baseline - bmp.top as f32 / k,
+                color,
+            );
             drop(cache);
             pen += adv;
         }
@@ -335,15 +354,22 @@ impl TextRenderer {
             return;
         };
         let cell = self.mono_cell_w(size);
+        let k = p.scale();
+        let device_size = size * k;
         let mut pen = x;
         for ch in text.chars() {
-            let key = (ch, size as u32);
+            let key = (ch, (device_size * 16.0).round() as u32);
             let mut cache = self.mono_cache.borrow_mut();
             if !cache.contains_key(&key) {
-                cache.insert(key, font.rasterize(font.glyph_id(ch), size));
+                cache.insert(key, font.rasterize(font.glyph_id(ch), device_size));
             }
             let bmp = &cache[&key];
-            p.glyph(bmp, pen as i32 + bmp.left, baseline as i32 - bmp.top, color);
+            p.glyph_at(
+                bmp,
+                pen + bmp.left as f32 / k,
+                baseline - bmp.top as f32 / k,
+                color,
+            );
             drop(cache);
             pen += cell;
         }
@@ -648,6 +674,13 @@ struct App {
     /// Last known window width (for RTL sidebar geometry in
     /// helpers that don't receive `w`).
     win_w: f32,
+    /// IME composition (preedit) shown underlined in the focused
+    /// field, and the candidate list when the backend supplies one.
+    composition: Option<Composition>,
+    candidates: Option<Candidates>,
+    /// Focused text field rect from the last draw, reported to the
+    /// IME for candidate-window placement (`set_text_input_rect`).
+    ime_anchor: RefCell<Option<Rect>>,
 }
 
 impl App {
@@ -765,6 +798,9 @@ impl App {
             compare: None,
             organize: None,
             win_w: 1180.0,
+            composition: None,
+            candidates: None,
+            ime_anchor: RefCell::new(None),
         };
         app.reload();
         let plugin_status = app.reload_plugins();
@@ -1472,6 +1508,11 @@ impl App {
         focused: bool,
     ) {
         let t = &self.theme;
+        if focused {
+            // Report the focused field to the IME (candidate
+            // window anchor) after this frame.
+            *self.ime_anchor.borrow_mut() = Some(rect);
+        }
         p.rounded_rect(rect, 6.0, t.control);
         p.border(
             rect,
@@ -1483,31 +1524,74 @@ impl App {
         let inner_x = rect.left() + 12.0;
         let inner_w = rect.width() - 24.0;
         let baseline = rect.center().y + 5.0;
-        if field.text().is_empty() {
+        // IME composition spliced in at the cursor, underlined;
+        // the committed text itself is untouched until commit.
+        let comp = if focused {
+            self.composition.as_ref().filter(|c| !c.is_empty())
+        } else {
+            None
+        };
+        if field.text().is_empty() && comp.is_none() {
             text.draw(p, &field.placeholder, inner_x, baseline, size, t.text_muted);
         } else {
-            // horizontal scroll so the cursor stays visible
-            let cursor_w = text.width(&field.text()[..field.cursor()], size);
-            let shift = (cursor_w - inner_w + 8.0).max(0.0);
+            let cursor = field.cursor().min(field.text().len());
+            let (display, comp_range, caret_byte) = match comp {
+                Some(comp) => {
+                    let mut display = String::with_capacity(field.text().len() + comp.text.len());
+                    display.push_str(&field.text()[..cursor]);
+                    display.push_str(&comp.text);
+                    display.push_str(&field.text()[cursor..]);
+                    (
+                        display,
+                        Some((cursor, cursor + comp.text.len())),
+                        cursor + comp.cursor.min(comp.text.len()),
+                    )
+                }
+                None => (field.text().to_string(), None, cursor),
+            };
+            // horizontal scroll so the caret stays visible
+            let caret_w = text.width(&display[..caret_byte], size);
+            let shift = (caret_w - inner_w + 8.0).max(0.0);
             p.push_clip(Rect::new(
                 rect.left() + 6.0,
                 rect.top(),
                 rect.width() - 12.0,
                 rect.height(),
             ));
-            if let Some((s, e)) = field.selection() {
-                if e > s {
-                    let sx = inner_x + text.width(&field.text()[..s], size) - shift;
-                    let sw = text.width(&field.text()[s..e], size);
+            if comp.is_none() {
+                if let Some((s, e)) = field.selection() {
+                    if e > s {
+                        let sx = inner_x + text.width(&field.text()[..s], size) - shift;
+                        let sw = text.width(&field.text()[s..e], size);
+                        p.fill_rect(
+                            Rect::new(sx, rect.top() + 6.0, sw, rect.height() - 12.0),
+                            t.surface_selected,
+                        );
+                    }
+                }
+            }
+            if let (Some(comp), Some((cs, ce))) = (comp, comp_range) {
+                // Highlight the clause being converted.
+                if let Some((ss, se)) = comp.selection {
+                    let sx = inner_x + text.width(&display[..cs + ss], size) - shift;
+                    let sw = text.width(&display[cs + ss..cs + se], size);
                     p.fill_rect(
                         Rect::new(sx, rect.top() + 6.0, sw, rect.height() - 12.0),
                         t.surface_selected,
                     );
                 }
+                let _ = ce;
             }
-            text.draw(p, field.text(), inner_x - shift, baseline, size, t.text);
+            text.draw(p, &display, inner_x - shift, baseline, size, t.text);
+            if let Some((cs, ce)) = comp_range {
+                // Composition underline (thicker under the
+                // selected clause is drawn by the highlight above).
+                let ux = inner_x + text.width(&display[..cs], size) - shift;
+                let uw = text.width(&display[cs..ce], size);
+                p.fill_rect(Rect::new(ux, baseline + 3.0, uw, 1.6), t.accent);
+            }
             if focused {
-                let cx = inner_x + cursor_w - shift;
+                let cx = inner_x + caret_w - shift;
                 p.fill_rect(
                     Rect::new(cx, rect.top() + 8.0, 1.6, rect.height() - 16.0),
                     t.accent,
@@ -1515,10 +1599,80 @@ impl App {
             }
             p.pop_clip();
         }
-        if focused && field.text().is_empty() {
+        if focused && field.text().is_empty() && comp.is_none() {
             p.fill_rect(
                 Rect::new(inner_x, rect.top() + 8.0, 1.6, rect.height() - 16.0),
                 t.accent,
+            );
+        }
+    }
+
+    /// Candidate popup geometry: (popup rect, row height). Shared
+    /// by drawing and mouse hit-testing.
+    fn candidate_popup(&self, text: &TextRenderer, w: f32, h: f32) -> Option<(Rect, f32)> {
+        let candidates = self.candidates.as_ref().filter(|c| !c.is_empty())?;
+        let anchor = (*self.ime_anchor.borrow())?;
+        let page = candidates.page();
+        if page.is_empty() {
+            return None;
+        }
+        let row_h = 28.0;
+        let content_w = page
+            .iter()
+            .map(|(_, item, _)| text.width(item, 14.0))
+            .fold(0.0f32, f32::max);
+        let popup_w = (content_w + 52.0).clamp(160.0, 420.0);
+        let popup_h = page.len() as f32 * row_h + 8.0;
+        let x = anchor.left().min((w - popup_w - 8.0).max(8.0));
+        let mut y = anchor.bottom() + 4.0;
+        if y + popup_h > h - 8.0 {
+            y = (anchor.top() - popup_h - 4.0).max(8.0);
+        }
+        Some((Rect::new(x, y, popup_w, popup_h), row_h))
+    }
+
+    fn draw_candidates(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
+        let Some((rect, row_h)) = self.candidate_popup(text, w, h) else {
+            return;
+        };
+        let Some(candidates) = &self.candidates else {
+            return;
+        };
+        let t = &self.theme;
+        p.shadow(
+            rect,
+            8.0,
+            Point::new(0.0, 4.0),
+            16.0,
+            Color::rgba(0, 0, 0, 90),
+        );
+        p.rounded_rect(rect, 8.0, t.surface);
+        p.border(rect, 8.0, 1.0, t.border);
+        for (row, (index, item, selected)) in candidates.page().into_iter().enumerate() {
+            let y = rect.top() + 4.0 + row as f32 * row_h;
+            if selected {
+                p.rounded_rect(
+                    Rect::new(rect.left() + 4.0, y, rect.width() - 8.0, row_h),
+                    6.0,
+                    t.surface_selected,
+                );
+            }
+            text.draw(
+                p,
+                &(row + 1).to_string(),
+                rect.left() + 12.0,
+                y + row_h / 2.0 + 5.0,
+                12.0,
+                t.text_muted,
+            );
+            let _ = index;
+            text.draw(
+                p,
+                item,
+                rect.left() + 34.0,
+                y + row_h / 2.0 + 5.0,
+                14.0,
+                t.text,
             );
         }
     }
@@ -1547,6 +1701,7 @@ impl App {
     /// Paint one frame through `p` — CPU rasterizer or scene
     /// recorder; draw code is identical either way.
     fn draw(&self, painter: &mut Painter, w: f32, h: f32, text: &TextRenderer) {
+        *self.ime_anchor.borrow_mut() = None;
         let t = &self.theme;
         let tab = self.tab_ref();
         let mut p = painter;
@@ -1952,6 +2107,7 @@ impl App {
 
         self.draw_focus_ring(&mut p, w, h);
         self.draw_overlays(&mut p, text, w, h);
+        self.draw_candidates(&mut p, text, w, h);
         // Context menu on top
         if let Some(menu) = &self.menu {
             menu.render(&mut p, t, text);
@@ -2506,6 +2662,25 @@ impl App {
             window.request_primary_text();
             return;
         }
+        if button == MouseButton::Left {
+            // IME candidate popup: click commits that candidate.
+            if let Some((rect, row_h)) = self.candidate_popup(text, w, h) {
+                if rect.contains(p) {
+                    let row = ((y - rect.top() - 4.0) / row_h).floor() as usize;
+                    if let Some((_, item, _)) = self
+                        .candidates
+                        .as_ref()
+                        .and_then(|c| c.page().get(row).copied())
+                    {
+                        let item = item.to_string();
+                        self.composition = None;
+                        self.candidates = None;
+                        self.on_text(&item);
+                    }
+                    return;
+                }
+            }
+        }
         if button == MouseButton::Left && self.overlay_click(x, y, w, h, window) {
             return;
         }
@@ -2863,6 +3038,12 @@ impl App {
         window: &mut dyn Window,
     ) -> bool {
         // returns true to quit
+        if key == Key::Escape && (self.composition.is_some() || self.candidates.is_some()) {
+            // Escape cancels the IME composition, not the dialog.
+            self.composition = None;
+            self.candidates = None;
+            return false;
+        }
         if let Some(quit) = self.overlay_key(key, mods, window) {
             return quit;
         }
@@ -3186,6 +3367,24 @@ impl App {
         false
     }
 
+    /// Wayland `delete_surrounding_text`: delete bytes around the
+    /// cursor of the focused main field (dialog fields are not
+    /// reachable from here; their IMEs delete via key events).
+    fn delete_surrounding(&mut self, before: u32, after: u32) {
+        let field = match self.focus {
+            Focus::Address => Some(&mut self.address),
+            Focus::Search => Some(&mut self.search),
+            Focus::Rename => self.rename.as_mut().map(|(_, f)| f),
+            Focus::None => None,
+        };
+        if let Some(field) = field {
+            field.delete_surrounding(before as usize, after as usize);
+            if self.focus == Focus::Search {
+                self.refilter();
+            }
+        }
+    }
+
     fn on_text(&mut self, s: &str) {
         if self.overlay_text(s) {
             return;
@@ -3505,6 +3704,29 @@ fn main() {
         // =run also starts it (screenshots).
         app.open_speed_test(v == "run");
     }
+    if std::env::var_os("CRABBY_IME_DEMO").is_some() {
+        // Debug hook: focused search field with a Japanese
+        // composition + candidate list (IME screenshots).
+        app.focus = Focus::Search;
+        app.search.set_text("report ");
+        app.composition = Some(Composition {
+            text: "にほんご".into(),
+            cursor: 12,
+            selection: Some((0, 6)),
+        });
+        app.candidates = Some(Candidates {
+            items: vec![
+                "日本語".into(),
+                "二本語".into(),
+                "にほんご".into(),
+                "日本".into(),
+                "二本".into(),
+            ],
+            selected: 0,
+            page_start: 0,
+            page_size: 5,
+        });
+    }
     let text = TextRenderer {
         font: load_font(),
         mono: load_mono_font(),
@@ -3534,6 +3756,9 @@ fn main() {
         }
     }
     let (mut width, mut height) = window.size();
+    // Logical size above; framebuffer/scene are device pixels.
+    let mut scale = ScaleFactor::new(window.scale_factor());
+    let mut phys = scale.physical_size(width, height);
     // AT-SPI bridge (Linux/Unix): serve the accessibility tree on the
     // a11y bus from a background thread. Graceful when no bus/registry
     // exists; CRABBY_A11Y_DISABLE=1 opts out entirely.
@@ -3554,7 +3779,7 @@ fn main() {
             a11y::format_a11y_dump(&app.build_a11y_tree(width as f32, height as f32))
         );
     }
-    let mut fb = Framebuffer::new(width, height);
+    let mut fb = Framebuffer::new(phys.0, phys.1);
     let mut gpu_present = gpu_present::GpuPresent::new();
     let mut dirty = true;
     // Previous presented frame, for damage-region computation.
@@ -3593,7 +3818,8 @@ fn main() {
                 }) => {
                     width = w;
                     height = h;
-                    fb.resize(w, h);
+                    phys = scale.physical_size(width, height);
+                    fb.resize(phys.0, phys.1);
                     // Also fires on Expose: force a full present.
                     prev_fb = Framebuffer::new(0, 0);
                     prev_scene_hash = None;
@@ -3663,6 +3889,26 @@ fn main() {
                 }
                 Some(Event::Text(s)) => {
                     app.on_text(&s);
+                    dirty = true;
+                }
+                Some(Event::Preedit(comp)) => {
+                    app.composition = comp;
+                    dirty = true;
+                }
+                Some(Event::Candidates(candidates)) => {
+                    app.candidates = candidates;
+                    dirty = true;
+                }
+                Some(Event::DeleteSurrounding { before, after }) => {
+                    app.delete_surrounding(before, after);
+                    dirty = true;
+                }
+                Some(Event::ScaleChanged { scale: new_scale }) => {
+                    scale = ScaleFactor::new(new_scale);
+                    phys = scale.physical_size(width, height);
+                    fb.resize(phys.0, phys.1);
+                    prev_fb = Framebuffer::new(0, 0);
+                    prev_scene_hash = None;
                     dirty = true;
                 }
                 Some(Event::PasteText(s)) => {
@@ -3778,9 +4024,10 @@ fn main() {
                 // (SDF backgrounds/rows/borders/icon strokes, glyph
                 // atlas text, image atlas thumbnails/polygon icons)
                 // and present it through the Vulkan swapchain.
-                let mut scene = Scene::new(width, height);
+                let mut scene = Scene::new(phys.0, phys.1);
                 {
                     let mut p = Painter::recording(&mut scene);
+                    p.set_scale(scale.get());
                     app.draw(&mut p, width as f32, height as f32, &text);
                 }
                 scene.finish();
@@ -3793,6 +4040,7 @@ fn main() {
                         scene.stats().quads
                     );
                     let mut p = Painter::new(&mut fb);
+                    p.set_scale(scale.get());
                     app.draw(&mut p, width as f32, height as f32, &text);
                 } else {
                     let hash = scene.content_hash();
@@ -3827,6 +4075,7 @@ fn main() {
                 }
             } else {
                 let mut p = Painter::new(&mut fb);
+                p.set_scale(scale.get());
                 app.draw(&mut p, width as f32, height as f32, &text);
                 present_start = Instant::now();
             }
@@ -3835,17 +4084,17 @@ fn main() {
                 // Damage region vs the previous presented frame:
                 // present only what changed (selection moves, status
                 // updates), skip identical frames entirely.
-                let damage = damage_region(&prev_fb, fb.pixels(), width, height);
+                let damage = damage_region(&prev_fb, fb.pixels(), phys.0, phys.1);
                 if let Some(region) = damage {
-                    window.present_region(fb.pixels(), width, height, region);
+                    window.present_region(fb.pixels(), phys.0, phys.1, region);
                     if perf_log {
                         perf_damage +=
-                            (region.2 as f64 * region.3 as f64) / (width as f64 * height as f64);
+                            (region.2 as f64 * region.3 as f64) / (phys.0 as f64 * phys.1 as f64);
                     }
                 }
                 std::mem::swap(&mut fb, &mut prev_fb);
-                if fb.width() != width || fb.height() != height {
-                    fb.resize(width, height);
+                if fb.width() != phys.0 || fb.height() != phys.1 {
+                    fb.resize(phys.0, phys.1);
                 }
             }
             if perf_log {
@@ -3865,6 +4114,9 @@ fn main() {
             }
             dirty = false;
         }
+        // Tell the IME where the focused field is (or that none is).
+        let anchor = *app.ime_anchor.borrow();
+        window.set_text_input_rect(anchor.map(|r| (r.left(), r.top(), r.width(), r.height())));
     }
     if perf_log && perf_frames > 0 {
         eprintln!(

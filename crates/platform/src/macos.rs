@@ -15,14 +15,20 @@
 //!   `MacWindow` would share it.
 //! - The CPU framebuffer is presented through `NSBitmapImageRep`
 //!   in `drawRect:`. Coordinates are logical points with a flipped
-//!   view (origin top-left, matching the other backends); on Retina
-//!   displays the framebuffer is upscaled by AppKit, so text is
-//!   softer than native until the app renders at backing scale.
-//! - `NSRect` is never returned by value from a message send
-//!   (that needs `objc_msgSend_stret` on x86_64); sizes are tracked
-//!   through `setFrameSize:` instead.
-//! - Text input is `keyDown:` characters only — no IME composition
-//!   (`NSTextInputClient` marked text) yet.
+//!   view (origin top-left, matching the other backends). HiDPI:
+//!   the app renders at `backingScaleFactor` device pixels and the
+//!   rep's point size is set to the logical size, so Retina output
+//!   is 1:1 instead of upscaled; backing changes (moving between
+//!   displays) arrive via `viewDidChangeBackingProperties`.
+//! - `NSRect` returns by value go through a helper that uses
+//!   `objc_msgSend_stret` on x86_64 (needed for
+//!   `firstRectForCharacterRange:` coordinate conversion).
+//! - IME: the view conforms to `NSTextInputClient` at runtime and
+//!   `keyDown:` routes through the `NSTextInputContext`, so marked
+//!   text (Japanese/Chinese/Korean composition, dead keys) shows
+//!   underlined in the focused field, commits arrive as text, and
+//!   the candidate window anchors at the field rect we report from
+//!   `firstRectForCharacterRange:`.
 //! - Drag-out uses `NSDraggingSession` with no drag image; it must
 //!   be started while a mouse event is current, so we replay the
 //!   last stored mouse event. Finder copy/paste of files works via
@@ -34,7 +40,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use super::{CursorShape, Event, Key, Modifiers, MouseButton, PlatformError, Window, WindowConfig};
+use super::ime::{byte_to_utf16, utf16_to_byte};
+use super::{
+    Composition, CursorShape, Event, Key, Modifiers, MouseButton, PlatformError, Window,
+    WindowConfig,
+};
+use foundation::ScaleFactor;
 
 type Id = *mut c_void;
 type Sel = *mut c_void;
@@ -63,6 +74,15 @@ struct NSRect {
     size: NSSize,
 }
 #[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct NSRange {
+    location: u64,
+    length: u64,
+}
+
+const NS_NOT_FOUND: u64 = u64::MAX;
+
+#[repr(C)]
 struct ObjcSuper {
     receiver: Id,
     super_class: Class,
@@ -75,8 +95,13 @@ extern "C" {
     fn objc_allocateClassPair(superclass: Class, name: *const c_char, extra: usize) -> Class;
     fn objc_registerClassPair(cls: Class);
     fn class_addMethod(cls: Class, name: Sel, imp: *mut c_void, types: *const c_char) -> Bool;
+    fn objc_getProtocol(name: *const c_char) -> *mut c_void;
+    fn class_addProtocol(cls: Class, protocol: *mut c_void) -> Bool;
+    fn sel_getName(sel: Sel) -> *const c_char;
     fn objc_msgSend(receiver: Id, op: Sel, ...) -> Id;
     fn objc_msgSendSuper(super_: *const ObjcSuper, op: Sel, ...) -> Id;
+    #[cfg(target_arch = "x86_64")]
+    fn objc_msgSend_stret(out: *mut NSRect, receiver: Id, op: Sel, ...);
 }
 
 #[link(name = "AppKit", kind = "framework")]
@@ -102,6 +127,29 @@ macro_rules! msg {
         let f: $sig = std::mem::transmute(objc_msgSend as *const c_void);
         f($recv, $sel $(, $arg)*)
     }};
+}
+
+/// Send a message returning `NSRect` by value (stret on x86_64,
+/// register return on arm64).
+unsafe fn msg_rect(recv: Id, selector: Sel, rect: NSRect, arg: Id) -> NSRect {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut out = NSRect::default();
+        let f: unsafe extern "C" fn(*mut NSRect, Id, Sel, NSRect, Id) =
+            std::mem::transmute(objc_msgSend_stret as *const c_void);
+        f(&mut out, recv, selector, rect, arg);
+        out
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        msg!(
+            recv,
+            selector,
+            unsafe extern "C" fn(Id, Sel, NSRect, Id) -> NSRect,
+            rect,
+            arg
+        )
+    }
 }
 
 fn cls(name: &str) -> Class {
@@ -160,13 +208,18 @@ fn release(obj: Id) {
 
 struct State {
     queue: VecDeque<Event>,
-    frame: Option<(Arc<Vec<u8>>, u32, u32)>, // RGBA bytes
-    size: (u32, u32),
+    frame: Option<(Arc<Vec<u8>>, u32, u32)>, // RGBA bytes, device pixels
+    size: (u32, u32),                        // logical points
+    scale: ScaleFactor,
     modifiers: Modifiers,
     view: usize,
     window: usize,
     last_mouse_event: usize, // retained NSEvent*
     last_mouse_pos: (i32, i32),
+    /// NSTextInputClient marked text + its selected range (UTF-16).
+    marked: String,
+    marked_selected: (u64, u64),
+    text_input_rect: Option<(f32, f32, f32, f32)>,
 }
 
 fn state() -> &'static Mutex<State> {
@@ -176,11 +229,15 @@ fn state() -> &'static Mutex<State> {
             queue: VecDeque::new(),
             frame: None,
             size: (1180, 760),
+            scale: foundation::env_scale_override().unwrap_or(ScaleFactor::ONE),
             modifiers: Modifiers::NONE,
             view: 0,
             window: 0,
             last_mouse_event: 0,
             last_mouse_pos: (0, 0),
+            marked: String::new(),
+            marked_selected: (0, 0),
+            text_input_rect: None,
         })
     })
 }
@@ -287,8 +344,18 @@ extern "C" fn imp_draw_rect(this: Id, _cmd: Sel, rect: NSRect) {
             return;
         }
         // Full bounds, not just the dirty rect: the rep is the
-        // whole framebuffer.
+        // whole framebuffer. Its point size is the logical size,
+        // so device pixels map 1:1 on Retina instead of upscaling.
         let size = state().lock().unwrap().size;
+        msg!(
+            rep,
+            sel("setSize:"),
+            unsafe extern "C" fn(Id, Sel, NSSize),
+            NSSize {
+                width: size.0 as f64,
+                height: size.1 as f64,
+            }
+        );
         let dest = NSRect {
             origin: NSPoint { x: 0.0, y: 0.0 },
             size: NSSize {
@@ -485,8 +552,36 @@ unsafe fn key_event(event: Id, pressed: bool) {
         }
     }
 }
-extern "C" fn imp_key_down(_this: Id, _cmd: Sel, event: Id) {
-    unsafe { key_event(event, true) }
+extern "C" fn imp_key_down(this: Id, _cmd: Sel, event: Id) {
+    unsafe {
+        let modifiers = event_modifiers(event);
+        if modifiers.meta || modifiers.ctrl {
+            // Shortcuts bypass the IME.
+            key_event(event, true);
+            return;
+        }
+        // Route through the text input context: composition keys
+        // produce marked text / commits / doCommandBySelector:,
+        // everything else returns NO and falls back to raw keys.
+        let context: Id = msg!(
+            this,
+            sel("inputContext"),
+            unsafe extern "C" fn(Id, Sel) -> Id
+        );
+        let handled: Bool = if context.is_null() {
+            NO
+        } else {
+            msg!(
+                context,
+                sel("handleEvent:"),
+                unsafe extern "C" fn(Id, Sel, Id) -> Bool,
+                event
+            )
+        };
+        if handled == NO {
+            key_event(event, true);
+        }
+    }
 }
 extern "C" fn imp_key_up(_this: Id, _cmd: Sel, event: Id) {
     unsafe { key_event(event, false) }
@@ -632,6 +727,329 @@ extern "C" fn imp_dragging_session_ended(
     });
 }
 
+/// Read `backingScaleFactor` from the window and notify the app if
+/// it changed (initial read, or moved between Retina/non-Retina).
+unsafe fn refresh_backing_scale(window: Id) {
+    if foundation::env_scale_override().is_some() || window.is_null() {
+        return;
+    }
+    let factor: f64 = msg!(
+        window,
+        sel("backingScaleFactor"),
+        unsafe extern "C" fn(Id, Sel) -> f64
+    );
+    if factor <= 0.0 {
+        return;
+    }
+    let scale = ScaleFactor::new(factor as f32);
+    let mut st = state().lock().unwrap();
+    if (scale.get() - st.scale.get()).abs() > 0.001 {
+        st.scale = scale;
+        st.queue
+            .push_back(Event::ScaleChanged { scale: scale.get() });
+        let (width, height) = st.size;
+        st.queue.push_back(Event::Resize { width, height });
+    }
+}
+
+extern "C" fn imp_view_did_change_backing(this: Id, _cmd: Sel) {
+    unsafe {
+        let window: Id = msg!(this, sel("window"), unsafe extern "C" fn(Id, Sel) -> Id);
+        refresh_backing_scale(window);
+        msg!(
+            this,
+            sel("setNeedsDisplay:"),
+            unsafe extern "C" fn(Id, Sel, Bool),
+            YES
+        );
+    }
+}
+
+extern "C" fn imp_window_did_change_backing(_this: Id, _cmd: Sel, note: Id) {
+    unsafe {
+        let window: Id = msg!(note, sel("object"), unsafe extern "C" fn(Id, Sel) -> Id);
+        refresh_backing_scale(window);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// NSTextInputClient (IME marked text)
+// ---------------------------------------------------------------------------
+
+/// NSString or NSAttributedString -> Rust string.
+unsafe fn text_of(obj: Id) -> Option<String> {
+    if obj.is_null() {
+        return None;
+    }
+    let attributed_cls = cls("NSAttributedString");
+    let is_attributed: Bool = msg!(
+        obj,
+        sel("isKindOfClass:"),
+        unsafe extern "C" fn(Id, Sel, Class) -> Bool,
+        attributed_cls
+    );
+    if is_attributed != NO {
+        let string: Id = msg!(obj, sel("string"), unsafe extern "C" fn(Id, Sel) -> Id);
+        rust_string(string)
+    } else {
+        rust_string(obj)
+    }
+}
+
+extern "C" fn imp_insert_text(_this: Id, _cmd: Sel, text: Id, _range: NSRange) {
+    let Some(text) = (unsafe { text_of(text) }) else {
+        return;
+    };
+    let had_marked = {
+        let mut st = state().lock().unwrap();
+        let had = !st.marked.is_empty();
+        st.marked.clear();
+        st.marked_selected = (0, 0);
+        had
+    };
+    if had_marked {
+        push(Event::Preedit(None));
+    }
+    let text: String = text.chars().filter(|c| !c.is_control()).collect();
+    if !text.is_empty() {
+        push(Event::Text(text));
+    }
+}
+
+extern "C" fn imp_set_marked_text(
+    _this: Id,
+    _cmd: Sel,
+    text: Id,
+    selected: NSRange,
+    _replacement: NSRange,
+) {
+    let text = unsafe { text_of(text) }.unwrap_or_default();
+    {
+        let mut st = state().lock().unwrap();
+        st.marked = text.clone();
+        st.marked_selected = (selected.location, selected.length);
+    }
+    if text.is_empty() {
+        push(Event::Preedit(None));
+        return;
+    }
+    let cursor = utf16_to_byte(&text, (selected.location + selected.length) as usize);
+    let mut composition = Composition::new(text.clone(), cursor);
+    if selected.length > 0 {
+        let start = utf16_to_byte(&text, selected.location as usize);
+        let end = utf16_to_byte(&text, (selected.location + selected.length) as usize);
+        if end > start {
+            composition.selection = Some((start, end));
+        }
+    }
+    push(Event::Preedit(Some(composition)));
+}
+
+extern "C" fn imp_unmark_text(_this: Id, _cmd: Sel) {
+    let had_marked = {
+        let mut st = state().lock().unwrap();
+        let had = !st.marked.is_empty();
+        st.marked.clear();
+        st.marked_selected = (0, 0);
+        had
+    };
+    if had_marked {
+        push(Event::Preedit(None));
+    }
+}
+
+extern "C" fn imp_selected_range(_this: Id, _cmd: Sel) -> NSRange {
+    let st = state().lock().unwrap();
+    if st.marked.is_empty() {
+        NSRange {
+            location: 0,
+            length: 0,
+        }
+    } else {
+        NSRange {
+            location: st.marked_selected.0,
+            length: st.marked_selected.1,
+        }
+    }
+}
+
+extern "C" fn imp_marked_range(_this: Id, _cmd: Sel) -> NSRange {
+    let st = state().lock().unwrap();
+    if st.marked.is_empty() {
+        NSRange {
+            location: NS_NOT_FOUND,
+            length: 0,
+        }
+    } else {
+        NSRange {
+            location: 0,
+            length: byte_to_utf16(&st.marked, st.marked.len()) as u64,
+        }
+    }
+}
+
+extern "C" fn imp_has_marked_text(_this: Id, _cmd: Sel) -> Bool {
+    if state().lock().unwrap().marked.is_empty() {
+        NO
+    } else {
+        YES
+    }
+}
+
+extern "C" fn imp_attributed_substring(
+    _this: Id,
+    _cmd: Sel,
+    _range: NSRange,
+    actual: *mut NSRange,
+) -> Id {
+    if !actual.is_null() {
+        unsafe {
+            *actual = NSRange {
+                location: NS_NOT_FOUND,
+                length: 0,
+            };
+        }
+    }
+    NIL
+}
+
+extern "C" fn imp_valid_attributes(_this: Id, _cmd: Sel) -> Id {
+    unsafe {
+        msg!(
+            cls("NSArray"),
+            sel("array"),
+            unsafe extern "C" fn(Id, Sel) -> Id
+        )
+    }
+}
+
+extern "C" fn imp_first_rect(this: Id, _cmd: Sel, _range: NSRange, actual: *mut NSRange) -> NSRect {
+    if !actual.is_null() {
+        unsafe {
+            *actual = NSRange {
+                location: NS_NOT_FOUND,
+                length: 0,
+            };
+        }
+    }
+    // Candidate window anchor: the focused field's rect, converted
+    // view -> window -> screen coordinates.
+    let rect = state().lock().unwrap().text_input_rect;
+    let Some((x, y, w, h)) = rect else {
+        return NSRect::default();
+    };
+    let view_rect = NSRect {
+        origin: NSPoint {
+            x: x as f64,
+            y: y as f64,
+        },
+        size: NSSize {
+            width: w as f64,
+            height: h as f64,
+        },
+    };
+    unsafe {
+        let window_rect = msg_rect(this, sel("convertRect:toView:"), view_rect, NIL);
+        let window: Id = msg!(this, sel("window"), unsafe extern "C" fn(Id, Sel) -> Id);
+        if window.is_null() {
+            return window_rect;
+        }
+        msg_rect(window, sel("convertRectToScreen:"), window_rect, NIL)
+    }
+}
+
+extern "C" fn imp_character_index(_this: Id, _cmd: Sel, _point: NSPoint) -> u64 {
+    NS_NOT_FOUND
+}
+
+extern "C" fn imp_do_command(_this: Id, _cmd: Sel, selector: Sel) {
+    let name = unsafe {
+        let ptr = sel_getName(selector);
+        if ptr.is_null() {
+            return;
+        }
+        std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned()
+    };
+    let modifiers = state().lock().unwrap().modifiers;
+    let key = match name.as_str() {
+        "insertNewline:" | "insertLineBreak:" => Key::Enter,
+        "deleteBackward:" => Key::Backspace,
+        "deleteForward:" => Key::Delete,
+        "insertTab:" => Key::Tab,
+        "insertBacktab:" => Key::Tab,
+        "cancelOperation:" => Key::Escape,
+        "moveLeft:" | "moveWordLeft:" => Key::Left,
+        "moveRight:" | "moveWordRight:" => Key::Right,
+        "moveUp:" => Key::Up,
+        "moveDown:" => Key::Down,
+        "moveToBeginningOfLine:"
+        | "moveToBeginningOfDocument:"
+        | "scrollToBeginningOfDocument:" => Key::Home,
+        "moveToEndOfLine:" | "moveToEndOfDocument:" | "scrollToEndOfDocument:" => Key::End,
+        "pageUp:" | "scrollPageUp:" => Key::PageUp,
+        "pageDown:" | "scrollPageDown:" => Key::PageDown,
+        "insertText:" => return,
+        _ => return,
+    };
+    let mut modifiers = modifiers;
+    if name == "insertBacktab:" {
+        modifiers.shift = true;
+    }
+    push(Event::Key {
+        key,
+        pressed: true,
+        modifiers,
+    });
+}
+
+extern "C" fn imp_become_first_responder(this: Id, cmd: Sel) -> Bool {
+    unsafe {
+        let super_ = ObjcSuper {
+            receiver: this,
+            super_class: cls("NSView"),
+        };
+        let f: unsafe extern "C" fn(*const ObjcSuper, Sel) -> Bool =
+            std::mem::transmute(objc_msgSendSuper as *const c_void);
+        let ok = f(&super_, cmd);
+        if ok != NO {
+            let context: Id = msg!(
+                this,
+                sel("inputContext"),
+                unsafe extern "C" fn(Id, Sel) -> Id
+            );
+            if !context.is_null() {
+                msg!(context, sel("activate"), unsafe extern "C" fn(Id, Sel));
+            }
+        }
+        ok
+    }
+}
+
+extern "C" fn imp_resign_first_responder(this: Id, cmd: Sel) -> Bool {
+    unsafe {
+        let context: Id = msg!(
+            this,
+            sel("inputContext"),
+            unsafe extern "C" fn(Id, Sel) -> Id
+        );
+        if !context.is_null() {
+            msg!(
+                context,
+                sel("discardMarkedText"),
+                unsafe extern "C" fn(Id, Sel)
+            );
+            msg!(context, sel("deactivate"), unsafe extern "C" fn(Id, Sel));
+        }
+        let super_ = ObjcSuper {
+            receiver: this,
+            super_class: cls("NSView"),
+        };
+        let f: unsafe extern "C" fn(*const ObjcSuper, Sel) -> Bool =
+            std::mem::transmute(objc_msgSendSuper as *const c_void);
+        f(&super_, cmd)
+    }
+}
+
 fn register_view_class() -> Class {
     static ONCE: OnceLock<usize> = OnceLock::new();
     *ONCE.get_or_init(|| unsafe {
@@ -689,6 +1107,55 @@ fn register_view_class() -> Class {
             imp_dragging_session_ended,
             "v@:@{CGPoint=dd}Q"
         );
+        add!(
+            "viewDidChangeBackingProperties",
+            imp_view_did_change_backing,
+            "v@:"
+        );
+        add!(
+            "windowDidChangeBackingProperties:",
+            imp_window_did_change_backing,
+            "v@:@"
+        );
+        add!("becomeFirstResponder", imp_become_first_responder, "c@:");
+        add!("resignFirstResponder", imp_resign_first_responder, "c@:");
+        // NSTextInputClient
+        add!(
+            "insertText:replacementRange:",
+            imp_insert_text,
+            "v@:@{NSRange=QQ}"
+        );
+        add!(
+            "setMarkedText:selectedRange:replacementRange:",
+            imp_set_marked_text,
+            "v@:@{NSRange=QQ}{NSRange=QQ}"
+        );
+        add!("unmarkText", imp_unmark_text, "v@:");
+        add!("selectedRange", imp_selected_range, "{NSRange=QQ}@:");
+        add!("markedRange", imp_marked_range, "{NSRange=QQ}@:");
+        add!("hasMarkedText", imp_has_marked_text, "c@:");
+        add!(
+            "attributedSubstringForProposedRange:actualRange:",
+            imp_attributed_substring,
+            "@@:{NSRange=QQ}^{NSRange=QQ}"
+        );
+        add!("validAttributesForMarkedText", imp_valid_attributes, "@@:");
+        add!(
+            "firstRectForCharacterRange:actualRange:",
+            imp_first_rect,
+            "{CGRect={CGPoint=dd}{CGSize=dd}}@:{NSRange=QQ}^{NSRange=QQ}"
+        );
+        add!(
+            "characterIndexForPoint:",
+            imp_character_index,
+            "Q@:{CGPoint=dd}"
+        );
+        add!("doCommandBySelector:", imp_do_command, "v@::");
+        let protocol_name = CString::new("NSTextInputClient").unwrap();
+        let protocol = objc_getProtocol(protocol_name.as_ptr());
+        if !protocol.is_null() {
+            class_addProtocol(class, protocol);
+        }
         objc_registerClassPair(class);
         class as usize
     }) as Class
@@ -844,6 +1311,25 @@ impl MacWindow {
                 unsafe extern "C" fn(Id, Sel, Id),
                 view
             );
+            // Layer-backed at the backing scale so AppKit does not
+            // upscale the framebuffer on Retina.
+            msg!(
+                view,
+                sel("setWantsLayer:"),
+                unsafe extern "C" fn(Id, Sel, Bool),
+                YES
+            );
+            refresh_backing_scale(window);
+            let scale = state().lock().unwrap().scale;
+            let layer: Id = msg!(view, sel("layer"), unsafe extern "C" fn(Id, Sel) -> Id);
+            if !layer.is_null() {
+                msg!(
+                    layer,
+                    sel("setContentsScale:"),
+                    unsafe extern "C" fn(Id, Sel, f64),
+                    scale.get() as f64
+                );
+            }
             msg!(
                 app,
                 sel("activateIgnoringOtherApps:"),
@@ -1023,6 +1509,42 @@ impl Window for MacWindow {
 
     fn size(&self) -> (u32, u32) {
         self.size
+    }
+
+    fn scale_factor(&self) -> f32 {
+        state().lock().unwrap().scale.get()
+    }
+
+    fn set_text_input_rect(&mut self, rect: Option<(f32, f32, f32, f32)>) {
+        {
+            let mut st = state().lock().unwrap();
+            if rect == st.text_input_rect {
+                return;
+            }
+            st.text_input_rect = rect;
+        }
+        unsafe {
+            let context: Id = msg!(
+                self.view,
+                sel("inputContext"),
+                unsafe extern "C" fn(Id, Sel) -> Id
+            );
+            if context.is_null() {
+                return;
+            }
+            if rect.is_none() {
+                msg!(
+                    context,
+                    sel("discardMarkedText"),
+                    unsafe extern "C" fn(Id, Sel)
+                );
+            }
+            msg!(
+                context,
+                sel("invalidateCharacterCoordinates"),
+                unsafe extern "C" fn(Id, Sel)
+            );
+        }
     }
 
     fn set_cursor(&mut self, shape: CursorShape) {

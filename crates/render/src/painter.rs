@@ -12,9 +12,17 @@
 //!   presenter, with CPU replay as the identical-output fallback.
 //!
 //! Draw code does not know which mode it is in.
+//!
+//! HiDPI: draw code always uses *logical* pixels. [`Painter::set_scale`]
+//! (called once per frame with the window's scale factor) makes every
+//! coordinate, radius, line width, and clip land in *device* pixels
+//! in the framebuffer/scene, so a 150% display gets a 1.5×
+//! framebuffer rendered crisply instead of an upscaled 1× one. Glyph
+//! bitmaps are the one exception: the text renderer rasterizes them
+//! at `size * scale` and the painter only scales their position.
 
 use crabby_text::AlphaBitmap;
-use foundation::{Color, Point, Rect};
+use foundation::{Color, Point, Rect, ScaleFactor};
 
 use crate::framebuffer::Framebuffer;
 use crate::image::Image;
@@ -31,8 +39,10 @@ pub struct Painter<'a> {
     target: Target<'a>,
     width: u32,
     height: u32,
+    /// Current clip in *device* pixels.
     clip: Rect,
     clip_stack: Vec<Rect>,
+    scale: ScaleFactor,
 }
 
 impl<'a> Painter<'a> {
@@ -45,6 +55,7 @@ impl<'a> Painter<'a> {
             height,
             clip,
             clip_stack: Vec::new(),
+            scale: ScaleFactor::ONE,
         }
     }
 
@@ -58,11 +69,36 @@ impl<'a> Painter<'a> {
             height,
             clip,
             clip_stack: Vec::new(),
+            scale: ScaleFactor::ONE,
         }
     }
 
     pub fn is_recording(&self) -> bool {
         matches!(self.target, Target::Scene(_))
+    }
+
+    /// Set the display scale factor for this frame. Call right after
+    /// construction, before drawing: all subsequent coordinates are
+    /// logical pixels and are converted to device pixels here. The
+    /// framebuffer/scene must already be sized in device pixels
+    /// (`logical * scale`).
+    pub fn set_scale(&mut self, scale: f32) {
+        self.scale = ScaleFactor::new(scale);
+    }
+
+    pub fn scale(&self) -> f32 {
+        self.scale.get()
+    }
+
+    fn s(&self, v: f32) -> f32 {
+        v * self.scale.get()
+    }
+    fn rect_s(&self, r: Rect) -> Rect {
+        let k = self.scale.get();
+        Rect::new(r.x() * k, r.y() * k, r.width() * k, r.height() * k)
+    }
+    fn point_s(&self, p: Point) -> Point {
+        self.scale.point_to_device(p)
     }
 
     fn fb(&mut self) -> &mut Framebuffer {
@@ -72,15 +108,25 @@ impl<'a> Painter<'a> {
         }
     }
 
+    /// Current clip in logical pixels.
     pub fn clip(&self) -> Rect {
-        self.clip
+        let k = self.scale.get();
+        Rect::new(
+            self.clip.x() / k,
+            self.clip.y() / k,
+            self.clip.width() / k,
+            self.clip.height() / k,
+        )
     }
 
     /// Restrict subsequent drawing to `rect` intersected with the current
     /// clip. Pair with [`Painter::pop_clip`].
     pub fn push_clip(&mut self, rect: Rect) {
         self.clip_stack.push(self.clip);
-        self.clip = self.clip.intersect(rect).unwrap_or(Rect::ZERO);
+        // Snap clip edges to device pixels: a fractional clip edge
+        // would let a half-covered seam of the clipped content show.
+        let device = self.scale.rect_to_device(rect);
+        self.clip = self.clip.intersect(device).unwrap_or(Rect::ZERO);
     }
 
     pub fn pop_clip(&mut self) {
@@ -92,12 +138,15 @@ impl<'a> Painter<'a> {
     /// Set the clip directly (intersected with the framebuffer bounds).
     pub fn set_clip(&mut self, rect: Rect) {
         let bounds = Rect::new(0.0, 0.0, self.width as f32, self.height as f32);
-        self.clip = bounds.intersect(rect).unwrap_or(Rect::ZERO);
+        let device = self.scale.rect_to_device(rect);
+        self.clip = bounds.intersect(device).unwrap_or(Rect::ZERO);
     }
 
     pub fn clear(&mut self, color: Color) {
-        // Respect clip: fill only the clipped region.
-        self.fill_rect(self.clip, color);
+        // Respect clip: fill only the clipped region (already in
+        // device pixels, so bypass the logical transform).
+        let clip = self.clip;
+        self.fill_rect_phys(clip, color);
     }
 
     /// Blend one pixel with coverage in `0.0..=1.0`, honoring the clip.
@@ -167,6 +216,11 @@ impl<'a> Painter<'a> {
 
     /// Filled rectangle with anti-aliased edges.
     pub fn fill_rect(&mut self, rect: Rect, color: Color) {
+        let rect = self.rect_s(rect);
+        self.fill_rect_phys(rect, color);
+    }
+
+    fn fill_rect_phys(&mut self, rect: Rect, color: Color) {
         if let Target::Scene(scene) = &mut self.target {
             scene.fill_rect(rect, color, self.clip);
             return;
@@ -199,6 +253,11 @@ impl<'a> Painter<'a> {
     /// Filled rounded rectangle with anti-aliased edges.
     /// `radius` is clamped to half the smaller side.
     pub fn rounded_rect(&mut self, rect: Rect, radius: f32, color: Color) {
+        let (rect, radius) = (self.rect_s(rect), self.s(radius));
+        self.rounded_rect_phys(rect, radius, color);
+    }
+
+    fn rounded_rect_phys(&mut self, rect: Rect, radius: f32, color: Color) {
         if let Target::Scene(scene) = &mut self.target {
             scene.rounded_rect(rect, radius, color, self.clip);
             return;
@@ -208,7 +267,7 @@ impl<'a> Painter<'a> {
         }
         let r = clamp_radius(rect, radius);
         if r <= 0.0 {
-            self.fill_rect(rect, color);
+            self.fill_rect_phys(rect, color);
             return;
         }
         self.rasterize(rect, color, |px, py| rounded_rect_sdf(px, py, rect, r));
@@ -216,6 +275,11 @@ impl<'a> Painter<'a> {
 
     /// Stroked rounded-rectangle border, drawn inside `rect`.
     pub fn border(&mut self, rect: Rect, radius: f32, width: f32, color: Color) {
+        let (rect, radius, width) = (self.rect_s(rect), self.s(radius), self.s(width));
+        self.border_phys(rect, radius, width, color);
+    }
+
+    fn border_phys(&mut self, rect: Rect, radius: f32, width: f32, color: Color) {
         if let Target::Scene(scene) = &mut self.target {
             scene.border(rect, radius, width, color, self.clip);
             return;
@@ -236,6 +300,11 @@ impl<'a> Painter<'a> {
 
     /// Straight line segment with round caps, anti-aliased.
     pub fn line(&mut self, from: Point, to: Point, width: f32, color: Color) {
+        let (from, to, width) = (self.point_s(from), self.point_s(to), self.s(width));
+        self.line_phys(from, to, width, color);
+    }
+
+    fn line_phys(&mut self, from: Point, to: Point, width: f32, color: Color) {
         if let Target::Scene(scene) = &mut self.target {
             scene.line(from, to, width, color, self.clip);
             return;
@@ -252,6 +321,11 @@ impl<'a> Painter<'a> {
 
     /// Filled circle with anti-aliased edge.
     pub fn circle(&mut self, center: Point, radius: f32, color: Color) {
+        let (center, radius) = (self.point_s(center), self.s(radius));
+        self.circle_phys(center, radius, color);
+    }
+
+    fn circle_phys(&mut self, center: Point, radius: f32, color: Color) {
         if let Target::Scene(scene) = &mut self.target {
             scene.circle(center, radius, color, self.clip);
             return;
@@ -274,6 +348,11 @@ impl<'a> Painter<'a> {
 
     /// Stroked circle outline.
     pub fn circle_border(&mut self, center: Point, radius: f32, width: f32, color: Color) {
+        let (center, radius, width) = (self.point_s(center), self.s(radius), self.s(width));
+        self.circle_border_phys(center, radius, width, color);
+    }
+
+    fn circle_border_phys(&mut self, center: Point, radius: f32, width: f32, color: Color) {
         if let Target::Scene(scene) = &mut self.target {
             scene.circle_border(center, radius, width, color, self.clip);
             return;
@@ -299,6 +378,15 @@ impl<'a> Painter<'a> {
     /// the nearest edge. Used for vector icons (folder tabs, play
     /// triangles, document folds, chevrons).
     pub fn polygon(&mut self, points: &[Point], color: Color) {
+        if self.scale.is_one() {
+            self.polygon_phys(points, color);
+        } else {
+            let scaled: Vec<Point> = points.iter().map(|p| self.point_s(*p)).collect();
+            self.polygon_phys(&scaled, color);
+        }
+    }
+
+    fn polygon_phys(&mut self, points: &[Point], color: Color) {
         if let Target::Scene(scene) = &mut self.target {
             scene.polygon(points, color, self.clip);
             return;
@@ -346,6 +434,11 @@ impl<'a> Painter<'a> {
     /// surfaces the subtle top-light depth of WinUI/Mica materials
     /// instead of flat fills.
     pub fn rounded_rect_gradient(&mut self, rect: Rect, radius: f32, top: Color, bottom: Color) {
+        let (rect, radius) = (self.rect_s(rect), self.s(radius));
+        self.rounded_rect_gradient_phys(rect, radius, top, bottom);
+    }
+
+    fn rounded_rect_gradient_phys(&mut self, rect: Rect, radius: f32, top: Color, bottom: Color) {
         if let Target::Scene(scene) = &mut self.target {
             scene.gradient(rect, radius, top, bottom, self.clip);
             return;
@@ -404,6 +497,16 @@ impl<'a> Painter<'a> {
     /// Draw the shadow before the shape itself. `offset` shifts the shadow,
     /// `blur` is the falloff radius in pixels.
     pub fn shadow(&mut self, rect: Rect, radius: f32, offset: Point, blur: f32, color: Color) {
+        let (rect, radius, offset, blur) = (
+            self.rect_s(rect),
+            self.s(radius),
+            self.point_s(offset),
+            self.s(blur),
+        );
+        self.shadow_phys(rect, radius, offset, blur, color);
+    }
+
+    fn shadow_phys(&mut self, rect: Rect, radius: f32, offset: Point, blur: f32, color: Color) {
         if let Target::Scene(scene) = &mut self.target {
             scene.shadow(rect, radius, offset, blur, color, self.clip);
             return;
@@ -442,6 +545,20 @@ impl<'a> Painter<'a> {
     /// fits/clips text). In recording mode this becomes a
     /// glyph-atlas quad.
     pub fn glyph(&mut self, bmp: &AlphaBitmap, x: i32, y: i32, color: Color) {
+        self.glyph_at(bmp, x as f32, y as f32, color);
+    }
+
+    /// Blend a glyph bitmap whose top-left corner is at logical
+    /// `(x, y)`. The bitmap itself must already be rasterized at
+    /// device resolution (`font size * scale`); only its position
+    /// is scaled here, rounded to the nearest device pixel.
+    pub fn glyph_at(&mut self, bmp: &AlphaBitmap, x: f32, y: f32, color: Color) {
+        let dx = (x * self.scale.get()).round() as i32;
+        let dy = (y * self.scale.get()).round() as i32;
+        self.glyph_phys(bmp, dx, dy, color);
+    }
+
+    fn glyph_phys(&mut self, bmp: &AlphaBitmap, x: i32, y: i32, color: Color) {
         if let Target::Scene(scene) = &mut self.target {
             scene.glyph(bmp, x, y, color);
             return;
@@ -491,6 +608,14 @@ impl<'a> Painter<'a> {
     /// rectangle (legacy thumbnail-blit semantics). In recording
     /// mode this becomes an image-atlas quad sampled by the GPU.
     pub fn image_scaled(&mut self, img: &Image, x: f32, y: f32, max_w: f32, max_h: f32) -> f32 {
+        // Fit box scales to device pixels, so thumbnails use the
+        // extra resolution instead of being upscaled; the returned
+        // height is logical again for layout.
+        let k = self.scale.get();
+        self.image_scaled_phys(img, x * k, y * k, max_w * k, max_h * k) / k
+    }
+
+    fn image_scaled_phys(&mut self, img: &Image, x: f32, y: f32, max_w: f32, max_h: f32) -> f32 {
         if let Target::Scene(scene) = &mut self.target {
             return scene.image_scaled(img, x, y, max_w, max_h);
         }
@@ -799,5 +924,76 @@ mod tests {
             .pixels()
             .iter()
             .all(|&px| px == Color::WHITE.to_argb_u32()));
+    }
+    #[test]
+    fn scale_transforms_shapes_and_clip() {
+        // 40x40 logical at 150% = 60x60 device framebuffer.
+        let mut fb = fb_with_bg(60, 60);
+        {
+            let mut p = Painter::new(&mut fb);
+            p.set_scale(1.5);
+            assert_eq!(p.scale(), 1.5);
+            p.fill_rect(Rect::new(10.0, 10.0, 10.0, 10.0), Color::BLACK);
+            // Clip in logical pixels restricts device drawing.
+            p.push_clip(Rect::new(0.0, 0.0, 30.0, 40.0));
+            assert_eq!(p.clip(), Rect::new(0.0, 0.0, 30.0, 40.0));
+            p.fill_rect(Rect::new(20.0, 30.0, 20.0, 10.0), Color::rgb(255, 0, 0));
+            p.pop_clip();
+        }
+        // Logical (10,10)-(20,20) -> device (15,15)-(30,30).
+        assert_eq!(fb.get_pixel(15, 15), Color::BLACK);
+        assert_eq!(fb.get_pixel(29, 29), Color::BLACK);
+        assert_eq!(fb.get_pixel(14, 15), Color::WHITE);
+        assert_eq!(fb.get_pixel(30, 15), Color::WHITE);
+        // Red rect logical x 20..40 clipped at logical 30:
+        // device x 30..45 painted, 45+ untouched.
+        assert_eq!(fb.get_pixel(44, 50), Color::rgb(255, 0, 0));
+        assert_eq!(fb.get_pixel(45, 50), Color::WHITE);
+    }
+
+    #[test]
+    fn scale_glyph_position_and_image() {
+        let mut fb = fb_with_bg(90, 90);
+        let bmp = AlphaBitmap {
+            width: 2,
+            height: 2,
+            left: 0,
+            top: 2,
+            data: vec![255, 255, 255, 255],
+        };
+        let img = Image::new(40, 20, vec![Color::BLACK.to_argb_u32(); 800]);
+        let drawn_h;
+        {
+            let mut p = Painter::new(&mut fb);
+            p.set_scale(1.5);
+            // Logical (10, 10) -> device (15, 15); bitmap is already
+            // device-resolution, so it covers exactly 2x2 device px.
+            p.glyph_at(&bmp, 10.0, 10.0, Color::BLACK);
+            drawn_h = p.image_scaled(&img, 0.0, 20.0, 20.0, 20.0);
+        }
+        assert_eq!(fb.get_pixel(15, 15), Color::BLACK);
+        assert_eq!(fb.get_pixel(16, 16), Color::BLACK);
+        assert_eq!(fb.get_pixel(17, 15), Color::WHITE);
+        // Image 40x20 into logical 20x20 box: drawn 20x10 logical
+        // (30x15 device), height reported back in logical pixels.
+        assert_eq!(drawn_h, 10.0);
+        assert_eq!(fb.get_pixel(29, 30 + 14), Color::BLACK);
+        assert_eq!(fb.get_pixel(30, 44), Color::WHITE);
+    }
+
+    #[test]
+    fn scale_recording_scene_is_device_pixels() {
+        let mut scene = Scene::new(1770, 1140);
+        {
+            let mut p = Painter::recording(&mut scene);
+            p.set_scale(1.5);
+            p.fill_rect(Rect::new(100.0, 50.0, 200.0, 40.0), Color::BLACK);
+        }
+        scene.finish();
+        assert_eq!(scene.stats().quads, 1);
+        // Quad geometry is in device pixels for the swapchain.
+        let dbg = format!("{:?}", scene.quads()[0]);
+        assert!(dbg.contains("150.0"), "quad not scaled: {dbg}");
+        assert!(dbg.contains("300.0"), "quad not scaled: {dbg}");
     }
 }
