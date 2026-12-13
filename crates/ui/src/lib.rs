@@ -7,6 +7,8 @@
 pub mod accessibility;
 pub mod animation;
 pub mod atspi;
+#[cfg(unix)]
+pub mod atspi_server;
 pub mod dialog;
 pub mod focus;
 pub mod layout;

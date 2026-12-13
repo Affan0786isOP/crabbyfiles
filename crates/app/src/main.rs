@@ -1946,6 +1946,20 @@ fn main() {
         cache: RefCell::new(HashMap::new()),
     };
     let (mut width, mut height) = window.size();
+    // AT-SPI bridge (Linux/Unix): serve the accessibility tree on the
+    // a11y bus from a background thread. Graceful when no bus/registry
+    // exists; UNIFY_A11Y_DISABLE=1 opts out entirely.
+    #[cfg(unix)]
+    let a11y_shared = ui::atspi_server::SharedTree::new();
+    #[cfg(unix)]
+    let _a11y_server = if std::env::var_os("UNIFY_A11Y_DISABLE").is_none() {
+        Some(ui::atspi_server::spawn(
+            ui::atspi_server::AtspiConfig::from_env("Unify Explorer"),
+            a11y_shared.clone(),
+        ))
+    } else {
+        None
+    };
     if std::env::var_os("UNIFY_A11Y_DUMP").is_some() {
         print!(
             "{}",
@@ -2037,6 +2051,8 @@ fn main() {
             dirty = true;
         }
         if dirty {
+            #[cfg(unix)]
+            a11y_shared.set(app.build_a11y_tree(width as f32, height as f32));
             app.draw(&mut fb, &text);
             window.present(fb.pixels(), width, height);
             dirty = false;

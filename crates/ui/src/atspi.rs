@@ -2,11 +2,12 @@
 //! and states, and build D-Bus reply payloads for the
 //! `org.a11y.atspi.Accessible` / `Component` interfaces.
 //!
-//! Everything here is a pure function of an [`A11yNode`]: no bus
-//! connection, no object registration, no event emission yet (see
-//! `docs/ACCESSIBILITY.md` for the honest status and the remaining plan).
-//! Payloads are [`platform::dbus::Value`]s, ready to hand to
-//! `Message::method_return` once a bus connection exists.
+//! Everything here is a pure function of an [`A11yNode`]. The runtime
+//! that serves these payloads on the accessibility bus is
+//! [`crate::atspi_server`] (Unix only); see `docs/ACCESSIBILITY.md` for
+//! the honest status and the remaining plan. Payloads are
+//! [`platform::dbus::Value`]s, handed to `Message::method_return` by the
+//! server's dispatcher.
 //!
 //! AT-SPI object references are `(so)` structs: the application's unique
 //! bus name (e.g. `:1.42`) and an object path. Ours are
@@ -30,9 +31,17 @@ pub const IFACE_EDITABLE_TEXT: &str = "org.a11y.atspi.EditableText";
 pub const IFACE_VALUE: &str = "org.a11y.atspi.Value";
 /// `org.a11y.atspi.Selection` interface name.
 pub const IFACE_SELECTION: &str = "org.a11y.atspi.Selection";
+/// `org.a11y.atspi.Application` interface name (the root object).
+pub const IFACE_APPLICATION: &str = "org.a11y.atspi.Application";
+/// `org.a11y.atspi.Cache` interface name (the root object).
+pub const IFACE_CACHE: &str = "org.a11y.atspi.Cache";
+/// `org.a11y.atspi.Socket` interface name (registry embedding).
+pub const IFACE_SOCKET: &str = "org.a11y.atspi.Socket";
 
 /// Object path prefix for our accessible objects.
 pub const OBJECT_PATH_PREFIX: &str = "/org/a11y/atspi/accessible";
+/// Object path of the application root object, per AT-SPI convention.
+pub const ROOT_OBJECT_PATH: &str = "/org/a11y/atspi/accessible/root";
 /// The AT-SPI null object path.
 pub const NULL_OBJECT_PATH: &str = "/org/a11y/atspi/null";
 
@@ -63,6 +72,9 @@ pub enum AtspiRole {
     Link = 88,
     TreeItem = 91,
     Grouping = 99,
+    /// The application root object (not produced from a tree [`Role`];
+    /// the bridge synthesizes it above the window node).
+    Application = 75,
 }
 
 impl AtspiRole {
@@ -95,6 +107,7 @@ impl AtspiRole {
             AtspiRole::Link => "link",
             AtspiRole::TreeItem => "tree item",
             AtspiRole::Grouping => "grouping",
+            AtspiRole::Application => "application",
         }
     }
 

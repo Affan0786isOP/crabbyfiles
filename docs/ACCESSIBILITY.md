@@ -1,89 +1,121 @@
 # Accessibility: status and plan
 
-Honest status as of 2026-12-13: **Unify Explorer is not yet usable with a
-screen reader.** The pieces below exist and are tested; the platform
-bridges that would expose them to assistive technology do not. Nothing in
-this document should be read as "accessibility is done."
+Honest status as of 2026-12-13: **the AT-SPI bridge now runs** — the
+app connects to the accessibility bus, embeds with the registry, and
+serves its live accessibility tree — but it has **not yet been verified
+with a real screen reader** (Orca/Accerciser), and several interfaces
+assistive tech relies on are still missing. Nothing in this document
+should be read as "accessibility is done."
 
 ## What exists
 
-- **Accessibility tree types** (`crates/ui/src/accessibility.rs`): roles,
-  names, values, states (focused/selected/checked/expanded/disabled/
-  read-only), bounds, a tree builder, focusable-node queries. Pure data,
-  no platform coupling.
-- **Keyboard focus model** (`crates/ui/src/focus.rs`): tab order and
-  focus management inside the UI engine, and the app is largely
-  keyboard-operable (navigation, menus, palette, rename, tabs).
-- **D-Bus wire codec** (`crates/platform/src/dbus.rs`): message framing,
-  type signatures, variant/struct/array/dict values with spec alignment,
-  SASL `AUTH EXTERNAL` handshake bytes. Verified against a real
-  `dbus-daemon` (auth, `Hello`, `ListNames`) in addition to unit tests.
-  This is shared infrastructure: portals, notifications, and trash will
-  use it too, not just accessibility.
-- **AT-SPI mapping + reply payloads** (`crates/ui/src/atspi.rs`): our
-  roles map to `AtspiRole` wire values and names, node state maps to
-  `AtspiStateType` values, and pure builder functions produce the D-Bus
-  payloads for `GetRole`, `GetRoleName`, the `Name`/`ChildCount`/`Parent`
-  properties, `GetChildren`, `GetChildAtIndex`, `GetState`,
-  `GetAttributes`, `GetInterfaces`, and `Component.GetExtents`, with the
-  signatures AT-SPI2 expects (`u`, `s`, `a(so)`, `au`, `a{ss}`, `as`,
-  `(iiii)`).
+- **Accessibility tree in the app** (`crates/app/src/a11y.rs`): built
+  from live UI state on every redraw — window, tab list, toolbar,
+  sidebar places, column headers, file rows (viewport + focused row),
+  preview group, dialogs, status bar — with names, values, states, and
+  bounds. Keyboard focus traversal (Tab/Shift+Tab) with a visible ring
+  covers the same controls. `UNIFY_A11Y_DUMP=1` prints the tree with
+  its AT-SPI payloads.
+- **Tree types** (`crates/ui/src/accessibility.rs`): roles, names,
+  values, states (focused/selected/checked/expanded/disabled/
+  read-only), bounds, builder, focusable queries. Pure data, no
+  platform coupling.
+- **D-Bus wire codec** (`crates/platform/src/dbus.rs`): message
+  framing, signatures, variant/struct/array/dict values with spec
+  alignment, SASL `AUTH EXTERNAL` bytes. Verified against a real
+  `dbus-daemon` in addition to unit tests.
+- **D-Bus client connection** (`crates/platform/src/dbus_client.rs`):
+  bus-address parsing (unix path/abstract, tcp), SASL EXTERNAL auth,
+  `Hello`, framed send/receive, synchronous method calls with
+  interleaved-message queueing, `RequestName`/`AddMatch`. Tested
+  against a fake bus and a real `dbus-daemon` (including a call routed
+  by the daemon back to our own well-known name).
+- **AT-SPI mapping + reply payloads** (`crates/ui/src/atspi.rs`):
+  roles/states map to `AtspiRole`/`AtspiStateType` wire values; pure
+  builders produce the payloads for `GetRole`, `GetRoleName`, the
+  `Name`/`ChildCount`/`Parent` properties, `GetChildren`,
+  `GetChildAtIndex`, `GetState`, `GetAttributes`, `GetInterfaces`,
+  `Component.GetExtents`.
+- **AT-SPI runtime server** (`crates/ui/src/atspi_server.rs`, Unix
+  only): background thread that discovers the a11y bus
+  (`$AT_SPI_BUS_ADDRESS`, else `org.a11y.Bus.GetAddress` on the session
+  bus, respecting `org.a11y.Status.IsEnabled` unless
+  `UNIFY_A11Y_FORCE=1`), embeds with the registry via
+  `org.a11y.atspi.Socket.Embed`, and serves from the latest tree
+  snapshot:
+  - `/org/a11y/atspi/accessible/root`: synthesized Application object
+    (`ToolkitName`/`Version`/`AtspiVersion`, `GetLocale`, `GetId`)
+    plus `Cache.GetItems` for the whole tree.
+  - Every node: `Accessible` (role/name/children/index/relations/
+    state/attributes/application/interfaces) and `Component`
+    (extents/position/size/contains/accessible-at-point/layer/alpha;
+    `GrabFocus`/`Set*` honestly return `false`).
+  - `org.freedesktop.DBus.Properties` Get/GetAll (read-only),
+    `Introspectable`, `Peer`.
+  - Focus signals: `Event.Focus:focus` and
+    `Event.Object:StateChanged` (focused) when the focused node
+    changes between snapshots.
+  - Reconnects with backoff if the bus drops; no bus / no registry /
+    accessibility disabled all degrade quietly (the app never fails
+    because assistive tech is absent). `UNIFY_A11Y_DISABLE=1` opts
+    out, `UNIFY_A11Y_DEBUG=1` logs connection problems.
+  - Tested end-to-end against a fake a11y bus in-process
+    (auth/Hello/Embed, then AT-style `GetRole`, `Name`, `GetChildren`,
+    `Parent`, `GetExtents` calls, and focus-signal capture).
 
 ## What does not exist yet
 
-- **The app does not build an accessibility tree.** Widgets do not yet
-  report themselves into `A11yNode`s; the tree types are exercised only
-  by tests. This is the first gap to close, because both bridges consume
-  the same tree.
-- **No AT-SPI bus connection.** Nothing connects to the accessibility
-  bus (address from `AT_SPI_BUS_ADDRESS` or
-  `org.a11y.Bus.GetAddress` on the session bus), registers our objects,
-  or answers method calls. The payload builders above are ready for that
-  dispatcher, but it has not been written.
-- **No accessibility events.** Focus changes, state changes, children
-  added/removed, text changes, and selection changes must be emitted as
-  `org.a11y.atspi.Event.*` signals; screen readers depend on these more
-  than on polling.
-- **No `Cache` interface** (`org.a11y.atspi.Cache.GetItems`), which
-  AT-SPI clients use to fetch the whole tree efficiently, and no
-  `Application` object / registry embedding
-  (`org.a11y.atspi.Socket.Embed`).
-- **Action/Text/EditableText/Value/Selection methods are not
-  implemented.** `GetInterfaces` already advertises them by role; the
-  method handlers (do-action, get-text, set-caret, …) are not written,
-  so advertising must wait until they are, or be trimmed to what works.
+- **No verification with real assistive technology.** Orca/Accerciser
+  have not been run against the bridge; role/state choices follow GTK
+  conventions but are unproven, and event shapes (especially the
+  5-argument event signature) need a real client to confirm.
+- **Action/Text/EditableText/Value/Selection are not implemented**
+  and, per the no-silent-advertising rule, not claimed in
+  `GetInterfaces` either. An AT user can browse the tree but cannot
+  yet activate controls, read/edit text fields, or set selection
+  through AT-SPI.
+- **Events are focus-only.** No children-added/removed, text,
+  selection, or property-change events, and no `Cache`
+  AddAccessible/RemoveAccessible signals. Clients must poll
+  `GetChildren`/`Cache.GetItems` to see structural changes.
+- **Node ids are only as stable as the tree shape.** The app's tree
+  builder renumbers by position, so a structural change (tab opened,
+  rows scrolled) can make an object path refer to a different node.
+  Stable ids keyed by control/file identity are needed.
+- **Extents are window coordinates** for every `coord_type`; the app
+  does not track its screen position, so screen-coordinate queries
+  (magnifiers) will be wrong by the window offset.
 - **No Windows UIA bridge.** The Win32 backend has no
   `IRawElementProviderSimple`/`Fragment` implementation, no control
-  patterns (Invoke, SelectionItem, Text, Value, ExpandCollapse), and no
-  UIA event raising. Windows runtime behavior in general is still
+  patterns (Invoke, SelectionItem, Text, Value, ExpandCollapse), and
+  no UIA event raising. Windows runtime behavior in general is still
   untested on real Windows (compile-checked only).
-- **No testing with real assistive technology** (Orca/Accerciser on
-  Linux, Narrator/NVDA/UIA inspectors on Windows). Until that happens,
-  role/state choices are educated guesses following GTK conventions.
-- **Tree model gaps**: no description/help text, no heading levels, no
-  table row/column structure, no live-region politeness, no
-  value/min/max for progress and sliders, no text caret/selection ranges.
-  These need fields on `A11yNode` before either bridge can expose them.
+- **Tree model gaps**: no description/help text, no heading levels,
+  no table row/column structure, no live-region politeness, no
+  value/min/max for progress and sliders, no text caret/selection
+  ranges. These need fields on `A11yNode` before either bridge can
+  expose them.
 
 ## Plan, in order
 
-1. **Build the tree in the app.** Every widget/pane/row reports an
-   `A11yNode` with stable ids across frames; diff successive trees to
-   derive change events. Keep ids stable so object paths do not churn.
-2. **AT-SPI bridge (Linux).** Connect to the a11y bus with the D-Bus
-   codec, embed with the registry, serve `Accessible`/`Component` (and
-   `Application`/`Cache`) from the payload builders, emit focus/state/
-   children events from the tree diff. Verify with Accerciser and Orca
-   against the sample folder; fix role/state mismatches they reveal.
+1. **Verify with Accerciser and Orca** against the sample folder; fix
+   role/state/event mismatches they reveal.
+2. **Stable node ids** in the app tree (identity-keyed, not
+   positional), then children/text/selection/property change events
+   from snapshot diffs, including `Cache` add/remove signals.
 3. **Action/Text/Value/Selection handlers**, wired to the same command
    paths keyboard input uses, so AT-driven activation cannot diverge
-   from keyboard behavior.
-4. **UIA bridge (Windows).** Fragment provider over the same tree,
-   control patterns per role, UIA events from the same diff. Requires a
-   real Windows test environment, which we do not have yet.
-5. **Model extensions** as the bridges demand them: descriptions,
-   levels, table structure, value ranges, caret/selection, live regions.
-6. **Localized role names** (`GetLocalizedRoleName`) once the i18n
+   from keyboard behavior. Advertise each interface only once it
+   answers.
+4. **Screen-coordinate extents** once the platform layer reports
+   window position.
+5. **UIA bridge (Windows).** Fragment provider over the same tree,
+   control patterns per role, UIA events from the same diff. Requires
+   a real Windows test environment, which we do not have yet.
+6. **Model extensions** as the bridges demand them: descriptions,
+   levels, table structure, value ranges, caret/selection, live
+   regions.
+7. **Localized role names** (`GetLocalizedRoleName`) once the i18n
    catalogs carry UI strings.
 
 ## Design rules

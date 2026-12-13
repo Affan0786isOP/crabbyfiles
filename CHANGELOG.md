@@ -7,6 +7,16 @@ version (currently 0.1.0, pre-release).
 ## [Unreleased]
 
 ### Added
+- AT-SPI runtime (`ui::atspi_server` + `platform::dbus_client`): D-Bus
+  client connection (address parsing, SASL EXTERNAL, Hello, method
+  calls; tested against a real `dbus-daemon`), a11y-bus discovery via
+  `org.a11y.Bus.GetAddress`, registry `Socket.Embed`, and a server
+  thread serving the live accessibility tree over
+  Accessible/Component/Application/Cache + Properties, with focus
+  signals and reconnect backoff. App publishes a tree snapshot on
+  every redraw (`UNIFY_A11Y_DISABLE` opts out). Not yet verified with
+  Orca/Accerciser; Action/Text/Value/Selection not yet implemented or
+  advertised. See `docs/ACCESSIBILITY.md`.
 - Persistent search index (`core::index`): crawls home in a background
   thread, stores path/size/mtime/kind + computed folder sizes in our own
   CRC-checked binary format, incremental mtime-pruned updates (full

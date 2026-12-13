@@ -1,0 +1,1386 @@
+//! AT-SPI2 runtime server: connects to the accessibility bus, embeds
+//! with the registry, and serves the app's accessibility tree snapshot
+//! over `org.a11y.atspi.Accessible` / `Component` / `Application` /
+//! `Cache`, using the payload builders in [`crate::atspi`] and the
+//! D-Bus client in `platform::dbus_client`. Unix only.
+//!
+//! Object model: `/org/a11y/atspi/accessible/root` is a synthesized
+//! Application object; its single child is the tree's window node, and
+//! every other node is `/org/a11y/atspi/accessible/<id>`. The app
+//! publishes fresh snapshots through [`SharedTree`] whenever it redraws;
+//! the server thread answers calls from the latest snapshot and emits
+//! focus/state signals when the focused node changes.
+//!
+//! Discovery follows the usual toolkit path: `$AT_SPI_BUS_ADDRESS` if
+//! set, else `org.a11y.Bus.GetAddress` on the session bus (respecting
+//! `org.a11y.Status.IsEnabled` unless forced). No bus, no registry, or
+//! accessibility disabled all degrade to "thread waits/retries quietly"
+//! — the app must never fail because assistive tech is absent.
+//!
+//! Honest limits (see `docs/ACCESSIBILITY.md`):
+//! - Only interfaces that actually answer are advertised:
+//!   Accessible + Component everywhere, Application + Cache on the
+//!   root. Action/Text/EditableText/Value/Selection are *not* claimed
+//!   yet, even though `atspi::interfaces_for` knows their role mapping.
+//! - Events are focus + `StateChanged:focused` only; no children/text/
+//!   selection/property change events, and no `Cache` add/remove
+//!   signals. Clients polling `GetChildren`/`Cache.GetItems` still see
+//!   current data.
+//! - Node ids come from the app's tree builder and are only as stable
+//!   as the tree shape; a structural change can renumber siblings.
+//! - Extents are window coordinates for every `coord_type` (the app
+//!   does not track its screen position yet), `GrabFocus` and the
+//!   `Set*` component methods return `false`.
+//! - Not yet verified against Orca/Accerciser; tested against a fake
+//!   a11y bus in-process and the wire codec against a real
+//!   `dbus-daemon`.
+
+use crate::accessibility::{A11yNode, Role};
+use crate::atspi::{
+    self, AtspiRole, AtspiState, IFACE_ACCESSIBLE, IFACE_APPLICATION, IFACE_CACHE, IFACE_COMPONENT,
+    IFACE_SOCKET, OBJECT_PATH_PREFIX, ROOT_OBJECT_PATH,
+};
+use platform::dbus::{Message, MessageType, Value, FLAG_NO_REPLY_EXPECTED};
+use platform::dbus_client::{self, BusAddress, ClientError, Connection};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+const IFACE_PROPERTIES: &str = "org.freedesktop.DBus.Properties";
+const IFACE_INTROSPECTABLE: &str = "org.freedesktop.DBus.Introspectable";
+const IFACE_PEER: &str = "org.freedesktop.DBus.Peer";
+const ERR_UNKNOWN_METHOD: &str = "org.freedesktop.DBus.Error.UnknownMethod";
+const ERR_UNKNOWN_OBJECT: &str = "org.freedesktop.DBus.Error.UnknownObject";
+const ERR_UNKNOWN_PROPERTY: &str = "org.freedesktop.DBus.Error.UnknownProperty";
+const ERR_INVALID_ARGS: &str = "org.freedesktop.DBus.Error.InvalidArgs";
+const ERR_PROPERTY_READ_ONLY: &str = "org.freedesktop.DBus.Error.PropertyReadOnly";
+
+/// The latest accessibility tree snapshot, shared between the app
+/// (writer) and the server thread (reader).
+#[derive(Clone, Default)]
+pub struct SharedTree {
+    inner: Arc<RwLock<(Option<A11yNode>, u64)>>,
+}
+
+impl SharedTree {
+    pub fn new() -> SharedTree {
+        SharedTree::default()
+    }
+
+    /// Publish a fresh snapshot. Cheap enough to call on every redraw
+    /// (the tree is tens of nodes).
+    pub fn set(&self, tree: A11yNode) {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        guard.0 = Some(tree);
+        guard.1 = guard.1.wrapping_add(1);
+    }
+
+    fn snapshot(&self) -> (Option<A11yNode>, u64) {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        (guard.0.clone(), guard.1)
+    }
+}
+
+/// Server configuration. [`AtspiConfig::from_env`] is the normal path.
+#[derive(Clone, Debug)]
+pub struct AtspiConfig {
+    /// Application name (root object's `Name`).
+    pub app_name: String,
+    /// `Application.ToolkitName` property.
+    pub toolkit_name: String,
+    /// `Application.Version` property.
+    pub version: String,
+    /// Explicit a11y-bus address; overrides discovery.
+    pub a11y_address: Option<String>,
+    /// Explicit session-bus address for discovery; overrides the env.
+    pub session_address: Option<String>,
+    /// Connect even if `org.a11y.Status.IsEnabled` is false.
+    pub force: bool,
+    /// Reconnect (with backoff) if the bus connection drops.
+    pub reconnect: bool,
+    /// Log connection problems to stderr.
+    pub debug: bool,
+}
+
+impl AtspiConfig {
+    pub fn from_env(app_name: impl Into<String>) -> AtspiConfig {
+        AtspiConfig {
+            app_name: app_name.into(),
+            toolkit_name: "unify-ui".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            a11y_address: std::env::var("AT_SPI_BUS_ADDRESS")
+                .ok()
+                .filter(|s| !s.is_empty()),
+            session_address: None,
+            force: std::env::var_os("UNIFY_A11Y_FORCE").is_some(),
+            reconnect: true,
+            debug: std::env::var_os("UNIFY_A11Y_DEBUG").is_some(),
+        }
+    }
+}
+
+/// Handle to the server thread. Dropping it asks the thread to stop;
+/// [`AtspiServerHandle::stop`] also joins it.
+pub struct AtspiServerHandle {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl AtspiServerHandle {
+    pub fn stop(mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+impl Drop for AtspiServerHandle {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Spawn the AT-SPI server thread serving `shared`.
+pub fn spawn(config: AtspiConfig, shared: SharedTree) -> AtspiServerHandle {
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    let thread = std::thread::Builder::new()
+        .name("atspi-server".to_string())
+        .spawn(move || run(config, shared, thread_stop))
+        .ok();
+    AtspiServerHandle { stop, thread }
+}
+
+fn log(config: &AtspiConfig, message: &str) {
+    if config.debug {
+        eprintln!("unify-explorer atspi: {message}");
+    }
+}
+
+fn run(config: AtspiConfig, shared: SharedTree, stop: Arc<AtomicBool>) {
+    let mut backoff = Duration::from_secs(1);
+    while !stop.load(Ordering::SeqCst) {
+        match serve_once(&config, &shared, &stop) {
+            Ok(()) => break, // stopped cleanly
+            Err(e) => {
+                log(&config, &format!("{e}"));
+                if !config.reconnect {
+                    break;
+                }
+                // Interruptible backoff, capped.
+                let mut waited = Duration::ZERO;
+                while waited < backoff && !stop.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(100));
+                    waited += Duration::from_millis(100);
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+            }
+        }
+    }
+}
+
+/// Resolve the a11y bus address: explicit/env address, else ask
+/// `org.a11y.Bus` on the session bus.
+fn discover_a11y_address(config: &AtspiConfig) -> Result<Vec<BusAddress>, ClientError> {
+    if let Some(address) = &config.a11y_address {
+        return dbus_client::parse_bus_addresses(address);
+    }
+    let session_addresses = match &config.session_address {
+        Some(address) => dbus_client::parse_bus_addresses(address)?,
+        None => dbus_client::session_bus_addresses()?,
+    };
+    let mut session = Connection::connect_any(&session_addresses)?;
+
+    if !config.force {
+        // Respect the desktop-wide accessibility switch when present.
+        // A missing org.a11y.Bus service is not fatal here: GetAddress
+        // below will surface the real error (or autostart it).
+        if let Ok(values) = session.call(
+            Some("org.a11y.Bus"),
+            "/org/a11y/bus",
+            Some(IFACE_PROPERTIES),
+            "Get",
+            &[
+                Value::String("org.a11y.Status".to_string()),
+                Value::String("IsEnabled".to_string()),
+            ],
+        ) {
+            if let Some(Value::Variant { value, .. }) = values.into_iter().next() {
+                if *value == Value::Bool(false) {
+                    return Err(ClientError::Unsupported(
+                        "accessibility is disabled (org.a11y.Status.IsEnabled=false); \
+                         set UNIFY_A11Y_FORCE=1 to connect anyway"
+                            .into(),
+                    ));
+                }
+            }
+        }
+    }
+
+    let values = session.call(
+        Some("org.a11y.Bus"),
+        "/org/a11y/bus",
+        Some("org.a11y.Bus"),
+        "GetAddress",
+        &[],
+    )?;
+    match values.into_iter().next() {
+        Some(Value::String(address)) => dbus_client::parse_bus_addresses(&address),
+        other => Err(ClientError::Codec(platform::dbus::Error::InvalidMessage(
+            format!("org.a11y.Bus.GetAddress reply was {other:?}, expected a string"),
+        ))),
+    }
+}
+
+fn root_ref(bus_name: &str) -> Value {
+    Value::Struct(vec![
+        Value::String(bus_name.to_string()),
+        Value::ObjectPath(ROOT_OBJECT_PATH.to_string()),
+    ])
+}
+
+/// One connection's lifetime: connect, embed, serve until stop/drop.
+fn serve_once(
+    config: &AtspiConfig,
+    shared: &SharedTree,
+    stop: &AtomicBool,
+) -> Result<(), ClientError> {
+    let addresses = discover_a11y_address(config)?;
+    let mut conn = Connection::connect_any(&addresses)?;
+    let bus_name = conn.unique_name().to_string();
+    log(config, &format!("connected to a11y bus as {bus_name}"));
+
+    // Embed with the registry so the desktop object lists us as a
+    // child; the reply is the desktop (parent) reference. Failure is
+    // non-fatal: clients that know our bus name can still query us.
+    let desktop_ref = match conn.call(
+        Some("org.a11y.atspi.Registry"),
+        ROOT_OBJECT_PATH,
+        Some(IFACE_SOCKET),
+        "Embed",
+        &[root_ref(&bus_name)],
+    ) {
+        Ok(values) => match values.into_iter().next() {
+            Some(value @ Value::Struct(_)) => value,
+            _ => atspi::null_ref(),
+        },
+        Err(e) => {
+            log(
+                config,
+                &format!("registry Embed failed ({e}); serving unembedded"),
+            );
+            atspi::null_ref()
+        }
+    };
+
+    let mut last_version = u64::MAX;
+    let mut last_focused: Option<u64> = None;
+    while !stop.load(Ordering::SeqCst) {
+        match conn.recv_message(Duration::from_millis(200))? {
+            Some(message) => {
+                if message.message_type == MessageType::MethodCall {
+                    let (tree, _) = shared.snapshot();
+                    let reply = dispatch(config, tree.as_ref(), &bus_name, &desktop_ref, &message);
+                    if message.flags & FLAG_NO_REPLY_EXPECTED == 0 {
+                        if let Some(reply) = reply {
+                            let serial = conn.next_serial();
+                            let destination = message.fields.sender.as_deref();
+                            let out = match reply {
+                                Reply::Values(values) => Message::method_return(
+                                    serial,
+                                    message.serial,
+                                    destination,
+                                    &values,
+                                ),
+                                Reply::Error(name, text) => {
+                                    Message::error(serial, message.serial, destination, name, &text)
+                                }
+                            };
+                            match out {
+                                Ok(out) => conn.send(&out)?,
+                                Err(e) => log(config, &format!("building reply failed: {e}")),
+                            }
+                        }
+                    }
+                }
+                // Signals/replies addressed to us need no action.
+            }
+            None => {}
+        }
+
+        // Focus events from snapshot diffs.
+        let (tree, version) = shared.snapshot();
+        if version != last_version {
+            last_version = version;
+            let focused = tree.as_ref().and_then(focused_node_id);
+            if focused != last_focused {
+                if let Some(old) = last_focused {
+                    emit_state_changed(&mut conn, &bus_name, old, false);
+                }
+                if let Some(new) = focused {
+                    emit_state_changed(&mut conn, &bus_name, new, true);
+                    let _ = conn.send_signal(
+                        &atspi::object_path(new),
+                        "org.a11y.atspi.Event.Focus",
+                        "focus",
+                        &event_args("", 0, &bus_name, new),
+                    );
+                }
+                last_focused = focused;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// AT-SPI event signal arguments: `(s detail, i detail1, i detail2,
+/// v any_data, (so) source)`.
+fn event_args(detail: &str, detail1: i32, bus_name: &str, id: u64) -> Vec<Value> {
+    vec![
+        Value::String(detail.to_string()),
+        Value::Int32(detail1),
+        Value::Int32(0),
+        Value::variant(Value::Int32(0)).expect("variant"),
+        atspi::object_ref(bus_name, id),
+    ]
+}
+
+fn emit_state_changed(conn: &mut Connection, bus_name: &str, id: u64, focused: bool) {
+    let _ = conn.send_signal(
+        &atspi::object_path(id),
+        "org.a11y.atspi.Event.Object",
+        "StateChanged",
+        &event_args("focused", i32::from(focused), bus_name, id),
+    );
+}
+
+/// The deepest focused node (the window node is always "focused" in
+/// our tree, so prefer any focused descendant over it).
+fn focused_node_id(root: &A11yNode) -> Option<u64> {
+    fn walk(node: &A11yNode, depth: usize, best: &mut Option<(usize, u64)>) {
+        if node.state.focused && best.map_or(true, |(d, _)| depth >= d) {
+            *best = Some((depth, node.id));
+        }
+        for child in &node.children {
+            walk(child, depth + 1, best);
+        }
+    }
+    let mut best = None;
+    walk(root, 0, &mut best);
+    best.map(|(_, id)| id)
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch
+// ---------------------------------------------------------------------------
+
+enum Reply {
+    Values(Vec<Value>),
+    Error(&'static str, String),
+}
+
+fn err(name: &'static str, message: impl Into<String>) -> Reply {
+    Reply::Error(name, message.into())
+}
+
+/// What a served object path resolves to.
+enum Target<'a> {
+    /// The synthesized Application root.
+    Root,
+    /// A tree node, its parent node (None for the window, whose parent
+    /// is the root object), and its index within the parent.
+    Node {
+        node: &'a A11yNode,
+        parent: Option<&'a A11yNode>,
+        index: i32,
+    },
+}
+
+fn find_node<'a>(
+    node: &'a A11yNode,
+    parent: Option<&'a A11yNode>,
+    index: i32,
+    id: u64,
+) -> Option<Target<'a>> {
+    if node.id == id {
+        return Some(Target::Node {
+            node,
+            parent,
+            index,
+        });
+    }
+    for (i, child) in node.children.iter().enumerate() {
+        if let Some(found) = find_node(child, Some(node), i as i32, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn resolve<'a>(tree: Option<&'a A11yNode>, path: &str) -> Option<Target<'a>> {
+    if path == ROOT_OBJECT_PATH {
+        return Some(Target::Root);
+    }
+    let id: u64 = path
+        .strip_prefix(OBJECT_PATH_PREFIX)?
+        .strip_prefix('/')?
+        .parse()
+        .ok()?;
+    find_node(tree?, None, 0, id)
+}
+
+/// Interfaces we actually serve (no silent advertising).
+fn served_interfaces(target: &Target) -> Vec<&'static str> {
+    match target {
+        Target::Root => vec![
+            IFACE_ACCESSIBLE,
+            IFACE_COMPONENT,
+            IFACE_APPLICATION,
+            IFACE_CACHE,
+        ],
+        Target::Node { .. } => vec![IFACE_ACCESSIBLE, IFACE_COMPONENT],
+    }
+}
+
+fn locale() -> String {
+    std::env::var("LANG")
+        .ok()
+        .map(|lang| lang.split('.').next().unwrap_or("en_US").replace('@', "_"))
+        .filter(|lang| !lang.is_empty() && lang != "C" && lang != "POSIX")
+        .unwrap_or_else(|| "en_US".to_string())
+}
+
+/// Answer one method call from a tree snapshot. Pure apart from
+/// reading `LANG`/machine-id, so it is unit-testable without a bus.
+fn dispatch(
+    config: &AtspiConfig,
+    tree: Option<&A11yNode>,
+    bus_name: &str,
+    desktop_ref: &Value,
+    message: &Message,
+) -> Option<Reply> {
+    let path = message.fields.path.as_deref().unwrap_or("");
+    let interface = message.fields.interface.as_deref().unwrap_or("");
+    let member = message.fields.member.as_deref().unwrap_or("");
+    let args = match message.body_values() {
+        Ok(args) => args,
+        Err(e) => return Some(err(ERR_INVALID_ARGS, format!("undecodable body: {e}"))),
+    };
+    let target = match resolve(tree, path) {
+        Some(target) => target,
+        None => {
+            return Some(err(
+                ERR_UNKNOWN_OBJECT,
+                format!("no accessible object at {path}"),
+            ))
+        }
+    };
+    let ctx = Ctx {
+        config,
+        tree,
+        bus_name,
+        desktop_ref,
+    };
+    Some(match interface {
+        IFACE_ACCESSIBLE => ctx.accessible(&target, member, &args),
+        IFACE_COMPONENT => ctx.component(&target, member, &args),
+        IFACE_APPLICATION => ctx.application(&target, member, &args),
+        IFACE_CACHE => ctx.cache(&target, member),
+        IFACE_PROPERTIES => ctx.properties(&target, member, &args),
+        IFACE_INTROSPECTABLE => match member {
+            "Introspect" => Reply::Values(vec![Value::String(introspection_xml(&target))]),
+            _ => err(ERR_UNKNOWN_METHOD, format!("{interface}.{member}")),
+        },
+        IFACE_PEER => match member {
+            "Ping" => Reply::Values(vec![]),
+            "GetMachineId" => Reply::Values(vec![Value::String(machine_id())]),
+            _ => err(ERR_UNKNOWN_METHOD, format!("{interface}.{member}")),
+        },
+        _ => err(ERR_UNKNOWN_METHOD, format!("{interface}.{member}")),
+    })
+}
+
+fn machine_id() -> String {
+    std::fs::read_to_string("/etc/machine-id")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default()
+}
+
+struct Ctx<'a> {
+    config: &'a AtspiConfig,
+    tree: Option<&'a A11yNode>,
+    bus_name: &'a str,
+    desktop_ref: &'a Value,
+}
+
+impl Ctx<'_> {
+    fn name_of(&self, target: &Target) -> String {
+        match target {
+            Target::Root => self.config.app_name.clone(),
+            Target::Node { node, .. } => node.name.clone(),
+        }
+    }
+
+    fn child_count(&self, target: &Target) -> i32 {
+        match target {
+            Target::Root => i32::from(self.tree.is_some()),
+            Target::Node { node, .. } => node.children.len() as i32,
+        }
+    }
+
+    fn parent_ref(&self, target: &Target) -> Value {
+        match target {
+            Target::Root => self.desktop_ref.clone(),
+            Target::Node { parent, .. } => match parent {
+                Some(parent) => atspi::object_ref(self.bus_name, parent.id),
+                None => root_ref(self.bus_name),
+            },
+        }
+    }
+
+    fn children_refs(&self, target: &Target) -> Value {
+        match target {
+            Target::Root => Value::array(
+                "(so)",
+                self.tree
+                    .map(|window| vec![atspi::object_ref(self.bus_name, window.id)])
+                    .unwrap_or_default(),
+            ),
+            Target::Node { node, .. } => atspi::get_children_reply(node, self.bus_name),
+        }
+    }
+
+    fn child_at(&self, target: &Target, index: i32) -> Option<Value> {
+        match target {
+            Target::Root => match (index, self.tree) {
+                (0, Some(window)) => Some(atspi::object_ref(self.bus_name, window.id)),
+                _ => None,
+            },
+            Target::Node { node, .. } => {
+                atspi::get_child_at_index_reply(node, self.bus_name, index)
+            }
+        }
+    }
+
+    fn bounds(&self, target: &Target) -> (i32, i32, i32, i32) {
+        let node = match target {
+            Target::Root => self.tree,
+            Target::Node { node, .. } => Some(*node),
+        };
+        match node {
+            Some(node) => (
+                node.bounds.x().round() as i32,
+                node.bounds.y().round() as i32,
+                node.bounds.width().round() as i32,
+                node.bounds.height().round() as i32,
+            ),
+            None => (0, 0, 0, 0),
+        }
+    }
+
+    fn accessible(&self, target: &Target, member: &str, args: &[Value]) -> Reply {
+        match member {
+            "GetRole" => Reply::Values(vec![match target {
+                Target::Root => Value::UInt32(AtspiRole::Application.value()),
+                Target::Node { node, .. } => atspi::get_role_reply(node),
+            }]),
+            "GetRoleName" | "GetLocalizedRoleName" => Reply::Values(vec![match target {
+                Target::Root => Value::String(AtspiRole::Application.name().to_string()),
+                Target::Node { node, .. } => atspi::get_role_name_reply(node),
+            }]),
+            "GetChildren" => Reply::Values(vec![self.children_refs(target)]),
+            "GetChildAtIndex" => match args.first() {
+                Some(Value::Int32(index)) => match self.child_at(target, *index) {
+                    Some(value) => Reply::Values(vec![value]),
+                    None => err(
+                        ERR_INVALID_ARGS,
+                        format!("child index {index} out of range"),
+                    ),
+                },
+                _ => err(ERR_INVALID_ARGS, "GetChildAtIndex expects (i)"),
+            },
+            "GetIndexInParent" => Reply::Values(vec![Value::Int32(match target {
+                Target::Root => 0,
+                Target::Node { index, .. } => *index,
+            })]),
+            "GetRelationSet" => Reply::Values(vec![Value::array("(ua(so))", vec![])]),
+            "GetState" => Reply::Values(vec![match target {
+                Target::Root => Value::array(
+                    "u",
+                    [
+                        AtspiState::Enabled,
+                        AtspiState::Sensitive,
+                        AtspiState::Showing,
+                        AtspiState::Visible,
+                    ]
+                    .iter()
+                    .map(|s| Value::UInt32(s.value()))
+                    .collect(),
+                ),
+                Target::Node { node, .. } => atspi::get_state_reply(node),
+            }]),
+            "GetAttributes" => Reply::Values(vec![match target {
+                Target::Root => Value::dict("s", "s", vec![]),
+                Target::Node { node, .. } => atspi::get_attributes_reply(node),
+            }]),
+            "GetApplication" => Reply::Values(vec![root_ref(self.bus_name)]),
+            "GetInterfaces" => Reply::Values(vec![Value::array(
+                "s",
+                served_interfaces(target)
+                    .into_iter()
+                    .map(|iface| Value::String(iface.to_string()))
+                    .collect(),
+            )]),
+            _ => err(ERR_UNKNOWN_METHOD, format!("{IFACE_ACCESSIBLE}.{member}")),
+        }
+    }
+
+    fn component(&self, target: &Target, member: &str, args: &[Value]) -> Reply {
+        let (x, y, w, h) = self.bounds(target);
+        match member {
+            "GetExtents" => Reply::Values(vec![match target {
+                Target::Node { node, .. } => atspi::get_extents_reply(node),
+                Target::Root => Value::Struct(vec![
+                    Value::Int32(x),
+                    Value::Int32(y),
+                    Value::Int32(w),
+                    Value::Int32(h),
+                ]),
+            }]),
+            "GetPosition" => {
+                Reply::Values(vec![Value::Struct(vec![Value::Int32(x), Value::Int32(y)])])
+            }
+            "GetSize" => Reply::Values(vec![Value::Struct(vec![Value::Int32(w), Value::Int32(h)])]),
+            "Contains" => match (args.first(), args.get(1)) {
+                (Some(Value::Int32(px)), Some(Value::Int32(py))) => {
+                    Reply::Values(vec![Value::Bool(
+                        *px >= x && *px < x + w && *py >= y && *py < y + h,
+                    )])
+                }
+                _ => err(ERR_INVALID_ARGS, "Contains expects (iiu)"),
+            },
+            "GetAccessibleAtPoint" => match (args.first(), args.get(1)) {
+                (Some(Value::Int32(px)), Some(Value::Int32(py))) => {
+                    let start = match target {
+                        Target::Root => self.tree,
+                        Target::Node { node, .. } => Some(*node),
+                    };
+                    let found = start.and_then(|node| deepest_at(node, *px as f32, *py as f32));
+                    Reply::Values(vec![match found {
+                        Some(node) => atspi::object_ref(self.bus_name, node.id),
+                        None => atspi::null_ref(),
+                    }])
+                }
+                _ => err(ERR_INVALID_ARGS, "GetAccessibleAtPoint expects (iiu)"),
+            },
+            "GetLayer" => Reply::Values(vec![Value::UInt32(match target {
+                Target::Root => 7, // WINDOW
+                Target::Node { node, .. } => match node.role {
+                    Role::Window | Role::Dialog => 7,
+                    _ => 3, // WIDGET
+                },
+            })]),
+            "GetMDIZOrder" => Reply::Values(vec![Value::Int32(0)]),
+            "GetAlpha" => Reply::Values(vec![Value::Double(1.0)]),
+            // We cannot move keyboard focus or geometry on AT request
+            // yet; say so instead of pretending.
+            "GrabFocus" | "SetExtents" | "SetPosition" | "SetSize" => {
+                Reply::Values(vec![Value::Bool(false)])
+            }
+            _ => err(ERR_UNKNOWN_METHOD, format!("{IFACE_COMPONENT}.{member}")),
+        }
+    }
+
+    fn application(&self, target: &Target, member: &str, _args: &[Value]) -> Reply {
+        if !matches!(target, Target::Root) {
+            return err(
+                ERR_UNKNOWN_METHOD,
+                format!("{IFACE_APPLICATION} is only on the root object"),
+            );
+        }
+        match member {
+            "GetLocale" => Reply::Values(vec![Value::String(locale())]),
+            "GetId" => Reply::Values(vec![Value::Int32(std::process::id() as i32)]),
+            _ => err(ERR_UNKNOWN_METHOD, format!("{IFACE_APPLICATION}.{member}")),
+        }
+    }
+
+    fn cache(&self, target: &Target, member: &str) -> Reply {
+        if !matches!(target, Target::Root) || member != "GetItems" {
+            return err(ERR_UNKNOWN_METHOD, format!("{IFACE_CACHE}.{member}"));
+        }
+        let mut items = vec![self.cache_item_root()];
+        if let Some(window) = self.tree {
+            self.cache_items(window, None, 0, &mut items);
+        }
+        Reply::Values(vec![Value::array("((so)(so)(so)iiassusau)", items)])
+    }
+
+    fn cache_item_root(&self) -> Value {
+        Value::Struct(vec![
+            root_ref(self.bus_name),
+            root_ref(self.bus_name),
+            self.desktop_ref.clone(),
+            Value::Int32(0),
+            Value::Int32(self.child_count(&Target::Root)),
+            Value::array(
+                "s",
+                served_interfaces(&Target::Root)
+                    .into_iter()
+                    .map(|i| Value::String(i.to_string()))
+                    .collect(),
+            ),
+            Value::String(self.config.app_name.clone()),
+            Value::UInt32(AtspiRole::Application.value()),
+            Value::String(String::new()),
+            Value::array(
+                "u",
+                [
+                    AtspiState::Enabled,
+                    AtspiState::Sensitive,
+                    AtspiState::Showing,
+                    AtspiState::Visible,
+                ]
+                .iter()
+                .map(|s| Value::UInt32(s.value()))
+                .collect(),
+            ),
+        ])
+    }
+
+    fn cache_items(
+        &self,
+        node: &A11yNode,
+        parent: Option<&A11yNode>,
+        index: i32,
+        out: &mut Vec<Value>,
+    ) {
+        let target = Target::Node {
+            node,
+            parent,
+            index,
+        };
+        out.push(Value::Struct(vec![
+            atspi::object_ref(self.bus_name, node.id),
+            root_ref(self.bus_name),
+            self.parent_ref(&target),
+            Value::Int32(index),
+            Value::Int32(node.children.len() as i32),
+            Value::array(
+                "s",
+                served_interfaces(&target)
+                    .into_iter()
+                    .map(|i| Value::String(i.to_string()))
+                    .collect(),
+            ),
+            Value::String(node.name.clone()),
+            atspi::get_role_reply(node),
+            Value::String(String::new()),
+            atspi::get_state_reply(node),
+        ]));
+        for (i, child) in node.children.iter().enumerate() {
+            self.cache_items(child, Some(node), i as i32, out);
+        }
+    }
+
+    fn property(&self, target: &Target, interface: &str, name: &str) -> Option<Value> {
+        match (interface, name) {
+            (IFACE_ACCESSIBLE, "Name") => Some(Value::String(self.name_of(target))),
+            (IFACE_ACCESSIBLE, "Description") | (IFACE_ACCESSIBLE, "HelpText") => {
+                Some(Value::String(String::new()))
+            }
+            (IFACE_ACCESSIBLE, "Parent") => Some(self.parent_ref(target)),
+            (IFACE_ACCESSIBLE, "ChildCount") => Some(Value::Int32(self.child_count(target))),
+            (IFACE_ACCESSIBLE, "Locale") => Some(Value::String(locale())),
+            (IFACE_ACCESSIBLE, "AccessibleId") => Some(Value::String(match target {
+                Target::Root => "root".to_string(),
+                Target::Node { node, .. } => node.id.to_string(),
+            })),
+            (IFACE_APPLICATION, "ToolkitName") if matches!(target, Target::Root) => {
+                Some(Value::String(self.config.toolkit_name.clone()))
+            }
+            (IFACE_APPLICATION, "Version") if matches!(target, Target::Root) => {
+                Some(Value::String(self.config.version.clone()))
+            }
+            (IFACE_APPLICATION, "AtspiVersion") if matches!(target, Target::Root) => {
+                Some(Value::String("2.1".to_string()))
+            }
+            _ => None,
+        }
+    }
+
+    fn properties(&self, target: &Target, member: &str, args: &[Value]) -> Reply {
+        let string_arg = |i: usize| match args.get(i) {
+            Some(Value::String(s)) => Some(s.as_str()),
+            _ => None,
+        };
+        match member {
+            "Get" => match (string_arg(0), string_arg(1)) {
+                (Some(interface), Some(name)) => match self.property(target, interface, name) {
+                    Some(value) => Reply::Values(vec![atspi::property_reply(value)]),
+                    None => err(
+                        ERR_UNKNOWN_PROPERTY,
+                        format!("no property {interface}.{name}"),
+                    ),
+                },
+                _ => err(ERR_INVALID_ARGS, "Properties.Get expects (ss)"),
+            },
+            "GetAll" => match string_arg(0) {
+                Some(interface) => {
+                    let names: &[&str] = match interface {
+                        IFACE_ACCESSIBLE => &[
+                            "Name",
+                            "Description",
+                            "Parent",
+                            "ChildCount",
+                            "Locale",
+                            "AccessibleId",
+                            "HelpText",
+                        ],
+                        IFACE_APPLICATION => &["ToolkitName", "Version", "AtspiVersion"],
+                        _ => &[],
+                    };
+                    let entries = names
+                        .iter()
+                        .filter_map(|name| {
+                            self.property(target, interface, name).map(|value| {
+                                (
+                                    Value::String(name.to_string()),
+                                    atspi::property_reply(value),
+                                )
+                            })
+                        })
+                        .collect();
+                    Reply::Values(vec![Value::dict("s", "v", entries)])
+                }
+                None => err(ERR_INVALID_ARGS, "Properties.GetAll expects (s)"),
+            },
+            "Set" => err(ERR_PROPERTY_READ_ONLY, "properties are read-only"),
+            _ => err(ERR_UNKNOWN_METHOD, format!("{IFACE_PROPERTIES}.{member}")),
+        }
+    }
+}
+
+fn deepest_at<'a>(node: &'a A11yNode, px: f32, py: f32) -> Option<&'a A11yNode> {
+    if !node.bounds.contains(foundation::Point::new(px, py)) {
+        return None;
+    }
+    for child in &node.children {
+        if let Some(found) = deepest_at(child, px, py) {
+            return Some(found);
+        }
+    }
+    Some(node)
+}
+
+fn introspection_xml(target: &Target) -> String {
+    let mut xml = String::from(
+        "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\" \
+         \"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\">\n<node>\n",
+    );
+    for interface in served_interfaces(target) {
+        xml.push_str(&format!("  <interface name=\"{interface}\"/>\n"));
+    }
+    xml.push_str(
+        "  <interface name=\"org.freedesktop.DBus.Properties\"/>\n  \
+         <interface name=\"org.freedesktop.DBus.Introspectable\"/>\n  \
+         <interface name=\"org.freedesktop.DBus.Peer\"/>\n</node>\n",
+    );
+    xml
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::accessibility::{A11yState, A11yTreeBuilder};
+    use foundation::Rect;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    fn sample_tree() -> A11yNode {
+        let mut b = A11yTreeBuilder::new();
+        let item = b
+            .node(
+                Role::ListItem,
+                "file.txt",
+                Rect::new(240.0, 96.0, 600.0, 36.0),
+            )
+            .state(A11yState {
+                selected: true,
+                focused: true,
+                ..Default::default()
+            });
+        let list = b
+            .node(Role::List, "Files", Rect::new(240.0, 96.0, 600.0, 400.0))
+            .children(vec![item]);
+        b.node(
+            Role::Window,
+            "Unify Explorer — /home",
+            Rect::new(0.0, 0.0, 1180.0, 760.0),
+        )
+        .state(A11yState {
+            focused: true,
+            ..Default::default()
+        })
+        .children(vec![list])
+    }
+
+    fn config() -> AtspiConfig {
+        AtspiConfig {
+            app_name: "Unify Explorer".into(),
+            toolkit_name: "unify-ui".into(),
+            version: "0.1.0".into(),
+            a11y_address: None,
+            session_address: None,
+            force: true,
+            reconnect: false,
+            debug: false,
+        }
+    }
+
+    fn call(tree: &A11yNode, path: &str, interface: &str, member: &str, args: &[Value]) -> Reply {
+        let message =
+            Message::method_call(1, Some(":1.42"), path, Some(interface), member, args).unwrap();
+        dispatch(&config(), Some(tree), ":1.42", &atspi::null_ref(), &message).unwrap()
+    }
+
+    fn values(reply: Reply) -> Vec<Value> {
+        match reply {
+            Reply::Values(values) => values,
+            Reply::Error(name, text) => panic!("expected values, got {name}: {text}"),
+        }
+    }
+
+    #[test]
+    fn dispatch_root_and_nodes() {
+        let tree = sample_tree();
+        let window_id = tree.id;
+        let list_id = tree.children[0].id;
+        let item_id = tree.children[0].children[0].id;
+
+        // Root: application role/name, one child (the window).
+        assert_eq!(
+            values(call(
+                &tree,
+                ROOT_OBJECT_PATH,
+                IFACE_ACCESSIBLE,
+                "GetRole",
+                &[]
+            )),
+            vec![Value::UInt32(75)]
+        );
+        assert_eq!(
+            values(call(
+                &tree,
+                ROOT_OBJECT_PATH,
+                IFACE_ACCESSIBLE,
+                "GetRoleName",
+                &[]
+            )),
+            vec![Value::String("application".into())]
+        );
+        assert_eq!(
+            values(call(
+                &tree,
+                ROOT_OBJECT_PATH,
+                IFACE_ACCESSIBLE,
+                "GetChildren",
+                &[]
+            )),
+            vec![Value::array(
+                "(so)",
+                vec![atspi::object_ref(":1.42", window_id)]
+            )]
+        );
+        // Application properties.
+        let toolkit = values(call(
+            &tree,
+            ROOT_OBJECT_PATH,
+            IFACE_PROPERTIES,
+            "Get",
+            &[
+                Value::String(IFACE_APPLICATION.into()),
+                Value::String("ToolkitName".into()),
+            ],
+        ));
+        assert_eq!(
+            toolkit,
+            vec![atspi::property_reply(Value::String("unify-ui".into()))]
+        );
+
+        // Window: parent is the root object; name via property.
+        let parent = values(call(
+            &tree,
+            &atspi::object_path(window_id),
+            IFACE_PROPERTIES,
+            "Get",
+            &[
+                Value::String(IFACE_ACCESSIBLE.into()),
+                Value::String("Parent".into()),
+            ],
+        ));
+        assert_eq!(parent, vec![atspi::property_reply(root_ref(":1.42"))]);
+
+        // List item: role, children of list, extents, index, state.
+        assert_eq!(
+            values(call(
+                &tree,
+                &atspi::object_path(item_id),
+                IFACE_ACCESSIBLE,
+                "GetRole",
+                &[]
+            )),
+            vec![Value::UInt32(AtspiRole::ListItem.value())]
+        );
+        assert_eq!(
+            values(call(
+                &tree,
+                &atspi::object_path(list_id),
+                IFACE_ACCESSIBLE,
+                "GetChildAtIndex",
+                &[Value::Int32(0)]
+            )),
+            vec![atspi::object_ref(":1.42", item_id)]
+        );
+        assert_eq!(
+            values(call(
+                &tree,
+                &atspi::object_path(item_id),
+                IFACE_COMPONENT,
+                "GetExtents",
+                &[Value::UInt32(1)]
+            )),
+            vec![Value::Struct(vec![
+                Value::Int32(240),
+                Value::Int32(96),
+                Value::Int32(600),
+                Value::Int32(36),
+            ])]
+        );
+        assert_eq!(
+            values(call(
+                &tree,
+                &atspi::object_path(item_id),
+                IFACE_ACCESSIBLE,
+                "GetIndexInParent",
+                &[]
+            )),
+            vec![Value::Int32(0)]
+        );
+
+        // Interfaces advertised are only the served ones.
+        let ifaces = values(call(
+            &tree,
+            &atspi::object_path(item_id),
+            IFACE_ACCESSIBLE,
+            "GetInterfaces",
+            &[],
+        ));
+        assert_eq!(
+            ifaces,
+            vec![Value::array(
+                "s",
+                vec![
+                    Value::String(IFACE_ACCESSIBLE.into()),
+                    Value::String(IFACE_COMPONENT.into()),
+                ]
+            )]
+        );
+
+        // Cache.GetItems: root + window + list + item, wire signature ok.
+        let items = values(call(&tree, ROOT_OBJECT_PATH, IFACE_CACHE, "GetItems", &[]));
+        assert_eq!(
+            platform::dbus::signature_of(&items).unwrap(),
+            "a((so)(so)(so)iiassusau)"
+        );
+        match &items[0] {
+            Value::Array { items, .. } => assert_eq!(items.len(), 4),
+            other => panic!("GetItems reply was {other:?}"),
+        }
+
+        // Errors: unknown object, unknown method, bad index.
+        match call(
+            &tree,
+            "/org/a11y/atspi/accessible/9999",
+            IFACE_ACCESSIBLE,
+            "GetRole",
+            &[],
+        ) {
+            Reply::Error(name, _) => assert_eq!(name, ERR_UNKNOWN_OBJECT),
+            _ => panic!("expected UnknownObject"),
+        }
+        match call(&tree, ROOT_OBJECT_PATH, IFACE_ACCESSIBLE, "Frobnicate", &[]) {
+            Reply::Error(name, _) => assert_eq!(name, ERR_UNKNOWN_METHOD),
+            _ => panic!("expected UnknownMethod"),
+        }
+        match call(
+            &tree,
+            &atspi::object_path(list_id),
+            IFACE_ACCESSIBLE,
+            "GetChildAtIndex",
+            &[Value::Int32(5)],
+        ) {
+            Reply::Error(name, _) => assert_eq!(name, ERR_INVALID_ARGS),
+            _ => panic!("expected InvalidArgs"),
+        }
+    }
+
+    #[test]
+    fn focused_node_prefers_deepest() {
+        let tree = sample_tree();
+        let item_id = tree.children[0].children[0].id;
+        assert_eq!(focused_node_id(&tree), Some(item_id));
+    }
+
+    /// Fake a11y bus: accepts one connection, does auth/Hello/Embed,
+    /// then plays an AT client calling GetRole/GetName/GetChildren/
+    /// GetExtents on the server and checks the replies. Also captures
+    /// the focus signals emitted after a snapshot update.
+    #[test]
+    fn fake_a11y_bus_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("unify-atspi-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket_path = dir.join("a11y-bus");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+
+        let shared = SharedTree::new();
+        let tree = sample_tree();
+        let window_id = tree.id;
+        let item_id = tree.children[0].children[0].id;
+        shared.set(tree);
+
+        let mut cfg = config();
+        cfg.a11y_address = Some(format!("unix:path={}", socket_path.display()));
+        let handle = spawn(cfg, shared.clone());
+
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+
+        // Auth.
+        let mut line = Vec::new();
+        reader.read_until(b'\n', &mut line).unwrap();
+        assert!(String::from_utf8_lossy(&line).contains("AUTH EXTERNAL"));
+        writer
+            .write_all(b"OK 0123456789abcdef0123456789abcdef\r\n")
+            .unwrap();
+        line.clear();
+        reader.read_until(b'\n', &mut line).unwrap();
+        assert_eq!(line, b"BEGIN\r\n");
+
+        let mut buf: Vec<u8> = Vec::new();
+        let mut serial = 100u32;
+        let recv = |reader: &mut BufReader<UnixStream>, buf: &mut Vec<u8>| -> Message {
+            loop {
+                if !buf.is_empty() {
+                    if let Ok((message, consumed)) = Message::decode(buf) {
+                        buf.drain(..consumed);
+                        return message;
+                    }
+                }
+                let mut chunk = [0u8; 8192];
+                let n = reader.read(&mut chunk).unwrap();
+                assert!(n > 0, "server closed connection");
+                buf.extend_from_slice(&chunk[..n]);
+            }
+        };
+        let send = |writer: &mut UnixStream, message: &Message| {
+            writer.write_all(&message.encode().unwrap()).unwrap();
+        };
+
+        // Hello -> unique name :1.42.
+        let hello = recv(&mut reader, &mut buf);
+        assert_eq!(hello.fields.member.as_deref(), Some("Hello"));
+        send(
+            &mut writer,
+            &Message::method_return(1, hello.serial, None, &[Value::String(":1.42".into())])
+                .unwrap(),
+        );
+
+        // Embed(root ref) -> desktop ref.
+        let embed = recv(&mut reader, &mut buf);
+        assert_eq!(embed.fields.member.as_deref(), Some("Embed"));
+        assert_eq!(embed.fields.interface.as_deref(), Some(IFACE_SOCKET));
+        assert_eq!(embed.body_values().unwrap(), vec![root_ref(":1.42")]);
+        let desktop = Value::Struct(vec![
+            Value::String("org.a11y.atspi.Registry".into()),
+            Value::ObjectPath(ROOT_OBJECT_PATH.into()),
+        ]);
+        send(
+            &mut writer,
+            &Message::method_return(2, embed.serial, None, &[desktop]).unwrap(),
+        );
+
+        // Act as an AT client. Replies may be preceded by focus
+        // signals from the initial snapshot; skip signals.
+        let mut client_call = |writer: &mut UnixStream,
+                               reader: &mut BufReader<UnixStream>,
+                               buf: &mut Vec<u8>,
+                               path: &str,
+                               interface: &str,
+                               member: &str,
+                               args: &[Value]|
+         -> Vec<Value> {
+            serial += 1;
+            let message =
+                Message::method_call(serial, Some(":1.42"), path, Some(interface), member, args)
+                    .unwrap();
+            send(writer, &message);
+            loop {
+                let reply = recv(reader, buf);
+                if reply.message_type == MessageType::Signal {
+                    continue;
+                }
+                assert_eq!(reply.fields.reply_serial, Some(serial));
+                assert_eq!(
+                    reply.message_type,
+                    MessageType::MethodReturn,
+                    "expected return, got {reply:?}"
+                );
+                return reply.body_values().unwrap();
+            }
+        };
+
+        assert_eq!(
+            client_call(
+                &mut writer,
+                &mut reader,
+                &mut buf,
+                ROOT_OBJECT_PATH,
+                IFACE_ACCESSIBLE,
+                "GetRole",
+                &[]
+            ),
+            vec![Value::UInt32(75)]
+        );
+        // Name property of the window.
+        assert_eq!(
+            client_call(
+                &mut writer,
+                &mut reader,
+                &mut buf,
+                &atspi::object_path(window_id),
+                IFACE_PROPERTIES,
+                "Get",
+                &[
+                    Value::String(IFACE_ACCESSIBLE.into()),
+                    Value::String("Name".into()),
+                ]
+            ),
+            vec![atspi::property_reply(Value::String(
+                "Unify Explorer — /home".into()
+            ))]
+        );
+        // Children of the root = [window].
+        assert_eq!(
+            client_call(
+                &mut writer,
+                &mut reader,
+                &mut buf,
+                ROOT_OBJECT_PATH,
+                IFACE_ACCESSIBLE,
+                "GetChildren",
+                &[]
+            ),
+            vec![Value::array(
+                "(so)",
+                vec![atspi::object_ref(":1.42", window_id)]
+            )]
+        );
+        // Parent of the root = desktop ref from Embed.
+        assert_eq!(
+            client_call(
+                &mut writer,
+                &mut reader,
+                &mut buf,
+                ROOT_OBJECT_PATH,
+                IFACE_PROPERTIES,
+                "Get",
+                &[
+                    Value::String(IFACE_ACCESSIBLE.into()),
+                    Value::String("Parent".into()),
+                ]
+            ),
+            vec![atspi::property_reply(Value::Struct(vec![
+                Value::String("org.a11y.atspi.Registry".into()),
+                Value::ObjectPath(ROOT_OBJECT_PATH.into()),
+            ]))]
+        );
+        // Extents of the item.
+        assert_eq!(
+            client_call(
+                &mut writer,
+                &mut reader,
+                &mut buf,
+                &atspi::object_path(item_id),
+                IFACE_COMPONENT,
+                "GetExtents",
+                &[Value::UInt32(0)]
+            ),
+            vec![Value::Struct(vec![
+                Value::Int32(240),
+                Value::Int32(96),
+                Value::Int32(600),
+                Value::Int32(36),
+            ])]
+        );
+
+        // Focus change -> StateChanged + Event.Focus signals. Move
+        // focus to the list (rebuild with different focused node).
+        let mut b = A11yTreeBuilder::new();
+        let item = b.node(
+            Role::ListItem,
+            "file.txt",
+            Rect::new(240.0, 96.0, 600.0, 36.0),
+        );
+        let list = b
+            .node(Role::List, "Files", Rect::new(240.0, 96.0, 600.0, 400.0))
+            .state(A11yState {
+                focused: true,
+                ..Default::default()
+            })
+            .children(vec![item]);
+        let tree2 = b
+            .node(
+                Role::Window,
+                "Unify Explorer — /home",
+                Rect::new(0.0, 0.0, 1180.0, 760.0),
+            )
+            .children(vec![list]);
+        shared.set(tree2);
+
+        let mut saw_focus_event = false;
+        let mut saw_state_changed = false;
+        for _ in 0..6 {
+            if saw_focus_event && saw_state_changed {
+                break;
+            }
+            let message = recv(&mut reader, &mut buf);
+            if message.message_type != MessageType::Signal {
+                continue;
+            }
+            match (
+                message.fields.interface.as_deref(),
+                message.fields.member.as_deref(),
+            ) {
+                (Some("org.a11y.atspi.Event.Focus"), Some("focus")) => {
+                    saw_focus_event = true;
+                    let args = message.body_values().unwrap();
+                    assert_eq!(args.len(), 5);
+                }
+                (Some("org.a11y.atspi.Event.Object"), Some("StateChanged")) => {
+                    saw_state_changed = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_focus_event, "no Event.Focus signal");
+        assert!(saw_state_changed, "no StateChanged signal");
+
+        handle.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

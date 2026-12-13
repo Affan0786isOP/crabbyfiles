@@ -10,6 +10,8 @@ use std::time::Duration;
 
 pub mod clipboard;
 pub mod dbus;
+#[cfg(unix)]
+pub mod dbus_client;
 pub mod dnd;
 pub mod wayland;
 
