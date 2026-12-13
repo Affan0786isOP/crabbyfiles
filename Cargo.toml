@@ -1,0 +1,10 @@
+[workspace]
+resolver = "2"
+members = ["crates/foundation","crates/platform","crates/render","crates/text","crates/ui","crates/core","crates/app"]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
