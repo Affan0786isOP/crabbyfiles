@@ -16,6 +16,43 @@ Updated: 2026-12-13
 | 8 Release | In progress | packaging, signed updates, crash/session, fuzzing, perf pass; real-hardware validation + signing + license pending |
 
 ## Log
+- 2026-12-13: **Slice 1 — speed test, grouped menus, hover animation.**
+  (a) Built-in speed test (palette, background-menu Tools group,
+  `CRABBY_SPEEDTEST=run` hook): synthetic 100,000-entry folder open
+  (enumerate+metadata+sort, median of 3), name search over those
+  entries (median of 21), and 5,000 × 4 KiB small-file copy across
+  50 folders through the real parallel copy queue, verified after
+  timing. Fixtures live in a temp folder, setup is timed separately
+  and excluded, cleanup runs on cancel/error, and the dialog +
+  copyable report state the warm-cache / same-volume / no-fsync /
+  not-cross-machine methodology. Engine in `crates/core/src/speedtest.rs`,
+  dialog in `crates/app/src/speedtest.rs`.
+  (b) Context menus regrouped with headers (Clipboard / Organize /
+  Share & tools, Create / Tools / View, archive Extract/Archive),
+  per-item stroked icons, checked badges, danger styling for Trash,
+  separator/header normalization, and scrolling with wheel +
+  PageUp/PageDown + chevrons when taller than the window
+  (`crates/ui/src/menu.rs`).
+  (c) Hover animations: eased 120 ms-in / 180 ms-out fades
+  (`HoverFade`/`HoverMap` in `crates/ui/src/animation.rs`) on list/
+  grid/column/dual-pane rows, sidebar, tabs, nav/top buttons,
+  breadcrumbs, settings segments, and menu highlight cross-fade;
+  main loop ticks at ~60 fps only while animating. Reduce motion
+  setting (Settings → Behavior, persisted
+  `behavior.reduce_motion`, defaults from GNOME
+  `enable-animations` / `CRABBY_REDUCE_MOTION`, palette toggle)
+  snaps everything instantly.
+  500 workspace tests green (was 488), `cargo fmt` clean,
+  screenshot `docs/screenshot-slice1.png` (speed-test results +
+  grouped entry menu, Xvfb VM). Screenshot run used
+  `CRABBY_SPEEDTEST_ENTRIES=80000` on btrfs (folder open 449.9 ms
+  median, search 10.8 ms, copy 654.5 ms / 7,640 files/s): this VM
+  caps per-process file creations (~65k on tmpfs, ~100k on btrfs,
+  EPERM beyond), so the full 100k fixture (110k creations incl.
+  copy source+destination) cannot complete in-process here; the
+  shipped default remains 100,000 and the dialog shows the actual
+  fixture size. Windows-gnu check passes; clippy not installed.
+  Not committed/pushed per instructions.
 - 2026-12-13: **Renamed Unify Explorer → CrabbyFiles** (crabbyfiles.com
   registered by Roshan). Binary `crabbyfiles`, crab icon, config/data
   dirs + shell integration + nearby service + plugin ABI + `CRABBY_*`

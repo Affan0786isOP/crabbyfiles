@@ -22,12 +22,12 @@ pub mod wasm;
 pub mod widgets;
 
 pub use accessibility::{A11yNode, A11yState, A11yTreeBuilder, Role};
-pub use animation::{Easing, Spring, Tween};
+pub use animation::{Easing, HoverFade, HoverMap, Spring, Tween};
 pub use dialog::{Dialog, DialogButton, DialogKey, DialogOutcome, DialogStack};
 pub use focus::{FocusManager, WidgetId};
 pub use layout::{Direction, Edges, LayoutNode};
 pub use list::VirtualList;
-pub use menu::{ContextMenu, MenuEntry, MenuItem, MenuKey, MenuOutcome, TextDraw};
+pub use menu::{ContextMenu, MenuEntry, MenuIcon, MenuItem, MenuKey, MenuOutcome, TextDraw};
 pub use plugin::{
     ActionContext, Capability, CommandRegistry, PermissionSet, PluginAction, PluginCommand,
     PluginError, PluginHost, PluginManifest, PluginOutcome, PluginRuntime,

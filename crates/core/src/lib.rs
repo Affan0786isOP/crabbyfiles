@@ -57,6 +57,7 @@ pub mod search;
 pub mod sevenzip;
 pub mod sha256;
 pub mod smb;
+pub mod speedtest;
 pub mod tar;
 pub mod trash;
 pub mod update;
@@ -105,6 +106,10 @@ pub use rename::{batch_rename, plan_batch_rename, RenamePlan, RenameSpec};
 pub use search::{make_snippet, parse_query, Query, SearchIndex, Snippet, MAX_CONTENT_BYTES};
 pub use sevenzip::{extract_7z, is_7z, list_7z, read_7z_entry, SevenZipEntry};
 pub use sha256::{sha256_hex, Sha256};
+pub use speedtest::{
+    fmt_bytes as speed_fmt_bytes, fmt_count as speed_fmt_count, fmt_duration as speed_fmt_duration,
+    run_speed_test, SpeedConfig, SpeedProgress, SpeedReport,
+};
 pub use tar::{
     extract_tar, extract_tar_gz, gunzip, gzip, gzip_filename, gzip_mtime, is_gzip, list_tar,
     list_tar_gz, looks_like_tar, read_tar_entry, write_tar_file, write_tar_gz_file, TarEntry,

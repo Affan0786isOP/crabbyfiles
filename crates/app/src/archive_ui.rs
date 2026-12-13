@@ -972,7 +972,11 @@ impl App {
         on_row: bool,
     ) {
         let item = |id: &'static str, label: &str, shortcut: &str| {
-            MenuEntry::Item(MenuItem::new(id, label).shortcut(shortcut))
+            let mut it = MenuItem::new(id, label).shortcut(shortcut);
+            if let Some(icon) = crate::menu_icon_for(id) {
+                it = it.icon(icon);
+            }
+            MenuEntry::Item(it)
         };
         let stem = self
             .archive
@@ -983,23 +987,24 @@ impl App {
         let mut entries = Vec::new();
         if on_row {
             entries.push(item("arc-open", "Open", "Enter"));
-            entries.push(MenuEntry::Separator);
+            entries.push(MenuEntry::header("Extract"));
             entries.push(item("arc-extract", "Extract Selected Here", "Ctrl+E"));
-            entries.push(MenuEntry::Item(MenuItem::new(
-                "arc-extract-folder",
-                format!("Extract Selected to {stem}/"),
-            )));
-            entries.push(MenuEntry::Separator);
+            entries.push(MenuEntry::Item(
+                MenuItem::new("arc-extract-folder", format!("Extract Selected to {stem}/"))
+                    .icon(ui::MenuIcon::Extract),
+            ));
+            entries.push(MenuEntry::header("Archive"));
         }
         entries.push(item("arc-extract-all", "Extract All Here", "Ctrl+Shift+E"));
-        entries.push(MenuEntry::Item(MenuItem::new(
-            "arc-extract-all-folder",
-            format!("Extract All to {stem}/"),
-        )));
+        entries.push(MenuEntry::Item(
+            MenuItem::new("arc-extract-all-folder", format!("Extract All to {stem}/"))
+                .icon(ui::MenuIcon::Extract),
+        ));
         entries.push(MenuEntry::Separator);
         entries.push(item("arc-up", "Up One Folder", "Backspace"));
         entries.push(item("arc-close", "Close Archive", "Esc"));
         let mut menu = ContextMenu::new(entries);
+        menu.set_reduced_motion(self.settings.reduce_motion);
         menu.open_at(
             Point::new(x, y),
             Rect::new(0.0, 0.0, w, h),

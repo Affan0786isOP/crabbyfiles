@@ -22,7 +22,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 use ui::{
-    ContextMenu, MenuEntry, MenuItem, MenuKey, MenuOutcome, TabBar, TextDraw, TextField, Theme,
+    ContextMenu, HoverMap, MenuEntry, MenuIcon, MenuItem, MenuKey, MenuOutcome, TabBar, TextDraw,
+    TextField, Theme,
 };
 
 mod a11y;
@@ -42,6 +43,7 @@ mod plugins;
 mod properties;
 mod settings;
 mod shell_integration;
+mod speedtest;
 mod terminal;
 mod update_ui;
 mod views;
@@ -56,6 +58,7 @@ use ops_ui::OpsUi;
 use organize::{DragState, GitBadge, TagDlg};
 use properties::PropertiesDlg;
 use settings::{AppSettings, SettingsDlg};
+use speedtest::SpeedDlg;
 use terminal::TerminalPane;
 use views::Column;
 
@@ -656,6 +659,13 @@ struct App {
     properties: Option<PropertiesDlg>,
     last_click: Option<(PathBuf, Instant)>,
     hover: Point,
+    /// Eased hover highlights keyed by surface (rows, buttons,
+    /// sidebar). Interior mutability: draw() registers hover state
+    /// through &self; the main loop ticks it and keeps redrawing
+    /// while any fade is moving. Reduced motion snaps instantly.
+    hover_anim: RefCell<HoverMap<String>>,
+    hover_last_tick: RefCell<Instant>,
+    speed: Option<SpeedDlg>,
     preview_open: bool,
     preview_cache: RefCell<Option<PreviewData>>,
     quicklook: bool,
@@ -755,6 +765,9 @@ impl App {
             properties: None,
             last_click: None,
             hover: Point::ZERO,
+            hover_anim: RefCell::new(HoverMap::new(settings.reduce_motion)),
+            hover_last_tick: RefCell::new(Instant::now()),
+            speed: None,
             preview_open: settings.preview,
             preview_cache: RefCell::new(None),
             quicklook: false,
@@ -879,6 +892,54 @@ impl App {
     }
     pub(crate) fn cell_h(&self) -> f32 {
         self.settings.density.metrics().1
+    }
+    /// Push the reduce-motion preference into the hover animator
+    /// and any open menu (Settings toggle / palette command).
+    pub(crate) fn apply_reduce_motion(&mut self) {
+        let reduced = self.settings.reduce_motion;
+        self.hover_anim.borrow_mut().set_reduced_motion(reduced);
+        if let Some(menu) = &mut self.menu {
+            menu.set_reduced_motion(reduced);
+        }
+    }
+    /// Register `key`'s hover state for this frame; returns the
+    /// eased opacity factor for its highlight (0..=1).
+    pub(crate) fn hover_alpha(&self, key: String, hovered: bool) -> f32 {
+        self.hover_anim.borrow_mut().set(key, hovered)
+    }
+    /// Paint a fading hover highlight over `rect` if visible.
+    pub(crate) fn draw_hover(
+        &self,
+        p: &mut Painter,
+        rect: Rect,
+        radius: f32,
+        key: String,
+        hovered: bool,
+    ) {
+        let alpha = self.hover_alpha(key, hovered);
+        if alpha > 0.01 {
+            p.rounded_rect(rect, radius, self.theme.surface_hover.scale_alpha(alpha));
+        }
+    }
+    /// Advance hover/menu fades by real elapsed time. True while
+    /// anything is still animating (main loop keeps redrawing at
+    /// ~60 fps instead of idling).
+    pub(crate) fn tick_hover_animation(&mut self) -> bool {
+        let now = Instant::now();
+        let dt = {
+            let mut last = self.hover_last_tick.borrow_mut();
+            let dt = now.duration_since(*last).as_secs_f32().min(0.1);
+            *last = now;
+            dt
+        };
+        let mut animating = self.hover_anim.borrow_mut().tick(dt);
+        if let Some(menu) = &mut self.menu {
+            animating |= menu.tick(dt);
+        }
+        animating
+    }
+    pub(crate) fn hover_animating(&self) -> bool {
+        self.hover_anim.borrow().animating() || self.menu.as_ref().is_some_and(|m| m.animating())
     }
     fn sync_address(&mut self) {
         let p = self.tab_ref().current.display().to_string();
@@ -1561,6 +1622,9 @@ impl App {
         for (id, r, close) in tab_rects(self, w) {
             let active = self.tabs.active_id() == Some(id);
             p.rounded_rect(r, 8.0, if active { t.surface } else { t.background });
+            if !active {
+                self.draw_hover(&mut p, r, 8.0, format!("tab:{id}"), r.contains(self.hover));
+            }
             if active {
                 p.border(r, 8.0, 1.0, t.border);
             }
@@ -1590,6 +1654,7 @@ impl App {
         self.draw_top_buttons(&mut p, text, w);
         let nt = new_tab_rect(self, w);
         p.rounded_rect(nt, 8.0, t.background);
+        self.draw_hover(&mut p, nt, 8.0, "new-tab".into(), nt.contains(self.hover));
         icons::glyph(
             &mut p,
             Rect::new(nt.left() + 8.0, nt.top() + 7.0, 16.0, 16.0),
@@ -1619,9 +1684,13 @@ impl App {
                 2 => tab.current.parent().is_some(),
                 _ => true,
             };
-            if enabled && r.contains(self.hover) {
-                p.rounded_rect(r, 6.0, t.surface_hover);
-            }
+            self.draw_hover(
+                &mut p,
+                r,
+                6.0,
+                format!("nav:{i}"),
+                enabled && r.contains(self.hover),
+            );
             icons::glyph(
                 &mut p,
                 Rect::new(r.left() + 7.0, r.top() + 7.0, 18.0, 18.0),
@@ -1683,8 +1752,14 @@ impl App {
             if place.path == tab.current {
                 p.rounded_rect(row, 6.0, t.surface_selected);
                 p.rounded_rect(Rect::new(sx + 10.0, y + 10.0, 3.0, 16.0), 1.5, t.accent);
-            } else if row.contains(self.hover) {
-                p.rounded_rect(row, 6.0, t.surface_hover);
+            } else {
+                self.draw_hover(
+                    &mut p,
+                    row,
+                    6.0,
+                    format!("place:{}", place.path.display()),
+                    row.contains(self.hover),
+                );
             }
             let icon_x = if rtl {
                 sx + SIDEBAR_W - 40.0
@@ -1985,8 +2060,14 @@ impl App {
             let row = Rect::new(list_x + 6.0, y + 2.0, list_w - 12.0, self.row_h() - 4.0);
             if tab.selected.contains(&entry.path) {
                 p.rounded_rect(row, 6.0, t.surface_selected);
-            } else if row.contains(self.hover) {
-                p.rounded_rect(row, 6.0, t.surface_hover);
+            } else {
+                self.draw_hover(
+                    p,
+                    row,
+                    6.0,
+                    format!("row:{}", entry.path.display()),
+                    row.contains(self.hover),
+                );
             }
             let icon_x = if rtl { w - 40.0 } else { list_x + 16.0 };
             icons::entry(
@@ -2090,6 +2171,14 @@ impl App {
                 let cell = Rect::new(x, y, CELL_W - 10.0, self.cell_h() - 10.0);
                 if tab.selected.contains(&entry.path) {
                     p.rounded_rect(cell, 10.0, t.surface_selected);
+                } else {
+                    self.draw_hover(
+                        p,
+                        cell,
+                        10.0,
+                        format!("cell:{}", entry.path.display()),
+                        cell.contains(self.hover),
+                    );
                 }
                 icons::entry(
                     p,
@@ -2133,6 +2222,52 @@ fn hidden_rect(right: f32, list_x: f32) -> Rect {
     } else {
         Rect::new(right - 96.0, header_y + 6.0, 84.0, 26.0)
     }
+}
+
+/// Icon for a menu/command id, shared by the entry, background,
+/// and archive context menus.
+pub(crate) fn menu_icon_for(id: &str) -> Option<MenuIcon> {
+    Some(match id {
+        "open" | "arc-open" => MenuIcon::Open,
+        "quick-look" => MenuIcon::QuickLook,
+        "copy" => MenuIcon::Copy,
+        "cut" => MenuIcon::Cut,
+        "paste" | "paste-file" => MenuIcon::Paste,
+        "copy-path" | "copy-name" | "copy-current-path" => MenuIcon::CopyPath,
+        "rename" => MenuIcon::Rename,
+        "batch-rename" => MenuIcon::BatchRename,
+        "trash" => MenuIcon::Trash,
+        "nearby" => MenuIcon::Share,
+        "tags" => MenuIcon::Tag,
+        "pin" => MenuIcon::Pin,
+        "compare" => MenuIcon::Compare,
+        "organize" => MenuIcon::Organize,
+        "add-shelf" | "toggle-shelf" => MenuIcon::Shelf,
+        "compress-zip" | "compress-targz" | "open-archive" => MenuIcon::Archive,
+        "extract-here"
+        | "extract-folder"
+        | "arc-extract"
+        | "arc-extract-folder"
+        | "arc-extract-all"
+        | "arc-extract-all-folder" => MenuIcon::Extract,
+        "properties" => MenuIcon::Properties,
+        "refresh" => MenuIcon::Refresh,
+        "settings" => MenuIcon::Settings,
+        "new-folder" => MenuIcon::NewFolder,
+        "toggle-hidden" => MenuIcon::Eye,
+        "view-list" => MenuIcon::List,
+        "view-grid" => MenuIcon::Grid,
+        "view-columns" => MenuIcon::Columns,
+        "view-gallery" => MenuIcon::Gallery,
+        "toggle-terminal" => MenuIcon::Terminal,
+        "speed-test" => MenuIcon::Speed,
+        "duplicates" => MenuIcon::Duplicates,
+        "treemap" => MenuIcon::Treemap,
+        "migration" => MenuIcon::Migration,
+        "arc-up" => MenuIcon::Up,
+        "arc-close" => MenuIcon::Close,
+        _ => return None,
+    })
 }
 
 // ---- input ---------------------------------------------------------------
@@ -2197,102 +2332,127 @@ impl App {
     }
 
     fn open_menu(&mut self, x: f32, y: f32, w: f32, h: f32, text: &TextRenderer, on_entry: bool) {
+        // Grouped entries with icons; ContextMenu normalizes stray
+        // separators/headers and scrolls when taller than the window.
         let item = |id: &'static str, label: String, shortcut: &str| {
-            MenuEntry::Item(MenuItem::new(id, label).shortcut(shortcut))
+            let mut it = MenuItem::new(id, label).shortcut(shortcut);
+            if let Some(icon) = menu_icon_for(id) {
+                it = it.icon(icon);
+            }
+            if id == "trash" {
+                it = it.danger();
+            }
+            MenuEntry::Item(it)
         };
+        let header = MenuEntry::header;
         let entries = if on_entry {
             let mut v = vec![
                 item("open", i18n::t("menu.open"), "Enter"),
-                MenuEntry::Separator,
+                item("quick-look", i18n::t("menu.quick_look"), "Space"),
+                header("Clipboard"),
                 item("copy", i18n::t("menu.copy"), "Ctrl+C"),
                 item("cut", i18n::t("menu.cut"), "Ctrl+X"),
                 item("copy-path", i18n::t("menu.copy_path"), "Ctrl+Shift+C"),
                 item("copy-name", i18n::t("menu.copy_name"), ""),
-                MenuEntry::Separator,
-                item("quick-look", i18n::t("menu.quick_look"), "Space"),
+                header("Organize"),
                 item("rename", i18n::t("menu.rename"), "F2"),
                 item("batch-rename", i18n::t("menu.batch_rename"), ""),
-                item("nearby", i18n::t("menu.nearby"), ""),
                 item("tags", i18n::t("menu.tags"), ""),
                 item("pin", "Pin / Unpin in Sidebar".to_string(), ""),
+                item("add-shelf", i18n::t("menu.add_shelf"), "Ctrl+Shift+D"),
+                header("Share & tools"),
+                item("nearby", i18n::t("menu.nearby"), ""),
                 item("compare", "Compare / Sync Folders…".to_string(), ""),
                 item("organize", "Auto-Organize Folder…".to_string(), ""),
-                item("add-shelf", i18n::t("menu.add_shelf"), "Ctrl+Shift+D"),
-                item("trash", i18n::t("menu.trash"), "Del"),
-                MenuEntry::Separator,
-                item("properties", i18n::t("menu.properties"), "Alt+Enter"),
-                item("refresh", i18n::t("menu.refresh"), "F5"),
-                item("settings", i18n::t("menu.settings"), "Ctrl+,"),
             ];
             // Archive actions: extract for a single archive file,
-            // compress for any selection.
+            // compress for any selection (same group).
             let selected = self.selected_entries();
-            let mut archive_items = vec![MenuEntry::Separator];
             if selected.len() == 1
                 && !selected[0].is_dir
                 && archive_ui::is_archive_name(&selected[0].name)
             {
-                archive_items.push(item("open-archive", i18n::t("menu.open_archive"), ""));
-                archive_items.push(item("extract-here", i18n::t("menu.extract_here"), ""));
-                archive_items.push(MenuEntry::Item(MenuItem::new(
-                    "extract-folder",
-                    i18n::tf(
-                        "menu.extract_to",
-                        &[("name", &archive_ui::archive_stem(&selected[0].name))],
-                    ),
-                )));
+                v.push(item("open-archive", i18n::t("menu.open_archive"), ""));
+                v.push(item("extract-here", i18n::t("menu.extract_here"), ""));
+                v.push(MenuEntry::Item(
+                    MenuItem::new(
+                        "extract-folder",
+                        i18n::tf(
+                            "menu.extract_to",
+                            &[("name", &archive_ui::archive_stem(&selected[0].name))],
+                        ),
+                    )
+                    .icon(MenuIcon::Extract),
+                ));
             }
-            archive_items.push(item("compress-zip", i18n::t("menu.compress_zip"), ""));
-            archive_items.push(item("compress-targz", i18n::t("menu.compress_targz"), ""));
-            // Insert before Properties (last three entries).
-            let mut tail = vec![MenuEntry::Separator];
-            tail.extend(v.split_off(v.len() - 3));
-            v.extend(archive_items);
-            v.extend(tail);
+            v.push(item("compress-zip", i18n::t("menu.compress_zip"), ""));
+            v.push(item("compress-targz", i18n::t("menu.compress_targz"), ""));
+            v.push(MenuEntry::Separator);
+            v.push(item("trash", i18n::t("menu.trash"), "Del"));
+            v.push(MenuEntry::Separator);
+            // Refresh/Settings live in the background menu, toolbar,
+            // and top bar; omitting them here keeps the entry menu
+            // inside a 760px window without scrolling.
+            v.push(item("properties", i18n::t("menu.properties"), "Alt+Enter"));
             v
         } else {
+            let checked = |id: &'static str, label: String, on: bool| {
+                let mut it = MenuItem::new(id, label).checked(on);
+                if let Some(icon) = menu_icon_for(id) {
+                    it = it.icon(icon);
+                }
+                MenuEntry::Item(it)
+            };
             vec![
+                header("Create"),
                 item("new-folder", i18n::t("menu.new_folder"), "Ctrl+Shift+N"),
                 item("paste", i18n::t("menu.paste"), "Ctrl+V"),
                 item("paste-file", i18n::t("menu.paste_file"), "Ctrl+Alt+V"),
-                item("toggle-shelf", i18n::t("menu.shelf"), "Ctrl+Shift+D"),
-                MenuEntry::Separator,
+                header("Tools"),
+                item("speed-test", "Speed Test…".to_string(), ""),
                 item("duplicates", i18n::t("menu.duplicates"), ""),
                 item("treemap", i18n::t("menu.treemap"), ""),
                 item("compare", "Compare / Sync Folders…".to_string(), ""),
                 item("organize", "Auto-Organize This Folder…".to_string(), ""),
                 item("pin", "Pin / Unpin This Folder".to_string(), ""),
-                item("migration", "Migration Assistant…".to_string(), ""),
+                item("toggle-shelf", i18n::t("menu.shelf"), "Ctrl+Shift+D"),
                 item("nearby", i18n::t("menu.nearby"), ""),
-                MenuEntry::Separator,
-                item("refresh", i18n::t("menu.refresh"), "F5"),
-                MenuEntry::Item(
-                    MenuItem::new("toggle-hidden", i18n::t("menu.show_hidden"))
-                        .checked(self.show_hidden),
+                item("migration", "Migration Assistant…".to_string(), ""),
+                header("View"),
+                checked(
+                    "toggle-hidden",
+                    i18n::t("menu.show_hidden"),
+                    self.show_hidden,
                 ),
-                MenuEntry::Item(
-                    MenuItem::new("view-list", i18n::t("menu.list_view"))
-                        .checked(self.view == ViewMode::List),
+                checked(
+                    "view-list",
+                    i18n::t("menu.list_view"),
+                    self.view == ViewMode::List,
                 ),
-                MenuEntry::Item(
-                    MenuItem::new("view-grid", i18n::t("menu.grid_view"))
-                        .checked(self.view == ViewMode::Grid),
+                checked(
+                    "view-grid",
+                    i18n::t("menu.grid_view"),
+                    self.view == ViewMode::Grid,
                 ),
-                MenuEntry::Item(
-                    MenuItem::new("view-columns", i18n::t("menu.column_view"))
-                        .checked(self.view == ViewMode::Columns),
+                checked(
+                    "view-columns",
+                    i18n::t("menu.column_view"),
+                    self.view == ViewMode::Columns,
                 ),
-                MenuEntry::Item(
-                    MenuItem::new("view-gallery", i18n::t("menu.gallery_view"))
-                        .checked(self.view == ViewMode::Gallery),
+                checked(
+                    "view-gallery",
+                    i18n::t("menu.gallery_view"),
+                    self.view == ViewMode::Gallery,
                 ),
                 item("toggle-terminal", i18n::t("menu.terminal"), "Ctrl+`"),
                 MenuEntry::Separator,
+                item("refresh", i18n::t("menu.refresh"), "F5"),
                 item("copy-current-path", i18n::t("menu.copy_current_path"), ""),
                 item("settings", i18n::t("menu.settings"), "Ctrl+,"),
             ]
         };
         let mut menu = ContextMenu::new(entries);
+        menu.set_reduced_motion(self.settings.reduce_motion);
         menu.open_at(
             Point::new(x, y),
             Rect::new(0.0, 0.0, w, h),
@@ -2392,7 +2552,7 @@ impl App {
                 self.archive_key(Key::Backspace, Modifiers::NONE);
             }
             "arc-close" => self.archive_close(),
-            "quick-look" | "batch-rename" | "nearby" | "duplicates" | "treemap" => {
+            "quick-look" | "batch-rename" | "nearby" | "duplicates" | "treemap" | "speed-test" => {
                 self.run_command(id, window)
             }
             _ => {}
@@ -2803,6 +2963,8 @@ impl App {
                 Key::Down => Some(MenuKey::Down),
                 Key::Home => Some(MenuKey::Home),
                 Key::End => Some(MenuKey::End),
+                Key::PageUp => Some(MenuKey::PageUp),
+                Key::PageDown => Some(MenuKey::PageDown),
                 Key::Enter => Some(MenuKey::Enter),
                 Key::Space => Some(MenuKey::Space),
                 Key::Escape => Some(MenuKey::Escape),
@@ -3380,6 +3542,11 @@ fn main() {
             app.open_collection(&c.name, &c.query);
         }
     }
+    if let Ok(v) = std::env::var("CRABBY_SPEEDTEST") {
+        // Debug hook: CRABBY_SPEEDTEST=1 opens the speed test dialog,
+        // =run also starts it (screenshots).
+        app.open_speed_test(v == "run");
+    }
     let text = TextRenderer {
         font: load_font(),
         mono: load_mono_font(),
@@ -3390,6 +3557,24 @@ fn main() {
         fallback: RefCell::new(None),
         glyph_cache: RefCell::new(HashMap::new()),
     };
+    if let Ok(v) = std::env::var("CRABBY_MENU") {
+        // Debug hook: CRABBY_MENU=entry|background opens that
+        // context menu (screenshots).
+        let (w, h) = window.size();
+        if v == "entry" {
+            app.wait_for_load(Duration::from_secs(5));
+            if let Some(first) = app.visible_entry(0).cloned() {
+                app.tab().selected = HashSet::from([first.path]);
+            }
+            app.open_menu(420.0, 180.0, w as f32, h as f32, &text, true);
+        } else {
+            app.open_menu(420.0, 120.0, w as f32, h as f32, &text, false);
+        }
+        // Settle the highlight fade for a stable screenshot.
+        if let Some(menu) = &mut app.menu {
+            menu.tick(1.0);
+        }
+    }
     let (mut width, mut height) = window.size();
     // AT-SPI bridge (Linux/Unix): serve the accessibility tree on the
     // a11y bus from a background thread. Graceful when no bus/registry
@@ -3427,7 +3612,13 @@ fn main() {
     'outer: loop {
         // Coalesce queued events (key repeat / wheel floods) so one
         // redraw serves the whole burst instead of one per event.
-        let mut event = window.next_event(Duration::from_millis(50));
+        // ~60 fps while hover/menu fades run; idle otherwise.
+        let wait = if app.hover_animating() {
+            Duration::from_millis(16)
+        } else {
+            Duration::from_millis(50)
+        };
+        let mut event = window.next_event(wait);
         let mut drained = 0usize;
         loop {
             match event {
@@ -3479,7 +3670,9 @@ fn main() {
                     dirty = true;
                 }
                 Some(Event::PointerLeave) => {
+                    app.hover = Point::new(-100.0, -100.0);
                     app.drag_pointer_leave();
+                    dirty = true;
                 }
                 Some(Event::DragFinished { accepted }) => {
                     app.tab().status = if accepted {
@@ -3587,6 +3780,12 @@ fn main() {
             dirty = true;
         }
         if app.poll_loader() {
+            dirty = true;
+        }
+        if app.poll_speed_test() {
+            dirty = true;
+        }
+        if app.tick_hover_animation() {
             dirty = true;
         }
         if dirty && last_session_save.elapsed() >= Duration::from_secs(1) {

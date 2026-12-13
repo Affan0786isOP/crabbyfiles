@@ -129,6 +129,8 @@ pub(crate) const COMMANDS: &[(&str, &str, &str)] = &[
     ("compare", "Compare / Sync Folders…", ""),
     ("organize", "Auto-Organize Folder…", ""),
     ("pin", "Pin / Unpin Folder in Sidebar", ""),
+    ("speed-test", "Speed Test…", ""),
+    ("toggle-reduce-motion", "Toggle Reduce Motion", ""),
 ];
 
 fn fuzzy_score(query: &str, label: &str) -> Option<i32> {
@@ -720,8 +722,14 @@ impl App {
         let n = segs.len();
         for (i, (r, _, lab)) in segs.iter().enumerate() {
             let last = i + 1 == n;
-            if r.contains(self.hover) && !last {
-                p.rounded_rect(*r, 6.0, t.surface_hover);
+            if !last {
+                self.draw_hover(
+                    p,
+                    *r,
+                    6.0,
+                    format!("crumb:{}", r.left() as i32),
+                    r.contains(self.hover),
+                );
             }
             text.draw(
                 p.framebuffer(),
@@ -796,6 +804,9 @@ impl App {
                 _ => (i18n::t("view.gallery"), self.view == ViewMode::Gallery),
             };
             p.rounded_rect(r, 6.0, if on { t.surface_selected } else { t.background });
+            if !on {
+                self.draw_hover(p, r, 6.0, format!("top:{id}"), r.contains(self.hover));
+            }
             let glyph = match id {
                 "theme" => Some(if t.is_dark() {
                     crate::icons::Glyph::Sun
@@ -912,6 +923,20 @@ impl App {
                     } else {
                         t.surface_hover
                     },
+                );
+            } else {
+                let row = Rect::new(
+                    rect.left() + 6.0,
+                    y + 2.0,
+                    rect.width() - 12.0,
+                    self.row_h() - 4.0,
+                );
+                self.draw_hover(
+                    p,
+                    row,
+                    6.0,
+                    format!("pane-row:{}", entry.path.display()),
+                    row.contains(self.hover),
                 );
             }
             crate::icons::entry(
@@ -1038,6 +1063,14 @@ impl App {
         true
     }
     pub(crate) fn on_wheel(&mut self, delta_y: f32, w: f32, h: f32) {
+        // A tall context menu scrolls under the wheel instead of
+        // the listing behind it.
+        if let Some(menu) = &mut self.menu {
+            if menu.bounds().contains(self.hover) {
+                menu.mouse_wheel(delta_y);
+                return;
+            }
+        }
         if self.settings_dlg.is_some() || self.confirm_delete.is_some() {
             return;
         }
@@ -1249,6 +1282,17 @@ impl App {
             "compare" => self.open_compare(),
             "organize" => self.open_organize(),
             "pin" => self.toggle_pin_selected(),
+            "speed-test" => self.open_speed_test(false),
+            "toggle-reduce-motion" => {
+                self.settings.reduce_motion = !self.settings.reduce_motion;
+                self.apply_reduce_motion();
+                self.save_settings();
+                self.tab().status = if self.settings.reduce_motion {
+                    "Reduce motion on — hover states are instant".into()
+                } else {
+                    "Reduce motion off — hover states fade".into()
+                };
+            }
             "network-connect" => self.open_network_dialog(None),
             "network-disconnect" => self.network_disconnect(),
             "select-all" => {
@@ -3098,6 +3142,7 @@ impl App {
         self.draw_organize(p, text, w, h);
         self.draw_update_dialog(p, text, w, h);
         self.draw_crash_prompt(p, text, w, h);
+        self.draw_speed_test(p, text, w, h);
     }
 
     // ---- overlay input ---------------------------------------------------
@@ -3126,6 +3171,10 @@ impl App {
             return Some(false);
         }
         if self.update_dialog_key(key) {
+            return Some(false);
+        }
+        if self.speed.is_some() {
+            self.speed_test_key(key, mods, window);
             return Some(false);
         }
         if self.ops_key(key) {
@@ -3354,6 +3403,9 @@ impl App {
         {
             return true;
         }
+        if self.speed.is_some() {
+            return true;
+        }
         if self.ops.visible() {
             return true;
         }
@@ -3430,6 +3482,9 @@ impl App {
         }
         if self.update_dialog_click(x, y, w, h) {
             return true;
+        }
+        if self.speed.is_some() {
+            return self.speed_test_click(x, y, w, h, window);
         }
         if self.ops_click(x, y, w, h) {
             return true;

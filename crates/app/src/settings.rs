@@ -336,6 +336,36 @@ fn detect_system_dark() -> bool {
     false
 }
 
+/// Whether the OS asks for reduced motion: `CRABBY_REDUCE_MOTION`
+/// wins, then GNOME's `enable-animations` (off = reduced). The
+/// user's own Settings toggle overrides this either way once set.
+pub(crate) fn system_reduce_motion() -> bool {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(detect_reduce_motion)
+}
+
+fn detect_reduce_motion() -> bool {
+    if let Ok(v) = std::env::var("CRABBY_REDUCE_MOTION") {
+        return matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        );
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(out) = std::process::Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.interface", "enable-animations"])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if text.trim() == "false" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(windows)]
 fn windows_apps_dark() -> Option<bool> {
     // HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize
@@ -388,6 +418,9 @@ pub(crate) struct AppSettings {
     pub confirm_delete: bool,
     pub verify_copies: bool,
     pub single_click: bool,
+    /// Instant hover/highlight states instead of fades
+    /// (Settings → Behavior). Defaults from the OS preference.
+    pub reduce_motion: bool,
     pub device_name: String,
     pub visibility: Visibility,
     pub receive_folder: String,
@@ -424,6 +457,7 @@ impl Default for AppSettings {
             confirm_delete: false,
             verify_copies: false,
             single_click: false,
+            reduce_motion: system_reduce_motion(),
             device_name: String::new(),
             visibility: Visibility::Everyone,
             receive_folder: String::new(),
@@ -507,6 +541,9 @@ impl AppSettings {
                 .get_string("behavior.open_click")
                 .map(|s| s == "single")
                 .unwrap_or(d.single_click),
+            reduce_motion: cfg
+                .get_bool("behavior.reduce_motion")
+                .unwrap_or(d.reduce_motion),
             device_name: cfg
                 .get_string("nearby.device_name")
                 .unwrap_or_default()
@@ -565,6 +602,10 @@ impl AppSettings {
         cfg.set(
             "behavior.verify_copies",
             ConfigValue::Bool(self.verify_copies),
+        );
+        cfg.set(
+            "behavior.reduce_motion",
+            ConfigValue::Bool(self.reduce_motion),
         );
         cfg.set(
             "behavior.open_click",
@@ -785,6 +826,7 @@ enum Act {
     ToggleHidden,
     ToggleConfirm,
     ToggleVerify,
+    ToggleReduceMotion,
     ClickMode(bool),
     Visibility(Visibility),
     TrustAuto(usize),
@@ -973,6 +1015,7 @@ fn layout(section: usize, w: f32, h: f32, trusted_count: usize) -> (Rect, Vec<(A
             acts.push((Act::ToggleConfirm, toggle_rect(section, 1, &r)));
             seg(&mut acts, 2, &[Act::ClickMode(false), Act::ClickMode(true)]);
             acts.push((Act::ToggleVerify, toggle_rect(section, 3, &r)));
+            acts.push((Act::ToggleReduceMotion, toggle_rect(section, 4, &r)));
         }
         2 => {
             acts.push((
@@ -1156,6 +1199,10 @@ impl App {
             }
             Act::ToggleVerify => {
                 self.settings.verify_copies = !self.settings.verify_copies;
+            }
+            Act::ToggleReduceMotion => {
+                self.settings.reduce_motion = !self.settings.reduce_motion;
+                self.apply_reduce_motion();
             }
             Act::ClickMode(single) => self.settings.single_click = single,
             Act::Visibility(v) => {
@@ -1375,15 +1422,22 @@ impl App {
         selected: bool,
     ) {
         let t = &self.theme;
-        let hovered = rect.contains(self.hover);
-        let fill = if selected {
-            t.accent
-        } else if hovered {
-            t.surface_hover
-        } else {
-            t.background
-        };
+        let fill = if selected { t.accent } else { t.background };
         p.rounded_rect(rect, 6.0, fill);
+        if !selected {
+            self.draw_hover(
+                p,
+                rect,
+                6.0,
+                format!(
+                    "segment:{}:{}:{}",
+                    rect.left() as i32,
+                    rect.top() as i32,
+                    rect.width() as i32
+                ),
+                rect.contains(self.hover),
+            );
+        }
         p.border(rect, 6.0, 1.0, if selected { t.accent } else { t.border });
         let size = (t.font_size - 1.0).min(13.5);
         let label = text.fit(label, size, rect.width() - 16.0);
@@ -1534,8 +1588,14 @@ impl App {
                         1.5,
                         t.accent,
                     );
-                } else if rect.contains(self.hover) {
-                    p.rounded_rect(*rect, 6.0, t.surface_hover);
+                } else {
+                    self.draw_hover(
+                        p,
+                        *rect,
+                        6.0,
+                        format!("settings-section:{i}"),
+                        rect.contains(self.hover),
+                    );
                 }
                 text.draw(
                     p.framebuffer(),
@@ -1547,9 +1607,13 @@ impl App {
                 );
             }
             if *act == Act::Close {
-                if rect.contains(self.hover) {
-                    p.rounded_rect(*rect, 6.0, t.surface_hover);
-                }
+                self.draw_hover(
+                    p,
+                    *rect,
+                    6.0,
+                    "settings-close".into(),
+                    rect.contains(self.hover),
+                );
                 let tw = text.width("×", 16.0);
                 text.draw(
                     p.framebuffer(),
@@ -1594,7 +1658,7 @@ impl App {
         );
         let s = &self.settings;
         // Setting cards behind the rows of this section.
-        let row_count = [7usize, 4, 3, 3, 4, 3][dlg.section.min(5)];
+        let row_count = [7usize, 5, 3, 3, 4, 3][dlg.section.min(5)];
         for i in 0..row_count {
             self.draw_card(p, card_rect(dlg.section, i, &r));
         }
@@ -1780,7 +1844,8 @@ impl App {
                     &i18n::t("settings.verify_copies"),
                     &i18n::t("settings.verify_copies_sub"),
                 );
-                let info = Rect::new(cx, row_top(1, 4, &r), cw, 88.0);
+                self.draw_row_label(p, text, card(4), "Reduce motion", "Instant hover, no fades");
+                let info = Rect::new(cx, row_top(1, 5, &r), cw, 88.0);
                 self.draw_card(p, info);
                 self.draw_card_lines(
                     p,
@@ -1808,6 +1873,7 @@ impl App {
                         Act::ToggleHidden => self.draw_toggle(p, *rect, self.show_hidden),
                         Act::ToggleConfirm => self.draw_toggle(p, *rect, s.confirm_delete),
                         Act::ToggleVerify => self.draw_toggle(p, *rect, s.verify_copies),
+                        Act::ToggleReduceMotion => self.draw_toggle(p, *rect, s.reduce_motion),
                         Act::ClickMode(single) => self.draw_segment(
                             p,
                             text,
@@ -2318,6 +2384,7 @@ mod tests {
             show_hidden: true,
             confirm_delete: true,
             single_click: true,
+            reduce_motion: true,
             device_name: "Roshan-PC".into(),
             visibility: Visibility::Hidden,
             receive_folder: "~/Downloads/Incoming".into(),
@@ -2335,6 +2402,8 @@ mod tests {
         assert_eq!(back.density, Density::Compact);
         assert_eq!(back.font_size, 16);
         assert!(back.show_hidden && back.confirm_delete && back.single_click);
+        assert!(back.reduce_motion);
+        assert!(text.contains("reduce_motion"));
         assert_eq!(back.device_name, "Roshan-PC");
         assert_eq!(back.visibility, Visibility::Hidden);
         assert_eq!(back.receive_folder, "~/Downloads/Incoming");

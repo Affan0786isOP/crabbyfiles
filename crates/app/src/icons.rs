@@ -365,6 +365,7 @@ pub enum Glyph {
     Terminal,
     Split,
     Preview,
+    Gauge,
 }
 
 pub fn glyph(p: &mut Painter, r: Rect, g: Glyph, color: Color) {
@@ -639,6 +640,25 @@ pub fn glyph(p: &mut Painter, r: Rect, g: Glyph, color: Color) {
             let body = Rect::new(c.x - s * 0.36, c.y - s * 0.28, s * 0.72, s * 0.56);
             p.border(body, 3.0, w, color);
             p.line(pt(c.x, body.top()), pt(c.x, body.bottom()), w, color);
+        }
+        Glyph::Gauge => {
+            let rad = s * 0.36;
+            let mut prev: Option<Point> = None;
+            for i in 0..=16 {
+                let a = std::f32::consts::PI * (0.85 + i as f32 / 16.0 * 1.3);
+                let cur = pt(c.x + rad * a.cos(), c.y + s * 0.12 + rad * a.sin());
+                if let Some(pr) = prev {
+                    p.line(pr, cur, w, color);
+                }
+                prev = Some(cur);
+            }
+            p.line(
+                pt(c.x, c.y + s * 0.12),
+                pt(c.x + s * 0.24, c.y - s * 0.18),
+                w,
+                color,
+            );
+            p.circle(pt(c.x, c.y + s * 0.12), s * 0.07, color);
         }
         Glyph::Preview => {
             let body = Rect::new(c.x - s * 0.36, c.y - s * 0.28, s * 0.72, s * 0.56);

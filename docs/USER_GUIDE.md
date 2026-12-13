@@ -239,7 +239,15 @@ Press **Ctrl+,** (or the ⚙ button, the command palette, or right-click →
   Deeper dialogs (nearby, network, properties, …) are still English for
   now. `CRABBY_LANG=es` in the environment overrides for one run.
 - **Behavior** — show hidden files, confirm before moving to trash,
-  open items with a single or double click.
+  verify copies, open items with a single or double click, and
+  **Reduce motion** (hover/highlight states change instantly instead
+  of fading; defaults from your OS animation preference).
+- **Speed test** — command palette → *Speed Test…* (or right-click
+  empty space → Tools → *Speed Test…*) measures folder open with
+  100,000 synthetic entries, name search, and small-file copy on
+  your machine. Fixtures are created in a temp folder and deleted;
+  the dialog explains the warm-cache methodology and can copy the
+  results (with methodology) to the clipboard.
 - **Nearby** — device name shown to nearby devices, visibility
   (Everyone / Trusted only / Hidden — only Everyone announces on the
   network; manual address + PIN / pairing QR always works), the folder

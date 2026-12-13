@@ -189,3 +189,32 @@ vsync/no tearing, and real hardware where upload + quad draw is
 near-free while CPU compositing still dominates. Windows surface
 code type-checks and links into the mingw `.exe`; not yet run on
 Windows or a real GPU.
+
+## Built-in speed test (2026-12-13)
+
+Settings-free entry points: command palette "Speed Test…",
+background context menu → Tools → Speed Test…, or the
+`CRABBY_SPEEDTEST=run` debug hook. The engine
+(`crates/core/src/speedtest.rs`) builds synthetic fixtures in a
+temp folder — 100,000 empty `file-NNNNNN.txt` entries plus
+5,000 × 4 KiB pattern-filled files in 50 folders — then measures:
+
+- **Folder open**: `list_directory` + metadata + natural sort +
+  visible count, median of 3 runs (best also shown). Excludes
+  painting, thumbnails, and icons.
+- **Search**: case-insensitive substring filter over the 100k
+  names (the search-as-you-type path), median of 21 runs.
+- **Small-file copy**: the app's parallel copy queue with its
+  normal worker count, same volume, no fsync; destination file
+  count + bytes verified after the clock stops.
+
+Fixture creation is setup: timed separately, never counted, and
+the temp folder is deleted afterwards (also on cancel/error).
+Because setup just wrote the fixtures, the OS page cache is warm —
+results are warm-cache numbers for that machine/filesystem/moment,
+not cold-disk figures and not comparable to another app measured
+elsewhere. The dialog and the copyable text report both carry
+that methodology, plus the fixture path, so a shared result
+cannot silently become a stronger claim. `TMPDIR` controls where
+fixtures live (a tmpfs temp dir will flatter every number; the
+report path makes that visible).

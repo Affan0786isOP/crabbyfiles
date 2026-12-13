@@ -27,6 +27,19 @@ version (currently 0.1.0, pre-release).
   and baseline numbers in `docs/PERFORMANCE.md`.
 
 ### Added
+- **Built-in speed test** — folder-open (100k synthetic entries),
+  name search, and small-file copy (5,000 × 4 KiB through the
+  parallel copy queue) measured on-device with the methodology
+  shown in the dialog and in the copyable report (warm cache,
+  setup excluded, fixtures deleted). Command palette or
+  background-menu Tools group.
+- **Grouped context menus** — section headers, per-item icons,
+  checked badges, danger styling, and scrolling (wheel /
+  PageUp / PageDown) for menus taller than the window.
+- **Hover animations** — eased hover fades across rows, sidebar,
+  tabs, toolbar, breadcrumbs, settings, and menu highlight, with
+  a persisted Reduce motion setting (Settings → Behavior;
+  defaults from the OS preference) that snaps instantly.
 - **GPU presentation** — persistent Vulkan surface/swapchain
   presenter (X11 + Win32 surfaces, Wayland surface API), batched
   SDF/glyph/image quad draws, framebuffer upload path used by the

@@ -232,19 +232,28 @@ impl App {
                 let y = body.top() + ri as f32 * COL_ROW_H - col.scroll;
                 let on_path = next_dir == Some(&entry.path);
                 let selected = is_current && self.tab_ref().selected.contains(&entry.path);
+                let row = Rect::new(
+                    rect.left() + 4.0,
+                    y + 2.0,
+                    rect.width() - 8.0,
+                    COL_ROW_H - 4.0,
+                );
                 if selected || on_path {
                     p.fill_rect(
-                        Rect::new(
-                            rect.left() + 4.0,
-                            y + 2.0,
-                            rect.width() - 8.0,
-                            COL_ROW_H - 4.0,
-                        ),
+                        row,
                         if selected {
                             t.surface_selected
                         } else {
                             t.surface_hover
                         },
+                    );
+                } else {
+                    self.draw_hover(
+                        p,
+                        row,
+                        6.0,
+                        format!("col-row:{}", entry.path.display()),
+                        row.contains(self.hover),
                     );
                 }
                 crate::icons::entry(
