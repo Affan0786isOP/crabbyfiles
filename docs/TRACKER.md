@@ -6,14 +6,14 @@ Updated: 2026-12-13
 |---|---|---|
 | Spec & blueprint | Done | BLUEPRINT.md, FEATURES.md |
 | GitHub repo | Done | github.com/roshan1595/unify-explorer (private), access verified |
-| 1 Foundation + Platform | Done (Linux) | X11 window/events/present via libX11 FFI; Windows stub structured |
-| 2 Render + Text | Done (core) | CPU painter AA; TTF parse/raster/measure/segment |
-| 3 UI Engine | In progress | layout/widgets/theme/focus/virtual list + app shell window |
-| 4 Explorer Core | In progress | ops/undo/batch rename/duplicates/search index/loader |
-| 5 Native Integration | Pending | |
-| 6 Search/Preview/Archives/Network/Nearby | Pending | |
-| 7 GPU/A11y/i18n/Plugins | Pending | |
-| 8 Release | Pending | |
+| 1 Foundation + Platform | Done (Linux); Windows/Wayland unverified | X11 + Win32 + native Wayland; crypto/TLS/i18n in foundation |
+| 2 Render + Text | Done (core) | CPU painter + damage present; PNG/JPEG/GIF/WebP/PDF; shaping/bidi/fallback/variable fonts |
+| 3 UI Engine | Done (VM) | widgets/theme/focus/menus/tabs/dialogs/a11y tree; 4 views, settings, wizard |
+| 4 Explorer Core | Done (VM) | ops queue/undo/batch rename/duplicates/sync/tags/shelf/terminal/properties |
+| 5 Native Integration | Partial | XDND drag-out, INCR/primary clipboard, shell menus/default handler; IME + HiDPI pending; Windows runtime untested |
+| 6 Search/Preview/Archives/Network/Nearby | Mostly done | index+content search, archives as folders, SMB/WebDAV/FTP/HTTPS, encrypted nearby + QR/trust; OCR/SFTP/NFS pending |
+| 7 GPU/A11y/i18n/Plugins | Partial | Vulkan offscreen pipeline, AT-SPI runtime, 7-lang i18n+RTL, WASM plugins; no GPU presentation/UIA/Orca verification yet |
+| 8 Release | In progress | packaging, signed updates, crash/session, fuzzing, perf pass; real-hardware validation + signing + license pending |
 
 ## Log
 - 2026-12-13: Project founded. Spec, feature catalogue, plan, tracker written.
@@ -71,3 +71,5 @@ Updated: 2026-12-13
 - 2026-12-13 (offline): lossy+animated WebP; performance pass (100k startup 554->351ms, RSS 43->36.5MiB). Local only.
 
 - 2026-12-13 (offline): RAR5 stored reader; Android companion skeleton. Local only.
+
+- 2026-12-13 (offline): QA audit — 478 tests green, Windows all-targets check clean after fixing 1 warning (watch.rs test import); clippy not installed in VM (not downloaded, offline). PLAN/README/ARCHITECTURE/TRACKER status refreshed; docs/OVERNIGHT_SUMMARY.md written. Local only, no commit/push.

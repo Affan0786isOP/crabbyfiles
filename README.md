@@ -11,31 +11,44 @@ and OS APIs. Single self-contained executable.
 ## Status
 
 Pre-release **0.1.0**, developed spec-first in tracked phases
-(`docs/TRACKER.md`). ~27.6k lines of Rust, **207 tests green**, zero external
-crates. The Linux (X11) build is working and screenshot-verified; the
-Windows Win32 backend compiles and is awaiting runtime verification on real
-hardware; Wayland integration and GPU backends are in progress. Honest
-status table: `docs/ARCHITECTURE.md`.
+(`docs/TRACKER.md`, `docs/PLAN.md`). ~100k lines of Rust across 7 crates,
+**478 tests green**, zero external crates. The Linux (X11) build is working
+and screenshot-verified; the Windows Win32 backend and the native Wayland
+client compile/mock-verify but await runtime verification on real hardware
+and a real compositor; the Vulkan pipeline renders offscreen matching the
+CPU painter, which remains the shipped path. Honest status table:
+`docs/ARCHITECTURE.md`. Overnight summary: `docs/OVERNIGHT_SUMMARY.md`.
 
-Budgets: ≤30 MiB idle (measured ~11 MiB RSS for the first shell), ≤300 ms
-cold start, 100k-file folders without freeze, one small binary
-(413 KiB → ~888 KiB as features landed).
+Budgets: ≤30 MiB idle (measured ~14 MiB RSS small folder, Xvfb VM),
+≤300 ms cold start (window ~6 ms; settle ~27 ms small folder), 100k-file
+folders without freeze (~351 ms startup, 36.5 MiB RSS after the
+performance pass — see `docs/PERFORMANCE.md`), one binary (~3.7 MiB).
 
 ## Features
 
-- Own platform layer (Win32, X11/Wayland) — no windowing crates
-- Own CPU renderer with optional GPU backends — no GPU driver required
-- Own text engine (font parsing, shaping, bidi, rasterization)
-- Full widget set, light/dark theming, animation, accessibility tree
-- Tabs (pin/reopen/session restore), dual pane, breadcrumbs, command palette
-- Queued verified file operations with progress, conflicts, and undo
-- Instant search with operators (`ext:`, `size:`, `dm:`, exclusions, OR)
-- Batch rename with live preview, duplicate finder, folder compare/sync,
-  disk-usage treemap, tags/ratings/collections, saved searches
+- Own platform layer (Win32, X11, native Wayland) — no windowing crates;
+  clipboard (incl. INCR/primary), drag-out to other apps, shell integration
+- Own CPU renderer (damage-tracked present) + Vulkan SDF/glyph pipeline —
+  no GPU driver required; own PNG/JPEG/GIF/WebP/PDF decoders
+- Own text engine (font parsing, fallback, variable fonts, shaping, bidi,
+  Arabic/Indic, rasterization)
+- Full widget set, light/dark/system theming, accents, density, animation,
+  AT-SPI accessibility runtime, 7 languages + RTL mirroring
+- Tabs (pin/session restore), dual pane, list/grid/column/gallery views,
+  breadcrumbs, command palette, settings, portable mode, migration wizard
+- Queued verified file operations with progress, pause, conflicts, undo;
+  embedded terminal, drag shelf, Git badges, paste-clipboard-as-file
+- Persistent search index + content search with operators
+  (`ext:`, `size:`, `dm:`, `content:"phrase"`, exclusions, OR), saved searches
+- Batch rename, duplicate finder, folder compare/sync, auto-organize,
+  disk-usage treemap, tags/labels/ratings/collections, properties/permissions/hashes
 - Preview pane + Spacebar Quick Look (images, text, EXIF/ID3/FLAC, PDF, hex)
-- ZIP archives (own inflate/deflate), FTP/WebDAV/HTTP locations
-- **Nearby sharing**: discover nearby devices, PIN-verified accept,
-  encrypted full-speed local transfer between Windows and Linux installs
+- Archives as folders: ZIP/TAR/gzip/xz/bzip2/zstd/7z/RAR5-stored,
+  compress/extract; SMB/WebDAV/FTP/HTTP(S) locations (own TLS 1.3)
+- **Nearby sharing**: mDNS discovery, PIN/QR pairing, trusted devices,
+  Noise-encrypted full-speed local transfer, progress/pause/resume
+- Sandboxed WASM plugins (own interpreter), signed auto-update mechanism,
+  crash handler + session restore; no telemetry
 
 Full catalogue: `docs/spec/FEATURES.md`. User guide: `docs/USER_GUIDE.md`.
 
