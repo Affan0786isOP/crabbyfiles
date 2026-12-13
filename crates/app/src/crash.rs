@@ -14,6 +14,9 @@
 //!   the marker is still there at startup, the previous run ended
 //!   uncleanly (crash, kill, power loss) and the user is offered
 //!   their previous session back instead of silently losing it.
+//!   After a clean exit the snapshot is restored silently on the
+//!   next launch (reopen where you left off), unless the shell
+//!   asked for specific folders or a debug hook is driving.
 
 use crate::settings;
 use crate::*;
@@ -47,6 +50,16 @@ pub(crate) fn mark_running(session_path: &Path) {
 
 pub(crate) fn mark_clean_exit(session_path: &Path) {
     let _ = std::fs::remove_file(running_marker(session_path));
+}
+
+/// Whether a normal (clean-exit) startup silently restores the
+/// saved session. Explicit launch folders/`--select`/
+/// `--new-window` win over the snapshot, and `CRABBY_*`
+/// debug/screenshot hooks (or `EXPLORER_START_DIR`) get the
+/// deterministic fresh start they expect. Unclean exits are
+/// handled separately by the crash prompt and ignore this.
+pub(crate) fn restore_on_startup(has_launch_paths: bool, env_hook: bool) -> bool {
+    !has_launch_paths && !env_hook
 }
 
 fn unix_now() -> u64 {
@@ -227,6 +240,13 @@ impl App {
             }
             let active = session.active_tab.min(ids.len() - 1);
             self.tabs.activate(ids[active]);
+        } else if let Some(pane) = session.panes.first() {
+            // No tabs recorded: still reopen the saved folder in
+            // the initial tab instead of stranding on Home.
+            self.active_pane = 0;
+            if let Some(id) = self.tabs.active_id() {
+                self.states.insert(id, TabState::new(usable(&pane.path)));
+            }
         }
         if let Some(pane) = session.panes.first() {
             self.sort_key = pane.sort;
@@ -395,5 +415,16 @@ mod tests {
             "crash-200.log"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normal_startup_restores_unless_launch_or_hook() {
+        // Plain relaunch: reopen the last session.
+        assert!(restore_on_startup(false, false));
+        // Shell asked for folders / a new window: those win.
+        assert!(!restore_on_startup(true, false));
+        // Debug/screenshot hook: deterministic fresh start.
+        assert!(!restore_on_startup(false, true));
+        assert!(!restore_on_startup(true, true));
     }
 }

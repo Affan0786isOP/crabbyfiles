@@ -1000,8 +1000,7 @@ impl App {
                     row.full
                 ));
                 let now = Instant::now();
-                let double = matches!(&self.last_click, Some((p, t)) if *p == key && now.duration_since(*t) < Duration::from_millis(450));
-                self.last_click = Some((key, now));
+                let double = register_click(&mut self.last_click, key, now);
                 if (double || self.settings.single_click) && !mods.primary() && !mods.shift {
                     self.archive_open_row(idx as usize);
                 }
@@ -1187,7 +1186,7 @@ impl App {
                 &text.fit(
                     &row.kind_label(),
                     13.0,
-                    (right - 230.0 - (list_x + list_w * 0.44) - 16.0).max(24.0),
+                    (right - 380.0 - (list_x + list_w * 0.44) - 16.0).max(24.0),
                 ),
                 list_x + list_w * 0.44,
                 y + row_h / 2.0 + 5.0,
@@ -1198,7 +1197,7 @@ impl App {
             text.draw(
                 p,
                 &size,
-                right - 230.0,
+                right - 380.0,
                 y + row_h / 2.0 + 5.0,
                 13.0,
                 t.text_muted,
@@ -1208,7 +1207,7 @@ impl App {
                     text.draw(
                         p,
                         &crabby_core::entry::format_date(modified),
-                        right - 160.0,
+                        right - 280.0,
                         y + row_h / 2.0 + 5.0,
                         13.0,
                         t.text_muted,

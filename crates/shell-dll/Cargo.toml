@@ -1,0 +1,17 @@
+[package]
+name = "crabby-shell-dll"
+version = "0.1.0"
+edition = "2021"
+description = "Windows Explorer shell extension DLL (crabby_shell.dll): thumbnail provider COM server for CrabbyFiles. No external dependencies."
+license = "MIT OR Apache-2.0"
+
+[lib]
+name = "crabby_shell"
+# cdylib is the shipped artifact on Windows (crabby_shell.dll).
+# rlib keeps the crate linkable/testable on other platforms,
+# where the COM entry points are inert stubs.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+platform = { path = "../platform" }
+render = { path = "../render" }

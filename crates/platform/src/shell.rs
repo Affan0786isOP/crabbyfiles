@@ -22,9 +22,10 @@
 //! Windows machine in the dev VM): per-user registry (`HKCU`)
 //! context menus for folders / folder background / drives / files,
 //! an optional per-user default-folder-handler override, thumbnail
-//! + preview handler registration (see [`super::windows_com`] for
-//! the COM skeleton; it must ship as `crabby_shell.dll`, which does
-//! not exist yet), known folders via `SHGetKnownFolderPath`, and
+//! + preview handler registration (see [`super::windows_com`];
+//! the handlers ship as `crabby_shell.dll` beside the exe, built
+//! from `crates/shell-dll`), known folders via
+//! `SHGetKnownFolderPath`, and
 //! Recycle Bin operations via `SHFileOperationW` /
 //! `SHEmptyRecycleBinW` / `SHQueryRecycleBinW`.
 //!
@@ -62,6 +63,20 @@ pub struct ShellStatus {
 
 pub fn exe_path() -> PathBuf {
     std::env::current_exe().unwrap_or_else(|_| PathBuf::from("crabbyfiles"))
+}
+
+/// Is `crabby_shell.dll` present beside `exe`? The thumbnail /
+/// preview handler registration is inert without it, so the
+/// Settings toggle is disabled when this is false.
+pub fn shell_dll_present_beside(exe: &Path) -> bool {
+    exe.parent()
+        .map(|dir| dir.join("crabby_shell.dll").is_file())
+        .unwrap_or(false)
+}
+
+/// [`shell_dll_present_beside`] for the running executable.
+pub fn shell_dll_present() -> bool {
+    shell_dll_present_beside(&exe_path())
 }
 
 /// Apply `options` for the current user and report the resulting
@@ -667,9 +682,10 @@ pub fn windows_registry_plan(exe: &Path, options: ShellOptions) -> Vec<RegValue>
 
     if options.thumbnail_preview_handlers {
         // In-proc COM servers must be a DLL; the registrations
-        // point at crabby_shell.dll beside the exe. Until that DLL
-        // ships (see windows_com.rs skeleton) Explorer simply
-        // ignores the missing server.
+        // point at crabby_shell.dll beside the exe (built from
+        // crates/shell-dll, shipped by the installer/zip). If the
+        // DLL is missing Explorer simply ignores the server, and
+        // Settings disables the toggle (see shell_dll_present).
         // String-based parent: this plan is also built/tested on
         // Linux, where Path does not split on backslashes.
         let dll = match exe_str.rfind(['\\', '/']) {
@@ -985,7 +1001,7 @@ mod win {
 }
 
 #[cfg(windows)]
-fn reg_write(value: &RegValue) -> io::Result<()> {
+pub(crate) fn reg_write(value: &RegValue) -> io::Result<()> {
     let key = wide(&value.key);
     let mut handle: isize = 0;
     let rc = unsafe {
@@ -1071,13 +1087,13 @@ fn reg_read(key: &str, name: Option<&str>) -> Option<String> {
 }
 
 #[cfg(windows)]
-fn reg_delete_tree(key: &str) {
+pub(crate) fn reg_delete_tree(key: &str) {
     let key = wide(key);
     unsafe { win::RegDeleteTreeW(win::HKEY_CURRENT_USER, key.as_ptr()) };
 }
 
 #[cfg(windows)]
-fn reg_delete_value(key: &str, name: &str) {
+pub(crate) fn reg_delete_value(key: &str, name: &str) {
     // Open the key, delete one value (for RegisteredApplications /
     // OpenWithProgids / PreviewHandlers entries we added).
     let key_w = wide(key);
@@ -1164,17 +1180,15 @@ fn windows_status(exe: &Path) -> ShellStatus {
         None,
     )
     .is_some();
-    let dll_present = exe
-        .parent()
-        .map(|d| d.join("crabby_shell.dll").is_file())
-        .unwrap_or(false);
+    let dll_present = shell_dll_present_beside(exe);
     ShellStatus {
         default_file_manager: default,
         context_menus: context,
         thumbnail_preview_handlers: handlers,
         detail: if handlers && !dll_present {
-            "Handlers registered, but crabby_shell.dll is not shipped \
-             yet, so Explorer ignores them for now."
+            "Handlers registered, but crabby_shell.dll is missing \
+             beside the exe, so Explorer ignores them. Reinstall \
+             or restore the DLL next to crabbyfiles.exe."
                 .into()
         } else {
             "Per-user registry only (HKCU); turning these off \

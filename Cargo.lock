@@ -10,6 +10,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "crabby-shell-dll"
+version = "0.1.0"
+dependencies = [
+ "platform",
+ "render",
+]
+
+[[package]]
 name = "crabby-text"
 version = "0.1.0"
 

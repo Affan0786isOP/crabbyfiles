@@ -53,10 +53,10 @@ const MAGIC: &[u8; 8] = b"CRABIDX1";
 const VERSION: u32 = 2;
 /// Text excerpt kept per content document for snippet generation
 /// (matches deeper in the file fall back to reading it).
-const EXCERPT_CHARS: usize = 8192;
+const EXCERPT_CHARS: usize = 2048;
 /// Positions stored per term per document (phrase matching beyond
 /// this many occurrences of one word is not attempted).
-const MAX_POSITIONS_PER_TERM: usize = 1024;
+const MAX_POSITIONS_PER_TERM: usize = 128;
 const FLAG_DIR: u8 = 1;
 const FLAG_HIDDEN: u8 = 2;
 const FLAG_SYMLINK: u8 = 4;
@@ -150,6 +150,12 @@ pub struct CrawlStats {
     pub content_docs: usize,
     /// Bytes of text tokenized (stored excerpts).
     pub content_bytes: u64,
+    /// True when a cap stopped the crawl/content phase early; the
+    /// index is usable but incomplete (status must say so).
+    pub truncated: bool,
+    /// Directories pruned by the skip-list (caches, VCS, build
+    /// output, AppData, ...).
+    pub skipped_dirs: usize,
 }
 
 /// What an incremental update / refresh changed.
@@ -164,6 +170,7 @@ pub struct UpdateStats {
     /// Directories actually re-read.
     pub rescanned_dirs: usize,
     pub skipped: usize,
+    pub truncated: bool,
 }
 
 #[derive(Debug)]
@@ -201,7 +208,53 @@ pub struct IndexOptions {
     pub index_content: bool,
     /// Largest file whose contents are indexed.
     pub max_content_bytes: u64,
+    /// Hard cap on indexed entries. Bounds RAM regardless of how
+    /// huge the roots are (a 2M-file profile previously used
+    /// gigabytes). 0 = default cap.
+    pub max_entries: usize,
+    /// Hard cap on content documents.
+    pub max_content_docs: usize,
+    /// Hard cap on total stored excerpt bytes.
+    pub max_content_excerpt_bytes: usize,
+    /// Prune well-known cache/build/VCS/AppData directories.
+    pub skip_junk_dirs: bool,
 }
+
+/// Default entry cap: ~400k entries keeps the in-RAM index in the
+/// tens of MiB even with long paths.
+pub const DEFAULT_MAX_ENTRIES: usize = 400_000;
+pub const DEFAULT_MAX_CONTENT_DOCS: usize = 20_000;
+pub const DEFAULT_MAX_CONTENT_EXCERPT_BYTES: usize = 24 * 1024 * 1024;
+
+/// Directory names never descended into (unless a root itself):
+/// caches, build output, VCS internals, package stores and the
+/// Windows per-user AppData tree, which alone can hold millions
+/// of files nobody searches by name.
+const JUNK_DIRS: &[&str] = &[
+    "node_modules",
+    ".git",
+    ".hg",
+    ".svn",
+    "target",
+    ".cache",
+    ".cargo",
+    ".rustup",
+    ".nuget",
+    ".gradle",
+    ".m2",
+    "AppData",
+    "__pycache__",
+    ".venv",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    "$Recycle.Bin",
+    "System Volume Information",
+    ".Trash",
+    "CacheStorage",
+    "Code Cache",
+    "GPUCache",
+];
 
 impl Default for IndexOptions {
     fn default() -> Self {
@@ -209,6 +262,10 @@ impl Default for IndexOptions {
             skip_paths: Vec::new(),
             index_content: true,
             max_content_bytes: MAX_CONTENT_BYTES,
+            max_entries: DEFAULT_MAX_ENTRIES,
+            max_content_docs: DEFAULT_MAX_CONTENT_DOCS,
+            max_content_excerpt_bytes: DEFAULT_MAX_CONTENT_EXCERPT_BYTES,
+            skip_junk_dirs: true,
         }
     }
 }
@@ -242,7 +299,7 @@ pub struct FileIndex {
     content: Vec<ContentDoc>,
     /// Inverted index: term -> (content doc index, positions).
     /// Derived from `content`; rebuilt after build/load/update.
-    inverted: HashMap<String, Vec<(usize, Vec<u32>)>>,
+    inverted: HashMap<String, Vec<usize>>,
 }
 
 impl FileIndex {
@@ -290,12 +347,11 @@ impl FileIndex {
 
     fn rebuild_inverted(&mut self) {
         self.inverted.clear();
+        // Doc indices only: positions live once, in the docs.
+        // Cloning them here doubled content-index RAM.
         for (doc_idx, doc) in self.content.iter().enumerate() {
-            for (term, positions) in &doc.terms {
-                self.inverted
-                    .entry(term.clone())
-                    .or_default()
-                    .push((doc_idx, positions.clone()));
+            for (term, _) in &doc.terms {
+                self.inverted.entry(term.clone()).or_default().push(doc_idx);
             }
         }
     }
@@ -321,7 +377,9 @@ impl FileIndex {
         cancel: &AtomicBool,
     ) -> Result<(FileIndex, CrawlStats), IndexError> {
         let (entries, mut stats, _) = crawl(roots, options, None, progress, cancel)?;
-        let content = build_content(&entries, options, None, cancel)?;
+        let (content, content_truncated) =
+            build_content(&entries, options, None, progress, cancel)?;
+        stats.truncated |= content_truncated;
         stats.content_docs = content.len();
         stats.content_bytes = content.iter().map(|d| d.excerpt.len() as u64).sum();
         let mut index = FileIndex {
@@ -384,7 +442,13 @@ impl FileIndex {
         .and_then(|(entries, crawl_stats, pruned)| {
             // Unchanged files reuse their stored tokens; only new or
             // edited text files are re-read.
-            let content = build_content(&entries, options, Some((&old, &old_content)), cancel)?;
+            let (content, _) = build_content(
+                &entries,
+                options,
+                Some((&old, &old_content)),
+                progress,
+                cancel,
+            )?;
             Ok((entries, crawl_stats, pruned, content))
         });
         let (entries, crawl_stats, pruned, content) = match crawled {
@@ -401,6 +465,7 @@ impl FileIndex {
             pruned_dirs: pruned,
             rescanned_dirs: crawl_stats.dirs.saturating_sub(pruned),
             skipped: crawl_stats.skipped,
+            truncated: crawl_stats.truncated,
             ..Default::default()
         };
         let new_paths: HashSet<&Path> = entries.iter().map(|e| e.path.as_path()).collect();
@@ -530,24 +595,25 @@ impl FileIndex {
         let Some(first) = self.inverted.get(&phrase[0]) else {
             return out;
         };
-        if phrase.len() == 1 {
-            for (doc, positions) in first {
-                out.insert(*doc, positions.len());
-            }
-            return out;
-        }
-        // Posting lists for the remaining tokens, by document.
-        let mut rest: Vec<HashMap<usize, &Vec<u32>>> = Vec::new();
-        for term in &phrase[1..] {
-            let Some(postings) = self.inverted.get(term) else {
-                return out;
+        // Positions live in each doc's sorted term list.
+        let positions_of = |doc: usize, term: &str| -> Option<&Vec<u32>> {
+            let terms = &self.content[doc].terms;
+            terms
+                .binary_search_by(|(t, _)| t.as_str().cmp(term))
+                .ok()
+                .map(|i| &terms[i].1)
+        };
+        for &doc in first {
+            let Some(positions) = positions_of(doc, &phrase[0]) else {
+                continue;
             };
-            rest.push(postings.iter().map(|(d, p)| (*d, p)).collect());
-        }
-        for (doc, positions) in first {
-            let Some(others) = rest
+            if phrase.len() == 1 {
+                out.insert(doc, positions.len());
+                continue;
+            }
+            let Some(others) = phrase[1..]
                 .iter()
-                .map(|m| m.get(doc).copied())
+                .map(|term| positions_of(doc, term))
                 .collect::<Option<Vec<_>>>()
             else {
                 continue;
@@ -562,7 +628,7 @@ impl FileIndex {
                 })
                 .count();
             if count > 0 {
-                out.insert(*doc, count);
+                out.insert(doc, count);
             }
         }
         out
@@ -678,7 +744,7 @@ impl FileIndex {
         for _ in 0..root_count {
             roots.push(PathBuf::from(r.string()?));
         }
-        let entry_count = r.count(50_000_000)?;
+        let entry_count = r.count(1_000_000)?;
         let mut entries = Vec::with_capacity(entry_count.min(1_000_000));
         for _ in 0..entry_count {
             let path = PathBuf::from(r.string()?);
@@ -712,7 +778,7 @@ impl FileIndex {
         // and gain content on the next update/refresh).
         let mut content: Vec<ContentDoc> = Vec::new();
         if version >= 2 {
-            let doc_count = r.count(50_000_000)?;
+            let doc_count = r.count(100_000)?;
             for _ in 0..doc_count {
                 let entry_idx = r.u32()? as usize;
                 let path = entries
@@ -780,11 +846,24 @@ fn build_content(
     entries: &[IndexedEntry],
     options: &IndexOptions,
     old: Option<(&[IndexedEntry], &[ContentDoc])>,
+    progress: &dyn Fn(usize),
     cancel: &AtomicBool,
-) -> Result<Vec<ContentDoc>, IndexError> {
+) -> Result<(Vec<ContentDoc>, bool), IndexError> {
     if !options.index_content {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
+    let max_docs = if options.max_content_docs == 0 {
+        DEFAULT_MAX_CONTENT_DOCS
+    } else {
+        options.max_content_docs
+    };
+    let max_excerpt = if options.max_content_excerpt_bytes == 0 {
+        DEFAULT_MAX_CONTENT_EXCERPT_BYTES
+    } else {
+        options.max_content_excerpt_bytes
+    };
+    let mut excerpt_bytes = 0usize;
+    let mut truncated = false;
     let old_docs: HashMap<&Path, &ContentDoc> = old
         .map(|(_, docs)| docs.iter().map(|d| (d.path.as_path(), d)).collect())
         .unwrap_or_default();
@@ -793,8 +872,19 @@ fn build_content(
         .unwrap_or_default();
     let mut docs = Vec::new();
     for (i, entry) in entries.iter().enumerate() {
-        if i % 512 == 0 && cancel.load(Ordering::Relaxed) {
-            return Err(IndexError::Cancelled);
+        if i % 512 == 0 {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(IndexError::Cancelled);
+            }
+            // Honest progress during the content phase too (this
+            // phase previously ran silent for tens of minutes),
+            // and yield so background indexing stays polite.
+            progress(entries.len());
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        if docs.len() >= max_docs || excerpt_bytes >= max_excerpt {
+            truncated = true;
+            break;
         }
         if entry.is_dir
             || entry.is_symlink
@@ -807,6 +897,7 @@ fn build_content(
             old_docs.get(entry.path.as_path()),
         ) {
             if prev.same_state(entry) {
+                excerpt_bytes += doc.excerpt.len();
                 docs.push((*doc).clone());
                 continue;
             }
@@ -824,14 +915,16 @@ fn build_content(
         }
         let mut terms: Vec<(String, Vec<u32>)> = terms.into_iter().collect();
         terms.sort_by(|a, b| a.0.cmp(&b.0));
+        let excerpt: String = text.chars().take(EXCERPT_CHARS).collect();
+        excerpt_bytes += excerpt.len();
         docs.push(ContentDoc {
             path: entry.path.clone(),
-            excerpt: text.chars().take(EXCERPT_CHARS).collect(),
+            excerpt,
             terms,
         });
     }
     docs.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(docs)
+    Ok((docs, truncated))
 }
 
 fn write_str(out: &mut Vec<u8>, s: &str) {
@@ -930,6 +1023,18 @@ fn crawl(
     // an excluded path or lives under one.
     let skip_paths: &[PathBuf] = &options.skip_paths;
     let skipped = |path: &Path| skip_paths.iter().any(|root| path.starts_with(root));
+    let max_entries = if options.max_entries == 0 {
+        DEFAULT_MAX_ENTRIES
+    } else {
+        options.max_entries
+    };
+    let junk = |path: &Path| {
+        options.skip_junk_dirs
+            && path
+                .file_name()
+                .map(|n| JUNK_DIRS.iter().any(|j| n == *j))
+                .unwrap_or(false)
+    };
     let mut entries: Vec<IndexedEntry> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
     let mut stats = CrawlStats::default();
@@ -996,6 +1101,10 @@ fn crawl(
                         if e.path == dir || skipped(&e.path) {
                             continue;
                         }
+                        if entries.len() >= max_entries {
+                            stats.truncated = true;
+                            break;
+                        }
                         if seen.insert(e.path.clone()) {
                             entries.push(e.clone());
                         }
@@ -1024,6 +1133,14 @@ fn crawl(
             if skipped(&path) || seen.contains(&path) {
                 continue;
             }
+            if junk(&path) {
+                stats.skipped_dirs += 1;
+                continue;
+            }
+            if entries.len() >= max_entries {
+                stats.truncated = true;
+                break;
+            }
             match item.metadata() {
                 // DirEntry::metadata does not traverse symlinks.
                 Ok(meta) => {
@@ -1031,6 +1148,9 @@ fn crawl(
                     record(entry, &mut seen, &mut entries, &mut stack, &mut dir_mtimes);
                     if entries.len() % 2048 == 0 {
                         progress(entries.len());
+                        // Polite background crawl: brief yield so
+                        // indexing never saturates a core.
+                        std::thread::sleep(std::time::Duration::from_millis(1));
                         if cancel.load(Ordering::Relaxed) {
                             return Err(IndexError::Cancelled);
                         }
@@ -1038,6 +1158,9 @@ fn crawl(
                 }
                 Err(_) => stats.skipped += 1,
             }
+        }
+        if stats.truncated {
+            break;
         }
     }
     progress(entries.len());
@@ -1426,5 +1549,57 @@ mod tests {
             &cancel,
         );
         assert!(matches!(result, Err(IndexError::Cancelled)));
+    }
+    #[test]
+    fn bounded_on_huge_tree_and_junk_dirs_skipped() {
+        // Regression: a 2.18M-file Windows profile drove RAM to
+        // 3.9 GB and never finished. Caps + junk pruning must
+        // bound entries, content docs and excerpt bytes.
+        let dir = TempDir::new("index-bounded");
+        for d in 0..40 {
+            for f in 0..50 {
+                dir.write(
+                    &format!("docs/d{d}/file-{f}.txt"),
+                    b"alpha beta gamma delta epsilon zeta eta theta",
+                );
+            }
+        }
+        for f in 0..500 {
+            dir.write(&format!("node_modules/pkg/f{f}.js"), b"junk");
+            dir.write(&format!("AppData/Local/f{f}.txt"), b"junk");
+        }
+        let opts = IndexOptions {
+            max_entries: 600,
+            max_content_docs: 25,
+            max_content_excerpt_bytes: 4096,
+            ..Default::default()
+        };
+        let (index, stats) = FileIndex::build_with(
+            &[dir.path().to_path_buf()],
+            &opts,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(stats.truncated, "cap must report truncated: {stats:?}");
+        assert!(index.len() <= 601, "entries bounded: {}", index.len());
+        assert!(index.content_doc_count() <= 25);
+        assert!(stats.content_bytes <= 4096 + 2048);
+        assert!(stats.skipped_dirs >= 1);
+        assert!(index.search("content:alpha").len() <= 25);
+        // Serialized size is bounded too (persisted, not rebuilt).
+        assert!(index.to_bytes().len() < 512 * 1024);
+        // Junk contents are not indexed even without caps.
+        let opts = IndexOptions::default();
+        let (index, stats) = FileIndex::build_with(
+            &[dir.path().to_path_buf()],
+            &opts,
+            &|_| {},
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(stats.skipped_dirs, 2);
+        assert!(index.search("f499").is_empty());
+        assert!(!index.search("file-49").is_empty());
     }
 }

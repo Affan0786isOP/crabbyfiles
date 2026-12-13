@@ -1,0 +1,56 @@
+#!/usr/bin/env bash
+# Build CrabbyFiles for Windows (cross from Linux) and zip the
+# portable distribution: crabbyfiles.exe + crabby_shell.dll side
+# by side (the DLL is the Explorer thumbnail-provider COM
+# server; without it beside the exe the Settings thumbnail
+# toggle stays disabled), plus README and docs.
+#
+# Output: dist/crabbyfiles-<version>-windows-x64.zip
+# Requires: cargo with the x86_64-pc-windows-gnu target and a
+# mingw-w64 linker (x86_64-w64-mingw32-gcc), plus `zip`.
+# On Windows itself, use package-zip.ps1 instead.
+#
+# Env: VERSION overrides the version in crates/app/Cargo.toml;
+#      SKIP_BUILD=1 packages existing build outputs.
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+target="x86_64-pc-windows-gnu"
+release_dir="$repo_root/target/$target/release"
+dist_dir="$repo_root/dist"
+
+version="${VERSION:-$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
+    "$repo_root/crates/app/Cargo.toml" | head -n 1)}"
+version="${version:-0.1.0}"
+
+if [ "${SKIP_BUILD:-0}" != "1" ]; then
+    (cd "$repo_root" && cargo build --release --target "$target" \
+        -p crabbyfiles -p crabby-shell-dll)
+fi
+
+for file in crabbyfiles.exe crabby_shell.dll; do
+    if [ ! -f "$release_dir/$file" ]; then
+        echo "missing $release_dir/$file" >&2
+        echo "build first: cargo build --release --target $target -p crabbyfiles -p crabby-shell-dll" >&2
+        exit 1
+    fi
+done
+command -v zip >/dev/null || { echo "zip not found in PATH" >&2; exit 1; }
+
+stage_name="crabbyfiles-$version-windows-x64"
+stage_dir="$dist_dir/$stage_name"
+rm -rf "$stage_dir"
+mkdir -p "$stage_dir/docs"
+
+cp "$release_dir/crabbyfiles.exe" "$stage_dir/"
+cp "$release_dir/crabby_shell.dll" "$stage_dir/"
+cp "$repo_root/README.md" "$stage_dir/"
+cp "$repo_root/docs/USER_GUIDE.md" "$stage_dir/docs/"
+cp "$repo_root/docs/SHELL_INTEGRATION.md" "$stage_dir/docs/"
+
+zip_path="$dist_dir/$stage_name.zip"
+rm -f "$zip_path"
+(cd "$dist_dir" && zip -qr "$zip_path" "$stage_name")
+
+echo "Wrote $zip_path"
+echo "Contents: crabbyfiles.exe, crabby_shell.dll (keep them side by side), README.md, docs/"

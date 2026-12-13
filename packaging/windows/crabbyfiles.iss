@@ -1,13 +1,19 @@
 ; Inno Setup script for CrabbyFiles (Windows).
 ; Build:  ISCC.exe packaging\windows\crabbyfiles.iss
-; Expects the release binary at target\release\crabbyfiles.exe
-; (cargo build --release on Windows, or the windows-gnu cross target).
+; Expects the release binaries at target\release\crabbyfiles.exe
+; AND target\release\crabby_shell.dll (the Explorer thumbnail
+; COM server; it must install beside the exe):
+;   cargo build --release -p crabbyfiles -p crabby-shell-dll
+; (native on Windows, or the windows-gnu cross target with the
+; outputs copied to target\release\). For a portable zip
+; instead, see package-zip.ps1 / package-zip.sh.
 ; See installer-notes.md before shipping.
 
 #define AppName "CrabbyFiles"
 #define AppVersion "0.1.0"
 #define AppPublisher "Roshan Kumar Singh"
 #define AppExeName "crabbyfiles.exe"
+#define ShellDllName "crabby_shell.dll"
 #define RepoRoot "..\.."
 
 [Setup]
@@ -41,6 +47,11 @@ Name: "folderassoc"; Description: "Open folders with CrabbyFiles (directory cont
 
 [Files]
 Source: "{#RepoRoot}\target\release\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
+; Explorer thumbnail provider (in-proc COM server). Must land
+; beside the exe; registration itself is opt-in in the app
+; (Settings -> System) or via regsvr32, never silent here.
+; restartreplace: Explorer may have the DLL loaded on upgrade.
+Source: "{#RepoRoot}\target\release\{#ShellDllName}"; DestDir: "{app}"; Flags: ignoreversion restartreplace
 Source: "{#RepoRoot}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoRoot}\docs\USER_GUIDE.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 

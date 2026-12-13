@@ -263,9 +263,10 @@ Press **Ctrl+,** (or the ⚙ button, the command palette, or right-click →
 - **System** — shell integration, all off by default and fully
   reversible: *Default file manager* (folders open in CrabbyFiles), *Context menus* ("Open in CrabbyFiles" in
   Nautilus/Dolphin/Nemo on Linux, Windows Explorer on Windows),
-  and on Windows *Thumbnail + preview handlers* (registered, but
-  the handler DLL is not shipped yet, so Explorer ignores them
-  for now). The same registration is available headlessly:
+  and on Windows *Thumbnail + preview handlers* (Explorer
+  thumbnails via `crabby_shell.dll` beside the exe, included in
+  the installer/zip; the toggle is hidden if the DLL is
+  missing, and the preview handler is not implemented yet). The same registration is available headlessly:
   `crabbyfiles --register-shell`, `--unregister-shell`,
   `--shell-status`. Details and exact files/registry keys:
   `docs/SHELL_INTEGRATION.md`. On Windows, Delete moves items to

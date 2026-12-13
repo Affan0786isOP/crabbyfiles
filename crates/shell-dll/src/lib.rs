@@ -1,0 +1,169 @@
+//! `crabby_shell.dll` — Windows Explorer shell extension.
+//!
+//! Explorer thumbnail providers are in-proc COM servers, so
+//! they cannot live in `crabbyfiles.exe`; this cdylib is the
+//! DLL that ships beside the exe (installer + zip; see
+//! `packaging/windows/`). It is a thin composition layer:
+//!
+//! - the COM vtables, class factory, `IStream` reading,
+//!   `HBITMAP` creation and registry plan live in
+//!   `platform::windows_com` / `platform::shell`;
+//! - image decoding lives in `render::image`;
+//! - this crate wires the decoder into the provider and
+//!   re-exports the four standard COM DLL entry points.
+//!
+//! Registration is per-user (`HKCU`, no admin): either from
+//! the app (Settings → System thumbnail toggle, or
+//! `crabbyfiles --register-shell`) or directly with
+//! `regsvr32 crabby_shell.dll` / `regsvr32 /u crabby_shell.dll`.
+//! See `docs/SHELL_INTEGRATION.md`.
+//!
+//! On non-Windows targets the entry points still compile and
+//! export (as inert stubs returning `E_NOTIMPL` / delegating
+//! to the platform logic, which itself stubs the registry and
+//! `HBITMAP` parts) so `cargo check/test --workspace` passes
+//! everywhere; only the Windows build is shipped.
+
+use std::ffi::c_void;
+
+use platform::windows_com::{self, Guid, HResult, ThumbnailPixels};
+
+/// Decode `data` with our own image codecs (PNG/JPEG/GIF/
+/// WebP/BMP/PPM, PDF first page) and scale down to fit
+/// `cx` x `cx`, preserving aspect ratio, never upscaling.
+/// Registered with `platform::windows_com` before Explorer
+/// can create a thumbnail provider.
+fn decode_thumbnail(data: &[u8], cx: u32) -> Option<ThumbnailPixels> {
+    if cx == 0 {
+        return None;
+    }
+    let image = render::image::decode_image(data).ok()?;
+    if image.width == 0 || image.height == 0 {
+        return None;
+    }
+    let thumb = image.thumbnail(cx, cx);
+    if thumb.width == 0 || thumb.height == 0 {
+        return None;
+    }
+    Some(ThumbnailPixels {
+        width: thumb.width,
+        height: thumb.height,
+        argb: thumb.pixels,
+    })
+}
+
+fn ensure_decoder_registered() {
+    windows_com::set_thumbnail_decoder(decode_thumbnail);
+}
+
+/// Standard COM entry point: Explorer asks for the class
+/// factory for our thumbnail-provider / preview-handler CLSID.
+///
+/// # Safety
+/// `clsid`, `iid`, and `out` must be valid pointers per COM rules.
+#[no_mangle]
+pub unsafe extern "system" fn DllGetClassObject(
+    clsid: *const Guid,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> HResult {
+    ensure_decoder_registered();
+    windows_com::dll_get_class_object(clsid, iid, out)
+}
+
+/// Standard COM entry point: `S_OK` when no provider/factory
+/// objects or server locks remain and the DLL may unload.
+#[no_mangle]
+pub extern "system" fn DllCanUnloadNow() -> HResult {
+    windows_com::dll_can_unload_now()
+}
+
+/// Standard COM entry point (`regsvr32 crabby_shell.dll`):
+/// write the per-user handler registration pointing at this
+/// DLL. See `platform::windows_com::dll_register_server`.
+#[no_mangle]
+pub extern "system" fn DllRegisterServer() -> HResult {
+    ensure_decoder_registered();
+    windows_com::dll_register_server()
+}
+
+/// Standard COM entry point (`regsvr32 /u crabby_shell.dll`):
+/// remove the handler registration. See
+/// `platform::windows_com::dll_unregister_server`.
+#[no_mangle]
+pub extern "system" fn DllUnregisterServer() -> HResult {
+    windows_com::dll_unregister_server()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Minimal 2x1 24bpp BMP (red, green), bottom-up.
+    fn tiny_bmp() -> Vec<u8> {
+        let mut bmp = Vec::new();
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&62u32.to_le_bytes()); // file size
+        bmp.extend_from_slice(&[0; 4]); // reserved
+        bmp.extend_from_slice(&54u32.to_le_bytes()); // pixel offset
+        bmp.extend_from_slice(&40u32.to_le_bytes()); // DIB header size
+        bmp.extend_from_slice(&2i32.to_le_bytes()); // width
+        bmp.extend_from_slice(&1i32.to_le_bytes()); // height
+        bmp.extend_from_slice(&1u16.to_le_bytes()); // planes
+        bmp.extend_from_slice(&24u16.to_le_bytes()); // bpp
+        bmp.extend_from_slice(&[0; 24]); // compression..colors
+                                         // One row, BGR per pixel + 2 bytes padding to 4.
+        bmp.extend_from_slice(&[0, 0, 255, 0, 255, 0, 0, 0]);
+        bmp
+    }
+
+    #[test]
+    fn decoder_decodes_and_never_upscales() {
+        let pixels = decode_thumbnail(&tiny_bmp(), 256).expect("bmp decodes");
+        assert_eq!((pixels.width, pixels.height), (2, 1));
+        assert_eq!(pixels.argb, vec![0xffff_0000, 0xff00_ff00]);
+        // cx smaller than the image scales down to fit.
+        let small = decode_thumbnail(&tiny_bmp(), 1).expect("bmp decodes");
+        assert_eq!((small.width, small.height), (1, 1));
+        assert_eq!(small.argb.len(), 1);
+    }
+
+    #[test]
+    fn decoder_rejects_garbage_and_zero_cx() {
+        assert!(decode_thumbnail(b"not an image", 256).is_none());
+        assert!(decode_thumbnail(&tiny_bmp(), 0).is_none());
+        assert!(decode_thumbnail(&[], 256).is_none());
+    }
+
+    #[test]
+    fn entry_points_are_callable_off_windows() {
+        // On Windows these would touch the registry; the test
+        // suite runs on Linux, where register/unregister are
+        // E_NOTIMPL stubs and unload is S_OK (no live objects
+        // created by this test).
+        #[cfg(not(windows))]
+        {
+            assert_eq!(DllRegisterServer(), windows_com::E_NOTIMPL);
+            assert_eq!(DllUnregisterServer(), windows_com::E_NOTIMPL);
+        }
+        let mut out: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe {
+            DllGetClassObject(
+                &windows_com::CLSID_THUMBNAIL,
+                &windows_com::IID_ICLASS_FACTORY,
+                &mut out,
+            )
+        };
+        assert_eq!(hr, windows_com::S_OK);
+        assert!(!out.is_null());
+        assert_eq!(DllCanUnloadNow(), windows_com::S_FALSE);
+        // Release the factory; now the DLL may unload (unless a
+        // parallel test holds an object — this crate's tests
+        // create none besides this factory).
+        unsafe {
+            let vtbl = *(out as *const *const windows_com::IClassFactoryVtbl);
+            ((*vtbl).base.release)(out);
+        }
+        assert_eq!(DllCanUnloadNow(), windows_com::S_OK);
+    }
+}
