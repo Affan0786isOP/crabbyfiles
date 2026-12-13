@@ -41,7 +41,14 @@ operating system.
   Ctrl+A for all. Arrow keys move the selection.
 - **Open** — double-click or Enter.
 - **Copy / cut / paste** — Ctrl+C, Ctrl+X, Ctrl+V (also in the right-click
-  menu), with progress, conflict handling, and undo.
+  menu). Paste, delete, and drag-and-drop run as background jobs in a
+  queue with a progress dialog (overall + per-job bars, pause/resume/
+  cancel; Esc hides it while jobs keep running). If a destination file
+  already exists you're asked: Replace, Skip, or Keep both, optionally
+  applied to all remaining conflicts. Settings → Behavior → **Verify
+  copies** SHA-256-checks every copied file.
+- **Undo / redo** — Ctrl+Z / Ctrl+Y undoes copy, move, delete-to-trash,
+  and rename.
 - **Rename** — F2 for one file; **Batch Rename** (right-click) for patterns
   like `{name}`, `{n:04}`, `{date}` with a live preview.
 - **Delete** — Del sends to the Trash/Recycle Bin, never straight to gone.
@@ -51,8 +58,29 @@ operating system.
 - **Archives** — browse and extract ZIP files; compress selections to ZIP.
 - **Find duplicates** — size-then-hash duplicate finder (right-click menu).
 - **Disk usage** — treemap view of what's eating space.
-- **Tags, ratings, collections** — organize beyond folders; saved searches
-  and smart collections update themselves.
+- **Tags, labels, ratings** — right-click → *Tags & Rating…* assigns a
+  Finder-style color label, a 0–5 star rating, and comma-separated tags
+  to the selection (multi-select works; the dialog prefills what the
+  selection shares). Colored dots and stars show next to names in list,
+  grid, column, and dual-pane views. The sidebar **TAGS** section lists
+  every tag with its count — click one to filter the current folder to
+  items carrying it, click again (or *All items*) to clear. Metadata
+  persists in the library sidecar (`library.toml` in the data dir,
+  portable-mode aware) and follows renames.
+- **Git badges** — in a Git work tree, changed items get a status pill
+  (**M** modified, **A** added, **?** untracked, **R** renamed, **D**
+  deleted, **U** conflict); folders aggregate the most severe badge
+  inside them. Refreshed on navigation and F5; needs `git` on PATH.
+- **Drag shelf** — Ctrl+Shift+D toggles a shelf panel for collecting
+  files across folders: drag items onto it (dragging to the bottom edge
+  reveals it), right-click → *Add to Shelf*, or drop files from another
+  app onto it. Click chips to select a subset, right-click a chip to
+  remove it, then **Copy Here** / **Move Here** into the current folder —
+  or drag chips back out onto the listing to copy them there.
+- **Paste clipboard as file** — Ctrl+Alt+V (or right-click menu) writes
+  the clipboard into the current folder: an image becomes
+  `Clipboard Image.png` (`.jpg`/`.bmp`/… by type), plain text becomes
+  `Clipboard.txt`. A copied file list still pastes as files.
 - **Search** — instant filename search with operators, e.g. `ext:pdf`,
   `size:>10mb`, `dm:today`, `!exclude`, `a|b`.
 - **Search everywhere** — Ctrl+Shift+F searches your whole home folder
@@ -107,9 +135,11 @@ operating system.
 | Ctrl+1 / 2 / 3 / 4 | List / Grid / Columns / Gallery view |
 | Ctrl+` | Toggle terminal pane |
 | Ctrl+, | Settings |
+| Ctrl+Shift+D | Toggle drag shelf |
+| Ctrl+Alt+V | Paste clipboard as file |
 | ← / → | Move selection (grid/gallery); back / drill in (columns) |
 | Esc | Clear search / close dialog / quit |
-| Ctrl+Z / Ctrl+Y (in text fields) | Undo / redo |
+| Ctrl+Z / Ctrl+Y | Undo / redo file operation (text fields: text undo) |
 
 In text fields: Home/End, Shift+arrows to select, Ctrl+A select all.
 

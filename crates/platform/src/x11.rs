@@ -382,6 +382,7 @@ struct Atoms {
     xdnd_selection: Atom,
     xdnd_action_copy: Atom,
     uri_list: Atom,
+    image_png: Atom,
 }
 
 pub struct X11Window {
@@ -401,6 +402,7 @@ pub struct X11Window {
     clipboard: OwnedClipboard,
     xdnd_source: XID,
     xdnd_accept: bool,
+    clipboard_wants_image: bool,
     cursor: XID,
 }
 
@@ -447,6 +449,7 @@ impl X11Window {
                 clipboard: OwnedClipboard::new(),
                 xdnd_source: 0,
                 xdnd_accept: false,
+                clipboard_wants_image: false,
                 cursor: 0,
             };
             win.init_atoms();
@@ -484,6 +487,7 @@ impl X11Window {
             xdnd_selection: self.atom("XdndSelection"),
             xdnd_action_copy: self.atom("XdndActionCopy"),
             uri_list: self.atom("text/uri-list"),
+            image_png: self.atom("image/png"),
         };
         // Advertise XDND support (version in property).
         let version = dnd::XDND_VERSION;
@@ -749,7 +753,16 @@ impl X11Window {
                 }
                 SELECTION_NOTIFY => {
                     let sel = ev.selection;
-                    if sel.property != 0 {
+                    if sel.property == 0
+                        && sel.selection == self.atoms.clipboard
+                        && self.clipboard_wants_image
+                    {
+                        self.clipboard_wants_image = false;
+                        self.queue.push_back(Event::PasteImage {
+                            mime: "image/png".into(),
+                            bytes: Vec::new(),
+                        });
+                    } else if sel.property != 0 {
                         if let Some(bytes) = self.read_property(sel.property) {
                             let text = String::from_utf8_lossy(&bytes).into_owned();
                             if sel.selection == self.atoms.xdnd_selection {
@@ -770,7 +783,15 @@ impl X11Window {
                                     self.xdnd_source = 0;
                                 }
                             } else if sel.selection == self.atoms.clipboard {
-                                self.queue.push_back(Event::PasteText(text));
+                                if self.clipboard_wants_image {
+                                    self.clipboard_wants_image = false;
+                                    self.queue.push_back(Event::PasteImage {
+                                        mime: "image/png".into(),
+                                        bytes,
+                                    });
+                                } else {
+                                    self.queue.push_back(Event::PasteText(text));
+                                }
                             }
                         }
                     }
@@ -937,11 +958,27 @@ impl Window for X11Window {
     }
 
     fn request_clipboard_text(&mut self) {
+        self.clipboard_wants_image = false;
         unsafe {
             XConvertSelection(
                 self.display,
                 self.atoms.clipboard,
                 self.atoms.utf8_string,
+                self.atoms.unify_clipboard,
+                self.window,
+                CURRENT_TIME,
+            );
+            XFlush(self.display);
+        }
+    }
+
+    fn request_clipboard_image(&mut self) {
+        self.clipboard_wants_image = true;
+        unsafe {
+            XConvertSelection(
+                self.display,
+                self.atoms.clipboard,
+                self.atoms.image_png,
                 self.atoms.unify_clipboard,
                 self.window,
                 CURRENT_TIME,

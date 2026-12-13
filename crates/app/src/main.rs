@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use ui::{
     ContextMenu, MenuEntry, MenuItem, MenuKey, MenuOutcome, TabBar, TextDraw, TextField, Theme,
 };
-use unify_core::ops::{self, ConflictPolicy};
+use unify_core::ops;
 use unify_core::{format_size, list_directory, places, sort_entries, Entry, Place, SortKey};
 use unify_text::{AlphaBitmap, Font};
 
@@ -26,6 +26,8 @@ mod a11y;
 mod features;
 mod nearby_net;
 mod network;
+mod ops_ui;
+mod organize;
 mod settings;
 mod terminal;
 mod views;
@@ -33,6 +35,8 @@ use a11y::FocusTarget;
 use features::{BatchDlg, GlobalSearch, IndexMsg, NearbyDlg, Palette, PreviewData};
 use nearby_net::NearbyNet;
 use network::NetworkState;
+use ops_ui::OpsUi;
+use organize::{DragState, GitBadge, TagDlg};
 use settings::{AppSettings, SettingsDlg};
 use terminal::TerminalPane;
 use views::Column;
@@ -345,6 +349,19 @@ struct App {
     settings_dlg: Option<SettingsDlg>,
     confirm_delete: Option<Vec<PathBuf>>,
     network: NetworkState,
+    library: unify_core::library::LibraryStore,
+    library_path: PathBuf,
+    tag_filter: Option<String>,
+    tag_dlg: Option<TagDlg>,
+    git_badges: HashMap<PathBuf, GitBadge>,
+    shelf: Vec<PathBuf>,
+    shelf_open: bool,
+    shelf_sel: HashSet<PathBuf>,
+    drag: Option<DragState>,
+    paste_as_file_pending: bool,
+    paste_text_as_file_pending: bool,
+    ops: OpsUi,
+    undo_stack: ops::UndoStack,
 }
 
 impl App {
@@ -404,6 +421,20 @@ impl App {
             settings_dlg: None,
             confirm_delete: None,
             network: NetworkState::load(),
+            library: unify_core::library::LibraryStore::load(&settings::library_path())
+                .unwrap_or_default(),
+            library_path: settings::library_path(),
+            tag_filter: None,
+            tag_dlg: None,
+            git_badges: HashMap::new(),
+            shelf: Vec::new(),
+            shelf_open: false,
+            shelf_sel: HashSet::new(),
+            drag: None,
+            paste_as_file_pending: false,
+            paste_text_as_file_pending: false,
+            ops: OpsUi::new(),
+            undo_stack: ops::UndoStack::new(),
         };
         app.reload();
         app.start_indexing();
@@ -468,6 +499,7 @@ impl App {
                 self.tab().entries.clear();
             }
         }
+        self.refresh_git();
         self.refilter();
         self.sync_title();
         self.sync_columns();
@@ -476,6 +508,10 @@ impl App {
     fn refilter(&mut self) {
         let query = self.search.text().to_lowercase();
         let show_hidden = self.show_hidden;
+        let tagged: Option<HashSet<PathBuf>> = self
+            .tag_filter
+            .as_ref()
+            .map(|tag| self.library.query_by_tag(tag).into_iter().collect());
         let tab = self.tab();
         tab.visible = tab
             .entries
@@ -483,6 +519,10 @@ impl App {
             .enumerate()
             .filter(|(_, e)| show_hidden || !e.is_hidden)
             .filter(|(_, e)| query.is_empty() || e.name.to_lowercase().contains(&query))
+            .filter(|(_, e)| match &tagged {
+                None => true,
+                Some(set) => set.contains(&e.path),
+            })
             .map(|(i, _)| i)
             .collect();
         let live: HashSet<PathBuf> = tab.entries.iter().map(|e| e.path.clone()).collect();
@@ -491,6 +531,8 @@ impl App {
 
     fn navigate(&mut self, path: PathBuf) {
         self.network.session = None;
+        self.tag_filter = None;
+        self.drag = None;
         {
             let tab = self.tab();
             if tab.current != path {
@@ -596,42 +638,22 @@ impl App {
             (false, text.lines().collect())
         };
         let dest_dir = self.tab_ref().current.clone();
-        let cancel = AtomicBool::new(false);
-        let mut done = 0usize;
-        let mut errors = Vec::new();
-        for line in lines {
-            let line = line.trim().trim_start_matches("file://");
-            if line.is_empty() {
-                continue;
-            }
-            let src = PathBuf::from(line);
-            let Some(name) = src.file_name() else {
-                continue;
-            };
-            let mut dest = dest_dir.join(name);
-            if dest == src {
-                if cut {
-                    continue;
-                }
-                dest = ops::unique_destination(&dest);
-            }
-            let result = if cut {
-                ops::move_path(&src, &dest, ConflictPolicy::Rename, &cancel, &mut |_| {})
-            } else {
-                ops::copy_path(&src, &dest, ConflictPolicy::Rename, &cancel, &mut |_| {})
-            };
-            match result {
-                Ok(Some(_)) => done += 1,
-                Ok(None) => {}
-                Err(e) => errors.push(format!("{e:?}")),
-            }
+        let sources: Vec<PathBuf> = lines
+            .iter()
+            .map(|line| line.trim().trim_start_matches("file://"))
+            .filter(|line| !line.is_empty())
+            .map(PathBuf::from)
+            .filter(|src| src.file_name().is_some())
+            .collect();
+        if sources.is_empty() {
+            return;
         }
-        self.reload();
-        self.tab().status = if errors.is_empty() {
-            format!("Pasted {done} item(s)")
+        let kind = if cut {
+            unify_core::JobKind::Move
         } else {
-            format!("Pasted {done}, errors: {}", errors.join("; "))
+            unify_core::JobKind::Copy
         };
+        self.submit_op(unify_core::OpJob::new(kind, sources, dest_dir));
     }
 
     fn trash_selected(&mut self) {
@@ -650,15 +672,33 @@ impl App {
         self.do_trash(&paths);
     }
     pub(crate) fn do_trash(&mut self, paths: &[PathBuf]) {
-        let mut done = 0;
-        for path in paths {
-            if ops::move_to_trash(path).is_ok() {
-                done += 1;
-            }
-        }
         self.tab().selected.clear();
-        self.reload();
-        self.tab().status = format!("Moved {done} item(s) to trash");
+        self.submit_op(unify_core::OpJob::new(
+            unify_core::JobKind::Trash,
+            paths.to_vec(),
+            PathBuf::new(),
+        ));
+    }
+
+    fn undo_op(&mut self) {
+        match self.undo_stack.undo() {
+            Ok(Some(action)) => {
+                self.reload();
+                self.tab().status = format!("Undid: {}", action.describe());
+            }
+            Ok(None) => self.tab().status = "Nothing to undo".into(),
+            Err(e) => self.tab().status = format!("Undo failed: {e}"),
+        }
+    }
+    fn redo_op(&mut self) {
+        match self.undo_stack.redo() {
+            Ok(Some(action)) => {
+                self.reload();
+                self.tab().status = format!("Redid: {}", action.describe());
+            }
+            Ok(None) => self.tab().status = "Nothing to redo".into(),
+            Err(e) => self.tab().status = format!("Redo failed: {e}"),
+        }
     }
 
     fn new_folder(&mut self) {
@@ -695,6 +735,12 @@ impl App {
             let new_name = field.text().trim().to_string();
             match ops::rename_path(&path, &new_name) {
                 Ok(new_path) => {
+                    self.library.rename_path(&path, &new_path);
+                    self.save_library();
+                    self.undo_stack.push(ops::UndoAction::Rename {
+                        from: path,
+                        to: new_path.clone(),
+                    });
                     self.reload();
                     self.tab().selected = HashSet::from([new_path]);
                     self.tab().status = format!("Renamed to {new_name}");
@@ -727,6 +773,19 @@ impl App {
                 ),
                 format!("Path: {}", e.path.display()),
             ]);
+            if let Some(meta) = self.library.meta(&e.path).cloned() {
+                if let Some(lines) = &mut self.properties {
+                    if !meta.tags.is_empty() {
+                        lines.push(format!("Tags: {}", meta.tags.join(", ")));
+                    }
+                    if meta.rating > 0 {
+                        lines.push(format!("Rating: {}", "★".repeat(meta.rating as usize)));
+                    }
+                    if let Some(color) = &meta.color {
+                        lines.push(format!("Label: {color}"));
+                    }
+                }
+            }
         }
     }
 }
@@ -1000,6 +1059,7 @@ impl App {
             );
         }
         self.draw_network_sidebar(&mut p, text, h);
+        self.draw_tags_sidebar(&mut p, text, h);
         let card_y = h - STATUS_H - self.terminal.height() - 104.0;
         p.rounded_rect(
             Rect::new(14.0, card_y, SIDEBAR_W - 28.0, 88.0),
@@ -1146,6 +1206,7 @@ impl App {
         }
         self.draw_preview_pane(&mut p, text, w, h);
         self.draw_terminal(&mut p, text, w, h);
+        self.draw_shelf(&mut p, text, w, h);
 
         // Status bar
         let sy = h - STATUS_H;
@@ -1232,6 +1293,7 @@ impl App {
         if let Some(menu) = &self.menu {
             menu.render(&mut p, t, text);
         }
+        self.draw_drag_ghost(&mut p, text);
     }
 
     fn draw_list(&self, p: &mut Painter, text: &TextRenderer, w: f32, top: f32, content_h: f32) {
@@ -1282,6 +1344,15 @@ impl App {
                     t.font_size,
                     t.text,
                 );
+            }
+            {
+                let name_w = text.width(
+                    &text.fit(&entry.name, t.font_size, list_w * 0.5),
+                    t.font_size,
+                );
+                let marks_x = list_x + 58.0 + name_w;
+                let used = self.draw_entry_marks(p, text, entry, marks_x, y + self.row_h() / 2.0);
+                self.draw_git_badge(p, text, entry, marks_x + used + 4.0, y + self.row_h() / 2.0);
             }
             text.draw(
                 p.framebuffer(),
@@ -1368,6 +1439,8 @@ impl App {
                         12.5,
                         t.text,
                     );
+                    self.draw_entry_marks(p, text, entry, cell.center().x - 24.0, y + 92.0);
+                    self.draw_git_badge(p, text, entry, cell.right() - 22.0, y + 14.0);
                 }
             }
         }
@@ -1452,6 +1525,8 @@ impl App {
                 item("rename", "Rename", "F2"),
                 item("batch-rename", "Batch Rename…", ""),
                 item("nearby", "Share Nearby…", ""),
+                item("tags", "Tags & Rating…", ""),
+                item("add-shelf", "Add to Shelf", "Ctrl+Shift+D"),
                 item("trash", "Delete to Trash", "Del"),
                 MenuEntry::Separator,
                 item("properties", "Properties", ""),
@@ -1462,6 +1537,8 @@ impl App {
             vec![
                 item("new-folder", "New Folder", "Ctrl+Shift+N"),
                 item("paste", "Paste", "Ctrl+V"),
+                item("paste-file", "Paste Clipboard as File", "Ctrl+Alt+V"),
+                item("toggle-shelf", "Drag Shelf", "Ctrl+Shift+D"),
                 MenuEntry::Separator,
                 item("duplicates", "Find Duplicates", ""),
                 item("treemap", "Disk Usage Treemap", ""),
@@ -1542,6 +1619,10 @@ impl App {
             }
             "new-folder" => self.new_folder(),
             "paste" => window.request_clipboard_text(),
+            "tags" => self.open_tag_dialog(),
+            "add-shelf" => self.add_selected_to_shelf(),
+            "toggle-shelf" => self.toggle_shelf(),
+            "paste-file" => self.paste_as_file(window),
             "toggle-hidden" => {
                 self.toggle_show_hidden();
             }
@@ -1609,6 +1690,9 @@ impl App {
         }
         // Terminal pane claims its clicks (focus / close / restart).
         if button == MouseButton::Left && self.terminal_click(x, y, w, h) {
+            return;
+        }
+        if self.shelf_click(x, y, button, w, h) {
             return;
         }
         if y < TABS_H {
@@ -1697,6 +1781,9 @@ impl App {
         // Sidebar
         if x < SIDEBAR_W {
             if button == MouseButton::Left && self.network_sidebar_click(x, y, h) {
+                return;
+            }
+            if button == MouseButton::Left && self.tags_sidebar_click(x, y, h) {
                 return;
             }
             if button == MouseButton::Left {
@@ -1793,6 +1880,16 @@ impl App {
                     self.kb_focus = Some(FocusTarget::Row(vi));
                     let entry = self.visible_entry(vi).cloned();
                     self.select_click(vi, mods);
+                    self.drag = Some(DragState {
+                        paths: self
+                            .selected_entries()
+                            .iter()
+                            .map(|e| e.path.clone())
+                            .collect(),
+                        start: Point::new(x, y),
+                        active: false,
+                        from_shelf: false,
+                    });
                     if let Some(entry) = entry {
                         let now = Instant::now();
                         let double = matches!(&self.last_click, Some((p, t)) if *p == entry.path && now.duration_since(*t) < Duration::from_millis(450));
@@ -2025,6 +2122,10 @@ impl App {
                         self.set_clipboard_files(window, true);
                         return false;
                     }
+                    'v' if mods.alt => {
+                        self.paste_as_file(window);
+                        return false;
+                    }
                     'v' if self.focus == Focus::None => {
                         window.request_clipboard_text();
                         return false;
@@ -2037,12 +2138,24 @@ impl App {
                         self.toggle_show_hidden();
                         return false;
                     }
+                    'd' if mods.shift => {
+                        self.toggle_shelf();
+                        return false;
+                    }
                     'p' if mods.shift => {
                         self.open_palette();
                         return false;
                     }
                     'v' if mods.shift => {
                         self.toggle_preview();
+                        return false;
+                    }
+                    'z' if self.focus == Focus::None && !mods.shift => {
+                        self.undo_op();
+                        return false;
+                    }
+                    'y' if self.focus == Focus::None => {
+                        self.redo_op();
                         return false;
                     }
                     _ => {}
@@ -2261,6 +2374,28 @@ fn main() {
     if let Some(url) = std::env::var_os("UNIFY_NETWORK_CONNECT") {
         app.network_connect_url(&url.to_string_lossy());
     }
+    if std::env::var_os("UNIFY_SHELF").is_some() {
+        app.shelf_open = true;
+        let paths: Vec<PathBuf> = app
+            .tab_ref()
+            .visible
+            .iter()
+            .filter_map(|&i| app.tab_ref().entries.get(i))
+            .take(4)
+            .map(|e| e.path.clone())
+            .collect();
+        organize::shelf_add(&mut app.shelf, &paths);
+    }
+    if let Some(tag) = std::env::var_os("UNIFY_TAG_FILTER") {
+        app.tag_filter = Some(tag.to_string_lossy().into_owned());
+        app.refilter();
+    }
+    if std::env::var_os("UNIFY_TAGS").is_some() {
+        if let Some(first) = app.visible_entry(0).cloned() {
+            app.tab().selected = HashSet::from([first.path]);
+        }
+        app.open_tag_dialog();
+    }
     if std::env::var_os("UNIFY_TERMINAL").is_some() {
         app.toggle_terminal();
     }
@@ -2275,6 +2410,17 @@ fn main() {
             })
             .unwrap_or(0);
         app.open_settings(section);
+    }
+    if let Ok(demo) = std::env::var("UNIFY_OPS_DEMO") {
+        // Debug hook: UNIFY_OPS_DEMO=<src>:<dest-dir> queues a copy job
+        // (used for progress/conflict screenshots).
+        if let Some((src, dest)) = demo.split_once(':') {
+            app.submit_op(unify_core::OpJob::new(
+                unify_core::JobKind::Copy,
+                vec![PathBuf::from(src)],
+                PathBuf::from(dest),
+            ));
+        }
     }
     if let Some(query) = std::env::var_os("UNIFY_GLOBAL_SEARCH") {
         app.open_global_search(Some(query.to_string_lossy().into_owned()));
@@ -2340,11 +2486,19 @@ fn main() {
             }
             Some(Event::MouseMove { x, y, .. }) => {
                 app.hover = Point::new(x as f32, y as f32);
+                app.drag_move(x as f32, y as f32, height as f32);
+                if app.drag.as_ref().map(|d| d.active).unwrap_or(false) {
+                    dirty = true;
+                }
                 if let Some(menu) = &mut app.menu {
                     if menu.mouse_move(app.hover) {
                         dirty = true;
                     }
                 }
+            }
+            Some(Event::MouseUp { x, y, .. }) => {
+                app.drag_up(x as f32, y as f32, width as f32, height as f32);
+                dirty = true;
             }
             Some(Event::Wheel { delta_y, .. }) => {
                 app.on_wheel(delta_y, width as f32, height as f32);
@@ -2367,6 +2521,16 @@ fn main() {
             Some(Event::PasteText(s)) => {
                 if app.terminal.open && app.terminal.focused {
                     app.terminal.send_text(&s);
+                } else if app.paste_as_file_pending {
+                    app.paste_as_file_pending = false;
+                    if !app.paste_text_as_file(&s) {
+                        app.paste_text(&s);
+                    }
+                } else if app.paste_text_as_file_pending {
+                    app.paste_text_as_file_pending = false;
+                    if !app.paste_text_as_file(&s) {
+                        app.paste_text(&s);
+                    }
                 } else if app.focus == Focus::None {
                     app.paste_text(&s);
                 } else {
@@ -2374,7 +2538,20 @@ fn main() {
                 }
                 dirty = true;
             }
-            Some(Event::DropFiles { paths, .. }) => {
+            Some(Event::PasteImage { mime, bytes }) => {
+                app.paste_image(&mime, &bytes, &mut *window);
+                dirty = true;
+            }
+            Some(Event::DropFiles { paths, x, y }) => {
+                if app.shelf_open
+                    && app
+                        .shelf_rect(width as f32, height as f32)
+                        .contains(Point::new(x as f32, y as f32))
+                {
+                    organize::shelf_add(&mut app.shelf, &paths);
+                    dirty = true;
+                    continue;
+                }
                 let text = paths
                     .iter()
                     .map(|p| p.display().to_string())
@@ -2390,6 +2567,9 @@ fn main() {
             dirty = true;
         }
         if app.poll_index() {
+            dirty = true;
+        }
+        if app.poll_ops() {
             dirty = true;
         }
         if app.poll_terminal(width as f32, height as f32, &text) {

@@ -114,6 +114,12 @@ pub enum Event {
     Close,
     /// Clipboard text delivered after `request_clipboard_text`.
     PasteText(String),
+    /// Clipboard image delivered after `request_clipboard_image`.
+    /// Empty `bytes` means the clipboard holds no image.
+    PasteImage {
+        mime: String,
+        bytes: Vec<u8>,
+    },
     /// Drag entered/hovering with file payload available.
     DragOver {
         x: i32,
@@ -205,6 +211,12 @@ pub trait Window {
     fn set_clipboard_text(&mut self, _text: String) {}
     /// Ask for clipboard text; delivered as `Event::PasteText`.
     fn request_clipboard_text(&mut self) {}
+    /// Ask for a clipboard image; delivered as `Event::PasteImage`
+    /// (empty bytes when none). Backends without image support fall
+    /// back to requesting text.
+    fn request_clipboard_image(&mut self) {
+        self.request_clipboard_text();
+    }
 }
 
 pub fn create_window(config: &WindowConfig) -> Result<Box<dyn Window>, PlatformError> {

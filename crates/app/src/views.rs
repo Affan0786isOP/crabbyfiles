@@ -256,13 +256,29 @@ impl App {
                         true,
                     );
                 } else {
+                    let fitted = text.fit(&entry.name, 13.0, rect.width() - 76.0);
+                    let name_w = text.width(&fitted, 13.0);
                     text.draw(
                         p.framebuffer(),
-                        &text.fit(&entry.name, 13.0, rect.width() - 76.0),
+                        &fitted,
                         rect.left() + 40.0,
                         y + 20.0,
                         13.0,
                         t.text,
+                    );
+                    let used = self.draw_entry_marks(
+                        p,
+                        text,
+                        entry,
+                        rect.left() + 46.0 + name_w,
+                        y + 15.0,
+                    );
+                    self.draw_git_badge(
+                        p,
+                        text,
+                        entry,
+                        rect.left() + 50.0 + name_w + used,
+                        y + 15.0,
                     );
                 }
                 if entry.is_dir {

@@ -427,9 +427,23 @@ pub fn move_to_trash_in(path: &Path, trash: &Path) -> OpResult<PathBuf> {
 /// One undoable action.
 #[derive(Debug, Clone)]
 pub enum UndoAction {
-    Rename { from: PathBuf, to: PathBuf },
-    Move { from: PathBuf, to: PathBuf },
-    Trash { original: PathBuf, trashed: PathBuf },
+    Rename {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    Move {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    /// A copy created `to` from `from`; undo removes the copy.
+    Copy {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    Trash {
+        original: PathBuf,
+        trashed: PathBuf,
+    },
 }
 
 impl UndoAction {
@@ -443,6 +457,9 @@ impl UndoAction {
             UndoAction::Move { from, to } => {
                 format!("Move {} → {}", from.display(), to.display())
             }
+            UndoAction::Copy { from, to } => {
+                format!("Copy {} → {}", from.display(), to.display())
+            }
             UndoAction::Trash { original, .. } => {
                 format!("Delete {}", original.display())
             }
@@ -454,6 +471,11 @@ impl UndoAction {
         match self {
             UndoAction::Rename { from, to } | UndoAction::Move { from, to } => {
                 move_path(to, from, ConflictPolicy::Fail, &cancel, &mut |_| {})?;
+            }
+            UndoAction::Copy { to, .. } => {
+                // Remove the copy (to trash, so a mistaken undo is
+                // itself recoverable).
+                move_to_trash(to)?;
             }
             UndoAction::Trash { original, trashed } => {
                 if let Some(parent) = original.parent() {
@@ -476,6 +498,9 @@ impl UndoAction {
         match self {
             UndoAction::Rename { from, to } | UndoAction::Move { from, to } => {
                 move_path(from, to, ConflictPolicy::Fail, &cancel, &mut |_| {})?;
+            }
+            UndoAction::Copy { from, to } => {
+                copy_path(from, to, ConflictPolicy::Fail, &cancel, &mut |_| {})?;
             }
             UndoAction::Trash { original, trashed } => {
                 move_path(

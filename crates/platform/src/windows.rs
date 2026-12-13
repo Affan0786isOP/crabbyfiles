@@ -197,6 +197,7 @@ const DIB_RGB_COLORS: UINT = 0;
 const SRCCOPY: DWORD = 0x00CC_0020;
 const HALFTONE: i32 = 4;
 const CF_UNICODETEXT: UINT = 13;
+const CF_DIB: UINT = 8;
 const GMEM_MOVEABLE: UINT = 0x0002;
 const ERROR_CLASS_ALREADY_EXISTS: DWORD = 1410;
 
@@ -959,6 +960,56 @@ impl Window for WinWindow {
         if let Some(text) = text {
             self.state().queue.push_back(Event::PasteText(text));
         }
+    }
+
+    fn request_clipboard_image(&mut self) {
+        // CF_DIB is a BITMAPINFOHEADER + pixels; wrap it in a
+        // BITMAPFILEHEADER so the app can write a .bmp directly.
+        let bytes = unsafe {
+            if IsClipboardFormatAvailable(CF_DIB) == FALSE || OpenClipboard(self.hwnd) == FALSE {
+                None
+            } else {
+                let mem = GetClipboardData(CF_DIB);
+                let out = if mem.is_null() {
+                    None
+                } else {
+                    let size = GlobalSize(mem);
+                    let src = GlobalLock(mem) as *const u8;
+                    if src.is_null() || size < 40 {
+                        None
+                    } else {
+                        let dib = std::slice::from_raw_parts(src, size).to_vec();
+                        GlobalUnlock(mem);
+                        let header_size = u32::from_le_bytes(dib[0..4].try_into().unwrap());
+                        let bit_count = u16::from_le_bytes(dib[14..16].try_into().unwrap());
+                        let colors = if bit_count <= 8 {
+                            let used = u32::from_le_bytes(dib[32..36].try_into().unwrap());
+                            if used == 0 {
+                                1u32 << bit_count
+                            } else {
+                                used
+                            }
+                        } else {
+                            0
+                        };
+                        let offset = 14 + header_size + colors * 4;
+                        let mut bmp = Vec::with_capacity(14 + dib.len());
+                        bmp.extend_from_slice(b"BM");
+                        bmp.extend_from_slice(&((14 + dib.len()) as u32).to_le_bytes());
+                        bmp.extend_from_slice(&[0, 0, 0, 0]);
+                        bmp.extend_from_slice(&offset.to_le_bytes());
+                        bmp.extend_from_slice(&dib);
+                        Some(bmp)
+                    }
+                };
+                CloseClipboard();
+                out
+            }
+        };
+        self.state().queue.push_back(Event::PasteImage {
+            mime: "image/bmp".into(),
+            bytes: bytes.unwrap_or_default(),
+        });
     }
 }
 

@@ -7,6 +7,27 @@ version (currently 0.1.0, pre-release).
 ## [Unreleased]
 
 ### Added
+- Tags/labels/ratings UI: right-click *Tags & Rating…* dialog (7 color
+  labels, 0–5 stars, comma-separated tags; multi-select with shared
+  prefill), colored dots + stars in list/grid/column/dual views,
+  sidebar TAGS section with counts and click-to-filter, persisted via
+  the core library sidecar (`library.toml`, portable-aware) and
+  following renames. Git status badges (M/A/?/R/D/U pills, folders
+  aggregate) from `git status --porcelain -z`, refreshed on
+  navigation/F5. Drag shelf (Ctrl+Shift+D): drag items in (bottom edge
+  reveals it), collect across folders, select chips, Copy/Move Here,
+  drag chips out to copy, external drops onto the panel. Paste
+  clipboard as file (Ctrl+Alt+V): X11 `image/png` selection and
+  Windows CF_DIB (wrapped as BMP) become `Clipboard Image.*`, text
+  becomes `Clipboard.txt`, file lists still paste as files.
+- Operations queue: paste, delete-to-trash, and drag-and-drop now run as
+  sequential background jobs (core `opqueue`) with a progress dialog
+  (overall + per-job bars, pause/resume/cancel per job, Esc hides while
+  jobs keep running). Destination conflicts prompt Replace / Skip /
+  Keep both with an apply-to-all checkbox (keys R/S/K/A). Optional
+  verified copies (Settings → Behavior → Verify copies) SHA-256-check
+  every copied file. Completed jobs feed the undo stack: Ctrl+Z /
+  Ctrl+Y undo/redo copy, move, trash, and rename.
 - Nearby trusted devices (TOFU): accepting a transfer pins the sender's
   static key in a persisted trust store; discovered/incoming devices are
   badged trusted, same-name-different-key raises a key-mismatch warning

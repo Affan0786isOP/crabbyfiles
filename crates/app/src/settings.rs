@@ -191,6 +191,13 @@ pub(crate) fn trust_path() -> PathBuf {
     config_dir().join("trusted-devices.txt")
 }
 
+pub(crate) fn library_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("UNIFY_LIBRARY_FILE") {
+        return PathBuf::from(path);
+    }
+    data_dir().join("library.toml")
+}
+
 pub(crate) fn index_path() -> PathBuf {
     if let Some(path) = std::env::var_os("UNIFY_INDEX_FILE") {
         return PathBuf::from(path);
@@ -289,6 +296,7 @@ pub(crate) struct AppSettings {
     pub view: ViewMode,
     pub show_hidden: bool,
     pub confirm_delete: bool,
+    pub verify_copies: bool,
     pub single_click: bool,
     pub device_name: String,
     pub visibility: Visibility,
@@ -309,6 +317,7 @@ impl Default for AppSettings {
             view: ViewMode::List,
             show_hidden: false,
             confirm_delete: false,
+            verify_copies: false,
             single_click: false,
             device_name: String::new(),
             visibility: Visibility::Everyone,
@@ -371,6 +380,9 @@ impl AppSettings {
             confirm_delete: cfg
                 .get_bool("behavior.confirm_delete")
                 .unwrap_or(d.confirm_delete),
+            verify_copies: cfg
+                .get_bool("behavior.verify_copies")
+                .unwrap_or(d.verify_copies),
             single_click: cfg
                 .get_string("behavior.open_click")
                 .map(|s| s == "single")
@@ -405,6 +417,10 @@ impl AppSettings {
         cfg.set(
             "behavior.confirm_delete",
             ConfigValue::Bool(self.confirm_delete),
+        );
+        cfg.set(
+            "behavior.verify_copies",
+            ConfigValue::Bool(self.verify_copies),
         );
         cfg.set(
             "behavior.open_click",
@@ -565,6 +581,7 @@ enum Act {
     ToggleDual,
     ToggleHidden,
     ToggleConfirm,
+    ToggleVerify,
     ClickMode(bool),
     Visibility(Visibility),
     TrustAuto(usize),
@@ -667,6 +684,10 @@ fn layout(section: usize, w: f32, h: f32, trusted_count: usize) -> (Rect, Vec<(A
             acts.push((
                 Act::ToggleConfirm,
                 Rect::new(cx + cw - 56.0, row(1) + 4.0, 52.0, 30.0),
+            ));
+            acts.push((
+                Act::ToggleVerify,
+                Rect::new(cx + cw - 56.0, row(3) + 4.0, 52.0, 30.0),
             ));
             seg(&mut acts, 2, &[Act::ClickMode(false), Act::ClickMode(true)]);
         }
@@ -783,6 +804,9 @@ impl App {
             Act::ToggleHidden => self.toggle_show_hidden(),
             Act::ToggleConfirm => {
                 self.settings.confirm_delete = !self.settings.confirm_delete;
+            }
+            Act::ToggleVerify => {
+                self.settings.verify_copies = !self.settings.verify_copies;
             }
             Act::ClickMode(single) => self.settings.single_click = single,
             Act::Visibility(v) => {
@@ -965,7 +989,7 @@ impl App {
             if on { t.accent_text } else { t.text_muted },
         );
     }
-    fn draw_segment(
+    pub(crate) fn draw_segment(
         &self,
         p: &mut Painter,
         text: &TextRenderer,
@@ -1192,6 +1216,14 @@ impl App {
                     "Ask before moving to trash",
                 );
                 self.draw_row_label(p, text, cx, row(2), "Open items with", "");
+                self.draw_row_label(
+                    p,
+                    text,
+                    cx,
+                    row(3),
+                    "Verify copies",
+                    "SHA-256 check after copying",
+                );
                 text.draw(
                     p.framebuffer(),
                     if s.single_click {
@@ -1200,7 +1232,7 @@ impl App {
                         "Double click opens; single click selects."
                     },
                     cx,
-                    row(3) + 22.0,
+                    row(4) + 22.0,
                     12.5,
                     t.text_muted,
                 );
@@ -1208,6 +1240,7 @@ impl App {
                     match act {
                         Act::ToggleHidden => self.draw_toggle(p, *rect, self.show_hidden),
                         Act::ToggleConfirm => self.draw_toggle(p, *rect, s.confirm_delete),
+                        Act::ToggleVerify => self.draw_toggle(p, *rect, s.verify_copies),
                         Act::ClickMode(single) => self.draw_segment(
                             p,
                             text,

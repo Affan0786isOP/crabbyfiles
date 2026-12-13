@@ -1,0 +1,1314 @@
+//! Phase: tags / color labels / star ratings (persisted via the core
+//! library sidecar), Git status badges, the drag shelf, and
+//! paste-clipboard-as-file. Std-only, on our own crates.
+
+use crate::*;
+use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
+use unify_core::ops::{self, ConflictPolicy};
+
+/// Finder-style color labels offered in the Tags & Rating dialog.
+pub(crate) const LABELS: &[(&str, Color)] = &[
+    ("red", Color::rgb(239, 68, 68)),
+    ("orange", Color::rgb(249, 115, 22)),
+    ("yellow", Color::rgb(234, 179, 8)),
+    ("green", Color::rgb(34, 197, 94)),
+    ("blue", Color::rgb(59, 130, 246)),
+    ("purple", Color::rgb(168, 85, 247)),
+    ("gray", Color::rgb(148, 163, 184)),
+];
+
+pub(crate) fn label_color(name: &str) -> Option<Color> {
+    LABELS
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, c)| *c)
+}
+
+/// Stable dot color for a free-form tag name.
+pub(crate) fn tag_color(tag: &str) -> Color {
+    const PALETTE: &[Color] = &[
+        Color::rgb(239, 68, 68),
+        Color::rgb(249, 115, 22),
+        Color::rgb(234, 179, 8),
+        Color::rgb(34, 197, 94),
+        Color::rgb(20, 184, 166),
+        Color::rgb(59, 130, 246),
+        Color::rgb(168, 85, 247),
+        Color::rgb(236, 72, 153),
+    ];
+    let mut hash: u32 = 2166136261;
+    for b in tag.to_lowercase().bytes() {
+        hash ^= b as u32;
+        hash = hash.wrapping_mul(16777619);
+    }
+    PALETTE[(hash as usize) % PALETTE.len()]
+}
+
+pub(crate) struct TagDlg {
+    pub paths: Vec<PathBuf>,
+    pub field: TextField,
+    pub color: Option<String>,
+    pub rating: u8,
+}
+
+// ---- Git badges ------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum GitBadge {
+    Conflict,
+    Deleted,
+    Modified,
+    Renamed,
+    Added,
+    Untracked,
+}
+
+impl GitBadge {
+    pub(crate) fn letter(self) -> &'static str {
+        match self {
+            GitBadge::Conflict => "U",
+            GitBadge::Deleted => "D",
+            GitBadge::Modified => "M",
+            GitBadge::Renamed => "R",
+            GitBadge::Added => "A",
+            GitBadge::Untracked => "?",
+        }
+    }
+    fn color(self) -> Color {
+        match self {
+            GitBadge::Conflict => Color::rgb(220, 38, 38),
+            GitBadge::Deleted => Color::rgb(220, 38, 38),
+            GitBadge::Modified => Color::rgb(217, 119, 6),
+            GitBadge::Renamed => Color::rgb(124, 58, 237),
+            GitBadge::Added => Color::rgb(22, 163, 74),
+            GitBadge::Untracked => Color::rgb(100, 116, 139),
+        }
+    }
+    fn priority(self) -> u8 {
+        match self {
+            GitBadge::Conflict => 5,
+            GitBadge::Deleted => 4,
+            GitBadge::Modified => 3,
+            GitBadge::Renamed => 2,
+            GitBadge::Added => 1,
+            GitBadge::Untracked => 0,
+        }
+    }
+    fn merge(self, other: GitBadge) -> GitBadge {
+        if other.priority() > self.priority() {
+            other
+        } else {
+            self
+        }
+    }
+    fn from_xy(x: u8, y: u8) -> Option<GitBadge> {
+        if x == b'?' && y == b'?' {
+            return Some(GitBadge::Untracked);
+        }
+        if x == b'U' || y == b'U' || (x == b'A' && y == b'A') || (x == b'D' && y == b'D') {
+            return Some(GitBadge::Conflict);
+        }
+        // Worktree state wins over index state for display.
+        for c in [y, x] {
+            match c {
+                b'M' => return Some(GitBadge::Modified),
+                b'D' => return Some(GitBadge::Deleted),
+                b'R' | b'C' => return Some(GitBadge::Renamed),
+                b'A' => return Some(GitBadge::Added),
+                _ => {}
+            }
+        }
+        None
+    }
+}
+
+/// Parse `git status --porcelain=v1 -z` output into (repo-relative path,
+/// badge) pairs. Rename/copy entries carry a second NUL-separated path
+/// (the source), which is consumed and skipped.
+pub(crate) fn parse_porcelain_z(data: &[u8]) -> Vec<(PathBuf, GitBadge)> {
+    let mut out = Vec::new();
+    let mut parts = data.split(|b| *b == 0).peekable();
+    while let Some(part) = parts.next() {
+        if part.len() < 4 || part[2] != b' ' {
+            continue;
+        }
+        let (x, y) = (part[0], part[1]);
+        let path = String::from_utf8_lossy(&part[3..]).into_owned();
+        if matches!(x, b'R' | b'C') {
+            let _ = parts.next(); // source path
+        }
+        if let Some(badge) = GitBadge::from_xy(x, y) {
+            out.push((PathBuf::from(path), badge));
+        }
+    }
+    out
+}
+
+/// Run git in `dir`; returns absolute-path badges with folder aggregates
+/// (a folder shows the highest-priority badge of anything inside it).
+/// Empty when git is absent or `dir` is not in a work tree.
+pub(crate) fn compute_git_badges(dir: &Path) -> HashMap<PathBuf, GitBadge> {
+    let mut map: HashMap<PathBuf, GitBadge> = HashMap::new();
+    let root = std::process::Command::new("git")
+        .args(["rev-parse", "--show-toplevel"])
+        .current_dir(dir)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| PathBuf::from(String::from_utf8_lossy(&o.stdout).trim().to_string()));
+    let Some(root) = root else { return map };
+    let status = std::process::Command::new("git")
+        .args(["status", "--porcelain=v1", "-z", "--untracked-files=normal"])
+        .current_dir(&root)
+        .output()
+        .ok()
+        .filter(|o| o.status.success());
+    let Some(status) = status else { return map };
+    for (rel, badge) in parse_porcelain_z(&status.stdout) {
+        let abs = root.join(&rel);
+        // Exact path plus every ancestor folder up to the repo root.
+        let mut cur: Option<&Path> = Some(&abs);
+        while let Some(p) = cur {
+            let entry = map.entry(p.to_path_buf()).or_insert(badge);
+            *entry = entry.merge(badge);
+            if p == root.as_path() {
+                break;
+            }
+            cur = p.parent();
+        }
+    }
+    map
+}
+
+// ---- drag shelf ------------------------------------------------------------
+
+pub(crate) struct DragState {
+    pub paths: Vec<PathBuf>,
+    pub start: Point,
+    pub active: bool,
+    pub from_shelf: bool,
+}
+
+const SHELF_H: f32 = 168.0;
+
+/// Dedupe-preserving-order shelf insertion (pure, for tests).
+pub(crate) fn shelf_add(shelf: &mut Vec<PathBuf>, paths: &[PathBuf]) -> usize {
+    let mut added = 0;
+    for p in paths {
+        if !shelf.contains(p) {
+            shelf.push(p.clone());
+            added += 1;
+        }
+    }
+    added
+}
+
+/// File name/extension for a pasted clipboard image by MIME + magic.
+pub(crate) fn clipboard_image_name(mime: &str, bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(&[0x89, b'P', b'N', b'G']) || mime.contains("png") {
+        "Clipboard Image.png"
+    } else if bytes.starts_with(&[0xFF, 0xD8]) || mime.contains("jpeg") || mime.contains("jpg") {
+        "Clipboard Image.jpg"
+    } else if bytes.starts_with(b"GIF8") || mime.contains("gif") {
+        "Clipboard Image.gif"
+    } else if bytes.starts_with(b"BM") || mime.contains("bmp") {
+        "Clipboard Image.bmp"
+    } else if bytes.starts_with(b"RIFF") || mime.contains("webp") {
+        "Clipboard Image.webp"
+    } else {
+        "Clipboard Image.png"
+    }
+}
+
+impl App {
+    // ---- library persistence ----------------------------------------------
+    pub(crate) fn save_library(&self) {
+        if let Some(parent) = self.library_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = self.library.save(&self.library_path);
+    }
+
+    pub(crate) fn refresh_git(&mut self) {
+        let dir = self.tab_ref().current.clone();
+        self.git_badges = compute_git_badges(&dir);
+    }
+
+    pub(crate) fn git_badge(&self, path: &Path) -> Option<GitBadge> {
+        self.git_badges.get(path).copied()
+    }
+
+    // ---- entry marks (dots / stars / badge) --------------------------------
+    /// Draw color-label dot, tag dots and star rating starting at `x`
+    /// (vertically centered on `cy`). Returns the width consumed.
+    pub(crate) fn draw_entry_marks(
+        &self,
+        p: &mut Painter,
+        text: &TextRenderer,
+        entry: &Entry,
+        x: f32,
+        cy: f32,
+    ) -> f32 {
+        let Some(meta) = self.library.meta(&entry.path) else {
+            return 0.0;
+        };
+        let mut cx = x;
+        if let Some(color) = meta.color.as_deref().and_then(label_color) {
+            p.circle(Point::new(cx + 5.0, cy), 5.0, color);
+            cx += 15.0;
+        }
+        for tag in meta.tags.iter().take(4) {
+            p.circle(Point::new(cx + 4.0, cy), 4.0, tag_color(tag));
+            cx += 12.0;
+        }
+        if meta.rating > 0 {
+            let stars = "★".repeat(meta.rating as usize);
+            text.draw(
+                p.framebuffer(),
+                &stars,
+                cx + 2.0,
+                cy + 4.5,
+                11.0,
+                Color::rgb(245, 158, 11),
+            );
+            cx += 4.0 + text.width(&stars, 11.0);
+        }
+        cx - x
+    }
+
+    /// Small pill with the Git status letter; returns width consumed.
+    pub(crate) fn draw_git_badge(
+        &self,
+        p: &mut Painter,
+        text: &TextRenderer,
+        entry: &Entry,
+        x: f32,
+        cy: f32,
+    ) -> f32 {
+        let Some(badge) = self.git_badge(&entry.path) else {
+            return 0.0;
+        };
+        let r = Rect::new(x, cy - 8.0, 16.0, 16.0);
+        p.rounded_rect(r, 4.0, badge.color().with_alpha(36));
+        p.border(r, 4.0, 1.0, badge.color().with_alpha(160));
+        let tw = text.width(badge.letter(), 10.5);
+        text.draw(
+            p.framebuffer(),
+            badge.letter(),
+            x + (16.0 - tw) / 2.0,
+            cy + 3.5,
+            10.5,
+            badge.color(),
+        );
+        20.0
+    }
+
+    // ---- tags sidebar -------------------------------------------------------
+    /// (header_y, rows) where a row is (rect, Some(tag) or None for All).
+    pub(crate) fn tags_sidebar_rows(&self, h: f32) -> (f32, Vec<(Rect, Option<String>)>) {
+        let (_, net_rows) = self.network_sidebar_rows(h);
+        let net_bottom = net_rows
+            .last()
+            .map(|(r, _)| r.bottom())
+            .unwrap_or(TABS_H + TOOLBAR_H + 48.0);
+        let header_y = net_bottom + 14.0;
+        let card_y = h - STATUS_H - self.terminal.height() - 104.0;
+        let mut rows = Vec::new();
+        let mut y = header_y + 18.0;
+        if self.tag_filter.is_some() && y + 30.0 <= card_y - 8.0 {
+            rows.push((Rect::new(10.0, y, SIDEBAR_W - 20.0, 30.0), None));
+            y += 34.0;
+        }
+        for (tag, _) in self.library.all_tags() {
+            if y + 30.0 > card_y - 8.0 {
+                break;
+            }
+            rows.push((Rect::new(10.0, y, SIDEBAR_W - 20.0, 30.0), Some(tag)));
+            y += 34.0;
+        }
+        (header_y, rows)
+    }
+
+    pub(crate) fn draw_tags_sidebar(&self, p: &mut Painter, text: &TextRenderer, h: f32) {
+        let t = &self.theme;
+        let (header_y, rows) = self.tags_sidebar_rows(h);
+        let counts: HashMap<String, usize> = self.library.all_tags().into_iter().collect();
+        text.draw(
+            p.framebuffer(),
+            "TAGS",
+            18.0,
+            header_y + 12.0,
+            11.0,
+            t.text_muted,
+        );
+        if rows.is_empty() {
+            text.draw(
+                p.framebuffer(),
+                "Right-click → Tags & Rating…",
+                18.0,
+                header_y + 36.0,
+                11.5,
+                t.text_muted.with_alpha(170),
+            );
+            return;
+        }
+        for (r, tag) in rows {
+            let active = match (&tag, &self.tag_filter) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                _ => false,
+            };
+            if active || r.contains(self.hover) {
+                p.rounded_rect(
+                    r,
+                    8.0,
+                    if active {
+                        t.surface_selected
+                    } else {
+                        t.surface_hover
+                    },
+                );
+            }
+            match &tag {
+                None => {
+                    text.draw(
+                        p.framebuffer(),
+                        "✕  All items",
+                        r.left() + 12.0,
+                        r.top() + 20.0,
+                        13.0,
+                        t.text,
+                    );
+                }
+                Some(tag) => {
+                    p.circle(
+                        Point::new(r.left() + 16.0, r.center().y),
+                        5.0,
+                        tag_color(tag),
+                    );
+                    let label = format!("{}  ({})", tag, counts.get(tag).copied().unwrap_or(0));
+                    text.draw(
+                        p.framebuffer(),
+                        &text.fit(&label, 13.0, r.width() - 44.0),
+                        r.left() + 30.0,
+                        r.top() + 20.0,
+                        13.0,
+                        t.text,
+                    );
+                }
+            }
+        }
+    }
+
+    pub(crate) fn tags_sidebar_click(&mut self, x: f32, y: f32, h: f32) -> bool {
+        let (_, rows) = self.tags_sidebar_rows(h);
+        for (r, tag) in rows {
+            if r.contains(Point::new(x, y)) {
+                match tag {
+                    None => {
+                        self.tag_filter = None;
+                        self.tab().status = "Tag filter cleared".into();
+                    }
+                    Some(tag) => {
+                        if self
+                            .tag_filter
+                            .as_deref()
+                            .map(|f| f.eq_ignore_ascii_case(&tag))
+                            .unwrap_or(false)
+                        {
+                            self.tag_filter = None;
+                            self.tab().status = "Tag filter cleared".into();
+                        } else {
+                            self.tab().status = format!("Showing items tagged “{tag}”");
+                            self.tag_filter = Some(tag);
+                        }
+                    }
+                }
+                self.tab().scroll = 0.0;
+                self.refilter();
+                return true;
+            }
+        }
+        false
+    }
+
+    // ---- Tags & Rating dialog ----------------------------------------------
+    pub(crate) fn open_tag_dialog(&mut self) {
+        let paths: Vec<PathBuf> = self
+            .selected_entries()
+            .iter()
+            .map(|e| e.path.clone())
+            .collect();
+        if paths.is_empty() {
+            self.tab().status = "Select an item first to tag it".into();
+            return;
+        }
+        // Prefill with tags common to the whole selection; color/rating
+        // only when uniform.
+        let mut common: Vec<String> = self
+            .library
+            .meta(&paths[0])
+            .map(|m| m.tags.clone())
+            .unwrap_or_default();
+        for path in &paths[1..] {
+            let tags = self
+                .library
+                .meta(path)
+                .map(|m| m.tags.clone())
+                .unwrap_or_default();
+            common.retain(|t| tags.iter().any(|x| x.eq_ignore_ascii_case(t)));
+        }
+        let color0 = self.library.meta(&paths[0]).and_then(|m| m.color.clone());
+        let color = if paths
+            .iter()
+            .all(|p| self.library.meta(p).and_then(|m| m.color.clone()) == color0)
+        {
+            color0
+        } else {
+            None
+        };
+        let rating0 = self.library.meta(&paths[0]).map(|m| m.rating).unwrap_or(0);
+        let rating = if paths
+            .iter()
+            .all(|p| self.library.meta(p).map(|m| m.rating).unwrap_or(0) == rating0)
+        {
+            rating0
+        } else {
+            0
+        };
+        let mut field = TextField::new(ui::WidgetId(30), "Tags, comma separated…");
+        field.set_text(common.join(", "));
+        self.tag_dlg = Some(TagDlg {
+            paths,
+            field,
+            color,
+            rating,
+        });
+        self.focus = Focus::None;
+    }
+
+    fn apply_tag_dialog(&mut self) {
+        let Some(dlg) = self.tag_dlg.take() else {
+            return;
+        };
+        let tags: Vec<&str> = dlg
+            .field
+            .text()
+            .split(',')
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .collect();
+        for path in &dlg.paths {
+            self.library.set_tags(path, &tags);
+            self.library.set_color(path, dlg.color.as_deref());
+            self.library.set_rating(path, dlg.rating);
+        }
+        self.save_library();
+        self.refilter();
+        self.tab().status = format!(
+            "Tags updated for {} item(s){}",
+            dlg.paths.len(),
+            if tags.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", tags.join(", "))
+            }
+        );
+    }
+
+    fn tag_dlg_rect(w: f32, h: f32) -> Rect {
+        let bw = 520.0f32.min(w - 40.0);
+        let bh = 404.0;
+        Rect::new((w - bw) / 2.0, ((h - bh) / 2.0).max(20.0), bw, bh)
+    }
+    fn tag_swatch_rect(r: Rect, i: usize) -> Rect {
+        // i == LABELS.len() is the "none" swatch.
+        Rect::new(
+            r.left() + 24.0 + i as f32 * 46.0,
+            r.top() + 108.0,
+            36.0,
+            36.0,
+        )
+    }
+    fn tag_star_rect(r: Rect, i: usize) -> Rect {
+        Rect::new(
+            r.left() + 24.0 + i as f32 * 44.0,
+            r.top() + 188.0,
+            38.0,
+            38.0,
+        )
+    }
+    fn tag_field_rect(r: Rect) -> Rect {
+        Rect::new(r.left() + 24.0, r.top() + 268.0, r.width() - 48.0, 40.0)
+    }
+
+    pub(crate) fn draw_tag_dialog(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
+        let Some(dlg) = &self.tag_dlg else { return };
+        let t = &self.theme;
+        p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::from_argb_u32(0x6600_0000));
+        let r = Self::tag_dlg_rect(w, h);
+        p.shadow(
+            r,
+            14.0,
+            Point::new(0.0, 8.0),
+            28.0,
+            Color::from_argb_u32(0x5500_0000),
+        );
+        p.rounded_rect(r, 14.0, t.surface);
+        p.border(r, 14.0, 1.0, t.border);
+        text.draw(
+            p.framebuffer(),
+            "Tags & Rating",
+            r.left() + 24.0,
+            r.top() + 40.0,
+            18.0,
+            t.text,
+        );
+        let sub = if dlg.paths.len() == 1 {
+            dlg.paths[0]
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        } else {
+            format!("{} items selected", dlg.paths.len())
+        };
+        text.draw(
+            p.framebuffer(),
+            &text.fit(&sub, 13.0, r.width() - 48.0),
+            r.left() + 24.0,
+            r.top() + 64.0,
+            13.0,
+            t.text_muted,
+        );
+        text.draw(
+            p.framebuffer(),
+            "COLOR LABEL",
+            r.left() + 24.0,
+            r.top() + 96.0,
+            11.0,
+            t.text_muted,
+        );
+        for (i, (name, color)) in LABELS.iter().enumerate() {
+            let sr = Self::tag_swatch_rect(r, i);
+            p.circle(sr.center(), 13.0, *color);
+            if dlg.color.as_deref() == Some(*name) {
+                p.circle_border(sr.center(), 16.5, 2.5, t.accent);
+            }
+        }
+        let none_r = Self::tag_swatch_rect(r, LABELS.len());
+        p.circle_border(none_r.center(), 13.0, 1.5, t.border);
+        text.draw(
+            p.framebuffer(),
+            "✕",
+            none_r.center().x - 5.0,
+            none_r.center().y + 5.0,
+            13.0,
+            t.text_muted,
+        );
+        if dlg.color.is_none() {
+            p.circle_border(none_r.center(), 16.5, 2.5, t.accent);
+        }
+        text.draw(
+            p.framebuffer(),
+            "RATING",
+            r.left() + 24.0,
+            r.top() + 176.0,
+            11.0,
+            t.text_muted,
+        );
+        for i in 0..5 {
+            let sr = Self::tag_star_rect(r, i);
+            let filled = (i as u8) < dlg.rating;
+            text.draw(
+                p.framebuffer(),
+                if filled { "★" } else { "☆" },
+                sr.left() + 4.0,
+                sr.top() + 30.0,
+                30.0,
+                if filled {
+                    Color::rgb(245, 158, 11)
+                } else {
+                    t.text_muted
+                },
+            );
+        }
+        if dlg.rating > 0 {
+            text.draw(
+                p.framebuffer(),
+                "click again to clear",
+                r.left() + 252.0,
+                r.top() + 214.0,
+                12.0,
+                t.text_muted,
+            );
+        }
+        text.draw(
+            p.framebuffer(),
+            "TAGS (COMMA SEPARATED, EMPTY CLEARS)",
+            r.left() + 24.0,
+            r.top() + 256.0,
+            11.0,
+            t.text_muted,
+        );
+        self.draw_field(p, text, Self::tag_field_rect(r), &dlg.field, true);
+        // Buttons
+        let apply = Rect::new(r.right() - 164.0, r.bottom() - 58.0, 140.0, 40.0);
+        let cancel = Rect::new(r.left() + 24.0, r.bottom() - 58.0, 110.0, 40.0);
+        p.rounded_rect(apply, 9.0, t.accent);
+        text.draw(
+            p.framebuffer(),
+            "Apply",
+            apply.center().x - text.width("Apply", 14.0) / 2.0,
+            apply.center().y + 5.0,
+            14.0,
+            Color::rgb(255, 255, 255),
+        );
+        p.rounded_rect(cancel, 9.0, t.surface_hover);
+        text.draw(
+            p.framebuffer(),
+            "Cancel",
+            cancel.center().x - text.width("Cancel", 14.0) / 2.0,
+            cancel.center().y + 5.0,
+            14.0,
+            t.text,
+        );
+    }
+
+    pub(crate) fn tag_dialog_click(&mut self, x: f32, y: f32, w: f32, h: f32) -> bool {
+        if self.tag_dlg.is_none() {
+            return false;
+        }
+        let r = Self::tag_dlg_rect(w, h);
+        let pt = Point::new(x, y);
+        let apply = Rect::new(r.right() - 164.0, r.bottom() - 58.0, 140.0, 40.0);
+        let cancel = Rect::new(r.left() + 24.0, r.bottom() - 58.0, 110.0, 40.0);
+        if apply.contains(pt) {
+            self.apply_tag_dialog();
+        } else if cancel.contains(pt) || !r.contains(pt) {
+            self.tag_dlg = None;
+        } else if let Some(dlg) = &mut self.tag_dlg {
+            for (i, (name, _)) in LABELS.iter().enumerate() {
+                if Self::tag_swatch_rect(r, i).contains(pt) {
+                    dlg.color = Some((*name).to_string());
+                }
+            }
+            if Self::tag_swatch_rect(r, LABELS.len()).contains(pt) {
+                dlg.color = None;
+            }
+            for i in 0..5 {
+                if Self::tag_star_rect(r, i).contains(pt) {
+                    let want = i as u8 + 1;
+                    dlg.rating = if dlg.rating == want { 0 } else { want };
+                }
+            }
+        }
+        true
+    }
+
+    pub(crate) fn tag_dialog_key(&mut self, key: Key, mods: Modifiers) -> bool {
+        if self.tag_dlg.is_none() {
+            return false;
+        }
+        match key {
+            Key::Escape => self.tag_dlg = None,
+            Key::Enter => self.apply_tag_dialog(),
+            Key::Char(c) if mods.primary() && ('1'..='5').contains(&c) => {
+                if let Some(dlg) = &mut self.tag_dlg {
+                    dlg.rating = c as u8 - b'0';
+                }
+            }
+            _ => {
+                if let Some(dlg) = &mut self.tag_dlg {
+                    Self::edit_field_key(&mut dlg.field, key, mods);
+                }
+            }
+        }
+        true
+    }
+
+    pub(crate) fn tag_dialog_text(&mut self, s: &str) -> bool {
+        if let Some(dlg) = &mut self.tag_dlg {
+            dlg.field.insert(s);
+            true
+        } else {
+            false
+        }
+    }
+
+    // ---- shelf ---------------------------------------------------------------
+    pub(crate) fn shelf_rect(&self, w: f32, h: f32) -> Rect {
+        Rect::new(
+            SIDEBAR_W,
+            h - STATUS_H - self.terminal.height() - SHELF_H,
+            (w - SIDEBAR_W).max(0.0),
+            SHELF_H,
+        )
+    }
+
+    pub(crate) fn toggle_shelf(&mut self) {
+        self.shelf_open = !self.shelf_open;
+        self.tab().status = if self.shelf_open {
+            format!(
+                "Shelf open — {} item(s). Drag files in, drag out to copy here.",
+                self.shelf.len()
+            )
+        } else {
+            "Shelf closed".into()
+        };
+    }
+
+    pub(crate) fn add_selected_to_shelf(&mut self) {
+        let paths: Vec<PathBuf> = self
+            .selected_entries()
+            .iter()
+            .map(|e| e.path.clone())
+            .collect();
+        if paths.is_empty() {
+            self.tab().status = "Select items to add to the shelf".into();
+            return;
+        }
+        let added = shelf_add(&mut self.shelf, &paths);
+        self.shelf_open = true;
+        self.tab().status = format!(
+            "Shelf: {added} added, {} total (Ctrl+Shift+D)",
+            self.shelf.len()
+        );
+    }
+
+    fn shelf_chip_rects(&self, w: f32, h: f32) -> Vec<(Rect, usize)> {
+        let r = self.shelf_rect(w, h);
+        let mut out = Vec::new();
+        let (mut x, mut y) = (r.left() + 16.0, r.top() + 52.0);
+        for (i, path) in self.shelf.iter().enumerate() {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            let cw = (name.chars().count() as f32 * 7.5 + 44.0).clamp(90.0, 240.0);
+            if x + cw > r.right() - 12.0 {
+                x = r.left() + 16.0;
+                y += 40.0;
+            }
+            if y + 34.0 > r.bottom() - 6.0 {
+                break;
+            }
+            out.push((Rect::new(x, y, cw, 34.0), i));
+            x += cw + 10.0;
+        }
+        out
+    }
+
+    fn shelf_button_rects(&self, w: f32, h: f32) -> Vec<(&'static str, Rect)> {
+        let r = self.shelf_rect(w, h);
+        let mut x = r.right() - 16.0;
+        let mut out = Vec::new();
+        for (id, label_w) in [
+            ("close", 34.0),
+            ("clear", 66.0),
+            ("move", 104.0),
+            ("copy", 104.0),
+        ] {
+            x -= label_w;
+            out.push((id, Rect::new(x, r.top() + 10.0, label_w, 30.0)));
+            x -= 8.0;
+        }
+        out
+    }
+
+    pub(crate) fn draw_shelf(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
+        if !self.shelf_open {
+            return;
+        }
+        let t = &self.theme;
+        let r = self.shelf_rect(w, h);
+        p.shadow(
+            r,
+            0.0,
+            Point::new(0.0, -4.0),
+            18.0,
+            Color::from_argb_u32(0x3300_0000),
+        );
+        p.fill_rect(r, t.surface);
+        p.fill_rect(Rect::new(r.left(), r.top(), r.width(), 1.0), t.border);
+        let title = format!(
+            "Shelf · {} item(s){}",
+            self.shelf.len(),
+            if self.shelf_sel.is_empty() {
+                String::new()
+            } else {
+                format!(" · {} selected", self.shelf_sel.len())
+            }
+        );
+        text.draw(
+            p.framebuffer(),
+            &title,
+            r.left() + 16.0,
+            r.top() + 30.0,
+            14.5,
+            t.text,
+        );
+        for (id, br) in self.shelf_button_rects(w, h) {
+            let label = match id {
+                "copy" => "Copy Here",
+                "move" => "Move Here",
+                "clear" => "Clear",
+                _ => "✕",
+            };
+            let accent = id == "copy";
+            p.rounded_rect(br, 8.0, if accent { t.accent } else { t.surface_hover });
+            text.draw(
+                p.framebuffer(),
+                label,
+                br.center().x - text.width(label, 12.5) / 2.0,
+                br.center().y + 4.5,
+                12.5,
+                if accent {
+                    Color::rgb(255, 255, 255)
+                } else {
+                    t.text
+                },
+            );
+        }
+        if self.shelf.is_empty() {
+            text.draw(
+                p.framebuffer(),
+                "Drag files here (or right-click → Add to Shelf) to collect them across folders, then drag them out or Copy Here.",
+                r.left() + 16.0,
+                r.top() + 78.0,
+                13.0,
+                t.text_muted,
+            );
+            return;
+        }
+        let chips = self.shelf_chip_rects(w, h);
+        let shown = chips.len();
+        for (cr, i) in chips {
+            let path = &self.shelf[i];
+            let selected = self.shelf_sel.contains(path);
+            let missing = !path.exists();
+            p.rounded_rect(
+                cr,
+                9.0,
+                if selected {
+                    t.surface_selected
+                } else {
+                    t.background
+                },
+            );
+            p.border(cr, 9.0, 1.0, if selected { t.accent } else { t.border });
+            p.rounded_rect(
+                Rect::new(cr.left() + 8.0, cr.top() + 8.0, 18.0, 18.0),
+                5.0,
+                if path.is_dir() {
+                    Color::rgb(245, 197, 66)
+                } else {
+                    t.accent.with_alpha(46)
+                },
+            );
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            text.draw(
+                p.framebuffer(),
+                &text.fit(&name, 12.5, cr.width() - 42.0),
+                cr.left() + 34.0,
+                cr.center().y + 4.5,
+                12.5,
+                if missing {
+                    t.text_muted.with_alpha(140)
+                } else {
+                    t.text
+                },
+            );
+        }
+        if shown < self.shelf.len() {
+            text.draw(
+                p.framebuffer(),
+                &format!(
+                    "+ {} more (Copy Here acts on all)",
+                    self.shelf.len() - shown
+                ),
+                r.left() + 16.0,
+                r.bottom() - 12.0,
+                12.0,
+                t.text_muted,
+            );
+        }
+    }
+
+    fn shelf_targets(&self) -> Vec<PathBuf> {
+        if self.shelf_sel.is_empty() {
+            self.shelf.clone()
+        } else {
+            self.shelf
+                .iter()
+                .filter(|p| self.shelf_sel.contains(*p))
+                .cloned()
+                .collect()
+        }
+    }
+
+    fn shelf_transfer(&mut self, paths: &[PathBuf], cut: bool) {
+        let dest_dir = self.tab_ref().current.clone();
+        let cancel = AtomicBool::new(false);
+        let (mut done, mut errors) = (0usize, Vec::new());
+        for src in paths {
+            let Some(name) = src.file_name() else {
+                continue;
+            };
+            let mut dest = dest_dir.join(name);
+            if dest == *src {
+                if cut {
+                    continue;
+                }
+                dest = ops::unique_destination(&dest);
+            }
+            let result = if cut {
+                ops::move_path(src, &dest, ConflictPolicy::Rename, &cancel, &mut |_| {})
+            } else {
+                ops::copy_path(src, &dest, ConflictPolicy::Rename, &cancel, &mut |_| {})
+            };
+            match result {
+                Ok(Some(_)) => done += 1,
+                Ok(None) => {}
+                Err(e) => errors.push(format!("{e:?}")),
+            }
+        }
+        if cut {
+            // Moved items leave the shelf; their metadata follows.
+            let dest_dir2 = dest_dir.clone();
+            for src in paths {
+                if let Some(name) = src.file_name() {
+                    let dest = dest_dir2.join(name);
+                    if dest != *src && dest.exists() {
+                        self.library.rename_path(src, &dest);
+                    }
+                }
+            }
+            self.save_library();
+            self.shelf.retain(|p| !paths.contains(p));
+            self.shelf_sel.retain(|p| !paths.contains(p));
+        }
+        self.reload();
+        self.tab().status = if errors.is_empty() {
+            format!(
+                "{} {done} shelf item(s) here",
+                if cut { "Moved" } else { "Copied" }
+            )
+        } else {
+            format!("Shelf: {done} done, errors: {}", errors.join("; "))
+        };
+    }
+
+    /// Click inside the shelf panel. Returns true when consumed.
+    pub(crate) fn shelf_click(
+        &mut self,
+        x: f32,
+        y: f32,
+        button: MouseButton,
+        w: f32,
+        h: f32,
+    ) -> bool {
+        if !self.shelf_open || !self.shelf_rect(w, h).contains(Point::new(x, y)) {
+            return false;
+        }
+        if button == MouseButton::Left {
+            for (id, br) in self.shelf_button_rects(w, h) {
+                if br.contains(Point::new(x, y)) {
+                    match id {
+                        "copy" => {
+                            let paths = self.shelf_targets();
+                            self.shelf_transfer(&paths, false);
+                        }
+                        "move" => {
+                            let paths = self.shelf_targets();
+                            self.shelf_transfer(&paths, true);
+                        }
+                        "clear" => {
+                            self.shelf.clear();
+                            self.shelf_sel.clear();
+                            self.tab().status = "Shelf cleared".into();
+                        }
+                        _ => self.shelf_open = false,
+                    }
+                    return true;
+                }
+            }
+        }
+        for (cr, i) in self.shelf_chip_rects(w, h) {
+            if cr.contains(Point::new(x, y)) {
+                let path = self.shelf[i].clone();
+                match button {
+                    MouseButton::Right => {
+                        self.shelf.remove(i);
+                        self.shelf_sel.remove(&path);
+                        self.tab().status = "Removed from shelf".into();
+                    }
+                    MouseButton::Left => {
+                        if !self.shelf_sel.remove(&path) {
+                            self.shelf_sel.insert(path.clone());
+                        }
+                        // Drag candidate: drag out of the shelf to copy.
+                        let paths = if self.shelf_sel.is_empty() {
+                            vec![path]
+                        } else {
+                            self.shelf_targets()
+                        };
+                        self.drag = Some(DragState {
+                            paths,
+                            start: Point::new(x, y),
+                            active: false,
+                            from_shelf: true,
+                        });
+                    }
+                    _ => {}
+                }
+                return true;
+            }
+        }
+        true
+    }
+
+    // ---- internal drag -------------------------------------------------------
+    pub(crate) fn drag_move(&mut self, x: f32, y: f32, h: f32) {
+        let Some(drag) = &mut self.drag else { return };
+        let dx = x - drag.start.x;
+        let dy = y - drag.start.y;
+        if dx * dx + dy * dy > 64.0 {
+            drag.active = true;
+        }
+        // Dragging to the bottom edge reveals the shelf as a drop target.
+        if drag.active && !drag.from_shelf && !self.shelf_open && y > h - STATUS_H - 56.0 {
+            self.shelf_open = true;
+        }
+    }
+
+    pub(crate) fn drag_up(&mut self, x: f32, y: f32, w: f32, h: f32) {
+        let Some(drag) = self.drag.take() else { return };
+        if !drag.active {
+            return;
+        }
+        let pt = Point::new(x, y);
+        if drag.from_shelf {
+            let in_content = x >= SIDEBAR_W
+                && y >= content_top()
+                && !self.shelf_rect(w, h).contains(pt)
+                && y < h - STATUS_H - self.terminal.height();
+            if in_content {
+                self.shelf_transfer(&drag.paths, false);
+            }
+        } else if self.shelf_open && self.shelf_rect(w, h).contains(pt) {
+            let added = shelf_add(&mut self.shelf, &drag.paths);
+            self.tab().status = format!(
+                "Shelf: {added} added, {} total (Ctrl+Shift+D)",
+                self.shelf.len()
+            );
+        }
+    }
+
+    pub(crate) fn draw_drag_ghost(&self, p: &mut Painter, text: &TextRenderer) {
+        let Some(drag) = &self.drag else { return };
+        if !drag.active {
+            return;
+        }
+        let t = &self.theme;
+        let label = if drag.paths.len() == 1 {
+            drag.paths[0]
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        } else {
+            format!("{} items", drag.paths.len())
+        };
+        let label = text.fit(&label, 12.5, 200.0);
+        let bw = text.width(&label, 12.5) + 36.0;
+        let r = Rect::new(self.hover.x + 14.0, self.hover.y + 14.0, bw, 32.0);
+        p.shadow(
+            r,
+            9.0,
+            Point::new(0.0, 4.0),
+            14.0,
+            Color::from_argb_u32(0x4400_0000),
+        );
+        p.rounded_rect(r, 9.0, t.surface.with_alpha(235));
+        p.border(r, 9.0, 1.0, t.accent);
+        p.rounded_rect(
+            Rect::new(r.left() + 8.0, r.top() + 8.0, 16.0, 16.0),
+            4.0,
+            t.accent.with_alpha(60),
+        );
+        text.draw(
+            p.framebuffer(),
+            &label,
+            r.left() + 30.0,
+            r.center().y + 4.5,
+            12.5,
+            t.text,
+        );
+    }
+
+    // ---- paste clipboard as file ----------------------------------------------
+    pub(crate) fn paste_as_file(&mut self, window: &mut dyn Window) {
+        if self.network.session.is_some() {
+            self.tab().status = "Paste as file works in local folders".into();
+            return;
+        }
+        self.paste_as_file_pending = true;
+        window.request_clipboard_image();
+        self.tab().status = "Reading clipboard…".into();
+    }
+
+    pub(crate) fn paste_image(&mut self, mime: &str, bytes: &[u8], window: &mut dyn Window) {
+        if !self.paste_as_file_pending {
+            return;
+        }
+        self.paste_as_file_pending = false;
+        if bytes.is_empty() {
+            // No image on the clipboard; fall back to text-as-file.
+            self.paste_text_as_file_pending = true;
+            window.request_clipboard_text();
+            return;
+        }
+        let dest = ops::unique_destination(
+            &self
+                .tab_ref()
+                .current
+                .join(clipboard_image_name(mime, bytes)),
+        );
+        match std::fs::write(&dest, bytes) {
+            Ok(()) => {
+                self.reload();
+                self.tab().selected = HashSet::from([dest.clone()]);
+                self.tab().status = format!(
+                    "Pasted clipboard image as {}",
+                    dest.file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                );
+            }
+            Err(e) => self.tab().status = format!("Paste as file failed: {e}"),
+        }
+    }
+
+    /// Returns true when the text was written as a file (i.e. it was not
+    /// a file list, which pastes normally).
+    pub(crate) fn paste_text_as_file(&mut self, text: &str) -> bool {
+        let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+        let looks_like_files = text.starts_with(CLIP_MARKER)
+            || (!lines.is_empty()
+                && lines
+                    .iter()
+                    .all(|l| Path::new(l.trim().trim_start_matches("file://")).exists()));
+        if looks_like_files || text.trim().is_empty() {
+            if text.trim().is_empty() {
+                self.tab().status = "Clipboard is empty".into();
+                return true;
+            }
+            return false;
+        }
+        let dest = ops::unique_destination(&self.tab_ref().current.join("Clipboard.txt"));
+        match std::fs::write(&dest, text) {
+            Ok(()) => {
+                self.reload();
+                self.tab().selected = HashSet::from([dest]);
+                self.tab().status = "Pasted clipboard text as Clipboard.txt".into();
+            }
+            Err(e) => self.tab().status = format!("Paste as file failed: {e}"),
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn porcelain_parse_badges_and_renames() {
+        let data = b" M src/main.rs\0A  new.txt\0?? loose.log\0R  renamed.txt\0old.txt\0UU conflict.txt\0 D gone.txt\0!! ignored.bin\0";
+        let parsed = parse_porcelain_z(data);
+        assert_eq!(
+            parsed,
+            vec![
+                (PathBuf::from("src/main.rs"), GitBadge::Modified),
+                (PathBuf::from("new.txt"), GitBadge::Added),
+                (PathBuf::from("loose.log"), GitBadge::Untracked),
+                (PathBuf::from("renamed.txt"), GitBadge::Renamed),
+                (PathBuf::from("conflict.txt"), GitBadge::Conflict),
+                (PathBuf::from("gone.txt"), GitBadge::Deleted),
+            ]
+        );
+        assert!(parse_porcelain_z(b"").is_empty());
+        assert!(parse_porcelain_z(b"garbage").is_empty());
+    }
+
+    #[test]
+    fn git_badges_in_real_repo() {
+        let dir = std::env::temp_dir().join(format!("unify-git-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let git = |args: &[&str]| {
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .env("GIT_AUTHOR_NAME", "T")
+                .env("GIT_AUTHOR_EMAIL", "t@t")
+                .env("GIT_COMMITTER_NAME", "T")
+                .env("GIT_COMMITTER_EMAIL", "t@t")
+                .output()
+        };
+        if git(&["init", "-q"])
+            .map(|o| !o.status.success())
+            .unwrap_or(true)
+        {
+            return; // git absent: compute_git_badges must just be empty
+        }
+        std::fs::write(dir.join("sub/tracked.txt"), "a").unwrap();
+        git(&["add", "."]).unwrap();
+        git(&["commit", "-qm", "init"]).unwrap();
+        std::fs::write(dir.join("sub/tracked.txt"), "b").unwrap();
+        std::fs::write(dir.join("loose.txt"), "x").unwrap();
+        // Canonicalize: /tmp may be a symlink; git reports the real path.
+        let root = std::fs::canonicalize(&dir).unwrap();
+        let badges = compute_git_badges(&dir);
+        assert_eq!(
+            badges.get(&root.join("sub/tracked.txt")),
+            Some(&GitBadge::Modified)
+        );
+        assert_eq!(badges.get(&root.join("sub")), Some(&GitBadge::Modified));
+        assert_eq!(
+            badges.get(&root.join("loose.txt")),
+            Some(&GitBadge::Untracked)
+        );
+        assert_eq!(badges.get(&root), Some(&GitBadge::Modified));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shelf_dedupes_and_tag_colors_are_stable() {
+        let mut shelf = vec![PathBuf::from("/a")];
+        assert_eq!(
+            shelf_add(&mut shelf, &[PathBuf::from("/a"), PathBuf::from("/b")]),
+            1
+        );
+        assert_eq!(shelf.len(), 2);
+        assert_eq!(tag_color("Work"), tag_color("work"));
+        assert_eq!(label_color("RED"), Some(Color::rgb(239, 68, 68)));
+        assert_eq!(label_color("plaid"), None);
+    }
+
+    #[test]
+    fn clipboard_image_names_by_magic() {
+        assert_eq!(
+            clipboard_image_name("", &[0x89, b'P', b'N', b'G', 0]),
+            "Clipboard Image.png"
+        );
+        assert_eq!(
+            clipboard_image_name("image/jpeg", b"x"),
+            "Clipboard Image.jpg"
+        );
+        assert_eq!(clipboard_image_name("", b"BM...."), "Clipboard Image.bmp");
+        assert_eq!(clipboard_image_name("", b"GIF89a"), "Clipboard Image.gif");
+    }
+}

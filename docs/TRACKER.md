@@ -51,3 +51,5 @@ Updated: 2026-12-13
 - 2026-12-13 (offline): settings window, accents/density/font, portable mode; font fallback, variable fonts, Arabic/Indic shaping. Local only.
 
 - 2026-12-13 (offline): trusted devices TOFU, QR pairing, transfer progress/pause; network browsing SMB/WebDAV/FTP/HTTP in app. Local only.
+
+- 2026-12-13 (offline): tags/labels/ratings UI, Git badges, drag shelf, paste-as-file; ops queue with progress/conflicts/verified copy/undo. Local only.

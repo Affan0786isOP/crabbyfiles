@@ -43,6 +43,7 @@ pub mod loader;
 pub mod lzma;
 pub mod nearby;
 pub mod net;
+pub mod opqueue;
 pub mod ops;
 pub mod preview;
 pub mod qr;
@@ -82,8 +83,12 @@ pub use nearby::{
     TransferProgress, TransferState, TrustAssessment, TrustStore, TrustedDevice, PROTOCOL_VERSION,
     SERVICE_TYPE,
 };
+pub use opqueue::{
+    ConflictAnswer, ConflictChoice, JobControl, JobKind, JobOutcome, OpEvent, OpJob, OpQueue,
+};
 pub use ops::{
-    copy_path, delete_path, move_path, ConflictPolicy, OpError, OpProgress, OpResult, UndoStack,
+    copy_path, delete_path, move_path, ConflictPolicy, OpError, OpProgress, OpResult, UndoAction,
+    UndoStack,
 };
 pub use qr::{encode as qr_encode, encode_text as qr_encode_text, QrCode, QrError};
 pub use rename::{batch_rename, plan_batch_rename, RenamePlan, RenameSpec};

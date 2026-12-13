@@ -95,6 +95,11 @@ pub(crate) const COMMANDS: &[(&str, &str, &str)] = &[
     ("settings", "Settings…", "Ctrl+,"),
     ("network-connect", "Connect to Network Location…", ""),
     ("network-disconnect", "Disconnect Network Location", "Esc"),
+    ("tags", "Tags & Rating for Selected…", ""),
+    ("toggle-shelf", "Toggle Drag Shelf", "Ctrl+Shift+D"),
+    ("add-shelf", "Add Selected to Shelf", ""),
+    ("paste-file", "Paste Clipboard as File", "Ctrl+Alt+V"),
+    ("clear-tag-filter", "Clear Tag Filter", ""),
 ];
 
 fn fuzzy_score(query: &str, label: &str) -> Option<i32> {
@@ -740,13 +745,29 @@ impl App {
                 6.0,
                 icon,
             );
+            let fitted = text.fit(&entry.name, 13.5, rect.width() - 130.0);
+            let name_w = text.width(&fitted, 13.5);
             text.draw(
                 p.framebuffer(),
-                &text.fit(&entry.name, 13.5, rect.width() - 130.0),
+                &fitted,
                 rect.left() + 46.0,
                 y + 24.0,
                 13.5,
                 t.text,
+            );
+            let used = self.draw_entry_marks(
+                p,
+                text,
+                entry,
+                rect.left() + 52.0 + name_w,
+                y + self.row_h() / 2.0,
+            );
+            self.draw_git_badge(
+                p,
+                text,
+                entry,
+                rect.left() + 56.0 + name_w + used,
+                y + self.row_h() / 2.0,
             );
             let size = if entry.is_dir {
                 "—".into()
@@ -976,6 +997,14 @@ impl App {
                 self.sort_key = SortKey::Modified;
                 self.sort_asc = false;
                 self.reload();
+            }
+            "tags" => self.open_tag_dialog(),
+            "toggle-shelf" => self.toggle_shelf(),
+            "add-shelf" => self.add_selected_to_shelf(),
+            "paste-file" => self.paste_as_file(window),
+            "clear-tag-filter" => {
+                self.tag_filter = None;
+                self.refilter();
             }
             "settings" => self.open_settings(0),
             "network-connect" => self.open_network_dialog(None),
@@ -2676,6 +2705,8 @@ impl App {
         self.draw_confirm_delete(p, text, w, h);
         self.draw_incoming(p, text, w, h);
         self.draw_connect_dialog(p, text, w, h);
+        self.draw_tag_dialog(p, text, w, h);
+        self.draw_ops(p, text, w, h);
     }
 
     // ---- overlay input ---------------------------------------------------
@@ -2700,6 +2731,9 @@ impl App {
         mods: Modifiers,
         window: &mut dyn Window,
     ) -> Option<bool> {
+        if self.ops_key(key) {
+            return Some(false);
+        }
         if self.nearby_net.incoming.is_some() {
             match key {
                 Key::Enter => self.answer_incoming(true),
@@ -2710,6 +2744,10 @@ impl App {
         }
         if self.confirm_delete.is_some() {
             self.confirm_delete_key(key);
+            return Some(false);
+        }
+        if self.tag_dlg.is_some() {
+            self.tag_dialog_key(key, mods);
             return Some(false);
         }
         if self.settings_dlg.is_some() {
@@ -2876,11 +2914,17 @@ impl App {
         None
     }
     pub(crate) fn overlay_text(&mut self, s: &str) -> bool {
+        if self.ops.visible() {
+            return true;
+        }
         if self.nearby_net.incoming.is_some() {
             return true;
         }
         if self.confirm_delete.is_some() {
             return true;
+        }
+        if self.tag_dlg.is_some() {
+            return self.tag_dialog_text(s);
         }
         if self.settings_dlg.is_some() {
             return self.settings_text(s);
@@ -2915,6 +2959,9 @@ impl App {
         self.quicklook || self.dup_view.is_some() || self.treemap.is_some()
     }
     pub(crate) fn overlay_click(&mut self, x: f32, y: f32, w: f32, h: f32) -> bool {
+        if self.ops_click(x, y, w, h) {
+            return true;
+        }
         if self.nearby_net.incoming.is_some() {
             let r = Self::incoming_rect(w, h);
             let accept = Rect::new(r.right() - 164.0, r.bottom() - 56.0, 140.0, 40.0);
@@ -2928,6 +2975,9 @@ impl App {
         }
         if self.confirm_delete.is_some() {
             return self.confirm_delete_click(x, y, w, h);
+        }
+        if self.tag_dlg.is_some() {
+            return self.tag_dialog_click(x, y, w, h);
         }
         if self.settings_dlg.is_some() {
             return self.settings_click(x, y, w, h);
