@@ -19,7 +19,10 @@ use ui::{
     ContextMenu, MenuEntry, MenuItem, MenuKey, MenuOutcome, TabBar, TextDraw, TextField, Theme,
 };
 use unify_core::ops;
-use unify_core::{format_size, list_directory, places, sort_entries, Entry, Place, SortKey};
+use unify_core::{
+    format_size, list_directory, places, sort_entries, spawn_loader, Entry, LoadEvent, Loader,
+    Place, SortKey,
+};
 use unify_text::{AlphaBitmap, Font};
 
 mod a11y;
@@ -27,7 +30,9 @@ mod archive_ui;
 mod crash;
 mod features;
 mod folder_tools;
+mod gpu_present;
 mod i18n;
+mod icons;
 mod migration;
 mod nearby_net;
 mod network;
@@ -76,10 +81,14 @@ const CELL_W: f32 = 118.0;
 const CLIP_MARKER: &str = "unify-explorer-clipboard-v1";
 
 fn load_font() -> Option<Font> {
+    // Prefer the platform UI font (Segoe UI on Windows, Noto Sans
+    // on Linux): DejaVu's wide letterforms read as "default Linux"
+    // and were a big part of the beginner look.
     for path in [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
         "C:\\Windows\\Fonts\\segoeui.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "C:\\Windows\\Fonts\\arial.ttf",
     ] {
         if let Ok(bytes) = std::fs::read(path) {
@@ -686,6 +695,14 @@ struct App {
     paste_as_file_pending: bool,
     paste_text_as_file_pending: bool,
     ops: OpsUi,
+    /// Async directory loader: reload() streams entries in batches
+    /// instead of blocking the UI thread on enumeration.
+    loader: Loader,
+    load_gen: u64,
+    load_tab_id: u64,
+    load_pane_b: bool,
+    load_started: bool,
+    load_done: bool,
     undo_stack: ops::UndoStack,
     update: update_ui::UpdateUi,
     plugins: Vec<ui::WasmPlugin>,
@@ -796,6 +813,12 @@ impl App {
             paste_as_file_pending: false,
             paste_text_as_file_pending: false,
             ops: OpsUi::new(),
+            loader: spawn_loader(),
+            load_gen: 0,
+            load_tab_id: 0,
+            load_pane_b: false,
+            load_started: false,
+            load_done: true,
             undo_stack: ops::UndoStack::new(),
             update: update_ui::UpdateUi::new(),
             plugins: Vec::new(),
@@ -906,32 +929,128 @@ impl App {
         changed
     }
 
+    /// Queue an async streaming load of the active tab/pane folder.
+    /// Entries arrive in batches via poll_loader(); the UI thread
+    /// never enumerates. A newer reload supersedes any in-flight one
+    /// (stale generations are dropped in core and here).
     fn reload(&mut self) {
         let path = self.tab_ref().current.clone();
-        match list_directory(&path) {
-            Ok(listing) => {
-                let (key, asc) = (self.sort_key, self.sort_asc);
-                let tab = self.tab();
-                tab.entries = listing.entries;
-                sort_entries(&mut tab.entries, key, asc);
-                if !tab.selected.is_empty() {
-                    // Prune selection to entries that still exist,
-                    // borrowing paths instead of cloning them.
-                    let live: HashSet<&Path> =
-                        tab.entries.iter().map(|e| e.path.as_path()).collect();
-                    tab.selected.retain(|p| live.contains(p.as_path()));
-                }
-                tab.status = format!("{} items", tab.entries.len());
+        self.load_pane_b = self.dual && self.active_pane == 1 && self.pane_b.is_some();
+        self.load_tab_id = self.tabs.active_id().unwrap_or(0);
+        self.load_started = false;
+        self.load_done = false;
+        self.load_gen = self.loader.load_streaming(path);
+        self.tab().status = "Loading…".into();
+        self.sync_title();
+    }
+
+    /// Drain streamed listing batches. Returns true on any change.
+    fn poll_loader(&mut self) -> bool {
+        let events = self.loader.poll_events();
+        if events.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for event in events {
+            if event.generation() != self.load_gen {
+                continue;
             }
-            Err(err) => {
-                self.tab().status = format!("Cannot open {}: {err}", path.display());
-                self.tab().entries.clear();
+            let path = event.path().clone();
+            // Resolve the state this load was started for; it may no
+            // longer be the active tab/pane.
+            let is_active = if self.load_pane_b {
+                self.dual && self.active_pane == 1
+            } else {
+                self.tabs.active_id() == Some(self.load_tab_id)
+                    && !(self.dual && self.active_pane == 1)
+            };
+            let state = if self.load_pane_b {
+                self.pane_b.as_mut()
+            } else {
+                self.states.get_mut(&self.load_tab_id)
+            };
+            let Some(state) = state else { continue };
+            if state.current != path {
+                continue;
+            }
+            match event {
+                LoadEvent::Batch {
+                    entries,
+                    total_so_far,
+                    ..
+                } => {
+                    if !self.load_started {
+                        state.entries.clear();
+                        self.load_started = true;
+                    }
+                    state.entries.extend(entries);
+                    state.status = format!("Loading… {total_so_far} items");
+                    changed = true;
+                }
+                LoadEvent::Done { total, .. } => {
+                    if !self.load_started {
+                        state.entries.clear();
+                        self.load_started = true;
+                    }
+                    let (key, asc) = (self.sort_key, self.sort_asc);
+                    sort_entries(&mut state.entries, key, asc);
+                    if !state.selected.is_empty() {
+                        let live: HashSet<&Path> =
+                            state.entries.iter().map(|e| e.path.as_path()).collect();
+                        state.selected.retain(|p| live.contains(p.as_path()));
+                    }
+                    state.status = format!("{total} items");
+                    self.load_done = true;
+                    changed = true;
+                    if is_active {
+                        self.refresh_git();
+                    }
+                }
+                LoadEvent::Error { message, .. } => {
+                    state.entries.clear();
+                    state.status = format!("Cannot open {}: {message}", path.display());
+                    self.load_done = true;
+                    changed = true;
+                }
+            }
+            if is_active {
+                self.refilter();
+                self.sync_columns();
+            } else {
+                // Inactive pane/tab: keep its visible indices valid
+                // (dual pane draws pane B while A is active). Search
+                // and tag filters belong to the active pane, so only
+                // the hidden filter applies here.
+                let show_hidden = self.show_hidden;
+                let state = if self.load_pane_b {
+                    self.pane_b.as_mut()
+                } else {
+                    self.states.get_mut(&self.load_tab_id)
+                };
+                if let Some(state) = state {
+                    state.visible = state
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, e)| show_hidden || !e.is_hidden)
+                        .map(|(i, _)| i)
+                        .collect();
+                }
             }
         }
-        self.refresh_git();
-        self.refilter();
-        self.sync_title();
-        self.sync_columns();
+        changed
+    }
+
+    /// Block until the in-flight listing finishes (debug/screenshot
+    /// hooks that need entries populated at startup only; normal
+    /// navigation never waits).
+    fn wait_for_load(&mut self, timeout: Duration) {
+        let started = Instant::now();
+        while !self.load_done && started.elapsed() < timeout {
+            if !self.poll_loader() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
     }
 
     fn refilter(&mut self) {
@@ -1152,10 +1271,10 @@ impl App {
     }
     pub(crate) fn do_trash(&mut self, paths: &[PathBuf]) {
         self.tab().selected.clear();
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
-            // Real Recycle Bin via SHFileOperationW (undoable from
-            // the Recycle Bin itself; not in our undo stack).
+            // Real Recycle Bin / Trash via the OS (undoable from
+            // there itself; not in our undo stack).
             match platform::shell::recycle_paths(paths) {
                 Ok(()) => {
                     self.reload();
@@ -1167,7 +1286,7 @@ impl App {
             }
             return;
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "macos")))]
         self.submit_op(unify_core::OpJob::new(
             unify_core::JobKind::Trash,
             paths.to_vec(),
@@ -1344,10 +1463,10 @@ impl App {
         focused: bool,
     ) {
         let t = &self.theme;
-        p.rounded_rect(rect, 9.0, t.background);
+        p.rounded_rect(rect, 6.0, t.control);
         p.border(
             rect,
-            9.0,
+            6.0,
             if focused { 2.0 } else { 1.0 },
             if focused { t.accent } else { t.border },
         );
@@ -1461,25 +1580,21 @@ impl App {
                 13.0,
                 t.text,
             );
-            text.draw(
-                p.framebuffer(),
-                "×",
-                close.left() + 5.0,
-                close.center().y + 5.0,
-                14.0,
+            icons::glyph(
+                &mut p,
+                Rect::new(close.left() + 4.0, close.top() + 4.0, 12.0, 12.0),
+                icons::Glyph::Close,
                 t.text_muted,
             );
         }
         self.draw_top_buttons(&mut p, text, w);
         let nt = new_tab_rect(self, w);
         p.rounded_rect(nt, 8.0, t.background);
-        text.draw(
-            p.framebuffer(),
-            "+",
-            nt.left() + 11.0,
-            nt.center().y + 6.0,
-            16.0,
-            t.text,
+        icons::glyph(
+            &mut p,
+            Rect::new(nt.left() + 8.0, nt.top() + 7.0, 16.0, 16.0),
+            icons::Glyph::Plus,
+            t.text_muted,
         );
 
         // Toolbar
@@ -1488,7 +1603,15 @@ impl App {
         p.fill_rect(Rect::new(0.0, ty + TOOLBAR_H - 1.0, w, 1.0), t.border);
         let can_back = tab.hist_idx > 0;
         let can_fwd = tab.hist_idx + 1 < tab.history.len();
-        for (i, label) in ["<", ">", "^", "R"].iter().enumerate() {
+        for (i, glyph) in [
+            icons::Glyph::Back,
+            icons::Glyph::Forward,
+            icons::Glyph::Up,
+            icons::Glyph::Refresh,
+        ]
+        .iter()
+        .enumerate()
+        {
             let r = nav_rect(i, w);
             let enabled = match i {
                 0 => can_back,
@@ -1496,18 +1619,17 @@ impl App {
                 2 => tab.current.parent().is_some(),
                 _ => true,
             };
-            p.rounded_rect(r, 8.0, t.surface_hover);
-            let tw = text.width(label, 15.0);
-            text.draw(
-                p.framebuffer(),
-                label,
-                r.left() + (32.0 - tw) / 2.0,
-                r.center().y + 6.0,
-                15.0,
+            if enabled && r.contains(self.hover) {
+                p.rounded_rect(r, 6.0, t.surface_hover);
+            }
+            icons::glyph(
+                &mut p,
+                Rect::new(r.left() + 7.0, r.top() + 7.0, 18.0, 18.0),
+                *glyph,
                 if enabled {
                     t.text
                 } else {
-                    t.text_muted.with_alpha(110)
+                    t.text_faint.with_alpha(120)
                 },
             );
         }
@@ -1557,23 +1679,29 @@ impl App {
         );
         for (i, place) in self.places.iter().enumerate() {
             let y = side_top + 48.0 + i as f32 * 42.0;
+            let row = Rect::new(sx + 10.0, y, SIDEBAR_W - 20.0, 36.0);
             if place.path == tab.current {
-                p.rounded_rect(
-                    Rect::new(sx + 10.0, y, SIDEBAR_W - 20.0, 36.0),
-                    8.0,
-                    t.surface_selected,
-                );
+                p.rounded_rect(row, 6.0, t.surface_selected);
+                p.rounded_rect(Rect::new(sx + 10.0, y + 10.0, 3.0, 16.0), 1.5, t.accent);
+            } else if row.contains(self.hover) {
+                p.rounded_rect(row, 6.0, t.surface_hover);
             }
             let icon_x = if rtl {
                 sx + SIDEBAR_W - 40.0
             } else {
                 sx + 20.0
             };
-            p.rounded_rect(
-                Rect::new(icon_x, y + 8.0, 20.0, 20.0),
-                5.0,
-                t.accent.with_alpha(40),
-            );
+            let place_glyph = match place.icon {
+                "home" => Some(icons::Glyph::Home),
+                "drive" => Some(icons::Glyph::Drive),
+                _ => None,
+            };
+            match place_glyph {
+                Some(g) => {
+                    icons::glyph(&mut p, Rect::new(icon_x, y + 8.0, 20.0, 20.0), g, t.accent)
+                }
+                None => icons::folder(&mut p, Rect::new(icon_x, y + 8.0, 20.0, 20.0), t),
+            }
             let label = i18n::place_label(&place.icon, &place.label);
             let lx = if rtl {
                 sx + SIDEBAR_W - 52.0 - text.width(&label, t.font_size)
@@ -1586,37 +1714,12 @@ impl App {
         self.draw_network_sidebar(&mut p, text, h);
         self.draw_collections_sidebar(&mut p, text, h);
         self.draw_tags_sidebar(&mut p, text, h);
-        let card_y = h - STATUS_H - self.terminal.height() - 104.0;
-        p.rounded_rect(
-            Rect::new(sx + 14.0, card_y, SIDEBAR_W - 28.0, 88.0),
-            12.0,
-            t.background,
-        );
-        p.border(
-            Rect::new(sx + 14.0, card_y, SIDEBAR_W - 28.0, 88.0),
-            12.0,
-            1.0,
-            t.border,
-        );
-        for (label, dy, size, color) in [
-            ("Unify Engine".to_string(), 30.0, 14.0, t.text),
-            (i18n::t("app.tagline1"), 54.0, 12.0, t.text_muted),
-            (i18n::t("app.tagline2"), 74.0, 12.0, t.text_muted),
-        ] {
-            let lx = if rtl {
-                sx + SIDEBAR_W - 28.0 - text.width(&label, size)
-            } else {
-                sx + 28.0
-            };
-            text.draw(p.framebuffer(), &label, lx, card_y + dy, size, color);
-        }
-
         // Header / view toggles
         let list_x = self.content_left(w);
         let right = self.content_right(w);
         let list_w = right - list_x;
         let header_y = ty + TOOLBAR_H;
-        p.fill_rect(Rect::new(list_x, header_y, list_w, HEADER_H), t.surface);
+        p.fill_rect(Rect::new(list_x, header_y, list_w, HEADER_H), t.content);
         p.fill_rect(
             Rect::new(list_x, header_y + HEADER_H - 1.0, list_w, 1.0),
             t.border,
@@ -1656,7 +1759,7 @@ impl App {
             } else {
                 (
                     list_x + 58.0,
-                    list_x + list_w * 0.44,
+                    list_x + list_w * 0.58,
                     right - 230.0,
                     right - 160.0,
                 )
@@ -1720,18 +1823,44 @@ impl App {
                 },
             );
             let tw = text.width(&label, 12.0);
-            text.draw(
-                p.framebuffer(),
-                &label,
-                r.left() + (r.width() - tw) / 2.0,
-                r.center().y + 4.0,
-                12.0,
-                t.text,
-            );
+            if self.archive.session.is_none() && self.network.session.is_none() {
+                icons::glyph(
+                    &mut p,
+                    Rect::new(r.left() + 7.0, r.center().y - 7.0, 14.0, 14.0),
+                    icons::Glyph::Eye,
+                    if on { t.accent } else { t.text_muted },
+                );
+                text.draw(
+                    p.framebuffer(),
+                    &label,
+                    r.left() + 24.0,
+                    r.center().y + 4.0,
+                    12.0,
+                    t.text,
+                );
+            } else {
+                text.draw(
+                    p.framebuffer(),
+                    &label,
+                    r.left() + (r.width() - tw) / 2.0,
+                    r.center().y + 4.0,
+                    12.0,
+                    t.text,
+                );
+            }
         }
 
         // Content
         let top = content_top();
+        p.fill_rect(
+            Rect::new(
+                list_x,
+                top,
+                list_w,
+                h - top - STATUS_H - self.terminal.height(),
+            ),
+            t.content,
+        );
         let content_h = h - top - STATUS_H - self.terminal.height();
         if self.archive.session.is_some() {
             p.push_clip(Rect::new(list_x, top, list_w, content_h));
@@ -1853,22 +1982,19 @@ impl App {
                 continue;
             };
             let y = top + vi as f32 * self.row_h() - tab.scroll;
+            let row = Rect::new(list_x + 6.0, y + 2.0, list_w - 12.0, self.row_h() - 4.0);
             if tab.selected.contains(&entry.path) {
-                p.fill_rect(
-                    Rect::new(list_x, y, list_w, self.row_h()),
-                    t.surface_selected,
-                );
+                p.rounded_rect(row, 6.0, t.surface_selected);
+            } else if row.contains(self.hover) {
+                p.rounded_rect(row, 6.0, t.surface_hover);
             }
-            let icon = if entry.is_dir {
-                Color::rgb(245, 197, 66)
-            } else {
-                t.accent.with_alpha(46)
-            };
             let icon_x = if rtl { w - 40.0 } else { list_x + 16.0 };
-            p.rounded_rect(
+            icons::entry(
+                p,
                 Rect::new(icon_x, y + (self.row_h() - 24.0) / 2.0, 24.0, 24.0),
-                6.0,
-                icon,
+                entry.kind,
+                entry.is_dir,
+                t,
             );
             let fitted_name = text.fit(&entry.name, t.font_size, list_w * 0.5);
             if self.rename.as_ref().map(|(p, _)| p) == Some(&entry.path) {
@@ -1965,15 +2091,12 @@ impl App {
                 if tab.selected.contains(&entry.path) {
                     p.rounded_rect(cell, 10.0, t.surface_selected);
                 }
-                let icon = if entry.is_dir {
-                    Color::rgb(245, 197, 66)
-                } else {
-                    t.accent.with_alpha(46)
-                };
-                p.rounded_rect(
+                icons::entry(
+                    p,
                     Rect::new(cell.center().x - 24.0, y + 12.0, 48.0, 48.0),
-                    10.0,
-                    icon,
+                    entry.kind,
+                    entry.is_dir,
+                    t,
                 );
                 if self.rename.as_ref().map(|(p, _)| p) == Some(&entry.path) {
                     let field = &self.rename.as_ref().unwrap().1;
@@ -2006,9 +2129,9 @@ impl App {
 fn hidden_rect(right: f32, list_x: f32) -> Rect {
     let header_y = TABS_H + TOOLBAR_H;
     if i18n::is_rtl() {
-        Rect::new(list_x + 12.0, header_y + 6.0, 76.0, 26.0)
+        Rect::new(list_x + 12.0, header_y + 6.0, 84.0, 26.0)
     } else {
-        Rect::new(right - 76.0, header_y + 6.0, 64.0, 26.0)
+        Rect::new(right - 96.0, header_y + 6.0, 84.0, 26.0)
     }
 }
 
@@ -3086,6 +3209,21 @@ fn main() {
     // Folders/files the shell asked us to open (double-click,
     // context menu, launcher action).
     app.open_launch(&launch);
+    // Screenshot/debug hooks below read the initial listing; give
+    // the async loader a bounded moment to deliver it. Normal
+    // launches skip this and paint immediately.
+    if [
+        "UNIFY_WAIT_LOAD",
+        "UNIFY_SHELF",
+        "UNIFY_TAGS",
+        "UNIFY_TAG_FILTER",
+        "UNIFY_PROPERTIES",
+    ]
+    .iter()
+    .any(|name| std::env::var_os(name).is_some())
+    {
+        app.wait_for_load(Duration::from_secs(5));
+    }
     if let Some(status) = startup_status {
         app.tab().status = status;
     }
@@ -3264,6 +3402,7 @@ fn main() {
         );
     }
     let mut fb = Framebuffer::new(width, height);
+    let mut gpu_present = gpu_present::GpuPresent::new();
     let mut dirty = true;
     // Previous presented frame, for damage-region computation.
     // Swapped with `fb` after each present (draw repaints fully),
@@ -3314,6 +3453,7 @@ fn main() {
                 }
                 Some(Event::MouseMove { x, y, .. }) => {
                     app.hover = Point::new(x as f32, y as f32);
+                    dirty = true; // hover states repaint (damage-present keeps it cheap)
                     app.drag_move(x as f32, y as f32, width as f32, height as f32);
                     if app.drag.as_ref().map(|d| d.active).unwrap_or(false) {
                         dirty = true;
@@ -3436,6 +3576,9 @@ fn main() {
         if app.poll_thumbs() {
             dirty = true;
         }
+        if app.poll_loader() {
+            dirty = true;
+        }
         if dirty && last_session_save.elapsed() >= Duration::from_secs(1) {
             // Keep the crash-restore snapshot current, throttled:
             // writing it on every frame cost real time during
@@ -3460,7 +3603,13 @@ fn main() {
             let damage = damage_region(&prev_fb, fb.pixels(), width, height);
             let present_start = Instant::now();
             if let Some(region) = damage {
-                window.present_region(fb.pixels(), width, height, region);
+                // GPU presentation (Vulkan swapchain) when enabled and
+                // available; CPU damage-region present otherwise. The
+                // GPU path presents the whole frame (upload + quad).
+                let gpu_mode = gpu_present::GpuMode::effective(app.settings.gpu_mode);
+                if !gpu_present.present(&*window, gpu_mode, fb.pixels(), width, height) {
+                    window.present_region(fb.pixels(), width, height, region);
+                }
                 if perf_log {
                     perf_damage +=
                         (region.2 as f64 * region.3 as f64) / (width as f64 * height as f64);
@@ -3470,6 +3619,14 @@ fn main() {
                 perf_frames += 1;
                 perf_draw += present_start - draw_start;
                 perf_present += present_start.elapsed();
+                if perf_frames % 60 == 0 {
+                    eprintln!(
+                        "perf: frames={} draw_avg_ms={:.2} present_avg_ms={:.2}",
+                        perf_frames,
+                        perf_draw.as_secs_f64() * 1000.0 / perf_frames as f64,
+                        perf_present.as_secs_f64() * 1000.0 / perf_frames as f64,
+                    );
+                }
             }
             std::mem::swap(&mut fb, &mut prev_fb);
             if fb.width() != width || fb.height() != height {

@@ -324,14 +324,14 @@ impl App {
         let mut rows = Vec::new();
         let mut y = header_y + 18.0;
         for i in 0..self.library.collections.len() {
-            if y + 30.0 > card_y - 8.0 {
+            if y + 36.0 > card_y - 8.0 {
                 break;
             }
             rows.push((
-                Rect::new(self.sidebar_x() + 10.0, y, SIDEBAR_W - 20.0, 30.0),
+                Rect::new(self.sidebar_x() + 10.0, y, SIDEBAR_W - 20.0, 36.0),
                 i,
             ));
-            y += 34.0;
+            y += 42.0;
         }
         (header_y, rows)
     }
@@ -351,7 +351,7 @@ impl App {
         if rows.is_empty() {
             text.draw(
                 p.framebuffer(),
-                "Ctrl+Shift+F, then Ctrl+S",
+                &text.fit("Ctrl+Shift+F, then Ctrl+S", 11.5, SIDEBAR_W - 36.0),
                 18.0,
                 header_y + 36.0,
                 11.5,
@@ -379,19 +379,17 @@ impl App {
                     },
                 );
             }
-            text.draw(
-                p.framebuffer(),
-                "★",
-                r.left() + 10.0,
-                r.top() + 20.0,
-                13.0,
+            crate::icons::glyph(
+                p,
+                Rect::new(r.left() + 10.0, r.center().y - 8.0, 16.0, 16.0),
+                crate::icons::Glyph::Star,
                 Color::rgb(245, 158, 11),
             );
             text.draw(
                 p.framebuffer(),
                 &text.fit(&collection.name, 13.0, r.width() - 66.0),
                 r.left() + 30.0,
-                r.top() + 20.0,
+                r.center().y + 5.0,
                 13.0,
                 t.text,
             );
@@ -400,7 +398,7 @@ impl App {
                     p.framebuffer(),
                     "✕",
                     r.right() - 22.0,
-                    r.top() + 20.0,
+                    r.center().y + 5.0,
                     12.0,
                     t.text_muted,
                 );
@@ -441,22 +439,22 @@ impl App {
         let card_y = h - STATUS_H - self.terminal.height() - 104.0;
         let mut rows = Vec::new();
         let mut y = header_y + 18.0;
-        if self.tag_filter.is_some() && y + 30.0 <= card_y - 8.0 {
+        if self.tag_filter.is_some() && y + 36.0 <= card_y - 8.0 {
             rows.push((
-                Rect::new(self.sidebar_x() + 10.0, y, SIDEBAR_W - 20.0, 30.0),
+                Rect::new(self.sidebar_x() + 10.0, y, SIDEBAR_W - 20.0, 36.0),
                 None,
             ));
-            y += 34.0;
+            y += 42.0;
         }
         for (tag, _) in self.library.all_tags() {
-            if y + 30.0 > card_y - 8.0 {
+            if y + 36.0 > card_y - 8.0 {
                 break;
             }
             rows.push((
-                Rect::new(self.sidebar_x() + 10.0, y, SIDEBAR_W - 20.0, 30.0),
+                Rect::new(self.sidebar_x() + 10.0, y, SIDEBAR_W - 20.0, 36.0),
                 Some(tag),
             ));
-            y += 34.0;
+            y += 42.0;
         }
         (header_y, rows)
     }
@@ -477,7 +475,7 @@ impl App {
         if rows.is_empty() {
             text.draw(
                 p.framebuffer(),
-                &i18n::t("sidebar.tags_hint"),
+                &text.fit(&i18n::t("sidebar.tags_hint"), 11.5, SIDEBAR_W - 36.0),
                 18.0,
                 header_y + 36.0,
                 11.5,
@@ -507,7 +505,7 @@ impl App {
                         p.framebuffer(),
                         &format!("✕  {}", i18n::t("sidebar.all_items")),
                         r.left() + 12.0,
-                        r.top() + 20.0,
+                        r.center().y + 5.0,
                         13.0,
                         t.text,
                     );
@@ -523,7 +521,7 @@ impl App {
                         p.framebuffer(),
                         &text.fit(&label, 13.0, r.width() - 44.0),
                         r.left() + 30.0,
-                        r.top() + 20.0,
+                        r.center().y + 5.0,
                         13.0,
                         t.text,
                     );
@@ -650,7 +648,7 @@ impl App {
 
     fn tag_dlg_rect(w: f32, h: f32) -> Rect {
         let bw = 520.0f32.min(w - 40.0);
-        let bh = 404.0;
+        let bh = 384.0;
         Rect::new((w - bw) / 2.0, ((h - bh) / 2.0).max(20.0), bw, bh)
     }
     fn tag_swatch_rect(r: Rect, i: usize) -> Rect {
@@ -671,7 +669,7 @@ impl App {
         )
     }
     fn tag_field_rect(r: Rect) -> Rect {
-        Rect::new(r.left() + 24.0, r.top() + 268.0, r.width() - 48.0, 40.0)
+        Rect::new(r.left() + 24.0, r.top() + 264.0, r.width() - 48.0, 36.0)
     }
 
     pub(crate) fn draw_tag_dialog(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
@@ -681,19 +679,19 @@ impl App {
         let r = Self::tag_dlg_rect(w, h);
         p.shadow(
             r,
-            14.0,
+            8.0,
             Point::new(0.0, 8.0),
-            28.0,
-            Color::from_argb_u32(0x5500_0000),
+            24.0,
+            Color::from_argb_u32(0x3800_0000),
         );
-        p.rounded_rect(r, 14.0, t.surface);
-        p.border(r, 14.0, 1.0, t.border);
+        p.rounded_rect(r, 8.0, t.surface);
+        p.border(r, 8.0, 1.0, t.border);
         text.draw(
             p.framebuffer(),
             "Tags & Rating",
             r.left() + 24.0,
-            r.top() + 40.0,
-            18.0,
+            r.top() + 44.0,
+            20.0,
             t.text,
         );
         let sub = if dlg.paths.len() == 1 {
@@ -708,7 +706,7 @@ impl App {
             p.framebuffer(),
             &text.fit(&sub, 13.0, r.width() - 48.0),
             r.left() + 24.0,
-            r.top() + 64.0,
+            r.top() + 68.0,
             13.0,
             t.text_muted,
         );
@@ -732,9 +730,9 @@ impl App {
         text.draw(
             p.framebuffer(),
             "✕",
-            none_r.center().x - 5.0,
-            none_r.center().y + 5.0,
-            13.0,
+            none_r.center().x - text.width("✕", 12.0) / 2.0,
+            none_r.center().y + 4.0,
+            12.0,
             t.text_muted,
         );
         if dlg.color.is_none() {
@@ -751,12 +749,13 @@ impl App {
         for i in 0..5 {
             let sr = Self::tag_star_rect(r, i);
             let filled = (i as u8) < dlg.rating;
+            let glyph = if filled { "★" } else { "☆" };
             text.draw(
                 p.framebuffer(),
-                if filled { "★" } else { "☆" },
-                sr.left() + 4.0,
-                sr.top() + 30.0,
-                30.0,
+                glyph,
+                sr.center().x - text.width(glyph, 28.0) / 2.0,
+                sr.center().y + 10.0,
+                28.0,
                 if filled {
                     Color::rgb(245, 158, 11)
                 } else {
@@ -783,25 +782,26 @@ impl App {
             t.text_muted,
         );
         self.draw_field(p, text, Self::tag_field_rect(r), &dlg.field, true);
-        // Buttons
-        let apply = Rect::new(r.right() - 164.0, r.bottom() - 58.0, 140.0, 40.0);
-        let cancel = Rect::new(r.left() + 24.0, r.bottom() - 58.0, 110.0, 40.0);
-        p.rounded_rect(apply, 9.0, t.accent);
+        // Buttons: right-aligned pair, 8px gap.
+        let apply = Rect::new(r.right() - 24.0 - 140.0, r.bottom() - 60.0, 140.0, 36.0);
+        let cancel = Rect::new(r.right() - 24.0 - 258.0, r.bottom() - 60.0, 110.0, 36.0);
+        p.rounded_rect(apply, 6.0, t.accent);
         text.draw(
             p.framebuffer(),
             "Apply",
-            apply.center().x - text.width("Apply", 14.0) / 2.0,
+            apply.center().x - text.width("Apply", 13.5) / 2.0,
             apply.center().y + 5.0,
-            14.0,
-            Color::rgb(255, 255, 255),
+            13.5,
+            t.accent_text,
         );
-        p.rounded_rect(cancel, 9.0, t.surface_hover);
+        p.rounded_rect(cancel, 6.0, t.control);
+        p.border(cancel, 6.0, 1.0, t.border);
         text.draw(
             p.framebuffer(),
             "Cancel",
-            cancel.center().x - text.width("Cancel", 14.0) / 2.0,
+            cancel.center().x - text.width("Cancel", 13.5) / 2.0,
             cancel.center().y + 5.0,
-            14.0,
+            13.5,
             t.text,
         );
     }
@@ -812,8 +812,8 @@ impl App {
         }
         let r = Self::tag_dlg_rect(w, h);
         let pt = Point::new(x, y);
-        let apply = Rect::new(r.right() - 164.0, r.bottom() - 58.0, 140.0, 40.0);
-        let cancel = Rect::new(r.left() + 24.0, r.bottom() - 58.0, 110.0, 40.0);
+        let apply = Rect::new(r.right() - 24.0 - 140.0, r.bottom() - 60.0, 140.0, 36.0);
+        let cancel = Rect::new(r.right() - 24.0 - 258.0, r.bottom() - 60.0, 110.0, 36.0);
         if apply.contains(pt) {
             self.apply_tag_dialog();
         } else if cancel.contains(pt) || !r.contains(pt) {
@@ -916,7 +916,7 @@ impl App {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.display().to_string());
-            let cw = (name.chars().count() as f32 * 7.5 + 44.0).clamp(90.0, 240.0);
+            let cw = (name.chars().count() as f32 * 8.8 + 48.0).clamp(96.0, 248.0);
             if x + cw > r.right() - 12.0 {
                 x = r.left() + 16.0;
                 y += 40.0;
@@ -973,7 +973,7 @@ impl App {
         );
         text.draw(
             p.framebuffer(),
-            &title,
+            &text.fit(&title, 14.5, (r.width() - 360.0).max(60.0)),
             r.left() + 16.0,
             r.top() + 30.0,
             14.5,
@@ -987,24 +987,27 @@ impl App {
                 _ => "✕",
             };
             let accent = id == "copy";
-            p.rounded_rect(br, 8.0, if accent { t.accent } else { t.surface_hover });
+            p.rounded_rect(br, 6.0, if accent { t.accent } else { t.control });
+            if !accent {
+                p.border(br, 6.0, 1.0, t.border);
+            }
             text.draw(
                 p.framebuffer(),
                 label,
                 br.center().x - text.width(label, 12.5) / 2.0,
                 br.center().y + 4.5,
                 12.5,
-                if accent {
-                    Color::rgb(255, 255, 255)
-                } else {
-                    t.text
-                },
+                if accent { t.accent_text } else { t.text },
             );
         }
         if self.shelf.is_empty() {
             text.draw(
                 p.framebuffer(),
-                "Drag files here (or right-click → Add to Shelf) to collect them across folders, then drag them out or Copy Here.",
+                &text.fit(
+                    "Drag files here (or right-click → Add to Shelf) to collect them across folders, then drag them out or Copy Here.",
+                    13.0,
+                    r.width() - 32.0,
+                ),
                 r.left() + 16.0,
                 r.top() + 78.0,
                 13.0,
@@ -1020,14 +1023,14 @@ impl App {
             let missing = !path.exists();
             p.rounded_rect(
                 cr,
-                9.0,
+                6.0,
                 if selected {
                     t.surface_selected
                 } else {
                     t.background
                 },
             );
-            p.border(cr, 9.0, 1.0, if selected { t.accent } else { t.border });
+            p.border(cr, 6.0, 1.0, if selected { t.accent } else { t.border });
             p.rounded_rect(
                 Rect::new(cr.left() + 8.0, cr.top() + 8.0, 18.0, 18.0),
                 5.0,
@@ -1278,13 +1281,13 @@ impl App {
         let r = Rect::new(self.hover.x + 14.0, self.hover.y + 14.0, bw, 32.0);
         p.shadow(
             r,
-            9.0,
+            8.0,
             Point::new(0.0, 4.0),
-            14.0,
-            Color::from_argb_u32(0x4400_0000),
+            16.0,
+            Color::from_argb_u32(0x3300_0000),
         );
-        p.rounded_rect(r, 9.0, t.surface.with_alpha(235));
-        p.border(r, 9.0, 1.0, t.accent);
+        p.rounded_rect(r, 8.0, t.surface.with_alpha(235));
+        p.border(r, 8.0, 1.0, t.border);
         p.rounded_rect(
             Rect::new(r.left() + 8.0, r.top() + 8.0, 16.0, 16.0),
             4.0,

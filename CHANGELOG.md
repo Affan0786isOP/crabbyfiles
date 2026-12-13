@@ -21,6 +21,24 @@ version (currently 0.1.0, pre-release).
   and baseline numbers in `docs/PERFORMANCE.md`.
 
 ### Added
+- **GPU presentation** — persistent Vulkan surface/swapchain
+  presenter (X11 + Win32 surfaces, Wayland surface API), batched
+  SDF/glyph/image quad draws, framebuffer upload path used by the
+  app, Settings → System → GPU acceleration (Auto/On/Off) with
+  `UNIFY_GPU=0|1|auto` override and CPU fallback on any failure.
+  Verified pixel-identical under Xvfb/lavapipe; see
+  `docs/PERFORMANCE.md`.
+- **Parallel copy engine** — copy and cross-device move jobs resolve
+  conflicts sequentially (prompts unchanged), then copy small files
+  (≤1 MiB) on a thread pool spread round-robin across destination
+  folders while large files stream sequentially; pause/cancel,
+  verified copies, and undo semantics preserved. `OpJob::parallel`
+  opts out; `OpJob::workers` sizes the pool.
+- **Async directory listing** — the loader streams entries with
+  metadata in batches of 1024 from a worker thread; navigation
+  supersedes in-flight loads (stale generations abandoned and
+  dropped), and the app paints batches as they arrive instead of
+  blocking on enumeration.
 - **RAR5 archive reading (stored entries)** — own std-only RAR5
   header parser (`core::rar`): vint fields, header CRC verification,
   file/service/encryption/end headers, extra records (encryption,

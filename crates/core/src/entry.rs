@@ -104,7 +104,7 @@ impl Entry {
         Entry::from_parts(path, name, meta)
     }
 
-    fn from_parts(path: PathBuf, name: String, meta: &fs::Metadata) -> Entry {
+    pub(crate) fn from_parts(path: PathBuf, name: String, meta: &fs::Metadata) -> Entry {
         let is_symlink = meta.file_type().is_symlink();
         // For symlinks, report the target's dir-ness when resolvable.
         let is_dir = if is_symlink {

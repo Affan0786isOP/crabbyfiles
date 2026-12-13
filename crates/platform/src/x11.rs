@@ -1735,6 +1735,13 @@ impl X11Window {
 }
 
 impl Window for X11Window {
+    fn native_handle(&self) -> Option<crate::NativeHandle> {
+        Some(crate::NativeHandle::Xlib {
+            display: self.display as *mut std::ffi::c_void,
+            window: self.window,
+        })
+    }
+
     fn next_event(&mut self, timeout: Duration) -> Option<Event> {
         // Abandon INCR sends whose requestor went away.
         self.incr_sends

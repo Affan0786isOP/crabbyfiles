@@ -247,15 +247,12 @@ impl App {
                         },
                     );
                 }
-                let icon = if entry.is_dir {
-                    Color::rgb(245, 197, 66)
-                } else {
-                    t.accent.with_alpha(46)
-                };
-                p.rounded_rect(
+                crate::icons::entry(
+                    p,
                     Rect::new(rect.left() + 12.0, y + 5.0, 20.0, 20.0),
-                    5.0,
-                    icon,
+                    entry.kind,
+                    entry.is_dir,
+                    t,
                 );
                 if self.rename.as_ref().map(|(p, _)| p) == Some(&entry.path) && is_current {
                     let field = &self.rename.as_ref().unwrap().1;
@@ -293,13 +290,11 @@ impl App {
                     );
                 }
                 if entry.is_dir {
-                    text.draw(
-                        p.framebuffer(),
-                        "›",
-                        rect.right() - 22.0,
-                        y + 20.0,
-                        15.0,
-                        t.text_muted,
+                    crate::icons::glyph(
+                        p,
+                        Rect::new(rect.right() - 24.0, y + 7.0, 14.0, 14.0),
+                        crate::icons::Glyph::ChevronRight,
+                        t.text_faint,
                     );
                 }
             }
@@ -634,15 +629,12 @@ impl App {
                         );
                     }
                 } else {
-                    let icon = if entry.is_dir {
-                        Color::rgb(245, 197, 66)
-                    } else {
-                        t.accent.with_alpha(46)
-                    };
-                    p.rounded_rect(
+                    crate::icons::entry(
+                        p,
                         Rect::new(card.center().x - 56.0, card.top() + 48.0, 112.0, 112.0),
-                        18.0,
-                        icon,
+                        entry.kind,
+                        entry.is_dir,
+                        t,
                     );
                     let label = if entry.is_dir {
                         "Folder".to_string()
@@ -709,15 +701,27 @@ impl App {
             12.0,
             t.text_muted,
         );
-        // Prev / next chevrons on the card edges
-        for (label, x) in [("‹", card.left() + 10.0), ("›", card.right() - 26.0)] {
-            text.draw(
-                p.framebuffer(),
-                label,
-                x,
-                card.center().y,
-                26.0,
-                t.text_muted.with_alpha(160),
+        // Prev / next chevrons on the card edges, in soft discs.
+        for (glyph, cx) in [
+            (crate::icons::Glyph::Back, card.left() + 26.0),
+            (crate::icons::Glyph::Forward, card.right() - 26.0),
+        ] {
+            p.circle(
+                foundation::Point::new(cx, card.center().y - 20.0),
+                17.0,
+                t.surface.with_alpha(220),
+            );
+            p.circle_border(
+                foundation::Point::new(cx, card.center().y - 20.0),
+                17.0,
+                1.0,
+                t.border,
+            );
+            crate::icons::glyph(
+                p,
+                Rect::new(cx - 9.0, card.center().y - 29.0, 18.0, 18.0),
+                glyph,
+                t.text_muted,
             );
         }
 
@@ -767,15 +771,12 @@ impl App {
                     dh,
                 );
             } else {
-                let icon = if e.is_dir {
-                    Color::rgb(245, 197, 66)
-                } else {
-                    t.accent.with_alpha(46)
-                };
-                p.rounded_rect(
+                crate::icons::entry(
+                    p,
                     Rect::new(tile.center().x - 21.0, tile.top() + 12.0, 42.0, 42.0),
-                    8.0,
-                    icon,
+                    e.kind,
+                    e.is_dir,
+                    t,
                 );
                 if !e.is_dir && !e.extension.is_empty() {
                     let label = format!(".{}", e.extension);

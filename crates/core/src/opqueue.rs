@@ -1,8 +1,14 @@
 //! Background operations queue: copy / move / delete jobs executed
-//! sequentially on a worker thread, with per-job progress, pause/cancel,
-//! interactive conflict prompts, optional verified copies (SHA-256 of
-//! source vs destination after copying), and undo actions for every
-//! completed item.
+//! one job at a time on a worker thread, with per-job progress,
+//! pause/cancel, interactive conflict prompts, optional verified
+//! copies (SHA-256 of source vs destination after copying), and undo
+//! actions for every completed item.
+//!
+//! Copy (and cross-device move) jobs use a parallel engine: after
+//! sequential conflict resolution, small files are copied by a thread
+//! pool spread across destination folders, while large files stream
+//! sequentially. Set [`OpJob::parallel`] to false for the legacy
+//! strictly-sequential path.
 //!
 //! The UI submits [`OpJob`]s and drains [`OpEvent`]s. A conflict pauses
 //! the worker until the UI answers on the reply channel carried by
@@ -58,6 +64,11 @@ pub struct OpJob {
     /// Hash source and destination after copying/moving and fail the
     /// item on mismatch.
     pub verify: bool,
+    /// Parallel copy engine for Copy / cross-device Move jobs
+    /// (default true). Trash/Delete always run sequentially.
+    pub parallel: bool,
+    /// Pool size for parallel copies; 0 = [`default_copy_workers`].
+    pub workers: usize,
 }
 
 impl OpJob {
@@ -67,7 +78,17 @@ impl OpJob {
             sources,
             dest_dir,
             verify: false,
+            parallel: true,
+            workers: 0,
         }
+    }
+    pub fn with_parallel(mut self, parallel: bool) -> Self {
+        self.parallel = parallel;
+        self
+    }
+    pub fn with_workers(mut self, workers: usize) -> Self {
+        self.workers = workers;
+        self
     }
     pub fn describe(&self) -> String {
         let n = self.sources.len();
@@ -258,27 +279,38 @@ impl OpQueue {
 }
 
 fn run_job(queued: Queued, events: &Sender<OpEvent>) {
+    let parallel = queued.job.parallel && matches!(queued.job.kind, JobKind::Copy | JobKind::Move);
+    if parallel {
+        run_job_parallel(queued, events);
+        return;
+    }
     let Queued { id, job, control } = queued;
     let _ = events.send(OpEvent::Started { id });
     let mut outcome = JobOutcome::default();
     let mut remembered: Option<ConflictChoice> = None;
-    let items_total = job.sources.len();
+    run_job_sequential(id, &job, &control, events, &mut outcome, &mut remembered);
+    let _ = events.send(OpEvent::Finished {
+        id,
+        kind: job.kind,
+        outcome,
+    });
+}
 
+fn run_job_sequential(
+    id: u64,
+    job: &OpJob,
+    control: &JobControl,
+    events: &Sender<OpEvent>,
+    outcome: &mut JobOutcome,
+    remembered: &mut Option<ConflictChoice>,
+) {
+    let items_total = job.sources.len();
     for (item, src) in job.sources.iter().enumerate() {
         if !control.wait_while_paused() {
             outcome.cancelled = true;
             break;
         }
-        let result = run_item(
-            id,
-            &job,
-            src,
-            item,
-            items_total,
-            &control,
-            &mut remembered,
-            events,
-        );
+        let result = run_item(id, job, src, item, items_total, control, remembered, events);
         match result {
             ItemResult::Done(undo) => {
                 outcome.done += 1;
@@ -294,11 +326,6 @@ fn run_job(queued: Queued, events: &Sender<OpEvent>) {
             ItemResult::Error(e) => outcome.errors.push(e),
         }
     }
-    let _ = events.send(OpEvent::Finished {
-        id,
-        kind: job.kind,
-        outcome,
-    });
 }
 
 enum ItemResult {
@@ -353,46 +380,10 @@ fn run_item(
             }
         }
         JobKind::Copy | JobKind::Move => {
-            let Some(name) = src.file_name() else {
-                return ItemResult::Error(format!("{}: no file name", src.display()));
+            let dest = match plan_item(id, job, src, control, remembered, events) {
+                Ok(dest) => dest,
+                Err(result) => return result,
             };
-            let mut dest = job.dest_dir.join(name);
-            if dest == src {
-                if job.kind == JobKind::Move {
-                    return ItemResult::Skipped;
-                }
-                // Copy onto itself: keep both, no prompt (Explorer does
-                // the same).
-                dest = unique_destination(&dest);
-            } else if dest.exists() || std::fs::symlink_metadata(&dest).is_ok() {
-                let choice = match remembered {
-                    Some(c) => *c,
-                    None => {
-                        let (reply_tx, reply_rx) = channel();
-                        let _ = events.send(OpEvent::Conflict {
-                            id,
-                            source: src.to_path_buf(),
-                            dest: dest.clone(),
-                            reply: reply_tx,
-                        });
-                        match reply_rx.recv() {
-                            Ok(answer) => {
-                                if answer.apply_to_all {
-                                    *remembered = Some(answer.choice);
-                                }
-                                answer.choice
-                            }
-                            // UI went away: safest is to skip.
-                            Err(_) => ConflictChoice::Skip,
-                        }
-                    }
-                };
-                match choice {
-                    ConflictChoice::Skip => return ItemResult::Skipped,
-                    ConflictChoice::KeepBoth => dest = unique_destination(&dest),
-                    ConflictChoice::Replace => {}
-                }
-            }
             if control.is_cancelled() {
                 return ItemResult::Cancelled;
             }
@@ -442,6 +433,576 @@ fn item_progress(src: &Path, done: u64) -> OpProgress {
         bytes_done: done,
         bytes_total: 1,
     }
+}
+
+// ---------------------------------------------------------------------------
+// Parallel copy engine
+// ---------------------------------------------------------------------------
+
+/// Files at or below this size go to the parallel pool; larger files
+/// stream sequentially on the coordinator thread (one at a time, so
+/// they don't fight each other for disk bandwidth) while the pool
+/// works through the small files.
+pub const SMALL_FILE_THRESHOLD: u64 = 1024 * 1024;
+
+/// Default pool size for parallel copies: small-file copying is
+/// latency-bound (open/create/close per file), so oversubscribe the
+/// CPUs, capped to avoid thrashing spinning disks / network shares.
+pub fn default_copy_workers() -> usize {
+    let cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4);
+    // Benchmarked on the 10k-small-files fixture: 4 workers beat
+    // 8/16 on a 4-CPU VM (directory-lock and scheduler contention
+    // grow faster than latency hiding). Cap at 8.
+    (cpus * 2).clamp(4, 8)
+}
+
+struct PlannedItem {
+    item: usize,
+    src: PathBuf,
+    dest: PathBuf,
+}
+
+struct FileTask {
+    item: usize,
+    src: PathBuf,
+    dest: PathBuf,
+    size: u64,
+}
+
+/// Shared progress counters for one parallel job.
+struct ParallelShared {
+    files_done: std::sync::atomic::AtomicU64,
+    bytes_done: std::sync::atomic::AtomicU64,
+    files_total: u64,
+    bytes_total: u64,
+    /// Millis since job start of the last progress event sent.
+    last_report_ms: std::sync::atomic::AtomicU64,
+    started: std::time::Instant,
+}
+
+impl ParallelShared {
+    fn report(
+        &self,
+        id: u64,
+        current: &Path,
+        verifying: bool,
+        events: &Sender<OpEvent>,
+        force: bool,
+    ) {
+        if !force {
+            // Throttle: 10k small files would otherwise flood the UI
+            // channel with an event per file.
+            let now = self.started.elapsed().as_millis() as u64;
+            let last = self.last_report_ms.load(Ordering::SeqCst);
+            if now.saturating_sub(last) < 30 {
+                return;
+            }
+            if self
+                .last_report_ms
+                .compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return; // another worker just reported
+            }
+        }
+        // item/items_total are 0/1: progress is job-wide, so the UI's
+        // (item + fraction) / items_total math yields the overall
+        // fraction directly.
+        let _ = events.send(OpEvent::Progress {
+            id,
+            item: 0,
+            items_total: 1,
+            progress: OpProgress {
+                current_file: current.to_path_buf(),
+                files_done: self.files_done.load(Ordering::SeqCst),
+                files_total: self.files_total,
+                bytes_done: self.bytes_done.load(Ordering::SeqCst),
+                bytes_total: self.bytes_total,
+            },
+            verifying,
+        });
+    }
+}
+
+/// Resolve one top-level item's destination, prompting on conflict.
+/// Shared by the sequential and parallel paths so semantics match
+/// exactly. Returns the planned destination, or the terminal result.
+#[allow(clippy::too_many_arguments)]
+fn plan_item(
+    id: u64,
+    job: &OpJob,
+    src: &Path,
+    control: &JobControl,
+    remembered: &mut Option<ConflictChoice>,
+    events: &Sender<OpEvent>,
+) -> Result<PathBuf, ItemResult> {
+    let Some(name) = src.file_name() else {
+        return Err(ItemResult::Error(format!(
+            "{}: no file name",
+            src.display()
+        )));
+    };
+    let mut dest = job.dest_dir.join(name);
+    if dest == src {
+        if job.kind == JobKind::Move {
+            return Err(ItemResult::Skipped);
+        }
+        // Copy onto itself: keep both, no prompt (Explorer does same).
+        dest = unique_destination(&dest);
+    } else if dest.exists() || std::fs::symlink_metadata(&dest).is_ok() {
+        let choice = match remembered {
+            Some(c) => *c,
+            None => {
+                let (reply_tx, reply_rx) = channel();
+                let _ = events.send(OpEvent::Conflict {
+                    id,
+                    source: src.to_path_buf(),
+                    dest: dest.clone(),
+                    reply: reply_tx,
+                });
+                match reply_rx.recv() {
+                    Ok(answer) => {
+                        if answer.apply_to_all {
+                            *remembered = Some(answer.choice);
+                        }
+                        answer.choice
+                    }
+                    // UI went away: safest is to skip.
+                    Err(_) => ConflictChoice::Skip,
+                }
+            }
+        };
+        match choice {
+            ConflictChoice::Skip => return Err(ItemResult::Skipped),
+            ConflictChoice::KeepBoth => dest = unique_destination(&dest),
+            ConflictChoice::Replace => {}
+        }
+    }
+    if control.is_cancelled() {
+        return Err(ItemResult::Cancelled);
+    }
+    Ok(dest)
+}
+
+/// Parallel Copy/Move job. Phase 1 resolves conflicts sequentially
+/// (prompts stay one-at-a-time); phase 2 expands the planned items
+/// into file tasks and copies small files on a thread pool while
+/// large files stream sequentially on this thread.
+fn run_job_parallel(queued: Queued, events: &Sender<OpEvent>) {
+    let Queued { id, job, control } = queued;
+    let _ = events.send(OpEvent::Started { id });
+    let mut outcome = JobOutcome::default();
+    let mut remembered: Option<ConflictChoice> = None;
+
+    // Duplicate destination names would race in parallel (and prompt
+    // differently than sequential); keep those jobs sequential.
+    {
+        let mut names = std::collections::HashSet::new();
+        let duplicate = job
+            .sources
+            .iter()
+            .filter_map(|s| s.file_name().map(|n| n.to_os_string()))
+            .any(|n| !names.insert(n));
+        if duplicate {
+            run_job_sequential(id, &job, &control, events, &mut outcome, &mut remembered);
+            let _ = events.send(OpEvent::Finished {
+                id,
+                kind: job.kind,
+                outcome,
+            });
+            return;
+        }
+    }
+
+    // Phase 1: conflict resolution.
+    let mut planned: Vec<PlannedItem> = Vec::new();
+    for (item, src) in job.sources.iter().enumerate() {
+        if !control.wait_while_paused() {
+            outcome.cancelled = true;
+            break;
+        }
+        match plan_item(id, &job, src, &control, &mut remembered, events) {
+            Ok(dest) => planned.push(PlannedItem {
+                item,
+                src: src.clone(),
+                dest,
+            }),
+            Err(ItemResult::Skipped) => outcome.skipped += 1,
+            Err(ItemResult::Cancelled) => {
+                outcome.cancelled = true;
+                break;
+            }
+            Err(ItemResult::Error(e)) => outcome.errors.push(e),
+            Err(ItemResult::Done(_)) => unreachable!(),
+        }
+    }
+    if outcome.cancelled {
+        let _ = events.send(OpEvent::Finished {
+            id,
+            kind: job.kind,
+            outcome,
+        });
+        return;
+    }
+
+    // Move fast path: rename what we can (same volume = instant);
+    // only cross-device failures enter the copy engine.
+    let mut to_copy: Vec<PlannedItem> = Vec::new();
+    if job.kind == JobKind::Move {
+        for plan in planned {
+            if !control.wait_while_paused() {
+                outcome.cancelled = true;
+                break;
+            }
+            if let Some(parent) = plan.dest.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            // Replace semantics: clear the destination first, as
+            // move_path does.
+            if plan.dest.exists() || std::fs::symlink_metadata(&plan.dest).is_ok() {
+                if plan.dest != plan.src {
+                    let _ = remove_any_pub(&plan.dest);
+                }
+            }
+            match std::fs::rename(&plan.src, &plan.dest) {
+                Ok(()) => {
+                    outcome.done += 1;
+                    outcome.undo.push(UndoAction::Move {
+                        from: plan.src,
+                        to: plan.dest,
+                    });
+                }
+                Err(_) => to_copy.push(plan),
+            }
+        }
+        if outcome.cancelled {
+            let _ = events.send(OpEvent::Finished {
+                id,
+                kind: job.kind,
+                outcome,
+            });
+            return;
+        }
+    } else {
+        to_copy = planned;
+    }
+
+    if !to_copy.is_empty() {
+        copy_planned_parallel(id, &job, &control, to_copy, events, &mut outcome);
+    }
+
+    let _ = events.send(OpEvent::Finished {
+        id,
+        kind: job.kind,
+        outcome,
+    });
+}
+
+fn remove_any_pub(path: &Path) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+}
+
+/// Expand planned items into tasks and execute the parallel copy,
+/// folding results into `outcome`.
+fn copy_planned_parallel(
+    id: u64,
+    job: &OpJob,
+    control: &JobControl,
+    planned: Vec<PlannedItem>,
+    events: &Sender<OpEvent>,
+    outcome: &mut JobOutcome,
+) {
+    let items_total = job.sources.len();
+    // Per-item bookkeeping indexed by source position.
+    let item_failed: Vec<AtomicBool> = (0..items_total).map(|_| AtomicBool::new(false)).collect();
+    let item_remaining: Vec<std::sync::atomic::AtomicUsize> = (0..items_total)
+        .map(|_| std::sync::atomic::AtomicUsize::new(0))
+        .collect();
+    let item_errors: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let fail_item = |item: usize, message: String| {
+        item_failed[item].store(true, Ordering::SeqCst);
+        item_errors.lock().unwrap().push(message);
+    };
+
+    // Expansion walk (snapshot before creating anything, so copying
+    // a folder into its own subfolder terminates).
+    let mut tasks: Vec<FileTask> = Vec::new();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for plan in &planned {
+        let mut stack: Vec<(PathBuf, PathBuf)> = vec![(plan.src.clone(), plan.dest.clone())];
+        while let Some((src, dest)) = stack.pop() {
+            // Never descend into the destination when it lives inside
+            // the source tree.
+            if src == plan.dest && src != plan.src {
+                continue;
+            }
+            let meta = match std::fs::symlink_metadata(&src) {
+                Ok(m) => m,
+                Err(e) => {
+                    fail_item(plan.item, format!("{}: {e}", src.display()));
+                    continue;
+                }
+            };
+            let is_dir = if meta.file_type().is_symlink() {
+                std::fs::metadata(&src).map(|m| m.is_dir()).unwrap_or(false)
+            } else {
+                meta.is_dir()
+            };
+            if is_dir {
+                dirs.push(dest.clone());
+                match std::fs::read_dir(&src) {
+                    Ok(read) => {
+                        for entry in read {
+                            match entry {
+                                Ok(entry) => {
+                                    stack.push((entry.path(), dest.join(entry.file_name())));
+                                }
+                                Err(e) => fail_item(plan.item, format!("{}: {e}", src.display())),
+                            }
+                        }
+                    }
+                    Err(e) => fail_item(plan.item, format!("{}: {e}", src.display())),
+                }
+            } else {
+                let size = std::fs::metadata(&src).map(|m| m.len()).unwrap_or(0);
+                tasks.push(FileTask {
+                    item: plan.item,
+                    src,
+                    dest,
+                    size,
+                });
+                item_remaining[plan.item].fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    // Create destination directories shallow-first. Workers then
+    // never contend on directory creation.
+    dirs.sort_by_key(|d| d.components().count());
+    dirs.dedup();
+    for dir in &dirs {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            // Attribute to whichever planned item contains it.
+            if let Some(plan) = planned.iter().find(|p| dir.starts_with(&p.dest)) {
+                fail_item(plan.item, format!("{}: {e}", dir.display()));
+            }
+        }
+    }
+    let _ = std::fs::create_dir_all(&job.dest_dir);
+
+    let files_total = tasks.len() as u64;
+    let bytes_total: u64 = tasks.iter().map(|t| t.size).sum();
+    let shared = ParallelShared {
+        files_done: std::sync::atomic::AtomicU64::new(0),
+        bytes_done: std::sync::atomic::AtomicU64::new(0),
+        files_total,
+        bytes_total,
+        last_report_ms: std::sync::atomic::AtomicU64::new(0),
+        started: std::time::Instant::now(),
+    };
+    if let Some(first) = planned.first() {
+        shared.report(id, &first.src, false, events, true);
+    }
+
+    let (mut small, large): (Vec<FileTask>, Vec<FileTask>) = tasks
+        .into_iter()
+        .partition(|t| t.size <= SMALL_FILE_THRESHOLD);
+    interleave_by_parent(&mut small);
+
+    let workers = if job.workers == 0 {
+        default_copy_workers()
+    } else {
+        job.workers
+    }
+    .clamp(1, 64)
+    .min(small.len().max(1));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let verify = job.verify && job.kind == JobKind::Copy;
+
+    let run_task = |task: &FileTask| {
+        if !control.wait_while_paused() {
+            return; // cancelled; remaining counts stay nonzero
+        }
+        match copy_one(task, control, verify, &shared, id, events) {
+            Ok(()) => {
+                item_remaining[task.item].fetch_sub(1, Ordering::SeqCst);
+            }
+            Err(e) => {
+                if control.is_cancelled() {
+                    return;
+                }
+                fail_item(task.item, format!("{}: {e}", task.src.display()));
+                item_remaining[task.item].fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        shared.files_done.fetch_add(1, Ordering::SeqCst);
+        shared.report(id, &task.src, verify, events, false);
+    };
+
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            if small.is_empty() {
+                break;
+            }
+            scope.spawn(|| loop {
+                let index = next.fetch_add(1, Ordering::SeqCst);
+                if index >= small.len() || control.is_cancelled() {
+                    break;
+                }
+                run_task(&small[index]);
+            });
+        }
+        // Large files: sequential streaming on the coordinator while
+        // the pool drains the small ones.
+        for task in &large {
+            if control.is_cancelled() {
+                break;
+            }
+            run_task(task);
+        }
+    });
+
+    if let Some(last) = planned.last() {
+        shared.report(id, &last.src, false, events, true);
+    }
+    if control.is_cancelled() {
+        outcome.cancelled = true;
+    }
+    outcome.errors.extend(item_errors.into_inner().unwrap());
+
+    for plan in planned {
+        let complete = item_remaining[plan.item].load(Ordering::SeqCst) == 0
+            && !item_failed[plan.item].load(Ordering::SeqCst);
+        if !complete {
+            continue;
+        }
+        if job.kind == JobKind::Move {
+            // Cross-device move: copy landed, now remove the source.
+            if let Err(e) = remove_any_pub(&plan.src) {
+                outcome.errors.push(format!(
+                    "{}: copied but could not remove source: {e}",
+                    plan.src.display()
+                ));
+                continue;
+            }
+            outcome.done += 1;
+            outcome.undo.push(UndoAction::Move {
+                from: plan.src,
+                to: plan.dest,
+            });
+        } else {
+            outcome.done += 1;
+            outcome.undo.push(UndoAction::Copy {
+                from: plan.src,
+                to: plan.dest,
+            });
+        }
+    }
+}
+
+/// Reorder tasks so consecutive ones target different destination
+/// folders (round-robin across parent dirs): threads writing into
+/// one folder serialize on directory locks on some filesystems.
+fn interleave_by_parent(tasks: &mut Vec<FileTask>) {
+    if tasks.len() < 2 {
+        return;
+    }
+    let mut groups: Vec<Vec<FileTask>> = Vec::new();
+    let mut index_of: std::collections::HashMap<PathBuf, usize> = std::collections::HashMap::new();
+    for task in tasks.drain(..) {
+        let parent = task
+            .dest
+            .parent()
+            .map(|p| p.to_path_buf())
+            .unwrap_or_default();
+        let index = *index_of.entry(parent).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[index].push(task);
+    }
+    if groups.len() < 2 {
+        *tasks = groups.pop().unwrap_or_default();
+        return;
+    }
+    // Reverse each group so pop() takes from the front logically.
+    for group in &mut groups {
+        group.reverse();
+    }
+    let mut remaining: usize = groups.iter().map(|g| g.len()).sum();
+    let mut cursor = 0usize;
+    while remaining > 0 {
+        let group_index = cursor % groups.len();
+        if let Some(task) = groups[group_index].pop() {
+            tasks.push(task);
+            remaining -= 1;
+        }
+        cursor += 1;
+    }
+}
+
+/// Copy one file (small: `fs::copy`, which uses copy_file_range /
+/// sendfile where available; large: manual streaming with progress,
+/// pause and cancel between chunks). Verifies by hash when asked.
+fn copy_one(
+    task: &FileTask,
+    control: &JobControl,
+    verify: bool,
+    shared: &ParallelShared,
+    id: u64,
+    events: &Sender<OpEvent>,
+) -> Result<(), String> {
+    // File replacing a folder (merge-replace semantics).
+    if let Ok(meta) = std::fs::symlink_metadata(&task.dest) {
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            std::fs::remove_dir_all(&task.dest).map_err(|e| e.to_string())?;
+        }
+    }
+    if task.size <= SMALL_FILE_THRESHOLD {
+        std::fs::copy(&task.src, &task.dest).map_err(|e| e.to_string())?;
+        shared.bytes_done.fetch_add(task.size, Ordering::SeqCst);
+    } else {
+        use std::io::{Read, Write};
+        let mut input = std::fs::File::open(&task.src).map_err(|e| e.to_string())?;
+        let mut output = std::fs::File::create(&task.dest).map_err(|e| e.to_string())?;
+        let mut buf = vec![0u8; 1024 * 1024];
+        loop {
+            if !control.wait_while_paused() {
+                return Err("operation cancelled".into());
+            }
+            let n = input.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            output.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            shared.bytes_done.fetch_add(n as u64, Ordering::SeqCst);
+            shared.report(id, &task.src, false, events, false);
+        }
+        output.flush().map_err(|e| e.to_string())?;
+        if let Ok(meta) = std::fs::metadata(&task.src) {
+            let _ = std::fs::set_permissions(&task.dest, meta.permissions());
+        }
+    }
+    if verify {
+        let a = hash_file(&task.src).map_err(|e| e.to_string())?;
+        let b = hash_file(&task.dest).map_err(|e| e.to_string())?;
+        if a != b {
+            return Err(format!(
+                "verification failed: hash mismatch (copy kept at {})",
+                task.dest.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Compare two trees file-by-file by SHA-256. Extra files in `dest`
@@ -655,6 +1216,157 @@ mod tests {
         }
         stack.undo().unwrap();
         assert_eq!(std::fs::read(&src).unwrap(), b"bye");
+    }
+
+    #[test]
+    fn parallel_copy_many_small_files_with_verify_and_undo() {
+        let dir = TempDir::new("opqueue-parallel");
+        // 20 folders x 25 small files + one large file + empty dir.
+        for f in 0..20 {
+            for i in 0..25 {
+                dir.write(
+                    &format!("src/folder{f:02}/file{i:02}.txt"),
+                    format!("content {f}-{i}").as_bytes(),
+                );
+            }
+        }
+        dir.write("src/big.bin", &vec![9u8; 2_000_000]);
+        dir.mkdir("src/empty");
+        let dest_dir = dir.mkdir("dest");
+        let (mut queue, rx) = OpQueue::spawn();
+        let mut job = OpJob::new(
+            JobKind::Copy,
+            vec![dir.path().join("src")],
+            dest_dir.clone(),
+        )
+        .with_workers(8);
+        job.verify = true;
+        let (id, _ctl) = queue.submit(job);
+        let outcome = drain_until_finished(&rx, id);
+        assert_eq!(outcome.done, 1, "{:?}", outcome.errors);
+        assert!(outcome.errors.is_empty());
+        for f in 0..20 {
+            for i in 0..25 {
+                assert_eq!(
+                    std::fs::read(dest_dir.join(format!("src/folder{f:02}/file{i:02}.txt")))
+                        .unwrap(),
+                    format!("content {f}-{i}").as_bytes()
+                );
+            }
+        }
+        assert_eq!(
+            std::fs::metadata(dest_dir.join("src/big.bin"))
+                .unwrap()
+                .len(),
+            2_000_000
+        );
+        assert!(dest_dir.join("src/empty").is_dir());
+        let mut stack = crate::ops::UndoStack::new();
+        for action in outcome.undo {
+            stack.push(action);
+        }
+        stack.undo().unwrap();
+        assert!(!dest_dir.join("src").exists());
+        assert!(dir.path().join("src").exists());
+    }
+
+    #[test]
+    fn parallel_conflicts_still_prompt_once_with_apply_to_all() {
+        let dir = TempDir::new("opqueue-parallel-conflict");
+        let src_dir = dir.mkdir("src");
+        let dest_dir = dir.mkdir("dest");
+        let mut sources = Vec::new();
+        for i in 0..30 {
+            let name = format!("f{i:02}.txt");
+            std::fs::write(src_dir.join(&name), b"new").unwrap();
+            std::fs::write(dest_dir.join(&name), b"old").unwrap();
+            sources.push(src_dir.join(name));
+        }
+        let (mut queue, rx) = OpQueue::spawn();
+        let (_id, _ctl) = queue.submit(OpJob::new(JobKind::Copy, sources, dest_dir.clone()));
+        let mut prompts = 0;
+        let outcome = loop {
+            match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+                OpEvent::Conflict { reply, .. } => {
+                    prompts += 1;
+                    reply
+                        .send(ConflictAnswer::all(ConflictChoice::KeepBoth))
+                        .unwrap();
+                }
+                OpEvent::Finished { outcome, .. } => break outcome,
+                _ => {}
+            }
+        };
+        assert_eq!(prompts, 1);
+        assert_eq!(outcome.done, 30);
+        assert!(dest_dir.join("f00 (1).txt").exists());
+        assert!(dest_dir.join("f29 (1).txt").exists());
+        assert_eq!(std::fs::read(dest_dir.join("f00.txt")).unwrap(), b"old");
+    }
+
+    #[test]
+    fn parallel_cancel_stops_job() {
+        let dir = TempDir::new("opqueue-parallel-cancel");
+        for f in 0..10 {
+            for i in 0..100 {
+                dir.write(&format!("src/f{f}/file{i:03}.bin"), &vec![3u8; 8192]);
+            }
+        }
+        let dest_dir = dir.mkdir("dest");
+        let (mut queue, rx) = OpQueue::spawn();
+        let (id, ctl) = queue.submit(
+            OpJob::new(JobKind::Copy, vec![dir.path().join("src")], dest_dir).with_workers(4),
+        );
+        ctl.pause();
+        std::thread::sleep(Duration::from_millis(100));
+        ctl.cancel();
+        let outcome = drain_until_finished(&rx, id);
+        assert!(outcome.cancelled);
+        assert_eq!(outcome.done, 0);
+    }
+
+    /// Benchmark: 10,000 small files in 100 folders (the rustyfiles
+    /// fixture shape), sequential vs parallel pool sizes.
+    /// Run: cargo test --release -p unify-core bench_parallel -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn bench_parallel_copy_10k_small_files() {
+        let dir = TempDir::new("opqueue-bench");
+        let payload = vec![b'x'; 4096];
+        for f in 0..100 {
+            let folder = dir.mkdir(&format!("src/folder{f:03}"));
+            for i in 0..100 {
+                std::fs::write(folder.join(format!("file{i:03}.txt")), &payload).unwrap();
+            }
+        }
+        let src = dir.path().join("src");
+        for (label, parallel, workers) in [
+            ("sequential", false, 0),
+            ("parallel-4", true, 4),
+            ("parallel-8", true, 8),
+            ("parallel-16", true, 16),
+            ("parallel-auto", true, 0),
+        ] {
+            let dest_dir = dir.mkdir(&format!("dest-{label}"));
+            let (mut queue, rx) = OpQueue::spawn();
+            let job = OpJob::new(JobKind::Copy, vec![src.clone()], dest_dir.clone())
+                .with_parallel(parallel)
+                .with_workers(workers);
+            let started = std::time::Instant::now();
+            let (id, _ctl) = queue.submit(job);
+            let outcome = drain_until_finished(&rx, id);
+            let elapsed = started.elapsed();
+            assert_eq!(outcome.done, 1, "{label}: {:?}", outcome.errors);
+            let count = std::fs::read_dir(dest_dir.join("src")).unwrap().count();
+            assert_eq!(count, 100);
+            eprintln!(
+                "bench {label}: {:.3}s ({:.0} files/s)",
+                elapsed.as_secs_f64(),
+                10_000.0 / elapsed.as_secs_f64()
+            );
+            drop(queue);
+            std::fs::remove_dir_all(&dest_dir).unwrap();
+        }
     }
 
     #[test]

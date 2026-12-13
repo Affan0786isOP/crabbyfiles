@@ -246,7 +246,7 @@ impl App {
     /// redirection/OneDrive) instead of guessing under the
     /// profile. No-op elsewhere. Not runtime-tested yet.
     pub(crate) fn refresh_places_from_known_folders(&mut self) {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "macos"))]
         {
             use platform::shell::KnownFolder;
             let mut places = Vec::new();

@@ -229,6 +229,86 @@ impl<'a> Painter<'a> {
         });
     }
 
+    /// Filled polygon (even-odd), anti-aliased via signed distance to
+    /// the nearest edge. Used for vector icons (folder tabs, play
+    /// triangles, document folds, chevrons).
+    pub fn polygon(&mut self, points: &[Point], color: Color) {
+        if points.len() < 3 || color.a == 0 {
+            return;
+        }
+        // NB: Rect::union treats zero-size rects as empty, so compute
+        // the bounding box directly from point extremes.
+        let (mut min_x, mut min_y) = (f32::MAX, f32::MAX);
+        let (mut max_x, mut max_y) = (f32::MIN, f32::MIN);
+        for pt in points {
+            min_x = min_x.min(pt.x);
+            min_y = min_y.min(pt.y);
+            max_x = max_x.max(pt.x);
+            max_y = max_y.max(pt.y);
+        }
+        let bounds = Rect::new(min_x, min_y, max_x - min_x, max_y - min_y);
+        let pts: Vec<Point> = points.to_vec();
+        self.rasterize(bounds, color, |px, py| {
+            let mut dist = f32::MAX;
+            let mut inside = false;
+            let n = pts.len();
+            for i in 0..n {
+                let a = pts[i];
+                let b = pts[(i + 1) % n];
+                dist = dist.min(segment_distance(px, py, a, b));
+                // Ray cast to +x for the sign.
+                if (a.y > py) != (b.y > py) {
+                    let x_cross = a.x + (py - a.y) / (b.y - a.y) * (b.x - a.x);
+                    if px < x_cross {
+                        inside = !inside;
+                    }
+                }
+            }
+            if inside {
+                -dist
+            } else {
+                dist
+            }
+        });
+    }
+
+    /// Vertical linear gradient inside a rounded rectangle. Gives
+    /// surfaces the subtle top-light depth of WinUI/Mica materials
+    /// instead of flat fills.
+    pub fn rounded_rect_gradient(&mut self, rect: Rect, radius: f32, top: Color, bottom: Color) {
+        if rect.is_empty() || rect.height() <= 0.0 {
+            return;
+        }
+        // Per-row bands clipped to the rounded rect's exact
+        // horizontal extent at that row, so corners stay clean.
+        let r = clamp_radius(rect, radius);
+        let y0 = rect.top().floor() as i32;
+        let y1 = rect.bottom().ceil() as i32;
+        for y in y0..y1 {
+            let cy = y as f32 + 0.5;
+            if cy < rect.top() || cy >= rect.bottom() {
+                continue;
+            }
+            let dy = (rect.top() + r - cy).max(cy - (rect.bottom() - r)).max(0.0);
+            let inset = if dy > 0.0 {
+                r - (r * r - dy * dy).max(0.0).sqrt()
+            } else {
+                0.0
+            };
+            let t = ((cy - rect.top()) / rect.height()).clamp(0.0, 1.0);
+            let c = top.lerp(bottom, t);
+            self.fill_rect(
+                Rect::new(
+                    rect.left() + inset,
+                    y as f32,
+                    rect.width() - inset * 2.0,
+                    1.0,
+                ),
+                c,
+            );
+        }
+    }
+
     /// Soft drop shadow for a rounded rectangle: alpha falls off smoothly
     /// with distance from the shape (a blur approximation — no convolution
     /// passes, so it is cheap and resolution independent).
@@ -453,6 +533,33 @@ mod tests {
         let px = fb.get_pixel(5, 5);
         assert!((px.r as i32 - 127).abs() <= 1);
         assert_eq!(px.a, 255);
+    }
+
+    #[test]
+    fn polygon_triangle_and_gradient() {
+        let mut fb = fb_with_bg(40, 40);
+        {
+            let mut p = Painter::new(&mut fb);
+            p.polygon(
+                &[
+                    Point::new(20.0, 4.0),
+                    Point::new(36.0, 36.0),
+                    Point::new(4.0, 36.0),
+                ],
+                Color::BLACK,
+            );
+            p.rounded_rect_gradient(
+                Rect::new(2.0, 2.0, 10.0, 20.0),
+                4.0,
+                Color::WHITE,
+                Color::BLACK,
+            );
+        }
+        assert_eq!(fb.get_pixel(20, 30), Color::BLACK); // inside triangle
+        assert_eq!(fb.get_pixel(38, 6), Color::WHITE); // outside triangle
+        assert!(fb.get_pixel(7, 4).r > 200); // gradient top light
+        assert!(fb.get_pixel(7, 20).r < 60); // gradient bottom dark
+        assert_eq!(fb.get_pixel(2, 2), Color::WHITE); // corner cut
     }
 
     #[test]

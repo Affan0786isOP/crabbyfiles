@@ -79,10 +79,10 @@ pub enum MenuOutcome {
     Activated(&'static str),
 }
 
-pub const ITEM_HEIGHT: f32 = 32.0;
+pub const ITEM_HEIGHT: f32 = 36.0;
 pub const SEPARATOR_HEIGHT: f32 = 9.0;
-pub const MENU_PADDING: f32 = 6.0;
-pub const MENU_MIN_WIDTH: f32 = 220.0;
+pub const MENU_PADDING: f32 = 4.0;
+pub const MENU_MIN_WIDTH: f32 = 224.0;
 
 #[derive(Clone, Debug)]
 pub struct ContextMenu {
@@ -132,9 +132,9 @@ impl ContextMenu {
         let mut w = MENU_MIN_WIDTH;
         for e in &self.entries {
             if let MenuEntry::Item(i) = e {
-                let mut need = 44.0 + text.measure(&i.label, font_size);
+                let mut need = 52.0 + text.measure(&i.label, font_size);
                 if let Some(s) = &i.shortcut {
-                    need += 32.0 + text.measure(s, font_size);
+                    need += 24.0 + text.measure(s, font_size);
                 }
                 w = w.max(need);
             }
@@ -142,11 +142,11 @@ impl ContextMenu {
         self.width = w;
         let h = self.height();
         let x =
-            at.x.min(viewport.right() - w - 4.0)
-                .max(viewport.left() + 4.0);
+            at.x.min(viewport.right() - w - 8.0)
+                .max(viewport.left() + 8.0);
         let y =
-            at.y.min(viewport.bottom() - h - 4.0)
-                .max(viewport.top() + 4.0);
+            at.y.min(viewport.bottom() - h - 8.0)
+                .max(viewport.top() + 8.0);
         self.position = Point::new(x, y);
     }
 
@@ -266,8 +266,8 @@ impl ContextMenu {
 
     pub fn render(&self, painter: &mut Painter, theme: &Theme, text: &dyn TextDraw) {
         let b = self.bounds();
-        let shadow = Color::from_argb_u32(0x4000_0000);
-        painter.shadow(b, theme.radius_md, Point::new(0.0, 4.0), 16.0, shadow);
+        let shadow = Color::from_argb_u32(0x3300_0000);
+        painter.shadow(b, theme.radius_md, Point::new(0.0, 6.0), 20.0, shadow);
         painter.rounded_rect(b, theme.radius_md, theme.surface);
         painter.border(b, theme.radius_md, 1.0, theme.border);
         let size = theme.font_size;
@@ -277,8 +277,8 @@ impl ContextMenu {
                 MenuEntry::Separator => {
                     let y = r.center().y;
                     painter.line(
-                        Point::new(r.left() + 8.0, y),
-                        Point::new(r.right() - 8.0, y),
+                        Point::new(r.left() + 12.0, y),
+                        Point::new(r.right() - 12.0, y),
                         1.0,
                         theme.border,
                     );
@@ -290,12 +290,12 @@ impl ContextMenu {
                     let color = if item.enabled {
                         theme.text
                     } else {
-                        theme.text_muted
+                        theme.text_muted.with_alpha(150)
                     };
                     let baseline = r.center().y + size * 0.36;
                     if item.checked {
                         // check mark
-                        let cx = r.left() + 14.0;
+                        let cx = r.left() + 16.0;
                         let cy = r.center().y;
                         painter.line(
                             Point::new(cx - 5.0, cy),
@@ -310,7 +310,7 @@ impl ContextMenu {
                             theme.accent,
                         );
                     }
-                    text.draw(painter, &item.label, r.left() + 30.0, baseline, size, color);
+                    text.draw(painter, &item.label, r.left() + 32.0, baseline, size, color);
                     if let Some(s) = &item.shortcut {
                         let w = text.measure(s, size);
                         text.draw(
@@ -319,7 +319,11 @@ impl ContextMenu {
                             r.right() - 12.0 - w,
                             baseline,
                             size,
-                            theme.text_muted,
+                            if item.enabled {
+                                theme.text_muted
+                            } else {
+                                theme.text_muted.with_alpha(150)
+                            },
                         );
                     }
                 }

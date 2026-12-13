@@ -795,16 +795,52 @@ impl App {
                 "view-columns" => (i18n::t("view.columns"), self.view == ViewMode::Columns),
                 _ => (i18n::t("view.gallery"), self.view == ViewMode::Gallery),
             };
-            p.rounded_rect(r, 8.0, if on { t.surface_selected } else { t.background });
-            let tw = text.width(&label, 12.5);
-            text.draw(
-                p.framebuffer(),
-                &label,
-                r.left() + (r.width() - tw) / 2.0,
-                r.center().y + 4.5,
-                12.5,
-                t.text,
-            );
+            p.rounded_rect(r, 6.0, if on { t.surface_selected } else { t.background });
+            let glyph = match id {
+                "theme" => Some(if t.is_dark() {
+                    crate::icons::Glyph::Sun
+                } else {
+                    crate::icons::Glyph::Moon
+                }),
+                "preview" => Some(crate::icons::Glyph::Preview),
+                "dual" => Some(crate::icons::Glyph::Split),
+                "terminal" => Some(crate::icons::Glyph::Terminal),
+                "settings" => Some(crate::icons::Glyph::Gear),
+                "view-list" => Some(crate::icons::Glyph::List),
+                "view-grid" => Some(crate::icons::Glyph::Grid),
+                "view-columns" => Some(crate::icons::Glyph::Columns),
+                _ => Some(crate::icons::Glyph::Gallery),
+            };
+            if id == "settings" {
+                if let Some(g) = glyph {
+                    crate::icons::glyph(
+                        p,
+                        Rect::new(r.center().x - 9.0, r.center().y - 9.0, 18.0, 18.0),
+                        g,
+                        t.text,
+                    );
+                }
+            } else {
+                let tw = text.width(&label, 12.5);
+                let total = tw + 22.0;
+                let gx = r.left() + (r.width() - total) / 2.0;
+                if let Some(g) = glyph {
+                    crate::icons::glyph(
+                        p,
+                        Rect::new(gx, r.center().y - 8.0, 16.0, 16.0),
+                        g,
+                        if on { t.accent } else { t.text_muted },
+                    );
+                }
+                text.draw(
+                    p.framebuffer(),
+                    &label,
+                    gx + 22.0,
+                    r.center().y + 4.5,
+                    12.5,
+                    t.text,
+                );
+            }
         }
     }
 
@@ -878,15 +914,12 @@ impl App {
                     },
                 );
             }
-            let icon = if entry.is_dir {
-                Color::rgb(245, 197, 66)
-            } else {
-                t.accent.with_alpha(46)
-            };
-            p.rounded_rect(
+            crate::icons::entry(
+                p,
                 Rect::new(rect.left() + 12.0, y + 6.0, 24.0, 24.0),
-                6.0,
-                icon,
+                entry.kind,
+                entry.is_dir,
+                t,
             );
             let fitted = text.fit(&entry.name, 13.5, rect.width() - 130.0);
             let name_w = text.width(&fitted, 13.5);
@@ -2919,12 +2952,13 @@ impl App {
                     t.surface_selected,
                 );
             }
-            let icon = if entry.is_dir {
-                Color::rgb(245, 197, 66)
-            } else {
-                t.accent.with_alpha(46)
-            };
-            p.rounded_rect(Rect::new(r.left() + 22.0, y + 10.0, 26.0, 26.0), 7.0, icon);
+            crate::icons::entry(
+                p,
+                Rect::new(r.left() + 22.0, y + 10.0, 26.0, 26.0),
+                entry.kind,
+                entry.is_dir,
+                t,
+            );
             let parent = entry
                 .path
                 .parent()

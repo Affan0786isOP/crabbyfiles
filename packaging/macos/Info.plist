@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleName</key>
+	<string>Unify Explorer</string>
+	<key>CFBundleDisplayName</key>
+	<string>Unify Explorer</string>
+	<key>CFBundleIdentifier</key>
+	<string>com.unifyexplorer.app</string>
+	<key>CFBundleVersion</key>
+	<string>0.1.0</string>
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleExecutable</key>
+	<string>unify-explorer</string>
+	<key>CFBundleIconFile</key>
+	<string>unify-explorer</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>11.0</string>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<!-- Opens folders passed by Finder / `open -a` as tabs. -->
+	<key>CFBundleDocumentTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Folder</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.folder</string>
+			</array>
+		</dict>
+	</array>
+	<!-- Nearby-share pairing deep links (unify-share://pair?...). -->
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>Unify Explorer pairing</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>unify-share</string>
+			</array>
+		</dict>
+	</array>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Unify Explorer discovers nearby devices for local file sharing.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_unify-share._tcp</string>
+	</array>
+</dict>
+</plist>

@@ -827,6 +827,13 @@ impl WinWindow {
 }
 
 impl Window for WinWindow {
+    fn native_handle(&self) -> Option<crate::NativeHandle> {
+        Some(crate::NativeHandle::Win32 {
+            hwnd: self.hwnd,
+            hinstance: unsafe { GetModuleHandleW(ptr::null()) },
+        })
+    }
+
     fn next_event(&mut self, timeout: Duration) -> Option<Event> {
         let deadline = Instant::now() + timeout;
         loop {

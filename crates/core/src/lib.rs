@@ -78,7 +78,7 @@ pub use entry::{
 pub use index::{
     CrawlStats, FileIndex, IndexError, IndexOptions, IndexedEntry, SearchHit, UpdateStats,
 };
-pub use loader::{spawn_loader, LoadRequest, LoadResult, Loader};
+pub use loader::{spawn_loader, LoadEvent, LoadRequest, LoadResult, Loader, LOAD_BATCH_SIZE};
 pub use lzma::{
     decode_lzma, decode_lzma2, decode_lzma_alone, decode_lzma_consumed, lzma2_dict_size, LzmaProps,
 };
@@ -92,7 +92,8 @@ pub use nearby::{
     SERVICE_TYPE,
 };
 pub use opqueue::{
-    ConflictAnswer, ConflictChoice, JobControl, JobKind, JobOutcome, OpEvent, OpJob, OpQueue,
+    default_copy_workers, ConflictAnswer, ConflictChoice, JobControl, JobKind, JobOutcome, OpEvent,
+    OpJob, OpQueue, SMALL_FILE_THRESHOLD,
 };
 pub use ops::{
     copy_path, delete_path, move_path, ConflictPolicy, OpError, OpProgress, OpResult, UndoAction,

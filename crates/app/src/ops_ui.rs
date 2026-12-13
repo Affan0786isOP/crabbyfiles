@@ -80,7 +80,10 @@ impl OpsUi {
 
 fn dialog_rect(w: f32, h: f32, rows: usize, conflict: bool) -> Rect {
     let bw = 620.0f32.min(w - 32.0).max(320.0);
-    let bh = (120.0 + rows as f32 * 76.0 + if conflict { 190.0 } else { 0.0 })
+    // Sized to content: header + job rows + conflict block (or the
+    // Hide/Close footer), 24px bottom padding. The old formula left
+    // a ~70px void above the conflict prompt.
+    let bh = (152.0 + rows as f32 * 76.0 + if conflict { 84.0 } else { 0.0 })
         .min(h - 32.0)
         .max(200.0);
     Rect::new((w - bw) / 2.0, (h - bh) / 2.0, bw, bh)
@@ -88,13 +91,13 @@ fn dialog_rect(w: f32, h: f32, rows: usize, conflict: bool) -> Rect {
 
 /// Button rects inside the conflict block (relative to dialog rect).
 fn conflict_rects(r: Rect) -> (Rect, Rect, Rect, Rect) {
-    let y = r.bottom() - 118.0;
-    let bw = (r.width() - 48.0 - 24.0) / 3.0;
+    let y = r.bottom() - 100.0;
+    let bw = (r.width() - 48.0 - 16.0) / 3.0;
     (
-        Rect::new(r.left() + 24.0, y, bw, 42.0), // replace
-        Rect::new(r.left() + 24.0 + bw + 12.0, y, bw, 42.0), // skip
-        Rect::new(r.left() + 24.0 + 2.0 * (bw + 12.0), y, bw, 42.0), // keep both
-        Rect::new(r.left() + 24.0, y + 54.0, 260.0, 30.0), // apply-all
+        Rect::new(r.left() + 24.0, y, bw, 36.0),            // replace
+        Rect::new(r.left() + 24.0 + bw + 8.0, y, bw, 36.0), // skip
+        Rect::new(r.left() + 24.0 + 2.0 * (bw + 8.0), y, bw, 36.0), // keep both
+        Rect::new(r.left() + 24.0, y + 48.0, 280.0, 28.0),  // apply-all
     )
 }
 
@@ -253,7 +256,7 @@ impl App {
                 return true;
             }
         }
-        let close = Rect::new(r.right() - 124.0, r.bottom() - 56.0, 100.0, 40.0);
+        let close = Rect::new(r.right() - 24.0 - 110.0, r.bottom() - 60.0, 110.0, 36.0);
         if close.contains(pt) || !r.contains(pt) {
             if self.ops.any_active() {
                 self.ops.hidden = true;
@@ -273,19 +276,19 @@ impl App {
         let r = dialog_rect(w, h, self.ops.jobs.len(), self.ops.conflict.is_some());
         p.shadow(
             r,
-            14.0,
+            8.0,
             Point::new(0.0, 8.0),
-            28.0,
-            Color::from_argb_u32(0x5500_0000),
+            24.0,
+            Color::from_argb_u32(0x3800_0000),
         );
-        p.rounded_rect(r, 14.0, t.surface);
-        p.border(r, 14.0, 1.0, t.border);
+        p.rounded_rect(r, 8.0, t.surface);
+        p.border(r, 8.0, 1.0, t.border);
         text.draw(
             p.framebuffer(),
             "File operations",
             r.left() + 24.0,
-            r.top() + 38.0,
-            16.0,
+            r.top() + 44.0,
+            20.0,
             t.text,
         );
         // Overall progress across all listed jobs.
@@ -294,20 +297,20 @@ impl App {
         } else {
             self.ops.jobs.iter().map(|j| j.fraction()).sum::<f64>() / self.ops.jobs.len() as f64
         };
-        let bar = Rect::new(r.left() + 24.0, r.top() + 50.0, r.width() - 48.0, 8.0);
+        let bar = Rect::new(r.left() + 24.0, r.top() + 56.0, r.width() - 48.0, 8.0);
         draw_bar(p, bar, overall as f32, t.accent, t.surface_hover);
         let pct = format!("{}%", (overall * 100.0).round() as i64);
         text.draw(
             p.framebuffer(),
             &pct,
             r.right() - 24.0 - text.width(&pct, 12.0),
-            r.top() + 38.0,
+            r.top() + 44.0,
             12.0,
             t.text_muted,
         );
 
         for (i, job) in self.ops.jobs.iter().enumerate() {
-            let y = r.top() + 76.0 + i as f32 * 76.0;
+            let y = r.top() + 84.0 + i as f32 * 76.0;
             text.draw(
                 p.framebuffer(),
                 &text.fit(&job.desc, 13.5, r.width() - 220.0),
@@ -379,7 +382,12 @@ impl App {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let y = r.bottom() - 182.0;
+            // Divider separating progress from the conflict prompt.
+            p.fill_rect(
+                Rect::new(r.left() + 24.0, r.bottom() - 156.0, r.width() - 48.0, 1.0),
+                t.border,
+            );
+            let y = r.bottom() - 156.0;
             text.draw(
                 p.framebuffer(),
                 &text.fit(
@@ -388,7 +396,7 @@ impl App {
                     r.width() - 48.0,
                 ),
                 r.left() + 24.0,
-                y + 18.0,
+                y + 28.0,
                 14.0,
                 t.text,
             );
@@ -404,7 +412,7 @@ impl App {
                     r.width() - 48.0,
                 ),
                 r.left() + 24.0,
-                y + 40.0,
+                y + 48.0,
                 12.0,
                 t.text_muted,
             );
@@ -413,37 +421,51 @@ impl App {
             self.draw_segment(p, text, skip, "Skip (S)", false);
             self.draw_segment(p, text, keep, "Keep both (K)", true);
             // Apply-to-all checkbox.
-            let box_r = Rect::new(apply.left(), apply.top() + 4.0, 20.0, 20.0);
+            let box_r = Rect::new(apply.left(), apply.center().y - 10.0, 20.0, 20.0);
             p.rounded_rect(
                 box_r,
                 5.0,
                 if conflict.apply_all {
                     t.accent
                 } else {
-                    t.surface_hover
+                    t.control
                 },
             );
-            p.border(box_r, 5.0, 1.0, t.border);
+            p.border(
+                box_r,
+                5.0,
+                1.0,
+                if conflict.apply_all {
+                    t.accent
+                } else {
+                    t.border
+                },
+            );
             if conflict.apply_all {
-                text.draw(
-                    p.framebuffer(),
-                    "✓",
-                    box_r.left() + 4.0,
-                    box_r.bottom() - 5.0,
-                    13.0,
-                    Color::WHITE,
+                let c = box_r.center();
+                p.line(
+                    Point::new(c.x - 5.0, c.y + 0.5),
+                    Point::new(c.x - 1.5, c.y + 4.0),
+                    2.0,
+                    t.accent_text,
+                );
+                p.line(
+                    Point::new(c.x - 1.5, c.y + 4.0),
+                    Point::new(c.x + 5.5, c.y - 4.5),
+                    2.0,
+                    t.accent_text,
                 );
             }
             text.draw(
                 p.framebuffer(),
                 "Apply to all conflicts (A)",
                 apply.left() + 30.0,
-                apply.top() + 20.0,
-                12.5,
+                apply.center().y + 5.0,
+                13.5,
                 t.text,
             );
         } else {
-            let close = Rect::new(r.right() - 124.0, r.bottom() - 56.0, 100.0, 40.0);
+            let close = Rect::new(r.right() - 24.0 - 110.0, r.bottom() - 60.0, 110.0, 36.0);
             self.draw_segment(
                 p,
                 text,
@@ -457,9 +479,13 @@ impl App {
             );
             text.draw(
                 p.framebuffer(),
-                "Jobs run in the background; Esc hides this dialog.",
+                &text.fit(
+                    "Jobs run in the background; Esc hides this dialog.",
+                    12.0,
+                    (r.width() - 48.0 - 126.0).max(40.0),
+                ),
                 r.left() + 24.0,
-                r.bottom() - 30.0,
+                r.bottom() - 37.0,
                 12.0,
                 t.text_muted,
             );
@@ -468,16 +494,20 @@ impl App {
 }
 
 fn job_button_rects(r: Rect, i: usize) -> (Rect, Rect) {
-    let y = r.top() + 76.0 + i as f32 * 76.0;
+    let y = r.top() + 84.0 + i as f32 * 76.0;
     (
-        Rect::new(r.right() - 196.0, y, 84.0, 34.0),
-        Rect::new(r.right() - 104.0, y, 80.0, 34.0),
+        Rect::new(r.right() - 196.0, y, 84.0, 32.0),
+        Rect::new(r.right() - 104.0, y, 80.0, 32.0),
     )
 }
 
 fn draw_bar(p: &mut Painter, bar: Rect, fraction: f32, fill: Color, track: Color) {
     p.rounded_rect(bar, 4.0, track);
-    let w = (bar.width() * fraction.clamp(0.0, 1.0)).max(0.0);
+    let w = if fraction > 0.0 {
+        (bar.width() * fraction.clamp(0.0, 1.0)).max(bar.height())
+    } else {
+        0.0
+    };
     if w > 0.0 {
         p.rounded_rect(Rect::new(bar.left(), bar.top(), w, bar.height()), 4.0, fill);
     }

@@ -13,11 +13,19 @@ pub struct Theme {
     pub kind: ThemeKind,
     pub background: Color,
     pub surface: Color,
+    /// Main content pane fill (brighter than chrome in light mode,
+    /// like Explorer's file list against the Mica title/toolbar).
+    pub content: Color,
+    /// Resting control fill (buttons, fields, segmented tracks).
+    pub control: Color,
+    pub control_hover: Color,
     pub surface_hover: Color,
     pub surface_selected: Color,
     pub border: Color,
     pub text: Color,
     pub text_muted: Color,
+    /// Tertiary text: hints, placeholders, disabled labels.
+    pub text_faint: Color,
     pub accent: Color,
     pub accent_text: Color,
     pub danger: Color,
@@ -40,14 +48,18 @@ impl Theme {
     pub fn light() -> Self {
         Self {
             kind: ThemeKind::Light,
-            background: hex(0xf5f6f8),
-            surface: hex(0xffffff),
-            surface_hover: hex(0xeef1f6),
+            background: hex(0xf3f3f3),
+            surface: hex(0xf9f9f9),
+            content: hex(0xffffff),
+            control: hex(0xfbfbfb),
+            control_hover: hex(0xf0f0f0),
+            surface_hover: hex(0xeaeaea),
             surface_selected: hex(0xdbeafe),
-            border: hex(0xd8dee9),
-            text: hex(0x1a2233),
-            text_muted: hex(0x64748b),
-            accent: hex(0x2563eb),
+            border: hex(0xe2e2e2),
+            text: hex(0x1b1b1b),
+            text_muted: hex(0x5d5d5d),
+            text_faint: hex(0x8a8a8a),
+            accent: hex(0x0067c0),
             accent_text: hex(0xffffff),
             danger: hex(0xdc2626),
             ..Self::metrics(ThemeKind::Light)
@@ -57,15 +69,19 @@ impl Theme {
     pub fn dark() -> Self {
         Self {
             kind: ThemeKind::Dark,
-            background: hex(0x11141a),
-            surface: hex(0x1a1f28),
-            surface_hover: hex(0x232a36),
+            background: hex(0x202020),
+            surface: hex(0x2b2b2b),
+            content: hex(0x272727),
+            control: hex(0x2d2d2d),
+            control_hover: hex(0x383838),
+            surface_hover: hex(0x333333),
             surface_selected: hex(0x1e3a5f),
-            border: hex(0x2c3442),
-            text: hex(0xe6ebf2),
-            text_muted: hex(0x94a3b8),
-            accent: hex(0x3b82f6),
-            accent_text: hex(0xffffff),
+            border: hex(0x3d3d3d),
+            text: hex(0xffffff),
+            text_muted: hex(0xc8c8c8),
+            text_faint: hex(0x9a9a9a),
+            accent: hex(0x4cc2ff),
+            accent_text: hex(0x003354),
             danger: hex(0xf87171),
             ..Self::metrics(ThemeKind::Dark)
         }
@@ -76,11 +92,15 @@ impl Theme {
             kind,
             background: Color::TRANSPARENT,
             surface: Color::TRANSPARENT,
+            content: Color::TRANSPARENT,
+            control: Color::TRANSPARENT,
+            control_hover: Color::TRANSPARENT,
             surface_hover: Color::TRANSPARENT,
             surface_selected: Color::TRANSPARENT,
             border: Color::TRANSPARENT,
             text: Color::TRANSPARENT,
             text_muted: Color::TRANSPARENT,
+            text_faint: Color::TRANSPARENT,
             accent: Color::TRANSPARENT,
             accent_text: Color::TRANSPARENT,
             danger: Color::TRANSPARENT,
@@ -89,8 +109,8 @@ impl Theme {
             spacing_md: 12.0,
             spacing_lg: 16.0,
             radius_sm: 4.0,
-            radius_md: 8.0,
-            radius_lg: 12.0,
+            radius_md: 6.0,
+            radius_lg: 8.0,
             row_height: 36.0,
             font_size: 14.0,
         }
@@ -105,7 +125,12 @@ impl Theme {
     /// chosen color in both light and dark), and accent text picked
     /// for contrast against the accent.
     pub fn with_accent(mut self, accent: Color) -> Self {
-        let accent = Color::rgb(accent.r, accent.g, accent.b);
+        let mut accent = Color::rgb(accent.r, accent.g, accent.b);
+        // Dark chrome needs a lighter accent for text/breadcrumb
+        // contrast (WinUI does the same: #0067C0 -> #4CC2FF family).
+        if self.is_dark() && accent.luminance() < 0.45 {
+            accent = accent.lerp(Color::WHITE, 0.38);
+        }
         self.accent = accent;
         let tint_alpha = if self.is_dark() { 72 } else { 44 };
         self.surface_selected = accent.with_alpha(tint_alpha).blend_over(self.surface);

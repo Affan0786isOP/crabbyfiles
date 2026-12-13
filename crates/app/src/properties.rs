@@ -915,25 +915,25 @@ fn prop_rect(w: f32, h: f32) -> Rect {
     Rect::new((w - bw) / 2.0, ((h - bh) / 2.0).max(12.0), bw, bh)
 }
 fn prop_tab_rect(r: Rect, i: usize) -> Rect {
-    let tw = (r.width() - 48.0) / 4.0;
+    let tw = (r.width() - 48.0 - 24.0) / 4.0;
     Rect::new(
-        r.left() + 24.0 + i as f32 * tw,
-        r.top() + 94.0,
-        tw - 6.0,
+        r.left() + 24.0 + i as f32 * (tw + 8.0),
+        r.top() + 92.0,
+        tw,
         36.0,
     )
 }
 fn prop_name_rect(r: Rect) -> Rect {
-    Rect::new(r.left() + 92.0, r.top() + 20.0, r.width() - 116.0, 40.0)
+    Rect::new(r.left() + 88.0, r.top() + 24.0, r.width() - 112.0, 36.0)
 }
 fn prop_content_top(r: Rect) -> f32 {
-    r.top() + 146.0
+    r.top() + 144.0
 }
 fn prop_close_rect(r: Rect) -> Rect {
-    Rect::new(r.right() - 134.0, r.bottom() - 56.0, 110.0, 40.0)
+    Rect::new(r.right() - 24.0 - 110.0, r.bottom() - 60.0, 110.0, 36.0)
 }
 fn prop_apply_rect(r: Rect) -> Rect {
-    Rect::new(r.right() - 256.0, r.bottom() - 56.0, 110.0, 40.0)
+    Rect::new(r.right() - 24.0 - 228.0, r.bottom() - 60.0, 110.0, 36.0)
 }
 /// Y of the Attributes checkboxes on the General tab (depends on
 /// whether a link-target row is present).
@@ -979,15 +979,15 @@ fn prop_win_attr_rect(r: Rect, i: usize) -> Rect {
     )
 }
 fn prop_hash_button_rect(r: Rect) -> Rect {
-    Rect::new(r.left() + 24.0, prop_content_top(r) + 44.0, 170.0, 40.0)
+    Rect::new(r.left() + 24.0, prop_content_top(r) + 40.0, 170.0, 36.0)
 }
 fn prop_copy_rect(r: Rect, which: usize) -> Rect {
     // 0 = SHA-256, 1 = MD5
     Rect::new(
-        r.right() - 104.0,
-        prop_content_top(r) + 118.0 + which as f32 * 74.0,
+        r.right() - 24.0 - 80.0,
+        prop_content_top(r) + 116.0 + which as f32 * 74.0,
         80.0,
-        32.0,
+        36.0,
     )
 }
 fn prop_verify_rect(r: Rect) -> Rect {
@@ -995,7 +995,7 @@ fn prop_verify_rect(r: Rect) -> Rect {
         r.left() + 24.0,
         prop_content_top(r) + 282.0,
         r.width() - 48.0,
-        40.0,
+        36.0,
     )
 }
 
@@ -1020,12 +1020,14 @@ impl App {
         let t = &self.theme;
         let bg = if primary && enabled {
             t.accent
-        } else {
+        } else if primary {
             t.surface_hover
+        } else {
+            t.surface
         };
-        p.rounded_rect(rect, 9.0, bg);
-        if !primary {
-            p.border(rect, 9.0, 1.0, t.border);
+        p.rounded_rect(rect, 8.0, bg);
+        if !(primary && enabled) {
+            p.border(rect, 8.0, 1.0, t.border);
         }
         let color = if primary && enabled {
             t.accent_text
@@ -1034,10 +1036,11 @@ impl App {
         } else {
             t.text_muted.with_alpha(120)
         };
-        let tw = text.width(label, 13.5);
+        let label = text.fit(label, 13.5, rect.width() - 16.0);
+        let tw = text.width(&label, 13.5);
         text.draw(
             p.framebuffer(),
-            label,
+            &label,
             rect.center().x - tw / 2.0,
             rect.center().y + 5.0,
             13.5,
@@ -1067,7 +1070,7 @@ impl App {
             if checked && enabled {
                 t.accent
             } else {
-                t.background
+                t.control
             },
         );
         p.border(
@@ -1081,13 +1084,19 @@ impl App {
             },
         );
         if checked {
-            text.draw(
-                p.framebuffer(),
-                "✓",
-                box_r.left() + 4.0,
-                box_r.center().y + 5.0,
-                13.0,
-                if enabled { t.accent_text } else { t.text_muted },
+            let c = box_r.center();
+            let ink = if enabled { t.accent_text } else { t.text_muted };
+            p.line(
+                Point::new(c.x - 5.0, c.y + 0.5),
+                Point::new(c.x - 1.5, c.y + 4.0),
+                2.0,
+                ink,
+            );
+            p.line(
+                Point::new(c.x - 1.5, c.y + 4.0),
+                Point::new(c.x + 5.5, c.y - 4.5),
+                2.0,
+                ink,
             );
         }
         text.draw(
@@ -1118,7 +1127,7 @@ impl App {
             13.0,
             t.text_muted,
         );
-        let vx = r.left() + 150.0;
+        let vx = r.left() + 144.0;
         text.draw(
             p.framebuffer(),
             &text.fit(value, 13.5, r.right() - vx - 24.0),
@@ -1136,51 +1145,88 @@ impl App {
         let r = prop_rect(w, h);
         p.shadow(
             r,
-            16.0,
-            Point::new(0.0, 10.0),
-            32.0,
-            Color::from_argb_u32(0x5500_0000),
+            8.0,
+            Point::new(0.0, 8.0),
+            24.0,
+            Color::from_argb_u32(0x3800_0000),
         );
-        p.rounded_rect(r, 16.0, t.surface);
-        p.border(r, 16.0, 1.0, t.border);
+        p.rounded_rect(r, 8.0, t.surface);
+        p.border(r, 8.0, 1.0, t.border);
 
         // Header: icon + name + subtitle
-        let icon_color = if dlg.is_dir {
-            Color::rgb(245, 197, 66)
+        let icon_r = Rect::new(r.left() + 24.0, r.top() + 24.0, 48.0, 48.0);
+        if dlg.is_dir {
+            // Folder drawn from shapes: back panel + tab, front panel.
+            let back = Color::rgb(217, 164, 32);
+            let front = Color::rgb(245, 197, 66);
+            p.rounded_rect(
+                Rect::new(icon_r.left() + 2.0, icon_r.top() + 12.0, 20.0, 10.0),
+                4.0,
+                back,
+            );
+            p.rounded_rect(
+                Rect::new(icon_r.left() + 2.0, icon_r.top() + 16.0, 44.0, 28.0),
+                5.0,
+                back,
+            );
+            p.rounded_rect(
+                Rect::new(icon_r.left() + 2.0, icon_r.top() + 21.0, 44.0, 23.0),
+                5.0,
+                front,
+            );
+            p.line(
+                Point::new(icon_r.left() + 6.0, icon_r.top() + 21.5),
+                Point::new(icon_r.right() - 6.0, icon_r.top() + 21.5),
+                1.0,
+                Color::rgb(255, 224, 130),
+            );
         } else {
-            t.accent.with_alpha(46)
-        };
-        let icon_r = Rect::new(r.left() + 24.0, r.top() + 18.0, 52.0, 52.0);
-        p.rounded_rect(icon_r, 12.0, icon_color);
-        let glyph = if dlg.is_dir {
-            "▸"
-        } else if dlg.is_symlink {
-            "↗"
-        } else {
-            "▤"
-        };
-        let gw = text.width(glyph, 24.0);
-        text.draw(
-            p.framebuffer(),
-            glyph,
-            icon_r.center().x - gw / 2.0,
-            icon_r.center().y + 9.0,
-            24.0,
-            if dlg.is_dir {
-                Color::rgb(120, 84, 0)
-            } else {
-                t.accent
-            },
-        );
+            p.rounded_rect(icon_r, 10.0, t.accent.with_alpha(46));
+            // Document sheet with folded corner lines.
+            let sheet = Rect::new(icon_r.left() + 14.0, icon_r.top() + 9.0, 20.0, 30.0);
+            p.rounded_rect(sheet, 3.0, t.surface);
+            p.border(sheet, 3.0, 1.0, t.accent.with_alpha(150));
+            for i in 0..3 {
+                let ly = sheet.top() + 10.0 + i as f32 * 6.0;
+                p.line(
+                    Point::new(sheet.left() + 4.0, ly),
+                    Point::new(sheet.right() - 4.0, ly),
+                    1.5,
+                    t.accent.with_alpha(140),
+                );
+            }
+            if dlg.is_symlink {
+                let c = Point::new(icon_r.right() - 11.0, icon_r.bottom() - 11.0);
+                p.circle(c, 8.0, t.accent);
+                p.line(
+                    Point::new(c.x - 3.5, c.y + 3.5),
+                    Point::new(c.x + 3.5, c.y - 3.5),
+                    2.0,
+                    t.accent_text,
+                );
+                p.line(
+                    Point::new(c.x - 0.5, c.y - 3.5),
+                    Point::new(c.x + 3.5, c.y - 3.5),
+                    2.0,
+                    t.accent_text,
+                );
+                p.line(
+                    Point::new(c.x + 3.5, c.y - 3.5),
+                    Point::new(c.x + 3.5, c.y + 0.5),
+                    2.0,
+                    t.accent_text,
+                );
+            }
+        }
         if dlg.single() {
             self.draw_field(p, text, prop_name_rect(r), &dlg.name_field, dlg.tab == 0);
         } else {
             text.draw(
                 p.framebuffer(),
                 &format!("{} items", dlg.paths.len()),
-                r.left() + 92.0,
-                r.top() + 46.0,
-                18.0,
+                r.left() + 88.0,
+                r.top() + 50.0,
+                20.0,
                 t.text,
             );
         }
@@ -1191,31 +1237,30 @@ impl App {
         let subtitle = format!("{} · {}", dlg.kind_label, size_label);
         text.draw(
             p.framebuffer(),
-            &text.fit(&subtitle, 12.5, r.width() - 116.0),
-            r.left() + 92.0,
-            r.top() + 80.0,
-            12.5,
+            &text.fit(&subtitle, 13.0, r.width() - 112.0),
+            r.left() + 88.0,
+            r.top() + 78.0,
+            13.0,
             t.text_muted,
         );
 
-        // Tabs
+        // Tabs: segmented track with a raised selected pill.
+        let track = Rect::new(r.left() + 20.0, r.top() + 88.0, r.width() - 40.0, 44.0);
+        p.rounded_rect(track, 8.0, t.background);
+        p.border(track, 8.0, 1.0, t.border);
         for (i, label) in PROP_TABS.iter().enumerate() {
             let tr = prop_tab_rect(r, i);
             let selected = dlg.tab == i;
-            p.rounded_rect(
-                tr,
-                9.0,
-                if selected {
-                    t.surface_selected
-                } else {
-                    t.surface_hover
-                },
-            );
             if selected {
-                p.fill_rect(
-                    Rect::new(tr.left() + 10.0, tr.bottom() - 3.0, tr.width() - 20.0, 3.0),
-                    t.accent,
+                p.shadow(
+                    tr,
+                    6.0,
+                    Point::new(0.0, 1.0),
+                    6.0,
+                    Color::from_argb_u32(0x2200_0000),
                 );
+                p.rounded_rect(tr, 6.0, t.content);
+                p.border(tr, 6.0, 1.0, t.border);
             }
             let tw = text.width(label, 13.5);
             text.draw(
@@ -1224,7 +1269,7 @@ impl App {
                 tr.center().x - tw / 2.0,
                 tr.center().y + 5.0,
                 13.5,
-                if selected { t.accent } else { t.text },
+                if selected { t.text } else { t.text_muted },
             );
         }
 
@@ -1237,7 +1282,7 @@ impl App {
 
         // Footer
         p.fill_rect(
-            Rect::new(r.left(), r.bottom() - 68.0, r.width(), 1.0),
+            Rect::new(r.left(), r.bottom() - 76.0, r.width(), 1.0),
             t.border,
         );
         let status = if !dlg.status.is_empty() {
@@ -1249,9 +1294,9 @@ impl App {
         };
         text.draw(
             p.framebuffer(),
-            &text.fit(&status, 12.0, r.width() - 300.0),
+            &text.fit(&status, 12.0, (r.width() - 288.0).max(40.0)),
             r.left() + 24.0,
-            r.bottom() - 32.0,
+            r.bottom() - 37.0,
             12.0,
             t.text_muted,
         );
@@ -1344,6 +1389,17 @@ impl App {
         }
         for (i, (label, value)) in rows.iter().enumerate() {
             self.prop_kv(p, text, r, top + i as f32 * 30.0, label, value);
+            if i + 1 < rows.len() {
+                p.fill_rect(
+                    Rect::new(
+                        r.left() + 24.0,
+                        top + i as f32 * 30.0 + 29.0,
+                        r.width() - 48.0,
+                        1.0,
+                    ),
+                    t.surface_hover,
+                );
+            }
         }
         let ay = prop_attr_y(dlg, r);
         text.draw(
@@ -1380,7 +1436,7 @@ impl App {
         };
         text.draw(
             p.framebuffer(),
-            note,
+            &text.fit(note, 12.0, r.width() - 48.0),
             r.left() + 24.0,
             ay + 52.0,
             12.0,
@@ -1400,7 +1456,7 @@ impl App {
         if !dlg.single() {
             text.draw(
                 p.framebuffer(),
-                "Permissions are shown for single items. Select one item to view or change them.",
+                &text.fit("Permissions are shown for single items. Select one item to view or change them.", 13.5, r.width() - 48.0),
                 r.left() + 24.0,
                 top + 24.0,
                 13.5,
@@ -1533,7 +1589,11 @@ impl App {
         {
             text.draw(
                 p.framebuffer(),
-                "Windows file attributes (applied with SetFileAttributesW).",
+                &text.fit(
+                    "Windows file attributes (applied with SetFileAttributesW).",
+                    13.5,
+                    r.width() - 48.0,
+                ),
                 r.left() + 24.0,
                 top + 24.0,
                 13.5,
@@ -1570,7 +1630,11 @@ impl App {
         {
             text.draw(
                 p.framebuffer(),
-                "Permissions editing is not supported on this platform yet.",
+                &text.fit(
+                    "Permissions editing is not supported on this platform yet.",
+                    13.5,
+                    r.width() - 48.0,
+                ),
                 r.left() + 24.0,
                 top + 24.0,
                 13.5,
@@ -1585,7 +1649,11 @@ impl App {
         if !dlg.single() || dlg.is_dir {
             text.draw(
                 p.framebuffer(),
-                "Hashes are computed for single files. Select one file to hash it.",
+                &text.fit(
+                    "Hashes are computed for single files. Select one file to hash it.",
+                    13.5,
+                    r.width() - 48.0,
+                ),
                 r.left() + 24.0,
                 top + 24.0,
                 13.5,
@@ -1596,10 +1664,14 @@ impl App {
         let size = dlg.stats.as_ref().map(|s| s.size).unwrap_or(0);
         text.draw(
             p.framebuffer(),
-            &format!(
-                "SHA-256 and MD5 of {} ({})",
-                dlg.orig_name,
-                format_size(size)
+            &text.fit(
+                &format!(
+                    "SHA-256 and MD5 of {} ({})",
+                    dlg.orig_name,
+                    format_size(size)
+                ),
+                13.5,
+                r.width() - 48.0,
             ),
             r.left() + 24.0,
             top + 20.0,
@@ -1627,7 +1699,7 @@ impl App {
             } else {
                 0.0
             };
-            let bar = Rect::new(r.left() + 214.0, top + 56.0, r.width() - 238.0, 12.0);
+            let bar = Rect::new(r.left() + 210.0, top + 46.0, r.width() - 234.0, 8.0);
             p.rounded_rect(bar, 6.0, t.surface_hover);
             p.rounded_rect(
                 Rect::new(bar.left(), bar.top(), bar.width() * frac, bar.height()),
@@ -1643,7 +1715,7 @@ impl App {
                     frac * 100.0
                 ),
                 bar.left(),
-                top + 88.0,
+                top + 72.0,
                 12.0,
                 t.text_muted,
             );
@@ -1672,7 +1744,7 @@ impl App {
             };
             text.draw_mono(
                 p.framebuffer(),
-                &text.fit(&shown, 12.5, r.width() - 140.0),
+                &text.fit(&shown, 12.5, r.width() - 144.0),
                 r.left() + 24.0,
                 y + 40.0,
                 12.5,
@@ -1770,7 +1842,7 @@ impl App {
                 ),
             ));
         }
-        let clip = Rect::new(r.left(), top, r.width(), r.bottom() - 68.0 - top);
+        let clip = Rect::new(r.left(), top, r.width(), r.bottom() - 76.0 - top);
         p.push_clip(clip);
         for (i, (label, value)) in rows.iter().enumerate() {
             let y = top + i as f32 * 30.0 - dlg.details_scroll;

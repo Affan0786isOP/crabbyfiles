@@ -55,25 +55,26 @@ enum CmpAct {
 
 fn compare_layout(dlg: &CompareDlg, w: f32, h: f32) -> (Rect, Vec<(CmpAct, Rect)>) {
     let r = modal_rect(w, h);
-    let cx = r.left() + 28.0;
-    let cw = r.width() - 56.0;
+    let cx = r.left() + 24.0;
+    let cw = r.width() - 48.0;
     let mut acts = Vec::new();
-    let field_w = (cw - 150.0) / 2.0;
+    // left field | 8 | swap 40 | 8 | right field | 8 | Compare 96
+    let field_w = (cw - 160.0) / 2.0;
     acts.push((
         CmpAct::LeftField,
-        Rect::new(cx, r.top() + 92.0, field_w, 40.0),
+        Rect::new(cx, r.top() + 96.0, field_w, 36.0),
     ));
     acts.push((
         CmpAct::Swap,
-        Rect::new(cx + field_w + 10.0, r.top() + 92.0, 52.0, 40.0),
+        Rect::new(cx + field_w + 8.0, r.top() + 96.0, 40.0, 36.0),
     ));
     acts.push((
         CmpAct::RightField,
-        Rect::new(cx + field_w + 72.0, r.top() + 92.0, field_w, 40.0),
+        Rect::new(cx + field_w + 56.0, r.top() + 96.0, field_w, 36.0),
     ));
     acts.push((
         CmpAct::Run,
-        Rect::new(r.right() - 28.0 - 78.0, r.top() + 92.0, 78.0, 40.0),
+        Rect::new(r.right() - 24.0 - 96.0, r.top() + 96.0, 96.0, 36.0),
     ));
     let y = r.top() + 148.0;
     for (i, dir) in [
@@ -86,19 +87,19 @@ fn compare_layout(dlg: &CompareDlg, w: f32, h: f32) -> (Rect, Vec<(CmpAct, Rect)
     {
         acts.push((
             CmpAct::Direction(*dir),
-            Rect::new(cx + i as f32 * 176.0, y, 164.0, 38.0),
+            Rect::new(cx + i as f32 * 176.0, y, 164.0, 36.0),
         ));
     }
-    acts.push((CmpAct::ToggleDelete, Rect::new(cx + 540.0, y, 284.0, 38.0)));
+    acts.push((CmpAct::ToggleDelete, Rect::new(cx + 540.0, y, 284.0, 36.0)));
     let y2 = y + 48.0;
     acts.push((CmpAct::ToggleHash, Rect::new(cx, y2, 300.0, 34.0)));
     acts.push((CmpAct::ToggleSame, Rect::new(cx + 320.0, y2, 260.0, 34.0)));
-    let fy = r.bottom() - 64.0;
-    acts.push((CmpAct::Close, Rect::new(cx, fy, 110.0, 40.0)));
-    let exec_label_w = if dlg.confirm_delete { 300.0 } else { 220.0 };
+    let fy = r.bottom() - 60.0;
+    acts.push((CmpAct::Close, Rect::new(cx, fy, 110.0, 36.0)));
+    let exec_label_w = if dlg.confirm_delete { 220.0 } else { 180.0 };
     acts.push((
         CmpAct::Execute,
-        Rect::new(r.right() - 28.0 - exec_label_w, fy, exec_label_w, 40.0),
+        Rect::new(r.right() - 24.0 - exec_label_w, fy, exec_label_w, 36.0),
     ));
     (r, acts)
 }
@@ -421,13 +422,13 @@ impl App {
             "Compare / Sync Folders",
             "Dry-run first: review the diff and plan — nothing changes until you execute.",
         );
-        let cx = r.left() + 28.0;
-        let cw = r.width() - 56.0;
-        let field_w = (cw - 150.0) / 2.0;
+        let cx = r.left() + 24.0;
+        let cw = r.width() - 48.0;
+        let field_w = (cw - 160.0) / 2.0;
         self.draw_field(
             p,
             text,
-            Rect::new(cx, r.top() + 92.0, field_w, 40.0),
+            Rect::new(cx, r.top() + 96.0, field_w, 36.0),
             &dlg.left,
             !dlg.focus_right,
         );
@@ -435,7 +436,7 @@ impl App {
             self,
             p,
             text,
-            Rect::new(cx + field_w + 10.0, r.top() + 92.0, 52.0, 40.0),
+            Rect::new(cx + field_w + 8.0, r.top() + 96.0, 40.0, 36.0),
             "⇄",
             false,
             true,
@@ -443,7 +444,7 @@ impl App {
         self.draw_field(
             p,
             text,
-            Rect::new(cx + field_w + 72.0, r.top() + 92.0, field_w, 40.0),
+            Rect::new(cx + field_w + 56.0, r.top() + 96.0, field_w, 36.0),
             &dlg.right,
             dlg.focus_right,
         );
@@ -451,7 +452,7 @@ impl App {
             self,
             p,
             text,
-            Rect::new(r.right() - 28.0 - 78.0, r.top() + 92.0, 78.0, 40.0),
+            Rect::new(r.right() - 24.0 - 96.0, r.top() + 96.0, 96.0, 36.0),
             "Compare",
             true,
             true,
@@ -460,15 +461,15 @@ impl App {
             p.framebuffer(),
             "Left",
             cx,
-            r.top() + 86.0,
+            r.top() + 88.0,
             11.0,
             t.text_muted,
         );
         text.draw(
             p.framebuffer(),
             "Right",
-            cx + field_w + 72.0,
-            r.top() + 86.0,
+            cx + field_w + 56.0,
+            r.top() + 88.0,
             11.0,
             t.text_muted,
         );
@@ -485,7 +486,7 @@ impl App {
                 self,
                 p,
                 text,
-                Rect::new(cx + i as f32 * 176.0, y, 164.0, 38.0),
+                Rect::new(cx + i as f32 * 176.0, y, 164.0, 36.0),
                 label,
                 dlg.direction == *dir,
             );
@@ -495,7 +496,7 @@ impl App {
             p,
             text,
             cx + 540.0,
-            y + 19.0,
+            y + 18.0,
             dlg.delete_extras,
             "Delete extras (mirror)",
         );
@@ -526,7 +527,11 @@ impl App {
         if dlg.ran && visible.is_empty() {
             text.draw(
                 p.framebuffer(),
-                "No differences (identical files are hidden — tick “Show identical files” to see them).",
+                &text.fit(
+                    "No differences (identical files are hidden — tick “Show identical files” to see them).",
+                    13.5,
+                    cw,
+                ),
                 cx,
                 list_top + 22.0,
                 13.5,
@@ -552,7 +557,7 @@ impl App {
             );
             text.draw(
                 p.framebuffer(),
-                &text.fit(&name, 13.0, cw - 430.0),
+                &text.fit(&name, 13.0, (cw - 270.0).max(40.0)),
                 cx + 130.0,
                 y + 19.0,
                 13.0,
@@ -573,19 +578,19 @@ impl App {
             text.draw(
                 p.framebuffer(),
                 &sizes,
-                r.right() - 38.0 - sw,
+                r.right() - 34.0 - sw,
                 y + 19.0,
                 12.0,
                 t.text_muted,
             );
         }
         // Footer: status + plan + buttons.
-        let fy = r.bottom() - 64.0;
+        let fy = r.bottom() - 60.0;
         text.draw(
             p.framebuffer(),
             &text.fit(&dlg.status, 12.5, cw),
             cx,
-            fy - 30.0,
+            fy - 16.0,
             12.5,
             if dlg.confirm_delete {
                 t.danger
@@ -597,7 +602,7 @@ impl App {
             self,
             p,
             text,
-            Rect::new(cx, fy, 110.0, 40.0),
+            Rect::new(cx, fy, 110.0, 36.0),
             "Close",
             false,
             true,
@@ -605,23 +610,23 @@ impl App {
         let plan = dlg.plan_summary();
         text.draw(
             p.framebuffer(),
-            &text.fit(&plan, 13.0, 420.0),
-            cx + 130.0,
-            fy + 25.0,
+            &text.fit(&plan, 13.0, (cw - 330.0).max(40.0)),
+            cx + 126.0,
+            fy + 23.0,
             13.0,
             t.text,
         );
-        let exec_w = if dlg.confirm_delete { 300.0 } else { 220.0 };
-        let exec_rect = Rect::new(r.right() - 28.0 - exec_w, fy, exec_w, 40.0);
+        let exec_w = if dlg.confirm_delete { 220.0 } else { 180.0 };
+        let exec_rect = Rect::new(r.right() - 24.0 - exec_w, fy, exec_w, 36.0);
         if dlg.confirm_delete {
-            p.rounded_rect(exec_rect, 9.0, t.danger);
+            p.rounded_rect(exec_rect, 6.0, t.danger);
             let label = "Yes, delete and sync";
             let tw = text.width(label, 13.5);
             text.draw(
                 p.framebuffer(),
                 label,
                 exec_rect.left() + (exec_w - tw) / 2.0,
-                fy + 25.0,
+                fy + 23.0,
                 13.5,
                 Color::rgb(255, 255, 255),
             );
@@ -718,7 +723,8 @@ enum OrgAct {
 
 fn organize_layout(dlg: &OrganizeDlg, w: f32, h: f32) -> (Rect, Vec<(OrgAct, Rect)>) {
     let r = modal_rect(w, h);
-    let cx = r.left() + 28.0;
+    let cx = r.left() + 24.0;
+    let cw = r.width() - 48.0;
     let mut acts = Vec::new();
     let presets = organize_presets();
     for i in 0..presets.len() {
@@ -726,27 +732,32 @@ fn organize_layout(dlg: &OrganizeDlg, w: f32, h: f32) -> (Rect, Vec<(OrgAct, Rec
         let row = (i / 2) as f32;
         acts.push((
             OrgAct::Preset(i),
-            Rect::new(cx + col * 410.0, r.top() + 104.0 + row * 38.0, 400.0, 36.0),
+            Rect::new(
+                cx + col * (cw / 2.0 + 8.0),
+                r.top() + 104.0 + row * 40.0,
+                cw / 2.0 - 8.0,
+                36.0,
+            ),
         ));
     }
-    let y = r.top() + 104.0 + 5.0 * 38.0 + 8.0;
+    let y = r.top() + 104.0 + 5.0 * 40.0 + 8.0;
     acts.push((OrgAct::ToggleRecursive, Rect::new(cx, y, 340.0, 36.0)));
     acts.push((
         OrgAct::Preview,
-        Rect::new(r.right() - 28.0 - 170.0, y, 170.0, 40.0),
+        Rect::new(r.right() - 24.0 - 160.0, y, 160.0, 36.0),
     ));
-    let fy = r.bottom() - 64.0;
-    acts.push((OrgAct::Close, Rect::new(cx, fy, 110.0, 40.0)));
+    let fy = r.bottom() - 60.0;
+    acts.push((OrgAct::Close, Rect::new(cx, fy, 110.0, 36.0)));
     acts.push((
         OrgAct::Execute,
-        Rect::new(r.right() - 28.0 - 220.0, fy, 220.0, 40.0),
+        Rect::new(r.right() - 24.0 - 180.0, fy, 180.0, 36.0),
     ));
     let _ = dlg;
     (r, acts)
 }
 
 fn organize_rows_visible(r: Rect) -> usize {
-    let top = r.top() + 104.0 + 5.0 * 38.0 + 56.0;
+    let top = r.top() + 104.0 + 5.0 * 40.0 + 56.0;
     let bottom = r.bottom() - 116.0;
     (((bottom - top) / 28.0).floor() as usize).max(1)
 }
@@ -936,8 +947,8 @@ impl App {
                 dlg.dir.display()
             ),
         );
-        let cx = r.left() + 28.0;
-        let cw = r.width() - 56.0;
+        let cx = r.left() + 24.0;
+        let cw = r.width() - 48.0;
         for (i, (label, _)) in organize_presets().iter().enumerate() {
             let col = (i % 2) as f32;
             let row = (i / 2) as f32;
@@ -945,13 +956,13 @@ impl App {
                 self,
                 p,
                 text,
-                cx + col * 410.0,
-                r.top() + 104.0 + row * 38.0 + 18.0,
+                cx + col * (cw / 2.0 + 8.0),
+                r.top() + 104.0 + row * 40.0 + 18.0,
                 dlg.enabled.get(i).copied().unwrap_or(false),
                 label,
             );
         }
-        let y = r.top() + 104.0 + 5.0 * 38.0 + 8.0;
+        let y = r.top() + 104.0 + 5.0 * 40.0 + 8.0;
         draw_checkbox(
             self,
             p,
@@ -965,7 +976,7 @@ impl App {
             self,
             p,
             text,
-            Rect::new(r.right() - 28.0 - 170.0, y, 170.0, 40.0),
+            Rect::new(r.right() - 24.0 - 160.0, y, 160.0, 36.0),
             "Preview plan",
             false,
             true,
@@ -977,7 +988,11 @@ impl App {
             None => {
                 text.draw(
                     p.framebuffer(),
-                    "No plan yet — Preview shows every move before anything happens. Name collisions are unique-ified (\"file (1).ext\"), never overwritten.",
+                    &text.fit(
+                        "No plan yet — Preview shows every move before anything happens. Name collisions are unique-ified (\"file (1).ext\"), never overwritten.",
+                        12.5,
+                        cw,
+                    ),
                     cx,
                     list_top + 22.0,
                     12.5,
@@ -1027,7 +1042,7 @@ impl App {
                     text.draw(
                         p.framebuffer(),
                         &rule,
-                        r.right() - 38.0 - rw,
+                        r.right() - 34.0 - rw,
                         y + 18.0,
                         11.5,
                         t.text_muted,
@@ -1035,12 +1050,12 @@ impl App {
                 }
             }
         }
-        let fy = r.bottom() - 64.0;
+        let fy = r.bottom() - 60.0;
         text.draw(
             p.framebuffer(),
             &text.fit(&dlg.status, 12.5, cw),
             cx,
-            fy - 30.0,
+            fy - 16.0,
             12.5,
             t.text_muted,
         );
@@ -1048,7 +1063,7 @@ impl App {
             self,
             p,
             text,
-            Rect::new(cx, fy, 110.0, 40.0),
+            Rect::new(cx, fy, 110.0, 36.0),
             "Close",
             false,
             true,
@@ -1058,7 +1073,7 @@ impl App {
             self,
             p,
             text,
-            Rect::new(r.right() - 28.0 - 220.0, fy, 220.0, 40.0),
+            Rect::new(r.right() - 24.0 - 180.0, fy, 180.0, 36.0),
             "Execute moves",
             true,
             can_exec,

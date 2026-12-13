@@ -952,12 +952,7 @@ impl App {
                                 entry.name,
                                 format_size(bytes.len() as u64)
                             );
-                            #[cfg(target_os = "linux")]
-                            let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
-                            #[cfg(windows)]
-                            let _ = std::process::Command::new("cmd")
-                                .args(["/C", "start", "", &path.display().to_string()])
-                                .spawn();
+                            let _ = platform::shell::open_path(&path);
                         }
                         Err(e) => session.status = format!("Save failed: {e}"),
                     }
@@ -1165,35 +1160,36 @@ impl App {
 
     // ---- layout --------------------------------------------------------------
     fn connect_rect(w: f32, h: f32) -> Rect {
-        let bw = 520.0f32.min(w - 48.0);
-        let bh = 430.0f32.min(h - 48.0);
+        let bw = 520.0f32.min(w - 48.0).max(320.0);
+        let bh = 456.0f32.min(h - 48.0).max(360.0);
         Rect::new((w - bw) / 2.0, (h - bh) / 2.0, bw, bh)
     }
     fn chip_rect(r: Rect, i: usize) -> Rect {
         let cw = (r.width() - 48.0 - 24.0) / 4.0;
         Rect::new(
             r.left() + 24.0 + i as f32 * (cw + 8.0),
-            r.top() + 76.0,
+            r.top() + 84.0,
             cw,
-            34.0,
+            36.0,
         )
     }
     fn dlg_field_rect(r: Rect, i: usize) -> Rect {
         Rect::new(
             r.left() + 24.0,
-            r.top() + 142.0 + i as f32 * 64.0,
+            r.top() + 152.0 + i as f32 * 64.0,
             r.width() - 48.0,
-            38.0,
+            36.0,
         )
     }
     fn save_rect(r: Rect) -> Rect {
-        Rect::new(r.left() + 24.0, r.top() + 338.0, 260.0, 24.0)
+        Rect::new(r.left() + 24.0, r.top() + 340.0, 320.0, 28.0)
     }
     fn connect_btn_rect(r: Rect) -> Rect {
-        Rect::new(r.right() - 24.0 - 140.0, r.bottom() - 58.0, 140.0, 40.0)
+        Rect::new(r.right() - 24.0 - 140.0, r.bottom() - 60.0, 140.0, 36.0)
     }
     fn cancel_btn_rect(r: Rect) -> Rect {
-        Rect::new(r.left() + 24.0, r.bottom() - 58.0, 110.0, 40.0)
+        // Right-aligned pair with Connect (8px gap), WinUI style.
+        Rect::new(r.right() - 24.0 - 258.0, r.bottom() - 60.0, 110.0, 36.0)
     }
 
     /// Sidebar NETWORK rows: (rect, saved-index or None for Connect…).
@@ -1369,7 +1365,8 @@ impl App {
                 );
             }
             let rtl = i18n::is_rtl();
-            p.rounded_rect(
+            crate::icons::glyph(
+                p,
                 Rect::new(
                     if rtl {
                         r.right() - 30.0
@@ -1380,8 +1377,8 @@ impl App {
                     20.0,
                     20.0,
                 ),
-                5.0,
-                t.accent.with_alpha(40),
+                crate::icons::Glyph::Globe,
+                t.accent,
             );
             let fitted = text.fit(&label, t.font_size, r.width() - 48.0);
             text.draw(
@@ -1414,11 +1411,12 @@ impl App {
         let list_x = self.content_left(self.win_w);
         let list_w = right - list_x;
         if s.entries.is_empty() {
+            let msg = "This folder is empty";
             text.draw(
                 p.framebuffer(),
-                "This folder is empty",
-                list_x + 24.0,
-                top + 40.0,
+                msg,
+                list_x + (list_w - text.width(msg, 14.0)) / 2.0,
+                top + 64.0,
                 14.0,
                 t.text_muted,
             );
@@ -1448,7 +1446,7 @@ impl App {
             );
             text.draw(
                 p.framebuffer(),
-                &text.fit(&e.name, t.font_size, list_w * 0.42),
+                &text.fit(&e.name, t.font_size, (list_w * 0.44 - 74.0).max(40.0)),
                 list_x + 58.0,
                 y + row_h / 2.0 + 5.0,
                 t.font_size,
@@ -1456,7 +1454,11 @@ impl App {
             );
             text.draw(
                 p.framebuffer(),
-                e.kind_label(),
+                &text.fit(
+                    e.kind_label(),
+                    13.0,
+                    (right - 230.0 - (list_x + list_w * 0.44) - 16.0).max(24.0),
+                ),
                 list_x + list_w * 0.44,
                 y + row_h / 2.0 + 5.0,
                 13.0,
@@ -1497,26 +1499,26 @@ impl App {
         let r = Self::connect_rect(w, h);
         p.shadow(
             r,
-            14.0,
+            8.0,
             Point::new(0.0, 8.0),
-            28.0,
-            Color::from_argb_u32(0x5500_0000),
+            24.0,
+            Color::from_argb_u32(0x3800_0000),
         );
-        p.rounded_rect(r, 14.0, t.surface);
-        p.border(r, 14.0, 1.0, t.border);
+        p.rounded_rect(r, 8.0, t.surface);
+        p.border(r, 8.0, 1.0, t.border);
         text.draw(
             p.framebuffer(),
-            "Connect to network location",
+            &text.fit("Connect to network location", 20.0, r.width() - 48.0),
             r.left() + 24.0,
-            r.top() + 42.0,
-            18.0,
+            r.top() + 44.0,
+            20.0,
             t.text,
         );
         text.draw(
             p.framebuffer(),
             "Protocol",
             r.left() + 24.0,
-            r.top() + 68.0,
+            r.top() + 76.0,
             12.5,
             t.text_muted,
         );
@@ -1525,7 +1527,7 @@ impl App {
             let on = dlg.protocol == *proto;
             p.rounded_rect(
                 chip,
-                8.0,
+                6.0,
                 if on {
                     t.surface_selected
                 } else {
@@ -1533,7 +1535,9 @@ impl App {
                 },
             );
             if on {
-                p.border(chip, 8.0, 1.5, t.accent);
+                p.border(chip, 6.0, 1.0, t.accent);
+            } else {
+                p.border(chip, 6.0, 1.0, t.border);
             }
             let tw = text.width(proto.label(), 13.0);
             text.draw(
@@ -1542,7 +1546,7 @@ impl App {
                 chip.left() + (chip.width() - tw) / 2.0,
                 chip.center().y + 5.0,
                 13.0,
-                t.text,
+                if on { t.accent } else { t.text },
             );
         }
         let labels = ["Server address", "Username", "Password"];
@@ -1563,10 +1567,10 @@ impl App {
             );
             if i == 2 {
                 // Masked password field.
-                p.rounded_rect(fr, 9.0, t.background);
+                p.rounded_rect(fr, 6.0, t.control);
                 p.border(
                     fr,
-                    9.0,
+                    6.0,
                     if dlg.focus == 2 { 2.0 } else { 1.0 },
                     if dlg.focus == 2 { t.accent } else { t.border },
                 );
@@ -1577,7 +1581,7 @@ impl App {
                 };
                 text.draw(
                     p.framebuffer(),
-                    &shown,
+                    &text.fit(&shown, t.font_size, fr.width() - 24.0),
                     fr.left() + 12.0,
                     fr.center().y + 5.0,
                     t.font_size,
@@ -1601,58 +1605,68 @@ impl App {
         }
         // Save toggle
         let sr = Self::save_rect(r);
-        p.rounded_rect(
-            Rect::new(sr.left(), sr.top() + 2.0, 20.0, 20.0),
-            5.0,
-            if dlg.save { t.accent } else { t.surface_hover },
-        );
+        let box_r = Rect::new(sr.left(), sr.center().y - 10.0, 20.0, 20.0);
+        p.rounded_rect(box_r, 5.0, if dlg.save { t.accent } else { t.control });
+        p.border(box_r, 5.0, 1.0, if dlg.save { t.accent } else { t.border });
         if dlg.save {
-            text.draw(
-                p.framebuffer(),
-                "✓",
-                sr.left() + 5.0,
-                sr.top() + 18.0,
-                14.0,
-                Color::rgba(255, 255, 255, 255),
+            let c = box_r.center();
+            p.line(
+                Point::new(c.x - 5.0, c.y + 0.5),
+                Point::new(c.x - 1.5, c.y + 4.0),
+                2.0,
+                t.accent_text,
+            );
+            p.line(
+                Point::new(c.x - 1.5, c.y + 4.0),
+                Point::new(c.x + 5.5, c.y - 4.5),
+                2.0,
+                t.accent_text,
             );
         }
         text.draw(
             p.framebuffer(),
-            "Save connection (password is not saved)",
+            &text.fit(
+                "Save connection (password is not saved)",
+                13.5,
+                r.width() - 48.0 - 30.0,
+            ),
             sr.left() + 30.0,
-            sr.top() + 18.0,
-            13.0,
+            sr.center().y + 5.0,
+            13.5,
             t.text,
         );
         if !dlg.error.is_empty() {
+            // Own line between the save row and the buttons; it used
+            // to sit on top of the checkbox row.
             text.draw(
                 p.framebuffer(),
                 &text.fit(&dlg.error, 12.5, r.width() - 48.0),
                 r.left() + 24.0,
-                r.bottom() - 70.0,
+                r.bottom() - 72.0,
                 12.5,
-                Color::rgba(220, 60, 60, 255),
+                t.danger,
             );
         }
         let cancel = Self::cancel_btn_rect(r);
-        p.rounded_rect(cancel, 9.0, t.surface_hover);
+        p.rounded_rect(cancel, 6.0, t.control);
+        p.border(cancel, 6.0, 1.0, t.border);
         text.draw(
             p.framebuffer(),
             "Cancel",
-            cancel.left() + 30.0,
+            cancel.center().x - text.width("Cancel", 13.5) / 2.0,
             cancel.center().y + 5.0,
-            14.0,
+            13.5,
             t.text,
         );
         let btn = Self::connect_btn_rect(r);
-        p.rounded_rect(btn, 9.0, t.accent);
+        p.rounded_rect(btn, 6.0, t.accent);
         text.draw(
             p.framebuffer(),
             "Connect",
-            btn.left() + 38.0,
+            btn.center().x - text.width("Connect", 13.5) / 2.0,
             btn.center().y + 5.0,
-            14.0,
-            Color::rgba(255, 255, 255, 255),
+            13.5,
+            t.accent_text,
         );
     }
 }

@@ -18,6 +18,8 @@ pub mod wayland;
 #[cfg(windows)]
 pub mod windows_com;
 
+#[cfg(target_os = "macos")]
+pub mod macos;
 #[cfg(target_os = "linux")]
 pub mod wayland_client;
 #[cfg(windows)]
@@ -210,7 +212,34 @@ impl fmt::Display for PlatformError {
 }
 impl std::error::Error for PlatformError {}
 
+/// Native handles for GPU surface creation (Vulkan). Borrowed: the
+/// window must outlive any presenter built from them.
+#[derive(Clone, Copy, Debug)]
+pub enum NativeHandle {
+    /// X11 `Display*` + `Window` XID.
+    Xlib {
+        display: *mut std::ffi::c_void,
+        window: u64,
+    },
+    /// libwayland `wl_display*` + `wl_surface*`. The raw-protocol
+    /// Wayland backend cannot provide these and returns `None`.
+    Wayland {
+        display: *mut std::ffi::c_void,
+        surface: *mut std::ffi::c_void,
+    },
+    /// Win32 `HWND` + `HINSTANCE`.
+    Win32 {
+        hwnd: *mut std::ffi::c_void,
+        hinstance: *mut std::ffi::c_void,
+    },
+}
+
 pub trait Window {
+    /// Native handles for GPU presentation, when the backend can
+    /// provide them. `None` means CPU presentation only.
+    fn native_handle(&self) -> Option<NativeHandle> {
+        None
+    }
     /// Wait up to `timeout` for the next event; `None` on timeout.
     fn next_event(&mut self, timeout: Duration) -> Option<Event>;
     /// Present a `width*height` ARGB8888 framebuffer.
@@ -276,7 +305,11 @@ pub fn create_window(config: &WindowConfig) -> Result<Box<dyn Window>, PlatformE
     {
         Ok(Box::new(windows::WinWindow::new(config)?))
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(target_os = "macos")]
+    {
+        Ok(Box::new(macos::MacWindow::new(config)?))
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
         let _ = config;
         Err(PlatformError::Unsupported("no window backend for this OS"))

@@ -257,7 +257,12 @@ Press **Ctrl+,** (or the ⚙ button, the command palette, or right-click →
   `unify-explorer --register-shell`, `--unregister-shell`,
   `--shell-status`. Details and exact files/registry keys:
   `docs/SHELL_INTEGRATION.md`. On Windows, Delete moves items to
-  the real Recycle Bin.
+  the real Recycle Bin. **GPU acceleration** (Auto / On / Off)
+  presents frames through a Vulkan swapchain when a GPU/driver is
+  available and falls back to CPU presentation otherwise;
+  `UNIFY_GPU=0|1|auto` in the environment overrides for one run.
+  Native Wayland sessions currently present on CPU (XWayland uses
+  the GPU path).
 - **About** — version, update controls (below), settings/data
   locations, portable-mode status, crash-log location.
 

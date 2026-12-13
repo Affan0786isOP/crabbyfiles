@@ -78,7 +78,12 @@ pub fn apply(options: ShellOptions) -> io::Result<ShellStatus> {
     {
         windows_apply(&exe_path(), options)
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(target_os = "macos")]
+    {
+        let _ = options;
+        Ok(macos_status())
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
         let _ = options;
         Err(io::Error::new(
@@ -98,7 +103,11 @@ pub fn current_status() -> ShellStatus {
     {
         windows_status(&exe_path())
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_status()
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
         ShellStatus {
             detail: "Shell integration is not supported on this OS.".into(),
@@ -119,7 +128,11 @@ pub fn open_path(path: &Path) -> io::Result<()> {
     {
         windows_open_path(path)
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(target_os = "macos")]
+    {
+        super::macos::open_path(path)
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
         let _ = path;
         Err(io::Error::new(
@@ -799,10 +812,33 @@ pub fn known_folder(folder: KnownFolder) -> Option<PathBuf> {
     {
         windows_known_folder(folder)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        // NSSearchPathDirectory constants.
+        match folder {
+            KnownFolder::Profile => super::macos::home_directory(),
+            KnownFolder::Desktop => super::macos::search_path_directory(12),
+            KnownFolder::Documents => super::macos::search_path_directory(9),
+            KnownFolder::Downloads => super::macos::search_path_directory(15),
+            KnownFolder::Pictures => super::macos::search_path_directory(19),
+            KnownFolder::Music => super::macos::search_path_directory(18),
+            KnownFolder::Videos => super::macos::search_path_directory(17), // Movies
+            KnownFolder::RecycleBin => super::macos::search_path_directory(102), // Trash
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = folder;
         None
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_status() -> ShellStatus {
+    ShellStatus {
+        detail: "Finder integration (default handler, Services menu) is not                  implemented yet; Trash, known folders and opening files                  use native macOS APIs."
+            .into(),
+        ..ShellStatus::default()
     }
 }
 
@@ -815,12 +851,16 @@ pub fn recycle_paths(paths: &[PathBuf]) -> io::Result<()> {
     {
         windows_recycle(paths)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        super::macos::trash_paths(paths)
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = paths;
         Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "Recycle Bin is Windows-only",
+            "Recycle Bin is Windows/macOS-only",
         ))
     }
 }

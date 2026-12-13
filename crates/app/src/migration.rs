@@ -555,28 +555,28 @@ pub(crate) fn draw_modal_frame(
     let r = modal_rect(w, h);
     p.shadow(
         r,
-        14.0,
+        8.0,
         Point::new(0.0, 8.0),
-        28.0,
-        Color::from_argb_u32(0x5500_0000),
+        24.0,
+        Color::from_argb_u32(0x3800_0000),
     );
-    p.rounded_rect(r, 14.0, t.surface);
-    p.border(r, 14.0, 1.0, t.border);
+    p.rounded_rect(r, 8.0, t.surface);
+    p.border(r, 8.0, 1.0, t.border);
     text.draw(
         p.framebuffer(),
-        title,
-        r.left() + 28.0,
-        r.top() + 42.0,
-        19.0,
+        &text.fit(title, 20.0, r.width() - 48.0),
+        r.left() + 24.0,
+        r.top() + 44.0,
+        20.0,
         t.text,
     );
     if !subtitle.is_empty() {
         text.draw(
             p.framebuffer(),
-            &text.fit(subtitle, 12.5, r.width() - 56.0),
-            r.left() + 28.0,
-            r.top() + 66.0,
-            12.5,
+            &text.fit(subtitle, 13.0, r.width() - 48.0),
+            r.left() + 24.0,
+            r.top() + 68.0,
+            13.0,
             t.text_muted,
         );
     }
@@ -595,12 +595,14 @@ pub(crate) fn draw_button(
     let t = &app.theme;
     let bg = if primary && enabled {
         t.accent
-    } else {
+    } else if primary {
         t.surface_hover
+    } else {
+        t.control
     };
-    p.rounded_rect(rect, 9.0, bg);
-    if !primary {
-        p.border(rect, 9.0, 1.0, t.border);
+    p.rounded_rect(rect, 6.0, bg);
+    if !(primary && enabled) {
+        p.border(rect, 6.0, 1.0, t.border);
     }
     let color = if primary && enabled {
         t.accent_text
@@ -609,10 +611,11 @@ pub(crate) fn draw_button(
     } else {
         t.text_muted.with_alpha(120)
     };
-    let tw = text.width(label, 13.5);
+    let label = text.fit(label, 13.5, rect.width() - 16.0);
+    let tw = text.width(&label, 13.5);
     text.draw(
         p.framebuffer(),
-        label,
+        &label,
         rect.left() + (rect.width() - tw) / 2.0,
         rect.center().y + 5.0,
         13.5,
@@ -631,15 +634,20 @@ pub(crate) fn draw_checkbox(
 ) {
     let t = &app.theme;
     let box_r = Rect::new(x, y_center - 10.0, 20.0, 20.0);
-    p.rounded_rect(box_r, 5.0, if checked { t.accent } else { t.background });
+    p.rounded_rect(box_r, 5.0, if checked { t.accent } else { t.control });
     p.border(box_r, 5.0, 1.0, if checked { t.accent } else { t.border });
     if checked {
-        text.draw(
-            p.framebuffer(),
-            "✓",
-            x + 4.0,
-            y_center + 5.0,
-            13.0,
+        let c = box_r.center();
+        p.line(
+            Point::new(c.x - 5.0, c.y + 0.5),
+            Point::new(c.x - 1.5, c.y + 4.0),
+            2.0,
+            t.accent_text,
+        );
+        p.line(
+            Point::new(c.x - 1.5, c.y + 4.0),
+            Point::new(c.x + 5.5, c.y - 4.5),
+            2.0,
             t.accent_text,
         );
     }
@@ -664,14 +672,15 @@ pub(crate) fn draw_segment(
     selected: bool,
 ) {
     let t = &app.theme;
-    p.rounded_rect(rect, 9.0, if selected { t.accent } else { t.surface_hover });
+    p.rounded_rect(rect, 6.0, if selected { t.accent } else { t.control });
     if !selected {
-        p.border(rect, 9.0, 1.0, t.border);
+        p.border(rect, 6.0, 1.0, t.border);
     }
-    let tw = text.width(label, 13.0);
+    let label = text.fit(label, 13.0, rect.width() - 16.0);
+    let tw = text.width(&label, 13.0);
     text.draw(
         p.framebuffer(),
-        label,
+        &label,
         rect.left() + (rect.width() - tw) / 2.0,
         rect.center().y + 5.0,
         13.0,
@@ -723,21 +732,31 @@ fn wizard_layout(dlg: &WizardDlg, w: f32, h: f32) -> (Rect, Vec<(WizAct, Rect)>)
     let r = modal_rect(w, h);
     let mut acts = Vec::new();
     // Footer buttons.
-    let fy = r.bottom() - 64.0;
-    acts.push((WizAct::Skip, Rect::new(r.left() + 28.0, fy, 110.0, 40.0)));
-    if dlg.step > 0 {
-        acts.push((WizAct::Back, Rect::new(r.right() - 356.0, fy, 110.0, 40.0)));
-    }
+    let fy = r.bottom() - 60.0;
+    acts.push((WizAct::Skip, Rect::new(r.left() + 24.0, fy, 110.0, 36.0)));
     if dlg.step < WIZARD_STEPS.len() - 1 {
-        acts.push((WizAct::Next, Rect::new(r.right() - 232.0, fy, 110.0, 40.0)));
+        acts.push((
+            WizAct::Next,
+            Rect::new(r.right() - 24.0 - 110.0, fy, 110.0, 36.0),
+        ));
+        if dlg.step > 0 {
+            acts.push((
+                WizAct::Back,
+                Rect::new(r.right() - 24.0 - 228.0, fy, 110.0, 36.0),
+            ));
+        }
     } else {
         acts.push((
             WizAct::Finish,
-            Rect::new(r.right() - 232.0, fy, 204.0, 40.0),
+            Rect::new(r.right() - 24.0 - 160.0, fy, 160.0, 36.0),
+        ));
+        acts.push((
+            WizAct::Back,
+            Rect::new(r.right() - 24.0 - 278.0, fy, 110.0, 36.0),
         ));
     }
-    let cx = r.left() + 28.0;
-    let cw = r.width() - 56.0;
+    let cx = r.left() + 24.0;
+    let cw = r.width() - 48.0;
     match dlg.step {
         0 => {
             let list_top = r.top() + 118.0;
@@ -751,10 +770,10 @@ fn wizard_layout(dlg: &WizardDlg, w: f32, h: f32) -> (Rect, Vec<(WizAct, Rect)>)
             let by = r.bottom() - 168.0;
             acts.push((WizAct::SelectAll, Rect::new(cx, by, 120.0, 36.0)));
             acts.push((WizAct::SelectNone, Rect::new(cx + 132.0, by, 120.0, 36.0)));
-            acts.push((WizAct::RegField, Rect::new(cx, by + 48.0, cw - 150.0, 40.0)));
+            acts.push((WizAct::RegField, Rect::new(cx, by + 48.0, cw - 146.0, 36.0)));
             acts.push((
                 WizAct::LoadReg,
-                Rect::new(r.right() - 28.0 - 138.0, by + 48.0, 138.0, 40.0),
+                Rect::new(r.right() - 24.0 - 138.0, by + 48.0, 138.0, 36.0),
             ));
         }
         2 => {
@@ -765,7 +784,7 @@ fn wizard_layout(dlg: &WizardDlg, w: f32, h: f32) -> (Rect, Vec<(WizAct, Rect)>)
             {
                 acts.push((
                     WizAct::Theme(*pref),
-                    Rect::new(cx + 170.0 + i as f32 * 146.0, y0, 134.0, 40.0),
+                    Rect::new(cx + 170.0 + i as f32 * 146.0, y0, 134.0, 36.0),
                 ));
             }
             for i in 0..ACCENTS.len() {
@@ -782,9 +801,9 @@ fn wizard_layout(dlg: &WizardDlg, w: f32, h: f32) -> (Rect, Vec<(WizAct, Rect)>)
                     WizAct::Language(i),
                     Rect::new(
                         cx + 170.0 + col * 146.0,
-                        y0 + 168.0 + row * 52.0,
+                        y0 + 168.0 + row * 48.0,
                         134.0,
-                        40.0,
+                        36.0,
                     ),
                 ));
             }
@@ -1129,10 +1148,10 @@ impl App {
         let r = draw_modal_frame(self, p, text, w, h, &title, &subtitle);
         // Step dots.
         for i in 0..WIZARD_STEPS.len() {
-            let cx = r.right() - 28.0 - (WIZARD_STEPS.len() - i) as f32 * 22.0;
-            p.rounded_rect(
-                Rect::new(cx, r.top() + 30.0, 12.0, 12.0),
-                6.0,
+            let cx = r.right() - 24.0 - 4.0 - (WIZARD_STEPS.len() - 1 - i) as f32 * 20.0;
+            p.circle(
+                Point::new(cx, r.top() + 34.0),
+                4.0,
                 if i == dlg.step {
                     t.accent
                 } else {
@@ -1140,8 +1159,8 @@ impl App {
                 },
             );
         }
-        let cx = r.left() + 28.0;
-        let cw = r.width() - 56.0;
+        let cx = r.left() + 24.0;
+        let cw = r.width() - 48.0;
         match dlg.step {
             0 => self.draw_wizard_import(p, text, r, dlg),
             1 => {
@@ -1199,7 +1218,7 @@ impl App {
                     ("Accent", y0 + 76.0),
                     ("Language", y0 + 168.0),
                 ] {
-                    text.draw(p.framebuffer(), label, cx, y + 26.0, 14.0, t.text);
+                    text.draw(p.framebuffer(), label, cx, y + 23.0, 14.0, t.text);
                 }
                 for (i, (pref, label)) in [
                     (ThemePref::Light, "Light"),
@@ -1213,7 +1232,7 @@ impl App {
                         self,
                         p,
                         text,
-                        Rect::new(cx + 170.0 + i as f32 * 146.0, y0, 134.0, 40.0),
+                        Rect::new(cx + 170.0 + i as f32 * 146.0, y0, 134.0, 36.0),
                         label,
                         self.settings.theme_pref == *pref,
                     );
@@ -1221,15 +1240,20 @@ impl App {
                 for (i, (name, hex)) in ACCENTS.iter().enumerate() {
                     let rect = Rect::new(cx + 170.0 + i as f32 * 56.0, y0 + 76.0, 46.0, 46.0);
                     let color = Color::from_hex(hex).unwrap_or(t.accent);
-                    p.rounded_rect(rect, 12.0, color);
+                    p.rounded_rect(rect, 10.0, color);
                     if self.settings.accent_hex.eq_ignore_ascii_case(hex) {
-                        p.border(rect, 12.0, 3.0, t.text);
-                        text.draw(
-                            p.framebuffer(),
-                            "✓",
-                            rect.center().x - 5.0,
-                            rect.center().y + 6.0,
-                            16.0,
+                        p.border(rect, 10.0, 2.0, t.text);
+                        let c = rect.center();
+                        p.line(
+                            Point::new(c.x - 7.0, c.y + 0.5),
+                            Point::new(c.x - 2.0, c.y + 5.5),
+                            2.5,
+                            Color::rgb(255, 255, 255),
+                        );
+                        p.line(
+                            Point::new(c.x - 2.0, c.y + 5.5),
+                            Point::new(c.x + 8.0, c.y - 6.0),
+                            2.5,
                             Color::rgb(255, 255, 255),
                         );
                     }
@@ -1260,9 +1284,9 @@ impl App {
                         text,
                         Rect::new(
                             cx + 170.0 + col * 146.0,
-                            y0 + 168.0 + row * 52.0,
+                            y0 + 168.0 + row * 48.0,
                             134.0,
-                            40.0,
+                            36.0,
                         ),
                         label,
                         self.settings.language == id,
@@ -1328,33 +1352,33 @@ impl App {
             }
         }
         // Footer.
-        let fy = r.bottom() - 64.0;
+        let fy = r.bottom() - 60.0;
         draw_button(
             self,
             p,
             text,
-            Rect::new(r.left() + 28.0, fy, 110.0, 40.0),
+            Rect::new(r.left() + 24.0, fy, 110.0, 36.0),
             "Skip",
             false,
             true,
         );
-        if dlg.step > 0 {
-            draw_button(
-                self,
-                p,
-                text,
-                Rect::new(r.right() - 356.0, fy, 110.0, 40.0),
-                "Back",
-                false,
-                true,
-            );
-        }
         if dlg.step < WIZARD_STEPS.len() - 1 {
+            if dlg.step > 0 {
+                draw_button(
+                    self,
+                    p,
+                    text,
+                    Rect::new(r.right() - 24.0 - 228.0, fy, 110.0, 36.0),
+                    "Back",
+                    false,
+                    true,
+                );
+            }
             draw_button(
                 self,
                 p,
                 text,
-                Rect::new(r.right() - 232.0, fy, 110.0, 40.0),
+                Rect::new(r.right() - 24.0 - 110.0, fy, 110.0, 36.0),
                 "Next",
                 true,
                 true,
@@ -1364,7 +1388,16 @@ impl App {
                 self,
                 p,
                 text,
-                Rect::new(r.right() - 232.0, fy, 204.0, 40.0),
+                Rect::new(r.right() - 24.0 - 278.0, fy, 110.0, 36.0),
+                "Back",
+                false,
+                true,
+            );
+            draw_button(
+                self,
+                p,
+                text,
+                Rect::new(r.right() - 24.0 - 160.0, fy, 160.0, 36.0),
                 "Finish setup",
                 true,
                 true,
@@ -1375,8 +1408,8 @@ impl App {
 
     fn draw_wizard_import(&self, p: &mut Painter, text: &TextRenderer, r: Rect, dlg: &WizardDlg) {
         let t = &self.theme;
-        let cx = r.left() + 28.0;
-        let cw = r.width() - 56.0;
+        let cx = r.left() + 24.0;
+        let cw = r.width() - 48.0;
         // Status / intro (two lines max).
         let mut line = String::new();
         let mut y = r.top() + 92.0;
@@ -1401,12 +1434,27 @@ impl App {
         let rows = candidate_rows_visible(r);
         let offset = (dlg.scroll / 40.0).floor() as usize;
         if dlg.candidates.is_empty() {
+            // Empty-state panel filling the list area instead of a
+            // lone line floating over blank dialog.
+            let panel = Rect::new(cx, list_top, cw, (r.bottom() - 180.0 - list_top).max(64.0));
+            p.rounded_rect(panel, 8.0, t.background);
+            p.border(panel, 8.0, 1.0, t.border);
+            let line1 = "No imported folders yet";
+            let line2 = "Load a Windows .reg export below, or just press Next.";
             text.draw(
                 p.framebuffer(),
-                "Nothing found yet — load a Windows .reg export below, or just press Next.",
-                cx,
-                list_top + 26.0,
-                13.5,
+                line1,
+                panel.center().x - text.width(line1, 14.0) / 2.0,
+                panel.center().y - 6.0,
+                14.0,
+                t.text,
+            );
+            text.draw(
+                p.framebuffer(),
+                &text.fit(line2, 12.5, cw - 48.0),
+                panel.center().x - text.width(&text.fit(line2, 12.5, cw - 48.0), 12.5) / 2.0,
+                panel.center().y + 18.0,
+                12.5,
                 t.text_muted,
             );
         }
@@ -1427,7 +1475,7 @@ impl App {
             let title = format!("{}  ·  {}", cand.label, cand.source);
             text.draw(
                 p.framebuffer(),
-                &text.fit(&title, 13.5, 300.0),
+                &text.fit(&title, 13.5, 296.0),
                 cx + 48.0,
                 y + 24.0,
                 13.5,
@@ -1516,7 +1564,7 @@ impl App {
         self.draw_field(
             p,
             text,
-            Rect::new(cx, by + 48.0, cw - 150.0, 40.0),
+            Rect::new(cx, by + 48.0, cw - 146.0, 36.0),
             &dlg.reg_field,
             dlg.reg_focus,
         );
@@ -1524,7 +1572,7 @@ impl App {
             self,
             p,
             text,
-            Rect::new(r.right() - 28.0 - 138.0, by + 48.0, 138.0, 40.0),
+            Rect::new(r.right() - 24.0 - 138.0, by + 48.0, 138.0, 36.0),
             "Load .reg",
             false,
             true,
@@ -1545,14 +1593,14 @@ impl App {
         }
         let mut y = header_y + 18.0;
         for i in 0..self.library.favorites.items.len() {
-            if y + 30.0 > card_y - 8.0 {
+            if y + 36.0 > card_y - 8.0 {
                 break;
             }
             rows.push((
-                Rect::new(self.sidebar_x() + 10.0, y, SIDEBAR_W - 20.0, 30.0),
+                Rect::new(self.sidebar_x() + 10.0, y, SIDEBAR_W - 20.0, 36.0),
                 i,
             ));
-            y += 34.0;
+            y += 42.0;
         }
         (header_y, rows)
     }

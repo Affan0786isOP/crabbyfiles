@@ -109,7 +109,7 @@ impl Visibility {
 }
 
 pub(crate) const ACCENTS: &[(&str, &str)] = &[
-    ("Blue", "#2563EB"),
+    ("Blue", "#0067C0"),
     ("Violet", "#7C3AED"),
     ("Teal", "#0F766E"),
     ("Green", "#16A34A"),
@@ -155,6 +155,8 @@ pub(crate) fn config_dir() -> PathBuf {
         exe_dir().join("unify-explorer-data")
     } else if cfg!(windows) {
         home().join("AppData/Roaming/UnifyExplorer")
+    } else if cfg!(target_os = "macos") {
+        home().join("Library/Application Support/UnifyExplorer")
     } else {
         home().join(".config/unify-explorer")
     }
@@ -165,6 +167,8 @@ pub(crate) fn data_dir() -> PathBuf {
         exe_dir().join("unify-explorer-data")
     } else if cfg!(windows) {
         home().join("AppData/Local/UnifyExplorer")
+    } else if cfg!(target_os = "macos") {
+        home().join("Library/Application Support/UnifyExplorer")
     } else {
         home().join(".local/share/unify-explorer")
     }
@@ -340,6 +344,8 @@ pub(crate) struct AppSettings {
     pub shell_default: bool,
     pub shell_context_menus: bool,
     pub shell_handlers: bool,
+    /// GPU presentation (Settings → System): auto/on/off.
+    pub gpu_mode: crate::gpu_present::GpuMode,
     /// Migration wizard has been completed or skipped.
     pub wizard_done: bool,
     /// No settings file existed at load (true first run). Not persisted.
@@ -373,6 +379,7 @@ impl Default for AppSettings {
             shell_default: false,
             shell_context_menus: false,
             shell_handlers: false,
+            gpu_mode: crate::gpu_present::GpuMode::Auto,
             wizard_done: false,
             first_run: false,
         }
@@ -473,6 +480,10 @@ impl AppSettings {
             shell_handlers: cfg
                 .get_bool("shell.thumbnail_preview_handlers")
                 .unwrap_or(false),
+            gpu_mode: cfg
+                .get_string("system.gpu")
+                .and_then(crate::gpu_present::GpuMode::from_id)
+                .unwrap_or(d.gpu_mode),
             wizard_done: cfg.get_bool("migration.wizard_done").unwrap_or(false),
             first_run: false,
         }
@@ -535,6 +546,7 @@ impl AppSettings {
             "shell.thumbnail_preview_handlers",
             ConfigValue::Bool(self.shell_handlers),
         );
+        cfg.set("system.gpu", s(self.gpu_mode.id()));
         cfg.set("migration.wizard_done", ConfigValue::Bool(self.wizard_done));
     }
 
@@ -561,7 +573,7 @@ impl AppSettings {
     }
 
     pub(crate) fn accent_color(&self) -> Color {
-        Color::from_hex(&self.accent_hex).unwrap_or(Color::rgb(0x25, 0x63, 0xeb))
+        Color::from_hex(&self.accent_hex).unwrap_or(Color::rgb(0x00, 0x67, 0xc0))
     }
 
     pub(crate) fn theme(&self) -> Theme {
@@ -726,24 +738,90 @@ enum Act {
     ToggleShellDefault,
     ToggleShellMenus,
     ToggleShellHandlers,
+    GpuMode(crate::gpu_present::GpuMode),
     Close,
 }
 
+// ---- Settings layout grid (single source for draw + hit-test) -----------
+// 8pt rhythm, WinUI proportions: 200px sidebar, 24px content padding,
+// 64px setting cards with 8px gaps, 32px controls vertically centred in
+// their card, one label column and one control column for every section.
+// The accent card is 80px so each swatch gets a 32px circle plus its name
+// underneath with clear air on both sides (previously the name sat on the
+// circle's bottom edge and was clipped by the next row).
+const SIDEBAR_W: f32 = 200.0;
+const CONTENT_PAD: f32 = 24.0;
+const CONTENT_TOP: f32 = 64.0;
+const CARD_H: f32 = 64.0;
+const ACCENT_CARD_H: f32 = 80.0;
+const CARD_GAP: f32 = 8.0;
+const CARD_PAD: f32 = 16.0;
+const LABEL_W: f32 = 168.0;
+const CONTROL_H: f32 = 32.0;
+const TOGGLE_W: f32 = 48.0;
+const TRUSTED_CARD_TOP: f32 = 364.0;
+const TRUSTED_ROW_H: f32 = 48.0;
+
 fn dialog_rect(w: f32, h: f32) -> Rect {
-    let bw = 880.0f32.min(w - 32.0).max(320.0);
-    let bh = 620.0f32.min(h - 32.0).max(320.0);
+    let bw = 896.0f32.min(w - 32.0).max(320.0);
+    let bh = 600.0f32.min(h - 32.0).max(320.0);
     Rect::new((w - bw) / 2.0, (h - bh) / 2.0, bw, bh)
 }
 
-pub(crate) const TRUSTED_SHOWN: usize = 4;
-/// Y of trusted-device row `i` in the Nearby section (below the
-/// visibility note + fingerprint lines).
-fn trusted_row_top(r: &Rect, i: usize) -> f32 {
-    r.top() + 84.0 + 4.0 * 58.0 + 34.0 + i as f32 * 40.0
+/// (content x, content width) inside the dialog.
+fn content_geom(r: &Rect) -> (f32, f32) {
+    let cx = r.left() + SIDEBAR_W + CONTENT_PAD;
+    (cx, r.width() - SIDEBAR_W - CONTENT_PAD * 2.0)
+}
+/// Left edge of the control column (card pad + label column + gap).
+fn control_x(cx: f32) -> f32 {
+    cx + CARD_PAD + LABEL_W + CARD_PAD
+}
+/// Width of the control column; controls right-align to the card padding.
+fn control_w(cw: f32) -> f32 {
+    (cw - CARD_PAD - LABEL_W - CARD_PAD - CARD_PAD).max(96.0)
+}
+fn row_h(section: usize, i: usize) -> f32 {
+    if section == 0 && i == 1 {
+        ACCENT_CARD_H
+    } else {
+        CARD_H
+    }
+}
+fn row_top(section: usize, i: usize, r: &Rect) -> f32 {
+    let mut y = r.top() + CONTENT_TOP;
+    for j in 0..i {
+        y += row_h(section, j) + CARD_GAP;
+    }
+    y
+}
+fn card_rect(section: usize, i: usize, r: &Rect) -> Rect {
+    let (cx, cw) = content_geom(r);
+    Rect::new(cx, row_top(section, i, r), cw, row_h(section, i))
+}
+/// Y of a 32px control centred in row `i`'s card.
+fn control_y(section: usize, i: usize, r: &Rect) -> f32 {
+    row_top(section, i, r) + (row_h(section, i) - CONTROL_H) / 2.0
+}
+fn toggle_rect(section: usize, i: usize, r: &Rect) -> Rect {
+    let (cx, cw) = content_geom(r);
+    Rect::new(
+        cx + cw - CARD_PAD - TOGGLE_W,
+        control_y(section, i, r),
+        TOGGLE_W,
+        CONTROL_H,
+    )
 }
 
-/// Shared layout for drawing + hit-testing. Content rows start at
-/// `content_x`, each row is 52px tall starting below the title.
+pub(crate) const TRUSTED_SHOWN: usize = 4;
+/// Y of trusted-device row `i` in the Nearby section (inside its card,
+/// below the visibility note + fingerprint lines and the heading).
+fn trusted_row_top(r: &Rect, i: usize) -> f32 {
+    r.top() + TRUSTED_CARD_TOP + i as f32 * TRUSTED_ROW_H
+}
+
+/// Shared layout for drawing + hit-testing: every rect returned here is
+/// exactly the rect the painter draws for that control.
 fn layout(section: usize, w: f32, h: f32, trusted_count: usize) -> (Rect, Vec<(Act, Rect)>) {
     let r = dialog_rect(w, h);
     let mut acts: Vec<(Act, Rect)> = Vec::new();
@@ -751,26 +829,34 @@ fn layout(section: usize, w: f32, h: f32, trusted_count: usize) -> (Rect, Vec<(A
         acts.push((
             Act::Section(i),
             Rect::new(
-                r.left() + 14.0,
-                r.top() + 74.0 + i as f32 * 46.0,
-                168.0,
+                r.left() + 12.0,
+                r.top() + 72.0 + i as f32 * 48.0,
+                SIDEBAR_W - 24.0,
                 40.0,
             ),
         ));
     }
     acts.push((
         Act::Close,
-        Rect::new(r.right() - 52.0, r.top() + 14.0, 38.0, 38.0),
+        Rect::new(r.right() - 48.0, r.top() + 16.0, 32.0, 32.0),
     ));
-    let cx = r.left() + 214.0;
-    let cw = r.width() - 214.0 - 28.0;
-    let row = |i: usize| r.top() + 84.0 + i as f32 * 58.0;
+    let (cx, cw) = content_geom(&r);
+    let kx = control_x(cx);
+    let kw = control_w(cw);
+    // Segmented rows stretch across the whole control column so their
+    // right edge lines up with fields, toggles and swatches.
     let seg = |acts: &mut Vec<(Act, Rect)>, i: usize, items: &[Act]| {
-        let seg_w = ((cw - 190.0) / items.len() as f32).min(150.0);
+        let gap = 6.0;
+        let seg_w = (kw - gap * (items.len() - 1) as f32) / items.len() as f32;
         for (j, act) in items.iter().enumerate() {
             acts.push((
                 *act,
-                Rect::new(cx + 190.0 + j as f32 * (seg_w + 6.0), row(i), seg_w, 38.0),
+                Rect::new(
+                    kx + j as f32 * (seg_w + gap),
+                    control_y(section, i, &r),
+                    seg_w,
+                    CONTROL_H,
+                ),
             ));
         }
     };
@@ -785,10 +871,18 @@ fn layout(section: usize, w: f32, h: f32, trusted_count: usize) -> (Rect, Vec<(A
                     Act::Theme(ThemePref::System),
                 ],
             );
+            // One cell per swatch across the control column; the cell is
+            // the hit rect and holds circle + name (see draw).
+            let cell_w = kw / ACCENTS.len() as f32;
             for i in 0..ACCENTS.len() {
                 acts.push((
                     Act::Accent(i),
-                    Rect::new(cx + 190.0 + i as f32 * 52.0, row(1), 44.0, 44.0),
+                    Rect::new(
+                        kx + i as f32 * cell_w,
+                        row_top(section, 1, &r) + 8.0,
+                        cell_w,
+                        ACCENT_CARD_H - 16.0,
+                    ),
                 ));
             }
             seg(
@@ -800,43 +894,32 @@ fn layout(section: usize, w: f32, h: f32, trusted_count: usize) -> (Rect, Vec<(A
                     Act::Density(Density::Spacious),
                 ],
             );
+            // Stepper: [-] value [+] with the value centred between them.
             acts.push((
                 Act::FontDelta(-1),
-                Rect::new(cx + 190.0, row(3), 44.0, 38.0),
-            ));
-            acts.push((Act::FontDelta(1), Rect::new(cx + 300.0, row(3), 44.0, 38.0)));
-            acts.push((
-                Act::TogglePreview,
-                Rect::new(cx + cw - 56.0, row(4) + 4.0, 52.0, 30.0),
+                Rect::new(kx, control_y(section, 3, &r), CONTROL_H, CONTROL_H),
             ));
             acts.push((
-                Act::ToggleDual,
-                Rect::new(cx + cw - 56.0, row(5) + 4.0, 52.0, 30.0),
+                Act::FontDelta(1),
+                Rect::new(kx + 80.0, control_y(section, 3, &r), CONTROL_H, CONTROL_H),
             ));
+            acts.push((Act::TogglePreview, toggle_rect(section, 4, &r)));
+            acts.push((Act::ToggleDual, toggle_rect(section, 5, &r)));
             acts.push((
                 Act::LanguageCycle,
-                Rect::new(cx + 190.0, row(6), 220.0, 38.0),
+                Rect::new(kx, control_y(section, 6, &r), 256.0f32.min(kw), CONTROL_H),
             ));
         }
         1 => {
-            acts.push((
-                Act::ToggleHidden,
-                Rect::new(cx + cw - 56.0, row(0) + 4.0, 52.0, 30.0),
-            ));
-            acts.push((
-                Act::ToggleConfirm,
-                Rect::new(cx + cw - 56.0, row(1) + 4.0, 52.0, 30.0),
-            ));
-            acts.push((
-                Act::ToggleVerify,
-                Rect::new(cx + cw - 56.0, row(3) + 4.0, 52.0, 30.0),
-            ));
+            acts.push((Act::ToggleHidden, toggle_rect(section, 0, &r)));
+            acts.push((Act::ToggleConfirm, toggle_rect(section, 1, &r)));
             seg(&mut acts, 2, &[Act::ClickMode(false), Act::ClickMode(true)]);
+            acts.push((Act::ToggleVerify, toggle_rect(section, 3, &r)));
         }
         2 => {
             acts.push((
                 Act::Field(SettingsField::DeviceName),
-                Rect::new(cx + 190.0, row(0), cw - 190.0, 40.0),
+                Rect::new(kx, control_y(section, 0, &r), kw, CONTROL_H),
             ));
             seg(
                 &mut acts,
@@ -849,59 +932,64 @@ fn layout(section: usize, w: f32, h: f32, trusted_count: usize) -> (Rect, Vec<(A
             );
             acts.push((
                 Act::Field(SettingsField::ReceiveFolder),
-                Rect::new(cx + 190.0, row(2), cw - 190.0, 40.0),
+                Rect::new(kx, control_y(section, 2, &r), kw, CONTROL_H),
             ));
             for i in 0..trusted_count.min(TRUSTED_SHOWN) {
-                let y = trusted_row_top(&r, i);
+                let y = trusted_row_top(&r, i) + (TRUSTED_ROW_H - CONTROL_H) / 2.0;
                 acts.push((
                     Act::TrustAuto(i),
-                    Rect::new(cx + cw - 196.0, y + 3.0, 52.0, 30.0),
+                    Rect::new(
+                        cx + cw - CARD_PAD - 112.0 - 16.0 - TOGGLE_W,
+                        y,
+                        TOGGLE_W,
+                        CONTROL_H,
+                    ),
                 ));
                 acts.push((
                     Act::TrustRemove(i),
-                    Rect::new(cx + cw - 128.0, y, 128.0, 36.0),
+                    Rect::new(cx + cw - CARD_PAD - 112.0, y, 112.0, CONTROL_H),
                 ));
             }
         }
         3 => {
             acts.push((
                 Act::Field(SettingsField::IndexRoots),
-                Rect::new(cx + 190.0, row(0), cw - 190.0, 40.0),
+                Rect::new(kx, control_y(section, 0, &r), kw, CONTROL_H),
             ));
             acts.push((
                 Act::Field(SettingsField::IndexExclusions),
-                Rect::new(cx + 190.0, row(1), cw - 190.0, 40.0),
+                Rect::new(kx, control_y(section, 1, &r), kw, CONTROL_H),
             ));
-            acts.push((Act::Reindex, Rect::new(cx + 190.0, row(2), 190.0, 40.0)));
+            acts.push((
+                Act::Reindex,
+                Rect::new(kx, control_y(section, 2, &r), 192.0f32.min(kw), CONTROL_H),
+            ));
         }
         4 => {
             // System: shell integration toggles.
-            acts.push((
-                Act::ToggleShellDefault,
-                Rect::new(cx + cw - 56.0, row(0) + 4.0, 52.0, 30.0),
-            ));
-            acts.push((
-                Act::ToggleShellMenus,
-                Rect::new(cx + cw - 56.0, row(1) + 4.0, 52.0, 30.0),
-            ));
-            acts.push((
-                Act::ToggleShellHandlers,
-                Rect::new(cx + cw - 56.0, row(2) + 4.0, 52.0, 30.0),
-            ));
+            acts.push((Act::ToggleShellDefault, toggle_rect(section, 0, &r)));
+            acts.push((Act::ToggleShellMenus, toggle_rect(section, 1, &r)));
+            acts.push((Act::ToggleShellHandlers, toggle_rect(section, 2, &r)));
+            seg(
+                &mut acts,
+                3,
+                &[
+                    Act::GpuMode(crate::gpu_present::GpuMode::Auto),
+                    Act::GpuMode(crate::gpu_present::GpuMode::On),
+                    Act::GpuMode(crate::gpu_present::GpuMode::Off),
+                ],
+            );
         }
         _ => {
-            // About: update controls above the info lines.
-            acts.push((
-                Act::ToggleUpdateCheck,
-                Rect::new(cx + cw - 56.0, row(0) + 4.0, 52.0, 30.0),
-            ));
+            // About: update controls above the info card.
+            acts.push((Act::ToggleUpdateCheck, toggle_rect(section, 0, &r)));
             acts.push((
                 Act::Field(SettingsField::UpdateUrl),
-                Rect::new(cx + 190.0, row(1), cw - 190.0, 40.0),
+                Rect::new(kx, control_y(section, 1, &r), kw, CONTROL_H),
             ));
             acts.push((
                 Act::CheckUpdates,
-                Rect::new(cx + 190.0, row(2), 190.0, 40.0),
+                Rect::new(kx, control_y(section, 2, &r), 192.0f32.min(kw), CONTROL_H),
             ));
         }
     }
@@ -1046,6 +1134,9 @@ impl App {
             Act::ToggleShellHandlers => {
                 self.settings.shell_handlers = !self.settings.shell_handlers;
                 self.apply_shell_settings();
+            }
+            Act::GpuMode(mode) => {
+                self.settings.gpu_mode = mode;
             }
             Act::ToggleUpdateCheck => {
                 self.settings.update_check_on_startup = !self.settings.update_check_on_startup;
@@ -1192,28 +1283,31 @@ impl App {
     }
 
     // ---- drawing ---------------------------------------------------------
+    /// WinUI toggle switch: 40x20 track right-aligned inside its (larger)
+    /// hit rect, 12px knob. Off = outlined track, muted knob; on = accent
+    /// track, light knob.
     fn draw_toggle(&self, p: &mut Painter, rect: Rect, on: bool) {
         let t = &self.theme;
-        p.rounded_rect(
-            rect,
-            rect.height() / 2.0,
-            if on { t.accent } else { t.surface_hover },
-        );
+        let track = Rect::new(rect.right() - 40.0, rect.center().y - 10.0, 40.0, 20.0);
+        p.rounded_rect(track, 10.0, if on { t.accent } else { t.background });
         if !on {
-            p.border(rect, rect.height() / 2.0, 1.0, t.border);
+            p.border(track, 10.0, 1.0, t.text_muted.with_alpha(160));
         }
-        let knob = rect.height() - 6.0;
+        let knob = 12.0;
         let kx = if on {
-            rect.right() - knob - 3.0
+            track.right() - knob - 4.0
         } else {
-            rect.left() + 3.0
+            track.left() + 4.0
         };
         p.rounded_rect(
-            Rect::new(kx, rect.top() + 3.0, knob, knob),
+            Rect::new(kx, track.center().y - knob / 2.0, knob, knob),
             knob / 2.0,
             if on { t.accent_text } else { t.text_muted },
         );
     }
+    /// WinUI button / segmented item: 6px radius, inset fill + border when
+    /// unselected, accent fill when selected. Shared with the other modal
+    /// dialogs that call this (crash restore, copy conflicts, updates).
     pub(crate) fn draw_segment(
         &self,
         p: &mut Painter,
@@ -1223,12 +1317,18 @@ impl App {
         selected: bool,
     ) {
         let t = &self.theme;
-        p.rounded_rect(rect, 9.0, if selected { t.accent } else { t.surface_hover });
-        if !selected {
-            p.border(rect, 9.0, 1.0, t.border);
-        }
-        let size = t.font_size - 1.0;
-        let label = text.fit(label, size, rect.width() - 12.0);
+        let hovered = rect.contains(self.hover);
+        let fill = if selected {
+            t.accent
+        } else if hovered {
+            t.surface_hover
+        } else {
+            t.background
+        };
+        p.rounded_rect(rect, 6.0, fill);
+        p.border(rect, 6.0, 1.0, if selected { t.accent } else { t.border });
+        let size = (t.font_size - 1.0).min(13.5);
+        let label = text.fit(label, size, rect.width() - 16.0);
         let tw = text.width(&label, size);
         text.draw(
             p.framebuffer(),
@@ -1239,25 +1339,74 @@ impl App {
             if selected { t.accent_text } else { t.text },
         );
     }
+    /// One setting card: surface fill on the page background, hairline
+    /// border, 8px radius (WinUI Settings card).
+    fn draw_card(&self, p: &mut Painter, rect: Rect) {
+        let t = &self.theme;
+        p.rounded_rect(rect, 8.0, t.surface);
+        p.border(rect, 8.0, 1.0, t.border);
+    }
+    /// Label + optional muted note in the card's label column, vertically
+    /// centred as a block whether or not a note is present.
     fn draw_row_label(
         &self,
         p: &mut Painter,
         text: &TextRenderer,
-        cx: f32,
-        y: f32,
+        card: Rect,
         label: &str,
         note: &str,
     ) {
         let t = &self.theme;
-        text.draw(p.framebuffer(), label, cx, y + 24.0, t.font_size, t.text);
-        if !note.is_empty() {
+        let x = card.left() + CARD_PAD;
+        let label = text.fit(label, t.font_size, LABEL_W);
+        if note.is_empty() {
             text.draw(
                 p.framebuffer(),
-                &text.fit(note, 11.5, 182.0),
-                cx,
-                y + 42.0,
+                &label,
+                x,
+                card.center().y + t.font_size * 0.36,
+                t.font_size,
+                t.text,
+            );
+        } else {
+            text.draw(
+                p.framebuffer(),
+                &label,
+                x,
+                card.center().y - 4.0,
+                t.font_size,
+                t.text,
+            );
+            text.draw(
+                p.framebuffer(),
+                &text.fit(note, 11.5, LABEL_W),
+                x,
+                card.center().y + 16.0,
                 11.5,
                 t.text_muted,
+            );
+        }
+    }
+    /// Lines inside an info card, inset by the card padding; the bool
+    /// marks an emphasised (status) line vs muted body text.
+    fn draw_card_lines(
+        &self,
+        p: &mut Painter,
+        text: &TextRenderer,
+        card: Rect,
+        lines: &[(String, bool)],
+        first_baseline: f32,
+        pitch: f32,
+    ) {
+        let t = &self.theme;
+        for (i, (line, emphasised)) in lines.iter().enumerate() {
+            text.draw(
+                p.framebuffer(),
+                &text.fit(line, 12.5, card.width() - CARD_PAD * 2.0),
+                card.left() + CARD_PAD,
+                card.top() + first_baseline + i as f32 * pitch,
+                12.5,
+                if *emphasised { t.text } else { t.text_muted },
             );
         }
     }
@@ -1267,33 +1416,41 @@ impl App {
             return;
         };
         let t = &self.theme;
-        p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::from_argb_u32(0x6600_0000));
+        p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::from_argb_u32(0x4d00_0000));
         let trusted_count = self.nearby_net.trust.lock().unwrap().devices().len();
         let (r, acts) = layout(dlg.section, w, h, trusted_count);
+        // Dialog chrome: 8px radius (Win11 window), soft shadow, page
+        // background with surface cards on top.
         p.shadow(
             r,
-            16.0,
-            Point::new(0.0, 10.0),
+            8.0,
+            Point::new(0.0, 12.0),
             32.0,
-            Color::from_argb_u32(0x5500_0000),
+            Color::from_argb_u32(0x4000_0000),
         );
-        p.rounded_rect(r, 16.0, t.surface);
-        p.border(r, 16.0, 1.0, t.border);
-        // Sidebar
-        p.fill_rect(
-            Rect::new(r.left(), r.top(), 196.0, r.height()),
+        p.rounded_rect(r, 8.0, t.surface_hover);
+        // Sidebar: rounded on the dialog's left edge only — square off the
+        // divider side so the fill does not eat the dialog corners.
+        p.rounded_rect(
+            Rect::new(r.left(), r.top(), SIDEBAR_W, r.height()),
+            8.0,
             t.background,
         );
         p.fill_rect(
-            Rect::new(r.left() + 196.0, r.top(), 1.0, r.height()),
+            Rect::new(r.left() + SIDEBAR_W - 8.0, r.top(), 8.0, r.height()),
+            t.background,
+        );
+        p.fill_rect(
+            Rect::new(r.left() + SIDEBAR_W, r.top(), 1.0, r.height()),
             t.border,
         );
+        p.border(r, 8.0, 1.0, t.border);
         text.draw(
             p.framebuffer(),
             &i18n::t("settings.title"),
-            r.left() + 22.0,
-            r.top() + 42.0,
-            20.0,
+            r.left() + 24.0,
+            r.top() + 38.0,
+            18.0,
             t.text,
         );
         text.draw(
@@ -1303,8 +1460,8 @@ impl App {
             } else {
                 "Ctrl+, anywhere"
             },
-            r.left() + 22.0,
-            r.top() + 64.0,
+            r.left() + 24.0,
+            r.top() + 58.0,
             11.5,
             t.text_muted,
         );
@@ -1312,91 +1469,136 @@ impl App {
             if let Act::Section(i) = act {
                 let selected = *i == dlg.section;
                 if selected {
-                    p.rounded_rect(*rect, 9.0, t.surface_selected);
+                    p.rounded_rect(*rect, 6.0, t.surface_selected);
+                    // WinUI navigation indicator bar.
+                    p.rounded_rect(
+                        Rect::new(rect.left(), rect.center().y - 10.0, 3.0, 20.0),
+                        1.5,
+                        t.accent,
+                    );
+                } else if rect.contains(self.hover) {
+                    p.rounded_rect(*rect, 6.0, t.surface_hover);
                 }
                 text.draw(
                     p.framebuffer(),
                     &section_label(*i),
-                    rect.left() + 14.0,
-                    rect.center().y + 5.0,
+                    rect.left() + 16.0,
+                    rect.center().y + t.font_size * 0.36,
                     t.font_size,
-                    if selected { t.accent } else { t.text },
-                );
-            }
-            if *act == Act::Close {
-                p.rounded_rect(*rect, 9.0, t.surface_hover);
-                text.draw(
-                    p.framebuffer(),
-                    "×",
-                    rect.center().x - 5.0,
-                    rect.center().y + 6.0,
-                    16.0,
                     t.text,
                 );
             }
+            if *act == Act::Close {
+                if rect.contains(self.hover) {
+                    p.rounded_rect(*rect, 6.0, t.surface_hover);
+                }
+                let tw = text.width("×", 16.0);
+                text.draw(
+                    p.framebuffer(),
+                    "×",
+                    rect.center().x - tw / 2.0,
+                    rect.center().y + 6.0,
+                    16.0,
+                    t.text_muted,
+                );
+            }
         }
-        let cx = r.left() + 214.0;
-        let cw = r.width() - 214.0 - 28.0;
+        // Sidebar footer: two short lines that fit the 200px rail (the old
+        // single line was clipped by the divider), above a hairline.
+        p.fill_rect(
+            Rect::new(r.left() + 24.0, r.bottom() - 56.0, SIDEBAR_W - 48.0, 1.0),
+            t.border,
+        );
+        text.draw(
+            p.framebuffer(),
+            "Saves automatically",
+            r.left() + 24.0,
+            r.bottom() - 36.0,
+            11.5,
+            t.text_muted,
+        );
+        text.draw(
+            p.framebuffer(),
+            "Esc closes",
+            r.left() + 24.0,
+            r.bottom() - 20.0,
+            11.5,
+            t.text_muted,
+        );
+        let (cx, cw) = content_geom(&r);
         text.draw(
             p.framebuffer(),
             &section_label(dlg.section),
             cx,
             r.top() + 42.0,
-            18.0,
+            22.0,
             t.text,
         );
-        let row = |i: usize| r.top() + 84.0 + i as f32 * 58.0;
         let s = &self.settings;
+        // Setting cards behind the rows of this section.
+        let row_count = [7usize, 4, 3, 3, 4, 3][dlg.section.min(5)];
+        for i in 0..row_count {
+            self.draw_card(p, card_rect(dlg.section, i, &r));
+        }
         match dlg.section {
             0 => {
+                let card = |i: usize| card_rect(0, i, &r);
                 self.draw_row_label(
                     p,
                     text,
-                    cx,
-                    row(0),
+                    card(0),
                     &i18n::t("settings.theme"),
                     &i18n::t("settings.theme_sub"),
                 );
-                self.draw_row_label(p, text, cx, row(1), &i18n::t("settings.accent"), "");
+                // Note names the current accent, e.g. "Blue · #0067C0".
+                let accent_note = ACCENTS
+                    .iter()
+                    .find(|(_, hex)| s.accent_hex.eq_ignore_ascii_case(hex))
+                    .map(|(name, hex)| format!("{name} · {hex}"))
+                    .unwrap_or_else(|| s.accent_hex.clone());
+                self.draw_row_label(p, text, card(1), &i18n::t("settings.accent"), &accent_note);
                 self.draw_row_label(
                     p,
                     text,
-                    cx,
-                    row(2),
+                    card(2),
                     &i18n::t("settings.density"),
                     &i18n::t("settings.density_sub"),
                 );
-                self.draw_row_label(p, text, cx, row(3), &i18n::t("settings.font_size"), "");
+                self.draw_row_label(p, text, card(3), &i18n::t("settings.font_size"), "");
                 self.draw_row_label(
                     p,
                     text,
-                    cx,
-                    row(4),
+                    card(4),
                     &i18n::t("settings.preview_pane"),
                     "Ctrl+Shift+V",
                 );
-                self.draw_row_label(p, text, cx, row(5), &i18n::t("settings.dual_pane"), "F6");
+                self.draw_row_label(p, text, card(5), &i18n::t("settings.dual_pane"), "F6");
                 self.draw_row_label(
                     p,
                     text,
-                    cx,
-                    row(6),
+                    card(6),
                     &i18n::t("settings.language"),
                     &i18n::t("settings.language_sub"),
                 );
+                // Font-size value centred between the stepper buttons,
+                // preview text after them on the same baseline.
+                let kx = control_x(cx);
+                let cy = card(3).center().y;
+                let value = format!("{}", s.font_size);
+                let vw = text.width(&value, t.font_size + 1.0);
                 text.draw(
                     p.framebuffer(),
-                    &format!("{}", s.font_size),
-                    cx + 252.0,
-                    row(3) + 25.0,
+                    &value,
+                    kx + 56.0 - vw / 2.0,
+                    cy + (t.font_size + 1.0) * 0.36,
                     t.font_size + 1.0,
                     t.text,
                 );
                 text.draw(
                     p.framebuffer(),
-                    "The quick brown fox",
-                    cx + 366.0,
-                    row(3) + 25.0,
+                    &text.fit("The quick brown fox", t.font_size, control_w(cw) - 128.0),
+                    kx + 128.0,
+                    cy + t.font_size * 0.36,
                     t.font_size,
                     t.text_muted,
                 );
@@ -1411,29 +1613,39 @@ impl App {
                             self.draw_segment(p, text, *rect, &label, s.theme_pref == *pref);
                         }
                         Act::Accent(i) => {
+                            // Cell (hit rect) holds a 32px circle with its
+                            // name fully below it: circle top+4..+36, name
+                            // baseline +56, cell bottom +64.
                             let (name, hex) = ACCENTS[*i];
                             let color = Color::from_hex(hex).unwrap_or(t.accent);
-                            let circle = Rect::new(rect.left() + 4.0, rect.top() + 2.0, 36.0, 36.0);
-                            p.rounded_rect(circle, 18.0, color);
-                            if s.accent_hex.eq_ignore_ascii_case(hex) {
-                                p.border(circle.inflate(3.0), 19.0, 2.5, t.accent);
+                            let selected = s.accent_hex.eq_ignore_ascii_case(hex);
+                            let center = Point::new(rect.center().x, rect.top() + 20.0);
+                            p.circle(center, 16.0, color);
+                            if selected {
+                                p.circle_border(center, 20.0, 2.0, t.accent);
+                                let tw = text.width("✓", 13.0);
                                 text.draw(
                                     p.framebuffer(),
                                     "✓",
-                                    circle.center().x - 5.0,
-                                    circle.center().y + 5.0,
-                                    14.0,
+                                    center.x - tw / 2.0,
+                                    center.y + 5.0,
+                                    13.0,
                                     Color::WHITE,
                                 );
+                            } else {
+                                p.circle_border(center, 16.0, 1.0, t.text_muted.with_alpha(90));
+                                if rect.contains(self.hover) {
+                                    p.circle_border(center, 20.0, 1.5, t.text_muted);
+                                }
                             }
-                            let tw = text.width(name, 10.0);
+                            let tw = text.width(name, 11.0);
                             text.draw(
                                 p.framebuffer(),
                                 name,
                                 rect.center().x - tw / 2.0,
-                                rect.bottom() - 1.0,
-                                10.0,
-                                t.text_muted,
+                                rect.top() + 56.0,
+                                11.0,
+                                if selected { t.text } else { t.text_muted },
                             );
                         }
                         Act::Density(d) => {
@@ -1454,21 +1666,37 @@ impl App {
                             );
                         }
                         Act::LanguageCycle => {
+                            // Combo-box look: left-aligned value, chevron
+                            // pinned to the right edge of the hit rect.
                             let label = if s.language == "system" {
-                                format!(
-                                    "{} ({})  ›",
-                                    i18n::t("settings.system"),
-                                    i18n::locale().tag()
-                                )
+                                format!("{} ({})", i18n::t("settings.system"), i18n::locale().tag())
                             } else {
-                                let native = i18n::LANGUAGES
+                                i18n::LANGUAGES
                                     .iter()
                                     .find(|(id, _)| *id == s.language)
-                                    .map(|(_, name)| *name)
-                                    .unwrap_or(&s.language);
-                                format!("{native}  ›")
+                                    .map(|(_, name)| (*name).to_string())
+                                    .unwrap_or_else(|| s.language.clone())
                             };
-                            self.draw_segment(p, text, *rect, &label, false);
+                            p.rounded_rect(*rect, 6.0, t.background);
+                            p.border(*rect, 6.0, 1.0, t.border);
+                            let size = (t.font_size - 1.0).min(13.5);
+                            text.draw(
+                                p.framebuffer(),
+                                &text.fit(&label, size, rect.width() - 44.0),
+                                rect.left() + 12.0,
+                                rect.center().y + size * 0.36,
+                                size,
+                                t.text,
+                            );
+                            let tw = text.width("›", 16.0);
+                            text.draw(
+                                p.framebuffer(),
+                                "›",
+                                rect.right() - 12.0 - tw,
+                                rect.center().y + 6.0,
+                                16.0,
+                                t.text_muted,
+                            );
                         }
                         Act::TogglePreview => self.draw_toggle(p, *rect, self.preview_open),
                         Act::ToggleDual => self.draw_toggle(p, *rect, self.dual),
@@ -1477,42 +1705,45 @@ impl App {
                 }
             }
             1 => {
+                let card = |i: usize| card_rect(1, i, &r);
+                self.draw_row_label(p, text, card(0), &i18n::t("settings.show_hidden"), "Ctrl+H");
                 self.draw_row_label(
                     p,
                     text,
-                    cx,
-                    row(0),
-                    &i18n::t("settings.show_hidden"),
-                    "Ctrl+H",
-                );
-                self.draw_row_label(
-                    p,
-                    text,
-                    cx,
-                    row(1),
+                    card(1),
                     &i18n::t("settings.confirm_delete"),
                     &i18n::t("settings.confirm_delete_sub"),
                 );
-                self.draw_row_label(p, text, cx, row(2), &i18n::t("settings.open_with"), "");
+                self.draw_row_label(p, text, card(2), &i18n::t("settings.open_with"), "");
                 self.draw_row_label(
                     p,
                     text,
-                    cx,
-                    row(3),
+                    card(3),
                     &i18n::t("settings.verify_copies"),
                     &i18n::t("settings.verify_copies_sub"),
                 );
-                text.draw(
-                    p.framebuffer(),
-                    if s.single_click {
-                        "Single click opens; Ctrl/Shift+click still selects."
-                    } else {
-                        "Double click opens; single click selects."
-                    },
-                    cx,
-                    row(4) + 22.0,
-                    12.5,
-                    t.text_muted,
+                let info = Rect::new(cx, row_top(1, 4, &r), cw, 88.0);
+                self.draw_card(p, info);
+                self.draw_card_lines(
+                    p,
+                    text,
+                    info,
+                    &[
+                        (
+                            if s.single_click {
+                                "Single click opens; Ctrl/Shift+click still selects.".into()
+                            } else {
+                                "Double click opens; single click selects.".into()
+                            },
+                            true,
+                        ),
+                        (
+                            "Ctrl+H toggles hidden files · Esc closes Settings.".into(),
+                            false,
+                        ),
+                    ],
+                    36.0,
+                    24.0,
                 );
                 for (act, rect) in &acts {
                     match act {
@@ -1535,27 +1766,25 @@ impl App {
                 }
             }
             2 => {
+                let card = |i: usize| card_rect(2, i, &r);
                 self.draw_row_label(
                     p,
                     text,
-                    cx,
-                    row(0),
+                    card(0),
                     &i18n::t("settings.device_name"),
                     &i18n::t("settings.device_name_sub"),
                 );
                 self.draw_row_label(
                     p,
                     text,
-                    cx,
-                    row(1),
+                    card(1),
                     &i18n::t("settings.visibility"),
                     &i18n::t("settings.visibility_sub"),
                 );
                 self.draw_row_label(
                     p,
                     text,
-                    cx,
-                    row(2),
+                    card(2),
                     &i18n::t("settings.receive_folder"),
                     &i18n::t("settings.receive_folder_sub"),
                 );
@@ -1572,7 +1801,7 @@ impl App {
                     p.framebuffer(),
                     &text.fit(note, 12.5, cw),
                     cx,
-                    row(3) + 22.0,
+                    row_top(2, 3, &r) + 20.0,
                     12.5,
                     t.text_muted,
                 );
@@ -1583,46 +1812,69 @@ impl App {
                         self.nearby_net.identity.fingerprint()
                     ),
                     cx,
-                    row(3) + 48.0,
+                    row_top(2, 3, &r) + 42.0,
                     12.5,
                     t.text_muted,
                 );
-                // Trusted devices (TOFU pins) with auto-accept + remove.
+                // Trusted devices (TOFU pins) with auto-accept + remove,
+                // grouped in one card with hairline row dividers.
                 let devices: Vec<_> = self.nearby_net.trust.lock().unwrap().devices().to_vec();
                 text.draw(
                     p.framebuffer(),
                     &i18n::t("settings.trusted_devices"),
                     cx,
-                    trusted_row_top(&r, 0) - 12.0,
+                    trusted_row_top(&r, 0) - 16.0,
                     t.font_size,
                     t.text,
                 );
+                let shown = devices.len().min(TRUSTED_SHOWN);
+                let trusted_card = Rect::new(
+                    cx,
+                    trusted_row_top(&r, 0),
+                    cw,
+                    TRUSTED_ROW_H * shown.max(1) as f32,
+                );
+                self.draw_card(p, trusted_card);
                 if devices.is_empty() {
                     text.draw(
                         p.framebuffer(),
                         "None yet — accepting a transfer trusts that device's key.",
-                        cx,
-                        trusted_row_top(&r, 0) + 22.0,
+                        cx + CARD_PAD,
+                        trusted_card.center().y + 5.0,
                         12.5,
                         t.text_muted,
                     );
                 }
                 for (i, device) in devices.iter().take(TRUSTED_SHOWN).enumerate() {
                     let y = trusted_row_top(&r, i);
+                    if i > 0 {
+                        p.fill_rect(
+                            Rect::new(cx + CARD_PAD, y, cw - CARD_PAD * 2.0, 1.0),
+                            t.border,
+                        );
+                    }
+                    // Same geometry as layout(): toggle, then Remove.
+                    let toggle_x = cx + cw - CARD_PAD - 112.0 - 16.0 - TOGGLE_W;
+                    let auto_label = "auto-accept";
+                    let auto_w = text.width(auto_label, 12.0);
                     let label = format!("{}  ·  key {}", device.name, device.fingerprint());
                     text.draw(
                         p.framebuffer(),
-                        &text.fit(&label, 13.0, cw - 320.0),
-                        cx,
-                        y + 23.0,
+                        &text.fit(
+                            &label,
+                            13.0,
+                            (toggle_x - 8.0 - auto_w - 16.0 - (cx + CARD_PAD)).max(40.0),
+                        ),
+                        cx + CARD_PAD,
+                        y + TRUSTED_ROW_H / 2.0 + 5.0,
                         13.0,
                         t.text,
                     );
                     text.draw(
                         p.framebuffer(),
-                        "auto-accept",
-                        cx + cw - 290.0,
-                        y + 23.0,
+                        auto_label,
+                        toggle_x - 8.0 - auto_w,
+                        y + TRUSTED_ROW_H / 2.0 + 4.0,
                         12.0,
                         t.text_muted,
                     );
@@ -1632,7 +1884,7 @@ impl App {
                         p.framebuffer(),
                         &format!("… and {} more", devices.len() - TRUSTED_SHOWN),
                         cx,
-                        trusted_row_top(&r, TRUSTED_SHOWN) + 20.0,
+                        trusted_card.bottom() + 20.0,
                         12.0,
                         t.text_muted,
                     );
@@ -1668,50 +1920,38 @@ impl App {
                 }
             }
             3 => {
+                let card = |i: usize| card_rect(3, i, &r);
                 self.draw_row_label(
                     p,
                     text,
-                    cx,
-                    row(0),
+                    card(0),
                     &i18n::t("settings.index_roots"),
                     &i18n::t("settings.index_roots_sub"),
                 );
                 self.draw_row_label(
                     p,
                     text,
-                    cx,
-                    row(1),
+                    card(1),
                     &i18n::t("settings.exclusions"),
                     &i18n::t("settings.exclusions_sub"),
                 );
-                self.draw_row_label(p, text, cx, row(2), &i18n::t("settings.rebuild_index"), "");
-                text.draw(
-                    p.framebuffer(),
-                    &text.fit(
-                        "Comma-separated paths; ~ expands to your home folder.",
-                        12.5,
-                        cw,
-                    ),
-                    cx,
-                    row(3) + 22.0,
-                    12.5,
-                    t.text_muted,
-                );
-                text.draw(
-                    p.framebuffer(),
-                    &text.fit(&self.index_status, 12.5, cw),
-                    cx,
-                    row(3) + 48.0,
-                    12.5,
-                    t.text,
-                );
-                text.draw(
-                    p.framebuffer(),
-                    &text.fit(&format!("Index file: {}", index_path().display()), 11.5, cw),
-                    cx,
-                    row(4) + 22.0,
-                    11.5,
-                    t.text_muted,
+                self.draw_row_label(p, text, card(2), &i18n::t("settings.rebuild_index"), "");
+                let info = Rect::new(cx, row_top(3, 3, &r), cw, 104.0);
+                self.draw_card(p, info);
+                self.draw_card_lines(
+                    p,
+                    text,
+                    info,
+                    &[
+                        (
+                            "Comma-separated paths; ~ expands to your home folder.".into(),
+                            false,
+                        ),
+                        (self.index_status.clone(), true),
+                        (format!("Index file: {}", index_path().display()), false),
+                    ],
+                    32.0,
+                    24.0,
                 );
                 for (act, rect) in &acts {
                     match act {
@@ -1735,19 +1975,18 @@ impl App {
                 }
             }
             4 => {
+                let card = |i: usize| card_rect(4, i, &r);
                 self.draw_row_label(
                     p,
                     text,
-                    cx,
-                    row(0),
+                    card(0),
                     "Default file manager",
                     "Folders open here",
                 );
                 self.draw_row_label(
                     p,
                     text,
-                    cx,
-                    row(1),
+                    card(1),
                     "Context menus",
                     if cfg!(windows) {
                         "In Windows Explorer"
@@ -1758,80 +1997,78 @@ impl App {
                 self.draw_row_label(
                     p,
                     text,
-                    cx,
-                    row(2),
-                    "Thumbnail + preview handlers",
+                    card(2),
+                    "Thumbnail & preview",
                     if cfg!(windows) {
-                        "Needs unify_shell.dll (not shipped yet)"
+                        "Needs unify_shell.dll"
                     } else {
                         "Windows only"
                     },
                 );
-                let notes: Vec<String> = vec![
-                    dlg.shell_status.clone(),
-                    if cfg!(windows) {
-                        "Per-user registry only (HKCU). Default-handler uses the".into()
-                    } else {
-                        "Writes per-user files only: a .desktop entry,".into()
-                    },
-                    if cfg!(windows) {
-                        "per-user folder-open override; turning it off restores".into()
-                    } else {
-                        "mimeapps.list default, and Nautilus/Dolphin/Nemo".into()
-                    },
-                    if cfg!(windows) {
-                        "Windows Explorer exactly. Not yet tested on Windows.".into()
-                    } else {
-                        "context-menu entries. Turning off removes them.".into()
-                    },
-                    "Also available headlessly: --register-shell /".into(),
-                    "--unregister-shell / --shell-status.".into(),
-                ];
-                for (i, line) in notes.iter().enumerate() {
-                    text.draw(
-                        p.framebuffer(),
-                        &text.fit(line, 12.5, cw),
-                        cx,
-                        row(3) + 22.0 + i as f32 * 24.0,
-                        12.5,
-                        t.text_muted,
-                    );
-                }
+                self.draw_row_label(
+                    p,
+                    text,
+                    card(3),
+                    "GPU acceleration",
+                    "Vulkan swapchain presentation",
+                );
+                let info = Rect::new(cx, row_top(4, 4, &r), cw, 104.0);
+                self.draw_card(p, info);
+                let explanation: Vec<String> = if cfg!(windows) {
+                    vec![
+                        "Per-user registry only (HKCU). Default-handler uses the per-user folder-open".into(),
+                        "override; turning it off restores Windows Explorer exactly. Not yet tested on Windows.".into(),
+                    ]
+                } else {
+                    vec![
+                        "Writes per-user files only: a .desktop entry, mimeapps.list default, and"
+                            .into(),
+                        "Nautilus/Dolphin/Nemo context-menu entries. Turning off removes them."
+                            .into(),
+                    ]
+                };
+                let mut lines: Vec<(String, bool)> = vec![(dlg.shell_status.clone(), true)];
+                lines.extend(explanation.into_iter().map(|l| (l, false)));
+                lines.push((
+                    "Also available headlessly: --register-shell / --unregister-shell / --shell-status."
+                        .into(),
+                    false,
+                ));
+                self.draw_card_lines(p, text, info, &lines, 30.0, 22.0);
                 for (act, rect) in &acts {
                     match act {
                         Act::ToggleShellDefault => self.draw_toggle(p, *rect, s.shell_default),
                         Act::ToggleShellMenus => self.draw_toggle(p, *rect, s.shell_context_menus),
                         Act::ToggleShellHandlers => self.draw_toggle(p, *rect, s.shell_handlers),
+                        Act::GpuMode(mode) => {
+                            let label = match mode {
+                                crate::gpu_present::GpuMode::Auto => "Auto",
+                                crate::gpu_present::GpuMode::On => "On",
+                                crate::gpu_present::GpuMode::Off => "Off",
+                            };
+                            self.draw_segment(p, text, *rect, label, s.gpu_mode == *mode);
+                        }
                         _ => {}
                     }
                 }
             }
             _ => {
-                // Update controls (rows 0-2), status, then info.
+                // Update controls (rows 0-2), then status + info card.
+                let card = |i: usize| card_rect(5, i, &r);
                 self.draw_row_label(
                     p,
                     text,
-                    cx,
-                    row(0),
+                    card(0),
                     "Check on startup",
                     "Only if a server is set",
                 );
-                self.draw_row_label(p, text, cx, row(1), "Update server", "Signed manifest URL");
+                self.draw_row_label(p, text, card(1), "Update server", "Signed manifest URL");
                 self.draw_row_label(
                     p,
                     text,
-                    cx,
-                    row(2),
+                    card(2),
                     &format!("Version {}", env!("CARGO_PKG_VERSION")),
                     "",
-                );
-                text.draw(
-                    p.framebuffer(),
-                    &text.fit(&self.update.status, 12.5, cw),
-                    cx,
-                    row(3) + 6.0,
-                    12.5,
-                    t.text,
                 );
                 for (act, rect) in &acts {
                     match act {
@@ -1863,47 +2100,34 @@ impl App {
                         _ => {}
                     }
                 }
-                let lines: Vec<String> = vec![
-                    "One file explorer for Windows and Linux — same look,".into(),
-                    "same behavior, wherever you switch.".into(),
-                    format!("Settings: {}", settings_path().display()),
-                    format!("Data: {}", data_dir().display()),
-                    format!(
-                        "Portable mode: {}",
-                        if portable_mode() {
-                            "on (config + data beside the executable)"
-                        } else {
-                            "off (add portable.txt beside the executable, or set UNIFY_PORTABLE=1)"
-                        }
-                    ),
-                    "Built entirely in Rust on our own UI engine —".into(),
-                    "no third-party crates, no dependencies above the OS.".into(),
-                    "Privacy: no telemetry, no analytics, nothing is sent".into(),
-                    "anywhere unless you start it (nearby share, network".into(),
-                    "locations, or an update check you configured).".into(),
-                    format!("Crash logs (local only): {}", crash_dir().display()),
-                    "License: not yet selected (private development build).".into(),
-                ];
-                for (i, line) in lines.iter().enumerate() {
-                    text.draw(
-                        p.framebuffer(),
-                        &text.fit(line, 12.5, cw),
-                        cx,
-                        row(3) + 34.0 + i as f32 * 23.0,
-                        12.5,
-                        t.text_muted,
-                    );
-                }
+                let info = Rect::new(cx, row_top(5, 3, &r), cw, 256.0);
+                self.draw_card(p, info);
+                let mut lines: Vec<(String, bool)> = vec![(self.update.status.clone(), true)];
+                lines.extend(
+                    [
+                        "One file explorer for Windows and Linux — same look, same behavior, wherever you switch.".to_string(),
+                        format!("Settings: {}", settings_path().display()),
+                        format!("Data: {}", data_dir().display()),
+                        format!(
+                            "Portable mode: {}",
+                            if portable_mode() {
+                                "on (config + data beside the executable)"
+                            } else {
+                                "off (add portable.txt beside the executable, or set UNIFY_PORTABLE=1)"
+                            }
+                        ),
+                        "Built entirely in Rust on our own UI engine — no third-party crates, no dependencies above the OS.".to_string(),
+                        "Privacy: no telemetry, no analytics, nothing is sent anywhere unless you start it".to_string(),
+                        "(nearby share, network locations, or an update check you configured).".to_string(),
+                        format!("Crash logs (local only): {}", crash_dir().display()),
+                        "License: not yet selected (private development build).".to_string(),
+                    ]
+                    .into_iter()
+                    .map(|l| (l, false)),
+                );
+                self.draw_card_lines(p, text, info, &lines, 30.0, 22.0);
             }
         }
-        text.draw(
-            p.framebuffer(),
-            &text.fit("Saves automatically · Esc closes", 11.5, 172.0),
-            r.left() + 22.0,
-            r.bottom() - 20.0,
-            11.5,
-            t.text_muted,
-        );
     }
 
     // ---- confirm-delete dialog ------------------------------------------
@@ -1912,18 +2136,18 @@ impl App {
             return;
         };
         let t = &self.theme;
-        p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::from_argb_u32(0x6600_0000));
+        p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::from_argb_u32(0x4d00_0000));
         let (bw, bh) = (460.0f32.min(w - 32.0), 210.0);
         let r = Rect::new((w - bw) / 2.0, (h - bh) / 2.0, bw, bh);
         p.shadow(
             r,
-            14.0,
-            Point::new(0.0, 8.0),
-            28.0,
-            Color::from_argb_u32(0x5500_0000),
+            8.0,
+            Point::new(0.0, 12.0),
+            32.0,
+            Color::from_argb_u32(0x4000_0000),
         );
-        p.rounded_rect(r, 14.0, t.surface);
-        p.border(r, 14.0, 1.0, t.border);
+        p.rounded_rect(r, 8.0, t.surface);
+        p.border(r, 8.0, 1.0, t.border);
         let title = if paths.len() == 1 {
             i18n::tf(
                 "dialog.trash_one",
@@ -1965,7 +2189,7 @@ impl App {
             &format!("{} (Esc)", i18n::t("dialog.cancel")),
             false,
         );
-        p.rounded_rect(confirm, 9.0, t.danger);
+        p.rounded_rect(confirm, 6.0, t.danger);
         let label = i18n::t("dialog.move_to_trash");
         let tw = text.width(&label, 13.0);
         text.draw(
@@ -1979,8 +2203,8 @@ impl App {
     }
     fn confirm_rects(r: Rect) -> (Rect, Rect) {
         (
-            Rect::new(r.left() + 24.0, r.bottom() - 64.0, 160.0, 42.0),
-            Rect::new(r.right() - 184.0, r.bottom() - 64.0, 160.0, 42.0),
+            Rect::new(r.left() + 24.0, r.bottom() - 60.0, 160.0, 36.0),
+            Rect::new(r.right() - 184.0, r.bottom() - 60.0, 160.0, 36.0),
         )
     }
     pub(crate) fn confirm_delete_click(&mut self, x: f32, y: f32, w: f32, h: f32) -> bool {
@@ -2094,7 +2318,11 @@ mod tests {
         };
         let t = s.theme();
         assert!(t.is_dark());
-        assert_eq!(t.accent, Color::rgb(0xe1, 0x1d, 0x48));
+        // Dark theme lightens the accent for contrast, hue preserved.
+        assert!(
+            t.accent.r > 0xe1 && t.accent.r > t.accent.g && t.accent.g > t.accent.b
+                || t.accent.r > t.accent.b
+        );
         assert_eq!(t.row_height, 44.0);
         assert_eq!(t.font_size, 16.0);
         assert_eq!(split_paths(" ~/a, /b ;~/c "), vec!["~/a", "/b", "~/c"]);

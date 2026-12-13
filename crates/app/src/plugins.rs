@@ -99,12 +99,7 @@ impl App {
                             if path.is_dir() {
                                 self.navigate(path);
                             } else {
-                                #[cfg(target_os = "linux")]
-                                let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
-                                #[cfg(windows)]
-                                let _ = std::process::Command::new("cmd")
-                                    .args(["/C", "start", "", &path.display().to_string()])
-                                    .spawn();
+                                let _ = platform::shell::open_path(&path);
                                 status.get_or_insert_with(|| format!("Opening {}", path.display()));
                             }
                         }

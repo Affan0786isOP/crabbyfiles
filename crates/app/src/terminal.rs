@@ -609,7 +609,7 @@ fn extended_color(params: &[i64]) -> Option<(Color, usize)> {
 
 // ---- PTY session ---------------------------------------------------------
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod pty {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
@@ -624,6 +624,8 @@ mod pty {
         ws_ypixel: u16,
     }
 
+    // forkpty is in libutil on both Linux and macOS.
+    #[link(name = "util")]
     extern "C" {
         fn forkpty(amaster: *mut i32, name: *mut u8, termp: *const u8, winp: *const Winsize)
             -> i32;
@@ -638,7 +640,10 @@ mod pty {
         fn close(fd: i32) -> i32;
     }
 
+    #[cfg(target_os = "linux")]
     const TIOCSWINSZ: u64 = 0x5414;
+    #[cfg(target_os = "macos")]
+    const TIOCSWINSZ: u64 = 0x8008_7467; // _IOW('t', 103, struct winsize)
     const SIGHUP: i32 = 1;
     const WNOHANG: i32 = 1;
 
@@ -784,7 +789,7 @@ mod pty {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod pty {
     use std::path::Path;
     use std::sync::mpsc::Receiver;
@@ -798,7 +803,7 @@ mod pty {
         pub fn spawn(_cwd: &Path, _cols: usize, _rows: usize) -> std::io::Result<Self> {
             Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
-                "embedded terminal needs a Unix PTY (Linux build)",
+                "embedded terminal needs a Unix PTY (Linux/macOS build)",
             ))
         }
         pub fn write(&self, _bytes: &[u8]) {}

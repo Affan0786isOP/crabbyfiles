@@ -127,3 +127,65 @@ Notes and honest caveats:
   frame (damage only limits the present), entry strings dominate
   100k-folder memory, and synchronous listing of huge folders
   still blocks navigation (~350 ms at 100k).
+
+## Parallel copy + async listing (2026-12-13)
+
+Copy/move jobs now copy small files (≤1 MiB) on a thread pool
+(default `clamp(2 × CPUs, 4, 8)` workers, tasks interleaved across
+destination folders to avoid same-directory contention) while large
+files stream sequentially. Benchmark (ignored test
+`bench_parallel_copy_10k_small_files`, release, 10,000 × 4 KiB files
+in 100 folders, this VM; two runs, second warm-cache):
+
+| Engine | Run 1 | Run 2 |
+|---|---:|---:|
+| Sequential (legacy) | 1.470 s | 1.266 s |
+| Parallel, 4 workers | 0.684 s | 0.583 s |
+| Parallel, 8 workers | 0.864 s | 0.351 s |
+| Parallel, 16 workers | 0.901 s | 0.471 s |
+| Parallel, auto (8) | 1.025 s | **0.313 s** |
+
+Roughly 2–4× the sequential engine on this shared-CPU VM; the
+rustyfiles comparison point (1.0 s for the same fixture shape vs
+Explorer's 17 s) was measured on a Ryzen 7 9800X3D / NVMe / Windows,
+so absolute numbers are not comparable — the shape (parallel across
+folders, never block the UI) is what we adopted.
+
+Directory listing is now streamed from a loader thread in batches
+of 1024 entries with metadata attached; navigation supersedes
+in-flight loads. The 100k-folder settle above no longer blocks the
+UI thread: first batch paints after ~1024 entries, sorting happens
+once on completion.
+
+## GPU presentation (2026-12-13)
+
+`render::gpu::GpuPresenter` is a persistent Vulkan presenter:
+instance/device/pipeline created once, surface + swapchain
+(`VK_KHR_xlib_surface` on X11, `VK_KHR_win32_surface` on Windows,
+`VK_KHR_wayland_surface` for callers with libwayland handles),
+MAILBOX present mode when offered else FIFO (vsync), swapchain
+recreated on resize/out-of-date, one frame in flight. Frames are
+one batched draw of quads — SDF rounded rects, glyph-atlas quads,
+RGBA image quads — with texture rebinding only on run switches.
+The app currently CPU-composites and presents via
+`present_framebuffer` (upload as B8G8R8A8 texture + full-screen
+image quad); `present_quads` is the API for draw code that emits
+quads directly. Control: Settings → System → GPU acceleration
+(Auto/On/Off, persisted `system.gpu`), overridden by
+`UNIFY_GPU=0|1|auto`. Any failure falls back to CPU presentation
+for the session with a status line. Native Wayland sessions use
+CPU presentation: the raw wire-protocol client has no libwayland
+`wl_display*`/`wl_surface*` to hand Vulkan (XWayland works).
+
+Verified under Xvfb on Mesa lavapipe (software Vulkan): app logs
+"GPU presentation on llvmpipe", screenshots with GPU on/off are
+pixel-identical (RMSE 0), `docs/screenshot-gpu-present.png`.
+Frame times in that VM (shared CPU, other builds running, so draw
+times are inflated): present averaged 2.16 ms/frame GPU
+(full-frame upload + swapchain) vs 0.06 ms CPU for small
+hover-damage regions — CPU damage presents are cheaper for tiny
+updates on software Vulkan; the GPU path wins on full frames,
+vsync/no tearing, and real hardware where upload + quad draw is
+near-free while CPU compositing still dominates. Windows surface
+code type-checks and links into the mingw `.exe`; not yet run on
+Windows or a real GPU.

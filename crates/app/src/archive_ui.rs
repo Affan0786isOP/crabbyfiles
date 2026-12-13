@@ -592,12 +592,7 @@ impl App {
                         format_size(bytes.len() as u64)
                     );
                 }
-                #[cfg(target_os = "linux")]
-                let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
-                #[cfg(windows)]
-                let _ = std::process::Command::new("cmd")
-                    .args(["/C", "start", "", &path.display().to_string()])
-                    .spawn();
+                let _ = platform::shell::open_path(&path);
             }
             Err(e) => {
                 if let Some(s) = &mut self.archive.session {
@@ -1040,11 +1035,12 @@ impl App {
         let list_x = self.content_left(self.win_w);
         let list_w = right - list_x;
         if s.rows.is_empty() {
+            let msg = "This folder is empty";
             text.draw(
                 p.framebuffer(),
-                "This folder is empty",
-                list_x + 24.0,
-                top + 40.0,
+                msg,
+                list_x + (list_w - text.width(msg, 14.0)) / 2.0,
+                top + 64.0,
                 14.0,
                 t.text_muted,
             );
@@ -1063,15 +1059,26 @@ impl App {
                     t.surface_selected,
                 );
             }
-            p.rounded_rect(
-                Rect::new(list_x + 18.0, y + (row_h - 22.0) / 2.0, 22.0, 22.0),
-                5.0,
-                if row.is_dir {
-                    Color::rgb(245, 197, 66)
-                } else {
-                    t.accent.with_alpha(46)
-                },
-            );
+            let icon_r = Rect::new(list_x + 18.0, y + (row_h - 22.0) / 2.0, 22.0, 22.0);
+            if row.is_dir {
+                p.rounded_rect(
+                    Rect::new(icon_r.left() + 1.0, icon_r.top() + 5.0, 9.0, 5.0),
+                    2.0,
+                    Color::rgb(217, 164, 32),
+                );
+                p.rounded_rect(
+                    Rect::new(icon_r.left() + 1.0, icon_r.top() + 7.0, 20.0, 13.0),
+                    3.0,
+                    Color::rgb(217, 164, 32),
+                );
+                p.rounded_rect(
+                    Rect::new(icon_r.left() + 1.0, icon_r.top() + 10.0, 20.0, 10.0),
+                    3.0,
+                    Color::rgb(245, 197, 66),
+                );
+            } else {
+                p.rounded_rect(icon_r, 5.0, t.accent.with_alpha(46));
+            }
             let label = if row.is_dir && row.count > 1 {
                 format!("{}  ({} items)", row.name, row.count)
             } else {
@@ -1079,7 +1086,7 @@ impl App {
             };
             text.draw(
                 p.framebuffer(),
-                &text.fit(&label, t.font_size, list_w * 0.42),
+                &text.fit(&label, t.font_size, (list_w * 0.44 - 74.0).max(40.0)),
                 list_x + 58.0,
                 y + row_h / 2.0 + 5.0,
                 t.font_size,
@@ -1087,7 +1094,11 @@ impl App {
             );
             text.draw(
                 p.framebuffer(),
-                row.kind_label(),
+                &text.fit(
+                    row.kind_label(),
+                    13.0,
+                    (right - 230.0 - (list_x + list_w * 0.44) - 16.0).max(24.0),
+                ),
                 list_x + list_w * 0.44,
                 y + row_h / 2.0 + 5.0,
                 13.0,
