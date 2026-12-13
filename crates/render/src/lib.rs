@@ -8,6 +8,7 @@
 pub mod framebuffer;
 pub mod gpu;
 pub mod image;
+pub mod jpeg;
 pub mod painter;
 
 pub use framebuffer::Framebuffer;

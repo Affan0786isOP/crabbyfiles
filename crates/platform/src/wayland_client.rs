@@ -967,7 +967,9 @@ impl WaylandWindow {
                     }
                 }
             }
-            (id, op::BUFFER_EVENT_RELEASE) => {
+            (id, _) if Some(id) == self.pointer => self.dispatch_pointer(msg.opcode, &mut r),
+            (id, _) if Some(id) == self.keyboard => self.dispatch_keyboard(msg.opcode, &mut r),
+            (id, op::BUFFER_EVENT_RELEASE) if self.buffers.iter().any(|b| b.id == id) => {
                 if let Some(buf) = self.buffers.iter_mut().find(|b| b.id == id) {
                     buf.busy = false;
                 }
@@ -977,8 +979,6 @@ impl WaylandWindow {
                     }
                 }
             }
-            (id, _) if Some(id) == self.pointer => self.dispatch_pointer(msg.opcode, &mut r),
-            (id, _) if Some(id) == self.keyboard => self.dispatch_keyboard(msg.opcode, &mut r),
             _ => {}
         }
     }
@@ -1248,17 +1248,42 @@ fn read_fd_text(fd: RawFd, size: usize) -> Option<String> {
 
 impl Window for WaylandWindow {
     fn next_event(&mut self, timeout: Duration) -> Option<Event> {
-        if self.queue.is_empty() && !self.closed {
-            // Wake in time for key repeat if one is pending.
-            let wait = match self.repeat_key {
-                Some((_, at)) if self.repeat_rate > 0 => {
-                    timeout.min(at.saturating_duration_since(Instant::now()))
+        if !self.closed {
+            // One pump may yield no unified event at all (buffer release,
+            // pointer enter, keymap, modifiers, a partial chunk), so keep
+            // pumping until an event is queued or the deadline passes
+            // instead of returning a spurious None mid-burst.
+            let deadline = Instant::now() + timeout;
+            let mut first = true;
+            loop {
+                // Already-queued events return promptly: first pump is
+                // non-blocking, later pumps wait out the deadline.
+                let remaining = if first && !self.queue.is_empty() {
+                    Duration::ZERO
+                } else {
+                    deadline.saturating_duration_since(Instant::now())
+                };
+                first = false;
+                // Wake in time for key repeat if one is pending.
+                let wait = match self.repeat_key {
+                    Some((_, at)) if self.repeat_rate > 0 => {
+                        remaining.min(at.saturating_duration_since(Instant::now()))
+                    }
+                    _ => remaining,
+                };
+                let _ = self.pump(wait);
+                if !self.queue.is_empty() || self.closed {
+                    break;
                 }
-                _ => timeout,
-            };
-            let _ = self.pump(wait);
-        } else if !self.closed {
-            let _ = self.pump(Duration::ZERO);
+                if Instant::now() >= deadline {
+                    break;
+                }
+                // Avoid a busy spin if poll returns instantly with no
+                // data (EINTR / spurious wakeup).
+                if wait.is_zero() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
         }
         // Key repeat synthesis.
         if let Some((key, at)) = self.repeat_key {

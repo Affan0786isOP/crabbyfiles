@@ -33,3 +33,5 @@ Updated: 2026-12-13
 - 2026-12-13: Signature verification RSA PKCS1/PSS, ECDSA P-256, Ed25519, SHA-512 (OpenSSL fixtures), cert signature verify. Packaging Linux/Windows, icon, user guide, architecture, release checklist, changelog. 214 tests green. Local only.
 
 - 2026-12-13: Native Wayland client (registry/xdg/shm/input, mock-compositor E2E; real compositor untested in VM) + Vulkan GPU exploration (lavapipe clear+readback verified, CPU fallback). 224 tests green.
+
+- 2026-12-13 (offline): SMB2 client + NTLMv2 (MS-NLMP vector, mock E2E), D-Bus codec (real dbus-daemon verified) + AT-SPI mapping, Wayland event/opcode fixes, JPEG baseline+progressive decoder. Local only.

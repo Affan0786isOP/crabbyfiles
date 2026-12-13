@@ -98,9 +98,11 @@ impl std::error::Error for ImageError {}
 
 type Result<T> = std::result::Result<T, ImageError>;
 
-/// Decode by sniffing the format (PNG, BMP, PPM/PGM).
+/// Decode by sniffing the format (PNG, JPEG, BMP, PPM/PGM).
 pub fn decode_image(data: &[u8]) -> Result<Image> {
-    if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+    if data.starts_with(&[0xFF, 0xD8]) {
+        crate::jpeg::decode_jpeg(data)
+    } else if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
         decode_png(data)
     } else if data.starts_with(b"BM") {
         decode_bmp(data)

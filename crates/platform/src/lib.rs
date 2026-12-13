@@ -9,6 +9,7 @@ use std::fmt;
 use std::time::Duration;
 
 pub mod clipboard;
+pub mod dbus;
 pub mod dnd;
 pub mod wayland;
 

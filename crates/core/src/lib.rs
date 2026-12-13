@@ -19,6 +19,7 @@
 //! - [`net`]: HTTP/1.1 + WebDAV + FTP clients
 //! - [`library`]: tags/ratings/comments, collections, session, recents/
 //!   favorites, folder compare/sync, auto-organize rules
+//! - [`smb`]: SMB2 client basics + NTLMSSP/NTLMv2 (no signing/encryption)
 
 pub mod archive;
 pub mod duplicates;
@@ -32,6 +33,7 @@ pub mod preview;
 pub mod rename;
 pub mod search;
 pub mod sha256;
+pub mod smb;
 pub mod trash;
 pub mod watch;
 
@@ -75,4 +77,8 @@ pub use library::{
     unquote_array, Collection, CompareOptions, DiffEntry, DiffKind, Favorites, ItemMeta,
     LibraryStore, OrganizeMove, OrganizePlan, OrganizeRule, PaneState, Recents, Section, Session,
     SyncAction, SyncActionKind, SyncDirection, SyncPlan, TabState, ViewMode,
+};
+
+pub use smb::{
+    DirEntry as SmbDirEntry, NtlmCredentials, ServerInfo as SmbServerInfo, SmbClient, SmbError,
 };
