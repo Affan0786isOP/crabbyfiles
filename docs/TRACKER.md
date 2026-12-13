@@ -31,3 +31,5 @@ Updated: 2026-12-13
 - 2026-12-13: TLS 1.3 core (RFC 8448 vectors) + X.509 parser/hostname verify (chain/signature verify pending). Library: tags/ratings/comments, collections, session, recents/favorites, folder compare/sync, auto-organize. Parser fuzzing no panics. 207 tests green. Local only.
 
 - 2026-12-13: Signature verification RSA PKCS1/PSS, ECDSA P-256, Ed25519, SHA-512 (OpenSSL fixtures), cert signature verify. Packaging Linux/Windows, icon, user guide, architecture, release checklist, changelog. 214 tests green. Local only.
+
+- 2026-12-13: Native Wayland client (registry/xdg/shm/input, mock-compositor E2E; real compositor untested in VM) + Vulkan GPU exploration (lavapipe clear+readback verified, CPU fallback). 224 tests green.

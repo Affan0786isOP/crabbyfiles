@@ -1,8 +1,9 @@
 //! Platform layer: unified windowing/input events over the OS.
 //!
-//! No external crates. Linux uses direct libX11 FFI; Windows uses direct
-//! Win32 FFI (`cfg(windows)`). [`wayland`] holds the protocol notes and
-//! wire-format codec for a future native Wayland backend.
+//! No external crates. Linux defaults to direct libX11 FFI, with a native
+//! Wayland client ([`wayland_client`], selected by `UNIFY_BACKEND=wayland`)
+//! speaking the wire protocol from [`wayland`]; Windows uses direct
+//! Win32 FFI (`cfg(windows)`).
 
 use std::fmt;
 use std::time::Duration;
@@ -11,6 +12,8 @@ pub mod clipboard;
 pub mod dnd;
 pub mod wayland;
 
+#[cfg(target_os = "linux")]
+pub mod wayland_client;
 #[cfg(windows)]
 pub mod windows;
 #[cfg(target_os = "linux")]
@@ -204,7 +207,15 @@ pub trait Window {
 pub fn create_window(config: &WindowConfig) -> Result<Box<dyn Window>, PlatformError> {
     #[cfg(target_os = "linux")]
     {
-        Ok(Box::new(x11::X11Window::new(config)?))
+        // X11 stays the default (XWayland covers Wayland desktops); the
+        // native Wayland client is opt-in while it matures.
+        match std::env::var("UNIFY_BACKEND").ok().as_deref() {
+            None | Some("") | Some("x11") => Ok(Box::new(x11::X11Window::new(config)?)),
+            Some("wayland") => Ok(Box::new(wayland_client::WaylandWindow::new(config)?)),
+            Some(other) => Err(PlatformError::NoDisplay(format!(
+                "unknown UNIFY_BACKEND {other:?} (expected \"x11\" or \"wayland\")"
+            ))),
+        }
     }
     #[cfg(windows)]
     {

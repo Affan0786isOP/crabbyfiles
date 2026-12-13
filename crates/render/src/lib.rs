@@ -6,6 +6,7 @@
 //! painting model later. No external dependencies.
 
 pub mod framebuffer;
+pub mod gpu;
 pub mod image;
 pub mod painter;
 
