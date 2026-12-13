@@ -21,6 +21,25 @@ version (currently 0.1.0, pre-release).
   and baseline numbers in `docs/PERFORMANCE.md`.
 
 ### Added
+- **RAR5 archive reading (stored entries)** — own std-only RAR5
+  header parser (`core::rar`): vint fields, header CRC verification,
+  file/service/encryption/end headers, extra records (encryption,
+  BLAKE2sp hash, high-precision time, link redirection), SFX-prefix
+  tolerance. Stored (method 0) entries browse, read and extract
+  (data CRC32 verified, zip-slip safe, extract pre-checks so no
+  half-written trees); compressed entries list with full metadata
+  but reading them is an honest `Unsupported` — the RAR algorithm
+  is unpublished. Encrypted headers/files, multi-volume entries
+  and RAR4 are likewise detected and reported, never mis-decoded.
+  Wired into archive dispatch and the app's archive browser
+  (`.rar`). Fixtures are spec-crafted in tests (no rar/unrar tool
+  in the VM).
+- **Android companion skeleton** — `android/` Kotlin source for
+  phone↔desktop nearby sharing (NSD discovery, SAF file pick,
+  Noise XXpsk0 handshake port mirroring `core::nearby`, encrypted
+  transfer with SHA-256 verification). Source only, never compiled
+  (no Android SDK in the dev VM); status and TODOs in
+  `docs/ANDROID.md`.
 - **Migration assistant, folder compare/sync, auto-organize** —
   first-run wizard (once, skippable, reopenable from the palette):
   imports pinned/bookmarked folders from Nautilus GTK bookmarks,

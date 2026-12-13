@@ -56,7 +56,7 @@ operating system.
 - **Preview** — a details/preview pane for images, text, media metadata
   (EXIF/ID3/FLAC), PDFs, and hex; **Space** opens Quick Look.
 - **Archives** — double-click a ZIP, TAR (`.tar`, `.tar.gz`, `.tar.xz`,
-  `.tar.bz2`, `.tar.zst`), 7z, or single-file `.gz`/`.xz`/`.bz2`/`.zst`
+  `.tar.bz2`, `.tar.zst`), 7z, RAR5, or single-file `.gz`/`.xz`/`.bz2`/`.zst`
   to browse it as a virtual folder: folders show aggregated sizes,
   Enter/double-click opens a folder or extracts a file to temp and
   opens it (nested archives open in place), Backspace goes up, Esc
@@ -69,7 +69,9 @@ operating system.
   Extraction overwrites same-named files; symlink/device entries are
   shown but never created. Archives are loaded into memory (512 MiB
   limit) and compress/extract run synchronously, so very large
-  archives will pause the window. Encrypted archives and RAR are not
+  archives will pause the window. RAR5 archives browse and extract
+  stored (uncompressed) entries; compressed RAR entries list but
+  cannot be extracted yet, and encrypted archives / RAR4 are not
   supported.
 - **Find duplicates** — size-then-hash duplicate finder (right-click menu).
 - **Disk usage** — treemap view of what's eating space.

@@ -69,3 +69,5 @@ Updated: 2026-12-13
 - 2026-12-13 (offline): PDF renderer; migration wizard, compare/sync + auto-organize UI. Local only.
 
 - 2026-12-13 (offline): lossy+animated WebP; performance pass (100k startup 554->351ms, RSS 43->36.5MiB). Local only.
+
+- 2026-12-13 (offline): RAR5 stored reader; Android companion skeleton. Local only.

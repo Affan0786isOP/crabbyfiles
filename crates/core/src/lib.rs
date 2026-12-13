@@ -20,6 +20,8 @@
 //! - [`bzip2`]: bzip2 decoder (Huffman, inverse BWT, RLE stages, CRC)
 //! - [`zstd`]: zstd decoder (frames, Huffman literals, FSE sequences)
 //! - [`sevenzip`]: 7z reader (copy/LZMA/LZMA2/deflate/bzip2/delta coders)
+//! - [`rar`]: RAR5 reader (stored entries; compressed entries list
+//!   only, RAR4/encrypted/split are honest `Unsupported`)
 //! - [`nearby`]: nearby sharing (identity, mDNS, Noise-style XXpsk0
 //!   encrypted TCP transfer, PIN as PSK, trusted-device TOFU store,
 //!   pause/resume/cancel transfer control)
@@ -49,6 +51,7 @@ pub mod opqueue;
 pub mod ops;
 pub mod preview;
 pub mod qr;
+pub mod rar;
 pub mod rename;
 pub mod search;
 pub mod sevenzip;
@@ -96,6 +99,7 @@ pub use ops::{
     UndoStack,
 };
 pub use qr::{encode as qr_encode, encode_text as qr_encode_text, QrCode, QrError};
+pub use rar::{extract_rar, is_rar4, is_rar5, list_rar, read_rar_entry, RarEntry};
 pub use rename::{batch_rename, plan_batch_rename, RenamePlan, RenameSpec};
 pub use search::{make_snippet, parse_query, Query, SearchIndex, Snippet, MAX_CONTENT_BYTES};
 pub use sevenzip::{extract_7z, is_7z, list_7z, read_7z_entry, SevenZipEntry};

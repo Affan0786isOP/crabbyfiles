@@ -1,4 +1,4 @@
-//! Archive browsing: double-click a ZIP / TAR(.gz/.xz/.bz2/.zst) / 7z /
+//! Archive browsing: double-click a ZIP / TAR(.gz/.xz/.bz2/.zst) / 7z / RAR5 /
 //! single-file gzip/xz/bzip2/zstd to browse it as a virtual folder,
 //! extract selected items or everything (here, or into a named
 //! folder), open a file inside via a temp copy, and compress the
@@ -11,8 +11,9 @@
 //! synchronously on the UI thread, so very large archives will pause
 //! the window. Extraction overwrites same-named files without
 //! prompting (like `unzip -o`); symlink/device entries are shown but
-//! never created on disk. Encrypted archives and RAR are not
-//! supported by the core codecs and report an error status.
+//! never created on disk. RAR5 archives browse and extract stored
+//! entries; compressed/encrypted RAR entries and RAR4 report an
+//! honest unsupported error (the RAR algorithm is unpublished).
 
 use crate::*;
 use unify_core::archive::{
@@ -27,7 +28,7 @@ const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 /// Compound extensions, longest first, stripped for display stems.
 const ARCHIVE_SUFFIXES: &[&str] = &[
     ".tar.gz", ".tar.xz", ".tar.bz2", ".tar.zst", ".tgz", ".txz", ".tbz2", ".tzst", ".zip", ".tar",
-    ".7z", ".gz", ".xz", ".bz2", ".zst",
+    ".7z", ".rar", ".gz", ".xz", ".bz2", ".zst",
 ];
 
 /// Does this file name look like an archive we can browse? (Magic
@@ -60,6 +61,7 @@ pub(crate) fn format_label(format: ArchiveFormat) -> &'static str {
         ArchiveFormat::Bzip2 => "bzip2",
         ArchiveFormat::Zstd => "zstd",
         ArchiveFormat::SevenZip => "7z",
+        ArchiveFormat::Rar => "RAR",
     }
 }
 

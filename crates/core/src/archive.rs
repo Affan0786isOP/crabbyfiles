@@ -751,6 +751,9 @@ pub enum ArchiveFormat {
     /// zstd stream; may wrap a tar archive or a single file.
     Zstd,
     SevenZip,
+    /// RAR5 (stored entries readable; compressed entries list only)
+    /// or RAR4 (detected, unsupported).
+    Rar,
 }
 
 /// Detect the archive format from magic bytes (tar via ustar magic or a
@@ -761,6 +764,8 @@ pub fn detect_format(data: &[u8]) -> Option<ArchiveFormat> {
         || data.starts_with(b"PK\x07\x08")
     {
         Some(ArchiveFormat::Zip)
+    } else if crate::rar::is_rar5(data) || crate::rar::is_rar4(data) {
+        Some(ArchiveFormat::Rar)
     } else if crate::sevenzip::is_7z(data) {
         Some(ArchiveFormat::SevenZip)
     } else if crate::tar::is_gzip(data) {
@@ -859,6 +864,16 @@ pub fn list_archive(data: &[u8]) -> Result<Vec<ArchiveEntry>> {
                 }])
             }
         }
+        Some(ArchiveFormat::Rar) => Ok(crate::rar::list_rar(data)?
+            .into_iter()
+            .map(|e| ArchiveEntry {
+                name: e.name,
+                size: e.size,
+                is_dir: e.is_dir,
+                modified_unix: e.mtime_unix,
+                mode: e.mode,
+            })
+            .collect()),
         Some(ArchiveFormat::SevenZip) => Ok(crate::sevenzip::list_7z(data)?
             .into_iter()
             .map(|e| ArchiveEntry {
@@ -905,6 +920,13 @@ pub fn read_archive_entry(data: &[u8], index: usize) -> Result<Vec<u8>> {
                 Err(ArchiveError::Invalid("archive entry index"))
             }
         }
+        Some(ArchiveFormat::Rar) => {
+            let entries = crate::rar::list_rar(data)?;
+            let entry = entries
+                .get(index)
+                .ok_or(ArchiveError::Invalid("archive entry index"))?;
+            crate::rar::read_rar_entry(data, entry)
+        }
         Some(ArchiveFormat::SevenZip) => {
             let entries = crate::sevenzip::list_7z(data)?;
             let entry = entries
@@ -938,6 +960,7 @@ pub fn extract_archive(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
             }
         }
         Some(ArchiveFormat::SevenZip) => crate::sevenzip::extract_7z(data, dest),
+        Some(ArchiveFormat::Rar) => crate::rar::extract_rar(data, dest),
         _ => Err(ArchiveError::Unsupported("archive format")),
     }
 }

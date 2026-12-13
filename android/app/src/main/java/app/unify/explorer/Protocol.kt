@@ -1,0 +1,234 @@
+package app.unify.explorer
+
+import java.io.DataInputStream
+import java.io.OutputStream
+import java.security.MessageDigest
+import java.security.SecureRandom
+
+/**
+ * Wire constants and codecs mirroring `crates/core/src/nearby.rs`
+ * (protocol v2). Keep this file in lockstep with the Rust core:
+ * any change there must land here in the same commit.
+ *
+ * Frame: [version: u8][kind: u8][payload_len: u32 BE][payload].
+ * Handshake payloads are Noise messages; after the handshake every
+ * payload is ChaCha20-Poly1305 ciphertext||tag with the 6-byte
+ * frame header (carrying the ciphertext length) as AAD.
+ */
+object Protocol {
+    const val SERVICE_TYPE = "_unify-share._tcp" // NSD form (no .local)
+    const val PROTOCOL_VERSION: Byte = 2
+    val MAGIC = "UNIFY2".toByteArray(Charsets.US_ASCII)
+    const val CHUNK_SIZE = 64 * 1024
+    const val MAX_FRAME = 64 * 1024 * 1024
+
+    const val FRAME_HEADER: Byte = 1
+    const val FRAME_CHUNK: Byte = 2
+    const val FRAME_DONE: Byte = 3
+    const val FRAME_ACCEPT: Byte = 4
+    const val FRAME_REJECT: Byte = 5
+    const val FRAME_ACK: Byte = 6
+    const val FRAME_HANDSHAKE_1: Byte = 0x10
+    const val FRAME_HANDSHAKE_2: Byte = 0x11
+    const val FRAME_HANDSHAKE_3: Byte = 0x12
+
+    fun sha256(data: ByteArray): ByteArray =
+        MessageDigest.getInstance("SHA-256").digest(data)
+
+    /** "3f9a-c41d-77e0-1b2c": first 8 bytes of SHA-256(public key). */
+    fun fingerprintOf(publicKey: ByteArray): String {
+        val digest = sha256(publicKey)
+        return (0 until 4).joinToString("-") { i ->
+            "%02x%02x".format(digest[i * 2], digest[i * 2 + 1])
+        }
+    }
+
+    fun generatePin(): String {
+        val bytes = ByteArray(4)
+        SecureRandom().nextBytes(bytes)
+        val value = ((bytes[0].toInt() and 0xff) shl 24) or
+            ((bytes[1].toInt() and 0xff) shl 16) or
+            ((bytes[2].toInt() and 0xff) shl 8) or
+            (bytes[3].toInt() and 0xff)
+        return "%06d".format((value.toLong() and 0xffffffffL) % 1_000_000)
+    }
+
+    fun writeRawFrame(out: OutputStream, kind: Byte, payload: ByteArray) {
+        out.write(byteArrayOf(PROTOCOL_VERSION, kind))
+        out.write(
+            byteArrayOf(
+                (payload.size ushr 24).toByte(),
+                (payload.size ushr 16).toByte(),
+                (payload.size ushr 8).toByte(),
+                payload.size.toByte(),
+            )
+        )
+        out.write(payload)
+        out.flush()
+    }
+
+    /** Returns (kind, payload). Rejects v1 plaintext peers. */
+    fun readRawFrame(input: DataInputStream): Pair<Byte, ByteArray> {
+        val head = ByteArray(6)
+        input.readFully(head)
+        require(head[0] == PROTOCOL_VERSION) {
+            "unsupported protocol version (plaintext v1 is rejected)"
+        }
+        val len = ((head[2].toInt() and 0xff) shl 24) or
+            ((head[3].toInt() and 0xff) shl 16) or
+            ((head[4].toInt() and 0xff) shl 8) or
+            (head[5].toInt() and 0xff)
+        require(len in 0..MAX_FRAME) { "frame too large" }
+        val payload = ByteArray(len)
+        input.readFully(payload)
+        return head[1] to payload
+    }
+}
+
+/**
+ * Public device identity, as announced in mDNS TXT records and
+ * authenticated inside the handshake. [id] is the first 16 bytes of
+ * SHA-256(public key), so discovery, handshake and fingerprint all
+ * name the same device across restarts (core: `DeviceIdentity::new`).
+ */
+data class DeviceIdentity(
+    val id: ByteArray,
+    val name: String,
+    val platform: String,
+    val publicKey: ByteArray,
+) {
+    val fingerprint: String get() = Protocol.fingerprintOf(publicKey)
+    val idHex: String get() = id.joinToString("") { "%02x".format(it) }
+
+    /** id[16] || public_key[32] || u16be len + name || u16be len + platform */
+    fun encode(): ByteArray {
+        val nameBytes = name.toByteArray(Charsets.UTF_8)
+        val platformBytes = platform.toByteArray(Charsets.UTF_8)
+        val out = ByteArray(16 + 32 + 2 + nameBytes.size + 2 + platformBytes.size)
+        var pos = 0
+        id.copyInto(out, pos); pos += 16
+        publicKey.copyInto(out, pos); pos += 32
+        pos = putStr(out, pos, nameBytes)
+        putStr(out, pos, platformBytes)
+        return out
+    }
+
+    companion object {
+        fun of(name: String, publicKey: ByteArray): DeviceIdentity {
+            val digest = Protocol.sha256(publicKey)
+            return DeviceIdentity(
+                id = digest.copyOfRange(0, 16),
+                name = name,
+                platform = "android",
+                publicKey = publicKey,
+            )
+        }
+
+        fun decode(data: ByteArray, offset: Int = 0): Pair<DeviceIdentity, Int> {
+            var pos = offset
+            fun take(n: Int): ByteArray {
+                require(pos + n <= data.size) { "identity truncated" }
+                val slice = data.copyOfRange(pos, pos + n)
+                pos += n
+                return slice
+            }
+            fun getStr(): String {
+                val lenBytes = take(2)
+                val len = ((lenBytes[0].toInt() and 0xff) shl 8) or (lenBytes[1].toInt() and 0xff)
+                return String(take(len), Charsets.UTF_8)
+            }
+            val id = take(16)
+            val publicKey = take(32)
+            val name = getStr()
+            val platform = getStr()
+            return DeviceIdentity(id, name, platform, publicKey) to pos
+        }
+
+        private fun putStr(out: ByteArray, pos: Int, bytes: ByteArray): Int {
+            out[pos] = (bytes.size ushr 8).toByte()
+            out[pos + 1] = bytes.size.toByte()
+            bytes.copyInto(out, pos + 2)
+            return pos + 2 + bytes.size
+        }
+    }
+}
+
+data class FileMeta(val name: String, val size: Long, val sha256: ByteArray)
+
+data class TransferHeader(val sender: DeviceIdentity, val files: List<FileMeta>) {
+    /** MAGIC || identity || u32be count || per file: str name, u64be size, sha256[32] */
+    fun encode(): ByteArray {
+        val parts = mutableListOf<ByteArray>()
+        parts += Protocol.MAGIC
+        parts += sender.encode()
+        parts += be32(files.size)
+        for (file in files) {
+            val nameBytes = file.name.toByteArray(Charsets.UTF_8)
+            parts += byteArrayOf((nameBytes.size ushr 8).toByte(), nameBytes.size.toByte())
+            parts += nameBytes
+            parts += be64(file.size)
+            parts += file.sha256
+        }
+        return parts.fold(ByteArray(0)) { acc, part -> acc + part }
+    }
+
+    companion object {
+        fun decode(data: ByteArray): TransferHeader {
+            require(data.size >= 6 && data.copyOfRange(0, 6).contentEquals(Protocol.MAGIC)) {
+                "bad transfer magic"
+            }
+            val (sender, afterIdentity) = DeviceIdentity.decode(data, 6)
+            var pos = afterIdentity
+            fun take(n: Int): ByteArray {
+                require(pos + n <= data.size) { "header truncated" }
+                val slice = data.copyOfRange(pos, pos + n)
+                pos += n
+                return slice
+            }
+            val count = be32Value(take(4))
+            require(count in 0..100_000) { "too many files" }
+            val files = ArrayList<FileMeta>(count)
+            repeat(count) {
+                val lenBytes = take(2)
+                val nameLen = ((lenBytes[0].toInt() and 0xff) shl 8) or (lenBytes[1].toInt() and 0xff)
+                val name = String(take(nameLen), Charsets.UTF_8)
+                val size = be64Value(take(8))
+                val hash = take(32)
+                files += FileMeta(name, size, hash)
+            }
+            return TransferHeader(sender, files)
+        }
+
+        private fun be32(value: Int) = byteArrayOf(
+            (value ushr 24).toByte(), (value ushr 16).toByte(),
+            (value ushr 8).toByte(), value.toByte(),
+        )
+
+        private fun be64(value: Long) =
+            ByteArray(8) { i -> (value ushr (56 - 8 * i)).toByte() }
+
+        private fun be32Value(bytes: ByteArray): Int =
+            bytes.fold(0) { acc, b -> (acc shl 8) or (b.toInt() and 0xff) }
+
+        private fun be64Value(bytes: ByteArray): Long =
+            bytes.fold(0L) { acc, b -> (acc shl 8) or (b.toInt() and 0xff).toLong() }
+    }
+}
+
+/** Chunk payload: u32be file index || u64be offset || data. */
+fun encodeChunk(fileIndex: Int, offset: Long, data: ByteArray, length: Int): ByteArray {
+    val out = ByteArray(12 + length)
+    for (i in 0 until 4) out[i] = (fileIndex ushr (24 - 8 * i)).toByte()
+    for (i in 0 until 8) out[4 + i] = (offset ushr (56 - 8 * i)).toByte()
+    data.copyInto(out, 12, 0, length)
+    return out
+}
+
+fun decodeChunk(payload: ByteArray): Triple<Int, Long, ByteArray> {
+    require(payload.size >= 12) { "chunk too short" }
+    var index = 0
+    for (i in 0 until 4) index = (index shl 8) or (payload[i].toInt() and 0xff)
+    var offset = 0L
+    for (i in 0 until 8) offset = (offset shl 8) or (payload[4 + i].toInt() and 0xff).toLong()
+    return Triple(index, offset, payload.copyOfRange(12, payload.size))
+}
