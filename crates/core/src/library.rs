@@ -1,0 +1,1796 @@
+//! Library: tags/ratings/comments, collections, session, recents/favorites,
+//! folder compare/sync planning, and auto-organize rules.
+//!
+//! Persistence is our own TOML-ish sidecar format (std only, no crates):
+//! a line-based format with `[[section]]` headers, `key = value` pairs,
+//! quoted strings with backslash escapes, integers, booleans, and arrays
+//! of quoted strings. It is human-editable and diff-friendly, like the
+//! plain-text settings power users love in XYplorer/Directory Opus.
+//!
+//! ```text
+//! # unify-library v1
+//! [[item]]
+//! path = "/home/user/photo.jpg"
+//! tags = ["family", "2026"]
+//! rating = 5
+//! color = "red"
+//! comment = "Best one"
+//! updated = 1765584000
+//!
+//! [[collection]]
+//! name = "Big PDFs"
+//! query = "ext:pdf size:>10mb"
+//! roots = ["/home/user/Documents"]
+//!
+//! [[recent]]
+//! path = "/home/user/Documents"
+//!
+//! [[favorite]]
+//! path = "/home/user/Projects"
+//! ```
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+use crate::entry::{format_date_utc, now_unix, SortKey};
+use crate::search::SearchIndex;
+use crate::sha256::hash_file;
+
+// ---------------------------------------------------------------------------
+// Small TOML-ish value codec (shared by library + session formats)
+// ---------------------------------------------------------------------------
+
+/// Escape a string for the sidecar format.
+pub fn quote(value: &str) -> String {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Parse a quoted string produced by [`quote`]. Returns `None` on malformed
+/// input (unterminated, bad escape, trailing garbage).
+pub fn unquote(text: &str) -> Option<String> {
+    let text = text.trim();
+    let mut chars = text.chars();
+    if chars.next()? != '"' {
+        return None;
+    }
+    let mut out = String::new();
+    loop {
+        match chars.next()? {
+            '"' => {
+                return if chars.as_str().trim().is_empty() {
+                    Some(out)
+                } else {
+                    None
+                }
+            }
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                'u' => {
+                    if chars.next()? != '{' {
+                        return None;
+                    }
+                    let mut hex = String::new();
+                    loop {
+                        match chars.next()? {
+                            '}' => break,
+                            c if c.is_ascii_hexdigit() && hex.len() < 6 => hex.push(c),
+                            _ => return None,
+                        }
+                    }
+                    let code = u32::from_str_radix(&hex, 16).ok()?;
+                    out.push(char::from_u32(code)?);
+                }
+                _ => return None,
+            },
+            c => out.push(c),
+        }
+    }
+}
+
+fn quote_array(values: &[String]) -> String {
+    let inner: Vec<String> = values.iter().map(|v| quote(v)).collect();
+    format!("[{}]", inner.join(", "))
+}
+
+/// Parse `["a", "b"]` (array of quoted strings).
+pub fn unquote_array(text: &str) -> Option<Vec<String>> {
+    let text = text.trim();
+    let inner = text.strip_prefix('[')?.strip_suffix(']')?.trim();
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut out = Vec::new();
+    let mut rest = inner;
+    loop {
+        rest = rest.trim_start();
+        if !rest.starts_with('"') {
+            return None;
+        }
+        // Find the closing quote, honoring escapes.
+        let bytes = rest.as_bytes();
+        let mut i = 1;
+        let mut closed = None;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i += 2,
+                b'"' => {
+                    closed = Some(i);
+                    break;
+                }
+                _ => i += 1,
+            }
+        }
+        let end = closed?;
+        out.push(unquote(&rest[..=end])?);
+        rest = rest[end + 1..].trim_start();
+        if rest.is_empty() {
+            return Some(out);
+        }
+        rest = rest.strip_prefix(',')?;
+        if rest.trim().is_empty() {
+            return Some(out); // trailing comma tolerated
+        }
+    }
+}
+
+/// One parsed `[[section]]` block: header name + ordered key/value pairs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Section {
+    pub name: String,
+    pub pairs: Vec<(String, String)>,
+}
+
+impl Section {
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.pairs
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+    pub fn get_string(&self, key: &str) -> Option<String> {
+        self.get(key).and_then(unquote)
+    }
+    pub fn get_int(&self, key: &str) -> Option<i64> {
+        self.get(key)?.trim().parse().ok()
+    }
+    pub fn get_bool(&self, key: &str) -> Option<bool> {
+        match self.get(key)?.trim() {
+            "true" => Some(true),
+            "false" => Some(false),
+            _ => None,
+        }
+    }
+    pub fn get_array(&self, key: &str) -> Option<Vec<String>> {
+        self.get(key).and_then(unquote_array)
+    }
+}
+
+/// Parse the sidecar format into sections. Unknown keys are preserved in
+/// `pairs`; malformed lines are skipped rather than failing the whole file
+/// (a hand-edited sidecar should never brick the library). A leading
+/// `[section]` (single bracket) is also accepted.
+pub fn parse_sections(text: &str) -> Vec<Section> {
+    let mut sections: Vec<Section> = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(name) = line
+            .strip_prefix("[[")
+            .and_then(|s| s.strip_suffix("]]"))
+            .or_else(|| line.strip_prefix('[').and_then(|s| s.strip_suffix(']')))
+        {
+            sections.push(Section {
+                name: name.trim().to_string(),
+                pairs: Vec::new(),
+            });
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=') {
+            if sections.is_empty() {
+                sections.push(Section {
+                    name: String::new(),
+                    pairs: Vec::new(),
+                });
+            }
+            if let Some(section) = sections.last_mut() {
+                section
+                    .pairs
+                    .push((key.trim().to_string(), value.trim().to_string()));
+            }
+        }
+        // Lines without '=' are ignored (tolerant parser).
+    }
+    sections
+}
+
+fn write_atomic(path: &Path, contents: &str) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp = path.with_extension("tmp-unify");
+    fs::write(&tmp, contents)?;
+    fs::rename(&tmp, path)
+}
+
+// ---------------------------------------------------------------------------
+// Tags / ratings / comments
+// ---------------------------------------------------------------------------
+
+/// Per-path user metadata: tags, star rating, color label, comment.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ItemMeta {
+    pub tags: Vec<String>,
+    /// 0 = unrated, 1..=5 stars.
+    pub rating: u8,
+    /// Color label name (e.g. "red"), Finder-style.
+    pub color: Option<String>,
+    pub comment: String,
+    pub updated_unix: i64,
+}
+
+impl ItemMeta {
+    pub fn is_empty(&self) -> bool {
+        self.tags.is_empty() && self.rating == 0 && self.color.is_none() && self.comment.is_empty()
+    }
+    fn touch(&mut self) {
+        self.updated_unix = now_unix();
+    }
+}
+
+/// A saved search presented as a virtual folder (collection / smart folder).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Collection {
+    pub name: String,
+    /// Everything-style query, see [`crate::search`].
+    pub query: String,
+    /// Roots indexed when the collection is evaluated.
+    pub roots: Vec<PathBuf>,
+}
+
+impl Collection {
+    pub fn new(name: impl Into<String>, query: impl Into<String>, roots: Vec<PathBuf>) -> Self {
+        Collection {
+            name: name.into(),
+            query: query.into(),
+            roots,
+        }
+    }
+
+    /// Evaluate against an already-built index (fast path for the UI, which
+    /// keeps one index of the user's folders).
+    pub fn evaluate_in(&self, index: &SearchIndex) -> Vec<PathBuf> {
+        index
+            .search(&self.query)
+            .into_iter()
+            .filter(|e| self.roots.is_empty() || self.roots.iter().any(|r| e.path.starts_with(r)))
+            .map(|e| e.path.clone())
+            .collect()
+    }
+
+    /// Build a fresh index over the roots and evaluate.
+    pub fn evaluate(&self) -> Vec<PathBuf> {
+        let mut index = SearchIndex::new();
+        for root in &self.roots {
+            index.add_tree(root);
+        }
+        self.evaluate_in(&index)
+    }
+}
+
+/// Recent locations, most recent first, de-duplicated, capped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recents {
+    pub items: Vec<PathBuf>,
+    pub capacity: usize,
+}
+
+impl Default for Recents {
+    fn default() -> Self {
+        Recents {
+            items: Vec::new(),
+            capacity: 50,
+        }
+    }
+}
+
+impl Recents {
+    pub fn push(&mut self, path: PathBuf) {
+        self.items.retain(|p| p != &path);
+        self.items.insert(0, path);
+        self.items.truncate(self.capacity.max(1));
+    }
+    pub fn remove(&mut self, path: &Path) {
+        self.items.retain(|p| p != path);
+    }
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+}
+
+/// Pinned favorites, user-ordered.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Favorites {
+    pub items: Vec<PathBuf>,
+}
+
+impl Favorites {
+    pub fn add(&mut self, path: PathBuf) -> bool {
+        if self.items.contains(&path) {
+            return false;
+        }
+        self.items.push(path);
+        true
+    }
+    pub fn remove(&mut self, path: &Path) -> bool {
+        let before = self.items.len();
+        self.items.retain(|p| p != path);
+        self.items.len() != before
+    }
+    /// Returns true if now pinned.
+    pub fn toggle(&mut self, path: PathBuf) -> bool {
+        if self.items.contains(&path) {
+            self.remove(&path);
+            false
+        } else {
+            self.add(path);
+            true
+        }
+    }
+    pub fn contains(&self, path: &Path) -> bool {
+        self.items.iter().any(|p| p == path)
+    }
+    /// Move the favorite at `from` to index `to` (clamped). False if invalid.
+    pub fn reorder(&mut self, from: usize, to: usize) -> bool {
+        if from >= self.items.len() {
+            return false;
+        }
+        let item = self.items.remove(from);
+        let to = to.min(self.items.len());
+        self.items.insert(to, item);
+        true
+    }
+}
+
+/// The whole library sidecar: item metadata + collections + recents +
+/// favorites, persisted as one human-editable file.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LibraryStore {
+    pub items: BTreeMap<PathBuf, ItemMeta>,
+    pub collections: Vec<Collection>,
+    pub recents: Recents,
+    pub favorites: Favorites,
+}
+
+impl LibraryStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    // -- item metadata ------------------------------------------------------
+
+    pub fn meta(&self, path: &Path) -> Option<&ItemMeta> {
+        self.items.get(path)
+    }
+
+    fn meta_mut(&mut self, path: &Path) -> &mut ItemMeta {
+        self.items.entry(path.to_path_buf()).or_default()
+    }
+
+    /// Replace tags (trimmed, de-duplicated case-insensitively, empties dropped).
+    pub fn set_tags(&mut self, path: &Path, tags: &[&str]) {
+        let mut clean: Vec<String> = Vec::new();
+        for tag in tags {
+            let tag = tag.trim();
+            if !tag.is_empty() && !clean.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+                clean.push(tag.to_string());
+            }
+        }
+        let meta = self.meta_mut(path);
+        meta.tags = clean;
+        meta.touch();
+        self.prune_empty(path);
+    }
+
+    pub fn add_tag(&mut self, path: &Path, tag: &str) {
+        let tag = tag.trim();
+        if tag.is_empty() {
+            return;
+        }
+        let meta = self.meta_mut(path);
+        if !meta.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)) {
+            meta.tags.push(tag.to_string());
+        }
+        meta.touch();
+    }
+
+    pub fn remove_tag(&mut self, path: &Path, tag: &str) {
+        if let Some(meta) = self.items.get_mut(path) {
+            meta.tags.retain(|t| !t.eq_ignore_ascii_case(tag.trim()));
+            meta.touch();
+        }
+        self.prune_empty(path);
+    }
+
+    /// Set star rating, clamped to 0..=5 (0 clears).
+    pub fn set_rating(&mut self, path: &Path, rating: u8) {
+        let meta = self.meta_mut(path);
+        meta.rating = rating.min(5);
+        meta.touch();
+        self.prune_empty(path);
+    }
+
+    pub fn set_color(&mut self, path: &Path, color: Option<&str>) {
+        let meta = self.meta_mut(path);
+        meta.color = color
+            .map(|c| c.trim().to_string())
+            .filter(|c| !c.is_empty());
+        meta.touch();
+        self.prune_empty(path);
+    }
+
+    pub fn set_comment(&mut self, path: &Path, comment: &str) {
+        let meta = self.meta_mut(path);
+        meta.comment = comment.to_string();
+        meta.touch();
+        self.prune_empty(path);
+    }
+
+    fn prune_empty(&mut self, path: &Path) {
+        if self.items.get(path).map(|m| m.is_empty()).unwrap_or(false) {
+            self.items.remove(path);
+        }
+    }
+
+    /// Paths carrying `tag` (case-insensitive), sorted.
+    pub fn query_by_tag(&self, tag: &str) -> Vec<PathBuf> {
+        self.items
+            .iter()
+            .filter(|(_, m)| m.tags.iter().any(|t| t.eq_ignore_ascii_case(tag.trim())))
+            .map(|(p, _)| p.clone())
+            .collect()
+    }
+
+    /// Paths with rating >= `min_rating` (and rated at all), best first.
+    pub fn query_by_rating(&self, min_rating: u8) -> Vec<PathBuf> {
+        let mut hits: Vec<(&PathBuf, u8)> = self
+            .items
+            .iter()
+            .filter(|(_, m)| m.rating >= min_rating.max(1))
+            .map(|(p, m)| (p, m.rating))
+            .collect();
+        hits.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        hits.into_iter().map(|(p, _)| p.clone()).collect()
+    }
+
+    /// All tags with use counts, most used first.
+    pub fn all_tags(&self) -> Vec<(String, usize)> {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for meta in self.items.values() {
+            for tag in &meta.tags {
+                *counts.entry(tag.clone()).or_insert(0) += 1;
+            }
+        }
+        let mut tags: Vec<(String, usize)> = counts.into_iter().collect();
+        tags.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        tags
+    }
+
+    /// Drop metadata for paths that no longer exist. Returns count removed.
+    pub fn prune_missing(&mut self) -> usize {
+        let before = self.items.len();
+        self.items.retain(|p, _| p.exists());
+        self.recents.items.retain(|p| p.exists());
+        self.favorites.items.retain(|p| p.exists());
+        before - self.items.len()
+    }
+
+    /// Follow a rename/move so metadata, recents and favorites stay attached.
+    pub fn rename_path(&mut self, old: &Path, new: &Path) {
+        if let Some(meta) = self.items.remove(old) {
+            self.items.insert(new.to_path_buf(), meta);
+        }
+        for list in [&mut self.recents.items, &mut self.favorites.items] {
+            for entry in list.iter_mut() {
+                if entry == old {
+                    *entry = new.to_path_buf();
+                }
+            }
+        }
+    }
+
+    // -- collections ----------------------------------------------------------
+
+    /// Insert or replace (by name) a collection.
+    pub fn upsert_collection(&mut self, collection: Collection) {
+        if let Some(existing) = self
+            .collections
+            .iter_mut()
+            .find(|c| c.name == collection.name)
+        {
+            *existing = collection;
+        } else {
+            self.collections.push(collection);
+        }
+    }
+
+    pub fn remove_collection(&mut self, name: &str) -> bool {
+        let before = self.collections.len();
+        self.collections.retain(|c| c.name != name);
+        self.collections.len() != before
+    }
+
+    pub fn collection(&self, name: &str) -> Option<&Collection> {
+        self.collections.iter().find(|c| c.name == name)
+    }
+
+    // -- persistence ----------------------------------------------------------
+
+    pub fn serialize(&self) -> String {
+        let mut out = String::from("# unify-library v1\n");
+        for (path, meta) in &self.items {
+            out.push_str("\n[[item]]\n");
+            out.push_str(&format!("path = {}\n", quote(&path.to_string_lossy())));
+            if !meta.tags.is_empty() {
+                out.push_str(&format!("tags = {}\n", quote_array(&meta.tags)));
+            }
+            if meta.rating > 0 {
+                out.push_str(&format!("rating = {}\n", meta.rating));
+            }
+            if let Some(color) = &meta.color {
+                out.push_str(&format!("color = {}\n", quote(color)));
+            }
+            if !meta.comment.is_empty() {
+                out.push_str(&format!("comment = {}\n", quote(&meta.comment)));
+            }
+            out.push_str(&format!("updated = {}\n", meta.updated_unix));
+        }
+        for collection in &self.collections {
+            out.push_str("\n[[collection]]\n");
+            out.push_str(&format!("name = {}\n", quote(&collection.name)));
+            out.push_str(&format!("query = {}\n", quote(&collection.query)));
+            let roots: Vec<String> = collection
+                .roots
+                .iter()
+                .map(|r| r.to_string_lossy().into_owned())
+                .collect();
+            out.push_str(&format!("roots = {}\n", quote_array(&roots)));
+        }
+        for recent in &self.recents.items {
+            out.push_str("\n[[recent]]\n");
+            out.push_str(&format!("path = {}\n", quote(&recent.to_string_lossy())));
+        }
+        for favorite in &self.favorites.items {
+            out.push_str("\n[[favorite]]\n");
+            out.push_str(&format!("path = {}\n", quote(&favorite.to_string_lossy())));
+        }
+        out
+    }
+
+    /// Parse a sidecar. Tolerant: malformed entries are skipped.
+    pub fn parse(text: &str) -> LibraryStore {
+        let mut store = LibraryStore::new();
+        for section in parse_sections(text) {
+            match section.name.as_str() {
+                "item" => {
+                    if let Some(path) = section.get_string("path") {
+                        let meta = ItemMeta {
+                            tags: section.get_array("tags").unwrap_or_default(),
+                            rating: section
+                                .get_int("rating")
+                                .map(|r| r.clamp(0, 5) as u8)
+                                .unwrap_or(0),
+                            color: section.get_string("color"),
+                            comment: section.get_string("comment").unwrap_or_default(),
+                            updated_unix: section.get_int("updated").unwrap_or(0),
+                        };
+                        if !meta.is_empty() {
+                            store.items.insert(PathBuf::from(path), meta);
+                        }
+                    }
+                }
+                "collection" => {
+                    if let (Some(name), Some(query)) =
+                        (section.get_string("name"), section.get_string("query"))
+                    {
+                        let roots = section
+                            .get_array("roots")
+                            .unwrap_or_default()
+                            .into_iter()
+                            .map(PathBuf::from)
+                            .collect();
+                        store.upsert_collection(Collection { name, query, roots });
+                    }
+                }
+                "recent" => {
+                    if let Some(path) = section.get_string("path") {
+                        let path = PathBuf::from(path);
+                        if !store.recents.items.contains(&path) {
+                            store.recents.items.push(path);
+                        }
+                    }
+                }
+                "favorite" => {
+                    if let Some(path) = section.get_string("path") {
+                        store.favorites.add(PathBuf::from(path));
+                    }
+                }
+                _ => {}
+            }
+        }
+        store.recents.items.truncate(store.recents.capacity.max(1));
+        store
+    }
+
+    /// Load from `path`; a missing file yields an empty store.
+    pub fn load(path: &Path) -> io::Result<LibraryStore> {
+        match fs::read_to_string(path) {
+            Ok(text) => Ok(LibraryStore::parse(&text)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(LibraryStore::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Atomically save to `path` (temp file + rename).
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        write_atomic(path, &self.serialize())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Session save / restore
+// ---------------------------------------------------------------------------
+
+/// How a pane shows its listing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewMode {
+    #[default]
+    Details,
+    List,
+    Grid,
+    Columns,
+    Gallery,
+}
+
+impl ViewMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ViewMode::Details => "details",
+            ViewMode::List => "list",
+            ViewMode::Grid => "grid",
+            ViewMode::Columns => "columns",
+            ViewMode::Gallery => "gallery",
+        }
+    }
+    pub fn from_str(s: &str) -> Option<ViewMode> {
+        match s.to_ascii_lowercase().as_str() {
+            "details" => Some(ViewMode::Details),
+            "list" => Some(ViewMode::List),
+            "grid" | "icons" => Some(ViewMode::Grid),
+            "columns" => Some(ViewMode::Columns),
+            "gallery" => Some(ViewMode::Gallery),
+            _ => None,
+        }
+    }
+}
+
+fn sort_key_str(key: SortKey) -> &'static str {
+    match key {
+        SortKey::Name => "name",
+        SortKey::Type => "type",
+        SortKey::Size => "size",
+        SortKey::Modified => "modified",
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabState {
+    pub path: PathBuf,
+    pub pinned: bool,
+    pub title: Option<String>,
+}
+
+impl TabState {
+    pub fn new(path: PathBuf) -> Self {
+        TabState {
+            path,
+            pinned: false,
+            title: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaneState {
+    pub path: PathBuf,
+    pub sort: SortKey,
+    pub ascending: bool,
+    pub view: ViewMode,
+    pub show_hidden: bool,
+    pub selected: Option<PathBuf>,
+}
+
+impl PaneState {
+    pub fn new(path: PathBuf) -> Self {
+        PaneState {
+            path,
+            sort: SortKey::Name,
+            ascending: true,
+            view: ViewMode::Details,
+            show_hidden: false,
+            selected: None,
+        }
+    }
+}
+
+/// Restorable window session: tabs, panes (dual-pane), sort/view per pane,
+/// theme, and window size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Session {
+    pub tabs: Vec<TabState>,
+    pub active_tab: usize,
+    pub panes: Vec<PaneState>,
+    pub active_pane: usize,
+    /// Theme name, e.g. "light" / "dark" / "system".
+    pub theme: String,
+    pub window_size: Option<(u32, u32)>,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Session {
+            tabs: Vec::new(),
+            active_tab: 0,
+            panes: Vec::new(),
+            active_pane: 0,
+            theme: "system".to_string(),
+            window_size: None,
+        }
+    }
+}
+
+impl Session {
+    /// Clamp active indices into range (after restore or tab close).
+    pub fn normalize(&mut self) {
+        self.active_tab = self.active_tab.min(self.tabs.len().saturating_sub(1));
+        self.active_pane = self.active_pane.min(self.panes.len().saturating_sub(1));
+    }
+
+    pub fn serialize(&self) -> String {
+        let mut out = String::from("# unify-session v1\n\n[session]\n");
+        out.push_str(&format!("theme = {}\n", quote(&self.theme)));
+        out.push_str(&format!("active_tab = {}\n", self.active_tab));
+        out.push_str(&format!("active_pane = {}\n", self.active_pane));
+        if let Some((w, h)) = self.window_size {
+            out.push_str(&format!("window_width = {w}\nwindow_height = {h}\n"));
+        }
+        for tab in &self.tabs {
+            out.push_str("\n[[tab]]\n");
+            out.push_str(&format!("path = {}\n", quote(&tab.path.to_string_lossy())));
+            out.push_str(&format!("pinned = {}\n", tab.pinned));
+            if let Some(title) = &tab.title {
+                out.push_str(&format!("title = {}\n", quote(title)));
+            }
+        }
+        for pane in &self.panes {
+            out.push_str("\n[[pane]]\n");
+            out.push_str(&format!("path = {}\n", quote(&pane.path.to_string_lossy())));
+            out.push_str(&format!("sort = {}\n", quote(sort_key_str(pane.sort))));
+            out.push_str(&format!("ascending = {}\n", pane.ascending));
+            out.push_str(&format!("view = {}\n", quote(pane.view.as_str())));
+            out.push_str(&format!("show_hidden = {}\n", pane.show_hidden));
+            if let Some(selected) = &pane.selected {
+                out.push_str(&format!(
+                    "selected = {}\n",
+                    quote(&selected.to_string_lossy())
+                ));
+            }
+        }
+        out
+    }
+
+    /// Parse a session; tolerant of malformed entries, indices normalized.
+    pub fn parse(text: &str) -> Session {
+        let mut session = Session::default();
+        let (mut width, mut height) = (None, None);
+        for section in parse_sections(text) {
+            match section.name.as_str() {
+                "session" | "" => {
+                    if let Some(theme) = section.get_string("theme") {
+                        session.theme = theme;
+                    }
+                    if let Some(v) = section.get_int("active_tab") {
+                        session.active_tab = v.max(0) as usize;
+                    }
+                    if let Some(v) = section.get_int("active_pane") {
+                        session.active_pane = v.max(0) as usize;
+                    }
+                    width = section.get_int("window_width").map(|v| v.max(0) as u32);
+                    height = section.get_int("window_height").map(|v| v.max(0) as u32);
+                }
+                "tab" => {
+                    if let Some(path) = section.get_string("path") {
+                        session.tabs.push(TabState {
+                            path: PathBuf::from(path),
+                            pinned: section.get_bool("pinned").unwrap_or(false),
+                            title: section.get_string("title"),
+                        });
+                    }
+                }
+                "pane" => {
+                    if let Some(path) = section.get_string("path") {
+                        session.panes.push(PaneState {
+                            path: PathBuf::from(path),
+                            sort: section
+                                .get_string("sort")
+                                .and_then(|s| SortKey::from_str(&s))
+                                .unwrap_or(SortKey::Name),
+                            ascending: section.get_bool("ascending").unwrap_or(true),
+                            view: section
+                                .get_string("view")
+                                .and_then(|s| ViewMode::from_str(&s))
+                                .unwrap_or_default(),
+                            show_hidden: section.get_bool("show_hidden").unwrap_or(false),
+                            selected: section.get_string("selected").map(PathBuf::from),
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let (Some(w), Some(h)) = (width, height) {
+            if w > 0 && h > 0 {
+                session.window_size = Some((w, h));
+            }
+        }
+        session.normalize();
+        session
+    }
+
+    pub fn load(path: &Path) -> io::Result<Session> {
+        match fs::read_to_string(path) {
+            Ok(text) => Ok(Session::parse(&text)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Session::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        write_atomic(path, &self.serialize())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Folder compare / sync plan
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompareOptions {
+    /// Compare SHA-256 content hashes. When true, equal hashes mean "same"
+    /// even if mtimes differ, and different hashes mean "changed" even if
+    /// size and mtime match.
+    pub hash: bool,
+    /// mtime differences within this many seconds count as same (FAT/exFAT
+    /// 2-second granularity, cross-filesystem copies). Ignored with `hash`
+    /// except as a fast path.
+    pub mtime_tolerance_secs: i64,
+}
+
+impl Default for CompareOptions {
+    fn default() -> Self {
+        CompareOptions {
+            hash: false,
+            mtime_tolerance_secs: 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffKind {
+    OnlyLeft,
+    OnlyRight,
+    Changed,
+    Same,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffEntry {
+    /// Path relative to both roots.
+    pub rel_path: PathBuf,
+    pub kind: DiffKind,
+    pub is_dir: bool,
+    pub left_size: Option<u64>,
+    pub right_size: Option<u64>,
+    pub left_modified: Option<i64>,
+    pub right_modified: Option<i64>,
+}
+
+struct TreeEntry {
+    is_dir: bool,
+    size: u64,
+    modified: i64,
+}
+
+fn walk_tree(root: &Path) -> BTreeMap<PathBuf, TreeEntry> {
+    let mut out = BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let read = match fs::read_dir(&dir) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        for item in read.flatten() {
+            let path = item.path();
+            let meta = match item.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            let is_dir = meta.is_dir() && !meta.file_type().is_symlink();
+            if let Ok(rel) = path.strip_prefix(root) {
+                out.insert(
+                    rel.to_path_buf(),
+                    TreeEntry {
+                        is_dir,
+                        size: if is_dir { 0 } else { meta.len() },
+                        modified: meta
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0),
+                    },
+                );
+            }
+            if is_dir {
+                stack.push(path);
+            }
+        }
+    }
+    out
+}
+
+/// Diff two folder trees recursively. Results sorted by relative path and
+/// include `Same` entries (filter them out for a changes-only view).
+pub fn compare_trees(left: &Path, right: &Path, options: CompareOptions) -> Vec<DiffEntry> {
+    let left_tree = walk_tree(left);
+    let right_tree = walk_tree(right);
+    let mut rels: Vec<&PathBuf> = left_tree.keys().chain(right_tree.keys()).collect();
+    rels.sort();
+    rels.dedup();
+
+    let mut diff = Vec::new();
+    for rel in rels {
+        let l = left_tree.get(rel);
+        let r = right_tree.get(rel);
+        let kind = match (l, r) {
+            (Some(_), None) => DiffKind::OnlyLeft,
+            (None, Some(_)) => DiffKind::OnlyRight,
+            (Some(l), Some(r)) => {
+                if l.is_dir != r.is_dir {
+                    DiffKind::Changed
+                } else if l.is_dir {
+                    DiffKind::Same
+                } else if l.size != r.size {
+                    DiffKind::Changed
+                } else if options.hash {
+                    match (hash_file(&left.join(rel)), hash_file(&right.join(rel))) {
+                        (Ok(a), Ok(b)) if a == b => DiffKind::Same,
+                        (Ok(_), Ok(_)) => DiffKind::Changed,
+                        // Unreadable: fall back to mtime comparison.
+                        _ => mtime_kind(l, r, options.mtime_tolerance_secs),
+                    }
+                } else {
+                    mtime_kind(l, r, options.mtime_tolerance_secs)
+                }
+            }
+            (None, None) => unreachable!(),
+        };
+        diff.push(DiffEntry {
+            rel_path: rel.clone(),
+            kind,
+            is_dir: l
+                .map(|e| e.is_dir)
+                .unwrap_or_else(|| r.map(|e| e.is_dir).unwrap_or(false)),
+            left_size: l.map(|e| e.size),
+            right_size: r.map(|e| e.size),
+            left_modified: l.map(|e| e.modified),
+            right_modified: r.map(|e| e.modified),
+        });
+    }
+    diff
+}
+
+fn mtime_kind(l: &TreeEntry, r: &TreeEntry, tolerance: i64) -> DiffKind {
+    if (l.modified - r.modified).abs() <= tolerance.max(0) {
+        DiffKind::Same
+    } else {
+        DiffKind::Changed
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncDirection {
+    /// Make right match left.
+    LeftToRight,
+    /// Make left match right.
+    RightToLeft,
+    /// Copy one-sided files both ways; changed files become conflicts.
+    Bidirectional,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncActionKind {
+    Copy,
+    Delete,
+    /// Both sides changed differently; needs a human (or newer-wins) call.
+    Conflict,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncAction {
+    pub kind: SyncActionKind,
+    pub rel_path: PathBuf,
+    /// Source for Copy; the file to remove for Delete; left file for Conflict.
+    pub from: PathBuf,
+    /// Destination for Copy; right file for Conflict; same as `from` for Delete.
+    pub to: PathBuf,
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SyncPlan {
+    pub actions: Vec<SyncAction>,
+}
+
+impl SyncPlan {
+    pub fn copies(&self) -> usize {
+        self.actions
+            .iter()
+            .filter(|a| a.kind == SyncActionKind::Copy)
+            .count()
+    }
+    pub fn deletes(&self) -> usize {
+        self.actions
+            .iter()
+            .filter(|a| a.kind == SyncActionKind::Delete)
+            .count()
+    }
+    pub fn conflicts(&self) -> usize {
+        self.actions
+            .iter()
+            .filter(|a| a.kind == SyncActionKind::Conflict)
+            .count()
+    }
+
+    /// Execute the plan. Conflicts are skipped. Returns actions performed.
+    /// Directory copies create the directory; file copies create parents.
+    /// Deletes run deepest-first so folders empty out before removal.
+    pub fn execute(&self) -> io::Result<usize> {
+        let mut done = 0;
+        for action in self
+            .actions
+            .iter()
+            .filter(|a| a.kind == SyncActionKind::Copy)
+        {
+            if action.is_dir {
+                fs::create_dir_all(&action.to)?;
+            } else {
+                if let Some(parent) = action.to.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::copy(&action.from, &action.to)?;
+            }
+            done += 1;
+        }
+        let mut deletes: Vec<&SyncAction> = self
+            .actions
+            .iter()
+            .filter(|a| a.kind == SyncActionKind::Delete)
+            .collect();
+        deletes.sort_by_key(|a| std::cmp::Reverse(a.rel_path.components().count()));
+        for action in deletes {
+            if action.is_dir {
+                let _ = fs::remove_dir(&action.from);
+            } else {
+                fs::remove_file(&action.from)?;
+            }
+            done += 1;
+        }
+        Ok(done)
+    }
+}
+
+/// Build a sync plan from a diff. `delete_extras` mirrors deletions in
+/// one-way modes (ignored for Bidirectional, which never deletes).
+pub fn plan_sync(
+    diff: &[DiffEntry],
+    left: &Path,
+    right: &Path,
+    direction: SyncDirection,
+    delete_extras: bool,
+) -> SyncPlan {
+    let mut actions = Vec::new();
+    fn copy(
+        actions: &mut Vec<SyncAction>,
+        rel: &Path,
+        from_root: &Path,
+        to_root: &Path,
+        is_dir: bool,
+    ) {
+        actions.push(SyncAction {
+            kind: SyncActionKind::Copy,
+            rel_path: rel.to_path_buf(),
+            from: from_root.join(rel),
+            to: to_root.join(rel),
+            is_dir,
+        });
+    }
+    fn delete(actions: &mut Vec<SyncAction>, rel: &Path, root: &Path, is_dir: bool) {
+        actions.push(SyncAction {
+            kind: SyncActionKind::Delete,
+            rel_path: rel.to_path_buf(),
+            from: root.join(rel),
+            to: root.join(rel),
+            is_dir,
+        });
+    }
+    for entry in diff {
+        let rel = &entry.rel_path;
+        match (direction, entry.kind) {
+            (_, DiffKind::Same) => {}
+            (SyncDirection::LeftToRight, DiffKind::OnlyLeft | DiffKind::Changed) => {
+                copy(&mut actions, rel, left, right, entry.is_dir)
+            }
+            (SyncDirection::LeftToRight, DiffKind::OnlyRight) => {
+                if delete_extras {
+                    delete(&mut actions, rel, right, entry.is_dir);
+                }
+            }
+            (SyncDirection::RightToLeft, DiffKind::OnlyRight | DiffKind::Changed) => {
+                copy(&mut actions, rel, right, left, entry.is_dir)
+            }
+            (SyncDirection::RightToLeft, DiffKind::OnlyLeft) => {
+                if delete_extras {
+                    delete(&mut actions, rel, left, entry.is_dir);
+                }
+            }
+            (SyncDirection::Bidirectional, DiffKind::OnlyLeft) => {
+                copy(&mut actions, rel, left, right, entry.is_dir)
+            }
+            (SyncDirection::Bidirectional, DiffKind::OnlyRight) => {
+                copy(&mut actions, rel, right, left, entry.is_dir)
+            }
+            (SyncDirection::Bidirectional, DiffKind::Changed) => {
+                if !entry.is_dir {
+                    actions.push(SyncAction {
+                        kind: SyncActionKind::Conflict,
+                        rel_path: rel.clone(),
+                        from: left.join(rel),
+                        to: right.join(rel),
+                        is_dir: false,
+                    });
+                }
+            }
+        }
+    }
+    SyncPlan { actions }
+}
+
+// ---------------------------------------------------------------------------
+// Auto-organize rules
+// ---------------------------------------------------------------------------
+
+/// One auto-organize rule: match by extension / name / age, move into a
+/// destination template. First matching rule wins.
+///
+/// Template placeholders: `{ext}` (lowercase, no dot), `{name}` (full file
+/// name), `{stem}`, `{parent}` (containing folder name), and `{year}`,
+/// `{month}`, `{day}` from the file's modified date (UTC). The expanded
+/// template is a path relative to the organized folder unless absolute;
+/// if it does not end with `{name}`/a file name, the file name is appended
+/// when the template ends with `/` or has no extension-bearing final part
+/// matching the file... simpler: if the template contains `{name}` it is
+/// the full destination, otherwise the file name is appended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrganizeRule {
+    pub name: String,
+    /// Lowercase extensions without dot; empty = any.
+    pub extensions: Vec<String>,
+    /// Case-insensitive substring of the file name; None = any.
+    pub name_contains: Option<String>,
+    /// Only files modified at least this many days before `now`.
+    pub older_than_days: Option<i64>,
+    /// Only files at least this large.
+    pub min_size: Option<u64>,
+    pub dest_template: String,
+}
+
+impl OrganizeRule {
+    pub fn new(name: impl Into<String>, dest_template: impl Into<String>) -> Self {
+        OrganizeRule {
+            name: name.into(),
+            extensions: Vec::new(),
+            name_contains: None,
+            older_than_days: None,
+            min_size: None,
+            dest_template: dest_template.into(),
+        }
+    }
+    pub fn with_extensions(mut self, exts: &[&str]) -> Self {
+        self.extensions = exts
+            .iter()
+            .map(|e| e.trim_start_matches('.').to_ascii_lowercase())
+            .collect();
+        self
+    }
+
+    pub fn matches(&self, path: &Path, size: u64, modified_unix: i64, now_unix: i64) -> bool {
+        if !self.extensions.is_empty() {
+            let ext = path
+                .extension()
+                .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            if !self.extensions.contains(&ext) {
+                return false;
+            }
+        }
+        if let Some(needle) = &self.name_contains {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_ascii_lowercase())
+                .unwrap_or_default();
+            if !name.contains(&needle.to_ascii_lowercase()) {
+                return false;
+            }
+        }
+        if let Some(days) = self.older_than_days {
+            if modified_unix > now_unix - days * 86_400 {
+                return false;
+            }
+        }
+        if let Some(min) = self.min_size {
+            if size < min {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Expand the destination template for one file (relative to `base`
+    /// unless the template is absolute).
+    pub fn destination(&self, base: &Path, path: &Path, modified_unix: i64) -> PathBuf {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let stem = path
+            .file_stem()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let parent = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let date = format_date_utc(modified_unix); // YYYY-MM-DD
+        let (year, month, day) = (
+            date.get(0..4).unwrap_or("1970"),
+            date.get(5..7).unwrap_or("01"),
+            date.get(8..10).unwrap_or("01"),
+        );
+        let expanded = self
+            .dest_template
+            .replace("{year}", year)
+            .replace("{month}", month)
+            .replace("{day}", day)
+            .replace("{ext}", &ext)
+            .replace("{stem}", &stem)
+            .replace("{parent}", &parent)
+            .replace("{name}", &name);
+        let dest = PathBuf::from(&expanded);
+        let dest = if dest.is_absolute() {
+            dest
+        } else {
+            base.join(dest)
+        };
+        if self.dest_template.contains("{name}") {
+            dest
+        } else {
+            dest.join(&name)
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrganizeMove {
+    pub from: PathBuf,
+    pub to: PathBuf,
+    pub rule: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OrganizePlan {
+    pub moves: Vec<OrganizeMove>,
+    /// Files no rule matched.
+    pub unmatched: Vec<PathBuf>,
+}
+
+impl OrganizePlan {
+    /// Execute moves, creating destination folders and unique-ifying name
+    /// collisions with ` (1)`, ` (2)`, ... Returns moves performed.
+    /// Cross-device moves fall back to copy + delete.
+    pub fn execute(&self) -> io::Result<usize> {
+        let mut done = 0;
+        for mv in &self.moves {
+            if mv.from == mv.to {
+                continue;
+            }
+            if let Some(parent) = mv.to.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let dest = unique_path(&mv.to);
+            match fs::rename(&mv.from, &dest) {
+                Ok(()) => {}
+                Err(_) => {
+                    fs::copy(&mv.from, &dest)?;
+                    fs::remove_file(&mv.from)?;
+                }
+            }
+            done += 1;
+        }
+        Ok(done)
+    }
+}
+
+/// `path` if free, else `stem (n).ext` for the smallest free n >= 1.
+pub fn unique_path(path: &Path) -> PathBuf {
+    if !path.exists() {
+        return path.to_path_buf();
+    }
+    let parent = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let ext = path
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    for n in 1.. {
+        let candidate = parent.join(format!("{stem} ({n}){ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+/// Dry-run plan: scan `dir` (top level, or recursive) and match rules.
+/// Files already at their destination are left unmatched (no-op moves are
+/// not planned). Nothing is moved until [`OrganizePlan::execute`].
+pub fn plan_organize(
+    dir: &Path,
+    rules: &[OrganizeRule],
+    recursive: bool,
+    now: i64,
+) -> OrganizePlan {
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(current) = stack.pop() {
+        let read = match fs::read_dir(&current) {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        for item in read.flatten() {
+            let path = item.path();
+            let meta = match item.metadata() {
+                Ok(m) => m,
+                Err(_) => continue,
+            };
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                if recursive {
+                    stack.push(path);
+                }
+            } else if meta.is_file() {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+
+    let mut plan = OrganizePlan::default();
+    for path in files {
+        let meta = match fs::metadata(&path) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let matched = rules
+            .iter()
+            .find(|rule| rule.matches(&path, meta.len(), modified, now));
+        match matched {
+            Some(rule) => {
+                let dest = rule.destination(dir, &path, modified);
+                if dest == path {
+                    plan.unmatched.push(path);
+                } else {
+                    plan.moves.push(OrganizeMove {
+                        from: path,
+                        to: dest,
+                        rule: rule.name.clone(),
+                    });
+                }
+            }
+            None => plan.unmatched.push(path),
+        }
+    }
+    plan
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entry::testutil::TempDir;
+
+    #[test]
+    fn quote_round_trips() {
+        for s in [
+            "plain",
+            "with \"quotes\" and \\backslash",
+            "line\nbreak\ttab",
+            "unicode ☃ emoji 🗂",
+            "",
+            "control\u{1}char",
+        ] {
+            assert_eq!(unquote(&quote(s)).as_deref(), Some(s), "for {s:?}");
+        }
+        assert_eq!(unquote("\"unterminated"), None);
+        assert_eq!(unquote("\"bad \\q escape\""), None);
+        assert_eq!(unquote("no quotes"), None);
+        assert_eq!(
+            unquote_array("[\"a\", \"b,c\", \"d\\\"e\"]").unwrap(),
+            vec!["a", "b,c", "d\"e"]
+        );
+        assert_eq!(unquote_array("[]").unwrap().len(), 0);
+        assert_eq!(unquote_array("[unquoted]"), None);
+    }
+
+    #[test]
+    fn tags_ratings_comments_and_queries() {
+        let mut store = LibraryStore::new();
+        let a = PathBuf::from("/x/photo.jpg");
+        let b = PathBuf::from("/x/report.pdf");
+        let c = PathBuf::from("/x/photo2.jpg");
+        store.set_tags(&a, &["Family", "2026", "family", "  "]);
+        store.add_tag(&b, "work");
+        store.add_tag(&c, "family");
+        store.set_rating(&a, 5);
+        store.set_rating(&b, 3);
+        store.set_rating(&c, 9); // clamped to 5
+        store.set_color(&a, Some("red"));
+        store.set_comment(&b, "Q4 \"final\" draft\nreally");
+
+        assert_eq!(store.meta(&a).unwrap().tags, vec!["Family", "2026"]);
+        assert_eq!(store.meta(&c).unwrap().rating, 5);
+        assert_eq!(store.query_by_tag("FAMILY"), vec![a.clone(), c.clone()]);
+        assert_eq!(store.query_by_rating(4), vec![a.clone(), c.clone()]);
+        assert_eq!(store.query_by_rating(1).len(), 3);
+        assert_eq!(store.all_tags().len(), 4);
+        assert!(store.all_tags().iter().all(|(_, n)| *n == 1));
+
+        store.remove_tag(&a, "2026");
+        assert_eq!(store.meta(&a).unwrap().tags, vec!["Family"]);
+        // Clearing everything prunes the entry.
+        store.set_tags(&b, &[]);
+        store.set_rating(&b, 0);
+        store.set_comment(&b, "");
+        assert!(store.meta(&b).is_none());
+    }
+
+    #[test]
+    fn library_persistence_round_trip() {
+        let dir = TempDir::new("library");
+        let mut store = LibraryStore::new();
+        let weird = dir.path().join("sp ace \"quoted\".txt");
+        store.set_tags(&weird, &["alpha", "beta"]);
+        store.set_rating(&weird, 4);
+        store.set_color(&weird, Some("blue"));
+        store.set_comment(&weird, "multi\nline ☃");
+        store.upsert_collection(Collection::new(
+            "Big PDFs",
+            "ext:pdf size:>10mb",
+            vec![dir.path().to_path_buf()],
+        ));
+        store.recents.push(dir.path().join("one"));
+        store.recents.push(dir.path().join("two"));
+        store.recents.push(dir.path().join("one")); // dedup, back to front
+        store.favorites.add(dir.path().join("pinned"));
+        assert!(!store.favorites.add(dir.path().join("pinned")));
+
+        let file = dir.path().join("library.toml");
+        store.save(&file).unwrap();
+        let loaded = LibraryStore::load(&file).unwrap();
+        assert_eq!(loaded, store);
+        assert_eq!(loaded.recents.items[0], dir.path().join("one"));
+        assert_eq!(LibraryStore::parse(&store.serialize()), store);
+
+        // Missing file -> empty store, not an error.
+        assert_eq!(
+            LibraryStore::load(&dir.path().join("nope.toml")).unwrap(),
+            LibraryStore::new()
+        );
+        // Garbage is tolerated.
+        let junk = LibraryStore::parse("not a file\n[[item]]\npath = 42\nrating = x\n");
+        assert!(junk.items.is_empty());
+    }
+
+    #[test]
+    fn rename_and_prune_follow_files() {
+        let dir = TempDir::new("library-rename");
+        let old = dir.write("old.txt", b"hi");
+        let new = dir.path().join("new.txt");
+        let mut store = LibraryStore::new();
+        store.set_rating(&old, 5);
+        store.recents.push(old.clone());
+        store.favorites.add(old.clone());
+        fs::rename(&old, &new).unwrap();
+        store.rename_path(&old, &new);
+        assert_eq!(store.meta(&new).unwrap().rating, 5);
+        assert_eq!(store.recents.items, vec![new.clone()]);
+        assert!(store.favorites.contains(&new));
+
+        store.set_rating(&dir.path().join("ghost.txt"), 1);
+        assert_eq!(store.prune_missing(), 1);
+        assert!(store.meta(&new).is_some());
+    }
+
+    #[test]
+    fn collection_evaluates_via_search_index() {
+        let dir = TempDir::new("collection");
+        dir.write("docs/report.pdf", b"%PDF");
+        dir.write("docs/notes.txt", b"hi");
+        dir.write("pics/photo.jpg", b"jpg");
+        let pdfs = Collection::new("PDFs", "ext:pdf", vec![dir.path().to_path_buf()]);
+        assert_eq!(pdfs.evaluate(), vec![dir.path().join("docs/report.pdf")]);
+
+        let mut index = SearchIndex::new();
+        index.add_tree(dir.path());
+        let photos = Collection::new("Photos", "photo", vec![dir.path().join("pics")]);
+        assert_eq!(
+            photos.evaluate_in(&index),
+            vec![dir.path().join("pics/photo.jpg")]
+        );
+        // Root filter excludes matches outside the roots.
+        let wrong_root = Collection::new("Nope", "report", vec![dir.path().join("pics")]);
+        assert!(wrong_root.evaluate_in(&index).is_empty());
+    }
+
+    #[test]
+    fn recents_and_favorites_behavior() {
+        let mut recents = Recents {
+            items: Vec::new(),
+            capacity: 3,
+        };
+        for name in ["a", "b", "c", "d"] {
+            recents.push(PathBuf::from(name));
+        }
+        assert_eq!(
+            recents.items,
+            vec![PathBuf::from("d"), PathBuf::from("c"), PathBuf::from("b")]
+        );
+        recents.push(PathBuf::from("c"));
+        assert_eq!(recents.items[0], PathBuf::from("c"));
+        assert_eq!(recents.items.len(), 3);
+
+        let mut favs = Favorites::default();
+        assert!(favs.toggle(PathBuf::from("/a")));
+        assert!(favs.toggle(PathBuf::from("/b")));
+        assert!(!favs.toggle(PathBuf::from("/a")));
+        assert_eq!(favs.items, vec![PathBuf::from("/b")]);
+        favs.add(PathBuf::from("/c"));
+        favs.add(PathBuf::from("/d"));
+        assert!(favs.reorder(2, 0));
+        assert_eq!(
+            favs.items,
+            vec![
+                PathBuf::from("/d"),
+                PathBuf::from("/b"),
+                PathBuf::from("/c")
+            ]
+        );
+        assert!(!favs.reorder(9, 0));
+    }
+
+    #[test]
+    fn session_round_trip() {
+        let dir = TempDir::new("session");
+        let session = Session {
+            tabs: vec![
+                TabState {
+                    path: PathBuf::from("/home/user"),
+                    pinned: true,
+                    title: Some("Home".into()),
+                },
+                TabState::new(PathBuf::from("/home/user/Downloads")),
+            ],
+            active_tab: 1,
+            panes: vec![
+                PaneState {
+                    path: PathBuf::from("/home/user"),
+                    sort: SortKey::Modified,
+                    ascending: false,
+                    view: ViewMode::Grid,
+                    show_hidden: true,
+                    selected: Some(PathBuf::from("/home/user/file.txt")),
+                },
+                PaneState::new(PathBuf::from("/mnt/data")),
+            ],
+            active_pane: 1,
+            theme: "dark".into(),
+            window_size: Some((1440, 900)),
+        };
+        assert_eq!(Session::parse(&session.serialize()), session);
+        let file = dir.path().join("session.toml");
+        session.save(&file).unwrap();
+        assert_eq!(Session::load(&file).unwrap(), session);
+
+        // Out-of-range indices normalize; junk tolerated.
+        let mut broken = Session::parse("[[tab]]\npath = \"/x\"\n[session]\nactive_tab = 99\n");
+        broken.normalize();
+        assert_eq!(broken.active_tab, 0);
+        assert_eq!(Session::parse("garbage"), Session::default());
+    }
+
+    #[test]
+    fn compare_and_sync_plan() {
+        let dir = TempDir::new("compare");
+        let left = dir.mkdir("left");
+        let right = dir.mkdir("right");
+        dir.write("left/same.txt", b"same");
+        dir.write("right/same.txt", b"same");
+        dir.write("left/only-left.txt", b"L");
+        dir.write("right/only-right.txt", b"R");
+        dir.write("left/changed.txt", b"newer longer");
+        dir.write("right/changed.txt", b"old");
+        dir.write("left/sub/deep.txt", b"deep");
+
+        let diff = compare_trees(&left, &right, CompareOptions::default());
+        let kind_of = |rel: &str| {
+            diff.iter()
+                .find(|d| d.rel_path == Path::new(rel))
+                .map(|d| d.kind)
+        };
+        assert_eq!(kind_of("same.txt"), Some(DiffKind::Same));
+        assert_eq!(kind_of("only-left.txt"), Some(DiffKind::OnlyLeft));
+        assert_eq!(kind_of("only-right.txt"), Some(DiffKind::OnlyRight));
+        assert_eq!(kind_of("changed.txt"), Some(DiffKind::Changed));
+        assert_eq!(kind_of("sub/deep.txt"), Some(DiffKind::OnlyLeft));
+
+        // Mirror left -> right with deletes, then trees match.
+        let plan = plan_sync(&diff, &left, &right, SyncDirection::LeftToRight, true);
+        assert_eq!(plan.deletes(), 1);
+        assert!(plan.copies() >= 3);
+        plan.execute().unwrap();
+        let after = compare_trees(&left, &right, CompareOptions::default());
+        assert!(after.iter().all(|d| d.kind == DiffKind::Same), "{after:?}");
+
+        // Bidirectional: one-sided copies both ways, changed = conflict.
+        dir.write("left/new-left.txt", b"NL");
+        dir.write("right/new-right.txt", b"NR");
+        dir.write("left/same.txt", b"edited on left!");
+        let diff = compare_trees(&left, &right, CompareOptions::default());
+        let plan = plan_sync(&diff, &left, &right, SyncDirection::Bidirectional, false);
+        assert_eq!(plan.conflicts(), 1);
+        assert_eq!(plan.deletes(), 0);
+        plan.execute().unwrap();
+        assert!(right.join("new-left.txt").exists());
+        assert!(left.join("new-right.txt").exists());
+        // Conflict untouched.
+        assert_eq!(fs::read(right.join("same.txt")).unwrap(), b"same");
+    }
+
+    #[test]
+    fn compare_hash_detects_same_size_change() {
+        let dir = TempDir::new("compare-hash");
+        let left = dir.mkdir("l");
+        let right = dir.mkdir("r");
+        dir.write("l/data.bin", b"AAAA");
+        dir.write("r/data.bin", b"BBBB");
+        let no_hash = compare_trees(&left, &right, CompareOptions::default());
+        assert_eq!(no_hash[0].kind, DiffKind::Same); // same size + mtime window
+        let hashed = compare_trees(
+            &left,
+            &right,
+            CompareOptions {
+                hash: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(hashed[0].kind, DiffKind::Changed);
+    }
+
+    #[test]
+    fn organize_plan_and_execute() {
+        let dir = TempDir::new("organize");
+        let root = dir.mkdir("inbox");
+        dir.write("inbox/photo.jpg", b"jpg");
+        dir.write("inbox/report.pdf", b"pdf");
+        dir.write("inbox/notes.txt", b"txt");
+        dir.write("inbox/big.iso", &[0u8; 2048]);
+        let now = now_unix();
+        let rules = vec![
+            OrganizeRule::new("images", "Pictures/{year}").with_extensions(&["jpg", "png"]),
+            OrganizeRule::new("docs", "Documents").with_extensions(&["pdf"]),
+            OrganizeRule {
+                min_size: Some(1024),
+                ..OrganizeRule::new("big", "Big/{ext}")
+            },
+        ];
+        let plan = plan_organize(&root, &rules, false, now);
+        assert_eq!(plan.moves.len(), 3);
+        assert_eq!(plan.unmatched, vec![root.join("notes.txt")]);
+        let year = &format_date_utc(now)[0..4];
+        assert!(plan
+            .moves
+            .iter()
+            .any(|m| m.to == root.join(format!("Pictures/{year}/photo.jpg"))));
+        assert!(plan
+            .moves
+            .iter()
+            .any(|m| m.to == root.join("Big/iso/big.iso")));
+
+        // Dry run moved nothing.
+        assert!(root.join("photo.jpg").exists());
+        assert_eq!(plan.execute().unwrap(), 3);
+        assert!(root.join(format!("Pictures/{year}/photo.jpg")).exists());
+        assert!(root.join("Documents/report.pdf").exists());
+        assert!(root.join("notes.txt").exists());
+
+        // Age + name rules, {name} template, collision unique-ifying.
+        dir.write("inbox/old-backup.zip", b"z");
+        dir.write("inbox/Archive/old-backup.zip", b"existing");
+        let mut old_rule = OrganizeRule::new("old", "Archive/{name}");
+        old_rule.name_contains = Some("backup".into());
+        old_rule.older_than_days = Some(30);
+        // Not old enough relative to now...
+        let plan = plan_organize(&root, &[old_rule.clone()], false, now);
+        assert!(plan.moves.is_empty());
+        // ...but old enough 60 days from now.
+        let plan = plan_organize(&root, &[old_rule], false, now + 60 * 86_400);
+        assert_eq!(plan.moves.len(), 1);
+        plan.execute().unwrap();
+        assert!(root.join("Archive/old-backup (1).zip").exists());
+    }
+}

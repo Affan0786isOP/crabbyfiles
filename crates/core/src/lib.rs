@@ -17,10 +17,13 @@
 //! - [`watch`]: inotify filesystem watcher (Linux)
 //! - [`trash`]: freedesktop trash spec (files/ + info/.trashinfo)
 //! - [`net`]: HTTP/1.1 + WebDAV + FTP clients
+//! - [`library`]: tags/ratings/comments, collections, session, recents/
+//!   favorites, folder compare/sync, auto-organize rules
 
 pub mod archive;
 pub mod duplicates;
 pub mod entry;
+pub mod library;
 pub mod loader;
 pub mod nearby;
 pub mod net;
@@ -65,4 +68,11 @@ pub use net::{
     base64_encode, build_http_request, decode_chunked, parse_list_line, parse_multistatus,
     parse_pasv_response, percent_decode, percent_encode, DavClient, DavEntry, FtpClient, FtpEntry,
     HttpClient, HttpResponse, NetError, Url,
+};
+
+pub use library::{
+    compare_trees, parse_sections, plan_organize, plan_sync, quote, unique_path, unquote,
+    unquote_array, Collection, CompareOptions, DiffEntry, DiffKind, Favorites, ItemMeta,
+    LibraryStore, OrganizeMove, OrganizePlan, OrganizeRule, PaneState, Recents, Section, Session,
+    SyncAction, SyncActionKind, SyncDirection, SyncPlan, TabState, ViewMode,
 };

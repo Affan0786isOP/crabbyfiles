@@ -1,0 +1,223 @@
+//! Deterministic mutation fuzzing of every parser that touches untrusted
+//! bytes: ZIP archive + inflate, preview metadata (EXIF/ID3/FLAC/PDF/text),
+//! the foundation config parser, and the library/session sidecar parsers.
+//!
+//! No external fuzzer: a seeded xorshift PRNG mutates valid seed inputs
+//! (bit flips, byte sets, truncations, insertions, chunk swaps) and asserts
+//! the parsers return Ok/Err/None instead of panicking or hanging.
+//! Iterations are bounded so `cargo test` stays fast; bump `ITERATIONS`
+//! locally for a longer soak.
+
+use unify_core::archive::{deflate, inflate, list_zip, read_zip_entry, ZipWriter};
+use unify_core::library::{LibraryStore, Session};
+use unify_core::preview::{
+    detect_encoding, metadata_from_bytes, parse_exif, parse_flac, parse_id3v2, parse_pdf,
+    preview_hex, preview_text,
+};
+
+const ITERATIONS: usize = 4_000;
+
+/// xorshift64* — tiny deterministic PRNG, same sequence on every run.
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    fn below(&mut self, n: usize) -> usize {
+        if n == 0 {
+            0
+        } else {
+            (self.next() % n as u64) as usize
+        }
+    }
+}
+
+/// Apply 1-8 random mutations to a copy of `seed`.
+fn mutate(rng: &mut Rng, seed: &[u8]) -> Vec<u8> {
+    let mut data = seed.to_vec();
+    let mutations = 1 + rng.below(8);
+    for _ in 0..mutations {
+        if data.is_empty() {
+            data.push(rng.next() as u8);
+            continue;
+        }
+        match rng.below(6) {
+            0 => {
+                // Bit flip.
+                let i = rng.below(data.len());
+                data[i] ^= 1 << rng.below(8);
+            }
+            1 => {
+                // Byte set (biased to structurally interesting values).
+                let i = rng.below(data.len());
+                data[i] =
+                    [0x00, 0xFF, 0x50, 0x4B, b'"', b'[', b']', b'=', b'\n', 0x7F][rng.below(10)];
+            }
+            2 => {
+                // Truncate.
+                let keep = rng.below(data.len());
+                data.truncate(keep);
+            }
+            3 => {
+                // Insert random bytes.
+                let at = rng.below(data.len() + 1);
+                let count = 1 + rng.below(16);
+                for j in 0..count {
+                    data.insert(at + j, rng.next() as u8);
+                }
+            }
+            4 => {
+                // Delete a chunk.
+                let at = rng.below(data.len());
+                let count = (1 + rng.below(32)).min(data.len() - at);
+                data.drain(at..at + count);
+            }
+            _ => {
+                // Duplicate a chunk elsewhere (length-field confusion).
+                let at = rng.below(data.len());
+                let count = (1 + rng.below(32)).min(data.len() - at);
+                let chunk: Vec<u8> = data[at..at + count].to_vec();
+                let dest = rng.below(data.len() + 1);
+                for (j, byte) in chunk.into_iter().enumerate() {
+                    data.insert(dest + j, byte);
+                }
+            }
+        }
+        // Keep inputs bounded so a mutation can't balloon memory/time.
+        data.truncate(64 * 1024);
+    }
+    data
+}
+
+fn zip_seed() -> Vec<u8> {
+    let mut writer = ZipWriter::new();
+    writer.add_dir("docs");
+    writer.add_file("docs/hello.txt", b"hello hello hello world", true);
+    writer.add_file("data.bin", &[7u8; 512], false);
+    writer.add_file("empty", b"", true);
+    writer.finish()
+}
+
+fn jpeg_exif_seed() -> Vec<u8> {
+    // Minimal JPEG SOI + APP1 Exif header with a tiny TIFF IFD.
+    let mut v = vec![0xFF, 0xD8, 0xFF, 0xE1, 0x00, 0x22];
+    v.extend_from_slice(b"Exif\0\0");
+    v.extend_from_slice(b"II*\0\x08\0\0\0"); // little-endian TIFF, IFD at 8
+    v.extend_from_slice(&[1, 0]); // one entry
+    v.extend_from_slice(&[0x0F, 0x01, 2, 0, 6, 0, 0, 0, 26, 0, 0, 0]); // Make, ASCII
+    v.extend_from_slice(&[0, 0, 0, 0]); // next IFD
+    v.extend_from_slice(b"Canon\0");
+    v.extend_from_slice(&[0xFF, 0xD9]);
+    v
+}
+
+fn id3_seed() -> Vec<u8> {
+    let mut v = b"ID3\x03\x00\x00\x00\x00\x00\x21".to_vec();
+    v.extend_from_slice(b"TIT2\x00\x00\x00\x0D\x00\x00\x00Hello World\0");
+    v.extend_from_slice(b"TPE1\x00\x00\x00\x08\x00\x00\x00Artist\0");
+    v.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
+    v
+}
+
+fn flac_seed() -> Vec<u8> {
+    let mut v = b"fLaC".to_vec();
+    v.push(0x80); // last block, STREAMINFO
+    v.extend_from_slice(&[0, 0, 34]);
+    v.extend_from_slice(&[0x10, 0x00, 0x10, 0x00]); // block sizes
+    v.extend_from_slice(&[0; 6]); // frame sizes
+    v.extend_from_slice(&[0xAC, 0x44, 0xF0, 0x00, 0x00, 0x00, 0x00, 0x00]); // rate/ch/bps
+    v.extend_from_slice(&[0; 16]); // MD5
+    v
+}
+
+fn pdf_seed() -> Vec<u8> {
+    b"%PDF-1.7\n1 0 obj\n<< /Title (Report) /Author (Roshan) /Pages 2 0 R >>\nendobj\n\
+      2 0 obj\n<< /Type /Pages /Count 3 >>\nendobj\ntrailer\n<< /Root 1 0 R >>\n%%EOF"
+        .to_vec()
+}
+
+fn config_seed() -> Vec<u8> {
+    b"# settings\n[general]\ntheme = \"dark\"\nfont_size = 14\nshow_hidden = true\n\
+      [paths]\nroots = [\"/home\", \"/mnt\"]\n[window]\nwidth = 1280\nheight = 800\n"
+        .to_vec()
+}
+
+fn library_seed() -> Vec<u8> {
+    let mut store = LibraryStore::new();
+    store.set_tags(std::path::Path::new("/x/photo.jpg"), &["family", "2026"]);
+    store.set_rating(std::path::Path::new("/x/photo.jpg"), 5);
+    store.set_comment(std::path::Path::new("/x/photo.jpg"), "best \"one\"");
+    store.serialize().into_bytes()
+}
+
+fn session_seed() -> Vec<u8> {
+    let mut session = Session::default();
+    session.tabs.push(unify_core::library::TabState::new(
+        std::path::PathBuf::from("/home"),
+    ));
+    session.theme = "dark".into();
+    session.serialize().into_bytes()
+}
+
+#[test]
+fn fuzz_archive_parsers_never_panic() {
+    let seeds = [zip_seed(), deflate(b"hello hello hello hello world")];
+    let mut rng = Rng(0xA11C_E5EED_0001);
+    for i in 0..ITERATIONS {
+        let data = mutate(&mut rng, &seeds[i % seeds.len()]);
+        let _ = inflate(&data);
+        if let Ok(entries) = list_zip(&data) {
+            for entry in &entries {
+                let _ = read_zip_entry(&data, entry);
+            }
+        }
+    }
+    // Pure random garbage too.
+    for _ in 0..ITERATIONS / 4 {
+        let len = rng.below(512);
+        let data: Vec<u8> = (0..len).map(|_| rng.next() as u8).collect();
+        let _ = inflate(&data);
+        let _ = list_zip(&data);
+    }
+}
+
+#[test]
+fn fuzz_preview_parsers_never_panic() {
+    let seeds = [jpeg_exif_seed(), id3_seed(), flac_seed(), pdf_seed()];
+    let mut rng = Rng(0xB0B5_EED0_0002);
+    for i in 0..ITERATIONS {
+        let data = mutate(&mut rng, &seeds[i % seeds.len()]);
+        let _ = parse_exif(&data);
+        let _ = parse_id3v2(&data);
+        let _ = parse_flac(&data);
+        let _ = parse_pdf(&data);
+        let _ = metadata_from_bytes(&data);
+        let _ = detect_encoding(&data);
+        let _ = preview_text(&data, 50);
+        let _ = preview_hex(&data, 256);
+    }
+}
+
+#[test]
+fn fuzz_config_and_sidecar_parsers_never_panic() {
+    let seeds = [config_seed(), library_seed(), session_seed()];
+    let mut rng = Rng(0xC0FF_EE00_0003);
+    for i in 0..ITERATIONS {
+        let data = mutate(&mut rng, &seeds[i % seeds.len()]);
+        // Parsers take &str; lossy conversion mirrors how a damaged file
+        // would be read, and also fuzz the valid-UTF8 subset directly.
+        let text = String::from_utf8_lossy(&data);
+        let _ = foundation::Config::parse(&text);
+        let store = LibraryStore::parse(&text);
+        // Re-serializing a parsed store must itself re-parse identically.
+        assert_eq!(LibraryStore::parse(&store.serialize()), store);
+        let session = Session::parse(&text);
+        assert_eq!(Session::parse(&session.serialize()), session);
+    }
+}

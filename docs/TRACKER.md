@@ -27,3 +27,5 @@ Updated: 2026-12-13
 - 2026-12-13: Windows Win32 backend (workspace checks against windows-gnu target), Wayland wire codec. Preview/metadata (EXIF/ID3/FLAC/PDF/text/hex), freedesktop trash, inotify watcher, text shaping (GSUB ligatures, GPOS/kern), bidi, line breaking. 163 workspace tests green.
 
 - 2026-12-13: App: preview pane, quick look, dark mode persisted, dual pane, breadcrumbs, command palette, batch rename dialog, duplicates view, treemap, nearby dialog. Net FTP/WebDAV/HTTP, i18n, plugin API. 185 tests green. Local only per Roshan email; zip + push at completion.
+
+- 2026-12-13: TLS 1.3 core (RFC 8448 vectors) + X.509 parser/hostname verify (chain/signature verify pending). Library: tags/ratings/comments, collections, session, recents/favorites, folder compare/sync, auto-organize. Parser fuzzing no panics. 207 tests green. Local only.

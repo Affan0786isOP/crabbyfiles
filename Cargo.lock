@@ -29,6 +29,9 @@ dependencies = [
 [[package]]
 name = "unify-core"
 version = "0.1.0"
+dependencies = [
+ "foundation",
+]
 
 [[package]]
 name = "unify-explorer"

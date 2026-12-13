@@ -6,3 +6,6 @@ description = "File engine for Unify Explorer: enumeration, operations, search. 
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+
+[dev-dependencies]
+foundation = { path = "../foundation" }
