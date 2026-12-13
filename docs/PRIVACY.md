@@ -1,6 +1,6 @@
 # Privacy
 
-Short version: **Unify Explorer has no telemetry.** No analytics,
+Short version: **CrabbyFiles has no telemetry.** No analytics,
 no crash reporting service, no usage statistics, no advertising
 IDs, no "anonymous" phone-home of any kind. There is no server of
 ours for it to talk to.

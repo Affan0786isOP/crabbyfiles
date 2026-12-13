@@ -1,22 +1,22 @@
 //! Update UI: background check/download, prompts, restart-to-apply.
 //!
 //! The cryptographic and staging logic lives in
-//! `unify_core::update`; this module is only presentation and
+//! `crabby_core::update`; this module is only presentation and
 //! threading. Honest current state: no update server or release
 //! signing key exists yet (`UPDATE_PUBLIC_KEY` is `None`, the
 //! manifest URL setting is blank), so checks report exactly that
 //! instead of spinning or pretending. Developers can configure
 //! their own signed manifest via Settings → About or the
-//! `UNIFY_UPDATE_URL` / `UNIFY_UPDATE_PUBKEY` environment overrides;
+//! `CRABBY_UPDATE_URL` / `CRABBY_UPDATE_PUBKEY` environment overrides;
 //! see `docs/UPDATES.md`.
 
 use crate::settings;
 use crate::*;
-use std::sync::mpsc::{Receiver, Sender};
-use unify_core::update::{
+use crabby_core::update::{
     check_for_update, current_platform_id, download_and_stage, hex_decode as update_hex_decode,
     UpdateCheck, UPDATE_MANIFEST_URL, UPDATE_PUBLIC_KEY,
 };
+use std::sync::mpsc::{Receiver, Sender};
 
 pub(crate) enum UpdateMsg {
     Checked(Result<UpdateCheck, String>),
@@ -30,8 +30,8 @@ pub(crate) struct UpdateDlg {
     pub published: String,
     pub size: u64,
     /// Manifest + artifact kept for the download step.
-    pub manifest: unify_core::Manifest,
-    pub artifact: unify_core::Artifact,
+    pub manifest: crabby_core::Manifest,
+    pub artifact: crabby_core::Artifact,
 }
 
 pub(crate) struct UpdateUi {
@@ -48,7 +48,7 @@ pub(crate) struct UpdateUi {
 
 impl UpdateUi {
     pub(crate) fn new() -> Self {
-        let staged = unify_core::pending_staged(&settings::update_stage_dir());
+        let staged = crabby_core::pending_staged(&settings::update_stage_dir());
         Self {
             status: match &staged {
                 Some(s) => format!(
@@ -73,7 +73,7 @@ impl UpdateUi {
 /// environment overrides, then Settings, then the built-in
 /// constants. `None` is the shipped, honest state.
 pub(crate) fn configured_with(settings_url: &str) -> Option<(String, [u8; 32])> {
-    let url = std::env::var("UNIFY_UPDATE_URL")
+    let url = std::env::var("CRABBY_UPDATE_URL")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .or_else(|| {
@@ -81,7 +81,7 @@ pub(crate) fn configured_with(settings_url: &str) -> Option<(String, [u8; 32])> 
             (!s.is_empty()).then(|| s.to_string())
         })
         .or_else(|| (!UPDATE_MANIFEST_URL.is_empty()).then(|| UPDATE_MANIFEST_URL.to_string()))?;
-    let key = std::env::var("UNIFY_UPDATE_PUBKEY")
+    let key = std::env::var("CRABBY_UPDATE_PUBKEY")
         .ok()
         .and_then(|hex| update_hex_decode(&hex))
         .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
@@ -108,7 +108,7 @@ impl App {
             }
             return;
         };
-        let current = match unify_core::Version::parse(env!("CARGO_PKG_VERSION")) {
+        let current = match crabby_core::Version::parse(env!("CARGO_PKG_VERSION")) {
             Some(v) => v,
             None => return,
         };
@@ -117,7 +117,7 @@ impl App {
         let (tx, rx): (Sender<UpdateMsg>, Receiver<UpdateMsg>) = std::sync::mpsc::channel();
         self.update.rx = Some(rx);
         std::thread::spawn(move || {
-            let client = unify_core::HttpClient::default();
+            let client = crabby_core::HttpClient::default();
             let result = check_for_update(&client, &url, &current, &key, &current_platform_id())
                 .map_err(|e| e.to_string());
             let _ = tx.send(UpdateMsg::Checked(result));
@@ -139,7 +139,7 @@ impl App {
         let (tx, rx): (Sender<UpdateMsg>, Receiver<UpdateMsg>) = std::sync::mpsc::channel();
         self.update.rx = Some(rx);
         std::thread::spawn(move || {
-            let client = unify_core::HttpClient::default();
+            let client = crabby_core::HttpClient::default();
             let result = download_and_stage(&client, &manifest, &artifact, &stage_dir)
                 .map(|staged| staged.version)
                 .map_err(|e| e.to_string());
@@ -209,18 +209,17 @@ impl App {
                 return;
             }
         };
-        match unify_core::apply_staged_update(&stage_dir, &exe) {
+        match crabby_core::apply_staged_update(&stage_dir, &exe) {
             Ok(Some(version)) => {
                 self.update.staged_version = None;
                 self.update.restart_prompt = false;
                 // Clean-exit marker: the re-exec is a fresh start,
                 // not a crash, so don't offer session restore.
                 crate::crash::mark_clean_exit(&settings::session_path());
-                eprintln!("unify-explorer: updated to {version}, restarting");
+                eprintln!("crabbyfiles: updated to {version}, restarting");
                 reexec(&exe);
                 // reexec only returns on failure.
-                self.tab().status =
-                    format!("Updated to {version} — please restart Unify Explorer.");
+                self.tab().status = format!("Updated to {version} — please restart CrabbyFiles.");
             }
             Ok(None) => {
                 self.update.restart_prompt = false;
@@ -264,7 +263,7 @@ impl App {
             let mut lines = vec![format!(
                 "You have {}. Download size {}.",
                 env!("CARGO_PKG_VERSION"),
-                unify_core::format_size(dlg.size)
+                crabby_core::format_size(dlg.size)
             )];
             if !dlg.published.is_empty() {
                 lines.push(format!("Published {}.", dlg.published));
@@ -387,7 +386,7 @@ impl App {
 }
 
 /// Replace this process with the (new) executable. Returns only on
-/// failure. The `UNIFY_UPDATE_APPLIED` guard stops a staged-update
+/// failure. The `CRABBY_UPDATE_APPLIED` guard stops a staged-update
 /// loop if the new binary somehow still sees a stage marker.
 fn reexec(exe: &std::path::Path) {
     #[cfg(unix)]
@@ -395,19 +394,19 @@ fn reexec(exe: &std::path::Path) {
         use std::os::unix::process::CommandExt;
         let err = std::process::Command::new(exe)
             .args(std::env::args_os().skip(1))
-            .env("UNIFY_UPDATE_APPLIED", "1")
+            .env("CRABBY_UPDATE_APPLIED", "1")
             .exec();
-        eprintln!("unify-explorer: re-exec failed: {err}");
+        eprintln!("crabbyfiles: re-exec failed: {err}");
     }
     #[cfg(not(unix))]
     {
         match std::process::Command::new(exe)
             .args(std::env::args_os().skip(1))
-            .env("UNIFY_UPDATE_APPLIED", "1")
+            .env("CRABBY_UPDATE_APPLIED", "1")
             .spawn()
         {
             Ok(_) => std::process::exit(0),
-            Err(e) => eprintln!("unify-explorer: restart spawn failed: {e}"),
+            Err(e) => eprintln!("crabbyfiles: restart spawn failed: {e}"),
         }
     }
 }
@@ -417,16 +416,16 @@ fn reexec(exe: &std::path::Path) {
 /// Returns a status line to show when something happened.
 pub(crate) fn apply_staged_at_startup() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
-    unify_core::cleanup_old_exe(&exe);
-    if std::env::var_os("UNIFY_UPDATE_APPLIED").is_some() {
+    crabby_core::cleanup_old_exe(&exe);
+    if std::env::var_os("CRABBY_UPDATE_APPLIED").is_some() {
         return None;
     }
-    match unify_core::apply_staged_update(&settings::update_stage_dir(), &exe) {
+    match crabby_core::apply_staged_update(&settings::update_stage_dir(), &exe) {
         Ok(Some(version)) => {
-            eprintln!("unify-explorer: applied staged update {version}, restarting");
+            eprintln!("crabbyfiles: applied staged update {version}, restarting");
             reexec(&exe);
             Some(format!(
-                "Updated to {version} — please restart Unify Explorer."
+                "Updated to {version} — please restart CrabbyFiles."
             ))
         }
         Ok(None) => None,

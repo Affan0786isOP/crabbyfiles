@@ -1,6 +1,6 @@
 # Updates
 
-How Unify Explorer updates itself, and how a release is signed.
+How CrabbyFiles updates itself, and how a release is signed.
 
 ## Current state (honest)
 
@@ -14,13 +14,13 @@ it activates when a key + URL are configured.
 Developers can run their own signed manifest today:
 
 ```sh
-UNIFY_UPDATE_URL=https://example.com/unify/manifest.json \
-UNIFY_UPDATE_PUBKEY=<64 hex chars> \
-unify-explorer
+CRABBY_UPDATE_URL=https://example.com/crabbyfiles/manifest.json \
+CRABBY_UPDATE_PUBKEY=<64 hex chars> \
+crabbyfiles
 ```
 
 or set the manifest URL in Settings → About (the key still has to
-come from the binary or `UNIFY_UPDATE_PUBKEY` — a URL alone is
+come from the binary or `CRABBY_UPDATE_PUBKEY` — a URL alone is
 never trusted).
 
 ## Trust model
@@ -51,13 +51,13 @@ never trusted).
     "artifacts": [
       {
         "platform": "linux-x86_64",
-        "url": "https://example.com/releases/0.2.0/unify-explorer",
+        "url": "https://example.com/releases/0.2.0/crabbyfiles",
         "sha256": "<64 lowercase hex>",
         "size": 1565208
       },
       {
         "platform": "windows-x86_64",
-        "url": "https://example.com/releases/0.2.0/unify-explorer.exe",
+        "url": "https://example.com/releases/0.2.0/crabbyfiles.exe",
         "sha256": "<64 lowercase hex>",
         "size": 1600000
       }
@@ -104,8 +104,8 @@ let seed: [u8; 32] = /* 32 random bytes from the OS RNG, offline */;
 let public = foundation::verify::ed25519_public_key(&seed);
 // Paste `public` into UPDATE_PUBLIC_KEY in crates/core/src/update.rs.
 
-let manifest = unify_core::Manifest { /* version, notes, artifacts */ };
-let envelope = unify_core::build_signed_manifest(&manifest, &seed);
+let manifest = crabby_core::Manifest { /* version, notes, artifacts */ };
+let envelope = crabby_core::build_signed_manifest(&manifest, &seed);
 // Publish `envelope` at the manifest URL over HTTPS.
 ```
 

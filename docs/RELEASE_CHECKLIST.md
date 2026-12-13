@@ -5,7 +5,7 @@ unless the exception is written next to it.
 
 ## Version & docs
 - [ ] Bump version in every `crates/*/Cargo.toml` and
-      `packaging/windows/unify-explorer.iss` (`AppVersion`) — they must match.
+      `packaging/windows/crabbyfiles.iss` (`AppVersion`) — they must match.
 - [ ] Update `CHANGELOG.md` (move Unreleased → version + date).
 - [ ] Update `docs/TRACKER.md` status table and log.
 - [ ] README status/features still accurate; screenshots current.
@@ -27,7 +27,7 @@ unless the exception is written next to it.
 
 ## Windows
 - [ ] `cargo build --release` on Windows; app launches, navigates, copies.
-- [ ] Inno Setup installer builds (`ISCC.exe packaging\windows\unify-explorer.iss`).
+- [ ] Inno Setup installer builds (`ISCC.exe packaging\windows\crabbyfiles.iss`).
 - [ ] Install / upgrade / uninstall on clean Windows 10 and 11 VMs.
 - [ ] Exe + installer code-signed; SmartScreen behavior checked.
 - [ ] `.ico` embedded (exe resources + `SetupIconFile`).

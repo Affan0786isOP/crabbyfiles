@@ -3,9 +3,9 @@
 //! TOML-subset file parsed by `foundation::Config`, preserving any
 //! unknown keys already in the file.
 //!
-//! Portable mode: `UNIFY_PORTABLE=1` (or `true`/`yes`) in the
+//! Portable mode: `CRABBY_PORTABLE=1` (or `true`/`yes`) in the
 //! environment, or a `portable.txt` file beside the executable, puts
-//! config + data in `unify-explorer-data/` beside the executable
+//! config + data in `crabbyfiles-data/` beside the executable
 //! instead of the per-user config/data directories.
 
 use crate::*;
@@ -129,7 +129,7 @@ fn exe_dir() -> PathBuf {
 }
 
 pub(crate) fn portable_mode() -> bool {
-    portable_mode_in(std::env::var("UNIFY_PORTABLE").ok().as_deref(), &exe_dir())
+    portable_mode_in(std::env::var("CRABBY_PORTABLE").ok().as_deref(), &exe_dir())
 }
 
 /// Pure core of portable detection, for tests.
@@ -144,13 +144,41 @@ pub(crate) fn portable_mode_in(env_value: Option<&str>, exe_dir: &Path) -> bool 
         }
     }
     exe_dir.join("portable.txt").is_file()
+        // Pre-rename portable installs: a legacy data folder beside
+        // the executable still means portable (migrated on first use).
+        || exe_dir.join("unify-explorer-data").is_dir()
 }
 
 fn home() -> PathBuf {
-    unify_core::home_dir().unwrap_or_else(|| PathBuf::from("."))
+    crabby_core::home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
-pub(crate) fn config_dir() -> PathBuf {
+fn config_dir_new() -> PathBuf {
+    if portable_mode() {
+        exe_dir().join("crabbyfiles-data")
+    } else if cfg!(windows) {
+        home().join("AppData/Roaming/CrabbyFiles")
+    } else if cfg!(target_os = "macos") {
+        home().join("Library/Application Support/CrabbyFiles")
+    } else {
+        home().join(".config/crabbyfiles")
+    }
+}
+
+fn data_dir_new() -> PathBuf {
+    if portable_mode() {
+        exe_dir().join("crabbyfiles-data")
+    } else if cfg!(windows) {
+        home().join("AppData/Local/CrabbyFiles")
+    } else if cfg!(target_os = "macos") {
+        home().join("Library/Application Support/CrabbyFiles")
+    } else {
+        home().join(".local/share/crabbyfiles")
+    }
+}
+
+/// Pre-rename (Unify Explorer) locations, for one-time migration.
+fn legacy_config_dir() -> PathBuf {
     if portable_mode() {
         exe_dir().join("unify-explorer-data")
     } else if cfg!(windows) {
@@ -162,7 +190,7 @@ pub(crate) fn config_dir() -> PathBuf {
     }
 }
 
-pub(crate) fn data_dir() -> PathBuf {
+fn legacy_data_dir() -> PathBuf {
     if portable_mode() {
         exe_dir().join("unify-explorer-data")
     } else if cfg!(windows) {
@@ -174,64 +202,94 @@ pub(crate) fn data_dir() -> PathBuf {
     }
 }
 
+/// Move a legacy directory to its CrabbyFiles location, once.
+/// Only when the new location does not exist yet; if both exist the
+/// new one wins and the legacy folder is left untouched.
+fn migrate_legacy_dir(legacy: &Path, new: &Path) {
+    if legacy != new && legacy.is_dir() && !new.exists() {
+        if let Some(parent) = new.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::rename(legacy, new);
+    }
+}
+
+fn migrate_legacy_dirs_once() {
+    static DONE: OnceLock<()> = OnceLock::new();
+    DONE.get_or_init(|| {
+        migrate_legacy_dir(&legacy_config_dir(), &config_dir_new());
+        migrate_legacy_dir(&legacy_data_dir(), &data_dir_new());
+    });
+}
+
+pub(crate) fn config_dir() -> PathBuf {
+    migrate_legacy_dirs_once();
+    config_dir_new()
+}
+
+pub(crate) fn data_dir() -> PathBuf {
+    migrate_legacy_dirs_once();
+    data_dir_new()
+}
+
 pub(crate) fn settings_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("UNIFY_SETTINGS_FILE") {
+    if let Some(path) = std::env::var_os("CRABBY_SETTINGS_FILE") {
         return PathBuf::from(path);
     }
     config_dir().join("settings.toml")
 }
 
 pub(crate) fn identity_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("UNIFY_NEARBY_IDENTITY") {
+    if let Some(path) = std::env::var_os("CRABBY_NEARBY_IDENTITY") {
         return PathBuf::from(path);
     }
     config_dir().join("nearby-identity.key")
 }
 
 pub(crate) fn trust_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("UNIFY_TRUST_FILE") {
+    if let Some(path) = std::env::var_os("CRABBY_TRUST_FILE") {
         return PathBuf::from(path);
     }
     config_dir().join("trusted-devices.txt")
 }
 
 pub(crate) fn library_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("UNIFY_LIBRARY_FILE") {
+    if let Some(path) = std::env::var_os("CRABBY_LIBRARY_FILE") {
         return PathBuf::from(path);
     }
     data_dir().join("library.toml")
 }
 
 pub(crate) fn update_stage_dir() -> PathBuf {
-    if let Some(path) = std::env::var_os("UNIFY_UPDATE_STAGE_DIR") {
+    if let Some(path) = std::env::var_os("CRABBY_UPDATE_STAGE_DIR") {
         return PathBuf::from(path);
     }
     data_dir().join("updates")
 }
 
 pub(crate) fn crash_dir() -> PathBuf {
-    if let Some(path) = std::env::var_os("UNIFY_CRASH_DIR") {
+    if let Some(path) = std::env::var_os("CRABBY_CRASH_DIR") {
         return PathBuf::from(path);
     }
     data_dir().join("crashes")
 }
 
 pub(crate) fn session_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("UNIFY_SESSION_FILE") {
+    if let Some(path) = std::env::var_os("CRABBY_SESSION_FILE") {
         return PathBuf::from(path);
     }
     data_dir().join("session.toml")
 }
 
 pub(crate) fn plugins_dir() -> PathBuf {
-    if let Some(path) = std::env::var_os("UNIFY_PLUGINS_DIR") {
+    if let Some(path) = std::env::var_os("CRABBY_PLUGINS_DIR") {
         return PathBuf::from(path);
     }
     config_dir().join("plugins")
 }
 
 pub(crate) fn index_path() -> PathBuf {
-    if let Some(path) = std::env::var_os("UNIFY_INDEX_FILE") {
+    if let Some(path) = std::env::var_os("CRABBY_INDEX_FILE") {
         return PathBuf::from(path);
     }
     data_dir().join("search-index.bin")
@@ -245,7 +303,7 @@ pub(crate) fn system_dark() -> bool {
 }
 
 fn detect_system_dark() -> bool {
-    if let Ok(v) = std::env::var("UNIFY_SYSTEM_THEME") {
+    if let Ok(v) = std::env::var("CRABBY_SYSTEM_THEME") {
         return v.trim().eq_ignore_ascii_case("dark");
     }
     #[cfg(windows)]
@@ -2000,7 +2058,7 @@ impl App {
                     card(2),
                     "Thumbnail & preview",
                     if cfg!(windows) {
-                        "Needs unify_shell.dll"
+                        "Needs crabby_shell.dll"
                     } else {
                         "Windows only"
                     },
@@ -2105,7 +2163,8 @@ impl App {
                 let mut lines: Vec<(String, bool)> = vec![(self.update.status.clone(), true)];
                 lines.extend(
                     [
-                        "One file explorer for Windows and Linux — same look, same behavior, wherever you switch.".to_string(),
+                        "CrabbyFiles — crabbyfiles.com".to_string(),
+                        "One file explorer for Windows, Linux, and Mac — same look, same behavior, wherever you switch.".to_string(),
                         format!("Settings: {}", settings_path().display()),
                         format!("Data: {}", data_dir().display()),
                         format!(
@@ -2113,7 +2172,7 @@ impl App {
                             if portable_mode() {
                                 "on (config + data beside the executable)"
                             } else {
-                                "off (add portable.txt beside the executable, or set UNIFY_PORTABLE=1)"
+                                "off (add portable.txt beside the executable, or set CRABBY_PORTABLE=1)"
                             }
                         ),
                         "Built entirely in Rust on our own UI engine — no third-party crates, no dependencies above the OS.".to_string(),
@@ -2294,8 +2353,29 @@ mod tests {
     }
 
     #[test]
+    fn legacy_dir_migration() {
+        let base = std::env::temp_dir().join(format!("crabby-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let legacy = base.join("unify-explorer");
+        let new = base.join("crabbyfiles");
+        std::fs::create_dir_all(&legacy).unwrap();
+        std::fs::write(legacy.join("settings.toml"), "x").unwrap();
+        migrate_legacy_dir(&legacy, &new);
+        assert!(!legacy.exists());
+        assert_eq!(
+            std::fs::read_to_string(new.join("settings.toml")).unwrap(),
+            "x"
+        );
+        // Both exist: new wins, legacy untouched.
+        std::fs::create_dir_all(&legacy).unwrap();
+        migrate_legacy_dir(&legacy, &new);
+        assert!(legacy.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn portable_detection() {
-        let dir = std::env::temp_dir().join(format!("unify-portable-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("crabby-portable-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         assert!(!portable_mode_in(None, &dir));
         assert!(portable_mode_in(Some("1"), &dir));

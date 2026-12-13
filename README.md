@@ -1,4 +1,6 @@
-# Unify Explorer
+# CrabbyFiles 🦀
+
+**[crabbyfiles.com](https://crabbyfiles.com)**
 
 **One file explorer, identical on Windows, Linux, and Mac.**
 Switch operating systems — keep your muscle memory.
@@ -8,13 +10,13 @@ the operating system**: no frameworks, no third-party crates, just Rust
 `std` and OS APIs. Single self-contained executable, no telemetry, no ads,
 no account.
 
-![Unify Explorer shell](docs/screenshot-shell.png)
+![CrabbyFiles shell](docs/screenshot-shell.png)
 
 ## Status
 
 Pre-release **0.1.0**, developed spec-first in tracked phases
 (`docs/TRACKER.md`, `docs/PLAN.md`). ~100k lines of Rust across 7 crates,
-**487 tests green**, zero external crates. The Linux (X11) build is working
+**488 tests green**, zero external crates. The Linux (X11) build is working
 and screenshot-verified, including GPU presentation (Vulkan swapchain where
 available, Auto/On/Off in Settings, CPU fallback), a parallel copy engine
 (10,000 small files ~4x faster than sequential in our VM benchmark), and
@@ -75,7 +77,7 @@ Full catalogue: `docs/spec/FEATURES.md`. User guide: `docs/USER_GUIDE.md`.
 ```bash
 cargo build --release
 cargo test --workspace
-./target/release/unify-explorer
+./target/release/crabbyfiles
 ```
 
 Linux needs a running X11 session (or XWayland) and a system font
@@ -88,7 +90,7 @@ macOS for every push to `main`.
 
 - **Linux:** `packaging/linux/install.sh` — per-user install to `~/.local`
   (binary, desktop entry, icons); `--uninstall` to remove.
-- **Windows:** `packaging/windows/unify-explorer.iss` (Inno Setup) — see
+- **Windows:** `packaging/windows/crabbyfiles.iss` (Inno Setup) — see
   `packaging/windows/installer-notes.md`.
 - **macOS:** `.app` bundle via `packaging/macos/make-app.sh` (unsigned —
   Gatekeeper will warn until notarization is sorted).

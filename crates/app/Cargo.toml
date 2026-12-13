@@ -1,5 +1,5 @@
 [package]
-name = "unify-explorer"
+name = "crabbyfiles"
 version = "0.1.0"
 edition = "2021"
 
@@ -7,6 +7,6 @@ edition = "2021"
 foundation = { path = "../foundation" }
 platform = { path = "../platform" }
 render = { path = "../render" }
-unify-text = { path = "../text" }
+crabby-text = { path = "../text" }
 ui = { path = "../ui" }
-unify-core = { path = "../core" }
+crabby-core = { path = "../core" }

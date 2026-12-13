@@ -248,7 +248,7 @@ impl OpQueue {
         let (job_tx, job_rx) = channel::<Queued>();
         let (event_tx, event_rx) = channel::<OpEvent>();
         std::thread::Builder::new()
-            .name("unify-opqueue".into())
+            .name("crabby-opqueue".into())
             .spawn(move || {
                 while let Ok(queued) = job_rx.recv() {
                     run_job(queued, &event_tx);
@@ -1198,7 +1198,7 @@ mod tests {
         let dir = TempDir::new("opqueue-trash");
         // Isolate the fallback trash dir.
         let trash = dir.mkdir("trashbin");
-        std::env::set_var("UNIFY_TRASH_DIR", &trash);
+        std::env::set_var("CRABBY_TRASH_DIR", &trash);
         let src = dir.write("gone.txt", b"bye");
         let (mut queue, rx) = OpQueue::spawn();
         let (id, _ctl) = queue.submit(OpJob::new(
@@ -1207,7 +1207,7 @@ mod tests {
             dir.path().into(),
         ));
         let outcome = drain_until_finished(&rx, id);
-        std::env::remove_var("UNIFY_TRASH_DIR");
+        std::env::remove_var("CRABBY_TRASH_DIR");
         assert_eq!(outcome.done, 1, "{:?}", outcome.errors);
         assert!(!src.exists());
         let mut stack = crate::ops::UndoStack::new();
@@ -1327,7 +1327,7 @@ mod tests {
 
     /// Benchmark: 10,000 small files in 100 folders (the rustyfiles
     /// fixture shape), sequential vs parallel pool sizes.
-    /// Run: cargo test --release -p unify-core bench_parallel -- --ignored --nocapture
+    /// Run: cargo test --release -p crabby-core bench_parallel -- --ignored --nocapture
     #[test]
     #[ignore]
     fn bench_parallel_copy_10k_small_files() {

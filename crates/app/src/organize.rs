@@ -3,9 +3,9 @@
 //! paste-clipboard-as-file. Std-only, on our own crates.
 
 use crate::*;
+use crabby_core::ops::{self, ConflictPolicy};
 use std::collections::HashMap;
 use std::sync::atomic::AtomicBool;
-use unify_core::ops::{self, ConflictPolicy};
 
 /// Finder-style color labels offered in the Tags & Rating dialog.
 pub(crate) const LABELS: &[(&str, Color)] = &[
@@ -1400,7 +1400,7 @@ mod tests {
 
     #[test]
     fn git_badges_in_real_repo() {
-        let dir = std::env::temp_dir().join(format!("unify-git-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("crabby-git-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         let git = |args: &[&str]| {

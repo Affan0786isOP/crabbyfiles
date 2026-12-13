@@ -443,7 +443,7 @@ mod tests {
             .children(vec![item]);
         b.node(
             Role::Window,
-            "Unify Explorer",
+            "CrabbyFiles",
             Rect::new(0.0, 0.0, 1180.0, 760.0),
         )
         .children(vec![list, check, field])

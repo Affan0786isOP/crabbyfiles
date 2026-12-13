@@ -4,11 +4,11 @@ plugins {
 }
 
 android {
-    namespace = "app.unify.explorer"
+    namespace = "com.crabbyfiles.app"
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "app.unify.explorer"
+        applicationId = "com.crabbyfiles.app"
         // 26 = NSD TXT attributes + ChaCha20-Poly1305 Cipher are
         // comfortably available; X25519 via KeyAgreement needs a
         // newer platform or the planned Kotlin port (docs/ANDROID.md).

@@ -1,16 +1,16 @@
-//! Example Unify Explorer plugin, compiled to WebAssembly.
+//! Example CrabbyFiles plugin, compiled to WebAssembly.
 //!
 //! Build (no dependencies, plain rustc):
 //!   rustc --target wasm32-unknown-unknown -O --crate-type cdylib \
 //!       -C panic=abort src/lib.rs -o plugin.wasm
 //!
 //! Install: copy this folder (plugin.toml + plugin.wasm) into
-//! ~/.config/unify-explorer/plugins/, then run "Reload Plugins"
+//! ~/.config/crabbyfiles/plugins/, then run "Reload Plugins"
 //! from the command palette (Ctrl+Shift+P).
 
 #![allow(static_mut_refs)]
 
-#[link(wasm_import_module = "unify")]
+#[link(wasm_import_module = "crabby")]
 extern "C" {
     fn log(ptr: *const u8, len: usize);
     fn notify(title_ptr: *const u8, title_len: usize, body_ptr: *const u8, body_len: usize)

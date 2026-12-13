@@ -1,19 +1,19 @@
 //! Operations queue UI: progress dialog (per-job + overall bars,
 //! pause/resume/cancel) and the conflict prompt (replace / skip /
-//! keep both, with apply-to-all), backed by `unify_core::opqueue`.
+//! keep both, with apply-to-all), backed by `crabby_core::opqueue`.
 //! Paste, delete-to-trash, and drag-and-drop all submit jobs here;
 //! finished jobs push their undo actions onto the app undo stack.
 
 use crate::{App, TextRenderer};
+use crabby_core::opqueue::{
+    ConflictAnswer, ConflictChoice, JobControl, JobKind, OpEvent, OpJob, OpQueue,
+};
+use crabby_core::ops::OpProgress;
 use foundation::{Color, Point, Rect};
 use platform::Key;
 use render::Painter;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender};
-use unify_core::opqueue::{
-    ConflictAnswer, ConflictChoice, JobControl, JobKind, OpEvent, OpJob, OpQueue,
-};
-use unify_core::ops::OpProgress;
 
 pub(crate) struct JobView {
     id: u64,
@@ -338,8 +338,8 @@ impl App {
                     },
                     job.item + 1,
                     job.items_total,
-                    unify_core::format_size(progress.bytes_done),
-                    unify_core::format_size(progress.bytes_total),
+                    crabby_core::format_size(progress.bytes_done),
+                    crabby_core::format_size(progress.bytes_total),
                     if name.is_empty() {
                         String::new()
                     } else {

@@ -6,14 +6,14 @@
 //! that is stated in the dialog. Conflicts in bidirectional mode are
 //! listed and skipped, never silently resolved.
 //!
-//! Debug hooks: `UNIFY_COMPARE=<left>|<right>` opens compare
-//! prefilled (add `UNIFY_COMPARE_RUN=1` to run it),
-//! `UNIFY_ORGANIZE=1` opens auto-organize for the current folder
-//! (add `UNIFY_ORGANIZE_RUN=1` to preview the default rules).
+//! Debug hooks: `CRABBY_COMPARE=<left>|<right>` opens compare
+//! prefilled (add `CRABBY_COMPARE_RUN=1` to run it),
+//! `CRABBY_ORGANIZE=1` opens auto-organize for the current folder
+//! (add `CRABBY_ORGANIZE_RUN=1` to preview the default rules).
 
 use crate::migration::{draw_button, draw_checkbox, draw_modal_frame, draw_segment, modal_rect};
 use crate::*;
-use unify_core::library::{
+use crabby_core::library::{
     compare_trees, plan_organize, plan_sync, CompareOptions, DiffEntry, DiffKind, OrganizePlan,
     OrganizeRule, SyncDirection, SyncPlan,
 };
@@ -167,7 +167,7 @@ impl App {
             let parent = cur.parent().map(|p| p.to_path_buf()).unwrap_or(cur.clone());
             (cur, parent)
         };
-        let (left, right) = match std::env::var("UNIFY_COMPARE") {
+        let (left, right) = match std::env::var("CRABBY_COMPARE") {
             Ok(spec) => match spec.split_once('|') {
                 Some((l, r)) => (PathBuf::from(l), PathBuf::from(r)),
                 None => (left, right),
@@ -195,7 +195,7 @@ impl App {
             confirm_delete: false,
         });
         self.focus = Focus::None;
-        if std::env::var_os("UNIFY_COMPARE_RUN").is_some() {
+        if std::env::var_os("CRABBY_COMPARE_RUN").is_some() {
             self.compare_run();
         }
     }
@@ -783,7 +783,7 @@ impl App {
             status: "Pick rules, then Preview. Nothing moves until you execute.".into(),
         });
         self.focus = Focus::None;
-        if std::env::var_os("UNIFY_ORGANIZE_RUN").is_some() {
+        if std::env::var_os("CRABBY_ORGANIZE_RUN").is_some() {
             self.organize_preview();
         }
     }

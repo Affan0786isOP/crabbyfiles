@@ -392,14 +392,14 @@ pub fn rename_path(path: &Path, new_name: &str) -> OpResult<PathBuf> {
 // Trash + undo
 // ---------------------------------------------------------------------------
 
-/// Fallback trash directory: `$UNIFY_TRASH_DIR`, else `~/.local/share/Trash`
-/// style path under home (`.unify-trash`), else `./.trash`.
+/// Fallback trash directory: `$CRABBY_TRASH_DIR`, else `~/.local/share/Trash`
+/// style path under home (`.crabby-trash`), else `./.trash`.
 pub fn trash_dir() -> PathBuf {
-    if let Some(dir) = std::env::var_os("UNIFY_TRASH_DIR") {
+    if let Some(dir) = std::env::var_os("CRABBY_TRASH_DIR") {
         return PathBuf::from(dir);
     }
     if let Some(home) = crate::entry::home_dir() {
-        return home.join(".unify-trash");
+        return home.join(".crabby-trash");
     }
     PathBuf::from(".trash")
 }

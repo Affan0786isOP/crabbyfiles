@@ -1,4 +1,4 @@
-//! unify-core: the file engine for Unify Explorer.
+//! crabby-core: the file engine for CrabbyFiles.
 //!
 //! Std-only, no external dependencies. Plain synchronous functions plus a
 //! channel-based loader thread for async-friendly use from a UI thread.

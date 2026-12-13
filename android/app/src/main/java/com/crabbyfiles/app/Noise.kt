@@ -1,4 +1,4 @@
-package app.unify.explorer
+package com.crabbyfiles.app
 
 import java.io.DataInputStream
 import java.io.OutputStream
@@ -21,7 +21,7 @@ import javax.crypto.spec.SecretKeySpec
  * `crates/core/src/nearby.rs` (`SymmetricState`,
  * `initiator_handshake`, `responder_handshake`):
  *
- *   Noise_XXpsk0_25519_ChaChaPoly_SHA256, prologue "unify-nearby-v2"
+ *   Noise_XXpsk0_25519_ChaChaPoly_SHA256, prologue "crabby-nearby-v2"
  *   -> psk, e
  *   <- e, ee, s, es
  *   -> s, se
@@ -117,7 +117,7 @@ object NoiseCrypto {
 /** Stretch the PIN into the 32-byte PSK. Mirrors core `pin_psk`. */
 fun pinPsk(pin: String): ByteArray {
     var state = Protocol.sha256(
-        "unify-nearby-pin-psk-v2:".toByteArray(Charsets.US_ASCII) +
+        "crabby-nearby-pin-psk-v2:".toByteArray(Charsets.US_ASCII) +
             pin.toByteArray(Charsets.US_ASCII)
     )
     val pinBytes = pin.toByteArray(Charsets.US_ASCII)
@@ -153,7 +153,7 @@ private class SymmetricState(psk: ByteArray) {
         // Protocol name is longer than the hash, so h = SHA256(name).
         h = Protocol.sha256("Noise_XXpsk0_25519_ChaChaPoly_SHA256".toByteArray(Charsets.US_ASCII))
         ck = h
-        mixHash("unify-nearby-v2".toByteArray(Charsets.US_ASCII)) // prologue
+        mixHash("crabby-nearby-v2".toByteArray(Charsets.US_ASCII)) // prologue
         mixKeyAndHash(psk) // XXpsk0: PSK mixed before the first message
     }
 

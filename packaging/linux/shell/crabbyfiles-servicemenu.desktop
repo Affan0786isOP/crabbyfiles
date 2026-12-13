@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Service
+ServiceTypes=KonqPopupMenu/Plugin
+MimeType=inode/directory;all/allfiles;
+Actions=openInCrabbyFiles;
+X-KDE-Priority=TopLevel
+X-CrabbyFiles-Generated=true
+
+[Desktop Action openInCrabbyFiles]
+Name=Open in CrabbyFiles
+Icon=crabbyfiles
+Exec=crabbyfiles --select %f

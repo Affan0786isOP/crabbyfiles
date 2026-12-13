@@ -1794,8 +1794,8 @@ mod imp {
         let create_instance: FnCreateInstance = library.symbol("vkCreateInstance")?;
         let get_instance_proc: FnGetInstanceProcAddr = library.symbol("vkGetInstanceProcAddr")?;
 
-        let app_name = CString::new("Unify Explorer").expect("static name");
-        let engine_name = CString::new("Unify Engine").expect("static name");
+        let app_name = CString::new("CrabbyFiles").expect("static name");
+        let engine_name = CString::new("Crabby Engine").expect("static name");
         let app = ApplicationInfo {
             s_type: ST_APPLICATION_INFO,
             p_next: ptr::null(),

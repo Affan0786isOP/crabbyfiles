@@ -951,7 +951,7 @@ mod tests {
 
     fn tempdir(tag: &str) -> PathBuf {
         let dir =
-            std::env::temp_dir().join(format!("unify-7z-test-{}-{}", std::process::id(), tag));
+            std::env::temp_dir().join(format!("crabby-7z-test-{}-{}", std::process::id(), tag));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir

@@ -970,8 +970,11 @@ mod tests {
     use super::*;
 
     fn tempdir(tag: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("unify-archive-test-{}-{}", std::process::id(), tag));
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-archive-test-{}-{}",
+            std::process::id(),
+            tag
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -1020,7 +1023,7 @@ mod tests {
         w.add_dir("docs");
         w.add_file(
             "docs/readme.txt",
-            b"hello unify ".repeat(50).as_slice(),
+            b"hello crabby ".repeat(50).as_slice(),
             true,
         );
         w.add_file("bin.dat", &[0u8, 1, 2, 3, 255], false);
@@ -1032,14 +1035,14 @@ mod tests {
         assert_eq!(entries[1].method, 8);
         assert_eq!(
             read_zip_entry(&zip, &entries[1]).unwrap(),
-            b"hello unify ".repeat(50)
+            b"hello crabby ".repeat(50)
         );
         let dir = tempdir("extract");
         let written = extract_zip(&zip, &dir).unwrap();
         assert_eq!(written.len(), 3);
         assert_eq!(
             fs::read(dir.join("docs/readme.txt")).unwrap(),
-            b"hello unify ".repeat(50)
+            b"hello crabby ".repeat(50)
         );
         let _ = fs::remove_dir_all(&dir);
     }

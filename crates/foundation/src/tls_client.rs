@@ -1436,7 +1436,7 @@ mod tests {
             return;
         }
         let dir = std::env::temp_dir().join(format!(
-            "unify-tls-test-{}-{leaf_kind}-{}-{}",
+            "crabby-tls-test-{}-{leaf_kind}-{}-{}",
             std::process::id(),
             expected_suite.name(),
             expected_group.unwrap_or(0)
@@ -1699,18 +1699,18 @@ mod tests {
     }
 
     /// Live check against example.com with the system roots. Ignored by
-    /// default: needs direct egress (or set UNIFY_TEST_CONNECT_PROXY to
+    /// default: needs direct egress (or set CRABBY_TEST_CONNECT_PROXY to
     /// `host:port` of an HTTP CONNECT proxy, with optional
-    /// UNIFY_TEST_PROXY_AUTH as a ready-made Proxy-Authorization value).
+    /// CRABBY_TEST_PROXY_AUTH as a ready-made Proxy-Authorization value).
     #[test]
     #[ignore]
     fn live_example_com() {
         let config = TlsConnectConfig::new(RootStore::system_cached().unwrap());
-        let mut stream = if let Ok(proxy) = std::env::var("UNIFY_TEST_CONNECT_PROXY") {
+        let mut stream = if let Ok(proxy) = std::env::var("CRABBY_TEST_CONNECT_PROXY") {
             let mut tcp = TcpStream::connect(&proxy).unwrap();
             let mut request =
                 "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n".to_string();
-            if let Ok(auth) = std::env::var("UNIFY_TEST_PROXY_AUTH") {
+            if let Ok(auth) = std::env::var("CRABBY_TEST_PROXY_AUTH") {
                 request.push_str(&format!("Proxy-Authorization: {auth}\r\n"));
             }
             request.push_str("\r\n");

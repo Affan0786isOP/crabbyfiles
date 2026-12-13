@@ -216,7 +216,7 @@ mod tests {
     #[test]
     fn hash_file_matches_memory() {
         let dir = TempDir::new("hash");
-        let path = dir.write("data.bin", b"hello unify");
-        assert_eq!(hash_file(&path).unwrap(), sha256(b"hello unify"));
+        let path = dir.write("data.bin", b"hello crabby");
+        assert_eq!(hash_file(&path).unwrap(), sha256(b"hello crabby"));
     }
 }

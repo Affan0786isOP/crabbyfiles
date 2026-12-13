@@ -1,10 +1,16 @@
 //! Nearby sharing networking for the app: mDNS browsing/announcing on a
 //! background UDP multicast socket, and a TCP receiver with a user
 //! accept prompt. Protocol packets/framing come from
-//! `unify_core::nearby`; this module owns sockets, threads and channels.
+//! `crabby_core::nearby`; this module owns sockets, threads and channels.
 //! Everything degrades gracefully with no network: errors are reported
 //! as status text, never panics.
 
+use crabby_core::nearby::{
+    decode_header, decode_packet, encode_announcement, encode_discovery_query, generate_pin,
+    receive_files, responder_handshake, DeviceIdentity, DnsPacket, LocalIdentity, PairingInfo,
+    RecordData, TransferControl, TransferHeader, TrustAssessment, TrustStore, FRAME_HEADER,
+    FRAME_REJECT,
+};
 use std::collections::HashMap;
 #[cfg(test)]
 use std::fs;
@@ -14,12 +20,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use unify_core::nearby::{
-    decode_header, decode_packet, encode_announcement, encode_discovery_query, generate_pin,
-    receive_files, responder_handshake, DeviceIdentity, DnsPacket, LocalIdentity, PairingInfo,
-    RecordData, TransferControl, TransferHeader, TrustAssessment, TrustStore, FRAME_HEADER,
-    FRAME_REJECT,
-};
 
 pub(crate) const MDNS_ADDR: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
 pub(crate) const MDNS_PORT: u16 = 5353;
@@ -111,7 +111,7 @@ impl IncomingPrompt {
 fn display_name(device_name: &str) -> String {
     let name = device_name.trim();
     if name.is_empty() {
-        format!("Unify Explorer ({})", host_name())
+        format!("CrabbyFiles ({})", host_name())
     } else {
         name.to_string()
     }
@@ -121,13 +121,13 @@ fn host_name() -> String {
     std::env::var("HOSTNAME")
         .ok()
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "unify-explorer".to_string())
+        .unwrap_or_else(|| "crabbyfiles".to_string())
 }
 
-/// Debug/screenshot hook: UNIFY_NEARBY_FAKE_DEVICE="Name|platform|ip:port|fp"
+/// Debug/screenshot hook: CRABBY_NEARBY_FAKE_DEVICE="Name|platform|ip:port|fp"
 /// seeds a discovered device (UDP multicast is unavailable in some VMs).
 fn fake_device() -> Option<DiscoveredDevice> {
-    let spec = std::env::var("UNIFY_NEARBY_FAKE_DEVICE").ok()?;
+    let spec = std::env::var("CRABBY_NEARBY_FAKE_DEVICE").ok()?;
     let parts: Vec<&str> = spec.split('|').collect();
     if parts.len() != 4 {
         return None;
@@ -152,7 +152,7 @@ impl NearbyNet {
         let identity = LocalIdentity::load_or_create(&name, &identity_path)
             .unwrap_or_else(|_| LocalIdentity::generate(&name).expect("OS randomness"));
         let announce = Arc::new(Mutex::new(None));
-        let (rx, error) = if std::env::var_os("UNIFY_NEARBY_DISABLE").is_some() {
+        let (rx, error) = if std::env::var_os("CRABBY_NEARBY_DISABLE").is_some() {
             (None, Some("discovery disabled".to_string()))
         } else {
             match spawn_discovery(identity.device.id_hex(), announce.clone()) {
@@ -289,8 +289,8 @@ impl NearbyNet {
             self.incoming = None;
             return "Nearby receiver off".to_string();
         }
-        let pin = std::env::var("UNIFY_NEARBY_PIN").unwrap_or_else(|_| generate_pin());
-        let bind_port: u16 = std::env::var("UNIFY_NEARBY_PORT")
+        let pin = std::env::var("CRABBY_NEARBY_PIN").unwrap_or_else(|_| generate_pin());
+        let bind_port: u16 = std::env::var("CRABBY_NEARBY_PORT")
             .ok()
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
@@ -650,7 +650,7 @@ fn handle_incoming(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use unify_core::nearby::{encode_announcement, send_files};
+    use crabby_core::nearby::{encode_announcement, send_files};
 
     #[test]
     fn devices_extracted_from_announcement() {
@@ -675,7 +675,7 @@ mod tests {
 
     #[test]
     fn receiver_accept_prompt_roundtrip() {
-        let dir = std::env::temp_dir().join(format!("unify-app-nearby-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("crabby-app-nearby-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let src = dir.join("hello.txt");
@@ -733,7 +733,7 @@ mod tests {
     #[test]
     fn trusted_auto_accept_skips_prompt() {
         let dir =
-            std::env::temp_dir().join(format!("unify-app-nearby-auto-{}", std::process::id()));
+            std::env::temp_dir().join(format!("crabby-app-nearby-auto-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let src = dir.join("auto.txt");

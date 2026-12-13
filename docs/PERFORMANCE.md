@@ -6,15 +6,15 @@ self-contained executable.
 
 ## How to measure
 
-`UNIFY_PERF_LOG=1` prints one line on exit:
+`CRABBY_PERF_LOG=1` prints one line on exit:
 
 ```
 perf: frames=N draw_avg_ms=X present_avg_ms=Y damage_avg_pct=Z
 ```
 
 External harness (Xvfb, medians): spawn the release binary with a
-fresh `HOME`, `UNIFY_INDEX_DISABLE=1 UNIFY_WIZARD=0
-UNIFY_A11Y_DISABLE=1`, measure time to window, time to CPU
+fresh `HOME`, `CRABBY_INDEX_DISABLE=1 CRABBY_WIZARD=0
+CRABBY_A11Y_DISABLE=1`, measure time to window, time to CPU
 quiescence ("settle" ≈ first frame + startup work), RSS/PSS from
 `/proc/<pid>/smaps_rollup`, idle CPU over 2 s, and process CPU for
 60 wheel-scroll / 60 Down-key events injected with xdotool
@@ -92,7 +92,7 @@ is already zero (event-driven loop, 50 ms poll).
   queued input drained before redraw.
 - Painter interior span fills; `Framebuffer::fill_span`.
 - Git badge `.git` ancestor pre-check before spawning git.
-- `UNIFY_PERF_LOG=1` frame/draw/present/damage counters.
+- `CRABBY_PERF_LOG=1` frame/draw/present/damage counters.
 
 ## After (same harness, release 3.63 MiB)
 
@@ -172,7 +172,7 @@ The app currently CPU-composites and presents via
 image quad); `present_quads` is the API for draw code that emits
 quads directly. Control: Settings → System → GPU acceleration
 (Auto/On/Off, persisted `system.gpu`), overridden by
-`UNIFY_GPU=0|1|auto`. Any failure falls back to CPU presentation
+`CRABBY_GPU=0|1|auto`. Any failure falls back to CPU presentation
 for the session with a status line. Native Wayland sessions use
 CPU presentation: the raw wire-protocol client has no libwayland
 `wl_display*`/`wl_surface*` to hand Vulkan (XWayland works).

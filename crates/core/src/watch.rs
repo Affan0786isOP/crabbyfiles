@@ -330,7 +330,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn inotify_end_to_end() {
-        let dir = std::env::temp_dir().join(format!("unify-watch-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("crabby-watch-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut watcher = Watcher::new().expect("inotify");

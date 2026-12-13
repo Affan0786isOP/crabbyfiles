@@ -255,7 +255,7 @@ pub fn batch_rename(paths: &[PathBuf], spec: &RenameSpec) -> OpResult<Vec<PathBu
             temps.push(plan.from.clone());
             continue;
         }
-        let temp_name = format!(".unify-rename-{}-{i}", std::process::id());
+        let temp_name = format!(".crabby-rename-{}-{i}", std::process::id());
         match rename_path(&plan.from, &temp_name) {
             Ok(temp) => temps.push(temp),
             Err(e) => {

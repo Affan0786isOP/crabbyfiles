@@ -28,7 +28,7 @@
 //! tokens on update/refresh instead of being re-read.
 //!
 //! On-disk format v2 (all integers little-endian):
-//! `UNIFYIDX` magic, version u32, built_unix i64, roots, entries
+//! `CRABIDX1` magic, version u32, built_unix i64, roots, entries
 //! (path, size u64, modified i64 + nanos u32, kind u8, flags u8),
 //! then content documents (entry index, text excerpt, per-term
 //! position lists), CRC-32 trailer over everything before it.
@@ -49,7 +49,7 @@ use crate::search::{
     Snippet, MAX_CONTENT_BYTES,
 };
 
-const MAGIC: &[u8; 8] = b"UNIFYIDX";
+const MAGIC: &[u8; 8] = b"CRABIDX1";
 const VERSION: u32 = 2;
 /// Text excerpt kept per content document for snippet generation
 /// (matches deeper in the file fall back to reading it).

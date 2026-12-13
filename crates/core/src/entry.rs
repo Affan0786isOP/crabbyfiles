@@ -489,7 +489,7 @@ pub(crate) mod testutil {
         pub fn new(tag: &str) -> TempDir {
             let n = COUNTER.fetch_add(1, Ordering::SeqCst);
             let path = std::env::temp_dir()
-                .join(format!("unify-core-test-{}-{tag}-{n}", std::process::id()));
+                .join(format!("crabby-core-test-{}-{tag}-{n}", std::process::id()));
             let _ = fs::remove_dir_all(&path);
             fs::create_dir_all(&path).unwrap();
             TempDir(path)
@@ -567,7 +567,7 @@ mod tests {
 
     #[test]
     fn list_missing_dir_errors() {
-        assert!(list_directory(Path::new("/definitely/not/here/unify")).is_err());
+        assert!(list_directory(Path::new("/definitely/not/here/crabby")).is_err());
     }
 
     #[test]
@@ -632,7 +632,7 @@ mod tests {
         assert_eq!(folder_size(dir.path()), 60);
         assert_eq!(folder_counts(dir.path()), (3, 2));
         assert_eq!(folder_size(&dir.path().join("a.txt")), 10);
-        assert_eq!(folder_size(Path::new("/nope/unify")), 0);
+        assert_eq!(folder_size(Path::new("/nope/crabby")), 0);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! PDF page rendering from the public specification (ISO 32000), std only
 //! plus our own crates: DEFLATE/JPEG from this crate, TrueType glyphs from
-//! `unify-text`.
+//! `crabby-text`.
 //!
 //! Implemented:
 //! - File structure: header, cross-reference **tables and streams**
@@ -32,7 +32,7 @@
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use unify_text::Font;
+use crabby_text::Font;
 
 use crate::image::{inflate_zlib, Image, ImageError};
 
@@ -3553,7 +3553,7 @@ impl<'a> SampleReader<'a> {
 /// Flatten a TrueType contour (quadratic, implied on-curve midpoints) into
 /// device-space polygon points. Glyph units are divided by `upem` first,
 /// then `matrix` (glyph em space -> device) is applied.
-fn flatten_contour(points: &[unify_text::Point], upem: f32, matrix: Matrix) -> Vec<(f32, f32)> {
+fn flatten_contour(points: &[crabby_text::Point], upem: f32, matrix: Matrix) -> Vec<(f32, f32)> {
     if points.is_empty() {
         return Vec::new();
     }

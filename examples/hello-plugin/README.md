@@ -1,6 +1,6 @@
 # Hello Plugin (example)
 
-A minimal Unify Explorer plugin in Rust, compiled to WebAssembly and
+A minimal CrabbyFiles plugin in Rust, compiled to WebAssembly and
 run in the built-in sandbox. See `docs/PLUGINS.md` for the full ABI.
 
 ## Build
@@ -16,9 +16,9 @@ rustc --target wasm32-unknown-unknown -O --crate-type cdylib \
 Copy this folder (with the built `plugin.wasm`) into the plugins
 directory:
 
-- Linux: `~/.config/unify-explorer/plugins/hello-plugin/`
-- Windows: `%APPDATA%\UnifyExplorer\plugins\hello-plugin\`
-- Portable mode: `unify-explorer-data/plugins/hello-plugin/`
+- Linux: `~/.config/crabbyfiles/plugins/hello-plugin/`
+- Windows: `%APPDATA%\CrabbyFiles\plugins\hello-plugin\`
+- Portable mode: `crabbyfiles-data/plugins/hello-plugin/`
 
 Then open the command palette (Ctrl+Shift+P), run **Reload Plugins**,
 and the plugin's commands appear in the palette as

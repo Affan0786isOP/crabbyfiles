@@ -919,12 +919,12 @@ mod tests {
     fn pdf_info_dict() {
         let pdf = b"%PDF-1.7\n1 0 obj << /Type /Catalog >> endobj\n\
             2 0 obj << /Type /Page >> endobj\n3 0 obj << /Type /Page >> endobj\n\
-            << /Title (Annual \\(Report\\)) /Author <FEFF0042006F0062> /Producer (Unify) >>\n%%EOF";
+            << /Title (Annual \\(Report\\)) /Author <FEFF0042006F0062> /Producer (Crabby) >>\n%%EOF";
         let meta = parse_pdf(pdf);
         assert_eq!(meta.get("PDF version"), Some("1.7"));
         assert_eq!(meta.get("Title"), Some("Annual (Report)"));
         assert_eq!(meta.get("Author"), Some("Bob"));
-        assert_eq!(meta.get("Producer"), Some("Unify"));
+        assert_eq!(meta.get("Producer"), Some("Crabby"));
         assert_eq!(meta.get("Pages"), Some("2"));
     }
 

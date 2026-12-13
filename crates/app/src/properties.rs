@@ -229,7 +229,7 @@ pub(crate) fn format_datetime_utc(unix: i64) -> String {
     let secs = unix.rem_euclid(86_400);
     format!(
         "{} {:02}:{:02} UTC",
-        unify_core::entry::format_date(unix),
+        crabby_core::entry::format_date(unix),
         secs / 3600,
         (secs % 3600) / 60
     )
@@ -371,7 +371,7 @@ fn hash_file(
     tx: &Sender<HashMsg>,
 ) -> Result<(String, String), String> {
     let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut sha = unify_core::Sha256::new();
+    let mut sha = crabby_core::Sha256::new();
     let mut md5 = Md5::new();
     let mut buf = vec![0u8; 256 * 1024];
     let mut done: u64 = 0;
@@ -637,7 +637,7 @@ impl App {
 
         let (can_read, can_write, can_execute) = effective_access(&path);
         let details_meta = if single && !is_dir {
-            unify_core::preview::metadata_for(&path)
+            crabby_core::preview::metadata_for(&path)
         } else {
             None
         };
@@ -2108,7 +2108,7 @@ mod tests {
         }
         assert_eq!(hex(&h.finalize()), md5_hex(&data));
         // Cross-check against core's one-shot MD5 (SMB module).
-        assert_eq!(md5_hex(&data), hex(&unify_core::smb::md5(&data)));
+        assert_eq!(md5_hex(&data), hex(&crabby_core::smb::md5(&data)));
     }
 
     #[test]
@@ -2161,7 +2161,7 @@ mod tests {
 
     #[test]
     fn stats_and_hash_on_real_files() {
-        let dir = std::env::temp_dir().join(format!("unify-props-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("crabby-props-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("a.txt"), b"hello").unwrap();

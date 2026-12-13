@@ -3,6 +3,29 @@
 version = 4
 
 [[package]]
+name = "crabby-core"
+version = "0.1.0"
+dependencies = [
+ "foundation",
+]
+
+[[package]]
+name = "crabby-text"
+version = "0.1.0"
+
+[[package]]
+name = "crabbyfiles"
+version = "0.1.0"
+dependencies = [
+ "crabby-core",
+ "crabby-text",
+ "foundation",
+ "platform",
+ "render",
+ "ui",
+]
+
+[[package]]
 name = "foundation"
 version = "0.1.0"
 
@@ -14,39 +37,16 @@ version = "0.1.0"
 name = "render"
 version = "0.1.0"
 dependencies = [
+ "crabby-text",
  "foundation",
- "unify-text",
 ]
 
 [[package]]
 name = "ui"
 version = "0.1.0"
 dependencies = [
+ "crabby-text",
  "foundation",
  "platform",
  "render",
- "unify-text",
 ]
-
-[[package]]
-name = "unify-core"
-version = "0.1.0"
-dependencies = [
- "foundation",
-]
-
-[[package]]
-name = "unify-explorer"
-version = "0.1.0"
-dependencies = [
- "foundation",
- "platform",
- "render",
- "ui",
- "unify-core",
- "unify-text",
-]
-
-[[package]]
-name = "unify-text"
-version = "0.1.0"

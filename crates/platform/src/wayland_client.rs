@@ -17,7 +17,7 @@
 //! (buffer scale is fixed at 1), and key translation uses a small xkb
 //! keymap parser with a US-evdev fallback rather than full libxkbcommon
 //! (no compose/dead-key handling). X11 remains the default backend;
-//! select this one with `UNIFY_BACKEND=wayland`.
+//! select this one with `CRABBY_BACKEND=wayland`.
 
 #![allow(non_camel_case_types, dead_code)]
 
@@ -978,7 +978,7 @@ impl WaylandWindow {
 
         win.set_title(&config.title);
         let mut w = ArgWriter::new();
-        w.string(Some("unify-explorer"));
+        w.string(Some("crabbyfiles"));
         win.send(&Message::new(
             win.toplevel,
             op::TOPLEVEL_SET_APP_ID,
@@ -1845,7 +1845,7 @@ impl WaylandWindow {
     fn create_buffer(&mut self, width: u32, height: u32) -> Option<usize> {
         let stride = width.checked_mul(4)?;
         let len = (stride as usize).checked_mul(height as usize)?;
-        let name = CString::new("unify-explorer-shm").ok()?;
+        let name = CString::new("crabbyfiles-shm").ok()?;
         let fd = unsafe { memfd_create(name.as_ptr(), MFD_CLOEXEC) };
         if fd < 0 {
             return None;
@@ -2723,7 +2723,7 @@ mod tests {
         assert_eq!(state.binds["xdg_wm_base"].1, 5);
         assert_eq!(state.binds["wl_seat"].1, 5);
         assert_eq!(state.title, "Mock Window");
-        assert_eq!(state.app_id, "unify-explorer");
+        assert_eq!(state.app_id, "crabbyfiles");
         assert_eq!(state.acked_serial, 42);
         assert_eq!(state.ponged_serial, 7);
         assert!(state.got_pointer && state.got_keyboard);

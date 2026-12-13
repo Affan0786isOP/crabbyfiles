@@ -442,9 +442,9 @@ struct Atoms {
     utf8_string: Atom,
     targets: Atom,
     text: Atom,
-    unify_clipboard: Atom,
-    unify_primary: Atom,
-    unify_drop: Atom,
+    crabby_clipboard: Atom,
+    crabby_primary: Atom,
+    crabby_drop: Atom,
     xdnd_aware: Atom,
     xdnd_enter: Atom,
     xdnd_position: Atom,
@@ -593,9 +593,9 @@ impl X11Window {
             utf8_string: self.atom("UTF8_STRING"),
             targets: self.atom("TARGETS"),
             text: self.atom("TEXT"),
-            unify_clipboard: self.atom("UNIFY_CLIPBOARD"),
-            unify_primary: self.atom("UNIFY_PRIMARY"),
-            unify_drop: self.atom("UNIFY_DROP"),
+            crabby_clipboard: self.atom("CRABBY_CLIPBOARD"),
+            crabby_primary: self.atom("CRABBY_PRIMARY"),
+            crabby_drop: self.atom("CRABBY_DROP"),
             xdnd_aware: self.atom("XdndAware"),
             xdnd_enter: self.atom("XdndEnter"),
             xdnd_position: self.atom("XdndPosition"),
@@ -932,9 +932,9 @@ impl X11Window {
         time: c_ulong,
     ) {
         let property = match kind {
-            PendingKind::Text if selection == XA_PRIMARY => self.atoms.unify_primary,
-            PendingKind::Drop => self.atoms.unify_drop,
-            _ => self.atoms.unify_clipboard,
+            PendingKind::Text if selection == XA_PRIMARY => self.atoms.crabby_primary,
+            PendingKind::Drop => self.atoms.crabby_drop,
+            _ => self.atoms.crabby_clipboard,
         };
         self.pending.retain(|p| p.selection != selection);
         self.pending.push(PendingRequest {

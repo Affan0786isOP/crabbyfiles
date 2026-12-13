@@ -12,5 +12,5 @@ dependencyResolutionManagement {
         mavenCentral()
     }
 }
-rootProject.name = "unify-explorer-android"
+rootProject.name = "crabbyfiles-android"
 include(":app")

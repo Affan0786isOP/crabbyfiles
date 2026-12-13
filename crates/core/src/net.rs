@@ -302,7 +302,7 @@ impl Default for HttpClient {
     fn default() -> Self {
         HttpClient {
             timeout: Duration::from_secs(30),
-            user_agent: "UnifyExplorer/0.1".to_string(),
+            user_agent: "CrabbyFiles/0.1".to_string(),
             max_redirects: 10,
             tls_roots: None,
         }
@@ -1213,7 +1213,7 @@ mod tests {
             eprintln!("openssl not available; skipping");
             return;
         }
-        let dir = std::env::temp_dir().join(format!("unify-https-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("crabby-https-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(

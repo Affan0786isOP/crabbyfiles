@@ -1,14 +1,14 @@
-//! Shell integration: registering Unify Explorer with the desktop
+//! Shell integration: registering CrabbyFiles with the desktop
 //! shell so folders open in it and other file managers offer
-//! "Open in Unify Explorer".
+//! "Open in CrabbyFiles".
 //!
 //! Linux (implemented and unit-tested against a temp home):
-//! - a generated `unify-explorer.desktop` in
+//! - a generated `crabbyfiles.desktop` in
 //!   `$XDG_DATA_HOME/applications` (default `~/.local/share/...`)
 //!   with `MimeType=inode/directory;` and desktop actions;
 //! - default-file-manager registration by editing
 //!   `$XDG_CONFIG_HOME/mimeapps.list` (`[Default Applications]`
-//!   `inode/directory=unify-explorer.desktop`), which is exactly
+//!   `inode/directory=crabbyfiles.desktop`), which is exactly
 //!   what `xdg-mime default` writes; `update-desktop-database`
 //!   is run best-effort when present;
 //! - context-menu entries for other file managers: a Nautilus
@@ -23,7 +23,7 @@
 //! context menus for folders / folder background / drives / files,
 //! an optional per-user default-folder-handler override, thumbnail
 //! + preview handler registration (see [`super::windows_com`] for
-//! the COM skeleton; it must ship as `unify_shell.dll`, which does
+//! the COM skeleton; it must ship as `crabby_shell.dll`, which does
 //! not exist yet), known folders via `SHGetKnownFolderPath`, and
 //! Recycle Bin operations via `SHFileOperationW` /
 //! `SHEmptyRecycleBinW` / `SHQueryRecycleBinW`.
@@ -33,7 +33,7 @@
 //! marker and are only removed if the marker is still present, and
 //! a default-handler entry is only removed if it still points at
 //! us. Everything is reversible from Settings → System or
-//! `unify-explorer --unregister-shell`.
+//! `crabbyfiles --unregister-shell`.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -41,9 +41,9 @@ use std::path::{Path, PathBuf};
 /// What the user asked for (Settings → System toggles).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ShellOptions {
-    /// Open folders in Unify Explorer by default.
+    /// Open folders in CrabbyFiles by default.
     pub default_file_manager: bool,
-    /// "Open in Unify Explorer" in other file managers / Explorer.
+    /// "Open in CrabbyFiles" in other file managers / Explorer.
     pub context_menus: bool,
     /// Windows only: thumbnail + preview handler registration.
     /// Ignored on Linux.
@@ -61,7 +61,7 @@ pub struct ShellStatus {
 }
 
 pub fn exe_path() -> PathBuf {
-    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("unify-explorer"))
+    std::env::current_exe().unwrap_or_else(|_| PathBuf::from("crabbyfiles"))
 }
 
 /// Apply `options` for the current user and report the resulting
@@ -146,9 +146,14 @@ pub fn open_path(path: &Path) -> io::Result<()> {
 // Linux
 // ---------------------------------------------------------------------------
 
-pub const DESKTOP_ID: &str = "unify-explorer.desktop";
-const GENERATED_MARKER: &str = "X-Unify-Generated=true";
-const SCRIPT_MARKER: &str = "# unify-explorer-generated";
+pub const DESKTOP_ID: &str = "crabbyfiles.desktop";
+const GENERATED_MARKER: &str = "X-CrabbyFiles-Generated=true";
+const SCRIPT_MARKER: &str = "# crabbyfiles-generated";
+/// Pre-rename (Unify Explorer) markers/ids, cleaned up on apply so
+/// upgrading users don't keep stale "Open in Unify Explorer" entries.
+const LEGACY_GENERATED_MARKER: &str = "X-Unify-Generated=true";
+const LEGACY_SCRIPT_MARKER: &str = "# unify-explorer-generated";
+const LEGACY_DESKTOP_ID: &str = "unify-explorer.desktop";
 
 #[derive(Clone, Debug)]
 pub struct LinuxDirs {
@@ -190,16 +195,13 @@ impl LinuxDirs {
         self.config_home.join("mimeapps.list")
     }
     fn nautilus_script(&self) -> PathBuf {
-        self.data_home
-            .join("nautilus/scripts/Open in Unify Explorer")
+        self.data_home.join("nautilus/scripts/Open in CrabbyFiles")
     }
     fn dolphin_menu(&self) -> PathBuf {
-        self.data_home
-            .join("kio/servicemenus/unify-explorer.desktop")
+        self.data_home.join("kio/servicemenus/crabbyfiles.desktop")
     }
     fn nemo_action(&self) -> PathBuf {
-        self.data_home
-            .join("nemo/actions/unify-explorer.nemo_action")
+        self.data_home.join("nemo/actions/crabbyfiles.nemo_action")
     }
 }
 
@@ -235,17 +237,17 @@ pub fn desktop_entry(exe: &Path, home: &Path) -> String {
         "[Desktop Entry]\n\
          Type=Application\n\
          Version=1.0\n\
-         Name=Unify Explorer\n\
+         Name=CrabbyFiles\n\
          GenericName=File Manager\n\
          Comment=Cross-platform file explorer for Windows and Linux, built entirely in Rust\n\
          Exec={exe} %F\n\
-         Icon=unify-explorer\n\
+         Icon=crabbyfiles\n\
          Terminal=false\n\
          Categories=System;FileTools;FileManager;Utility;\n\
          MimeType=inode/directory;x-scheme-handler/file;\n\
-         Keywords=files;folders;explorer;file manager;unify;\n\
+         Keywords=files;folders;explorer;file manager;crabbyfiles;\n\
          StartupNotify=true\n\
-         StartupWMClass=unify-explorer\n\
+         StartupWMClass=crabbyfiles\n\
          {GENERATED_MARKER}\n\
          Actions=new-window;open-home;\n\
          \n\
@@ -268,7 +270,7 @@ pub fn nautilus_script(exe: &Path) -> String {
     format!(
         "#!/bin/sh\n\
          {SCRIPT_MARKER}\n\
-         # Open the selection (or current folder) in Unify Explorer.\n\
+         # Open the selection (or current folder) in CrabbyFiles.\n\
          first=$(printf '%s' \"$NAUTILUS_SCRIPT_SELECTED_FILE_PATHS\" | head -n 1)\n\
          if [ -n \"$first\" ]; then\n\
          \x20   exec '{exe}' --select \"$first\"\n\
@@ -285,13 +287,13 @@ pub fn dolphin_service_menu(exe: &Path) -> String {
          Type=Service\n\
          ServiceTypes=KonqPopupMenu/Plugin\n\
          MimeType=inode/directory;all/allfiles;\n\
-         Actions=openInUnify;\n\
+         Actions=openInCrabbyFiles;\n\
          X-KDE-Priority=TopLevel\n\
          {GENERATED_MARKER}\n\
          \n\
-         [Desktop Action openInUnify]\n\
-         Name=Open in Unify Explorer\n\
-         Icon=unify-explorer\n\
+         [Desktop Action openInCrabbyFiles]\n\
+         Name=Open in CrabbyFiles\n\
+         Icon=crabbyfiles\n\
          Exec={exe} --select %f\n"
     )
 }
@@ -303,8 +305,8 @@ pub fn nemo_action(exe: &Path) -> String {
     format!(
         "[Nemo Action]\n\
          {SCRIPT_MARKER}\n\
-         Name=Open in Unify Explorer\n\
-         Comment=Open this location in Unify Explorer\n\
+         Name=Open in CrabbyFiles\n\
+         Comment=Open this location in CrabbyFiles\n\
          Exec=\"{exe}\" --select %F\n\
          Selection=any\n\
          Extensions=any;\n\
@@ -424,7 +426,12 @@ fn write_file(path: &Path, content: &str, executable: bool) -> io::Result<()> {
 /// Remove `path` only if it still contains our generated marker.
 fn remove_generated(path: &Path) -> io::Result<()> {
     match std::fs::read_to_string(path) {
-        Ok(content) if content.contains(GENERATED_MARKER) || content.contains(SCRIPT_MARKER) => {
+        Ok(content)
+            if content.contains(GENERATED_MARKER)
+                || content.contains(SCRIPT_MARKER)
+                || content.contains(LEGACY_GENERATED_MARKER)
+                || content.contains(LEGACY_SCRIPT_MARKER) =>
+        {
             std::fs::remove_file(path)
         }
         Ok(_) => Ok(()), // someone else's file; leave it
@@ -461,7 +468,28 @@ pub fn linux_status(dirs: &LinuxDirs) -> ShellStatus {
     }
 }
 
+/// Remove pre-rename shell-integration files (best effort).
+fn linux_remove_legacy(dirs: &LinuxDirs) {
+    let _ = remove_generated(&dirs.applications().join(LEGACY_DESKTOP_ID));
+    let _ = remove_generated(
+        &dirs
+            .data_home
+            .join("nautilus/scripts/Open in Unify Explorer"),
+    );
+    let _ = remove_generated(
+        &dirs
+            .data_home
+            .join("kio/servicemenus/unify-explorer.desktop"),
+    );
+    let _ = remove_generated(
+        &dirs
+            .data_home
+            .join("nemo/actions/unify-explorer.nemo_action"),
+    );
+}
+
 pub fn linux_apply(dirs: &LinuxDirs, exe: &Path, options: ShellOptions) -> io::Result<ShellStatus> {
+    linux_remove_legacy(dirs);
     // The .desktop file backs both features; keep it while either
     // is on, remove our generated copy when both are off.
     if options.default_file_manager || options.context_menus {
@@ -474,6 +502,7 @@ pub fn linux_apply(dirs: &LinuxDirs, exe: &Path, options: ShellOptions) -> io::R
     let mimeapps_path = dirs.mimeapps();
     let mut content = std::fs::read_to_string(&mimeapps_path).unwrap_or_default();
     for mime in ["inode/directory", "x-scheme-handler/file"] {
+        content = mimeapps_set_default(&content, mime, None, Some(LEGACY_DESKTOP_ID));
         content = if options.default_file_manager {
             mimeapps_set_default(&content, mime, Some(DESKTOP_ID), None)
         } else {
@@ -558,23 +587,23 @@ pub fn windows_registry_plan(exe: &Path, options: ShellOptions) -> Vec<RegValue>
         // %V = folder background's folder.
         for (key, label, arg) in [
             (
-                r"Software\Classes\Directory\shell\UnifyExplorer",
-                "Open in Unify Explorer",
+                r"Software\Classes\Directory\shell\CrabbyFiles",
+                "Open in CrabbyFiles",
                 "%1",
             ),
             (
-                r"Software\Classes\Directory\Background\shell\UnifyExplorer",
-                "Open in Unify Explorer",
+                r"Software\Classes\Directory\Background\shell\CrabbyFiles",
+                "Open in CrabbyFiles",
                 "%V",
             ),
             (
-                r"Software\Classes\Drive\shell\UnifyExplorer",
-                "Open in Unify Explorer",
+                r"Software\Classes\Drive\shell\CrabbyFiles",
+                "Open in CrabbyFiles",
                 "%1",
             ),
             (
-                r"Software\Classes\*\shell\UnifyExplorer",
-                "Show in Unify Explorer",
+                r"Software\Classes\*\shell\CrabbyFiles",
+                "Show in CrabbyFiles",
                 "--select \"%1\"",
             ),
         ] {
@@ -591,7 +620,7 @@ pub fn windows_registry_plan(exe: &Path, options: ShellOptions) -> Vec<RegValue>
 
     if options.default_file_manager {
         // ProgID + Default Programs capability registration.
-        let progid = r"Software\Classes\UnifyExplorer.Folder";
+        let progid = r"Software\Classes\CrabbyFiles.Folder";
         plan.push(reg(progid, None, "Folder".into()));
         plan.push(reg(&format!(r"{progid}\DefaultIcon"), None, icon.clone()));
         plan.push(reg(&format!(r"{progid}\shell"), None, "open".into()));
@@ -602,11 +631,11 @@ pub fn windows_registry_plan(exe: &Path, options: ShellOptions) -> Vec<RegValue>
         ));
         plan.push(reg(
             r"Software\Classes\Directory\OpenWithProgids",
-            Some("UnifyExplorer.Folder"),
+            Some("CrabbyFiles.Folder"),
             String::new(),
         ));
-        let caps = r"Software\UnifyExplorer\Capabilities";
-        plan.push(reg(caps, Some("ApplicationName"), "Unify Explorer".into()));
+        let caps = r"Software\CrabbyFiles\Capabilities";
+        plan.push(reg(caps, Some("ApplicationName"), "CrabbyFiles".into()));
         plan.push(reg(
             caps,
             Some("ApplicationDescription"),
@@ -615,16 +644,16 @@ pub fn windows_registry_plan(exe: &Path, options: ShellOptions) -> Vec<RegValue>
         plan.push(reg(
             &format!(r"{caps}\FileAssociations"),
             Some("Directory"),
-            "UnifyExplorer.Folder".into(),
+            "CrabbyFiles.Folder".into(),
         ));
         plan.push(reg(
             r"Software\RegisteredApplications",
-            Some("Unify Explorer"),
+            Some("CrabbyFiles"),
             caps.into(),
         ));
         // Per-user override of the folder/drive "open" verb. This
         // is what actually makes double-clicking a folder open
-        // Unify Explorer; Windows protects the *default app*
+        // CrabbyFiles; Windows protects the *default app*
         // UserChoice hash, but the Classes verb override is the
         // documented per-user mechanism alternative file managers
         // use. Deleting these keys restores Explorer exactly.
@@ -638,18 +667,18 @@ pub fn windows_registry_plan(exe: &Path, options: ShellOptions) -> Vec<RegValue>
 
     if options.thumbnail_preview_handlers {
         // In-proc COM servers must be a DLL; the registrations
-        // point at unify_shell.dll beside the exe. Until that DLL
+        // point at crabby_shell.dll beside the exe. Until that DLL
         // ships (see windows_com.rs skeleton) Explorer simply
         // ignores the missing server.
         // String-based parent: this plan is also built/tested on
         // Linux, where Path does not split on backslashes.
         let dll = match exe_str.rfind(['\\', '/']) {
-            Some(i) => format!("{}\\unify_shell.dll", &exe_str[..i]),
-            None => "unify_shell.dll".to_string(),
+            Some(i) => format!("{}\\crabby_shell.dll", &exe_str[..i]),
+            None => "crabby_shell.dll".to_string(),
         };
         for (clsid, name) in [
-            (THUMBNAIL_CLSID, "Unify Explorer Thumbnail Provider"),
-            (PREVIEW_CLSID, "Unify Explorer Preview Handler"),
+            (THUMBNAIL_CLSID, "CrabbyFiles Thumbnail Provider"),
+            (PREVIEW_CLSID, "CrabbyFiles Preview Handler"),
         ] {
             let base = format!(r"Software\Classes\CLSID\{clsid}");
             plan.push(reg(&base, None, name.into()));
@@ -679,7 +708,7 @@ pub fn windows_registry_plan(exe: &Path, options: ShellOptions) -> Vec<RegValue>
         plan.push(reg(
             r"Software\Microsoft\Windows\CurrentVersion\PreviewHandlers",
             Some(PREVIEW_CLSID),
-            "Unify Explorer Preview Handler".into(),
+            "CrabbyFiles Preview Handler".into(),
         ));
     }
     plan
@@ -689,20 +718,32 @@ pub fn windows_registry_plan(exe: &Path, options: ShellOptions) -> Vec<RegValue>
 /// keys that are exclusively ours (or our verb override) appear.
 pub fn windows_registry_removals(options_off: ShellOptions) -> Vec<String> {
     let mut keys = Vec::new();
+    // Pre-rename (Unify Explorer) keys: always remove so upgrading
+    // users don't keep stale context menus. Exclusively ours.
+    for key in [
+        r"Software\Classes\Directory\shell\UnifyExplorer",
+        r"Software\Classes\Directory\Background\shell\UnifyExplorer",
+        r"Software\Classes\Drive\shell\UnifyExplorer",
+        r"Software\Classes\*\shell\UnifyExplorer",
+        r"Software\Classes\UnifyExplorer.Folder",
+        r"Software\UnifyExplorer\Capabilities",
+    ] {
+        keys.push(key.to_string());
+    }
     if options_off.context_menus {
         for key in [
-            r"Software\Classes\Directory\shell\UnifyExplorer",
-            r"Software\Classes\Directory\Background\shell\UnifyExplorer",
-            r"Software\Classes\Drive\shell\UnifyExplorer",
-            r"Software\Classes\*\shell\UnifyExplorer",
+            r"Software\Classes\Directory\shell\CrabbyFiles",
+            r"Software\Classes\Directory\Background\shell\CrabbyFiles",
+            r"Software\Classes\Drive\shell\CrabbyFiles",
+            r"Software\Classes\*\shell\CrabbyFiles",
         ] {
             keys.push(key.to_string());
         }
     }
     if options_off.default_file_manager {
         for key in [
-            r"Software\Classes\UnifyExplorer.Folder",
-            r"Software\UnifyExplorer\Capabilities",
+            r"Software\Classes\CrabbyFiles.Folder",
+            r"Software\CrabbyFiles\Capabilities",
             // The verb overrides: deleting the command key leaves
             // the parent shell\open key, which Windows treats as
             // "use the machine default" again.
@@ -845,7 +886,7 @@ fn macos_status() -> ShellStatus {
 /// Move paths to the Recycle Bin (Windows `SHFileOperationW`
 /// with `FOF_ALLOWUNDO`). On other platforms this returns
 /// `Unsupported` — Linux trash goes through the freedesktop
-/// trash implementation in `unify-core`.
+/// trash implementation in `crabby-core`.
 pub fn recycle_paths(paths: &[PathBuf]) -> io::Result<()> {
     #[cfg(windows)]
     {
@@ -1077,10 +1118,15 @@ fn windows_apply(exe: &Path, options: ShellOptions) -> io::Result<ShellStatus> {
         reg_delete_tree(&key);
     }
     if off.default_file_manager {
+        reg_delete_value(r"Software\RegisteredApplications", "CrabbyFiles");
         reg_delete_value(r"Software\RegisteredApplications", "Unify Explorer");
         reg_delete_value(
             r"Software\Classes\Directory\OpenWithProgids",
             "UnifyExplorer.Folder",
+        );
+        reg_delete_value(
+            r"Software\Classes\Directory\OpenWithProgids",
+            "CrabbyFiles.Folder",
         );
     }
     if off.thumbnail_preview_handlers {
@@ -1111,7 +1157,7 @@ fn windows_status(exe: &Path) -> ShellStatus {
             .map(|v| v.to_lowercase().contains(&exe_name))
             .unwrap_or(false)
     };
-    let context = points_at_us(r"Software\Classes\Directory\shell\UnifyExplorer\command");
+    let context = points_at_us(r"Software\Classes\Directory\shell\CrabbyFiles\command");
     let default = points_at_us(r"Software\Classes\Directory\shell\open\command");
     let handlers = reg_read(
         &format!(r"Software\Classes\CLSID\{THUMBNAIL_CLSID}\InprocServer32"),
@@ -1120,14 +1166,14 @@ fn windows_status(exe: &Path) -> ShellStatus {
     .is_some();
     let dll_present = exe
         .parent()
-        .map(|d| d.join("unify_shell.dll").is_file())
+        .map(|d| d.join("crabby_shell.dll").is_file())
         .unwrap_or(false);
     ShellStatus {
         default_file_manager: default,
         context_menus: context,
         thumbnail_preview_handlers: handlers,
         detail: if handlers && !dll_present {
-            "Handlers registered, but unify_shell.dll is not shipped \
+            "Handlers registered, but crabby_shell.dll is not shipped \
              yet, so Explorer ignores them for now."
                 .into()
         } else {
@@ -1318,7 +1364,7 @@ mod tests {
 
     fn temp_home(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "unify-shell-{tag}-{}-{}",
+            "crabby-shell-{tag}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1332,12 +1378,12 @@ mod tests {
     #[test]
     fn desktop_exec_quoting() {
         assert_eq!(
-            desktop_exec_arg("/usr/bin/unify-explorer"),
-            "/usr/bin/unify-explorer"
+            desktop_exec_arg("/usr/bin/crabbyfiles"),
+            "/usr/bin/crabbyfiles"
         );
         assert_eq!(
-            desktop_exec_arg("/home/a b/unify-explorer"),
-            "\"/home/a b/unify-explorer\""
+            desktop_exec_arg("/home/a b/crabbyfiles"),
+            "\"/home/a b/crabbyfiles\""
         );
         assert_eq!(desktop_exec_arg("/tmp/100%/x"), "\"/tmp/100%%/x\"");
         assert_eq!(desktop_exec_arg("/tmp/a\"b"), "\"/tmp/a\\\"b\"");
@@ -1384,7 +1430,7 @@ mod tests {
     fn linux_register_and_unregister_round_trip() {
         let home = temp_home("roundtrip");
         let dirs = LinuxDirs::from_home(&home);
-        let exe = PathBuf::from("/opt/unify/unify-explorer");
+        let exe = PathBuf::from("/opt/crabbyfiles/crabbyfiles");
         // Pre-existing user mimeapps with another default + extras.
         std::fs::create_dir_all(&dirs.config_home).unwrap();
         std::fs::write(
@@ -1402,7 +1448,7 @@ mod tests {
         assert!(status.default_file_manager && status.context_menus);
         let desktop = std::fs::read_to_string(dirs.desktop_file()).unwrap();
         assert!(desktop.contains("MimeType=inode/directory"));
-        assert!(desktop.contains("Exec=/opt/unify/unify-explorer %F"));
+        assert!(desktop.contains("Exec=/opt/crabbyfiles/crabbyfiles %F"));
         assert!(desktop.contains("[Desktop Action new-window]"));
         assert!(dirs.nautilus_script().is_file());
         #[cfg(unix)]
@@ -1442,12 +1488,7 @@ mod tests {
         let dirs = LinuxDirs::from_home(&home);
         std::fs::create_dir_all(dirs.applications()).unwrap();
         std::fs::write(dirs.desktop_file(), "[Desktop Entry]\nName=Handmade\n").unwrap();
-        linux_apply(
-            &dirs,
-            Path::new("/x/unify-explorer"),
-            ShellOptions::default(),
-        )
-        .unwrap();
+        linux_apply(&dirs, Path::new("/x/crabbyfiles"), ShellOptions::default()).unwrap();
         assert!(
             dirs.desktop_file().is_file(),
             "handmade desktop file must survive"
@@ -1457,7 +1498,7 @@ mod tests {
 
     #[test]
     fn windows_plan_covers_menus_default_and_handlers() {
-        let exe = Path::new(r"C:\Program Files\Unify Explorer\unify-explorer.exe");
+        let exe = Path::new(r"C:\Program Files\CrabbyFiles\crabbyfiles.exe");
         let all = ShellOptions {
             default_file_manager: true,
             context_menus: true,
@@ -1466,24 +1507,24 @@ mod tests {
         let plan = windows_registry_plan(exe, all);
         let find = |key: &str| plan.iter().find(|v| v.key == key).map(|v| v.value.as_str());
         assert_eq!(
-            find(r"Software\Classes\Directory\shell\UnifyExplorer\command"),
-            Some(r#""C:\Program Files\Unify Explorer\unify-explorer.exe" "%1""#)
+            find(r"Software\Classes\Directory\shell\CrabbyFiles\command"),
+            Some(r#""C:\Program Files\CrabbyFiles\crabbyfiles.exe" "%1""#)
         );
         assert_eq!(
-            find(r"Software\Classes\Directory\Background\shell\UnifyExplorer\command"),
-            Some(r#""C:\Program Files\Unify Explorer\unify-explorer.exe" "%V""#)
+            find(r"Software\Classes\Directory\Background\shell\CrabbyFiles\command"),
+            Some(r#""C:\Program Files\CrabbyFiles\crabbyfiles.exe" "%V""#)
         );
         assert_eq!(
-            find(r"Software\Classes\*\shell\UnifyExplorer\command"),
-            Some(r#""C:\Program Files\Unify Explorer\unify-explorer.exe" --select "%1""#)
+            find(r"Software\Classes\*\shell\CrabbyFiles\command"),
+            Some(r#""C:\Program Files\CrabbyFiles\crabbyfiles.exe" --select "%1""#)
         );
         assert!(find(r"Software\Classes\Directory\shell\open\command").is_some());
-        assert!(find(r"Software\Classes\UnifyExplorer.Folder\shell\open\command").is_some());
+        assert!(find(r"Software\Classes\CrabbyFiles.Folder\shell\open\command").is_some());
         assert_eq!(
             find(&format!(
                 r"Software\Classes\CLSID\{THUMBNAIL_CLSID}\InprocServer32"
             )),
-            Some(r"C:\Program Files\Unify Explorer\unify_shell.dll")
+            Some(r"C:\Program Files\CrabbyFiles\crabby_shell.dll")
         );
         assert_eq!(
             find(&format!(
@@ -1498,7 +1539,7 @@ mod tests {
         let removals = windows_registry_removals(all);
         assert!(removals
             .iter()
-            .any(|k| k.ends_with(r"Directory\shell\UnifyExplorer")));
+            .any(|k| k.ends_with(r"Directory\shell\CrabbyFiles")));
         assert!(removals.iter().any(|k| k.contains(THUMBNAIL_CLSID)));
     }
 

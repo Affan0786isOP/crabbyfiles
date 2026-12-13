@@ -1,6 +1,6 @@
 # Plugins
 
-Unify Explorer plugins are WebAssembly modules with a TOML manifest.
+CrabbyFiles plugins are WebAssembly modules with a TOML manifest.
 They run in our own std-only Wasm interpreter (`crates/ui/src/wasm.rs`)
 — no third-party runtime — inside a capability sandbox: a plugin can
 only do what its manifest requests **and** the user grants, checked
@@ -10,10 +10,10 @@ both before a command runs and again at every host call.
 
 Plugins live in the config directory:
 
-- Linux: `~/.config/unify-explorer/plugins/`
-- Windows: `%APPDATA%\UnifyExplorer\plugins\`
-- Portable mode: `unify-explorer-data/plugins/` beside the executable
-- Override for development: `UNIFY_PLUGINS_DIR=/path`
+- Linux: `~/.config/crabbyfiles/plugins/`
+- Windows: `%APPDATA%\CrabbyFiles\plugins\`
+- Portable mode: `crabbyfiles-data/plugins/` beside the executable
+- Override for development: `CRABBY_PLUGINS_DIR=/path`
 
 Each plugin is either a folder containing `plugin.toml` plus its
 `.wasm` entry, or a flat `<name>.toml` manifest beside the wasm file.
@@ -64,10 +64,10 @@ load. Export your memory as `memory` to use string arguments.
 
 ## Host ABI
 
-Imports come from module `unify`. Strings are UTF-8 in plugin
+Imports come from module `crabby`. Strings are UTF-8 in plugin
 memory. Status returns: `0` ok, `-1` permission denied, `-2`
 invalid argument, `-3` not found / I/O error. Imports from any other
-module, or unknown `unify` functions, fail to load.
+module, or unknown `crabby` functions, fail to load.
 
 | Function | Capability | Notes |
 |---|---|---|

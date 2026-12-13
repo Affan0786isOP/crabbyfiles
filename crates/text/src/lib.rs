@@ -1,4 +1,4 @@
-//! Dependency-free text engine foundations for Unify Explorer.
+//! Dependency-free text engine foundations for CrabbyFiles.
 //!
 //! Implemented from the TrueType/OpenType specifications using only `std`:
 //! - TrueType font parsing: offset table, `cmap` formats 4 and 12, `head`,

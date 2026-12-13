@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Generate Unify Explorer PNG icons using only the Python standard library.
+"""Generate CrabbyFiles PNG icons using only the Python standard library.
 
-The drawing mirrors assets/icon.svg: an original two-pane folder mark.
+The drawing mirrors assets/icon.svg: a friendly orange crab (a nod to
+Ferris, the Rust mascot) on a deep-navy rounded square.
 Usage: python3 tools/make-icon.py [output-dir] [size ...]
-Default output: assets/icons/unify-explorer-{size}.png
+Default output: assets/icons/crabbyfiles-{size}.png
 """
 import struct
 import sys
@@ -34,28 +35,74 @@ def blend(dst, src):
     )
 
 
+def ellipse(x, y, cx, cy, rx, ry):
+    return ((x - cx) / rx) ** 2 + ((y - cy) / ry) ** 2 <= 1.0
+
+
+def circle(x, y, cx, cy, r):
+    return (x - cx) ** 2 + (y - cy) ** 2 <= r * r
+
+
+def segment(x, y, x0, y0, x1, y1, width):
+    """Thick line segment (round caps) via point-segment distance."""
+    dx, dy = x1 - x0, y1 - y0
+    t = max(0.0, min(1.0, ((x - x0) * dx + (y - y0) * dy) / (dx * dx + dy * dy)))
+    px, py = x0 + t * dx, y0 + t * dy
+    return (x - px) ** 2 + (y - py) ** 2 <= (width / 2) ** 2
+
+
+PLATE = (30, 58, 95, 255)      # deep navy
+CRAB = (240, 100, 35, 255)     # crab orange
+CRAB_DARK = (199, 72, 24, 255)  # shading / legs
+CREAM = (255, 243, 224, 255)   # belly + eyes
+INK = (24, 32, 48, 255)        # pupils + smile
+
+
 def sample(u, v):
     """Color at normalized coordinates in a 256x256 viewBox."""
     x, y = u * 256.0, v * 256.0
     px = (0, 0, 0, 0)
-    if rounded_rect(x, y, 18, 52, 238, 216, 26):
-        px = blend(px, (30, 58, 95, 255))  # back plate
-    # Blue tab: rounded top band with a raised left tab.
-    if rounded_rect(x, y, 18, 52, 126, 122, 26) or rounded_rect(x, y, 18, 82, 238, 122, 18):
-        px = blend(px, (37, 99, 235, 255))
-    if 102 <= x < 150 and 52 <= y < 104 and (x - 102) < (y - 52) * 0.92:
-        px = blend(px, (37, 99, 235, 255))  # tab slope
-    # Amber folder front.
-    if rounded_rect(x, y, 18, 104, 238, 216, 26):
-        px = blend(px, (245, 197, 66, 255))
-    if 18 <= x < 238 and 104 <= y < 124:
-        px = blend(px, (255, 217, 112, 255))  # front lip highlight
-    # Center divider (the two unified panes).
-    if rounded_rect(x, y, 123, 128, 133, 190, 5):
-        px = blend(px, (30, 58, 95, 140))
-    for cx in (74, 182):
-        if (x - cx) ** 2 + (y - 159) ** 2 <= 13**2:
-            px = blend(px, (255, 255, 255, 230))
+    if rounded_rect(x, y, 14, 14, 242, 242, 52):
+        px = blend(px, PLATE)
+    # Legs (behind the body): three per side, angled down-out.
+    for side in (-1, 1):
+        for i, (dy, reach) in enumerate(((6, 58), (26, 64), (46, 58))):
+            x0 = 128 + side * 48
+            y0 = 150 + dy - 10
+            x1 = 128 + side * (48 + reach)
+            y1 = y0 + 30 + i * 6
+            if segment(x, y, x0, y0, x1, y1, 15):
+                px = blend(px, CRAB_DARK)
+    # Arms up to the claws.
+    for side in (-1, 1):
+        if segment(x, y, 128 + side * 52, 132, 128 + side * 78, 98, 24):
+            px = blend(px, CRAB)
+    # Claws: big circles with a wedge notch cut toward the outside.
+    for side in (-1, 1):
+        cx, cy = 128 + side * 82, 84
+        if circle(x, y, cx, cy, 34):
+            px = blend(px, CRAB)
+        if circle(x, y, cx + side * 26, cy - 18, 20):
+            # Notch: plate color inside the plate, transparent outside.
+            px = PLATE if rounded_rect(x, y, 14, 14, 242, 242, 52) else (0, 0, 0, 0)
+    # Body + cream belly.
+    if ellipse(x, y, 128, 152, 66, 46):
+        px = blend(px, CRAB)
+    if ellipse(x, y, 128, 168, 42, 26):
+        px = blend(px, CREAM)
+    # Eye stalks + eyes.
+    for side in (-1, 1):
+        ex = 128 + side * 26
+        if segment(x, y, ex, 118, ex, 92, 11):
+            px = blend(px, CRAB_DARK)
+        if circle(x, y, ex, 84, 16):
+            px = blend(px, CREAM)
+        if circle(x, y, ex, 86, 8):
+            px = blend(px, INK)
+    # Smile: lower half of a small dark ellipse ring, cream-masked.
+    if ellipse(x, y, 128, 158, 20, 13) and not ellipse(x, y, 128, 154, 20, 13):
+        if y > 158:
+            px = blend(px, INK)
     return px
 
 
@@ -92,7 +139,7 @@ def main(argv):
     sizes = [int(s) for s in argv[2:]] or list(SIZES)
     out.mkdir(parents=True, exist_ok=True)
     for size in sizes:
-        target = out / f"unify-explorer-{size}.png"
+        target = out / f"crabbyfiles-{size}.png"
         print(f"{target} ({write_png(target, size)} bytes)")
     return 0
 

@@ -1,4 +1,4 @@
-//! GPU presentation glue: `UNIFY_GPU=0|1|auto` (env wins) over the
+//! GPU presentation glue: `CRABBY_GPU=0|1|auto` (env wins) over the
 //! Settings → System "GPU acceleration" choice. `auto`/`1` try to
 //! create a Vulkan presenter for the window; any failure (no loader,
 //! no device, native Wayland raw-protocol backend, surface lost)
@@ -35,9 +35,9 @@ impl GpuMode {
             _ => None,
         }
     }
-    /// Env `UNIFY_GPU` overrides the persisted setting.
+    /// Env `CRABBY_GPU` overrides the persisted setting.
     pub(crate) fn effective(setting: GpuMode) -> GpuMode {
-        match std::env::var("UNIFY_GPU").ok().as_deref() {
+        match std::env::var("CRABBY_GPU").ok().as_deref() {
             Some("0") | Some("off") | Some("false") => GpuMode::Off,
             Some("1") | Some("on") | Some("true") => GpuMode::On,
             Some("auto") => GpuMode::Auto,
@@ -99,19 +99,19 @@ impl GpuPresent {
                 None => {
                     self.status =
                         "GPU unavailable: this window backend has no native surface".into();
-                    eprintln!("unify: {}", self.status);
+                    eprintln!("crabbyfiles: {}", self.status);
                     return false;
                 }
             };
             match GpuPresenter::new(surface, width, height) {
                 Ok(presenter) => {
                     self.status = format!("GPU presentation on {}", presenter.device_name());
-                    eprintln!("unify: {}", self.status);
+                    eprintln!("crabbyfiles: {}", self.status);
                     self.presenter = Some(presenter);
                 }
                 Err(err) => {
                     self.status = format!("GPU unavailable ({err}); using CPU presentation");
-                    eprintln!("unify: {}", self.status);
+                    eprintln!("crabbyfiles: {}", self.status);
                     return false;
                 }
             }
@@ -121,7 +121,7 @@ impl GpuPresent {
             Ok(()) => true,
             Err(err) => {
                 self.status = format!("GPU presentation failed ({err}); using CPU presentation");
-                eprintln!("unify: {}", self.status);
+                eprintln!("crabbyfiles: {}", self.status);
                 self.presenter = None;
                 // Stay on CPU for the session; toggling the setting
                 // off/on retries (see mode==Off branch resetting tried).

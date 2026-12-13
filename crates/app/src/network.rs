@@ -1,6 +1,6 @@
 //! Network locations: browse SMB / WebDAV / FTP / HTTP(S) servers in a
-//! virtual listing, on top of the core clients (`unify_core::net`,
-//! `unify_core::smb`). Std-only, no dependencies above the OS.
+//! virtual listing, on top of the core clients (`crabby_core::net`,
+//! `crabby_core::smb`). Std-only, no dependencies above the OS.
 //!
 //! Saved connections (name, protocol, URL, username) persist in
 //! `network.toml` in the config dir. **Passwords are never written to
@@ -15,10 +15,10 @@
 //! and uploads/downloads are whole-file in memory.
 
 use crate::*;
+use crabby_core::net::{percent_decode, percent_encode, DavClient, DavEntry, FtpClient, FtpEntry};
+use crabby_core::smb::{self, CreateRequest, DirEntry as SmbDirEntry};
+use crabby_core::{HttpClient, NtlmCredentials, SmbClient, Url};
 use std::collections::HashMap;
-use unify_core::net::{percent_decode, percent_encode, DavClient, DavEntry, FtpClient, FtpEntry};
-use unify_core::smb::{self, CreateRequest, DirEntry as SmbDirEntry};
-use unify_core::{HttpClient, NtlmCredentials, SmbClient, Url};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Protocol {
@@ -104,7 +104,7 @@ impl RemoteEntry {
                 .rsplit_once('.')
                 .map(|(_, e)| e.to_ascii_lowercase())
                 .unwrap_or_default();
-            unify_core::Kind::from_extension(&ext).label()
+            crabby_core::Kind::from_extension(&ext).label()
         }
     }
 }
@@ -360,14 +360,14 @@ pub(crate) fn sort_remote(entries: &mut [RemoteEntry]) {
     entries.sort_by(|a, b| {
         b.is_dir
             .cmp(&a.is_dir)
-            .then_with(|| unify_core::entry::natural_cmp(&a.name, &b.name))
+            .then_with(|| crabby_core::entry::natural_cmp(&a.name, &b.name))
     });
 }
 
 // ---- saved connections persistence (no passwords, ever) ------------------
 
 fn network_path() -> PathBuf {
-    if let Some(p) = std::env::var_os("UNIFY_NETWORK_FILE") {
+    if let Some(p) = std::env::var_os("CRABBY_NETWORK_FILE") {
         return PathBuf::from(p);
     }
     settings::config_dir().join("network.toml")
@@ -691,7 +691,7 @@ fn connect(conn: &SavedConnection, password: &str) -> Result<RemoteSession, Stri
                 username.clone()
             };
             let pass = if password.is_empty() && username.is_empty() {
-                "anonymous@unify-explorer"
+                "anonymous@crabbyfiles"
             } else {
                 password
             };
@@ -724,7 +724,7 @@ fn connect(conn: &SavedConnection, password: &str) -> Result<RemoteSession, Stri
                 user,
                 domain,
                 password: password.to_string(),
-                workstation: "UNIFY".to_string(),
+                workstation: "CRABBY".to_string(),
             })
             .map_err(|e| format!("SMB login failed: {e}"))?;
             smb.tree_connect(&format!("\\\\{}\\{}", parsed.host, share))
@@ -789,7 +789,7 @@ impl App {
             Some(c) => (c.protocol, c.url.clone(), c.username.clone()),
             None => (
                 Protocol::WebDav,
-                std::env::var("UNIFY_NETWORK_URL").unwrap_or_default(),
+                std::env::var("CRABBY_NETWORK_URL").unwrap_or_default(),
                 String::new(),
             ),
         };
@@ -883,10 +883,10 @@ impl App {
         self.open_network_dialog(Some(&conn));
     }
 
-    /// Debug hook (UNIFY_NETWORK_CONNECT): connect with no credentials,
-    /// protocol from UNIFY_NETWORK_PROTOCOL or the URL scheme.
+    /// Debug hook (CRABBY_NETWORK_CONNECT): connect with no credentials,
+    /// protocol from CRABBY_NETWORK_PROTOCOL or the URL scheme.
     pub(crate) fn network_connect_url(&mut self, raw: &str) {
-        let protocol = std::env::var("UNIFY_NETWORK_PROTOCOL")
+        let protocol = std::env::var("CRABBY_NETWORK_PROTOCOL")
             .ok()
             .and_then(|v| Protocol::from_id(&v.to_ascii_lowercase()))
             .or_else(|| protocol_from_url(raw))
@@ -942,7 +942,7 @@ impl App {
             let rel = join_remote(&session.dir, &entry.name);
             match session.download(&rel) {
                 Ok(bytes) => {
-                    let dir = std::env::temp_dir().join("unify-explorer-network");
+                    let dir = std::env::temp_dir().join("crabbyfiles-network");
                     let _ = std::fs::create_dir_all(&dir);
                     let path = dir.join(&entry.name);
                     match std::fs::write(&path, &bytes) {
@@ -1480,7 +1480,7 @@ impl App {
             if e.modified_unix > 0 {
                 text.draw(
                     p.framebuffer(),
-                    &unify_core::entry::format_date(e.modified_unix),
+                    &crabby_core::entry::format_date(e.modified_unix),
                     right - 160.0,
                     y + row_h / 2.0 + 5.0,
                     13.0,

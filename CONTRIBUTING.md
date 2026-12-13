@@ -1,4 +1,4 @@
-# Contributing to Unify Explorer
+# Contributing to CrabbyFiles
 
 Thanks for looking. This project is spec-driven and deliberately
 dependency-free; please read this before opening a PR.

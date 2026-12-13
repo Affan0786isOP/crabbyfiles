@@ -17,9 +17,9 @@
 //! command palette). The wizard opens once on true first run (no
 //! settings file yet), can be skipped, and can be reopened any time
 //! from the command palette ("Migration Assistant…").
-//! Debug hooks: `UNIFY_WIZARD=1` forces it open, `UNIFY_WIZARD_STEP=n`
-//! picks the step, `UNIFY_WIZARD_REG=<file>` preloads a .reg export,
-//! `UNIFY_WIZARD=0` suppresses the first-run open.
+//! Debug hooks: `CRABBY_WIZARD=1` forces it open, `CRABBY_WIZARD_STEP=n`
+//! picks the step, `CRABBY_WIZARD_REG=<file>` preloads a .reg export,
+//! `CRABBY_WIZARD=0` suppresses the first-run open.
 
 use crate::settings::{ThemePref, ACCENTS};
 use crate::*;
@@ -827,7 +827,7 @@ fn candidate_rows_visible(r: Rect) -> usize {
 
 impl App {
     pub(crate) fn open_wizard(&mut self) {
-        let home = unify_core::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+        let home = crabby_core::home_dir().unwrap_or_else(|| PathBuf::from("/"));
         let mut candidates = discover_candidates(&home);
         // Already-pinned folders start unselected (nothing to do).
         for c in &mut candidates {
@@ -842,10 +842,10 @@ impl App {
             ui::WidgetId(60),
             "Path to a Windows .reg export (Quick Access / shell folders)…",
         );
-        if let Ok(path) = std::env::var("UNIFY_WIZARD_REG") {
+        if let Ok(path) = std::env::var("CRABBY_WIZARD_REG") {
             reg_field.set_text(path);
         }
-        let step = std::env::var("UNIFY_WIZARD_STEP")
+        let step = std::env::var("CRABBY_WIZARD_STEP")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(0)
@@ -868,14 +868,14 @@ impl App {
             context_menus: self.settings.shell_context_menus,
             status,
         });
-        if std::env::var_os("UNIFY_WIZARD_REG").is_some() {
+        if std::env::var_os("CRABBY_WIZARD_REG").is_some() {
             self.wizard_load_reg();
         }
         self.focus = Focus::None;
     }
 
     fn wizard_load_reg(&mut self) {
-        let home = unify_core::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+        let home = crabby_core::home_dir().unwrap_or_else(|| PathBuf::from("/"));
         let Some(dlg) = &mut self.wizard else { return };
         let path = crate::settings::expand_home(dlg.reg_field.text().trim());
         match std::fs::read(&path) {
@@ -946,7 +946,7 @@ impl App {
         self.tab().status = if pinned > 0 {
             format!("Welcome! Pinned {pinned} imported folder(s) in the sidebar.")
         } else {
-            "Welcome to Unify Explorer. Reopen the Migration Assistant any time from Ctrl+Shift+P."
+            "Welcome to CrabbyFiles. Reopen the Migration Assistant any time from Ctrl+Shift+P."
                 .into()
         };
     }
@@ -1139,7 +1139,7 @@ impl App {
     pub(crate) fn draw_wizard(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
         let Some(dlg) = &self.wizard else { return };
         let t = &self.theme;
-        let title = format!("Welcome to Unify Explorer — {}", WIZARD_STEPS[dlg.step]);
+        let title = format!("Welcome to CrabbyFiles — {}", WIZARD_STEPS[dlg.step]);
         let subtitle = format!(
             "Step {} of {} · same explorer on Windows and Linux · skip any time, reopen from Ctrl+Shift+P",
             dlg.step + 1,
@@ -1305,7 +1305,7 @@ impl App {
                 let y0 = r.top() + 140.0;
                 text.draw(
                     p.framebuffer(),
-                    "Open folders in Unify Explorer by default, and add “Open in Unify Explorer” to other file managers?",
+                    "Open folders in CrabbyFiles by default, and add “Open in CrabbyFiles” to other file managers?",
                     cx,
                     r.top() + 112.0,
                     13.5,
@@ -1318,7 +1318,7 @@ impl App {
                     cx,
                     y0 + 22.0,
                     dlg.make_default,
-                    "Make Unify Explorer the default file manager (per-user, reversible in Settings → System)",
+                    "Make CrabbyFiles the default file manager (per-user, reversible in Settings → System)",
                 );
                 draw_checkbox(
                     self,

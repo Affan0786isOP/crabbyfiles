@@ -1,12 +1,18 @@
 # Changelog
 
-All notable changes to Unify Explorer. Format loosely follows
+All notable changes to CrabbyFiles. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow the crate
 version (currently 0.1.0, pre-release).
 
 ## [Unreleased]
 
 ### Changed
+- **Renamed to CrabbyFiles** (was Unify Explorer): binary
+  `crabbyfiles`, crab icon, crabbyfiles.com. Config/data dirs,
+  shell integration, nearby-share service type, plugin host module,
+  and `CRABBY_*` env hooks renamed, with migration from pre-rename
+  installs (legacy dirs move on first launch, `UNIFY_*` env vars
+  still honored).
 - **Performance pass** — allocation-free natural sort comparator and
   unstable sort for large folders; small-selection and search
   matching fast paths (no per-frame hashing/cloning of 100k paths);
@@ -16,7 +22,7 @@ version (currently 0.1.0, pre-release).
   Wayland damage rect, identical frames skipped) with input-event
   coalescing; painter span fills; session snapshot throttled to
   1/s; a11y tree only built when the AT-SPI server is enabled; git
-  badges skip spawning git outside repositories. `UNIFY_PERF_LOG=1`
+  badges skip spawning git outside repositories. `CRABBY_PERF_LOG=1`
   prints frame/draw/present/damage averages on exit. Methodology
   and baseline numbers in `docs/PERFORMANCE.md`.
 
@@ -25,7 +31,7 @@ version (currently 0.1.0, pre-release).
   presenter (X11 + Win32 surfaces, Wayland surface API), batched
   SDF/glyph/image quad draws, framebuffer upload path used by the
   app, Settings → System → GPU acceleration (Auto/On/Off) with
-  `UNIFY_GPU=0|1|auto` override and CPU fallback on any failure.
+  `CRABBY_GPU=0|1|auto` override and CPU fallback on any failure.
   Verified pixel-identical under Xvfb/lavapipe; see
   `docs/PERFORMANCE.md`.
 - **Parallel copy engine** — copy and cross-device move jobs resolve
@@ -97,7 +103,7 @@ version (currently 0.1.0, pre-release).
   `--new-window`, `--help`, `--version`. Linux: generated
   `.desktop` entry with desktop actions, default-file-manager
   registration via `mimeapps.list` (other entries preserved,
-  removal only if still ours), and "Open in Unify Explorer"
+  removal only if still ours), and "Open in CrabbyFiles"
   context menus for Nautilus (script), Dolphin (KIO service
   menu), and Nemo (action); `install.sh --context-menus`
   installs the same statically. Windows (type-checked for
@@ -106,7 +112,7 @@ version (currently 0.1.0, pre-release).
   per-user HKCU context menus (folder/background/drive/file),
   default-folder-handler via ProgID + Default Programs
   capabilities + per-user open-verb override, thumbnail/preview
-  handler registration pointing at a future `unify_shell.dll`
+  handler registration pointing at a future `crabby_shell.dll`
   (COM skeleton in `platform::windows_com`, `GetThumbnail`
   still `E_NOTIMPL`; Explorer ignores it until the DLL ships),
   known folders via `SHGetKnownFolderPath` for sidebar places,
@@ -125,7 +131,7 @@ version (currently 0.1.0, pre-release).
   entry too. Honest state: no update server or release key exists
   yet, so checks report "No update server configured yet
   (pre-release build)"; developers can configure their own via
-  Settings or `UNIFY_UPDATE_URL`/`UNIFY_UPDATE_PUBKEY`
+  Settings or `CRABBY_UPDATE_URL`/`CRABBY_UPDATE_PUBKEY`
   (`docs/UPDATES.md`). Crash handling: panic hook writes a local
   crash log (version, OS/arch, message, location, thread,
   backtrace) under the data folder; the window session is
@@ -139,7 +145,7 @@ version (currently 0.1.0, pre-release).
   Language picker in Settings → Appearance (persisted as
   `appearance.language`, applied live; System follows
   `LC_ALL`/`LC_MESSAGES`/`LANG` or the Windows user locale,
-  `UNIFY_LANG` overrides), CLDR-pluralized item/selection counts,
+  `CRABBY_LANG` overrides), CLDR-pluralized item/selection counts,
   locale-formatted sizes/dates/numbers, and right-to-left layout
   mirroring for Arabic (sidebar/preview swap sides, toolbar/tabs/top
   buttons/breadcrumbs/status/list columns mirror, sidebar text
@@ -250,9 +256,9 @@ version (currently 0.1.0, pre-release).
   announcements, receive folder), Index (roots/exclusions with
   reindex; exclusions prune whole subtrees), and About (version,
   paths, license note). Preferences persist in `settings.toml`
-  preserving unknown keys. Portable mode: `UNIFY_PORTABLE=1` or
+  preserving unknown keys. Portable mode: `CRABBY_PORTABLE=1` or
   `portable.txt` beside the executable keeps config + data in
-  `unify-explorer-data/` beside it.
+  `crabbyfiles-data/` beside it.
 - Column (Miller) view and gallery view, completing a four-view switcher
   (List/Grid/Columns/Gallery in the top bar, Ctrl+1…4, context menu, and
   command palette; persisted in settings). Columns show the ancestor
@@ -273,7 +279,7 @@ version (currently 0.1.0, pre-release).
   thread serving the live accessibility tree over
   Accessible/Component/Application/Cache + Properties, with focus
   signals and reconnect backoff. App publishes a tree snapshot on
-  every redraw (`UNIFY_A11Y_DISABLE` opts out). Not yet verified with
+  every redraw (`CRABBY_A11Y_DISABLE` opts out). Not yet verified with
   Orca/Accerciser; Action/Text/Value/Selection not yet implemented or
   advertised. See `docs/ACCESSIBILITY.md`.
 - Persistent search index (`core::index`): crawls home in a background

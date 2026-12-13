@@ -155,7 +155,7 @@ impl Widget for Label {
 // ------------------------------------------------------------- TextField
 
 /// Single-line text editing state: cursor/selection in byte offsets snapped
-/// to grapheme boundaries (via unify-text), undo/redo snapshots.
+/// to grapheme boundaries (via crabby-text), undo/redo snapshots.
 #[derive(Clone, Debug)]
 pub struct TextField {
     pub id: WidgetId,
@@ -200,7 +200,7 @@ impl TextField {
     }
 
     fn boundaries(&self) -> Vec<usize> {
-        unify_text::grapheme_boundaries(&self.text)
+        crabby_text::grapheme_boundaries(&self.text)
     }
 
     fn snap(&self, pos: usize) -> usize {

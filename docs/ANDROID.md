@@ -14,10 +14,10 @@ no-dependencies-above-the-OS rule):
 - `MainActivity.kt` — skeleton UI: discovered-device list, SAF
   multi-file pick (`ACTION_OPEN_DOCUMENT`, persistable grants),
   PIN entry, send; receive toggle showing the PIN; share-sheet
-  (`SEND`/`SEND_MULTIPLE`) and `unify-share://pair` deep-link
+  (`SEND`/`SEND_MULTIPLE`) and `crabby-share://pair` deep-link
   handling.
 - `Discovery.kt` — mDNS/DNS-SD via `NsdManager`: browses and
-  advertises `_unify-share._tcp` with the same TXT records as the
+  advertises `_crabby-share._tcp` with the same TXT records as the
   desktop (`id`, `name`, `platform`, `fp`, `v`), multicast lock held.
 - `Protocol.kt` — wire constants and codecs mirroring
   `crates/core/src/nearby.rs`: frame format, device identity
@@ -32,7 +32,7 @@ no-dependencies-above-the-OS rule):
 
 ## Protocol (must stay in lockstep with `crates/core/src/nearby.rs`)
 
-- Discovery: mDNS `_unify-share._tcp.local`, instance = device name
+- Discovery: mDNS `_crabby-share._tcp.local`, instance = device name
   (dots → dashes), TXT `id`/`name`/`platform`/`fp`/`v=2`. Desktop
   peers use raw UDP multicast (224.0.0.251:5353); NSD speaks the
   same wire protocol and should interoperate — **unverified**.
@@ -40,7 +40,7 @@ no-dependencies-above-the-OS rule):
   Kinds: header 1, chunk 2, done 3, accept 4, reject 5, ack 6,
   handshake 0x10/0x11/0x12.
 - Handshake: `Noise_XXpsk0_25519_ChaChaPoly_SHA256`, prologue
-  `unify-nearby-v2`, `-> psk, e` / `<- e, ee, s, es` / `-> s, se`.
+  `crabby-nearby-v2`, `-> psk, e` / `<- e, ee, s, es` / `-> s, se`.
   The 6-digit PIN is stretched with 50k iterated SHA-256
   (`pin_psk`) and mixed as the PSK before message 1, so a wrong
   PIN fails the handshake before any metadata is exchanged. Each

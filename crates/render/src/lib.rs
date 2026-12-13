@@ -1,4 +1,4 @@
-//! Software renderer for Unify Explorer.
+//! Software renderer for CrabbyFiles.
 //!
 //! A CPU framebuffer (`Vec<u32>` ARGB) plus an anti-aliased [`Painter`].
 //! This is the always-works baseline renderer: no GPU, no drivers, identical

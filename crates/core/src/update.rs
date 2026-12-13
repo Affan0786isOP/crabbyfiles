@@ -19,7 +19,7 @@
 //! key exist yet**, so [`UPDATE_PUBLIC_KEY`] is `None` and the app
 //! reports "no update server configured" instead of pretending.
 //! Developers can point the app at their own manifest with
-//! `UNIFY_UPDATE_URL` + `UNIFY_UPDATE_PUBKEY` (hex) or the Settings
+//! `CRABBY_UPDATE_URL` + `CRABBY_UPDATE_PUBKEY` (hex) or the Settings
 //! fields; see `docs/UPDATES.md` for the manifest format and the
 //! release-signing procedure.
 //!
@@ -51,7 +51,7 @@ pub const UPDATE_PUBLIC_KEY: Option<[u8; 32]> = None;
 
 /// Default manifest location once a release server exists. Empty for
 /// the same reason as [`UPDATE_PUBLIC_KEY`]; the Settings field /
-/// `UNIFY_UPDATE_URL` override it.
+/// `CRABBY_UPDATE_URL` override it.
 pub const UPDATE_MANIFEST_URL: &str = "";
 
 /// Refuse absurd downloads: the whole binary is ~1.5 MB today.
@@ -950,7 +950,7 @@ mod tests {
             published: "2026-12-20".into(),
             artifacts: vec![Artifact {
                 platform: "linux-x86_64".into(),
-                url: "https://example.com/releases/unify-explorer".into(),
+                url: "https://example.com/releases/crabbyfiles".into(),
                 sha256: sha256_hex(artifact_bytes),
                 size: artifact_bytes.len() as u64,
             }],
@@ -1023,7 +1023,7 @@ mod tests {
         let public = ed25519_public_key(&SEED);
         // Plain-HTTP artifact URL is refused even when signed.
         let mut manifest = sample_manifest("0.2.0", b"x");
-        manifest.artifacts[0].url = "http://example.com/unify-explorer".into();
+        manifest.artifacts[0].url = "http://example.com/crabbyfiles".into();
         let envelope = build_signed_manifest(&manifest, &SEED);
         assert!(matches!(
             parse_signed_manifest(envelope.as_bytes(), &public),
@@ -1054,7 +1054,7 @@ mod tests {
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir =
-            std::env::temp_dir().join(format!("unify-update-test-{name}-{}", std::process::id()));
+            std::env::temp_dir().join(format!("crabby-update-test-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -1064,7 +1064,7 @@ mod tests {
     fn stage_verify_and_apply() {
         let dir = temp_dir("apply");
         let stage_dir = dir.join("updates");
-        let exe = dir.join("unify-explorer");
+        let exe = dir.join("crabbyfiles");
         fs::write(&exe, b"old-binary").unwrap();
         let new_bytes = b"\x7fELFnew-binary-v2";
         let manifest = sample_manifest("0.2.0", new_bytes);
@@ -1085,14 +1085,14 @@ mod tests {
         assert_eq!(applied.as_deref(), Some("0.2.0"));
         assert_eq!(fs::read(&exe).unwrap(), new_bytes);
         assert_eq!(
-            fs::read(dir.join("unify-explorer.old")).unwrap(),
+            fs::read(dir.join("crabbyfiles.old")).unwrap(),
             b"old-binary"
         );
         assert!(pending_staged(&stage_dir).is_none());
         // Second apply is a no-op; cleanup removes the backup.
         assert_eq!(apply_staged_update(&stage_dir, &exe).unwrap(), None);
         cleanup_old_exe(&exe);
-        assert!(!dir.join("unify-explorer.old").exists());
+        assert!(!dir.join("crabbyfiles.old").exists());
 
         // A hash-valid but non-executable payload is refused.
         let junk = b"not-an-executable";
@@ -1153,11 +1153,11 @@ mod tests {
             }
         });
         let mut manifest = sample_manifest("0.2.0", &new_bytes);
-        manifest.artifacts[0].url = format!("http://{addr}/unify-explorer");
+        manifest.artifacts[0].url = format!("http://{addr}/crabbyfiles");
         let envelope = build_signed_manifest(&manifest, &SEED);
         routes.lock().unwrap().extend([
             ("/manifest.json".to_string(), envelope.into_bytes()),
-            ("/unify-explorer".to_string(), new_bytes.clone()),
+            ("/crabbyfiles".to_string(), new_bytes.clone()),
         ]);
 
         let client = HttpClient::default();

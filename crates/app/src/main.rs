@@ -1,4 +1,4 @@
-//! Unify Explorer application shell.
+//! CrabbyFiles application shell.
 //!
 //! Our platform window, CPU renderer, text engine, UI widgets (context
 //! menu, tab bar, text fields), theme, and explorer core composed into a
@@ -7,6 +7,12 @@
 //! rename, grid/list views, hidden toggle, sortable columns.
 //! No dependencies above the OS.
 
+use crabby_core::ops;
+use crabby_core::{
+    format_size, list_directory, places, sort_entries, spawn_loader, Entry, LoadEvent, Loader,
+    Place, SortKey,
+};
+use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, Modifiers, MouseButton, Window, WindowConfig};
 use render::{Framebuffer, Painter};
@@ -18,12 +24,6 @@ use std::time::{Duration, Instant};
 use ui::{
     ContextMenu, MenuEntry, MenuItem, MenuKey, MenuOutcome, TabBar, TextDraw, TextField, Theme,
 };
-use unify_core::ops;
-use unify_core::{
-    format_size, list_directory, places, sort_entries, spawn_loader, Entry, LoadEvent, Loader,
-    Place, SortKey,
-};
-use unify_text::{AlphaBitmap, Font};
 
 mod a11y;
 mod archive_ui;
@@ -78,7 +78,7 @@ const HEADER_H: f32 = 38.0;
 const STATUS_H: f32 = 34.0;
 const SIDEBAR_W: f32 = 232.0;
 const CELL_W: f32 = 118.0;
-const CLIP_MARKER: &str = "unify-explorer-clipboard-v1";
+const CLIP_MARKER: &str = "crabbyfiles-clipboard-v1";
 
 fn load_font() -> Option<Font> {
     // Prefer the platform UI font (Segoe UI on Windows, Noto Sans
@@ -113,7 +113,7 @@ struct TextRenderer {
     ascii_ok: RefCell<Option<bool>>,
     /// Lazily-built fallback database for scripts the primary font
     /// cannot render (Arabic, CJK, ...): shaped runs + bidi reorder.
-    fallback: RefCell<Option<unify_text::FontDatabase>>,
+    fallback: RefCell<Option<crabby_text::FontDatabase>>,
     glyph_cache: RefCell<HashMap<(usize, u16, u32), AlphaBitmap>>,
 }
 
@@ -194,7 +194,7 @@ impl TextRenderer {
                 return false;
             }
         }
-        if unify_text::contains_rtl(text) {
+        if crabby_text::contains_rtl(text) {
             return true;
         }
         match &self.font {
@@ -205,13 +205,13 @@ impl TextRenderer {
         }
     }
 
-    fn fallback_db(&self) -> std::cell::RefMut<'_, Option<unify_text::FontDatabase>> {
+    fn fallback_db(&self) -> std::cell::RefMut<'_, Option<crabby_text::FontDatabase>> {
         let mut slot = self.fallback.borrow_mut();
         if slot.is_none() {
             // Curated candidate files, not a full directory scan
             // (a Noto install has ~1800 faces; probing all of them
             // would stall first paint). Missing files are skipped.
-            let mut db = unify_text::FontDatabase::new();
+            let mut db = crabby_text::FontDatabase::new();
             for path in [
                 "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
                 "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
@@ -259,13 +259,13 @@ impl TextRenderer {
                 glyphs.push((run.face, g.glyph, g.cluster, g.x_advance * size / upem));
             }
         }
-        if unify_text::contains_rtl(text) {
+        if crabby_text::contains_rtl(text) {
             let base = if i18n::is_rtl() {
-                unify_text::BaseDirection::Rtl
+                crabby_text::BaseDirection::Rtl
             } else {
-                unify_text::BaseDirection::Ltr
+                crabby_text::BaseDirection::Ltr
             };
-            let order = unify_text::visual_order(text, base);
+            let order = crabby_text::visual_order(text, base);
             // rank[char_index] = visual position; cluster is a byte index.
             let mut rank = vec![usize::MAX; text.chars().count()];
             for (pos, char_idx) in order.into_iter().enumerate() {
@@ -666,15 +666,15 @@ struct App {
     batch: Option<BatchDlg>,
     nearby: Option<NearbyDlg>,
     nearby_rx: Option<std::sync::mpsc::Receiver<String>>,
-    nearby_send_control: Option<std::sync::Arc<unify_core::TransferControl>>,
+    nearby_send_control: Option<std::sync::Arc<crabby_core::TransferControl>>,
     nearby_send_label: String,
     nearby_net: NearbyNet,
     kb_focus: Option<FocusTarget>,
-    index: Option<unify_core::FileIndex>,
+    index: Option<crabby_core::FileIndex>,
     index_status: String,
     index_rx: Option<std::sync::mpsc::Receiver<IndexMsg>>,
     global: Option<GlobalSearch>,
-    dup_view: Option<Vec<unify_core::DuplicateGroup>>,
+    dup_view: Option<Vec<crabby_core::DuplicateGroup>>,
     treemap: Option<Vec<(String, u64, PathBuf, bool)>>,
     overlay_scroll: f32,
     settings: AppSettings,
@@ -682,7 +682,7 @@ struct App {
     confirm_delete: Option<Vec<PathBuf>>,
     network: NetworkState,
     archive: ArchiveState,
-    library: unify_core::library::LibraryStore,
+    library: crabby_core::library::LibraryStore,
     library_path: PathBuf,
     tag_filter: Option<String>,
     tag_dlg: Option<TagDlg>,
@@ -720,7 +720,7 @@ impl App {
     fn new() -> Self {
         let start = std::env::var_os("EXPLORER_START_DIR")
             .map(PathBuf::from)
-            .or_else(unify_core::home_dir)
+            .or_else(crabby_core::home_dir)
             .unwrap_or_else(|| PathBuf::from("/"));
         let settings = AppSettings::load();
         i18n::init(&settings.language);
@@ -783,7 +783,7 @@ impl App {
             archive: ArchiveState::default(),
             library: {
                 let path = settings::library_path();
-                let mut store = unify_core::library::LibraryStore::load(&path).unwrap_or_default();
+                let mut store = crabby_core::library::LibraryStore::load(&path).unwrap_or_default();
                 if !path.exists() && store.collections.is_empty() {
                     // First run: seed a few smart folders so saved
                     // searches are discoverable in the sidebar.
@@ -792,7 +792,7 @@ impl App {
                         ("Large files", "size:>100mb file:"),
                         ("Images", "ext:jpg;jpeg;png;gif;webp"),
                     ] {
-                        store.upsert_collection(unify_core::Collection::new(
+                        store.upsert_collection(crabby_core::Collection::new(
                             name,
                             query,
                             Vec::new(),
@@ -840,9 +840,9 @@ impl App {
         }
         app.sync_address();
         // Migration wizard: once on true first run (no settings file
-        // yet), unless suppressed; UNIFY_WIZARD=1 forces it open for
+        // yet), unless suppressed; CRABBY_WIZARD=1 forces it open for
         // screenshots/testing, =0 suppresses.
-        let wizard_env = std::env::var("UNIFY_WIZARD").ok();
+        let wizard_env = std::env::var("CRABBY_WIZARD").ok();
         let force = wizard_env
             .as_deref()
             .is_some_and(|v| !matches!(v, "0" | "false" | "no" | "off"));
@@ -1247,11 +1247,11 @@ impl App {
             return;
         }
         let kind = if cut {
-            unify_core::JobKind::Move
+            crabby_core::JobKind::Move
         } else {
-            unify_core::JobKind::Copy
+            crabby_core::JobKind::Copy
         };
-        self.submit_op(unify_core::OpJob::new(kind, sources, dest_dir));
+        self.submit_op(crabby_core::OpJob::new(kind, sources, dest_dir));
     }
 
     fn trash_selected(&mut self) {
@@ -1287,8 +1287,8 @@ impl App {
             return;
         }
         #[cfg(not(any(windows, target_os = "macos")))]
-        self.submit_op(unify_core::OpJob::new(
-            unify_core::JobKind::Trash,
+        self.submit_op(crabby_core::OpJob::new(
+            crabby_core::JobKind::Trash,
             paths.to_vec(),
             PathBuf::new(),
         ));
@@ -3183,6 +3183,16 @@ fn damage_region(
 }
 
 fn main() {
+    // Pre-rename environment hooks: UNIFY_* still works, mapped to
+    // the CRABBY_* names (explicit CRABBY_* values win).
+    for (key, value) in std::env::vars_os() {
+        if let Some(rest) = key.to_str().and_then(|k| k.strip_prefix("UNIFY_")) {
+            let crabby = format!("CRABBY_{rest}");
+            if std::env::var_os(&crabby).is_none() {
+                std::env::set_var(crabby, value);
+            }
+        }
+    }
     // Shell entry points first: --help / --register-shell etc.
     // exit before any window or update work.
     let launch = shell_integration::handle_cli();
@@ -3195,12 +3205,12 @@ fn main() {
     // Unclean previous exit? Offer the previous session back.
     let session_path = settings::session_path();
     let unclean = crash::previous_exit_unclean(&session_path)
-        || std::env::var_os("UNIFY_CRASH_PROMPT").is_some();
+        || std::env::var_os("CRABBY_CRASH_PROMPT").is_some();
     crash::mark_running(&session_path);
     let mut window = match create_window(&WindowConfig::default()) {
         Ok(w) => w,
         Err(err) => {
-            eprintln!("unify-explorer: {err}");
+            eprintln!("crabbyfiles: {err}");
             std::process::exit(1);
         }
     };
@@ -3213,11 +3223,11 @@ fn main() {
     // the async loader a bounded moment to deliver it. Normal
     // launches skip this and paint immediately.
     if [
-        "UNIFY_WAIT_LOAD",
-        "UNIFY_SHELF",
-        "UNIFY_TAGS",
-        "UNIFY_TAG_FILTER",
-        "UNIFY_PROPERTIES",
+        "CRABBY_WAIT_LOAD",
+        "CRABBY_SHELF",
+        "CRABBY_TAGS",
+        "CRABBY_TAG_FILTER",
+        "CRABBY_PROPERTIES",
     ]
     .iter()
     .any(|name| std::env::var_os(name).is_some())
@@ -3228,7 +3238,7 @@ fn main() {
         app.tab().status = status;
     }
     if unclean && app.wizard.is_none() {
-        if let Ok(session) = unify_core::Session::load(&session_path) {
+        if let Ok(session) = crabby_core::Session::load(&session_path) {
             if !session.tabs.is_empty() {
                 app.crash_prompt = Some(crash::CrashPrompt {
                     session,
@@ -3240,30 +3250,30 @@ fn main() {
     if app.settings.update_check_on_startup {
         app.check_for_updates(false);
     }
-    if std::env::var_os("UNIFY_UPDATE_CHECK").is_some() {
+    if std::env::var_os("CRABBY_UPDATE_CHECK").is_some() {
         // Debug hook: run a manual update check at startup.
         app.check_for_updates(true);
     }
-    if std::env::var_os("UNIFY_NEARBY_RECEIVE").is_some() {
+    if std::env::var_os("CRABBY_NEARBY_RECEIVE").is_some() {
         let status = app.nearby_net.toggle_receiver();
         app.tab().status = status;
     }
-    if std::env::var_os("UNIFY_NEARBY_OPEN").is_some() {
+    if std::env::var_os("CRABBY_NEARBY_OPEN").is_some() {
         app.open_nearby();
     }
-    if let Some(view) = std::env::var_os("UNIFY_VIEW") {
+    if let Some(view) = std::env::var_os("CRABBY_VIEW") {
         if let Some(mode) = ViewMode::from_id(&view.to_string_lossy()) {
             app.apply_view(mode, false);
         }
     }
-    if let Some(path) = std::env::var_os("UNIFY_ARCHIVE") {
+    if let Some(path) = std::env::var_os("CRABBY_ARCHIVE") {
         // Debug hook: open an archive as a virtual folder (screenshots).
         let path = PathBuf::from(path);
         if let Some(parent) = path.parent().map(|p| p.to_path_buf()) {
             app.navigate(parent);
         }
         app.try_open_archive(&path);
-        if let Ok(dir) = std::env::var("UNIFY_ARCHIVE_DIR") {
+        if let Ok(dir) = std::env::var("CRABBY_ARCHIVE_DIR") {
             if let Some(s) = &mut app.archive.session {
                 s.dir = dir;
                 s.rows = archive_ui::rows_for(&s.entries, &s.dir.clone());
@@ -3271,13 +3281,13 @@ fn main() {
             }
         }
     }
-    if std::env::var_os("UNIFY_NETWORK").is_some() {
+    if std::env::var_os("CRABBY_NETWORK").is_some() {
         app.open_network_dialog(None);
     }
-    if let Some(url) = std::env::var_os("UNIFY_NETWORK_CONNECT") {
+    if let Some(url) = std::env::var_os("CRABBY_NETWORK_CONNECT") {
         app.network_connect_url(&url.to_string_lossy());
     }
-    if std::env::var_os("UNIFY_SHELF").is_some() {
+    if std::env::var_os("CRABBY_SHELF").is_some() {
         app.shelf_open = true;
         let paths: Vec<PathBuf> = app
             .tab_ref()
@@ -3289,21 +3299,21 @@ fn main() {
             .collect();
         organize::shelf_add(&mut app.shelf, &paths);
     }
-    if let Some(tag) = std::env::var_os("UNIFY_TAG_FILTER") {
+    if let Some(tag) = std::env::var_os("CRABBY_TAG_FILTER") {
         app.tag_filter = Some(tag.to_string_lossy().into_owned());
         app.refilter();
     }
-    if std::env::var_os("UNIFY_TAGS").is_some() {
+    if std::env::var_os("CRABBY_TAGS").is_some() {
         if let Some(first) = app.visible_entry(0).cloned() {
             app.tab().selected = HashSet::from([first.path]);
         }
         app.open_tag_dialog();
     }
-    if std::env::var_os("UNIFY_TERMINAL").is_some() {
+    if std::env::var_os("CRABBY_TERMINAL").is_some() {
         app.toggle_terminal();
     }
-    if std::env::var_os("UNIFY_SETTINGS").is_some() {
-        let section = std::env::var("UNIFY_SETTINGS_SECTION")
+    if std::env::var_os("CRABBY_SETTINGS").is_some() {
+        let section = std::env::var("CRABBY_SETTINGS_SECTION")
             .ok()
             .and_then(|v| {
                 settings::SECTIONS
@@ -3314,11 +3324,11 @@ fn main() {
             .unwrap_or(0);
         app.open_settings(section);
     }
-    if let Ok(tab_name) = std::env::var("UNIFY_PROPERTIES") {
-        // Debug hook: UNIFY_PROPERTIES=<general|permissions|hashes|details>
+    if let Ok(tab_name) = std::env::var("CRABBY_PROPERTIES") {
+        // Debug hook: CRABBY_PROPERTIES=<general|permissions|hashes|details>
         // opens Properties for the first visible entry (or the entry
-        // named by UNIFY_PROPERTIES_FILE) on that tab (screenshots).
-        let wanted = std::env::var("UNIFY_PROPERTIES_FILE").ok();
+        // named by CRABBY_PROPERTIES_FILE) on that tab (screenshots).
+        let wanted = std::env::var("CRABBY_PROPERTIES_FILE").ok();
         let entry = app
             .tab_ref()
             .visible
@@ -3338,27 +3348,27 @@ fn main() {
             }
         }
     }
-    if let Ok(demo) = std::env::var("UNIFY_OPS_DEMO") {
-        // Debug hook: UNIFY_OPS_DEMO=<src>:<dest-dir> queues a copy job
+    if let Ok(demo) = std::env::var("CRABBY_OPS_DEMO") {
+        // Debug hook: CRABBY_OPS_DEMO=<src>:<dest-dir> queues a copy job
         // (used for progress/conflict screenshots).
         if let Some((src, dest)) = demo.split_once(':') {
-            app.submit_op(unify_core::OpJob::new(
-                unify_core::JobKind::Copy,
+            app.submit_op(crabby_core::OpJob::new(
+                crabby_core::JobKind::Copy,
                 vec![PathBuf::from(src)],
                 PathBuf::from(dest),
             ));
         }
     }
-    if std::env::var_os("UNIFY_COMPARE").is_some() {
+    if std::env::var_os("CRABBY_COMPARE").is_some() {
         app.open_compare();
     }
-    if std::env::var_os("UNIFY_ORGANIZE").is_some() {
+    if std::env::var_os("CRABBY_ORGANIZE").is_some() {
         app.open_organize();
     }
-    if let Some(query) = std::env::var_os("UNIFY_GLOBAL_SEARCH") {
+    if let Some(query) = std::env::var_os("CRABBY_GLOBAL_SEARCH") {
         app.open_global_search(Some(query.to_string_lossy().into_owned()));
     }
-    if let Ok(name) = std::env::var("UNIFY_COLLECTION") {
+    if let Ok(name) = std::env::var("CRABBY_COLLECTION") {
         // Debug hook: open a saved search by name (screenshots).
         if let Some(c) = app
             .library
@@ -3383,19 +3393,19 @@ fn main() {
     let (mut width, mut height) = window.size();
     // AT-SPI bridge (Linux/Unix): serve the accessibility tree on the
     // a11y bus from a background thread. Graceful when no bus/registry
-    // exists; UNIFY_A11Y_DISABLE=1 opts out entirely.
+    // exists; CRABBY_A11Y_DISABLE=1 opts out entirely.
     #[cfg(unix)]
     let a11y_shared = ui::atspi_server::SharedTree::new();
     #[cfg(unix)]
-    let _a11y_server = if std::env::var_os("UNIFY_A11Y_DISABLE").is_none() {
+    let _a11y_server = if std::env::var_os("CRABBY_A11Y_DISABLE").is_none() {
         Some(ui::atspi_server::spawn(
-            ui::atspi_server::AtspiConfig::from_env("Unify Explorer"),
+            ui::atspi_server::AtspiConfig::from_env("CrabbyFiles"),
             a11y_shared.clone(),
         ))
     } else {
         None
     };
-    if std::env::var_os("UNIFY_A11Y_DUMP").is_some() {
+    if std::env::var_os("CRABBY_A11Y_DUMP").is_some() {
         print!(
             "{}",
             a11y::format_a11y_dump(&app.build_a11y_tree(width as f32, height as f32))
@@ -3408,12 +3418,12 @@ fn main() {
     // Swapped with `fb` after each present (draw repaints fully),
     // so keeping it costs no copy.
     let mut prev_fb = Framebuffer::new(0, 0);
-    let perf_log = std::env::var_os("UNIFY_PERF_LOG").is_some();
+    let perf_log = std::env::var_os("CRABBY_PERF_LOG").is_some();
     let (mut perf_frames, mut perf_draw, mut perf_present, mut perf_damage) =
         (0u64, Duration::ZERO, Duration::ZERO, 0f64);
     let mut last_session_save = Instant::now() - Duration::from_secs(2);
     #[cfg(unix)]
-    let a11y_enabled = std::env::var_os("UNIFY_A11Y_DISABLE").is_none();
+    let a11y_enabled = std::env::var_os("CRABBY_A11Y_DISABLE").is_none();
     'outer: loop {
         // Coalesce queued events (key repeat / wheel floods) so one
         // redraw serves the whole burst instead of one per event.

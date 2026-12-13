@@ -744,7 +744,7 @@ impl WinWindow {
     pub fn new(config: &WindowConfig) -> Result<Self, PlatformError> {
         unsafe {
             let instance = GetModuleHandleW(ptr::null());
-            let class_name = wide("UnifyExplorerWindow");
+            let class_name = wide("CrabbyFilesWindow");
             let class = WndClassExW {
                 cb_size: std::mem::size_of::<WndClassExW>() as UINT,
                 style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,

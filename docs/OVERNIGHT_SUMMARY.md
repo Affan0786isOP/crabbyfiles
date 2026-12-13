@@ -2,7 +2,7 @@
 
 Good morning. You said keep working, keep it offline. That's what happened:
 **no GitHub pushes overnight**, everything is in local commits, and there's a
-zip ready at `~/workspace/your_files/unify-explorer-overnight.zip`.
+zip ready at `~/workspace/your_files/crabbyfiles-overnight.zip`.
 
 ## The numbers
 

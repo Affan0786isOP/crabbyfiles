@@ -5,7 +5,7 @@ body:
   - type: input
     id: version
     attributes:
-      label: Unify Explorer version
+      label: CrabbyFiles version
       placeholder: 0.1.0 (Settings → About)
     validations:
       required: true

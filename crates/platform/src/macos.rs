@@ -636,11 +636,11 @@ fn register_view_class() -> Class {
     static ONCE: OnceLock<usize> = OnceLock::new();
     *ONCE.get_or_init(|| unsafe {
         let superclass = cls("NSView");
-        let name = CString::new("UnifyView").unwrap();
+        let name = CString::new("CrabbyView").unwrap();
         let mut class = objc_allocateClassPair(superclass, name.as_ptr(), 0);
         if class.is_null() {
             // Already registered (e.g. second window attempt).
-            class = cls("UnifyView");
+            class = cls("CrabbyView");
             return class as usize;
         }
         macro_rules! add {
@@ -929,13 +929,13 @@ unsafe fn install_menu_bar(app: Id) {
         app_menu,
         sel("initWithTitle:"),
         unsafe extern "C" fn(Id, Sel, Id) -> Id,
-        nsstring("Unify Explorer")
+        nsstring("CrabbyFiles")
     );
     msg!(
         app_menu,
         sel("addItemWithTitle:action:keyEquivalent:"),
         unsafe extern "C" fn(Id, Sel, Id, Sel, Id) -> Id,
-        nsstring("Quit Unify Explorer"),
+        nsstring("Quit CrabbyFiles"),
         sel("terminate:"),
         nsstring("q")
     );

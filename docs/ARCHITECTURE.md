@@ -1,6 +1,6 @@
 # Architecture
 
-Unify Explorer is a complete file explorer **and** the UI engine it runs on,
+CrabbyFiles is a complete file explorer **and** the UI engine it runs on,
 written entirely in Rust with **no dependencies above the operating system**:
 no UI framework, no windowing crate, no rendering or text crate, no
 third-party crates at all in the shipped product — Rust `std` plus OS APIs
@@ -13,11 +13,11 @@ Linux). See `docs/adr/0001-no-dependencies.md` for the decision record.
 |---|---|---|
 | `crates/foundation` | Geometry, color, config (TOML subset), crypto (X25519, ChaCha20-Poly1305, AES-GCM, P-256, RSA/ECDSA/Ed25519 verify), TLS 1.3 client + X.509 chain verification, i18n | — |
 | `crates/platform` | OS layer: window/events/present, clipboard (INCR/primary), drag-and-drop source+target, D-Bus client, shell integration. X11 (libX11 FFI), native Wayland client, Win32 + COM skeleton | — |
-| `crates/render` | CPU renderer: framebuffer, anti-aliased SDF painter, damage present, Vulkan SDF/glyph pipeline, image codecs (PNG/JPEG/GIF/WebP/BMP/PPM), PDF page renderer + thumbnails | foundation, unify-text |
-| `crates/text` (`unify-text`) | Text engine: TrueType parsing, glyph rasterization, segmentation, shaping (GSUB/GPOS), bidi, line breaking, font fallback, variable fonts, Arabic/Indic | — |
-| `crates/ui` | UI engine: layout, widgets, theme, menus, tabs, dialogs, animation, focus, virtualized lists, accessibility tree + AT-SPI server, WASM plugin runtime | foundation, platform, render, unify-text |
-| `crates/core` (`unify-core`) | Explorer engine: enumeration, ops queue (progress/pause/conflicts/verified/undo), trash, watch, batch rename, duplicates, search index + content search, archives (ZIP/TAR/gzip/xz/bzip2/zstd/7z/RAR5), preview/metadata, network clients (SMB/WebDAV/FTP/HTTPS), nearby sharing, library (tags/collections/session/sync), signed updates | foundation |
-| `crates/app` (`unify-explorer`) | The application shell composing all of the above | all |
+| `crates/render` | CPU renderer: framebuffer, anti-aliased SDF painter, damage present, Vulkan SDF/glyph pipeline, image codecs (PNG/JPEG/GIF/WebP/BMP/PPM), PDF page renderer + thumbnails | foundation, crabby-text |
+| `crates/text` (`crabby-text`) | Text engine: TrueType parsing, glyph rasterization, segmentation, shaping (GSUB/GPOS), bidi, line breaking, font fallback, variable fonts, Arabic/Indic | — |
+| `crates/ui` | UI engine: layout, widgets, theme, menus, tabs, dialogs, animation, focus, virtualized lists, accessibility tree + AT-SPI server, WASM plugin runtime | foundation, platform, render, crabby-text |
+| `crates/core` (`crabby-core`) | Explorer engine: enumeration, ops queue (progress/pause/conflicts/verified/undo), trash, watch, batch rename, duplicates, search index + content search, archives (ZIP/TAR/gzip/xz/bzip2/zstd/7z/RAR5), preview/metadata, network clients (SMB/WebDAV/FTP/HTTPS), nearby sharing, library (tags/collections/session/sync), signed updates | foundation |
+| `crates/app` (`crabbyfiles`) | The application shell composing all of the above | all |
 
 Data flows one way: `platform` produces events → `app` updates state using
 `core` for filesystem truth → `ui`/`render`/`text` paint into a framebuffer →

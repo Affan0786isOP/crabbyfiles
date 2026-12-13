@@ -3,18 +3,18 @@
 //! disk-usage treemap, nearby-share dialog. Std-only, on our own crates.
 
 use crate::*;
+use crabby_core::duplicates::find_duplicates_in;
+use crabby_core::nearby::{
+    generate_pin, pairing_payload, send_files_with_control, TransferControl, TransferState,
+    TrustAssessment,
+};
+use crabby_core::preview::{metadata_for, preview_text_file};
+use crabby_core::rename::{batch_rename, plan_batch_rename, RenameSpec};
+use crabby_core::Kind;
 use render::image::decode_image;
 use render::Image;
 use std::net::ToSocketAddrs;
 use std::sync::mpsc::channel;
-use unify_core::duplicates::find_duplicates_in;
-use unify_core::nearby::{
-    generate_pin, pairing_payload, send_files_with_control, TransferControl, TransferState,
-    TrustAssessment,
-};
-use unify_core::preview::{metadata_for, preview_text_file};
-use unify_core::rename::{batch_rename, plan_batch_rename, RenameSpec};
-use unify_core::Kind;
 
 pub(crate) const PREVIEW_W: f32 = 304.0;
 
@@ -36,8 +36,8 @@ pub(crate) struct BatchDlg {
 }
 #[derive(Clone)]
 pub(crate) struct GlobalHit {
-    pub entry: unify_core::IndexedEntry,
-    pub snippet: Option<unify_core::Snippet>,
+    pub entry: crabby_core::IndexedEntry,
+    pub snippet: Option<crabby_core::Snippet>,
 }
 pub(crate) struct GlobalSearch {
     pub field: TextField,
@@ -53,7 +53,7 @@ pub(crate) struct GlobalSearch {
 /// Messages from the background indexer thread.
 pub(crate) enum IndexMsg {
     Progress(usize),
-    Ready(Box<unify_core::FileIndex>, String),
+    Ready(Box<crabby_core::FileIndex>, String),
     Failed(String),
 }
 
@@ -64,7 +64,7 @@ pub(crate) struct NearbyDlg {
     pub paths: Vec<PathBuf>,
     pub selected_device: Option<usize>,
     /// Cached pairing QR (payload, symbol) so redraws don't re-encode.
-    pub qr_cache: RefCell<Option<(String, unify_core::QrCode)>>,
+    pub qr_cache: RefCell<Option<(String, crabby_core::QrCode)>>,
 }
 
 pub(crate) const COMMANDS: &[(&str, &str, &str)] = &[
@@ -251,10 +251,10 @@ impl App {
         let mut lines = Vec::new();
         let mut image = None;
         if entry.is_dir {
-            let (files, folders) = unify_core::entry::folder_counts(&entry.path);
+            let (files, folders) = crabby_core::entry::folder_counts(&entry.path);
             fields.push((
                 "Size".into(),
-                format_size(unify_core::folder_size(&entry.path)),
+                format_size(crabby_core::folder_size(&entry.path)),
             ));
             fields.push((
                 "Contains".into(),
@@ -298,7 +298,7 @@ impl App {
             if entry.extension == "zip" {
                 if let Ok(entries) = std::fs::read(&entry.path)
                     .map_err(|_| ())
-                    .and_then(|b| unify_core::list_zip(&b).map_err(|_| ()))
+                    .and_then(|b| crabby_core::list_zip(&b).map_err(|_| ()))
                 {
                     lines = entries
                         .iter()
@@ -314,7 +314,7 @@ impl App {
         }
         fields.push((
             "Modified".into(),
-            unify_core::entry::format_date(entry.modified_unix),
+            crabby_core::entry::format_date(entry.modified_unix),
         ));
         fields.push(("Path".into(), entry.path.display().to_string()));
         PreviewData {
@@ -1179,7 +1179,7 @@ impl App {
             "copy-path" => self.menu_action("copy-path", window),
             "trash" => self.trash_selected(),
             "go-home" => {
-                if let Some(home) = unify_core::home_dir() {
+                if let Some(home) = crabby_core::home_dir() {
                     self.navigate(home);
                 }
             }
@@ -1452,7 +1452,7 @@ impl App {
             .iter()
             .map(|e| {
                 let size = if e.is_dir {
-                    unify_core::folder_size(&e.path)
+                    crabby_core::folder_size(&e.path)
                 } else {
                     e.size
                 };
@@ -2151,7 +2151,7 @@ impl App {
         let Some(dlg) = &self.nearby else { return };
         let mut cache = dlg.qr_cache.borrow_mut();
         if cache.as_ref().map(|(p, _)| p != &payload).unwrap_or(true) {
-            *cache = unify_core::qr_encode_text(&payload)
+            *cache = crabby_core::qr_encode_text(&payload)
                 .ok()
                 .map(|qr| (payload.clone(), qr));
         }
@@ -2579,17 +2579,17 @@ impl App {
     /// by default) from scratch, honoring configured exclusions.
     /// The UI thread only polls `index_rx`.
     pub(crate) fn start_indexing(&mut self) {
-        if std::env::var_os("UNIFY_INDEX_DISABLE").is_some() {
+        if std::env::var_os("CRABBY_INDEX_DISABLE").is_some() {
             self.index_status = "Index disabled".into();
             return;
         }
         let mut roots: Vec<PathBuf> = Vec::new();
-        if let Some(root) = std::env::var_os("UNIFY_INDEX_ROOT") {
+        if let Some(root) = std::env::var_os("CRABBY_INDEX_ROOT") {
             roots.push(PathBuf::from(root));
         } else {
             roots = self.settings.index_root_paths();
             if roots.is_empty() {
-                if let Some(home) = unify_core::home_dir() {
+                if let Some(home) = crabby_core::home_dir() {
                     roots.push(home);
                 }
             }
@@ -2605,7 +2605,7 @@ impl App {
         self.index_rx = Some(rx);
         self.index_status = "Indexing…".into();
         std::thread::spawn(move || {
-            let options = unify_core::IndexOptions {
+            let options = crabby_core::IndexOptions {
                 skip_paths,
                 ..Default::default()
             };
@@ -2613,12 +2613,12 @@ impl App {
                 let _ = tx.send(IndexMsg::Progress(n));
             };
             let cancel = AtomicBool::new(false);
-            let loaded = unify_core::FileIndex::load(&file)
+            let loaded = crabby_core::FileIndex::load(&file)
                 .ok()
                 .filter(|idx| idx.roots() == roots.as_slice());
             let result = match loaded {
                 Some(mut idx) => {
-                    let age = unify_core::entry::now_unix() - idx.built_unix();
+                    let age = crabby_core::entry::now_unix() - idx.built_unix();
                     let updated = if age > 86_400 {
                         idx.refresh(&roots, &options, &progress, &cancel)
                     } else {
@@ -2636,7 +2636,7 @@ impl App {
                         (idx, msg)
                     })
                 }
-                None => unify_core::FileIndex::build_with(&roots, &options, &progress, &cancel)
+                None => crabby_core::FileIndex::build_with(&roots, &options, &progress, &cancel)
                     .map(|(idx, stats)| {
                         let msg = format!(
                             "Index ready · {} entries · {} content docs · {}",
@@ -2757,7 +2757,7 @@ impl App {
             .map(|idx| idx.roots().to_vec())
             .unwrap_or_default();
         self.library
-            .upsert_collection(unify_core::Collection::new(&name, &query, roots));
+            .upsert_collection(crabby_core::Collection::new(&name, &query, roots));
         self.save_library();
         if let Some(global) = &mut self.global {
             global.title = Some(name.clone());
@@ -3027,7 +3027,7 @@ impl App {
             );
             text.draw(
                 p.framebuffer(),
-                &unify_core::entry::format_date(entry.modified_unix),
+                &crabby_core::entry::format_date(entry.modified_unix),
                 r.right() - 126.0,
                 y + 28.0,
                 13.0,

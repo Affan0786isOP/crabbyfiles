@@ -5,7 +5,7 @@
 //! number/size/date formatting. Built on `foundation::i18n`.
 //!
 //! The current locale is process-global (set at startup from the
-//! saved preference / `UNIFY_LANG` / OS locale, and live when the
+//! saved preference / `CRABBY_LANG` / OS locale, and live when the
 //! user changes it in Settings) because draw code everywhere takes
 //! `&self`; threading a locale through every draw/hit-test signature
 //! would touch the whole app for no behavioral gain. Strings not yet
@@ -1738,7 +1738,7 @@ fn windows_locale_name() -> Option<String> {
 /// dates/plurals still localize where rules exist) and message
 /// lookup falls back to English.
 pub(crate) fn resolve(pref: &str) -> Locale {
-    if let Ok(forced) = std::env::var("UNIFY_LANG") {
+    if let Ok(forced) = std::env::var("CRABBY_LANG") {
         if !forced.trim().is_empty() {
             return Locale::parse(forced.trim());
         }
@@ -1920,7 +1920,7 @@ mod tests {
     #[test]
     fn locale_resolution() {
         // Explicit preference wins; region kept for date/number rules.
-        std::env::remove_var("UNIFY_LANG");
+        std::env::remove_var("CRABBY_LANG");
         assert_eq!(resolve("es").tag(), "es");
         assert_eq!(resolve("de-DE").tag(), "de-DE");
         assert!(resolve("ar").is_rtl());

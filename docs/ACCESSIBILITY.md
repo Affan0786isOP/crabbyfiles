@@ -14,7 +14,7 @@ should be read as "accessibility is done."
   sidebar places, column headers, file rows (viewport + focused row),
   preview group, dialogs, status bar — with names, values, states, and
   bounds. Keyboard focus traversal (Tab/Shift+Tab) with a visible ring
-  covers the same controls. `UNIFY_A11Y_DUMP=1` prints the tree with
+  covers the same controls. `CRABBY_A11Y_DUMP=1` prints the tree with
   its AT-SPI payloads.
 - **Tree types** (`crates/ui/src/accessibility.rs`): roles, names,
   values, states (focused/selected/checked/expanded/disabled/
@@ -40,7 +40,7 @@ should be read as "accessibility is done."
   only): background thread that discovers the a11y bus
   (`$AT_SPI_BUS_ADDRESS`, else `org.a11y.Bus.GetAddress` on the session
   bus, respecting `org.a11y.Status.IsEnabled` unless
-  `UNIFY_A11Y_FORCE=1`), embeds with the registry via
+  `CRABBY_A11Y_FORCE=1`), embeds with the registry via
   `org.a11y.atspi.Socket.Embed`, and serves from the latest tree
   snapshot:
   - `/org/a11y/atspi/accessible/root`: synthesized Application object
@@ -57,8 +57,8 @@ should be read as "accessibility is done."
     changes between snapshots.
   - Reconnects with backoff if the bus drops; no bus / no registry /
     accessibility disabled all degrade quietly (the app never fails
-    because assistive tech is absent). `UNIFY_A11Y_DISABLE=1` opts
-    out, `UNIFY_A11Y_DEBUG=1` logs connection problems.
+    because assistive tech is absent). `CRABBY_A11Y_DISABLE=1` opts
+    out, `CRABBY_A11Y_DEBUG=1` logs connection problems.
   - Tested end-to-end against a fake a11y bus in-process
     (auth/Hello/Embed, then AT-style `GetRole`, `Name`, `GetChildren`,
     `Parent`, `GetExtents` calls, and focus-signal capture).

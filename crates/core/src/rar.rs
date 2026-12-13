@@ -686,7 +686,7 @@ mod tests {
             vec![0, 1, 2, 255]
         );
 
-        let dest = std::env::temp_dir().join(format!("unify-rar-test-{}", std::process::id()));
+        let dest = std::env::temp_dir().join(format!("crabby-rar-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dest);
         let written = extract_rar(&data, &dest).unwrap();
         assert_eq!(written.len(), 2);
@@ -710,7 +710,7 @@ mod tests {
             Err(ArchiveError::Unsupported(_))
         ));
         // Extract pre-checks: nothing is written.
-        let dest = std::env::temp_dir().join(format!("unify-rar-test-c-{}", std::process::id()));
+        let dest = std::env::temp_dir().join(format!("crabby-rar-test-c-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dest);
         assert!(extract_rar(&data, &dest).is_err());
         assert!(!dest.join("packed.txt").exists());
@@ -784,7 +784,7 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[1].link_target.as_deref(), Some("target.tx"));
 
-        let dest = std::env::temp_dir().join(format!("unify-rar-test-l-{}", std::process::id()));
+        let dest = std::env::temp_dir().join(format!("crabby-rar-test-l-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dest);
         let written = extract_rar(&data, &dest).unwrap();
         assert_eq!(written.len(), 1);
@@ -818,7 +818,7 @@ mod tests {
         ));
         // Zip-slip name must not extract outside dest.
         let evil = archive(&[file_block(&stored("../evil.txt", b"x"))]);
-        let dest = std::env::temp_dir().join(format!("unify-rar-test-e-{}", std::process::id()));
+        let dest = std::env::temp_dir().join(format!("crabby-rar-test-e-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dest);
         assert!(matches!(
             extract_rar(&evil, &dest),

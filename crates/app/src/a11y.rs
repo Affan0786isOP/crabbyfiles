@@ -3,7 +3,7 @@
 //!
 //! The tree uses `ui::accessibility` types; the dump runs every node
 //! through the `ui::atspi` payload builders so what we print is what a
-//! D-Bus bridge would serve. Set `UNIFY_A11Y_DUMP=1` to print the tree
+//! D-Bus bridge would serve. Set `CRABBY_A11Y_DUMP=1` to print the tree
 //! at startup and after each focus move.
 
 use crate::*;
@@ -124,7 +124,7 @@ impl App {
                 }
             }
         }
-        if std::env::var_os("UNIFY_A11Y_DUMP").is_some() {
+        if std::env::var_os("CRABBY_A11Y_DUMP").is_some() {
             print!("{}", format_a11y_dump(&self.build_a11y_tree(w, h)));
         }
     }
@@ -322,7 +322,7 @@ impl App {
     pub(crate) fn build_a11y_tree(&self, w: f32, h: f32) -> A11yNode {
         let mut b = A11yTreeBuilder::new();
         let tab = self.tab_ref();
-        let title = format!("Unify Explorer — {}", tab.current.display());
+        let title = format!("CrabbyFiles — {}", tab.current.display());
 
         // Tabs
         let mut tab_children: Vec<A11yNode> = Vec::new();
@@ -747,7 +747,7 @@ impl App {
 
 /// Indented dump of the tree with AT-SPI payload summaries per node.
 pub(crate) fn format_a11y_dump(root: &A11yNode) -> String {
-    let mut out = String::from("unify-explorer accessibility tree (AT-SPI payloads)\n");
+    let mut out = String::from("crabbyfiles accessibility tree (AT-SPI payloads)\n");
     fn walk(node: &A11yNode, depth: usize, out: &mut String) {
         let indent = "  ".repeat(depth);
         let role = atspi::get_role_reply(node);
@@ -805,7 +805,7 @@ mod tests {
         let root = b
             .node(
                 Role::Window,
-                "Unify Explorer",
+                "CrabbyFiles",
                 Rect::new(0.0, 0.0, 1180.0, 760.0),
             )
             .children(vec![item]);

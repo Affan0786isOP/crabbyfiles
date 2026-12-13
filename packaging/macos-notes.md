@@ -25,9 +25,9 @@ as a smoke test, not a release.
   `URLsForDirectory:` (Desktop/Documents/Downloads/Pictures/Music/
   Movies/Trash), real Trash via `NSFileManager.trashItemAtURL`.
 - Embedded terminal via `forkpty` (libutil), settings/data under
-  `~/Library/Application Support/UnifyExplorer`.
+  `~/Library/Application Support/CrabbyFiles`.
 - Packaging: `packaging/macos/make-app.sh` + `Info.plist`
-  (folder document type, `unify-share://` URL scheme, local-network
+  (folder document type, `crabby-share://` URL scheme, local-network
   usage description for nearby sharing).
 
 ## Known gaps
@@ -46,5 +46,5 @@ as a smoke test, not a release.
 ```sh
 cargo build --release
 packaging/macos/make-app.sh
-open "dist/Unify Explorer.app"
+open "dist/CrabbyFiles.app"
 ```

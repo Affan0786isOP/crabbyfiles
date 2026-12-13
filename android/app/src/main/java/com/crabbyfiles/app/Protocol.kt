@@ -1,4 +1,4 @@
-package app.unify.explorer
+package com.crabbyfiles.app
 
 import java.io.DataInputStream
 import java.io.OutputStream
@@ -16,9 +16,9 @@ import java.security.SecureRandom
  * frame header (carrying the ciphertext length) as AAD.
  */
 object Protocol {
-    const val SERVICE_TYPE = "_unify-share._tcp" // NSD form (no .local)
+    const val SERVICE_TYPE = "_crabby-share._tcp" // NSD form (no .local)
     const val PROTOCOL_VERSION: Byte = 2
-    val MAGIC = "UNIFY2".toByteArray(Charsets.US_ASCII)
+    val MAGIC = "CRABY2".toByteArray(Charsets.US_ASCII)
     const val CHUNK_SIZE = 64 * 1024
     const val MAX_FRAME = 64 * 1024 * 1024
 

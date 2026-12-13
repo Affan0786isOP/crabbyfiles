@@ -1,19 +1,19 @@
 [Desktop Entry]
 Type=Application
 Version=1.0
-Name=Unify Explorer
+Name=CrabbyFiles
 GenericName=File Manager
 Comment=Cross-platform file explorer for Windows and Linux, built entirely in Rust
-Exec=unify-explorer %F
-Icon=unify-explorer
+Exec=crabbyfiles %F
+Icon=crabbyfiles
 Terminal=false
 Categories=System;FileTools;FileManager;Utility;
 MimeType=inode/directory;x-scheme-handler/file;
-Keywords=files;folders;explorer;file manager;unify;
+Keywords=files;folders;explorer;file manager;crabbyfiles;
 StartupNotify=true
-StartupWMClass=unify-explorer
+StartupWMClass=crabbyfiles
 Actions=new-window;
 
 [Desktop Action new-window]
 Name=New Window
-Exec=unify-explorer --new-window
+Exec=crabbyfiles --new-window

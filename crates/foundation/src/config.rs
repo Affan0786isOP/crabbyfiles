@@ -483,7 +483,7 @@ mod tests {
     #[test]
     fn parse_and_get() {
         let text = r#"
-            # Unify Explorer settings
+            # CrabbyFiles settings
             title = "My Explorer #1"
             count = 42
             ratio = 1.5

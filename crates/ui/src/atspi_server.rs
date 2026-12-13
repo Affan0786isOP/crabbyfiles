@@ -107,15 +107,15 @@ impl AtspiConfig {
     pub fn from_env(app_name: impl Into<String>) -> AtspiConfig {
         AtspiConfig {
             app_name: app_name.into(),
-            toolkit_name: "unify-ui".to_string(),
+            toolkit_name: "crabby-ui".to_string(),
             version: env!("CARGO_PKG_VERSION").to_string(),
             a11y_address: std::env::var("AT_SPI_BUS_ADDRESS")
                 .ok()
                 .filter(|s| !s.is_empty()),
             session_address: None,
-            force: std::env::var_os("UNIFY_A11Y_FORCE").is_some(),
+            force: std::env::var_os("CRABBY_A11Y_FORCE").is_some(),
             reconnect: true,
-            debug: std::env::var_os("UNIFY_A11Y_DEBUG").is_some(),
+            debug: std::env::var_os("CRABBY_A11Y_DEBUG").is_some(),
         }
     }
 }
@@ -155,7 +155,7 @@ pub fn spawn(config: AtspiConfig, shared: SharedTree) -> AtspiServerHandle {
 
 fn log(config: &AtspiConfig, message: &str) {
     if config.debug {
-        eprintln!("unify-explorer atspi: {message}");
+        eprintln!("crabbyfiles atspi: {message}");
     }
 }
 
@@ -211,7 +211,7 @@ fn discover_a11y_address(config: &AtspiConfig) -> Result<Vec<BusAddress>, Client
                 if *value == Value::Bool(false) {
                     return Err(ClientError::Unsupported(
                         "accessibility is disabled (org.a11y.Status.IsEnabled=false); \
-                         set UNIFY_A11Y_FORCE=1 to connect anyway"
+                         set CRABBY_A11Y_FORCE=1 to connect anyway"
                             .into(),
                     ));
                 }
@@ -917,7 +917,7 @@ mod tests {
             .children(vec![item]);
         b.node(
             Role::Window,
-            "Unify Explorer — /home",
+            "CrabbyFiles — /home",
             Rect::new(0.0, 0.0, 1180.0, 760.0),
         )
         .state(A11yState {
@@ -929,8 +929,8 @@ mod tests {
 
     fn config() -> AtspiConfig {
         AtspiConfig {
-            app_name: "Unify Explorer".into(),
-            toolkit_name: "unify-ui".into(),
+            app_name: "CrabbyFiles".into(),
+            toolkit_name: "crabby-ui".into(),
             version: "0.1.0".into(),
             a11y_address: None,
             session_address: None,
@@ -1007,7 +1007,7 @@ mod tests {
         ));
         assert_eq!(
             toolkit,
-            vec![atspi::property_reply(Value::String("unify-ui".into()))]
+            vec![atspi::property_reply(Value::String("crabby-ui".into()))]
         );
 
         // Window: parent is the root object; name via property.
@@ -1140,7 +1140,7 @@ mod tests {
     /// the focus signals emitted after a snapshot update.
     #[test]
     fn fake_a11y_bus_end_to_end() {
-        let dir = std::env::temp_dir().join(format!("unify-atspi-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("crabby-atspi-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let socket_path = dir.join("a11y-bus");
@@ -1271,7 +1271,7 @@ mod tests {
                 ]
             ),
             vec![atspi::property_reply(Value::String(
-                "Unify Explorer — /home".into()
+                "CrabbyFiles — /home".into()
             ))]
         );
         // Children of the root = [window].
@@ -1346,7 +1346,7 @@ mod tests {
         let tree2 = b
             .node(
                 Role::Window,
-                "Unify Explorer — /home",
+                "CrabbyFiles — /home",
                 Rect::new(0.0, 0.0, 1180.0, 760.0),
             )
             .children(vec![list]);

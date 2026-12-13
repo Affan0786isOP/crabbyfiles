@@ -5,7 +5,7 @@ Updated: 2026-12-13
 | Phase | Status | Notes |
 |---|---|---|
 | Spec & blueprint | Done | BLUEPRINT.md, FEATURES.md |
-| GitHub repo | Done | github.com/roshan1595/unify-explorer (private), access verified |
+| GitHub repo | Done | github.com/roshan1595/unify-explorer (private; rename to crabbyfiles pending), access verified |
 | 1 Foundation + Platform | Done (Linux); Windows/Wayland unverified | X11 + Win32 + native Wayland; crypto/TLS/i18n in foundation |
 | 2 Render + Text | Done (core) | CPU painter + damage present; PNG/JPEG/GIF/WebP/PDF; shaping/bidi/fallback/variable fonts |
 | 3 UI Engine | Done (VM) | widgets/theme/focus/menus/tabs/dialogs/a11y tree; 4 views, settings, wizard |
@@ -16,6 +16,12 @@ Updated: 2026-12-13
 | 8 Release | In progress | packaging, signed updates, crash/session, fuzzing, perf pass; real-hardware validation + signing + license pending |
 
 ## Log
+- 2026-12-13: **Renamed Unify Explorer → CrabbyFiles** (crabbyfiles.com
+  registered by Roshan). Binary `crabbyfiles`, crab icon, config/data
+  dirs + shell integration + nearby service + plugin ABI + `CRABBY_*`
+  env hooks renamed with migration shims. 488 tests green, release
+  build + windows-gnu check pass, screenshot
+  `docs/screenshot-crabbyfiles.png`.
 - 2026-12-13: Project founded. Spec, feature catalogue, plan, tracker written.
   Monorepo scaffolded. Phase 1–4 crate work started in parallel.
 - 2026-12-13: All crates built std-only; 84 workspace tests green. App shell window renders sample folder (screenshot verified), 413 KiB binary, ~11 MiB RSS idle in VM — inside budgets.

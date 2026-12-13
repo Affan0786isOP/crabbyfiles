@@ -171,7 +171,7 @@ mod tests {
         let root = b
             .node(
                 Role::Window,
-                "Unify Explorer",
+                "CrabbyFiles",
                 Rect::new(0.0, 0.0, 800.0, 600.0),
             )
             .children(vec![item, btn, disabled]);

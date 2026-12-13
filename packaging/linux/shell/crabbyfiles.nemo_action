@@ -1,0 +1,8 @@
+[Nemo Action]
+# crabbyfiles-generated
+Name=Open in CrabbyFiles
+Comment=Open this location in CrabbyFiles
+Exec="crabbyfiles" --select %F
+Selection=any
+Extensions=any;
+Quote=double

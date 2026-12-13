@@ -1,6 +1,6 @@
 //! Wasm plugin runtime: loads `.wasm` plugins with TOML manifests,
 //! runs their commands in the [`crate::wasm`] sandbox, and exposes a
-//! small host ABI under the import module `unify`.
+//! small host ABI under the import module `crabby`.
 //!
 //! Host ABI (all strings are UTF-8 in the plugin's exported memory;
 //! status returns are `0` on success, negative on failure:
@@ -26,7 +26,7 @@
 //! Capability checks run at call time against the user grant (which
 //! is already intersected with the manifest's requested permissions),
 //! so a plugin that imports a host function it was not granted gets
-//! `-1`, not access. Imports outside `unify` fail instantiation.
+//! `-1`, not access. Imports outside `crabby` fail instantiation.
 //!
 //! Commands are exported as `command_<id>` with `-`/`.` in the id
 //! mapped to `_`, signature `() -> ()` or `() -> i32` (nonzero is an
@@ -57,7 +57,7 @@ use std::cell::RefCell;
 use std::path::{Component, Path, PathBuf};
 use std::rc::Rc;
 
-pub const HOST_MODULE: &str = "unify";
+pub const HOST_MODULE: &str = "crabby";
 const MAX_WASM_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_STRING: u32 = 1024 * 1024;
 
@@ -644,7 +644,7 @@ mod tests {
             ]),
         );
         let import = |name_str: &str, ty: u8| {
-            let mut out = name("unify");
+            let mut out = name("crabby");
             out.extend(name(name_str));
             out.extend([0, ty]);
             out
@@ -840,11 +840,11 @@ title = "Crash"
 
     #[test]
     fn unknown_imports_rejected() {
-        // Same module but importing env.evil instead of unify.log.
+        // Same module but importing env.evil instead of crabby.log.
         let mut bytes = test_plugin_wasm();
-        let pos = bytes.windows(5).position(|w| w == b"unify").unwrap();
-        bytes[pos..pos + 5].copy_from_slice(b"env\0\0");
-        // Fix the name length prefix (5 -> 3) before "env".
+        let pos = bytes.windows(6).position(|w| w == b"crabby").unwrap();
+        bytes[pos..pos + 6].copy_from_slice(b"env\0\0\0");
+        // Fix the name length prefix (6 -> 3) before "env".
         bytes[pos - 1] = 3;
         let manifest = PluginManifest::parse(MANIFEST).unwrap();
         let result = WasmPlugin::load(manifest, &bytes, PermissionSet::new(), PathBuf::from("."));
@@ -853,7 +853,7 @@ title = "Crash"
 
     #[test]
     fn discovery_with_grants_file() {
-        let root = std::env::temp_dir().join(format!("unify-plugin-test-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("crabby-plugin-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let plugin_dir = root.join("test-plugin");
         std::fs::create_dir_all(&plugin_dir).unwrap();

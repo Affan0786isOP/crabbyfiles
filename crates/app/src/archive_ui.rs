@@ -3,7 +3,7 @@
 //! extract selected items or everything (here, or into a named
 //! folder), open a file inside via a temp copy, and compress the
 //! current selection to ZIP or TAR.GZ from the context menu. All
-//! codecs are our own core implementations (`unify_core::archive` and
+//! codecs are our own core implementations (`crabby_core::archive` and
 //! friends); std-only, no dependencies above the OS.
 //!
 //! Honest limits: the whole archive is read into memory (the core
@@ -16,11 +16,11 @@
 //! honest unsupported error (the RAR algorithm is unpublished).
 
 use crate::*;
-use unify_core::archive::{
+use crabby_core::archive::{
     detect_format, extract_archive, list_archive, read_archive_entry, safe_join, ArchiveEntry,
     ArchiveFormat, ZipWriter,
 };
-use unify_core::tar::{gzip, TarWriter};
+use crabby_core::tar::{gzip, TarWriter};
 
 /// Largest archive we will load into memory for browsing.
 const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
@@ -123,7 +123,7 @@ impl ArchiveRow {
                 .rsplit_once('.')
                 .map(|(_, e)| e.to_ascii_lowercase())
                 .unwrap_or_default();
-            unify_core::Kind::from_extension(&ext).label()
+            crabby_core::Kind::from_extension(&ext).label()
         }
     }
 }
@@ -571,7 +571,7 @@ impl App {
         // A nested archive opens as its own virtual folder.
         if is_archive_name(&row.name) {
             if let Some(format) = detect_format(&bytes) {
-                let dir = std::env::temp_dir().join("unify-explorer-archive");
+                let dir = std::env::temp_dir().join("crabbyfiles-archive");
                 let _ = std::fs::create_dir_all(&dir);
                 let temp = dir.join(&row.name);
                 let _ = std::fs::write(&temp, &bytes);
@@ -580,7 +580,7 @@ impl App {
             }
         }
         // Otherwise extract to temp and hand to the OS handler.
-        let dir = std::env::temp_dir().join("unify-explorer-archive");
+        let dir = std::env::temp_dir().join("crabbyfiles-archive");
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join(&row.name);
         match std::fs::write(&path, &bytes) {
@@ -1117,7 +1117,7 @@ impl App {
                 if modified > 0 {
                     text.draw(
                         p.framebuffer(),
-                        &unify_core::entry::format_date(modified),
+                        &crabby_core::entry::format_date(modified),
                         right - 160.0,
                         y + row_h / 2.0 + 5.0,
                         13.0,
@@ -1145,7 +1145,7 @@ mod tests {
 
     fn tempdir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "unify-archive-ui-test-{}-{}",
+            "crabby-archive-ui-test-{}-{}",
             std::process::id(),
             tag
         ));

@@ -51,11 +51,11 @@ use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub const SERVICE_TYPE: &str = "_unify-share._tcp.local";
+pub const SERVICE_TYPE: &str = "_crabby-share._tcp.local";
 /// Wire protocol version, the first byte of every frame. v1 was plaintext
 /// and is no longer accepted.
 pub const PROTOCOL_VERSION: u8 = 2;
-const MAGIC: &[u8; 6] = b"UNIFY2";
+const MAGIC: &[u8; 6] = b"CRABY2";
 const CHUNK_SIZE: usize = 64 * 1024;
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 
@@ -387,7 +387,7 @@ impl TrustStore {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut text = String::from("unify-trusted-devices v1\n");
+        let mut text = String::from("crabby-trusted-devices v1\n");
         for d in &self.devices {
             text.push_str(&format!(
                 "{}\t{}\t{}\t{}\t{}\t{}\n",
@@ -540,7 +540,7 @@ fn percent_decode(s: &str) -> String {
 
 pub fn pairing_payload(info: &PairingInfo) -> String {
     let mut out = format!(
-        "unify-share://pair?v={PROTOCOL_VERSION}&name={}&fp={}&pin={}",
+        "crabby-share://pair?v={PROTOCOL_VERSION}&name={}&fp={}&pin={}",
         percent_encode(&info.name),
         percent_encode(&info.fingerprint),
         percent_encode(&info.pin),
@@ -552,7 +552,10 @@ pub fn pairing_payload(info: &PairingInfo) -> String {
 }
 
 pub fn parse_pairing_payload(text: &str) -> Option<PairingInfo> {
-    let query = text.strip_prefix("unify-share://pair?")?;
+    // Legacy pre-rename QR codes used the unify-share scheme.
+    let query = text
+        .strip_prefix("crabby-share://pair?")
+        .or_else(|| text.strip_prefix("unify-share://pair?"))?;
     let mut info = PairingInfo {
         name: String::new(),
         fingerprint: String::new(),
@@ -734,7 +737,8 @@ pub fn verify_pin(expected: &str, presented: &str) -> bool {
 /// Iterated SHA-256 makes offline guessing against a captured handshake
 /// expensive (a PAKE would be needed to eliminate it entirely).
 fn pin_psk(pin: &str) -> [u8; 32] {
-    let mut state = sha256_once(&[b"unify-nearby-pin-psk-v2:".as_slice(), pin.as_bytes()].concat());
+    let mut state =
+        sha256_once(&[b"crabby-nearby-pin-psk-v2:".as_slice(), pin.as_bytes()].concat());
     for _ in 0..50_000 {
         let mut h = Sha256::new();
         h.update(&state);
@@ -851,7 +855,7 @@ fn encode_dns_header(out: &mut Vec<u8>, id: u16, flags: u16, qd: u16, an: u16, n
     }
 }
 
-/// mDNS query: "who offers _unify-share._tcp.local?"
+/// mDNS query: "who offers _crabby-share._tcp.local?"
 pub fn encode_discovery_query() -> Vec<u8> {
     let mut out = Vec::new();
     encode_dns_header(&mut out, 0, 0, 1, 0, 0, 0);
@@ -1209,7 +1213,7 @@ pub fn decode_chunk(payload: &[u8]) -> Result<(u32, u64, &[u8])> {
 // ---------- Noise-style XXpsk0 handshake ----------
 
 const PROTOCOL_NAME: &[u8] = b"Noise_XXpsk0_25519_ChaChaPoly_SHA256";
-const PROLOGUE: &[u8] = b"unify-nearby-v2";
+const PROLOGUE: &[u8] = b"crabby-nearby-v2";
 
 /// Noise HKDF (spec §4.3): HMAC-SHA256 chain keyed by the chaining key,
 /// *not* RFC 5869 HKDF. Returns `outputs` 32-byte values.
@@ -1828,7 +1832,7 @@ mod tests {
 
     fn tempdir(tag: &str) -> PathBuf {
         let dir =
-            std::env::temp_dir().join(format!("unify-nearby-test-{}-{}", std::process::id(), tag));
+            std::env::temp_dir().join(format!("crabby-nearby-test-{}-{}", std::process::id(), tag));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -2223,13 +2227,13 @@ mod tests {
             addr: Some("192.168.1.42:48123".into()),
         };
         let payload = pairing_payload(&info);
-        assert!(payload.starts_with("unify-share://pair?v=2&"));
+        assert!(payload.starts_with("crabby-share://pair?v=2&"));
         assert_eq!(parse_pairing_payload(&payload), Some(info));
         // The payload fits a QR symbol comfortably.
         let qr = crate::qr::encode_text(&payload).unwrap();
         assert!(qr.version() <= 8, "version {}", qr.version());
         assert_eq!(parse_pairing_payload("https://example.com"), None);
-        assert_eq!(parse_pairing_payload("unify-share://pair?name=x"), None);
+        assert_eq!(parse_pairing_payload("crabby-share://pair?name=x"), None);
     }
 
     #[test]

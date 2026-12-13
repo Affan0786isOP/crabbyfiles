@@ -1006,7 +1006,7 @@ pub fn ed25519_public_key(seed: &[u8; 32]) -> [u8; 32] {
 
 /// Ed25519 signing (RFC 8032 §5.1.6), deterministic nonce. Exists so
 /// release manifests can be signed with our own code (see
-/// `unify_core::update`); variable-time, offline use only.
+/// `crabby_core::update`); variable-time, offline use only.
 pub fn sign_ed25519(seed: &[u8; 32], message: &[u8]) -> [u8; 64] {
     let (scalar, prefix, public) = ed_expand(seed);
     let p = ed_p();

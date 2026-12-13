@@ -219,7 +219,7 @@ pub fn spawn_loader() -> Loader {
     let latest = Arc::new(AtomicU64::new(0));
     let worker_latest = latest.clone();
     let handle = thread::Builder::new()
-        .name("unify-loader".into())
+        .name("crabby-loader".into())
         .spawn(move || {
             while let Ok(request) = req_rx.recv() {
                 // Coalesce: if newer requests are already queued, skip
@@ -392,7 +392,7 @@ mod tests {
     fn missing_directory_reports_error_not_panic() {
         let mut loader = spawn_loader();
         loader.load(
-            PathBuf::from("/definitely/not/here/unify"),
+            PathBuf::from("/definitely/not/here/crabby"),
             SortKey::Name,
             true,
         );
@@ -461,7 +461,7 @@ mod tests {
     #[test]
     fn streaming_missing_dir_is_error_event() {
         let mut loader = spawn_loader();
-        loader.load_streaming(PathBuf::from("/definitely/not/here/unify"));
+        loader.load_streaming(PathBuf::from("/definitely/not/here/crabby"));
         match loader.wait_event().expect("event") {
             LoadEvent::Error { message, .. } => assert!(!message.is_empty()),
             other => panic!("expected Error, got {other:?}"),

@@ -3,11 +3,11 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleName</key>
-	<string>Unify Explorer</string>
+	<string>CrabbyFiles</string>
 	<key>CFBundleDisplayName</key>
-	<string>Unify Explorer</string>
+	<string>CrabbyFiles</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.unifyexplorer.app</string>
+	<string>com.crabbyfiles.app</string>
 	<key>CFBundleVersion</key>
 	<string>0.1.0</string>
 	<key>CFBundleShortVersionString</key>
@@ -15,9 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleExecutable</key>
-	<string>unify-explorer</string>
+	<string>crabbyfiles</string>
 	<key>CFBundleIconFile</key>
-	<string>unify-explorer</string>
+	<string>crabbyfiles</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>11.0</string>
 	<key>NSPrincipalClass</key>
@@ -38,23 +38,23 @@
 			</array>
 		</dict>
 	</array>
-	<!-- Nearby-share pairing deep links (unify-share://pair?...). -->
+	<!-- Nearby-share pairing deep links (crabby-share://pair?...). -->
 	<key>CFBundleURLTypes</key>
 	<array>
 		<dict>
 			<key>CFBundleURLName</key>
-			<string>Unify Explorer pairing</string>
+			<string>CrabbyFiles pairing</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
-				<string>unify-share</string>
+				<string>crabby-share</string>
 			</array>
 		</dict>
 	</array>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Unify Explorer discovers nearby devices for local file sharing.</string>
+	<string>CrabbyFiles discovers nearby devices for local file sharing.</string>
 	<key>NSBonjourServices</key>
 	<array>
-		<string>_unify-share._tcp</string>
+		<string>_crabby-share._tcp</string>
 	</array>
 </dict>
 </plist>

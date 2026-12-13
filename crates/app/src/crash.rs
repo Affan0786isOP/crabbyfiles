@@ -3,7 +3,7 @@
 //! - A panic hook writes a crash log (version, OS/arch, panic
 //!   message + location, thread, backtrace) to
 //!   `<data>/crashes/crash-<unix>.log`. The log stays on this
-//!   machine: Unify Explorer has **no telemetry** and never uploads
+//!   machine: CrabbyFiles has **no telemetry** and never uploads
 //!   crash reports (see `docs/PRIVACY.md`). The default hook still
 //!   runs afterwards, so stderr output is unchanged. Note the
 //!   release profile uses `panic = "abort"`; the hook runs before
@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 
 /// Restore prompt shown after an unclean exit.
 pub(crate) struct CrashPrompt {
-    pub session: unify_core::Session,
+    pub session: crabby_core::Session,
     /// Most recent crash log, when the unclean exit left one.
     pub crash_log: Option<PathBuf>,
 }
@@ -69,7 +69,7 @@ pub(crate) fn format_crash_report(
 ) -> String {
     let args: Vec<String> = std::env::args().collect();
     format!(
-        "Unify Explorer crash report\n\
+        "CrabbyFiles crash report\n\
          version: {version}\n\
          os/arch: {}/{}\n\
          time (unix): {}\n\
@@ -78,7 +78,7 @@ pub(crate) fn format_crash_report(
          location: {}\n\
          args: {}\n\
          \n\
-         This log is stored locally only. Unify Explorer has no\n\
+         This log is stored locally only. CrabbyFiles has no\n\
          telemetry and never uploads crash reports.\n\
          \n\
          backtrace:\n{backtrace}\n",
@@ -121,7 +121,7 @@ pub(crate) fn install_panic_hook(crash_dir: PathBuf) {
         let _ = std::fs::create_dir_all(&crash_dir);
         let path = crash_dir.join(format!("crash-{}.log", unix_now()));
         if std::fs::write(&path, report).is_ok() {
-            eprintln!("unify-explorer: crash log written to {}", path.display());
+            eprintln!("crabbyfiles: crash log written to {}", path.display());
         }
         previous(info);
     }));
@@ -144,13 +144,13 @@ pub(crate) fn latest_crash_log(crash_dir: &Path) -> Option<PathBuf> {
 
 impl App {
     /// Snapshot the restorable session (tabs, panes, sort/view).
-    pub(crate) fn snapshot_session(&self, width: u32, height: u32) -> unify_core::Session {
+    pub(crate) fn snapshot_session(&self, width: u32, height: u32) -> crabby_core::Session {
         let tabs = self
             .tabs
             .tabs()
             .iter()
             .filter_map(|tab| {
-                self.states.get(&tab.id).map(|state| unify_core::TabState {
+                self.states.get(&tab.id).map(|state| crabby_core::TabState {
                     path: state.current.clone(),
                     pinned: tab.pinned,
                     title: Some(tab.title.clone()),
@@ -158,12 +158,12 @@ impl App {
             })
             .collect();
         let view = match self.view {
-            ViewMode::List => unify_core::ViewMode::List,
-            ViewMode::Grid => unify_core::ViewMode::Grid,
-            ViewMode::Columns => unify_core::ViewMode::Columns,
-            ViewMode::Gallery => unify_core::ViewMode::Gallery,
+            ViewMode::List => crabby_core::ViewMode::List,
+            ViewMode::Grid => crabby_core::ViewMode::Grid,
+            ViewMode::Columns => crabby_core::ViewMode::Columns,
+            ViewMode::Gallery => crabby_core::ViewMode::Gallery,
         };
-        let pane = |state: &TabState| unify_core::PaneState {
+        let pane = |state: &TabState| crabby_core::PaneState {
             path: state.current.clone(),
             sort: self.sort_key,
             ascending: self.sort_asc,
@@ -182,7 +182,7 @@ impl App {
                 panes.push(pane(state));
             }
         }
-        unify_core::Session {
+        crabby_core::Session {
             tabs,
             active_tab: self.tabs.active_index().unwrap_or(0),
             panes,
@@ -201,8 +201,8 @@ impl App {
     /// Restore tabs/panes from a previous session. Paths that no
     /// longer exist fall back to home so restore never strands the
     /// user in a dead folder.
-    pub(crate) fn restore_session(&mut self, session: unify_core::Session) {
-        let fallback = unify_core::home_dir().unwrap_or_else(|| PathBuf::from("/"));
+    pub(crate) fn restore_session(&mut self, session: crabby_core::Session) {
+        let fallback = crabby_core::home_dir().unwrap_or_else(|| PathBuf::from("/"));
         let usable = |p: &PathBuf| {
             if p.is_dir() {
                 p.clone()
@@ -234,9 +234,9 @@ impl App {
             self.show_hidden = pane.show_hidden;
             self.settings.show_hidden = pane.show_hidden;
             self.view = match pane.view {
-                unify_core::ViewMode::Grid => ViewMode::Grid,
-                unify_core::ViewMode::Columns => ViewMode::Columns,
-                unify_core::ViewMode::Gallery => ViewMode::Gallery,
+                crabby_core::ViewMode::Grid => ViewMode::Grid,
+                crabby_core::ViewMode::Columns => ViewMode::Columns,
+                crabby_core::ViewMode::Gallery => ViewMode::Gallery,
                 _ => ViewMode::List,
             };
             if let Some(selected) = &pane.selected {
@@ -288,7 +288,7 @@ impl App {
         );
         let tab_count = prompt.session.tabs.len();
         let mut lines = vec![
-            "Unify Explorer did not exit cleanly last time.".to_string(),
+            "CrabbyFiles did not exit cleanly last time.".to_string(),
             format!(
                 "Your previous session had {tab_count} tab{}.",
                 if tab_count == 1 { "" } else { "s" }
@@ -374,7 +374,7 @@ mod tests {
 
     #[test]
     fn unclean_marker_round_trip() {
-        let dir = std::env::temp_dir().join(format!("unify-crash-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("crabby-crash-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let session = dir.join("session.toml");

@@ -1,4 +1,4 @@
-use unify_text::{graphemes, word_boundaries, words, Font};
+use crabby_text::{graphemes, word_boundaries, words, Font};
 
 fn load_dejavu() -> Option<Font> {
     let path = "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf";

@@ -14,7 +14,7 @@
         android:usesPermissionFlags="neverForLocation" />
 
     <application
-        android:label="Unify Nearby"
+        android:label="Crabby Nearby"
         android:usesCleartextTraffic="false"
         android:theme="@android:style/Theme.Material.NoActionBar">
 
@@ -25,12 +25,12 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- Pairing QR deep link: unify-share://pair?v=2&name=..&fp=..&pin=..&addr=.. -->
+            <!-- Pairing QR deep link: crabby-share://pair?v=2&name=..&fp=..&pin=..&addr=.. -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="unify-share" android:host="pair" />
+                <data android:scheme="crabby-share" android:host="pair" />
             </intent-filter>
             <!-- Appear in the system share sheet. -->
             <intent-filter>

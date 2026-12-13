@@ -1,4 +1,4 @@
-# Launch Plan — Unify Explorer
+# Launch Plan — CrabbyFiles
 
 Status: pre-launch. Nothing here ships until the pre-launch checklist's
 blocking items are done. The product is real and broad; the launch risk is
@@ -36,48 +36,26 @@ of Explorer; not yet proven on real Windows/Mac hardware at time of
 writing; some deeper dialogs English-only; unsigned builds until signing
 is sorted.
 
-## Name analysis
+## Name: CrabbyFiles (decided 2026-12-13)
 
-### Keep "Unify Explorer"?
+The product was renamed from the working name "Unify Explorer" to
+**CrabbyFiles** — playful, says Rust (Ferris the crab) + files in one
+word, in the rustyfiles tradition, and avoids both Microsoft's
+"Explorer" trademark and Ubiquiti UniFi search confusion. Domain
+**crabbyfiles.com** is registered and configured in Vercel; the
+landing/download page lives there. Binary name: `crabbyfiles`.
+Icon: orange crab on deep navy (`assets/icon.svg`,
+`tools/make-icon.py`). Config/data directories, shell integration,
+nearby-share service type (`_crabby-share._tcp`), plugin host module
+(`crabby`), and `CRABBY_*` environment hooks were renamed with
+migration shims for pre-rename installs (legacy config dirs move on
+first launch, `UNIFY_*` env vars still honored, stale shell
+registrations cleaned up on apply).
 
-Pros: descriptive, says the point (unify), repo/brand already exist,
-searchable-ish with the qualifier "Unify".
-
-Cons:
-
-- **Trademark caution:** "Explorer" is Microsoft's product name (File
-  Explorer, formerly Windows Explorer). Using "Explorer" descriptively
-  for a file manager is common (Explorer++, XYplorer) and generally
-  tolerated, but it is not risk-free, and it makes the product sound
-  like a Windows clone rather than a cross-platform original. Do not
-  use Microsoft logos/trade dress; avoid "Windows Explorer" phrasing in
-  marketing; a rename before public launch is much cheaper than after.
-- Generic: hard to own in search results, app stores, domains.
-- "Unify" is used by many products (Ubiquiti UniFi is the big one —
-  different spelling, same pronunciation; confusion possible).
-
-### Alternatives to evaluate
-
-Criteria: short, pronounceable, ownable in search, domain plausibly
-available (.app/.dev/.io), no major trademark collisions, works as a
-verb/noun, not tied to one OS.
-
-| Name | Angle | Notes |
-|---|---|---|
-| **Unify Files** | Keep "Unify", drop "Explorer" | Lowest-risk evolution; still generic |
-| **Sameplace** | "Your files, same place on every OS" | Emotional, ownable |
-| **Wayfare** | Files that travel with you | Nice, check collisions |
-| **Ferry** | Carries files between systems/devices | Short, friendly; nearby-share story fits |
-| **Portside** | Port = harbor + portability | Distinctive |
-| **Onepane** | One interface everywhere | Descriptive of dual-pane too |
-| **Crosspane** | Cross-platform + panes | Technical, clear |
-| **Homeroom** | Feels like home on any OS | Warm; education collisions possible |
-
-Recommendation: shortlist 3, then check (a) trademark databases
-(USPTO/EUIPO), (b) domain availability, (c) GitHub org/repo name,
-(d) app-store name collisions, (e) say-it-out-loud test. Decide before
-the public launch posts; renaming after HN is painful. Until then,
-"Unify Explorer" remains the working name and the repo name.
+Remaining name tasks: rename the GitHub repo
+(`roshan1595/unify-explorer` → `crabbyfiles`) when convenient —
+GitHub redirects old URLs — and a trademark sanity check
+(USPTO/EUIPO) before the public launch posts.
 
 ## Demo video scripts
 
@@ -115,7 +93,7 @@ horizontal 16:9 cuts.
 Replace the current top of README.md with:
 
 ```markdown
-# Unify Explorer
+# CrabbyFiles
 
 **One file explorer, identical on Windows, Linux, and Mac.**
 Switch operating systems — keep your muscle memory.
@@ -228,7 +206,7 @@ this" everywhere.
   shell integration get flagged (rustyfiles' README carries this exact
   warning). Mitigations: code signing, submit false-positive reports to
   Microsoft, reproducible builds, checksums, build-from-source docs.
-- **Trademark:** "Explorer" (Microsoft), "Unify/UniFi" confusion.
+- **Trademark:** name is now CrabbyFiles (no "Explorer"/UniFi issue); still do a USPTO/EUIPO sanity check before launch posts.
   Mitigate by renaming before launch or keeping descriptive use clean.
 - **First-contact bugs:** Windows/Mac/Wayland/GPU/LAN paths are
   type-checked/mock-tested only. A crashy launch thread is the biggest

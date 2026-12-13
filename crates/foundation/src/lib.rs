@@ -1,4 +1,4 @@
-//! Foundation types for Unify Explorer: geometry and color.
+//! Foundation types for CrabbyFiles: geometry and color.
 //!
 //! Everything in this crate is dependency-free (std only) and shared by the
 //! renderer, text engine, UI engine, and application layers.

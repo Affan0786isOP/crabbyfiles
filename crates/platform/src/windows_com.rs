@@ -1,13 +1,13 @@
 //! Windows shell COM handlers — **skeleton, not yet shipped**.
 //!
 //! Explorer thumbnail providers and preview handlers are in-proc
-//! COM servers: they must live in a DLL (`unify_shell.dll` beside
+//! COM servers: they must live in a DLL (`crabby_shell.dll` beside
 //! the exe), not in the main executable. This module contains the
 //! hand-declared COM vtables and a class factory so the design is
 //! type-checked for `x86_64-pc-windows-gnu` today; the remaining
 //! work to ship it is:
 //!
-//! 1. a `cdylib` crate (`unify-shell-dll`) re-exporting
+//! 1. a `cdylib` crate (`crabby-shell-dll`) re-exporting
 //!    `DllGetClassObject` / `DllCanUnloadNow` /
 //!    `DllRegisterServer` / `DllUnregisterServer` from here;
 //! 2. real `GetThumbnail` (decode via `render::image`, build an
@@ -394,7 +394,7 @@ static FACTORY_VTBL: IClassFactoryVtbl = IClassFactoryVtbl {
     lock_server: factory_lock_server,
 };
 
-/// Standard COM DLL entry point. In the future `unify_shell.dll`
+/// Standard COM DLL entry point. In the future `crabby_shell.dll`
 /// cdylib this is re-exported; here it is a plain function so it
 /// type-checks in the exe build too.
 ///

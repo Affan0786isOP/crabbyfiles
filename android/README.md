@@ -1,4 +1,4 @@
-# Unify Nearby — Android companion (skeleton)
+# Crabby Nearby — Android companion (skeleton)
 
 Source-only skeleton for phone↔desktop nearby sharing, speaking
 the same protocol v2 as `crates/core/src/nearby.rs`. **Never

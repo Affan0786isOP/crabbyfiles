@@ -616,7 +616,7 @@ mod tests {
 
     #[test]
     fn function_patterns_present() {
-        let qr = encode(b"unify-share pairing test").unwrap();
+        let qr = encode(b"crabby-share pairing test").unwrap();
         let s = qr.size() as i32;
         // Finder centers and corners dark, separators light.
         for (cx, cy) in [(3, 3), (s - 4, 3), (3, s - 4)] {
@@ -735,7 +735,7 @@ mod tests {
             &b""[..],
             b"a",
             b"HELLO WORLD",
-            b"unify-share://pair?name=Roshan-PC&fp=3f9a-c41d-77e0-1b2c&pin=123456&addr=192.168.1.42:48123&v=2",
+            b"crabby-share://pair?name=Roshan-PC&fp=3f9a-c41d-77e0-1b2c&pin=123456&addr=192.168.1.42:48123&v=2",
         ] {
             let qr = encode(payload).unwrap();
             assert_eq!(decode_inverse(&qr), payload);

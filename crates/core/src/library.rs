@@ -8,7 +8,7 @@
 //! plain-text settings power users love in XYplorer/Directory Opus.
 //!
 //! ```text
-//! # unify-library v1
+//! # crabby-library v1
 //! [[item]]
 //! path = "/home/user/photo.jpg"
 //! tags = ["family", "2026"]
@@ -231,7 +231,7 @@ fn write_atomic(path: &Path, contents: &str) -> io::Result<()> {
             fs::create_dir_all(parent)?;
         }
     }
-    let tmp = path.with_extension("tmp-unify");
+    let tmp = path.with_extension("tmp-crabby");
     fs::write(&tmp, contents)?;
     fs::rename(&tmp, path)
 }
@@ -550,7 +550,7 @@ impl LibraryStore {
     // -- persistence ----------------------------------------------------------
 
     pub fn serialize(&self) -> String {
-        let mut out = String::from("# unify-library v1\n");
+        let mut out = String::from("# crabby-library v1\n");
         for (path, meta) in &self.items {
             out.push_str("\n[[item]]\n");
             out.push_str(&format!("path = {}\n", quote(&path.to_string_lossy())));
@@ -780,7 +780,7 @@ impl Session {
     }
 
     pub fn serialize(&self) -> String {
-        let mut out = String::from("# unify-session v1\n\n[session]\n");
+        let mut out = String::from("# crabby-session v1\n\n[session]\n");
         out.push_str(&format!("theme = {}\n", quote(&self.theme)));
         out.push_str(&format!("active_tab = {}\n", self.active_tab));
         out.push_str(&format!("active_pane = {}\n", self.active_pane));

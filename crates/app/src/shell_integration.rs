@@ -2,10 +2,10 @@
 //! applying launch paths to the app.
 //!
 //! The desktop shell invokes us as:
-//! - `unify-explorer <folder>` — folder double-click / Open With
-//! - `unify-explorer --select <file>` — "Show in Unify Explorer"
+//! - `crabbyfiles <folder>` — folder double-click / Open With
+//! - `crabbyfiles --select <file>` — "Show in CrabbyFiles"
 //!   context menus (opens the parent, selects the file)
-//! - `unify-explorer --new-window` — launcher desktop action
+//! - `crabbyfiles --new-window` — launcher desktop action
 //! - several paths at once — one tab per folder
 //!
 //! Registration can also be managed headlessly:
@@ -34,10 +34,10 @@ pub(crate) enum Cli {
 }
 
 pub(crate) const USAGE: &str = "\
-Unify Explorer — one file explorer for Windows and Linux.
+CrabbyFiles — one file explorer for Windows and Linux.
 
 Usage:
-  unify-explorer [options] [path ...]
+  crabbyfiles [options] [path ...]
 
 Options:
   --select <path>     Open the parent folder with <path> selected
@@ -100,7 +100,7 @@ pub(crate) fn parse_cli<I: Iterator<Item = String>>(args: I) -> Cli {
             "--version" | "-V" => {
                 return Cli::Exit {
                     code: 0,
-                    text: format!("unify-explorer {}\n", env!("CARGO_PKG_VERSION")),
+                    text: format!("crabbyfiles {}\n", env!("CARGO_PKG_VERSION")),
                 }
             }
             "--new-window" => launch.new_window = true,
@@ -328,7 +328,7 @@ mod tests {
             other => panic!("expected help exit, got {other:?}"),
         }
         match parse(&["--version"]) {
-            Cli::Exit { code: 0, text } => assert!(text.starts_with("unify-explorer ")),
+            Cli::Exit { code: 0, text } => assert!(text.starts_with("crabbyfiles ")),
             other => panic!("expected version exit, got {other:?}"),
         }
         match parse(&["--frobnicate"]) {

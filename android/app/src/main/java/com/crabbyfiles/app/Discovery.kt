@@ -1,4 +1,4 @@
-package app.unify.explorer
+package com.crabbyfiles.app
 
 import android.content.Context
 import android.net.nsd.NsdManager
@@ -9,7 +9,7 @@ import java.net.InetAddress
 /**
  * mDNS/DNS-SD discovery via Android NSD, matching the desktop
  * announcement in `crates/core/src/nearby.rs::encode_announcement`:
- * service type `_unify-share._tcp`, instance name = device name
+ * service type `_crabby-share._tcp`, instance name = device name
  * (dots replaced with dashes), TXT records id/name/platform/fp/v.
  *
  * Desktop peers browse with raw UDP multicast to 224.0.0.251:5353;
@@ -116,7 +116,7 @@ class Discovery(context: Context) {
 
     private fun acquireMulticastLock() {
         if (multicastLock == null) {
-            multicastLock = wifi.createMulticastLock("unify-nearby").apply {
+            multicastLock = wifi.createMulticastLock("crabby-nearby").apply {
                 setReferenceCounted(false)
                 acquire()
             }

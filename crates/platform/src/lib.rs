@@ -1,7 +1,7 @@
 //! Platform layer: unified windowing/input events over the OS.
 //!
 //! No external crates. Linux defaults to direct libX11 FFI, with a native
-//! Wayland client ([`wayland_client`], selected by `UNIFY_BACKEND=wayland`)
+//! Wayland client ([`wayland_client`], selected by `CRABBY_BACKEND=wayland`)
 //! speaking the wire protocol from [`wayland`]; Windows uses direct
 //! Win32 FFI (`cfg(windows)`).
 
@@ -189,7 +189,7 @@ pub struct WindowConfig {
 impl Default for WindowConfig {
     fn default() -> Self {
         Self {
-            title: "Unify Explorer".into(),
+            title: "CrabbyFiles".into(),
             width: 1180,
             height: 760,
         }
@@ -293,11 +293,11 @@ pub fn create_window(config: &WindowConfig) -> Result<Box<dyn Window>, PlatformE
     {
         // X11 stays the default (XWayland covers Wayland desktops); the
         // native Wayland client is opt-in while it matures.
-        match std::env::var("UNIFY_BACKEND").ok().as_deref() {
+        match std::env::var("CRABBY_BACKEND").ok().as_deref() {
             None | Some("") | Some("x11") => Ok(Box::new(x11::X11Window::new(config)?)),
             Some("wayland") => Ok(Box::new(wayland_client::WaylandWindow::new(config)?)),
             Some(other) => Err(PlatformError::NoDisplay(format!(
-                "unknown UNIFY_BACKEND {other:?} (expected \"x11\" or \"wayland\")"
+                "unknown CRABBY_BACKEND {other:?} (expected \"x11\" or \"wayland\")"
             ))),
         }
     }

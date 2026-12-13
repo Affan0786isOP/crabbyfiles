@@ -6,10 +6,10 @@
 //! glyphs are simple stroked paths (chevrons, arrows, gear, star)
 //! so chrome never shows crude text characters like `<`, `^`, `R`.
 
+use crabby_core::Kind;
 use foundation::{Color, Point, Rect};
 use render::Painter;
 use ui::Theme;
-use unify_core::Kind;
 
 fn pt(x: f32, y: f32) -> Point {
     Point::new(x, y)

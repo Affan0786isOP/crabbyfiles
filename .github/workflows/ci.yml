@@ -55,19 +55,19 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            artifact: unify-explorer-linux
-            binary: target/release/unify-explorer
+            artifact: crabbyfiles-linux
+            binary: target/release/crabbyfiles
           - os: windows-latest
-            artifact: unify-explorer-windows
-            binary: target/release/unify-explorer.exe
+            artifact: crabbyfiles-windows
+            binary: target/release/crabbyfiles.exe
           - os: macos-latest
-            artifact: unify-explorer-macos
-            binary: target/release/unify-explorer
+            artifact: crabbyfiles-macos
+            binary: target/release/crabbyfiles
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Build release binary
-        run: cargo build --release -p unify-explorer
+        run: cargo build --release -p crabbyfiles
       - name: Upload binary
         uses: actions/upload-artifact@v4
         with:

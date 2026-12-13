@@ -1,6 +1,6 @@
-# Unify Explorer — User Guide
+# CrabbyFiles — User Guide
 
-Unify Explorer is a file explorer that looks and behaves the same on Windows
+CrabbyFiles is a file explorer that looks and behaves the same on Windows
 and Linux, so switching systems doesn't mean relearning your file manager.
 It is a single self-contained program with no dependencies above the
 operating system.
@@ -237,7 +237,7 @@ Press **Ctrl+,** (or the ⚙ button, the command palette, or right-click →
   pluralize correctly, and sizes/dates/numbers use your locale's format.
   Arabic also mirrors the layout right-to-left (sidebar on the right).
   Deeper dialogs (nearby, network, properties, …) are still English for
-  now. `UNIFY_LANG=es` in the environment overrides for one run.
+  now. `CRABBY_LANG=es` in the environment overrides for one run.
 - **Behavior** — show hidden files, confirm before moving to trash,
   open items with a single or double click.
 - **Nearby** — device name shown to nearby devices, visibility
@@ -248,19 +248,18 @@ Press **Ctrl+,** (or the ⚙ button, the command palette, or right-click →
 - **Index** — search-index roots and excluded folders (comma-separated,
   `~` = home; blank roots = home), with *Apply & reindex*.
 - **System** — shell integration, all off by default and fully
-  reversible: *Default file manager* (folders open in Unify
-  Explorer), *Context menus* ("Open in Unify Explorer" in
+  reversible: *Default file manager* (folders open in CrabbyFiles), *Context menus* ("Open in CrabbyFiles" in
   Nautilus/Dolphin/Nemo on Linux, Windows Explorer on Windows),
   and on Windows *Thumbnail + preview handlers* (registered, but
   the handler DLL is not shipped yet, so Explorer ignores them
   for now). The same registration is available headlessly:
-  `unify-explorer --register-shell`, `--unregister-shell`,
+  `crabbyfiles --register-shell`, `--unregister-shell`,
   `--shell-status`. Details and exact files/registry keys:
   `docs/SHELL_INTEGRATION.md`. On Windows, Delete moves items to
   the real Recycle Bin. **GPU acceleration** (Auto / On / Off)
   presents frames through a Vulkan swapchain when a GPU/driver is
   available and falls back to CPU presentation otherwise;
-  `UNIFY_GPU=0|1|auto` in the environment overrides for one run.
+  `CRABBY_GPU=0|1|auto` in the environment overrides for one run.
   Native Wayland sessions currently present on CPU (XWayland uses
   the GPU path).
 - **About** — version, update controls (below), settings/data
@@ -272,9 +271,9 @@ Plugins are WebAssembly modules with a TOML manifest, run in a
 built-in sandbox with capability permissions (a plugin can only do
 what it declares and you grant). Install by copying a plugin folder
 (`plugin.toml` + `plugin.wasm`) into
-`~/.config/unify-explorer/plugins/` (Windows:
-`%APPDATA%\UnifyExplorer\plugins\`; portable mode:
-`unify-explorer-data/plugins/`), then run **Reload Plugins** from
+`~/.config/crabbyfiles/plugins/` (Windows:
+`%APPDATA%\CrabbyFiles\plugins\`; portable mode:
+`crabbyfiles-data/plugins/`), then run **Reload Plugins** from
 the command palette. Plugin commands appear in the palette as
 "<Plugin Name>: <Command>". A `grants.toml` in the plugins folder
 can restrict each plugin's permissions. Full ABI and an example
@@ -291,7 +290,7 @@ plugin: `docs/PLUGINS.md` and `examples/hello-plugin/`.
   the app; the download must match the signed SHA-256 before it is
   staged, and it installs on restart (the old binary is kept as
   `.old` until the following start). Details: `docs/UPDATES.md`.
-- **Crash recovery** — if Unify Explorer ever exits uncleanly
+- **Crash recovery** — if CrabbyFiles ever exits uncleanly
   (crash, kill, power loss), the next start offers *Restore
   previous session?* with your tabs and panes. A crash log is
   written locally to the data folder's `crashes/` directory.
@@ -300,13 +299,13 @@ plugin: `docs/PLUGINS.md` and `examples/hello-plugin/`.
   network locations you connect to, and update checks you enabled.
   See `docs/PRIVACY.md`.
 
-Settings live in `~/.config/unify-explorer/settings.toml` on Linux
-(`%APPDATA%\UnifyExplorer\settings.toml` on Windows); the search index
-and other data live in `~/.local/share/unify-explorer/`. Unknown keys in
+Settings live in `~/.config/crabbyfiles/settings.toml` on Linux
+(`%APPDATA%\CrabbyFiles\settings.toml` on Windows); the search index
+and other data live in `~/.local/share/crabbyfiles/`. Unknown keys in
 the file are preserved.
 
 **Portable mode:** put a `portable.txt` file beside the executable (or set
-`UNIFY_PORTABLE=1`) and config + data move to a `unify-explorer-data/`
+`CRABBY_PORTABLE=1`) and config + data move to a `crabbyfiles-data/`
 folder beside the executable instead — handy for a USB stick.
 
 ## Install

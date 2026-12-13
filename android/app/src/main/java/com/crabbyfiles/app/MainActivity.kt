@@ -1,4 +1,4 @@
-package app.unify.explorer
+package com.crabbyfiles.app
 
 import android.app.Activity
 import android.app.AlertDialog
@@ -58,7 +58,7 @@ class MainActivity : Activity() {
             setPadding(48, 48, 48, 48)
         }
         root.addView(TextView(this).apply {
-            text = "Unify Nearby\n${identity.device.name} · key ${identity.device.fingerprint}"
+            text = "Crabby Nearby\n${identity.device.name} · key ${identity.device.fingerprint}"
             textSize = 20f
         })
 
@@ -253,7 +253,7 @@ class MainActivity : Activity() {
         return accepted
     }
 
-    /** Share-sheet SEND / SEND_MULTIPLE and unify-share://pair links. */
+    /** Share-sheet SEND / SEND_MULTIPLE and crabby-share://pair links. */
     private fun handleIncomingIntent(intent: Intent?) {
         when (intent?.action) {
             Intent.ACTION_SEND -> {
@@ -272,7 +272,7 @@ class MainActivity : Activity() {
                 }
             }
             Intent.ACTION_VIEW -> {
-                // unify-share://pair?v=2&name=..&fp=..&pin=..&addr=host:port
+                // crabby-share://pair?v=2&name=..&fp=..&pin=..&addr=host:port
                 val uri = intent.data ?: return
                 uri.getQueryParameter("pin")?.let { pinInput.setText(it) }
                 val name = uri.getQueryParameter("name")

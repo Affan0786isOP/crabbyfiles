@@ -829,12 +829,12 @@ mod tests {
 
         // RequestName + a call to our own well-known name routed by the
         // daemon back to us (proves we can also *serve* on a real bus).
-        let code = conn.request_name("org.unify.TestEcho", 0).unwrap();
+        let code = conn.request_name("org.crabbyfiles.TestEcho", 0).unwrap();
         assert_eq!(code, 1);
         conn.call_no_reply(
-            Some("org.unify.TestEcho"),
-            "/org/unify/TestEcho",
-            Some("org.unify.TestEcho"),
+            Some("org.crabbyfiles.TestEcho"),
+            "/org/crabbyfiles/TestEcho",
+            Some("org.crabbyfiles.TestEcho"),
             "Ping",
             &[Value::String("ping".into())],
         )

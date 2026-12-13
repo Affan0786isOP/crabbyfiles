@@ -8,9 +8,9 @@
 //! Iterations are bounded so `cargo test` stays fast; bump `ITERATIONS`
 //! locally for a longer soak.
 
-use unify_core::archive::{deflate, inflate, list_zip, read_zip_entry, ZipWriter};
-use unify_core::library::{LibraryStore, Session};
-use unify_core::preview::{
+use crabby_core::archive::{deflate, inflate, list_zip, read_zip_entry, ZipWriter};
+use crabby_core::library::{LibraryStore, Session};
+use crabby_core::preview::{
     detect_encoding, metadata_from_bytes, parse_exif, parse_flac, parse_id3v2, parse_pdf,
     preview_hex, preview_text,
 };
@@ -158,7 +158,7 @@ fn library_seed() -> Vec<u8> {
 
 fn session_seed() -> Vec<u8> {
     let mut session = Session::default();
-    session.tabs.push(unify_core::library::TabState::new(
+    session.tabs.push(crabby_core::library::TabState::new(
         std::path::PathBuf::from("/home"),
     ));
     session.theme = "dark".into();
