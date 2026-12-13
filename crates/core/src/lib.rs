@@ -21,7 +21,9 @@
 //! - [`zstd`]: zstd decoder (frames, Huffman literals, FSE sequences)
 //! - [`sevenzip`]: 7z reader (copy/LZMA/LZMA2/deflate/bzip2/delta coders)
 //! - [`nearby`]: nearby sharing (identity, mDNS, Noise-style XXpsk0
-//!   encrypted TCP transfer, PIN as PSK)
+//!   encrypted TCP transfer, PIN as PSK, trusted-device TOFU store,
+//!   pause/resume/cancel transfer control)
+//! - [`qr`]: QR Code generation from scratch (byte mode, ECC M, v1-10)
 //! - [`loader`]: background directory loading over a channel
 //! - [`preview`]: EXIF/ID3/FLAC/PDF metadata, text + hex preview
 //! - [`watch`]: inotify filesystem watcher (Linux)
@@ -43,6 +45,7 @@ pub mod nearby;
 pub mod net;
 pub mod ops;
 pub mod preview;
+pub mod qr;
 pub mod rename;
 pub mod search;
 pub mod sevenzip;
@@ -72,13 +75,17 @@ pub use lzma::{
 };
 pub use nearby::{
     decode_header, decode_packet, derive_pin, encode_announcement, encode_discovery_query,
-    encode_header, generate_pin, initiator_handshake, receive_once, responder_handshake,
-    send_files, verify_pin, DeviceIdentity, DnsPacket, FileMeta, LocalIdentity, NearbyError,
-    SecureChannel, StaticKeypair, TransferHeader, PROTOCOL_VERSION, SERVICE_TYPE,
+    encode_header, generate_pin, initiator_handshake, pairing_payload, parse_pairing_payload,
+    receive_files, receive_once, receive_once_with_control, responder_handshake, send_files,
+    send_files_with_control, verify_pin, DeviceIdentity, DnsPacket, FileMeta, LocalIdentity,
+    NearbyError, PairingInfo, SecureChannel, StaticKeypair, TransferControl, TransferHeader,
+    TransferProgress, TransferState, TrustAssessment, TrustStore, TrustedDevice, PROTOCOL_VERSION,
+    SERVICE_TYPE,
 };
 pub use ops::{
     copy_path, delete_path, move_path, ConflictPolicy, OpError, OpProgress, OpResult, UndoStack,
 };
+pub use qr::{encode as qr_encode, encode_text as qr_encode_text, QrCode, QrError};
 pub use rename::{batch_rename, plan_batch_rename, RenamePlan, RenameSpec};
 pub use search::{parse_query, Query, SearchIndex};
 pub use sevenzip::{extract_7z, is_7z, list_7z, read_7z_entry, SevenZipEntry};

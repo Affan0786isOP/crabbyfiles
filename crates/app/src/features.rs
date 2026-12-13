@@ -8,7 +8,10 @@ use render::Image;
 use std::net::ToSocketAddrs;
 use std::sync::mpsc::channel;
 use unify_core::duplicates::find_duplicates_in;
-use unify_core::nearby::{generate_pin, send_files};
+use unify_core::nearby::{
+    generate_pin, pairing_payload, send_files_with_control, TransferControl, TransferState,
+    TrustAssessment,
+};
 use unify_core::preview::{metadata_for, preview_text_file};
 use unify_core::rename::{batch_rename, plan_batch_rename, RenameSpec};
 use unify_core::Kind;
@@ -51,6 +54,8 @@ pub(crate) struct NearbyDlg {
     pub pin_focus: bool,
     pub paths: Vec<PathBuf>,
     pub selected_device: Option<usize>,
+    /// Cached pairing QR (payload, symbol) so redraws don't re-encode.
+    pub qr_cache: RefCell<Option<(String, unify_core::QrCode)>>,
 }
 
 pub(crate) const COMMANDS: &[(&str, &str, &str)] = &[
@@ -88,6 +93,8 @@ pub(crate) const COMMANDS: &[(&str, &str, &str)] = &[
     ("sort-date", "Sort by Modified Date", ""),
     ("select-all", "Select All", "Ctrl+A"),
     ("settings", "Settings…", "Ctrl+,"),
+    ("network-connect", "Connect to Network Location…", ""),
+    ("network-disconnect", "Disconnect Network Location", "Esc"),
 ];
 
 fn fuzzy_score(query: &str, label: &str) -> Option<i32> {
@@ -836,6 +843,10 @@ impl App {
         if self.settings_dlg.is_some() || self.confirm_delete.is_some() {
             return;
         }
+        if self.network.session.is_some() && self.hover.x >= SIDEBAR_W {
+            self.network_wheel(delta_y);
+            return;
+        }
         if self.terminal.open && self.terminal_rect(w, h).contains(self.hover) {
             self.terminal.scroll_by(if delta_y > 0.0 { -3 } else { 3 });
             return;
@@ -967,6 +978,8 @@ impl App {
                 self.reload();
             }
             "settings" => self.open_settings(0),
+            "network-connect" => self.open_network_dialog(None),
+            "network-disconnect" => self.network_disconnect(),
             "select-all" => {
                 let paths: Vec<PathBuf> = self
                     .tab_ref()
@@ -1499,32 +1512,83 @@ impl App {
 
     // ---- nearby share ----------------------------------------------------
     pub(crate) fn nearby_rect(w: f32, h: f32) -> Rect {
-        let bw = 560.0f32.min(w - 40.0);
-        Rect::new((w - bw) / 2.0, (h - 430.0) / 2.0, bw, 430.0)
+        let bw = 720.0f32.min(w - 40.0);
+        let bh = 500.0f32.min(h - 40.0);
+        Rect::new((w - bw) / 2.0, (h - bh) / 2.0, bw, bh)
+    }
+    /// Left column width (device list / fields); QR panel sits right.
+    fn nearby_left_w(r: Rect) -> f32 {
+        (r.width() - 280.0).max(280.0)
     }
     fn nearby_device_row(r: Rect, i: usize) -> Rect {
         Rect::new(
             r.left() + 32.0,
             r.top() + 90.0 + i as f32 * 30.0,
-            r.width() - 64.0,
+            Self::nearby_left_w(r) - 16.0,
             28.0,
         )
     }
     fn nearby_receiver_rect(r: Rect) -> Rect {
-        Rect::new(r.left() + 24.0, r.top() + 198.0, 300.0, 38.0)
+        Rect::new(
+            r.left() + 24.0,
+            r.top() + 198.0,
+            Self::nearby_left_w(r),
+            38.0,
+        )
     }
     fn nearby_addr_rect(r: Rect) -> Rect {
-        Rect::new(r.left() + 24.0, r.top() + 268.0, r.width() - 48.0, 40.0)
+        Rect::new(
+            r.left() + 24.0,
+            r.top() + 268.0,
+            Self::nearby_left_w(r),
+            40.0,
+        )
     }
     fn nearby_pin_rect(r: Rect) -> Rect {
         Rect::new(r.left() + 24.0, r.top() + 338.0, 160.0, 40.0)
     }
     fn nearby_send_rect(r: Rect) -> Rect {
-        Rect::new(r.right() - 164.0, r.top() + 338.0, 140.0, 40.0)
+        Rect::new(
+            r.left() + 24.0 + Self::nearby_left_w(r) - 140.0,
+            r.top() + 338.0,
+            140.0,
+            40.0,
+        )
+    }
+    fn nearby_qr_panel(r: Rect) -> Rect {
+        Rect::new(
+            r.left() + 48.0 + Self::nearby_left_w(r),
+            r.top() + 64.0,
+            r.width() - Self::nearby_left_w(r) - 72.0,
+            314.0,
+        )
+    }
+    fn nearby_progress_rect(r: Rect) -> Rect {
+        Rect::new(r.left() + 24.0, r.bottom() - 92.0, r.width() - 48.0, 52.0)
+    }
+    fn nearby_pause_rect(r: Rect) -> Rect {
+        let strip = Self::nearby_progress_rect(r);
+        Rect::new(strip.right() - 212.0, strip.top() + 6.0, 100.0, 40.0)
+    }
+    fn nearby_cancel_rect(r: Rect) -> Rect {
+        let strip = Self::nearby_progress_rect(r);
+        Rect::new(strip.right() - 100.0, strip.top() + 6.0, 100.0, 40.0)
+    }
+    /// The transfer the progress strip controls: sending first, else
+    /// the receiver thread's active receive.
+    fn active_transfer(&self) -> Option<crate::nearby_net::ActiveTransfer> {
+        if let Some(control) = &self.nearby_send_control {
+            return Some(crate::nearby_net::ActiveTransfer {
+                control: control.clone(),
+                label: self.nearby_send_label.clone(),
+                receiving: false,
+            });
+        }
+        self.nearby_net.receiving.lock().unwrap().clone()
     }
     pub(crate) fn incoming_rect(w: f32, h: f32) -> Rect {
         let bw = 520.0f32.min(w - 40.0);
-        Rect::new((w - bw) / 2.0, (h - 340.0) / 2.0, bw, 340.0)
+        Rect::new((w - bw) / 2.0, (h - 380.0) / 2.0, bw, 380.0)
     }
 
     pub(crate) fn open_nearby(&mut self) {
@@ -1553,6 +1617,7 @@ impl App {
             } else {
                 Some(0)
             },
+            qr_cache: RefCell::new(None),
         });
         self.focus = Focus::None;
     }
@@ -1573,7 +1638,6 @@ impl App {
         let t = &self.theme;
         p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::from_argb_u32(0x6600_0000));
         let r = Self::nearby_rect(w, h);
-        let bw = r.width();
         p.shadow(
             r,
             14.0,
@@ -1599,7 +1663,12 @@ impl App {
             13.0,
             t.text_muted,
         );
-        let list = Rect::new(r.left() + 24.0, r.top() + 82.0, bw - 48.0, 98.0);
+        let list = Rect::new(
+            r.left() + 24.0,
+            r.top() + 82.0,
+            Self::nearby_left_w(r),
+            98.0,
+        );
         p.rounded_rect(list, 10.0, t.background);
         p.border(list, 10.0, 1.0, t.border);
         if self.nearby_net.devices.is_empty() {
@@ -1617,7 +1686,7 @@ impl App {
             };
             text.draw(
                 p.framebuffer(),
-                &text.fit(&note, 12.0, bw - 80.0),
+                &text.fit(&note, 12.0, Self::nearby_left_w(r) - 32.0),
                 r.left() + 40.0,
                 r.top() + 140.0,
                 12.0,
@@ -1631,7 +1700,17 @@ impl App {
                 } else if row.contains(self.hover) {
                     p.rounded_rect(row, 7.0, t.surface_hover);
                 }
-                let label = if dev.fingerprint.is_empty() {
+                let badge = match self.nearby_net.assess_discovered(dev) {
+                    TrustAssessment::Trusted { auto_accept: true } => "  ·  ✓ trusted (auto)",
+                    TrustAssessment::Trusted { .. } => "  ·  ✓ trusted",
+                    TrustAssessment::KeyMismatch { .. } => "  ·  ⚠ KEY CHANGED",
+                    TrustAssessment::Unknown => "",
+                };
+                // Badge replaces the key when trusted/mismatched so the
+                // trust state is never the part that gets truncated.
+                let label = if !badge.is_empty() {
+                    format!("{}  ·  {}{badge}", dev.name, dev.addr)
+                } else if dev.fingerprint.is_empty() {
                     format!("{}  ·  {}  ·  {}", dev.name, dev.platform, dev.addr)
                 } else {
                     format!(
@@ -1698,7 +1777,7 @@ impl App {
         };
         text.draw(
             p.framebuffer(),
-            &text.fit(&send_note, 13.0, bw - 48.0),
+            &text.fit(&send_note, 13.0, Self::nearby_left_w(r)),
             r.left() + 24.0,
             r.top() + 258.0,
             13.0,
@@ -1742,6 +1821,8 @@ impl App {
                 t.accent_text
             },
         );
+        self.draw_nearby_qr(p, text, r);
+        self.draw_nearby_progress(p, text, r);
         text.draw(
             p.framebuffer(),
             "Enter: send    Esc: close (receiver keeps listening)",
@@ -1749,6 +1830,205 @@ impl App {
             r.bottom() - 18.0,
             12.0,
             t.text_muted,
+        );
+    }
+
+    /// Pairing QR panel: while receiving, a QR carrying name, key
+    /// fingerprint, PIN and LAN address for the sender to scan.
+    fn draw_nearby_qr(&self, p: &mut Painter, text: &TextRenderer, r: Rect) {
+        let t = &self.theme;
+        let panel = Self::nearby_qr_panel(r);
+        p.rounded_rect(panel, 10.0, t.background);
+        p.border(panel, 10.0, 1.0, t.border);
+        text.draw(
+            p.framebuffer(),
+            "Pairing QR",
+            panel.left() + 14.0,
+            panel.top() + 26.0,
+            13.0,
+            t.text_muted,
+        );
+        let Some(info) = self.nearby_net.pairing_info() else {
+            text.draw(
+                p.framebuffer(),
+                "Turn on Receive to",
+                panel.left() + 14.0,
+                panel.top() + 64.0,
+                13.0,
+                t.text,
+            );
+            text.draw(
+                p.framebuffer(),
+                "show a pairing code",
+                panel.left() + 14.0,
+                panel.top() + 86.0,
+                13.0,
+                t.text,
+            );
+            text.draw(
+                p.framebuffer(),
+                "others can scan.",
+                panel.left() + 14.0,
+                panel.top() + 108.0,
+                13.0,
+                t.text,
+            );
+            return;
+        };
+        let payload = pairing_payload(&info);
+        let Some(dlg) = &self.nearby else { return };
+        let mut cache = dlg.qr_cache.borrow_mut();
+        if cache.as_ref().map(|(p, _)| p != &payload).unwrap_or(true) {
+            *cache = unify_core::qr_encode_text(&payload)
+                .ok()
+                .map(|qr| (payload.clone(), qr));
+        }
+        let Some((_, qr)) = cache.as_ref() else {
+            return;
+        };
+        // White card with 4-module quiet zone, black modules.
+        let card = panel.width() - 28.0;
+        let card_rect = Rect::new(panel.left() + 14.0, panel.top() + 40.0, card, card);
+        p.rounded_rect(card_rect, 6.0, Color::from_argb_u32(0xFFFF_FFFF));
+        let module = card / (qr.size() as f32 + 8.0);
+        for y in 0..qr.size() as i32 {
+            for x in 0..qr.size() as i32 {
+                if qr.get(x, y) {
+                    p.fill_rect(
+                        Rect::new(
+                            card_rect.left() + (x as f32 + 4.0) * module,
+                            card_rect.top() + (y as f32 + 4.0) * module,
+                            module + 0.5,
+                            module + 0.5,
+                        ),
+                        Color::from_argb_u32(0xFF00_0000),
+                    );
+                }
+            }
+        }
+        let caption_y = card_rect.bottom() + 24.0;
+        text.draw(
+            p.framebuffer(),
+            &text.fit(
+                &format!("Scan to pair · PIN {}", info.pin),
+                12.5,
+                panel.width() - 28.0,
+            ),
+            panel.left() + 14.0,
+            caption_y,
+            12.5,
+            t.text,
+        );
+        text.draw(
+            p.framebuffer(),
+            &text.fit(
+                &format!("key {}", info.fingerprint),
+                11.5,
+                panel.width() - 28.0,
+            ),
+            panel.left() + 14.0,
+            caption_y + 20.0,
+            11.5,
+            t.text_muted,
+        );
+        if let Some(addr) = &info.addr {
+            text.draw(
+                p.framebuffer(),
+                &text.fit(addr, 11.5, panel.width() - 28.0),
+                panel.left() + 14.0,
+                caption_y + 40.0,
+                11.5,
+                t.text_muted,
+            );
+        }
+    }
+
+    /// Progress strip with pause/resume + cancel for the active transfer.
+    fn draw_nearby_progress(&self, p: &mut Painter, text: &TextRenderer, r: Rect) {
+        let Some(active) = self.active_transfer() else {
+            return;
+        };
+        let t = &self.theme;
+        let strip = Self::nearby_progress_rect(r);
+        p.rounded_rect(strip, 10.0, t.background);
+        p.border(strip, 10.0, 1.0, t.border);
+        let progress = active.control.progress();
+        let state_note = match progress.state {
+            TransferState::Paused => " · paused",
+            TransferState::Cancelled => " · cancelling…",
+            _ => "",
+        };
+        let label = format!(
+            "{} {}{state_note} — {} ({}/{})",
+            if active.receiving { "↓" } else { "↑" },
+            active.label,
+            progress.current_file,
+            progress.files_done + usize::from(progress.files_done < progress.files_total),
+            progress.files_total
+        );
+        text.draw(
+            p.framebuffer(),
+            &text.fit(&label, 12.5, strip.width() - 240.0),
+            strip.left() + 14.0,
+            strip.top() + 20.0,
+            12.5,
+            t.text,
+        );
+        let bar = Rect::new(
+            strip.left() + 14.0,
+            strip.top() + 30.0,
+            strip.width() - 240.0,
+            10.0,
+        );
+        p.rounded_rect(bar, 5.0, t.surface_hover);
+        let filled = Rect::new(
+            bar.left(),
+            bar.top(),
+            bar.width() * progress.fraction(),
+            bar.height(),
+        );
+        p.rounded_rect(filled, 5.0, t.accent);
+        text.draw(
+            p.framebuffer(),
+            &format!(
+                "{}%  {} / {}",
+                (progress.fraction() * 100.0) as u32,
+                format_size(progress.bytes_done),
+                format_size(progress.bytes_total)
+            ),
+            strip.left() + 14.0 + bar.width() + 10.0,
+            strip.top() + 20.0,
+            12.0,
+            t.text_muted,
+        );
+        let pause = Self::nearby_pause_rect(r);
+        p.rounded_rect(pause, 9.0, t.surface_hover);
+        p.border(pause, 9.0, 1.0, t.border);
+        let pause_label = if progress.state == TransferState::Paused {
+            "Resume"
+        } else {
+            "Pause"
+        };
+        let tw = text.width(pause_label, 13.0);
+        text.draw(
+            p.framebuffer(),
+            pause_label,
+            pause.left() + (pause.width() - tw) / 2.0,
+            pause.center().y + 5.0,
+            13.0,
+            t.text,
+        );
+        let cancel = Self::nearby_cancel_rect(r);
+        p.rounded_rect(cancel, 9.0, t.surface_hover);
+        p.border(cancel, 9.0, 1.0, t.border);
+        let tw = text.width("Cancel", 13.0);
+        text.draw(
+            p.framebuffer(),
+            "Cancel",
+            cancel.left() + (cancel.width() - tw) / 2.0,
+            cancel.center().y + 5.0,
+            13.0,
+            t.danger,
         );
     }
 
@@ -1810,6 +2090,33 @@ impl App {
                 t.text,
             );
         }
+        let (trust_line, trust_color) = match &prompt.trust {
+            TrustAssessment::Trusted { .. } => (
+                "✓ Trusted device — key matches the pinned key.".to_string(),
+                t.text_muted,
+            ),
+            TrustAssessment::Unknown => (
+                "New device — accepting will trust (pin) its key.".to_string(),
+                t.text_muted,
+            ),
+            TrustAssessment::KeyMismatch {
+                known_fingerprint,
+                presented_fingerprint,
+            } => (
+                format!(
+                    "⚠ KEY MISMATCH: trusted key {known_fingerprint}, now {presented_fingerprint}. Only accept if they reinstalled."
+                ),
+                t.danger,
+            ),
+        };
+        text.draw(
+            p.framebuffer(),
+            &text.fit(&trust_line, 12.5, r.width() - 48.0),
+            r.left() + 24.0,
+            r.bottom() - 116.0,
+            12.5,
+            trust_color,
+        );
         let pin_line = if prompt.pin_ok {
             format!(
                 "PIN verified · encrypted · sender key {}",
@@ -1849,19 +2156,24 @@ impl App {
             14.0,
             t.text,
         );
+        let mismatch = matches!(prompt.trust, TrustAssessment::KeyMismatch { .. });
         p.rounded_rect(
             accept,
             9.0,
-            if prompt.pin_ok {
-                t.accent
-            } else {
+            if !prompt.pin_ok {
                 t.surface_hover
+            } else if mismatch {
+                t.danger
+            } else {
+                t.accent
             },
         );
+        let accept_label = if mismatch { "Trust new key" } else { "Accept" };
+        let label_w = text.width(accept_label, 14.0);
         text.draw(
             p.framebuffer(),
-            "Accept",
-            accept.left() + 42.0,
+            accept_label,
+            accept.left() + (accept.width() - label_w) / 2.0,
             accept.center().y + 5.0,
             14.0,
             if prompt.pin_ok {
@@ -1886,8 +2198,30 @@ impl App {
             } else {
                 None
             };
+            let mut note = String::new();
+            if dest.is_some() {
+                // Trust on first use: pin the authenticated key. A key
+                // mismatch replaces the pin only because the user just
+                // accepted the warning explicitly.
+                let mismatch = matches!(prompt.trust, TrustAssessment::KeyMismatch { .. });
+                let unknown = matches!(prompt.trust, TrustAssessment::Unknown);
+                if self
+                    .nearby_net
+                    .trust
+                    .lock()
+                    .unwrap()
+                    .trust(&prompt.sender_identity, None)
+                    .is_ok()
+                {
+                    if mismatch {
+                        note = " (new key trusted)".into();
+                    } else if unknown {
+                        note = " (device trusted)".into();
+                    }
+                }
+            }
             self.tab().status = if dest.is_some() {
-                "Nearby: receiving…".into()
+                format!("Nearby: receiving…{note}")
             } else {
                 "Nearby transfer declined".into()
             };
@@ -1918,22 +2252,39 @@ impl App {
         };
         let (tx, rx) = channel::<String>();
         self.nearby_rx = Some(rx);
+        let control = std::sync::Arc::new(TransferControl::new());
+        self.nearby_send_control = Some(control.clone());
+        self.nearby_send_label = format!("Sending to {addr}");
         self.tab().status = format!("Nearby: sending {} file(s) to {addr}…", paths.len());
+        // Keep the dialog open so progress / pause / cancel are visible.
+        self.nearby = Some(dlg);
         let identity = self.nearby_net.identity.clone();
         std::thread::spawn(move || {
-            let msg = match send_files(addr, &identity, &pin, &paths) {
+            let msg = match send_files_with_control(addr, &identity, &pin, &paths, Some(control)) {
                 Ok(()) => format!("Nearby: sent {} file(s), verified by receiver", paths.len()),
-                Err(e) => format!("Nearby send failed: {e:?}"),
+                Err(e) => format!("Nearby send failed: {e}"),
             };
             let _ = tx.send(msg);
         });
     }
     pub(crate) fn poll_nearby(&mut self) -> bool {
         let mut changed = false;
+        // Keep the auto-accept destination current.
+        let folder = self.settings.receive_folder.trim().to_string();
+        let dest = if folder.is_empty() {
+            self.tab_ref().current.clone()
+        } else {
+            crate::settings::expand_home(&folder)
+        };
+        self.nearby_net.set_receive_dest(Some(dest));
+        if self.active_transfer().is_some() {
+            changed = true; // progress strip animates
+        }
         if let Some(rx) = &self.nearby_rx {
             if let Ok(msg) = rx.try_recv() {
                 self.tab().status = msg;
                 self.nearby_rx = None;
+                self.nearby_send_control = None;
                 changed = true;
             }
         }
@@ -2324,6 +2675,7 @@ impl App {
         self.draw_settings(p, text, w, h);
         self.draw_confirm_delete(p, text, w, h);
         self.draw_incoming(p, text, w, h);
+        self.draw_connect_dialog(p, text, w, h);
     }
 
     // ---- overlay input ---------------------------------------------------
@@ -2363,6 +2715,9 @@ impl App {
         if self.settings_dlg.is_some() {
             self.settings_key(key, mods);
             return Some(false);
+        }
+        if self.network.dialog.is_some() {
+            return self.network_key(key, mods);
         }
         if self.global.is_some() {
             match key {
@@ -2471,6 +2826,15 @@ impl App {
                         dlg.pin_focus = !dlg.pin_focus;
                     }
                 }
+                Key::Char('p') if mods.primary() => {
+                    if let Some(active) = self.active_transfer() {
+                        if active.control.state() == TransferState::Paused {
+                            active.control.resume();
+                        } else {
+                            active.control.pause();
+                        }
+                    }
+                }
                 Key::Enter => self.nearby_send(),
                 _ => {
                     if let Some(dlg) = &mut self.nearby {
@@ -2497,6 +2861,11 @@ impl App {
             }
             return Some(false);
         }
+        if self.network.session.is_some() {
+            if let Some(quit) = self.network_key(key, mods) {
+                return Some(quit);
+            }
+        }
         if self.dup_view.is_some() || self.treemap.is_some() {
             if key == Key::Escape {
                 self.dup_view = None;
@@ -2515,6 +2884,9 @@ impl App {
         }
         if self.settings_dlg.is_some() {
             return self.settings_text(s);
+        }
+        if self.network.dialog.is_some() {
+            return self.network_text(s);
         }
         if self.global.is_some() {
             if let Some(g) = &mut self.global {
@@ -2560,6 +2932,9 @@ impl App {
         if self.settings_dlg.is_some() {
             return self.settings_click(x, y, w, h);
         }
+        if self.network.dialog.is_some() {
+            return self.network_click(x, y, w, h);
+        }
         if self.global.is_some() {
             let r = Self::global_rect(w, h);
             let pt = Point::new(x, y);
@@ -2597,7 +2972,19 @@ impl App {
         if self.nearby.is_some() {
             let r = Self::nearby_rect(w, h);
             let pt = Point::new(x, y);
-            if Self::nearby_send_rect(r).contains(pt) {
+            if self.active_transfer().is_some() && Self::nearby_pause_rect(r).contains(pt) {
+                if let Some(active) = self.active_transfer() {
+                    if active.control.state() == TransferState::Paused {
+                        active.control.resume();
+                    } else {
+                        active.control.pause();
+                    }
+                }
+            } else if self.active_transfer().is_some() && Self::nearby_cancel_rect(r).contains(pt) {
+                if let Some(active) = self.active_transfer() {
+                    active.control.cancel();
+                }
+            } else if Self::nearby_send_rect(r).contains(pt) {
                 self.nearby_send();
             } else if Self::nearby_receiver_rect(r).contains(pt) {
                 let status = self.nearby_net.toggle_receiver();

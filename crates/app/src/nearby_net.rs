@@ -6,8 +6,8 @@
 //! as status text, never panics.
 
 use std::collections::HashMap;
+#[cfg(test)]
 use std::fs;
-use std::io::Write;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,12 +15,11 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use unify_core::nearby::{
-    decode_chunk, decode_header, decode_packet, encode_announcement, encode_discovery_query,
-    generate_pin, responder_handshake, DeviceIdentity, DnsPacket, LocalIdentity, RecordData,
-    SecureChannel, TransferHeader, FRAME_ACCEPT, FRAME_ACK, FRAME_CHUNK, FRAME_DONE, FRAME_HEADER,
+    decode_header, decode_packet, encode_announcement, encode_discovery_query, generate_pin,
+    receive_files, responder_handshake, DeviceIdentity, DnsPacket, LocalIdentity, PairingInfo,
+    RecordData, TransferControl, TransferHeader, TrustAssessment, TrustStore, FRAME_HEADER,
     FRAME_REJECT,
 };
-use unify_core::Sha256;
 
 pub(crate) const MDNS_ADDR: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
 pub(crate) const MDNS_PORT: u16 = 5353;
@@ -50,6 +49,14 @@ struct Announce {
     addr: Option<Ipv4Addr>,
 }
 
+/// A transfer currently sending or receiving, for the progress UI.
+#[derive(Clone)]
+pub(crate) struct ActiveTransfer {
+    pub control: Arc<TransferControl>,
+    pub label: String,
+    pub receiving: bool,
+}
+
 pub(crate) struct NearbyNet {
     pub identity: LocalIdentity,
     pub devices: Vec<DiscoveredDevice>,
@@ -59,6 +66,14 @@ pub(crate) struct NearbyNet {
     pub receiver: Option<ReceiverState>,
     pub incoming: Option<IncomingPrompt>,
     announce_enabled: bool,
+    /// Pinned trusted devices (TOFU), shared with the receiver thread
+    /// and the settings UI.
+    pub trust: Arc<Mutex<TrustStore>>,
+    /// Currently receiving transfer, if any (set by the receiver thread).
+    pub receiving: Arc<Mutex<Option<ActiveTransfer>>>,
+    /// Where auto-accepted transfers land (kept current by the UI:
+    /// configured receive folder, else the current folder).
+    receive_dest: Arc<Mutex<Option<PathBuf>>>,
 }
 
 pub(crate) struct ReceiverState {
@@ -77,6 +92,10 @@ pub(crate) struct IncomingPrompt {
     pub sender_name: String,
     pub sender_platform: String,
     pub sender_fingerprint: String,
+    /// Authenticated sender identity; pinned into the trust store if
+    /// the user accepts (trust on first use).
+    pub sender_identity: DeviceIdentity,
+    pub trust: TrustAssessment,
     pub files: Vec<(String, u64)>,
     pub total_bytes: u64,
     pub pin_ok: bool,
@@ -105,6 +124,24 @@ fn host_name() -> String {
         .unwrap_or_else(|| "unify-explorer".to_string())
 }
 
+/// Debug/screenshot hook: UNIFY_NEARBY_FAKE_DEVICE="Name|platform|ip:port|fp"
+/// seeds a discovered device (UDP multicast is unavailable in some VMs).
+fn fake_device() -> Option<DiscoveredDevice> {
+    let spec = std::env::var("UNIFY_NEARBY_FAKE_DEVICE").ok()?;
+    let parts: Vec<&str> = spec.split('|').collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    Some(DiscoveredDevice {
+        name: parts[0].to_string(),
+        platform: parts[1].to_string(),
+        id_hex: "fake-device".to_string(),
+        fingerprint: parts[3].to_string(),
+        addr: parts[2].parse().ok()?,
+        last_seen: Instant::now(),
+    })
+}
+
 impl NearbyNet {
     pub fn new(device_name: &str, announce_enabled: bool) -> Self {
         // Persisted static key: the device fingerprint stays stable across
@@ -123,15 +160,21 @@ impl NearbyNet {
                 Err(e) => (None, Some(e)),
             }
         };
+        let trust = Arc::new(Mutex::new(
+            TrustStore::load(&crate::settings::trust_path()).unwrap_or_default(),
+        ));
         Self {
             identity,
-            devices: Vec::new(),
+            devices: fake_device().into_iter().collect(),
             discovery_error: error,
             discovery_rx: rx,
             announce,
             receiver: None,
             incoming: None,
             announce_enabled,
+            trust,
+            receiving: Arc::new(Mutex::new(None)),
+            receive_dest: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -196,8 +239,9 @@ impl NearbyNet {
         }
         // Prune stale devices (announcements repeat every few seconds).
         let before = self.devices.len();
-        self.devices
-            .retain(|d| d.last_seen.elapsed() < Duration::from_secs(45));
+        self.devices.retain(|d| {
+            d.id_hex == "fake-device" || d.last_seen.elapsed() < Duration::from_secs(45)
+        });
         changed |= self.devices.len() != before;
 
         if let Some(receiver) = &self.receiver {
@@ -210,6 +254,31 @@ impl NearbyNet {
             }
         }
         changed
+    }
+
+    /// UI keeps this current so trusted auto-accept knows where to save.
+    pub fn set_receive_dest(&self, dest: Option<PathBuf>) {
+        *self.receive_dest.lock().unwrap() = dest;
+    }
+
+    pub fn assess_discovered(&self, dev: &DiscoveredDevice) -> TrustAssessment {
+        self.trust
+            .lock()
+            .unwrap()
+            .assess_discovered(&dev.name, &dev.fingerprint)
+    }
+
+    /// Pairing-QR contents while receiving: name, key fingerprint,
+    /// receiver PIN and LAN address.
+    pub fn pairing_info(&self) -> Option<PairingInfo> {
+        let receiver = self.receiver.as_ref()?;
+        let addr = local_ipv4().map(|ip| format!("{ip}:{}", receiver.port));
+        Some(PairingInfo {
+            name: self.identity.device.name.clone(),
+            fingerprint: self.identity.fingerprint(),
+            pin: receiver.pin.clone(),
+            addr,
+        })
     }
 
     /// Toggle receiver mode. Returns a status line for the UI.
@@ -238,8 +307,20 @@ impl NearbyNet {
         let thread_stop = stop.clone();
         let thread_pin = pin.clone();
         let thread_identity = self.identity.clone();
+        let thread_trust = self.trust.clone();
+        let thread_receiving = self.receiving.clone();
+        let thread_dest = self.receive_dest.clone();
         std::thread::spawn(move || {
-            receiver_loop(listener, thread_identity, thread_pin, thread_stop, tx)
+            receiver_loop(
+                listener,
+                thread_identity,
+                thread_pin,
+                thread_stop,
+                tx,
+                thread_trust,
+                thread_receiving,
+                thread_dest,
+            )
         });
         if self.announce_enabled {
             *self.announce.lock().unwrap() = Some(Announce {
@@ -432,11 +513,22 @@ fn receiver_loop(
     pin: String,
     stop: Arc<AtomicBool>,
     tx: Sender<ReceiverEvent>,
+    trust: Arc<Mutex<TrustStore>>,
+    receiving: Arc<Mutex<Option<ActiveTransfer>>>,
+    receive_dest: Arc<Mutex<Option<PathBuf>>>,
 ) {
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
             Ok((stream, _peer)) => {
-                let msg = handle_incoming(stream, &identity, &pin, &tx);
+                let msg = handle_incoming(
+                    stream,
+                    &identity,
+                    &pin,
+                    &tx,
+                    &trust,
+                    &receiving,
+                    &receive_dest,
+                );
                 if tx.send(ReceiverEvent::Finished(msg)).is_err() {
                     return;
                 }
@@ -454,14 +546,18 @@ fn receiver_loop(
     }
 }
 
-/// One incoming transfer: encrypted handshake, read header, ask the UI to
-/// accept (sender identity is authenticated by the handshake; the PIN was
-/// already verified as the handshake PSK), then receive + verify.
+/// One incoming transfer: encrypted handshake, read header, assess trust.
+/// A pinned device with auto-accept enabled skips the prompt; everyone
+/// else (unknown, trusted-without-auto, and especially key mismatches)
+/// goes through the accept prompt with the trust state shown.
 fn handle_incoming(
     stream: TcpStream,
     identity: &LocalIdentity,
     pin: &str,
     tx: &Sender<ReceiverEvent>,
+    trust: &Arc<Mutex<TrustStore>>,
+    receiving: &Arc<Mutex<Option<ActiveTransfer>>>,
+    receive_dest: &Arc<Mutex<Option<PathBuf>>>,
 ) -> String {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
     let mut channel = match responder_handshake(stream, identity, pin) {
@@ -487,109 +583,67 @@ fn handle_incoming(
         let _ = channel.send_frame(FRAME_REJECT, &[]);
         return "Nearby receive failed: header sender is not the handshake peer".to_string();
     }
-    let (reply_tx, reply_rx) = std::sync::mpsc::channel::<Option<PathBuf>>();
-    let prompt = IncomingPrompt {
-        sender_name: header.sender.name.clone(),
-        sender_platform: header.sender.platform.clone(),
-        sender_fingerprint: header.sender.fingerprint(),
-        files: header
-            .files
-            .iter()
-            .map(|f| (f.name.clone(), f.size))
-            .collect(),
-        total_bytes: header.files.iter().map(|f| f.size).sum(),
-        // The handshake already proved the sender knows the PIN.
-        pin_ok: true,
-        reply: reply_tx,
+    let assessment = trust.lock().unwrap().assess(&header.sender);
+    let auto_dest = match &assessment {
+        TrustAssessment::Trusted { auto_accept: true } => receive_dest.lock().unwrap().clone(),
+        _ => None,
     };
-    if tx.send(ReceiverEvent::Incoming(prompt)).is_err() {
-        let _ = channel.send_frame(FRAME_REJECT, &[]);
-        return "Nearby receive cancelled".to_string();
-    }
-    let dest = match reply_rx.recv_timeout(Duration::from_secs(120)) {
-        Ok(Some(dest)) => dest,
-        _ => {
+    let dest = if let Some(dest) = auto_dest {
+        // Refresh last-seen on the pin.
+        let _ = trust.lock().unwrap().trust(&header.sender, None);
+        dest
+    } else {
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel::<Option<PathBuf>>();
+        let prompt = IncomingPrompt {
+            sender_name: header.sender.name.clone(),
+            sender_platform: header.sender.platform.clone(),
+            sender_fingerprint: header.sender.fingerprint(),
+            sender_identity: header.sender.clone(),
+            trust: assessment.clone(),
+            files: header
+                .files
+                .iter()
+                .map(|f| (f.name.clone(), f.size))
+                .collect(),
+            total_bytes: header.files.iter().map(|f| f.size).sum(),
+            // The handshake already proved the sender knows the PIN.
+            pin_ok: true,
+            reply: reply_tx,
+        };
+        if tx.send(ReceiverEvent::Incoming(prompt)).is_err() {
             let _ = channel.send_frame(FRAME_REJECT, &[]);
-            return "Nearby transfer declined".to_string();
+            return "Nearby receive cancelled".to_string();
+        }
+        match reply_rx.recv_timeout(Duration::from_secs(300)) {
+            Ok(Some(dest)) => dest,
+            _ => {
+                let _ = channel.send_frame(FRAME_REJECT, &[]);
+                return "Nearby transfer declined".to_string();
+            }
         }
     };
-    match receive_files(&mut channel, &header, &dest) {
-        Ok(paths) => format!(
-            "Nearby: received {} file(s) into {}",
-            paths.len(),
-            dest.display()
-        ),
+    let control = Arc::new(TransferControl::new());
+    *receiving.lock().unwrap() = Some(ActiveTransfer {
+        control: control.clone(),
+        label: format!("Receiving from {}", header.sender.name),
+        receiving: true,
+    });
+    let result = receive_files(&mut channel, &header, &dest, Some(control));
+    *receiving.lock().unwrap() = None;
+    match result {
+        Ok(paths) => {
+            let how = if matches!(assessment, TrustAssessment::Trusted { auto_accept: true }) {
+                " (auto-accepted, trusted device)"
+            } else {
+                ""
+            };
+            format!(
+                "Nearby: received {} file(s) into {}{how}",
+                paths.len(),
+                dest.display()
+            )
+        }
         Err(e) => format!("Nearby receive failed: {e}"),
-    }
-}
-
-fn receive_files(
-    channel: &mut SecureChannel,
-    header: &TransferHeader,
-    dest: &std::path::Path,
-) -> Result<Vec<PathBuf>, String> {
-    fs::create_dir_all(dest).map_err(|e| e.to_string())?;
-    let mut outputs: Vec<(PathBuf, fs::File, Sha256, u64)> = Vec::new();
-    for meta in &header.files {
-        let base = meta.name.replace('\\', "/");
-        let name = base.rsplit('/').next().unwrap_or("");
-        if name.is_empty() || name == "." || name == ".." {
-            return Err(format!("unsafe file name {}", meta.name));
-        }
-        let mut path = dest.join(name);
-        let mut n = 1;
-        while path.exists() {
-            path = dest.join(format!("{name} ({n})"));
-            n += 1;
-        }
-        let file = fs::File::create(&path).map_err(|e| e.to_string())?;
-        outputs.push((path, file, Sha256::new(), 0));
-    }
-    let result = receive_into(channel, &mut outputs);
-    if let Err(err) = result {
-        for (path, ..) in &outputs {
-            let _ = fs::remove_file(path);
-        }
-        return Err(err);
-    }
-    let mut written = Vec::new();
-    for (i, (path, file, hasher, received)) in outputs.into_iter().enumerate() {
-        drop(file);
-        let meta = &header.files[i];
-        if received != meta.size || hasher.finalize() != meta.sha256 {
-            let _ = fs::remove_file(&path);
-            return Err(format!("sha-256 mismatch for {}", meta.name));
-        }
-        written.push(path);
-    }
-    channel
-        .send_frame(FRAME_ACK, &[])
-        .map_err(|e| e.to_string())?;
-    Ok(written)
-}
-
-fn receive_into(
-    channel: &mut SecureChannel,
-    outputs: &mut [(PathBuf, fs::File, Sha256, u64)],
-) -> Result<(), String> {
-    channel
-        .send_frame(FRAME_ACCEPT, &[])
-        .map_err(|e| e.to_string())?;
-    loop {
-        let (kind, payload) = channel.recv_frame().map_err(|e| e.to_string())?;
-        match kind {
-            FRAME_CHUNK => {
-                let (idx, _offset, data) = decode_chunk(&payload).map_err(|e| e.to_string())?;
-                let slot = outputs
-                    .get_mut(idx as usize)
-                    .ok_or("chunk for unknown file")?;
-                slot.1.write_all(data).map_err(|e| e.to_string())?;
-                slot.2.update(data);
-                slot.3 += data.len() as u64;
-            }
-            FRAME_DONE => return Ok(()),
-            _ => return Err("unexpected frame".to_string()),
-        }
     }
 }
 
@@ -635,7 +689,16 @@ mod tests {
         let thread_stop = stop.clone();
         let receiver_id = LocalIdentity::generate("Receiver").unwrap();
         let handle = std::thread::spawn(move || {
-            receiver_loop(listener, receiver_id, "123456".to_string(), thread_stop, tx)
+            receiver_loop(
+                listener,
+                receiver_id,
+                "123456".to_string(),
+                thread_stop,
+                tx,
+                Arc::new(Mutex::new(TrustStore::in_memory())),
+                Arc::new(Mutex::new(None)),
+                Arc::new(Mutex::new(None)),
+            )
         });
 
         let identity = LocalIdentity::generate("Sender").unwrap();
@@ -649,6 +712,7 @@ mod tests {
         assert!(prompt.pin_ok);
         assert_eq!(prompt.sender_fingerprint.len(), 19);
         assert_eq!(prompt.files, vec![("hello.txt".to_string(), 12)]);
+        assert_eq!(prompt.trust, TrustAssessment::Unknown);
         prompt.answer(Some(dest.clone()));
         send.join().unwrap().unwrap();
         match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
@@ -661,6 +725,56 @@ mod tests {
         );
         stop.store(true, Ordering::Relaxed);
         // Wake the accept loop so the thread can observe the stop flag.
+        let _ = TcpStream::connect(addr);
+        let _ = handle.join();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn trusted_auto_accept_skips_prompt() {
+        let dir =
+            std::env::temp_dir().join(format!("unify-app-nearby-auto-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("auto.txt");
+        fs::write(&src, b"auto accepted").unwrap();
+        let dest = dir.join("inbox");
+
+        let sender_id = LocalIdentity::generate("Sender").unwrap();
+        let mut store = TrustStore::in_memory();
+        store.trust(&sender_id.device, Some(true)).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = channel::<ReceiverEvent>();
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = stop.clone();
+        let receiver_id = LocalIdentity::generate("Receiver").unwrap();
+        let handle = std::thread::spawn(move || {
+            receiver_loop(
+                listener,
+                receiver_id,
+                "123456".to_string(),
+                thread_stop,
+                tx,
+                Arc::new(Mutex::new(store)),
+                Arc::new(Mutex::new(None)),
+                Arc::new(Mutex::new(Some(dest.clone()))),
+            )
+        });
+        send_files(addr, &sender_id, "123456", &[src]).unwrap();
+        // No Incoming prompt: straight to Finished with the auto note.
+        match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            ReceiverEvent::Finished(m) => {
+                assert!(m.contains("auto-accepted"), "{m}");
+            }
+            ReceiverEvent::Incoming(_) => panic!("auto-accept should skip the prompt"),
+        }
+        assert_eq!(
+            fs::read(dir.join("inbox/auto.txt")).unwrap(),
+            b"auto accepted".to_vec()
+        );
+        stop.store(true, Ordering::Relaxed);
         let _ = TcpStream::connect(addr);
         let _ = handle.join();
         let _ = fs::remove_dir_all(&dir);

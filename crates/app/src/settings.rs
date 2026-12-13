@@ -99,10 +99,10 @@ impl Visibility {
             _ => None,
         }
     }
-    /// Only "everyone" announces on the LAN. Trusted-only and hidden
-    /// suppress mDNS announcements (manual address + PIN still work);
-    /// trusted-device pinning is not implemented yet, so trusted-only
-    /// currently behaves like hidden for discovery.
+    /// Only "everyone" announces on the LAN (mDNS cannot announce to
+    /// selected devices). Trusted-only and hidden suppress announcements;
+    /// trusted devices still auto-accept and anyone can use address + PIN
+    /// or the pairing QR.
     pub(crate) fn announces(self) -> bool {
         self == Visibility::Everyone
     }
@@ -182,6 +182,13 @@ pub(crate) fn identity_path() -> PathBuf {
         return PathBuf::from(path);
     }
     config_dir().join("nearby-identity.key")
+}
+
+pub(crate) fn trust_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("UNIFY_TRUST_FILE") {
+        return PathBuf::from(path);
+    }
+    config_dir().join("trusted-devices.txt")
 }
 
 pub(crate) fn index_path() -> PathBuf {
@@ -560,6 +567,8 @@ enum Act {
     ToggleConfirm,
     ClickMode(bool),
     Visibility(Visibility),
+    TrustAuto(usize),
+    TrustRemove(usize),
     Field(SettingsField),
     Reindex,
     Close,
@@ -571,9 +580,16 @@ fn dialog_rect(w: f32, h: f32) -> Rect {
     Rect::new((w - bw) / 2.0, (h - bh) / 2.0, bw, bh)
 }
 
+pub(crate) const TRUSTED_SHOWN: usize = 4;
+/// Y of trusted-device row `i` in the Nearby section (below the
+/// visibility note + fingerprint lines).
+fn trusted_row_top(r: &Rect, i: usize) -> f32 {
+    r.top() + 84.0 + 4.0 * 58.0 + 34.0 + i as f32 * 40.0
+}
+
 /// Shared layout for drawing + hit-testing. Content rows start at
 /// `content_x`, each row is 52px tall starting below the title.
-fn layout(section: usize, w: f32, h: f32) -> (Rect, Vec<(Act, Rect)>) {
+fn layout(section: usize, w: f32, h: f32, trusted_count: usize) -> (Rect, Vec<(Act, Rect)>) {
     let r = dialog_rect(w, h);
     let mut acts: Vec<(Act, Rect)> = Vec::new();
     for i in 0..SECTIONS.len() {
@@ -672,6 +688,17 @@ fn layout(section: usize, w: f32, h: f32) -> (Rect, Vec<(Act, Rect)>) {
                 Act::Field(SettingsField::ReceiveFolder),
                 Rect::new(cx + 190.0, row(2), cw - 190.0, 40.0),
             ));
+            for i in 0..trusted_count.min(TRUSTED_SHOWN) {
+                let y = trusted_row_top(&r, i);
+                acts.push((
+                    Act::TrustAuto(i),
+                    Rect::new(cx + cw - 196.0, y + 3.0, 52.0, 30.0),
+                ));
+                acts.push((
+                    Act::TrustRemove(i),
+                    Rect::new(cx + cw - 128.0, y, 128.0, 36.0),
+                ));
+            }
         }
         3 => {
             acts.push((
@@ -762,6 +789,18 @@ impl App {
                 self.settings.visibility = v;
                 self.nearby_net.set_announce_enabled(v.announces());
             }
+            Act::TrustAuto(i) => {
+                let mut store = self.nearby_net.trust.lock().unwrap();
+                if let Some(device) = store.devices().get(i).cloned() {
+                    let _ = store.set_auto_accept(&device.public_key, !device.auto_accept);
+                }
+            }
+            Act::TrustRemove(i) => {
+                let mut store = self.nearby_net.trust.lock().unwrap();
+                if let Some(device) = store.devices().get(i).cloned() {
+                    let _ = store.remove(&device.public_key);
+                }
+            }
             Act::Field(which) => {
                 if let Some(dlg) = &mut self.settings_dlg {
                     dlg.focus = Some(which);
@@ -788,7 +827,8 @@ impl App {
         let Some(dlg) = &self.settings_dlg else {
             return false;
         };
-        let (r, acts) = layout(dlg.section, w, h);
+        let trusted_count = self.nearby_net.trust.lock().unwrap().devices().len();
+        let (r, acts) = layout(dlg.section, w, h, trusted_count);
         let pt = Point::new(x, y);
         if !r.contains(pt) {
             self.close_settings();
@@ -979,7 +1019,8 @@ impl App {
         };
         let t = &self.theme;
         p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::from_argb_u32(0x6600_0000));
-        let (r, acts) = layout(dlg.section, w, h);
+        let trusted_count = self.nearby_net.trust.lock().unwrap().devices().len();
+        let (r, acts) = layout(dlg.section, w, h, trusted_count);
         p.shadow(
             r,
             16.0,
@@ -1205,7 +1246,7 @@ impl App {
                         "Announced on your local network while the receiver is on."
                     }
                     Visibility::Trusted => {
-                        "Not announced yet — trusted-device list is coming; use address + PIN."
+                        "Not announced. Trusted devices below can auto-accept; others use address + PIN / QR."
                     }
                     Visibility::Hidden => "Not announced. Others can still send via address + PIN.",
                 };
@@ -1228,8 +1269,64 @@ impl App {
                     12.5,
                     t.text_muted,
                 );
+                // Trusted devices (TOFU pins) with auto-accept + remove.
+                let devices: Vec<_> = self.nearby_net.trust.lock().unwrap().devices().to_vec();
+                text.draw(
+                    p.framebuffer(),
+                    "Trusted devices",
+                    cx,
+                    trusted_row_top(&r, 0) - 12.0,
+                    t.font_size,
+                    t.text,
+                );
+                if devices.is_empty() {
+                    text.draw(
+                        p.framebuffer(),
+                        "None yet — accepting a transfer trusts that device's key.",
+                        cx,
+                        trusted_row_top(&r, 0) + 22.0,
+                        12.5,
+                        t.text_muted,
+                    );
+                }
+                for (i, device) in devices.iter().take(TRUSTED_SHOWN).enumerate() {
+                    let y = trusted_row_top(&r, i);
+                    let label = format!("{}  ·  key {}", device.name, device.fingerprint());
+                    text.draw(
+                        p.framebuffer(),
+                        &text.fit(&label, 13.0, cw - 320.0),
+                        cx,
+                        y + 23.0,
+                        13.0,
+                        t.text,
+                    );
+                    text.draw(
+                        p.framebuffer(),
+                        "auto-accept",
+                        cx + cw - 290.0,
+                        y + 23.0,
+                        12.0,
+                        t.text_muted,
+                    );
+                }
+                if devices.len() > TRUSTED_SHOWN {
+                    text.draw(
+                        p.framebuffer(),
+                        &format!("… and {} more", devices.len() - TRUSTED_SHOWN),
+                        cx,
+                        trusted_row_top(&r, TRUSTED_SHOWN) + 20.0,
+                        12.0,
+                        t.text_muted,
+                    );
+                }
                 for (act, rect) in &acts {
                     match act {
+                        Act::TrustAuto(i) => {
+                            if let Some(device) = devices.get(*i) {
+                                self.draw_toggle(p, *rect, device.auto_accept);
+                            }
+                        }
+                        Act::TrustRemove(_) => self.draw_segment(p, text, *rect, "Remove", false),
                         Act::Field(which) => {
                             let field = match which {
                                 SettingsField::DeviceName => &dlg.device_name,

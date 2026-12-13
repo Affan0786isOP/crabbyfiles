@@ -20,6 +20,21 @@
 //! guessing against a captured handshake, but a PAKE would be needed to
 //! eliminate it; the short-lived PIN plus the receiver accept prompt are
 //! the practical mitigations.
+//!
+//! Trusted devices (TOFU): after a user accepts a transfer, the sender's
+//! static key is pinned in a persisted [`TrustStore`]. Later transfers from
+//! the same key are recognized (and can auto-accept if the user opted in
+//! per device); the same device *name* presenting a *different* key is a
+//! [`TrustAssessment::KeyMismatch`] and must be warned about loudly —
+//! either the peer reinstalled or someone is impersonating it. A pairing
+//! QR code ([`pairing_payload`], rendered with `crate::qr`) carries the
+//! rendezvous data (name, fingerprint, address, PIN) for first contact.
+//!
+//! Transfers report progress and support in-session pause/resume/cancel
+//! via [`TransferControl`]: pausing stops chunk flow (the peer sees TCP
+//! backpressure), resuming continues the same encrypted session. There is
+//! no resume-after-disconnect yet; a dropped connection restarts the
+//! transfer and partial outputs are deleted.
 
 use crate::sha256::Sha256;
 use foundation::crypto::{
@@ -32,7 +47,9 @@ use std::fs;
 use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const SERVICE_TYPE: &str = "_unify-share._tcp.local";
 /// Wire protocol version, the first byte of every frame. v1 was plaintext
@@ -52,6 +69,8 @@ pub enum NearbyError {
     Handshake(&'static str),
     Rejected,
     HashMismatch(String),
+    /// Cancelled locally via [`TransferControl::cancel`].
+    Cancelled,
 }
 impl fmt::Display for NearbyError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -61,6 +80,7 @@ impl fmt::Display for NearbyError {
             Self::Handshake(m) => write!(f, "handshake failed: {m}"),
             Self::Rejected => write!(f, "transfer rejected by receiver"),
             Self::HashMismatch(n) => write!(f, "sha-256 mismatch for {n}"),
+            Self::Cancelled => write!(f, "transfer cancelled"),
         }
     }
 }
@@ -237,6 +257,445 @@ fn write_secret_file(path: &Path, contents: &[u8]) -> Result<()> {
     let mut file = options.open(path)?;
     file.write_all(contents)?;
     Ok(())
+}
+
+// ---------- Trusted devices (TOFU) ----------
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// A device whose static key the user has pinned after a first accepted
+/// transfer (trust on first use).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustedDevice {
+    pub name: String,
+    pub platform: String,
+    pub public_key: [u8; 32],
+    pub first_seen_unix: u64,
+    pub last_seen_unix: u64,
+    /// Skip the accept prompt for this device (user opt-in per device).
+    pub auto_accept: bool,
+}
+impl TrustedDevice {
+    pub fn fingerprint(&self) -> String {
+        fingerprint_of(&self.public_key)
+    }
+}
+
+/// How a presented identity relates to the trust store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TrustAssessment {
+    /// Never seen: first contact, PIN + accept prompt decide.
+    Unknown,
+    /// Exact static-key match with a pinned device.
+    Trusted { auto_accept: bool },
+    /// A pinned device with this name exists but presents a different
+    /// key: reinstall or impersonation. Warn; never auto-accept.
+    KeyMismatch {
+        known_fingerprint: String,
+        presented_fingerprint: String,
+    },
+}
+
+/// Persisted set of trusted devices. File format (own, line-based):
+/// a header line, then one tab-separated device per line with
+/// percent-escaped name/platform. Only public keys are stored.
+#[derive(Clone, Debug, Default)]
+pub struct TrustStore {
+    path: Option<PathBuf>,
+    devices: Vec<TrustedDevice>,
+}
+
+fn escape_field(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'%' | b'\t' | b'\n' | b'\r' => out.push_str(&format!("%{b:02X}")),
+            _ => out.push(b as char),
+        }
+    }
+    out
+}
+fn unescape_field(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let hex = if bytes[i] == b'%' && i + 2 < bytes.len() {
+            u8::from_str_radix(&s[i + 1..i + 3], 16).ok()
+        } else {
+            None
+        };
+        if let Some(v) = hex {
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+fn hex32(key: &[u8; 32]) -> String {
+    key.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+impl TrustStore {
+    pub fn in_memory() -> Self {
+        Self::default()
+    }
+
+    /// Load from `path`; a missing file is an empty store bound to that
+    /// path. Malformed lines are skipped, never fatal.
+    pub fn load(path: &Path) -> Result<Self> {
+        let mut store = Self {
+            path: Some(path.to_path_buf()),
+            devices: Vec::new(),
+        };
+        let Ok(text) = fs::read_to_string(path) else {
+            return Ok(store);
+        };
+        for line in text.lines().skip(1) {
+            let fields: Vec<&str> = line.split('\t').collect();
+            if fields.len() != 6 {
+                continue;
+            }
+            let Some(public_key) = parse_hex32(fields[0]) else {
+                continue;
+            };
+            store.devices.push(TrustedDevice {
+                public_key,
+                auto_accept: fields[1] == "1",
+                first_seen_unix: fields[2].parse().unwrap_or(0),
+                last_seen_unix: fields[3].parse().unwrap_or(0),
+                name: unescape_field(fields[4]),
+                platform: unescape_field(fields[5]),
+            });
+        }
+        Ok(store)
+    }
+
+    /// Atomically persist (temp file + rename). No-op for in-memory stores.
+    pub fn save(&self) -> Result<()> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut text = String::from("unify-trusted-devices v1\n");
+        for d in &self.devices {
+            text.push_str(&format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\n",
+                hex32(&d.public_key),
+                u8::from(d.auto_accept),
+                d.first_seen_unix,
+                d.last_seen_unix,
+                escape_field(&d.name),
+                escape_field(&d.platform),
+            ));
+        }
+        let tmp = path.with_extension("tmp");
+        write_secret_file(&tmp, text.as_bytes())?;
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    pub fn devices(&self) -> &[TrustedDevice] {
+        &self.devices
+    }
+
+    pub fn assess(&self, identity: &DeviceIdentity) -> TrustAssessment {
+        if let Some(d) = self
+            .devices
+            .iter()
+            .find(|d| d.public_key == identity.public_key)
+        {
+            return TrustAssessment::Trusted {
+                auto_accept: d.auto_accept,
+            };
+        }
+        if let Some(d) = self
+            .devices
+            .iter()
+            .find(|d| d.name.eq_ignore_ascii_case(&identity.name))
+        {
+            return TrustAssessment::KeyMismatch {
+                known_fingerprint: d.fingerprint(),
+                presented_fingerprint: identity.fingerprint(),
+            };
+        }
+        TrustAssessment::Unknown
+    }
+
+    /// Assess a discovery announcement (name + fingerprint, no key yet).
+    pub fn assess_discovered(&self, name: &str, fingerprint: &str) -> TrustAssessment {
+        if let Some(d) = self.devices.iter().find(|d| d.fingerprint() == fingerprint) {
+            return TrustAssessment::Trusted {
+                auto_accept: d.auto_accept,
+            };
+        }
+        if let Some(d) = self
+            .devices
+            .iter()
+            .find(|d| d.name.eq_ignore_ascii_case(name))
+        {
+            return TrustAssessment::KeyMismatch {
+                known_fingerprint: d.fingerprint(),
+                presented_fingerprint: fingerprint.to_string(),
+            };
+        }
+        TrustAssessment::Unknown
+    }
+
+    /// Pin (or refresh) a device after the user accepted it. If a device
+    /// with the same name but a different key was pinned, it is replaced —
+    /// callers must only do this after the mismatch warning was accepted.
+    /// Preserves the existing auto-accept choice unless `auto_accept` is
+    /// explicitly `Some`.
+    pub fn trust(&mut self, identity: &DeviceIdentity, auto_accept: Option<bool>) -> Result<()> {
+        let now = now_unix();
+        if let Some(d) = self
+            .devices
+            .iter_mut()
+            .find(|d| d.public_key == identity.public_key)
+        {
+            d.name = identity.name.clone();
+            d.platform = identity.platform.clone();
+            d.last_seen_unix = now;
+            if let Some(auto) = auto_accept {
+                d.auto_accept = auto;
+            }
+        } else {
+            self.devices
+                .retain(|d| !d.name.eq_ignore_ascii_case(&identity.name));
+            self.devices.push(TrustedDevice {
+                name: identity.name.clone(),
+                platform: identity.platform.clone(),
+                public_key: identity.public_key,
+                first_seen_unix: now,
+                last_seen_unix: now,
+                auto_accept: auto_accept.unwrap_or(false),
+            });
+        }
+        self.save()
+    }
+
+    pub fn remove(&mut self, public_key: &[u8; 32]) -> Result<bool> {
+        let before = self.devices.len();
+        self.devices.retain(|d| &d.public_key != public_key);
+        let removed = self.devices.len() != before;
+        if removed {
+            self.save()?;
+        }
+        Ok(removed)
+    }
+
+    pub fn set_auto_accept(&mut self, public_key: &[u8; 32], auto: bool) -> Result<bool> {
+        let Some(d) = self
+            .devices
+            .iter_mut()
+            .find(|d| &d.public_key == public_key)
+        else {
+            return Ok(false);
+        };
+        d.auto_accept = auto;
+        self.save()?;
+        Ok(true)
+    }
+}
+
+// ---------- Pairing payload (QR) ----------
+
+/// Rendezvous data carried by the pairing QR code. The PIN inside is the
+/// short-lived receiver PIN; the fingerprint lets the sender verify the
+/// handshake peer is the device whose code was scanned.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairingInfo {
+    pub name: String,
+    pub fingerprint: String,
+    pub pin: String,
+    pub addr: Option<String>,
+}
+
+fn percent_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b':' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+fn percent_decode(s: &str) -> String {
+    unescape_field(&s.replace('+', " "))
+}
+
+pub fn pairing_payload(info: &PairingInfo) -> String {
+    let mut out = format!(
+        "unify-share://pair?v={PROTOCOL_VERSION}&name={}&fp={}&pin={}",
+        percent_encode(&info.name),
+        percent_encode(&info.fingerprint),
+        percent_encode(&info.pin),
+    );
+    if let Some(addr) = &info.addr {
+        out.push_str(&format!("&addr={}", percent_encode(addr)));
+    }
+    out
+}
+
+pub fn parse_pairing_payload(text: &str) -> Option<PairingInfo> {
+    let query = text.strip_prefix("unify-share://pair?")?;
+    let mut info = PairingInfo {
+        name: String::new(),
+        fingerprint: String::new(),
+        pin: String::new(),
+        addr: None,
+    };
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=')?;
+        match key {
+            "name" => info.name = percent_decode(value),
+            "fp" => info.fingerprint = percent_decode(value),
+            "pin" => info.pin = percent_decode(value),
+            "addr" => info.addr = Some(percent_decode(value)),
+            _ => {}
+        }
+    }
+    if info.pin.is_empty() || info.fingerprint.is_empty() {
+        return None;
+    }
+    Some(info)
+}
+
+// ---------- Transfer progress / pause / resume / cancel ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferState {
+    Running,
+    Paused,
+    Cancelled,
+    Done,
+    Failed,
+}
+
+#[derive(Clone, Debug)]
+pub struct TransferProgress {
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub files_done: usize,
+    pub files_total: usize,
+    pub current_file: String,
+    pub state: TransferState,
+}
+impl TransferProgress {
+    pub fn fraction(&self) -> f32 {
+        if self.bytes_total == 0 {
+            return if self.state == TransferState::Done {
+                1.0
+            } else {
+                0.0
+            };
+        }
+        (self.bytes_done as f64 / self.bytes_total as f64).clamp(0.0, 1.0) as f32
+    }
+}
+
+/// Shared handle the UI uses to observe and control a running transfer.
+/// Pause stops chunk flow in-session (peer sees backpressure); resume
+/// continues the same encrypted session; cancel aborts and partial
+/// outputs are removed by the receiver.
+pub struct TransferControl {
+    state: AtomicU8, // 0 running, 1 paused, 2 cancelled, 3 done, 4 failed
+    bytes_done: AtomicU64,
+    bytes_total: AtomicU64,
+    files_done: AtomicUsize,
+    files_total: AtomicUsize,
+    current_file: Mutex<String>,
+}
+impl Default for TransferControl {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl TransferControl {
+    pub fn new() -> Self {
+        Self {
+            state: AtomicU8::new(0),
+            bytes_done: AtomicU64::new(0),
+            bytes_total: AtomicU64::new(0),
+            files_done: AtomicUsize::new(0),
+            files_total: AtomicUsize::new(0),
+            current_file: Mutex::new(String::new()),
+        }
+    }
+    pub fn pause(&self) {
+        let _ = self
+            .state
+            .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst);
+    }
+    pub fn resume(&self) {
+        let _ = self
+            .state
+            .compare_exchange(1, 0, Ordering::SeqCst, Ordering::SeqCst);
+    }
+    pub fn cancel(&self) {
+        self.state.store(2, Ordering::SeqCst);
+    }
+    pub fn state(&self) -> TransferState {
+        match self.state.load(Ordering::SeqCst) {
+            1 => TransferState::Paused,
+            2 => TransferState::Cancelled,
+            3 => TransferState::Done,
+            4 => TransferState::Failed,
+            _ => TransferState::Running,
+        }
+    }
+    pub fn progress(&self) -> TransferProgress {
+        TransferProgress {
+            bytes_done: self.bytes_done.load(Ordering::SeqCst),
+            bytes_total: self.bytes_total.load(Ordering::SeqCst),
+            files_done: self.files_done.load(Ordering::SeqCst),
+            files_total: self.files_total.load(Ordering::SeqCst),
+            current_file: self.current_file.lock().unwrap().clone(),
+            state: self.state(),
+        }
+    }
+    pub(crate) fn set_totals(&self, bytes: u64, files: usize) {
+        self.bytes_total.store(bytes, Ordering::SeqCst);
+        self.files_total.store(files, Ordering::SeqCst);
+    }
+    pub(crate) fn set_current(&self, name: &str) {
+        *self.current_file.lock().unwrap() = name.to_string();
+    }
+    pub(crate) fn add_bytes(&self, n: u64) {
+        self.bytes_done.fetch_add(n, Ordering::SeqCst);
+    }
+    pub(crate) fn file_done(&self) {
+        self.files_done.fetch_add(1, Ordering::SeqCst);
+    }
+    pub(crate) fn finish(&self, ok: bool) {
+        if self.state() != TransferState::Cancelled {
+            self.state.store(if ok { 3 } else { 4 }, Ordering::SeqCst);
+        }
+    }
+    /// Block while paused; error if cancelled. Called between chunks.
+    pub(crate) fn wait_if_paused(&self) -> Result<()> {
+        loop {
+            match self.state() {
+                TransferState::Paused => std::thread::sleep(Duration::from_millis(25)),
+                TransferState::Cancelled => return Err(NearbyError::Cancelled),
+                _ => return Ok(()),
+            }
+        }
+    }
 }
 
 // ---------- PIN pairing ----------
@@ -897,6 +1356,11 @@ impl SecureChannel {
         &self.remote_identity
     }
 
+    pub fn set_read_timeout(&self, timeout: Option<Duration>) -> Result<()> {
+        self.stream.set_read_timeout(timeout)?;
+        Ok(())
+    }
+
     /// Final Noise transcript hash; both sides derive the same value and
     /// can compare it out of band for channel binding.
     pub fn handshake_hash(&self) -> [u8; 32] {
@@ -1115,6 +1579,31 @@ pub fn send_files(
     pin: &str,
     paths: &[PathBuf],
 ) -> Result<()> {
+    send_files_with_control(addr, local, pin, paths, None)
+}
+
+/// [`send_files`] with progress reporting and pause/resume/cancel.
+pub fn send_files_with_control(
+    addr: SocketAddr,
+    local: &LocalIdentity,
+    pin: &str,
+    paths: &[PathBuf],
+    control: Option<Arc<TransferControl>>,
+) -> Result<()> {
+    let result = send_files_inner(addr, local, pin, paths, control.as_deref());
+    if let Some(c) = &control {
+        c.finish(result.is_ok());
+    }
+    result
+}
+
+fn send_files_inner(
+    addr: SocketAddr,
+    local: &LocalIdentity,
+    pin: &str,
+    paths: &[PathBuf],
+    control: Option<&TransferControl>,
+) -> Result<()> {
     let mut files = Vec::new();
     for path in paths {
         let (sha256, size) = hash_file(path)?;
@@ -1123,6 +1612,9 @@ pub fn send_files(
             .map(|n| n.to_string_lossy().into_owned())
             .ok_or(NearbyError::Invalid("path has no file name"))?;
         files.push(FileMeta { name, size, sha256 });
+    }
+    if let Some(c) = control {
+        c.set_totals(files.iter().map(|f| f.size).sum(), files.len());
     }
     let header = TransferHeader {
         sender: local.device.clone(),
@@ -1139,17 +1631,32 @@ pub fn send_files(
     if kind != FRAME_ACCEPT {
         return Err(NearbyError::Invalid("expected accept"));
     }
+    // A user may pause for a long time; don't let the socket timeout
+    // kill a paused-but-healthy session.
+    let _ = channel.set_read_timeout(Some(Duration::from_secs(3600)));
     for (idx, path) in paths.iter().enumerate() {
+        if let Some(c) = control {
+            c.set_current(&header.files[idx].name);
+        }
         let mut file = fs::File::open(path)?;
         let mut offset = 0u64;
         let mut buf = vec![0u8; CHUNK_SIZE];
         loop {
+            if let Some(c) = control {
+                c.wait_if_paused()?;
+            }
             let n = file.read(&mut buf)?;
             if n == 0 {
                 break;
             }
             channel.send_frame(FRAME_CHUNK, &encode_chunk(idx as u32, offset, &buf[..n]))?;
             offset += n as u64;
+            if let Some(c) = control {
+                c.add_bytes(n as u64);
+            }
+        }
+        if let Some(c) = control {
+            c.file_done();
         }
     }
     channel.send_frame(FRAME_DONE, &[])?;
@@ -1179,6 +1686,17 @@ pub fn receive_once(
     local: &LocalIdentity,
     expected_pin: &str,
 ) -> Result<Vec<PathBuf>> {
+    receive_once_with_control(listener, dest, local, expected_pin, None)
+}
+
+/// [`receive_once`] with progress reporting and pause/resume/cancel.
+pub fn receive_once_with_control(
+    listener: &TcpListener,
+    dest: &Path,
+    local: &LocalIdentity,
+    expected_pin: &str,
+    control: Option<Arc<TransferControl>>,
+) -> Result<Vec<PathBuf>> {
     let (stream, _peer) = listener.accept()?;
     stream.set_read_timeout(Some(Duration::from_secs(120)))?;
     let mut channel = responder_handshake(stream, local, expected_pin)?;
@@ -1193,6 +1711,42 @@ pub fn receive_once(
             "header sender is not the handshake peer",
         ));
     }
+    receive_files(&mut channel, &header, dest, control)
+}
+
+/// Receive the files described by `header` over an established channel
+/// (sends ACCEPT, then ACK after SHA-256 verification). Sanitized,
+/// unique-ified names; partial outputs removed on any failure. Shared by
+/// [`receive_once`] and the app's accept-prompt flow.
+pub fn receive_files(
+    channel: &mut SecureChannel,
+    header: &TransferHeader,
+    dest: &Path,
+    control: Option<Arc<TransferControl>>,
+) -> Result<Vec<PathBuf>> {
+    let result = receive_files_inner(channel, header, dest, control.as_deref());
+    if let Some(c) = &control {
+        c.finish(result.is_ok());
+    }
+    result
+}
+
+fn receive_files_inner(
+    channel: &mut SecureChannel,
+    header: &TransferHeader,
+    dest: &Path,
+    control: Option<&TransferControl>,
+) -> Result<Vec<PathBuf>> {
+    if let Some(c) = control {
+        c.set_totals(
+            header.files.iter().map(|f| f.size).sum(),
+            header.files.len(),
+        );
+        if let Some(first) = header.files.first() {
+            c.set_current(&first.name);
+        }
+    }
+    let _ = channel.set_read_timeout(Some(Duration::from_secs(3600)));
     fs::create_dir_all(dest)?;
     // Prepare output files (sanitized names, unique-ified).
     let mut outputs: Vec<(PathBuf, fs::File, Sha256, u64)> = Vec::new();
@@ -1207,7 +1761,7 @@ pub fn receive_once(
         let file = fs::File::create(&path)?;
         outputs.push((path, file, Sha256::new(), 0));
     }
-    let result = receive_into(&mut channel, &mut outputs);
+    let result = receive_into(channel, &mut outputs, header, control);
     if let Err(err) = result {
         for (path, ..) in &outputs {
             let _ = fs::remove_file(path);
@@ -1231,9 +1785,18 @@ pub fn receive_once(
 fn receive_into(
     channel: &mut SecureChannel,
     outputs: &mut [(PathBuf, fs::File, Sha256, u64)],
+    header: &TransferHeader,
+    control: Option<&TransferControl>,
 ) -> Result<()> {
     channel.send_frame(FRAME_ACCEPT, &[])?;
+    let mut completed = vec![false; outputs.len()];
     loop {
+        if let Some(c) = control {
+            if let Err(err) = c.wait_if_paused() {
+                let _ = channel.send_frame(FRAME_REJECT, &[]);
+                return Err(err);
+            }
+        }
         let (kind, payload) = channel.recv_frame()?;
         match kind {
             FRAME_CHUNK => {
@@ -1244,6 +1807,14 @@ fn receive_into(
                 slot.1.write_all(data)?;
                 slot.2.update(data);
                 slot.3 += data.len() as u64;
+                if let Some(c) = control {
+                    c.add_bytes(data.len() as u64);
+                    c.set_current(&header.files[idx as usize].name);
+                    if slot.3 >= header.files[idx as usize].size && !completed[idx as usize] {
+                        completed[idx as usize] = true;
+                        c.file_done();
+                    }
+                }
             }
             FRAME_DONE => return Ok(()),
             _ => return Err(NearbyError::Invalid("unexpected frame")),
@@ -1570,6 +2141,176 @@ mod tests {
             "file contents leaked in plaintext"
         );
         let _ = proxy.join();
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn trust_store_tofu_mismatch_and_persistence() {
+        let dir = tempdir("trust");
+        let path = dir.join("trusted-devices.txt");
+        let alice = LocalIdentity::generate("Alice-PC").unwrap();
+        let impostor = LocalIdentity::generate("Alice-PC").unwrap();
+        let bob = LocalIdentity::generate("Bob-Laptop").unwrap();
+
+        let mut store = TrustStore::load(&path).unwrap();
+        assert_eq!(store.assess(&alice.device), TrustAssessment::Unknown);
+        store.trust(&alice.device, None).unwrap();
+        assert_eq!(
+            store.assess(&alice.device),
+            TrustAssessment::Trusted { auto_accept: false }
+        );
+        // Same name, different key: mismatch, never trusted.
+        match store.assess(&impostor.device) {
+            TrustAssessment::KeyMismatch {
+                known_fingerprint,
+                presented_fingerprint,
+            } => {
+                assert_eq!(known_fingerprint, alice.fingerprint());
+                assert_eq!(presented_fingerprint, impostor.fingerprint());
+            }
+            other => panic!("expected mismatch, got {other:?}"),
+        }
+        assert_eq!(
+            store.assess_discovered("Alice-PC", &alice.fingerprint()),
+            TrustAssessment::Trusted { auto_accept: false }
+        );
+        assert!(matches!(
+            store.assess_discovered("Alice-PC", &impostor.fingerprint()),
+            TrustAssessment::KeyMismatch { .. }
+        ));
+        // Auto-accept opt-in + persistence round-trip.
+        assert!(store
+            .set_auto_accept(&alice.device.public_key, true)
+            .unwrap());
+        store.trust(&bob.device, Some(true)).unwrap();
+        let reloaded = TrustStore::load(&path).unwrap();
+        assert_eq!(reloaded.devices().len(), 2);
+        assert_eq!(
+            reloaded.assess(&alice.device),
+            TrustAssessment::Trusted { auto_accept: true }
+        );
+        // Re-trusting preserves auto-accept unless explicitly changed.
+        let mut reloaded = reloaded;
+        reloaded.trust(&alice.device, None).unwrap();
+        assert_eq!(
+            reloaded.assess(&alice.device),
+            TrustAssessment::Trusted { auto_accept: true }
+        );
+        // Explicitly accepting the new key replaces the pin.
+        reloaded.trust(&impostor.device, None).unwrap();
+        assert_eq!(
+            reloaded.assess(&impostor.device),
+            TrustAssessment::Trusted { auto_accept: false }
+        );
+        assert!(matches!(
+            reloaded.assess(&alice.device),
+            TrustAssessment::KeyMismatch { .. }
+        ));
+        // Removal.
+        assert!(reloaded.remove(&bob.device.public_key).unwrap());
+        assert!(!reloaded.remove(&bob.device.public_key).unwrap());
+        assert_eq!(TrustStore::load(&path).unwrap().devices().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pairing_payload_roundtrip() {
+        let info = PairingInfo {
+            name: "Roshan's PC & Laptop".into(),
+            fingerprint: "3f9a-c41d-77e0-1b2c".into(),
+            pin: "123456".into(),
+            addr: Some("192.168.1.42:48123".into()),
+        };
+        let payload = pairing_payload(&info);
+        assert!(payload.starts_with("unify-share://pair?v=2&"));
+        assert_eq!(parse_pairing_payload(&payload), Some(info));
+        // The payload fits a QR symbol comfortably.
+        let qr = crate::qr::encode_text(&payload).unwrap();
+        assert!(qr.version() <= 8, "version {}", qr.version());
+        assert_eq!(parse_pairing_payload("https://example.com"), None);
+        assert_eq!(parse_pairing_payload("unify-share://pair?name=x"), None);
+    }
+
+    #[test]
+    fn transfer_pause_resume_and_progress() {
+        let src = tempdir("pause-src");
+        let dst = tempdir("pause-dst");
+        let big = src.join("big.bin");
+        let data: Vec<u8> = (0..6_000_000u32).map(|i| (i % 251) as u8).collect();
+        fs::write(&big, &data).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dst_clone = dst.clone();
+        let receiver_id = LocalIdentity::generate("Receiver").unwrap();
+        let receiver =
+            std::thread::spawn(move || receive_once(&listener, &dst_clone, &receiver_id, "123456"));
+
+        let control = Arc::new(TransferControl::new());
+        let send_control = control.clone();
+        let sender_id = LocalIdentity::generate("Sender").unwrap();
+        let sender = std::thread::spawn(move || {
+            send_files_with_control(addr, &sender_id, "123456", &[big], Some(send_control))
+        });
+        // Wait for flow, then pause and prove progress is frozen.
+        while control.progress().bytes_done == 0 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        control.pause();
+        assert_eq!(control.state(), TransferState::Paused);
+        std::thread::sleep(Duration::from_millis(150));
+        let frozen = control.progress().bytes_done;
+        std::thread::sleep(Duration::from_millis(250));
+        assert_eq!(
+            control.progress().bytes_done,
+            frozen,
+            "paused but bytes moved"
+        );
+        assert!(
+            frozen < data.len() as u64,
+            "finished before pause took effect"
+        );
+        control.resume();
+        sender.join().unwrap().unwrap();
+        receiver.join().unwrap().unwrap();
+        let progress = control.progress();
+        assert_eq!(progress.state, TransferState::Done);
+        assert_eq!(progress.bytes_done, data.len() as u64);
+        assert_eq!(progress.bytes_total, data.len() as u64);
+        assert_eq!(progress.files_done, 1);
+        assert_eq!(fs::read(dst.join("big.bin")).unwrap(), data);
+        let _ = fs::remove_dir_all(&src);
+        let _ = fs::remove_dir_all(&dst);
+    }
+
+    #[test]
+    fn transfer_cancel_removes_partial() {
+        let src = tempdir("cancel-src");
+        let dst = tempdir("cancel-dst");
+        let big = src.join("big.bin");
+        fs::write(&big, vec![7u8; 6_000_000]).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dst_clone = dst.clone();
+        let receiver_id = LocalIdentity::generate("Receiver").unwrap();
+        let receiver =
+            std::thread::spawn(move || receive_once(&listener, &dst_clone, &receiver_id, "123456"));
+        let control = Arc::new(TransferControl::new());
+        control.pause(); // paused before the first chunk: deterministic
+        let send_control = control.clone();
+        let sender_id = LocalIdentity::generate("Sender").unwrap();
+        let sender = std::thread::spawn(move || {
+            send_files_with_control(addr, &sender_id, "123456", &[big], Some(send_control))
+        });
+        std::thread::sleep(Duration::from_millis(300));
+        control.cancel();
+        assert!(matches!(
+            sender.join().unwrap(),
+            Err(NearbyError::Cancelled)
+        ));
+        assert!(receiver.join().unwrap().is_err());
+        assert!(!dst.join("big.bin").exists(), "partial output left behind");
         let _ = fs::remove_dir_all(&src);
         let _ = fs::remove_dir_all(&dst);
     }

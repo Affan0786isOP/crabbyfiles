@@ -7,6 +7,22 @@ version (currently 0.1.0, pre-release).
 ## [Unreleased]
 
 ### Added
+- Nearby trusted devices (TOFU): accepting a transfer pins the sender's
+  static key in a persisted trust store; discovered/incoming devices are
+  badged trusted, same-name-different-key raises a key-mismatch warning
+  (accept button becomes "Trust new key"), and per-device auto-accept
+  (Settings → Nearby, with Remove) skips the prompt. Pairing QR codes
+  generated from scratch (core `qr`: byte mode, ECC M, versions 1-10,
+  Reed-Solomon, mask penalty evaluation) shown in the nearby dialog
+  while receiving. Transfer progress bar with pause/resume (Ctrl+P) and
+  cancel for both sending and receiving; cancel removes partial files.
+- Network locations browsing: sidebar NETWORK section with saved
+  connections and a connect dialog (SMB/WebDAV/FTP/HTTP protocol chips,
+  URL + username + masked password, save toggle). Remote folders show
+  in a virtual listing (open/download-to-temp, up, delete, new folder,
+  paste-to-upload; HTTP autoindex listings are read-only) using the
+  core SMB2/WebDAV/FTP/HTTP clients. Saved connections persist in
+  `network.toml`; passwords are session-only in memory, never stored.
 - Settings window (Ctrl+, / ⚙ button / command palette / context menu)
   with Appearance (Light/Dark/System theme, 8 accent colors, density,
   font size — all applied live to the theme, row heights, and text),

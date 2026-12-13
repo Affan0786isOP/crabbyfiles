@@ -60,10 +60,26 @@ operating system.
   (watch the status bar) and updates incrementally after that. Folder
   sizes are indexed too, so `size:>1gb folder:` finds space hogs.
   Enter opens a folder or reveals a file in its parent.
-- **Network** — FTP, WebDAV, and HTTP locations alongside local folders.
+- **Network locations** — sidebar *NETWORK → Connect…* (or command
+  palette) browses SMB shares (`smb://server/share`), WebDAV, FTP, and
+  HTTP(S) directory listings in a virtual listing: Enter/double-click
+  opens (files download to a temp folder first), Backspace goes up,
+  Delete removes, Ctrl+Shift+N creates a folder, Ctrl+V uploads pasted
+  local files, Esc disconnects. HTTP listings are read-only. Saved
+  connections appear in the sidebar; **passwords are kept in memory for
+  the session only and never written to disk**, so reconnecting after a
+  restart asks again.
 - **Nearby sharing** — right-click → *Share Nearby…*: pick a nearby device,
-  confirm the matching PIN on both ends, and transfer files/folders over
-  your local network at full speed, encrypted. Works Windows↔Linux.
+  confirm the matching PIN on both ends, and transfer files over your
+  local network at full speed, end-to-end encrypted. Works Windows↔Linux.
+  While receiving, the dialog shows a **pairing QR code** (name, key
+  fingerprint, PIN, address) the sender can scan instead of typing.
+  Accepting a transfer **trusts that device's key** (trust on first use):
+  trusted devices are badged in the list, can be allowed to **auto-accept**
+  in Settings → Nearby, and if a known name ever presents a *different*
+  key you get a loud key-mismatch warning. Transfers show progress with
+  **Pause/Resume** (Ctrl+P) and **Cancel**; pausing holds the encrypted
+  session, cancelling removes partial files.
 
 ## Keyboard shortcuts
 
@@ -109,8 +125,9 @@ Press **Ctrl+,** (or the ⚙ button, the command palette, or right-click →
   open items with a single or double click.
 - **Nearby** — device name shown to nearby devices, visibility
   (Everyone / Trusted only / Hidden — only Everyone announces on the
-  network; manual address + PIN always works), and the folder received
-  files land in (blank = the folder you're looking at).
+  network; manual address + PIN / pairing QR always works), the folder
+  received files land in (blank = the folder you're looking at), and the
+  **trusted devices** list: per-device auto-accept toggle and Remove.
 - **Index** — search-index roots and excluded folders (comma-separated,
   `~` = home; blank roots = home), with *Apply & reindex*.
 - **About** — version, settings/data locations, portable-mode status.

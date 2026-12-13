@@ -25,12 +25,14 @@ use unify_text::{AlphaBitmap, Font};
 mod a11y;
 mod features;
 mod nearby_net;
+mod network;
 mod settings;
 mod terminal;
 mod views;
 use a11y::FocusTarget;
 use features::{BatchDlg, GlobalSearch, IndexMsg, NearbyDlg, Palette, PreviewData};
 use nearby_net::NearbyNet;
+use network::NetworkState;
 use settings::{AppSettings, SettingsDlg};
 use terminal::TerminalPane;
 use views::Column;
@@ -328,6 +330,8 @@ struct App {
     batch: Option<BatchDlg>,
     nearby: Option<NearbyDlg>,
     nearby_rx: Option<std::sync::mpsc::Receiver<String>>,
+    nearby_send_control: Option<std::sync::Arc<unify_core::TransferControl>>,
+    nearby_send_label: String,
     nearby_net: NearbyNet,
     kb_focus: Option<FocusTarget>,
     index: Option<unify_core::FileIndex>,
@@ -340,6 +344,7 @@ struct App {
     settings: AppSettings,
     settings_dlg: Option<SettingsDlg>,
     confirm_delete: Option<Vec<PathBuf>>,
+    network: NetworkState,
 }
 
 impl App {
@@ -384,6 +389,8 @@ impl App {
             batch: None,
             nearby: None,
             nearby_rx: None,
+            nearby_send_control: None,
+            nearby_send_label: String::new(),
             nearby_net: NearbyNet::new(&settings.device_name, settings.visibility.announces()),
             kb_focus: None,
             index: None,
@@ -396,6 +403,7 @@ impl App {
             settings,
             settings_dlg: None,
             confirm_delete: None,
+            network: NetworkState::load(),
         };
         app.reload();
         app.start_indexing();
@@ -482,6 +490,7 @@ impl App {
     }
 
     fn navigate(&mut self, path: PathBuf) {
+        self.network.session = None;
         {
             let tab = self.tab();
             if tab.current != path {
@@ -576,6 +585,9 @@ impl App {
     }
 
     fn paste_text(&mut self, text: &str) {
+        if self.network_paste(text) {
+            return;
+        }
         let (cut, lines): (bool, Vec<&str>) = if let Some(rest) = text.strip_prefix(CLIP_MARKER) {
             let mut it = rest.lines();
             let mode = it.next().unwrap_or("");
@@ -987,6 +999,7 @@ impl App {
                 t.text,
             );
         }
+        self.draw_network_sidebar(&mut p, text, h);
         let card_y = h - STATUS_H - self.terminal.height() - 104.0;
         p.rounded_rect(
             Rect::new(14.0, card_y, SIDEBAR_W - 28.0, 88.0),
@@ -1034,7 +1047,21 @@ impl App {
             Rect::new(list_x, header_y + HEADER_H - 1.0, list_w, 1.0),
             t.border,
         );
-        if self.view == ViewMode::List {
+        if let Some(s) = &self.network.session {
+            let label = format!(
+                "{}  ·  {}  ·  Enter open · Backspace up · Del delete · Ctrl+Shift+N new folder · Ctrl+V upload · Esc disconnect",
+                s.url,
+                if s.dir.is_empty() { "/".to_string() } else { format!("/{}", s.dir) }
+            );
+            text.draw(
+                p.framebuffer(),
+                &text.fit(&label, 13.0, list_w - 140.0),
+                list_x + 18.0,
+                header_y + 25.0,
+                13.0,
+                t.text_muted,
+            );
+        } else if self.view == ViewMode::List {
             let arrow = if self.sort_asc { " ↑" } else { " ↓" };
             for (label, key, x) in [
                 ("Name", SortKey::Name, list_x + 58.0),
@@ -1067,8 +1094,17 @@ impl App {
         }
         // Hidden-files toggle at header right (view switcher is in the
         // top bar: List / Grid / Columns / Gallery).
-        let hidden_btn = hidden_rect(right);
-        for (r, label, on) in [(hidden_btn, "Hidden", self.show_hidden)] {
+        let hidden_btn = if self.network.session.is_some() {
+            Rect::new(right - 116.0, header_y + 6.0, 104.0, 26.0)
+        } else {
+            hidden_rect(right)
+        };
+        let (hdr_label, hdr_on) = if self.network.session.is_some() {
+            ("Disconnect", false)
+        } else {
+            ("Hidden", self.show_hidden)
+        };
+        for (r, label, on) in [(hidden_btn, hdr_label, hdr_on)] {
             p.rounded_rect(
                 r,
                 7.0,
@@ -1092,7 +1128,11 @@ impl App {
         // Content
         let top = content_top();
         let content_h = h - top - STATUS_H - self.terminal.height();
-        if self.dual {
+        if self.network.session.is_some() {
+            p.push_clip(Rect::new(list_x, top, list_w, content_h));
+            self.draw_network_listing(&mut p, text, right, top, content_h);
+            p.pop_clip();
+        } else if self.dual {
             self.draw_dual(&mut p, text, w, h);
         } else {
             p.push_clip(Rect::new(list_x, top, list_w, content_h));
@@ -1112,7 +1152,9 @@ impl App {
         p.fill_rect(Rect::new(0.0, sy, w, STATUS_H), t.surface);
         p.fill_rect(Rect::new(0.0, sy, w, 1.0), t.border);
         let sel = self.selected_entries();
-        let left = if sel.is_empty() {
+        let left = if let Some(s) = &self.network.session {
+            format!("{} shown    {}", s.entries.len(), s.status)
+        } else if sel.is_empty() {
             format!("{} shown    {}", tab.visible.len(), tab.status)
         } else if sel.len() == 1 {
             format!(
@@ -1136,7 +1178,9 @@ impl App {
             12.5,
             t.text_muted,
         );
-        let right = if self.index_status.is_empty() {
+        let right = if let Some(s) = &self.network.session {
+            format!("{} ({})", s.name, s.protocol.label())
+        } else if self.index_status.is_empty() {
             tab.current.display().to_string()
         } else {
             format!("{}    {}", self.index_status, tab.current.display())
@@ -1652,6 +1696,9 @@ impl App {
         }
         // Sidebar
         if x < SIDEBAR_W {
+            if button == MouseButton::Left && self.network_sidebar_click(x, y, h) {
+                return;
+            }
             if button == MouseButton::Left {
                 let idx = ((y - TABS_H - TOOLBAR_H - 48.0) / 42.0).floor();
                 if idx >= 0.0 {
@@ -1667,7 +1714,20 @@ impl App {
         // Header: sort + toggles
         if y < content_top() {
             if button == MouseButton::Left {
-                let hidden_btn = hidden_rect(self.content_right(w));
+                let hidden_btn = if self.network.session.is_some() {
+                    Rect::new(
+                        self.content_right(w) - 116.0,
+                        TABS_H + TOOLBAR_H + 6.0,
+                        104.0,
+                        26.0,
+                    )
+                } else {
+                    hidden_rect(self.content_right(w))
+                };
+                if hidden_btn.contains(p) && self.network.session.is_some() {
+                    self.network_disconnect();
+                    return;
+                }
                 if hidden_btn.contains(p) {
                     self.kb_focus = Some(FocusTarget::ToggleHidden);
                     self.toggle_show_hidden();
@@ -1700,6 +1760,10 @@ impl App {
         // Content
         self.focus = Focus::None;
         self.terminal.focused = false;
+        if button == MouseButton::Left && self.network.session.is_some() {
+            self.network_click(x, y, w, h);
+            return;
+        }
         if self.column_click(x, y, button, mods, w, h, text) {
             return;
         }
@@ -2190,6 +2254,12 @@ fn main() {
         if let Some(mode) = ViewMode::from_id(&view.to_string_lossy()) {
             app.apply_view(mode, false);
         }
+    }
+    if std::env::var_os("UNIFY_NETWORK").is_some() {
+        app.open_network_dialog(None);
+    }
+    if let Some(url) = std::env::var_os("UNIFY_NETWORK_CONNECT") {
+        app.network_connect_url(&url.to_string_lossy());
     }
     if std::env::var_os("UNIFY_TERMINAL").is_some() {
         app.toggle_terminal();
