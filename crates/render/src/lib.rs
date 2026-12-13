@@ -6,7 +6,9 @@
 //! painting model later. No external dependencies.
 
 pub mod framebuffer;
+pub mod image;
 pub mod painter;
 
 pub use framebuffer::Framebuffer;
+pub use image::{decode_image, Image, ImageError};
 pub use painter::Painter;

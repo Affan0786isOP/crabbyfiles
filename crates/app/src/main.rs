@@ -1,35 +1,44 @@
 //! Unify Explorer application shell.
 //!
-//! Phase 1-3 integration: our platform window, CPU renderer, text engine,
-//! theme, and explorer core composed into the first real window. Sidebar
-//! places, toolbar with address/search, virtualized details list, status
-//! bar, mouse selection + double-click navigation, wheel scrolling,
-//! keyboard navigation. No dependencies above the OS.
+//! Our platform window, CPU renderer, text engine, UI widgets (context
+//! menu, tab bar, text fields), theme, and explorer core composed into a
+//! working file manager: tabs, history, address/search editing, multi-
+//! selection, context menus, clipboard copy/cut/paste, trash, inline
+//! rename, grid/list views, hidden toggle, sortable columns.
+//! No dependencies above the OS.
 
 use foundation::{Color, Point, Rect};
-use platform::{create_window, Event, Key, MouseButton, WindowConfig};
+use platform::{create_window, Event, Key, Modifiers, MouseButton, Window, WindowConfig};
 use render::{Framebuffer, Painter};
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
-use ui::Theme;
+use ui::{
+    ContextMenu, MenuEntry, MenuItem, MenuKey, MenuOutcome, TabBar, TextDraw, TextField, Theme,
+};
+use unify_core::ops::{self, ConflictPolicy};
 use unify_core::{format_size, list_directory, places, sort_entries, Entry, Place, SortKey};
 use unify_text::{AlphaBitmap, Font};
 
-const SIDEBAR_W: f32 = 232.0;
+const TABS_H: f32 = 38.0;
 const TOOLBAR_H: f32 = 58.0;
 const HEADER_H: f32 = 38.0;
 const STATUS_H: f32 = 34.0;
+const SIDEBAR_W: f32 = 232.0;
 const ROW_H: f32 = 36.0;
+const CELL_W: f32 = 118.0;
+const CELL_H: f32 = 108.0;
+const CLIP_MARKER: &str = "unify-explorer-clipboard-v1";
 
 fn load_font() -> Option<Font> {
-    let candidates = [
+    for path in [
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
         "C:\\Windows\\Fonts\\segoeui.ttf",
         "C:\\Windows\\Fonts\\arial.ttf",
-    ];
-    for path in candidates {
+    ] {
         if let Ok(bytes) = std::fs::read(path) {
             if let Ok(font) = Font::load(bytes) {
                 return Some(font);
@@ -41,49 +50,153 @@ fn load_font() -> Option<Font> {
 
 struct TextRenderer {
     font: Option<Font>,
-    cache: HashMap<(char, u32), AlphaBitmap>,
+    cache: RefCell<HashMap<(char, u32), AlphaBitmap>>,
 }
 
 impl TextRenderer {
-    fn draw(&mut self, fb: &mut Framebuffer, text: &str, x: f32, baseline: f32, size: f32, color: Color) {
+    fn draw(
+        &self,
+        fb: &mut Framebuffer,
+        text: &str,
+        x: f32,
+        baseline: f32,
+        size: f32,
+        color: Color,
+    ) {
         let Some(font) = &self.font else { return };
         let mut pen = x;
         for ch in text.chars() {
             let key = (ch, size as u32);
-            if !self.cache.contains_key(&key) {
-                let bmp = font.rasterize(font.glyph_id(ch), size);
-                self.cache.insert(key, bmp);
+            let mut cache = self.cache.borrow_mut();
+            if !cache.contains_key(&key) {
+                cache.insert(key, font.rasterize(font.glyph_id(ch), size));
             }
-            let bmp = &self.cache[&key];
+            let bmp = &cache[&key];
             for row in 0..bmp.height {
                 for col in 0..bmp.width {
                     let cov = bmp.data[(row * bmp.width + col) as usize];
                     if cov == 0 {
                         continue;
                     }
-                    let px = pen as i32 + bmp.left + col as i32;
-                    let py = baseline as i32 - bmp.top + row as i32;
                     let a = (cov as u32 * color.a as u32 / 255) as u8;
-                    fb.set_pixel(px, py, Color::rgba(color.r, color.g, color.b, a));
+                    fb.set_pixel(
+                        pen as i32 + bmp.left + col as i32,
+                        baseline as i32 - bmp.top + row as i32,
+                        Color::rgba(color.r, color.g, color.b, a),
+                    );
                 }
             }
+            drop(cache);
             pen += font.advance(font.glyph_id(ch)) * size / font.units_per_em() as f32;
         }
     }
     fn width(&self, text: &str, size: f32) -> f32 {
-        self.font.as_ref().map(|f| f.measure(text, size)).unwrap_or(0.0)
+        self.font
+            .as_ref()
+            .map(|f| f.measure(text, size))
+            .unwrap_or(0.0)
+    }
+    /// Ellipsize to fit `max_w`.
+    fn fit(&self, text: &str, size: f32, max_w: f32) -> String {
+        if self.width(text, size) <= max_w {
+            return text.to_string();
+        }
+        let mut out = String::new();
+        for ch in text.chars() {
+            if self.width(&out, size) + self.width("…", size) > max_w {
+                break;
+            }
+            out.push(ch);
+        }
+        out.push('…');
+        out
+    }
+}
+
+impl TextDraw for TextRenderer {
+    fn measure(&self, text: &str, size: f32) -> f32 {
+        self.width(text, size)
+    }
+    fn draw(
+        &self,
+        painter: &mut Painter,
+        text: &str,
+        x: f32,
+        y_baseline: f32,
+        size: f32,
+        color: Color,
+    ) {
+        TextRenderer::draw(
+            self,
+            painter.framebuffer(),
+            text,
+            x,
+            y_baseline,
+            size,
+            color,
+        );
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Focus {
+    None,
+    Address,
+    Search,
+    Rename,
+}
+
+struct TabState {
+    current: PathBuf,
+    history: Vec<PathBuf>,
+    hist_idx: usize,
+    entries: Vec<Entry>,
+    visible: Vec<usize>,
+    selected: HashSet<PathBuf>,
+    anchor: Option<usize>, // index into visible
+    scroll: f32,
+    status: String,
+}
+
+impl TabState {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            current: path.clone(),
+            history: vec![path],
+            hist_idx: 0,
+            entries: Vec::new(),
+            visible: Vec::new(),
+            selected: HashSet::new(),
+            anchor: None,
+            scroll: 0.0,
+            status: String::new(),
+        }
+    }
+    fn title(&self) -> String {
+        self.current
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.current.display().to_string())
     }
 }
 
 struct App {
     theme: Theme,
     places: Vec<Place>,
-    current: PathBuf,
-    entries: Vec<Entry>,
-    selected: Option<usize>,
-    scroll: f32,
-    status: String,
-    last_click: Option<(usize, Instant)>,
+    tabs: TabBar,
+    states: HashMap<u64, TabState>,
+    focus: Focus,
+    address: TextField,
+    search: TextField,
+    rename: Option<(PathBuf, TextField)>,
+    menu: Option<ContextMenu>,
+    show_hidden: bool,
+    grid: bool,
+    sort_key: SortKey,
+    sort_asc: bool,
+    properties: Option<Vec<String>>,
+    last_click: Option<(PathBuf, Instant)>,
+    hover: Point,
 }
 
 impl App {
@@ -92,189 +205,1543 @@ impl App {
             .map(PathBuf::from)
             .or_else(unify_core::home_dir)
             .unwrap_or_else(|| PathBuf::from("/"));
+        let mut tabs = TabBar::new();
+        let id = tabs.open("Home");
+        let mut states = HashMap::new();
+        states.insert(id, TabState::new(start));
         let mut app = Self {
             theme: Theme::light(),
             places: places(),
-            current: start.clone(),
-            entries: Vec::new(),
-            selected: None,
-            scroll: 0.0,
-            status: String::new(),
+            tabs,
+            states,
+            focus: Focus::None,
+            address: TextField::new(ui::WidgetId(1), "Path"),
+            search: TextField::new(ui::WidgetId(2), "Search this folder"),
+            rename: None,
+            menu: None,
+            show_hidden: false,
+            grid: false,
+            sort_key: SortKey::Name,
+            sort_asc: true,
+            properties: None,
             last_click: None,
+            hover: Point::ZERO,
         };
-        app.navigate(start);
+        app.reload();
+        app.sync_address();
         app
     }
 
-    fn navigate(&mut self, path: PathBuf) {
+    fn tab(&mut self) -> &mut TabState {
+        let id = self.tabs.active_id().expect("a tab is always open");
+        self.states.get_mut(&id).expect("tab state")
+    }
+    fn tab_ref(&self) -> &TabState {
+        let id = self.tabs.active_id().expect("a tab is always open");
+        &self.states[&id]
+    }
+
+    fn sync_address(&mut self) {
+        let p = self.tab_ref().current.display().to_string();
+        self.address.set_text(p);
+    }
+    fn sync_title(&mut self) {
+        let title = self.tab_ref().title();
+        if let Some(id) = self.tabs.active_id() {
+            self.tabs.rename(id, title);
+        }
+    }
+
+    fn reload(&mut self) {
+        let path = self.tab_ref().current.clone();
         match list_directory(&path) {
             Ok(listing) => {
-                self.entries = listing.entries.into_iter().filter(|e| !e.is_hidden).collect();
-                sort_entries(&mut self.entries, SortKey::Name, true);
-                self.current = path;
-                self.selected = None;
-                self.scroll = 0.0;
-                self.status = format!("{} items", self.entries.len());
+                let (key, asc) = (self.sort_key, self.sort_asc);
+                let tab = self.tab();
+                tab.entries = listing.entries;
+                sort_entries(&mut tab.entries, key, asc);
+                tab.status = format!("{} items", tab.entries.len());
             }
             Err(err) => {
-                self.status = format!("Cannot open {}: {err}", path.display());
+                self.tab().status = format!("Cannot open {}: {err}", path.display());
+                self.tab().entries.clear();
             }
         }
+        self.refilter();
+        self.sync_title();
     }
 
+    fn refilter(&mut self) {
+        let query = self.search.text().to_lowercase();
+        let show_hidden = self.show_hidden;
+        let tab = self.tab();
+        tab.visible = tab
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| show_hidden || !e.is_hidden)
+            .filter(|(_, e)| query.is_empty() || e.name.to_lowercase().contains(&query))
+            .map(|(i, _)| i)
+            .collect();
+        let live: HashSet<PathBuf> = tab.entries.iter().map(|e| e.path.clone()).collect();
+        tab.selected.retain(|p| live.contains(p));
+    }
+
+    fn navigate(&mut self, path: PathBuf) {
+        {
+            let tab = self.tab();
+            if tab.current != path {
+                tab.history.truncate(tab.hist_idx + 1);
+                tab.history.push(path.clone());
+                tab.hist_idx = tab.history.len() - 1;
+            }
+            tab.current = path;
+            tab.selected.clear();
+            tab.anchor = None;
+            tab.scroll = 0.0;
+        }
+        self.search.set_text("");
+        self.reload();
+        self.sync_address();
+        self.focus = Focus::None;
+    }
+
+    fn go_history(&mut self, delta: isize) {
+        let target = {
+            let tab = self.tab();
+            let next = tab.hist_idx as isize + delta;
+            if next < 0 || next as usize >= tab.history.len() {
+                return;
+            }
+            tab.hist_idx = next as usize;
+            tab.current = tab.history[tab.hist_idx].clone();
+            tab.selected.clear();
+            tab.anchor = None;
+            tab.scroll = 0.0;
+            tab.current.clone()
+        };
+        let _ = target;
+        self.search.set_text("");
+        self.reload();
+        self.sync_address();
+    }
+
+    fn visible_entry(&self, vi: usize) -> Option<&Entry> {
+        let tab = self.tab_ref();
+        tab.visible.get(vi).and_then(|&i| tab.entries.get(i))
+    }
+    fn selected_entries(&self) -> Vec<Entry> {
+        let tab = self.tab_ref();
+        tab.visible
+            .iter()
+            .filter_map(|&i| tab.entries.get(i))
+            .filter(|e| tab.selected.contains(&e.path))
+            .cloned()
+            .collect()
+    }
+
+    fn open_entry(&mut self, entry: &Entry) {
+        if entry.is_dir {
+            let path = entry.path.clone();
+            self.navigate(path);
+        } else {
+            #[cfg(target_os = "linux")]
+            let _ = std::process::Command::new("xdg-open")
+                .arg(&entry.path)
+                .spawn();
+            #[cfg(windows)]
+            let _ = std::process::Command::new("cmd")
+                .args(["/C", "start", "", &entry.path.display().to_string()])
+                .spawn();
+            self.tab().status = format!("Opening {}", entry.name);
+        }
+    }
     fn open_selected(&mut self) {
-        if let Some(entry) = self.selected.and_then(|i| self.entries.get(i)).cloned_entry() {
-            if entry.is_dir {
-                self.navigate(entry.path);
-            } else {
-                self.status = format!("{} — opening files comes with native integration", entry.name);
-            }
+        if let Some(e) = self.selected_entries().into_iter().next() {
+            self.open_entry(&e);
         }
     }
 
-    fn draw(&self, fb: &mut Framebuffer, text: &mut TextRenderer) {
+    // ---- file operations -------------------------------------------------
+    fn set_clipboard_files(&mut self, window: &mut dyn Window, cut: bool) {
+        let paths: Vec<String> = self
+            .selected_entries()
+            .iter()
+            .map(|e| e.path.display().to_string())
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+        let mode = if cut { "cut" } else { "copy" };
+        window.set_clipboard_text(format!("{CLIP_MARKER}:{mode}\n{}", paths.join("\n")));
+        self.tab().status = format!(
+            "{} {} item(s) — Ctrl+V to paste",
+            if cut { "Cut" } else { "Copied" },
+            paths.len()
+        );
+    }
+
+    fn paste_text(&mut self, text: &str) {
+        let (cut, lines): (bool, Vec<&str>) = if let Some(rest) = text.strip_prefix(CLIP_MARKER) {
+            let mut it = rest.lines();
+            let mode = it.next().unwrap_or("");
+            (mode == ":cut", it.collect())
+        } else {
+            (false, text.lines().collect())
+        };
+        let dest_dir = self.tab_ref().current.clone();
+        let cancel = AtomicBool::new(false);
+        let mut done = 0usize;
+        let mut errors = Vec::new();
+        for line in lines {
+            let line = line.trim().trim_start_matches("file://");
+            if line.is_empty() {
+                continue;
+            }
+            let src = PathBuf::from(line);
+            let Some(name) = src.file_name() else {
+                continue;
+            };
+            let mut dest = dest_dir.join(name);
+            if dest == src {
+                if cut {
+                    continue;
+                }
+                dest = ops::unique_destination(&dest);
+            }
+            let result = if cut {
+                ops::move_path(&src, &dest, ConflictPolicy::Rename, &cancel, &mut |_| {})
+            } else {
+                ops::copy_path(&src, &dest, ConflictPolicy::Rename, &cancel, &mut |_| {})
+            };
+            match result {
+                Ok(Some(_)) => done += 1,
+                Ok(None) => {}
+                Err(e) => errors.push(format!("{e:?}")),
+            }
+        }
+        self.reload();
+        self.tab().status = if errors.is_empty() {
+            format!("Pasted {done} item(s)")
+        } else {
+            format!("Pasted {done}, errors: {}", errors.join("; "))
+        };
+    }
+
+    fn trash_selected(&mut self) {
+        let entries = self.selected_entries();
+        let mut done = 0;
+        for e in &entries {
+            if ops::move_to_trash(&e.path).is_ok() {
+                done += 1;
+            }
+        }
+        self.tab().selected.clear();
+        self.reload();
+        self.tab().status = format!("Moved {done} item(s) to trash");
+    }
+
+    fn new_folder(&mut self) {
+        let dir = self.tab_ref().current.clone();
+        let mut candidate = dir.join("New Folder");
+        let mut n = 2;
+        while candidate.exists() {
+            candidate = dir.join(format!("New Folder ({n})"));
+            n += 1;
+        }
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => {
+                self.reload();
+                self.tab().selected = HashSet::from([candidate.clone()]);
+                self.start_rename(candidate);
+            }
+            Err(e) => self.tab().status = format!("New folder failed: {e}"),
+        }
+    }
+
+    fn start_rename(&mut self, path: PathBuf) {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut field = TextField::new(ui::WidgetId(3), "Name");
+        field.set_text(name);
+        field.select_all();
+        self.rename = Some((path, field));
+        self.focus = Focus::Rename;
+    }
+    fn commit_rename(&mut self) {
+        if let Some((path, field)) = self.rename.take() {
+            let new_name = field.text().trim().to_string();
+            match ops::rename_path(&path, &new_name) {
+                Ok(new_path) => {
+                    self.reload();
+                    self.tab().selected = HashSet::from([new_path]);
+                    self.tab().status = format!("Renamed to {new_name}");
+                }
+                Err(e) => {
+                    self.reload();
+                    self.tab().status = format!("Rename failed: {e:?}");
+                }
+            }
+        }
+        self.focus = Focus::None;
+    }
+
+    fn show_properties(&mut self) {
+        if let Some(e) = self.selected_entries().into_iter().next() {
+            self.properties = Some(vec![
+                e.name.clone(),
+                format!("Type: {}", e.kind.label()),
+                format!(
+                    "Size: {}",
+                    if e.is_dir {
+                        format_size(unify_core::folder_size(&e.path))
+                    } else {
+                        format_size(e.size)
+                    }
+                ),
+                format!(
+                    "Modified: {}",
+                    unify_core::entry::format_date(e.modified_unix)
+                ),
+                format!("Path: {}", e.path.display()),
+            ]);
+        }
+    }
+}
+
+// ---- layout --------------------------------------------------------------
+fn toolbar_y() -> f32 {
+    TABS_H
+}
+fn content_top() -> f32 {
+    TABS_H + TOOLBAR_H + HEADER_H
+}
+fn nav_rect(i: usize) -> Rect {
+    Rect::new(14.0 + i as f32 * 40.0, toolbar_y() + 13.0, 32.0, 32.0)
+}
+fn address_rect(w: f32) -> Rect {
+    Rect::new(
+        182.0,
+        toolbar_y() + 11.0,
+        (w - 182.0 - 268.0).max(120.0),
+        36.0,
+    )
+}
+fn search_rect(w: f32) -> Rect {
+    Rect::new(w - 252.0, toolbar_y() + 11.0, 236.0, 36.0)
+}
+fn tab_rects(app: &App, w: f32) -> Vec<(u64, Rect, Rect)> {
+    // (id, tab rect, close rect)
+    let n = app.tabs.tabs().len().max(1) as f32;
+    let tw = ((w - 60.0) / n).clamp(110.0, 200.0);
+    app.tabs
+        .tabs()
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let r = Rect::new(10.0 + i as f32 * (tw + 4.0), 6.0, tw, TABS_H - 8.0);
+            let close = Rect::new(r.right() - 26.0, r.top() + 5.0, 20.0, 20.0);
+            (t.id, r, close)
+        })
+        .collect()
+}
+fn new_tab_rect(app: &App, w: f32) -> Rect {
+    let rects = tab_rects(app, w);
+    let x = rects
+        .last()
+        .map(|(_, r, _)| r.right() + 6.0)
+        .unwrap_or(10.0);
+    Rect::new(x, 6.0, 32.0, TABS_H - 8.0)
+}
+fn grid_cols(w: f32) -> usize {
+    (((w - SIDEBAR_W - 24.0) / CELL_W).floor() as usize).max(1)
+}
+
+impl App {
+    fn draw_field(
+        &self,
+        p: &mut Painter,
+        text: &TextRenderer,
+        rect: Rect,
+        field: &TextField,
+        focused: bool,
+    ) {
+        let t = &self.theme;
+        p.rounded_rect(rect, 9.0, t.background);
+        p.border(
+            rect,
+            9.0,
+            if focused { 2.0 } else { 1.0 },
+            if focused { t.accent } else { t.border },
+        );
+        let size = 14.0;
+        let inner_x = rect.left() + 12.0;
+        let inner_w = rect.width() - 24.0;
+        let baseline = rect.center().y + 5.0;
+        if field.text().is_empty() {
+            text.draw(
+                p.framebuffer(),
+                &field.placeholder,
+                inner_x,
+                baseline,
+                size,
+                t.text_muted,
+            );
+        } else {
+            // horizontal scroll so the cursor stays visible
+            let cursor_w = text.width(&field.text()[..field.cursor()], size);
+            let shift = (cursor_w - inner_w + 8.0).max(0.0);
+            p.push_clip(Rect::new(
+                rect.left() + 6.0,
+                rect.top(),
+                rect.width() - 12.0,
+                rect.height(),
+            ));
+            if let Some((s, e)) = field.selection() {
+                if e > s {
+                    let sx = inner_x + text.width(&field.text()[..s], size) - shift;
+                    let sw = text.width(&field.text()[s..e], size);
+                    p.fill_rect(
+                        Rect::new(sx, rect.top() + 6.0, sw, rect.height() - 12.0),
+                        t.surface_selected,
+                    );
+                }
+            }
+            text.draw(
+                p.framebuffer(),
+                field.text(),
+                inner_x - shift,
+                baseline,
+                size,
+                t.text,
+            );
+            if focused {
+                let cx = inner_x + cursor_w - shift;
+                p.fill_rect(
+                    Rect::new(cx, rect.top() + 8.0, 1.6, rect.height() - 16.0),
+                    t.accent,
+                );
+            }
+            p.pop_clip();
+        }
+        if focused && field.text().is_empty() {
+            p.fill_rect(
+                Rect::new(inner_x, rect.top() + 8.0, 1.6, rect.height() - 16.0),
+                t.accent,
+            );
+        }
+    }
+
+    fn draw(&self, fb: &mut Framebuffer, text: &TextRenderer) {
         let t = &self.theme;
         let (w, h) = (fb.width() as f32, fb.height() as f32);
+        let tab = self.tab_ref();
         let mut p = Painter::new(fb);
         p.clear(t.background);
 
-        // Toolbar
-        p.fill_rect(Rect::new(0.0, 0.0, w, TOOLBAR_H), t.surface);
-        p.fill_rect(Rect::new(0.0, TOOLBAR_H - 1.0, w, 1.0), t.border);
-        for (i, label) in ["<", ">", "^", "R"].iter().enumerate() {
-            let x = 14.0 + i as f32 * 40.0;
-            p.rounded_rect(Rect::new(x, 13.0, 32.0, 32.0), 8.0, t.surface_hover);
-            let tw = text.width(label, 15.0);
-            text.draw(p.framebuffer(), label, x + (32.0 - tw) / 2.0, 35.0, 15.0, t.text);
+        // Tabs bar
+        p.fill_rect(Rect::new(0.0, 0.0, w, TABS_H), t.surface_hover);
+        for (id, r, close) in tab_rects(self, w) {
+            let active = self.tabs.active_id() == Some(id);
+            p.rounded_rect(r, 8.0, if active { t.surface } else { t.background });
+            if active {
+                p.border(r, 8.0, 1.0, t.border);
+            }
+            let title = self
+                .tabs
+                .tabs()
+                .iter()
+                .find(|x| x.id == id)
+                .map(|x| x.title.clone())
+                .unwrap_or_default();
+            let label = text.fit(&title, 13.0, r.width() - 44.0);
+            text.draw(
+                p.framebuffer(),
+                &label,
+                r.left() + 12.0,
+                r.center().y + 5.0,
+                13.0,
+                t.text,
+            );
+            text.draw(
+                p.framebuffer(),
+                "×",
+                close.left() + 5.0,
+                close.center().y + 5.0,
+                14.0,
+                t.text_muted,
+            );
         }
-        // Address field
-        let addr = Rect::new(182.0, 11.0, (w - 182.0 - 268.0).max(120.0), 36.0);
-        p.rounded_rect(addr, 9.0, t.background);
-        p.border(addr, 9.0, 1.0, t.border);
-        text.draw(p.framebuffer(), &self.current.display().to_string(), addr.origin.x + 14.0, 35.0, 14.0, t.text);
-        // Search field
-        let search = Rect::new(w - 252.0, 11.0, 236.0, 36.0);
-        p.rounded_rect(search, 9.0, t.background);
-        p.border(search, 9.0, 1.0, t.border);
-        text.draw(p.framebuffer(), "Search this folder", search.origin.x + 14.0, 35.0, 14.0, t.text_muted);
+        let nt = new_tab_rect(self, w);
+        p.rounded_rect(nt, 8.0, t.background);
+        text.draw(
+            p.framebuffer(),
+            "+",
+            nt.left() + 11.0,
+            nt.center().y + 6.0,
+            16.0,
+            t.text,
+        );
+
+        // Toolbar
+        let ty = toolbar_y();
+        p.fill_rect(Rect::new(0.0, ty, w, TOOLBAR_H), t.surface);
+        p.fill_rect(Rect::new(0.0, ty + TOOLBAR_H - 1.0, w, 1.0), t.border);
+        let can_back = tab.hist_idx > 0;
+        let can_fwd = tab.hist_idx + 1 < tab.history.len();
+        for (i, label) in ["<", ">", "^", "R"].iter().enumerate() {
+            let r = nav_rect(i);
+            let enabled = match i {
+                0 => can_back,
+                1 => can_fwd,
+                2 => tab.current.parent().is_some(),
+                _ => true,
+            };
+            p.rounded_rect(r, 8.0, t.surface_hover);
+            let tw = text.width(label, 15.0);
+            text.draw(
+                p.framebuffer(),
+                label,
+                r.left() + (32.0 - tw) / 2.0,
+                r.center().y + 6.0,
+                15.0,
+                if enabled {
+                    t.text
+                } else {
+                    t.text_muted.with_alpha(110)
+                },
+            );
+        }
+        self.draw_field(
+            &mut p,
+            text,
+            address_rect(w),
+            &self.address,
+            self.focus == Focus::Address,
+        );
+        self.draw_field(
+            &mut p,
+            text,
+            search_rect(w),
+            &self.search,
+            self.focus == Focus::Search,
+        );
 
         // Sidebar
-        p.fill_rect(Rect::new(0.0, TOOLBAR_H, SIDEBAR_W, h - TOOLBAR_H - STATUS_H), t.surface);
-        p.fill_rect(Rect::new(SIDEBAR_W - 1.0, TOOLBAR_H, 1.0, h - TOOLBAR_H - STATUS_H), t.border);
-        text.draw(p.framebuffer(), "QUICK ACCESS", 18.0, TOOLBAR_H + 30.0, 11.0, t.text_muted);
+        let side_top = ty + TOOLBAR_H;
+        p.fill_rect(
+            Rect::new(0.0, side_top, SIDEBAR_W, h - side_top - STATUS_H),
+            t.surface,
+        );
+        p.fill_rect(
+            Rect::new(SIDEBAR_W - 1.0, side_top, 1.0, h - side_top - STATUS_H),
+            t.border,
+        );
+        text.draw(
+            p.framebuffer(),
+            "QUICK ACCESS",
+            18.0,
+            side_top + 30.0,
+            11.0,
+            t.text_muted,
+        );
         for (i, place) in self.places.iter().enumerate() {
-            let y = TOOLBAR_H + 48.0 + i as f32 * 42.0;
-            if place.path == self.current {
-                p.rounded_rect(Rect::new(10.0, y, SIDEBAR_W - 20.0, 36.0), 8.0, t.surface_selected);
+            let y = side_top + 48.0 + i as f32 * 42.0;
+            if place.path == tab.current {
+                p.rounded_rect(
+                    Rect::new(10.0, y, SIDEBAR_W - 20.0, 36.0),
+                    8.0,
+                    t.surface_selected,
+                );
             }
-            p.rounded_rect(Rect::new(20.0, y + 8.0, 20.0, 20.0), 5.0, t.accent.with_alpha(40));
+            p.rounded_rect(
+                Rect::new(20.0, y + 8.0, 20.0, 20.0),
+                5.0,
+                t.accent.with_alpha(40),
+            );
             text.draw(p.framebuffer(), &place.label, 52.0, y + 24.0, 14.0, t.text);
         }
-        // Engine card
         let card_y = h - STATUS_H - 104.0;
-        p.rounded_rect(Rect::new(14.0, card_y, SIDEBAR_W - 28.0, 88.0), 12.0, t.background);
-        p.border(Rect::new(14.0, card_y, SIDEBAR_W - 28.0, 88.0), 12.0, 1.0, t.border);
-        text.draw(p.framebuffer(), "Unify Engine", 28.0, card_y + 30.0, 14.0, t.text);
-        text.draw(p.framebuffer(), "Our UI, renderer and text.", 28.0, card_y + 54.0, 12.0, t.text_muted);
-        text.draw(p.framebuffer(), "No dependencies above the OS.", 28.0, card_y + 74.0, 12.0, t.text_muted);
+        p.rounded_rect(
+            Rect::new(14.0, card_y, SIDEBAR_W - 28.0, 88.0),
+            12.0,
+            t.background,
+        );
+        p.border(
+            Rect::new(14.0, card_y, SIDEBAR_W - 28.0, 88.0),
+            12.0,
+            1.0,
+            t.border,
+        );
+        text.draw(
+            p.framebuffer(),
+            "Unify Engine",
+            28.0,
+            card_y + 30.0,
+            14.0,
+            t.text,
+        );
+        text.draw(
+            p.framebuffer(),
+            "Our UI, renderer and text.",
+            28.0,
+            card_y + 54.0,
+            12.0,
+            t.text_muted,
+        );
+        text.draw(
+            p.framebuffer(),
+            "No dependencies above the OS.",
+            28.0,
+            card_y + 74.0,
+            12.0,
+            t.text_muted,
+        );
 
-        // Column header
+        // Header / view toggles
         let list_x = SIDEBAR_W;
         let list_w = w - list_x;
-        let header_y = TOOLBAR_H;
+        let header_y = ty + TOOLBAR_H;
         p.fill_rect(Rect::new(list_x, header_y, list_w, HEADER_H), t.surface);
-        p.fill_rect(Rect::new(list_x, header_y + HEADER_H - 1.0, list_w, 1.0), t.border);
-        text.draw(p.framebuffer(), "Name", list_x + 58.0, header_y + 25.0, 13.0, t.text_muted);
-        text.draw(p.framebuffer(), "Type", list_x + list_w * 0.58, header_y + 25.0, 13.0, t.text_muted);
-        text.draw(p.framebuffer(), "Size", w - 190.0, header_y + 25.0, 13.0, t.text_muted);
-        text.draw(p.framebuffer(), "Modified", w - 120.0, header_y + 25.0, 13.0, t.text_muted);
-
-        // Rows (virtualized: only visible range is painted)
-        let list_top = TOOLBAR_H + HEADER_H;
-        let list_h = h - list_top - STATUS_H;
-        let first = (self.scroll / ROW_H).floor().max(0.0) as usize;
-        let visible = (list_h / ROW_H).ceil() as usize + 1;
-        for vi in 0..visible {
-            let idx = first + vi;
-            let Some(entry) = self.entries.get(idx) else { break };
-            let y = list_top + idx as f32 * ROW_H - self.scroll;
-            if Some(idx) == self.selected {
-                p.fill_rect(Rect::new(list_x, y, list_w, ROW_H), t.surface_selected);
+        p.fill_rect(
+            Rect::new(list_x, header_y + HEADER_H - 1.0, list_w, 1.0),
+            t.border,
+        );
+        if !self.grid {
+            let arrow = if self.sort_asc { " ↑" } else { " ↓" };
+            for (label, key, x) in [
+                ("Name", SortKey::Name, list_x + 58.0),
+                ("Type", SortKey::Type, list_x + list_w * 0.44),
+                ("Size", SortKey::Size, w - 190.0),
+                ("Modified", SortKey::Modified, w - 120.0),
+            ] {
+                let s = if self.sort_key == key {
+                    format!("{label}{arrow}")
+                } else {
+                    label.to_string()
+                };
+                text.draw(p.framebuffer(), &s, x, header_y + 25.0, 13.0, t.text_muted);
             }
-            let icon_color = if entry.is_dir {
-                Color::rgb(245, 197, 66)
-            } else {
-                t.accent.with_alpha(46)
-            };
-            p.rounded_rect(Rect::new(list_x + 16.0, y + 6.0, 24.0, 24.0), 6.0, icon_color);
-            text.draw(p.framebuffer(), &entry.name, list_x + 52.0, y + 24.0, 14.0, t.text);
-            text.draw(p.framebuffer(), &format!("{:?}", entry.kind), list_x + list_w * 0.58, y + 24.0, 13.0, t.text_muted);
-            let size = if entry.is_dir { "—".to_string() } else { format_size(entry.size) };
-            let sw = text.width(&size, 13.0);
-            text.draw(p.framebuffer(), &size, w - 150.0 - sw, y + 24.0, 13.0, t.text_muted);
-            text.draw(p.framebuffer(), &unify_core::entry::format_date(entry.modified_unix), w - 120.0, y + 24.0, 13.0, t.text_muted);
-            p.fill_rect(Rect::new(list_x, y + ROW_H - 1.0, list_w, 1.0), t.border.with_alpha(90));
+        } else {
+            text.draw(
+                p.framebuffer(),
+                "Grid view",
+                list_x + 18.0,
+                header_y + 25.0,
+                13.0,
+                t.text_muted,
+            );
         }
+        // toggle buttons at header right (drawn over Modified column edge is avoided by placing left of it in list mode)
+        let (grid_btn, hidden_btn) = toggle_rects(w);
+        for (r, label, on) in [
+            (grid_btn, if self.grid { "List" } else { "Grid" }, self.grid),
+            (hidden_btn, "Hidden", self.show_hidden),
+        ] {
+            p.rounded_rect(
+                r,
+                7.0,
+                if on {
+                    t.surface_selected
+                } else {
+                    t.surface_hover
+                },
+            );
+            let tw = text.width(label, 12.0);
+            text.draw(
+                p.framebuffer(),
+                label,
+                r.left() + (r.width() - tw) / 2.0,
+                r.center().y + 4.0,
+                12.0,
+                t.text,
+            );
+        }
+
+        // Content
+        let top = content_top();
+        let content_h = h - top - STATUS_H;
+        p.push_clip(Rect::new(list_x, top, list_w, content_h));
+        if self.grid {
+            self.draw_grid(&mut p, text, w, top, content_h);
+        } else {
+            self.draw_list(&mut p, text, w, top, content_h);
+        }
+        p.pop_clip();
 
         // Status bar
         let sy = h - STATUS_H;
         p.fill_rect(Rect::new(0.0, sy, w, STATUS_H), t.surface);
         p.fill_rect(Rect::new(0.0, sy, w, 1.0), t.border);
-        let left = match self.selected.and_then(|i| self.entries.get(i)) {
-            Some(e) => format!("{} shown    {} · {}", self.entries.len(), e.name, if e.is_dir { "Folder".into() } else { format_size(e.size) }),
-            None => format!("{} shown", self.entries.len()),
+        let sel = self.selected_entries();
+        let left = if sel.is_empty() {
+            format!("{} shown    {}", tab.visible.len(), tab.status)
+        } else if sel.len() == 1 {
+            format!(
+                "{} shown    {} · {}",
+                tab.visible.len(),
+                sel[0].name,
+                if sel[0].is_dir {
+                    "Folder".into()
+                } else {
+                    format_size(sel[0].size)
+                }
+            )
+        } else {
+            format!("{} shown    {} selected", tab.visible.len(), sel.len())
         };
-        text.draw(p.framebuffer(), &left, 16.0, sy + 22.0, 12.5, t.text_muted);
-        let right = self.current.display().to_string();
+        text.draw(
+            p.framebuffer(),
+            &text.fit(&left, 12.5, w * 0.62),
+            16.0,
+            sy + 22.0,
+            12.5,
+            t.text_muted,
+        );
+        let right = tab.current.display().to_string();
         let rw = text.width(&right, 12.5);
-        text.draw(p.framebuffer(), &right, w - rw - 16.0, sy + 22.0, 12.5, t.text_muted);
-        let _ = Point::ZERO;
+        text.draw(
+            p.framebuffer(),
+            &right,
+            w - rw - 16.0,
+            sy + 22.0,
+            12.5,
+            t.text_muted,
+        );
+
+        // Properties overlay
+        if let Some(lines) = &self.properties {
+            let bw = 420.0;
+            let bh = 52.0 + lines.len() as f32 * 26.0;
+            let r = Rect::new((w - bw) / 2.0, (h - bh) / 2.0, bw, bh);
+            p.shadow(
+                r,
+                14.0,
+                Point::new(0.0, 6.0),
+                24.0,
+                Color::from_argb_u32(0x5000_0000),
+            );
+            p.rounded_rect(r, 14.0, t.surface);
+            p.border(r, 14.0, 1.0, t.border);
+            for (i, line) in lines.iter().enumerate() {
+                let (size, color) = if i == 0 {
+                    (17.0, t.text)
+                } else {
+                    (13.5, t.text_muted)
+                };
+                text.draw(
+                    p.framebuffer(),
+                    &text.fit(line, size, bw - 44.0),
+                    r.left() + 22.0,
+                    r.top() + 38.0 + i as f32 * 26.0,
+                    size,
+                    color,
+                );
+            }
+        }
+
+        // Context menu on top
+        if let Some(menu) = &self.menu {
+            menu.render(&mut p, t, text);
+        }
     }
 
-    fn on_click(&mut self, x: i32, y: i32, height: u32) {
+    fn draw_list(&self, p: &mut Painter, text: &TextRenderer, w: f32, top: f32, content_h: f32) {
+        let t = &self.theme;
+        let tab = self.tab_ref();
+        let list_x = SIDEBAR_W;
+        let list_w = w - list_x;
+        let first = (tab.scroll / ROW_H).floor().max(0.0) as usize;
+        let visible = (content_h / ROW_H).ceil() as usize + 1;
+        for vi in first..(first + visible).min(tab.visible.len()) {
+            let Some(entry) = self.visible_entry(vi) else {
+                continue;
+            };
+            let y = top + vi as f32 * ROW_H - tab.scroll;
+            if tab.selected.contains(&entry.path) {
+                p.fill_rect(Rect::new(list_x, y, list_w, ROW_H), t.surface_selected);
+            }
+            let icon = if entry.is_dir {
+                Color::rgb(245, 197, 66)
+            } else {
+                t.accent.with_alpha(46)
+            };
+            p.rounded_rect(Rect::new(list_x + 16.0, y + 6.0, 24.0, 24.0), 6.0, icon);
+            if self.rename.as_ref().map(|(p, _)| p) == Some(&entry.path) {
+                let field = &self.rename.as_ref().unwrap().1;
+                self.draw_field(
+                    p,
+                    text,
+                    Rect::new(list_x + 48.0, y + 3.0, 340.0, 30.0),
+                    field,
+                    true,
+                );
+            } else {
+                let name = text.fit(&entry.name, 14.0, list_w * 0.5);
+                text.draw(
+                    p.framebuffer(),
+                    &name,
+                    list_x + 52.0,
+                    y + 24.0,
+                    14.0,
+                    t.text,
+                );
+            }
+            text.draw(
+                p.framebuffer(),
+                entry.kind.label(),
+                list_x + list_w * 0.58,
+                y + 24.0,
+                13.0,
+                t.text_muted,
+            );
+            let size = if entry.is_dir {
+                "—".into()
+            } else {
+                format_size(entry.size)
+            };
+            let sw = text.width(&size, 13.0);
+            text.draw(
+                p.framebuffer(),
+                &size,
+                w - 150.0 - sw,
+                y + 24.0,
+                13.0,
+                t.text_muted,
+            );
+            text.draw(
+                p.framebuffer(),
+                &unify_core::entry::format_date(entry.modified_unix),
+                w - 120.0,
+                y + 24.0,
+                13.0,
+                t.text_muted,
+            );
+            p.fill_rect(
+                Rect::new(list_x, y + ROW_H - 1.0, list_w, 1.0),
+                t.border.with_alpha(90),
+            );
+        }
+    }
+
+    fn draw_grid(&self, p: &mut Painter, text: &TextRenderer, w: f32, top: f32, content_h: f32) {
+        let t = &self.theme;
+        let tab = self.tab_ref();
+        let cols = grid_cols(w);
+        let first_row = (tab.scroll / CELL_H).floor().max(0.0) as usize;
+        let rows = (content_h / CELL_H).ceil() as usize + 1;
+        for row in first_row..first_row + rows {
+            for col in 0..cols {
+                let vi = row * cols + col;
+                let Some(entry) = self.visible_entry(vi) else {
+                    continue;
+                };
+                let x = SIDEBAR_W + 12.0 + col as f32 * CELL_W;
+                let y = top + 10.0 + row as f32 * CELL_H - tab.scroll;
+                let cell = Rect::new(x, y, CELL_W - 10.0, CELL_H - 10.0);
+                if tab.selected.contains(&entry.path) {
+                    p.rounded_rect(cell, 10.0, t.surface_selected);
+                }
+                let icon = if entry.is_dir {
+                    Color::rgb(245, 197, 66)
+                } else {
+                    t.accent.with_alpha(46)
+                };
+                p.rounded_rect(
+                    Rect::new(cell.center().x - 24.0, y + 12.0, 48.0, 48.0),
+                    10.0,
+                    icon,
+                );
+                if self.rename.as_ref().map(|(p, _)| p) == Some(&entry.path) {
+                    let field = &self.rename.as_ref().unwrap().1;
+                    self.draw_field(
+                        p,
+                        text,
+                        Rect::new(x, y + 64.0, CELL_W - 10.0, 30.0),
+                        field,
+                        true,
+                    );
+                } else {
+                    let name = text.fit(&entry.name, 12.5, CELL_W - 18.0);
+                    let tw = text.width(&name, 12.5);
+                    text.draw(
+                        p.framebuffer(),
+                        &name,
+                        cell.center().x - tw / 2.0,
+                        y + 80.0,
+                        12.5,
+                        t.text,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn toggle_rects(w: f32) -> (Rect, Rect) {
+    let header_y = TABS_H + TOOLBAR_H;
+    // Place toggles just left of the Modified column in list mode; in grid
+    // mode they sit at the right edge. Fixed positions keep hit-testing simple:
+    // they overlay the header's right side, so shift Modified label is under
+    // them only on very narrow windows.
+    let hidden = Rect::new(w - 308.0, header_y + 6.0, 64.0, 26.0);
+    let grid = Rect::new(w - 376.0, header_y + 6.0, 56.0, 26.0);
+    (grid, hidden)
+}
+
+// ---- input ---------------------------------------------------------------
+impl App {
+    fn entry_at(&self, x: f32, y: f32, w: f32, h: f32) -> Option<usize> {
+        let top = content_top();
+        if x < SIDEBAR_W || y < top || y >= h - STATUS_H {
+            return None;
+        }
+        let tab = self.tab_ref();
+        let vi = if self.grid {
+            let cols = grid_cols(w);
+            let col = ((x - SIDEBAR_W - 12.0) / CELL_W).floor();
+            let row = ((y - top - 10.0 + tab.scroll) / CELL_H).floor();
+            if col < 0.0 || row < 0.0 || col as usize >= cols {
+                return None;
+            }
+            row as usize * cols + col as usize
+        } else {
+            ((y - top + tab.scroll) / ROW_H).floor() as usize
+        };
+        (vi < tab.visible.len()).then_some(vi)
+    }
+
+    fn select_click(&mut self, vi: usize, mods: Modifiers) {
+        let Some(entry) = self.visible_entry(vi).cloned() else {
+            return;
+        };
+        let tab = self.tab();
+        if mods.shift {
+            let anchor = tab.anchor.unwrap_or(vi);
+            let (lo, hi) = (anchor.min(vi), anchor.max(vi));
+            if !mods.primary() {
+                tab.selected.clear();
+            }
+            let paths: Vec<PathBuf> = (lo..=hi)
+                .filter_map(|i| tab.visible.get(i).and_then(|&ei| tab.entries.get(ei)))
+                .map(|e| e.path.clone())
+                .collect();
+            tab.selected.extend(paths);
+        } else if mods.primary() {
+            if !tab.selected.remove(&entry.path) {
+                tab.selected.insert(entry.path.clone());
+            }
+            tab.anchor = Some(vi);
+        } else {
+            tab.selected = HashSet::from([entry.path.clone()]);
+            tab.anchor = Some(vi);
+        }
+    }
+
+    fn open_menu(&mut self, x: f32, y: f32, w: f32, h: f32, text: &TextRenderer, on_entry: bool) {
+        let item = |id: &'static str, label: &str, shortcut: &str| {
+            MenuEntry::Item(MenuItem::new(id, label).shortcut(shortcut))
+        };
+        let entries = if on_entry {
+            vec![
+                item("open", "Open", "Enter"),
+                MenuEntry::Separator,
+                item("copy", "Copy", "Ctrl+C"),
+                item("cut", "Cut", "Ctrl+X"),
+                item("copy-path", "Copy Path", "Ctrl+Shift+C"),
+                item("copy-name", "Copy Name", ""),
+                MenuEntry::Separator,
+                item("rename", "Rename", "F2"),
+                item("trash", "Delete to Trash", "Del"),
+                MenuEntry::Separator,
+                item("properties", "Properties", ""),
+                item("refresh", "Refresh", "F5"),
+            ]
+        } else {
+            vec![
+                item("new-folder", "New Folder", "Ctrl+Shift+N"),
+                item("paste", "Paste", "Ctrl+V"),
+                MenuEntry::Separator,
+                item("refresh", "Refresh", "F5"),
+                MenuEntry::Item(
+                    MenuItem::new("toggle-hidden", "Show Hidden Files").checked(self.show_hidden),
+                ),
+                MenuEntry::Item(
+                    MenuItem::new(
+                        "toggle-grid",
+                        if self.grid { "List View" } else { "Grid View" },
+                    )
+                    .checked(self.grid),
+                ),
+                MenuEntry::Separator,
+                item("copy-current-path", "Copy Current Path", ""),
+            ]
+        };
+        let mut menu = ContextMenu::new(entries);
+        menu.open_at(
+            Point::new(x, y),
+            Rect::new(0.0, 0.0, w, h),
+            text,
+            self.theme.font_size,
+        );
+        self.menu = Some(menu);
+    }
+
+    fn menu_action(&mut self, id: &str, window: &mut dyn Window) {
+        match id {
+            "open" => self.open_selected(),
+            "copy" => self.set_clipboard_files(window, false),
+            "cut" => self.set_clipboard_files(window, true),
+            "copy-path" => {
+                let paths: Vec<String> = self
+                    .selected_entries()
+                    .iter()
+                    .map(|e| e.path.display().to_string())
+                    .collect();
+                window.set_clipboard_text(paths.join("\n"));
+                self.tab().status = "Path copied".into();
+            }
+            "copy-name" => {
+                let names: Vec<String> = self
+                    .selected_entries()
+                    .iter()
+                    .map(|e| e.name.clone())
+                    .collect();
+                window.set_clipboard_text(names.join("\n"));
+                self.tab().status = "Name copied".into();
+            }
+            "copy-current-path" => {
+                window.set_clipboard_text(self.tab_ref().current.display().to_string());
+                self.tab().status = "Current path copied".into();
+            }
+            "rename" => {
+                if let Some(e) = self.selected_entries().into_iter().next() {
+                    self.start_rename(e.path);
+                }
+            }
+            "trash" => self.trash_selected(),
+            "properties" => self.show_properties(),
+            "refresh" => {
+                self.reload();
+                self.tab().status = "Refreshed".into();
+            }
+            "new-folder" => self.new_folder(),
+            "paste" => window.request_clipboard_text(),
+            "toggle-hidden" => {
+                self.show_hidden = !self.show_hidden;
+                self.refilter();
+            }
+            "toggle-grid" => {
+                self.grid = !self.grid;
+                self.tab().scroll = 0.0;
+            }
+            _ => {}
+        }
+    }
+
+    fn field_click(field: &mut TextField, rect: Rect, x: f32, text: &TextRenderer) {
+        // Place cursor at nearest character boundary.
+        let rel = x - rect.left() - 12.0;
+        let mut best = 0usize;
+        let mut best_dist = f32::MAX;
+        for (i, _) in field
+            .text()
+            .char_indices()
+            .chain([(field.text().len(), ' ')])
+        {
+            let d = (text.width(&field.text()[..i], 14.0) - rel).abs();
+            if d < best_dist {
+                best_dist = d;
+                best = i;
+            }
+        }
+        field.set_cursor(best, false);
+    }
+
+    fn on_mouse_down(
+        &mut self,
+        x: i32,
+        y: i32,
+        button: MouseButton,
+        mods: Modifiers,
+        w: f32,
+        h: f32,
+        text: &TextRenderer,
+        window: &mut dyn Window,
+    ) {
         let (x, y) = (x as f32, y as f32);
-        if x < SIDEBAR_W && y > TOOLBAR_H {
-            let idx = ((y - TOOLBAR_H - 48.0) / 42.0).floor();
-            if idx >= 0.0 {
-                if let Some(place) = self.places.get(idx as usize) {
-                    let path = place.path.clone();
-                    self.navigate(path);
+        let p = Point::new(x, y);
+        if self.properties.is_some() {
+            self.properties = None;
+            return;
+        }
+        if let Some(menu) = &mut self.menu {
+            match menu.mouse_click(p) {
+                MenuOutcome::Activated(id) => {
+                    self.menu = None;
+                    self.menu_action(id, window);
+                }
+                MenuOutcome::Dismissed => self.menu = None,
+                MenuOutcome::None => {}
+            }
+            return;
+        }
+        // Tabs
+        if y < TABS_H {
+            if button == MouseButton::Left {
+                for (id, r, close) in tab_rects(self, w) {
+                    if close.contains(p) {
+                        self.close_tab(id);
+                        return;
+                    }
+                    if r.contains(p) {
+                        self.activate_tab(id);
+                        return;
+                    }
+                }
+                if new_tab_rect(self, w).contains(p) {
+                    self.new_tab();
                 }
             }
             return;
         }
-        let list_top = TOOLBAR_H + HEADER_H;
-        if x >= SIDEBAR_W && y >= list_top && y < height as f32 - STATUS_H {
-            let idx = ((y - list_top + self.scroll) / ROW_H).floor() as usize;
-            if idx < self.entries.len() {
-                let now = Instant::now();
-                let double = matches!(self.last_click, Some((i, t)) if i == idx && now.duration_since(t) < Duration::from_millis(450));
-                self.selected = Some(idx);
-                self.last_click = Some((idx, now));
-                if double {
-                    self.open_selected();
+        // Toolbar
+        if y < TABS_H + TOOLBAR_H {
+            if button == MouseButton::Left {
+                for i in 0..4 {
+                    if nav_rect(i).contains(p) {
+                        match i {
+                            0 => self.go_history(-1),
+                            1 => self.go_history(1),
+                            2 => {
+                                if let Some(parent) =
+                                    self.tab_ref().current.parent().map(|p| p.to_path_buf())
+                                {
+                                    self.navigate(parent);
+                                }
+                            }
+                            _ => self.reload(),
+                        }
+                        return;
+                    }
+                }
+                if address_rect(w).contains(p) {
+                    self.focus = Focus::Address;
+                    Self::field_click(&mut self.address, address_rect(w), x, text);
+                    return;
+                }
+                if search_rect(w).contains(p) {
+                    self.focus = Focus::Search;
+                    Self::field_click(&mut self.search, search_rect(w), x, text);
+                    return;
                 }
             }
+            return;
+        }
+        // Sidebar
+        if x < SIDEBAR_W {
+            if button == MouseButton::Left {
+                let idx = ((y - TABS_H - TOOLBAR_H - 48.0) / 42.0).floor();
+                if idx >= 0.0 {
+                    if let Some(place) = self.places.get(idx as usize) {
+                        let path = place.path.clone();
+                        self.navigate(path);
+                    }
+                }
+            }
+            return;
+        }
+        // Header: sort + toggles
+        if y < content_top() {
+            if button == MouseButton::Left {
+                let (grid_btn, hidden_btn) = toggle_rects(w);
+                if grid_btn.contains(p) {
+                    self.grid = !self.grid;
+                    self.tab().scroll = 0.0;
+                    return;
+                }
+                if hidden_btn.contains(p) {
+                    self.show_hidden = !self.show_hidden;
+                    self.refilter();
+                    return;
+                }
+                if !self.grid {
+                    let list_w = w - SIDEBAR_W;
+                    let key = if x < SIDEBAR_W + list_w * 0.44 {
+                        SortKey::Name
+                    } else if x < w - 390.0 {
+                        SortKey::Type
+                    } else if x < w - 120.0 {
+                        SortKey::Size
+                    } else {
+                        SortKey::Modified
+                    };
+                    if self.sort_key == key {
+                        self.sort_asc = !self.sort_asc;
+                    } else {
+                        self.sort_key = key;
+                        self.sort_asc = true;
+                    }
+                    self.reload();
+                }
+            }
+            return;
+        }
+        // Content
+        self.focus = Focus::None;
+        match button {
+            MouseButton::Right => {
+                if let Some(vi) = self.entry_at(x, y, w, h) {
+                    let already = self
+                        .visible_entry(vi)
+                        .map(|e| self.tab_ref().selected.contains(&e.path))
+                        .unwrap_or(false);
+                    if !already {
+                        self.select_click(vi, Modifiers::NONE);
+                    }
+                    self.open_menu(x, y, w, h, text, true);
+                } else {
+                    self.open_menu(x, y, w, h, text, false);
+                }
+            }
+            MouseButton::Left => {
+                if let Some(vi) = self.entry_at(x, y, w, h) {
+                    let entry = self.visible_entry(vi).cloned();
+                    self.select_click(vi, mods);
+                    if let Some(entry) = entry {
+                        let now = Instant::now();
+                        let double = matches!(&self.last_click, Some((p, t)) if *p == entry.path && now.duration_since(*t) < Duration::from_millis(450));
+                        self.last_click = Some((entry.path.clone(), now));
+                        if double && !mods.primary() && !mods.shift {
+                            self.open_entry(&entry);
+                        }
+                    }
+                } else if !mods.primary() && !mods.shift {
+                    self.tab().selected.clear();
+                    self.tab().anchor = None;
+                }
+            }
+            _ => {}
         }
     }
-}
 
-trait ClonedEntry {
-    fn cloned_entry(&self) -> Option<Entry>;
-}
-impl ClonedEntry for Option<&Entry> {
-    fn cloned_entry(&self) -> Option<Entry> {
-        self.map(|e| Entry {
-            name: e.name.clone(),
-            path: e.path.clone(),
-            is_dir: e.is_dir,
-            is_symlink: e.is_symlink,
-            is_hidden: e.is_hidden,
-            size: e.size,
-            modified_unix: e.modified_unix,
-            kind: e.kind,
-            extension: e.extension.clone(),
-        })
+    fn activate_tab(&mut self, id: u64) {
+        if self.tabs.activate(id) {
+            self.menu = None;
+            self.rename = None;
+            self.focus = Focus::None;
+            self.search.set_text("");
+            self.reload();
+            self.sync_address();
+        }
+    }
+    fn new_tab(&mut self) {
+        let current = self.tab_ref().current.clone();
+        let id = self.tabs.open("Tab");
+        self.states.insert(id, TabState::new(current));
+        self.search.set_text("");
+        self.reload();
+        self.sync_address();
+        self.focus = Focus::None;
+    }
+    fn close_tab(&mut self, id: u64) {
+        if self.tabs.tabs().len() <= 1 {
+            return;
+        }
+        self.tabs.close(id);
+        self.states.remove(&id);
+        self.search.set_text("");
+        self.reload();
+        self.sync_address();
+    }
+
+    fn move_selection(&mut self, delta: isize, extend: bool, w: f32) {
+        let tab = self.tab_ref();
+        if tab.visible.is_empty() {
+            return;
+        }
+        let step = if self.grid {
+            delta * grid_cols(w) as isize
+        } else {
+            delta
+        };
+        let cur = tab
+            .anchor
+            .or_else(|| {
+                tab.visible.iter().position(|&i| {
+                    tab.entries
+                        .get(i)
+                        .map(|e| tab.selected.contains(&e.path))
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(0) as isize;
+        let next = (cur + step).clamp(0, tab.visible.len() as isize - 1) as usize;
+        if extend {
+            self.select_click(
+                next,
+                Modifiers {
+                    shift: true,
+                    ..Default::default()
+                },
+            );
+        } else {
+            self.select_click(next, Modifiers::NONE);
+        }
+        // keep visible
+        let (row_h, top) = if self.grid {
+            (CELL_H, content_top())
+        } else {
+            (ROW_H, content_top())
+        };
+        let _ = top;
+        let row = if self.grid { next / grid_cols(w) } else { next };
+        let y = row as f32 * row_h;
+        let tab = self.tab();
+        if y < tab.scroll {
+            tab.scroll = y;
+        }
+    }
+
+    fn on_key(&mut self, key: Key, mods: Modifiers, w: f32, window: &mut dyn Window) -> bool {
+        // returns true to quit
+        if let Some(menu) = &mut self.menu {
+            let mk = match key {
+                Key::Up => Some(MenuKey::Up),
+                Key::Down => Some(MenuKey::Down),
+                Key::Home => Some(MenuKey::Home),
+                Key::End => Some(MenuKey::End),
+                Key::Enter => Some(MenuKey::Enter),
+                Key::Space => Some(MenuKey::Space),
+                Key::Escape => Some(MenuKey::Escape),
+                _ => None,
+            };
+            if let Some(mk) = mk {
+                match menu.handle_key(mk) {
+                    MenuOutcome::Activated(id) => {
+                        self.menu = None;
+                        self.menu_action(id, window);
+                    }
+                    MenuOutcome::Dismissed => self.menu = None,
+                    MenuOutcome::None => {}
+                }
+                return false;
+            }
+            self.menu = None;
+            return false;
+        }
+        if self.properties.is_some() {
+            if key == Key::Escape || key == Key::Enter {
+                self.properties = None;
+            }
+            return false;
+        }
+        // Global shortcuts
+        if mods.primary() {
+            if let Key::Char(c) = key {
+                match c.to_ascii_lowercase() {
+                    'l' => {
+                        self.focus = Focus::Address;
+                        self.sync_address();
+                        self.address.select_all();
+                        return false;
+                    }
+                    'f' => {
+                        self.focus = Focus::Search;
+                        self.search.select_all();
+                        return false;
+                    }
+                    't' => {
+                        self.new_tab();
+                        return false;
+                    }
+                    'w' => {
+                        if let Some(id) = self.tabs.active_id() {
+                            self.close_tab(id);
+                        }
+                        return false;
+                    }
+                    'a' if self.focus == Focus::None => {
+                        let paths: Vec<PathBuf> = self
+                            .tab_ref()
+                            .visible
+                            .iter()
+                            .filter_map(|&i| self.tab_ref().entries.get(i))
+                            .map(|e| e.path.clone())
+                            .collect();
+                        self.tab().selected = paths.into_iter().collect();
+                        return false;
+                    }
+                    'c' if self.focus == Focus::None => {
+                        if mods.shift {
+                            self.menu_action("copy-path", window);
+                        } else {
+                            self.set_clipboard_files(window, false);
+                        }
+                        return false;
+                    }
+                    'x' if self.focus == Focus::None => {
+                        self.set_clipboard_files(window, true);
+                        return false;
+                    }
+                    'v' if self.focus == Focus::None => {
+                        window.request_clipboard_text();
+                        return false;
+                    }
+                    'n' if mods.shift => {
+                        self.new_folder();
+                        return false;
+                    }
+                    'h' => {
+                        self.show_hidden = !self.show_hidden;
+                        self.refilter();
+                        return false;
+                    }
+                    _ => {}
+                }
+            }
+            if key == Key::Tab {
+                if mods.shift {
+                    self.tabs.prev();
+                } else {
+                    self.tabs.next();
+                }
+                if let Some(id) = self.tabs.active_id() {
+                    self.activate_tab(id);
+                }
+                return false;
+            }
+        }
+        // Focused text fields
+        match self.focus {
+            Focus::Address | Focus::Search | Focus::Rename => {
+                let field = match self.focus {
+                    Focus::Address => &mut self.address,
+                    Focus::Search => &mut self.search,
+                    _ => &mut self.rename.as_mut().unwrap().1,
+                };
+                match key {
+                    Key::Enter => match self.focus {
+                        Focus::Address => {
+                            let path = PathBuf::from(self.address.text().trim());
+                            if path.is_dir() {
+                                self.navigate(path);
+                            } else {
+                                self.tab().status = format!("Not a folder: {}", path.display());
+                            }
+                        }
+                        Focus::Search => self.focus = Focus::None,
+                        Focus::Rename => self.commit_rename(),
+                        Focus::None => {}
+                    },
+                    Key::Escape => match self.focus {
+                        Focus::Address => {
+                            self.sync_address();
+                            self.focus = Focus::None;
+                        }
+                        Focus::Search => {
+                            self.search.set_text("");
+                            self.refilter();
+                            self.focus = Focus::None;
+                        }
+                        Focus::Rename => {
+                            self.rename = None;
+                            self.focus = Focus::None;
+                        }
+                        Focus::None => {}
+                    },
+                    Key::Backspace => {
+                        field.backspace();
+                        if self.focus == Focus::Search {
+                            self.refilter();
+                        }
+                    }
+                    Key::Delete => {
+                        field.delete();
+                        if self.focus == Focus::Search {
+                            self.refilter();
+                        }
+                    }
+                    Key::Left => field.move_left(mods.shift),
+                    Key::Right => field.move_right(mods.shift),
+                    Key::Home => field.home(mods.shift),
+                    Key::End => field.end(mods.shift),
+                    Key::Char('a') if mods.primary() => field.select_all(),
+                    Key::Char('z') if mods.primary() => {
+                        field.undo();
+                        if self.focus == Focus::Search {
+                            self.refilter();
+                        }
+                    }
+                    Key::Char('y') if mods.primary() => {
+                        field.redo();
+                        if self.focus == Focus::Search {
+                            self.refilter();
+                        }
+                    }
+                    _ => {}
+                }
+                return false;
+            }
+            Focus::None => {}
+        }
+        match key {
+            Key::Down => self.move_selection(1, mods.shift, w),
+            Key::Up => self.move_selection(-1, mods.shift, w),
+            Key::Right if self.grid => {
+                let cur = self.tab_ref().anchor.unwrap_or(0);
+                self.select_click(
+                    (cur + 1).min(self.tab_ref().visible.len().saturating_sub(1)),
+                    Modifiers::NONE,
+                );
+            }
+            Key::Left if self.grid => {
+                let cur = self.tab_ref().anchor.unwrap_or(0);
+                self.select_click(cur.saturating_sub(1), Modifiers::NONE);
+            }
+            Key::Enter => self.open_selected(),
+            Key::Backspace => {
+                if let Some(parent) = self.tab_ref().current.parent().map(|p| p.to_path_buf()) {
+                    self.navigate(parent);
+                }
+            }
+            Key::Delete => self.trash_selected(),
+            Key::F(2) => {
+                if let Some(e) = self.selected_entries().into_iter().next() {
+                    self.start_rename(e.path);
+                }
+            }
+            Key::F(5) => self.reload(),
+            Key::Escape => {
+                if !self.search.text().is_empty() {
+                    self.search.set_text("");
+                    self.refilter();
+                } else {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn on_text(&mut self, s: &str) {
+        match self.focus {
+            Focus::Address => self.address.insert(s),
+            Focus::Search => {
+                self.search.insert(s);
+                self.refilter();
+                self.tab().scroll = 0.0;
+            }
+            Focus::Rename => {
+                if let Some((_, field)) = &mut self.rename {
+                    field.insert(s);
+                }
+            }
+            Focus::None => {}
+        }
     }
 }
 
@@ -287,56 +1754,103 @@ fn main() {
         }
     };
     let mut app = App::new();
-    let mut text = TextRenderer { font: load_font(), cache: HashMap::new() };
+    let text = TextRenderer {
+        font: load_font(),
+        cache: RefCell::new(HashMap::new()),
+    };
     let (mut width, mut height) = window.size();
     let mut fb = Framebuffer::new(width, height);
     let mut dirty = true;
     loop {
         match window.next_event(Duration::from_millis(50)) {
             Some(Event::Close) => break,
-            Some(Event::Resize { width: w, height: h }) => {
+            Some(Event::Resize {
+                width: w,
+                height: h,
+            }) => {
                 width = w;
                 height = h;
                 fb.resize(w, h);
                 dirty = true;
             }
-            Some(Event::MouseDown { x, y, button: MouseButton::Left, .. }) => {
-                app.on_click(x, y, height);
+            Some(Event::MouseDown {
+                x,
+                y,
+                button,
+                modifiers,
+            }) => {
+                app.on_mouse_down(
+                    x,
+                    y,
+                    button,
+                    modifiers,
+                    width as f32,
+                    height as f32,
+                    &text,
+                    &mut *window,
+                );
                 dirty = true;
+            }
+            Some(Event::MouseMove { x, y, .. }) => {
+                app.hover = Point::new(x as f32, y as f32);
+                if let Some(menu) = &mut app.menu {
+                    if menu.mouse_move(app.hover) {
+                        dirty = true;
+                    }
+                }
             }
             Some(Event::Wheel { delta_y, .. }) => {
-                let max = (app.entries.len() as f32 * ROW_H).max(0.0);
-                app.scroll = (app.scroll + delta_y * ROW_H).clamp(0.0, max);
+                let tab = app.tab_ref();
+                let content_h = height as f32 - content_top() - STATUS_H;
+                let total = if app.grid {
+                    (tab.visible.len() as f32 / grid_cols(width as f32) as f32).ceil() * CELL_H
+                } else {
+                    tab.visible.len() as f32 * ROW_H
+                };
+                let max = (total - content_h).max(0.0);
+                let step = if app.grid { CELL_H } else { ROW_H };
+                app.tab().scroll = (app.tab_ref().scroll + delta_y * step).clamp(0.0, max);
                 dirty = true;
             }
-            Some(Event::Key { key, pressed: true, .. }) => {
-                match key {
-                    Key::Down => {
-                        let next = app.selected.map(|i| (i + 1).min(app.entries.len().saturating_sub(1))).unwrap_or(0);
-                        app.selected = Some(next);
-                    }
-                    Key::Up => {
-                        let prev = app.selected.map(|i| i.saturating_sub(1)).unwrap_or(0);
-                        app.selected = Some(prev);
-                    }
-                    Key::Enter => app.open_selected(),
-                    Key::Backspace => {
-                        if let Some(parent) = app.current.parent().map(|p| p.to_path_buf()) {
-                            app.navigate(parent);
-                        }
-                    }
-                    Key::Escape => break,
-                    _ => {}
+            Some(Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+            }) => {
+                if app.on_key(key, modifiers, width as f32, &mut *window) {
+                    break;
                 }
+                dirty = true;
+            }
+            Some(Event::Text(s)) => {
+                app.on_text(&s);
+                dirty = true;
+            }
+            Some(Event::PasteText(s)) => {
+                if app.focus == Focus::None {
+                    app.paste_text(&s);
+                } else {
+                    app.on_text(&s);
+                }
+                dirty = true;
+            }
+            Some(Event::DropFiles { paths, .. }) => {
+                let text = paths
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                app.paste_text(&text);
                 dirty = true;
             }
             Some(_) => {}
             None => {}
         }
         if dirty {
-            app.draw(&mut fb, &mut text);
+            app.draw(&mut fb, &text);
             window.present(fb.pixels(), width, height);
             dirty = false;
         }
     }
+    let _ = Path::new("");
 }

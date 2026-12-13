@@ -1,0 +1,1050 @@
+//! Image decoding from public specifications, std only: PNG (with our own
+//! DEFLATE/inflate implementation), BMP, and PPM/PGM. Decoded pixels are
+//! ARGB8888 `u32`s matching the framebuffer. Includes bilinear scaling for
+//! thumbnails.
+
+use std::fmt;
+
+/// A decoded image: `width * height` ARGB8888 pixels, row-major.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Image {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u32>,
+}
+
+impl Image {
+    pub fn new(width: u32, height: u32, pixels: Vec<u32>) -> Image {
+        debug_assert_eq!(pixels.len(), (width * height) as usize);
+        Image {
+            width,
+            height,
+            pixels,
+        }
+    }
+
+    pub fn pixel(&self, x: u32, y: u32) -> u32 {
+        self.pixels[(y * self.width + x) as usize]
+    }
+
+    /// Bilinear scale to exactly `width` x `height`.
+    pub fn scale_bilinear(&self, width: u32, height: u32) -> Image {
+        if width == 0 || height == 0 || self.width == 0 || self.height == 0 {
+            return Image::new(0, 0, Vec::new());
+        }
+        let mut out = Vec::with_capacity((width * height) as usize);
+        let x_ratio = self.width as f32 / width as f32;
+        let y_ratio = self.height as f32 / height as f32;
+        for dy in 0..height {
+            let sy = (dy as f32 + 0.5) * y_ratio - 0.5;
+            let y0 = sy.floor().max(0.0) as u32;
+            let y1 = (y0 + 1).min(self.height - 1);
+            let fy = (sy - y0 as f32).clamp(0.0, 1.0);
+            for dx in 0..width {
+                let sx = (dx as f32 + 0.5) * x_ratio - 0.5;
+                let x0 = sx.floor().max(0.0) as u32;
+                let x1 = (x0 + 1).min(self.width - 1);
+                let fx = (sx - x0 as f32).clamp(0.0, 1.0);
+                let c00 = self.pixel(x0, y0);
+                let c10 = self.pixel(x1, y0);
+                let c01 = self.pixel(x0, y1);
+                let c11 = self.pixel(x1, y1);
+                let mut result = 0u32;
+                for shift in [24, 16, 8, 0] {
+                    let v00 = ((c00 >> shift) & 0xff) as f32;
+                    let v10 = ((c10 >> shift) & 0xff) as f32;
+                    let v01 = ((c01 >> shift) & 0xff) as f32;
+                    let v11 = ((c11 >> shift) & 0xff) as f32;
+                    let top = v00 + (v10 - v00) * fx;
+                    let bottom = v01 + (v11 - v01) * fx;
+                    let v = (top + (bottom - top) * fy).round().clamp(0.0, 255.0) as u32;
+                    result |= v << shift;
+                }
+                out.push(result);
+            }
+        }
+        Image::new(width, height, out)
+    }
+
+    /// Scale down (never up) to fit within `max_width` x `max_height`,
+    /// preserving aspect ratio. This is the thumbnail operation.
+    pub fn thumbnail(&self, max_width: u32, max_height: u32) -> Image {
+        if self.width <= max_width && self.height <= max_height {
+            return self.clone();
+        }
+        let scale =
+            (max_width as f32 / self.width as f32).min(max_height as f32 / self.height as f32);
+        let w = ((self.width as f32 * scale).round() as u32).max(1);
+        let h = ((self.height as f32 * scale).round() as u32).max(1);
+        self.scale_bilinear(w, h)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ImageError {
+    Unsupported(&'static str),
+    Corrupt(&'static str),
+}
+
+impl fmt::Display for ImageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ImageError::Unsupported(m) => write!(f, "unsupported image: {m}"),
+            ImageError::Corrupt(m) => write!(f, "corrupt image: {m}"),
+        }
+    }
+}
+impl std::error::Error for ImageError {}
+
+type Result<T> = std::result::Result<T, ImageError>;
+
+/// Decode by sniffing the format (PNG, BMP, PPM/PGM).
+pub fn decode_image(data: &[u8]) -> Result<Image> {
+    if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+        decode_png(data)
+    } else if data.starts_with(b"BM") {
+        decode_bmp(data)
+    } else if data.len() >= 2 && data[0] == b'P' && (b'1'..=b'6').contains(&data[1]) {
+        decode_ppm(data)
+    } else {
+        Err(ImageError::Unsupported("unknown image format"))
+    }
+}
+
+fn argb(a: u8, r: u8, g: u8, b: u8) -> u32 {
+    ((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | b as u32
+}
+
+// ------------------------------------------------------------------ inflate
+//
+// DEFLATE (RFC 1951) + zlib wrapper (RFC 1950), implemented here because
+// render cannot depend on other workspace crates for compression.
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    bit_buf: u32,
+    bit_len: u32,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            data,
+            pos: 0,
+            bit_buf: 0,
+            bit_len: 0,
+        }
+    }
+    fn bits(&mut self, count: u32) -> Result<u32> {
+        while self.bit_len < count {
+            if self.pos >= self.data.len() {
+                return Err(ImageError::Corrupt("deflate stream truncated"));
+            }
+            self.bit_buf |= (self.data[self.pos] as u32) << self.bit_len;
+            self.pos += 1;
+            self.bit_len += 8;
+        }
+        let value = self.bit_buf & ((1u32 << count) - 1);
+        self.bit_buf >>= count;
+        self.bit_len -= count;
+        Ok(value)
+    }
+    fn align_byte(&mut self) {
+        let drop = self.bit_len % 8;
+        self.bit_buf >>= drop;
+        self.bit_len -= drop;
+    }
+}
+
+struct Huffman {
+    // Canonical codes sorted; decode by walking lengths.
+    counts: [u16; 16],
+    symbols: Vec<u16>,
+}
+
+impl Huffman {
+    fn new(lengths: &[u8]) -> Result<Huffman> {
+        let mut counts = [0u16; 16];
+        for &len in lengths {
+            if len > 15 {
+                return Err(ImageError::Corrupt("huffman code too long"));
+            }
+            counts[len as usize] += 1;
+        }
+        counts[0] = 0;
+        // Check over-subscription.
+        let mut left: i32 = 1;
+        for len in 1..16 {
+            left <<= 1;
+            left -= counts[len] as i32;
+            if left < 0 {
+                return Err(ImageError::Corrupt("over-subscribed huffman code"));
+            }
+        }
+        let mut offsets = [0u16; 16];
+        for len in 1..15 {
+            offsets[len + 1] = offsets[len] + counts[len];
+        }
+        let total: usize = counts.iter().map(|&c| c as usize).sum();
+        let mut symbols = vec![0u16; total];
+        for (symbol, &len) in lengths.iter().enumerate() {
+            if len != 0 {
+                symbols[offsets[len as usize] as usize] = symbol as u16;
+                offsets[len as usize] += 1;
+            }
+        }
+        Ok(Huffman { counts, symbols })
+    }
+
+    fn decode(&self, reader: &mut BitReader) -> Result<u16> {
+        let mut code: i32 = 0;
+        let mut first: i32 = 0;
+        let mut index: i32 = 0;
+        for len in 1..16 {
+            code |= reader.bits(1)? as i32;
+            let count = self.counts[len] as i32;
+            if code - count < first {
+                return Ok(self.symbols[(index + (code - first)) as usize]);
+            }
+            index += count;
+            first = (first + count) << 1;
+            code <<= 1;
+        }
+        Err(ImageError::Corrupt("invalid huffman code"))
+    }
+}
+
+const LENGTH_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+];
+const LENGTH_EXTRA: [u32; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const DIST_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const DIST_EXTRA: [u32; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+];
+
+fn inflate_block(
+    reader: &mut BitReader,
+    lit: &Huffman,
+    dist: &Huffman,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    loop {
+        let symbol = lit.decode(reader)?;
+        match symbol {
+            0..=255 => out.push(symbol as u8),
+            256 => return Ok(()),
+            257..=285 => {
+                let idx = (symbol - 257) as usize;
+                let length = LENGTH_BASE[idx] as usize + reader.bits(LENGTH_EXTRA[idx])? as usize;
+                let dist_symbol = dist.decode(reader)? as usize;
+                if dist_symbol >= 30 {
+                    return Err(ImageError::Corrupt("invalid distance symbol"));
+                }
+                let distance = DIST_BASE[dist_symbol] as usize
+                    + reader.bits(DIST_EXTRA[dist_symbol])? as usize;
+                if distance > out.len() {
+                    return Err(ImageError::Corrupt("distance too far back"));
+                }
+                let start = out.len() - distance;
+                for i in 0..length {
+                    let byte = out[start + i];
+                    out.push(byte);
+                }
+            }
+            _ => return Err(ImageError::Corrupt("invalid literal/length symbol")),
+        }
+    }
+}
+
+/// Inflate a zlib stream (RFC 1950 wrapper around DEFLATE).
+pub fn inflate_zlib(data: &[u8]) -> Result<Vec<u8>> {
+    if data.len() < 2 {
+        return Err(ImageError::Corrupt("zlib stream too short"));
+    }
+    let cmf = data[0];
+    let flg = data[1];
+    if (cmf as u16 * 256 + flg as u16) % 31 != 0 || cmf & 0x0f != 8 {
+        return Err(ImageError::Corrupt("bad zlib header"));
+    }
+    if flg & 0x20 != 0 {
+        return Err(ImageError::Unsupported("preset dictionary"));
+    }
+    let mut reader = BitReader::new(&data[2..]);
+    let mut out = Vec::new();
+    loop {
+        let final_block = reader.bits(1)? == 1;
+        let block_type = reader.bits(2)?;
+        match block_type {
+            0 => {
+                reader.align_byte();
+                // Stored: LEN/NLEN then raw bytes. bit_buf may hold bytes.
+                let mut bytes = Vec::new();
+                while reader.bit_len >= 8 {
+                    bytes.push((reader.bit_buf & 0xff) as u8);
+                    reader.bit_buf >>= 8;
+                    reader.bit_len -= 8;
+                }
+                let rest = &reader.data[reader.pos..];
+                let mut all = bytes;
+                all.extend_from_slice(rest);
+                if all.len() < 4 {
+                    return Err(ImageError::Corrupt("stored block truncated"));
+                }
+                let len = u16::from_le_bytes([all[0], all[1]]) as usize;
+                let nlen = u16::from_le_bytes([all[2], all[3]]);
+                if len as u16 != !nlen {
+                    return Err(ImageError::Corrupt("stored block length check"));
+                }
+                if all.len() < 4 + len {
+                    return Err(ImageError::Corrupt("stored block truncated"));
+                }
+                out.extend_from_slice(&all[4..4 + len]);
+                // Reposition reader after the stored payload.
+                let consumed_from_rest = (4 + len).saturating_sub(bytes_len_hint(&all, rest));
+                reader.pos += consumed_from_rest;
+                reader.bit_buf = 0;
+                reader.bit_len = 0;
+            }
+            1 => {
+                let mut lit_lengths = [0u8; 288];
+                lit_lengths[..144].fill(8);
+                lit_lengths[144..256].fill(9);
+                lit_lengths[256..280].fill(7);
+                lit_lengths[280..].fill(8);
+                let lit = Huffman::new(&lit_lengths)?;
+                let dist = Huffman::new(&[5u8; 30])?;
+                inflate_block(&mut reader, &lit, &dist, &mut out)?;
+            }
+            2 => {
+                let hlit = reader.bits(5)? as usize + 257;
+                let hdist = reader.bits(5)? as usize + 1;
+                let hclen = reader.bits(4)? as usize + 4;
+                const ORDER: [usize; 19] = [
+                    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+                ];
+                let mut code_lengths = [0u8; 19];
+                for &idx in ORDER.iter().take(hclen) {
+                    code_lengths[idx] = reader.bits(3)? as u8;
+                }
+                let code_huffman = Huffman::new(&code_lengths)?;
+                let total = hlit + hdist;
+                let mut lengths = vec![0u8; total];
+                let mut i = 0;
+                while i < total {
+                    let symbol = code_huffman.decode(&mut reader)?;
+                    match symbol {
+                        0..=15 => {
+                            lengths[i] = symbol as u8;
+                            i += 1;
+                        }
+                        16 => {
+                            if i == 0 {
+                                return Err(ImageError::Corrupt("repeat with no previous"));
+                            }
+                            let prev = lengths[i - 1];
+                            let repeat = 3 + reader.bits(2)? as usize;
+                            for _ in 0..repeat {
+                                if i >= total {
+                                    return Err(ImageError::Corrupt("code lengths overflow"));
+                                }
+                                lengths[i] = prev;
+                                i += 1;
+                            }
+                        }
+                        17 => {
+                            let repeat = 3 + reader.bits(3)? as usize;
+                            i += repeat;
+                            if i > total {
+                                return Err(ImageError::Corrupt("code lengths overflow"));
+                            }
+                        }
+                        18 => {
+                            let repeat = 11 + reader.bits(7)? as usize;
+                            i += repeat;
+                            if i > total {
+                                return Err(ImageError::Corrupt("code lengths overflow"));
+                            }
+                        }
+                        _ => return Err(ImageError::Corrupt("bad code length symbol")),
+                    }
+                }
+                if lengths[256] == 0 {
+                    return Err(ImageError::Corrupt("missing end-of-block code"));
+                }
+                let lit = Huffman::new(&lengths[..hlit])?;
+                let dist = Huffman::new(&lengths[hlit..])?;
+                inflate_block(&mut reader, &lit, &dist, &mut out)?;
+            }
+            _ => return Err(ImageError::Corrupt("reserved deflate block type")),
+        }
+        if final_block {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn bytes_len_hint(all: &[u8], rest: &[u8]) -> usize {
+    all.len() - rest.len()
+}
+
+// ---------------------------------------------------------------------- PNG
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in data {
+        crc ^= byte as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn paeth(a: i32, b: i32, c: i32) -> u8 {
+    let p = a + b - c;
+    let pa = (p - a).abs();
+    let pb = (p - b).abs();
+    let pc = (p - c).abs();
+    if pa <= pb && pa <= pc {
+        a as u8
+    } else if pb <= pc {
+        b as u8
+    } else {
+        c as u8
+    }
+}
+
+/// Decode a PNG: color types 0/2/3/4/6, bit depths 1/2/4/8/16,
+/// interlaced (Adam7) and non-interlaced.
+pub fn decode_png(data: &[u8]) -> Result<Image> {
+    if !data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+        return Err(ImageError::Corrupt("bad PNG signature"));
+    }
+    let mut pos = 8usize;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut bit_depth = 0u8;
+    let mut color_type = 0u8;
+    let mut interlace = 0u8;
+    let mut palette: Vec<[u8; 3]> = Vec::new();
+    let mut transparency: Vec<u8> = Vec::new();
+    let mut idat: Vec<u8> = Vec::new();
+    let mut seen_ihdr = false;
+
+    while pos + 8 <= data.len() {
+        let len = u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+        let kind = &data[pos + 4..pos + 8];
+        if pos + 12 + len > data.len() {
+            return Err(ImageError::Corrupt("PNG chunk truncated"));
+        }
+        let chunk = &data[pos + 8..pos + 8 + len];
+        let stored_crc =
+            u32::from_be_bytes(data[pos + 8 + len..pos + 12 + len].try_into().unwrap());
+        let mut crc_data = Vec::with_capacity(4 + len);
+        crc_data.extend_from_slice(kind);
+        crc_data.extend_from_slice(chunk);
+        if crc32(&crc_data) != stored_crc {
+            return Err(ImageError::Corrupt("PNG chunk CRC mismatch"));
+        }
+        match kind {
+            b"IHDR" => {
+                if len != 13 {
+                    return Err(ImageError::Corrupt("bad IHDR"));
+                }
+                width = u32::from_be_bytes(chunk[0..4].try_into().unwrap());
+                height = u32::from_be_bytes(chunk[4..8].try_into().unwrap());
+                bit_depth = chunk[8];
+                color_type = chunk[9];
+                if chunk[10] != 0 || chunk[11] != 0 {
+                    return Err(ImageError::Unsupported("PNG compression/filter method"));
+                }
+                interlace = chunk[12];
+                seen_ihdr = true;
+            }
+            b"PLTE" => {
+                for rgb in chunk.chunks_exact(3) {
+                    palette.push([rgb[0], rgb[1], rgb[2]]);
+                }
+            }
+            b"tRNS" => transparency = chunk.to_vec(),
+            b"IDAT" => idat.extend_from_slice(chunk),
+            b"IEND" => break,
+            _ => {}
+        }
+        pos += 12 + len;
+    }
+    if !seen_ihdr || width == 0 || height == 0 {
+        return Err(ImageError::Corrupt("missing IHDR"));
+    }
+    let channels: usize = match color_type {
+        0 => 1,
+        2 => 3,
+        3 => 1,
+        4 => 2,
+        6 => 4,
+        _ => return Err(ImageError::Unsupported("PNG color type")),
+    };
+    if !matches!(bit_depth, 1 | 2 | 4 | 8 | 16) {
+        return Err(ImageError::Unsupported("PNG bit depth"));
+    }
+    if matches!(color_type, 2 | 4 | 6) && bit_depth < 8 {
+        return Err(ImageError::Corrupt("invalid PNG depth for color type"));
+    }
+
+    let raw = inflate_zlib(&idat)?;
+    let mut pixels = vec![0u32; (width * height) as usize];
+
+    // Adam7 pass geometry: (x_start, y_start, x_step, y_step).
+    let passes: &[(u32, u32, u32, u32)] = if interlace == 1 {
+        &[
+            (0, 0, 8, 8),
+            (4, 0, 8, 8),
+            (0, 4, 4, 8),
+            (2, 0, 4, 4),
+            (0, 2, 2, 4),
+            (1, 0, 2, 2),
+            (0, 1, 1, 2),
+        ]
+    } else if interlace == 0 {
+        &[(0, 0, 1, 1)]
+    } else {
+        return Err(ImageError::Unsupported("PNG interlace method"));
+    };
+
+    let bits_per_pixel = channels * bit_depth as usize;
+    let mut offset = 0usize;
+    for &(x_start, y_start, x_step, y_step) in passes {
+        if width <= x_start || height <= y_start {
+            continue;
+        }
+        let pass_w = (width - x_start + x_step - 1) / x_step;
+        let pass_h = (height - y_start + y_step - 1) / y_step;
+        let row_bytes = (pass_w as usize * bits_per_pixel + 7) / 8;
+        let filter_bpp = ((bits_per_pixel + 7) / 8).max(1);
+        let mut prev_row = vec![0u8; row_bytes];
+        for row in 0..pass_h {
+            if offset + 1 + row_bytes > raw.len() {
+                return Err(ImageError::Corrupt("PNG pixel data truncated"));
+            }
+            let filter = raw[offset];
+            let mut cur = raw[offset + 1..offset + 1 + row_bytes].to_vec();
+            offset += 1 + row_bytes;
+            for i in 0..row_bytes {
+                let left = if i >= filter_bpp {
+                    cur[i - filter_bpp]
+                } else {
+                    0
+                };
+                let up = prev_row[i];
+                let up_left = if i >= filter_bpp {
+                    prev_row[i - filter_bpp]
+                } else {
+                    0
+                };
+                cur[i] = match filter {
+                    0 => cur[i],
+                    1 => cur[i].wrapping_add(left),
+                    2 => cur[i].wrapping_add(up),
+                    3 => cur[i].wrapping_add(((left as u16 + up as u16) / 2) as u8),
+                    4 => cur[i].wrapping_add(paeth(left as i32, up as i32, up_left as i32)),
+                    _ => return Err(ImageError::Corrupt("bad PNG row filter")),
+                };
+            }
+            for col in 0..pass_w {
+                let samples = read_samples(&cur, col as usize, channels, bit_depth);
+                let pixel =
+                    samples_to_argb(&samples, color_type, bit_depth, &palette, &transparency)?;
+                let x = x_start + col * x_step;
+                let y = y_start + row * y_step;
+                pixels[(y * width + x) as usize] = pixel;
+            }
+            prev_row = cur;
+        }
+    }
+    Ok(Image::new(width, height, pixels))
+}
+
+fn read_samples(row: &[u8], pixel_index: usize, channels: usize, bit_depth: u8) -> Vec<u16> {
+    let mut samples = Vec::with_capacity(channels);
+    match bit_depth {
+        8 => {
+            for c in 0..channels {
+                samples.push(row[pixel_index * channels + c] as u16);
+            }
+        }
+        16 => {
+            for c in 0..channels {
+                let i = (pixel_index * channels + c) * 2;
+                samples.push(u16::from_be_bytes([row[i], row[i + 1]]));
+            }
+        }
+        1 | 2 | 4 => {
+            // Single channel packed samples.
+            let bits = bit_depth as usize;
+            let bit_pos = pixel_index * bits;
+            let byte = row[bit_pos / 8];
+            let shift = 8 - bits - (bit_pos % 8);
+            let mask = ((1u16 << bits) - 1) as u8;
+            samples.push(((byte >> shift) & mask) as u16);
+        }
+        _ => unreachable!(),
+    }
+    samples
+}
+
+fn scale_sample(value: u16, bit_depth: u8) -> u8 {
+    match bit_depth {
+        8 => value as u8,
+        16 => (value >> 8) as u8,
+        1 => {
+            if value == 0 {
+                0
+            } else {
+                255
+            }
+        }
+        2 => (value * 85) as u8,
+        4 => (value * 17) as u8,
+        _ => value as u8,
+    }
+}
+
+fn samples_to_argb(
+    samples: &[u16],
+    color_type: u8,
+    bit_depth: u8,
+    palette: &[[u8; 3]],
+    transparency: &[u8],
+) -> Result<u32> {
+    Ok(match color_type {
+        0 => {
+            let g = scale_sample(samples[0], bit_depth);
+            let alpha = if transparency.len() >= 2 {
+                let t = u16::from_be_bytes([transparency[0], transparency[1]]);
+                if samples[0] == t {
+                    0
+                } else {
+                    255
+                }
+            } else {
+                255
+            };
+            argb(alpha, g, g, g)
+        }
+        2 => {
+            let alpha = if transparency.len() >= 6 {
+                let tr = u16::from_be_bytes([transparency[0], transparency[1]]);
+                let tg = u16::from_be_bytes([transparency[2], transparency[3]]);
+                let tb = u16::from_be_bytes([transparency[4], transparency[5]]);
+                if samples[0] == tr && samples[1] == tg && samples[2] == tb {
+                    0
+                } else {
+                    255
+                }
+            } else {
+                255
+            };
+            argb(
+                alpha,
+                scale_sample(samples[0], bit_depth),
+                scale_sample(samples[1], bit_depth),
+                scale_sample(samples[2], bit_depth),
+            )
+        }
+        3 => {
+            let idx = samples[0] as usize;
+            let rgb = palette
+                .get(idx)
+                .ok_or(ImageError::Corrupt("palette index out of range"))?;
+            let alpha = transparency.get(idx).copied().unwrap_or(255);
+            argb(alpha, rgb[0], rgb[1], rgb[2])
+        }
+        4 => {
+            let g = scale_sample(samples[0], bit_depth);
+            argb(scale_sample(samples[1], bit_depth), g, g, g)
+        }
+        6 => argb(
+            scale_sample(samples[3], bit_depth),
+            scale_sample(samples[0], bit_depth),
+            scale_sample(samples[1], bit_depth),
+            scale_sample(samples[2], bit_depth),
+        ),
+        _ => return Err(ImageError::Unsupported("PNG color type")),
+    })
+}
+
+// ---------------------------------------------------------------------- BMP
+
+/// Decode a BMP: BITMAPINFOHEADER (or later), BI_RGB, 8/24/32 bpp.
+pub fn decode_bmp(data: &[u8]) -> Result<Image> {
+    if data.len() < 54 || !data.starts_with(b"BM") {
+        return Err(ImageError::Corrupt("bad BMP signature"));
+    }
+    let data_offset = u32::from_le_bytes(data[10..14].try_into().unwrap()) as usize;
+    let header_size = u32::from_le_bytes(data[14..18].try_into().unwrap()) as usize;
+    if header_size < 40 {
+        return Err(ImageError::Unsupported("old BMP header"));
+    }
+    let width_i = i32::from_le_bytes(data[18..22].try_into().unwrap());
+    let height_i = i32::from_le_bytes(data[22..26].try_into().unwrap());
+    let planes = u16::from_le_bytes(data[26..28].try_into().unwrap());
+    let bpp = u16::from_le_bytes(data[28..30].try_into().unwrap());
+    let compression = u32::from_le_bytes(data[30..34].try_into().unwrap());
+    if planes != 1 || compression != 0 {
+        return Err(ImageError::Unsupported("compressed BMP"));
+    }
+    if width_i <= 0 || height_i == 0 {
+        return Err(ImageError::Corrupt("bad BMP dimensions"));
+    }
+    let width = width_i as u32;
+    let height = height_i.unsigned_abs();
+    let top_down = height_i < 0;
+
+    let palette: Vec<[u8; 4]> = if bpp == 8 {
+        let colors_used = u32::from_le_bytes(data[46..50].try_into().unwrap());
+        let count = if colors_used == 0 {
+            256
+        } else {
+            colors_used as usize
+        };
+        let start = 14 + header_size;
+        let mut pal = Vec::new();
+        for i in 0..count {
+            let off = start + i * 4;
+            if off + 4 > data.len() {
+                return Err(ImageError::Corrupt("BMP palette truncated"));
+            }
+            pal.push([data[off], data[off + 1], data[off + 2], data[off + 3]]);
+        }
+        pal
+    } else {
+        Vec::new()
+    };
+
+    if !matches!(bpp, 8 | 24 | 32) {
+        return Err(ImageError::Unsupported("BMP bit depth"));
+    }
+    let row_stride = ((width as usize * bpp as usize + 31) / 32) * 4;
+    let mut pixels = vec![0u32; (width * height) as usize];
+    for row in 0..height {
+        let src_row = if top_down { row } else { height - 1 - row };
+        let row_start = data_offset + src_row as usize * row_stride;
+        if row_start + row_stride > data.len() {
+            return Err(ImageError::Corrupt("BMP pixel data truncated"));
+        }
+        for col in 0..width {
+            let pixel = match bpp {
+                24 => {
+                    let i = row_start + col as usize * 3;
+                    argb(255, data[i + 2], data[i + 1], data[i])
+                }
+                32 => {
+                    let i = row_start + col as usize * 4;
+                    let a = if data[i + 3] == 0 { 255 } else { data[i + 3] };
+                    argb(a, data[i + 2], data[i + 1], data[i])
+                }
+                8 => {
+                    let idx = data[row_start + col as usize] as usize;
+                    let entry = palette
+                        .get(idx)
+                        .ok_or(ImageError::Corrupt("BMP palette index"))?;
+                    argb(255, entry[2], entry[1], entry[0])
+                }
+                _ => unreachable!(),
+            };
+            pixels[(row * width + col) as usize] = pixel;
+        }
+    }
+    Ok(Image::new(width, height, pixels))
+}
+
+// ---------------------------------------------------------------------- PPM
+
+/// Decode PPM/PGM: P6/P3 (color) and P5/P2 (gray), maxval up to 65535.
+pub fn decode_ppm(data: &[u8]) -> Result<Image> {
+    if data.len() < 2 || data[0] != b'P' {
+        return Err(ImageError::Corrupt("bad PPM signature"));
+    }
+    let kind = data[1];
+    let (color, binary) = match kind {
+        b'6' => (true, true),
+        b'3' => (true, false),
+        b'5' => (false, true),
+        b'2' => (false, false),
+        _ => return Err(ImageError::Unsupported("PPM variant")),
+    };
+    let mut tokens = PpmTokens { data, pos: 2 };
+    let width: u32 = tokens
+        .next_token()?
+        .parse()
+        .map_err(|_| ImageError::Corrupt("bad PPM width"))?;
+    let height: u32 = tokens
+        .next_token()?
+        .parse()
+        .map_err(|_| ImageError::Corrupt("bad PPM height"))?;
+    let maxval: u32 = tokens
+        .next_token()?
+        .parse()
+        .map_err(|_| ImageError::Corrupt("bad PPM maxval"))?;
+    if width == 0 || height == 0 || maxval == 0 || maxval > 65535 {
+        return Err(ImageError::Corrupt("bad PPM header values"));
+    }
+    let channels = if color { 3 } else { 1 };
+    let count = (width * height) as usize * channels;
+    let mut samples: Vec<u32> = Vec::with_capacity(count);
+    if binary {
+        // Single whitespace byte after maxval.
+        let start = tokens.pos + 1;
+        let bytes_per = if maxval > 255 { 2 } else { 1 };
+        if start + count * bytes_per > data.len() {
+            return Err(ImageError::Corrupt("PPM pixel data truncated"));
+        }
+        for i in 0..count {
+            let v = if bytes_per == 1 {
+                data[start + i] as u32
+            } else {
+                u16::from_be_bytes([data[start + i * 2], data[start + i * 2 + 1]]) as u32
+            };
+            samples.push(v);
+        }
+    } else {
+        for _ in 0..count {
+            let token = tokens.next_token()?;
+            samples.push(
+                token
+                    .parse()
+                    .map_err(|_| ImageError::Corrupt("bad PPM sample"))?,
+            );
+        }
+    }
+    let scale = |v: u32| -> u8 { ((v * 255 + maxval / 2) / maxval).min(255) as u8 };
+    let mut pixels = Vec::with_capacity((width * height) as usize);
+    if color {
+        for rgb in samples.chunks_exact(3) {
+            pixels.push(argb(255, scale(rgb[0]), scale(rgb[1]), scale(rgb[2])));
+        }
+    } else {
+        for &g in &samples {
+            let g = scale(g);
+            pixels.push(argb(255, g, g, g));
+        }
+    }
+    Ok(Image::new(width, height, pixels))
+}
+
+struct PpmTokens<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> PpmTokens<'a> {
+    fn next_token(&mut self) -> Result<String> {
+        // Skip whitespace and comments.
+        loop {
+            while self.pos < self.data.len() && self.data[self.pos].is_ascii_whitespace() {
+                self.pos += 1;
+            }
+            if self.pos < self.data.len() && self.data[self.pos] == b'#' {
+                while self.pos < self.data.len() && self.data[self.pos] != b'\n' {
+                    self.pos += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        let start = self.pos;
+        while self.pos < self.data.len() && !self.data[self.pos].is_ascii_whitespace() {
+            self.pos += 1;
+        }
+        if start == self.pos {
+            return Err(ImageError::Corrupt("PPM header truncated"));
+        }
+        // pos now sits on the whitespace after the token; binary decoding
+        // relies on that for the single separator byte.
+        Ok(String::from_utf8_lossy(&self.data[start..self.pos]).into_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn adler32(data: &[u8]) -> u32 {
+        let (mut a, mut b) = (1u32, 0u32);
+        for &byte in data {
+            a = (a + byte as u32) % 65521;
+            b = (b + a) % 65521;
+        }
+        (b << 16) | a
+    }
+
+    /// Build a PNG with a stored-block zlib stream (no compression).
+    fn make_png_stored(
+        width: u32,
+        height: u32,
+        bit_depth: u8,
+        color_type: u8,
+        extra_chunks: &[(&[u8; 4], Vec<u8>)],
+        raw_scanlines: &[u8],
+    ) -> Vec<u8> {
+        fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(kind);
+            out.extend_from_slice(data);
+            let mut crc_data = kind.to_vec();
+            crc_data.extend_from_slice(data);
+            out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+        }
+        let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[bit_depth, color_type, 0, 0, 0]);
+        chunk(&mut png, b"IHDR", &ihdr);
+        for (kind, data) in extra_chunks {
+            chunk(&mut png, kind, data);
+        }
+        // zlib: header 0x78 0x01, stored block, adler32.
+        let mut zlib = vec![0x78, 0x01, 0x01];
+        zlib.extend_from_slice(&(raw_scanlines.len() as u16).to_le_bytes());
+        zlib.extend_from_slice(&(!(raw_scanlines.len() as u16)).to_le_bytes());
+        zlib.extend_from_slice(raw_scanlines);
+        zlib.extend_from_slice(&adler32(raw_scanlines).to_be_bytes());
+        chunk(&mut png, b"IDAT", &zlib);
+        chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    #[test]
+    fn png_stored_rgba_with_filters() {
+        // 2x2 RGBA; row 0 filter None, row 1 filter Up.
+        let raw: Vec<u8> = vec![
+            0, 255, 0, 0, 255, 0, 255, 0, 255, // red, green
+            2, 1, 0, 255, 0, 255, 0, 255, 0, // up-filtered: blue, white
+        ];
+        let png = make_png_stored(2, 2, 8, 6, &[], &raw);
+        let img = decode_png(&png).unwrap();
+        assert_eq!(img.pixel(0, 0), 0xffff_0000);
+        assert_eq!(img.pixel(1, 0), 0xff00_ff00);
+        assert_eq!(img.pixel(0, 1), 0xff00_00ff);
+        assert_eq!(img.pixel(1, 1), 0xffff_ffff);
+    }
+
+    #[test]
+    fn png_compressed_fixture() {
+        // 4x2 RGBA compressed with a real DEFLATE stream (zlib level 9):
+        // row 0 opaque red, row 1 translucent blue.
+        let png: &[u8] = &[
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 4, 0, 0, 0, 2,
+            8, 6, 0, 0, 0, 127, 168, 125, 99, 0, 0, 0, 20, 73, 68, 65, 84, 120, 218, 99, 248, 207,
+            192, 240, 31, 25, 51, 0, 113, 3, 50, 6, 0, 249, 54, 13, 245, 252, 79, 22, 189, 0, 0, 0,
+            0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ];
+        let img = decode_image(png).unwrap();
+        assert_eq!((img.width, img.height), (4, 2));
+        assert_eq!(img.pixel(0, 0), 0xffff_0000);
+        assert_eq!(img.pixel(3, 1), 0x8000_00ff);
+    }
+
+    #[test]
+    fn png_palette_and_gray() {
+        // Palette with tRNS alpha.
+        let palette = vec![255, 0, 0, 0, 0, 255];
+        let trns = vec![128, 255];
+        let raw = vec![0, 0, 1];
+        let png = make_png_stored(2, 1, 8, 3, &[(b"PLTE", palette), (b"tRNS", trns)], &raw);
+        let img = decode_png(&png).unwrap();
+        assert_eq!(img.pixel(0, 0), 0x80ff_0000);
+        assert_eq!(img.pixel(1, 0), 0xff00_00ff);
+
+        // 1-bit grayscale: bits 10100000 -> white black white...
+        let raw = vec![0, 0b1010_0000];
+        let png = make_png_stored(4, 1, 1, 0, &[], &raw);
+        let img = decode_png(&png).unwrap();
+        assert_eq!(img.pixel(0, 0), 0xffff_ffff);
+        assert_eq!(img.pixel(1, 0), 0xff00_0000);
+        assert_eq!(img.pixel(2, 0), 0xffff_ffff);
+    }
+
+    #[test]
+    fn bmp_24bpp_bottom_up() {
+        // 2x2, rows padded to 8 bytes.
+        let mut bmp = Vec::new();
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&70u32.to_le_bytes()); // file size
+        bmp.extend_from_slice(&[0; 4]);
+        bmp.extend_from_slice(&54u32.to_le_bytes()); // data offset
+        bmp.extend_from_slice(&40u32.to_le_bytes()); // header size
+        bmp.extend_from_slice(&2i32.to_le_bytes());
+        bmp.extend_from_slice(&2i32.to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&24u16.to_le_bytes());
+        bmp.extend_from_slice(&[0; 24]);
+        // Bottom row first (BGR): blue, white + padding.
+        bmp.extend_from_slice(&[255, 0, 0, 255, 255, 255, 0, 0]);
+        // Top row: red, green.
+        bmp.extend_from_slice(&[0, 0, 255, 0, 255, 0, 0, 0]);
+        let img = decode_image(&bmp).unwrap();
+        assert_eq!(img.pixel(0, 0), 0xffff_0000);
+        assert_eq!(img.pixel(1, 0), 0xff00_ff00);
+        assert_eq!(img.pixel(0, 1), 0xff00_00ff);
+        assert_eq!(img.pixel(1, 1), 0xffff_ffff);
+    }
+
+    #[test]
+    fn ppm_binary_and_ascii() {
+        let mut ppm = b"P6\n# comment\n2 1\n255\n".to_vec();
+        ppm.extend_from_slice(&[255, 0, 0, 0, 0, 255]);
+        let img = decode_image(&ppm).unwrap();
+        assert_eq!(img.pixel(0, 0), 0xffff_0000);
+        assert_eq!(img.pixel(1, 0), 0xff00_00ff);
+
+        let pgm = b"P2 2 1 15 0 15";
+        let img = decode_ppm(pgm).unwrap();
+        assert_eq!(img.pixel(0, 0), 0xff00_0000);
+        assert_eq!(img.pixel(1, 0), 0xffff_ffff);
+    }
+
+    #[test]
+    fn thumbnail_bilinear() {
+        // 4x4: left half black, right half white.
+        let mut pixels = Vec::new();
+        for _y in 0..4 {
+            pixels.extend_from_slice(&[0xff00_0000, 0xff00_0000, 0xffff_ffff, 0xffff_ffff]);
+        }
+        let img = Image::new(4, 4, pixels);
+        let thumb = img.thumbnail(2, 2);
+        assert_eq!((thumb.width, thumb.height), (2, 2));
+        assert_eq!(thumb.pixel(0, 0), 0xff00_0000);
+        assert_eq!(thumb.pixel(1, 0), 0xffff_ffff);
+        // No upscale.
+        let same = img.thumbnail(100, 100);
+        assert_eq!((same.width, same.height), (4, 4));
+        // Aspect preserved.
+        let wide = Image::new(100, 50, vec![0xff11_2233; 5000]);
+        let thumb = wide.thumbnail(40, 40);
+        assert_eq!((thumb.width, thumb.height), (40, 20));
+    }
+
+    #[test]
+    fn corrupt_inputs_error() {
+        assert!(decode_image(b"not an image").is_err());
+        assert!(decode_png(&[137, 80, 78, 71, 13, 10, 26, 10, 0, 0]).is_err());
+        assert!(decode_bmp(b"BMshort").is_err());
+        assert!(decode_ppm(b"P6 2 2 255\n\x01\x02").is_err());
+    }
+}

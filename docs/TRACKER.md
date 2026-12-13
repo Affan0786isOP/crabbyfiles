@@ -21,3 +21,5 @@ Updated: 2026-12-13
 - 2026-12-13: All crates built std-only; 84 workspace tests green. App shell window renders sample folder (screenshot verified), 413 KiB binary, ~11 MiB RSS idle in VM — inside budgets.
 
 - 2026-12-13: ZIP archive (own inflate/deflate/CRC32, zip-slip safe, Python zipfile interop verified) + nearby-sharing protocol (mDNS discovery, PIN pairing, TCP transfer with SHA-256 verify, localhost E2E tested). UI: context menus, tabs, dialogs, animation, accessibility tree. Platform: X11 clipboard + XDND drag-and-drop + cursor shapes. 111 workspace tests green.
+
+- 2026-12-13: App integration landed: context menus, live search, address editing, multi-select, copy/cut/paste, trash, F2 rename, grid view, sortable headers, history, tabs (Xvfb+xdotool verified, real FS effects). Image codecs PNG/BMP/PPM+thumbnails, crypto X25519/ChaCha20-Poly1305/HKDF (RFC vectors), TOML-subset config. 126 workspace tests green, 588 KiB binary.
