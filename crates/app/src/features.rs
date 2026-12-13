@@ -123,6 +123,7 @@ pub(crate) const COMMANDS: &[(&str, &str, &str)] = &[
         "Ctrl+Shift+E",
     ),
     ("arc-close", "Close Archive", "Esc"),
+    ("check-updates", "Check for Updates", ""),
 ];
 
 fn fuzzy_score(query: &str, label: &str) -> Option<i32> {
@@ -193,6 +194,10 @@ impl App {
         self.save_settings();
     }
     pub(crate) fn content_right(&self, w: f32) -> f32 {
+        if i18n::is_rtl() {
+            // Sidebar occupies the right edge; preview is on the left.
+            return w - SIDEBAR_W;
+        }
         if matches!(self.view, ViewMode::Columns | ViewMode::Gallery) && !self.dual {
             return w;
         }
@@ -373,14 +378,26 @@ impl App {
         }
         self.ensure_preview();
         let t = &self.theme;
-        let x = w - PREVIEW_W;
+        let x = if i18n::is_rtl() { 0.0 } else { w - PREVIEW_W };
         let top = TABS_H + TOOLBAR_H;
         let bottom = h - STATUS_H - self.terminal.height();
         p.fill_rect(Rect::new(x, top, PREVIEW_W, bottom - top), t.surface);
-        p.fill_rect(Rect::new(x, top, 1.0, bottom - top), t.border);
+        p.fill_rect(
+            Rect::new(
+                if i18n::is_rtl() {
+                    x + PREVIEW_W - 1.0
+                } else {
+                    x
+                },
+                top,
+                1.0,
+                bottom - top,
+            ),
+            t.border,
+        );
         text.draw(
             p.framebuffer(),
-            "PREVIEW",
+            &i18n::t("top.preview"),
             x + 18.0,
             top + 30.0,
             11.0,
@@ -390,7 +407,7 @@ impl App {
         let Some(prev) = cache.as_ref() else {
             text.draw(
                 p.framebuffer(),
-                "Select a file to preview it.",
+                &i18n::t("preview.select"),
                 x + 18.0,
                 top + 62.0,
                 13.5,
@@ -591,6 +608,27 @@ impl App {
             elided = true;
         }
         let mut out = Vec::new();
+        if i18n::is_rtl() {
+            // Root at the right, descending leftwards.
+            let mut x = rect.right() - 10.0;
+            for (i, seg) in segs.iter().enumerate() {
+                if elided && i == 1 {
+                    x -= 22.0;
+                    out.push((
+                        Rect::new(x, rect.top() + 5.0, 22.0, 26.0),
+                        seg.clone(),
+                        "…".into(),
+                    ));
+                    x -= 8.0;
+                }
+                let lab = label(seg);
+                let sw = text.width(&lab, 13.5) + 16.0;
+                x -= sw;
+                out.push((Rect::new(x, rect.top() + 5.0, sw, 26.0), seg.clone(), lab));
+                x -= 10.0;
+            }
+            return out;
+        }
         let mut x = rect.left() + 10.0;
         for (i, seg) in segs.iter().enumerate() {
             if elided && i == 1 {
@@ -631,8 +669,12 @@ impl App {
             if !last {
                 text.draw(
                     p.framebuffer(),
-                    "›",
-                    r.right() + 1.0,
+                    if i18n::is_rtl() { "‹" } else { "›" },
+                    if i18n::is_rtl() {
+                        r.left() - 9.0
+                    } else {
+                        r.right() + 1.0
+                    },
                     r.center().y + 5.0,
                     13.5,
                     t.text_muted,
@@ -645,20 +687,29 @@ impl App {
     pub(crate) fn top_buttons(w: f32) -> Vec<(&'static str, Rect)> {
         let labels = [
             ("settings", 44.0),
-            ("terminal", 62.0),
-            ("dual", 58.0),
-            ("preview", 78.0),
-            ("theme", 66.0),
-            ("view-gallery", 68.0),
-            ("view-columns", 76.0),
-            ("view-grid", 52.0),
-            ("view-list", 52.0),
+            ("terminal", 78.0),
+            ("dual", 66.0),
+            ("preview", 98.0),
+            ("theme", 74.0),
+            ("view-gallery", 74.0),
+            ("view-columns", 86.0),
+            ("view-grid", 88.0),
+            ("view-list", 56.0),
         ];
-        let mut x = w - 10.0;
         let mut out = Vec::new();
-        for (id, bw) in labels {
-            x -= bw;
-            out.push((id, Rect::new(x, 6.0, bw - 6.0, TABS_H - 8.0)));
+        if i18n::is_rtl() {
+            // Mirrored: cluster hugs the left edge, order flipped.
+            let mut x = 10.0;
+            for (id, bw) in labels.into_iter().rev() {
+                out.push((id, Rect::new(x, 6.0, bw - 6.0, TABS_H - 8.0)));
+                x += bw;
+            }
+        } else {
+            let mut x = w - 10.0;
+            for (id, bw) in labels {
+                x -= bw;
+                out.push((id, Rect::new(x, 6.0, bw - 6.0, TABS_H - 8.0)));
+            }
         }
         out
     }
@@ -666,21 +717,24 @@ impl App {
         let t = &self.theme;
         for (id, r) in Self::top_buttons(w) {
             let (label, on) = match id {
-                "theme" => (if t.is_dark() { "Light" } else { "Dark" }, t.is_dark()),
-                "preview" => ("Preview", self.preview_open),
-                "dual" => ("Dual", self.dual),
-                "terminal" => ("Term", self.terminal.open),
-                "settings" => ("\u{2699}", self.settings_dlg.is_some()),
-                "view-list" => ("List", self.view == ViewMode::List),
-                "view-grid" => ("Grid", self.view == ViewMode::Grid),
-                "view-columns" => ("Columns", self.view == ViewMode::Columns),
-                _ => ("Gallery", self.view == ViewMode::Gallery),
+                "theme" => (
+                    i18n::t(if t.is_dark() { "top.light" } else { "top.dark" }),
+                    t.is_dark(),
+                ),
+                "preview" => (i18n::t("top.preview"), self.preview_open),
+                "dual" => (i18n::t("top.dual"), self.dual),
+                "terminal" => (i18n::t("top.term"), self.terminal.open),
+                "settings" => ("\u{2699}".to_string(), self.settings_dlg.is_some()),
+                "view-list" => (i18n::t("view.list"), self.view == ViewMode::List),
+                "view-grid" => (i18n::t("view.grid"), self.view == ViewMode::Grid),
+                "view-columns" => (i18n::t("view.columns"), self.view == ViewMode::Columns),
+                _ => (i18n::t("view.gallery"), self.view == ViewMode::Gallery),
             };
             p.rounded_rect(r, 8.0, if on { t.surface_selected } else { t.background });
-            let tw = text.width(label, 12.5);
+            let tw = text.width(&label, 12.5);
             text.draw(
                 p.framebuffer(),
-                label,
+                &label,
                 r.left() + (r.width() - tw) / 2.0,
                 r.center().y + 4.5,
                 12.5,
@@ -692,13 +746,14 @@ impl App {
     // ---- dual pane -------------------------------------------------------
     pub(crate) fn pane_rects(&self, w: f32, h: f32) -> (Rect, Rect) {
         let right = self.content_right(w);
+        let left = self.content_left(w);
         let top = content_top();
-        let mid = SIDEBAR_W + (right - SIDEBAR_W) / 2.0;
+        let mid = left + (right - left) / 2.0;
         (
             Rect::new(
-                SIDEBAR_W,
+                left,
                 top,
-                mid - SIDEBAR_W,
+                mid - left,
                 h - top - STATUS_H - self.terminal.height(),
             ),
             Rect::new(
@@ -840,7 +895,8 @@ impl App {
         h: f32,
         text: &TextRenderer,
     ) -> bool {
-        if !self.dual || y < content_top() || x < SIDEBAR_W || x >= self.content_right(w) {
+        if !self.dual || y < content_top() || x < self.content_left(w) || x >= self.content_right(w)
+        {
             return false;
         }
         let (a, b) = self.pane_rects(w, h);
@@ -890,11 +946,17 @@ impl App {
         if self.properties_wheel(delta_y) {
             return;
         }
-        if self.archive.session.is_some() && self.hover.x >= SIDEBAR_W {
+        if self.archive.session.is_some()
+            && self.hover.x >= self.content_left(w)
+            && self.hover.x < self.content_right(w)
+        {
             self.archive_wheel(delta_y);
             return;
         }
-        if self.network.session.is_some() && self.hover.x >= SIDEBAR_W {
+        if self.network.session.is_some()
+            && self.hover.x >= self.content_left(w)
+            && self.hover.x < self.content_right(w)
+        {
             self.network_wheel(delta_y);
             return;
         }
@@ -933,7 +995,7 @@ impl App {
         }
         let tab = self.tab_ref();
         let content_h = h - content_top() - STATUS_H - self.terminal.height();
-        let cols = grid_cols(self.content_right(w) - SIDEBAR_W);
+        let cols = grid_cols(self.content_right(w) - self.content_left(w));
         let total = if self.is_grid() {
             (tab.visible.len() as f32 / cols as f32).ceil() * self.cell_h()
         } else {
@@ -1051,6 +1113,7 @@ impl App {
                 }
             }
             "settings" => self.open_settings(0),
+            "check-updates" => self.check_for_updates(true),
             "compress-zip" => self.compress_selected(false),
             "compress-targz" => self.compress_selected(true),
             "open-archive" => {
@@ -1280,9 +1343,9 @@ impl App {
     }
     fn content_overlay_rect(&self, w: f32, h: f32) -> Rect {
         Rect::new(
-            SIDEBAR_W,
+            self.content_left(w),
             TABS_H + TOOLBAR_H,
-            self.content_right(w) - SIDEBAR_W,
+            self.content_right(w) - self.content_left(w),
             h - TABS_H - TOOLBAR_H - STATUS_H,
         )
     }
@@ -2908,6 +2971,8 @@ impl App {
         self.draw_tag_dialog(p, text, w, h);
         self.draw_properties(p, text, w, h);
         self.draw_ops(p, text, w, h);
+        self.draw_update_dialog(p, text, w, h);
+        self.draw_crash_prompt(p, text, w, h);
     }
 
     // ---- overlay input ---------------------------------------------------
@@ -2932,6 +2997,12 @@ impl App {
         mods: Modifiers,
         window: &mut dyn Window,
     ) -> Option<bool> {
+        if self.crash_prompt_key(key) {
+            return Some(false);
+        }
+        if self.update_dialog_key(key) {
+            return Some(false);
+        }
         if self.ops_key(key) {
             return Some(false);
         }
@@ -3144,6 +3215,10 @@ impl App {
         None
     }
     pub(crate) fn overlay_text(&mut self, s: &str) -> bool {
+        if self.crash_prompt.is_some() || self.update.dialog.is_some() || self.update.restart_prompt
+        {
+            return true;
+        }
         if self.ops.visible() {
             return true;
         }
@@ -3206,6 +3281,12 @@ impl App {
         h: f32,
         window: &mut dyn Window,
     ) -> bool {
+        if self.crash_prompt_click(x, y, w, h) {
+            return true;
+        }
+        if self.update_dialog_click(x, y, w, h) {
+            return true;
+        }
         if self.ops_click(x, y, w, h) {
             return true;
         }

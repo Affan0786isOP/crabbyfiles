@@ -7,6 +7,40 @@ version (currently 0.1.0, pre-release).
 ## [Unreleased]
 
 ### Added
+- Update mechanism, crash handler, and session restore. Updates:
+  signed release manifest (Ed25519 over canonical JSON, verified
+  with our own foundation code — signing added too, checked
+  against OpenSSL) fetched over our own TLS 1.3, artifact SHA-256
+  + size verified before staging, re-verified and
+  executable-magic-checked before replace-on-restart
+  (rename-aside + re-exec, `.old` cleanup, rollback on failure).
+  Settings → About gains check-on-startup toggle (off by default),
+  manifest URL field, and *Check for updates*; command palette
+  entry too. Honest state: no update server or release key exists
+  yet, so checks report "No update server configured yet
+  (pre-release build)"; developers can configure their own via
+  Settings or `UNIFY_UPDATE_URL`/`UNIFY_UPDATE_PUBKEY`
+  (`docs/UPDATES.md`). Crash handling: panic hook writes a local
+  crash log (version, OS/arch, message, location, thread,
+  backtrace) under the data folder; the window session is
+  snapshotted while running and an unclean exit offers *Restore
+  previous session?* at next start. Privacy: no telemetry
+  anywhere, documented in `docs/PRIVACY.md` and Settings → About.
+- Localization wired into the app: message catalogs for English,
+  Spanish, French, German, Russian, Japanese, and Arabic covering the
+  main chrome (sidebar/places, toolbar, view switcher, column headers,
+  context menus, status bar, Settings, confirm-delete dialog), a
+  Language picker in Settings → Appearance (persisted as
+  `appearance.language`, applied live; System follows
+  `LC_ALL`/`LC_MESSAGES`/`LANG` or the Windows user locale,
+  `UNIFY_LANG` overrides), CLDR-pluralized item/selection counts,
+  locale-formatted sizes/dates/numbers, and right-to-left layout
+  mirroring for Arabic (sidebar/preview swap sides, toolbar/tabs/top
+  buttons/breadcrumbs/status/list columns mirror, sidebar text
+  right-aligns). Text rendering gained a shaped fallback path:
+  Arabic joining forms + bidi reordering and CJK/missing-glyph
+  fallback via the text engine's font database (curated candidate
+  font files, lazily loaded). Deeper dialogs remain English.
 - Full Properties dialog (Alt+Enter / context menu) with General,
   Permissions, Hashes, and Details tabs, replacing the old text
   overlay. General: icon, editable name (rename on Apply), type,

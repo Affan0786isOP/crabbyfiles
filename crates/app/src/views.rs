@@ -130,9 +130,9 @@ impl App {
     fn content_rect(&self, w: f32, h: f32) -> Rect {
         let top = content_top();
         Rect::new(
-            SIDEBAR_W,
+            self.content_left(w),
             top,
-            self.content_right(w) - SIDEBAR_W,
+            self.content_right(w) - self.content_left(w),
             (h - STATUS_H - self.terminal.height() - top).max(0.0),
         )
     }
@@ -660,16 +660,13 @@ impl App {
             t.text,
         );
         let meta = if entry.is_dir {
-            format!(
-                "Folder · {}",
-                unify_core::entry::format_date(entry.modified_unix)
-            )
+            format!("Folder · {}", i18n::fmt_date(entry.modified_unix))
         } else {
             format!(
                 "{} · {} · {}",
                 entry.kind.label(),
-                format_size(entry.size),
-                unify_core::entry::format_date(entry.modified_unix)
+                i18n::fmt_size(entry.size),
+                i18n::fmt_date(entry.modified_unix)
             )
         };
         text.draw(

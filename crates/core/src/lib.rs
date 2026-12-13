@@ -32,6 +32,8 @@
 //! - [`library`]: tags/ratings/comments, collections, session, recents/
 //!   favorites, folder compare/sync, auto-organize rules
 //! - [`smb`]: SMB2 client basics + NTLMSSP/NTLMv2 (no signing/encryption)
+//! - [`update`]: signed release manifest (Ed25519), verified download,
+//!   staged replace-on-restart; no server/key configured yet
 
 pub mod archive;
 pub mod bzip2;
@@ -54,6 +56,7 @@ pub mod sha256;
 pub mod smb;
 pub mod tar;
 pub mod trash;
+pub mod update;
 pub mod watch;
 pub mod xz;
 pub mod zstd;
@@ -127,4 +130,10 @@ pub use library::{
 
 pub use smb::{
     DirEntry as SmbDirEntry, NtlmCredentials, ServerInfo as SmbServerInfo, SmbClient, SmbError,
+};
+pub use update::{
+    apply_staged_update, build_signed_manifest, check_for_update, cleanup_old_exe,
+    current_platform_id, discard_staged, download_and_stage, parse_signed_manifest, pending_staged,
+    Artifact, Manifest, StagedUpdate, UpdateCheck, UpdateError, Version, UPDATE_MANIFEST_URL,
+    UPDATE_PUBLIC_KEY,
 };

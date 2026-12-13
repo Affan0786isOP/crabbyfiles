@@ -198,6 +198,27 @@ pub(crate) fn library_path() -> PathBuf {
     data_dir().join("library.toml")
 }
 
+pub(crate) fn update_stage_dir() -> PathBuf {
+    if let Some(path) = std::env::var_os("UNIFY_UPDATE_STAGE_DIR") {
+        return PathBuf::from(path);
+    }
+    data_dir().join("updates")
+}
+
+pub(crate) fn crash_dir() -> PathBuf {
+    if let Some(path) = std::env::var_os("UNIFY_CRASH_DIR") {
+        return PathBuf::from(path);
+    }
+    data_dir().join("crashes")
+}
+
+pub(crate) fn session_path() -> PathBuf {
+    if let Some(path) = std::env::var_os("UNIFY_SESSION_FILE") {
+        return PathBuf::from(path);
+    }
+    data_dir().join("session.toml")
+}
+
 pub(crate) fn index_path() -> PathBuf {
     if let Some(path) = std::env::var_os("UNIFY_INDEX_FILE") {
         return PathBuf::from(path);
@@ -303,6 +324,10 @@ pub(crate) struct AppSettings {
     pub receive_folder: String,
     pub index_roots: Vec<String>,
     pub index_exclusions: Vec<String>,
+    /// Interface language: "system" or a locale tag ("es", "ar", ...).
+    pub language: String,
+    pub update_check_on_startup: bool,
+    pub update_manifest_url: String,
 }
 
 impl Default for AppSettings {
@@ -324,6 +349,11 @@ impl Default for AppSettings {
             receive_folder: String::new(),
             index_roots: Vec::new(),
             index_exclusions: Vec::new(),
+            language: "system".to_string(),
+            // Off by default: no update server exists yet, and the
+            // app must never phone home unasked (docs/PRIVACY.md).
+            update_check_on_startup: false,
+            update_manifest_url: String::new(),
         }
     }
 }
@@ -401,6 +431,18 @@ impl AppSettings {
                 .to_string(),
             index_roots: string_array(cfg, "index.roots"),
             index_exclusions: string_array(cfg, "index.exclusions"),
+            language: cfg
+                .get_string("appearance.language")
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or("system")
+                .to_string(),
+            update_check_on_startup: cfg
+                .get_bool("updates.check_on_startup")
+                .unwrap_or(d.update_check_on_startup),
+            update_manifest_url: cfg
+                .get_string("updates.manifest_url")
+                .unwrap_or_default()
+                .to_string(),
         }
     }
 
@@ -413,6 +455,7 @@ impl AppSettings {
         cfg.set("appearance.preview_pane", ConfigValue::Bool(self.preview));
         cfg.set("appearance.dual_pane", ConfigValue::Bool(self.dual));
         cfg.set("appearance.view", s(self.view.id()));
+        cfg.set("appearance.language", s(&self.language));
         cfg.set("behavior.show_hidden", ConfigValue::Bool(self.show_hidden));
         cfg.set(
             "behavior.confirm_delete",
@@ -443,6 +486,11 @@ impl AppSettings {
         };
         cfg.set("index.roots", arr(&self.index_roots));
         cfg.set("index.exclusions", arr(&self.index_exclusions));
+        cfg.set(
+            "updates.check_on_startup",
+            ConfigValue::Bool(self.update_check_on_startup),
+        );
+        cfg.set("updates.manifest_url", s(&self.update_manifest_url));
     }
 
     /// Persist, preserving unknown keys already in the file.
@@ -511,12 +559,25 @@ pub(crate) fn split_paths(text: &str) -> Vec<String> {
 
 pub(crate) const SECTIONS: [&str; 5] = ["Appearance", "Behavior", "Nearby", "Index", "About"];
 
+pub(crate) fn section_label(i: usize) -> String {
+    i18n::t(
+        [
+            "settings.appearance",
+            "settings.behavior",
+            "settings.nearby",
+            "settings.index",
+            "settings.about",
+        ][i.min(4)],
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum SettingsField {
     DeviceName,
     ReceiveFolder,
     IndexRoots,
     IndexExclusions,
+    UpdateUrl,
 }
 
 pub(crate) struct SettingsDlg {
@@ -526,6 +587,7 @@ pub(crate) struct SettingsDlg {
     pub receive_folder: TextField,
     pub index_roots: TextField,
     pub index_exclusions: TextField,
+    pub update_url: TextField,
 }
 
 impl SettingsDlg {
@@ -558,6 +620,11 @@ impl SettingsDlg {
                 "Excluded folders, comma-separated",
                 &settings.index_exclusions.join(", "),
             ),
+            update_url: field(
+                44,
+                "Manifest URL (blank = no update server)",
+                &settings.update_manifest_url,
+            ),
         }
     }
     fn field_mut(&mut self, which: SettingsField) -> &mut TextField {
@@ -566,6 +633,7 @@ impl SettingsDlg {
             SettingsField::ReceiveFolder => &mut self.receive_folder,
             SettingsField::IndexRoots => &mut self.index_roots,
             SettingsField::IndexExclusions => &mut self.index_exclusions,
+            SettingsField::UpdateUrl => &mut self.update_url,
         }
     }
 }
@@ -578,6 +646,7 @@ enum Act {
     Density(Density),
     FontDelta(i64),
     TogglePreview,
+    LanguageCycle,
     ToggleDual,
     ToggleHidden,
     ToggleConfirm,
@@ -588,6 +657,8 @@ enum Act {
     TrustRemove(usize),
     Field(SettingsField),
     Reindex,
+    ToggleUpdateCheck,
+    CheckUpdates,
     Close,
 }
 
@@ -675,6 +746,10 @@ fn layout(section: usize, w: f32, h: f32, trusted_count: usize) -> (Rect, Vec<(A
                 Act::ToggleDual,
                 Rect::new(cx + cw - 56.0, row(5) + 4.0, 52.0, 30.0),
             ));
+            acts.push((
+                Act::LanguageCycle,
+                Rect::new(cx + 190.0, row(6), 220.0, 38.0),
+            ));
         }
         1 => {
             acts.push((
@@ -732,7 +807,21 @@ fn layout(section: usize, w: f32, h: f32, trusted_count: usize) -> (Rect, Vec<(A
             ));
             acts.push((Act::Reindex, Rect::new(cx + 190.0, row(2), 190.0, 40.0)));
         }
-        _ => {}
+        _ => {
+            // About: update controls above the info lines.
+            acts.push((
+                Act::ToggleUpdateCheck,
+                Rect::new(cx + cw - 56.0, row(0) + 4.0, 52.0, 30.0),
+            ));
+            acts.push((
+                Act::Field(SettingsField::UpdateUrl),
+                Rect::new(cx + 190.0, row(1), cw - 190.0, 40.0),
+            ));
+            acts.push((
+                Act::CheckUpdates,
+                Rect::new(cx + 190.0, row(2), 190.0, 40.0),
+            ));
+        }
     }
     (r, acts)
 }
@@ -754,6 +843,7 @@ impl App {
             self.settings.receive_folder = dlg.receive_folder.text().trim().to_string();
             self.settings.index_roots = split_paths(dlg.index_roots.text());
             self.settings.index_exclusions = split_paths(dlg.index_exclusions.text());
+            self.settings.update_manifest_url = dlg.update_url.text().trim().to_string();
         }
         self.nearby_net.set_device_name(&self.settings.device_name);
         self.nearby_net
@@ -799,6 +889,19 @@ impl App {
                 self.settings.font_size = (self.settings.font_size + d).clamp(11, 20);
                 self.apply_appearance();
             }
+            Act::LanguageCycle => {
+                let order: Vec<&str> = std::iter::once("system")
+                    .chain(i18n::LANGUAGES.iter().map(|(id, _)| *id))
+                    .collect();
+                let cur = order
+                    .iter()
+                    .position(|id| *id == self.settings.language)
+                    .unwrap_or(0);
+                self.settings.language = order[(cur + 1) % order.len()].to_string();
+                i18n::init(&self.settings.language);
+                self.address.placeholder = i18n::t("field.path");
+                self.search.placeholder = i18n::t("field.search_folder");
+            }
             Act::TogglePreview => self.toggle_preview(),
             Act::ToggleDual => self.toggle_dual(),
             Act::ToggleHidden => self.toggle_show_hidden(),
@@ -831,6 +934,15 @@ impl App {
                     dlg.field_mut(which).select_all();
                 }
                 return; // no save needed for focus change
+            }
+            Act::ToggleUpdateCheck => {
+                self.settings.update_check_on_startup = !self.settings.update_check_on_startup;
+            }
+            Act::CheckUpdates => {
+                self.sync_settings_fields();
+                self.save_settings();
+                self.check_for_updates(true);
+                return;
             }
             Act::Reindex => {
                 self.sync_settings_fields();
@@ -884,6 +996,7 @@ impl App {
                 let fields: &[SettingsField] = match self.settings_dlg.as_ref().map(|d| d.section) {
                     Some(2) => &[SettingsField::DeviceName, SettingsField::ReceiveFolder],
                     Some(3) => &[SettingsField::IndexRoots, SettingsField::IndexExclusions],
+                    Some(4) => &[SettingsField::UpdateUrl],
                     _ => &[],
                 };
                 if fields.is_empty() {
@@ -1065,7 +1178,7 @@ impl App {
         );
         text.draw(
             p.framebuffer(),
-            "Settings",
+            &i18n::t("settings.title"),
             r.left() + 22.0,
             r.top() + 42.0,
             20.0,
@@ -1091,7 +1204,7 @@ impl App {
                 }
                 text.draw(
                     p.framebuffer(),
-                    SECTIONS[*i],
+                    &section_label(*i),
                     rect.left() + 14.0,
                     rect.center().y + 5.0,
                     t.font_size,
@@ -1114,7 +1227,7 @@ impl App {
         let cw = r.width() - 214.0 - 28.0;
         text.draw(
             p.framebuffer(),
-            SECTIONS[dlg.section],
+            &section_label(dlg.section),
             cx,
             r.top() + 42.0,
             18.0,
@@ -1124,12 +1237,41 @@ impl App {
         let s = &self.settings;
         match dlg.section {
             0 => {
-                self.draw_row_label(p, text, cx, row(0), "Theme", "System follows your OS");
-                self.draw_row_label(p, text, cx, row(1), "Accent color", "");
-                self.draw_row_label(p, text, cx, row(2), "Density", "Row height + spacing");
-                self.draw_row_label(p, text, cx, row(3), "Font size", "");
-                self.draw_row_label(p, text, cx, row(4), "Preview pane", "Ctrl+Shift+V");
-                self.draw_row_label(p, text, cx, row(5), "Dual pane", "F6 switches pane");
+                self.draw_row_label(
+                    p,
+                    text,
+                    cx,
+                    row(0),
+                    &i18n::t("settings.theme"),
+                    &i18n::t("settings.theme_sub"),
+                );
+                self.draw_row_label(p, text, cx, row(1), &i18n::t("settings.accent"), "");
+                self.draw_row_label(
+                    p,
+                    text,
+                    cx,
+                    row(2),
+                    &i18n::t("settings.density"),
+                    &i18n::t("settings.density_sub"),
+                );
+                self.draw_row_label(p, text, cx, row(3), &i18n::t("settings.font_size"), "");
+                self.draw_row_label(
+                    p,
+                    text,
+                    cx,
+                    row(4),
+                    &i18n::t("settings.preview_pane"),
+                    "Ctrl+Shift+V",
+                );
+                self.draw_row_label(p, text, cx, row(5), &i18n::t("settings.dual_pane"), "F6");
+                self.draw_row_label(
+                    p,
+                    text,
+                    cx,
+                    row(6),
+                    &i18n::t("settings.language"),
+                    &i18n::t("settings.language_sub"),
+                );
                 text.draw(
                     p.framebuffer(),
                     &format!("{}", s.font_size),
@@ -1150,11 +1292,11 @@ impl App {
                     match act {
                         Act::Theme(pref) => {
                             let label = match pref {
-                                ThemePref::Light => "Light",
-                                ThemePref::Dark => "Dark",
-                                ThemePref::System => "System",
+                                ThemePref::Light => i18n::t("settings.light"),
+                                ThemePref::Dark => i18n::t("settings.dark"),
+                                ThemePref::System => i18n::t("settings.system"),
                             };
-                            self.draw_segment(p, text, *rect, label, s.theme_pref == *pref);
+                            self.draw_segment(p, text, *rect, &label, s.theme_pref == *pref);
                         }
                         Act::Accent(i) => {
                             let (name, hex) = ACCENTS[*i];
@@ -1184,11 +1326,11 @@ impl App {
                         }
                         Act::Density(d) => {
                             let label = match d {
-                                Density::Compact => "Compact",
-                                Density::Comfortable => "Comfortable",
-                                Density::Spacious => "Spacious",
+                                Density::Compact => i18n::t("settings.compact"),
+                                Density::Comfortable => i18n::t("settings.comfortable"),
+                                Density::Spacious => i18n::t("settings.spacious"),
                             };
-                            self.draw_segment(p, text, *rect, label, s.density == *d);
+                            self.draw_segment(p, text, *rect, &label, s.density == *d);
                         }
                         Act::FontDelta(d) => {
                             self.draw_segment(
@@ -1199,6 +1341,23 @@ impl App {
                                 false,
                             );
                         }
+                        Act::LanguageCycle => {
+                            let label = if s.language == "system" {
+                                format!(
+                                    "{} ({})  ›",
+                                    i18n::t("settings.system"),
+                                    i18n::locale().tag()
+                                )
+                            } else {
+                                let native = i18n::LANGUAGES
+                                    .iter()
+                                    .find(|(id, _)| *id == s.language)
+                                    .map(|(_, name)| *name)
+                                    .unwrap_or(&s.language);
+                                format!("{native}  ›")
+                            };
+                            self.draw_segment(p, text, *rect, &label, false);
+                        }
                         Act::TogglePreview => self.draw_toggle(p, *rect, self.preview_open),
                         Act::ToggleDual => self.draw_toggle(p, *rect, self.dual),
                         _ => {}
@@ -1206,23 +1365,30 @@ impl App {
                 }
             }
             1 => {
-                self.draw_row_label(p, text, cx, row(0), "Show hidden files", "Ctrl+H");
+                self.draw_row_label(
+                    p,
+                    text,
+                    cx,
+                    row(0),
+                    &i18n::t("settings.show_hidden"),
+                    "Ctrl+H",
+                );
                 self.draw_row_label(
                     p,
                     text,
                     cx,
                     row(1),
-                    "Confirm before delete",
-                    "Ask before moving to trash",
+                    &i18n::t("settings.confirm_delete"),
+                    &i18n::t("settings.confirm_delete_sub"),
                 );
-                self.draw_row_label(p, text, cx, row(2), "Open items with", "");
+                self.draw_row_label(p, text, cx, row(2), &i18n::t("settings.open_with"), "");
                 self.draw_row_label(
                     p,
                     text,
                     cx,
                     row(3),
-                    "Verify copies",
-                    "SHA-256 check after copying",
+                    &i18n::t("settings.verify_copies"),
+                    &i18n::t("settings.verify_copies_sub"),
                 );
                 text.draw(
                     p.framebuffer(),
@@ -1245,10 +1411,10 @@ impl App {
                             p,
                             text,
                             *rect,
-                            if *single {
-                                "Single click"
+                            &if *single {
+                                i18n::t("settings.single_click")
                             } else {
-                                "Double click"
+                                i18n::t("settings.double_click")
                             },
                             s.single_click == *single,
                         ),
@@ -1262,17 +1428,24 @@ impl App {
                     text,
                     cx,
                     row(0),
-                    "Device name",
-                    "Shown to nearby devices",
+                    &i18n::t("settings.device_name"),
+                    &i18n::t("settings.device_name_sub"),
                 );
-                self.draw_row_label(p, text, cx, row(1), "Visibility", "Who can discover you");
+                self.draw_row_label(
+                    p,
+                    text,
+                    cx,
+                    row(1),
+                    &i18n::t("settings.visibility"),
+                    &i18n::t("settings.visibility_sub"),
+                );
                 self.draw_row_label(
                     p,
                     text,
                     cx,
                     row(2),
-                    "Receive folder",
-                    "Blank = current folder",
+                    &i18n::t("settings.receive_folder"),
+                    &i18n::t("settings.receive_folder_sub"),
                 );
                 let note = match s.visibility {
                     Visibility::Everyone => {
@@ -1306,7 +1479,7 @@ impl App {
                 let devices: Vec<_> = self.nearby_net.trust.lock().unwrap().devices().to_vec();
                 text.draw(
                     p.framebuffer(),
-                    "Trusted devices",
+                    &i18n::t("settings.trusted_devices"),
                     cx,
                     trusted_row_top(&r, 0) - 12.0,
                     t.font_size,
@@ -1359,7 +1532,9 @@ impl App {
                                 self.draw_toggle(p, *rect, device.auto_accept);
                             }
                         }
-                        Act::TrustRemove(_) => self.draw_segment(p, text, *rect, "Remove", false),
+                        Act::TrustRemove(_) => {
+                            self.draw_segment(p, text, *rect, &i18n::t("settings.remove"), false)
+                        }
                         Act::Field(which) => {
                             let field = match which {
                                 SettingsField::DeviceName => &dlg.device_name,
@@ -1370,20 +1545,34 @@ impl App {
                         }
                         Act::Visibility(v) => {
                             let label = match v {
-                                Visibility::Everyone => "Everyone",
-                                Visibility::Trusted => "Trusted only",
-                                Visibility::Hidden => "Hidden",
+                                Visibility::Everyone => i18n::t("settings.everyone"),
+                                Visibility::Trusted => i18n::t("settings.trusted_only"),
+                                Visibility::Hidden => i18n::t("settings.hidden_vis"),
                             };
-                            self.draw_segment(p, text, *rect, label, s.visibility == *v);
+                            self.draw_segment(p, text, *rect, &label, s.visibility == *v);
                         }
                         _ => {}
                     }
                 }
             }
             3 => {
-                self.draw_row_label(p, text, cx, row(0), "Index roots", "Blank = home folder");
-                self.draw_row_label(p, text, cx, row(1), "Exclusions", "Folders never indexed");
-                self.draw_row_label(p, text, cx, row(2), "Rebuild index", "");
+                self.draw_row_label(
+                    p,
+                    text,
+                    cx,
+                    row(0),
+                    &i18n::t("settings.index_roots"),
+                    &i18n::t("settings.index_roots_sub"),
+                );
+                self.draw_row_label(
+                    p,
+                    text,
+                    cx,
+                    row(1),
+                    &i18n::t("settings.exclusions"),
+                    &i18n::t("settings.exclusions_sub"),
+                );
+                self.draw_row_label(p, text, cx, row(2), &i18n::t("settings.rebuild_index"), "");
                 text.draw(
                     p.framebuffer(),
                     &text.fit(
@@ -1422,76 +1611,103 @@ impl App {
                             };
                             self.draw_field(p, text, *rect, field, dlg.focus == Some(*which));
                         }
-                        Act::Reindex => self.draw_segment(p, text, *rect, "Apply & reindex", true),
+                        Act::Reindex => self.draw_segment(
+                            p,
+                            text,
+                            *rect,
+                            &i18n::t("settings.apply_reindex"),
+                            true,
+                        ),
                         _ => {}
                     }
                 }
             }
             _ => {
-                let lines: Vec<(String, f32, Color)> = vec![
-                    (
-                        format!("Unify Explorer {}", env!("CARGO_PKG_VERSION")),
-                        17.0,
-                        t.text,
+                // Update controls (rows 0-2), status, then info.
+                self.draw_row_label(
+                    p,
+                    text,
+                    cx,
+                    row(0),
+                    "Check on startup",
+                    "Only if a server is set",
+                );
+                self.draw_row_label(p, text, cx, row(1), "Update server", "Signed manifest URL");
+                self.draw_row_label(
+                    p,
+                    text,
+                    cx,
+                    row(2),
+                    &format!("Version {}", env!("CARGO_PKG_VERSION")),
+                    "",
+                );
+                text.draw(
+                    p.framebuffer(),
+                    &text.fit(&self.update.status, 12.5, cw),
+                    cx,
+                    row(3) + 6.0,
+                    12.5,
+                    t.text,
+                );
+                for (act, rect) in &acts {
+                    match act {
+                        Act::ToggleUpdateCheck => {
+                            self.draw_toggle(p, *rect, s.update_check_on_startup)
+                        }
+                        Act::Field(SettingsField::UpdateUrl) => {
+                            self.draw_field(
+                                p,
+                                text,
+                                *rect,
+                                &dlg.update_url,
+                                dlg.focus == Some(SettingsField::UpdateUrl),
+                            );
+                        }
+                        Act::CheckUpdates => {
+                            self.draw_segment(
+                                p,
+                                text,
+                                *rect,
+                                if self.update.busy {
+                                    "Checking…"
+                                } else {
+                                    "Check for updates"
+                                },
+                                true,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                let lines: Vec<String> = vec![
+                    "One file explorer for Windows and Linux — same look,".into(),
+                    "same behavior, wherever you switch.".into(),
+                    format!("Settings: {}", settings_path().display()),
+                    format!("Data: {}", data_dir().display()),
+                    format!(
+                        "Portable mode: {}",
+                        if portable_mode() {
+                            "on (config + data beside the executable)"
+                        } else {
+                            "off (add portable.txt beside the executable, or set UNIFY_PORTABLE=1)"
+                        }
                     ),
-                    (
-                        "One file explorer for Windows and Linux — same look,".into(),
-                        13.5,
-                        t.text_muted,
-                    ),
-                    (
-                        "same behavior, wherever you switch.".into(),
-                        13.5,
-                        t.text_muted,
-                    ),
-                    (String::new(), 13.5, t.text_muted),
-                    (
-                        format!("Settings: {}", settings_path().display()),
-                        12.5,
-                        t.text_muted,
-                    ),
-                    (
-                        format!("Data: {}", data_dir().display()),
-                        12.5,
-                        t.text_muted,
-                    ),
-                    (
-                        format!(
-                            "Portable mode: {}",
-                            if portable_mode() {
-                                "on (config + data beside the executable)"
-                            } else {
-                                "off (add portable.txt beside the executable, or set UNIFY_PORTABLE=1)"
-                            }
-                        ),
-                        12.5,
-                        t.text_muted,
-                    ),
-                    (String::new(), 13.5, t.text_muted),
-                    (
-                        "Built entirely in Rust on our own UI engine —".into(),
-                        13.5,
-                        t.text_muted,
-                    ),
-                    (
-                        "no third-party crates, no dependencies above the OS.".into(),
-                        13.5,
-                        t.text_muted,
-                    ),
-                    (
-                        "License: not yet selected (private development build).".into(),
-                        13.5,
-                        t.text_muted,
-                    ),
+                    "Built entirely in Rust on our own UI engine —".into(),
+                    "no third-party crates, no dependencies above the OS.".into(),
+                    "Privacy: no telemetry, no analytics, nothing is sent".into(),
+                    "anywhere unless you start it (nearby share, network".into(),
+                    "locations, or an update check you configured).".into(),
+                    format!("Crash logs (local only): {}", crash_dir().display()),
+                    "License: not yet selected (private development build).".into(),
                 ];
-                for (i, (line, size, color)) in lines.iter().enumerate() {
+                for (i, line) in lines.iter().enumerate() {
                     text.draw(
                         p.framebuffer(),
-                        &text.fit(line, *size, cw),
+                        &text.fit(line, 12.5, cw),
                         cx,
-                        row(0) + 18.0 + i as f32 * 28.0,
-                        *size,
-                        *color,
+                        row(3) + 34.0 + i as f32 * 23.0,
+                        12.5,
+                        t.text_muted,
                     );
                 }
             }
@@ -1525,15 +1741,21 @@ impl App {
         p.rounded_rect(r, 14.0, t.surface);
         p.border(r, 14.0, 1.0, t.border);
         let title = if paths.len() == 1 {
-            format!(
-                "Move “{}” to trash?",
-                paths[0]
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default()
+            i18n::tf(
+                "dialog.trash_one",
+                &[(
+                    "name",
+                    &paths[0]
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                )],
             )
         } else {
-            format!("Move {} items to trash?", paths.len())
+            i18n::tf(
+                "dialog.trash_many",
+                &[("count", &i18n::fmt_int(paths.len() as i64))],
+            )
         };
         text.draw(
             p.framebuffer(),
@@ -1545,20 +1767,26 @@ impl App {
         );
         text.draw(
             p.framebuffer(),
-            "You can restore them from the trash later.",
+            &i18n::t("dialog.trash_restore"),
             r.left() + 24.0,
             r.top() + 74.0,
             13.0,
             t.text_muted,
         );
         let (cancel, confirm) = Self::confirm_rects(r);
-        self.draw_segment(p, text, cancel, "Cancel (Esc)", false);
+        self.draw_segment(
+            p,
+            text,
+            cancel,
+            &format!("{} (Esc)", i18n::t("dialog.cancel")),
+            false,
+        );
         p.rounded_rect(confirm, 9.0, t.danger);
-        let label = "Move to Trash";
-        let tw = text.width(label, 13.0);
+        let label = i18n::t("dialog.move_to_trash");
+        let tw = text.width(&label, 13.0);
         text.draw(
             p.framebuffer(),
-            label,
+            &label,
             confirm.left() + (confirm.width() - tw) / 2.0,
             confirm.center().y + 5.0,
             13.0,

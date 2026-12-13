@@ -1,0 +1,1959 @@
+//! App localization: message catalogs for en/es/fr/de/ru/ja/ar wired
+//! into the main chrome (sidebar, toolbar, headers, context menus,
+//! status bar, settings, confirm dialogs), language preference +
+//! system-locale detection, pluralized counts, and localized
+//! number/size/date formatting. Built on `foundation::i18n`.
+//!
+//! The current locale is process-global (set at startup from the
+//! saved preference / `UNIFY_LANG` / OS locale, and live when the
+//! user changes it in Settings) because draw code everywhere takes
+//! `&self`; threading a locale through every draw/hit-test signature
+//! would touch the whole app for no behavioral gain. Strings not yet
+//! in the catalog fall back to English via the catalog chain.
+
+use foundation::i18n::{format_date, format_number, Date, Locale, MessageCatalog, PluralCategory};
+use std::sync::{OnceLock, RwLock};
+
+/// Shipped languages: (id, native name shown in Settings).
+pub(crate) const LANGUAGES: [(&str, &str); 7] = [
+    ("en", "English"),
+    ("es", "Español"),
+    ("fr", "Français"),
+    ("de", "Deutsch"),
+    ("ru", "Русский"),
+    ("ja", "日本語"),
+    ("ar", "العربية"),
+];
+
+#[cfg(test)]
+fn lang_index(language: &str) -> usize {
+    LANGUAGES
+        .iter()
+        .position(|(id, _)| *id == language)
+        .unwrap_or(0)
+}
+
+/// Message table: key -> [en, es, fr, de, ru, ja, ar].
+/// Every row must have all seven; `catalog_completeness` test enforces
+/// non-empty cells so a missing translation is a test failure, not a
+/// silent English fallback in the UI.
+const STRINGS: &[(&str, [&str; 7])] = &[
+    // Sidebar / places
+    (
+        "sidebar.quick_access",
+        [
+            "QUICK ACCESS",
+            "ACCESO RÁPIDO",
+            "ACCÈS RAPIDE",
+            "SCHNELLZUGRIFF",
+            "БЫСТРЫЙ ДОСТУП",
+            "クイックアクセス",
+            "الوصول السريع",
+        ],
+    ),
+    (
+        "sidebar.network",
+        [
+            "NETWORK",
+            "RED",
+            "RÉSEAU",
+            "NETZWERK",
+            "СЕТЬ",
+            "ネットワーク",
+            "الشبكة",
+        ],
+    ),
+    (
+        "sidebar.saved_searches",
+        [
+            "SAVED SEARCHES",
+            "BÚSQUEDAS GUARDADAS",
+            "RECHERCHES ENREGISTRÉES",
+            "GESPEICHERTE SUCHEN",
+            "СОХРАНЁННЫЕ ПОИСКИ",
+            "保存した検索",
+            "عمليات بحث محفوظة",
+        ],
+    ),
+    (
+        "sidebar.tags",
+        [
+            "TAGS",
+            "ETIQUETAS",
+            "ÉTIQUETTES",
+            "TAGS",
+            "ТЕГИ",
+            "タグ",
+            "الوسوم",
+        ],
+    ),
+    (
+        "sidebar.connect",
+        [
+            "Connect…",
+            "Conectar…",
+            "Se connecter…",
+            "Verbinden…",
+            "Подключить…",
+            "接続…",
+            "اتصال…",
+        ],
+    ),
+    (
+        "sidebar.all_items",
+        [
+            "All items",
+            "Todos los elementos",
+            "Tous les éléments",
+            "Alle Elemente",
+            "Все элементы",
+            "すべての項目",
+            "كل العناصر",
+        ],
+    ),
+    (
+        "place.home",
+        [
+            "Home",
+            "Inicio",
+            "Accueil",
+            "Start",
+            "Домой",
+            "ホーム",
+            "الرئيسية",
+        ],
+    ),
+    (
+        "place.desktop",
+        [
+            "Desktop",
+            "Escritorio",
+            "Bureau",
+            "Desktop",
+            "Рабочий стол",
+            "デスクトップ",
+            "سطح المكتب",
+        ],
+    ),
+    (
+        "place.documents",
+        [
+            "Documents",
+            "Documentos",
+            "Documents",
+            "Dokumente",
+            "Документы",
+            "ドキュメント",
+            "المستندات",
+        ],
+    ),
+    (
+        "place.downloads",
+        [
+            "Downloads",
+            "Descargas",
+            "Téléchargements",
+            "Downloads",
+            "Загрузки",
+            "ダウンロード",
+            "التنزيلات",
+        ],
+    ),
+    (
+        "place.pictures",
+        [
+            "Pictures",
+            "Imágenes",
+            "Images",
+            "Bilder",
+            "Изображения",
+            "ピクチャ",
+            "الصور",
+        ],
+    ),
+    (
+        "place.music",
+        [
+            "Music",
+            "Música",
+            "Musique",
+            "Musik",
+            "Музыка",
+            "ミュージック",
+            "الموسيقى",
+        ],
+    ),
+    (
+        "place.videos",
+        [
+            "Videos",
+            "Vídeos",
+            "Vidéos",
+            "Videos",
+            "Видео",
+            "ビデオ",
+            "مقاطع الفيديو",
+        ],
+    ),
+    (
+        "place.computer",
+        [
+            "Computer (/)",
+            "Equipo (/)",
+            "Ordinateur (/)",
+            "Computer (/)",
+            "Компьютер (/)",
+            "コンピューター (/)",
+            "الكمبيوتر (/)",
+        ],
+    ),
+    (
+        "app.tagline1",
+        [
+            "Our UI, renderer and text.",
+            "Nuestra interfaz y texto.",
+            "Notre interface et texte.",
+            "Unsere UI und Textengine.",
+            "Наш интерфейс и текст.",
+            "独自のUIとテキスト。",
+            "واجهتنا ومحرّك النصوص.",
+        ],
+    ),
+    (
+        "app.tagline2",
+        [
+            "No dependencies above the OS.",
+            "Sin dependencias sobre el SO.",
+            "Aucune dépendance sur l'OS.",
+            "Keine Abhängigkeiten über dem OS.",
+            "Без зависимостей поверх ОС.",
+            "OS以上の依存なし。",
+            "لا تبعيات فوق نظام التشغيل.",
+        ],
+    ),
+    // Toolbar / fields
+    (
+        "field.path",
+        ["Path", "Ruta", "Chemin", "Pfad", "Путь", "パス", "المسار"],
+    ),
+    (
+        "field.search_folder",
+        [
+            "Search this folder",
+            "Buscar en esta carpeta",
+            "Rechercher dans ce dossier",
+            "Diesen Ordner durchsuchen",
+            "Поиск в этой папке",
+            "このフォルダーを検索",
+            "البحث في هذا المجلد",
+        ],
+    ),
+    (
+        "top.dark",
+        [
+            "Dark",
+            "Oscuro",
+            "Sombre",
+            "Dunkel",
+            "Тёмная",
+            "ダーク",
+            "داكن",
+        ],
+    ),
+    (
+        "top.light",
+        [
+            "Light",
+            "Claro",
+            "Clair",
+            "Hell",
+            "Светлая",
+            "ライト",
+            "فاتح",
+        ],
+    ),
+    (
+        "top.preview",
+        [
+            "Preview",
+            "Vista previa",
+            "Aperçu",
+            "Vorschau",
+            "Предпросмотр",
+            "プレビュー",
+            "معاينة",
+        ],
+    ),
+    (
+        "top.dual",
+        [
+            "Dual",
+            "Doble",
+            "Double",
+            "Dual",
+            "Две панели",
+            "デュアル",
+            "مزدوج",
+        ],
+    ),
+    (
+        "top.term",
+        [
+            "Term",
+            "Terminal",
+            "Terminal",
+            "Terminal",
+            "Терминал",
+            "端末",
+            "الطرفية",
+        ],
+    ),
+    // Views / columns / header
+    (
+        "view.list",
+        [
+            "List",
+            "Lista",
+            "Liste",
+            "Liste",
+            "Список",
+            "リスト",
+            "قائمة",
+        ],
+    ),
+    (
+        "view.grid",
+        [
+            "Grid",
+            "Cuadrícula",
+            "Grille",
+            "Raster",
+            "Сетка",
+            "グリッド",
+            "شبكة",
+        ],
+    ),
+    (
+        "view.columns",
+        [
+            "Columns",
+            "Columnas",
+            "Colonnes",
+            "Spalten",
+            "Колонки",
+            "カラム",
+            "أعمدة",
+        ],
+    ),
+    (
+        "view.gallery",
+        [
+            "Gallery",
+            "Galería",
+            "Galerie",
+            "Galerie",
+            "Галерея",
+            "ギャラリー",
+            "معرض",
+        ],
+    ),
+    (
+        "view.grid_hint",
+        [
+            "Grid view",
+            "Vista de cuadrícula",
+            "Vue grille",
+            "Rasteransicht",
+            "Вид сеткой",
+            "グリッド表示",
+            "عرض الشبكة",
+        ],
+    ),
+    (
+        "view.columns_hint",
+        [
+            "Column view — click a folder to drill in, ← goes back",
+            "Columnas: clic en una carpeta para entrar, ← vuelve",
+            "Colonnes : cliquez un dossier, ← retour",
+            "Spalten: Ordner anklicken, ← zurück",
+            "Колонки: щелчок по папке открывает её, ← назад",
+            "カラム表示 — フォルダーをクリック、←で戻る",
+            "عرض الأعمدة — انقر مجلدًا للدخول، ← للرجوع",
+        ],
+    ),
+    (
+        "view.gallery_hint",
+        [
+            "Gallery view — ← → to browse, double-click to open",
+            "Galería: ← → para explorar, doble clic para abrir",
+            "Galerie : ← → pour parcourir, double-clic pour ouvrir",
+            "Galerie: ← → blättern, Doppelklick öffnet",
+            "Галерея: ← → листать, двойной щелчок открывает",
+            "ギャラリー — ← →で移動、ダブルクリックで開く",
+            "عرض المعرض — ← → للتصفح، نقر مزدوج للفتح",
+        ],
+    ),
+    (
+        "col.name",
+        ["Name", "Nombre", "Nom", "Name", "Имя", "名前", "الاسم"],
+    ),
+    (
+        "col.type",
+        ["Type", "Tipo", "Type", "Typ", "Тип", "種類", "النوع"],
+    ),
+    (
+        "col.size",
+        [
+            "Size",
+            "Tamaño",
+            "Taille",
+            "Größe",
+            "Размер",
+            "サイズ",
+            "الحجم",
+        ],
+    ),
+    (
+        "col.modified",
+        [
+            "Modified",
+            "Modificado",
+            "Modifié",
+            "Geändert",
+            "Изменён",
+            "更新日時",
+            "تاريخ التعديل",
+        ],
+    ),
+    (
+        "header.hidden",
+        [
+            "Hidden",
+            "Ocultos",
+            "Masqués",
+            "Versteckt",
+            "Скрытые",
+            "隠し",
+            "المخفية",
+        ],
+    ),
+    (
+        "header.close",
+        [
+            "Close",
+            "Cerrar",
+            "Fermer",
+            "Schließen",
+            "Закрыть",
+            "閉じる",
+            "إغلاق",
+        ],
+    ),
+    (
+        "header.disconnect",
+        [
+            "Disconnect",
+            "Desconectar",
+            "Déconnecter",
+            "Trennen",
+            "Отключить",
+            "切断",
+            "قطع الاتصال",
+        ],
+    ),
+    (
+        "preview.select",
+        [
+            "Select a file to preview it.",
+            "Selecciona un archivo para verlo.",
+            "Sélectionnez un fichier pour l'aperçu.",
+            "Datei für Vorschau auswählen.",
+            "Выберите файл для предпросмотра.",
+            "プレビューするファイルを選択。",
+            "اختر ملفًا لمعاينته.",
+        ],
+    ),
+    (
+        "sidebar.tags_hint",
+        [
+            "Right-click → Tags & Rating…",
+            "Clic derecho → Etiquetas…",
+            "Clic droit → Étiquettes…",
+            "Rechtsklick → Tags & Bewertung…",
+            "Правый щелчок → Теги и рейтинг…",
+            "右クリック → タグと評価…",
+            "انقر بزر الفأرة الأيمن ← الوسوم…",
+        ],
+    ),
+    (
+        "kind.folder",
+        [
+            "Folder",
+            "Carpeta",
+            "Dossier",
+            "Ordner",
+            "Папка",
+            "フォルダー",
+            "مجلد",
+        ],
+    ),
+    // Context menu
+    (
+        "menu.open",
+        [
+            "Open",
+            "Abrir",
+            "Ouvrir",
+            "Öffnen",
+            "Открыть",
+            "開く",
+            "فتح",
+        ],
+    ),
+    (
+        "menu.copy",
+        [
+            "Copy",
+            "Copiar",
+            "Copier",
+            "Kopieren",
+            "Копировать",
+            "コピー",
+            "نسخ",
+        ],
+    ),
+    (
+        "menu.cut",
+        [
+            "Cut",
+            "Cortar",
+            "Couper",
+            "Ausschneiden",
+            "Вырезать",
+            "切り取り",
+            "قص",
+        ],
+    ),
+    (
+        "menu.copy_path",
+        [
+            "Copy Path",
+            "Copiar ruta",
+            "Copier le chemin",
+            "Pfad kopieren",
+            "Копировать путь",
+            "パスをコピー",
+            "نسخ المسار",
+        ],
+    ),
+    (
+        "menu.copy_name",
+        [
+            "Copy Name",
+            "Copiar nombre",
+            "Copier le nom",
+            "Name kopieren",
+            "Копировать имя",
+            "名前をコピー",
+            "نسخ الاسم",
+        ],
+    ),
+    (
+        "menu.copy_current_path",
+        [
+            "Copy Current Path",
+            "Copiar ruta actual",
+            "Copier le chemin actuel",
+            "Aktuellen Pfad kopieren",
+            "Копировать текущий путь",
+            "現在のパスをコピー",
+            "نسخ المسار الحالي",
+        ],
+    ),
+    (
+        "menu.quick_look",
+        [
+            "Quick Look",
+            "Vista rápida",
+            "Aperçu rapide",
+            "Schnellansicht",
+            "Быстрый просмотр",
+            "クイックルック",
+            "نظرة سريعة",
+        ],
+    ),
+    (
+        "menu.rename",
+        [
+            "Rename",
+            "Renombrar",
+            "Renommer",
+            "Umbenennen",
+            "Переименовать",
+            "名前を変更",
+            "إعادة تسمية",
+        ],
+    ),
+    (
+        "menu.batch_rename",
+        [
+            "Batch Rename…",
+            "Renombrar en lote…",
+            "Renommer par lot…",
+            "Stapel-Umbenennen…",
+            "Групповое переименование…",
+            "一括名前変更…",
+            "إعادة تسمية جماعية…",
+        ],
+    ),
+    (
+        "menu.nearby",
+        [
+            "Share Nearby…",
+            "Compartir cerca…",
+            "Partager à proximité…",
+            "In der Nähe teilen…",
+            "Поделиться рядом…",
+            "近くのデバイスと共有…",
+            "مشاركة قريبة…",
+        ],
+    ),
+    (
+        "menu.tags",
+        [
+            "Tags & Rating…",
+            "Etiquetas y valoración…",
+            "Étiquettes et note…",
+            "Tags & Bewertung…",
+            "Теги и рейтинг…",
+            "タグと評価…",
+            "الوسوم والتقييم…",
+        ],
+    ),
+    (
+        "menu.add_shelf",
+        [
+            "Add to Shelf",
+            "Añadir al estante",
+            "Ajouter à l'étagère",
+            "Zum Regal hinzufügen",
+            "Добавить на полку",
+            "シェルフに追加",
+            "إضافة إلى الرف",
+        ],
+    ),
+    (
+        "menu.trash",
+        [
+            "Delete to Trash",
+            "Mover a la papelera",
+            "Mettre à la corbeille",
+            "In den Papierkorb",
+            "В корзину",
+            "ゴミ箱へ移動",
+            "نقل إلى المهملات",
+        ],
+    ),
+    (
+        "menu.properties",
+        [
+            "Properties",
+            "Propiedades",
+            "Propriétés",
+            "Eigenschaften",
+            "Свойства",
+            "プロパティ",
+            "الخصائص",
+        ],
+    ),
+    (
+        "menu.refresh",
+        [
+            "Refresh",
+            "Actualizar",
+            "Actualiser",
+            "Aktualisieren",
+            "Обновить",
+            "更新",
+            "تحديث",
+        ],
+    ),
+    (
+        "menu.settings",
+        [
+            "Settings…",
+            "Ajustes…",
+            "Paramètres…",
+            "Einstellungen…",
+            "Настройки…",
+            "設定…",
+            "الإعدادات…",
+        ],
+    ),
+    (
+        "menu.new_folder",
+        [
+            "New Folder",
+            "Nueva carpeta",
+            "Nouveau dossier",
+            "Neuer Ordner",
+            "Новая папка",
+            "新しいフォルダー",
+            "مجلد جديد",
+        ],
+    ),
+    (
+        "menu.paste",
+        [
+            "Paste",
+            "Pegar",
+            "Coller",
+            "Einfügen",
+            "Вставить",
+            "貼り付け",
+            "لصق",
+        ],
+    ),
+    (
+        "menu.paste_file",
+        [
+            "Paste Clipboard as File",
+            "Pegar portapapeles como archivo",
+            "Coller le presse-papiers comme fichier",
+            "Zwischenablage als Datei einfügen",
+            "Вставить буфер как файл",
+            "クリップボードをファイルとして貼り付け",
+            "لصق الحافظة كملف",
+        ],
+    ),
+    (
+        "menu.shelf",
+        [
+            "Drag Shelf",
+            "Estante",
+            "Étagère",
+            "Regal",
+            "Полка",
+            "シェルフ",
+            "الرف",
+        ],
+    ),
+    (
+        "menu.duplicates",
+        [
+            "Find Duplicates",
+            "Buscar duplicados",
+            "Trouver les doublons",
+            "Duplikate finden",
+            "Найти дубликаты",
+            "重複を検索",
+            "البحث عن التكرارات",
+        ],
+    ),
+    (
+        "menu.treemap",
+        [
+            "Disk Usage Treemap",
+            "Mapa de uso del disco",
+            "Carte d'utilisation du disque",
+            "Festplatten-Treemap",
+            "Карта диска",
+            "ディスク使用量マップ",
+            "خريطة استخدام القرص",
+        ],
+    ),
+    (
+        "menu.show_hidden",
+        [
+            "Show Hidden Files",
+            "Mostrar archivos ocultos",
+            "Afficher les fichiers masqués",
+            "Versteckte Dateien anzeigen",
+            "Показывать скрытые файлы",
+            "隠しファイルを表示",
+            "إظهار الملفات المخفية",
+        ],
+    ),
+    (
+        "menu.list_view",
+        [
+            "List View",
+            "Vista de lista",
+            "Vue liste",
+            "Listenansicht",
+            "Вид списком",
+            "リスト表示",
+            "عرض القائمة",
+        ],
+    ),
+    (
+        "menu.grid_view",
+        [
+            "Grid View",
+            "Vista de cuadrícula",
+            "Vue grille",
+            "Rasteransicht",
+            "Вид сеткой",
+            "グリッド表示",
+            "عرض الشبكة",
+        ],
+    ),
+    (
+        "menu.column_view",
+        [
+            "Column View",
+            "Vista de columnas",
+            "Vue colonnes",
+            "Spaltenansicht",
+            "Вид колонками",
+            "カラム表示",
+            "عرض الأعمدة",
+        ],
+    ),
+    (
+        "menu.gallery_view",
+        [
+            "Gallery View",
+            "Vista de galería",
+            "Vue galerie",
+            "Galerieansicht",
+            "Вид галереей",
+            "ギャラリー表示",
+            "عرض المعرض",
+        ],
+    ),
+    (
+        "menu.terminal",
+        [
+            "Terminal",
+            "Terminal",
+            "Terminal",
+            "Terminal",
+            "Терминал",
+            "ターミナル",
+            "الطرفية",
+        ],
+    ),
+    (
+        "menu.open_archive",
+        [
+            "Open Archive",
+            "Abrir archivo comprimido",
+            "Ouvrir l'archive",
+            "Archiv öffnen",
+            "Открыть архив",
+            "アーカイブを開く",
+            "فتح الأرشيف",
+        ],
+    ),
+    (
+        "menu.extract_here",
+        [
+            "Extract Here",
+            "Extraer aquí",
+            "Extraire ici",
+            "Hier entpacken",
+            "Распаковать сюда",
+            "ここに展開",
+            "استخراج هنا",
+        ],
+    ),
+    (
+        "menu.extract_to",
+        [
+            "Extract to {name}/",
+            "Extraer en {name}/",
+            "Extraire dans {name}/",
+            "Entpacken nach {name}/",
+            "Распаковать в {name}/",
+            "{name}/ に展開",
+            "استخراج إلى {name}/",
+        ],
+    ),
+    (
+        "menu.compress_zip",
+        [
+            "Compress to ZIP",
+            "Comprimir en ZIP",
+            "Compresser en ZIP",
+            "Als ZIP komprimieren",
+            "Сжать в ZIP",
+            "ZIPに圧縮",
+            "ضغط إلى ZIP",
+        ],
+    ),
+    (
+        "menu.compress_targz",
+        [
+            "Compress to TAR.GZ",
+            "Comprimir en TAR.GZ",
+            "Compresser en TAR.GZ",
+            "Als TAR.GZ komprimieren",
+            "Сжать в TAR.GZ",
+            "TAR.GZに圧縮",
+            "ضغط إلى TAR.GZ",
+        ],
+    ),
+    // Status / transient
+    (
+        "status.path_copied",
+        [
+            "Path copied",
+            "Ruta copiada",
+            "Chemin copié",
+            "Pfad kopiert",
+            "Путь скопирован",
+            "パスをコピーしました",
+            "تم نسخ المسار",
+        ],
+    ),
+    (
+        "status.name_copied",
+        [
+            "Name copied",
+            "Nombre copiado",
+            "Nom copié",
+            "Name kopiert",
+            "Имя скопировано",
+            "名前をコピーしました",
+            "تم نسخ الاسم",
+        ],
+    ),
+    (
+        "status.refreshed",
+        [
+            "Refreshed",
+            "Actualizado",
+            "Actualisé",
+            "Aktualisiert",
+            "Обновлено",
+            "更新しました",
+            "تم التحديث",
+        ],
+    ),
+    // Settings
+    (
+        "settings.title",
+        [
+            "Settings",
+            "Ajustes",
+            "Paramètres",
+            "Einstellungen",
+            "Настройки",
+            "設定",
+            "الإعدادات",
+        ],
+    ),
+    (
+        "settings.appearance",
+        [
+            "Appearance",
+            "Apariencia",
+            "Apparence",
+            "Darstellung",
+            "Внешний вид",
+            "外観",
+            "المظهر",
+        ],
+    ),
+    (
+        "settings.behavior",
+        [
+            "Behavior",
+            "Comportamiento",
+            "Comportement",
+            "Verhalten",
+            "Поведение",
+            "動作",
+            "السلوك",
+        ],
+    ),
+    (
+        "settings.nearby",
+        [
+            "Nearby",
+            "Cercano",
+            "À proximité",
+            "In der Nähe",
+            "Рядом",
+            "近くのデバイス",
+            "القريب",
+        ],
+    ),
+    (
+        "settings.index",
+        [
+            "Index",
+            "Índice",
+            "Index",
+            "Index",
+            "Индекс",
+            "インデックス",
+            "الفهرس",
+        ],
+    ),
+    (
+        "settings.about",
+        [
+            "About",
+            "Acerca de",
+            "À propos",
+            "Info",
+            "О программе",
+            "情報",
+            "حول",
+        ],
+    ),
+    (
+        "settings.theme",
+        [
+            "Theme",
+            "Tema",
+            "Thème",
+            "Design",
+            "Тема",
+            "テーマ",
+            "السمة",
+        ],
+    ),
+    (
+        "settings.theme_sub",
+        [
+            "System follows your OS",
+            "El sistema sigue tu SO",
+            "Système suit votre OS",
+            "System folgt dem OS",
+            "Системная следует ОС",
+            "システムはOSに従います",
+            "النظام يتبع نظام التشغيل",
+        ],
+    ),
+    (
+        "settings.accent",
+        [
+            "Accent color",
+            "Color de acento",
+            "Couleur d'accent",
+            "Akzentfarbe",
+            "Акцентный цвет",
+            "アクセントカラー",
+            "لون التمييز",
+        ],
+    ),
+    (
+        "settings.density",
+        [
+            "Density",
+            "Densidad",
+            "Densité",
+            "Dichte",
+            "Плотность",
+            "密度",
+            "الكثافة",
+        ],
+    ),
+    (
+        "settings.density_sub",
+        [
+            "Row height + spacing",
+            "Altura de fila y espaciado",
+            "Hauteur des lignes",
+            "Zeilenhöhe + Abstand",
+            "Высота строк и отступы",
+            "行の高さと間隔",
+            "ارتفاع الصف والتباعد",
+        ],
+    ),
+    (
+        "settings.font_size",
+        [
+            "Font size",
+            "Tamaño de fuente",
+            "Taille de police",
+            "Schriftgröße",
+            "Размер шрифта",
+            "フォントサイズ",
+            "حجم الخط",
+        ],
+    ),
+    (
+        "settings.preview_pane",
+        [
+            "Preview pane",
+            "Panel de vista previa",
+            "Panneau d'aperçu",
+            "Vorschaufenster",
+            "Панель предпросмотра",
+            "プレビューパネル",
+            "لوحة المعاينة",
+        ],
+    ),
+    (
+        "settings.dual_pane",
+        [
+            "Dual pane",
+            "Doble panel",
+            "Double panneau",
+            "Zwei Fenster",
+            "Две панели",
+            "デュアルペイン",
+            "لوحة مزدوجة",
+        ],
+    ),
+    (
+        "settings.language",
+        [
+            "Language",
+            "Idioma",
+            "Langue",
+            "Sprache",
+            "Язык",
+            "言語",
+            "اللغة",
+        ],
+    ),
+    (
+        "settings.language_sub",
+        [
+            "Interface language",
+            "Idioma de la interfaz",
+            "Langue de l'interface",
+            "Oberflächensprache",
+            "Язык интерфейса",
+            "インターフェース言語",
+            "لغة الواجهة",
+        ],
+    ),
+    (
+        "settings.system",
+        [
+            "System",
+            "Sistema",
+            "Système",
+            "System",
+            "Системный",
+            "システム",
+            "النظام",
+        ],
+    ),
+    (
+        "settings.light",
+        [
+            "Light",
+            "Claro",
+            "Clair",
+            "Hell",
+            "Светлая",
+            "ライト",
+            "فاتح",
+        ],
+    ),
+    (
+        "settings.dark",
+        [
+            "Dark",
+            "Oscuro",
+            "Sombre",
+            "Dunkel",
+            "Тёмная",
+            "ダーク",
+            "داكن",
+        ],
+    ),
+    (
+        "settings.compact",
+        [
+            "Compact",
+            "Compacto",
+            "Compact",
+            "Kompakt",
+            "Компактная",
+            "コンパクト",
+            "مضغوط",
+        ],
+    ),
+    (
+        "settings.comfortable",
+        [
+            "Comfortable",
+            "Cómodo",
+            "Confortable",
+            "Komfortabel",
+            "Удобная",
+            "標準",
+            "مريح",
+        ],
+    ),
+    (
+        "settings.spacious",
+        [
+            "Spacious",
+            "Amplio",
+            "Spacieux",
+            "Geräumig",
+            "Просторная",
+            "ゆったり",
+            "واسع",
+        ],
+    ),
+    (
+        "settings.show_hidden",
+        [
+            "Show hidden files",
+            "Mostrar archivos ocultos",
+            "Afficher les fichiers masqués",
+            "Versteckte Dateien anzeigen",
+            "Показывать скрытые файлы",
+            "隠しファイルを表示",
+            "إظهار الملفات المخفية",
+        ],
+    ),
+    (
+        "settings.confirm_delete",
+        [
+            "Confirm before delete",
+            "Confirmar antes de eliminar",
+            "Confirmer avant suppression",
+            "Vor dem Löschen bestätigen",
+            "Подтверждать удаление",
+            "削除前に確認",
+            "التأكيد قبل الحذف",
+        ],
+    ),
+    (
+        "settings.confirm_delete_sub",
+        [
+            "Ask before moving to trash",
+            "Preguntar antes de mover a la papelera",
+            "Demander avant la corbeille",
+            "Vor Papierkorb fragen",
+            "Спрашивать перед корзиной",
+            "ゴミ箱へ移動前に確認",
+            "السؤال قبل النقل إلى المهملات",
+        ],
+    ),
+    (
+        "settings.open_with",
+        [
+            "Open items with",
+            "Abrir elementos con",
+            "Ouvrir les éléments avec",
+            "Elemente öffnen mit",
+            "Открывать элементы",
+            "開く方法",
+            "فتح العناصر بـ",
+        ],
+    ),
+    (
+        "settings.single_click",
+        [
+            "Single click",
+            "Un clic",
+            "Simple clic",
+            "Einfachklick",
+            "Один щелчок",
+            "シングルクリック",
+            "نقرة واحدة",
+        ],
+    ),
+    (
+        "settings.double_click",
+        [
+            "Double click",
+            "Doble clic",
+            "Double clic",
+            "Doppelklick",
+            "Двойной щелчок",
+            "ダブルクリック",
+            "نقرتان",
+        ],
+    ),
+    (
+        "settings.verify_copies",
+        [
+            "Verify copies",
+            "Verificar copias",
+            "Vérifier les copies",
+            "Kopien prüfen",
+            "Проверять копии",
+            "コピーを検証",
+            "التحقق من النسخ",
+        ],
+    ),
+    (
+        "settings.verify_copies_sub",
+        [
+            "SHA-256 check after copying",
+            "Comprobación SHA-256 tras copiar",
+            "Contrôle SHA-256 après copie",
+            "SHA-256-Prüfung nach dem Kopieren",
+            "Проверка SHA-256 после копирования",
+            "コピー後にSHA-256確認",
+            "فحص SHA-256 بعد النسخ",
+        ],
+    ),
+    (
+        "settings.device_name",
+        [
+            "Device name",
+            "Nombre del dispositivo",
+            "Nom de l'appareil",
+            "Gerätename",
+            "Имя устройства",
+            "デバイス名",
+            "اسم الجهاز",
+        ],
+    ),
+    (
+        "settings.device_name_sub",
+        [
+            "Shown to nearby devices",
+            "Visible para dispositivos cercanos",
+            "Visible par les appareils proches",
+            "Für nahe Geräte sichtbar",
+            "Видно устройствам рядом",
+            "近くのデバイスに表示",
+            "يظهر للأجهزة القريبة",
+        ],
+    ),
+    (
+        "settings.visibility",
+        [
+            "Visibility",
+            "Visibilidad",
+            "Visibilité",
+            "Sichtbarkeit",
+            "Видимость",
+            "表示",
+            "الظهور",
+        ],
+    ),
+    (
+        "settings.visibility_sub",
+        [
+            "Who can discover you",
+            "Quién puede descubrirte",
+            "Qui peut vous découvrir",
+            "Wer dich finden kann",
+            "Кто может вас обнаружить",
+            "検出できる相手",
+            "من يمكنه اكتشافك",
+        ],
+    ),
+    (
+        "settings.everyone",
+        [
+            "Everyone",
+            "Todos",
+            "Tout le monde",
+            "Jeder",
+            "Все",
+            "全員",
+            "الجميع",
+        ],
+    ),
+    (
+        "settings.trusted_only",
+        [
+            "Trusted only",
+            "Solo de confianza",
+            "De confiance seulement",
+            "Nur vertraute",
+            "Только доверенные",
+            "信頼済みのみ",
+            "الموثوقة فقط",
+        ],
+    ),
+    (
+        "settings.hidden_vis",
+        [
+            "Hidden",
+            "Oculto",
+            "Masqué",
+            "Versteckt",
+            "Скрыт",
+            "非表示",
+            "مخفي",
+        ],
+    ),
+    (
+        "settings.receive_folder",
+        [
+            "Receive folder",
+            "Carpeta de recepción",
+            "Dossier de réception",
+            "Empfangsordner",
+            "Папка приёма",
+            "受信フォルダー",
+            "مجلد الاستلام",
+        ],
+    ),
+    (
+        "settings.receive_folder_sub",
+        [
+            "Blank = current folder",
+            "Vacío = carpeta actual",
+            "Vide = dossier actuel",
+            "Leer = aktueller Ordner",
+            "Пусто = текущая папка",
+            "空欄 = 現在のフォルダー",
+            "فارغ = المجلد الحالي",
+        ],
+    ),
+    (
+        "settings.trusted_devices",
+        [
+            "Trusted devices",
+            "Dispositivos de confianza",
+            "Appareils de confiance",
+            "Vertraute Geräte",
+            "Доверенные устройства",
+            "信頼済みデバイス",
+            "الأجهزة الموثوقة",
+        ],
+    ),
+    (
+        "settings.remove",
+        [
+            "Remove",
+            "Quitar",
+            "Retirer",
+            "Entfernen",
+            "Удалить",
+            "削除",
+            "إزالة",
+        ],
+    ),
+    (
+        "settings.index_roots",
+        [
+            "Index roots",
+            "Raíces del índice",
+            "Racines de l'index",
+            "Indexwurzeln",
+            "Корни индекса",
+            "インデックスのルート",
+            "جذور الفهرس",
+        ],
+    ),
+    (
+        "settings.index_roots_sub",
+        [
+            "Blank = home folder",
+            "Vacío = carpeta personal",
+            "Vide = dossier personnel",
+            "Leer = Home-Ordner",
+            "Пусто = домашняя папка",
+            "空欄 = ホーム",
+            "فارغ = المجلد الرئيسي",
+        ],
+    ),
+    (
+        "settings.exclusions",
+        [
+            "Exclusions",
+            "Exclusiones",
+            "Exclusions",
+            "Ausschlüsse",
+            "Исключения",
+            "除外",
+            "الاستثناءات",
+        ],
+    ),
+    (
+        "settings.exclusions_sub",
+        [
+            "Folders never indexed",
+            "Carpetas nunca indexadas",
+            "Dossiers jamais indexés",
+            "Nie indexierte Ordner",
+            "Папки вне индекса",
+            "インデックスしないフォルダー",
+            "مجلدات لا تُفهرس أبدًا",
+        ],
+    ),
+    (
+        "settings.rebuild_index",
+        [
+            "Rebuild index",
+            "Reconstruir índice",
+            "Reconstruire l'index",
+            "Index neu aufbauen",
+            "Перестроить индекс",
+            "インデックス再構築",
+            "إعادة بناء الفهرس",
+        ],
+    ),
+    (
+        "settings.apply_reindex",
+        [
+            "Apply & reindex",
+            "Aplicar y reindexar",
+            "Appliquer et réindexer",
+            "Anwenden & neu indexieren",
+            "Применить и переиндексировать",
+            "適用して再構築",
+            "تطبيق وإعادة فهرسة",
+        ],
+    ),
+    // Dialogs (generic)
+    (
+        "dialog.cancel",
+        [
+            "Cancel",
+            "Cancelar",
+            "Annuler",
+            "Abbrechen",
+            "Отмена",
+            "キャンセル",
+            "إلغاء",
+        ],
+    ),
+    (
+        "dialog.delete",
+        [
+            "Delete",
+            "Eliminar",
+            "Supprimer",
+            "Löschen",
+            "Удалить",
+            "削除",
+            "حذف",
+        ],
+    ),
+    (
+        "dialog.ok",
+        ["OK", "Aceptar", "OK", "OK", "ОК", "OK", "حسنًا"],
+    ),
+    (
+        "dialog.apply",
+        [
+            "Apply",
+            "Aplicar",
+            "Appliquer",
+            "Anwenden",
+            "Применить",
+            "適用",
+            "تطبيق",
+        ],
+    ),
+    (
+        "dialog.trash_one",
+        [
+            "Move “{name}” to trash?",
+            "¿Mover «{name}» a la papelera?",
+            "Mettre « {name} » à la corbeille ?",
+            "„{name}“ in den Papierkorb?",
+            "Переместить «{name}» в корзину?",
+            "「{name}」をゴミ箱へ移動しますか？",
+            "نقل «{name}» إلى المهملات؟",
+        ],
+    ),
+    (
+        "dialog.trash_many",
+        [
+            "Move {count} items to trash?",
+            "¿Mover {count} elementos a la papelera?",
+            "Mettre {count} éléments à la corbeille ?",
+            "{count} Elemente in den Papierkorb?",
+            "Переместить {count} элементов в корзину?",
+            "{count} 項目をゴミ箱へ移動しますか？",
+            "نقل {count} عناصر إلى المهملات؟",
+        ],
+    ),
+    (
+        "dialog.trash_restore",
+        [
+            "You can restore them from the trash later.",
+            "Puedes restaurarlos desde la papelera.",
+            "Vous pourrez les restaurer depuis la corbeille.",
+            "Du kannst sie später wiederherstellen.",
+            "Их можно восстановить из корзины.",
+            "後でゴミ箱から復元できます。",
+            "يمكنك استعادتها من المهملات لاحقًا.",
+        ],
+    ),
+    (
+        "dialog.move_to_trash",
+        [
+            "Move to Trash",
+            "Mover a la papelera",
+            "Mettre à la corbeille",
+            "In den Papierkorb",
+            "В корзину",
+            "ゴミ箱へ移動",
+            "نقل إلى المهملات",
+        ],
+    ),
+    (
+        "dialog.confirm_delete_title",
+        [
+            "Move to Trash?",
+            "¿Mover a la papelera?",
+            "Mettre à la corbeille ?",
+            "In den Papierkorb?",
+            "В корзину?",
+            "ゴミ箱へ移動しますか？",
+            "النقل إلى المهملات؟",
+        ],
+    ),
+];
+
+/// Plural messages: key -> per-language (category, template) lists.
+/// `{count}` is locale-formatted by the catalog.
+const PLURALS: &[(&str, &[&[(PluralCategory, &str)]])] = &[
+    (
+        "status.shown",
+        &[
+            &[
+                (PluralCategory::One, "{count} item shown"),
+                (PluralCategory::Other, "{count} items shown"),
+            ],
+            &[
+                (PluralCategory::One, "{count} elemento"),
+                (PluralCategory::Other, "{count} elementos"),
+            ],
+            &[
+                (PluralCategory::One, "{count} élément"),
+                (PluralCategory::Other, "{count} éléments"),
+            ],
+            &[
+                (PluralCategory::One, "{count} Element"),
+                (PluralCategory::Other, "{count} Elemente"),
+            ],
+            &[
+                (PluralCategory::One, "Показан {count} элемент"),
+                (PluralCategory::Few, "Показано {count} элемента"),
+                (PluralCategory::Many, "Показано {count} элементов"),
+                (PluralCategory::Other, "Показано {count} элемента"),
+            ],
+            &[(PluralCategory::Other, "{count} 項目")],
+            &[
+                (PluralCategory::Zero, "لا عناصر"),
+                (PluralCategory::One, "عنصر واحد"),
+                (PluralCategory::Two, "عنصران"),
+                (PluralCategory::Few, "{count} عناصر"),
+                (PluralCategory::Many, "{count} عنصرًا"),
+                (PluralCategory::Other, "{count} عنصر"),
+            ],
+        ],
+    ),
+    (
+        "status.selected",
+        &[
+            &[
+                (PluralCategory::One, "{count} selected"),
+                (PluralCategory::Other, "{count} selected"),
+            ],
+            &[
+                (PluralCategory::One, "{count} seleccionado"),
+                (PluralCategory::Other, "{count} seleccionados"),
+            ],
+            &[
+                (PluralCategory::One, "{count} sélectionné"),
+                (PluralCategory::Other, "{count} sélectionnés"),
+            ],
+            &[
+                (PluralCategory::One, "{count} ausgewählt"),
+                (PluralCategory::Other, "{count} ausgewählt"),
+            ],
+            &[
+                (PluralCategory::One, "Выбран {count} элемент"),
+                (PluralCategory::Few, "Выбрано {count} элемента"),
+                (PluralCategory::Many, "Выбрано {count} элементов"),
+                (PluralCategory::Other, "Выбрано {count} элемента"),
+            ],
+            &[(PluralCategory::Other, "{count} 件選択")],
+            &[
+                (PluralCategory::Zero, "لا شيء محدد"),
+                (PluralCategory::One, "عنصر واحد محدد"),
+                (PluralCategory::Two, "عنصران محددان"),
+                (PluralCategory::Few, "{count} عناصر محددة"),
+                (PluralCategory::Many, "{count} عنصرًا محددًا"),
+                (PluralCategory::Other, "{count} عنصر محدد"),
+            ],
+        ],
+    ),
+];
+
+fn catalog() -> &'static MessageCatalog {
+    static CATALOG: OnceLock<MessageCatalog> = OnceLock::new();
+    CATALOG.get_or_init(|| {
+        let mut cat = MessageCatalog::new("en");
+        for (key, row) in STRINGS {
+            for (i, (id, _)) in LANGUAGES.iter().enumerate() {
+                cat.add(id, key, row[i]);
+            }
+        }
+        for (key, per_lang) in PLURALS {
+            for (i, (id, _)) in LANGUAGES.iter().enumerate() {
+                if let Some(forms) = per_lang.get(i) {
+                    for (category, template) in *forms {
+                        cat.add_plural(id, key, *category, template);
+                    }
+                }
+            }
+        }
+        cat
+    })
+}
+
+fn current() -> &'static RwLock<Locale> {
+    static CURRENT: OnceLock<RwLock<Locale>> = OnceLock::new();
+    CURRENT.get_or_init(|| RwLock::new(Locale::english()))
+}
+
+/// OS locale: `LC_ALL` > `LC_MESSAGES` > `LANG` on Unix (POSIX
+/// `es_ES.UTF-8` form), `GetUserDefaultLocaleName` on Windows.
+/// `C`/`POSIX`/unset degrade to English.
+pub(crate) fn system_locale() -> Locale {
+    #[cfg(windows)]
+    {
+        if let Some(tag) = windows_locale_name() {
+            return Locale::parse(&tag);
+        }
+    }
+    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
+        if let Ok(value) = std::env::var(var) {
+            let value = value.trim();
+            if value.is_empty() || value == "C" || value == "POSIX" {
+                continue;
+            }
+            // Strip encoding/modifier: es_ES.UTF-8@euro -> es_ES
+            let tag = value
+                .split(['.', '@'])
+                .next()
+                .unwrap_or(value)
+                .replace('_', "-");
+            return Locale::parse(&tag);
+        }
+    }
+    Locale::english()
+}
+
+#[cfg(windows)]
+fn windows_locale_name() -> Option<String> {
+    // LOCALE_NAME_MAX_LENGTH is 85 wide chars.
+    let mut buf = [0u16; 85];
+    extern "system" {
+        fn GetUserDefaultLocaleName(name: *mut u16, count: i32) -> i32;
+    }
+    let written = unsafe { GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32) };
+    if written <= 1 {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..(written - 1) as usize]))
+}
+
+/// Resolve a preference (`"system"`, `"es"`, `"pt-BR"`, ...) to the
+/// effective locale. Unsupported languages keep their tag (numbers/
+/// dates/plurals still localize where rules exist) and message
+/// lookup falls back to English.
+pub(crate) fn resolve(pref: &str) -> Locale {
+    if let Ok(forced) = std::env::var("UNIFY_LANG") {
+        if !forced.trim().is_empty() {
+            return Locale::parse(forced.trim());
+        }
+    }
+    if pref.is_empty() || pref == "system" {
+        system_locale()
+    } else {
+        Locale::parse(pref)
+    }
+}
+
+/// Set the process locale from a saved preference. Returns the
+/// effective locale tag.
+pub(crate) fn init(pref: &str) -> String {
+    let locale = resolve(pref);
+    let tag = locale.tag();
+    *current().write().unwrap() = locale;
+    tag
+}
+
+pub(crate) fn locale() -> Locale {
+    current().read().unwrap().clone()
+}
+
+pub(crate) fn is_rtl() -> bool {
+    current().read().unwrap().is_rtl()
+}
+
+/// Translate `key` in the current locale (English fallback).
+pub(crate) fn t(key: &str) -> String {
+    catalog().format(&locale(), key, &[])
+}
+
+/// Translate with `{name}` placeholders.
+pub(crate) fn tf(key: &str, args: &[(&str, &str)]) -> String {
+    catalog().format(&locale(), key, args)
+}
+
+/// Pluralized count message with locale-formatted `{count}`.
+pub(crate) fn tn(key: &str, count: usize) -> String {
+    catalog().format_plural(&locale(), key, count as f64, &[])
+}
+
+/// Localized integer (grouping + digits).
+pub(crate) fn fmt_int(value: i64) -> String {
+    foundation::i18n::format_integer(&locale(), value)
+}
+
+/// Localized byte size: number part localized (decimal separator,
+/// grouping, Arabic-Indic digits); unit abbreviations stay Latin
+/// (KB/MB/… are near-universal in file managers).
+pub(crate) fn fmt_size(bytes: u64) -> String {
+    const UNITS: [&str; 7] = ["B", "KB", "MB", "GB", "TB", "PB", "EB"];
+    let loc = locale();
+    if bytes < 1024 {
+        return format!("{} B", fmt_int(bytes as i64));
+    }
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{} {}", format_number(&loc, value, 1), UNITS[unit])
+}
+
+/// Localized short date from Unix seconds (UTC; std has no tz db).
+pub(crate) fn fmt_date(unix_seconds: i64) -> String {
+    if unix_seconds <= 0 {
+        return "—".to_string();
+    }
+    let days = unix_seconds.div_euclid(86_400);
+    // Civil-from-days (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    match Date::new(year as i32, m as u32, d as u32) {
+        Some(date) => format_date(&locale(), date),
+        None => "—".to_string(),
+    }
+}
+
+/// Localized label for a core `places()` entry, by its stable icon id.
+pub(crate) fn place_label(icon: &str, fallback: &str) -> String {
+    let key = match icon {
+        "home" => "place.home",
+        "desktop" => "place.desktop",
+        "documents" => "place.documents",
+        "downloads" => "place.downloads",
+        "pictures" => "place.pictures",
+        "music" => "place.music",
+        "videos" => "place.videos",
+        "drive" if fallback.starts_with("Computer") => "place.computer",
+        _ => return fallback.to_string(),
+    };
+    t(key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_completeness() {
+        // Every key translated in all seven languages, no empty cells,
+        // and each language actually differs from English somewhere
+        // (guards against copy-pasted rows).
+        for (key, row) in STRINGS {
+            for (i, cell) in row.iter().enumerate() {
+                assert!(!cell.trim().is_empty(), "{key} missing {}", LANGUAGES[i].0);
+            }
+        }
+        for i in 1..7 {
+            let differing = STRINGS.iter().filter(|(_, row)| row[i] != row[0]).count();
+            assert!(
+                differing > STRINGS.len() * 3 / 4,
+                "{} only {differing}/{} rows differ from English",
+                LANGUAGES[i].0,
+                STRINGS.len()
+            );
+        }
+        for (key, per_lang) in PLURALS {
+            assert_eq!(per_lang.len(), 7, "{key} plural languages");
+            for forms in *per_lang {
+                assert!(!forms.is_empty(), "{key} empty plural forms");
+            }
+        }
+    }
+
+    #[test]
+    fn translations_and_plurals() {
+        let cat = catalog();
+        assert_eq!(cat.format(&Locale::parse("es"), "menu.open", &[]), "Abrir");
+        assert_eq!(
+            cat.format(&Locale::parse("de-DE"), "menu.copy", &[]),
+            "Kopieren"
+        );
+        assert_eq!(cat.format(&Locale::parse("ja"), "col.size", &[]), "サイズ");
+        // Unsupported language falls back to English strings.
+        assert_eq!(
+            cat.format(&Locale::parse("pt-BR"), "menu.open", &[]),
+            "Open"
+        );
+        // Plural categories: ru few/many, ar zero/two, ja other.
+        assert_eq!(
+            cat.format_plural(&Locale::parse("ru"), "status.shown", 3.0, &[]),
+            "Показано 3 элемента"
+        );
+        assert_eq!(
+            cat.format_plural(&Locale::parse("ru"), "status.shown", 5.0, &[]),
+            "Показано 5 элементов"
+        );
+        assert_eq!(
+            cat.format_plural(&Locale::parse("ar"), "status.shown", 0.0, &[]),
+            "لا عناصر"
+        );
+        assert_eq!(
+            cat.format_plural(&Locale::parse("ar"), "status.shown", 2.0, &[]),
+            "عنصران"
+        );
+        assert_eq!(
+            cat.format_plural(&Locale::parse("es"), "status.selected", 1.0, &[]),
+            "1 seleccionado"
+        );
+        // Placeholder substitution.
+        assert_eq!(
+            cat.format(&Locale::parse("fr"), "menu.extract_to", &[("name", "docs")]),
+            "Extraire dans docs/"
+        );
+    }
+
+    #[test]
+    fn locale_resolution() {
+        // Explicit preference wins; region kept for date/number rules.
+        std::env::remove_var("UNIFY_LANG");
+        assert_eq!(resolve("es").tag(), "es");
+        assert_eq!(resolve("de-DE").tag(), "de-DE");
+        assert!(resolve("ar").is_rtl());
+        assert!(!resolve("ja").is_rtl());
+        assert_eq!(lang_index("fr"), 2);
+        assert_eq!(lang_index("pt"), 0);
+    }
+
+    #[test]
+    fn localized_formats() {
+        init("de");
+        assert_eq!(fmt_size(1536), "1,5 KB");
+        assert_eq!(fmt_size(512), "512 B");
+        assert_eq!(fmt_date(1_766_000_000), "17.12.2025");
+        init("en-US");
+        assert_eq!(fmt_size(1536), "1.5 KB");
+        assert_eq!(fmt_date(1_766_000_000), "12/17/2025");
+        init("ar");
+        // Arabic-Indic digits in sizes/dates.
+        assert!(fmt_size(1536).contains('١'));
+        assert!(fmt_date(1_766_000_000).contains('٢'));
+        init("en");
+    }
+}

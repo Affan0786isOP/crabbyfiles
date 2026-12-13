@@ -132,7 +132,7 @@ impl App {
     fn scroll_row_into_view(&mut self, vi: usize, w: f32, h: f32) {
         let content_h = (h - content_top() - STATUS_H).max(self.row_h());
         let (y, row_h) = if self.is_grid() && !self.dual {
-            let cols = grid_cols(self.content_right(w) - SIDEBAR_W).max(1);
+            let cols = grid_cols(self.content_right(w) - self.content_left(w)).max(1);
             ((vi / cols) as f32 * self.cell_h(), self.cell_h())
         } else {
             (vi as f32 * self.row_h(), self.row_h())
@@ -218,13 +218,13 @@ impl App {
                 .into_iter()
                 .find(|(bid, _)| *bid == id)
                 .map(|(_, r)| r)?,
-            FocusTarget::Nav(i) => nav_rect(i),
+            FocusTarget::Nav(i) => nav_rect(i, w),
             FocusTarget::Address => address_rect(w),
             FocusTarget::Search => search_rect(w),
             FocusTarget::Place(i) => {
                 let side_top = toolbar_y() + TOOLBAR_H;
                 Rect::new(
-                    10.0,
+                    sidebar_x(w) + 10.0,
                     side_top + 48.0 + i as f32 * 42.0,
                     SIDEBAR_W - 20.0,
                     36.0,
@@ -232,20 +232,21 @@ impl App {
             }
             FocusTarget::Sort(key) => {
                 let right = self.content_right(w);
-                let list_w = right - SIDEBAR_W;
+                let list_x = self.content_left(w);
+                let list_w = right - list_x;
                 let header_y = toolbar_y() + TOOLBAR_H;
                 let (x, width) = match key {
-                    SortKey::Name => (SIDEBAR_W + 50.0, list_w * 0.44 - 50.0),
+                    SortKey::Name => (list_x + 50.0, list_w * 0.44 - 50.0),
                     SortKey::Type => (
-                        SIDEBAR_W + list_w * 0.44,
-                        right - 390.0 - (SIDEBAR_W + list_w * 0.44),
+                        list_x + list_w * 0.44,
+                        right - 390.0 - (list_x + list_w * 0.44),
                     ),
                     SortKey::Size => (right - 198.0, 70.0),
                     SortKey::Modified => (right - 128.0, 110.0),
                 };
                 Rect::new(x, header_y + 4.0, width.max(40.0), HEADER_H - 8.0)
             }
-            FocusTarget::ToggleHidden => hidden_rect(self.content_right(w)),
+            FocusTarget::ToggleHidden => hidden_rect(self.content_right(w), self.content_left(w)),
             FocusTarget::Row(vi) => return self.row_rect(vi, w, h),
         };
         Some(rect)
@@ -270,17 +271,18 @@ impl App {
         } else if self.view == ViewMode::Gallery {
             return self.gallery_tile_rect(vi, w, h);
         } else if self.is_grid() {
-            let cols = grid_cols(self.content_right(w) - SIDEBAR_W).max(1);
+            let cols = grid_cols(self.content_right(w) - self.content_left(w)).max(1);
             let (row, col) = (vi / cols, vi % cols);
-            let x = SIDEBAR_W + 12.0 + col as f32 * CELL_W;
+            let vis_col = if i18n::is_rtl() { cols - 1 - col } else { col };
+            let x = self.content_left(w) + 12.0 + vis_col as f32 * CELL_W;
             let y = top + 10.0 + row as f32 * self.cell_h() - tab.scroll;
             Some(Rect::new(x, y, CELL_W - 10.0, self.cell_h() - 10.0))
         } else {
             let y = top + vi as f32 * self.row_h() - tab.scroll;
             Some(Rect::new(
-                SIDEBAR_W + 4.0,
+                self.content_left(w) + 4.0,
                 y + 2.0,
-                self.content_right(w) - SIDEBAR_W - 8.0,
+                self.content_right(w) - self.content_left(w) - 8.0,
                 self.row_h() - 4.0,
             ))
         }
@@ -300,9 +302,9 @@ impl App {
         // does not paint over the header/status bar.
         if matches!(target, FocusTarget::Row(_)) {
             p.push_clip(Rect::new(
-                SIDEBAR_W,
+                self.content_left(w),
                 content_top(),
-                self.content_right(w) - SIDEBAR_W,
+                self.content_right(w) - self.content_left(w),
                 h - content_top() - STATUS_H,
             ));
             p.border(r, 8.0, 2.5, self.theme.accent);
@@ -348,7 +350,7 @@ impl App {
         // Toolbar: nav buttons, address, search, window toggles.
         let mut toolbar_children: Vec<A11yNode> = Vec::new();
         for i in 0..4 {
-            toolbar_children.push(b.node(Role::Button, NAV_NAMES[i], nav_rect(i)).state(
+            toolbar_children.push(b.node(Role::Button, NAV_NAMES[i], nav_rect(i, w)).state(
                 A11yState {
                     disabled: !self.nav_enabled(i),
                     focused: self.focused(FocusTarget::Nav(i)),
@@ -421,7 +423,7 @@ impl App {
             .node(
                 Role::List,
                 "Quick access",
-                Rect::new(0.0, side_top, SIDEBAR_W, h - side_top - STATUS_H),
+                Rect::new(sidebar_x(w), side_top, SIDEBAR_W, h - side_top - STATUS_H),
             )
             .children(place_children);
 
@@ -456,7 +458,7 @@ impl App {
                 }));
             }
         }
-        let hidden_btn = hidden_rect(self.content_right(w));
+        let hidden_btn = hidden_rect(self.content_right(w), self.content_left(w));
         header_children.push(
             b.node(Role::CheckBox, "Show hidden files", hidden_btn)
                 .state(A11yState {
@@ -470,9 +472,9 @@ impl App {
                 Role::Group,
                 "Column header",
                 Rect::new(
-                    SIDEBAR_W,
+                    self.content_left(w),
                     side_top,
-                    self.content_right(w) - SIDEBAR_W,
+                    self.content_right(w) - self.content_left(w),
                     HEADER_H,
                 ),
             )
@@ -483,7 +485,7 @@ impl App {
         let content_h = (h - content_top() - STATUS_H - self.terminal.height()).max(0.0);
         let mut row_indices: Vec<usize> = Vec::new();
         if self.is_grid() && !self.dual {
-            let cols = grid_cols(self.content_right(w) - SIDEBAR_W).max(1);
+            let cols = grid_cols(self.content_right(w) - self.content_left(w)).max(1);
             let first_row = (tab.scroll / self.cell_h()).floor().max(0.0) as usize;
             let rows = (content_h / self.cell_h()).ceil() as usize + 1;
             for vi in first_row * cols..((first_row + rows) * cols).min(tab.visible.len()) {
@@ -536,9 +538,9 @@ impl App {
                         format_size(row.size)
                     };
                     let r = Rect::new(
-                        SIDEBAR_W,
+                        self.content_left(w),
                         content_top() + i as f32 * self.row_h() - session.scroll,
-                        self.content_right(w) - SIDEBAR_W,
+                        self.content_right(w) - self.content_left(w),
                         self.row_h(),
                     );
                     b.node(Role::ListItem, row.name.clone(), r)
@@ -561,9 +563,9 @@ impl App {
                 Role::List,
                 list_label,
                 Rect::new(
-                    SIDEBAR_W,
+                    self.content_left(w),
                     content_top(),
-                    self.content_right(w) - SIDEBAR_W,
+                    self.content_right(w) - self.content_left(w),
                     content_h,
                 ),
             )
@@ -599,7 +601,7 @@ impl App {
                     Role::Dialog,
                     format!(
                         "Settings, {} section",
-                        crate::settings::SECTIONS[dlg.section]
+                        &crate::settings::section_label(dlg.section)
                     ),
                     Rect::new((w - 880.0) / 2.0, (h - 620.0) / 2.0, 880.0, 620.0),
                 )

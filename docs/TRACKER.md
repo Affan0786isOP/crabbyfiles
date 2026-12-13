@@ -57,3 +57,5 @@ Updated: 2026-12-13
 - 2026-12-13 (offline): XDND drag source + INCR + Wayland data-device; content search + saved searches/collections. Local only.
 
 - 2026-12-13 (offline): archive browsing/compress/extract in app; full Properties dialog. Local only.
+
+- 2026-12-13 (offline): i18n 7 languages + RTL mirroring; signed updates, crash handler, session restore. Local only.

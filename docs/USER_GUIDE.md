@@ -201,7 +201,13 @@ Press **Ctrl+,** (or the ⚙ button, the command palette, or right-click →
 
 - **Appearance** — Light / Dark / System theme (System follows your OS),
   accent color, density (Compact / Comfortable / Spacious), font size,
-  preview pane, dual pane.
+  preview pane, dual pane, and **language** (System, English, Español,
+  Français, Deutsch, Русский, 日本語, العربية). The main interface —
+  sidebar, toolbar, menus, status bar, Settings — is translated, counts
+  pluralize correctly, and sizes/dates/numbers use your locale's format.
+  Arabic also mirrors the layout right-to-left (sidebar on the right).
+  Deeper dialogs (nearby, network, properties, …) are still English for
+  now. `UNIFY_LANG=es` in the environment overrides for one run.
 - **Behavior** — show hidden files, confirm before moving to trash,
   open items with a single or double click.
 - **Nearby** — device name shown to nearby devices, visibility
@@ -211,7 +217,28 @@ Press **Ctrl+,** (or the ⚙ button, the command palette, or right-click →
   **trusted devices** list: per-device auto-accept toggle and Remove.
 - **Index** — search-index roots and excluded folders (comma-separated,
   `~` = home; blank roots = home), with *Apply & reindex*.
-- **About** — version, settings/data locations, portable-mode status.
+- **About** — version, update controls (below), settings/data
+  locations, portable-mode status, crash-log location.
+
+## Updates, crashes, and privacy
+
+- **Updates** — Settings → About has *Check for updates*, an opt-in
+  *Check on startup* toggle (off by default), and the update-server
+  (signed manifest) URL. Honest current state: **no update server
+  exists yet** in pre-release builds, so checks say exactly that.
+  When a server is configured, the manifest is fetched over HTTPS
+  and must carry a valid Ed25519 signature from the key pinned in
+  the app; the download must match the signed SHA-256 before it is
+  staged, and it installs on restart (the old binary is kept as
+  `.old` until the following start). Details: `docs/UPDATES.md`.
+- **Crash recovery** — if Unify Explorer ever exits uncleanly
+  (crash, kill, power loss), the next start offers *Restore
+  previous session?* with your tabs and panes. A crash log is
+  written locally to the data folder's `crashes/` directory.
+- **Privacy** — no telemetry, no analytics, no crash uploads.
+  The network is used only for things you start: nearby sharing,
+  network locations you connect to, and update checks you enabled.
+  See `docs/PRIVACY.md`.
 
 Settings live in `~/.config/unify-explorer/settings.toml` on Linux
 (`%APPDATA%\UnifyExplorer\settings.toml` on Windows); the search index

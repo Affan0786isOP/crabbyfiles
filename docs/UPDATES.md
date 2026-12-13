@@ -1,0 +1,129 @@
+# Updates
+
+How Unify Explorer updates itself, and how a release is signed.
+
+## Current state (honest)
+
+**There is no update server and no release signing key yet.** The
+pinned key (`UPDATE_PUBLIC_KEY` in `crates/core/src/update.rs`) is
+`None` and the manifest URL setting is blank, so the app reports
+"No update server configured yet (pre-release build)" instead of
+pretending to check. The mechanism below is complete and tested;
+it activates when a key + URL are configured.
+
+Developers can run their own signed manifest today:
+
+```sh
+UNIFY_UPDATE_URL=https://example.com/unify/manifest.json \
+UNIFY_UPDATE_PUBKEY=<64 hex chars> \
+unify-explorer
+```
+
+or set the manifest URL in Settings → About (the key still has to
+come from the binary or `UNIFY_UPDATE_PUBKEY` — a URL alone is
+never trusted).
+
+## Trust model
+
+1. The manifest is fetched over **HTTPS** with our own TLS 1.3
+   stack. Plain HTTP is refused except to loopback (developer
+   servers), including after redirects.
+2. The manifest envelope carries an **Ed25519 signature** over the
+   canonical JSON of the inner manifest, verified against a public
+   key pinned in the binary. A compromised server/CDN cannot forge
+   a release without the offline signing seed.
+3. The downloaded artifact must match the **SHA-256 and size** in
+   the signed manifest before it is staged, is re-hashed
+   immediately before replacing the executable, and must look like
+   an executable image (ELF/PE/Mach-O magic) or it is refused.
+4. Nothing downloads or installs without the user asking:
+   check-on-startup is off by default, the download is a button,
+   and installing is "Restart now" or the next start.
+
+## Manifest format
+
+```json
+{
+  "manifest": {
+    "version": "0.2.0",
+    "notes": "Faster search and a pile of polish.",
+    "published": "2026-12-20",
+    "artifacts": [
+      {
+        "platform": "linux-x86_64",
+        "url": "https://example.com/releases/0.2.0/unify-explorer",
+        "sha256": "<64 lowercase hex>",
+        "size": 1565208
+      },
+      {
+        "platform": "windows-x86_64",
+        "url": "https://example.com/releases/0.2.0/unify-explorer.exe",
+        "sha256": "<64 lowercase hex>",
+        "size": 1600000
+      }
+    ]
+  },
+  "signature": "<128 hex chars>"
+}
+```
+
+- `platform` is `<os>-<arch>` as in Rust's `std::env::consts`
+  (`linux-x86_64`, `windows-x86_64`, ...).
+- The signature covers the **canonical JSON** of the inner
+  `manifest` object: keys sorted, no whitespace, minimal string
+  escaping, integers only (floats are rejected by the parser).
+  Envelope key order and whitespace therefore don't matter.
+- Versions compare as `MAJOR.MINOR.PATCH[-prerelease]`; a release
+  outranks its prereleases. Downgrades are never offered.
+
+## Install flow
+
+1. Check (manual button, palette "Check for Updates", or the
+   opt-in startup check) → dialog with version, size, notes.
+2. Download → verified → staged at `<data>/updates/staged.bin`
+   with a `staged.json` marker.
+3. "Restart now", or the next launch: the running executable is
+   renamed to `<exe>.old` (allowed while running on Windows and
+   Linux), the staged file moves into place, and the process
+   re-executes. `<exe>.old` is removed on the following start.
+   If the replace fails midway, the old binary is rolled back.
+
+Limits: whole-artifact download in memory (256 MiB cap), no delta
+updates, no resume, one artifact per platform (the raw executable,
+not an installer package).
+
+## Signing a release
+
+The signing seed is the crown jewel: generate it offline, keep it
+off any server, back it up like a code-signing key. Only the
+public half goes in the binary.
+
+```rust
+// foundation::verify — our own Ed25519, no external tools needed.
+let seed: [u8; 32] = /* 32 random bytes from the OS RNG, offline */;
+let public = foundation::verify::ed25519_public_key(&seed);
+// Paste `public` into UPDATE_PUBLIC_KEY in crates/core/src/update.rs.
+
+let manifest = unify_core::Manifest { /* version, notes, artifacts */ };
+let envelope = unify_core::build_signed_manifest(&manifest, &seed);
+// Publish `envelope` at the manifest URL over HTTPS.
+```
+
+Signing arithmetic is variable-time (BigUint), which is fine on an
+offline release machine and is why signing is not exposed in the
+app. Key rotation: ship a release signed by the old key whose
+binary pins the new key; there is no in-band rotation, by design.
+
+## Crash logs and session restore
+
+Related reliability pieces, documented here because they share the
+"what happens when things go wrong" story:
+
+- A panic hook writes `<data>/crashes/crash-<unix>.log` (version,
+  OS/arch, panic message + location, thread, backtrace). Local
+  only, never uploaded — see `docs/PRIVACY.md`.
+- The window session (tabs, dual pane, sort/view, selection) is
+  snapshotted to `<data>/session.toml` while running. If the
+  previous exit was unclean (crash/kill/power loss), startup
+  offers "Restore previous session?" instead of silently losing
+  the tabs.

@@ -322,7 +322,10 @@ impl App {
             if y + 30.0 > card_y - 8.0 {
                 break;
             }
-            rows.push((Rect::new(10.0, y, SIDEBAR_W - 20.0, 30.0), i));
+            rows.push((
+                Rect::new(self.sidebar_x() + 10.0, y, SIDEBAR_W - 20.0, 30.0),
+                i,
+            ));
             y += 34.0;
         }
         (header_y, rows)
@@ -331,10 +334,11 @@ impl App {
     pub(crate) fn draw_collections_sidebar(&self, p: &mut Painter, text: &TextRenderer, h: f32) {
         let t = &self.theme;
         let (header_y, rows) = self.collections_sidebar_rows(h);
+        let header = i18n::t("sidebar.saved_searches");
         text.draw(
             p.framebuffer(),
-            "SAVED SEARCHES",
-            18.0,
+            &header,
+            sidebar_text_x(text, &header, 11.0, self.win_w, 18.0),
             header_y + 12.0,
             11.0,
             t.text_muted,
@@ -433,14 +437,20 @@ impl App {
         let mut rows = Vec::new();
         let mut y = header_y + 18.0;
         if self.tag_filter.is_some() && y + 30.0 <= card_y - 8.0 {
-            rows.push((Rect::new(10.0, y, SIDEBAR_W - 20.0, 30.0), None));
+            rows.push((
+                Rect::new(self.sidebar_x() + 10.0, y, SIDEBAR_W - 20.0, 30.0),
+                None,
+            ));
             y += 34.0;
         }
         for (tag, _) in self.library.all_tags() {
             if y + 30.0 > card_y - 8.0 {
                 break;
             }
-            rows.push((Rect::new(10.0, y, SIDEBAR_W - 20.0, 30.0), Some(tag)));
+            rows.push((
+                Rect::new(self.sidebar_x() + 10.0, y, SIDEBAR_W - 20.0, 30.0),
+                Some(tag),
+            ));
             y += 34.0;
         }
         (header_y, rows)
@@ -450,10 +460,11 @@ impl App {
         let t = &self.theme;
         let (header_y, rows) = self.tags_sidebar_rows(h);
         let counts: HashMap<String, usize> = self.library.all_tags().into_iter().collect();
+        let header = i18n::t("sidebar.tags");
         text.draw(
             p.framebuffer(),
-            "TAGS",
-            18.0,
+            &header,
+            sidebar_text_x(text, &header, 11.0, self.win_w, 18.0),
             header_y + 12.0,
             11.0,
             t.text_muted,
@@ -461,7 +472,7 @@ impl App {
         if rows.is_empty() {
             text.draw(
                 p.framebuffer(),
-                "Right-click → Tags & Rating…",
+                &i18n::t("sidebar.tags_hint"),
                 18.0,
                 header_y + 36.0,
                 11.5,
@@ -489,7 +500,7 @@ impl App {
                 None => {
                     text.draw(
                         p.framebuffer(),
-                        "✕  All items",
+                        &format!("✕  {}", i18n::t("sidebar.all_items")),
                         r.left() + 12.0,
                         r.top() + 20.0,
                         13.0,
@@ -854,9 +865,9 @@ impl App {
     // ---- shelf ---------------------------------------------------------------
     pub(crate) fn shelf_rect(&self, w: f32, h: f32) -> Rect {
         Rect::new(
-            SIDEBAR_W,
+            self.content_left(w),
             h - STATUS_H - self.terminal.height() - SHELF_H,
-            (w - SIDEBAR_W).max(0.0),
+            (self.content_right(w) - self.content_left(w)).max(0.0),
             SHELF_H,
         )
     }
@@ -1226,7 +1237,8 @@ impl App {
         }
         let pt = Point::new(x, y);
         if drag.from_shelf {
-            let in_content = x >= SIDEBAR_W
+            let in_content = x >= self.content_left(w)
+                && x < self.content_right(w)
                 && y >= content_top()
                 && !self.shelf_rect(w, h).contains(pt)
                 && y < h - STATUS_H - self.terminal.height();

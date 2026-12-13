@@ -884,7 +884,11 @@ impl App {
         h: f32,
         text: &TextRenderer,
     ) -> bool {
-        if self.archive.session.is_none() || x < SIDEBAR_W || y < content_top() {
+        if self.archive.session.is_none()
+            || x < self.content_left(w)
+            || x >= self.content_right(w)
+            || y < content_top()
+        {
             return false;
         }
         let row_h = self.row_h();
@@ -1031,7 +1035,7 @@ impl App {
             return;
         };
         let t = &self.theme;
-        let list_x = SIDEBAR_W;
+        let list_x = self.content_left(self.win_w);
         let list_w = right - list_x;
         if s.rows.is_empty() {
             text.draw(

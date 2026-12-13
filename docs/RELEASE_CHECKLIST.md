@@ -38,6 +38,16 @@ unless the exception is written next to it.
 - [ ] Settings persist across restarts on both OSes.
 - [ ] License file present and referenced by installers (once decided).
 
+## Updates & signing
+- [ ] Release signing seed generated offline and backed up; only the
+      public key is in the binary (`UPDATE_PUBLIC_KEY`).
+- [ ] Manifest signed with `build_signed_manifest`, artifact SHA-256/size
+      match the published binaries, manifest + artifacts served over HTTPS.
+- [ ] Update path smoke-tested: previous version checks, downloads,
+      verifies, restarts into the new version; tampered manifest refused.
+- [ ] `docs/PRIVACY.md` still accurate (no new data leaves the machine
+      without an opt-in documented there first).
+
 ## Publish
 - [ ] Tag the release commit (`vX.Y.Z`) with clean git history.
 - [ ] Attach binaries/installers + checksums (SHA-256) to the release.

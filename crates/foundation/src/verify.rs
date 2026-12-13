@@ -953,6 +953,82 @@ pub fn verify_ed25519(public_key: &[u8], message: &[u8], signature: &[u8]) -> bo
     lhs.equals(&rhs, &p)
 }
 
+fn ed_base(p: &BigUint, d: &BigUint) -> EdPoint {
+    // Base point: y = 4/5, x even (same construction as verification).
+    let by = BigUint::from_u64(4).modmul(&BigUint::from_u64(5).modinv_prime(p), p);
+    let mut base_enc = by.to_le_bytes_len(32);
+    base_enc[31] &= 0x7f;
+    EdPoint::decompress(&base_enc, p, d).expect("ed25519 base point decompresses")
+}
+
+impl EdPoint {
+    /// Compressed encoding: little-endian affine y with the sign of x
+    /// in the top bit (RFC 8032 §5.1.2).
+    fn compress(&self, p: &BigUint) -> [u8; 32] {
+        let z_inv = self.z.modinv_prime(p);
+        let x = self.x.modmul(&z_inv, p);
+        let y = self.y.modmul(&z_inv, p);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&y.to_le_bytes_len(32));
+        if x.bit(0) {
+            out[31] |= 0x80;
+        }
+        out
+    }
+}
+
+/// Expand a 32-byte Ed25519 seed into (clamped scalar, nonce prefix,
+/// public key) per RFC 8032 §5.1.5.
+fn ed_expand(seed: &[u8; 32]) -> (BigUint, [u8; 32], [u8; 32]) {
+    let hash = sha512(seed);
+    let mut scalar_bytes = [0u8; 32];
+    scalar_bytes.copy_from_slice(&hash[..32]);
+    scalar_bytes[0] &= 248;
+    scalar_bytes[31] &= 63;
+    scalar_bytes[31] |= 64;
+    let scalar = BigUint::from_le_bytes(&scalar_bytes);
+    let mut prefix = [0u8; 32];
+    prefix.copy_from_slice(&hash[32..]);
+    let p = ed_p();
+    let d = ed_d(&p);
+    let public = ed_base(&p, &d).scalar_mul(&scalar, &p, &d).compress(&p);
+    (scalar, prefix, public)
+}
+
+/// Derive the Ed25519 public key for a 32-byte seed. Used by release
+/// tooling to publish the update-signing key; the app itself only
+/// verifies. Like the rest of this module the arithmetic is
+/// variable-time (BigUint), so signing belongs on an offline release
+/// machine, not in a network-facing process.
+pub fn ed25519_public_key(seed: &[u8; 32]) -> [u8; 32] {
+    ed_expand(seed).2
+}
+
+/// Ed25519 signing (RFC 8032 §5.1.6), deterministic nonce. Exists so
+/// release manifests can be signed with our own code (see
+/// `unify_core::update`); variable-time, offline use only.
+pub fn sign_ed25519(seed: &[u8; 32], message: &[u8]) -> [u8; 64] {
+    let (scalar, prefix, public) = ed_expand(seed);
+    let p = ed_p();
+    let d = ed_d(&p);
+    let l = ed_l();
+    let mut nonce_input = Vec::with_capacity(32 + message.len());
+    nonce_input.extend_from_slice(&prefix);
+    nonce_input.extend_from_slice(message);
+    let r = BigUint::from_le_bytes(&sha512(&nonce_input)).rem(&l);
+    let r_enc = ed_base(&p, &d).scalar_mul(&r, &p, &d).compress(&p);
+    let mut hash_input = Vec::with_capacity(64 + message.len());
+    hash_input.extend_from_slice(&r_enc);
+    hash_input.extend_from_slice(&public);
+    hash_input.extend_from_slice(message);
+    let k = BigUint::from_le_bytes(&sha512(&hash_input)).rem(&l);
+    let s = r.add(&k.mul(&scalar)).rem(&l);
+    let mut signature = [0u8; 64];
+    signature[..32].copy_from_slice(&r_enc);
+    signature[32..].copy_from_slice(&s.to_le_bytes_len(32));
+    signature
+}
+
 // ------------------------------------------------------------- DER / SPKI
 
 /// Minimal DER reader: returns (tag, content) and advances `pos`.
@@ -1437,6 +1513,33 @@ mod tests {
         );
         assert!(verify_ed25519(&pk, b"", &sig));
         assert!(!verify_ed25519(&pk, b"x", &sig));
+    }
+
+    #[test]
+    fn ed25519_sign_openssl_vector() {
+        // Seed 00..1f; public key and signature generated with
+        // OpenSSL 3.0 (pkeyutl -rawin) over the message below, so
+        // signing is checked against an independent implementation.
+        let seed: [u8; 32] =
+            unhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+                .try_into()
+                .unwrap();
+        let public = ed25519_public_key(&seed);
+        assert_eq!(
+            hex(&public),
+            "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8"
+        );
+        let msg = b"unify-explorer update manifest test";
+        let sig = sign_ed25519(&seed, msg);
+        assert_eq!(
+            hex(&sig),
+            concat!(
+                "4595839b2f78b5caa51b7a46c9c91081ba4a57bb84d9b44662f4ab9986d8a79f",
+                "582109497a69ef33bd6765d03dc5910c2fd9657a08913f43da2b8bdd6f23bc00"
+            )
+        );
+        assert!(verify_ed25519(&public, msg, &sig));
+        assert!(!verify_ed25519(&public, b"tampered", &sig));
     }
 
     #[test]

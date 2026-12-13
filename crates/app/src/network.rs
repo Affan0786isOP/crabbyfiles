@@ -1204,13 +1204,19 @@ impl App {
         let mut rows = Vec::new();
         let mut y = header_y + 18.0;
         // Connect… first, then saved connections that fit above the card.
-        rows.push((Rect::new(10.0, y, SIDEBAR_W - 20.0, 36.0), None));
+        rows.push((
+            Rect::new(self.sidebar_x() + 10.0, y, SIDEBAR_W - 20.0, 36.0),
+            None,
+        ));
         y += 42.0;
         for i in 0..self.network.saved.len() {
             if y + 36.0 > card_y - 8.0 {
                 break;
             }
-            rows.push((Rect::new(10.0, y, SIDEBAR_W - 20.0, 36.0), Some(i)));
+            rows.push((
+                Rect::new(self.sidebar_x() + 10.0, y, SIDEBAR_W - 20.0, 36.0),
+                Some(i),
+            ));
             y += 42.0;
         }
         (header_y, rows)
@@ -1263,7 +1269,11 @@ impl App {
             return true;
         }
         // Remote listing rows.
-        if self.network.session.is_some() && x >= SIDEBAR_W && y >= content_top() {
+        if self.network.session.is_some()
+            && x >= self.content_left(w)
+            && x < self.content_right(w)
+            && y >= content_top()
+        {
             // Disconnect button (header right) handled in header zone;
             // here: row select / double-click open.
             let row_h = self.row_h();
@@ -1323,17 +1333,18 @@ impl App {
     pub(crate) fn draw_network_sidebar(&self, p: &mut Painter, text: &TextRenderer, h: f32) {
         let t = &self.theme;
         let (header_y, rows) = self.network_sidebar_rows(h);
+        let header = i18n::t("sidebar.network");
         text.draw(
             p.framebuffer(),
-            "NETWORK",
-            18.0,
+            &header,
+            sidebar_text_x(text, &header, 11.0, self.win_w, 18.0),
             header_y + 12.0,
             11.0,
             t.text_muted,
         );
         for (r, idx) in rows {
             let (label, active) = match idx {
-                None => ("Connect…".to_string(), false),
+                None => (i18n::t("sidebar.connect"), false),
                 Some(i) => {
                     let c = &self.network.saved[i];
                     let active = self
@@ -1356,15 +1367,30 @@ impl App {
                     },
                 );
             }
+            let rtl = i18n::is_rtl();
             p.rounded_rect(
-                Rect::new(r.left() + 10.0, r.top() + 8.0, 20.0, 20.0),
+                Rect::new(
+                    if rtl {
+                        r.right() - 30.0
+                    } else {
+                        r.left() + 10.0
+                    },
+                    r.top() + 8.0,
+                    20.0,
+                    20.0,
+                ),
                 5.0,
                 t.accent.with_alpha(40),
             );
+            let fitted = text.fit(&label, t.font_size, r.width() - 48.0);
             text.draw(
                 p.framebuffer(),
-                &text.fit(&label, t.font_size, r.width() - 48.0),
-                r.left() + 42.0,
+                &fitted,
+                if rtl {
+                    r.right() - 42.0 - text.width(&fitted, t.font_size)
+                } else {
+                    r.left() + 42.0
+                },
                 r.top() + 24.0,
                 t.font_size,
                 t.text,
@@ -1384,7 +1410,7 @@ impl App {
             return;
         };
         let t = &self.theme;
-        let list_x = SIDEBAR_W;
+        let list_x = self.content_left(self.win_w);
         let list_w = right - list_x;
         if s.entries.is_empty() {
             text.draw(

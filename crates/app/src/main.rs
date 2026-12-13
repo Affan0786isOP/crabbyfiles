@@ -24,7 +24,9 @@ use unify_text::{AlphaBitmap, Font};
 
 mod a11y;
 mod archive_ui;
+mod crash;
 mod features;
+mod i18n;
 mod nearby_net;
 mod network;
 mod ops_ui;
@@ -32,6 +34,7 @@ mod organize;
 mod properties;
 mod settings;
 mod terminal;
+mod update_ui;
 mod views;
 use a11y::FocusTarget;
 use archive_ui::ArchiveState;
@@ -74,6 +77,10 @@ struct TextRenderer {
     mono: Option<Font>,
     cache: RefCell<HashMap<(char, u32), AlphaBitmap>>,
     mono_cache: RefCell<HashMap<(char, u32), AlphaBitmap>>,
+    /// Lazily-built fallback database for scripts the primary font
+    /// cannot render (Arabic, CJK, ...): shaped runs + bidi reorder.
+    fallback: RefCell<Option<unify_text::FontDatabase>>,
+    glyph_cache: RefCell<HashMap<(usize, u16, u32), AlphaBitmap>>,
 }
 
 fn load_mono_font() -> Option<Font> {
@@ -93,6 +100,162 @@ fn load_mono_font() -> Option<Font> {
 }
 
 impl TextRenderer {
+    /// True when the primary font cannot render this text faithfully:
+    /// RTL script (needs shaping + bidi reorder) or missing glyphs
+    /// (CJK, Arabic, ...). Such text goes through the fallback
+    /// database; everything else keeps the fast per-char path.
+    fn needs_shaping(&self, text: &str) -> bool {
+        if unify_text::contains_rtl(text) {
+            return true;
+        }
+        match &self.font {
+            Some(font) => text
+                .chars()
+                .any(|c| c != ' ' && !c.is_control() && font.glyph_id(c) == 0),
+            None => false,
+        }
+    }
+
+    fn fallback_db(&self) -> std::cell::RefMut<'_, Option<unify_text::FontDatabase>> {
+        let mut slot = self.fallback.borrow_mut();
+        if slot.is_none() {
+            // Curated candidate files, not a full directory scan
+            // (a Noto install has ~1800 faces; probing all of them
+            // would stall first paint). Missing files are skipped.
+            let mut db = unify_text::FontDatabase::new();
+            for path in [
+                "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSansJP-Regular.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSansKR-Regular.ttf",
+                "/usr/share/fonts/truetype/noto/NotoSansSC-Regular.ttf",
+                "C:\\Windows\\Fonts\\segoeui.ttf",
+                "C:\\Windows\\Fonts\\arial.ttf",
+                "C:\\Windows\\Fonts\\malgun.ttf",
+            ] {
+                db.add_file(std::path::Path::new(path));
+            }
+            db.set_preferences(&[
+                "Noto Sans Arabic",
+                "Noto Sans",
+                "DejaVu Sans",
+                "Droid Sans Fallback",
+                "Segoe UI",
+            ]);
+            *slot = Some(db);
+        }
+        slot
+    }
+
+    /// Shaped glyphs in visual order: (face, glyph, advance_px).
+    /// Shaping runs on logical order (Arabic joining forms need
+    /// logical neighbours); glyphs are then reordered by the bidi
+    /// visual order of their clusters.
+    fn shaped_glyphs(&self, text: &str, size: f32) -> Vec<(usize, u16, f32)> {
+        let mut slot = self.fallback_db();
+        let Some(db) = slot.as_mut() else {
+            return Vec::new();
+        };
+        let runs = db.shape(text);
+        let mut glyphs: Vec<(usize, u16, usize, f32)> = Vec::new();
+        for run in runs {
+            let upem = db
+                .face_mut(run.face)
+                .and_then(|f| f.load())
+                .map(|(font, _)| font.units_per_em() as f32)
+                .unwrap_or(1000.0);
+            for g in run.glyphs {
+                glyphs.push((run.face, g.glyph, g.cluster, g.x_advance * size / upem));
+            }
+        }
+        if unify_text::contains_rtl(text) {
+            let base = if i18n::is_rtl() {
+                unify_text::BaseDirection::Rtl
+            } else {
+                unify_text::BaseDirection::Ltr
+            };
+            let order = unify_text::visual_order(text, base);
+            // rank[char_index] = visual position; cluster is a byte index.
+            let mut rank = vec![usize::MAX; text.chars().count()];
+            for (pos, char_idx) in order.into_iter().enumerate() {
+                if char_idx < rank.len() {
+                    rank[char_idx] = pos;
+                }
+            }
+            let byte_to_char: HashMap<usize, usize> = text
+                .char_indices()
+                .enumerate()
+                .map(|(i, (b, _))| (b, i))
+                .collect();
+            glyphs.sort_by_key(|g| {
+                byte_to_char
+                    .get(&g.2)
+                    .and_then(|ci| rank.get(*ci).copied())
+                    .unwrap_or(usize::MAX)
+            });
+        }
+        glyphs
+            .into_iter()
+            .map(|(face, glyph, _, adv)| (face, glyph, adv))
+            .collect()
+    }
+
+    fn draw_shaped(
+        &self,
+        fb: &mut Framebuffer,
+        text: &str,
+        x: f32,
+        baseline: f32,
+        size: f32,
+        color: Color,
+    ) {
+        let glyphs = self.shaped_glyphs(text, size);
+        let mut pen = x;
+        for (face, glyph, adv) in glyphs {
+            let key = (face, glyph, size as u32);
+            {
+                let mut cache = self.glyph_cache.borrow_mut();
+                if !cache.contains_key(&key) {
+                    let bmp = {
+                        let mut slot = self.fallback_db();
+                        slot.as_mut()
+                            .and_then(|db| db.face_mut(face))
+                            .and_then(|f| f.load())
+                            .map(|(font, _)| font.rasterize(glyph, size))
+                            .unwrap_or(AlphaBitmap {
+                                width: 0,
+                                height: 0,
+                                left: 0,
+                                top: 0,
+                                data: Vec::new(),
+                            })
+                    };
+                    cache.insert(key, bmp);
+                }
+            }
+            let cache = self.glyph_cache.borrow();
+            let bmp = &cache[&key];
+            for row in 0..bmp.height {
+                for col in 0..bmp.width {
+                    let cov = bmp.data[(row * bmp.width + col) as usize];
+                    if cov == 0 {
+                        continue;
+                    }
+                    let a = (cov as u32 * color.a as u32 / 255) as u8;
+                    fb.set_pixel(
+                        pen as i32 + bmp.left + col as i32,
+                        baseline as i32 - bmp.top + row as i32,
+                        Color::rgba(color.r, color.g, color.b, a),
+                    );
+                }
+            }
+            drop(cache);
+            pen += adv;
+        }
+    }
+
     fn draw(
         &self,
         fb: &mut Framebuffer,
@@ -102,6 +265,10 @@ impl TextRenderer {
         size: f32,
         color: Color,
     ) {
+        if self.needs_shaping(text) {
+            self.draw_shaped(fb, text, x, baseline, size, color);
+            return;
+        }
         let Some(font) = &self.font else { return };
         let mut pen = x;
         for ch in text.chars() {
@@ -176,6 +343,9 @@ impl TextRenderer {
         }
     }
     fn width(&self, text: &str, size: f32) -> f32 {
+        if self.needs_shaping(text) {
+            return self.shaped_glyphs(text, size).iter().map(|g| g.2).sum();
+        }
         self.font
             .as_ref()
             .map(|f| f.measure(text, size))
@@ -274,13 +444,13 @@ enum ViewMode {
 }
 
 impl ViewMode {
-    fn label(self) -> &'static str {
-        match self {
-            ViewMode::List => "List",
-            ViewMode::Grid => "Grid",
-            ViewMode::Columns => "Columns",
-            ViewMode::Gallery => "Gallery",
-        }
+    fn label(self) -> String {
+        i18n::t(match self {
+            ViewMode::List => "view.list",
+            ViewMode::Grid => "view.grid",
+            ViewMode::Columns => "view.columns",
+            ViewMode::Gallery => "view.gallery",
+        })
     }
     fn id(self) -> &'static str {
         match self {
@@ -368,6 +538,11 @@ struct App {
     paste_text_as_file_pending: bool,
     ops: OpsUi,
     undo_stack: ops::UndoStack,
+    update: update_ui::UpdateUi,
+    crash_prompt: Option<crash::CrashPrompt>,
+    /// Last known window width (for RTL sidebar geometry in
+    /// helpers that don't receive `w`).
+    win_w: f32,
 }
 
 impl App {
@@ -376,19 +551,20 @@ impl App {
             .map(PathBuf::from)
             .or_else(unify_core::home_dir)
             .unwrap_or_else(|| PathBuf::from("/"));
+        let settings = AppSettings::load();
+        i18n::init(&settings.language);
         let mut tabs = TabBar::new();
-        let id = tabs.open("Home");
+        let id = tabs.open(&i18n::t("place.home"));
         let mut states = HashMap::new();
         states.insert(id, TabState::new(start));
-        let settings = AppSettings::load();
         let mut app = Self {
             theme: settings.theme(),
             places: places(),
             tabs,
             states,
             focus: Focus::None,
-            address: TextField::new(ui::WidgetId(1), "Path"),
-            search: TextField::new(ui::WidgetId(2), "Search this folder"),
+            address: TextField::new(ui::WidgetId(1), i18n::t("field.path")),
+            search: TextField::new(ui::WidgetId(2), i18n::t("field.search_folder")),
             rename: None,
             menu: None,
             show_hidden: settings.show_hidden,
@@ -461,6 +637,9 @@ impl App {
             paste_text_as_file_pending: false,
             ops: OpsUi::new(),
             undo_stack: ops::UndoStack::new(),
+            update: update_ui::UpdateUi::new(),
+            crash_prompt: None,
+            win_w: 1180.0,
         };
         app.reload();
         app.start_indexing();
@@ -792,19 +971,40 @@ fn toolbar_y() -> f32 {
 fn content_top() -> f32 {
     TABS_H + TOOLBAR_H + HEADER_H
 }
-fn nav_rect(i: usize) -> Rect {
-    Rect::new(14.0 + i as f32 * 40.0, toolbar_y() + 13.0, 32.0, 32.0)
+/// Sidebar left edge: left in LTR, right in RTL (mirrored chrome).
+fn sidebar_x(w: f32) -> f32 {
+    if i18n::is_rtl() {
+        w - SIDEBAR_W
+    } else {
+        0.0
+    }
+}
+/// Draw `label` aligned to the sidebar's leading edge (left in LTR,
+/// right in RTL) at inset `pad` from that edge.
+fn sidebar_text_x(text: &TextRenderer, label: &str, size: f32, w: f32, pad: f32) -> f32 {
+    if i18n::is_rtl() {
+        w - pad - text.width(label, size)
+    } else {
+        pad
+    }
+}
+fn nav_rect(i: usize, w: f32) -> Rect {
+    // Back/forward/up/refresh cluster: leading edge (mirrored in RTL).
+    // In RTL the visual order flips so Back sits at the far right.
+    let x = if i18n::is_rtl() {
+        w - 14.0 - 32.0 - i as f32 * 40.0
+    } else {
+        14.0 + i as f32 * 40.0
+    };
+    Rect::new(x, toolbar_y() + 13.0, 32.0, 32.0)
 }
 fn address_rect(w: f32) -> Rect {
-    Rect::new(
-        182.0,
-        toolbar_y() + 11.0,
-        (w - 182.0 - 268.0).max(120.0),
-        36.0,
-    )
+    let x = if i18n::is_rtl() { 268.0 } else { 182.0 };
+    Rect::new(x, toolbar_y() + 11.0, (w - 182.0 - 268.0).max(120.0), 36.0)
 }
 fn search_rect(w: f32) -> Rect {
-    Rect::new(w - 252.0, toolbar_y() + 11.0, 236.0, 36.0)
+    let x = if i18n::is_rtl() { 16.0 } else { w - 252.0 };
+    Rect::new(x, toolbar_y() + 11.0, 236.0, 36.0)
 }
 fn tab_rects(app: &App, w: f32) -> Vec<(u64, Rect, Rect)> {
     // (id, tab rect, close rect)
@@ -815,18 +1015,33 @@ fn tab_rects(app: &App, w: f32) -> Vec<(u64, Rect, Rect)> {
         .iter()
         .enumerate()
         .map(|(i, t)| {
-            let r = Rect::new(10.0 + i as f32 * (tw + 4.0), 6.0, tw, TABS_H - 8.0);
-            let close = Rect::new(r.right() - 26.0, r.top() + 5.0, 20.0, 20.0);
+            let r = if i18n::is_rtl() {
+                Rect::new(w - 10.0 - tw - i as f32 * (tw + 4.0), 6.0, tw, TABS_H - 8.0)
+            } else {
+                Rect::new(10.0 + i as f32 * (tw + 4.0), 6.0, tw, TABS_H - 8.0)
+            };
+            let close = if i18n::is_rtl() {
+                Rect::new(r.left() + 6.0, r.top() + 5.0, 20.0, 20.0)
+            } else {
+                Rect::new(r.right() - 26.0, r.top() + 5.0, 20.0, 20.0)
+            };
             (t.id, r, close)
         })
         .collect()
 }
 fn new_tab_rect(app: &App, w: f32) -> Rect {
     let rects = tab_rects(app, w);
-    let x = rects
-        .last()
-        .map(|(_, r, _)| r.right() + 6.0)
-        .unwrap_or(10.0);
+    let x = if i18n::is_rtl() {
+        rects
+            .last()
+            .map(|(_, r, _)| r.left() - 38.0)
+            .unwrap_or(w - 42.0)
+    } else {
+        rects
+            .last()
+            .map(|(_, r, _)| r.right() + 6.0)
+            .unwrap_or(10.0)
+    };
     Rect::new(x, 6.0, 32.0, TABS_H - 8.0)
 }
 fn grid_cols(avail_w: f32) -> usize {
@@ -908,6 +1123,27 @@ impl App {
         }
     }
 
+    /// Content region left edge for window width `w`: sidebar width
+    /// in LTR; in RTL the sidebar is on the right and the preview
+    /// pane (when shown) on the left.
+    pub(crate) fn content_left(&self, w: f32) -> f32 {
+        if i18n::is_rtl() {
+            if self.preview_open
+                && w > 920.0
+                && !(matches!(self.view, ViewMode::Columns | ViewMode::Gallery) && !self.dual)
+            {
+                features::PREVIEW_W
+            } else {
+                0.0
+            }
+        } else {
+            SIDEBAR_W
+        }
+    }
+    pub(crate) fn sidebar_x(&self) -> f32 {
+        sidebar_x(self.win_w)
+    }
+
     fn draw(&self, fb: &mut Framebuffer, text: &TextRenderer) {
         let t = &self.theme;
         let (w, h) = (fb.width() as f32, fb.height() as f32);
@@ -967,7 +1203,7 @@ impl App {
         let can_back = tab.hist_idx > 0;
         let can_fwd = tab.hist_idx + 1 < tab.history.len();
         for (i, label) in ["<", ">", "^", "R"].iter().enumerate() {
-            let r = nav_rect(i);
+            let r = nav_rect(i, w);
             let enabled = match i {
                 0 => can_back,
                 1 => can_fwd,
@@ -1002,11 +1238,13 @@ impl App {
             self.focus == Focus::Search,
         );
 
-        // Sidebar
+        // Sidebar (right side in RTL)
         let side_top = ty + TOOLBAR_H;
+        let sx = sidebar_x(w);
+        let rtl = i18n::is_rtl();
         p.fill_rect(
             Rect::new(
-                0.0,
+                sx,
                 side_top,
                 SIDEBAR_W,
                 h - side_top - STATUS_H - self.terminal.height(),
@@ -1015,17 +1253,18 @@ impl App {
         );
         p.fill_rect(
             Rect::new(
-                SIDEBAR_W - 1.0,
+                if rtl { sx } else { sx + SIDEBAR_W - 1.0 },
                 side_top,
                 1.0,
                 h - side_top - STATUS_H - self.terminal.height(),
             ),
             t.border,
         );
+        let qa = i18n::t("sidebar.quick_access");
         text.draw(
             p.framebuffer(),
-            "QUICK ACCESS",
-            18.0,
+            &qa,
+            sidebar_text_x(text, &qa, 11.0, w, 18.0),
             side_top + 30.0,
             11.0,
             t.text_muted,
@@ -1034,67 +1273,59 @@ impl App {
             let y = side_top + 48.0 + i as f32 * 42.0;
             if place.path == tab.current {
                 p.rounded_rect(
-                    Rect::new(10.0, y, SIDEBAR_W - 20.0, 36.0),
+                    Rect::new(sx + 10.0, y, SIDEBAR_W - 20.0, 36.0),
                     8.0,
                     t.surface_selected,
                 );
             }
+            let icon_x = if rtl {
+                sx + SIDEBAR_W - 40.0
+            } else {
+                sx + 20.0
+            };
             p.rounded_rect(
-                Rect::new(20.0, y + 8.0, 20.0, 20.0),
+                Rect::new(icon_x, y + 8.0, 20.0, 20.0),
                 5.0,
                 t.accent.with_alpha(40),
             );
-            text.draw(
-                p.framebuffer(),
-                &place.label,
-                52.0,
-                y + 24.0,
-                t.font_size,
-                t.text,
-            );
+            let label = i18n::place_label(&place.icon, &place.label);
+            let lx = if rtl {
+                sx + SIDEBAR_W - 52.0 - text.width(&label, t.font_size)
+            } else {
+                sx + 52.0
+            };
+            text.draw(p.framebuffer(), &label, lx, y + 24.0, t.font_size, t.text);
         }
         self.draw_network_sidebar(&mut p, text, h);
         self.draw_collections_sidebar(&mut p, text, h);
         self.draw_tags_sidebar(&mut p, text, h);
         let card_y = h - STATUS_H - self.terminal.height() - 104.0;
         p.rounded_rect(
-            Rect::new(14.0, card_y, SIDEBAR_W - 28.0, 88.0),
+            Rect::new(sx + 14.0, card_y, SIDEBAR_W - 28.0, 88.0),
             12.0,
             t.background,
         );
         p.border(
-            Rect::new(14.0, card_y, SIDEBAR_W - 28.0, 88.0),
+            Rect::new(sx + 14.0, card_y, SIDEBAR_W - 28.0, 88.0),
             12.0,
             1.0,
             t.border,
         );
-        text.draw(
-            p.framebuffer(),
-            "Unify Engine",
-            28.0,
-            card_y + 30.0,
-            14.0,
-            t.text,
-        );
-        text.draw(
-            p.framebuffer(),
-            "Our UI, renderer and text.",
-            28.0,
-            card_y + 54.0,
-            12.0,
-            t.text_muted,
-        );
-        text.draw(
-            p.framebuffer(),
-            "No dependencies above the OS.",
-            28.0,
-            card_y + 74.0,
-            12.0,
-            t.text_muted,
-        );
+        for (label, dy, size, color) in [
+            ("Unify Engine".to_string(), 30.0, 14.0, t.text),
+            (i18n::t("app.tagline1"), 54.0, 12.0, t.text_muted),
+            (i18n::t("app.tagline2"), 74.0, 12.0, t.text_muted),
+        ] {
+            let lx = if rtl {
+                sx + SIDEBAR_W - 28.0 - text.width(&label, size)
+            } else {
+                sx + 28.0
+            };
+            text.draw(p.framebuffer(), &label, lx, card_y + dy, size, color);
+        }
 
         // Header / view toggles
-        let list_x = SIDEBAR_W;
+        let list_x = self.content_left(w);
         let right = self.content_right(w);
         let list_w = right - list_x;
         let header_y = ty + TOOLBAR_H;
@@ -1128,11 +1359,26 @@ impl App {
             );
         } else if self.view == ViewMode::List {
             let arrow = if self.sort_asc { " ↑" } else { " ↓" };
+            let (name_x, type_x, size_x, mod_x) = if rtl {
+                (
+                    right - 58.0 - text.width(&i18n::t("col.name"), 13.0),
+                    list_x + list_w * 0.30,
+                    list_x + 150.0,
+                    list_x + 18.0,
+                )
+            } else {
+                (
+                    list_x + 58.0,
+                    list_x + list_w * 0.44,
+                    right - 230.0,
+                    right - 160.0,
+                )
+            };
             for (label, key, x) in [
-                ("Name", SortKey::Name, list_x + 58.0),
-                ("Type", SortKey::Type, list_x + list_w * 0.44),
-                ("Size", SortKey::Size, right - 230.0),
-                ("Modified", SortKey::Modified, right - 160.0),
+                (i18n::t("col.name"), SortKey::Name, name_x),
+                (i18n::t("col.type"), SortKey::Type, type_x),
+                (i18n::t("col.size"), SortKey::Size, size_x),
+                (i18n::t("col.modified"), SortKey::Modified, mod_x),
             ] {
                 let s = if self.sort_key == key {
                     format!("{label}{arrow}")
@@ -1143,15 +1389,20 @@ impl App {
             }
         } else {
             let label = match self.view {
-                ViewMode::Grid => "Grid view",
-                ViewMode::Columns => "Column view — click a folder to drill in, ← goes back",
-                ViewMode::Gallery => "Gallery view — ← → to browse, double-click to open",
-                ViewMode::List => "",
+                ViewMode::Grid => i18n::t("view.grid_hint"),
+                ViewMode::Columns => i18n::t("view.columns_hint"),
+                ViewMode::Gallery => i18n::t("view.gallery_hint"),
+                ViewMode::List => String::new(),
+            };
+            let lx = if rtl {
+                right - 18.0 - text.width(&label, 13.0)
+            } else {
+                list_x + 18.0
             };
             text.draw(
                 p.framebuffer(),
-                label,
-                list_x + 18.0,
+                &label,
+                lx,
                 header_y + 25.0,
                 13.0,
                 t.text_muted,
@@ -1162,14 +1413,14 @@ impl App {
         let hidden_btn = if self.network.session.is_some() || self.archive.session.is_some() {
             Rect::new(right - 116.0, header_y + 6.0, 104.0, 26.0)
         } else {
-            hidden_rect(right)
+            hidden_rect(right, list_x)
         };
         let (hdr_label, hdr_on) = if self.archive.session.is_some() {
-            ("Close", false)
+            (i18n::t("header.close"), false)
         } else if self.network.session.is_some() {
-            ("Disconnect", false)
+            (i18n::t("header.disconnect"), false)
         } else {
-            ("Hidden", self.show_hidden)
+            (i18n::t("header.hidden"), self.show_hidden)
         };
         for (r, label, on) in [(hidden_btn, hdr_label, hdr_on)] {
             p.rounded_rect(
@@ -1181,10 +1432,10 @@ impl App {
                     t.surface_hover
                 },
             );
-            let tw = text.width(label, 12.0);
+            let tw = text.width(&label, 12.0);
             text.draw(
                 p.framebuffer(),
-                label,
+                &label,
                 r.left() + (r.width() - tw) / 2.0,
                 r.center().y + 4.0,
                 12.0,
@@ -1224,35 +1475,46 @@ impl App {
         p.fill_rect(Rect::new(0.0, sy, w, STATUS_H), t.surface);
         p.fill_rect(Rect::new(0.0, sy, w, 1.0), t.border);
         let sel = self.selected_entries();
+        let shown = |n: usize| i18n::tn("status.shown", n);
         let left = if let Some(s) = &self.archive.session {
             format!(
-                "{} shown    {} selected    {}",
-                s.rows.len(),
-                s.selected.len(),
+                "{}    {}    {}",
+                shown(s.rows.len()),
+                i18n::tn("status.selected", s.selected.len()),
                 s.status
             )
         } else if let Some(s) = &self.network.session {
-            format!("{} shown    {}", s.entries.len(), s.status)
+            format!("{}    {}", shown(s.entries.len()), s.status)
         } else if sel.is_empty() {
-            format!("{} shown    {}", tab.visible.len(), tab.status)
+            format!("{}    {}", shown(tab.visible.len()), tab.status)
         } else if sel.len() == 1 {
             format!(
-                "{} shown    {} · {}",
-                tab.visible.len(),
+                "{}    {} · {}",
+                shown(tab.visible.len()),
                 sel[0].name,
                 if sel[0].is_dir {
-                    "Folder".into()
+                    i18n::t("kind.folder")
                 } else {
-                    format_size(sel[0].size)
+                    i18n::fmt_size(sel[0].size)
                 }
             )
         } else {
-            format!("{} shown    {} selected", tab.visible.len(), sel.len())
+            format!(
+                "{}    {}",
+                shown(tab.visible.len()),
+                i18n::tn("status.selected", sel.len())
+            )
+        };
+        let left_fit = text.fit(&left, 12.5, w * 0.62);
+        let left_x = if rtl {
+            w - 16.0 - text.width(&left_fit, 12.5)
+        } else {
+            16.0
         };
         text.draw(
             p.framebuffer(),
-            &text.fit(&left, 12.5, w * 0.62),
-            16.0,
+            &left_fit,
+            left_x,
             sy + 22.0,
             12.5,
             t.text_muted,
@@ -1270,7 +1532,7 @@ impl App {
         text.draw(
             p.framebuffer(),
             &right,
-            w - rw - 16.0,
+            if rtl { 16.0 } else { w - rw - 16.0 },
             sy + 22.0,
             12.5,
             t.text_muted,
@@ -1289,7 +1551,8 @@ impl App {
         // `w` is the content right edge (preview pane may occupy the rest).
         let t = &self.theme;
         let tab = self.tab_ref();
-        let list_x = SIDEBAR_W;
+        let rtl = i18n::is_rtl();
+        let list_x = self.content_left(self.win_w);
         let list_w = w - list_x;
         let first = (tab.scroll / self.row_h()).floor().max(0.0) as usize;
         let visible = (content_h / self.row_h()).ceil() as usize + 1;
@@ -1309,26 +1572,27 @@ impl App {
             } else {
                 t.accent.with_alpha(46)
             };
+            let icon_x = if rtl { w - 40.0 } else { list_x + 16.0 };
             p.rounded_rect(
-                Rect::new(list_x + 16.0, y + (self.row_h() - 24.0) / 2.0, 24.0, 24.0),
+                Rect::new(icon_x, y + (self.row_h() - 24.0) / 2.0, 24.0, 24.0),
                 6.0,
                 icon,
             );
             if self.rename.as_ref().map(|(p, _)| p) == Some(&entry.path) {
                 let field = &self.rename.as_ref().unwrap().1;
-                self.draw_field(
-                    p,
-                    text,
-                    Rect::new(list_x + 48.0, y + 3.0, 340.0, 30.0),
-                    field,
-                    true,
-                );
+                let fx = if rtl { w - 48.0 - 340.0 } else { list_x + 48.0 };
+                self.draw_field(p, text, Rect::new(fx, y + 3.0, 340.0, 30.0), field, true);
             } else {
                 let name = text.fit(&entry.name, t.font_size, list_w * 0.5);
+                let nx = if rtl {
+                    w - 52.0 - text.width(&name, t.font_size)
+                } else {
+                    list_x + 52.0
+                };
                 text.draw(
                     p.framebuffer(),
                     &name,
-                    list_x + 52.0,
+                    nx,
                     y + self.row_h() / 2.0 + t.font_size * 0.36,
                     t.font_size,
                     t.text,
@@ -1339,14 +1603,22 @@ impl App {
                     &text.fit(&entry.name, t.font_size, list_w * 0.5),
                     t.font_size,
                 );
-                let marks_x = list_x + 58.0 + name_w;
+                let marks_x = if rtl {
+                    w - 58.0 - name_w - 60.0
+                } else {
+                    list_x + 58.0 + name_w
+                };
                 let used = self.draw_entry_marks(p, text, entry, marks_x, y + self.row_h() / 2.0);
                 self.draw_git_badge(p, text, entry, marks_x + used + 4.0, y + self.row_h() / 2.0);
             }
             text.draw(
                 p.framebuffer(),
                 entry.kind.label(),
-                list_x + list_w * 0.58,
+                if rtl {
+                    list_x + list_w * 0.30
+                } else {
+                    list_x + list_w * 0.58
+                },
                 y + 24.0,
                 13.0,
                 t.text_muted,
@@ -1354,21 +1626,25 @@ impl App {
             let size = if entry.is_dir {
                 "—".into()
             } else {
-                format_size(entry.size)
+                i18n::fmt_size(entry.size)
             };
             let sw = text.width(&size, 13.0);
             text.draw(
                 p.framebuffer(),
                 &size,
-                w - 150.0 - sw,
+                if rtl {
+                    list_x + 150.0 - sw
+                } else {
+                    w - 150.0 - sw
+                },
                 y + 24.0,
                 13.0,
                 t.text_muted,
             );
             text.draw(
                 p.framebuffer(),
-                &unify_core::entry::format_date(entry.modified_unix),
-                w - 120.0,
+                &i18n::fmt_date(entry.modified_unix),
+                if rtl { list_x + 18.0 } else { w - 120.0 },
                 y + 24.0,
                 13.0,
                 t.text_muted,
@@ -1383,7 +1659,8 @@ impl App {
     fn draw_grid(&self, p: &mut Painter, text: &TextRenderer, w: f32, top: f32, content_h: f32) {
         let t = &self.theme;
         let tab = self.tab_ref();
-        let cols = grid_cols(w - SIDEBAR_W);
+        let list_x = self.content_left(self.win_w);
+        let cols = grid_cols(w - list_x);
         let first_row = (tab.scroll / self.cell_h()).floor().max(0.0) as usize;
         let rows = (content_h / self.cell_h()).ceil() as usize + 1;
         for row in first_row..first_row + rows {
@@ -1392,7 +1669,8 @@ impl App {
                 let Some(entry) = self.visible_entry(vi) else {
                     continue;
                 };
-                let x = SIDEBAR_W + 12.0 + col as f32 * CELL_W;
+                let vis_col = if i18n::is_rtl() { cols - 1 - col } else { col };
+                let x = list_x + 12.0 + vis_col as f32 * CELL_W;
                 let y = top + 10.0 + row as f32 * self.cell_h() - tab.scroll;
                 let cell = Rect::new(x, y, CELL_W - 10.0, self.cell_h() - 10.0);
                 if tab.selected.contains(&entry.path) {
@@ -1436,16 +1714,20 @@ impl App {
     }
 }
 
-fn hidden_rect(w: f32) -> Rect {
+fn hidden_rect(right: f32, list_x: f32) -> Rect {
     let header_y = TABS_H + TOOLBAR_H;
-    Rect::new(w - 76.0, header_y + 6.0, 64.0, 26.0)
+    if i18n::is_rtl() {
+        Rect::new(list_x + 12.0, header_y + 6.0, 76.0, 26.0)
+    } else {
+        Rect::new(right - 76.0, header_y + 6.0, 64.0, 26.0)
+    }
 }
 
 // ---- input ---------------------------------------------------------------
 impl App {
     fn entry_at(&self, x: f32, y: f32, w: f32, h: f32) -> Option<usize> {
         let top = content_top();
-        if x < SIDEBAR_W
+        if x < self.content_left(w)
             || x >= self.content_right(w)
             || y < top
             || y >= h - STATUS_H - self.terminal.height()
@@ -1457,8 +1739,13 @@ impl App {
         }
         let tab = self.tab_ref();
         let vi = if self.is_grid() {
-            let cols = grid_cols(self.content_right(w) - SIDEBAR_W);
-            let col = ((x - SIDEBAR_W - 12.0) / CELL_W).floor();
+            let cols = grid_cols(self.content_right(w) - self.content_left(w));
+            let raw_col = ((x - self.content_left(w) - 12.0) / CELL_W).floor();
+            let col = if i18n::is_rtl() && raw_col >= 0.0 && (raw_col as usize) < cols {
+                (cols - 1 - raw_col as usize) as f32
+            } else {
+                raw_col
+            };
             let row = ((y - top - 10.0 + tab.scroll) / self.cell_h()).floor();
             if col < 0.0 || row < 0.0 || col as usize >= cols {
                 return None;
@@ -1498,29 +1785,29 @@ impl App {
     }
 
     fn open_menu(&mut self, x: f32, y: f32, w: f32, h: f32, text: &TextRenderer, on_entry: bool) {
-        let item = |id: &'static str, label: &str, shortcut: &str| {
+        let item = |id: &'static str, label: String, shortcut: &str| {
             MenuEntry::Item(MenuItem::new(id, label).shortcut(shortcut))
         };
         let entries = if on_entry {
             let mut v = vec![
-                item("open", "Open", "Enter"),
+                item("open", i18n::t("menu.open"), "Enter"),
                 MenuEntry::Separator,
-                item("copy", "Copy", "Ctrl+C"),
-                item("cut", "Cut", "Ctrl+X"),
-                item("copy-path", "Copy Path", "Ctrl+Shift+C"),
-                item("copy-name", "Copy Name", ""),
+                item("copy", i18n::t("menu.copy"), "Ctrl+C"),
+                item("cut", i18n::t("menu.cut"), "Ctrl+X"),
+                item("copy-path", i18n::t("menu.copy_path"), "Ctrl+Shift+C"),
+                item("copy-name", i18n::t("menu.copy_name"), ""),
                 MenuEntry::Separator,
-                item("quick-look", "Quick Look", "Space"),
-                item("rename", "Rename", "F2"),
-                item("batch-rename", "Batch Rename…", ""),
-                item("nearby", "Share Nearby…", ""),
-                item("tags", "Tags & Rating…", ""),
-                item("add-shelf", "Add to Shelf", "Ctrl+Shift+D"),
-                item("trash", "Delete to Trash", "Del"),
+                item("quick-look", i18n::t("menu.quick_look"), "Space"),
+                item("rename", i18n::t("menu.rename"), "F2"),
+                item("batch-rename", i18n::t("menu.batch_rename"), ""),
+                item("nearby", i18n::t("menu.nearby"), ""),
+                item("tags", i18n::t("menu.tags"), ""),
+                item("add-shelf", i18n::t("menu.add_shelf"), "Ctrl+Shift+D"),
+                item("trash", i18n::t("menu.trash"), "Del"),
                 MenuEntry::Separator,
-                item("properties", "Properties", "Alt+Enter"),
-                item("refresh", "Refresh", "F5"),
-                item("settings", "Settings…", "Ctrl+,"),
+                item("properties", i18n::t("menu.properties"), "Alt+Enter"),
+                item("refresh", i18n::t("menu.refresh"), "F5"),
+                item("settings", i18n::t("menu.settings"), "Ctrl+,"),
             ];
             // Archive actions: extract for a single archive file,
             // compress for any selection.
@@ -1530,18 +1817,18 @@ impl App {
                 && !selected[0].is_dir
                 && archive_ui::is_archive_name(&selected[0].name)
             {
-                archive_items.push(item("open-archive", "Open Archive", ""));
-                archive_items.push(item("extract-here", "Extract Here", ""));
+                archive_items.push(item("open-archive", i18n::t("menu.open_archive"), ""));
+                archive_items.push(item("extract-here", i18n::t("menu.extract_here"), ""));
                 archive_items.push(MenuEntry::Item(MenuItem::new(
                     "extract-folder",
-                    format!(
-                        "Extract to {}/",
-                        archive_ui::archive_stem(&selected[0].name)
+                    i18n::tf(
+                        "menu.extract_to",
+                        &[("name", &archive_ui::archive_stem(&selected[0].name))],
                     ),
                 )));
             }
-            archive_items.push(item("compress-zip", "Compress to ZIP", ""));
-            archive_items.push(item("compress-targz", "Compress to TAR.GZ", ""));
+            archive_items.push(item("compress-zip", i18n::t("menu.compress_zip"), ""));
+            archive_items.push(item("compress-targz", i18n::t("menu.compress_targz"), ""));
             // Insert before Properties (last three entries).
             let mut tail = vec![MenuEntry::Separator];
             tail.extend(v.split_off(v.len() - 3));
@@ -1550,37 +1837,40 @@ impl App {
             v
         } else {
             vec![
-                item("new-folder", "New Folder", "Ctrl+Shift+N"),
-                item("paste", "Paste", "Ctrl+V"),
-                item("paste-file", "Paste Clipboard as File", "Ctrl+Alt+V"),
-                item("toggle-shelf", "Drag Shelf", "Ctrl+Shift+D"),
+                item("new-folder", i18n::t("menu.new_folder"), "Ctrl+Shift+N"),
+                item("paste", i18n::t("menu.paste"), "Ctrl+V"),
+                item("paste-file", i18n::t("menu.paste_file"), "Ctrl+Alt+V"),
+                item("toggle-shelf", i18n::t("menu.shelf"), "Ctrl+Shift+D"),
                 MenuEntry::Separator,
-                item("duplicates", "Find Duplicates", ""),
-                item("treemap", "Disk Usage Treemap", ""),
-                item("nearby", "Share Nearby…", ""),
+                item("duplicates", i18n::t("menu.duplicates"), ""),
+                item("treemap", i18n::t("menu.treemap"), ""),
+                item("nearby", i18n::t("menu.nearby"), ""),
                 MenuEntry::Separator,
-                item("refresh", "Refresh", "F5"),
+                item("refresh", i18n::t("menu.refresh"), "F5"),
                 MenuEntry::Item(
-                    MenuItem::new("toggle-hidden", "Show Hidden Files").checked(self.show_hidden),
+                    MenuItem::new("toggle-hidden", i18n::t("menu.show_hidden"))
+                        .checked(self.show_hidden),
                 ),
                 MenuEntry::Item(
-                    MenuItem::new("view-list", "List View").checked(self.view == ViewMode::List),
+                    MenuItem::new("view-list", i18n::t("menu.list_view"))
+                        .checked(self.view == ViewMode::List),
                 ),
                 MenuEntry::Item(
-                    MenuItem::new("view-grid", "Grid View").checked(self.view == ViewMode::Grid),
+                    MenuItem::new("view-grid", i18n::t("menu.grid_view"))
+                        .checked(self.view == ViewMode::Grid),
                 ),
                 MenuEntry::Item(
-                    MenuItem::new("view-columns", "Column View")
+                    MenuItem::new("view-columns", i18n::t("menu.column_view"))
                         .checked(self.view == ViewMode::Columns),
                 ),
                 MenuEntry::Item(
-                    MenuItem::new("view-gallery", "Gallery View")
+                    MenuItem::new("view-gallery", i18n::t("menu.gallery_view"))
                         .checked(self.view == ViewMode::Gallery),
                 ),
-                item("toggle-terminal", "Terminal", "Ctrl+`"),
+                item("toggle-terminal", i18n::t("menu.terminal"), "Ctrl+`"),
                 MenuEntry::Separator,
-                item("copy-current-path", "Copy Current Path", ""),
-                item("settings", "Settings…", "Ctrl+,"),
+                item("copy-current-path", i18n::t("menu.copy_current_path"), ""),
+                item("settings", i18n::t("menu.settings"), "Ctrl+,"),
             ]
         };
         let mut menu = ContextMenu::new(entries);
@@ -1606,7 +1896,7 @@ impl App {
                     .collect();
                 window.set_primary_text(paths.join("\n"));
                 window.set_clipboard_text(paths.join("\n"));
-                self.tab().status = "Path copied".into();
+                self.tab().status = i18n::t("status.path_copied");
             }
             "copy-name" => {
                 let names: Vec<String> = self
@@ -1616,7 +1906,7 @@ impl App {
                     .collect();
                 window.set_primary_text(names.join("\n"));
                 window.set_clipboard_text(names.join("\n"));
-                self.tab().status = "Name copied".into();
+                self.tab().status = i18n::t("status.name_copied");
             }
             "copy-current-path" => {
                 window.set_primary_text(self.tab_ref().current.display().to_string());
@@ -1633,7 +1923,7 @@ impl App {
             "properties" => self.show_properties(),
             "refresh" => {
                 self.reload();
-                self.tab().status = "Refreshed".into();
+                self.tab().status = i18n::t("status.refreshed");
             }
             "new-folder" => self.new_folder(),
             "paste" => window.request_clipboard_text(),
@@ -1787,7 +2077,7 @@ impl App {
         if y < TABS_H + TOOLBAR_H {
             if button == MouseButton::Left {
                 for i in 0..4 {
-                    if nav_rect(i).contains(p) {
+                    if nav_rect(i, w).contains(p) {
                         self.kb_focus = Some(FocusTarget::Nav(i));
                         match i {
                             0 => self.go_history(-1),
@@ -1829,7 +2119,7 @@ impl App {
             return;
         }
         // Sidebar
-        if x < SIDEBAR_W {
+        if x >= sidebar_x(w) && x < sidebar_x(w) + SIDEBAR_W {
             if button == MouseButton::Left && self.network_sidebar_click(x, y, h) {
                 return;
             }
@@ -1863,7 +2153,7 @@ impl App {
                         26.0,
                     )
                 } else {
-                    hidden_rect(self.content_right(w))
+                    hidden_rect(self.content_right(w), self.content_left(w))
                 };
                 if hidden_btn.contains(p) && self.archive.session.is_some() {
                     self.archive_close();
@@ -1880,8 +2170,19 @@ impl App {
                 }
                 if self.view == ViewMode::List {
                     let right = self.content_right(w);
-                    let list_w = right - SIDEBAR_W;
-                    let key = if x < SIDEBAR_W + list_w * 0.44 {
+                    let list_x = self.content_left(w);
+                    let list_w = right - list_x;
+                    let key = if i18n::is_rtl() {
+                        if x > list_x + list_w * 0.56 {
+                            SortKey::Name
+                        } else if x > list_x + 230.0 {
+                            SortKey::Type
+                        } else if x > list_x + 120.0 {
+                            SortKey::Size
+                        } else {
+                            SortKey::Modified
+                        }
+                    } else if x < list_x + list_w * 0.44 {
                         SortKey::Name
                     } else if x < right - 390.0 {
                         SortKey::Type
@@ -2011,7 +2312,7 @@ impl App {
             return;
         }
         let step = if self.is_grid() {
-            delta * grid_cols(self.content_right(w) - SIDEBAR_W) as isize
+            delta * grid_cols(self.content_right(w) - self.content_left(w)) as isize
         } else {
             delta
         };
@@ -2046,7 +2347,7 @@ impl App {
         };
         let _ = top;
         let row = if self.is_grid() {
-            next / grid_cols(self.content_right(w) - SIDEBAR_W)
+            next / grid_cols(self.content_right(w) - self.content_left(w))
         } else {
             next
         };
@@ -2411,6 +2712,17 @@ impl App {
 }
 
 fn main() {
+    // Crash log first, so even startup panics are captured locally.
+    crash::install_panic_hook(settings::crash_dir());
+    // A verified staged update replaces the exe and re-execs before
+    // any window opens; only returns when there is nothing staged
+    // (or the replace failed, reported in the status bar).
+    let startup_status = update_ui::apply_staged_at_startup();
+    // Unclean previous exit? Offer the previous session back.
+    let session_path = settings::session_path();
+    let unclean = crash::previous_exit_unclean(&session_path)
+        || std::env::var_os("UNIFY_CRASH_PROMPT").is_some();
+    crash::mark_running(&session_path);
     let mut window = match create_window(&WindowConfig::default()) {
         Ok(w) => w,
         Err(err) => {
@@ -2419,6 +2731,26 @@ fn main() {
         }
     };
     let mut app = App::new();
+    if let Some(status) = startup_status {
+        app.tab().status = status;
+    }
+    if unclean {
+        if let Ok(session) = unify_core::Session::load(&session_path) {
+            if !session.tabs.is_empty() {
+                app.crash_prompt = Some(crash::CrashPrompt {
+                    session,
+                    crash_log: crash::latest_crash_log(&settings::crash_dir()),
+                });
+            }
+        }
+    }
+    if app.settings.update_check_on_startup {
+        app.check_for_updates(false);
+    }
+    if std::env::var_os("UNIFY_UPDATE_CHECK").is_some() {
+        // Debug hook: run a manual update check at startup.
+        app.check_for_updates(true);
+    }
     if std::env::var_os("UNIFY_NEARBY_RECEIVE").is_some() {
         let status = app.nearby_net.toggle_receiver();
         app.tab().status = status;
@@ -2544,6 +2876,8 @@ fn main() {
         mono: load_mono_font(),
         cache: RefCell::new(HashMap::new()),
         mono_cache: RefCell::new(HashMap::new()),
+        fallback: RefCell::new(None),
+        glyph_cache: RefCell::new(HashMap::new()),
     };
     let (mut width, mut height) = window.size();
     // AT-SPI bridge (Linux/Unix): serve the accessibility tree on the
@@ -2707,16 +3041,27 @@ fn main() {
         if app.poll_properties() {
             dirty = true;
         }
+        if app.poll_update() {
+            dirty = true;
+        }
+        if dirty {
+            // Keep the crash-restore snapshot current (cheap, and
+            // only on frames that already redraw).
+            app.save_session_snapshot(width, height);
+        }
         if app.poll_terminal(width as f32, height as f32, &text) {
             dirty = true;
         }
         if dirty {
             #[cfg(unix)]
             a11y_shared.set(app.build_a11y_tree(width as f32, height as f32));
+            app.win_w = fb.width() as f32;
             app.draw(&mut fb, &text);
             window.present(fb.pixels(), width, height);
             dirty = false;
         }
     }
+    app.save_session_snapshot(width, height);
+    crash::mark_clean_exit(&settings::session_path());
     let _ = Path::new("");
 }
