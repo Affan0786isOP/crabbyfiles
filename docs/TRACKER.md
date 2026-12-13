@@ -11,11 +11,53 @@ Updated: 2026-12-13
 | 3 UI Engine | Done (VM) | widgets/theme/focus/menus/tabs/dialogs/a11y tree; 4 views, settings, wizard |
 | 4 Explorer Core | Done (VM) | ops queue/undo/batch rename/duplicates/sync/tags/shelf/terminal/properties |
 | 5 Native Integration | Partial | XDND drag-out, INCR/primary clipboard, shell menus/default handler; IME + HiDPI pending; Windows runtime untested |
-| 6 Search/Preview/Archives/Network/Nearby | Mostly done | index+content search, archives as folders, SMB/WebDAV/FTP/HTTPS, encrypted nearby + QR/trust; OCR/SFTP/NFS pending |
+| 6 Search/Preview/Archives/Network/Nearby | Mostly done | index+content search, archives as folders, SMB/WebDAV/FTP/SFTP/HTTPS, encrypted nearby + QR/trust; OCR/NFS pending |
 | 7 GPU/A11y/i18n/Plugins | Partial | Vulkan quad compositing of the full UI (slice 2), AT-SPI runtime, 7-lang i18n+RTL, WASM plugins; real-GPU/Windows/Wayland-present + UIA/Orca verification pending |
 | 8 Release | In progress | packaging, signed updates, crash/session, fuzzing, perf pass; real-hardware validation + signing + license pending |
 
 ## Log
+- 2026-12-13: **Slice 3 — SFTP client with own SSH transport.**
+  `crates/core/src/sftp.rs` (~3,100 lines incl. tests): SSH-2 binary
+  packet protocol, `curve25519-sha256` kex (existing X25519),
+  host-key signature verification for ssh-ed25519 /
+  ecdsa-sha2-nistp256 / rsa-sha2-256 / rsa-sha2-512 (existing
+  verify code), `aes128-gcm@openssh.com` AEAD (packet-length as
+  AAD, invocation-counter nonce; encrypted part padded to the
+  16-byte block — OpenSSH rejects 8-byte padding there), password +
+  keyboard-interactive (PAM prompt) + ssh-ed25519 publickey auth
+  (unencrypted OpenSSH/PKCS#8 key parsing), one session channel
+  with window management, SFTP v3 opendir/readdir, open/read/write
+  (16-deep pipelining, 32 KiB chunks), lstat + symlink-following
+  stat (v3 has no plain STAT; type 16 is OpenSSH realpath),
+  mkdir/rmdir/remove/rename (posix-rename + expand-path/realpath
+  extensions when advertised), readlink/symlink/set-permissions.
+  App: SFTP chip in the connect dialog, `sftp://`/`ssh://` URLs
+  (absolute path, `/~/` home-relative, empty = home), password
+  session-only (blank password falls back to `~/.ssh/id_ed25519`),
+  host-key TOFU prompt with fingerprint, stored in config-dir
+  `known_hosts` (0600, OpenSSH format; `~/.ssh/known_hosts` also
+  consulted read-only, stored key type preferred in negotiation),
+  changed-key warning with explicit replace. Interop verified
+  against a real OpenSSH 9.6 sshd (package extracted in the VM, not
+  installed; probe in `crates/core/examples/sftp_probe.rs`):
+  password, publickey, and keyboard-interactive/PAM auth;
+  ed25519/ecdsa/rsa-sha2-256/rsa-sha2-512 host keys (fingerprints
+  matched `ssh-keygen -lf`); list/write/stat/read 300 KB,
+  mkdir/rename-overwrite/remove/rmdir, missing-file status.
+  UI verified under Xvfb against that sshd: dialog → TOFU prompt
+  → trust → remote listing, key stored, saved connection contains
+  no password (`docs/screenshot-slice3.png`,
+  `docs/screenshot-slice3-tofu.png`). 519 workspace tests green
+  (was 505; 13 new core incl. mock SSH/SFTP server E2E, 1 new app),
+  `cargo fmt` clean, windows-gnu all-targets check passes.
+  Limits: no rekeying (server-initiated rekey is a clean error;
+  OpenSSH does not rekey by default), curve25519 + AES-128-GCM
+  only (no chacha20-poly1305@openssh.com / other kex), no
+  certificates/agent/encrypted private keys (no bcrypt KDF), no
+  ssh-rsa (SHA-1), one channel per connection, whole-file
+  transfers buffered in memory, synchronous UI-thread operations
+  like the other network protocols. Not committed/pushed per
+  instructions.
 - 2026-12-13: **Slice 2 — GPU quad compositing.** The app no longer
   CPU-composites when GPU acceleration is on: draw code paints
   through a dual-mode `Painter` (CPU rasterizer or scene recorder,

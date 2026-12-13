@@ -3012,6 +3012,7 @@ impl App {
         self.draw_confirm_delete(p, text, w, h);
         self.draw_incoming(p, text, w, h);
         self.draw_connect_dialog(p, text, w, h);
+        self.draw_hostkey_prompt(p, text, w, h);
         self.draw_tag_dialog(p, text, w, h);
         self.draw_properties(p, text, w, h);
         self.draw_ops(p, text, w, h);

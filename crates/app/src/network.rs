@@ -1,6 +1,7 @@
-//! Network locations: browse SMB / WebDAV / FTP / HTTP(S) servers in a
-//! virtual listing, on top of the core clients (`crabby_core::net`,
-//! `crabby_core::smb`). Std-only, no dependencies above the OS.
+//! Network locations: browse SMB / WebDAV / FTP / SFTP / HTTP(S)
+//! servers in a virtual listing, on top of the core clients
+//! (`crabby_core::net`, `crabby_core::smb`, `crabby_core::sftp`).
+//! Std-only, no dependencies above the OS.
 //!
 //! Saved connections (name, protocol, URL, username) persist in
 //! `network.toml` in the config dir. **Passwords are never written to
@@ -16,8 +17,14 @@
 
 use crate::*;
 use crabby_core::net::{percent_decode, percent_encode, DavClient, DavEntry, FtpClient, FtpEntry};
+use crabby_core::sftp::{
+    assess_known_host, format_known_host_line, parse_ed25519_private_key, parse_known_hosts,
+    HostKeyAssessment, HostKeyInfo, KnownHost, SftpAuth, SftpClient, SftpEntry, SftpError,
+    SftpOptions,
+};
 use crabby_core::smb::{self, CreateRequest, DirEntry as SmbDirEntry};
 use crabby_core::{HttpClient, NtlmCredentials, SmbClient, Url};
+use std::cell::RefCell;
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -25,14 +32,16 @@ pub(crate) enum Protocol {
     Smb,
     WebDav,
     Ftp,
+    Sftp,
     Http,
 }
 
 impl Protocol {
-    pub(crate) const ALL: [Protocol; 4] = [
+    pub(crate) const ALL: [Protocol; 5] = [
         Protocol::Smb,
         Protocol::WebDav,
         Protocol::Ftp,
+        Protocol::Sftp,
         Protocol::Http,
     ];
     pub(crate) fn label(self) -> &'static str {
@@ -40,6 +49,7 @@ impl Protocol {
             Protocol::Smb => "SMB",
             Protocol::WebDav => "WebDAV",
             Protocol::Ftp => "FTP",
+            Protocol::Sftp => "SFTP",
             Protocol::Http => "HTTP",
         }
     }
@@ -48,6 +58,7 @@ impl Protocol {
             Protocol::Smb => "smb",
             Protocol::WebDav => "webdav",
             Protocol::Ftp => "ftp",
+            Protocol::Sftp => "sftp",
             Protocol::Http => "http",
         }
     }
@@ -60,6 +71,7 @@ impl Protocol {
             Protocol::Smb => "smb://server/share",
             Protocol::WebDav => "https://server.example/dav",
             Protocol::Ftp => "ftp://ftp.example/pub",
+            Protocol::Sftp => "sftp://user@server.example/home/user",
             Protocol::Http => "https://example.com/files/",
         }
     }
@@ -165,6 +177,7 @@ pub(crate) fn protocol_from_url(raw: &str) -> Option<Protocol> {
     match scheme.as_str() {
         "smb" | "cifs" => Some(Protocol::Smb),
         "ftp" => Some(Protocol::Ftp),
+        "sftp" | "ssh" => Some(Protocol::Sftp),
         "dav" | "davs" | "webdav" | "webdavs" => Some(Protocol::WebDav),
         _ => None,
     }
@@ -179,6 +192,7 @@ pub(crate) fn normalize_url(protocol: Protocol, raw: &str) -> String {
             "dav" | "webdav" => "http".to_string(),
             "davs" | "webdavs" => "https".to_string(),
             "cifs" => "smb".to_string(),
+            "ssh" => "sftp".to_string(),
             other => other.to_string(),
         };
         format!("{scheme}://{rest}")
@@ -186,6 +200,7 @@ pub(crate) fn normalize_url(protocol: Protocol, raw: &str) -> String {
         let scheme = match protocol {
             Protocol::Smb => "smb",
             Protocol::Ftp => "ftp",
+            Protocol::Sftp => "sftp",
             Protocol::WebDav | Protocol::Http => "https",
         };
         format!("{scheme}://{raw}")
@@ -243,6 +258,19 @@ pub(crate) fn smb_to_remote(entries: &[SmbDirEntry]) -> Vec<RemoteEntry> {
             name: e.name.clone(),
             is_dir: e.is_dir,
             size: e.size,
+            modified_unix: e.modified_unix().max(0),
+        })
+        .collect()
+}
+
+pub(crate) fn sftp_to_remote(entries: &[SftpEntry]) -> Vec<RemoteEntry> {
+    entries
+        .iter()
+        .filter(|e| e.name != "." && e.name != "..")
+        .map(|e| RemoteEntry {
+            name: e.name.clone(),
+            is_dir: e.is_dir(),
+            size: e.size(),
             modified_unix: e.modified_unix().max(0),
         })
         .collect()
@@ -448,6 +476,7 @@ enum Client {
     Dav(DavClient),
     Ftp(FtpClient),
     Smb(Box<SmbClient>),
+    Sftp(Box<SftpClient>),
     Http { client: HttpClient, base: Url },
 }
 
@@ -470,7 +499,14 @@ pub(crate) struct RemoteSession {
 
 impl RemoteSession {
     fn full(&self, rel: &str) -> String {
-        join_remote(&self.root_prefix, rel)
+        let joined = join_remote(&self.root_prefix, rel);
+        // SFTP root prefixes can be absolute paths; join_remote
+        // strips slashes, so restore the leading one.
+        if self.root_prefix.starts_with('/') {
+            format!("/{joined}")
+        } else {
+            joined
+        }
     }
 
     fn list(&mut self, dir: &str) -> Result<Vec<RemoteEntry>, String> {
@@ -495,6 +531,12 @@ impl RemoteSession {
                     .list(&path)
                     .map_err(|e| format!("SMB list failed: {e}"))?;
                 smb_to_remote(&raw)
+            }
+            Client::Sftp(sftp) => {
+                let raw = sftp
+                    .list(&full_dir)
+                    .map_err(|e| format!("SFTP list failed: {e}"))?;
+                sftp_to_remote(&raw)
             }
             Client::Http { client, base } => {
                 let mut url = base.clone();
@@ -540,6 +582,9 @@ impl RemoteSession {
             Client::Smb(smb) => smb
                 .read_file(&full.replace('/', "\\"))
                 .map_err(|e| format!("Download failed: {e}")),
+            Client::Sftp(sftp) => sftp
+                .read_file(&full)
+                .map_err(|e| format!("Download failed: {e}")),
             Client::Http { client, base } => {
                 let url = format!(
                     "{}://{}{}/{}",
@@ -571,6 +616,9 @@ impl RemoteSession {
                 .map_err(|e| format!("Upload failed: {e}")),
             Client::Smb(smb) => smb
                 .write_file(&full.replace('/', "\\"), data)
+                .map_err(|e| format!("Upload failed: {e}")),
+            Client::Sftp(sftp) => sftp
+                .write_file(&full, data)
                 .map_err(|e| format!("Upload failed: {e}")),
             Client::Http { .. } => Err("HTTP locations are read-only".into()),
         }
@@ -607,6 +655,12 @@ impl RemoteSession {
                 smb.close(&created.file_id)
                     .map_err(|e| format!("Delete failed: {e}"))
             }
+            Client::Sftp(sftp) => if is_dir {
+                sftp.rmdir(&full)
+            } else {
+                sftp.remove(&full)
+            }
+            .map_err(|e| format!("Delete failed: {e}")),
             Client::Http { .. } => Err("HTTP locations are read-only".into()),
         }
     }
@@ -635,14 +689,155 @@ impl RemoteSession {
                 smb.close(&created.file_id)
                     .map_err(|e| format!("New folder failed: {e}"))
             }
+            Client::Sftp(sftp) => sftp
+                .mkdir(&full)
+                .map_err(|e| format!("New folder failed: {e}")),
             Client::Http { .. } => Err("HTTP locations are read-only".into()),
         }
     }
 }
 
+/// Why a connect attempt failed. `HostKeyUnknown` is the SFTP TOFU
+/// case: the caller prompts the user and, on trust, stores the key
+/// and retries.
+pub(crate) enum ConnectError {
+    Message(String),
+    HostKeyUnknown {
+        info: HostKeyInfo,
+        host: String,
+        port: u16,
+        /// A different key is already stored for this host.
+        mismatch: bool,
+    },
+}
+
+impl ConnectError {
+    pub(crate) fn message(&self) -> String {
+        match self {
+            ConnectError::Message(m) => m.clone(),
+            ConnectError::HostKeyUnknown {
+                info,
+                host,
+                port,
+                mismatch,
+            } => {
+                if *mismatch {
+                    format!(
+                        "Host key for {host}:{port} has changed ({} {})",
+                        info.algorithm, info.fingerprint
+                    )
+                } else {
+                    format!(
+                        "Unknown host key for {host}:{port} ({} {})",
+                        info.algorithm, info.fingerprint
+                    )
+                }
+            }
+        }
+    }
+}
+
+impl From<String> for ConnectError {
+    fn from(m: String) -> Self {
+        ConnectError::Message(m)
+    }
+}
+impl From<&str> for ConnectError {
+    fn from(m: &str) -> Self {
+        ConnectError::Message(m.to_string())
+    }
+}
+
+// ---- SSH known_hosts (TOFU store) -----------------------------------------
+//
+// Our own store lives in the config dir (OpenSSH known_hosts format);
+// the user's ~/.ssh/known_hosts is also consulted read-only, so hosts
+// already trusted by OpenSSH connect without a prompt. New trusts are
+// only ever written to our store, never to ~/.ssh.
+
+fn known_hosts_path() -> PathBuf {
+    if let Some(p) = std::env::var_os("CRABBY_KNOWN_HOSTS_FILE") {
+        return PathBuf::from(p);
+    }
+    settings::config_dir().join("known_hosts")
+}
+
+fn load_known_hosts_file(path: &std::path::Path) -> Vec<KnownHost> {
+    std::fs::read_to_string(path)
+        .map(|t| parse_known_hosts(&t))
+        .unwrap_or_default()
+}
+
+fn load_known_hosts_ours() -> Vec<KnownHost> {
+    load_known_hosts_file(&known_hosts_path())
+}
+
+fn load_known_hosts_system() -> Vec<KnownHost> {
+    let Some(home) = crabby_core::entry::home_dir() else {
+        return Vec::new();
+    };
+    let path = home.join(".ssh/known_hosts");
+    if path == known_hosts_path() {
+        return Vec::new();
+    }
+    load_known_hosts_file(&path)
+}
+
+/// Persist a trusted host key in our store. With `replace`, existing
+/// lines for the same host:port are dropped first (other lines are
+/// preserved verbatim).
+fn store_host_key(host: &str, port: u16, info: &HostKeyInfo, replace: bool) -> std::io::Result<()> {
+    let path = known_hosts_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<String> = Vec::new();
+    for line in existing.lines() {
+        if replace {
+            let parsed = parse_known_hosts(line);
+            if parsed
+                .iter()
+                .any(|k| k.port == port && k.host.eq_ignore_ascii_case(host))
+            {
+                continue;
+            }
+        }
+        if !line.trim().is_empty() {
+            lines.push(line.to_string());
+        }
+    }
+    lines.push(format_known_host_line(host, port, info));
+    let mut text = lines.join("\n");
+    text.push('\n');
+    std::fs::write(&path, text)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// Load the user's unencrypted Ed25519 key for SFTP publickey auth.
+fn load_ed25519_auth() -> Result<SftpAuth, ConnectError> {
+    let Some(home) = crabby_core::entry::home_dir() else {
+        return Err("Enter a password (no home directory for ~/.ssh/id_ed25519)".into());
+    };
+    let path = home.join(".ssh/id_ed25519");
+    let text = std::fs::read_to_string(&path).map_err(|_| {
+        ConnectError::from(
+            "Enter a password, or add an unencrypted Ed25519 key at ~/.ssh/id_ed25519",
+        )
+    })?;
+    let seed = parse_ed25519_private_key(&text)
+        .map_err(|e| ConnectError::Message(format!("~/.ssh/id_ed25519: {e}")))?;
+    Ok(SftpAuth::PublicKeyEd25519(seed))
+}
+
 /// Connect (blocking) and list the root. `password` is used in memory
 /// only and never persisted.
-fn connect(conn: &SavedConnection, password: &str) -> Result<RemoteSession, String> {
+fn connect(conn: &SavedConnection, password: &str) -> Result<RemoteSession, ConnectError> {
     let url = normalize_url(conn.protocol, &conn.url);
     let parsed = Url::parse(&url).map_err(|e| format!("Bad URL: {e}"))?;
     let username = if conn.username.is_empty() {
@@ -731,6 +926,75 @@ fn connect(conn: &SavedConnection, password: &str) -> Result<RemoteSession, Stri
                 .map_err(|e| format!("SMB share connect failed: {e}"))?;
             (Client::Smb(Box::new(smb)), sub)
         }
+        Protocol::Sftp => {
+            if username.is_empty() {
+                return Err("SFTP needs a username (sftp://user@server/...)".into());
+            }
+            // Password if typed; otherwise ~/.ssh/id_ed25519.
+            let auth = if password.is_empty() {
+                load_ed25519_auth()?
+            } else {
+                SftpAuth::Password(password.to_string())
+            };
+            let known_ours = load_known_hosts_ours();
+            let known_system = load_known_hosts_system();
+            // Prefer the host-key type already stored for this host,
+            // so the server presents that key rather than another
+            // type it also has.
+            let preferred: Vec<String> = known_ours
+                .iter()
+                .chain(known_system.iter())
+                .filter(|k| k.port == parsed.port && k.host.eq_ignore_ascii_case(&parsed.host))
+                .map(|k| k.algorithm.clone())
+                .collect();
+            let options = SftpOptions {
+                preferred_host_key_algorithms: preferred,
+                ..SftpOptions::default()
+            };
+            let verdict = RefCell::new(HostKeyAssessment::Unknown);
+            let host = parsed.host.clone();
+            let port = parsed.port;
+            let mut client =
+                SftpClient::connect(&host, port, &username, &auth, &options, &mut |info| {
+                    let ours = assess_known_host(&known_ours, &host, port, info);
+                    let assessment = if ours != HostKeyAssessment::Unknown {
+                        ours
+                    } else {
+                        assess_known_host(&known_system, &host, port, info)
+                    };
+                    *verdict.borrow_mut() = assessment;
+                    assessment == HostKeyAssessment::Known
+                })
+                .map_err(|e| match e {
+                    SftpError::HostKeyRejected(info) => ConnectError::HostKeyUnknown {
+                        info: *info,
+                        host: host.clone(),
+                        port,
+                        mismatch: *verdict.borrow() == HostKeyAssessment::Mismatch,
+                    },
+                    other => ConnectError::Message(format!("SFTP connect failed: {other}")),
+                })?;
+            // Root: URL path is absolute, /~/ is home-relative, and
+            // an empty path is the login home directory.
+            let raw_path = percent_decode(&parsed.path);
+            let home = |client: &mut SftpClient| {
+                client.canonicalize(".").unwrap_or_else(|_| ".".to_string())
+            };
+            let root_prefix = if raw_path.is_empty() || raw_path == "/" || raw_path == "/~" {
+                home(&mut client)
+            } else if let Some(rest) = raw_path.strip_prefix("/~/") {
+                let home = home(&mut client);
+                let joined = join_remote(&home, rest);
+                if home.starts_with('/') {
+                    format!("/{joined}")
+                } else {
+                    joined
+                }
+            } else {
+                raw_path.trim_end_matches('/').to_string()
+            };
+            (Client::Sftp(Box::new(client)), root_prefix)
+        }
     };
     let (display_url, _) = strip_url_credentials(&url);
     let mut session = RemoteSession {
@@ -764,12 +1028,25 @@ pub(crate) struct ConnectDlg {
     pub error: String,
 }
 
+/// An SFTP connection paused for the host-key trust prompt. The
+/// password is held in memory only, like everywhere else.
+pub(crate) struct PendingHostKey {
+    pub conn: SavedConnection,
+    pub password: String,
+    pub save: bool,
+    pub host: String,
+    pub port: u16,
+    pub info: HostKeyInfo,
+    pub mismatch: bool,
+}
+
 pub(crate) struct NetworkState {
     pub saved: Vec<SavedConnection>,
     /// Passwords remembered for this run only — never persisted.
     pub session_passwords: HashMap<String, String>,
     pub session: Option<RemoteSession>,
     pub dialog: Option<ConnectDlg>,
+    pub pending_host_key: Option<PendingHostKey>,
 }
 
 impl NetworkState {
@@ -779,6 +1056,7 @@ impl NetworkState {
             session_passwords: HashMap::new(),
             session: None,
             dialog: None,
+            pending_host_key: None,
         }
     }
 }
@@ -787,11 +1065,14 @@ impl App {
     pub(crate) fn open_network_dialog(&mut self, preset: Option<&SavedConnection>) {
         let (protocol, url, username) = match preset {
             Some(c) => (c.protocol, c.url.clone(), c.username.clone()),
-            None => (
-                Protocol::WebDav,
-                std::env::var("CRABBY_NETWORK_URL").unwrap_or_default(),
-                String::new(),
-            ),
+            None => {
+                let url = std::env::var("CRABBY_NETWORK_URL").unwrap_or_default();
+                (
+                    protocol_from_url(&url).unwrap_or(Protocol::WebDav),
+                    url,
+                    String::new(),
+                )
+            }
         };
         let mut url_field = TextField::new(ui::WidgetId(40), "Server address");
         url_field.set_text(url);
@@ -842,23 +1123,85 @@ impl App {
             username,
         };
         match connect(&conn, &password) {
-            Ok(session) => {
-                self.network.session_passwords.insert(conn.key(), password);
-                if save && !self.network.saved.iter().any(|c| c.key() == conn.key()) {
-                    self.network.saved.push(conn);
-                    store_saved(&self.network.saved);
+            Ok(session) => self.network_connected(conn, password, save, session),
+            Err(ConnectError::HostKeyUnknown {
+                info,
+                host,
+                port,
+                mismatch,
+            }) => {
+                if let Some(d) = &mut self.network.dialog {
+                    d.error = String::new();
                 }
-                self.tab().status = format!("Connected to {}", session.url);
-                self.archive.session = None;
-                self.network.session = Some(session);
-                self.network.dialog = None;
-                self.dual = false;
+                self.network.pending_host_key = Some(PendingHostKey {
+                    conn,
+                    password,
+                    save,
+                    host,
+                    port,
+                    info,
+                    mismatch,
+                });
             }
             Err(e) => {
                 if let Some(d) = &mut self.network.dialog {
-                    d.error = e;
+                    d.error = e.message();
                 }
             }
+        }
+    }
+
+    fn network_connected(
+        &mut self,
+        conn: SavedConnection,
+        password: String,
+        save: bool,
+        session: RemoteSession,
+    ) {
+        self.network.session_passwords.insert(conn.key(), password);
+        if save && !self.network.saved.iter().any(|c| c.key() == conn.key()) {
+            self.network.saved.push(conn);
+            store_saved(&self.network.saved);
+        }
+        self.tab().status = format!("Connected to {}", session.url);
+        self.archive.session = None;
+        self.network.session = Some(session);
+        self.network.dialog = None;
+        self.network.pending_host_key = None;
+        self.dual = false;
+    }
+
+    /// User trusted the presented host key: store it (replacing a
+    /// changed key only on this explicit action) and reconnect.
+    fn network_trust_host_key(&mut self) {
+        let Some(pending) = self.network.pending_host_key.take() else {
+            return;
+        };
+        if let Err(e) = store_host_key(&pending.host, pending.port, &pending.info, pending.mismatch)
+        {
+            if let Some(d) = &mut self.network.dialog {
+                d.error = format!("Could not save host key: {e}");
+            }
+            return;
+        }
+        match connect(&pending.conn, &pending.password) {
+            Ok(session) => {
+                self.network_connected(pending.conn, pending.password, pending.save, session)
+            }
+            Err(e) => {
+                if let Some(d) = &mut self.network.dialog {
+                    d.error = e.message();
+                } else {
+                    self.tab().status = e.message();
+                }
+            }
+        }
+    }
+
+    fn network_reject_host_key(&mut self) {
+        self.network.pending_host_key = None;
+        if let Some(d) = &mut self.network.dialog {
+            d.error = "Host key not trusted — connection cancelled".into();
         }
     }
 
@@ -877,7 +1220,25 @@ impl App {
                     self.dual = false;
                     return;
                 }
-                Err(e) => self.tab().status = e,
+                Err(ConnectError::HostKeyUnknown {
+                    info,
+                    host,
+                    port,
+                    mismatch,
+                }) => {
+                    self.open_network_dialog(Some(&conn));
+                    self.network.pending_host_key = Some(PendingHostKey {
+                        conn,
+                        password,
+                        save: true,
+                        host,
+                        port,
+                        info,
+                        mismatch,
+                    });
+                    return;
+                }
+                Err(e) => self.tab().status = e.message(),
             }
         }
         self.open_network_dialog(Some(&conn));
@@ -902,13 +1263,16 @@ impl App {
             url,
             username: user.unwrap_or_default(),
         };
-        match connect(&conn, "") {
+        // Debug hook only: password from the environment so SFTP
+        // screenshots/tests can connect without typing. Never saved.
+        let password = std::env::var("CRABBY_NETWORK_PASSWORD").unwrap_or_default();
+        match connect(&conn, &password) {
             Ok(session) => {
                 self.tab().status = format!("Connected to {}", session.url);
                 self.archive.session = None;
                 self.network.session = Some(session);
             }
-            Err(e) => self.tab().status = e,
+            Err(e) => self.tab().status = e.message(),
         }
     }
 
@@ -1078,6 +1442,14 @@ impl App {
     // ---- input -------------------------------------------------------------
     /// Some(quit) if the connect dialog or remote listing consumed it.
     pub(crate) fn network_key(&mut self, key: Key, mods: Modifiers) -> Option<bool> {
+        if self.network.pending_host_key.is_some() {
+            match key {
+                Key::Enter => self.network_trust_host_key(),
+                Key::Escape => self.network_reject_host_key(),
+                _ => {}
+            }
+            return Some(false);
+        }
         if self.network.dialog.is_some() {
             match key {
                 Key::Escape => self.network.dialog = None,
@@ -1147,6 +1519,9 @@ impl App {
     }
 
     pub(crate) fn network_text(&mut self, s: &str) -> bool {
+        if self.network.pending_host_key.is_some() {
+            return true; // swallow typing while the prompt is up
+        }
         if let Some(d) = &mut self.network.dialog {
             match d.focus {
                 0 => d.url.insert(s),
@@ -1165,7 +1540,7 @@ impl App {
         Rect::new((w - bw) / 2.0, (h - bh) / 2.0, bw, bh)
     }
     fn chip_rect(r: Rect, i: usize) -> Rect {
-        let cw = (r.width() - 48.0 - 24.0) / 4.0;
+        let cw = (r.width() - 48.0 - 32.0) / 5.0;
         Rect::new(
             r.left() + 24.0 + i as f32 * (cw + 8.0),
             r.top() + 84.0,
@@ -1186,6 +1561,17 @@ impl App {
     }
     fn connect_btn_rect(r: Rect) -> Rect {
         Rect::new(r.right() - 24.0 - 140.0, r.bottom() - 60.0, 140.0, 36.0)
+    }
+    fn hostkey_rect(w: f32, h: f32) -> Rect {
+        let bw = 560.0f32.min(w - 48.0).max(340.0);
+        let bh = 348.0f32.min(h - 48.0).max(300.0);
+        Rect::new((w - bw) / 2.0, (h - bh) / 2.0, bw, bh)
+    }
+    fn hostkey_trust_rect(r: Rect) -> Rect {
+        Rect::new(r.right() - 24.0 - 170.0, r.bottom() - 60.0, 170.0, 36.0)
+    }
+    fn hostkey_cancel_rect(r: Rect) -> Rect {
+        Rect::new(r.right() - 24.0 - 288.0, r.bottom() - 60.0, 110.0, 36.0)
     }
     fn cancel_btn_rect(r: Rect) -> Rect {
         // Right-aligned pair with Connect (8px gap), WinUI style.
@@ -1234,6 +1620,16 @@ impl App {
     }
 
     pub(crate) fn network_click(&mut self, x: f32, y: f32, w: f32, h: f32) -> bool {
+        if self.network.pending_host_key.is_some() {
+            let r = Self::hostkey_rect(w, h);
+            let pt = Point::new(x, y);
+            if Self::hostkey_trust_rect(r).contains(pt) {
+                self.network_trust_host_key();
+            } else if Self::hostkey_cancel_rect(r).contains(pt) || !r.contains(pt) {
+                self.network_reject_host_key();
+            }
+            return true;
+        }
         if self.network.dialog.is_some() {
             let r = Self::connect_rect(w, h);
             let pt = Point::new(x, y);
@@ -1552,8 +1948,16 @@ impl App {
         let labels = ["Server address", "Username", "Password"];
         let hints = [
             dlg.protocol.example(),
-            "optional — blank for guest/anonymous",
-            "kept in memory for this session only, never saved",
+            if dlg.protocol == Protocol::Sftp {
+                "required for SFTP"
+            } else {
+                "optional — blank for guest/anonymous"
+            },
+            if dlg.protocol == Protocol::Sftp {
+                "or leave blank to use ~/.ssh/id_ed25519"
+            } else {
+                "kept in memory for this session only, never saved"
+            },
         ];
         for i in 0..3 {
             let fr = Self::dlg_field_rect(r, i);
@@ -1662,6 +2066,125 @@ impl App {
             t.accent_text,
         );
     }
+
+    /// SFTP host-key trust prompt (TOFU). Drawn over the connect
+    /// dialog; Enter trusts, Escape cancels.
+    pub(crate) fn draw_hostkey_prompt(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
+        let Some(pending) = &self.network.pending_host_key else {
+            return;
+        };
+        let t = &self.theme;
+        p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::from_argb_u32(0x6600_0000));
+        let r = Self::hostkey_rect(w, h);
+        p.shadow(
+            r,
+            8.0,
+            Point::new(0.0, 8.0),
+            24.0,
+            Color::from_argb_u32(0x3800_0000),
+        );
+        p.rounded_rect(r, 8.0, t.surface);
+        p.border(
+            r,
+            8.0,
+            1.0,
+            if pending.mismatch { t.danger } else { t.border },
+        );
+        let title = if pending.mismatch {
+            "Host key has changed!"
+        } else {
+            "Trust this host key?"
+        };
+        text.draw(
+            p,
+            title,
+            r.left() + 24.0,
+            r.top() + 44.0,
+            20.0,
+            if pending.mismatch { t.danger } else { t.text },
+        );
+        let lines: Vec<String> = if pending.mismatch {
+            vec![
+                format!(
+                    "The key presented by {}:{} differs from the stored key.",
+                    pending.host, pending.port
+                ),
+                "This can mean the server was reinstalled — or that".into(),
+                "someone is intercepting the connection. Only replace".into(),
+                "the stored key if you are sure this is expected.".into(),
+            ]
+        } else {
+            vec![
+                format!(
+                    "First connection to {}:{}. Verify the fingerprint",
+                    pending.host, pending.port
+                ),
+                "with the server administrator before trusting it.".into(),
+                "The key will be stored in the CrabbyFiles config".into(),
+                "directory (known_hosts) for future connections.".into(),
+            ]
+        };
+        for (i, line) in lines.iter().enumerate() {
+            text.draw(
+                p,
+                &text.fit(line, 13.5, r.width() - 48.0),
+                r.left() + 24.0,
+                r.top() + 78.0 + i as f32 * 22.0,
+                13.5,
+                t.text_muted,
+            );
+        }
+        // Key details card.
+        let card = Rect::new(r.left() + 24.0, r.top() + 176.0, r.width() - 48.0, 76.0);
+        p.rounded_rect(card, 6.0, t.control);
+        p.border(card, 6.0, 1.0, t.border);
+        text.draw(
+            p,
+            &format!("{} host key", pending.info.algorithm),
+            card.left() + 14.0,
+            card.top() + 28.0,
+            13.0,
+            t.text_muted,
+        );
+        text.draw(
+            p,
+            &text.fit(&pending.info.fingerprint, 14.0, card.width() - 28.0),
+            card.left() + 14.0,
+            card.top() + 56.0,
+            14.0,
+            t.text,
+        );
+        let cancel = Self::hostkey_cancel_rect(r);
+        p.rounded_rect(cancel, 6.0, t.control);
+        p.border(cancel, 6.0, 1.0, t.border);
+        text.draw(
+            p,
+            "Cancel",
+            cancel.center().x - text.width("Cancel", 13.5) / 2.0,
+            cancel.center().y + 5.0,
+            13.5,
+            t.text,
+        );
+        let trust = Self::hostkey_trust_rect(r);
+        let trust_label = if pending.mismatch {
+            "Replace key"
+        } else {
+            "Trust & connect"
+        };
+        p.rounded_rect(
+            trust,
+            6.0,
+            if pending.mismatch { t.danger } else { t.accent },
+        );
+        text.draw(
+            p,
+            trust_label,
+            trust.center().x - text.width(trust_label, 13.5) / 2.0,
+            trust.center().y + 5.0,
+            13.5,
+            t.accent_text,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1718,6 +2241,59 @@ mod tests {
         );
         assert_eq!(normalize_url(Protocol::Smb, "nas/share"), "smb://nas/share");
         assert_eq!(normalize_url(Protocol::Ftp, "ftp://h/pub"), "ftp://h/pub");
+        assert_eq!(
+            protocol_from_url("sftp://alice@nas/home/alice"),
+            Some(Protocol::Sftp)
+        );
+        assert_eq!(protocol_from_url("ssh://nas/"), Some(Protocol::Sftp));
+        assert_eq!(
+            normalize_url(Protocol::Sftp, "ssh://nas/home"),
+            "sftp://nas/home"
+        );
+        assert_eq!(
+            normalize_url(Protocol::Sftp, "nas.example"),
+            "sftp://nas.example"
+        );
+        assert_eq!(Protocol::from_id("sftp"), Some(Protocol::Sftp));
+        // Credentials are stripped from saved SFTP URLs too.
+        let (clean, user) = strip_url_credentials("sftp://alice:s3cret@nas/home/alice");
+        assert_eq!(clean, "sftp://nas/home/alice");
+        assert_eq!(user.as_deref(), Some("alice"));
+    }
+
+    #[test]
+    fn sftp_mapping() {
+        let entries = vec![
+            SftpEntry {
+                name: ".".into(),
+                attrs: crabby_core::sftp::SftpAttrs {
+                    permissions: Some(0o40755),
+                    ..Default::default()
+                },
+            },
+            SftpEntry {
+                name: "docs".into(),
+                attrs: crabby_core::sftp::SftpAttrs {
+                    permissions: Some(0o40755),
+                    mtime_unix: Some(1700000000),
+                    ..Default::default()
+                },
+            },
+            SftpEntry {
+                name: "notes.txt".into(),
+                attrs: crabby_core::sftp::SftpAttrs {
+                    size: Some(42),
+                    permissions: Some(0o100644),
+                    mtime_unix: Some(1700000000),
+                    ..Default::default()
+                },
+            },
+        ];
+        let mapped = sftp_to_remote(&entries);
+        assert_eq!(mapped.len(), 2);
+        assert!(mapped[0].is_dir);
+        assert_eq!(mapped[1].size, 42);
+        assert_eq!(mapped[1].modified_unix, 1700000000);
     }
 
     #[test]

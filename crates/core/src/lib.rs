@@ -55,6 +55,7 @@ pub mod rar;
 pub mod rename;
 pub mod search;
 pub mod sevenzip;
+pub mod sftp;
 pub mod sha256;
 pub mod smb;
 pub mod speedtest;
@@ -138,6 +139,11 @@ pub use library::{
     SyncAction, SyncActionKind, SyncDirection, SyncPlan, TabState, ViewMode,
 };
 
+pub use sftp::{
+    assess_known_host, base64_decode, ed25519_key_blob, format_known_host_line,
+    host_key_fingerprint, parse_ed25519_private_key, parse_known_hosts, HostKeyAssessment,
+    HostKeyInfo, KnownHost, SftpAttrs, SftpAuth, SftpClient, SftpEntry, SftpError, SftpOptions,
+};
 pub use smb::{
     DirEntry as SmbDirEntry, NtlmCredentials, ServerInfo as SmbServerInfo, SmbClient, SmbError,
 };

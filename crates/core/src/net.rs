@@ -118,6 +118,7 @@ impl Url {
         let port = port.unwrap_or(match scheme.as_str() {
             "https" => 443,
             "ftp" => 21,
+            "sftp" | "ssh" => 22,
             _ => 80,
         });
         Ok(Url {
@@ -166,6 +167,7 @@ impl Url {
         let default = match self.scheme.as_str() {
             "https" => 443,
             "ftp" => 21,
+            "sftp" | "ssh" => 22,
             _ => 80,
         };
         if self.port == default {

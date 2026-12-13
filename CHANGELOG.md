@@ -27,6 +27,12 @@ version (currently 0.1.0, pre-release).
   and baseline numbers in `docs/PERFORMANCE.md`.
 
 ### Added
+- **SFTP locations** — browse `sftp://user@server/path` over our own
+  SSH-2 transport (curve25519-sha256, aes128-gcm@openssh.com,
+  ed25519/ecdsa/rsa-sha2 host keys), with password,
+  keyboard-interactive, or `~/.ssh/id_ed25519` publickey auth and a
+  host-key trust prompt (TOFU, stored in the config dir's
+  `known_hosts`). Passwords are never saved.
 - **Built-in speed test** — folder-open (100k synthetic entries),
   name search, and small-file copy (5,000 × 4 KiB through the
   parallel copy queue) measured on-device with the methodology

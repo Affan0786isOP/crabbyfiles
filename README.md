@@ -54,7 +54,7 @@ performance pass — see `docs/PERFORMANCE.md`), one binary (~3.7 MiB).
   disk-usage treemap, tags/labels/ratings/collections, properties/permissions/hashes
 - Preview pane + Spacebar Quick Look (images, text, EXIF/ID3/FLAC, PDF, hex)
 - Archives as folders: ZIP/TAR/gzip/xz/bzip2/zstd/7z/RAR5-stored,
-  compress/extract; SMB/WebDAV/FTP/HTTP(S) locations (own TLS 1.3)
+  compress/extract; SMB/WebDAV/FTP/SFTP/HTTP(S) locations (own TLS 1.3 + SSH)
 - **Nearby sharing**: mDNS discovery, PIN/QR pairing, trusted devices,
   Noise-encrypted full-speed local transfer, progress/pause/resume
 - Sandboxed WASM plugins (own interpreter), signed auto-update mechanism,

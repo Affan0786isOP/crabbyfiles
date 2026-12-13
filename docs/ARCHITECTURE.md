@@ -59,7 +59,7 @@ Workspace: ~100.4k lines of Rust, **478 tests green** (1 ignored) as of
 | Search (persistent index, content search, collections) | Working; home-root only, no OCR, no live watching |
 | Archives (ZIP/TAR/gzip/xz/bzip2/zstd/7z/RAR5-stored) | Browse/compress/extract in app; RAR compressed entries unsupported |
 | Nearby sharing (mDNS, PIN/QR, Noise-encrypted, trusted devices) | Localhost E2E + unit tested; real two-device/LAN test pending (UDP blocked in VM) |
-| Network (SMB2, WebDAV, FTP, HTTP/S), TLS 1.3 + X.509 chains | Implemented, mock/openssl E2E; SMB signing/Kerberos, SFTP/NFS pending |
+| Network (SMB2, WebDAV, FTP, SFTP/SSH, HTTP/S), TLS 1.3 + X.509 chains | Implemented; SFTP verified vs real OpenSSH sshd, SMB mock E2E, HTTPS openssl E2E; SMB signing/Kerberos, NFS pending |
 | Windows Win32 backend + shell integration | Type-checks; **never runtime-verified on Windows**; thumbnail/preview COM DLL not shipped |
 | Wayland client (shm, input, data-device) | Mock-compositor verified; real compositor untested; no fractional scaling/IME |
 | Text shaping/bidi/fallback/variable fonts | Implemented; Indic/Arabic typographic completeness + IME pending |
