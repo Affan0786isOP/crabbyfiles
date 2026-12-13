@@ -1,0 +1,76 @@
+# CI: prove the zero-dependency workspace builds natively on all three
+# target OSes, not just cross-compiled/type-checked from Linux.
+# - Linux job is the quality gate: fmt + full test suite.
+# - Build matrix produces a downloadable release binary per OS
+#   (Actions tab -> run -> Artifacts), so testers always grab a fresh
+#   native build instead of a stale cross-compiled one.
+# Tests currently run on Linux only; expand to Windows/macOS once the
+# first native builds are green and any platform-assuming tests are fixed.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-linux:
+    name: Test (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Format check
+        run: cargo fmt --check
+      - name: Test workspace
+        run: cargo test --workspace
+      - name: No external dependencies
+        shell: bash
+        run: |
+          # Cargo.lock must contain only workspace crates: every package
+          # entry's source line would name a registry if a third-party
+          # crate ever sneaks in.
+          if grep -q '^source = ' Cargo.lock; then
+            echo "External dependency found in Cargo.lock:" >&2
+            grep -B2 '^source = ' Cargo.lock >&2
+            exit 1
+          fi
+          echo "Zero external dependencies confirmed."
+
+  build:
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            artifact: unify-explorer-linux
+            binary: target/release/unify-explorer
+          - os: windows-latest
+            artifact: unify-explorer-windows
+            binary: target/release/unify-explorer.exe
+          - os: macos-latest
+            artifact: unify-explorer-macos
+            binary: target/release/unify-explorer
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release binary
+        run: cargo build --release -p unify-explorer
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.binary }}
+          if-no-files-found: error

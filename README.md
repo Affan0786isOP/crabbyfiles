@@ -1,10 +1,12 @@
 # Unify Explorer
 
-A cross-platform file explorer for **Windows and Linux** that looks and
-behaves the same on both — so moving between systems feels familiar. Built
-entirely in Rust on our own UI engine, with **no dependencies above the
-operating system**: no frameworks, no third-party crates, just Rust `std`
-and OS APIs. Single self-contained executable.
+**One file explorer, identical on Windows, Linux, and Mac.**
+Switch operating systems — keep your muscle memory.
+
+Built entirely in Rust on our own UI engine, with **no dependencies above
+the operating system**: no frameworks, no third-party crates, just Rust
+`std` and OS APIs. Single self-contained executable, no telemetry, no ads,
+no account.
 
 ![Unify Explorer shell](docs/screenshot-shell.png)
 
@@ -12,12 +14,16 @@ and OS APIs. Single self-contained executable.
 
 Pre-release **0.1.0**, developed spec-first in tracked phases
 (`docs/TRACKER.md`, `docs/PLAN.md`). ~100k lines of Rust across 7 crates,
-**478 tests green**, zero external crates. The Linux (X11) build is working
-and screenshot-verified; the Windows Win32 backend and the native Wayland
-client compile/mock-verify but await runtime verification on real hardware
-and a real compositor; the Vulkan pipeline renders offscreen matching the
-CPU painter, which remains the shipped path. Honest status table:
-`docs/ARCHITECTURE.md`. Overnight summary: `docs/OVERNIGHT_SUMMARY.md`.
+**487 tests green**, zero external crates. The Linux (X11) build is working
+and screenshot-verified, including GPU presentation (Vulkan swapchain where
+available, Auto/On/Off in Settings, CPU fallback), a parallel copy engine
+(10,000 small files ~4x faster than sequential in our VM benchmark), and
+async folder listing that streams huge directories without freezing. The
+Windows Win32 and macOS Cocoa backends compile and type-check (a real
+Windows `.exe` cross-compiles cleanly) but await runtime verification on
+real hardware, as does the native Wayland client on a real compositor.
+Honest status table: `docs/ARCHITECTURE.md`. Launch plan and pre-launch
+blockers: `docs/LAUNCH_PLAN.md`.
 
 Budgets: ≤30 MiB idle (measured ~14 MiB RSS small folder, Xvfb VM),
 ≤300 ms cold start (window ~6 ms; settle ~27 ms small folder), 100k-file
@@ -26,10 +32,11 @@ performance pass — see `docs/PERFORMANCE.md`), one binary (~3.7 MiB).
 
 ## Features
 
-- Own platform layer (Win32, X11, native Wayland) — no windowing crates;
-  clipboard (incl. INCR/primary), drag-out to other apps, shell integration
-- Own CPU renderer (damage-tracked present) + Vulkan SDF/glyph pipeline —
-  no GPU driver required; own PNG/JPEG/GIF/WebP/PDF decoders
+- Own platform layer (Win32, Cocoa, X11, native Wayland) — no windowing
+  crates; clipboard, drag-out to other apps, shell integration
+- Own CPU renderer (damage-tracked present) + Vulkan GPU presentation
+  where available with CPU fallback — no GPU driver required; own
+  PNG/JPEG/GIF/WebP/PDF decoders
 - Own text engine (font parsing, fallback, variable fonts, shaping, bidi,
   Arabic/Indic, rasterization)
 - Full widget set, light/dark/system theming, accents, density, animation,
@@ -37,6 +44,7 @@ performance pass — see `docs/PERFORMANCE.md`), one binary (~3.7 MiB).
 - Tabs (pin/session restore), dual pane, list/grid/column/gallery views,
   breadcrumbs, command palette, settings, portable mode, migration wizard
 - Queued verified file operations with progress, pause, conflicts, undo;
+  parallel copy engine for small files, async streaming folder listing;
   embedded terminal, drag shelf, Git badges, paste-clipboard-as-file
 - Persistent search index + content search with operators
   (`ext:`, `size:`, `dm:`, `content:"phrase"`, exclusions, OR), saved searches
@@ -72,6 +80,9 @@ cargo test --workspace
 
 Linux needs a running X11 session (or XWayland) and a system font
 (DejaVu/Noto). `EXPLORER_START_DIR=/path` chooses the starting folder.
+CI (`.github/workflows/ci.yml`) runs fmt + the full test suite on Linux
+and builds a downloadable release binary natively on Linux, Windows, and
+macOS for every push to `main`.
 
 ## Install / packaging
 
@@ -79,7 +90,8 @@ Linux needs a running X11 session (or XWayland) and a system font
   (binary, desktop entry, icons); `--uninstall` to remove.
 - **Windows:** `packaging/windows/unify-explorer.iss` (Inno Setup) — see
   `packaging/windows/installer-notes.md`.
-- **macOS:** not supported yet — see `packaging/macos-notes.md`.
+- **macOS:** `.app` bundle via `packaging/macos/make-app.sh` (unsigned —
+  Gatekeeper will warn until notarization is sorted).
 - Icon: `assets/icon.svg`; PNG sizes via `python3 tools/make-icon.py`
   (standard library only).
 
@@ -92,5 +104,6 @@ Linux needs a running X11 session (or XWayland) and a system font
 - `docs/ARCHITECTURE.md` — crate map, dependency policy, budgets, status
 - `docs/USER_GUIDE.md` — features and keyboard shortcuts
 - `docs/RELEASE_CHECKLIST.md` — release gates
+- `docs/LAUNCH_PLAN.md` — positioning, demo script, pre-launch blockers
 - `CHANGELOG.md` — history by phase
 - `docs/adr/` — architecture decision records
