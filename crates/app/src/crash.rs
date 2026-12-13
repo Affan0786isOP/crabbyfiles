@@ -253,7 +253,7 @@ impl App {
         self.search.set_text("");
         self.reload();
         self.sync_address();
-        self.tab().status = "Previous session restored".into();
+        self.tab().status = crate::i18n::t("crash.restored");
     }
 
     fn crash_prompt_rect(w: f32, h: f32) -> Rect {
@@ -280,7 +280,7 @@ impl App {
         p.border(r, 16.0, 1.0, t.border);
         text.draw(
             p,
-            "Restore previous session?",
+            &crate::i18n::t("crash.title"),
             r.left() + 24.0,
             r.top() + 44.0,
             17.0,
@@ -288,16 +288,19 @@ impl App {
         );
         let tab_count = prompt.session.tabs.len();
         let mut lines = vec![
-            "CrabbyFiles did not exit cleanly last time.".to_string(),
-            format!(
-                "Your previous session had {tab_count} tab{}.",
-                if tab_count == 1 { "" } else { "s" }
+            crate::i18n::t("crash.unclean"),
+            crate::i18n::tf(
+                "crash.tabs",
+                &[("count", &crate::i18n::fmt_int(tab_count as i64))],
             ),
         ];
         if let Some(log) = &prompt.crash_log {
-            lines.push(format!("Crash log (local only): {}", log.display()));
+            lines.push(crate::i18n::tf(
+                "crash.log",
+                &[("path", &log.display().to_string())],
+            ));
         }
-        lines.push("No crash data is ever sent anywhere.".to_string());
+        lines.push(crate::i18n::t("crash.no_data"));
         for (i, line) in lines.iter().enumerate() {
             text.draw(
                 p,
@@ -310,8 +313,8 @@ impl App {
         }
         let restore = Rect::new(r.right() - 188.0, r.bottom() - 60.0, 164.0, 40.0);
         let fresh = Rect::new(r.left() + 24.0, r.bottom() - 60.0, 140.0, 40.0);
-        self.draw_segment(p, text, fresh, "Start fresh", false);
-        self.draw_segment(p, text, restore, "Restore session", true);
+        self.draw_segment(p, text, fresh, &crate::i18n::t("crash.start_fresh"), false);
+        self.draw_segment(p, text, restore, &crate::i18n::t("crash.restore"), true);
     }
 
     pub(crate) fn crash_prompt_key(&mut self, key: Key) -> bool {
@@ -347,7 +350,7 @@ impl App {
             if restore {
                 self.restore_session(prompt.session);
             } else {
-                self.tab().status = "Started fresh; previous session discarded".into();
+                self.tab().status = crate::i18n::t("crash.started_fresh");
             }
         }
     }

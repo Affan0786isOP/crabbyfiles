@@ -25,7 +25,12 @@ pub(crate) enum FocusTarget {
     Row(usize),
 }
 
-const NAV_NAMES: [&str; 4] = ["Back", "Forward", "Up", "Refresh"];
+const NAV_NAMES: [&str; 4] = [
+    "a11y.nav_back",
+    "a11y.nav_forward",
+    "a11y.nav_up",
+    "a11y.nav_refresh",
+];
 
 impl App {
     fn nav_enabled(&self, i: usize) -> bool {
@@ -337,29 +342,34 @@ impl App {
             }));
         }
         tab_children.push(
-            b.node(Role::Button, "New tab", new_tab_rect(self, w))
+            b.node(Role::Button, i18n::t("a11y.new_tab"), new_tab_rect(self, w))
                 .state(A11yState {
                     focused: self.focused(FocusTarget::NewTab),
                     ..Default::default()
                 }),
         );
         let tab_list = b
-            .node(Role::TabList, "Tabs", Rect::new(0.0, 0.0, w, TABS_H))
+            .node(
+                Role::TabList,
+                i18n::t("a11y.tabs"),
+                Rect::new(0.0, 0.0, w, TABS_H),
+            )
             .children(tab_children);
 
         // Toolbar: nav buttons, address, search, window toggles.
         let mut toolbar_children: Vec<A11yNode> = Vec::new();
         for i in 0..4 {
-            toolbar_children.push(b.node(Role::Button, NAV_NAMES[i], nav_rect(i, w)).state(
-                A11yState {
-                    disabled: !self.nav_enabled(i),
-                    focused: self.focused(FocusTarget::Nav(i)),
-                    ..Default::default()
-                },
-            ));
+            toolbar_children.push(
+                b.node(Role::Button, i18n::t(NAV_NAMES[i]), nav_rect(i, w))
+                    .state(A11yState {
+                        disabled: !self.nav_enabled(i),
+                        focused: self.focused(FocusTarget::Nav(i)),
+                        ..Default::default()
+                    }),
+            );
         }
         toolbar_children.push(
-            b.node(Role::TextField, "Address", address_rect(w))
+            b.node(Role::TextField, i18n::t("a11y.address"), address_rect(w))
                 .value(tab.current.display().to_string())
                 .state(A11yState {
                     focused: self.focus == Focus::Address || self.focused(FocusTarget::Address),
@@ -367,24 +377,28 @@ impl App {
                 }),
         );
         toolbar_children.push(
-            b.node(Role::TextField, "Search this folder", search_rect(w))
-                .value(self.search.text().to_string())
-                .state(A11yState {
-                    focused: self.focus == Focus::Search || self.focused(FocusTarget::Search),
-                    ..Default::default()
-                }),
+            b.node(
+                Role::TextField,
+                i18n::t("a11y.search_folder"),
+                search_rect(w),
+            )
+            .value(self.search.text().to_string())
+            .state(A11yState {
+                focused: self.focus == Focus::Search || self.focused(FocusTarget::Search),
+                ..Default::default()
+            }),
         );
         for (id, r) in Self::top_buttons(w) {
             let (name, checked) = match id {
-                "theme" => ("Dark theme", self.theme.is_dark()),
-                "preview" => ("Preview pane", self.preview_open),
-                "dual" => ("Dual pane", self.dual),
-                "terminal" => ("Terminal", self.terminal.open),
-                "settings" => ("Settings", self.settings_dlg.is_some()),
-                "view-list" => ("List view", self.view == ViewMode::List),
-                "view-grid" => ("Grid view", self.view == ViewMode::Grid),
-                "view-columns" => ("Column view", self.view == ViewMode::Columns),
-                _ => ("Gallery view", self.view == ViewMode::Gallery),
+                "theme" => (i18n::t("a11y.dark_theme"), self.theme.is_dark()),
+                "preview" => (i18n::t("a11y.preview_pane"), self.preview_open),
+                "dual" => (i18n::t("a11y.dual_pane"), self.dual),
+                "terminal" => (i18n::t("term.title"), self.terminal.open),
+                "settings" => (i18n::t("settings.title"), self.settings_dlg.is_some()),
+                "view-list" => (i18n::t("menu.list_view"), self.view == ViewMode::List),
+                "view-grid" => (i18n::t("menu.grid_view"), self.view == ViewMode::Grid),
+                "view-columns" => (i18n::t("menu.column_view"), self.view == ViewMode::Columns),
+                _ => (i18n::t("menu.gallery_view"), self.view == ViewMode::Gallery),
             };
             toolbar_children.push(b.node(Role::CheckBox, name, r).state(A11yState {
                 checked,
@@ -395,7 +409,7 @@ impl App {
         let toolbar = b
             .node(
                 Role::Toolbar,
-                "Toolbar",
+                i18n::t("a11y.toolbar"),
                 Rect::new(0.0, toolbar_y(), w, TOOLBAR_H),
             )
             .children(toolbar_children);
@@ -422,7 +436,7 @@ impl App {
         let sidebar = b
             .node(
                 Role::List,
-                "Quick access",
+                i18n::t("sidebar.quick_access"),
                 Rect::new(sidebar_x(w), side_top, SIDEBAR_W, h - side_top - STATUS_H),
             )
             .children(place_children);
@@ -431,22 +445,29 @@ impl App {
         let mut header_children: Vec<A11yNode> = Vec::new();
         if self.view == ViewMode::List && !self.dual {
             for (label, key) in [
-                ("Name", SortKey::Name),
-                ("Type", SortKey::Type),
-                ("Size", SortKey::Size),
-                ("Modified", SortKey::Modified),
+                ("col.name", SortKey::Name),
+                ("col.type", SortKey::Type),
+                ("col.size", SortKey::Size),
+                ("col.modified", SortKey::Modified),
             ] {
+                let label = i18n::t(label);
                 let name = if self.sort_key == key {
-                    format!(
-                        "Sort by {label}, {}",
-                        if self.sort_asc {
-                            "ascending"
-                        } else {
-                            "descending"
-                        }
+                    i18n::tf(
+                        "a11y.sort_by_dir",
+                        &[
+                            ("label", &label),
+                            (
+                                "direction",
+                                &i18n::t(if self.sort_asc {
+                                    "a11y.ascending"
+                                } else {
+                                    "a11y.descending"
+                                }),
+                            ),
+                        ],
                     )
                 } else {
-                    format!("Sort by {label}")
+                    i18n::tf("a11y.sort_by", &[("label", &label)])
                 };
                 let r = self
                     .focus_rect(FocusTarget::Sort(key), w, h)
@@ -460,7 +481,7 @@ impl App {
         }
         let hidden_btn = hidden_rect(self.content_right(w), self.content_left(w));
         header_children.push(
-            b.node(Role::CheckBox, "Show hidden files", hidden_btn)
+            b.node(Role::CheckBox, i18n::t("a11y.show_hidden"), hidden_btn)
                 .state(A11yState {
                     checked: self.show_hidden,
                     focused: self.focused(FocusTarget::ToggleHidden),
@@ -470,7 +491,7 @@ impl App {
         let header = b
             .node(
                 Role::Group,
-                "Column header",
+                i18n::t("a11y.column_header"),
                 Rect::new(
                     self.content_left(w),
                     side_top,
@@ -509,9 +530,13 @@ impl App {
             .filter_map(|&vi| {
                 let entry = self.visible_entry(vi)?;
                 let value = if entry.is_dir {
-                    "Folder".to_string()
+                    i18n::t("kind.folder")
                 } else {
-                    format!("{}, {}", entry.kind.label(), format_size(entry.size))
+                    format!(
+                        "{}, {}",
+                        i18n::kind_label(entry.kind),
+                        i18n::fmt_size(entry.size)
+                    )
                 };
                 let r = self.row_rect(vi, w, h).unwrap_or(Rect::ZERO);
                 Some(
@@ -533,9 +558,12 @@ impl App {
                 .map(|i| {
                     let row = &session.rows[i];
                     let value = if row.is_dir {
-                        format!("Folder, {} items", row.count)
+                        i18n::tf(
+                            "a11y.folder_items",
+                            &[("count", &i18n::fmt_int(row.count as i64))],
+                        )
                     } else {
-                        format_size(row.size)
+                        i18n::fmt_size(row.size)
                     };
                     let r = Rect::new(
                         self.content_left(w),
@@ -553,10 +581,19 @@ impl App {
                 .collect();
             (
                 children,
-                format!("Files in {}/{}", session.display, session.dir),
+                i18n::tf(
+                    "a11y.files_in_archive",
+                    &[("name", &session.display), ("dir", &session.dir)],
+                ),
             )
         } else {
-            (row_children, format!("Files in {}", tab.current.display()))
+            (
+                row_children,
+                i18n::tf(
+                    "a11y.files_in",
+                    &[("path", &tab.current.display().to_string())],
+                ),
+            )
         };
         let list = b
             .node(
@@ -574,7 +611,13 @@ impl App {
         let status = b
             .node(
                 Role::StatusBar,
-                format!("{} shown. {}", tab.visible.len(), tab.status),
+                i18n::tf(
+                    "a11y.shown_status",
+                    &[
+                        ("count", &i18n::fmt_int(tab.visible.len() as i64)),
+                        ("status", &tab.status),
+                    ],
+                ),
                 Rect::new(0.0, h - STATUS_H, w, STATUS_H),
             )
             .value(tab.current.display().to_string());
@@ -586,7 +629,7 @@ impl App {
         {
             children.push(b.node(
                 Role::Group,
-                "Preview",
+                i18n::t("a11y.preview"),
                 Rect::new(
                     w - features::PREVIEW_W,
                     side_top,
@@ -599,9 +642,9 @@ impl App {
             children.push(
                 b.node(
                     Role::Dialog,
-                    format!(
-                        "Settings, {} section",
-                        &crate::settings::section_label(dlg.section)
+                    i18n::tf(
+                        "a11y.settings_section",
+                        &[("section", &crate::settings::section_label(dlg.section))],
                     ),
                     Rect::new((w - 880.0) / 2.0, (h - 620.0) / 2.0, 880.0, 620.0),
                 )
@@ -615,11 +658,16 @@ impl App {
             children.push(
                 b.node(
                     Role::Dialog,
-                    format!(
-                        "Migration assistant, step {} of {}: {}",
-                        dlg.step + 1,
-                        crate::migration::WIZARD_STEPS.len(),
-                        crate::migration::WIZARD_STEPS[dlg.step]
+                    i18n::tf(
+                        "a11y.migration_step",
+                        &[
+                            ("step", &i18n::fmt_int((dlg.step + 1) as i64)),
+                            (
+                                "total",
+                                &i18n::fmt_int(crate::migration::WIZARD_STEPS.len() as i64),
+                            ),
+                            ("name", &i18n::t(crate::migration::WIZARD_STEPS[dlg.step])),
+                        ],
                     ),
                     crate::migration::modal_rect(w, h),
                 )
@@ -633,7 +681,7 @@ impl App {
             children.push(
                 b.node(
                     Role::Dialog,
-                    "Compare and sync folders",
+                    i18n::t("a11y.compare"),
                     crate::migration::modal_rect(w, h),
                 )
                 .state(A11yState {
@@ -646,7 +694,7 @@ impl App {
             children.push(
                 b.node(
                     Role::Dialog,
-                    "Auto-organize folder",
+                    i18n::t("a11y.organize"),
                     crate::migration::modal_rect(w, h),
                 )
                 .state(A11yState {
@@ -659,10 +707,12 @@ impl App {
             children.push(
                 b.node(
                     Role::Dialog,
-                    format!(
-                        "Properties, {} tab, {}",
-                        crate::properties::PROP_TABS[dlg.tab],
-                        dlg.orig_name
+                    i18n::tf(
+                        "a11y.properties_tab",
+                        &[
+                            ("tab", &i18n::t(crate::properties::PROP_TABS[dlg.tab])),
+                            ("name", &dlg.orig_name),
+                        ],
                     ),
                     Rect::new((w - 660.0) / 2.0, (h - 584.0) / 2.0, 660.0, 584.0),
                 )
@@ -676,7 +726,7 @@ impl App {
             children.push(
                 b.node(
                     Role::Dialog,
-                    "Confirm move to trash",
+                    i18n::t("a11y.confirm_trash"),
                     Rect::new((w - 460.0) / 2.0, (h - 210.0) / 2.0, 460.0, 210.0),
                 )
                 .state(A11yState {
@@ -689,7 +739,7 @@ impl App {
             children.push(
                 b.node(
                     Role::Dialog,
-                    "Share nearby",
+                    i18n::t("a11y.share_nearby"),
                     Rect::new((w - 560.0) / 2.0, (h - 380.0) / 2.0, 560.0, 380.0),
                 )
                 .state(A11yState {
@@ -702,7 +752,7 @@ impl App {
             children.push(
                 b.node(
                     Role::Dialog,
-                    "Search everywhere",
+                    i18n::t("a11y.search_everywhere"),
                     Rect::new((w - 880.0) / 2.0, (h - 600.0) / 2.0, 880.0, 600.0),
                 )
                 .state(A11yState {
@@ -715,7 +765,7 @@ impl App {
             children.push(
                 b.node(
                     Role::Dialog,
-                    "Incoming nearby transfer",
+                    i18n::t("a11y.incoming"),
                     Rect::new((w - 520.0) / 2.0, (h - 340.0) / 2.0, 520.0, 340.0),
                 )
                 .state(A11yState {
@@ -726,12 +776,16 @@ impl App {
         }
         if self.terminal.open {
             children.push(
-                b.node(Role::TextField, "Terminal", self.terminal_rect(w, h))
-                    .value(self.terminal.status.clone())
-                    .state(A11yState {
-                        focused: self.terminal.focused,
-                        ..Default::default()
-                    }),
+                b.node(
+                    Role::TextField,
+                    i18n::t("term.title"),
+                    self.terminal_rect(w, h),
+                )
+                .value(self.terminal.status.clone())
+                .state(A11yState {
+                    focused: self.terminal.focused,
+                    ..Default::default()
+                }),
             );
         }
         children.push(status);
@@ -747,7 +801,7 @@ impl App {
 
 /// Indented dump of the tree with AT-SPI payload summaries per node.
 pub(crate) fn format_a11y_dump(root: &A11yNode) -> String {
-    let mut out = String::from("crabbyfiles accessibility tree (AT-SPI payloads)\n");
+    let mut out = i18n::t("a11y.dump_header");
     fn walk(node: &A11yNode, depth: usize, out: &mut String) {
         let indent = "  ".repeat(depth);
         let role = atspi::get_role_reply(node);

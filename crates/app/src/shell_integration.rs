@@ -33,35 +33,20 @@ pub(crate) enum Cli {
     },
 }
 
-pub(crate) const USAGE: &str = "\
-CrabbyFiles — one file explorer for Windows and Linux.
-
-Usage:
-  crabbyfiles [options] [path ...]
-
-Options:
-  --select <path>     Open the parent folder with <path> selected
-  --new-window        Open a new window (launcher action)
-  --register-shell    Register context menus + default file manager
-  --set-default       Register as the default file manager only
-  --unregister-shell  Remove all shell registration
-  --shell-status      Print current shell registration
-  --version           Print version
-  --help              This text
-
-Paths that are folders open as tabs; files open their parent
-folder with the file selected.
-";
+pub(crate) fn usage() -> String {
+    i18n::t("cli.usage")
+}
 
 fn status_text(status: &shell::ShellStatus) -> String {
-    let yn = |b: bool| if b { "yes" } else { "no" };
-    format!(
-        "Default file manager: {}\nContext menus: {}\n\
-         Thumbnail/preview handlers: {}\n{}\n",
-        yn(status.default_file_manager),
-        yn(status.context_menus),
-        yn(status.thumbnail_preview_handlers),
-        status.detail
+    let yn = |b: bool| i18n::t(if b { "cli.yes" } else { "cli.no" });
+    i18n::tf(
+        "cli.status",
+        &[
+            ("default", &yn(status.default_file_manager)),
+            ("menus", &yn(status.context_menus)),
+            ("handlers", &yn(status.thumbnail_preview_handlers)),
+            ("detail", &status.detail),
+        ],
     )
 }
 
@@ -73,7 +58,7 @@ fn apply_cli(options: ShellOptions) -> Cli {
         },
         Err(err) => Cli::Exit {
             code: 1,
-            text: format!("Shell registration failed: {err}\n"),
+            text: i18n::tf("cli.registration_failed", &[("error", &err.to_string())]),
         },
     }
 }
@@ -94,7 +79,7 @@ pub(crate) fn parse_cli<I: Iterator<Item = String>>(args: I) -> Cli {
             "--help" | "-h" => {
                 return Cli::Exit {
                     code: 0,
-                    text: USAGE.to_string(),
+                    text: usage(),
                 }
             }
             "--version" | "-V" => {
@@ -109,7 +94,7 @@ pub(crate) fn parse_cli<I: Iterator<Item = String>>(args: I) -> Cli {
                 None => {
                     return Cli::Exit {
                         code: 2,
-                        text: "--select needs a path\n".into(),
+                        text: i18n::t("cli.select_needs_path"),
                     }
                 }
             },
@@ -141,7 +126,10 @@ pub(crate) fn parse_cli<I: Iterator<Item = String>>(args: I) -> Cli {
             other if other.starts_with('-') && other.len() > 1 => {
                 return Cli::Exit {
                     code: 2,
-                    text: format!("Unknown option: {other}\n\n{USAGE}"),
+                    text: i18n::tf(
+                        "cli.unknown_option",
+                        &[("option", &other), ("usage", &usage())],
+                    ),
                 }
             }
             path => launch.paths.push(PathBuf::from(path)),
@@ -195,7 +183,7 @@ impl App {
                 if first {
                     self.navigate(path);
                 } else {
-                    let id = self.tabs.open("Tab");
+                    let id = self.tabs.open(&i18n::t("main.tab"));
                     self.states.insert(id, TabState::new(path));
                     self.reload();
                     self.sync_address();
@@ -214,7 +202,7 @@ impl App {
                 if first {
                     self.navigate(parent);
                 } else {
-                    let id = self.tabs.open("Tab");
+                    let id = self.tabs.open(&i18n::t("main.tab"));
                     self.states.insert(id, TabState::new(parent));
                     self.reload();
                     self.sync_address();
@@ -238,7 +226,7 @@ impl App {
             }
         }
         if !missing.is_empty() {
-            self.tab().status = format!("Not found: {}", missing.join(", "));
+            self.tab().status = i18n::tf("cli.not_found", &[("paths", &missing.join(", "))]);
         }
     }
 

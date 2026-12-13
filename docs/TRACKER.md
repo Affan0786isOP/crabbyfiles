@@ -16,6 +16,54 @@ Updated: 2026-12-13
 | 8 Release | In progress | packaging, signed updates, crash/session, fuzzing, perf pass; real-hardware validation + signing + license pending |
 
 ## Log
+- 2026-12-13: **Slice 5 — deeper i18n dialogs.** New catalog module
+  `crates/app/src/i18n_dialogs.rs` (829 keys, all 7 languages
+  en/es/fr/de/ru/ja/ar; total catalog 965 keys with the existing
+  main-chrome table) covering: settings detail rows + About,
+  properties (all tabs, permissions, hashes), batch rename,
+  duplicates, treemap, nearby share + incoming transfer + pairing
+  QR, network connect + host-key prompt + remote errors, speed
+  test, archive browsing/extract/compress, tags/rating, shelf,
+  paste-as-file, compare/sync, auto-organize, migration wizard
+  (incl. path-equivalents table and mapping notes), pinned
+  sidebar, file-operations/conflict dialog, update + crash-restore
+  dialogs, command-palette labels, plus leftovers in main
+  menus/statuses, views/terminal, accessibility labels, plugins,
+  GPU status, and the shell CLI (`--help`/`--shell-status`/errors;
+  locale now initializes before CLI handling). Core opqueue/undo
+  descriptions are localized in the app layer. Fixed a duplicate
+  `settings.system` catalog key (tab label vs theme/language
+  "System" segment, now `common.system_pref`) and raw catalog keys
+  leaking via `PROP_TABS`/`WIZARD_STEPS` in a11y. **RTL:** settings
+  dialog now mirrors for Arabic (sidebar right, labels right,
+  controls left, mirrored toggles/segments/font stepper/language
+  chevron), as do confirm-delete buttons; verified by a pure
+  layout test (`settings_layout_mirrors_for_rtl`) and screenshot.
+  Tests: catalog completeness now spans both tables (no duplicate
+  keys, all 7 cells non-empty, identical `{placeholder}` sets per
+  row, >75% of rows differ from English per language) plus dialog
+  spot checks. 534 workspace tests green (was 532; +2 app),
+  `cargo fmt` clean, windows-gnu and aarch64-apple-darwin
+  all-targets checks pass; clippy component not installed.
+  Screenshot `docs/screenshot-slice5.png` (Arabic settings RTL +
+  Japanese properties, Xvfb; note the VM lacked a Japanese TTF —
+  only CJK `.ttc`, which the text engine cannot unpack yet — so a
+  JP face extracted from the system TTC was placed at the expected
+  `NotoSansJP-Regular.ttf` path for the shot; on systems without a
+  JP/KR/SC TTF, CJK text currently renders blank). Coverage:
+  ~99% of app-layer user-visible strings (audit of remaining
+  hardcoded literals found only created filenames
+  `Clipboard Image.*`/`Clipboard.txt`, proper nouns, shortcuts,
+  protocol names, paths, debug logs); ~92–95% including
+  core/platform strings that surface in the UI and remain English:
+  core/OS error messages interpolated as `{error}`, speed-test
+  progress detail lines and the copied `to_text()` methodology
+  report, core preview metadata lines, platform shell-status
+  detail, and plugin-provided labels/messages. Organize rule
+  destination folders (`Pictures/{year}`, `Music`, …) intentionally
+  keep their English filesystem names; only labels translate.
+  Translations are author-written, not native-speaker reviewed.
+  Not committed/pushed per instructions.
 - 2026-12-13: **Slice 4 — SMB signing + SMB 3.x encryption.**
   Foundation gained AES-CMAC (RFC 4493) and AES-CCM (RFC 3610) in
   `crates/foundation/src/aes.rs` (vectors cross-checked with

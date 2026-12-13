@@ -135,12 +135,14 @@ impl CompareDlg {
     }
     fn plan_summary(&self) -> String {
         match &self.plan {
-            None => "Press Compare to diff the two folders.".into(),
-            Some(plan) => format!(
-                "Plan: {} copy, {} delete, {} conflict(s) skipped",
-                plan.copies(),
-                plan.deletes(),
-                plan.conflicts()
+            None => crate::i18n::t("cmp.press_compare"),
+            Some(plan) => crate::i18n::tf(
+                "cmp.plan",
+                &[
+                    ("copy", &crate::i18n::fmt_int(plan.copies() as i64)),
+                    ("delete", &crate::i18n::fmt_int(plan.deletes() as i64)),
+                    ("conflicts", &crate::i18n::fmt_int(plan.conflicts() as i64)),
+                ],
             ),
         }
     }
@@ -180,8 +182,8 @@ impl App {
             f
         };
         self.compare = Some(CompareDlg {
-            left: field(70, "Left folder", &left),
-            right: field(71, "Right folder", &right),
+            left: field(70, &crate::i18n::t("cmp.left_folder"), &left),
+            right: field(71, &crate::i18n::t("cmp.right_folder"), &right),
             focus_right: false,
             direction: SyncDirection::LeftToRight,
             delete_extras: false,
@@ -205,10 +207,26 @@ impl App {
         let left = crate::settings::expand_home(dlg.left.text().trim());
         let right = crate::settings::expand_home(dlg.right.text().trim());
         if !left.is_dir() || !right.is_dir() {
-            dlg.status = format!(
-                "Both sides must be existing folders (left: {}, right: {}).",
-                if left.is_dir() { "ok" } else { "missing" },
-                if right.is_dir() { "ok" } else { "missing" }
+            dlg.status = crate::i18n::tf(
+                "cmp.both_folders",
+                &[
+                    (
+                        "left",
+                        &crate::i18n::t(if left.is_dir() {
+                            "cmp.ok"
+                        } else {
+                            "cmp.missing"
+                        }),
+                    ),
+                    (
+                        "right",
+                        &crate::i18n::t(if right.is_dir() {
+                            "cmp.ok"
+                        } else {
+                            "cmp.missing"
+                        }),
+                    ),
+                ],
             );
             dlg.ran = false;
             dlg.diff.clear();
@@ -226,13 +244,31 @@ impl App {
         dlg.ran = true;
         dlg.scroll = 0.0;
         let count = |kind: DiffKind| dlg.diff.iter().filter(|d| d.kind == kind).count();
-        dlg.status = format!(
-            "{} only left · {} only right · {} changed · {} same{}",
-            count(DiffKind::OnlyLeft),
-            count(DiffKind::OnlyRight),
-            count(DiffKind::Changed),
-            count(DiffKind::Same),
-            if dlg.hash { " (SHA-256 compared)" } else { "" }
+        dlg.status = crate::i18n::tf(
+            "cmp.status",
+            &[
+                (
+                    "left",
+                    &crate::i18n::fmt_int(count(DiffKind::OnlyLeft) as i64),
+                ),
+                (
+                    "right",
+                    &crate::i18n::fmt_int(count(DiffKind::OnlyRight) as i64),
+                ),
+                (
+                    "changed",
+                    &crate::i18n::fmt_int(count(DiffKind::Changed) as i64),
+                ),
+                ("same", &crate::i18n::fmt_int(count(DiffKind::Same) as i64)),
+                (
+                    "hash",
+                    &if dlg.hash {
+                        crate::i18n::t("cmp.hash_compared")
+                    } else {
+                        String::new()
+                    },
+                ),
+            ],
         );
         dlg.replan();
     }
@@ -240,18 +276,18 @@ impl App {
     fn compare_execute(&mut self) {
         let Some(dlg) = &mut self.compare else { return };
         let Some(plan) = dlg.plan.clone() else {
-            dlg.status = "Run Compare first.".into();
+            dlg.status = crate::i18n::t("cmp.run_first");
             return;
         };
         if plan.copies() == 0 && plan.deletes() == 0 {
-            dlg.status = "Nothing to do — folders already match for this direction.".into();
+            dlg.status = crate::i18n::t("cmp.nothing");
             return;
         }
         if plan.deletes() > 0 && !dlg.confirm_delete {
             dlg.confirm_delete = true;
-            dlg.status = format!(
-                "This plan permanently deletes {} item(s) (not to Trash). Click the red button again to confirm.",
-                plan.deletes()
+            dlg.status = crate::i18n::tf(
+                "cmp.confirm_delete",
+                &[("count", &crate::i18n::fmt_int(plan.deletes() as i64))],
             );
             return;
         }
@@ -260,22 +296,29 @@ impl App {
                 let conflicts = plan.conflicts();
                 self.compare_run();
                 if let Some(dlg) = &mut self.compare {
-                    dlg.status = format!(
-                        "Sync done: {done} action(s) performed{} — diff refreshed below.",
-                        if conflicts > 0 {
-                            format!(", {conflicts} conflict(s) left untouched")
-                        } else {
-                            String::new()
-                        }
+                    dlg.status = crate::i18n::tf(
+                        "cmp.sync_done",
+                        &[
+                            ("done", &crate::i18n::fmt_int(done as i64)),
+                            (
+                                "conflicts",
+                                &if conflicts > 0 {
+                                    crate::i18n::tf(
+                                        "cmp.conflicts_left",
+                                        &[("count", &crate::i18n::fmt_int(conflicts as i64))],
+                                    )
+                                } else {
+                                    String::new()
+                                },
+                            ),
+                        ],
                     );
                 }
                 self.reload();
             }
             Err(e) => {
                 if let Some(dlg) = &mut self.compare {
-                    dlg.status = format!(
-                        "Sync failed partway: {e}. Re-run Compare to see the current state."
-                    );
+                    dlg.status = crate::i18n::tf("cmp.sync_failed", &[("error", &e.to_string())]);
                     dlg.confirm_delete = false;
                 }
                 self.reload();
@@ -419,8 +462,8 @@ impl App {
             text,
             w,
             h,
-            "Compare / Sync Folders",
-            "Dry-run first: review the diff and plan — nothing changes until you execute.",
+            &crate::i18n::t("cmp.title"),
+            &crate::i18n::t("cmp.subtitle"),
         );
         let cx = r.left() + 24.0;
         let cw = r.width() - 48.0;
@@ -453,14 +496,21 @@ impl App {
             p,
             text,
             Rect::new(r.right() - 24.0 - 96.0, r.top() + 96.0, 96.0, 36.0),
-            "Compare",
+            &crate::i18n::t("cmp.compare"),
             true,
             true,
         );
-        text.draw(p, "Left", cx, r.top() + 88.0, 11.0, t.text_muted);
         text.draw(
             p,
-            "Right",
+            &crate::i18n::t("cmp.left"),
+            cx,
+            r.top() + 88.0,
+            11.0,
+            t.text_muted,
+        );
+        text.draw(
+            p,
+            &crate::i18n::t("cmp.right"),
             cx + field_w + 56.0,
             r.top() + 88.0,
             11.0,
@@ -468,9 +518,9 @@ impl App {
         );
         let y = r.top() + 148.0;
         for (i, (dir, label)) in [
-            (SyncDirection::LeftToRight, "Left → Right"),
-            (SyncDirection::RightToLeft, "Right → Left"),
-            (SyncDirection::Bidirectional, "Both ways"),
+            (SyncDirection::LeftToRight, "cmp.left_to_right"),
+            (SyncDirection::RightToLeft, "cmp.right_to_left"),
+            (SyncDirection::Bidirectional, "cmp.both_ways"),
         ]
         .iter()
         .enumerate()
@@ -480,7 +530,7 @@ impl App {
                 p,
                 text,
                 Rect::new(cx + i as f32 * 176.0, y, 164.0, 36.0),
-                label,
+                &crate::i18n::t(label),
                 dlg.direction == *dir,
             );
         }
@@ -491,7 +541,7 @@ impl App {
             cx + 540.0,
             y + 18.0,
             dlg.delete_extras,
-            "Delete extras (mirror)",
+            &crate::i18n::t("cmp.delete_extras"),
         );
         let y2 = y + 48.0;
         draw_checkbox(
@@ -501,7 +551,7 @@ impl App {
             cx,
             y2 + 17.0,
             dlg.hash,
-            "Compare contents (SHA-256)",
+            &crate::i18n::t("cmp.compare_contents"),
         );
         draw_checkbox(
             self,
@@ -510,7 +560,7 @@ impl App {
             cx + 320.0,
             y2 + 17.0,
             dlg.show_same,
-            "Show identical files",
+            &crate::i18n::t("cmp.show_identical"),
         );
         // Diff list.
         let list_top = r.top() + 244.0;
@@ -520,11 +570,7 @@ impl App {
         if dlg.ran && visible.is_empty() {
             text.draw(
                 p,
-                &text.fit(
-                    "No differences (identical files are hidden — tick “Show identical files” to see them).",
-                    13.5,
-                    cw,
-                ),
+                &text.fit(&crate::i18n::t("cmp.no_differences"), 13.5, cw),
                 cx,
                 list_top + 22.0,
                 13.5,
@@ -537,12 +583,12 @@ impl App {
                 p.rounded_rect(Rect::new(cx, y, cw, 28.0), 6.0, t.background);
             }
             let (symbol, color) = match entry.kind {
-                DiffKind::OnlyLeft => ("← only left", t.accent),
-                DiffKind::OnlyRight => ("only right →", t.accent),
-                DiffKind::Changed => ("≠ changed", t.danger),
-                DiffKind::Same => ("= same", t.text_muted),
+                DiffKind::OnlyLeft => (crate::i18n::t("cmp.only_left"), t.accent),
+                DiffKind::OnlyRight => (crate::i18n::t("cmp.only_right"), t.accent),
+                DiffKind::Changed => (crate::i18n::t("cmp.changed"), t.danger),
+                DiffKind::Same => (crate::i18n::t("cmp.same"), t.text_muted),
             };
-            text.draw(p, symbol, cx + 10.0, y + 19.0, 12.5, color);
+            text.draw(p, &symbol, cx + 10.0, y + 19.0, 12.5, color);
             let name = format!(
                 "{}{}",
                 entry.rel_path.display(),
@@ -560,11 +606,11 @@ impl App {
                 "{}  |  {}",
                 entry
                     .left_size
-                    .map(format_size)
+                    .map(crate::i18n::fmt_size)
                     .unwrap_or_else(|| "—".into()),
                 entry
                     .right_size
-                    .map(format_size)
+                    .map(crate::i18n::fmt_size)
                     .unwrap_or_else(|| "—".into())
             );
             let sw = text.width(&sizes, 12.0);
@@ -596,7 +642,7 @@ impl App {
             p,
             text,
             Rect::new(cx, fy, 110.0, 36.0),
-            "Close",
+            &crate::i18n::t("common.close"),
             false,
             true,
         );
@@ -613,18 +659,26 @@ impl App {
         let exec_rect = Rect::new(r.right() - 24.0 - exec_w, fy, exec_w, 36.0);
         if dlg.confirm_delete {
             p.rounded_rect(exec_rect, 6.0, t.danger);
-            let label = "Yes, delete and sync";
-            let tw = text.width(label, 13.5);
+            let label = crate::i18n::t("cmp.yes_delete");
+            let tw = text.width(&label, 13.5);
             text.draw(
                 p,
-                label,
+                &label,
                 exec_rect.left() + (exec_w - tw) / 2.0,
                 fy + 23.0,
                 13.5,
                 Color::rgb(255, 255, 255),
             );
         } else {
-            draw_button(self, p, text, exec_rect, "Execute sync", true, dlg.ran);
+            draw_button(
+                self,
+                p,
+                text,
+                exec_rect,
+                &crate::i18n::t("cmp.execute"),
+                true,
+                dlg.ran,
+            );
         }
     }
 }
@@ -638,59 +692,59 @@ impl App {
 pub(crate) fn organize_presets() -> Vec<(&'static str, OrganizeRule)> {
     vec![
         (
-            "Images → Pictures/{year}",
+            "org.preset_images",
             OrganizeRule::new("Images", "Pictures/{year}")
                 .with_extensions(&["jpg", "jpeg", "png", "gif", "webp", "bmp", "svg", "heic"]),
         ),
         (
-            "Documents → Documents",
+            "org.preset_documents",
             OrganizeRule::new("Documents", "Documents").with_extensions(&[
                 "pdf", "doc", "docx", "odt", "txt", "md", "rtf", "xls", "xlsx", "ppt", "pptx",
             ]),
         ),
         (
-            "Audio → Music",
+            "org.preset_audio",
             OrganizeRule::new("Audio", "Music")
                 .with_extensions(&["mp3", "flac", "ogg", "wav", "m4a", "aac"]),
         ),
         (
-            "Video → Videos",
+            "org.preset_video",
             OrganizeRule::new("Video", "Videos")
                 .with_extensions(&["mp4", "mkv", "mov", "avi", "webm"]),
         ),
         (
-            "Archives → Archives",
+            "org.preset_archives",
             OrganizeRule::new("Archives", "Archives")
                 .with_extensions(&["zip", "tar", "gz", "xz", "bz2", "zst", "7z", "rar"]),
         ),
         (
-            "Installers → Installers",
+            "org.preset_installers",
             OrganizeRule::new("Installers", "Installers")
                 .with_extensions(&["deb", "rpm", "msi", "exe", "appimage", "dmg", "iso"]),
         ),
         (
-            "Code → Code/{ext}",
+            "org.preset_code",
             OrganizeRule::new("Code", "Code/{ext}").with_extensions(&[
                 "rs", "py", "js", "ts", "c", "h", "cpp", "java", "go", "sh", "html", "css", "json",
                 "toml",
             ]),
         ),
         (
-            "Screenshots → Pictures/Screenshots",
+            "org.preset_screenshots",
             OrganizeRule {
                 name_contains: Some("screenshot".into()),
                 ..OrganizeRule::new("Screenshots", "Pictures/Screenshots")
             },
         ),
         (
-            "Old files (90d+) → Archive/{year}",
+            "org.preset_old",
             OrganizeRule {
                 older_than_days: Some(90),
                 ..OrganizeRule::new("Old files", "Archive/{year}")
             },
         ),
         (
-            "Everything else → {ext}",
+            "org.preset_else",
             OrganizeRule::new("By extension", "{ext}"),
         ),
     ]
@@ -773,7 +827,7 @@ impl App {
             recursive: false,
             plan: None,
             scroll: 0.0,
-            status: "Pick rules, then Preview. Nothing moves until you execute.".into(),
+            status: crate::i18n::t("org.pick_rules"),
         });
         self.focus = Focus::None;
         if std::env::var_os("CRABBY_ORGANIZE_RUN").is_some() {
@@ -792,7 +846,7 @@ impl App {
             .map(|((_, rule), _)| rule)
             .collect();
         if rules.is_empty() {
-            dlg.status = "Enable at least one rule first.".into();
+            dlg.status = crate::i18n::t("org.enable_rule");
             dlg.plan = None;
             return;
         }
@@ -801,10 +855,15 @@ impl App {
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
         let plan = plan_organize(&dlg.dir, &rules, dlg.recursive, now);
-        dlg.status = format!(
-            "{} file(s) would move, {} unmatched (left alone). Review, then Execute.",
-            plan.moves.len(),
-            plan.unmatched.len()
+        dlg.status = crate::i18n::tf(
+            "org.would_move",
+            &[
+                ("moves", &crate::i18n::fmt_int(plan.moves.len() as i64)),
+                (
+                    "unmatched",
+                    &crate::i18n::fmt_int(plan.unmatched.len() as i64),
+                ),
+            ],
         );
         dlg.plan = Some(plan);
         dlg.scroll = 0.0;
@@ -815,11 +874,11 @@ impl App {
             return;
         };
         let Some(plan) = dlg.plan.clone() else {
-            dlg.status = "Preview first — moves are never made blind.".into();
+            dlg.status = crate::i18n::t("org.preview_first");
             return;
         };
         if plan.moves.is_empty() {
-            dlg.status = "Nothing to move with these rules.".into();
+            dlg.status = crate::i18n::t("org.nothing_move");
             return;
         }
         match plan.execute() {
@@ -831,15 +890,17 @@ impl App {
                 self.save_library();
                 if let Some(dlg) = &mut self.organize {
                     dlg.plan = None;
-                    dlg.status =
-                        format!("Organized: {done} file(s) moved. Preview again for a fresh plan.");
+                    dlg.status = crate::i18n::tf(
+                        "org.organized",
+                        &[("done", &crate::i18n::fmt_int(done as i64))],
+                    );
                 }
                 self.reload();
             }
             Err(e) => {
                 if let Some(dlg) = &mut self.organize {
                     dlg.status =
-                        format!("Organize failed partway: {e}. Preview again to see what remains.");
+                        crate::i18n::tf("org.organize_failed", &[("error", &e.to_string())]);
                 }
                 self.reload();
             }
@@ -854,7 +915,7 @@ impl App {
                         *on = !*on;
                     }
                     d.plan = None;
-                    d.status = "Rules changed — Preview again.".into();
+                    d.status = crate::i18n::t("org.rules_changed");
                 }
             }
             OrgAct::ToggleRecursive => {
@@ -934,11 +995,8 @@ impl App {
             text,
             w,
             h,
-            "Auto-Organize Folder",
-            &format!(
-                "Rules for {} — first matching rule wins, destinations are relative to this folder.",
-                dlg.dir.display()
-            ),
+            &crate::i18n::t("org.title"),
+            &crate::i18n::tf("org.subtitle", &[("path", &dlg.dir.display().to_string())]),
         );
         let cx = r.left() + 24.0;
         let cw = r.width() - 48.0;
@@ -952,7 +1010,7 @@ impl App {
                 cx + col * (cw / 2.0 + 8.0),
                 r.top() + 104.0 + row * 40.0 + 18.0,
                 dlg.enabled.get(i).copied().unwrap_or(false),
-                label,
+                &crate::i18n::t(label),
             );
         }
         let y = r.top() + 104.0 + 5.0 * 40.0 + 8.0;
@@ -963,14 +1021,14 @@ impl App {
             cx,
             y + 18.0,
             dlg.recursive,
-            "Include subfolders (recursive)",
+            &crate::i18n::t("org.include_sub"),
         );
         draw_button(
             self,
             p,
             text,
             Rect::new(r.right() - 24.0 - 160.0, y, 160.0, 36.0),
-            "Preview plan",
+            &crate::i18n::t("org.preview_plan"),
             false,
             true,
         );
@@ -981,11 +1039,7 @@ impl App {
             None => {
                 text.draw(
                     p,
-                    &text.fit(
-                        "No plan yet — Preview shows every move before anything happens. Name collisions are unique-ified (\"file (1).ext\"), never overwritten.",
-                        12.5,
-                        cw,
-                    ),
+                    &text.fit(&crate::i18n::t("org.no_plan"), 12.5, cw),
                     cx,
                     list_top + 22.0,
                     12.5,
@@ -998,7 +1052,7 @@ impl App {
                 if plan.moves.is_empty() {
                     text.draw(
                         p,
-                        "Nothing matches these rules in this folder.",
+                        &crate::i18n::t("org.nothing_matches"),
                         cx,
                         list_top + 22.0,
                         13.5,
@@ -1030,7 +1084,22 @@ impl App {
                         13.0,
                         t.text,
                     );
-                    let rule = format!("[{}]", mv.rule);
+                    let rule = format!(
+                        "[{}]",
+                        match mv.rule.as_str() {
+                            "Images" => crate::i18n::t("org.rule_images"),
+                            "Documents" => crate::i18n::t("org.rule_documents"),
+                            "Audio" => crate::i18n::t("org.rule_audio"),
+                            "Video" => crate::i18n::t("org.rule_video"),
+                            "Archives" => crate::i18n::t("org.rule_archives"),
+                            "Installers" => crate::i18n::t("org.rule_installers"),
+                            "Code" => crate::i18n::t("org.rule_code"),
+                            "Screenshots" => crate::i18n::t("org.rule_screenshots"),
+                            "Old files" => crate::i18n::t("org.rule_old"),
+                            "By extension" => crate::i18n::t("org.rule_by_ext"),
+                            other => other.to_string(),
+                        }
+                    );
                     let rw = text.width(&rule, 11.5);
                     text.draw(
                         p,
@@ -1057,7 +1126,7 @@ impl App {
             p,
             text,
             Rect::new(cx, fy, 110.0, 36.0),
-            "Close",
+            &crate::i18n::t("common.close"),
             false,
             true,
         );
@@ -1067,7 +1136,7 @@ impl App {
             p,
             text,
             Rect::new(r.right() - 24.0 - 180.0, fy, 180.0, 36.0),
-            "Execute moves",
+            &crate::i18n::t("org.execute_moves"),
             true,
             can_exec,
         );

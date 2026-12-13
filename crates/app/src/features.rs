@@ -67,70 +67,63 @@ pub(crate) struct NearbyDlg {
     pub qr_cache: RefCell<Option<(String, crabby_core::QrCode)>>,
 }
 
+/// (id, i18n label key, shortcut). Labels resolve in `palette_items`.
 pub(crate) const COMMANDS: &[(&str, &str, &str)] = &[
-    (
-        "global-search",
-        "Search Everywhere (Global)",
-        "Ctrl+Shift+F",
-    ),
-    ("quick-look", "Quick Look", "Space"),
-    ("toggle-preview", "Toggle Preview Pane", "Ctrl+Shift+V"),
-    ("toggle-theme", "Toggle Dark / Light Theme", ""),
-    ("toggle-dual", "Toggle Dual Pane", "F6"),
-    ("switch-pane", "Switch Active Pane", "F6"),
-    ("batch-rename", "Batch Rename Selected…", ""),
-    ("duplicates", "Find Duplicates in Folder", ""),
-    ("treemap", "Disk Usage Treemap", ""),
-    ("nearby", "Share Nearby…", ""),
-    ("nearby-receiver", "Toggle Nearby Receiver", ""),
-    ("new-folder", "New Folder", "Ctrl+Shift+N"),
-    ("new-tab", "New Tab", "Ctrl+T"),
-    ("refresh", "Refresh", "F5"),
-    ("toggle-hidden", "Toggle Hidden Files", "Ctrl+H"),
-    ("view-list", "List View", "Ctrl+1"),
-    ("view-grid", "Grid View", "Ctrl+2"),
-    ("view-columns", "Column View (Miller)", "Ctrl+3"),
-    ("view-gallery", "Gallery View", "Ctrl+4"),
-    ("toggle-terminal", "Toggle Terminal", "Ctrl+`"),
-    ("properties", "Properties", ""),
-    ("copy-path", "Copy Path", "Ctrl+Shift+C"),
-    ("trash", "Delete Selected to Trash", "Del"),
-    ("go-home", "Go Home", ""),
-    ("go-up", "Go to Parent Folder", "Backspace"),
-    ("sort-name", "Sort by Name", ""),
-    ("sort-size", "Sort by Size", ""),
-    ("sort-date", "Sort by Modified Date", ""),
-    ("select-all", "Select All", "Ctrl+A"),
-    ("settings", "Settings…", "Ctrl+,"),
-    ("network-connect", "Connect to Network Location…", ""),
-    ("network-disconnect", "Disconnect Network Location", "Esc"),
-    ("tags", "Tags & Rating for Selected…", ""),
-    ("toggle-shelf", "Toggle Drag Shelf", "Ctrl+Shift+D"),
-    ("add-shelf", "Add Selected to Shelf", ""),
-    ("paste-file", "Paste Clipboard as File", "Ctrl+Alt+V"),
-    ("clear-tag-filter", "Clear Tag Filter", ""),
-    ("save-search", "Save Search as Collection…", "Ctrl+S"),
-    ("collections", "Saved Searches / Collections", ""),
-    ("compress-zip", "Compress Selected to ZIP", ""),
-    ("compress-targz", "Compress Selected to TAR.GZ", ""),
-    ("open-archive", "Open Selected Archive", ""),
-    ("extract-here", "Extract Archive Here", ""),
-    ("extract-folder", "Extract Archive to Folder", ""),
-    ("arc-extract", "Extract Selected from Archive", "Ctrl+E"),
-    (
-        "arc-extract-all",
-        "Extract All from Archive",
-        "Ctrl+Shift+E",
-    ),
-    ("arc-close", "Close Archive", "Esc"),
-    ("check-updates", "Check for Updates", ""),
-    ("reload-plugins", "Reload Plugins", ""),
-    ("migration", "Migration Assistant…", ""),
-    ("compare", "Compare / Sync Folders…", ""),
-    ("organize", "Auto-Organize Folder…", ""),
-    ("pin", "Pin / Unpin Folder in Sidebar", ""),
-    ("speed-test", "Speed Test…", ""),
-    ("toggle-reduce-motion", "Toggle Reduce Motion", ""),
+    ("global-search", "cmd.global_search", "Ctrl+Shift+F"),
+    ("quick-look", "cmd.quick_look", "Space"),
+    ("toggle-preview", "cmd.toggle_preview", "Ctrl+Shift+V"),
+    ("toggle-theme", "cmd.toggle_theme", ""),
+    ("toggle-dual", "cmd.toggle_dual", "F6"),
+    ("switch-pane", "cmd.switch_pane", "F6"),
+    ("batch-rename", "cmd.batch_rename", ""),
+    ("duplicates", "cmd.duplicates", ""),
+    ("treemap", "cmd.treemap", ""),
+    ("nearby", "cmd.nearby", ""),
+    ("nearby-receiver", "cmd.nearby_receiver", ""),
+    ("new-folder", "cmd.new_folder", "Ctrl+Shift+N"),
+    ("new-tab", "cmd.new_tab", "Ctrl+T"),
+    ("refresh", "cmd.refresh", "F5"),
+    ("toggle-hidden", "cmd.toggle_hidden", "Ctrl+H"),
+    ("view-list", "cmd.view_list", "Ctrl+1"),
+    ("view-grid", "cmd.view_grid", "Ctrl+2"),
+    ("view-columns", "cmd.view_columns", "Ctrl+3"),
+    ("view-gallery", "cmd.view_gallery", "Ctrl+4"),
+    ("toggle-terminal", "cmd.toggle_terminal", "Ctrl+`"),
+    ("properties", "cmd.properties", ""),
+    ("copy-path", "cmd.copy_path", "Ctrl+Shift+C"),
+    ("trash", "cmd.trash", "Del"),
+    ("go-home", "cmd.go_home", ""),
+    ("go-up", "cmd.go_up", "Backspace"),
+    ("sort-name", "cmd.sort_name", ""),
+    ("sort-size", "cmd.sort_size", ""),
+    ("sort-date", "cmd.sort_date", ""),
+    ("select-all", "cmd.select_all", "Ctrl+A"),
+    ("settings", "cmd.settings", "Ctrl+,"),
+    ("network-connect", "cmd.network_connect", ""),
+    ("network-disconnect", "cmd.network_disconnect", "Esc"),
+    ("tags", "cmd.tags", ""),
+    ("toggle-shelf", "cmd.toggle_shelf", "Ctrl+Shift+D"),
+    ("add-shelf", "cmd.add_shelf", ""),
+    ("paste-file", "cmd.paste_file", "Ctrl+Alt+V"),
+    ("clear-tag-filter", "cmd.clear_tag_filter", ""),
+    ("save-search", "cmd.save_search", "Ctrl+S"),
+    ("collections", "cmd.collections", ""),
+    ("compress-zip", "cmd.compress_zip", ""),
+    ("compress-targz", "cmd.compress_targz", ""),
+    ("open-archive", "cmd.open_archive", ""),
+    ("extract-here", "cmd.extract_here", ""),
+    ("extract-folder", "cmd.extract_folder", ""),
+    ("arc-extract", "cmd.arc_extract", "Ctrl+E"),
+    ("arc-extract-all", "cmd.arc_extract_all", "Ctrl+Shift+E"),
+    ("arc-close", "cmd.arc_close", "Esc"),
+    ("check-updates", "cmd.check_updates", ""),
+    ("reload-plugins", "cmd.reload_plugins", ""),
+    ("migration", "cmd.migration", ""),
+    ("compare", "cmd.compare", ""),
+    ("organize", "cmd.organize", ""),
+    ("pin", "cmd.pin", ""),
+    ("speed-test", "cmd.speed_test", ""),
+    ("toggle-reduce-motion", "cmd.toggle_reduce_motion", ""),
 ];
 
 fn fuzzy_score(query: &str, label: &str) -> Option<i32> {
@@ -186,14 +179,22 @@ impl App {
         };
         self.apply_appearance();
         self.save_settings();
-        self.tab().status = format!(
-            "{} theme (saved to {})",
-            if self.theme.is_dark() {
-                "Dark"
-            } else {
-                "Light"
-            },
-            crate::settings::settings_path().display()
+        self.tab().status = i18n::tf(
+            "status.theme_saved",
+            &[
+                (
+                    "theme",
+                    &i18n::t(if self.theme.is_dark() {
+                        "common.theme_dark"
+                    } else {
+                        "common.theme_light"
+                    }),
+                ),
+                (
+                    "path",
+                    &crate::settings::settings_path().display().to_string(),
+                ),
+            ],
         );
     }
     pub(crate) fn toggle_preview(&mut self) {
@@ -229,11 +230,11 @@ impl App {
             self.sync_address();
         }
         self.save_settings();
-        self.tab().status = if self.dual {
-            "Dual pane on — F6 switches pane, Tab moves focus".into()
+        self.tab().status = i18n::t(if self.dual {
+            "status.dual_on"
         } else {
-            "Dual pane off".into()
-        };
+            "status.dual_off"
+        });
     }
     pub(crate) fn switch_pane(&mut self) {
         if !self.dual {
@@ -244,23 +245,33 @@ impl App {
         self.refilter();
         self.sync_address();
         self.focus = Focus::None;
-        self.tab().status = format!("Pane {} active", self.active_pane + 1);
+        self.tab().status = i18n::tf(
+            "status.pane_active",
+            &[("count", &i18n::fmt_int((self.active_pane + 1) as i64))],
+        );
     }
 
     // ---- preview ---------------------------------------------------------
     pub(crate) fn build_preview(entry: &Entry) -> PreviewData {
-        let mut fields: Vec<(String, String)> = vec![("Type".into(), entry.kind.label().into())];
+        let mut fields: Vec<(String, String)> =
+            vec![(i18n::t("preview.type"), i18n::kind_label(entry.kind))];
         let mut lines = Vec::new();
         let mut image = None;
         if entry.is_dir {
             let (files, folders) = crabby_core::entry::folder_counts(&entry.path);
             fields.push((
-                "Size".into(),
-                format_size(crabby_core::folder_size(&entry.path)),
+                i18n::t("preview.size"),
+                i18n::fmt_size(crabby_core::folder_size(&entry.path)),
             ));
             fields.push((
-                "Contains".into(),
-                format!("{files} files, {folders} folders"),
+                i18n::t("preview.contains"),
+                i18n::tf(
+                    "prop.contains",
+                    &[
+                        ("files", &i18n::fmt_int(files as i64)),
+                        ("folders", &i18n::fmt_int(folders as i64)),
+                    ],
+                ),
             ));
             if let Ok(listing) = list_directory(&entry.path) {
                 lines = listing
@@ -270,19 +281,25 @@ impl App {
                     .map(|e| format!("{}{}", e.name, if e.is_dir { "/" } else { "" }))
                     .collect();
                 if listing.entries.len() > 28 {
-                    lines.push(format!("… and {} more", listing.entries.len() - 28));
+                    lines.push(i18n::tf(
+                        "common.more",
+                        &[("count", &i18n::fmt_int((listing.entries.len() - 28) as i64))],
+                    ));
                 }
             }
         } else {
-            fields.push(("Size".into(), format_size(entry.size)));
+            fields.push((i18n::t("preview.size"), i18n::fmt_size(entry.size)));
             if !entry.extension.is_empty() {
-                fields.push(("Extension".into(), format!(".{}", entry.extension)));
+                fields.push((
+                    i18n::t("preview.extension"),
+                    format!(".{}", entry.extension),
+                ));
             }
             if crate::views::is_image_ext(&entry.extension) && entry.size <= 64 * 1024 * 1024 {
                 if let Ok(bytes) = std::fs::read(&entry.path) {
                     if let Ok(img) = decode_image(&bytes) {
                         fields.push((
-                            "Dimensions".into(),
+                            i18n::t("preview.dimensions"),
                             format!("{} × {} px", img.width, img.height),
                         ));
                         image = Some(img.thumbnail(900, 700));
@@ -310,15 +327,15 @@ impl App {
                 }
             }
             if let Some(meta) = metadata_for(&entry.path) {
-                fields.push(("Format".into(), meta.kind.into()));
+                fields.push((i18n::t("preview.format"), meta.kind.into()));
                 fields.extend(meta.fields);
             }
         }
         fields.push((
-            "Modified".into(),
-            crabby_core::entry::format_date(entry.modified_unix),
+            i18n::t("preview.modified"),
+            i18n::fmt_date(entry.modified_unix),
         ));
-        fields.push(("Path".into(), entry.path.display().to_string()));
+        fields.push((i18n::t("preview.path"), entry.path.display().to_string()));
         PreviewData {
             path: entry.path.clone(),
             title: entry.name.clone(),
@@ -471,7 +488,7 @@ impl App {
         }
         text.draw(
             p,
-            "Space: quick look",
+            &i18n::t("preview.space_quicklook"),
             x + 18.0,
             bottom - 16.0,
             11.5,
@@ -502,7 +519,7 @@ impl App {
         let Some(prev) = cache.as_ref() else {
             text.draw(
                 p,
-                "Nothing selected",
+                &i18n::t("preview.nothing_selected"),
                 r.left() + 28.0,
                 r.top() + 48.0,
                 18.0,
@@ -556,7 +573,7 @@ impl App {
         }
         text.draw(
             p,
-            "Space or Esc to close",
+            &i18n::t("preview.space_esc_close"),
             r.left() + 28.0,
             r.bottom() - 20.0,
             12.0,
@@ -1073,7 +1090,7 @@ impl App {
     }
     pub(crate) fn open_palette(&mut self) {
         self.palette = Some(Palette {
-            field: TextField::new(ui::WidgetId(10), "Type a command…"),
+            field: TextField::new(ui::WidgetId(10), &i18n::t("palette.type_command")),
             sel: 0,
         });
         self.focus = Focus::None;
@@ -1193,11 +1210,11 @@ impl App {
                 self.settings.reduce_motion = !self.settings.reduce_motion;
                 self.apply_reduce_motion();
                 self.save_settings();
-                self.tab().status = if self.settings.reduce_motion {
-                    "Reduce motion on — hover states are instant".into()
+                self.tab().status = i18n::t(if self.settings.reduce_motion {
+                    "status.reduce_motion_on"
                 } else {
-                    "Reduce motion off — hover states fade".into()
-                };
+                    "status.reduce_motion_off"
+                });
             }
             "network-connect" => self.open_network_dialog(None),
             "network-disconnect" => self.network_disconnect(),
@@ -1242,7 +1259,7 @@ impl App {
         if matches.is_empty() {
             text.draw(
                 p,
-                "No matching commands",
+                &i18n::t("palette.no_matches"),
                 r.left() + 24.0,
                 r.top() + 92.0,
                 13.5,
@@ -1283,10 +1300,10 @@ impl App {
             .map(|e| e.path.clone())
             .collect();
         if paths.is_empty() {
-            self.tab().status = "Select files first for batch rename".into();
+            self.tab().status = i18n::t("batch.select_first");
             return;
         }
-        let mut field = TextField::new(ui::WidgetId(11), "Pattern, e.g. {name} ({n}).{ext}");
+        let mut field = TextField::new(ui::WidgetId(11), &i18n::t("batch.pattern_ph"));
         field.set_text("{name} ({n}).{ext}");
         field.select_all();
         self.batch = Some(BatchDlg { field, paths });
@@ -1316,7 +1333,10 @@ impl App {
         p.border(r, 14.0, 1.0, t.border);
         text.draw(
             p,
-            &format!("Batch rename {} item(s)", batch.paths.len()),
+            &i18n::tf(
+                "batch.title",
+                &[("count", &i18n::fmt_int(batch.paths.len() as i64))],
+            ),
             r.left() + 24.0,
             r.top() + 40.0,
             17.0,
@@ -1331,7 +1351,7 @@ impl App {
         );
         text.draw(
             p,
-            "Placeholders: {name} {ext} {n} {n:03} {date} {parent}",
+            &i18n::t("batch.placeholders"),
             r.left() + 24.0,
             r.top() + 116.0,
             12.0,
@@ -1354,12 +1374,19 @@ impl App {
                 if plan.conflict { t.danger } else { t.text },
             );
             if plan.conflict {
-                text.draw(p, "conflict", r.right() - 84.0, y, 12.0, t.danger);
+                text.draw(
+                    p,
+                    &i18n::t("common.conflict"),
+                    r.right() - 84.0,
+                    y,
+                    12.0,
+                    t.danger,
+                );
             }
         }
         text.draw(
             p,
-            "Enter: rename    Esc: cancel",
+            &i18n::t("batch.hint"),
             r.left() + 24.0,
             r.bottom() - 18.0,
             12.0,
@@ -1370,13 +1397,15 @@ impl App {
     // ---- duplicates / treemap -------------------------------------------
     pub(crate) fn open_duplicates(&mut self) {
         let dir = self.tab_ref().current.clone();
-        self.tab().status = "Scanning for duplicates…".into();
+        self.tab().status = i18n::t("dup.scanning");
         let groups = find_duplicates_in(&dir);
         let wasted: u64 = groups.iter().map(|g| g.wasted_bytes()).sum();
-        self.tab().status = format!(
-            "{} duplicate group(s), {} reclaimable",
-            groups.len(),
-            format_size(wasted)
+        self.tab().status = i18n::tf(
+            "dup.summary",
+            &[
+                ("count", &i18n::fmt_int(groups.len() as i64)),
+                ("size", &i18n::fmt_size(wasted)),
+            ],
         );
         self.dup_view = Some(groups);
         self.overlay_scroll = 0.0;
@@ -1413,7 +1442,7 @@ impl App {
         p.fill_rect(r, t.surface);
         text.draw(
             p,
-            "Duplicate finder",
+            &i18n::t("dup.title"),
             r.left() + 20.0,
             r.top() + 36.0,
             18.0,
@@ -1422,10 +1451,12 @@ impl App {
         let wasted: u64 = groups.iter().map(|g| g.wasted_bytes()).sum();
         text.draw(
             p,
-            &format!(
-                "{} group(s) · {} reclaimable · Esc to close",
-                groups.len(),
-                format_size(wasted)
+            &i18n::tf(
+                "dup.header",
+                &[
+                    ("count", &i18n::fmt_int(groups.len() as i64)),
+                    ("size", &i18n::fmt_size(wasted)),
+                ],
             ),
             r.left() + 20.0,
             r.top() + 60.0,
@@ -1435,7 +1466,7 @@ impl App {
         if groups.is_empty() {
             text.draw(
                 p,
-                "No duplicates found in this folder.",
+                &i18n::t("dup.none"),
                 r.left() + 20.0,
                 r.top() + 96.0,
                 14.0,
@@ -1453,11 +1484,13 @@ impl App {
             if y > r.top() + 60.0 {
                 text.draw(
                     p,
-                    &format!(
-                        "{} × {}  ({} wasted)",
-                        g.paths.len(),
-                        format_size(g.size),
-                        format_size(g.wasted_bytes())
+                    &i18n::tf(
+                        "dup.group_line",
+                        &[
+                            ("count", &i18n::fmt_int(g.paths.len() as i64)),
+                            ("size", &i18n::fmt_size(g.size)),
+                            ("wasted", &i18n::fmt_size(g.wasted_bytes())),
+                        ],
                     ),
                     r.left() + 20.0,
                     y,
@@ -1494,10 +1527,7 @@ impl App {
         let total: u64 = items.iter().map(|i| i.1).sum();
         text.draw(
             p,
-            &format!(
-                "Disk usage — {} total · click a folder to open · Esc to close",
-                format_size(total)
-            ),
+            &i18n::tf("treemap.title", &[("size", &i18n::fmt_size(total))]),
             r.left() + 20.0,
             r.top() + 34.0,
             15.0,
@@ -1806,14 +1836,11 @@ impl App {
             .filter(|e| !e.is_dir)
             .map(|e| e.path.clone())
             .collect();
-        let mut addr = TextField::new(
-            ui::WidgetId(12),
-            "Receiver address, e.g. 192.168.1.20:48123",
-        );
+        let mut addr = TextField::new(ui::WidgetId(12), &i18n::t("nearby.addr_ph"));
         if let Some(dev) = self.nearby_net.devices.first() {
             addr.set_text(dev.addr.to_string());
         }
-        let mut pin = TextField::new(ui::WidgetId(13), "PIN");
+        let mut pin = TextField::new(ui::WidgetId(13), &i18n::t("common.pin"));
         pin.set_text(generate_pin());
         self.nearby = Some(NearbyDlg {
             addr,
@@ -1857,7 +1884,7 @@ impl App {
         p.border(r, 14.0, 1.0, t.border);
         text.draw(
             p,
-            "Share nearby",
+            &i18n::t("nearby.title"),
             r.left() + 24.0,
             r.top() + 42.0,
             18.0,
@@ -1865,7 +1892,7 @@ impl App {
         );
         text.draw(
             p,
-            "Nearby devices (mDNS)",
+            &i18n::t("nearby.devices"),
             r.left() + 24.0,
             r.top() + 72.0,
             13.0,
@@ -1882,15 +1909,15 @@ impl App {
         if self.nearby_net.devices.is_empty() {
             text.draw(
                 p,
-                "Searching for nearby devices…",
+                &i18n::t("nearby.searching"),
                 r.left() + 40.0,
                 r.top() + 116.0,
                 13.5,
                 t.text,
             );
             let note = match &self.nearby_net.discovery_error {
-                Some(e) => format!("Discovery unavailable: {e}"),
-                None => "No devices found yet — enter the receiver address below.".to_string(),
+                Some(e) => i18n::tf("nearby.discovery_unavailable", &[("error", e)]),
+                None => i18n::t("nearby.no_devices"),
             };
             text.draw(
                 p,
@@ -1909,10 +1936,12 @@ impl App {
                     p.rounded_rect(row, 7.0, t.surface_hover);
                 }
                 let badge = match self.nearby_net.assess_discovered(dev) {
-                    TrustAssessment::Trusted { auto_accept: true } => "  ·  ✓ trusted (auto)",
-                    TrustAssessment::Trusted { .. } => "  ·  ✓ trusted",
-                    TrustAssessment::KeyMismatch { .. } => "  ·  ⚠ KEY CHANGED",
-                    TrustAssessment::Unknown => "",
+                    TrustAssessment::Trusted { auto_accept: true } => {
+                        i18n::t("nearby.trusted_auto")
+                    }
+                    TrustAssessment::Trusted { .. } => i18n::t("nearby.trusted"),
+                    TrustAssessment::KeyMismatch { .. } => i18n::t("nearby.key_changed"),
+                    TrustAssessment::Unknown => String::new(),
                 };
                 // Badge replaces the key when trusted/mismatched so the
                 // trust state is never the part that gets truncated.
@@ -1922,8 +1951,14 @@ impl App {
                     format!("{}  ·  {}  ·  {}", dev.name, dev.platform, dev.addr)
                 } else {
                     format!(
-                        "{}  ·  {}  ·  {}  ·  key {}",
-                        dev.name, dev.platform, dev.addr, dev.fingerprint
+                        "{}  ·  {}  ·  {}  ·  {}",
+                        dev.name,
+                        dev.platform,
+                        dev.addr,
+                        i18n::tf(
+                            "common.key_fingerprint",
+                            &[("fingerprint", &dev.fingerprint)]
+                        )
                     )
                 };
                 text.draw(
@@ -1938,7 +1973,13 @@ impl App {
             if self.nearby_net.devices.len() > 3 {
                 text.draw(
                     p,
-                    &format!("… and {} more", self.nearby_net.devices.len() - 3),
+                    &i18n::tf(
+                        "common.more",
+                        &[(
+                            "count",
+                            &i18n::fmt_int((self.nearby_net.devices.len() - 3) as i64),
+                        )],
+                    ),
                     r.left() + 40.0,
                     r.top() + 196.0,
                     12.0,
@@ -1960,8 +2001,14 @@ impl App {
         );
         p.border(recv, 9.0, 1.0, t.border);
         let recv_label = match receiver {
-            Some(state) => format!("● Receiving on port {} — PIN {}", state.port, state.pin),
-            None => "○ Receive files (off) — click to listen".to_string(),
+            Some(state) => i18n::tf(
+                "nearby.receiving",
+                &[
+                    ("port", &i18n::fmt_int(state.port as i64)),
+                    ("pin", &state.pin),
+                ],
+            ),
+            None => i18n::t("nearby.receive_off"),
         };
         text.draw(
             p,
@@ -1972,15 +2019,17 @@ impl App {
             t.text,
         );
         let send_note = if dlg.paths.is_empty() {
-            format!(
-                "Select file(s) to send, or Receive. Your key: {}",
-                self.nearby_net.identity.fingerprint()
+            i18n::tf(
+                "nearby.select_or_receive",
+                &[("fingerprint", &self.nearby_net.identity.fingerprint())],
             )
         } else {
-            format!(
-                "Sending {} file(s), end-to-end encrypted. Enter the receiver's PIN. Your key: {}",
-                dlg.paths.len(),
-                self.nearby_net.identity.fingerprint()
+            i18n::tf(
+                "nearby.sending_note",
+                &[
+                    ("count", &i18n::fmt_int(dlg.paths.len() as i64)),
+                    ("fingerprint", &self.nearby_net.identity.fingerprint()),
+                ],
             )
         };
         text.draw(
@@ -2000,7 +2049,7 @@ impl App {
         );
         text.draw(
             p,
-            "PIN (Tab to edit, ↑/↓ pick device)",
+            &i18n::t("nearby.pin_hint"),
             r.left() + 24.0,
             r.top() + 328.0,
             12.5,
@@ -2017,10 +2066,11 @@ impl App {
                 t.accent
             },
         );
+        let send_label = i18n::t("common.send");
         text.draw(
             p,
-            "Send",
-            send.left() + 52.0,
+            &send_label,
+            send.left() + (send.width() - text.width(&send_label, 14.0)) / 2.0,
             send.center().y + 5.0,
             14.0,
             if dlg.paths.is_empty() {
@@ -2033,7 +2083,7 @@ impl App {
         self.draw_nearby_progress(p, text, r);
         text.draw(
             p,
-            "Enter: send    Esc: close (receiver keeps listening)",
+            &i18n::t("nearby.hint"),
             r.left() + 24.0,
             r.bottom() - 18.0,
             12.0,
@@ -2050,7 +2100,7 @@ impl App {
         p.border(panel, 10.0, 1.0, t.border);
         text.draw(
             p,
-            "Pairing QR",
+            &i18n::t("nearby.qr_title"),
             panel.left() + 14.0,
             panel.top() + 26.0,
             13.0,
@@ -2059,7 +2109,7 @@ impl App {
         let Some(info) = self.nearby_net.pairing_info() else {
             text.draw(
                 p,
-                "Turn on Receive to",
+                &i18n::t("nearby.qr_off_1"),
                 panel.left() + 14.0,
                 panel.top() + 64.0,
                 13.0,
@@ -2067,7 +2117,7 @@ impl App {
             );
             text.draw(
                 p,
-                "show a pairing code",
+                &i18n::t("nearby.qr_off_2"),
                 panel.left() + 14.0,
                 panel.top() + 86.0,
                 13.0,
@@ -2075,7 +2125,7 @@ impl App {
             );
             text.draw(
                 p,
-                "others can scan.",
+                &i18n::t("nearby.qr_off_3"),
                 panel.left() + 14.0,
                 panel.top() + 108.0,
                 13.0,
@@ -2118,7 +2168,7 @@ impl App {
         text.draw(
             p,
             &text.fit(
-                &format!("Scan to pair · PIN {}", info.pin),
+                &i18n::tf("nearby.qr_caption", &[("pin", &info.pin)]),
                 12.5,
                 panel.width() - 28.0,
             ),
@@ -2130,7 +2180,10 @@ impl App {
         text.draw(
             p,
             &text.fit(
-                &format!("key {}", info.fingerprint),
+                &i18n::tf(
+                    "common.key_fingerprint",
+                    &[("fingerprint", &info.fingerprint)],
+                ),
                 11.5,
                 panel.width() - 28.0,
             ),
@@ -2162,9 +2215,9 @@ impl App {
         p.border(strip, 10.0, 1.0, t.border);
         let progress = active.control.progress();
         let state_note = match progress.state {
-            TransferState::Paused => " · paused",
-            TransferState::Cancelled => " · cancelling…",
-            _ => "",
+            TransferState::Paused => i18n::t("nearby.paused_note"),
+            TransferState::Cancelled => i18n::t("nearby.cancelling_note"),
+            _ => String::new(),
         };
         let label = format!(
             "{} {}{state_note} — {} ({}/{})",
@@ -2212,15 +2265,15 @@ impl App {
         let pause = Self::nearby_pause_rect(r);
         p.rounded_rect(pause, 9.0, t.surface_hover);
         p.border(pause, 9.0, 1.0, t.border);
-        let pause_label = if progress.state == TransferState::Paused {
-            "Resume"
+        let pause_label = i18n::t(if progress.state == TransferState::Paused {
+            "common.resume"
         } else {
-            "Pause"
-        };
-        let tw = text.width(pause_label, 13.0);
+            "common.pause"
+        });
+        let tw = text.width(&pause_label, 13.0);
         text.draw(
             p,
-            pause_label,
+            &pause_label,
             pause.left() + (pause.width() - tw) / 2.0,
             pause.center().y + 5.0,
             13.0,
@@ -2229,10 +2282,11 @@ impl App {
         let cancel = Self::nearby_cancel_rect(r);
         p.rounded_rect(cancel, 9.0, t.surface_hover);
         p.border(cancel, 9.0, 1.0, t.border);
-        let tw = text.width("Cancel", 13.0);
+        let cancel_label = i18n::t("common.cancel");
+        let tw = text.width(&cancel_label, 13.0);
         text.draw(
             p,
-            "Cancel",
+            &cancel_label,
             cancel.left() + (cancel.width() - tw) / 2.0,
             cancel.center().y + 5.0,
             13.0,
@@ -2258,7 +2312,7 @@ impl App {
         p.border(r, 14.0, 1.0, t.border);
         text.draw(
             p,
-            "Incoming nearby transfer",
+            &i18n::t("nearby.incoming_title"),
             r.left() + 24.0,
             r.top() + 42.0,
             18.0,
@@ -2266,7 +2320,13 @@ impl App {
         );
         text.draw(
             p,
-            &format!("From {} ({})", prompt.sender_name, prompt.sender_platform),
+            &i18n::tf(
+                "nearby.from",
+                &[
+                    ("name", &prompt.sender_name),
+                    ("platform", &prompt.sender_platform),
+                ],
+            ),
             r.left() + 24.0,
             r.top() + 74.0,
             14.0,
@@ -2274,10 +2334,12 @@ impl App {
         );
         text.draw(
             p,
-            &format!(
-                "{} file(s), {} total",
-                prompt.files.len(),
-                format_size(prompt.total_bytes)
+            &i18n::tf(
+                "nearby.files_total",
+                &[
+                    ("count", &i18n::fmt_int(prompt.files.len() as i64)),
+                    ("size", &i18n::fmt_size(prompt.total_bytes)),
+                ],
             ),
             r.left() + 24.0,
             r.top() + 98.0,
@@ -2288,7 +2350,7 @@ impl App {
             text.draw(
                 p,
                 &text.fit(
-                    &format!("• {name} ({})", format_size(*size)),
+                    &format!("• {name} ({})", i18n::fmt_size(*size)),
                     13.0,
                     r.width() - 48.0,
                 ),
@@ -2299,20 +2361,18 @@ impl App {
             );
         }
         let (trust_line, trust_color) = match &prompt.trust {
-            TrustAssessment::Trusted { .. } => (
-                "✓ Trusted device — key matches the pinned key.".to_string(),
-                t.text_muted,
-            ),
-            TrustAssessment::Unknown => (
-                "New device — accepting will trust (pin) its key.".to_string(),
-                t.text_muted,
-            ),
+            TrustAssessment::Trusted { .. } => (i18n::t("nearby.trust_ok"), t.text_muted),
+            TrustAssessment::Unknown => (i18n::t("nearby.trust_new"), t.text_muted),
             TrustAssessment::KeyMismatch {
                 known_fingerprint,
                 presented_fingerprint,
             } => (
-                format!(
-                    "⚠ KEY MISMATCH: trusted key {known_fingerprint}, now {presented_fingerprint}. Only accept if they reinstalled."
+                i18n::tf(
+                    "nearby.trust_mismatch",
+                    &[
+                        ("known", known_fingerprint),
+                        ("presented", presented_fingerprint),
+                    ],
                 ),
                 t.danger,
             ),
@@ -2326,12 +2386,12 @@ impl App {
             trust_color,
         );
         let pin_line = if prompt.pin_ok {
-            format!(
-                "PIN verified · encrypted · sender key {}",
-                prompt.sender_fingerprint
+            i18n::tf(
+                "nearby.pin_ok",
+                &[("fingerprint", &prompt.sender_fingerprint)],
             )
         } else {
-            "PIN does NOT match — this transfer will be rejected.".to_string()
+            i18n::t("nearby.pin_bad")
         };
         text.draw(
             p,
@@ -2347,7 +2407,10 @@ impl App {
         );
         text.draw(
             p,
-            &format!("Save into {}", self.tab_ref().current.display()),
+            &i18n::tf(
+                "nearby.save_into",
+                &[("path", &self.tab_ref().current.display().to_string())],
+            ),
             r.left() + 24.0,
             r.bottom() - 68.0,
             12.5,
@@ -2356,10 +2419,11 @@ impl App {
         let reject = Rect::new(r.left() + 24.0, r.bottom() - 56.0, 140.0, 40.0);
         let accept = Rect::new(r.right() - 164.0, r.bottom() - 56.0, 140.0, 40.0);
         p.rounded_rect(reject, 9.0, t.surface_hover);
+        let reject_label = i18n::t("common.reject");
         text.draw(
             p,
-            "Reject",
-            reject.left() + 44.0,
+            &reject_label,
+            reject.left() + (reject.width() - text.width(&reject_label, 14.0)) / 2.0,
             reject.center().y + 5.0,
             14.0,
             t.text,
@@ -2376,11 +2440,15 @@ impl App {
                 t.accent
             },
         );
-        let accept_label = if mismatch { "Trust new key" } else { "Accept" };
-        let label_w = text.width(accept_label, 14.0);
+        let accept_label = i18n::t(if mismatch {
+            "nearby.trust_new_key"
+        } else {
+            "common.accept"
+        });
+        let label_w = text.width(&accept_label, 14.0);
         text.draw(
             p,
-            accept_label,
+            &accept_label,
             accept.left() + (accept.width() - label_w) / 2.0,
             accept.center().y + 5.0,
             14.0,
@@ -2422,16 +2490,16 @@ impl App {
                     .is_ok()
                 {
                     if mismatch {
-                        note = " (new key trusted)".into();
+                        note = i18n::t("nearby.note_new_key");
                     } else if unknown {
-                        note = " (device trusted)".into();
+                        note = i18n::t("nearby.note_trusted");
                     }
                 }
             }
             self.tab().status = if dest.is_some() {
-                format!("Nearby: receiving…{note}")
+                i18n::tf("nearby.receiving_status", &[("note", &note)])
             } else {
-                "Nearby transfer declined".into()
+                i18n::t("nearby.declined")
             };
             prompt.answer(dest);
         }
@@ -2442,7 +2510,7 @@ impl App {
             return;
         };
         if dlg.paths.is_empty() {
-            self.tab().status = "Select file(s) to share nearby".into();
+            self.tab().status = i18n::t("nearby.select_files");
             self.nearby = Some(dlg);
             return;
         }
@@ -2454,7 +2522,7 @@ impl App {
             .ok()
             .and_then(|mut it| it.next())
         else {
-            self.tab().status = format!("Nearby: cannot resolve '{addr_text}' (use host:port)");
+            self.tab().status = i18n::tf("nearby.cannot_resolve", &[("address", &addr_text)]);
             self.nearby = Some(dlg);
             return;
         };
@@ -2462,15 +2530,24 @@ impl App {
         self.nearby_rx = Some(rx);
         let control = std::sync::Arc::new(TransferControl::new());
         self.nearby_send_control = Some(control.clone());
-        self.nearby_send_label = format!("Sending to {addr}");
-        self.tab().status = format!("Nearby: sending {} file(s) to {addr}…", paths.len());
+        self.nearby_send_label = i18n::tf("nearby.sending_to", &[("address", &addr.to_string())]);
+        self.tab().status = i18n::tf(
+            "nearby.sending_status",
+            &[
+                ("count", &i18n::fmt_int(paths.len() as i64)),
+                ("address", &addr.to_string()),
+            ],
+        );
         // Keep the dialog open so progress / pause / cancel are visible.
         self.nearby = Some(dlg);
         let identity = self.nearby_net.identity.clone();
         std::thread::spawn(move || {
             let msg = match send_files_with_control(addr, &identity, &pin, &paths, Some(control)) {
-                Ok(()) => format!("Nearby: sent {} file(s), verified by receiver", paths.len()),
-                Err(e) => format!("Nearby send failed: {e}"),
+                Ok(()) => i18n::tf(
+                    "nearby.sent_status",
+                    &[("count", &i18n::fmt_int(paths.len() as i64))],
+                ),
+                Err(e) => i18n::tf("nearby.send_failed", &[("error", &e.to_string())]),
             };
             let _ = tx.send(msg);
         });
@@ -2516,7 +2593,7 @@ impl App {
     /// The UI thread only polls `index_rx`.
     pub(crate) fn start_indexing(&mut self) {
         if std::env::var_os("CRABBY_INDEX_DISABLE").is_some() {
-            self.index_status = "Index disabled".into();
+            self.index_status = i18n::t("index.disabled");
             return;
         }
         let mut roots: Vec<PathBuf> = Vec::new();
@@ -2531,7 +2608,7 @@ impl App {
             }
         }
         if roots.is_empty() {
-            self.index_status = "Index unavailable (no home)".into();
+            self.index_status = i18n::t("index.unavailable");
             return;
         }
         let file = crate::settings::index_path();
@@ -2539,7 +2616,7 @@ impl App {
         skip_paths.push(file.clone());
         let (tx, rx) = channel::<IndexMsg>();
         self.index_rx = Some(rx);
-        self.index_status = "Indexing…".into();
+        self.index_status = i18n::t("index.indexing");
         std::thread::spawn(move || {
             let options = crabby_core::IndexOptions {
                 skip_paths,
@@ -2561,24 +2638,28 @@ impl App {
                         idx.update(&roots, &options, &progress, &cancel)
                     };
                     updated.map(|stats| {
-                        let msg = format!(
-                            "Index ready · {} entries · {} content docs (+{} −{} ~{})",
-                            idx.len(),
-                            idx.content_doc_count(),
-                            stats.added,
-                            stats.removed,
-                            stats.changed
+                        let msg = i18n::tf(
+                            "index.ready_delta",
+                            &[
+                                ("count", &i18n::fmt_int(idx.len() as i64)),
+                                ("docs", &i18n::fmt_int(idx.content_doc_count() as i64)),
+                                ("added", &i18n::fmt_int(stats.added as i64)),
+                                ("removed", &i18n::fmt_int(stats.removed as i64)),
+                                ("changed", &i18n::fmt_int(stats.changed as i64)),
+                            ],
                         );
                         (idx, msg)
                     })
                 }
                 None => crabby_core::FileIndex::build_with(&roots, &options, &progress, &cancel)
                     .map(|(idx, stats)| {
-                        let msg = format!(
-                            "Index ready · {} entries · {} content docs · {}",
-                            idx.len(),
-                            stats.content_docs,
-                            format_size(stats.total_bytes)
+                        let msg = i18n::tf(
+                            "index.ready_size",
+                            &[
+                                ("count", &i18n::fmt_int(idx.len() as i64)),
+                                ("docs", &i18n::fmt_int(stats.content_docs as i64)),
+                                ("size", &i18n::fmt_size(stats.total_bytes)),
+                            ],
                         );
                         (idx, msg)
                     }),
@@ -2589,7 +2670,10 @@ impl App {
                     let _ = tx.send(IndexMsg::Ready(Box::new(idx), msg));
                 }
                 Err(e) => {
-                    let _ = tx.send(IndexMsg::Failed(format!("Index failed: {e}")));
+                    let _ = tx.send(IndexMsg::Failed(i18n::tf(
+                        "index.failed",
+                        &[("error", &e.to_string())],
+                    )));
                 }
             }
         });
@@ -2604,7 +2688,8 @@ impl App {
             };
             match msg {
                 Ok(IndexMsg::Progress(n)) => {
-                    self.index_status = format!("Indexing… {n} entries");
+                    self.index_status =
+                        i18n::tf("index.progress", &[("count", &i18n::fmt_int(n as i64))]);
                     changed = true;
                 }
                 Ok(IndexMsg::Ready(idx, msg)) => {
@@ -2639,10 +2724,7 @@ impl App {
     }
 
     fn open_global_search_titled(&mut self, query: Option<String>, title: Option<String>) {
-        let mut field = TextField::new(
-            ui::WidgetId(20),
-            "Search everywhere — try content:\"exact phrase\" ext:pdf size:>1mb",
-        );
+        let mut field = TextField::new(ui::WidgetId(20), &i18n::t("search.placeholder"));
         if let Some(query) = query {
             field.set_text(query);
         }
@@ -2667,7 +2749,7 @@ impl App {
         if global.field.text().trim().is_empty() {
             return;
         }
-        let mut field = TextField::new(ui::WidgetId(21), "Collection name");
+        let mut field = TextField::new(ui::WidgetId(21), &i18n::t("search.collection_name"));
         let suggested = global
             .title
             .clone()
@@ -2699,7 +2781,7 @@ impl App {
             global.title = Some(name.clone());
             global.save_name = None;
         }
-        self.tab().status = format!("Saved search “{name}” to the sidebar");
+        self.tab().status = i18n::tf("search.saved", &[("name", &name)]);
     }
 
     fn run_global_query(&mut self) {
@@ -2742,7 +2824,7 @@ impl App {
         } else if let Some(parent) = entry.path.parent().map(|p| p.to_path_buf()) {
             self.navigate(parent);
             self.tab().selected = [entry.path.clone()].into_iter().collect();
-            self.tab().status = format!("Revealed {}", entry.name);
+            self.tab().status = i18n::tf("search.revealed", &[("name", &entry.name)]);
         }
     }
 
@@ -2801,7 +2883,7 @@ impl App {
             .title
             .as_deref()
             .map(|name| format!("★ {name}"))
-            .unwrap_or_else(|| "Search everywhere".to_string());
+            .unwrap_or_else(|| i18n::t("search.title"));
         text.draw(
             p,
             &text.fit(&heading, 19.0, r.width() * 0.4),
@@ -2821,11 +2903,12 @@ impl App {
         } else if self.index.is_none() {
             self.index_status.clone()
         } else {
-            format!(
-                "{} result{}    {}",
-                global.total,
-                if global.total == 1 { "" } else { "s" },
-                self.index_status
+            i18n::tf(
+                "search.results",
+                &[
+                    ("count", &i18n::fmt_int(global.total as i64)),
+                    ("status", &self.index_status),
+                ],
             )
         };
         let mw = text.width(&meta, 12.5);
@@ -2846,7 +2929,7 @@ impl App {
         );
         text.draw(
             p,
-            "Operators: content:word · content:\"exact phrase\" · ext:pdf · size:>1mb · dm:today · folder: · !exclude",
+            &i18n::t("search.operators"),
             r.left() + 24.0,
             r.top() + 118.0,
             12.0,
@@ -2854,14 +2937,14 @@ impl App {
         );
         let top = Self::global_rows_top(r);
         if global.results.is_empty() {
-            let msg = if self.index.is_none() {
-                "Index is still building — results will appear here."
+            let msg = i18n::t(if self.index.is_none() {
+                "search.building"
             } else if global.field.text().trim().is_empty() {
-                "Type to search your whole home folder instantly."
+                "search.type_hint"
             } else {
-                "No matches in the index."
-            };
-            text.draw(p, msg, r.left() + 24.0, top + 28.0, 14.0, t.text_muted);
+                "search.no_matches"
+            });
+            text.draw(p, &msg, r.left() + 24.0, top + 28.0, 14.0, t.text_muted);
         }
         let visible = self.global_visible_rows(r);
         let first = self.global_first_row(r);
@@ -2937,7 +3020,7 @@ impl App {
                     );
                 }
             }
-            let size = format_size(entry.size);
+            let size = i18n::fmt_size(entry.size);
             let sw = text.width(&size, 13.0);
             text.draw(
                 p,
@@ -2949,7 +3032,7 @@ impl App {
             );
             text.draw(
                 p,
-                &crabby_core::entry::format_date(entry.modified_unix),
+                &i18n::fmt_date(entry.modified_unix),
                 r.right() - 126.0,
                 y + 28.0,
                 13.0,
@@ -2960,7 +3043,7 @@ impl App {
         if let Some(name_field) = &global.save_name {
             text.draw(
                 p,
-                "Save as collection:",
+                &i18n::t("search.save_as"),
                 r.left() + 24.0,
                 r.bottom() - 62.0,
                 12.5,
@@ -2976,18 +3059,21 @@ impl App {
         }
         text.draw(
             p,
-            if global.save_name.is_some() {
-                "Enter save collection · Esc cancel"
+            &i18n::t(if global.save_name.is_some() {
+                "search.save_hint"
             } else {
-                "↑↓ select · Enter open/reveal · Ctrl+S save search · Esc close"
-            },
+                "search.hint"
+            }),
             r.left() + 24.0,
             r.bottom() - 16.0,
             12.0,
             t.text_muted,
         );
         if global.total > global.results.len() {
-            let note = format!("showing first {}", global.results.len());
+            let note = i18n::tf(
+                "search.showing_first",
+                &[("count", &i18n::fmt_int(global.results.len() as i64))],
+            );
             let nw = text.width(&note, 12.0);
             text.draw(
                 p,
@@ -3183,11 +3269,12 @@ impl App {
                         Ok(new_paths) => {
                             self.reload();
                             self.tab().selected = new_paths.into_iter().collect();
-                            self.tab().status = "Batch rename done".into();
+                            self.tab().status = i18n::t("batch.done");
                         }
                         Err(e) => {
                             self.reload();
-                            self.tab().status = format!("Batch rename failed: {e:?}");
+                            self.tab().status =
+                                i18n::tf("batch.failed", &[("error", &format!("{e:?}"))]);
                         }
                     }
                 }

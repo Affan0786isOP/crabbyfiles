@@ -803,7 +803,7 @@ mod pty {
         pub fn spawn(_cwd: &Path, _cols: usize, _rows: usize) -> std::io::Result<Self> {
             Err(std::io::Error::new(
                 std::io::ErrorKind::Unsupported,
-                "embedded terminal needs a Unix PTY (Linux/macOS build)",
+                crate::i18n::t("term.needs_pty"),
             ))
         }
         pub fn write(&self, _bytes: &[u8]) {}
@@ -885,7 +885,7 @@ impl TerminalPane {
             }
             Err(e) => {
                 self.session = None;
-                self.status = format!("Terminal unavailable: {e}");
+                self.status = crate::i18n::tf("term.unavailable", &[("error", &e.to_string())]);
             }
         }
     }
@@ -917,8 +917,7 @@ impl TerminalPane {
                     Ok(bytes) if bytes.is_empty() => {
                         if !session.exited {
                             session.exited = true;
-                            self.status =
-                                "Shell exited — Ctrl+` to close, reopen to restart".into();
+                            self.status = crate::i18n::t("term.shell_exited");
                             dirty = true;
                         }
                         break;
@@ -930,7 +929,7 @@ impl TerminalPane {
                     Err(_) => break,
                 }
             }
-            if session.poll_exited() && !self.status.starts_with("Shell exited") {
+            if session.poll_exited() && self.status != crate::i18n::t("term.shell_exited") {
                 // Output may still be draining; only mark once EOF seen
                 // above, but record exit so reopen respawns.
                 dirty = true;

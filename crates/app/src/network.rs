@@ -109,16 +109,16 @@ pub(crate) struct RemoteEntry {
 }
 
 impl RemoteEntry {
-    fn kind_label(&self) -> &'static str {
+    fn kind_label(&self) -> String {
         if self.is_dir {
-            "Folder"
+            i18n::t("kind.folder")
         } else {
             let ext = self
                 .name
                 .rsplit_once('.')
                 .map(|(_, e)| e.to_ascii_lowercase())
                 .unwrap_or_default();
-            crabby_core::Kind::from_extension(&ext).label()
+            i18n::kind_label(crabby_core::Kind::from_extension(&ext))
         }
     }
 }
@@ -445,8 +445,8 @@ pub(crate) fn parse_saved(text: &str) -> Vec<SavedConnection> {
         out.push(SavedConnection {
             name: cfg
                 .get_string(&format!("connection.{i}.name"))
-                .unwrap_or("Connection")
-                .to_string(),
+                .map(|n| n.to_string())
+                .unwrap_or_else(|| i18n::t("common.connection")),
             protocol,
             url,
             username: cfg
@@ -515,29 +515,41 @@ impl RemoteSession {
         let full_dir = self.full(dir);
         let mut entries = match &mut self.client {
             Client::Dav(dav) => {
-                let raw = dav
-                    .propfind(dir, 1)
-                    .map_err(|e| format!("WebDAV list failed: {e}"))?;
+                let raw = dav.propfind(dir, 1).map_err(|e| {
+                    i18n::tf(
+                        "net.list_failed",
+                        &[("protocol", "WebDAV"), ("error", &e.to_string())],
+                    )
+                })?;
                 dav_to_remote(&raw, dir)
             }
             Client::Ftp(ftp) => {
                 let path = full_dir.clone();
-                let raw = ftp
-                    .list(Some(&format!("/{path}")))
-                    .map_err(|e| format!("FTP list failed: {e}"))?;
+                let raw = ftp.list(Some(&format!("/{path}"))).map_err(|e| {
+                    i18n::tf(
+                        "net.list_failed",
+                        &[("protocol", "FTP"), ("error", &e.to_string())],
+                    )
+                })?;
                 ftp_to_remote(&raw)
             }
             Client::Smb(smb) => {
                 let path = full_dir.replace('/', "\\");
-                let raw = smb
-                    .list(&path)
-                    .map_err(|e| format!("SMB list failed: {e}"))?;
+                let raw = smb.list(&path).map_err(|e| {
+                    i18n::tf(
+                        "net.list_failed",
+                        &[("protocol", "SMB"), ("error", &e.to_string())],
+                    )
+                })?;
                 smb_to_remote(&raw)
             }
             Client::Sftp(sftp) => {
-                let raw = sftp
-                    .list(&full_dir)
-                    .map_err(|e| format!("SFTP list failed: {e}"))?;
+                let raw = sftp.list(&full_dir).map_err(|e| {
+                    i18n::tf(
+                        "net.list_failed",
+                        &[("protocol", "SFTP"), ("error", &e.to_string())],
+                    )
+                })?;
                 sftp_to_remote(&raw)
             }
             Client::Http { client, base } => {
@@ -549,9 +561,12 @@ impl RemoteSession {
                     format!("{base_path}/{}/", percent_encode(dir))
                 };
                 let url_string = format!("{}://{}{}", url.scheme, url.host_header(), url.path);
-                let resp = client
-                    .get(&url_string)
-                    .map_err(|e| format!("HTTP list failed: {e}"))?;
+                let resp = client.get(&url_string).map_err(|e| {
+                    i18n::tf(
+                        "net.list_failed",
+                        &[("protocol", "HTTP"), ("error", &e.to_string())],
+                    )
+                })?;
                 if !resp.is_success() {
                     return Err(format!("HTTP {} {}", resp.status, resp.reason));
                 }
@@ -565,7 +580,10 @@ impl RemoteSession {
     fn refresh(&mut self) {
         match self.list(&self.dir.clone()) {
             Ok(entries) => {
-                self.status = format!("{} items", entries.len());
+                self.status = i18n::tf(
+                    "common.items",
+                    &[("count", &i18n::fmt_int(entries.len() as i64))],
+                );
                 self.entries = entries;
                 self.selected = None;
                 self.scroll = 0.0;
@@ -577,16 +595,18 @@ impl RemoteSession {
     fn download(&mut self, rel: &str) -> Result<Vec<u8>, String> {
         let full = self.full(rel);
         match &mut self.client {
-            Client::Dav(dav) => dav.get(rel).map_err(|e| format!("Download failed: {e}")),
+            Client::Dav(dav) => dav
+                .get(rel)
+                .map_err(|e| i18n::tf("net.download_failed", &[("error", &e.to_string())])),
             Client::Ftp(ftp) => ftp
                 .retr(&format!("/{}", full))
-                .map_err(|e| format!("Download failed: {e}")),
+                .map_err(|e| i18n::tf("net.download_failed", &[("error", &e.to_string())])),
             Client::Smb(smb) => smb
                 .read_file(&full.replace('/', "\\"))
-                .map_err(|e| format!("Download failed: {e}")),
+                .map_err(|e| i18n::tf("net.download_failed", &[("error", &e.to_string())])),
             Client::Sftp(sftp) => sftp
                 .read_file(&full)
-                .map_err(|e| format!("Download failed: {e}")),
+                .map_err(|e| i18n::tf("net.download_failed", &[("error", &e.to_string())])),
             Client::Http { client, base } => {
                 let url = format!(
                     "{}://{}{}/{}",
@@ -597,7 +617,7 @@ impl RemoteSession {
                 );
                 let resp = client
                     .get(&url)
-                    .map_err(|e| format!("Download failed: {e}"))?;
+                    .map_err(|e| i18n::tf("net.download_failed", &[("error", &e.to_string())]))?;
                 if resp.is_success() {
                     Ok(resp.body)
                 } else {
@@ -612,30 +632,32 @@ impl RemoteSession {
         match &mut self.client {
             Client::Dav(dav) => dav
                 .put(rel, data)
-                .map_err(|e| format!("Upload failed: {e}")),
+                .map_err(|e| i18n::tf("net.upload_failed", &[("error", &e.to_string())])),
             Client::Ftp(ftp) => ftp
                 .stor(&format!("/{}", full), data)
-                .map_err(|e| format!("Upload failed: {e}")),
+                .map_err(|e| i18n::tf("net.upload_failed", &[("error", &e.to_string())])),
             Client::Smb(smb) => smb
                 .write_file(&full.replace('/', "\\"), data)
-                .map_err(|e| format!("Upload failed: {e}")),
+                .map_err(|e| i18n::tf("net.upload_failed", &[("error", &e.to_string())])),
             Client::Sftp(sftp) => sftp
                 .write_file(&full, data)
-                .map_err(|e| format!("Upload failed: {e}")),
-            Client::Http { .. } => Err("HTTP locations are read-only".into()),
+                .map_err(|e| i18n::tf("net.upload_failed", &[("error", &e.to_string())])),
+            Client::Http { .. } => Err(i18n::t("net.http_read_only")),
         }
     }
 
     fn delete(&mut self, rel: &str, is_dir: bool) -> Result<(), String> {
         let full = self.full(rel);
         match &mut self.client {
-            Client::Dav(dav) => dav.delete(rel).map_err(|e| format!("Delete failed: {e}")),
+            Client::Dav(dav) => dav
+                .delete(rel)
+                .map_err(|e| i18n::tf("net.delete_failed", &[("error", &e.to_string())])),
             Client::Ftp(ftp) => {
                 if is_dir {
-                    return Err("FTP folder delete (RMD) not supported by core client".into());
+                    return Err(i18n::t("net.ftp_rmd_unsupported"));
                 }
                 ftp.delete(&format!("/{}", full))
-                    .map_err(|e| format!("Delete failed: {e}"))
+                    .map_err(|e| i18n::tf("net.delete_failed", &[("error", &e.to_string())]))
             }
             Client::Smb(smb) => {
                 let req = CreateRequest {
@@ -653,17 +675,17 @@ impl RemoteSession {
                 };
                 let created = smb
                     .create(&req)
-                    .map_err(|e| format!("Delete failed: {e}"))?;
+                    .map_err(|e| i18n::tf("net.delete_failed", &[("error", &e.to_string())]))?;
                 smb.close(&created.file_id)
-                    .map_err(|e| format!("Delete failed: {e}"))
+                    .map_err(|e| i18n::tf("net.delete_failed", &[("error", &e.to_string())]))
             }
             Client::Sftp(sftp) => if is_dir {
                 sftp.rmdir(&full)
             } else {
                 sftp.remove(&full)
             }
-            .map_err(|e| format!("Delete failed: {e}")),
-            Client::Http { .. } => Err("HTTP locations are read-only".into()),
+            .map_err(|e| i18n::tf("net.delete_failed", &[("error", &e.to_string())])),
+            Client::Http { .. } => Err(i18n::t("net.http_read_only")),
         }
     }
 
@@ -672,10 +694,10 @@ impl RemoteSession {
         match &mut self.client {
             Client::Dav(dav) => dav
                 .mkcol(rel)
-                .map_err(|e| format!("New folder failed: {e}")),
+                .map_err(|e| i18n::tf("net.new_folder_failed", &[("error", &e.to_string())])),
             Client::Ftp(ftp) => ftp
                 .mkdir(&format!("/{}", full))
-                .map_err(|e| format!("New folder failed: {e}")),
+                .map_err(|e| i18n::tf("net.new_folder_failed", &[("error", &e.to_string())])),
             Client::Smb(smb) => {
                 let req = CreateRequest {
                     desired_access: smb::access::FILE_READ_ATTRIBUTES | smb::access::SYNCHRONIZE,
@@ -687,14 +709,14 @@ impl RemoteSession {
                 };
                 let created = smb
                     .create(&req)
-                    .map_err(|e| format!("New folder failed: {e}"))?;
+                    .map_err(|e| i18n::tf("net.new_folder_failed", &[("error", &e.to_string())]))?;
                 smb.close(&created.file_id)
-                    .map_err(|e| format!("New folder failed: {e}"))
+                    .map_err(|e| i18n::tf("net.new_folder_failed", &[("error", &e.to_string())]))
             }
             Client::Sftp(sftp) => sftp
                 .mkdir(&full)
-                .map_err(|e| format!("New folder failed: {e}")),
-            Client::Http { .. } => Err("HTTP locations are read-only".into()),
+                .map_err(|e| i18n::tf("net.new_folder_failed", &[("error", &e.to_string())])),
+            Client::Http { .. } => Err(i18n::t("net.http_read_only")),
         }
     }
 }
@@ -722,19 +744,19 @@ impl ConnectError {
                 host,
                 port,
                 mismatch,
-            } => {
+            } => i18n::tf(
                 if *mismatch {
-                    format!(
-                        "Host key for {host}:{port} has changed ({} {})",
-                        info.algorithm, info.fingerprint
-                    )
+                    "net.hostkey_changed"
                 } else {
-                    format!(
-                        "Unknown host key for {host}:{port} ({} {})",
-                        info.algorithm, info.fingerprint
-                    )
-                }
-            }
+                    "net.hostkey_unknown"
+                },
+                &[
+                    ("host", host),
+                    ("port", &i18n::fmt_int(*port as i64)),
+                    ("algorithm", &info.algorithm),
+                    ("fingerprint", &info.fingerprint),
+                ],
+            ),
         }
     }
 }
@@ -824,14 +846,11 @@ fn store_host_key(host: &str, port: u16, info: &HostKeyInfo, replace: bool) -> s
 /// Load the user's unencrypted Ed25519 key for SFTP publickey auth.
 fn load_ed25519_auth() -> Result<SftpAuth, ConnectError> {
     let Some(home) = crabby_core::entry::home_dir() else {
-        return Err("Enter a password (no home directory for ~/.ssh/id_ed25519)".into());
+        return Err(i18n::t("net.enter_password_no_home").into());
     };
     let path = home.join(".ssh/id_ed25519");
-    let text = std::fs::read_to_string(&path).map_err(|_| {
-        ConnectError::from(
-            "Enter a password, or add an unencrypted Ed25519 key at ~/.ssh/id_ed25519",
-        )
-    })?;
+    let text = std::fs::read_to_string(&path)
+        .map_err(|_| ConnectError::from(i18n::t("net.enter_password_or_key")))?;
     let seed = parse_ed25519_private_key(&text)
         .map_err(|e| ConnectError::Message(format!("~/.ssh/id_ed25519: {e}")))?;
     Ok(SftpAuth::PublicKeyEd25519(seed))
@@ -850,17 +869,22 @@ fn smb_security_summary(
 ) -> String {
     let mut parts = vec![format!("SMB {}", smb::dialect::name(dialect))];
     if encryption_active {
-        parts.push(format!(
-            "encrypted ({})",
-            cipher.map(|c| c.name()).unwrap_or("SMB 3.x")
+        parts.push(i18n::tf(
+            "net.smb_encrypted",
+            &[("cipher", cipher.map(|c| c.name()).unwrap_or("SMB 3.x"))],
         ));
     } else if signing_active {
-        parts.push(format!(
-            "signed ({})",
-            signing_algorithm.map(|a| a.name()).unwrap_or("signing")
+        parts.push(i18n::tf(
+            "net.smb_signed",
+            &[(
+                "algorithm",
+                &signing_algorithm
+                    .map(|a| a.name().to_string())
+                    .unwrap_or_else(|| i18n::t("net.smb_signing_word")),
+            )],
         ));
     } else {
-        parts.push("unsigned".to_string());
+        parts.push(i18n::t("net.smb_unsigned"));
     }
     parts.join(" · ")
 }
@@ -871,7 +895,8 @@ fn connect(
     smb_options: SmbOptions,
 ) -> Result<RemoteSession, ConnectError> {
     let url = normalize_url(conn.protocol, &conn.url);
-    let parsed = Url::parse(&url).map_err(|e| format!("Bad URL: {e}"))?;
+    let parsed =
+        Url::parse(&url).map_err(|e| i18n::tf("net.bad_url", &[("error", &e.to_string())]))?;
     let username = if conn.username.is_empty() {
         parsed.username.clone().unwrap_or_default()
     } else {
@@ -892,7 +917,8 @@ fn connect(
                     );
                 }
             }
-            let dav = DavClient::new(&base).map_err(|e| format!("Bad WebDAV URL: {e}"))?;
+            let dav = DavClient::new(&base)
+                .map_err(|e| i18n::tf("net.bad_webdav_url", &[("error", &e.to_string())]))?;
             (Client::Dav(dav), String::new())
         }
         Protocol::Http => {
@@ -910,8 +936,12 @@ fn connect(
             )
         }
         Protocol::Ftp => {
-            let mut ftp = FtpClient::connect(&parsed.host, parsed.port)
-                .map_err(|e| format!("FTP connect failed: {e}"))?;
+            let mut ftp = FtpClient::connect(&parsed.host, parsed.port).map_err(|e| {
+                i18n::tf(
+                    "net.connect_failed",
+                    &[("protocol", "FTP"), ("error", &e.to_string())],
+                )
+            })?;
             let user = if username.is_empty() {
                 "anonymous".to_string()
             } else {
@@ -922,8 +952,12 @@ fn connect(
             } else {
                 password
             };
-            ftp.login(&user, pass)
-                .map_err(|e| format!("FTP login failed: {e}"))?;
+            ftp.login(&user, pass).map_err(|e| {
+                i18n::tf(
+                    "net.login_failed",
+                    &[("protocol", "FTP"), ("error", &e.to_string())],
+                )
+            })?;
             (Client::Ftp(ftp), parsed.path.trim_matches('/').to_string())
         }
         Protocol::Smb => {
@@ -931,7 +965,7 @@ fn connect(
             let mut segments = parsed.path.trim_matches('/').splitn(2, '/');
             let share = segments.next().unwrap_or("");
             if share.is_empty() {
-                return Err("SMB URL needs a share: smb://server/share".into());
+                return Err(i18n::t("net.smb_needs_share").into());
             }
             let sub = segments.next().unwrap_or("").to_string();
             let port = if url.contains(&format!(":{}", parsed.port)) && parsed.port != 80 {
@@ -940,9 +974,14 @@ fn connect(
                 445
             };
             let mut smb = SmbClient::connect_with_options(&parsed.host, port, smb_options)
-                .map_err(|e| format!("SMB connect failed: {e}"))?;
+                .map_err(|e| {
+                    i18n::tf(
+                        "net.connect_failed",
+                        &[("protocol", "SMB"), ("error", &e.to_string())],
+                    )
+                })?;
             smb.negotiate()
-                .map_err(|e| format!("SMB negotiate failed: {e}"))?;
+                .map_err(|e| i18n::tf("net.smb_negotiate_failed", &[("error", &e.to_string())]))?;
             let (domain, user) = match username.split_once('\\') {
                 Some((d, u)) => (d.to_string(), u.to_string()),
                 None => (String::new(), username.clone()),
@@ -953,14 +992,19 @@ fn connect(
                 password: password.to_string(),
                 workstation: "CRABBY".to_string(),
             })
-            .map_err(|e| format!("SMB login failed: {e}"))?;
+            .map_err(|e| {
+                i18n::tf(
+                    "net.login_failed",
+                    &[("protocol", "SMB"), ("error", &e.to_string())],
+                )
+            })?;
             smb.tree_connect(&format!("\\\\{}\\{}", parsed.host, share))
-                .map_err(|e| format!("SMB share connect failed: {e}"))?;
+                .map_err(|e| i18n::tf("net.smb_share_failed", &[("error", &e.to_string())]))?;
             (Client::Smb(Box::new(smb)), sub)
         }
         Protocol::Sftp => {
             if username.is_empty() {
-                return Err("SFTP needs a username (sftp://user@server/...)".into());
+                return Err(i18n::t("net.sftp_needs_user").into());
             }
             // Password if typed; otherwise ~/.ssh/id_ed25519.
             let auth = if password.is_empty() {
@@ -1004,7 +1048,10 @@ fn connect(
                         port,
                         mismatch: *verdict.borrow() == HostKeyAssessment::Mismatch,
                     },
-                    other => ConnectError::Message(format!("SFTP connect failed: {other}")),
+                    other => ConnectError::Message(i18n::tf(
+                        "net.connect_failed",
+                        &[("protocol", "SFTP"), ("error", &other.to_string())],
+                    )),
                 })?;
             // Root: URL path is absolute, /~/ is home-relative, and
             // an empty path is the login home directory.
@@ -1053,9 +1100,18 @@ fn connect(
     };
     let entries = session.list("")?;
     session.status = if security.is_empty() {
-        format!("{} items", entries.len())
+        i18n::tf(
+            "common.items",
+            &[("count", &i18n::fmt_int(entries.len() as i64))],
+        )
     } else {
-        format!("{} items · {security}", entries.len())
+        i18n::tf(
+            "net.items_security",
+            &[
+                ("count", &i18n::fmt_int(entries.len() as i64)),
+                ("security", &security),
+            ],
+        )
     };
     session.entries = entries;
     Ok(session)
@@ -1120,15 +1176,15 @@ impl App {
                 )
             }
         };
-        let mut url_field = TextField::new(ui::WidgetId(40), "Server address");
+        let mut url_field = TextField::new(ui::WidgetId(40), &i18n::t("common.server_address"));
         url_field.set_text(url);
-        let mut user_field = TextField::new(ui::WidgetId(41), "Username (optional)");
+        let mut user_field = TextField::new(ui::WidgetId(41), &i18n::t("net.username_optional_ph"));
         user_field.set_text(username);
         self.network.dialog = Some(ConnectDlg {
             protocol,
             url: url_field,
             username: user_field,
-            password: TextField::new(ui::WidgetId(42), "Password (session only)"),
+            password: TextField::new(ui::WidgetId(42), &i18n::t("net.password_session_ph")),
             focus: if preset.is_some() { 2 } else { 0 },
             save: true,
             error: String::new(),
@@ -1143,7 +1199,7 @@ impl App {
         let raw_url = dlg.url.text().trim().to_string();
         if raw_url.is_empty() {
             if let Some(d) = &mut self.network.dialog {
-                d.error = "Enter a server address".into();
+                d.error = i18n::t("net.enter_address");
             }
             return;
         }
@@ -1209,7 +1265,7 @@ impl App {
             self.network.saved.push(conn);
             store_saved(&self.network.saved);
         }
-        self.tab().status = format!("Connected to {}", session.url);
+        self.tab().status = i18n::tf("common.connected_to", &[("url", &session.url)]);
         self.archive.session = None;
         self.network.session = Some(session);
         self.network.dialog = None;
@@ -1226,7 +1282,7 @@ impl App {
         if let Err(e) = store_host_key(&pending.host, pending.port, &pending.info, pending.mismatch)
         {
             if let Some(d) = &mut self.network.dialog {
-                d.error = format!("Could not save host key: {e}");
+                d.error = i18n::tf("net.save_hostkey_failed", &[("error", &e.to_string())]);
             }
             return;
         }
@@ -1251,7 +1307,7 @@ impl App {
     fn network_reject_host_key(&mut self) {
         self.network.pending_host_key = None;
         if let Some(d) = &mut self.network.dialog {
-            d.error = "Host key not trusted — connection cancelled".into();
+            d.error = i18n::t("net.hostkey_not_trusted");
         }
     }
 
@@ -1264,7 +1320,7 @@ impl App {
         if let Some(password) = self.network.session_passwords.get(&conn.key()).cloned() {
             match connect(&conn, &password, self.settings.smb_options()) {
                 Ok(session) => {
-                    self.tab().status = format!("Connected to {}", session.url);
+                    self.tab().status = i18n::tf("common.connected_to", &[("url", &session.url)]);
                     self.archive.session = None;
                     self.network.session = Some(session);
                     self.dual = false;
@@ -1318,7 +1374,7 @@ impl App {
         let password = std::env::var("CRABBY_NETWORK_PASSWORD").unwrap_or_default();
         match connect(&conn, &password, self.settings.smb_options()) {
             Ok(session) => {
-                self.tab().status = format!("Connected to {}", session.url);
+                self.tab().status = i18n::tf("common.connected_to", &[("url", &session.url)]);
                 self.archive.session = None;
                 self.network.session = Some(session);
             }
@@ -1328,7 +1384,7 @@ impl App {
 
     pub(crate) fn network_disconnect(&mut self) {
         if let Some(s) = self.network.session.take() {
-            self.tab().status = format!("Disconnected from {}", s.url);
+            self.tab().status = i18n::tf("common.disconnected_from", &[("url", &s.url)]);
         }
     }
 
@@ -1344,7 +1400,10 @@ impl App {
             match session.list(&dir) {
                 Ok(entries) => {
                     session.dir = dir;
-                    session.status = format!("{} items", entries.len());
+                    session.status = i18n::tf(
+                        "common.items",
+                        &[("count", &i18n::fmt_int(entries.len() as i64))],
+                    );
                     session.entries = entries;
                     session.selected = None;
                     session.scroll = 0.0;
@@ -1361,14 +1420,19 @@ impl App {
                     let path = dir.join(&entry.name);
                     match std::fs::write(&path, &bytes) {
                         Ok(()) => {
-                            session.status = format!(
-                                "Downloaded {} ({}), opening…",
-                                entry.name,
-                                format_size(bytes.len() as u64)
+                            session.status = i18n::tf(
+                                "net.downloaded_opening",
+                                &[
+                                    ("name", &entry.name),
+                                    ("size", &i18n::fmt_size(bytes.len() as u64)),
+                                ],
                             );
                             let _ = platform::shell::open_path(&path);
                         }
-                        Err(e) => session.status = format!("Save failed: {e}"),
+                        Err(e) => {
+                            session.status =
+                                i18n::tf("common.save_failed", &[("error", &e.to_string())])
+                        }
                     }
                 }
                 Err(e) => session.status = e,
@@ -1382,7 +1446,10 @@ impl App {
                 match session.list(&parent) {
                     Ok(entries) => {
                         session.dir = parent;
-                        session.status = format!("{} items", entries.len());
+                        session.status = i18n::tf(
+                            "common.items",
+                            &[("count", &i18n::fmt_int(entries.len() as i64))],
+                        );
                         session.entries = entries;
                         session.selected = None;
                         session.scroll = 0.0;
@@ -1396,7 +1463,7 @@ impl App {
     fn network_delete_selected(&mut self) {
         if let Some(session) = &mut self.network.session {
             if !session.protocol.writable() {
-                session.status = "HTTP locations are read-only".into();
+                session.status = i18n::t("net.http_read_only");
                 return;
             }
             if let Some(entry) = session
@@ -1407,7 +1474,7 @@ impl App {
                 match session.delete(&rel, entry.is_dir) {
                     Ok(()) => {
                         session.refresh();
-                        session.status = format!("Deleted {}", entry.name);
+                        session.status = i18n::tf("net.deleted", &[("name", &entry.name)]);
                     }
                     Err(e) => session.status = e,
                 }
@@ -1418,20 +1485,23 @@ impl App {
     fn network_new_folder(&mut self) {
         if let Some(session) = &mut self.network.session {
             if !session.protocol.writable() {
-                session.status = "HTTP locations are read-only".into();
+                session.status = i18n::t("net.http_read_only");
                 return;
             }
-            let mut name = "New Folder".to_string();
+            let mut name = i18n::t("common.new_folder");
             let mut n = 2;
             while session.entries.iter().any(|e| e.name == name) {
-                name = format!("New Folder ({n})");
+                name = i18n::tf(
+                    "common.new_folder_n",
+                    &[("count", &i18n::fmt_int(n as i64))],
+                );
                 n += 1;
             }
             let rel = join_remote(&session.dir, &name);
             match session.mkdir(&rel) {
                 Ok(()) => {
                     session.refresh();
-                    session.status = format!("Created {name}");
+                    session.status = i18n::tf("net.created", &[("name", &name)]);
                 }
                 Err(e) => session.status = e,
             }
@@ -1451,7 +1521,7 @@ impl App {
         };
         let session = self.network.session.as_mut().unwrap();
         if !session.protocol.writable() {
-            session.status = "HTTP locations are read-only".into();
+            session.status = i18n::t("net.http_read_only");
             return true;
         }
         let mut done = 0usize;
@@ -1466,7 +1536,10 @@ impl App {
                 continue;
             };
             if src.is_dir() {
-                errors.push(format!("{name}: folder upload not supported yet"));
+                errors.push(i18n::tf(
+                    "net.folder_upload_unsupported",
+                    &[("name", &name)],
+                ));
                 continue;
             }
             match std::fs::read(&src) {
@@ -1482,9 +1555,15 @@ impl App {
         }
         session.refresh();
         session.status = if errors.is_empty() {
-            format!("Uploaded {done} item(s)")
+            i18n::tf("net.uploaded", &[("count", &i18n::fmt_int(done as i64))])
         } else {
-            format!("Uploaded {done}, errors: {}", errors.join("; "))
+            i18n::tf(
+                "net.uploaded_errors",
+                &[
+                    ("count", &i18n::fmt_int(done as i64)),
+                    ("errors", &errors.join("; ")),
+                ],
+            )
         };
         true
     }
@@ -1857,11 +1936,11 @@ impl App {
         let list_x = self.content_left(self.win_w);
         let list_w = right - list_x;
         if s.entries.is_empty() {
-            let msg = "This folder is empty";
+            let msg = i18n::t("common.empty_folder");
             text.draw(
                 p,
-                msg,
-                list_x + (list_w - text.width(msg, 14.0)) / 2.0,
+                &msg,
+                list_x + (list_w - text.width(&msg, 14.0)) / 2.0,
                 top + 64.0,
                 14.0,
                 t.text_muted,
@@ -1901,7 +1980,7 @@ impl App {
             text.draw(
                 p,
                 &text.fit(
-                    e.kind_label(),
+                    &e.kind_label(),
                     13.0,
                     (right - 230.0 - (list_x + list_w * 0.44) - 16.0).max(24.0),
                 ),
@@ -1913,7 +1992,7 @@ impl App {
             let size = if e.is_dir {
                 "—".to_string()
             } else {
-                format_size(e.size)
+                i18n::fmt_size(e.size)
             };
             text.draw(
                 p,
@@ -1926,7 +2005,7 @@ impl App {
             if e.modified_unix > 0 {
                 text.draw(
                     p,
-                    &crabby_core::entry::format_date(e.modified_unix),
+                    &i18n::fmt_date(e.modified_unix),
                     right - 160.0,
                     y + row_h / 2.0 + 5.0,
                     13.0,
@@ -1954,7 +2033,7 @@ impl App {
         p.border(r, 8.0, 1.0, t.border);
         text.draw(
             p,
-            &text.fit("Connect to network location", 20.0, r.width() - 48.0),
+            &text.fit(&i18n::t("net.connect_title"), 20.0, r.width() - 48.0),
             r.left() + 24.0,
             r.top() + 44.0,
             20.0,
@@ -1962,7 +2041,7 @@ impl App {
         );
         text.draw(
             p,
-            "Protocol",
+            &i18n::t("common.protocol"),
             r.left() + 24.0,
             r.top() + 76.0,
             12.5,
@@ -1995,23 +2074,27 @@ impl App {
                 if on { t.accent } else { t.text },
             );
         }
-        let labels = ["Server address", "Username", "Password"];
+        let labels = [
+            i18n::t("common.server_address"),
+            i18n::t("common.username"),
+            i18n::t("common.password"),
+        ];
         let hints = [
-            dlg.protocol.example(),
-            if dlg.protocol == Protocol::Sftp {
-                "required for SFTP"
+            dlg.protocol.example().to_string(),
+            i18n::t(if dlg.protocol == Protocol::Sftp {
+                "net.username_required_sftp"
             } else {
-                "optional — blank for guest/anonymous"
-            },
-            if dlg.protocol == Protocol::Sftp {
-                "or leave blank to use ~/.ssh/id_ed25519"
+                "net.username_optional_hint"
+            }),
+            i18n::t(if dlg.protocol == Protocol::Sftp {
+                "net.password_key_hint"
             } else {
-                "kept in memory for this session only, never saved"
-            },
+                "net.password_memory_hint"
+            }),
         ];
         for i in 0..3 {
             let fr = Self::dlg_field_rect(r, i);
-            text.draw(p, labels[i], fr.left(), fr.top() - 8.0, 12.5, t.text_muted);
+            text.draw(p, &labels[i], fr.left(), fr.top() - 8.0, 12.5, t.text_muted);
             if i == 2 {
                 // Masked password field.
                 p.rounded_rect(fr, 6.0, t.control);
@@ -2042,7 +2125,7 @@ impl App {
                 let field = if i == 0 { &dlg.url } else { &dlg.username };
                 if field.text().is_empty() {
                     // Draw with hint as placeholder via a temp field.
-                    let mut tmp = TextField::new(ui::WidgetId(90 + i as u32), hints[i]);
+                    let mut tmp = TextField::new(ui::WidgetId(90 + i as u32), &hints[i]);
                     tmp.set_text("");
                     self.draw_field(p, text, fr, &tmp, dlg.focus == i);
                 } else {
@@ -2073,7 +2156,7 @@ impl App {
         text.draw(
             p,
             &text.fit(
-                "Save connection (password is not saved)",
+                &i18n::t("net.save_connection"),
                 13.5,
                 r.width() - 48.0 - 30.0,
             ),
@@ -2097,20 +2180,22 @@ impl App {
         let cancel = Self::cancel_btn_rect(r);
         p.rounded_rect(cancel, 6.0, t.control);
         p.border(cancel, 6.0, 1.0, t.border);
+        let cancel_label = i18n::t("common.cancel");
         text.draw(
             p,
-            "Cancel",
-            cancel.center().x - text.width("Cancel", 13.5) / 2.0,
+            &cancel_label,
+            cancel.center().x - text.width(&cancel_label, 13.5) / 2.0,
             cancel.center().y + 5.0,
             13.5,
             t.text,
         );
         let btn = Self::connect_btn_rect(r);
         p.rounded_rect(btn, 6.0, t.accent);
+        let connect_label = i18n::t("common.connect");
         text.draw(
             p,
-            "Connect",
-            btn.center().x - text.width("Connect", 13.5) / 2.0,
+            &connect_label,
+            btn.center().x - text.width(&connect_label, 13.5) / 2.0,
             btn.center().y + 5.0,
             13.5,
             t.accent_text,
@@ -2140,14 +2225,14 @@ impl App {
             1.0,
             if pending.mismatch { t.danger } else { t.border },
         );
-        let title = if pending.mismatch {
-            "Host key has changed!"
+        let title = i18n::t(if pending.mismatch {
+            "net.hostkey_changed_title"
         } else {
-            "Trust this host key?"
-        };
+            "net.hostkey_trust_title"
+        });
         text.draw(
             p,
-            title,
+            &title,
             r.left() + 24.0,
             r.top() + 44.0,
             20.0,
@@ -2155,23 +2240,29 @@ impl App {
         );
         let lines: Vec<String> = if pending.mismatch {
             vec![
-                format!(
-                    "The key presented by {}:{} differs from the stored key.",
-                    pending.host, pending.port
+                i18n::tf(
+                    "net.hostkey_differs",
+                    &[
+                        ("host", &pending.host),
+                        ("port", &i18n::fmt_int(pending.port as i64)),
+                    ],
                 ),
-                "This can mean the server was reinstalled — or that".into(),
-                "someone is intercepting the connection. Only replace".into(),
-                "the stored key if you are sure this is expected.".into(),
+                i18n::t("net.hostkey_mismatch_2"),
+                i18n::t("net.hostkey_mismatch_3"),
+                i18n::t("net.hostkey_mismatch_4"),
             ]
         } else {
             vec![
-                format!(
-                    "First connection to {}:{}. Verify the fingerprint",
-                    pending.host, pending.port
+                i18n::tf(
+                    "net.hostkey_first",
+                    &[
+                        ("host", &pending.host),
+                        ("port", &i18n::fmt_int(pending.port as i64)),
+                    ],
                 ),
-                "with the server administrator before trusting it.".into(),
-                "The key will be stored in the CrabbyFiles config".into(),
-                "directory (known_hosts) for future connections.".into(),
+                i18n::t("net.hostkey_first_2"),
+                i18n::t("net.hostkey_first_3"),
+                i18n::t("net.hostkey_first_4"),
             ]
         };
         for (i, line) in lines.iter().enumerate() {
@@ -2190,7 +2281,7 @@ impl App {
         p.border(card, 6.0, 1.0, t.border);
         text.draw(
             p,
-            &format!("{} host key", pending.info.algorithm),
+            &i18n::tf("net.hostkey_of", &[("algorithm", &pending.info.algorithm)]),
             card.left() + 14.0,
             card.top() + 28.0,
             13.0,
@@ -2207,20 +2298,21 @@ impl App {
         let cancel = Self::hostkey_cancel_rect(r);
         p.rounded_rect(cancel, 6.0, t.control);
         p.border(cancel, 6.0, 1.0, t.border);
+        let cancel_label = i18n::t("common.cancel");
         text.draw(
             p,
-            "Cancel",
-            cancel.center().x - text.width("Cancel", 13.5) / 2.0,
+            &cancel_label,
+            cancel.center().x - text.width(&cancel_label, 13.5) / 2.0,
             cancel.center().y + 5.0,
             13.5,
             t.text,
         );
         let trust = Self::hostkey_trust_rect(r);
-        let trust_label = if pending.mismatch {
-            "Replace key"
+        let trust_label = i18n::t(if pending.mismatch {
+            "net.replace_key"
         } else {
-            "Trust & connect"
-        };
+            "net.trust_connect"
+        });
         p.rounded_rect(
             trust,
             6.0,
@@ -2228,8 +2320,8 @@ impl App {
         );
         text.draw(
             p,
-            trust_label,
-            trust.center().x - text.width(trust_label, 13.5) / 2.0,
+            &trust_label,
+            trust.center().x - text.width(&trust_label, 13.5) / 2.0,
             trust.center().y + 5.0,
             13.5,
             t.accent_text,

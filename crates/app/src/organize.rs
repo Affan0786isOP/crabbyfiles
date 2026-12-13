@@ -417,7 +417,8 @@ impl App {
                     // ✕ zone: delete the saved search.
                     self.library.remove_collection(&collection.name);
                     self.save_library();
-                    self.tab().status = format!("Removed saved search “{}”", collection.name);
+                    self.tab().status =
+                        i18n::tf("org.removed_saved", &[("name", &collection.name)]);
                 } else {
                     self.open_collection(&collection.name, &collection.query);
                 }
@@ -537,7 +538,7 @@ impl App {
                 match tag {
                     None => {
                         self.tag_filter = None;
-                        self.tab().status = "Tag filter cleared".into();
+                        self.tab().status = i18n::t("org.tag_filter_cleared");
                     }
                     Some(tag) => {
                         if self
@@ -547,9 +548,9 @@ impl App {
                             .unwrap_or(false)
                         {
                             self.tag_filter = None;
-                            self.tab().status = "Tag filter cleared".into();
+                            self.tab().status = i18n::t("org.tag_filter_cleared");
                         } else {
-                            self.tab().status = format!("Showing items tagged “{tag}”");
+                            self.tab().status = i18n::tf("org.showing_tagged", &[("tag", &tag)]);
                             self.tag_filter = Some(tag);
                         }
                     }
@@ -570,7 +571,7 @@ impl App {
             .map(|e| e.path.clone())
             .collect();
         if paths.is_empty() {
-            self.tab().status = "Select an item first to tag it".into();
+            self.tab().status = i18n::t("org.select_tag");
             return;
         }
         // Prefill with tags common to the whole selection; color/rating
@@ -606,7 +607,7 @@ impl App {
         } else {
             0
         };
-        let mut field = TextField::new(ui::WidgetId(30), "Tags, comma separated…");
+        let mut field = TextField::new(ui::WidgetId(30), &i18n::t("org.tags_placeholder"));
         field.set_text(common.join(", "));
         self.tag_dlg = Some(TagDlg {
             paths,
@@ -635,14 +636,19 @@ impl App {
         }
         self.save_library();
         self.refilter();
-        self.tab().status = format!(
-            "Tags updated for {} item(s){}",
-            dlg.paths.len(),
-            if tags.is_empty() {
-                String::new()
-            } else {
-                format!(": {}", tags.join(", "))
-            }
+        self.tab().status = i18n::tf(
+            "org.tags_updated",
+            &[
+                ("count", &i18n::fmt_int(dlg.paths.len() as i64)),
+                (
+                    "tags",
+                    &if tags.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", tags.join(", "))
+                    },
+                ),
+            ],
         );
     }
 
@@ -688,7 +694,7 @@ impl App {
         p.border(r, 8.0, 1.0, t.border);
         text.draw(
             p,
-            "Tags & Rating",
+            &i18n::t("org.tags_title"),
             r.left() + 24.0,
             r.top() + 44.0,
             20.0,
@@ -700,7 +706,10 @@ impl App {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default()
         } else {
-            format!("{} items selected", dlg.paths.len())
+            i18n::tf(
+                "org.items_selected",
+                &[("count", &i18n::fmt_int(dlg.paths.len() as i64))],
+            )
         };
         text.draw(
             p,
@@ -712,7 +721,7 @@ impl App {
         );
         text.draw(
             p,
-            "COLOR LABEL",
+            &i18n::t("org.color_label"),
             r.left() + 24.0,
             r.top() + 96.0,
             11.0,
@@ -740,7 +749,7 @@ impl App {
         }
         text.draw(
             p,
-            "RATING",
+            &i18n::t("org.rating"),
             r.left() + 24.0,
             r.top() + 176.0,
             11.0,
@@ -766,7 +775,7 @@ impl App {
         if dlg.rating > 0 {
             text.draw(
                 p,
-                "click again to clear",
+                &i18n::t("org.click_clear"),
                 r.left() + 252.0,
                 r.top() + 214.0,
                 12.0,
@@ -775,7 +784,7 @@ impl App {
         }
         text.draw(
             p,
-            "TAGS (COMMA SEPARATED, EMPTY CLEARS)",
+            &i18n::t("org.tags_heading"),
             r.left() + 24.0,
             r.top() + 256.0,
             11.0,
@@ -786,20 +795,22 @@ impl App {
         let apply = Rect::new(r.right() - 24.0 - 140.0, r.bottom() - 60.0, 140.0, 36.0);
         let cancel = Rect::new(r.right() - 24.0 - 258.0, r.bottom() - 60.0, 110.0, 36.0);
         p.rounded_rect(apply, 6.0, t.accent);
+        let apply_label = i18n::t("common.apply");
         text.draw(
             p,
-            "Apply",
-            apply.center().x - text.width("Apply", 13.5) / 2.0,
+            &apply_label,
+            apply.center().x - text.width(&apply_label, 13.5) / 2.0,
             apply.center().y + 5.0,
             13.5,
             t.accent_text,
         );
         p.rounded_rect(cancel, 6.0, t.control);
         p.border(cancel, 6.0, 1.0, t.border);
+        let cancel_label = i18n::t("common.cancel");
         text.draw(
             p,
-            "Cancel",
-            cancel.center().x - text.width("Cancel", 13.5) / 2.0,
+            &cancel_label,
+            cancel.center().x - text.width(&cancel_label, 13.5) / 2.0,
             cancel.center().y + 5.0,
             13.5,
             t.text,
@@ -880,12 +891,12 @@ impl App {
     pub(crate) fn toggle_shelf(&mut self) {
         self.shelf_open = !self.shelf_open;
         self.tab().status = if self.shelf_open {
-            format!(
-                "Shelf open — {} item(s). Drag files in, drag out to copy here.",
-                self.shelf.len()
+            i18n::tf(
+                "org.shelf_open",
+                &[("count", &i18n::fmt_int(self.shelf.len() as i64))],
             )
         } else {
-            "Shelf closed".into()
+            i18n::t("org.shelf_closed")
         };
     }
 
@@ -896,14 +907,17 @@ impl App {
             .map(|e| e.path.clone())
             .collect();
         if paths.is_empty() {
-            self.tab().status = "Select items to add to the shelf".into();
+            self.tab().status = i18n::t("org.shelf_select");
             return;
         }
         let added = shelf_add(&mut self.shelf, &paths);
         self.shelf_open = true;
-        self.tab().status = format!(
-            "Shelf: {added} added, {} total (Ctrl+Shift+D)",
-            self.shelf.len()
+        self.tab().status = i18n::tf(
+            "org.shelf_added",
+            &[
+                ("added", &i18n::fmt_int(added as i64)),
+                ("total", &i18n::fmt_int(self.shelf.len() as i64)),
+            ],
         );
     }
 
@@ -962,14 +976,22 @@ impl App {
         );
         p.fill_rect(r, t.surface);
         p.fill_rect(Rect::new(r.left(), r.top(), r.width(), 1.0), t.border);
-        let title = format!(
-            "Shelf · {} item(s){}",
-            self.shelf.len(),
-            if self.shelf_sel.is_empty() {
-                String::new()
-            } else {
-                format!(" · {} selected", self.shelf_sel.len())
-            }
+        let title = i18n::tf(
+            "org.shelf_title",
+            &[
+                ("count", &i18n::fmt_int(self.shelf.len() as i64)),
+                (
+                    "selected",
+                    &if self.shelf_sel.is_empty() {
+                        String::new()
+                    } else {
+                        i18n::tf(
+                            "org.shelf_selected",
+                            &[("count", &i18n::fmt_int(self.shelf_sel.len() as i64))],
+                        )
+                    },
+                ),
+            ],
         );
         text.draw(
             p,
@@ -981,10 +1003,10 @@ impl App {
         );
         for (id, br) in self.shelf_button_rects(w, h) {
             let label = match id {
-                "copy" => "Copy Here",
-                "move" => "Move Here",
-                "clear" => "Clear",
-                _ => "✕",
+                "copy" => i18n::t("org.copy_here"),
+                "move" => i18n::t("org.move_here"),
+                "clear" => i18n::t("org.clear"),
+                _ => "✕".to_string(),
             };
             let accent = id == "copy";
             p.rounded_rect(br, 6.0, if accent { t.accent } else { t.control });
@@ -993,8 +1015,8 @@ impl App {
             }
             text.draw(
                 p,
-                label,
-                br.center().x - text.width(label, 12.5) / 2.0,
+                &label,
+                br.center().x - text.width(&label, 12.5) / 2.0,
                 br.center().y + 4.5,
                 12.5,
                 if accent { t.accent_text } else { t.text },
@@ -1003,11 +1025,7 @@ impl App {
         if self.shelf.is_empty() {
             text.draw(
                 p,
-                &text.fit(
-                    "Drag files here (or right-click → Add to Shelf) to collect them across folders, then drag them out or Copy Here.",
-                    13.0,
-                    r.width() - 32.0,
-                ),
+                &text.fit(&i18n::t("org.shelf_empty"), 13.0, r.width() - 32.0),
                 r.left() + 16.0,
                 r.top() + 78.0,
                 13.0,
@@ -1060,9 +1078,9 @@ impl App {
         if shown < self.shelf.len() {
             text.draw(
                 p,
-                &format!(
-                    "+ {} more (Copy Here acts on all)",
-                    self.shelf.len() - shown
+                &i18n::tf(
+                    "org.shelf_more",
+                    &[("count", &i18n::fmt_int((self.shelf.len() - shown) as i64))],
                 ),
                 r.left() + 16.0,
                 r.bottom() - 12.0,
@@ -1127,12 +1145,22 @@ impl App {
         }
         self.reload();
         self.tab().status = if errors.is_empty() {
-            format!(
-                "{} {done} shelf item(s) here",
-                if cut { "Moved" } else { "Copied" }
+            i18n::tf(
+                if cut {
+                    "org.shelf_moved"
+                } else {
+                    "org.shelf_copied"
+                },
+                &[("count", &i18n::fmt_int(done as i64))],
             )
         } else {
-            format!("Shelf: {done} done, errors: {}", errors.join("; "))
+            i18n::tf(
+                "org.shelf_errors",
+                &[
+                    ("done", &i18n::fmt_int(done as i64)),
+                    ("errors", &errors.join("; ")),
+                ],
+            )
         };
     }
 
@@ -1163,7 +1191,7 @@ impl App {
                         "clear" => {
                             self.shelf.clear();
                             self.shelf_sel.clear();
-                            self.tab().status = "Shelf cleared".into();
+                            self.tab().status = i18n::t("org.shelf_cleared");
                         }
                         _ => self.shelf_open = false,
                     }
@@ -1178,7 +1206,7 @@ impl App {
                     MouseButton::Right => {
                         self.shelf.remove(i);
                         self.shelf_sel.remove(&path);
-                        self.tab().status = "Removed from shelf".into();
+                        self.tab().status = i18n::t("org.shelf_removed");
                     }
                     MouseButton::Left => {
                         if !self.shelf_sel.remove(&path) {
@@ -1255,9 +1283,12 @@ impl App {
             }
         } else if self.shelf_open && self.shelf_rect(w, h).contains(pt) {
             let added = shelf_add(&mut self.shelf, &drag.paths);
-            self.tab().status = format!(
-                "Shelf: {added} added, {} total (Ctrl+Shift+D)",
-                self.shelf.len()
+            self.tab().status = i18n::tf(
+                "org.shelf_added",
+                &[
+                    ("added", &i18n::fmt_int(added as i64)),
+                    ("total", &i18n::fmt_int(self.shelf.len() as i64)),
+                ],
             );
         }
     }
@@ -1274,7 +1305,10 @@ impl App {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default()
         } else {
-            format!("{} items", drag.paths.len())
+            i18n::tf(
+                "common.items",
+                &[("count", &i18n::fmt_int(drag.paths.len() as i64))],
+            )
         };
         let label = text.fit(&label, 12.5, 200.0);
         let bw = text.width(&label, 12.5) + 36.0;
@@ -1299,12 +1333,12 @@ impl App {
     // ---- paste clipboard as file ----------------------------------------------
     pub(crate) fn paste_as_file(&mut self, window: &mut dyn Window) {
         if self.network.session.is_some() {
-            self.tab().status = "Paste as file works in local folders".into();
+            self.tab().status = i18n::t("org.paste_local");
             return;
         }
         self.paste_as_file_pending = true;
         window.request_clipboard_image();
-        self.tab().status = "Reading clipboard…".into();
+        self.tab().status = i18n::t("org.reading_clipboard");
     }
 
     pub(crate) fn paste_image(&mut self, mime: &str, bytes: &[u8], window: &mut dyn Window) {
@@ -1328,14 +1362,20 @@ impl App {
             Ok(()) => {
                 self.reload();
                 self.tab().selected = HashSet::from([dest.clone()]);
-                self.tab().status = format!(
-                    "Pasted clipboard image as {}",
-                    dest.file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default()
+                self.tab().status = i18n::tf(
+                    "org.pasted_image",
+                    &[(
+                        "name",
+                        &dest
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                    )],
                 );
             }
-            Err(e) => self.tab().status = format!("Paste as file failed: {e}"),
+            Err(e) => {
+                self.tab().status = i18n::tf("org.paste_failed", &[("error", &e.to_string())])
+            }
         }
     }
 
@@ -1350,7 +1390,7 @@ impl App {
                     .all(|l| Path::new(l.trim().trim_start_matches("file://")).exists()));
         if looks_like_files || text.trim().is_empty() {
             if text.trim().is_empty() {
-                self.tab().status = "Clipboard is empty".into();
+                self.tab().status = i18n::t("org.clipboard_empty");
                 return true;
             }
             return false;
@@ -1360,9 +1400,11 @@ impl App {
             Ok(()) => {
                 self.reload();
                 self.tab().selected = HashSet::from([dest]);
-                self.tab().status = "Pasted clipboard text as Clipboard.txt".into();
+                self.tab().status = i18n::tf("org.pasted_text", &[("name", "Clipboard.txt")]);
             }
-            Err(e) => self.tab().status = format!("Paste as file failed: {e}"),
+            Err(e) => {
+                self.tab().status = i18n::tf("org.paste_failed", &[("error", &e.to_string())])
+            }
         }
         true
     }

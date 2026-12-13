@@ -212,7 +212,7 @@ pub(crate) fn map_windows_path(win: &str, home: &Path) -> (Option<PathBuf>, Stri
     let norm = win.trim().trim_matches('"').replace('\\', "/");
     let norm = norm.trim_end_matches('/');
     if norm.is_empty() {
-        return (None, "empty path".into());
+        return (None, i18n::t("mig.empty_path"));
     }
     // Expand the env vars shell-folder values commonly carry.
     let expanded = norm
@@ -229,10 +229,7 @@ pub(crate) fn map_windows_path(win: &str, home: &Path) -> (Option<PathBuf>, Stri
     });
     if !is_drive {
         // UNC or relative: no local equivalent we can promise.
-        return (
-            None,
-            "network/relative path — connect via Network instead".into(),
-        );
+        return (None, i18n::t("mig.note_network"));
     }
     let drive = parts[0][..1].to_ascii_uppercase();
     let rest = &parts[1..];
@@ -245,11 +242,11 @@ pub(crate) fn map_windows_path(win: &str, home: &Path) -> (Option<PathBuf>, Stri
         if user.eq_ignore_ascii_case("public") {
             return (
                 Some(join_from(home.join("Public"), 2)),
-                "Public folders live under your home here".into(),
+                i18n::t("mig.note_public"),
             );
         }
         if user.eq_ignore_ascii_case("default") || user.eq_ignore_ascii_case("default user") {
-            return (None, "template profile — nothing to import".into());
+            return (None, i18n::t("mig.note_template"));
         }
         // C:\Users\<you>\... → ~/...
         let tail: Vec<&str> = lower[2.min(lower.len())..]
@@ -268,23 +265,20 @@ pub(crate) fn map_windows_path(win: &str, home: &Path) -> (Option<PathBuf>, Stri
             ["appdata", ..] => (Some(home.join(".config")), "AppData → ~/.config".into()),
             ["onedrive", ..] => (
                 Some(join_from(home.join("OneDrive"), 3)),
-                "OneDrive folder (sync client not included)".into(),
+                i18n::t("mig.note_onedrive"),
             ),
             _ => (
                 Some(join_from(home.to_path_buf(), 2)),
-                "your Windows profile → your home folder".into(),
+                i18n::t("mig.note_profile"),
             ),
         }
     } else if lower.first().map(|s| s.as_str()) == Some("windows") {
-        (None, "the Windows system folder — see /usr and /etc".into())
+        (None, i18n::t("mig.note_windows"))
     } else if matches!(
         lower.first().map(|s| s.as_str()),
         Some("program files") | Some("program files (x86)")
     ) {
-        (
-            None,
-            "installed programs live in /usr/bin and /opt here".into(),
-        )
+        (None, i18n::t("mig.note_programs"))
     } else if lower.first().map(|s| s.as_str()) == Some("programdata") {
         (
             Some(join_from(PathBuf::from("/var/lib"), 1)),
@@ -299,7 +293,7 @@ pub(crate) fn map_windows_path(win: &str, home: &Path) -> (Option<PathBuf>, Stri
         let base = PathBuf::from(format!("/media/{user}/{drive}"));
         (
             Some(join_from(base, 0)),
-            format!("drive {drive}: mounts under /media when attached"),
+            i18n::tf("mig.note_drive", &[("drive", &drive.to_string())]),
         )
     }
 }
@@ -484,50 +478,34 @@ pub(crate) fn discover_candidates(home: &Path) -> Vec<ImportCandidate> {
 /// The path-equivalents table shown on wizard step 2 (and reused in
 /// docs). (Windows, Linux, note)
 pub(crate) const PATH_EQUIVALENTS: &[(&str, &str, &str)] = &[
-    (
-        "C:\\Users\\You",
-        "~/  (your home)",
-        "Documents, Downloads… keep their names",
-    ),
+    ("mig.eq_home_win", "mig.eq_home_linux", "mig.eq_home_note"),
     (
         "C:\\Users\\You\\AppData\\Roaming",
         "~/.config",
-        "per-app settings",
+        "mig.eq_roaming_note",
     ),
     (
         "C:\\Users\\You\\AppData\\Local",
         "~/.local/share",
-        "per-app data and caches",
+        "mig.eq_local_note",
     ),
     (
         "C:\\Program Files",
         "/usr/bin, /opt",
-        "programs are installed system-wide",
+        "mig.eq_programs_note",
+    ),
+    ("C:\\Windows", "/usr, /etc", "mig.eq_windows_note"),
+    ("mig.eq_drives_win", "/media/you/D", "mig.eq_drives_note"),
+    ("mig.eq_bin_win", "mig.eq_bin_linux", "mig.eq_bin_note"),
+    (
+        "mig.eq_shortcuts_win",
+        "mig.eq_shortcuts_linux",
+        "mig.eq_shortcuts_note",
     ),
     (
-        "C:\\Windows",
-        "/usr, /etc",
-        "system files; /etc is configuration",
-    ),
-    (
-        "D:\\  (other drives)",
-        "/media/you/D",
-        "drives mount under /media when attached",
-    ),
-    (
-        "Recycle Bin",
-        "Trash (~/.local/share/Trash)",
-        "same idea, restorable",
-    ),
-    (
-        "Shortcuts (.lnk)",
-        "Symlinks",
-        "links to files/folders, shown with an arrow",
-    ),
-    (
-        "File Explorer address bar",
-        "Ctrl+L here",
-        "type or paste any path, / or \\ both work",
+        "mig.eq_address_win",
+        "mig.eq_address_linux",
+        "mig.eq_address_note",
     ),
 ];
 
@@ -686,10 +664,10 @@ pub(crate) fn draw_segment(
 // ---------------------------------------------------------------------------
 
 pub(crate) const WIZARD_STEPS: [&str; 4] = [
-    "Import your folders",
-    "Paths, translated",
-    "Make it yours",
-    "Default file manager",
+    "mig.step_import",
+    "mig.step_paths",
+    "mig.step_yours",
+    "mig.step_default",
 ];
 
 pub(crate) struct WizardDlg {
@@ -827,14 +805,11 @@ impl App {
             if let Some(p) = &c.mapped {
                 if self.library.favorites.contains(p) {
                     c.selected = false;
-                    c.note = "already pinned".into();
+                    c.note = i18n::t("mig.already_pinned");
                 }
             }
         }
-        let mut reg_field = TextField::new(
-            ui::WidgetId(60),
-            "Path to a Windows .reg export (Quick Access / shell folders)…",
-        );
+        let mut reg_field = TextField::new(ui::WidgetId(60), &i18n::t("mig.reg_placeholder"));
         if let Ok(path) = std::env::var("CRABBY_WIZARD_REG") {
             reg_field.set_text(path);
         }
@@ -844,11 +819,11 @@ impl App {
             .unwrap_or(0)
             .min(WIZARD_STEPS.len() - 1);
         let status = if candidates.is_empty() {
-            "No Nautilus/Dolphin bookmarks found on this machine. Coming from Windows? Load a .reg export below (regedit → Export the QuickAccess / User Shell Folders keys).".into()
+            i18n::t("mig.no_bookmarks")
         } else {
-            format!(
-                "Found {} bookmarked folder(s). Checked ones that exist will be pinned in the sidebar.",
-                candidates.len()
+            i18n::tf(
+                "mig.found_bookmarks",
+                &[("count", &i18n::fmt_int(candidates.len() as i64))],
             )
         };
         self.wizard = Some(WizardDlg {
@@ -876,10 +851,8 @@ impl App {
                 let text = decode_reg_bytes(&bytes);
                 let found = parse_reg_export(&text, &home);
                 if found.is_empty() {
-                    dlg.status = format!(
-                        "No folder paths found in {} — export the QuickAccess or User Shell Folders key and try again.",
-                        path.display()
-                    );
+                    dlg.status =
+                        i18n::tf("mig.no_paths_reg", &[("path", &path.display().to_string())]);
                 } else {
                     let mut added = 0;
                     for cand in found {
@@ -892,14 +865,23 @@ impl App {
                             added += 1;
                         }
                     }
-                    dlg.status = format!(
-                        "Loaded {added} folder(s) from {}. Windows paths are shown with their Linux equivalents.",
-                        path.display()
+                    dlg.status = i18n::tf(
+                        "mig.loaded_reg",
+                        &[
+                            ("count", &i18n::fmt_int(added as i64)),
+                            ("path", &path.display().to_string()),
+                        ],
                     );
                 }
             }
             Err(e) => {
-                dlg.status = format!("Could not read {}: {e}", path.display());
+                dlg.status = i18n::tf(
+                    "mig.could_not_read",
+                    &[
+                        ("path", &path.display().to_string()),
+                        ("error", &e.to_string()),
+                    ],
+                );
             }
         }
     }
@@ -937,10 +919,12 @@ impl App {
         self.settings.wizard_done = true;
         self.save_settings();
         self.tab().status = if pinned > 0 {
-            format!("Welcome! Pinned {pinned} imported folder(s) in the sidebar.")
+            i18n::tf(
+                "mig.welcome_pinned",
+                &[("count", &i18n::fmt_int(pinned as i64))],
+            )
         } else {
-            "Welcome to CrabbyFiles. Reopen the Migration Assistant any time from Ctrl+Shift+P."
-                .into()
+            i18n::t("mig.welcome")
         };
     }
 
@@ -1132,11 +1116,13 @@ impl App {
     pub(crate) fn draw_wizard(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
         let Some(dlg) = &self.wizard else { return };
         let t = &self.theme;
-        let title = format!("Welcome to CrabbyFiles — {}", WIZARD_STEPS[dlg.step]);
-        let subtitle = format!(
-            "Step {} of {} · same explorer on Windows and Linux · skip any time, reopen from Ctrl+Shift+P",
-            dlg.step + 1,
-            WIZARD_STEPS.len()
+        let title = i18n::tf("mig.title", &[("step", &i18n::t(WIZARD_STEPS[dlg.step]))]);
+        let subtitle = i18n::tf(
+            "mig.subtitle",
+            &[
+                ("step", &i18n::fmt_int((dlg.step + 1) as i64)),
+                ("total", &i18n::fmt_int(WIZARD_STEPS.len() as i64)),
+            ],
         );
         let r = draw_modal_frame(self, p, text, w, h, &title, &subtitle);
         // Step dots.
@@ -1158,21 +1144,22 @@ impl App {
             0 => self.draw_wizard_import(p, text, r, dlg),
             1 => {
                 let mut y = r.top() + 116.0;
-                text.draw(
-                    p,
-                    "Coming from Windows File Explorer? Everything you know has an equivalent here:",
-                    cx,
-                    y,
-                    13.5,
-                    t.text,
-                );
+                text.draw(p, &i18n::t("mig.coming_from"), cx, y, 13.5, t.text);
                 y += 30.0;
                 for (win, linux, note) in PATH_EQUIVALENTS {
-                    text.draw(p, &text.fit(win, 13.0, 272.0), cx, y, 13.0, t.text);
+                    let resolve = |s: &str| {
+                        if s.starts_with("mig.") {
+                            i18n::t(s)
+                        } else {
+                            s.to_string()
+                        }
+                    };
+                    let (win, linux, note) = (resolve(win), resolve(linux), resolve(note));
+                    text.draw(p, &text.fit(&win, 13.0, 272.0), cx, y, 13.0, t.text);
                     text.draw(p, "→", cx + 282.0, y, 13.0, t.accent);
                     text.draw(
                         p,
-                        &text.fit(linux, 13.0, 205.0),
+                        &text.fit(&linux, 13.0, 205.0),
                         cx + 312.0,
                         y,
                         13.0,
@@ -1180,7 +1167,7 @@ impl App {
                     );
                     text.draw(
                         p,
-                        &text.fit(note, 12.0, cw - 525.0),
+                        &text.fit(&note, 12.0, cw - 525.0),
                         cx + 525.0,
                         y,
                         12.0,
@@ -1190,7 +1177,7 @@ impl App {
                 }
                 text.draw(
                     p,
-                    "Shortcuts, tabs, dual pane, and nearby sharing work identically on both systems.",
+                    &i18n::t("mig.shortcuts_same"),
                     cx,
                     y + 12.0,
                     12.5,
@@ -1200,16 +1187,16 @@ impl App {
             2 => {
                 let y0 = r.top() + 128.0;
                 for (label, y) in [
-                    ("Theme", y0),
-                    ("Accent", y0 + 76.0),
-                    ("Language", y0 + 168.0),
+                    ("settings.theme", y0),
+                    ("settings.accent", y0 + 76.0),
+                    ("settings.language", y0 + 168.0),
                 ] {
-                    text.draw(p, label, cx, y + 23.0, 14.0, t.text);
+                    text.draw(p, &i18n::t(label), cx, y + 23.0, 14.0, t.text);
                 }
                 for (i, (pref, label)) in [
-                    (ThemePref::Light, "Light"),
-                    (ThemePref::Dark, "Dark"),
-                    (ThemePref::System, "System"),
+                    (ThemePref::Light, "settings.light"),
+                    (ThemePref::Dark, "settings.dark"),
+                    (ThemePref::System, "common.system_pref"),
                 ]
                 .iter()
                 .enumerate()
@@ -1219,7 +1206,7 @@ impl App {
                         p,
                         text,
                         Rect::new(cx + 170.0 + i as f32 * 146.0, y0, 134.0, 36.0),
-                        label,
+                        &i18n::t(label),
                         self.settings.theme_pref == *pref,
                     );
                 }
@@ -1243,17 +1230,18 @@ impl App {
                             Color::rgb(255, 255, 255),
                         );
                     }
-                    let tw = text.width(name, 10.5);
+                    let name_label = i18n::t(name);
+                    let tw = text.width(&name_label, 10.5);
                     text.draw(
                         p,
-                        name,
+                        &name_label,
                         rect.center().x - tw / 2.0,
                         rect.bottom() + 16.0,
                         10.5,
                         t.text_muted,
                     );
                 }
-                let lang_labels: Vec<String> = std::iter::once("System".to_string())
+                let lang_labels: Vec<String> = std::iter::once(i18n::t("common.system_pref"))
                     .chain(i18n::LANGUAGES.iter().map(|(_, n)| n.to_string()))
                     .collect();
                 for (i, label) in lang_labels.iter().enumerate() {
@@ -1280,7 +1268,7 @@ impl App {
                 }
                 text.draw(
                     p,
-                    "Applied immediately and saved. More options live in Settings (Ctrl+,).",
+                    &i18n::t("mig.applied"),
                     cx,
                     y0 + 300.0,
                     12.5,
@@ -1291,7 +1279,7 @@ impl App {
                 let y0 = r.top() + 140.0;
                 text.draw(
                     p,
-                    "Open folders in CrabbyFiles by default, and add “Open in CrabbyFiles” to other file managers?",
+                    &i18n::t("mig.default_question"),
                     cx,
                     r.top() + 112.0,
                     13.5,
@@ -1304,7 +1292,7 @@ impl App {
                     cx,
                     y0 + 22.0,
                     dlg.make_default,
-                    "Make CrabbyFiles the default file manager (per-user, reversible in Settings → System)",
+                    &i18n::t("mig.make_default"),
                 );
                 draw_checkbox(
                     self,
@@ -1313,23 +1301,47 @@ impl App {
                     cx,
                     y0 + 78.0,
                     dlg.context_menus,
-                    "Add context-menu entries in Nautilus / Dolphin / Nemo (Windows Explorer on Windows)",
+                    &i18n::t("mig.context_menus"),
                 );
                 let selected = dlg.candidates.iter().filter(|c| c.selected).count();
-                let summary = format!(
-                    "Ready: {selected} folder(s) to pin · {} theme · accent {} · language {}",
-                    self.settings.theme_pref.id(),
-                    ACCENTS
-                        .iter()
-                        .find(|(_, hex)| self.settings.accent_hex.eq_ignore_ascii_case(hex))
-                        .map(|(name, _)| *name)
-                        .unwrap_or("custom"),
-                    self.settings.language
+                let summary = i18n::tf(
+                    "mig.ready_summary",
+                    &[
+                        ("selected", &i18n::fmt_int(selected as i64)),
+                        (
+                            "theme",
+                            &i18n::t(match self.settings.theme_pref {
+                                ThemePref::Light => "settings.light",
+                                ThemePref::Dark => "settings.dark",
+                                ThemePref::System => "common.system_pref",
+                            }),
+                        ),
+                        (
+                            "accent",
+                            &ACCENTS
+                                .iter()
+                                .find(|(_, hex)| self.settings.accent_hex.eq_ignore_ascii_case(hex))
+                                .map(|(name, _)| i18n::t(name))
+                                .unwrap_or_else(|| i18n::t("common.custom")),
+                        ),
+                        (
+                            "language",
+                            &if self.settings.language == "system" {
+                                i18n::t("common.system_pref")
+                            } else {
+                                i18n::LANGUAGES
+                                    .iter()
+                                    .find(|(id, _)| *id == self.settings.language)
+                                    .map(|(_, n)| n.to_string())
+                                    .unwrap_or_else(|| self.settings.language.clone())
+                            },
+                        ),
+                    ],
                 );
                 text.draw(p, &summary, cx, y0 + 150.0, 13.5, t.text);
                 text.draw(
                     p,
-                    "Nothing is uploaded anywhere. Imports only read bookmark files on this machine.",
+                    &i18n::t("mig.nothing_uploaded"),
                     cx,
                     y0 + 180.0,
                     12.5,
@@ -1344,7 +1356,7 @@ impl App {
             p,
             text,
             Rect::new(r.left() + 24.0, fy, 110.0, 36.0),
-            "Skip",
+            &i18n::t("common.skip"),
             false,
             true,
         );
@@ -1355,7 +1367,7 @@ impl App {
                     p,
                     text,
                     Rect::new(r.right() - 24.0 - 228.0, fy, 110.0, 36.0),
-                    "Back",
+                    &i18n::t("common.back"),
                     false,
                     true,
                 );
@@ -1365,7 +1377,7 @@ impl App {
                 p,
                 text,
                 Rect::new(r.right() - 24.0 - 110.0, fy, 110.0, 36.0),
-                "Next",
+                &i18n::t("common.next"),
                 true,
                 true,
             );
@@ -1384,7 +1396,7 @@ impl App {
                 p,
                 text,
                 Rect::new(r.right() - 24.0 - 160.0, fy, 160.0, 36.0),
-                "Finish setup",
+                &i18n::t("mig.finish"),
                 true,
                 true,
             );
@@ -1425,20 +1437,20 @@ impl App {
             let panel = Rect::new(cx, list_top, cw, (r.bottom() - 180.0 - list_top).max(64.0));
             p.rounded_rect(panel, 8.0, t.background);
             p.border(panel, 8.0, 1.0, t.border);
-            let line1 = "No imported folders yet";
-            let line2 = "Load a Windows .reg export below, or just press Next.";
+            let line1 = i18n::t("mig.no_imported");
+            let line2 = i18n::t("mig.load_reg_hint");
             text.draw(
                 p,
-                line1,
-                panel.center().x - text.width(line1, 14.0) / 2.0,
+                &line1,
+                panel.center().x - text.width(&line1, 14.0) / 2.0,
                 panel.center().y - 6.0,
                 14.0,
                 t.text,
             );
             text.draw(
                 p,
-                &text.fit(line2, 12.5, cw - 48.0),
-                panel.center().x - text.width(&text.fit(line2, 12.5, cw - 48.0), 12.5) / 2.0,
+                &text.fit(&line2, 12.5, cw - 48.0),
+                panel.center().x - text.width(&text.fit(&line2, 12.5, cw - 48.0), 12.5) / 2.0,
                 panel.center().y + 18.0,
                 12.5,
                 t.text_muted,
@@ -1475,7 +1487,7 @@ impl App {
                         format!("{}  →  {}", cand.original, path.display())
                     }
                 }
-                None => format!("{}  (no equivalent)", cand.original),
+                None => i18n::tf("mig.no_equivalent", &[("path", &cand.original)]),
             };
             let detail = if cand.note.is_empty() {
                 detail
@@ -1503,17 +1515,29 @@ impl App {
                 },
             );
             if !cand.exists() && cand.mapped.is_some() {
-                text.draw(p, "not found", r.right() - 96.0, y + 24.0, 12.0, t.danger);
+                text.draw(
+                    p,
+                    &i18n::t("common.not_found"),
+                    r.right() - 96.0,
+                    y + 24.0,
+                    12.0,
+                    t.danger,
+                );
             }
         }
         if dlg.candidates.len() > rows {
             text.draw(
                 p,
-                &format!(
-                    "Showing {}–{} of {} (scroll)",
-                    offset + 1,
-                    (offset + rows).min(dlg.candidates.len()),
-                    dlg.candidates.len()
+                &i18n::tf(
+                    "mig.showing",
+                    &[
+                        ("from", &i18n::fmt_int((offset + 1) as i64)),
+                        (
+                            "to",
+                            &i18n::fmt_int((offset + rows).min(dlg.candidates.len()) as i64),
+                        ),
+                        ("total", &i18n::fmt_int(dlg.candidates.len() as i64)),
+                    ],
                 ),
                 cx,
                 r.bottom() - 176.0,
@@ -1527,7 +1551,7 @@ impl App {
             p,
             text,
             Rect::new(cx, by, 120.0, 36.0),
-            "Select all",
+            &i18n::t("common.select_all"),
             false,
             true,
         );
@@ -1536,7 +1560,7 @@ impl App {
             p,
             text,
             Rect::new(cx + 132.0, by, 120.0, 36.0),
-            "Select none",
+            &i18n::t("common.select_none"),
             false,
             true,
         );
@@ -1552,7 +1576,7 @@ impl App {
             p,
             text,
             Rect::new(r.right() - 24.0 - 138.0, by + 48.0, 138.0, 36.0),
-            "Load .reg",
+            &i18n::t("mig.load_reg"),
             false,
             true,
         );
@@ -1600,11 +1624,11 @@ impl App {
         }
         let t = &self.theme;
         let (header_y, rows) = self.pinned_sidebar_rows(h);
-        let header = "PINNED";
+        let header = i18n::t("mig.pinned_header");
         text.draw(
             p,
-            header,
-            sidebar_text_x(text, header, 11.0, self.win_w, 18.0),
+            &header,
+            sidebar_text_x(text, &header, 11.0, self.win_w, 18.0),
             header_y + 12.0,
             11.0,
             t.text_muted,
@@ -1644,8 +1668,10 @@ impl App {
                     if path.is_dir() {
                         self.navigate(path);
                     } else {
-                        self.tab().status =
-                            format!("Pinned folder no longer exists: {}", path.display());
+                        self.tab().status = i18n::tf(
+                            "mig.pinned_missing",
+                            &[("path", &path.display().to_string())],
+                        );
                     }
                 }
                 return true;
@@ -1665,9 +1691,15 @@ impl App {
         let now_pinned = self.library.favorites.toggle(target.clone());
         self.save_library();
         self.tab().status = if now_pinned {
-            format!("Pinned {} to the sidebar", target.display())
+            i18n::tf(
+                "mig.pinned_status",
+                &[("path", &target.display().to_string())],
+            )
         } else {
-            format!("Unpinned {}", target.display())
+            i18n::tf(
+                "mig.unpinned_status",
+                &[("path", &target.display().to_string())],
+            )
         };
     }
 }

@@ -51,14 +51,9 @@ impl UpdateUi {
         let staged = crabby_core::pending_staged(&settings::update_stage_dir());
         Self {
             status: match &staged {
-                Some(s) => format!(
-                    "Update {} downloaded and verified — restart to install.",
-                    s.version
-                ),
-                None if configured().is_none() => {
-                    "No update server configured yet (pre-release build).".to_string()
-                }
-                None => "Not checked yet.".to_string(),
+                Some(s) => crate::i18n::tf("update.downloaded", &[("version", &s.version)]),
+                None if configured().is_none() => crate::i18n::t("update.no_server"),
+                None => crate::i18n::t("update.not_checked"),
             },
             busy: false,
             rx: None,
@@ -102,7 +97,7 @@ impl App {
             return;
         }
         let Some((url, key)) = configured_with(&self.settings.update_manifest_url) else {
-            self.update.status = "No update server configured yet (pre-release build).".to_string();
+            self.update.status = crate::i18n::t("update.no_server");
             if manual {
                 self.tab().status = self.update.status.clone();
             }
@@ -113,7 +108,7 @@ impl App {
             None => return,
         };
         self.update.busy = true;
-        self.update.status = "Checking for updates…".to_string();
+        self.update.status = crate::i18n::t("update.checking");
         let (tx, rx): (Sender<UpdateMsg>, Receiver<UpdateMsg>) = std::sync::mpsc::channel();
         self.update.rx = Some(rx);
         std::thread::spawn(move || {
@@ -133,7 +128,8 @@ impl App {
         let artifact = dlg.artifact.clone();
         self.update.dialog = None;
         self.update.busy = true;
-        self.update.status = format!("Downloading update {}…", manifest.version.raw);
+        self.update.status =
+            crate::i18n::tf("update.downloading", &[("version", &manifest.version.raw)]);
         self.tab().status = self.update.status.clone();
         let stage_dir = settings::update_stage_dir();
         let (tx, rx): (Sender<UpdateMsg>, Receiver<UpdateMsg>) = std::sync::mpsc::channel();
@@ -159,11 +155,15 @@ impl App {
         self.update.busy = false;
         match msg {
             UpdateMsg::Checked(Ok(UpdateCheck::UpToDate { current, .. })) => {
-                self.update.status = format!("You're up to date (version {current}).");
+                self.update.status =
+                    crate::i18n::tf("update.up_to_date", &[("version", &current.to_string())]);
                 self.tab().status = self.update.status.clone();
             }
             UpdateMsg::Checked(Ok(UpdateCheck::Available { manifest, artifact })) => {
-                self.update.status = format!("Update {} is available.", manifest.version.raw);
+                self.update.status = crate::i18n::tf(
+                    "update.available_status",
+                    &[("version", &manifest.version.raw)],
+                );
                 self.update.dialog = Some(UpdateDlg {
                     version: manifest.version.raw.clone(),
                     notes: manifest.notes.clone(),
@@ -174,8 +174,10 @@ impl App {
                 });
             }
             UpdateMsg::Checked(Ok(UpdateCheck::NoArtifactForPlatform { version, platform })) => {
-                self.update.status =
-                    format!("Version {version} exists, but there is no build for {platform} yet.");
+                self.update.status = crate::i18n::tf(
+                    "update.no_build",
+                    &[("version", &version.to_string()), ("platform", &platform)],
+                );
                 self.tab().status = self.update.status.clone();
             }
             UpdateMsg::Checked(Err(e)) => {
@@ -184,8 +186,7 @@ impl App {
             }
             UpdateMsg::Downloaded(Ok(version)) => {
                 self.update.staged_version = Some(version.clone());
-                self.update.status =
-                    format!("Update {version} downloaded and verified — restart to install.");
+                self.update.status = crate::i18n::tf("update.downloaded", &[("version", &version)]);
                 self.tab().status = self.update.status.clone();
                 self.update.restart_prompt = true;
             }
@@ -205,7 +206,8 @@ impl App {
         let exe = match std::env::current_exe() {
             Ok(exe) => exe,
             Err(e) => {
-                self.tab().status = format!("Cannot locate executable: {e}");
+                self.tab().status =
+                    crate::i18n::tf("update.cannot_locate", &[("error", &e.to_string())]);
                 return;
             }
         };
@@ -219,11 +221,12 @@ impl App {
                 eprintln!("crabbyfiles: updated to {version}, restarting");
                 reexec(&exe);
                 // reexec only returns on failure.
-                self.tab().status = format!("Updated to {version} — please restart CrabbyFiles.");
+                self.tab().status =
+                    crate::i18n::tf("update.updated_restart", &[("version", &version)]);
             }
             Ok(None) => {
                 self.update.restart_prompt = false;
-                self.tab().status = "No staged update to install.".into();
+                self.tab().status = crate::i18n::t("update.no_staged");
             }
             Err(e) => {
                 self.update.status = e.to_string();
@@ -254,21 +257,26 @@ impl App {
             p.border(r, 16.0, 1.0, t.border);
             text.draw(
                 p,
-                &format!("Update available: {}", dlg.version),
+                &crate::i18n::tf("update.available_title", &[("version", &dlg.version)]),
                 r.left() + 24.0,
                 r.top() + 44.0,
                 17.0,
                 t.text,
             );
-            let mut lines = vec![format!(
-                "You have {}. Download size {}.",
-                env!("CARGO_PKG_VERSION"),
-                crabby_core::format_size(dlg.size)
+            let mut lines = vec![crate::i18n::tf(
+                "update.have_size",
+                &[
+                    ("version", env!("CARGO_PKG_VERSION")),
+                    ("size", &crate::i18n::fmt_size(dlg.size)),
+                ],
             )];
             if !dlg.published.is_empty() {
-                lines.push(format!("Published {}.", dlg.published));
+                lines.push(crate::i18n::tf(
+                    "update.published",
+                    &[("date", &dlg.published)],
+                ));
             }
-            lines.push("The download is verified against the signed release manifest.".to_string());
+            lines.push(crate::i18n::t("update.verified_manifest"));
             if !dlg.notes.is_empty() {
                 lines.push(String::new());
                 for note in dlg.notes.lines().take(4) {
@@ -287,8 +295,8 @@ impl App {
             }
             let later = Rect::new(r.left() + 24.0, r.bottom() - 60.0, 110.0, 40.0);
             let download = Rect::new(r.right() - 224.0, r.bottom() - 60.0, 200.0, 40.0);
-            self.draw_segment(p, text, later, "Later", false);
-            self.draw_segment(p, text, download, "Download update", true);
+            self.draw_segment(p, text, later, &crate::i18n::t("update.later"), false);
+            self.draw_segment(p, text, download, &crate::i18n::t("update.download"), true);
             return;
         }
         if self.update.restart_prompt {
@@ -306,21 +314,21 @@ impl App {
             let version = self.update.staged_version.clone().unwrap_or_default();
             text.draw(
                 p,
-                &format!("Update {version} is ready"),
+                &crate::i18n::tf("update.ready_title", &[("version", &version)]),
                 r.left() + 24.0,
                 r.top() + 44.0,
                 17.0,
                 t.text,
             );
             let lines = [
-                "The update was downloaded and its signature and",
-                "hash verified. Restart now to install it, or keep",
-                "working — it will install on the next start.",
+                crate::i18n::t("update.ready_line1"),
+                crate::i18n::t("update.ready_line2"),
+                crate::i18n::t("update.ready_line3"),
             ];
             for (i, line) in lines.iter().enumerate() {
                 text.draw(
                     p,
-                    line,
+                    &line,
                     r.left() + 24.0,
                     r.top() + 76.0 + i as f32 * 24.0,
                     13.0,
@@ -329,8 +337,14 @@ impl App {
             }
             let later = Rect::new(r.left() + 24.0, r.bottom() - 60.0, 150.0, 40.0);
             let restart = Rect::new(r.right() - 204.0, r.bottom() - 60.0, 180.0, 40.0);
-            self.draw_segment(p, text, later, "On next start", false);
-            self.draw_segment(p, text, restart, "Restart now", true);
+            self.draw_segment(p, text, later, &crate::i18n::t("update.next_start"), false);
+            self.draw_segment(
+                p,
+                text,
+                restart,
+                &crate::i18n::t("update.restart_now"),
+                true,
+            );
         }
     }
 
@@ -340,7 +354,7 @@ impl App {
                 Key::Enter => self.download_update(),
                 Key::Escape => {
                     self.update.dialog = None;
-                    self.tab().status = "Update postponed".into();
+                    self.tab().status = crate::i18n::t("update.postponed");
                 }
                 _ => {}
             }
@@ -367,7 +381,7 @@ impl App {
                 self.download_update();
             } else if later.contains(pt) {
                 self.update.dialog = None;
-                self.tab().status = "Update postponed".into();
+                self.tab().status = crate::i18n::t("update.postponed");
             }
             return true;
         }
@@ -424,11 +438,15 @@ pub(crate) fn apply_staged_at_startup() -> Option<String> {
         Ok(Some(version)) => {
             eprintln!("crabbyfiles: applied staged update {version}, restarting");
             reexec(&exe);
-            Some(format!(
-                "Updated to {version} — please restart CrabbyFiles."
+            Some(crate::i18n::tf(
+                "update.updated_restart",
+                &[("version", &version)],
             ))
         }
         Ok(None) => None,
-        Err(e) => Some(format!("Staged update could not be applied: {e}")),
+        Err(e) => Some(crate::i18n::tf(
+            "update.staged_failed",
+            &[("error", &e.to_string())],
+        )),
     }
 }

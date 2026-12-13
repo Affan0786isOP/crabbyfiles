@@ -9,8 +9,7 @@
 
 use crate::*;
 use crabby_core::{
-    run_speed_test, speed_fmt_bytes, speed_fmt_count, speed_fmt_duration, SpeedConfig,
-    SpeedProgress, SpeedReport,
+    run_speed_test, speed_fmt_bytes, speed_fmt_duration, SpeedConfig, SpeedProgress, SpeedReport,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver};
@@ -106,8 +105,8 @@ impl App {
         dlg.report = None;
         dlg.error = None;
         dlg.copied = false;
-        dlg.stage = "Preparing fixtures".into();
-        dlg.detail = "Starting…".into();
+        dlg.stage = crate::i18n::t("speed.stage_preparing");
+        dlg.detail = crate::i18n::t("speed.starting");
         dlg.fraction = 0.0;
         dlg.started = Some(Instant::now());
         dlg.cancel = Arc::new(AtomicBool::new(false));
@@ -151,7 +150,15 @@ impl App {
                 changed = true;
                 match msg {
                     SpeedMsg::Progress(p) => {
-                        dlg.stage = p.stage.to_string();
+                        dlg.stage = match p.stage {
+                            "Preparing fixtures" => crate::i18n::t("speed.stage_preparing"),
+                            "Folder open" => crate::i18n::t("speed.stage_folder"),
+                            "Search" => crate::i18n::t("speed.stage_search"),
+                            "Small-file copy" => crate::i18n::t("speed.stage_copy"),
+                            "Verifying" => crate::i18n::t("speed.stage_verifying"),
+                            "Done" => crate::i18n::t("speed.stage_done"),
+                            other => other.to_string(),
+                        };
                         dlg.detail = p.detail;
                         dlg.fraction = p.fraction.clamp(0.0, 1.0);
                     }
@@ -166,7 +173,7 @@ impl App {
                         eprintln!("crabbyfiles: speed test failed: {err}");
                         dlg.running = false;
                         dlg.error = Some(if err == "cancelled" {
-                            "Cancelled — fixtures cleaned up.".into()
+                            crate::i18n::t("speed.cancelled")
                         } else {
                             err
                         });
@@ -277,15 +284,13 @@ impl App {
         );
         text.draw(
             p,
-            "Speed test",
+            &crate::i18n::t("speed.title"),
             r.left() + 62.0,
             r.top() + 44.0,
             20.0,
             t.text,
         );
-        let subtitle = format!(
-            "Folder open · search · small-file copy — on this machine, warm cache, synthetic fixtures"
-        );
+        let subtitle = crate::i18n::t("speed.subtitle");
         text.draw(
             p,
             &text.fit(&subtitle, 12.5, r.width() - 48.0),
@@ -322,10 +327,12 @@ impl App {
                 .unwrap_or_default();
             text.draw(
                 p,
-                &format!(
-                    "{}% · {} elapsed · fixtures are in a temp folder and deleted after",
-                    (dlg.fraction * 100.0).round() as i32,
-                    elapsed
+                &crate::i18n::tf(
+                    "speed.progress",
+                    &[
+                        ("pct", &((dlg.fraction * 100.0).round() as i32).to_string()),
+                        ("elapsed", &elapsed),
+                    ],
                 ),
                 content_x,
                 y + 92.0,
@@ -336,44 +343,60 @@ impl App {
             // Three result cards.
             let cards: [(String, String, String, f32); 3] = [
                 (
-                    format!("Folder open — {} entries", speed_fmt_count(report.entries)),
+                    crate::i18n::tf(
+                        "speed.card_folder",
+                        &[("count", &crate::i18n::fmt_int(report.entries as i64))],
+                    ),
                     speed_fmt_duration(report.open_median),
-                    format!(
-                        "median of {} (best {}) · {:.0} entries/s · enumerate + metadata + sort",
-                        report.open_runs,
-                        speed_fmt_duration(report.open_best),
-                        report.open_entries_per_sec()
+                    crate::i18n::tf(
+                        "speed.card_folder_detail",
+                        &[
+                            ("runs", &crate::i18n::fmt_int(report.open_runs as i64)),
+                            ("best", &speed_fmt_duration(report.open_best)),
+                            ("rate", &format!("{:.0}", report.open_entries_per_sec())),
+                        ],
                     ),
                     (report.open_entries_per_sec() / 500_000.0) as f32,
                 ),
                 (
-                    format!(
-                        "Search — \"{}\" in {} names",
-                        report.search_query,
-                        speed_fmt_count(report.entries)
+                    crate::i18n::tf(
+                        "speed.card_search",
+                        &[
+                            ("query", &report.search_query),
+                            ("count", &crate::i18n::fmt_int(report.entries as i64)),
+                        ],
                     ),
                     speed_fmt_duration(report.search_median),
-                    format!(
-                        "median of {} · {} matches · {:.0} names/s · search-as-you-type filter",
-                        report.search_runs,
-                        report.search_matches,
-                        report.search_entries_per_sec()
+                    crate::i18n::tf(
+                        "speed.card_search_detail",
+                        &[
+                            ("runs", &crate::i18n::fmt_int(report.search_runs as i64)),
+                            (
+                                "matches",
+                                &crate::i18n::fmt_int(report.search_matches as i64),
+                            ),
+                            ("rate", &format!("{:.0}", report.search_entries_per_sec())),
+                        ],
                     ),
                     (report.search_entries_per_sec() / 5_000_000.0) as f32,
                 ),
                 (
-                    format!(
-                        "Small-file copy — {} × {}",
-                        speed_fmt_count(report.copy_files),
-                        speed_fmt_bytes(report.copy_file_bytes as u64)
+                    crate::i18n::tf(
+                        "speed.card_copy",
+                        &[
+                            ("count", &crate::i18n::fmt_int(report.copy_files as i64)),
+                            ("size", &speed_fmt_bytes(report.copy_file_bytes as u64)),
+                        ],
                     ),
                     speed_fmt_duration(report.copy_time),
-                    format!(
-                        "{:.0} files/s · {:.1} MiB/s · {} folders, {} workers, verified complete",
-                        report.copy_files_per_sec(),
-                        report.copy_mib_per_sec(),
-                        report.copy_folders,
-                        report.copy_workers
+                    crate::i18n::tf(
+                        "speed.card_copy_detail",
+                        &[
+                            ("rate", &format!("{:.0}", report.copy_files_per_sec())),
+                            ("mib", &format!("{:.1}", report.copy_mib_per_sec())),
+                            ("folders", &crate::i18n::fmt_int(report.copy_folders as i64)),
+                            ("workers", &crate::i18n::fmt_int(report.copy_workers as i64)),
+                        ],
                     ),
                     (report.copy_files_per_sec() / 20_000.0) as f32,
                 ),
@@ -429,21 +452,22 @@ impl App {
                 y += 88.0;
             }
             let notes = [
-                format!(
-                    "Setup (creating fixtures, not counted): {} · total {} · temp folder deleted after.",
-                    speed_fmt_duration(report.setup),
-                    speed_fmt_duration(report.total)
+                crate::i18n::tf(
+                    "speed.note_setup",
+                    &[
+                        ("setup", &speed_fmt_duration(report.setup)),
+                        ("total", &speed_fmt_duration(report.total)),
+                    ],
                 ),
-                "Warm cache: setup just wrote the fixtures, so this is not a cold-disk measurement."
-                    .to_string(),
-                "Folder open excludes painting/thumbnails/icons. Copy: same volume, no fsync,"
-                    .to_string(),
-                "verified after timing. Bars capped at 500k entries/s, 5M names/s, 20k files/s."
-                    .to_string(),
-                "This machine + filesystem + moment only — not comparable to other apps measured"
-                    .to_string(),
-                "elsewhere. Copy results includes this methodology.".to_string(),
-                format!("Fixtures were in {} (deleted).", report.temp_root.display()),
+                crate::i18n::t("speed.note_warm"),
+                crate::i18n::t("speed.note_folder"),
+                crate::i18n::t("speed.note_verified"),
+                crate::i18n::t("speed.note_machine"),
+                crate::i18n::t("speed.note_elsewhere"),
+                crate::i18n::tf(
+                    "speed.note_fixtures",
+                    &[("path", &report.temp_root.display().to_string())],
+                ),
             ];
             let mut ny = y + 8.0;
             for note in &notes {
@@ -460,7 +484,7 @@ impl App {
             if dlg.copied {
                 text.draw(
                     p,
-                    "Copied — methodology included.",
+                    &crate::i18n::t("speed.copied_status"),
                     content_x,
                     r.bottom() - 76.0,
                     12.0,
@@ -490,29 +514,30 @@ impl App {
                 y += 14.0;
             }
             let lines = [
-                format!(
-                    "1. Folder open — enumerate, stat and sort a synthetic {}-entry folder (median of {}).",
-                    speed_fmt_count(cfg.entries),
-                    cfg.open_runs
+                crate::i18n::tf(
+                    "speed.explain1",
+                    &[
+                        ("count", &crate::i18n::fmt_int(cfg.entries as i64)),
+                        ("runs", &crate::i18n::fmt_int(cfg.open_runs as i64)),
+                    ],
                 ),
-                format!(
-                    "2. Search — filter those {} names as you type (median of {}).",
-                    speed_fmt_count(cfg.entries),
-                    cfg.search_runs
+                crate::i18n::tf(
+                    "speed.explain2",
+                    &[
+                        ("count", &crate::i18n::fmt_int(cfg.entries as i64)),
+                        ("runs", &crate::i18n::fmt_int(cfg.search_runs as i64)),
+                    ],
                 ),
-                format!(
-                    "3. Small-file copy — {} × {} across {} folders, using the real parallel copy queue.",
-                    speed_fmt_count(cfg.copy_files),
-                    speed_fmt_bytes(cfg.copy_file_bytes as u64),
-                    cfg.copy_folders
+                crate::i18n::tf(
+                    "speed.explain3",
+                    &[
+                        ("count", &crate::i18n::fmt_int(cfg.copy_files as i64)),
+                        ("size", &speed_fmt_bytes(cfg.copy_file_bytes as u64)),
+                        ("folders", &crate::i18n::fmt_int(cfg.copy_folders as i64)),
+                    ],
                 ),
                 String::new(),
-                "Fixtures are created in a temp folder, timed separately as setup, and deleted"
-                    .to_string(),
-                "afterwards. Because setup just wrote them, results are warm-cache numbers for"
-                    .to_string(),
-                "this machine and filesystem — honest, but not cold-disk or cross-machine claims."
-                    .to_string(),
+                crate::i18n::t("speed.explain_honest"),
             ];
             for line in &lines {
                 if !line.is_empty() {
@@ -532,31 +557,35 @@ impl App {
         // Buttons.
         let (run, copy, close) = button_rects(r);
         let run_label = if dlg.running {
-            "Cancel"
+            crate::i18n::t("common.cancel")
         } else if dlg.report.is_some() || dlg.error.is_some() {
-            "Run again"
+            crate::i18n::t("speed.run_again")
         } else {
-            "Run speed test"
+            crate::i18n::t("speed.run")
         };
-        self.draw_segment(p, text, run, run_label, !dlg.running);
+        self.draw_segment(p, text, run, &run_label, !dlg.running);
         if dlg.report.is_some() {
             self.draw_segment(
                 p,
                 text,
                 copy,
-                if dlg.copied { "Copied" } else { "Copy results" },
+                &if dlg.copied {
+                    crate::i18n::t("common.copied")
+                } else {
+                    crate::i18n::t("speed.copy_results")
+                },
                 false,
             );
         }
-        self.draw_segment(p, text, close, "Close", false);
+        self.draw_segment(p, text, close, &crate::i18n::t("common.close"), false);
         text.draw(
             p,
-            if dlg.running {
-                "Esc cancels"
+            &if dlg.running {
+                crate::i18n::t("speed.hint_cancel")
             } else if dlg.report.is_some() {
-                "Enter run again · C copy · Esc close"
+                crate::i18n::t("speed.hint_done")
             } else {
-                "Enter run · Esc close"
+                crate::i18n::t("speed.hint_idle")
             },
             content_x,
             r.bottom() - 14.0,

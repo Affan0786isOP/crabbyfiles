@@ -153,7 +153,7 @@ impl NearbyNet {
             .unwrap_or_else(|_| LocalIdentity::generate(&name).expect("OS randomness"));
         let announce = Arc::new(Mutex::new(None));
         let (rx, error) = if std::env::var_os("CRABBY_NEARBY_DISABLE").is_some() {
-            (None, Some("discovery disabled".to_string()))
+            (None, Some(crate::i18n::t("nearby.discovery_disabled")))
         } else {
             match spawn_discovery(identity.device.id_hex(), announce.clone()) {
                 Ok(rx) => (Some(rx), None),
@@ -287,7 +287,7 @@ impl NearbyNet {
             receiver.stop.store(true, Ordering::Relaxed);
             *self.announce.lock().unwrap() = None;
             self.incoming = None;
-            return "Nearby receiver off".to_string();
+            return crate::i18n::t("nearby.receiver_off");
         }
         let pin = std::env::var("CRABBY_NEARBY_PIN").unwrap_or_else(|_| generate_pin());
         let bind_port: u16 = std::env::var("CRABBY_NEARBY_PORT")
@@ -296,11 +296,13 @@ impl NearbyNet {
             .unwrap_or(0);
         let listener = match TcpListener::bind(("0.0.0.0", bind_port)) {
             Ok(l) => l,
-            Err(e) => return format!("Nearby receiver failed to listen: {e}"),
+            Err(e) => {
+                return crate::i18n::tf("nearby.receiver_failed", &[("error", &e.to_string())])
+            }
         };
         let port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
         if listener.set_nonblocking(true).is_err() {
-            return "Nearby receiver failed to listen".to_string();
+            return crate::i18n::t("nearby.receiver_failed_plain");
         }
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = channel::<ReceiverEvent>();
@@ -336,7 +338,10 @@ impl NearbyNet {
             stop,
             events: rx,
         });
-        format!("Nearby receiver on (port {port}) — PIN {pin}")
+        crate::i18n::tf(
+            "nearby.receiver_on",
+            &[("port", &crate::i18n::fmt_int(port as i64)), ("pin", &pin)],
+        )
     }
 }
 
@@ -359,16 +364,19 @@ fn spawn_discovery(
     // reach us through group membership) if another responder owns it.
     let socket = UdpSocket::bind(("0.0.0.0", MDNS_PORT))
         .or_else(|_| UdpSocket::bind("0.0.0.0:0"))
-        .map_err(|e| format!("discovery socket: {e}"))?;
+        .map_err(|e| crate::i18n::tf("nearby.discovery_socket", &[("error", &e.to_string())]))?;
     let mut notes = Vec::new();
     if let Err(e) = socket.join_multicast_v4(&MDNS_ADDR, &Ipv4Addr::UNSPECIFIED) {
-        notes.push(format!("multicast join failed ({e}); unicast only"));
+        notes.push(crate::i18n::tf(
+            "nearby.multicast_failed",
+            &[("error", &e.to_string())],
+        ));
     }
     let _ = socket.set_multicast_loop_v4(true);
     let _ = socket.set_multicast_ttl_v4(1);
     socket
         .set_read_timeout(Some(Duration::from_millis(250)))
-        .map_err(|e| format!("discovery socket: {e}"))?;
+        .map_err(|e| crate::i18n::tf("nearby.discovery_socket", &[("error", &e.to_string())]))?;
     let (tx, rx) = channel::<DiscoveryEvent>();
     for note in notes {
         let _ = tx.send(DiscoveryEvent::Error(note));
@@ -391,8 +399,9 @@ fn discovery_loop(
         if last_query.elapsed() >= Duration::from_secs(3) {
             last_query = Instant::now();
             if let Err(e) = socket.send_to(&query, (MDNS_ADDR, MDNS_PORT)) {
-                let _ = tx.send(DiscoveryEvent::Error(format!(
-                    "discovery query failed: {e}"
+                let _ = tx.send(DiscoveryEvent::Error(crate::i18n::tf(
+                    "nearby.discovery_query_failed",
+                    &[("error", &e.to_string())],
                 )));
                 // No network route etc: back off but keep trying; the
                 // dialog shows the error and manual entry still works.
@@ -433,7 +442,10 @@ fn discovery_loop(
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.kind() == std::io::ErrorKind::TimedOut => {}
             Err(e) => {
-                let _ = tx.send(DiscoveryEvent::Error(format!("discovery listen: {e}")));
+                let _ = tx.send(DiscoveryEvent::Error(crate::i18n::tf(
+                    "nearby.discovery_listen",
+                    &[("error", &e.to_string())],
+                )));
                 std::thread::sleep(Duration::from_secs(2));
             }
         }
@@ -488,8 +500,8 @@ pub(crate) fn devices_from_packet(packet: &DnsPacket, from: SocketAddr) -> Vec<D
         let fallback_name = instance
             .split('.')
             .next()
-            .unwrap_or("Nearby device")
-            .to_string();
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| crate::i18n::t("nearby.device_fallback"));
         out.push(DiscoveredDevice {
             name: get("name").unwrap_or(fallback_name),
             platform: get("platform").unwrap_or_default(),
@@ -537,8 +549,9 @@ fn receiver_loop(
                 std::thread::sleep(Duration::from_millis(120));
             }
             Err(e) => {
-                let _ = tx.send(ReceiverEvent::Finished(format!(
-                    "Nearby receiver error: {e}"
+                let _ = tx.send(ReceiverEvent::Finished(crate::i18n::tf(
+                    "nearby.receiver_error",
+                    &[("error", &e.to_string())],
                 )));
                 return;
             }
@@ -563,25 +576,23 @@ fn handle_incoming(
     let mut channel = match responder_handshake(stream, identity, pin) {
         Ok(channel) => channel,
         Err(e) => {
-            return format!(
-                "Nearby transfer rejected: handshake failed ({e}). Wrong PIN, or an old unencrypted client."
-            )
+            return crate::i18n::tf("nearby.rejected_handshake", &[("error", &e.to_string())])
         }
     };
     let (kind, payload) = match channel.recv_frame() {
         Ok(v) => v,
-        Err(e) => return format!("Nearby receive failed: {e}"),
+        Err(e) => return crate::i18n::tf("nearby.receive_failed", &[("error", &e.to_string())]),
     };
     if kind != FRAME_HEADER {
-        return "Nearby receive failed: expected header".to_string();
+        return crate::i18n::t("nearby.receive_expected_header");
     }
     let header: TransferHeader = match decode_header(&payload) {
         Ok(h) => h,
-        Err(e) => return format!("Nearby receive failed: {e}"),
+        Err(e) => return crate::i18n::tf("nearby.receive_failed", &[("error", &e.to_string())]),
     };
     if header.sender.public_key != channel.remote_static() {
         let _ = channel.send_frame(FRAME_REJECT, &[]);
-        return "Nearby receive failed: header sender is not the handshake peer".to_string();
+        return crate::i18n::t("nearby.receive_peer_mismatch");
     }
     let assessment = trust.lock().unwrap().assess(&header.sender);
     let auto_dest = match &assessment {
@@ -612,20 +623,20 @@ fn handle_incoming(
         };
         if tx.send(ReceiverEvent::Incoming(prompt)).is_err() {
             let _ = channel.send_frame(FRAME_REJECT, &[]);
-            return "Nearby receive cancelled".to_string();
+            return crate::i18n::t("nearby.receive_cancelled");
         }
         match reply_rx.recv_timeout(Duration::from_secs(300)) {
             Ok(Some(dest)) => dest,
             _ => {
                 let _ = channel.send_frame(FRAME_REJECT, &[]);
-                return "Nearby transfer declined".to_string();
+                return crate::i18n::t("nearby.declined");
             }
         }
     };
     let control = Arc::new(TransferControl::new());
     *receiving.lock().unwrap() = Some(ActiveTransfer {
         control: control.clone(),
-        label: format!("Receiving from {}", header.sender.name),
+        label: crate::i18n::tf("nearby.receiving_from", &[("name", &header.sender.name)]),
         receiving: true,
     });
     let result = receive_files(&mut channel, &header, &dest, Some(control));
@@ -633,17 +644,20 @@ fn handle_incoming(
     match result {
         Ok(paths) => {
             let how = if matches!(assessment, TrustAssessment::Trusted { auto_accept: true }) {
-                " (auto-accepted, trusted device)"
+                crate::i18n::t("nearby.auto_accepted_note")
             } else {
-                ""
+                String::new()
             };
-            format!(
-                "Nearby: received {} file(s) into {}{how}",
-                paths.len(),
-                dest.display()
+            crate::i18n::tf(
+                "nearby.received_into",
+                &[
+                    ("count", &crate::i18n::fmt_int(paths.len() as i64)),
+                    ("path", &dest.display().to_string()),
+                    ("note", &how),
+                ],
             )
         }
-        Err(e) => format!("Nearby receive failed: {e}"),
+        Err(e) => crate::i18n::tf("nearby.receive_failed", &[("error", &e.to_string())]),
     }
 }
 

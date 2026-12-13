@@ -109,14 +109,14 @@ impl Visibility {
 }
 
 pub(crate) const ACCENTS: &[(&str, &str)] = &[
-    ("Blue", "#0067C0"),
-    ("Violet", "#7C3AED"),
-    ("Teal", "#0F766E"),
-    ("Green", "#16A34A"),
-    ("Orange", "#EA580C"),
-    ("Rose", "#E11D48"),
-    ("Amber", "#D97706"),
-    ("Slate", "#475569"),
+    ("settings.accent_blue", "#0067C0"),
+    ("settings.accent_violet", "#7C3AED"),
+    ("settings.accent_teal", "#0F766E"),
+    ("settings.accent_green", "#16A34A"),
+    ("settings.accent_orange", "#EA580C"),
+    ("settings.accent_rose", "#E11D48"),
+    ("settings.accent_amber", "#D97706"),
+    ("settings.accent_slate", "#475569"),
 ];
 
 // ---- paths / portable mode ----------------------------------------------
@@ -792,8 +792,8 @@ pub(crate) struct SettingsDlg {
 
 impl SettingsDlg {
     fn new(settings: &AppSettings, section: usize) -> Self {
-        let field = |id: u32, placeholder: &str, value: &str| {
-            let mut f = TextField::new(ui::WidgetId(id), placeholder);
+        let field = |id: u32, placeholder: String, value: &str| {
+            let mut f = TextField::new(ui::WidgetId(id), &placeholder);
             f.set_text(value.to_string());
             f
         };
@@ -803,27 +803,27 @@ impl SettingsDlg {
             focus: None,
             device_name: field(
                 40,
-                "Device name (blank = computer name)",
+                i18n::t("settings.device_name_ph"),
                 &settings.device_name,
             ),
             receive_folder: field(
                 41,
-                "Receive folder (blank = current folder)",
+                i18n::t("settings.receive_folder_ph"),
                 &settings.receive_folder,
             ),
             index_roots: field(
                 42,
-                "Roots, comma-separated (blank = home)",
+                i18n::t("settings.index_roots_ph"),
                 &settings.index_roots.join(", "),
             ),
             index_exclusions: field(
                 43,
-                "Excluded folders, comma-separated",
+                i18n::t("settings.index_exclusions_ph"),
                 &settings.index_exclusions.join(", "),
             ),
             update_url: field(
                 44,
-                "Manifest URL (blank = no update server)",
+                i18n::t("settings.manifest_url_ph"),
                 &settings.update_manifest_url,
             ),
         }
@@ -896,10 +896,19 @@ fn dialog_rect(w: f32, h: f32) -> Rect {
     Rect::new((w - bw) / 2.0, (h - bh) / 2.0, bw, bh)
 }
 
-/// (content x, content width) inside the dialog.
-fn content_geom(r: &Rect) -> (f32, f32) {
-    let cx = r.left() + SIDEBAR_W + CONTENT_PAD;
+/// (content x, content width) inside the dialog. RTL mirrors the
+/// whole dialog: sidebar on the right, content on the left.
+fn content_geom(r: &Rect, rtl: bool) -> (f32, f32) {
+    let cx = if rtl {
+        r.left() + CONTENT_PAD
+    } else {
+        r.left() + SIDEBAR_W + CONTENT_PAD
+    };
     (cx, r.width() - SIDEBAR_W - CONTENT_PAD * 2.0)
+}
+/// Mirror a rect horizontally inside the dialog (RTL layout).
+fn mirror_x(r: &Rect, x: f32, width: f32) -> f32 {
+    r.left() + r.right() - x - width
 }
 /// Left edge of the control column (card pad + label column + gap).
 fn control_x(cx: f32) -> f32 {
@@ -923,8 +932,8 @@ fn row_top(section: usize, i: usize, r: &Rect) -> f32 {
     }
     y
 }
-fn card_rect(section: usize, i: usize, r: &Rect) -> Rect {
-    let (cx, cw) = content_geom(r);
+fn card_rect(section: usize, i: usize, r: &Rect, rtl: bool) -> Rect {
+    let (cx, cw) = content_geom(r, rtl);
     Rect::new(cx, row_top(section, i, r), cw, row_h(section, i))
 }
 /// Y of a 32px control centred in row `i`'s card.
@@ -932,7 +941,8 @@ fn control_y(section: usize, i: usize, r: &Rect) -> f32 {
     row_top(section, i, r) + (row_h(section, i) - CONTROL_H) / 2.0
 }
 fn toggle_rect(section: usize, i: usize, r: &Rect) -> Rect {
-    let (cx, cw) = content_geom(r);
+    // LTR geometry; layout() mirrors every act rect for RTL.
+    let (cx, cw) = content_geom(r, false);
     Rect::new(
         cx + cw - CARD_PAD - TOGGLE_W,
         control_y(section, i, r),
@@ -950,7 +960,13 @@ fn trusted_row_top(r: &Rect, i: usize) -> f32 {
 
 /// Shared layout for drawing + hit-testing: every rect returned here is
 /// exactly the rect the painter draws for that control.
-fn layout(section: usize, w: f32, h: f32, trusted_count: usize) -> (Rect, Vec<(Act, Rect)>) {
+fn layout(
+    section: usize,
+    w: f32,
+    h: f32,
+    trusted_count: usize,
+    rtl: bool,
+) -> (Rect, Vec<(Act, Rect)>) {
     let r = dialog_rect(w, h);
     let mut acts: Vec<(Act, Rect)> = Vec::new();
     for i in 0..SECTIONS.len() {
@@ -968,7 +984,7 @@ fn layout(section: usize, w: f32, h: f32, trusted_count: usize) -> (Rect, Vec<(A
         Act::Close,
         Rect::new(r.right() - 48.0, r.top() + 16.0, 32.0, 32.0),
     ));
-    let (cx, cw) = content_geom(&r);
+    let (cx, cw) = content_geom(&r, false);
     let kx = control_x(cx);
     let kw = control_w(cw);
     // Segmented rows stretch across the whole control column so their
@@ -1124,6 +1140,20 @@ fn layout(section: usize, w: f32, h: f32, trusted_count: usize) -> (Rect, Vec<(A
             ));
         }
     }
+    if rtl {
+        // Mirror every control inside the dialog: sidebar items and
+        // the close button swap sides, segmented/accent order
+        // reverses (first item rightmost), toggles land on the left,
+        // and the label column ends up on the right of each card.
+        for (_, rect) in &mut acts {
+            *rect = Rect::new(
+                mirror_x(&r, rect.left(), rect.width()),
+                rect.top(),
+                rect.width(),
+                rect.height(),
+            );
+        }
+    }
     (r, acts)
 }
 
@@ -1161,7 +1191,10 @@ impl App {
             Ok(status) => (status, None),
             Err(err) => (
                 platform::shell::current_status(),
-                Some(format!("Shell registration failed: {err}")),
+                Some(i18n::tf(
+                    "settings.shell_failed",
+                    &[("error", &err.to_string())],
+                )),
             ),
         };
         self.settings.shell_default = status.default_file_manager;
@@ -1292,7 +1325,7 @@ impl App {
                 self.sync_settings_fields();
                 self.save_settings();
                 self.start_indexing();
-                self.tab().status = "Reindexing with new roots/exclusions…".into();
+                self.tab().status = i18n::t("settings.reindexing");
                 return;
             }
             Act::Close => {
@@ -1308,7 +1341,7 @@ impl App {
             return false;
         };
         let trusted_count = self.nearby_net.trust.lock().unwrap().devices().len();
-        let (r, acts) = layout(dlg.section, w, h, trusted_count);
+        let (r, acts) = layout(dlg.section, w, h, trusted_count, i18n::is_rtl());
         let pt = Point::new(x, y);
         if !r.contains(pt) {
             self.close_settings();
@@ -1429,13 +1462,24 @@ impl App {
     /// track, light knob.
     fn draw_toggle(&self, p: &mut Painter, rect: Rect, on: bool) {
         let t = &self.theme;
-        let track = Rect::new(rect.right() - 40.0, rect.center().y - 10.0, 40.0, 20.0);
+        let rtl = i18n::is_rtl();
+        let track = Rect::new(
+            if rtl {
+                rect.left()
+            } else {
+                rect.right() - 40.0
+            },
+            rect.center().y - 10.0,
+            40.0,
+            20.0,
+        );
         p.rounded_rect(track, 10.0, if on { t.accent } else { t.background });
         if !on {
             p.border(track, 10.0, 1.0, t.text_muted.with_alpha(160));
         }
         let knob = 12.0;
-        let kx = if on {
+        // "On" knob sits at the trailing edge: right in LTR, left in RTL.
+        let kx = if on != rtl {
             track.right() - knob - 4.0
         } else {
             track.left() + 4.0
@@ -1505,23 +1549,40 @@ impl App {
         note: &str,
     ) {
         let t = &self.theme;
-        let x = card.left() + CARD_PAD;
+        let rtl = i18n::is_rtl();
+        // Label column: left in LTR, right in RTL (controls mirror to
+        // the opposite side via layout()).
+        let align = |s: &str, size: f32| {
+            if rtl {
+                card.right() - CARD_PAD - text.width(s, size)
+            } else {
+                card.left() + CARD_PAD
+            }
+        };
         let label = text.fit(label, t.font_size, LABEL_W);
         if note.is_empty() {
             text.draw(
                 p,
                 &label,
-                x,
+                align(&label, t.font_size),
                 card.center().y + t.font_size * 0.36,
                 t.font_size,
                 t.text,
             );
         } else {
-            text.draw(p, &label, x, card.center().y - 4.0, t.font_size, t.text);
             text.draw(
                 p,
-                &text.fit(note, 11.5, LABEL_W),
-                x,
+                &label,
+                align(&label, t.font_size),
+                card.center().y - 4.0,
+                t.font_size,
+                t.text,
+            );
+            let note = text.fit(note, 11.5, LABEL_W);
+            text.draw(
+                p,
+                &note,
+                align(&note, 11.5),
                 card.center().y + 16.0,
                 11.5,
                 t.text_muted,
@@ -1540,11 +1601,17 @@ impl App {
         pitch: f32,
     ) {
         let t = &self.theme;
+        let rtl = i18n::is_rtl();
         for (i, (line, emphasised)) in lines.iter().enumerate() {
+            let line = text.fit(line, 12.5, card.width() - CARD_PAD * 2.0);
             text.draw(
                 p,
-                &text.fit(line, 12.5, card.width() - CARD_PAD * 2.0),
-                card.left() + CARD_PAD,
+                &line,
+                if rtl {
+                    card.right() - CARD_PAD - text.width(&line, 12.5)
+                } else {
+                    card.left() + CARD_PAD
+                },
                 card.top() + first_baseline + i as f32 * pitch,
                 12.5,
                 if *emphasised { t.text } else { t.text_muted },
@@ -1559,7 +1626,16 @@ impl App {
         let t = &self.theme;
         p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::from_argb_u32(0x4d00_0000));
         let trusted_count = self.nearby_net.trust.lock().unwrap().devices().len();
-        let (r, acts) = layout(dlg.section, w, h, trusted_count);
+        let rtl = i18n::is_rtl();
+        let (r, acts) = layout(dlg.section, w, h, trusted_count, rtl);
+        // Right-align helper for RTL text (draw x is the left edge).
+        let align = |s: &str, size: f32, left: f32, right: f32| {
+            if rtl {
+                right - text.width(s, size)
+            } else {
+                left
+            }
+        };
         // Dialog chrome: 8px radius (Win11 window), soft shadow, page
         // background with surface cards on top.
         p.shadow(
@@ -1570,38 +1646,65 @@ impl App {
             Color::from_argb_u32(0x4000_0000),
         );
         p.rounded_rect(r, 8.0, t.surface_hover);
-        // Sidebar: rounded on the dialog's left edge only — square off the
-        // divider side so the fill does not eat the dialog corners.
+        // Sidebar: rounded on the dialog's leading edge only (left in
+        // LTR, right in RTL) — square off the divider side so the fill
+        // does not eat the dialog corners.
+        let sidebar_x = if rtl { r.right() - SIDEBAR_W } else { r.left() };
         p.rounded_rect(
-            Rect::new(r.left(), r.top(), SIDEBAR_W, r.height()),
+            Rect::new(sidebar_x, r.top(), SIDEBAR_W, r.height()),
             8.0,
             t.background,
         );
         p.fill_rect(
-            Rect::new(r.left() + SIDEBAR_W - 8.0, r.top(), 8.0, r.height()),
+            Rect::new(
+                if rtl {
+                    sidebar_x
+                } else {
+                    sidebar_x + SIDEBAR_W - 8.0
+                },
+                r.top(),
+                8.0,
+                r.height(),
+            ),
             t.background,
         );
         p.fill_rect(
-            Rect::new(r.left() + SIDEBAR_W, r.top(), 1.0, r.height()),
+            Rect::new(
+                if rtl {
+                    sidebar_x - 1.0
+                } else {
+                    sidebar_x + SIDEBAR_W
+                },
+                r.top(),
+                1.0,
+                r.height(),
+            ),
             t.border,
         );
         p.border(r, 8.0, 1.0, t.border);
+        let title = i18n::t("settings.title");
         text.draw(
             p,
-            &i18n::t("settings.title"),
-            r.left() + 24.0,
+            &title,
+            align(&title, 18.0, sidebar_x + 24.0, sidebar_x + SIDEBAR_W - 24.0),
             r.top() + 38.0,
             18.0,
             t.text,
         );
+        let subtitle = if portable_mode() {
+            i18n::t("settings.portable_mode")
+        } else {
+            i18n::t("settings.ctrl_comma")
+        };
         text.draw(
             p,
-            if portable_mode() {
-                "Portable mode"
-            } else {
-                "Ctrl+, anywhere"
-            },
-            r.left() + 24.0,
+            &subtitle,
+            align(
+                &subtitle,
+                11.5,
+                sidebar_x + 24.0,
+                sidebar_x + SIDEBAR_W - 24.0,
+            ),
             r.top() + 58.0,
             11.5,
             t.text_muted,
@@ -1611,9 +1714,14 @@ impl App {
                 let selected = *i == dlg.section;
                 if selected {
                     p.rounded_rect(*rect, 6.0, t.surface_selected);
-                    // WinUI navigation indicator bar.
+                    // WinUI navigation indicator bar (leading edge).
                     p.rounded_rect(
-                        Rect::new(rect.left(), rect.center().y - 10.0, 3.0, 20.0),
+                        Rect::new(
+                            if rtl { rect.right() - 3.0 } else { rect.left() },
+                            rect.center().y - 10.0,
+                            3.0,
+                            20.0,
+                        ),
                         1.5,
                         t.accent,
                     );
@@ -1626,10 +1734,11 @@ impl App {
                         rect.contains(self.hover),
                     );
                 }
+                let label = section_label(*i);
                 text.draw(
                     p,
-                    &section_label(*i),
-                    rect.left() + 16.0,
+                    &label,
+                    align(&label, t.font_size, rect.left() + 16.0, rect.right() - 16.0),
                     rect.center().y + t.font_size * 0.36,
                     t.font_size,
                     t.text,
@@ -1657,30 +1766,26 @@ impl App {
         // Sidebar footer: two short lines that fit the 200px rail (the old
         // single line was clipped by the divider), above a hairline.
         p.fill_rect(
-            Rect::new(r.left() + 24.0, r.bottom() - 56.0, SIDEBAR_W - 48.0, 1.0),
+            Rect::new(sidebar_x + 24.0, r.bottom() - 56.0, SIDEBAR_W - 48.0, 1.0),
             t.border,
         );
+        for (key, dy) in [("settings.saves_auto", 36.0), ("settings.esc_closes", 20.0)] {
+            let line = i18n::t(key);
+            text.draw(
+                p,
+                &line,
+                align(&line, 11.5, sidebar_x + 24.0, sidebar_x + SIDEBAR_W - 24.0),
+                r.bottom() - dy,
+                11.5,
+                t.text_muted,
+            );
+        }
+        let (cx, cw) = content_geom(&r, rtl);
+        let heading = section_label(dlg.section);
         text.draw(
             p,
-            "Saves automatically",
-            r.left() + 24.0,
-            r.bottom() - 36.0,
-            11.5,
-            t.text_muted,
-        );
-        text.draw(
-            p,
-            "Esc closes",
-            r.left() + 24.0,
-            r.bottom() - 20.0,
-            11.5,
-            t.text_muted,
-        );
-        let (cx, cw) = content_geom(&r);
-        text.draw(
-            p,
-            &section_label(dlg.section),
-            cx,
+            &heading,
+            align(&heading, 22.0, cx, cx + cw),
             r.top() + 42.0,
             22.0,
             t.text,
@@ -1689,11 +1794,11 @@ impl App {
         // Setting cards behind the rows of this section.
         let row_count = [7usize, 5, 3, 3, 6, 3][dlg.section.min(5)];
         for i in 0..row_count {
-            self.draw_card(p, card_rect(dlg.section, i, &r));
+            self.draw_card(p, card_rect(dlg.section, i, &r, rtl));
         }
         match dlg.section {
             0 => {
-                let card = |i: usize| card_rect(0, i, &r);
+                let card = |i: usize| card_rect(0, i, &r, rtl);
                 self.draw_row_label(
                     p,
                     text,
@@ -1705,7 +1810,7 @@ impl App {
                 let accent_note = ACCENTS
                     .iter()
                     .find(|(_, hex)| s.accent_hex.eq_ignore_ascii_case(hex))
-                    .map(|(name, hex)| format!("{name} · {hex}"))
+                    .map(|(name, hex)| format!("{} · {hex}", i18n::t(name)))
                     .unwrap_or_else(|| s.accent_hex.clone());
                 self.draw_row_label(p, text, card(1), &i18n::t("settings.accent"), &accent_note);
                 self.draw_row_label(
@@ -1733,22 +1838,27 @@ impl App {
                 );
                 // Font-size value centred between the stepper buttons,
                 // preview text after them on the same baseline.
-                let kx = control_x(cx);
+                // Control column mirrors in RTL: stepper at its right
+                // end, preview text to its left, right-aligned.
+                let kw = control_w(cw);
+                let kx = if rtl { cx + CARD_PAD } else { control_x(cx) };
+                let stepper_x = if rtl { kx + kw - 112.0 } else { kx };
                 let cy = card(3).center().y;
                 let value = format!("{}", s.font_size);
                 let vw = text.width(&value, t.font_size + 1.0);
                 text.draw(
                     p,
                     &value,
-                    kx + 56.0 - vw / 2.0,
+                    stepper_x + 56.0 - vw / 2.0,
                     cy + (t.font_size + 1.0) * 0.36,
                     t.font_size + 1.0,
                     t.text,
                 );
+                let preview = text.fit(&i18n::t("settings.font_preview"), t.font_size, kw - 128.0);
                 text.draw(
                     p,
-                    &text.fit("The quick brown fox", t.font_size, control_w(cw) - 128.0),
-                    kx + 128.0,
+                    &preview,
+                    align(&preview, t.font_size, kx + 128.0, stepper_x - 16.0),
                     cy + t.font_size * 0.36,
                     t.font_size,
                     t.text_muted,
@@ -1759,7 +1869,7 @@ impl App {
                             let label = match pref {
                                 ThemePref::Light => i18n::t("settings.light"),
                                 ThemePref::Dark => i18n::t("settings.dark"),
-                                ThemePref::System => i18n::t("settings.system"),
+                                ThemePref::System => i18n::t("common.system_pref"),
                             };
                             self.draw_segment(p, text, *rect, &label, s.theme_pref == *pref);
                         }
@@ -1789,10 +1899,11 @@ impl App {
                                     p.circle_border(center, 20.0, 1.5, t.text_muted);
                                 }
                             }
-                            let tw = text.width(name, 11.0);
+                            let name = i18n::t(name);
+                            let tw = text.width(&name, 11.0);
                             text.draw(
                                 p,
-                                name,
+                                &name,
                                 rect.center().x - tw / 2.0,
                                 rect.top() + 56.0,
                                 11.0,
@@ -1820,7 +1931,11 @@ impl App {
                             // Combo-box look: left-aligned value, chevron
                             // pinned to the right edge of the hit rect.
                             let label = if s.language == "system" {
-                                format!("{} ({})", i18n::t("settings.system"), i18n::locale().tag())
+                                format!(
+                                    "{} ({})",
+                                    i18n::t("common.system_pref"),
+                                    i18n::locale().tag()
+                                )
                             } else {
                                 i18n::LANGUAGES
                                     .iter()
@@ -1831,19 +1946,25 @@ impl App {
                             p.rounded_rect(*rect, 6.0, t.background);
                             p.border(*rect, 6.0, 1.0, t.border);
                             let size = (t.font_size - 1.0).min(13.5);
+                            let label = text.fit(&label, size, rect.width() - 44.0);
                             text.draw(
                                 p,
-                                &text.fit(&label, size, rect.width() - 44.0),
-                                rect.left() + 12.0,
+                                &label,
+                                align(&label, size, rect.left() + 12.0, rect.right() - 12.0),
                                 rect.center().y + size * 0.36,
                                 size,
                                 t.text,
                             );
-                            let tw = text.width("›", 16.0);
+                            let chevron = if rtl { "‹" } else { "›" };
+                            let tw = text.width(chevron, 16.0);
                             text.draw(
                                 p,
-                                "›",
-                                rect.right() - 12.0 - tw,
+                                chevron,
+                                if rtl {
+                                    rect.left() + 12.0
+                                } else {
+                                    rect.right() - 12.0 - tw
+                                },
                                 rect.center().y + 6.0,
                                 16.0,
                                 t.text_muted,
@@ -1856,7 +1977,7 @@ impl App {
                 }
             }
             1 => {
-                let card = |i: usize| card_rect(1, i, &r);
+                let card = |i: usize| card_rect(1, i, &r, rtl);
                 self.draw_row_label(p, text, card(0), &i18n::t("settings.show_hidden"), "Ctrl+H");
                 self.draw_row_label(
                     p,
@@ -1873,7 +1994,13 @@ impl App {
                     &i18n::t("settings.verify_copies"),
                     &i18n::t("settings.verify_copies_sub"),
                 );
-                self.draw_row_label(p, text, card(4), "Reduce motion", "Instant hover, no fades");
+                self.draw_row_label(
+                    p,
+                    text,
+                    card(4),
+                    &i18n::t("settings.reduce_motion"),
+                    &i18n::t("settings.reduce_motion_sub"),
+                );
                 let info = Rect::new(cx, row_top(1, 5, &r), cw, 88.0);
                 self.draw_card(p, info);
                 self.draw_card_lines(
@@ -1883,16 +2010,13 @@ impl App {
                     &[
                         (
                             if s.single_click {
-                                "Single click opens; Ctrl/Shift+click still selects.".into()
+                                i18n::t("settings.single_click_note")
                             } else {
-                                "Double click opens; single click selects.".into()
+                                i18n::t("settings.double_click_note")
                             },
                             true,
                         ),
-                        (
-                            "Ctrl+H toggles hidden files · Esc closes Settings.".into(),
-                            false,
-                        ),
+                        (i18n::t("settings.behavior_hint"), false),
                     ],
                     36.0,
                     24.0,
@@ -1919,7 +2043,7 @@ impl App {
                 }
             }
             2 => {
-                let card = |i: usize| card_rect(2, i, &r);
+                let card = |i: usize| card_rect(2, i, &r, rtl);
                 self.draw_row_label(
                     p,
                     text,
@@ -1942,29 +2066,27 @@ impl App {
                     &i18n::t("settings.receive_folder_sub"),
                 );
                 let note = match s.visibility {
-                    Visibility::Everyone => {
-                        "Announced on your local network while the receiver is on."
-                    }
-                    Visibility::Trusted => {
-                        "Not announced. Trusted devices below can auto-accept; others use address + PIN / QR."
-                    }
-                    Visibility::Hidden => "Not announced. Others can still send via address + PIN.",
+                    Visibility::Everyone => i18n::t("settings.vis_everyone_note"),
+                    Visibility::Trusted => i18n::t("settings.vis_trusted_note"),
+                    Visibility::Hidden => i18n::t("settings.vis_hidden_note"),
                 };
+                let note = text.fit(&note, 12.5, cw);
                 text.draw(
                     p,
-                    &text.fit(note, 12.5, cw),
-                    cx,
+                    &note,
+                    align(&note, 12.5, cx, cx + cw),
                     row_top(2, 3, &r) + 20.0,
                     12.5,
                     t.text_muted,
                 );
+                let fingerprint = i18n::tf(
+                    "settings.key_fingerprint",
+                    &[("fingerprint", &self.nearby_net.identity.fingerprint())],
+                );
                 text.draw(
                     p,
-                    &format!(
-                        "Your key fingerprint: {}",
-                        self.nearby_net.identity.fingerprint()
-                    ),
-                    cx,
+                    &fingerprint,
+                    align(&fingerprint, 12.5, cx, cx + cw),
                     row_top(2, 3, &r) + 42.0,
                     12.5,
                     t.text_muted,
@@ -1972,10 +2094,11 @@ impl App {
                 // Trusted devices (TOFU pins) with auto-accept + remove,
                 // grouped in one card with hairline row dividers.
                 let devices: Vec<_> = self.nearby_net.trust.lock().unwrap().devices().to_vec();
+                let trusted_heading = i18n::t("settings.trusted_devices");
                 text.draw(
                     p,
-                    &i18n::t("settings.trusted_devices"),
-                    cx,
+                    &trusted_heading,
+                    align(&trusted_heading, t.font_size, cx, cx + cw),
                     trusted_row_top(&r, 0) - 16.0,
                     t.font_size,
                     t.text,
@@ -1989,10 +2112,11 @@ impl App {
                 );
                 self.draw_card(p, trusted_card);
                 if devices.is_empty() {
+                    let empty = i18n::t("settings.no_trusted");
                     text.draw(
                         p,
-                        "None yet — accepting a transfer trusts that device's key.",
-                        cx + CARD_PAD,
+                        &empty,
+                        align(&empty, 12.5, cx + CARD_PAD, cx + cw - CARD_PAD),
                         trusted_card.center().y + 5.0,
                         12.5,
                         t.text_muted,
@@ -2006,37 +2130,61 @@ impl App {
                             t.border,
                         );
                     }
-                    // Same geometry as layout(): toggle, then Remove.
-                    let toggle_x = cx + cw - CARD_PAD - 112.0 - 16.0 - TOGGLE_W;
-                    let auto_label = "auto-accept";
-                    let auto_w = text.width(auto_label, 12.0);
-                    let label = format!("{}  ·  key {}", device.name, device.fingerprint());
+                    // Same geometry as layout(): toggle, then Remove
+                    // (mirrored to the left in RTL, label on the right).
+                    let toggle_x = if rtl {
+                        cx + CARD_PAD + 112.0 + 16.0
+                    } else {
+                        cx + cw - CARD_PAD - 112.0 - 16.0 - TOGGLE_W
+                    };
+                    let auto_label = i18n::t("settings.auto_accept");
+                    let auto_w = text.width(&auto_label, 12.0);
+                    let label = i18n::tf(
+                        "settings.device_key",
+                        &[
+                            ("name", &device.name),
+                            ("fingerprint", &device.fingerprint()),
+                        ],
+                    );
+                    let label_room = if rtl {
+                        (cx + cw - CARD_PAD - (toggle_x + TOGGLE_W + 8.0 + auto_w + 16.0)).max(40.0)
+                    } else {
+                        (toggle_x - 8.0 - auto_w - 16.0 - (cx + CARD_PAD)).max(40.0)
+                    };
+                    let label = text.fit(&label, 13.0, label_room);
                     text.draw(
                         p,
-                        &text.fit(
-                            &label,
-                            13.0,
-                            (toggle_x - 8.0 - auto_w - 16.0 - (cx + CARD_PAD)).max(40.0),
-                        ),
-                        cx + CARD_PAD,
+                        &label,
+                        align(&label, 13.0, cx + CARD_PAD, cx + cw - CARD_PAD),
                         y + TRUSTED_ROW_H / 2.0 + 5.0,
                         13.0,
                         t.text,
                     );
                     text.draw(
                         p,
-                        auto_label,
-                        toggle_x - 8.0 - auto_w,
+                        &auto_label,
+                        if rtl {
+                            toggle_x + TOGGLE_W + 8.0
+                        } else {
+                            toggle_x - 8.0 - auto_w
+                        },
                         y + TRUSTED_ROW_H / 2.0 + 4.0,
                         12.0,
                         t.text_muted,
                     );
                 }
                 if devices.len() > TRUSTED_SHOWN {
+                    let more = i18n::tf(
+                        "common.more",
+                        &[(
+                            "count",
+                            &i18n::fmt_int((devices.len() - TRUSTED_SHOWN) as i64),
+                        )],
+                    );
                     text.draw(
                         p,
-                        &format!("… and {} more", devices.len() - TRUSTED_SHOWN),
-                        cx,
+                        &more,
+                        align(&more, 12.0, cx, cx + cw),
                         trusted_card.bottom() + 20.0,
                         12.0,
                         t.text_muted,
@@ -2073,7 +2221,7 @@ impl App {
                 }
             }
             3 => {
-                let card = |i: usize| card_rect(3, i, &r);
+                let card = |i: usize| card_rect(3, i, &r, rtl);
                 self.draw_row_label(
                     p,
                     text,
@@ -2096,12 +2244,15 @@ impl App {
                     text,
                     info,
                     &[
+                        (i18n::t("settings.index_note"), false),
+                        (self.index_status.clone(), true),
                         (
-                            "Comma-separated paths; ~ expands to your home folder.".into(),
+                            i18n::tf(
+                                "settings.index_file",
+                                &[("path", &index_path().display().to_string())],
+                            ),
                             false,
                         ),
-                        (self.index_status.clone(), true),
-                        (format!("Index file: {}", index_path().display()), false),
                     ],
                     32.0,
                     24.0,
@@ -2128,73 +2279,73 @@ impl App {
                 }
             }
             4 => {
-                let card = |i: usize| card_rect(4, i, &r);
+                let card = |i: usize| card_rect(4, i, &r, rtl);
                 self.draw_row_label(
                     p,
                     text,
                     card(0),
-                    "Default file manager",
-                    "Folders open here",
+                    &i18n::t("settings.default_fm"),
+                    &i18n::t("settings.default_fm_sub"),
                 );
                 self.draw_row_label(
                     p,
                     text,
                     card(1),
-                    "Context menus",
-                    if cfg!(windows) {
-                        "In Windows Explorer"
+                    &i18n::t("settings.context_menus"),
+                    &if cfg!(windows) {
+                        i18n::t("settings.context_menus_win")
                     } else {
-                        "Nautilus / Dolphin / Nemo"
+                        "Nautilus / Dolphin / Nemo".to_string()
                     },
                 );
                 self.draw_row_label(
                     p,
                     text,
                     card(2),
-                    "Thumbnail & preview",
-                    if cfg!(windows) {
-                        "Needs crabby_shell.dll"
+                    &i18n::t("settings.thumbnail_preview"),
+                    &if cfg!(windows) {
+                        i18n::t("settings.thumbnail_dll")
                     } else {
-                        "Windows only"
+                        i18n::t("settings.windows_only")
                     },
                 );
                 self.draw_row_label(
                     p,
                     text,
                     card(3),
-                    "GPU acceleration",
-                    "Vulkan swapchain presentation",
+                    &i18n::t("settings.gpu"),
+                    &i18n::t("settings.gpu_sub"),
                 );
-                self.draw_row_label(p, text, card(4), "SMB signing", "Require for all shares");
+                self.draw_row_label(
+                    p,
+                    text,
+                    card(4),
+                    &i18n::t("settings.smb_signing"),
+                    &i18n::t("settings.smb_signing_sub"),
+                );
                 self.draw_row_label(
                     p,
                     text,
                     card(5),
-                    "SMB encryption",
-                    "Require SMB 3.x encryption",
+                    &i18n::t("settings.smb_encryption"),
+                    &i18n::t("settings.smb_encryption_sub"),
                 );
                 let info = Rect::new(cx, row_top(4, 6, &r), cw, 88.0);
                 self.draw_card(p, info);
                 let explanation: Vec<String> = if cfg!(windows) {
                     vec![
-                        "Per-user registry only (HKCU). Default-handler uses the per-user folder-open".into(),
-                        "override; turning it off restores Windows Explorer exactly. Not yet tested on Windows.".into(),
+                        i18n::t("settings.shell_win_1"),
+                        i18n::t("settings.shell_win_2"),
                     ]
                 } else {
                     vec![
-                        "Writes per-user files only: a .desktop entry, mimeapps.list default, and"
-                            .into(),
-                        "Nautilus/Dolphin/Nemo context-menu entries. Turning off removes them."
-                            .into(),
+                        i18n::t("settings.shell_unix_1"),
+                        i18n::t("settings.shell_unix_2"),
                     ]
                 };
                 let mut lines: Vec<(String, bool)> = vec![(dlg.shell_status.clone(), true)];
                 lines.extend(explanation.into_iter().map(|l| (l, false)));
-                lines.push((
-                    "Also available headlessly: --register-shell / --unregister-shell / --shell-status."
-                        .into(),
-                    false,
-                ));
+                lines.push((i18n::t("settings.shell_headless"), false));
                 self.draw_card_lines(p, text, info, &lines, 24.0, 20.0);
                 for (act, rect) in &acts {
                     match act {
@@ -2207,11 +2358,11 @@ impl App {
                         Act::ToggleShellHandlers => self.draw_toggle(p, *rect, s.shell_handlers),
                         Act::GpuMode(mode) => {
                             let label = match mode {
-                                crate::gpu_present::GpuMode::Auto => "Auto",
-                                crate::gpu_present::GpuMode::On => "On",
-                                crate::gpu_present::GpuMode::Off => "Off",
+                                crate::gpu_present::GpuMode::Auto => i18n::t("common.auto"),
+                                crate::gpu_present::GpuMode::On => i18n::t("common.on"),
+                                crate::gpu_present::GpuMode::Off => i18n::t("common.off"),
                             };
-                            self.draw_segment(p, text, *rect, label, s.gpu_mode == *mode);
+                            self.draw_segment(p, text, *rect, &label, s.gpu_mode == *mode);
                         }
                         _ => {}
                     }
@@ -2219,20 +2370,29 @@ impl App {
             }
             _ => {
                 // Update controls (rows 0-2), then status + info card.
-                let card = |i: usize| card_rect(5, i, &r);
+                let card = |i: usize| card_rect(5, i, &r, rtl);
                 self.draw_row_label(
                     p,
                     text,
                     card(0),
-                    "Check on startup",
-                    "Only if a server is set",
+                    &i18n::t("settings.check_startup"),
+                    &i18n::t("settings.check_startup_sub"),
                 );
-                self.draw_row_label(p, text, card(1), "Update server", "Signed manifest URL");
+                self.draw_row_label(
+                    p,
+                    text,
+                    card(1),
+                    &i18n::t("settings.update_server"),
+                    &i18n::t("settings.update_server_sub"),
+                );
                 self.draw_row_label(
                     p,
                     text,
                     card(2),
-                    &format!("Version {}", env!("CARGO_PKG_VERSION")),
+                    &i18n::tf(
+                        "settings.version",
+                        &[("version", env!("CARGO_PKG_VERSION"))],
+                    ),
                     "",
                 );
                 for (act, rect) in &acts {
@@ -2254,10 +2414,10 @@ impl App {
                                 p,
                                 text,
                                 *rect,
-                                if self.update.busy {
-                                    "Checking…"
+                                &if self.update.busy {
+                                    i18n::t("settings.checking")
                                 } else {
-                                    "Check for updates"
+                                    i18n::t("settings.check_updates")
                                 },
                                 true,
                             );
@@ -2271,22 +2431,28 @@ impl App {
                 lines.extend(
                     [
                         "CrabbyFiles — crabbyfiles.com".to_string(),
-                        "One file explorer for Windows, Linux, and Mac — same look, same behavior, wherever you switch.".to_string(),
-                        format!("Settings: {}", settings_path().display()),
-                        format!("Data: {}", data_dir().display()),
-                        format!(
-                            "Portable mode: {}",
-                            if portable_mode() {
-                                "on (config + data beside the executable)"
-                            } else {
-                                "off (add portable.txt beside the executable, or set CRABBY_PORTABLE=1)"
-                            }
+                        i18n::t("settings.about_tagline"),
+                        i18n::tf(
+                            "settings.about_settings_path",
+                            &[("path", &settings_path().display().to_string())],
                         ),
-                        "Built entirely in Rust on our own UI engine — no third-party crates, no dependencies above the OS.".to_string(),
-                        "Privacy: no telemetry, no analytics, nothing is sent anywhere unless you start it".to_string(),
-                        "(nearby share, network locations, or an update check you configured).".to_string(),
-                        format!("Crash logs (local only): {}", crash_dir().display()),
-                        "License: not yet selected (private development build).".to_string(),
+                        i18n::tf(
+                            "settings.about_data_path",
+                            &[("path", &data_dir().display().to_string())],
+                        ),
+                        if portable_mode() {
+                            i18n::t("settings.portable_on")
+                        } else {
+                            i18n::t("settings.portable_off")
+                        },
+                        i18n::t("settings.about_built"),
+                        i18n::t("settings.about_privacy_1"),
+                        i18n::t("settings.about_privacy_2"),
+                        i18n::tf(
+                            "settings.about_crash",
+                            &[("path", &crash_dir().display().to_string())],
+                        ),
+                        i18n::t("settings.about_license"),
                     ]
                     .into_iter()
                     .map(|l| (l, false)),
@@ -2331,18 +2497,29 @@ impl App {
                 &[("count", &i18n::fmt_int(paths.len() as i64))],
             )
         };
+        let rtl = i18n::is_rtl();
+        let title = text.fit(&title, 16.0, bw - 48.0);
         text.draw(
             p,
-            &text.fit(&title, 16.0, bw - 48.0),
-            r.left() + 24.0,
+            &title,
+            if rtl {
+                r.right() - 24.0 - text.width(&title, 16.0)
+            } else {
+                r.left() + 24.0
+            },
             r.top() + 44.0,
             16.0,
             t.text,
         );
+        let restore = i18n::t("dialog.trash_restore");
         text.draw(
             p,
-            &i18n::t("dialog.trash_restore"),
-            r.left() + 24.0,
+            &restore,
+            if rtl {
+                r.right() - 24.0 - text.width(&restore, 13.0)
+            } else {
+                r.left() + 24.0
+            },
             r.top() + 74.0,
             13.0,
             t.text_muted,
@@ -2368,10 +2545,14 @@ impl App {
         );
     }
     fn confirm_rects(r: Rect) -> (Rect, Rect) {
-        (
-            Rect::new(r.left() + 24.0, r.bottom() - 60.0, 160.0, 36.0),
-            Rect::new(r.right() - 184.0, r.bottom() - 60.0, 160.0, 36.0),
-        )
+        // (cancel, confirm); RTL mirrors: cancel right, confirm left.
+        let cancel = Rect::new(r.left() + 24.0, r.bottom() - 60.0, 160.0, 36.0);
+        let confirm = Rect::new(r.right() - 184.0, r.bottom() - 60.0, 160.0, 36.0);
+        if i18n::is_rtl() {
+            (confirm, cancel)
+        } else {
+            (cancel, confirm)
+        }
     }
     pub(crate) fn confirm_delete_click(&mut self, x: f32, y: f32, w: f32, h: f32) -> bool {
         if self.confirm_delete.is_none() {
@@ -2387,7 +2568,7 @@ impl App {
             }
         } else if cancel.contains(pt) || !r.contains(pt) {
             self.confirm_delete = None;
-            self.tab().status = "Delete cancelled".into();
+            self.tab().status = i18n::t("settings.delete_cancelled");
         }
         true
     }
@@ -2403,7 +2584,7 @@ impl App {
             }
             Key::Escape => {
                 self.confirm_delete = None;
-                self.tab().status = "Delete cancelled".into();
+                self.tab().status = i18n::t("settings.delete_cancelled");
             }
             _ => {}
         }
@@ -2501,6 +2682,43 @@ mod tests {
         assert!(portable_mode_in(None, &dir));
         assert!(!portable_mode_in(Some("0"), &dir)); // env can force off
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_layout_mirrors_for_rtl() {
+        let (r, ltr) = layout(0, 1200.0, 800.0, 2, false);
+        let (r2, rtl) = layout(0, 1200.0, 800.0, 2, true);
+        assert_eq!(r.left(), r2.left());
+        assert_eq!(ltr.len(), rtl.len());
+        for ((act, a), (act2, b)) in ltr.iter().zip(rtl.iter()) {
+            assert_eq!(act, act2);
+            // Every RTL rect is the exact horizontal mirror of LTR.
+            assert!((b.left() - mirror_x(&r, a.left(), a.width())).abs() < 0.01);
+            assert_eq!(a.top(), b.top());
+            assert_eq!(a.width(), b.width());
+        }
+        // Sidebar section items move to the right half, close to the
+        // left, toggles to the left of the content area.
+        let section0 = rtl.iter().find(|(a, _)| *a == Act::Section(0)).unwrap().1;
+        assert!(section0.left() > r.center().x);
+        let close = rtl.iter().find(|(a, _)| *a == Act::Close).unwrap().1;
+        assert!(close.left() < r.center().x);
+        let (cx_ltr, cw) = content_geom(&r, false);
+        let (cx_rtl, cw2) = content_geom(&r, true);
+        assert_eq!(cw, cw2);
+        assert!(cx_rtl < cx_ltr);
+        // First theme segment is rightmost in RTL.
+        let light = rtl
+            .iter()
+            .find(|(a, _)| *a == Act::Theme(ThemePref::Light))
+            .unwrap()
+            .1;
+        let system = rtl
+            .iter()
+            .find(|(a, _)| *a == Act::Theme(ThemePref::System))
+            .unwrap()
+            .1;
+        assert!(light.left() > system.left());
     }
 
     #[test]

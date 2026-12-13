@@ -19,7 +19,7 @@ impl App {
             .iter()
             .map(|(id, label, shortcut)| PaletteItem {
                 id: id.to_string(),
-                label: label.to_string(),
+                label: i18n::t(label),
                 shortcut: shortcut.to_string(),
             })
             .collect();
@@ -49,18 +49,23 @@ impl App {
             .map(|p| p.manifest().commands.len())
             .sum();
         if self.plugins.is_empty() && self.plugin_errors.is_empty() {
-            format!("No plugins in {}", dir.display())
+            i18n::tf("plugin.none", &[("path", &dir.display().to_string())])
         } else if self.plugin_errors.is_empty() {
-            format!(
-                "Loaded {} plugin(s), {commands} command(s)",
-                self.plugins.len()
+            i18n::tf(
+                "plugin.loaded",
+                &[
+                    ("plugins", &i18n::fmt_int(self.plugins.len() as i64)),
+                    ("commands", &i18n::fmt_int(commands as i64)),
+                ],
             )
         } else {
-            format!(
-                "Loaded {} plugin(s); {} failed: {}",
-                self.plugins.len(),
-                self.plugin_errors.len(),
-                self.plugin_errors[0]
+            i18n::tf(
+                "plugin.loaded_failed",
+                &[
+                    ("plugins", &i18n::fmt_int(self.plugins.len() as i64)),
+                    ("failed", &i18n::fmt_int(self.plugin_errors.len() as i64)),
+                    ("error", &self.plugin_errors[0]),
+                ],
             )
         }
     }
@@ -74,7 +79,7 @@ impl App {
             .iter()
             .position(|p| p.manifest().id == plugin_id)
         else {
-            self.tab().status = format!("Plugin not loaded: {plugin_id}");
+            self.tab().status = i18n::tf("plugin.not_loaded", &[("id", plugin_id)]);
             return;
         };
         let selection: Vec<String> = self
@@ -92,7 +97,7 @@ impl App {
                         PluginAction::Notify { .. } => {}
                         PluginAction::SetClipboard { text } => {
                             window.set_clipboard_text(text.clone());
-                            status.get_or_insert_with(|| "Copied to clipboard".into());
+                            status.get_or_insert_with(|| i18n::t("plugin.copied"));
                         }
                         PluginAction::OpenPath { path } => {
                             let path = PathBuf::from(path);
@@ -100,19 +105,33 @@ impl App {
                                 self.navigate(path);
                             } else {
                                 let _ = platform::shell::open_path(&path);
-                                status.get_or_insert_with(|| format!("Opening {}", path.display()));
+                                status.get_or_insert_with(|| {
+                                    i18n::tf(
+                                        "main.opening",
+                                        &[("name", &path.display().to_string())],
+                                    )
+                                });
                             }
                         }
                         PluginAction::RefreshListing => self.reload(),
                         PluginAction::ReadClipboard | PluginAction::Custom { .. } => {}
                     }
                 }
-                self.tab().status = status
-                    .or_else(|| run.logs.last().cloned())
-                    .unwrap_or_else(|| format!("{plugin_id}/{command_id} done"));
+                self.tab().status =
+                    status
+                        .or_else(|| run.logs.last().cloned())
+                        .unwrap_or_else(|| {
+                            i18n::tf(
+                                "plugin.done",
+                                &[("plugin", plugin_id), ("command", command_id)],
+                            )
+                        });
             }
             Err(e) => {
-                self.tab().status = format!("Plugin {plugin_id}: {e}");
+                self.tab().status = i18n::tf(
+                    "plugin.error",
+                    &[("id", plugin_id), ("error", &e.to_string())],
+                );
             }
         }
     }

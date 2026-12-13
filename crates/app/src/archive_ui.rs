@@ -112,18 +112,18 @@ pub(crate) struct ArchiveRow {
 }
 
 impl ArchiveRow {
-    fn kind_label(&self) -> &'static str {
+    fn kind_label(&self) -> String {
         if self.is_dir {
-            "Folder"
+            crate::i18n::t("kind.folder")
         } else if self.is_symlink {
-            "Link"
+            crate::i18n::t("kind.link")
         } else {
             let ext = self
                 .name
                 .rsplit_once('.')
                 .map(|(_, e)| e.to_ascii_lowercase())
                 .unwrap_or_default();
-            crabby_core::Kind::from_extension(&ext).label()
+            crate::i18n::kind_label(crabby_core::Kind::from_extension(&ext))
         }
     }
 }
@@ -243,7 +243,12 @@ fn collect_for_compress(paths: &[PathBuf]) -> Result<Vec<(String, PathBuf, bool)
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .ok_or_else(|| format!("Cannot compress {}", path.display()))?;
+            .ok_or_else(|| {
+                crate::i18n::tf(
+                    "archive.cannot_compress",
+                    &[("path", &path.display().to_string())],
+                )
+            })?;
         walk(path, &name, &mut out)?;
     }
     Ok(out)
@@ -367,7 +372,7 @@ pub(crate) fn extract_all(
 ) -> Result<Vec<PathBuf>, String> {
     if entries.len() == 1 && !entries[0].is_dir {
         let name = normalize_entry_name(&entries[0].name)
-            .ok_or_else(|| "Unsafe entry name".to_string())?;
+            .ok_or_else(|| crate::i18n::t("archive.unsafe_entry"))?;
         std::fs::create_dir_all(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
         let path = safe_join(dest, &name).map_err(|e| e.to_string())?;
         let bytes = read_archive_entry(data, 0).map_err(|e| e.to_string())?;
@@ -447,10 +452,13 @@ impl App {
         }
         match std::fs::metadata(path) {
             Ok(meta) if meta.len() > MAX_ARCHIVE_BYTES => {
-                self.tab().status = format!(
-                    "{name} is {} — too large to browse in memory (limit {})",
-                    format_size(meta.len()),
-                    format_size(MAX_ARCHIVE_BYTES)
+                self.tab().status = crate::i18n::tf(
+                    "archive.too_large",
+                    &[
+                        ("name", &name),
+                        ("size", &crate::i18n::fmt_size(meta.len())),
+                        ("limit", &crate::i18n::fmt_size(MAX_ARCHIVE_BYTES)),
+                    ],
                 );
                 return true;
             }
@@ -459,7 +467,10 @@ impl App {
         let data = match std::fs::read(path) {
             Ok(data) => data,
             Err(e) => {
-                self.tab().status = format!("Cannot read {name}: {e}");
+                self.tab().status = crate::i18n::tf(
+                    "common.cannot_read",
+                    &[("name", &name), ("error", &e.to_string())],
+                );
                 return true;
             }
         };
@@ -503,31 +514,42 @@ impl App {
                     status: String::new(),
                 };
                 session.refresh_rows();
-                session.status = format!(
-                    "{} archive · {} entries · {} uncompressed{}",
-                    format_label(format),
-                    session.entries.len(),
-                    format_size(session.total_size()),
-                    if skipped > 0 {
-                        format!(" · {skipped} unsafe name(s) hidden")
-                    } else {
-                        String::new()
-                    }
+                session.status = crate::i18n::tf(
+                    "archive.status",
+                    &[
+                        ("format", format_label(format)),
+                        ("count", &crate::i18n::fmt_int(session.entries.len() as i64)),
+                        ("size", &crate::i18n::fmt_size(session.total_size())),
+                        (
+                            "unsafe",
+                            &if skipped > 0 {
+                                crate::i18n::tf(
+                                    "archive.unsafe_hidden",
+                                    &[("count", &crate::i18n::fmt_int(skipped as i64))],
+                                )
+                            } else {
+                                String::new()
+                            },
+                        ),
+                    ],
                 );
                 self.network.session = None;
                 self.archive.session = Some(session);
                 self.focus = Focus::None;
-                self.tab().status = format!("Browsing {display}");
+                self.tab().status = crate::i18n::tf("archive.browsing", &[("name", &display)]);
             }
             Err(e) => {
-                self.tab().status = format!("Cannot open {display}: {e}");
+                self.tab().status = crate::i18n::tf(
+                    "common.cannot_open",
+                    &[("name", &display), ("error", &e.to_string())],
+                );
             }
         }
     }
 
     pub(crate) fn archive_close(&mut self) {
         if let Some(s) = self.archive.session.take() {
-            self.tab().status = format!("Closed {}", s.display);
+            self.tab().status = crate::i18n::tf("archive.closed", &[("name", &s.display)]);
             self.reload();
         }
     }
@@ -545,10 +567,16 @@ impl App {
                 s.selected.clear();
                 s.refresh_rows();
                 s.status = format!(
-                    "{} items{}",
-                    s.rows.len(),
+                    "{}{}",
+                    crate::i18n::tf(
+                        "common.items",
+                        &[("count", &crate::i18n::fmt_int(s.rows.len() as i64))]
+                    ),
                     if s.skipped > 0 {
-                        format!(" · {} unsafe name(s) hidden", s.skipped)
+                        crate::i18n::tf(
+                            "archive.unsafe_hidden",
+                            &[("count", &crate::i18n::fmt_int(s.skipped as i64))],
+                        )
                     } else {
                         String::new()
                     }
@@ -563,7 +591,10 @@ impl App {
             Ok(bytes) => bytes,
             Err(e) => {
                 if let Some(s) = &mut self.archive.session {
-                    s.status = format!("Cannot read {}: {e}", row.name);
+                    s.status = crate::i18n::tf(
+                        "common.cannot_read",
+                        &[("name", &row.name), ("error", &e.to_string())],
+                    );
                 }
                 return;
             }
@@ -586,17 +617,19 @@ impl App {
         match std::fs::write(&path, &bytes) {
             Ok(()) => {
                 if let Some(s) = &mut self.archive.session {
-                    s.status = format!(
-                        "Extracted {} ({}) to temp, opening…",
-                        row.name,
-                        format_size(bytes.len() as u64)
+                    s.status = crate::i18n::tf(
+                        "archive.extracted_temp",
+                        &[
+                            ("name", &row.name),
+                            ("size", &crate::i18n::fmt_size(bytes.len() as u64)),
+                        ],
                     );
                 }
                 let _ = platform::shell::open_path(&path);
             }
             Err(e) => {
                 if let Some(s) = &mut self.archive.session {
-                    s.status = format!("Save failed: {e}");
+                    s.status = crate::i18n::tf("common.save_failed", &[("error", &e.to_string())]);
                 }
             }
         }
@@ -611,7 +644,10 @@ impl App {
                     s.dir = parent;
                     s.refresh_rows();
                     s.selected = HashSet::from([child]);
-                    s.status = format!("{} items", s.rows.len());
+                    s.status = crate::i18n::tf(
+                        "common.items",
+                        &[("count", &crate::i18n::fmt_int(s.rows.len() as i64))],
+                    );
                 }
             }
             None => self.archive_close(),
@@ -627,7 +663,7 @@ impl App {
         };
         if !all && session.selected.is_empty() {
             if let Some(s) = &mut self.archive.session {
-                s.status = "Select items to extract first".into();
+                s.status = crate::i18n::t("archive.select_extract");
             }
             return;
         }
@@ -654,7 +690,13 @@ impl App {
         };
         match result {
             Ok(written) => {
-                let msg = format!("Extracted {} file(s) to {}", written.len(), dest.display());
+                let msg = crate::i18n::tf(
+                    "archive.extracted_to",
+                    &[
+                        ("count", &crate::i18n::fmt_int(written.len() as i64)),
+                        ("path", &dest.display().to_string()),
+                    ],
+                );
                 if let Some(s) = &mut self.archive.session {
                     s.status = msg.clone();
                 }
@@ -669,7 +711,8 @@ impl App {
             }
             Err(e) => {
                 if let Some(s) = &mut self.archive.session {
-                    s.status = format!("Extract failed: {e}");
+                    s.status =
+                        crate::i18n::tf("archive.extract_failed", &[("error", &e.to_string())]);
                 }
             }
         }
@@ -685,7 +728,10 @@ impl App {
         let data = match std::fs::read(path) {
             Ok(data) => data,
             Err(e) => {
-                self.tab().status = format!("Cannot read {name}: {e}");
+                self.tab().status = crate::i18n::tf(
+                    "common.cannot_read",
+                    &[("name", &name), ("error", &e.to_string())],
+                );
                 return;
             }
         };
@@ -697,7 +743,10 @@ impl App {
                 entries
             }
             Err(e) => {
-                self.tab().status = format!("Cannot extract {name}: {e}");
+                self.tab().status = crate::i18n::tf(
+                    "archive.cannot_extract",
+                    &[("name", &name), ("error", &e.to_string())],
+                );
                 return;
             }
         };
@@ -714,13 +763,19 @@ impl App {
             Ok(written) => {
                 self.reload();
                 self.tab().selected = written.iter().cloned().collect();
-                self.tab().status = format!(
-                    "Extracted {} file(s) from {name} to {}",
-                    written.len(),
-                    dest.display()
+                self.tab().status = crate::i18n::tf(
+                    "archive.extracted_from",
+                    &[
+                        ("count", &crate::i18n::fmt_int(written.len() as i64)),
+                        ("name", &name),
+                        ("path", &dest.display().to_string()),
+                    ],
                 );
             }
-            Err(e) => self.tab().status = format!("Extract failed: {e}"),
+            Err(e) => {
+                self.tab().status =
+                    crate::i18n::tf("archive.extract_failed", &[("error", &e.to_string())])
+            }
         }
     }
 
@@ -729,14 +784,14 @@ impl App {
     pub(crate) fn compress_selected(&mut self, tar_gz: bool) {
         let selected = self.selected_entries();
         if selected.is_empty() {
-            self.tab().status = "Select items to compress first".into();
+            self.tab().status = crate::i18n::t("archive.select_compress");
             return;
         }
         let paths: Vec<PathBuf> = selected.iter().map(|e| e.path.clone()).collect();
         let stem = if selected.len() == 1 {
             archive_stem(&selected[0].name)
         } else {
-            "Archive".to_string()
+            crate::i18n::t("archive.default_name")
         };
         let dir = self.tab_ref().current.clone();
         let dest = unique_path(&dir, &stem, if tar_gz { ".tar.gz" } else { ".zip" });
@@ -749,18 +804,30 @@ impl App {
             Ok(count) => {
                 self.reload();
                 self.tab().selected = HashSet::from([dest.clone()]);
-                self.tab().status = format!(
-                    "Compressed {} item(s) into {} ({})",
-                    count,
-                    dest.file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_default(),
-                    std::fs::metadata(&dest)
-                        .map(|m| format_size(m.len()))
-                        .unwrap_or_default()
+                self.tab().status = crate::i18n::tf(
+                    "archive.compressed",
+                    &[
+                        ("count", &crate::i18n::fmt_int(count as i64)),
+                        (
+                            "name",
+                            &dest
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default(),
+                        ),
+                        (
+                            "size",
+                            &std::fs::metadata(&dest)
+                                .map(|m| crate::i18n::fmt_size(m.len()))
+                                .unwrap_or_default(),
+                        ),
+                    ],
                 );
             }
-            Err(e) => self.tab().status = format!("Compress failed: {e}"),
+            Err(e) => {
+                self.tab().status =
+                    crate::i18n::tf("archive.compress_failed", &[("error", &e.to_string())])
+            }
         }
     }
 
@@ -824,7 +891,7 @@ impl App {
                                 s.dir = dir;
                                 s.refresh_rows();
                             }
-                            s.status = "Refreshed".into();
+                            s.status = crate::i18n::t("common.refreshed");
                         }
                     }
                 }
@@ -971,8 +1038,8 @@ impl App {
         text: &TextRenderer,
         on_row: bool,
     ) {
-        let item = |id: &'static str, label: &str, shortcut: &str| {
-            let mut it = MenuItem::new(id, label).shortcut(shortcut);
+        let item = |id: &'static str, label: String, shortcut: &str| {
+            let mut it = MenuItem::new(id, label.as_str()).shortcut(shortcut);
             if let Some(icon) = crate::menu_icon_for(id) {
                 it = it.icon(icon);
             }
@@ -986,23 +1053,37 @@ impl App {
             .unwrap_or_default();
         let mut entries = Vec::new();
         if on_row {
-            entries.push(item("arc-open", "Open", "Enter"));
-            entries.push(MenuEntry::header("Extract"));
-            entries.push(item("arc-extract", "Extract Selected Here", "Ctrl+E"));
-            entries.push(MenuEntry::Item(
-                MenuItem::new("arc-extract-folder", format!("Extract Selected to {stem}/"))
-                    .icon(ui::MenuIcon::Extract),
+            entries.push(item("arc-open", crate::i18n::t("common.open"), "Enter"));
+            entries.push(MenuEntry::header(crate::i18n::t("archive.menu_extract")));
+            entries.push(item(
+                "arc-extract",
+                crate::i18n::t("archive.extract_selected_here"),
+                "Ctrl+E",
             ));
-            entries.push(MenuEntry::header("Archive"));
-        }
-        entries.push(item("arc-extract-all", "Extract All Here", "Ctrl+Shift+E"));
-        entries.push(MenuEntry::Item(
-            MenuItem::new("arc-extract-all-folder", format!("Extract All to {stem}/"))
+            entries.push(MenuEntry::Item(
+                MenuItem::new(
+                    "arc-extract-folder",
+                    crate::i18n::tf("archive.extract_selected_to", &[("name", &stem)]),
+                )
                 .icon(ui::MenuIcon::Extract),
+            ));
+            entries.push(MenuEntry::header(crate::i18n::t("common.archive")));
+        }
+        entries.push(item(
+            "arc-extract-all",
+            crate::i18n::t("archive.extract_all_here"),
+            "Ctrl+Shift+E",
+        ));
+        entries.push(MenuEntry::Item(
+            MenuItem::new(
+                "arc-extract-all-folder",
+                crate::i18n::tf("archive.extract_all_to", &[("name", &stem)]),
+            )
+            .icon(ui::MenuIcon::Extract),
         ));
         entries.push(MenuEntry::Separator);
-        entries.push(item("arc-up", "Up One Folder", "Backspace"));
-        entries.push(item("arc-close", "Close Archive", "Esc"));
+        entries.push(item("arc-up", crate::i18n::t("archive.up"), "Backspace"));
+        entries.push(item("arc-close", crate::i18n::t("archive.close"), "Esc"));
         let mut menu = ContextMenu::new(entries);
         menu.set_reduced_motion(self.settings.reduce_motion);
         menu.open_at(
@@ -1016,12 +1097,10 @@ impl App {
 
     /// Header line shown above the virtual listing.
     pub(crate) fn archive_header_label(&self) -> Option<String> {
-        self.archive.session.as_ref().map(|s| {
-            format!(
-                "{}  ·  /{}  ·  Enter open · Backspace up · Ctrl+E extract · Esc close",
-                s.display, s.dir
-            )
-        })
+        self.archive
+            .session
+            .as_ref()
+            .map(|s| crate::i18n::tf("archive.header", &[("name", &s.display), ("dir", &s.dir)]))
     }
 
     // ---- drawing -------------------------------------------------------------
@@ -1040,11 +1119,11 @@ impl App {
         let list_x = self.content_left(self.win_w);
         let list_w = right - list_x;
         if s.rows.is_empty() {
-            let msg = "This folder is empty";
+            let msg = crate::i18n::t("common.empty_folder");
             text.draw(
                 p,
-                msg,
-                list_x + (list_w - text.width(msg, 14.0)) / 2.0,
+                &msg,
+                list_x + (list_w - text.width(&msg, 14.0)) / 2.0,
                 top + 64.0,
                 14.0,
                 t.text_muted,
@@ -1085,7 +1164,13 @@ impl App {
                 p.rounded_rect(icon_r, 5.0, t.accent.with_alpha(46));
             }
             let label = if row.is_dir && row.count > 1 {
-                format!("{}  ({} items)", row.name, row.count)
+                crate::i18n::tf(
+                    "archive.row_items",
+                    &[
+                        ("name", &row.name),
+                        ("count", &crate::i18n::fmt_int(row.count as i64)),
+                    ],
+                )
             } else {
                 row.name.clone()
             };
@@ -1100,7 +1185,7 @@ impl App {
             text.draw(
                 p,
                 &text.fit(
-                    row.kind_label(),
+                    &row.kind_label(),
                     13.0,
                     (right - 230.0 - (list_x + list_w * 0.44) - 16.0).max(24.0),
                 ),

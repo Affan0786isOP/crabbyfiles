@@ -33,6 +33,7 @@ mod features;
 mod folder_tools;
 mod gpu_present;
 mod i18n;
+mod i18n_dialogs;
 mod icons;
 mod migration;
 mod nearby_net;
@@ -724,12 +725,12 @@ impl App {
                     // First run: seed a few smart folders so saved
                     // searches are discoverable in the sidebar.
                     for (name, query) in [
-                        ("Documents", "ext:pdf;docx;xlsx;pptx;md"),
-                        ("Large files", "size:>100mb file:"),
-                        ("Images", "ext:jpg;jpeg;png;gif;webp"),
+                        ("main.preset_documents", "ext:pdf;docx;xlsx;pptx;md"),
+                        ("main.preset_large", "size:>100mb file:"),
+                        ("main.preset_images", "ext:jpg;jpeg;png;gif;webp"),
                     ] {
                         store.upsert_collection(crabby_core::Collection::new(
-                            name,
+                            &i18n::t(name),
                             query,
                             Vec::new(),
                         ));
@@ -924,7 +925,7 @@ impl App {
         self.load_started = false;
         self.load_done = false;
         self.load_gen = self.loader.load_streaming(path);
-        self.tab().status = "Loading…".into();
+        self.tab().status = i18n::t("main.loading");
         self.sync_title();
     }
 
@@ -968,7 +969,10 @@ impl App {
                         self.load_started = true;
                     }
                     state.entries.extend(entries);
-                    state.status = format!("Loading… {total_so_far} items");
+                    state.status = i18n::tf(
+                        "main.loading_items",
+                        &[("count", &i18n::fmt_int(total_so_far as i64))],
+                    );
                     changed = true;
                 }
                 LoadEvent::Done { total, .. } => {
@@ -983,7 +987,8 @@ impl App {
                             state.entries.iter().map(|e| e.path.as_path()).collect();
                         state.selected.retain(|p| live.contains(p.as_path()));
                     }
-                    state.status = format!("{total} items");
+                    state.status =
+                        i18n::tf("common.items", &[("count", &i18n::fmt_int(total as i64))]);
                     self.load_done = true;
                     changed = true;
                     if is_active {
@@ -992,7 +997,10 @@ impl App {
                 }
                 LoadEvent::Error { message, .. } => {
                     state.entries.clear();
-                    state.status = format!("Cannot open {}: {message}", path.display());
+                    state.status = i18n::tf(
+                        "common.cannot_open",
+                        &[("name", &path.display().to_string()), ("error", &message)],
+                    );
                     self.load_done = true;
                     changed = true;
                 }
@@ -1179,7 +1187,7 @@ impl App {
             // Browsing as a virtual folder (or an error was reported).
         } else {
             let _ = platform::shell::open_path(&entry.path);
-            self.tab().status = format!("Opening {}", entry.name);
+            self.tab().status = i18n::tf("main.opening", &[("name", &entry.name)]);
         }
     }
     fn open_selected(&mut self) {
@@ -1201,10 +1209,13 @@ impl App {
         let mode = if cut { "cut" } else { "copy" };
         window.set_primary_text(paths.join("\n"));
         window.set_clipboard_text(format!("{CLIP_MARKER}:{mode}\n{}", paths.join("\n")));
-        self.tab().status = format!(
-            "{} {} item(s) — Ctrl+V to paste",
-            if cut { "Cut" } else { "Copied" },
-            paths.len()
+        self.tab().status = i18n::tf(
+            if cut {
+                "main.cut_items"
+            } else {
+                "main.copied_items"
+            },
+            &[("count", &i18n::fmt_int(paths.len() as i64))],
         );
     }
 
@@ -1262,10 +1273,14 @@ impl App {
             match platform::shell::recycle_paths(paths) {
                 Ok(()) => {
                     self.reload();
-                    self.tab().status = format!("Moved {} item(s) to the Recycle Bin", paths.len());
+                    self.tab().status = i18n::tf(
+                        "main.recycle_moved",
+                        &[("count", &i18n::fmt_int(paths.len() as i64))],
+                    );
                 }
                 Err(err) => {
-                    self.tab().status = format!("Recycle Bin failed: {err}");
+                    self.tab().status =
+                        i18n::tf("main.recycle_failed", &[("error", &err.to_string())]);
                 }
             }
             return;
@@ -1282,29 +1297,36 @@ impl App {
         match self.undo_stack.undo() {
             Ok(Some(action)) => {
                 self.reload();
-                self.tab().status = format!("Undid: {}", action.describe());
+                self.tab().status = i18n::tf("main.undid", &[("action", &describe_undo(&action))]);
             }
-            Ok(None) => self.tab().status = "Nothing to undo".into(),
-            Err(e) => self.tab().status = format!("Undo failed: {e}"),
+            Ok(None) => self.tab().status = i18n::t("main.nothing_undo"),
+            Err(e) => {
+                self.tab().status = i18n::tf("main.undo_failed", &[("error", &e.to_string())])
+            }
         }
     }
     fn redo_op(&mut self) {
         match self.undo_stack.redo() {
             Ok(Some(action)) => {
                 self.reload();
-                self.tab().status = format!("Redid: {}", action.describe());
+                self.tab().status = i18n::tf("main.redid", &[("action", &describe_undo(&action))]);
             }
-            Ok(None) => self.tab().status = "Nothing to redo".into(),
-            Err(e) => self.tab().status = format!("Redo failed: {e}"),
+            Ok(None) => self.tab().status = i18n::t("main.nothing_redo"),
+            Err(e) => {
+                self.tab().status = i18n::tf("main.redo_failed", &[("error", &e.to_string())])
+            }
         }
     }
 
     fn new_folder(&mut self) {
         let dir = self.tab_ref().current.clone();
-        let mut candidate = dir.join("New Folder");
+        let mut candidate = dir.join(i18n::t("common.new_folder"));
         let mut n = 2;
         while candidate.exists() {
-            candidate = dir.join(format!("New Folder ({n})"));
+            candidate = dir.join(i18n::tf(
+                "common.new_folder_n",
+                &[("count", &i18n::fmt_int(n))],
+            ));
             n += 1;
         }
         match std::fs::create_dir(&candidate) {
@@ -1313,7 +1335,9 @@ impl App {
                 self.tab().selected = HashSet::from([candidate.clone()]);
                 self.start_rename(candidate);
             }
-            Err(e) => self.tab().status = format!("New folder failed: {e}"),
+            Err(e) => {
+                self.tab().status = i18n::tf("main.new_folder_failed", &[("error", &e.to_string())])
+            }
         }
     }
 
@@ -1322,7 +1346,7 @@ impl App {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let mut field = TextField::new(ui::WidgetId(3), "Name");
+        let mut field = TextField::new(ui::WidgetId(3), &i18n::t("common.name"));
         field.set_text(name);
         field.select_all();
         self.rename = Some((path, field));
@@ -1341,11 +1365,12 @@ impl App {
                     });
                     self.reload();
                     self.tab().selected = HashSet::from([new_path]);
-                    self.tab().status = format!("Renamed to {new_name}");
+                    self.tab().status = i18n::tf("main.renamed_to", &[("name", &new_name)]);
                 }
                 Err(e) => {
                     self.reload();
-                    self.tab().status = format!("Rename failed: {e:?}");
+                    self.tab().status =
+                        i18n::tf("main.rename_failed", &[("error", &format!("{e:?}"))]);
                 }
             }
         }
@@ -1712,10 +1737,19 @@ impl App {
                 t.text_muted,
             );
         } else if let Some(s) = &self.network.session {
-            let label = format!(
-                "{}  ·  {}  ·  Enter open · Backspace up · Del delete · Ctrl+Shift+N new folder · Ctrl+V upload · Esc disconnect",
-                s.url,
-                if s.dir.is_empty() { "/".to_string() } else { format!("/{}", s.dir) }
+            let label = i18n::tf(
+                "net.header",
+                &[
+                    ("url", &s.url),
+                    (
+                        "dir",
+                        &if s.dir.is_empty() {
+                            "/".to_string()
+                        } else {
+                            format!("/{}", s.dir)
+                        },
+                    ),
+                ],
             );
             text.draw(
                 p,
@@ -1991,7 +2025,7 @@ impl App {
             }
             text.draw(
                 p,
-                entry.kind.label(),
+                &i18n::kind_label(entry.kind),
                 if rtl {
                     list_x + list_w * 0.30
                 } else {
@@ -2224,21 +2258,21 @@ impl App {
             let mut v = vec![
                 item("open", i18n::t("menu.open"), "Enter"),
                 item("quick-look", i18n::t("menu.quick_look"), "Space"),
-                header("Clipboard"),
+                header(i18n::t("main.menu_clipboard")),
                 item("copy", i18n::t("menu.copy"), "Ctrl+C"),
                 item("cut", i18n::t("menu.cut"), "Ctrl+X"),
                 item("copy-path", i18n::t("menu.copy_path"), "Ctrl+Shift+C"),
                 item("copy-name", i18n::t("menu.copy_name"), ""),
-                header("Organize"),
+                header(i18n::t("main.menu_organize")),
                 item("rename", i18n::t("menu.rename"), "F2"),
                 item("batch-rename", i18n::t("menu.batch_rename"), ""),
                 item("tags", i18n::t("menu.tags"), ""),
-                item("pin", "Pin / Unpin in Sidebar".to_string(), ""),
+                item("pin", i18n::t("main.menu_pin_sidebar"), ""),
                 item("add-shelf", i18n::t("menu.add_shelf"), "Ctrl+Shift+D"),
-                header("Share & tools"),
+                header(i18n::t("main.menu_share_tools")),
                 item("nearby", i18n::t("menu.nearby"), ""),
-                item("compare", "Compare / Sync Folders…".to_string(), ""),
-                item("organize", "Auto-Organize Folder…".to_string(), ""),
+                item("compare", i18n::t("main.menu_compare"), ""),
+                item("organize", i18n::t("main.menu_auto_organize"), ""),
             ];
             // Archive actions: extract for a single archive file,
             // compress for any selection (same group).
@@ -2279,21 +2313,21 @@ impl App {
                 MenuEntry::Item(it)
             };
             vec![
-                header("Create"),
+                header(i18n::t("main.menu_create")),
                 item("new-folder", i18n::t("menu.new_folder"), "Ctrl+Shift+N"),
                 item("paste", i18n::t("menu.paste"), "Ctrl+V"),
                 item("paste-file", i18n::t("menu.paste_file"), "Ctrl+Alt+V"),
-                header("Tools"),
-                item("speed-test", "Speed Test…".to_string(), ""),
+                header(i18n::t("main.menu_tools")),
+                item("speed-test", i18n::t("main.menu_speed"), ""),
                 item("duplicates", i18n::t("menu.duplicates"), ""),
                 item("treemap", i18n::t("menu.treemap"), ""),
-                item("compare", "Compare / Sync Folders…".to_string(), ""),
-                item("organize", "Auto-Organize This Folder…".to_string(), ""),
-                item("pin", "Pin / Unpin This Folder".to_string(), ""),
+                item("compare", i18n::t("main.menu_compare"), ""),
+                item("organize", i18n::t("main.menu_auto_organize_this"), ""),
+                item("pin", i18n::t("main.menu_pin_this"), ""),
                 item("toggle-shelf", i18n::t("menu.shelf"), "Ctrl+Shift+D"),
                 item("nearby", i18n::t("menu.nearby"), ""),
-                item("migration", "Migration Assistant…".to_string(), ""),
-                header("View"),
+                item("migration", i18n::t("main.menu_migration"), ""),
+                header(i18n::t("main.menu_view")),
                 checked(
                     "toggle-hidden",
                     i18n::t("menu.show_hidden"),
@@ -2365,7 +2399,7 @@ impl App {
             "copy-current-path" => {
                 window.set_primary_text(self.tab_ref().current.display().to_string());
                 window.set_clipboard_text(self.tab_ref().current.display().to_string());
-                self.tab().status = "Current path copied".into();
+                self.tab().status = i18n::t("main.current_path_copied");
             }
             "rename" => {
                 if let Some(e) = self.selected_entries().into_iter().next() {
@@ -2749,7 +2783,7 @@ impl App {
     }
     fn new_tab(&mut self) {
         let current = self.tab_ref().current.clone();
-        let id = self.tabs.open("Tab");
+        let id = self.tabs.open(&i18n::t("main.tab"));
         self.states.insert(id, TabState::new(current));
         self.search.set_text("");
         self.reload();
@@ -3015,7 +3049,10 @@ impl App {
                             if path.is_dir() {
                                 self.navigate(path);
                             } else {
-                                self.tab().status = format!("Not a folder: {}", path.display());
+                                self.tab().status = i18n::tf(
+                                    "main.not_folder",
+                                    &[("path", &path.display().to_string())],
+                                );
                             }
                         }
                         Focus::Search => self.focus = Focus::None,
@@ -3219,6 +3256,41 @@ fn damage_region(
     }
 }
 
+/// Localized undo/redo action description (core `describe` is
+/// English-only).
+fn describe_undo(action: &ops::UndoAction) -> String {
+    match action {
+        ops::UndoAction::Rename { from, to } => i18n::tf(
+            "ops.undo_rename",
+            &[
+                (
+                    "from",
+                    &from.file_name().unwrap_or_default().to_string_lossy(),
+                ),
+                ("to", &to.file_name().unwrap_or_default().to_string_lossy()),
+            ],
+        ),
+        ops::UndoAction::Move { from, to } => i18n::tf(
+            "ops.undo_move",
+            &[
+                ("from", &from.display().to_string()),
+                ("to", &to.display().to_string()),
+            ],
+        ),
+        ops::UndoAction::Copy { from, to } => i18n::tf(
+            "ops.undo_copy",
+            &[
+                ("from", &from.display().to_string()),
+                ("to", &to.display().to_string()),
+            ],
+        ),
+        ops::UndoAction::Trash { original, .. } => i18n::tf(
+            "ops.undo_delete",
+            &[("path", &original.display().to_string())],
+        ),
+    }
+}
+
 fn main() {
     // Pre-rename environment hooks: UNIFY_* still works, mapped to
     // the CRABBY_* names (explicit CRABBY_* values win).
@@ -3230,6 +3302,9 @@ fn main() {
             }
         }
     }
+    // Locale first so CLI text and the staged-update status are
+    // localized too (settings load is a plain read).
+    i18n::init(&settings::AppSettings::load().language);
     // Shell entry points first: --help / --register-shell etc.
     // exit before any window or update work.
     let launch = shell_integration::handle_cli();
@@ -3314,7 +3389,10 @@ fn main() {
             if let Some(s) = &mut app.archive.session {
                 s.dir = dir;
                 s.rows = archive_ui::rows_for(&s.entries, &s.dir.clone());
-                s.status = format!("{} items", s.rows.len());
+                s.status = i18n::tf(
+                    "common.items",
+                    &[("count", &i18n::fmt_int(s.rows.len() as i64))],
+                );
             }
         }
     }
@@ -3377,7 +3455,12 @@ fn main() {
             app.tab().selected = HashSet::from([entry.path]);
             let tab = properties::PROP_TABS
                 .iter()
-                .position(|t| t.eq_ignore_ascii_case(&tab_name))
+                .position(|t| {
+                    t.rsplit('_')
+                        .next()
+                        .unwrap_or(t)
+                        .eq_ignore_ascii_case(&tab_name)
+                })
                 .unwrap_or(0);
             app.show_properties();
             if let Some(dlg) = &mut app.properties {
@@ -3558,9 +3641,9 @@ fn main() {
                 }
                 Some(Event::DragFinished { accepted }) => {
                     app.tab().status = if accepted {
-                        "Dropped in the other app".into()
+                        i18n::t("main.dropped_other")
                     } else {
-                        "Drag cancelled".into()
+                        i18n::t("main.drag_cancelled")
                     };
                     dirty = true;
                 }
@@ -3639,7 +3722,7 @@ fn main() {
         if let Some(paths) = app.pending_external_drag.take() {
             app.drag = None;
             if !window.start_file_drag(&paths) {
-                app.tab().status = "Dragging out is not supported on this platform yet".into();
+                app.tab().status = i18n::t("main.drag_unsupported");
             }
             dirty = true;
         }

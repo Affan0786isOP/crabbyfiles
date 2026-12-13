@@ -81,7 +81,7 @@ impl App {
             }
             _ => {}
         }
-        self.tab().status = format!("{} view", mode.label());
+        self.tab().status = i18n::tf("view.status", &[("view", &mode.label())]);
         if persist {
             self.save_settings();
         }
@@ -541,7 +541,7 @@ impl App {
         let Some((sel_vi, entry)) = self.gallery_entry() else {
             text.draw(
                 p,
-                "This folder is empty.",
+                &i18n::t("common.empty_folder_period"),
                 main.center().x - 70.0,
                 main.center().y,
                 15.0,
@@ -625,9 +625,9 @@ impl App {
                         t,
                     );
                     let label = if entry.is_dir {
-                        "Folder".to_string()
+                        i18n::t("kind.folder")
                     } else if entry.extension.is_empty() {
-                        entry.kind.label().to_string()
+                        i18n::kind_label(entry.kind)
                     } else {
                         format!(".{}", entry.extension)
                     };
@@ -654,11 +654,14 @@ impl App {
             t.text,
         );
         let meta = if entry.is_dir {
-            format!("Folder · {}", i18n::fmt_date(entry.modified_unix))
+            i18n::tf(
+                "view.folder_date",
+                &[("date", &i18n::fmt_date(entry.modified_unix))],
+            )
         } else {
             format!(
                 "{} · {} · {}",
-                entry.kind.label(),
+                i18n::kind_label(entry.kind),
                 i18n::fmt_size(entry.size),
                 i18n::fmt_date(entry.modified_unix)
             )
@@ -884,7 +887,7 @@ impl App {
         self.terminal.toggle(&cwd);
         if self.terminal.open {
             self.focus = Focus::None;
-            self.tab().status = "Terminal open — Ctrl+` toggles, Shift+PageUp scrolls".into();
+            self.tab().status = i18n::t("term.open_status");
         }
     }
 
@@ -948,9 +951,9 @@ impl App {
             );
         }
         let title = if self.terminal.grid.title.is_empty() {
-            "Terminal".to_string()
+            i18n::t("term.title")
         } else {
-            format!("Terminal — {}", self.terminal.grid.title)
+            i18n::tf("term.title_named", &[("title", &self.terminal.grid.title)])
         };
         text.draw(
             p,
@@ -969,14 +972,14 @@ impl App {
             t.text_muted,
         );
         for (r, label) in [
-            (self.terminal_restart_rect(w, h), "Restart"),
-            (self.terminal_close_rect(w, h), "×"),
+            (self.terminal_restart_rect(w, h), i18n::t("term.restart")),
+            (self.terminal_close_rect(w, h), "×".to_string()),
         ] {
             p.rounded_rect(r, 6.0, t.background);
-            let tw = text.width(label, 12.0);
+            let tw = text.width(&label, 12.0);
             text.draw(
                 p,
-                label,
+                &label,
                 r.center().x - tw / 2.0,
                 r.center().y + 4.0,
                 12.0,
@@ -1057,9 +1060,9 @@ impl App {
             );
         }
         if self.terminal.scroll_offset > 0 {
-            let label = format!(
-                "↑ {} lines — Shift+PageDown to return",
-                self.terminal.scroll_offset
+            let label = i18n::tf(
+                "term.scroll_lines",
+                &[("count", &i18n::fmt_int(self.terminal.scroll_offset as i64))],
             );
             let tw = text.width(&label, 11.5);
             p.rounded_rect(

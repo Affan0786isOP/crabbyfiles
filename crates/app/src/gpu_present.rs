@@ -86,7 +86,7 @@ impl GpuPresent {
     ) -> bool {
         if mode == GpuMode::Off {
             if self.presenter.take().is_some() {
-                self.status = "GPU presentation off".into();
+                self.status = crate::i18n::t("gpu.off");
             }
             self.tried = false;
             return false;
@@ -107,20 +107,24 @@ impl GpuPresent {
                 NativeSurface::Win32 { hwnd, hinstance }
             }
             None => {
-                self.status = "GPU unavailable: this window backend has no native surface".into();
+                self.status = crate::i18n::t("gpu.no_surface");
                 eprintln!("crabbyfiles: {}", self.status);
                 return false;
             }
         };
         match GpuPresenter::new(surface, width, height) {
             Ok(presenter) => {
-                self.status = format!("GPU quad compositing on {}", presenter.device_name());
+                self.status = crate::i18n::tf(
+                    "gpu.compositing_on",
+                    &[("device", &presenter.device_name())],
+                );
                 eprintln!("crabbyfiles: {}", self.status);
                 self.presenter = Some(presenter);
                 true
             }
             Err(err) => {
-                self.status = format!("GPU unavailable ({err}); using CPU presentation");
+                self.status =
+                    crate::i18n::tf("gpu.unavailable_cpu", &[("error", &err.to_string())]);
                 eprintln!("crabbyfiles: {}", self.status);
                 false
             }
@@ -128,7 +132,7 @@ impl GpuPresent {
     }
 
     fn note_failure(&mut self, err: &render::gpu::GpuError) {
-        self.status = format!("GPU presentation failed ({err}); using CPU presentation");
+        self.status = crate::i18n::tf("gpu.failed_cpu", &[("error", &err.to_string())]);
         eprintln!("crabbyfiles: {}", self.status);
         self.presenter = None;
         // Stay on CPU for the session; toggling the setting

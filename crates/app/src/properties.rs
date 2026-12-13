@@ -25,7 +25,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::Arc;
 
-pub(crate) const PROP_TABS: [&str; 4] = ["General", "Permissions", "Hashes", "Details"];
+pub(crate) const PROP_TABS: [&str; 4] = [
+    "prop.tab_general",
+    "prop.tab_permissions",
+    "prop.tab_hashes",
+    "prop.tab_details",
+];
 
 // ---------------------------------------------------------------------------
 // Streaming MD5 (RFC 1321). Core's SMB module has a one-shot MD5; the
@@ -526,7 +531,7 @@ impl App {
     pub(crate) fn show_properties(&mut self) {
         let entries = self.selected_entries();
         if entries.is_empty() {
-            self.tab().status = "Select an item to see its properties".into();
+            self.tab().status = i18n::t("prop.select_item");
             return;
         }
         let paths: Vec<PathBuf> = entries.iter().map(|e| e.path.clone()).collect();
@@ -552,7 +557,7 @@ impl App {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
-        let mut name_field = TextField::new(ui::WidgetId(40), "Name");
+        let mut name_field = TextField::new(ui::WidgetId(40), &i18n::t("common.name"));
         name_field.set_text(orig_name.clone());
 
         let is_dir = entry.as_ref().map(|e| e.is_dir).unwrap_or(false);
@@ -562,25 +567,25 @@ impl App {
             .unwrap_or(false);
         let kind_label = if !single {
             let folders = paths.iter().filter(|p| p.is_dir()).count();
-            format!(
-                "{} items ({} folder{}, {} file{})",
-                paths.len(),
-                folders,
-                if folders == 1 { "" } else { "s" },
-                paths.len() - folders,
-                if paths.len() - folders == 1 { "" } else { "s" }
+            i18n::tf(
+                "prop.items_breakdown",
+                &[
+                    ("count", &i18n::fmt_int(paths.len() as i64)),
+                    ("folders", &i18n::fmt_int(folders as i64)),
+                    ("files", &i18n::fmt_int((paths.len() - folders) as i64)),
+                ],
             )
         } else {
             entry
                 .as_ref()
                 .map(|e| {
                     if e.extension.is_empty() {
-                        e.kind.label().to_string()
+                        i18n::kind_label(e.kind)
                     } else {
-                        format!("{} (.{})", e.kind.label(), e.extension)
+                        format!("{} (.{})", i18n::kind_label(e.kind), e.extension)
                     }
                 })
-                .unwrap_or_else(|| "Unknown".to_string())
+                .unwrap_or_else(|| i18n::t("common.unknown"))
         };
 
         // Stats: single file synchronously, folder/multi in background.
@@ -698,7 +703,7 @@ impl App {
             hash_error: String::new(),
             hash_rx: None,
             hash_cancel: None,
-            verify_field: TextField::new(ui::WidgetId(41), "Paste an expected SHA-256 or MD5…"),
+            verify_field: TextField::new(ui::WidgetId(41), &i18n::t("prop.verify_ph")),
             details_kind: details_meta
                 .as_ref()
                 .map(|m| m.kind.to_string())
@@ -819,11 +824,12 @@ impl App {
                     }
                     self.reload();
                     self.tab().selected = HashSet::from([new_path]);
-                    notes.push("Renamed".to_string());
+                    notes.push(i18n::t("prop.renamed"));
                 }
                 Err(e) => {
                     if let Some(dlg) = &mut self.properties {
-                        dlg.status = format!("Rename failed: {e:?}");
+                        dlg.status =
+                            i18n::tf("prop.rename_failed", &[("error", &format!("{e:?}"))]);
                     }
                     return;
                 }
@@ -844,10 +850,13 @@ impl App {
                         dlg.can_read = r;
                         dlg.can_write = w;
                         dlg.can_execute = x;
-                        notes.push(format!("Permissions set to {mode:04o}"));
+                        notes.push(i18n::tf(
+                            "prop.permissions_set",
+                            &[("mode", &format!("{mode:04o}"))],
+                        ));
                     }
                     Err(e) => {
-                        dlg.status = format!("chmod failed: {e}");
+                        dlg.status = i18n::tf("prop.chmod_failed", &[("error", &e.to_string())]);
                         return;
                     }
                 }
@@ -858,17 +867,17 @@ impl App {
             match set_windows_attrs(&dlg.path, dlg.win_attrs) {
                 Ok(()) => {
                     dlg.orig_win_attrs = dlg.win_attrs;
-                    notes.push("Attributes updated".to_string());
+                    notes.push(i18n::t("prop.attrs_updated"));
                 }
                 Err(e) => {
-                    dlg.status = format!("SetFileAttributes failed: {e}");
+                    dlg.status = i18n::tf("prop.attrs_failed", &[("error", &e.to_string())]);
                     return;
                 }
             }
         }
         if let Some(dlg) = &mut self.properties {
             dlg.status = if notes.is_empty() {
-                "No changes".to_string()
+                i18n::t("prop.no_changes")
             } else {
                 notes.join(" · ")
             };
@@ -1216,7 +1225,10 @@ impl App {
         } else {
             text.draw(
                 p,
-                &format!("{} items", dlg.paths.len()),
+                &i18n::tf(
+                    "common.items",
+                    &[("count", &i18n::fmt_int(dlg.paths.len() as i64))],
+                ),
                 r.left() + 88.0,
                 r.top() + 50.0,
                 20.0,
@@ -1225,7 +1237,7 @@ impl App {
         }
         let size_label = match &dlg.stats {
             Some(s) => format_size(s.size),
-            None => "computing size…".to_string(),
+            None => i18n::t("prop.computing_size"),
         };
         let subtitle = format!("{} · {}", dlg.kind_label, size_label);
         text.draw(
@@ -1255,10 +1267,11 @@ impl App {
                 p.rounded_rect(tr, 6.0, t.content);
                 p.border(tr, 6.0, 1.0, t.border);
             }
-            let tw = text.width(label, 13.5);
+            let label = i18n::t(label);
+            let tw = text.width(&label, 13.5);
             text.draw(
                 p,
-                label,
+                &label,
                 tr.center().x - tw / 2.0,
                 tr.center().y + 5.0,
                 13.5,
@@ -1281,9 +1294,9 @@ impl App {
         let status = if !dlg.status.is_empty() {
             dlg.status.clone()
         } else if dlg.dirty() {
-            "Unsaved changes — Apply or press Enter".to_string()
+            i18n::t("prop.unsaved")
         } else {
-            "Alt+Enter · Ctrl+1–4 switch tabs · Esc closes".to_string()
+            i18n::t("prop.footer_hint")
         };
         text.draw(
             p,
@@ -1293,8 +1306,22 @@ impl App {
             12.0,
             t.text_muted,
         );
-        self.prop_button(p, text, prop_apply_rect(r), "Apply", false, dlg.dirty());
-        self.prop_button(p, text, prop_close_rect(r), "Close", true, true);
+        self.prop_button(
+            p,
+            text,
+            prop_apply_rect(r),
+            &i18n::t("common.apply"),
+            false,
+            dlg.dirty(),
+        );
+        self.prop_button(
+            p,
+            text,
+            prop_close_rect(r),
+            &i18n::t("common.close"),
+            true,
+            true,
+        );
     }
 
     fn draw_prop_general(
@@ -1322,63 +1349,73 @@ impl App {
                     .map(|p| p.display().to_string())
                     .unwrap_or_else(|| "/".to_string())
             } else {
-                "Various locations".to_string()
+                i18n::t("prop.various_locations")
             }
         };
         let (size_v, disk_v, contains_v) = match &dlg.stats {
             Some(s) => (
-                format!("{} ({} bytes)", format_size(s.size), s.size),
-                format!(
-                    "{} ({} bytes{})",
-                    format_size(s.on_disk),
-                    s.on_disk,
-                    if cfg!(unix) { "" } else { ", approx." }
+                i18n::tf(
+                    "prop.size_bytes",
+                    &[
+                        ("size", &i18n::fmt_size(s.size)),
+                        ("bytes", &i18n::fmt_int(s.size as i64)),
+                    ],
                 ),
-                format!(
-                    "{} file{}, {} folder{}",
-                    s.files,
-                    if s.files == 1 { "" } else { "s" },
-                    s.folders.saturating_sub(dlg.paths.len() as u64),
-                    if s.folders.saturating_sub(dlg.paths.len() as u64) == 1 {
-                        ""
+                i18n::tf(
+                    if cfg!(unix) {
+                        "prop.size_bytes"
                     } else {
-                        "s"
-                    }
+                        "prop.size_bytes_approx"
+                    },
+                    &[
+                        ("size", &i18n::fmt_size(s.on_disk)),
+                        ("bytes", &i18n::fmt_int(s.on_disk as i64)),
+                    ],
+                ),
+                i18n::tf(
+                    "prop.contains",
+                    &[
+                        ("files", &i18n::fmt_int(s.files as i64)),
+                        (
+                            "folders",
+                            &i18n::fmt_int(s.folders.saturating_sub(dlg.paths.len() as u64) as i64),
+                        ),
+                    ],
                 ),
             ),
             None => (
-                "Computing…".to_string(),
-                "Computing…".to_string(),
-                "Computing…".to_string(),
+                i18n::t("common.computing"),
+                i18n::t("common.computing"),
+                i18n::t("common.computing"),
             ),
         };
-        let mut rows: Vec<(&str, String)> = vec![
-            ("Type", dlg.kind_label.clone()),
-            ("Location", location),
-            ("Size", size_v),
-            ("Size on disk", disk_v),
-            ("Contains", contains_v),
+        let mut rows: Vec<(String, String)> = vec![
+            (i18n::t("prop.type"), dlg.kind_label.clone()),
+            (i18n::t("prop.location"), location),
+            (i18n::t("prop.size"), size_v),
+            (i18n::t("prop.size_on_disk"), disk_v),
+            (i18n::t("prop.contains_label"), contains_v),
             (
-                "Created",
+                i18n::t("prop.created"),
                 dlg.created
                     .map(format_datetime_utc)
                     .unwrap_or_else(|| "—".into()),
             ),
             (
-                "Modified",
+                i18n::t("prop.modified"),
                 dlg.modified
                     .map(format_datetime_utc)
                     .unwrap_or_else(|| "—".into()),
             ),
             (
-                "Accessed",
+                i18n::t("prop.accessed"),
                 dlg.accessed
                     .map(format_datetime_utc)
                     .unwrap_or_else(|| "—".into()),
             ),
         ];
         if let Some(target) = &dlg.link_target {
-            rows.push(("Link target", target.display().to_string()));
+            rows.push((i18n::t("prop.link_target"), target.display().to_string()));
         }
         for (i, (label, value)) in rows.iter().enumerate() {
             self.prop_kv(p, text, r, top + i as f32 * 30.0, label, value);
@@ -1397,7 +1434,7 @@ impl App {
         let ay = prop_attr_y(dlg, r);
         text.draw(
             p,
-            "ATTRIBUTES",
+            &i18n::t("prop.attributes"),
             r.left() + 24.0,
             ay - 8.0,
             11.0,
@@ -1408,7 +1445,7 @@ impl App {
             p,
             text,
             prop_attr_rect(dlg, r, 0),
-            "Hidden",
+            &i18n::t("prop.hidden"),
             dlg.hidden(),
             enabled,
         );
@@ -1416,20 +1453,20 @@ impl App {
             p,
             text,
             prop_attr_rect(dlg, r, 1),
-            "Read-only",
+            &i18n::t("prop.read_only"),
             dlg.read_only(),
             enabled,
         );
         let note = if !dlg.single() {
-            "Rename and attributes apply to single items; select one item to edit."
+            i18n::t("prop.attr_note_multi")
         } else if cfg!(windows) {
-            "Hidden / Read-only set Windows file attributes on Apply."
+            i18n::t("prop.attr_note_win")
         } else {
-            "Hidden renames with a leading dot; Read-only clears the owner write bit."
+            i18n::t("prop.attr_note_unix")
         };
         text.draw(
             p,
-            &text.fit(note, 12.0, r.width() - 48.0),
+            &text.fit(&note, 12.0, r.width() - 48.0),
             r.left() + 24.0,
             ay + 52.0,
             12.0,
@@ -1449,7 +1486,7 @@ impl App {
         if !dlg.single() {
             text.draw(
                 p,
-                &text.fit("Permissions are shown for single items. Select one item to view or change them.", 13.5, r.width() - 48.0),
+                &text.fit(&i18n::t("prop.perm_single"), 13.5, r.width() - 48.0),
                 r.left() + 24.0,
                 top + 24.0,
                 13.5,
@@ -1469,30 +1506,38 @@ impl App {
                 (None, Some(gid)) => format!("gid {gid}"),
                 _ => "—".to_string(),
             };
-            self.prop_kv(p, text, r, top, "Owner", &owner);
-            self.prop_kv(p, text, r, top + 30.0, "Group", &group);
-            let mut access: Vec<&str> = Vec::new();
+            self.prop_kv(p, text, r, top, &i18n::t("prop.owner"), &owner);
+            self.prop_kv(p, text, r, top + 30.0, &i18n::t("prop.group"), &group);
+            let mut access: Vec<String> = Vec::new();
             if dlg.can_read {
-                access.push("read");
+                access.push(i18n::t("prop.access_read"));
             }
             if dlg.can_write {
-                access.push("write");
+                access.push(i18n::t("prop.access_write"));
             }
             if dlg.can_execute {
-                access.push(if dlg.is_dir { "search" } else { "execute" });
+                access.push(i18n::t(if dlg.is_dir {
+                    "prop.access_search"
+                } else {
+                    "prop.access_execute"
+                }));
             }
             let access_v = if access.is_empty() {
-                "no access".to_string()
+                i18n::t("prop.no_access")
             } else {
                 access.join(", ")
             };
-            self.prop_kv(p, text, r, top + 60.0, "You can", &access_v);
+            self.prop_kv(p, text, r, top + 60.0, &i18n::t("prop.you_can"), &access_v);
 
             let mode = dlg.mode.unwrap_or(0);
             for (col, label) in [
-                "Read",
-                "Write",
-                if dlg.is_dir { "Search" } else { "Execute" },
+                i18n::t("prop.read"),
+                i18n::t("prop.write"),
+                i18n::t(if dlg.is_dir {
+                    "prop.search_perm"
+                } else {
+                    "prop.execute"
+                }),
             ]
             .iter()
             .enumerate()
@@ -1506,7 +1551,14 @@ impl App {
                     t.text_muted,
                 );
             }
-            for (row, label) in ["Owner", "Group", "Others"].iter().enumerate() {
+            for (row, label) in [
+                i18n::t("prop.owner"),
+                i18n::t("prop.group"),
+                i18n::t("prop.others"),
+            ]
+            .iter()
+            .enumerate()
+            {
                 text.draw(
                     p,
                     label,
@@ -1527,9 +1579,13 @@ impl App {
                     );
                 }
             }
-            for (i, (label, bit)) in [("Setuid", 0o4000), ("Setgid", 0o2000), ("Sticky", 0o1000)]
-                .iter()
-                .enumerate()
+            for (i, (label, bit)) in [
+                (i18n::t("prop.setuid"), 0o4000),
+                (i18n::t("prop.setgid"), 0o2000),
+                (i18n::t("prop.sticky"), 0o1000),
+            ]
+            .iter()
+            .enumerate()
             {
                 self.prop_checkbox(
                     p,
@@ -1540,24 +1596,24 @@ impl App {
                     true,
                 );
             }
-            let mode_line = format!(
-                "Mode: {:04o} · {}{}",
-                mode,
-                symbolic_mode(mode, dlg.is_dir),
-                if dlg.mode_dirty() {
-                    "  (pending — Apply to save)"
-                } else {
-                    ""
-                }
+            let mut mode_line = i18n::tf(
+                "prop.mode_line",
+                &[
+                    ("mode", &format!("{mode:04o}")),
+                    ("symbolic", &symbolic_mode(mode, dlg.is_dir)),
+                ],
             );
+            if dlg.mode_dirty() {
+                mode_line.push_str(&i18n::t("prop.mode_pending"));
+            }
             text.draw(p, &mode_line, r.left() + 24.0, top + 312.0, 13.5, t.text);
             let mut note = String::new();
             if dlg.is_symlink {
-                note.push_str("Showing the link target's permissions. ");
+                note.push_str(&i18n::t("prop.link_perms_note"));
             }
             if let (Some(uid), Some(me)) = (dlg.uid, current_uid()) {
                 if uid != me && me != 0 {
-                    note.push_str("You don't own this item; the system may refuse changes.");
+                    note.push_str(&i18n::t("prop.not_owner_note"));
                 }
             }
             if !note.is_empty() {
@@ -1575,21 +1631,17 @@ impl App {
         {
             text.draw(
                 p,
-                &text.fit(
-                    "Windows file attributes (applied with SetFileAttributesW).",
-                    13.5,
-                    r.width() - 48.0,
-                ),
+                &text.fit(&i18n::t("prop.win_attrs_note"), 13.5, r.width() - 48.0),
                 r.left() + 24.0,
                 top + 24.0,
                 13.5,
                 t.text_muted,
             );
             for (i, (label, bit)) in [
-                ("Hidden", 0x2u32),
-                ("Read-only", 0x1),
-                ("System", 0x4),
-                ("Archive", 0x20),
+                (i18n::t("prop.hidden"), 0x2u32),
+                (i18n::t("prop.read_only"), 0x1),
+                (i18n::t("prop.system_attr"), 0x4),
+                (i18n::t("prop.archive_attr"), 0x20),
             ]
             .iter()
             .enumerate()
@@ -1605,7 +1657,7 @@ impl App {
             }
             text.draw(
                 p,
-                "NTFS ACL (owner / access entries) editing is not built yet.",
+                &i18n::t("prop.acl_note"),
                 r.left() + 24.0,
                 top + 180.0,
                 12.0,
@@ -1616,11 +1668,7 @@ impl App {
         {
             text.draw(
                 p,
-                &text.fit(
-                    "Permissions editing is not supported on this platform yet.",
-                    13.5,
-                    r.width() - 48.0,
-                ),
+                &text.fit(&i18n::t("prop.perm_unsupported"), 13.5, r.width() - 48.0),
                 r.left() + 24.0,
                 top + 24.0,
                 13.5,
@@ -1635,11 +1683,7 @@ impl App {
         if !dlg.single() || dlg.is_dir {
             text.draw(
                 p,
-                &text.fit(
-                    "Hashes are computed for single files. Select one file to hash it.",
-                    13.5,
-                    r.width() - 48.0,
-                ),
+                &text.fit(&i18n::t("prop.hash_single"), 13.5, r.width() - 48.0),
                 r.left() + 24.0,
                 top + 24.0,
                 13.5,
@@ -1651,10 +1695,9 @@ impl App {
         text.draw(
             p,
             &text.fit(
-                &format!(
-                    "SHA-256 and MD5 of {} ({})",
-                    dlg.orig_name,
-                    format_size(size)
+                &i18n::tf(
+                    "prop.hash_of",
+                    &[("name", &dlg.orig_name), ("size", &i18n::fmt_size(size))],
                 ),
                 13.5,
                 r.width() - 48.0,
@@ -1669,12 +1712,12 @@ impl App {
             p,
             text,
             prop_hash_button_rect(r),
-            if running {
-                "Cancel"
+            &if running {
+                i18n::t("common.cancel")
             } else if dlg.hash_state == HashState::Done {
-                "Recompute"
+                i18n::t("prop.recompute")
             } else {
-                "Compute hashes"
+                i18n::t("prop.compute_hashes")
             },
             !running,
             true,
@@ -1714,7 +1757,7 @@ impl App {
             text.draw(p, label, r.left() + 24.0, y + 14.0, 12.0, t.text_muted);
             let shown = if value.is_empty() {
                 if dlg.hash_state == HashState::Failed {
-                    format!("Failed: {}", dlg.hash_error)
+                    i18n::tf("common.failed", &[("error", &dlg.hash_error)])
                 } else {
                     "—".to_string()
                 }
@@ -1733,14 +1776,14 @@ impl App {
                 p,
                 text,
                 prop_copy_rect(r, which),
-                "Copy",
+                &i18n::t("common.copy"),
                 false,
                 !value.is_empty(),
             );
         }
         text.draw(
             p,
-            "VERIFY AGAINST A KNOWN DIGEST",
+            &i18n::t("prop.verify_heading"),
             r.left() + 24.0,
             top + 272.0,
             11.0,
@@ -1750,10 +1793,10 @@ impl App {
         if let Some(matches) = verify_digest(dlg.verify_field.text(), &dlg.sha256, &dlg.md5) {
             text.draw(
                 p,
-                if matches {
-                    "✓ Match — digest verified"
+                &if matches {
+                    i18n::t("prop.match")
                 } else {
-                    "✗ No match"
+                    i18n::t("prop.no_match")
                 },
                 r.left() + 24.0,
                 top + 348.0,
@@ -1779,45 +1822,42 @@ impl App {
         let mut rows: Vec<(String, String)> = Vec::new();
         if dlg.single() {
             rows.push((
-                "MIME type".to_string(),
+                i18n::t("prop.mime_type"),
                 mime_guess(&dlg.extension, dlg.is_dir).to_string(),
             ));
             if !dlg.extension.is_empty() {
-                rows.push(("Extension".to_string(), format!(".{}", dlg.extension)));
+                rows.push((i18n::t("prop.extension"), format!(".{}", dlg.extension)));
             }
             if !dlg.details_kind.is_empty() {
-                rows.push(("Metadata".to_string(), dlg.details_kind.clone()));
+                rows.push((i18n::t("prop.metadata"), dlg.details_kind.clone()));
             }
             rows.extend(dlg.details.iter().cloned());
             if dlg.details.is_empty() {
-                rows.push((
-                    "Metadata".to_string(),
-                    "None recognized (EXIF / ID3 / FLAC / PDF parsers)".to_string(),
-                ));
+                rows.push((i18n::t("prop.metadata"), i18n::t("prop.metadata_none")));
             }
             if let Some(meta) = self.library.meta(&dlg.path) {
                 if !meta.tags.is_empty() {
-                    rows.push(("Tags".to_string(), meta.tags.join(", ")));
+                    rows.push((i18n::t("prop.tags"), meta.tags.join(", ")));
                 }
                 if meta.rating > 0 {
                     rows.push((
-                        "Rating".to_string(),
+                        i18n::t("prop.rating"),
                         format!("{} ({}/5)", "★".repeat(meta.rating as usize), meta.rating),
                     ));
                 }
                 if let Some(color) = &meta.color {
-                    rows.push(("Label".to_string(), color.clone()));
+                    rows.push((i18n::t("prop.label"), color.clone()));
                 }
                 if !meta.comment.is_empty() {
-                    rows.push(("Comment".to_string(), meta.comment.clone()));
+                    rows.push((i18n::t("prop.comment"), meta.comment.clone()));
                 }
             }
         } else {
             rows.push((
-                "Selection".to_string(),
-                format!(
-                    "{} items — details are shown for single items",
-                    dlg.paths.len()
+                i18n::t("prop.selection"),
+                i18n::tf(
+                    "prop.selection_details",
+                    &[("count", &i18n::fmt_int(dlg.paths.len() as i64))],
                 ),
             ));
         }
@@ -1835,7 +1875,7 @@ impl App {
         if total_h > clip.height() {
             text.draw(
                 p,
-                "Scroll for more",
+                &i18n::t("prop.scroll_more"),
                 r.right() - 110.0,
                 clip.bottom() - 8.0,
                 11.0,
@@ -1964,10 +2004,10 @@ impl App {
                     }
                 } else if prop_copy_rect(r, 0).contains(pt) && !dlg.sha256.is_empty() {
                     window.set_clipboard_text(dlg.sha256.clone());
-                    dlg.status = "SHA-256 copied".to_string();
+                    dlg.status = i18n::t("prop.sha_copied");
                 } else if prop_copy_rect(r, 1).contains(pt) && !dlg.md5.is_empty() {
                     window.set_clipboard_text(dlg.md5.clone());
-                    dlg.status = "MD5 copied".to_string();
+                    dlg.status = i18n::t("prop.md5_copied");
                 }
             }
             _ => {}

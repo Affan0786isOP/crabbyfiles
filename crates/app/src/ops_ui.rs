@@ -101,6 +101,57 @@ fn conflict_rects(r: Rect) -> (Rect, Rect, Rect, Rect) {
     )
 }
 
+/// Localized job description (core `describe` is English-only).
+fn describe_job(job: &OpJob) -> String {
+    let count = crate::i18n::fmt_int(job.sources.len() as i64);
+    match job.kind {
+        JobKind::Copy => crate::i18n::tf(
+            "ops.desc_copy",
+            &[
+                ("count", &count),
+                ("dest", &job.dest_dir.display().to_string()),
+            ],
+        ),
+        JobKind::Move => crate::i18n::tf(
+            "ops.desc_move",
+            &[
+                ("count", &count),
+                ("dest", &job.dest_dir.display().to_string()),
+            ],
+        ),
+        JobKind::Trash => crate::i18n::tf("ops.desc_trash", &[("count", &count)]),
+        JobKind::Delete => crate::i18n::tf("ops.desc_delete", &[("count", &count)]),
+    }
+}
+
+/// Localized finished-job summary (core `summary` is English-only;
+/// individual error strings inside remain core/OS English).
+fn summarize_outcome(outcome: &crabby_core::opqueue::JobOutcome, kind: JobKind) -> String {
+    let key = match kind {
+        JobKind::Copy => "ops.sum_copied",
+        JobKind::Move => "ops.sum_moved",
+        JobKind::Trash => "ops.sum_trashed",
+        JobKind::Delete => "ops.sum_deleted",
+    };
+    let mut s = crate::i18n::tf(
+        key,
+        &[("count", &crate::i18n::fmt_int(outcome.done as i64))],
+    );
+    if outcome.skipped > 0 {
+        s += &crate::i18n::tf(
+            "ops.sum_skipped",
+            &[("count", &crate::i18n::fmt_int(outcome.skipped as i64))],
+        );
+    }
+    if outcome.cancelled {
+        s += &crate::i18n::t("ops.sum_cancelled");
+    }
+    if !outcome.errors.is_empty() {
+        s += &crate::i18n::tf("ops.sum_errors", &[("errors", &outcome.errors.join("; "))]);
+    }
+    s
+}
+
 impl App {
     /// Submit a job to the background queue and show the dialog.
     pub(crate) fn submit_op(&mut self, mut job: OpJob) {
@@ -110,7 +161,7 @@ impl App {
         if job.kind == JobKind::Copy {
             job.verify = self.settings.verify_copies;
         }
-        let desc = job.describe();
+        let desc = describe_job(&job);
         let items_total = job.sources.len();
         let (id, control) = self.ops.queue.submit(job);
         self.ops.jobs.push(JobView {
@@ -124,7 +175,7 @@ impl App {
             finished: None,
         });
         self.ops.hidden = false;
-        self.tab().status = "Working in background…".into();
+        self.tab().status = crate::i18n::t("ops.working_bg");
     }
 
     /// Drain queue events. Returns true if the UI needs a redraw.
@@ -163,7 +214,7 @@ impl App {
                     self.ops.hidden = false;
                 }
                 OpEvent::Finished { id, kind, outcome } => {
-                    let summary = outcome.summary(kind);
+                    let summary = summarize_outcome(&outcome, kind);
                     for action in outcome.undo {
                         self.undo_stack.push(action);
                     }
@@ -285,7 +336,7 @@ impl App {
         p.border(r, 8.0, 1.0, t.border);
         text.draw(
             p,
-            "File operations",
+            &crate::i18n::t("ops.title"),
             r.left() + 24.0,
             r.top() + 44.0,
             20.0,
@@ -322,32 +373,40 @@ impl App {
             let detail = if let Some(done) = &job.finished {
                 done.clone()
             } else if job.control.is_paused() {
-                "Paused".to_string()
+                crate::i18n::t("ops.paused")
             } else if let Some(progress) = &job.progress {
                 let name = progress
                     .current_file
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                format!(
-                    "{} item {}/{} · {} of {}{}",
-                    if job.verifying {
-                        "Verifying"
-                    } else {
-                        "Working on"
-                    },
-                    job.item + 1,
-                    job.items_total,
-                    crabby_core::format_size(progress.bytes_done),
-                    crabby_core::format_size(progress.bytes_total),
-                    if name.is_empty() {
-                        String::new()
-                    } else {
-                        format!(" · {name}")
-                    }
+                crate::i18n::tf(
+                    "ops.item_detail",
+                    &[
+                        (
+                            "verb",
+                            &if job.verifying {
+                                crate::i18n::t("ops.verifying")
+                            } else {
+                                crate::i18n::t("ops.working_on")
+                            },
+                        ),
+                        ("item", &crate::i18n::fmt_int((job.item + 1) as i64)),
+                        ("total", &crate::i18n::fmt_int(job.items_total as i64)),
+                        ("done", &crate::i18n::fmt_size(progress.bytes_done)),
+                        ("size", &crate::i18n::fmt_size(progress.bytes_total)),
+                        (
+                            "name",
+                            &if name.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" · {name}")
+                            },
+                        ),
+                    ],
                 )
             } else {
-                "Queued…".to_string()
+                crate::i18n::t("ops.queued")
             };
             text.draw(
                 p,
@@ -365,14 +424,14 @@ impl App {
                     p,
                     text,
                     pause,
-                    if job.control.is_paused() {
-                        "Resume"
+                    &if job.control.is_paused() {
+                        crate::i18n::t("common.resume")
                     } else {
-                        "Pause"
+                        crate::i18n::t("common.pause")
                     },
                     job.control.is_paused(),
                 );
-                self.draw_segment(p, text, cancel, "Cancel", false);
+                self.draw_segment(p, text, cancel, &crate::i18n::t("common.cancel"), false);
             }
         }
 
@@ -391,7 +450,7 @@ impl App {
             text.draw(
                 p,
                 &text.fit(
-                    &format!("“{name}” already exists in the destination."),
+                    &crate::i18n::tf("ops.conflict_exists", &[("name", &name)]),
                     14.0,
                     r.width() - 48.0,
                 ),
@@ -403,10 +462,12 @@ impl App {
             text.draw(
                 p,
                 &text.fit(
-                    &format!(
-                        "From {}  →  {}",
-                        conflict.source.display(),
-                        conflict.dest.display()
+                    &crate::i18n::tf(
+                        "ops.conflict_from",
+                        &[
+                            ("source", &conflict.source.display().to_string()),
+                            ("dest", &conflict.dest.display().to_string()),
+                        ],
                     ),
                     12.0,
                     r.width() - 48.0,
@@ -417,9 +478,9 @@ impl App {
                 t.text_muted,
             );
             let (replace, skip, keep, apply) = conflict_rects(r);
-            self.draw_segment(p, text, replace, "Replace (R)", false);
-            self.draw_segment(p, text, skip, "Skip (S)", false);
-            self.draw_segment(p, text, keep, "Keep both (K)", true);
+            self.draw_segment(p, text, replace, &crate::i18n::t("ops.replace"), false);
+            self.draw_segment(p, text, skip, &crate::i18n::t("ops.skip"), false);
+            self.draw_segment(p, text, keep, &crate::i18n::t("ops.keep_both"), true);
             // Apply-to-all checkbox.
             let box_r = Rect::new(apply.left(), apply.center().y - 10.0, 20.0, 20.0);
             p.rounded_rect(
@@ -458,7 +519,7 @@ impl App {
             }
             text.draw(
                 p,
-                "Apply to all conflicts (A)",
+                &crate::i18n::t("ops.apply_all"),
                 apply.left() + 30.0,
                 apply.center().y + 5.0,
                 13.5,
@@ -470,17 +531,17 @@ impl App {
                 p,
                 text,
                 close,
-                if self.ops.any_active() {
-                    "Hide"
+                &if self.ops.any_active() {
+                    crate::i18n::t("ops.hide")
                 } else {
-                    "Close"
+                    crate::i18n::t("common.close")
                 },
                 false,
             );
             text.draw(
                 p,
                 &text.fit(
-                    "Jobs run in the background; Esc hides this dialog.",
+                    &crate::i18n::t("ops.hint"),
                     12.0,
                     (r.width() - 48.0 - 126.0).max(40.0),
                 ),

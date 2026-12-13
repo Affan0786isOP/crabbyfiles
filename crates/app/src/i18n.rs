@@ -1,6 +1,9 @@
 //! App localization: message catalogs for en/es/fr/de/ru/ja/ar wired
 //! into the main chrome (sidebar, toolbar, headers, context menus,
-//! status bar, settings, confirm dialogs), language preference +
+//! status bar, settings, confirm dialogs) and, via
+//! `i18n_dialogs`, the deeper dialogs (properties, batch rename,
+//! duplicates, nearby, network, speed test, archive, organize,
+//! migration, conflict/error/update), language preference +
 //! system-locale detection, pluralized counts, and localized
 //! number/size/date formatting. Built on `foundation::i18n`.
 //!
@@ -1113,18 +1116,6 @@ const STRINGS: &[(&str, [&str; 7])] = &[
         ],
     ),
     (
-        "settings.system",
-        [
-            "System",
-            "Sistema",
-            "Système",
-            "System",
-            "Системный",
-            "システム",
-            "النظام",
-        ],
-    ),
-    (
         "settings.light",
         [
             "Light",
@@ -1668,7 +1659,7 @@ fn catalog() -> &'static MessageCatalog {
     static CATALOG: OnceLock<MessageCatalog> = OnceLock::new();
     CATALOG.get_or_init(|| {
         let mut cat = MessageCatalog::new("en");
-        for (key, row) in STRINGS {
+        for (key, row) in STRINGS.iter().chain(crate::i18n_dialogs::all_strings()) {
             for (i, (id, _)) in LANGUAGES.iter().enumerate() {
                 cat.add(id, key, row[i]);
             }
@@ -1828,6 +1819,26 @@ pub(crate) fn fmt_date(unix_seconds: i64) -> String {
     }
 }
 
+/// Localized file-kind label (core `Kind::label` is English-only).
+pub(crate) fn kind_label(kind: crabby_core::Kind) -> String {
+    use crabby_core::Kind;
+    t(match kind {
+        Kind::Folder => "kind.folder",
+        Kind::Image => "kind.image",
+        Kind::Video => "kind.video",
+        Kind::Audio => "kind.audio",
+        Kind::Document => "kind.document",
+        Kind::Spreadsheet => "kind.spreadsheet",
+        Kind::Presentation => "kind.presentation",
+        Kind::Archive => "kind.archive",
+        Kind::Code => "kind.code",
+        Kind::Text => "kind.text",
+        Kind::Executable => "kind.executable",
+        Kind::Link => "kind.link",
+        Kind::Other => "kind.file",
+    })
+}
+
 /// Localized label for a core `places()` entry, by its stable icon id.
 pub(crate) fn place_label(icon: &str, fallback: &str) -> String {
     let key = match icon {
@@ -1848,23 +1859,54 @@ pub(crate) fn place_label(icon: &str, fallback: &str) -> String {
 mod tests {
     use super::*;
 
+    fn placeholders(template: &str) -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        let mut rest = template;
+        while let Some(open) = rest.find('{') {
+            let after = &rest[open + 1..];
+            if let Some(close) = after.find('}') {
+                out.insert(after[..close].to_string());
+                rest = &after[close + 1..];
+            } else {
+                break;
+            }
+        }
+        out
+    }
+
     #[test]
     fn catalog_completeness() {
-        // Every key translated in all seven languages, no empty cells,
-        // and each language actually differs from English somewhere
-        // (guards against copy-pasted rows).
-        for (key, row) in STRINGS {
+        // Parity across BOTH tables (main chrome + deeper dialogs):
+        // every key translated in all seven languages, no empty cells,
+        // no duplicate keys (a duplicate silently overwrites in the
+        // catalog), identical {placeholder} sets per row, and each
+        // language actually differs from English somewhere (guards
+        // against copy-pasted rows).
+        let rows: Vec<&(&str, [&str; 7])> = STRINGS
+            .iter()
+            .chain(crate::i18n_dialogs::all_strings())
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        for (key, row) in &rows {
+            assert!(seen.insert(*key), "duplicate catalog key {key}");
+            let expected = placeholders(row[0]);
             for (i, cell) in row.iter().enumerate() {
                 assert!(!cell.trim().is_empty(), "{key} missing {}", LANGUAGES[i].0);
+                assert_eq!(
+                    placeholders(cell),
+                    expected,
+                    "{key} placeholder mismatch in {}",
+                    LANGUAGES[i].0
+                );
             }
         }
         for i in 1..7 {
-            let differing = STRINGS.iter().filter(|(_, row)| row[i] != row[0]).count();
+            let differing = rows.iter().filter(|(_, row)| row[i] != row[0]).count();
             assert!(
-                differing > STRINGS.len() * 3 / 4,
+                differing > rows.len() * 3 / 4,
                 "{} only {differing}/{} rows differ from English",
                 LANGUAGES[i].0,
-                STRINGS.len()
+                rows.len()
             );
         }
         for (key, per_lang) in PLURALS {
@@ -1873,6 +1915,47 @@ mod tests {
                 assert!(!forms.is_empty(), "{key} empty plural forms");
             }
         }
+    }
+
+    #[test]
+    fn dialog_catalog_spot_checks() {
+        // Deeper-dialog keys resolve in every shipped language and do
+        // not leak the raw key or English (except proper nouns).
+        let cat = catalog();
+        for (id, _) in LANGUAGES {
+            for key in [
+                "settings.smb_signing",
+                "common.cancel",
+                "settings.about_license",
+            ] {
+                let value = cat.format(&Locale::parse(id), key, &[]);
+                assert_ne!(value, key, "{key} unresolved in {id}");
+                assert!(!value.trim().is_empty(), "{key} empty in {id}");
+            }
+        }
+        assert_eq!(
+            cat.format(&Locale::parse("ja"), "settings.reduce_motion", &[]),
+            "視差効果を減らす"
+        );
+        assert_eq!(
+            cat.format(
+                &Locale::parse("ar"),
+                "settings.key_fingerprint",
+                &[("fingerprint", "ab:cd")]
+            ),
+            "بصمة مفتاحك: ab:cd"
+        );
+        // The settings tab and the theme/language "System" segment are
+        // distinct keys (they differ in Russian); neither may shadow
+        // the other.
+        assert_eq!(
+            cat.format(&Locale::parse("ru"), "settings.system", &[]),
+            "Система"
+        );
+        assert_eq!(
+            cat.format(&Locale::parse("ru"), "common.system_pref", &[]),
+            "Системный"
+        );
     }
 
     #[test]
