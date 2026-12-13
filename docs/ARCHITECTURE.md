@@ -13,7 +13,7 @@ Linux). See `docs/adr/0001-no-dependencies.md` for the decision record.
 |---|---|---|
 | `crates/foundation` | Geometry, color, config (TOML subset), crypto (X25519, ChaCha20-Poly1305, HKDF), TLS 1.3 core + X.509, i18n | — |
 | `crates/platform` | OS layer: window/events/present, clipboard, drag-and-drop, cursor. X11 backend (libX11 FFI), Wayland wire codec, Win32 backend | — |
-| `crates/render` | CPU renderer: framebuffer, anti-aliased SDF painter, image codecs (PNG/BMP/PPM) + thumbnails | foundation |
+| `crates/render` | CPU renderer: framebuffer, anti-aliased SDF painter, image codecs (PNG/JPEG/GIF/WebP/BMP/PPM), PDF page renderer + thumbnails | foundation, unify-text |
 | `crates/text` (`unify-text`) | Text engine: TrueType parsing, glyph rasterization, segmentation, shaping (GSUB/GPOS), bidi, line breaking | — |
 | `crates/ui` | UI engine: layout, widgets, theme, menus, tabs, dialogs, animation, focus, virtualized lists, accessibility tree, plugin API | foundation, render, unify-text |
 | `crates/core` (`unify-core`) | Explorer engine: enumeration, ops (progress/cancel/conflicts/undo), trash, watch, batch rename, duplicates, search index, archives (own inflate/deflate), preview/metadata, network clients, nearby sharing, library (tags/collections/session/sync) | — (dev: foundation) |

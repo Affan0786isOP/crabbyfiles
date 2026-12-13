@@ -158,6 +158,34 @@ operating system.
   **Pause/Resume** (Ctrl+P) and **Cancel**; pausing holds the encrypted
   session, cancelling removes partial files.
 
+- **Migration assistant** — on first run a four-step wizard helps you
+  move in: (1) import bookmarked/pinned folders from Nautilus
+  (`~/.config/gtk-3.0/bookmarks`), Dolphin (`user-places.xbel`), or a
+  Windows Explorer `.reg` export you point it at (export the
+  QuickAccess / User Shell Folders keys in regedit) — Windows paths
+  are translated (`C:\Users\You\Documents` → `~/Documents`,
+  `AppData\Roaming` → `~/.config`, other drives → `/media/you/D`);
+  checked folders that exist are **pinned** in the sidebar *PINNED*
+  section. (2) a Windows↔Linux path-equivalents table, (3) theme /
+  accent / language, (4) optional default-file-manager and
+  context-menu registration. Skip any time; reopen from the command
+  palette (*Migration Assistant…*). Pin/unpin any folder later via
+  right-click → *Pin / Unpin in Sidebar*.
+- **Compare / sync folders** — right-click → *Compare / Sync
+  Folders…* (or command palette; two selected folders, or current +
+  dual pane, prefill the sides). The diff lists only-left / only-right
+  / changed / same (optionally SHA-256 content comparison). Pick a
+  direction (left→right, right→left, both ways), optionally *Delete
+  extras (mirror)*, review the plan counts, then *Execute sync*.
+  Deletes are permanent (not Trash) and need a second confirm click;
+  both-ways conflicts are listed and skipped, never auto-resolved.
+- **Auto-organize** — right-click a folder → *Auto-Organize Folder…*:
+  toggle rule presets (Images → `Pictures/{year}`, Documents, Audio,
+  Video, Archives, Installers, Code, Screenshots, old files, or
+  by-extension), optionally recursive, *Preview plan* to see every
+  move, then *Execute moves*. Collisions are unique-ified
+  (`file (1).ext`), never overwritten; unmatched files are left alone.
+
 ## Keyboard shortcuts
 
 | Shortcut | Action |

@@ -35,7 +35,7 @@ pub(crate) fn ancestor_chain(path: &Path) -> Vec<PathBuf> {
 pub(crate) fn is_image_ext(ext: &str) -> bool {
     matches!(
         ext,
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ppm" | "pgm" | "pnm"
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "ppm" | "pgm" | "pnm" | "pdf"
     )
 }
 

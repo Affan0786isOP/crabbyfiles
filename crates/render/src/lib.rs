@@ -11,8 +11,10 @@ pub mod gpu;
 pub mod image;
 pub mod jpeg;
 pub mod painter;
+pub mod pdf;
 pub mod webp;
 
 pub use framebuffer::Framebuffer;
 pub use image::{decode_image, Image, ImageError};
 pub use painter::Painter;
+pub use pdf::{is_pdf, render_pdf_first_page, PdfDocument};

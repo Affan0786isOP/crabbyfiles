@@ -1,0 +1,3860 @@
+//! PDF page rendering from the public specification (ISO 32000), std only
+//! plus our own crates: DEFLATE/JPEG from this crate, TrueType glyphs from
+//! `unify-text`.
+//!
+//! Implemented:
+//! - File structure: header, cross-reference **tables and streams**
+//!   (including `/Prev` chains and hybrid `/XRefStm`), **object streams**,
+//!   trailer, linearized files, and a scan-for-objects fallback when the
+//!   xref is broken.
+//! - Stream filters: FlateDecode (with PNG/TIFF predictors), LZWDecode,
+//!   ASCIIHexDecode, ASCII85Decode, RunLengthDecode; DCTDecode images via
+//!   the JPEG decoder. CCITT/JBIG2/JPX are reported unsupported (the image
+//!   is skipped, the rest of the page still renders).
+//! - Page tree with inherited MediaBox/CropBox/Resources/Rotate.
+//! - Content streams: path construction/painting (fill nonzero + even-odd,
+//!   stroke with caps/joins/dashes), clipping, `q`/`Q`/`cm`, gray/RGB/CMYK
+//!   and Indexed/ICCBased-alternate colors, ExtGState alpha, form XObjects,
+//!   inline images, image XObjects (incl. image masks and SMask alpha).
+//! - Text: simple fonts (Type1/TrueType/MMType1) with WinAnsi/Standard/
+//!   MacRoman encodings and `/Differences`, Type0/CIDFontType2 with
+//!   Identity-H, `/ToUnicode` CMaps, `/Widths` and CID `/W` widths,
+//!   embedded TrueType (`FontFile2`) glyphs, and system-font substitution
+//!   for the Base-14 fonts. `Tj`/`TJ`/`'`/`"`, `Tc`/`Tw`/`Tz`/`TL`/`Ts`/`Tr`.
+//!
+//! Honest limits: encrypted PDFs are rejected; Type3 fonts, embedded CFF
+//! (`FontFile3`) outlines, shading patterns (`sh`, pattern fills fall back
+//! to gray), transparency groups/soft masks in ExtGState, optional-content
+//! visibility, and annotation appearance streams are not rendered. Text is
+//! drawn glyph-by-glyph (no shaping/bidi), which matches how PDF itself
+//! positions glyphs.
+
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use unify_text::Font;
+
+use crate::image::{inflate_zlib, Image, ImageError};
+
+type Result<T> = std::result::Result<T, ImageError>;
+
+fn corrupt(msg: &'static str) -> ImageError {
+    ImageError::Corrupt(msg)
+}
+fn unsupported(msg: &'static str) -> ImageError {
+    ImageError::Unsupported(msg)
+}
+
+/// Maximum rendered pixels (64 MP) to bound memory on hostile files.
+const MAX_PIXELS: u64 = 64 * 1024 * 1024;
+/// Maximum decoded stream size.
+const MAX_STREAM: usize = 256 * 1024 * 1024;
+
+// ---------------------------------------------------------------- objects
+
+#[derive(Clone, Debug, PartialEq)]
+enum Obj {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Real(f64),
+    Name(String),
+    Str(Vec<u8>),
+    Array(Vec<Obj>),
+    Dict(Vec<(String, Obj)>),
+    Stream(Vec<(String, Obj)>, Vec<u8>),
+    Ref(u32, u16),
+}
+
+impl Obj {
+    fn as_f32(&self) -> Option<f32> {
+        match self {
+            Obj::Int(i) => Some(*i as f32),
+            Obj::Real(r) => Some(*r as f32),
+            _ => None,
+        }
+    }
+    fn as_i64(&self) -> Option<i64> {
+        match self {
+            Obj::Int(i) => Some(*i),
+            Obj::Real(r) => Some(*r as i64),
+            _ => None,
+        }
+    }
+    fn as_name(&self) -> Option<&str> {
+        match self {
+            Obj::Name(n) => Some(n),
+            _ => None,
+        }
+    }
+    fn as_dict(&self) -> Option<&Vec<(String, Obj)>> {
+        match self {
+            Obj::Dict(d) | Obj::Stream(d, _) => Some(d),
+            _ => None,
+        }
+    }
+}
+
+fn dict_get<'a>(dict: &'a [(String, Obj)], key: &str) -> Option<&'a Obj> {
+    dict.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+// ------------------------------------------------------------------ lexer
+
+struct Lexer<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+fn is_ws(b: u8) -> bool {
+    matches!(b, 0 | 9 | 10 | 12 | 13 | 32)
+}
+fn is_delim(b: u8) -> bool {
+    matches!(
+        b,
+        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+    )
+}
+
+impl<'a> Lexer<'a> {
+    fn new(data: &'a [u8], pos: usize) -> Self {
+        Lexer { data, pos }
+    }
+
+    fn skip_ws(&mut self) {
+        loop {
+            while self.pos < self.data.len() && is_ws(self.data[self.pos]) {
+                self.pos += 1;
+            }
+            if self.pos < self.data.len() && self.data[self.pos] == b'%' {
+                // Comment to end of line (but %%EOF is also just a comment).
+                while self.pos < self.data.len()
+                    && self.data[self.pos] != b'\n'
+                    && self.data[self.pos] != b'\r'
+                {
+                    self.pos += 1;
+                }
+                continue;
+            }
+            break;
+        }
+    }
+
+    /// Read a bare keyword/operator token.
+    fn keyword(&mut self) -> Option<String> {
+        self.skip_ws();
+        let start = self.pos;
+        while self.pos < self.data.len()
+            && !is_ws(self.data[self.pos])
+            && !is_delim(self.data[self.pos])
+        {
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&self.data[start..self.pos]).into_owned())
+    }
+
+    fn parse_object(&mut self, depth: u32) -> Result<Obj> {
+        if depth > 64 {
+            return Err(corrupt("pdf object nesting too deep"));
+        }
+        self.skip_ws();
+        let b = *self
+            .data
+            .get(self.pos)
+            .ok_or(corrupt("pdf object truncated"))?;
+        match b {
+            b'<' => {
+                if self.data.get(self.pos + 1) == Some(&b'<') {
+                    self.pos += 2;
+                    let mut dict = Vec::new();
+                    loop {
+                        self.skip_ws();
+                        if self.data.get(self.pos) == Some(&b'>')
+                            && self.data.get(self.pos + 1) == Some(&b'>')
+                        {
+                            self.pos += 2;
+                            break;
+                        }
+                        if self.pos >= self.data.len() {
+                            return Err(corrupt("pdf dict truncated"));
+                        }
+                        let key = match self.parse_object(depth + 1)? {
+                            Obj::Name(n) => n,
+                            _ => return Err(corrupt("pdf dict key not a name")),
+                        };
+                        let value = self.parse_object(depth + 1)?;
+                        dict.push((key, value));
+                    }
+                    Ok(Obj::Dict(dict))
+                } else {
+                    // Hex string.
+                    self.pos += 1;
+                    let mut nibbles: Vec<u8> = Vec::new();
+                    while self.pos < self.data.len() && self.data[self.pos] != b'>' {
+                        let c = self.data[self.pos];
+                        if let Some(v) = (c as char).to_digit(16) {
+                            nibbles.push(v as u8);
+                        }
+                        self.pos += 1;
+                    }
+                    self.pos += 1; // '>'
+                    if nibbles.len() % 2 == 1 {
+                        nibbles.push(0);
+                    }
+                    Ok(Obj::Str(
+                        nibbles.chunks(2).map(|p| (p[0] << 4) | p[1]).collect(),
+                    ))
+                }
+            }
+            b'[' => {
+                self.pos += 1;
+                let mut arr = Vec::new();
+                loop {
+                    self.skip_ws();
+                    match self.data.get(self.pos) {
+                        Some(b']') => {
+                            self.pos += 1;
+                            break;
+                        }
+                        None => return Err(corrupt("pdf array truncated")),
+                        _ => arr.push(self.parse_object(depth + 1)?),
+                    }
+                }
+                Ok(Obj::Array(arr))
+            }
+            b'/' => {
+                self.pos += 1;
+                let mut name = Vec::new();
+                while self.pos < self.data.len()
+                    && !is_ws(self.data[self.pos])
+                    && !is_delim(self.data[self.pos])
+                {
+                    if self.data[self.pos] == b'#'
+                        && self.pos + 2 < self.data.len()
+                        && (self.data[self.pos + 1] as char).is_ascii_hexdigit()
+                        && (self.data[self.pos + 2] as char).is_ascii_hexdigit()
+                    {
+                        let hi = (self.data[self.pos + 1] as char).to_digit(16).unwrap();
+                        let lo = (self.data[self.pos + 2] as char).to_digit(16).unwrap();
+                        name.push((hi * 16 + lo) as u8);
+                        self.pos += 3;
+                    } else {
+                        name.push(self.data[self.pos]);
+                        self.pos += 1;
+                    }
+                }
+                Ok(Obj::Name(String::from_utf8_lossy(&name).into_owned()))
+            }
+            b'(' => {
+                self.pos += 1;
+                let mut out = Vec::new();
+                let mut nest = 1i32;
+                while self.pos < self.data.len() {
+                    let c = self.data[self.pos];
+                    self.pos += 1;
+                    match c {
+                        b'\\' => {
+                            let e = *self.data.get(self.pos).unwrap_or(&b' ');
+                            self.pos += 1;
+                            match e {
+                                b'n' => out.push(b'\n'),
+                                b'r' => out.push(b'\r'),
+                                b't' => out.push(b'\t'),
+                                b'b' => out.push(8),
+                                b'f' => out.push(12),
+                                b'(' | b')' | b'\\' => out.push(e),
+                                b'\n' => {}
+                                b'\r' => {
+                                    if self.data.get(self.pos) == Some(&b'\n') {
+                                        self.pos += 1;
+                                    }
+                                }
+                                b'0'..=b'7' => {
+                                    let mut val = (e - b'0') as u32;
+                                    for _ in 0..2 {
+                                        match self.data.get(self.pos) {
+                                            Some(d @ b'0'..=b'7') => {
+                                                val = val * 8 + (d - b'0') as u32;
+                                                self.pos += 1;
+                                            }
+                                            _ => break,
+                                        }
+                                    }
+                                    out.push(val as u8);
+                                }
+                                other => out.push(other),
+                            }
+                        }
+                        b'(' => {
+                            nest += 1;
+                            out.push(c);
+                        }
+                        b')' => {
+                            nest -= 1;
+                            if nest == 0 {
+                                break;
+                            }
+                            out.push(c);
+                        }
+                        _ => out.push(c),
+                    }
+                }
+                Ok(Obj::Str(out))
+            }
+            _ => {
+                // Number, boolean, null, or indirect reference "n g R".
+                let tok = self.keyword().ok_or(corrupt("pdf token expected"))?;
+                match tok.as_str() {
+                    "true" => return Ok(Obj::Bool(true)),
+                    "false" => return Ok(Obj::Bool(false)),
+                    "null" => return Ok(Obj::Null),
+                    _ => {}
+                }
+                if let Ok(i) = tok.parse::<i64>() {
+                    // Look ahead for "g R".
+                    let save = self.pos;
+                    if let Some(tok2) = self.keyword() {
+                        if let Ok(g) = tok2.parse::<i64>() {
+                            let save2 = self.pos;
+                            if self.keyword().as_deref() == Some("R") && i >= 0 && g >= 0 {
+                                return Ok(Obj::Ref(i as u32, g as u16));
+                            }
+                            self.pos = save2;
+                        }
+                    }
+                    self.pos = save;
+                    return Ok(Obj::Int(i));
+                }
+                if let Ok(r) = tok.parse::<f64>() {
+                    return Ok(Obj::Real(r));
+                }
+                Err(corrupt("pdf token not an object"))
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- document
+
+#[derive(Clone, Copy)]
+enum XrefEntry {
+    Normal(usize),
+    Compressed(u32, u32), // object stream number, index within it
+}
+
+struct PageInfo {
+    dict: Vec<(String, Obj)>,
+    crop_box: [f32; 4],
+    rotate: i32,
+    resources: Option<Obj>,
+}
+
+/// A parsed PDF document, ready to render pages.
+pub struct PdfDocument {
+    data: Vec<u8>,
+    xref: HashMap<u32, XrefEntry>,
+    trailer: Vec<(String, Obj)>,
+    pages: Vec<PageInfo>,
+    /// Decoded object-stream cache: objstm number -> objects by index.
+    objstm_cache: std::cell::RefCell<HashMap<u32, Vec<Obj>>>,
+    version: String,
+}
+
+impl PdfDocument {
+    /// Parse a PDF from bytes.
+    pub fn open(data: &[u8]) -> Result<PdfDocument> {
+        let header = find_subslice(&data[..data.len().min(1024)], b"%PDF-")
+            .ok_or(corrupt("not a pdf file"))?;
+        let version = String::from_utf8_lossy(&data[header + 5..(header + 8).min(data.len())])
+            .trim()
+            .to_string();
+        let mut doc = PdfDocument {
+            data: data.to_vec(),
+            xref: HashMap::new(),
+            trailer: Vec::new(),
+            pages: Vec::new(),
+            objstm_cache: std::cell::RefCell::new(HashMap::new()),
+            version,
+        };
+        let mut ok = false;
+        if let Some(startxref) = parse_startxref(data) {
+            let mut visited = Vec::new();
+            if doc.read_xref_chain(startxref, &mut visited).is_ok() && !doc.xref.is_empty() {
+                ok = true;
+            }
+        }
+        if !ok {
+            doc.scan_objects();
+        }
+        if dict_get(&doc.trailer, "Encrypt").is_some() {
+            return Err(unsupported("encrypted pdf"));
+        }
+        doc.collect_pages()?;
+        if doc.pages.is_empty() {
+            return Err(corrupt("pdf has no pages"));
+        }
+        Ok(doc)
+    }
+
+    pub fn version(&self) -> &str {
+        &self.version
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.pages.len()
+    }
+
+    /// Page size in points (width, height), crop box, rotation applied.
+    pub fn page_size(&self, index: usize) -> Option<(f32, f32)> {
+        let page = self.pages.get(index)?;
+        let w = (page.crop_box[2] - page.crop_box[0]).abs();
+        let h = (page.crop_box[3] - page.crop_box[1]).abs();
+        if page.rotate % 180 == 0 {
+            Some((w, h))
+        } else {
+            Some((h, w))
+        }
+    }
+
+    /// Render a page at `scale` pixels per point (1.0 = 72 dpi) onto white.
+    pub fn render_page(&self, index: usize, scale: f32) -> Result<Image> {
+        let page = self
+            .pages
+            .get(index)
+            .ok_or(corrupt("pdf page out of range"))?;
+        let (pw, ph) = self.page_size(index).unwrap();
+        if !(pw > 0.0 && ph > 0.0) || !scale.is_finite() || scale <= 0.0 {
+            return Err(corrupt("pdf page has no size"));
+        }
+        let scale = scale.min(16.0);
+        let w = ((pw * scale).round() as u32).max(1);
+        let h = ((ph * scale).round() as u32).max(1);
+        if w as u64 * h as u64 > MAX_PIXELS {
+            return Err(unsupported("pdf page too large to render"));
+        }
+        // Effective scale so the crop box exactly fills the image.
+        let sx = w as f32 / pw;
+        let sy = h as f32 / ph;
+        let s = sx.min(sy);
+        let [x0, y0, x1, y1] = page.crop_box;
+        let ctm = match ((page.rotate % 360) + 360) % 360 {
+            90 => Matrix([0.0, s, s, 0.0, -y0 * s, -x0 * s]),
+            180 => Matrix([-s, 0.0, 0.0, s, x1 * s, -y0 * s]),
+            270 => Matrix([0.0, -s, -s, 0.0, y1 * s, x1 * s]),
+            _ => Matrix([s, 0.0, 0.0, -s, -x0 * s, y1 * s]),
+        };
+        let mut canvas = Canvas::new(w, h);
+        canvas.fill_all(0xFF_FFFFFF);
+        let mut interp = Interp::new(self, &mut canvas);
+        let resources = page
+            .resources
+            .clone()
+            .map(|r| self.resolve(&r))
+            .unwrap_or(Obj::Dict(Vec::new()));
+        let mut state = GState::new(ctm);
+        if let Some(contents) = dict_get(&page.dict, "Contents").cloned() {
+            let mut streams = Vec::new();
+            match self.resolve(&contents) {
+                Obj::Array(items) => {
+                    for item in &items {
+                        if let Obj::Stream(d, raw) = self.resolve(item) {
+                            streams.push((d, raw));
+                        }
+                    }
+                }
+                Obj::Stream(d, raw) => streams.push((d, raw)),
+                _ => {}
+            }
+            for (dict, raw) in streams {
+                if let Ok(bytes) = self.decode_stream(&dict, &raw) {
+                    interp.run(&bytes, &resources, &mut state, 0);
+                }
+            }
+        }
+        Ok(Image::new(w, h, canvas.pixels))
+    }
+
+    /// Render a page scaled to fit within `max_w` x `max_h` (never above
+    /// 2 px/pt, so thumbnails stay cheap).
+    pub fn render_page_fit(&self, index: usize, max_w: u32, max_h: u32) -> Result<Image> {
+        let (pw, ph) = self
+            .page_size(index)
+            .ok_or(corrupt("pdf page out of range"))?;
+        let scale = (max_w as f32 / pw).min(max_h as f32 / ph).min(2.0);
+        self.render_page(index, scale.max(0.01))
+    }
+
+    // ---- xref -----------------------------------------------------------
+
+    fn read_xref_chain(&mut self, offset: usize, visited: &mut Vec<usize>) -> Result<()> {
+        if visited.contains(&offset) || visited.len() > 32 {
+            return Ok(());
+        }
+        visited.push(offset);
+        let mut lex = Lexer::new(&self.data, offset);
+        lex.skip_ws();
+        let trailer;
+        if self.data[lex.pos..].starts_with(b"xref") {
+            lex.pos += 4;
+            loop {
+                lex.skip_ws();
+                if self.data[lex.pos..].starts_with(b"trailer") {
+                    lex.pos += 7;
+                    break;
+                }
+                let first: i64 = lex
+                    .keyword()
+                    .and_then(|t| t.parse().ok())
+                    .ok_or(corrupt("bad xref section"))?;
+                let count: i64 = lex
+                    .keyword()
+                    .and_then(|t| t.parse().ok())
+                    .ok_or(corrupt("bad xref section"))?;
+                for i in 0..count {
+                    // Entries are fixed 20-byte lines; parse leniently.
+                    lex.skip_ws();
+                    let off_tok = lex.keyword().unwrap_or_default();
+                    let _gen = lex.keyword().unwrap_or_default();
+                    let kind = lex.keyword().unwrap_or_default();
+                    if kind == "n" {
+                        if let Ok(off) = off_tok.parse::<usize>() {
+                            let num = (first + i) as u32;
+                            self.xref.entry(num).or_insert(XrefEntry::Normal(off));
+                        }
+                    }
+                }
+            }
+            trailer = match lex.parse_object(0)? {
+                Obj::Dict(d) => d,
+                _ => return Err(corrupt("bad trailer")),
+            };
+        } else {
+            // Cross-reference stream: an indirect stream object.
+            let obj = self
+                .parse_indirect_at(offset)
+                .ok_or(corrupt("bad xref stream"))?;
+            let (dict, raw) = match obj {
+                Obj::Stream(d, r) => (d, r),
+                _ => return Err(corrupt("xref is not a stream")),
+            };
+            let decoded = self.decode_stream(&dict, &raw)?;
+            let w = match dict_get(&dict, "W").map(|o| self.resolve(o)) {
+                Some(Obj::Array(a)) if a.len() == 3 => [
+                    a[0].as_i64().unwrap_or(0) as usize,
+                    a[1].as_i64().unwrap_or(0) as usize,
+                    a[2].as_i64().unwrap_or(0) as usize,
+                ],
+                _ => return Err(corrupt("xref stream missing /W")),
+            };
+            let size = dict_get(&dict, "Size")
+                .and_then(|o| self.resolve(o).as_i64())
+                .unwrap_or(0);
+            let index = match dict_get(&dict, "Index").map(|o| self.resolve(o)) {
+                Some(Obj::Array(a)) => a
+                    .chunks(2)
+                    .filter_map(|p| Some((p.first()?.as_i64()?, p.get(1)?.as_i64()?)))
+                    .collect::<Vec<_>>(),
+                _ => vec![(0, size)],
+            };
+            let entry_len = w[0] + w[1] + w[2];
+            if entry_len == 0 {
+                return Err(corrupt("xref stream zero-width entries"));
+            }
+            let mut pos = 0usize;
+            let read_field = |bytes: &[u8], width: usize, default: u64| -> u64 {
+                if width == 0 {
+                    return default;
+                }
+                let mut v = 0u64;
+                for &b in bytes.iter().take(width) {
+                    v = (v << 8) | b as u64;
+                }
+                v
+            };
+            for (first, count) in index {
+                for i in 0..count {
+                    if pos + entry_len > decoded.len() {
+                        break;
+                    }
+                    let e = &decoded[pos..pos + entry_len];
+                    pos += entry_len;
+                    let kind = read_field(e, w[0], 1);
+                    let f2 = read_field(&e[w[0]..], w[1], 0);
+                    let f3 = read_field(&e[w[0] + w[1]..], w[2], 0);
+                    let num = (first + i) as u32;
+                    match kind {
+                        1 => {
+                            self.xref
+                                .entry(num)
+                                .or_insert(XrefEntry::Normal(f2 as usize));
+                        }
+                        2 => {
+                            self.xref
+                                .entry(num)
+                                .or_insert(XrefEntry::Compressed(f2 as u32, f3 as u32));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            trailer = dict;
+        }
+        // Newest trailer wins for keys it defines.
+        for (k, v) in &trailer {
+            if dict_get(&self.trailer, k).is_none() {
+                self.trailer.push((k.clone(), v.clone()));
+            }
+        }
+        if let Some(xref_stm) = dict_get(&trailer, "XRefStm").and_then(|o| o.as_i64()) {
+            let _ = self.read_xref_chain(xref_stm as usize, visited);
+        }
+        if let Some(prev) = dict_get(&trailer, "Prev").and_then(|o| o.as_i64()) {
+            let _ = self.read_xref_chain(prev as usize, visited);
+        }
+        Ok(())
+    }
+
+    /// Fallback: scan for `n g obj` and take the last occurrence of each,
+    /// plus the last trailer/catalog we can find.
+    fn scan_objects(&mut self) {
+        let data = &self.data;
+        let mut i = 0usize;
+        while i + 4 < data.len() {
+            if &data[i..i + 4] == b" obj" || &data[i..i + 4] == b"\nobj" {
+                // Walk back over "g " and "n ".
+                let mut end = i;
+                let mut parts: Vec<usize> = Vec::new();
+                for _ in 0..2 {
+                    while end > 0 && is_ws(data[end - 1]) {
+                        end -= 1;
+                    }
+                    let start = {
+                        let mut s = end;
+                        while s > 0 && data[s - 1].is_ascii_digit() {
+                            s -= 1;
+                        }
+                        s
+                    };
+                    if start == end {
+                        break;
+                    }
+                    if let Ok(n) = std::str::from_utf8(&data[start..end])
+                        .unwrap_or("")
+                        .parse::<usize>()
+                    {
+                        parts.push(n);
+                    }
+                    end = start;
+                }
+                if parts.len() == 2 {
+                    let num = parts[1] as u32;
+                    self.xref.insert(num, XrefEntry::Normal(end));
+                }
+                i += 4;
+            } else {
+                i += 1;
+            }
+        }
+        // Find a trailer dict or a catalog for /Root.
+        if dict_get(&self.trailer, "Root").is_none() {
+            if let Some(tpos) = rfind_subslice(data, b"trailer") {
+                let mut lex = Lexer::new(data, tpos + 7);
+                if let Ok(Obj::Dict(d)) = lex.parse_object(0) {
+                    self.trailer = d;
+                }
+            }
+        }
+        if dict_get(&self.trailer, "Root").is_none() {
+            // Search objects for /Type /Catalog.
+            let nums: Vec<u32> = self.xref.keys().copied().collect();
+            for num in nums {
+                if let Obj::Dict(d) = self.get_object(num) {
+                    if dict_get(&d, "Type").and_then(|o| o.as_name()) == Some("Catalog") {
+                        self.trailer.push(("Root".into(), Obj::Ref(num, 0)));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Parse an indirect object at a byte offset (`n g obj ... endobj`).
+    fn parse_indirect_at(&self, offset: usize) -> Option<Obj> {
+        let mut lex = Lexer::new(&self.data, offset);
+        let _num: i64 = lex.keyword()?.parse().ok()?;
+        let _gen: i64 = lex.keyword()?.parse().ok()?;
+        if lex.keyword().as_deref() != Some("obj") {
+            return None;
+        }
+        let obj = lex.parse_object(0).ok()?;
+        if let Obj::Dict(dict) = obj {
+            let save = lex.pos;
+            lex.skip_ws();
+            if self.data[lex.pos..].starts_with(b"stream") {
+                lex.pos += 6;
+                // EOL after stream keyword: CRLF or LF (a lone CR is data).
+                if self.data.get(lex.pos) == Some(&b'\r')
+                    && self.data.get(lex.pos + 1) == Some(&b'\n')
+                {
+                    lex.pos += 2;
+                } else if self.data.get(lex.pos) == Some(&b'\n') {
+                    lex.pos += 1;
+                }
+                let start = lex.pos;
+                let declared = dict_get(&dict, "Length").and_then(|o| match o {
+                    Obj::Int(i) => Some(*i as usize),
+                    Obj::Ref(n, _) => match self.get_object(*n) {
+                        Obj::Int(i) => Some(i as usize),
+                        _ => None,
+                    },
+                    _ => None,
+                });
+                let raw = match declared {
+                    Some(len)
+                        if start + len <= self.data.len()
+                            && self.data[start + len..]
+                                .trim_ascii_start()
+                                .starts_with(b"endstream") =>
+                    {
+                        self.data[start..start + len].to_vec()
+                    }
+                    _ => {
+                        // Search for endstream; trim one trailing EOL.
+                        let end = find_subslice(&self.data[start..], b"endstream")
+                            .map(|p| start + p)
+                            .unwrap_or(self.data.len());
+                        let mut raw = &self.data[start..end];
+                        if raw.ends_with(b"\r\n") {
+                            raw = &raw[..raw.len() - 2];
+                        } else if raw.ends_with(b"\n") || raw.ends_with(b"\r") {
+                            raw = &raw[..raw.len() - 1];
+                        }
+                        raw.to_vec()
+                    }
+                };
+                return Some(Obj::Stream(dict, raw));
+            }
+            let _ = save;
+            return Some(Obj::Dict(dict));
+        }
+        Some(obj)
+    }
+
+    fn get_object(&self, num: u32) -> Obj {
+        match self.xref.get(&num) {
+            Some(XrefEntry::Normal(off)) => self.parse_indirect_at(*off).unwrap_or(Obj::Null),
+            Some(XrefEntry::Compressed(stm, index)) => {
+                let (stm, index) = (*stm, *index);
+                let mut cache = self.objstm_cache.borrow_mut();
+                let objects = cache
+                    .entry(stm)
+                    .or_insert_with(|| self.load_object_stream(stm).unwrap_or_default());
+                objects.get(index as usize).cloned().unwrap_or(Obj::Null)
+            }
+            None => Obj::Null,
+        }
+    }
+
+    fn load_object_stream(&self, num: u32) -> Option<Vec<Obj>> {
+        let (dict, raw) = match self.get_object(num) {
+            Obj::Stream(d, r) => (d, r),
+            _ => return None,
+        };
+        let decoded = self.decode_stream(&dict, &raw).ok()?;
+        let count = dict_get(&dict, "N")?.as_i64()? as usize;
+        let first = dict_get(&dict, "First")?.as_i64()? as usize;
+        let mut lex = Lexer::new(&decoded, 0);
+        let mut offsets = Vec::new();
+        for _ in 0..count {
+            let _n: i64 = lex.keyword()?.parse().ok()?;
+            let off: usize = lex.keyword()?.parse().ok()?;
+            offsets.push(off);
+        }
+        let mut objects = Vec::new();
+        for off in offsets {
+            let mut lex = Lexer::new(&decoded, first + off);
+            objects.push(lex.parse_object(0).unwrap_or(Obj::Null));
+        }
+        Some(objects)
+    }
+
+    fn resolve(&self, obj: &Obj) -> Obj {
+        let mut cur = obj.clone();
+        for _ in 0..16 {
+            match cur {
+                Obj::Ref(n, _) => cur = self.get_object(n),
+                other => return other,
+            }
+        }
+        Obj::Null
+    }
+
+    fn dict_resolved(&self, dict: &[(String, Obj)], key: &str) -> Option<Obj> {
+        dict_get(dict, key).map(|o| self.resolve(o))
+    }
+
+    // ---- pages ----------------------------------------------------------
+
+    fn collect_pages(&mut self) -> Result<()> {
+        let root = dict_get(&self.trailer, "Root")
+            .cloned()
+            .ok_or(corrupt("pdf trailer has no /Root"))?;
+        let catalog = self.resolve(&root);
+        let catalog = catalog
+            .as_dict()
+            .cloned()
+            .ok_or(corrupt("pdf catalog missing"))?;
+        let pages_ref = dict_get(&catalog, "Pages")
+            .cloned()
+            .ok_or(corrupt("pdf catalog has no /Pages"))?;
+        let mut pages = Vec::new();
+        self.walk_pages(
+            &pages_ref,
+            Inherited {
+                media_box: None,
+                crop_box: None,
+                resources: None,
+                rotate: 0,
+            },
+            &mut pages,
+            0,
+        );
+        self.pages = pages;
+        Ok(())
+    }
+
+    fn walk_pages(&self, node: &Obj, inherited: Inherited, out: &mut Vec<PageInfo>, depth: u32) {
+        if depth > 32 || out.len() > 10_000 {
+            return;
+        }
+        let resolved = self.resolve(node);
+        let Some(dict) = resolved.as_dict().cloned() else {
+            return;
+        };
+        let mut inh = inherited.clone();
+        if let Some(b) = self.box_of(&dict, "MediaBox") {
+            inh.media_box = Some(b);
+        }
+        if let Some(b) = self.box_of(&dict, "CropBox") {
+            inh.crop_box = Some(b);
+        }
+        if let Some(r) = dict_get(&dict, "Resources") {
+            inh.resources = Some(r.clone());
+        }
+        if let Some(r) = self.dict_resolved(&dict, "Rotate").and_then(|o| o.as_i64()) {
+            inh.rotate = r as i32;
+        }
+        let kind = self
+            .dict_resolved(&dict, "Type")
+            .and_then(|o| o.as_name().map(|s| s.to_string()));
+        if kind.as_deref() == Some("Page")
+            || dict_get(&dict, "Contents").is_some() && kind.as_deref() != Some("Pages")
+        {
+            let media = inh.media_box.unwrap_or([0.0, 0.0, 612.0, 792.0]);
+            let crop = inh.crop_box.unwrap_or(media);
+            out.push(PageInfo {
+                dict,
+                crop_box: crop,
+                rotate: inh.rotate,
+                resources: inh.resources.clone(),
+            });
+            return;
+        }
+        if let Some(Obj::Array(kids)) = self.dict_resolved(&dict, "Kids") {
+            for kid in &kids {
+                self.walk_pages(kid, inh.clone(), out, depth + 1);
+            }
+        }
+    }
+
+    fn box_of(&self, dict: &[(String, Obj)], key: &str) -> Option<[f32; 4]> {
+        match self.dict_resolved(dict, key) {
+            Some(Obj::Array(a)) if a.len() >= 4 => {
+                let v: Vec<f32> = a
+                    .iter()
+                    .take(4)
+                    .map(|o| self.resolve(o).as_f32().unwrap_or(0.0))
+                    .collect();
+                Some([
+                    v[0].min(v[2]),
+                    v[1].min(v[3]),
+                    v[0].max(v[2]),
+                    v[1].max(v[3]),
+                ])
+            }
+            _ => None,
+        }
+    }
+
+    // ---- stream filters -------------------------------------------------
+
+    fn decode_stream(&self, dict: &[(String, Obj)], raw: &[u8]) -> Result<Vec<u8>> {
+        let filters: Vec<String> = match self.dict_resolved(dict, "Filter") {
+            Some(Obj::Name(n)) => vec![n],
+            Some(Obj::Array(a)) => a
+                .iter()
+                .filter_map(|o| self.resolve(o).as_name().map(|s| s.to_string()))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let parms: Vec<Option<Vec<(String, Obj)>>> = match self
+            .dict_resolved(dict, "DecodeParms")
+            .or_else(|| self.dict_resolved(dict, "DP"))
+        {
+            Some(Obj::Dict(d)) => vec![Some(d)],
+            Some(Obj::Array(a)) => a
+                .iter()
+                .map(|o| match self.resolve(o) {
+                    Obj::Dict(d) => Some(d),
+                    _ => None,
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut data = raw.to_vec();
+        for (i, filter) in filters.iter().enumerate() {
+            let parm = parms.get(i).cloned().flatten();
+            data = apply_filter(filter, &data, parm.as_deref())?;
+            if data.len() > MAX_STREAM {
+                return Err(unsupported("pdf stream too large"));
+            }
+        }
+        Ok(data)
+    }
+}
+
+#[derive(Clone)]
+struct Inherited {
+    media_box: Option<[f32; 4]>,
+    crop_box: Option<[f32; 4]>,
+    resources: Option<Obj>,
+    rotate: i32,
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+fn rfind_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).rposition(|w| w == needle)
+}
+
+fn parse_startxref(data: &[u8]) -> Option<usize> {
+    let tail_start = data.len().saturating_sub(2048);
+    let pos = rfind_subslice(&data[tail_start..], b"startxref")? + tail_start;
+    let mut lex = Lexer::new(data, pos + 9);
+    lex.keyword()?.parse().ok()
+}
+
+fn apply_filter(filter: &str, data: &[u8], parms: Option<&[(String, Obj)]>) -> Result<Vec<u8>> {
+    match filter {
+        "FlateDecode" | "Fl" => {
+            let out =
+                inflate_zlib(data).or_else(|_| inflate_zlib(&[&[0x78, 0x9c], data].concat()))?;
+            apply_predictor(out, parms)
+        }
+        "LZWDecode" | "LZW" => {
+            let early = parms
+                .and_then(|p| dict_get(p, "EarlyChange"))
+                .and_then(|o| o.as_i64())
+                .unwrap_or(1);
+            let out = lzw_decode(data, early != 0)?;
+            apply_predictor(out, parms)
+        }
+        "ASCIIHexDecode" | "AHx" => {
+            let mut nibbles = Vec::new();
+            for &b in data {
+                if b == b'>' {
+                    break;
+                }
+                if let Some(v) = (b as char).to_digit(16) {
+                    nibbles.push(v as u8);
+                }
+            }
+            if nibbles.len() % 2 == 1 {
+                nibbles.push(0);
+            }
+            Ok(nibbles.chunks(2).map(|p| (p[0] << 4) | p[1]).collect())
+        }
+        "ASCII85Decode" | "A85" => ascii85_decode(data),
+        "RunLengthDecode" | "RL" => {
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < data.len() {
+                let len = data[i];
+                i += 1;
+                if len == 128 {
+                    break;
+                } else if len < 128 {
+                    let n = len as usize + 1;
+                    let end = (i + n).min(data.len());
+                    out.extend_from_slice(&data[i..end]);
+                    i += n;
+                } else {
+                    if i < data.len() {
+                        out.extend(std::iter::repeat_n(data[i], 257 - len as usize));
+                        i += 1;
+                    }
+                }
+                if out.len() > MAX_STREAM {
+                    return Err(unsupported("pdf stream too large"));
+                }
+            }
+            Ok(out)
+        }
+        "DCTDecode" | "DCT" => Err(unsupported("dct stream handled as image")),
+        "CCITTFaxDecode" | "CCF" => Err(unsupported("ccitt fax pdf image")),
+        "JBIG2Decode" => Err(unsupported("jbig2 pdf image")),
+        "JPXDecode" => Err(unsupported("jpeg2000 pdf image")),
+        "Crypt" => Err(unsupported("encrypted pdf stream")),
+        _ => Err(unsupported("unknown pdf stream filter")),
+    }
+}
+
+fn apply_predictor(data: Vec<u8>, parms: Option<&[(String, Obj)]>) -> Result<Vec<u8>> {
+    let Some(parms) = parms else { return Ok(data) };
+    let predictor = dict_get(parms, "Predictor")
+        .and_then(|o| o.as_i64())
+        .unwrap_or(1);
+    if predictor <= 1 {
+        return Ok(data);
+    }
+    let columns = dict_get(parms, "Columns")
+        .and_then(|o| o.as_i64())
+        .unwrap_or(1)
+        .max(1) as usize;
+    let colors = dict_get(parms, "Colors")
+        .and_then(|o| o.as_i64())
+        .unwrap_or(1)
+        .max(1) as usize;
+    let bpc = dict_get(parms, "BitsPerComponent")
+        .and_then(|o| o.as_i64())
+        .unwrap_or(8)
+        .max(1) as usize;
+    let row_bytes = (columns * colors * bpc).div_ceil(8);
+    let bpp = (colors * bpc).div_ceil(8).max(1);
+    if predictor == 2 {
+        // TIFF horizontal differencing (8-bit components assumed common).
+        let mut out = data;
+        if bpc == 8 {
+            for row in out.chunks_mut(row_bytes) {
+                for i in bpp..row.len() {
+                    row[i] = row[i].wrapping_add(row[i - bpp]);
+                }
+            }
+        }
+        return Ok(out);
+    }
+    // PNG predictors: each row prefixed with a filter byte.
+    let mut out = Vec::with_capacity(data.len());
+    let mut prev = vec![0u8; row_bytes];
+    let mut pos = 0;
+    while pos < data.len() {
+        let filter = data[pos];
+        pos += 1;
+        let end = (pos + row_bytes).min(data.len());
+        let mut row = data[pos..end].to_vec();
+        row.resize(row_bytes, 0);
+        pos = end;
+        match filter {
+            0 => {}
+            1 => {
+                for i in bpp..row_bytes {
+                    row[i] = row[i].wrapping_add(row[i - bpp]);
+                }
+            }
+            2 => {
+                for i in 0..row_bytes {
+                    row[i] = row[i].wrapping_add(prev[i]);
+                }
+            }
+            3 => {
+                for i in 0..row_bytes {
+                    let left = if i >= bpp { row[i - bpp] as u16 } else { 0 };
+                    row[i] = row[i].wrapping_add(((left + prev[i] as u16) / 2) as u8);
+                }
+            }
+            4 => {
+                for i in 0..row_bytes {
+                    let a = if i >= bpp { row[i - bpp] as i32 } else { 0 };
+                    let b = prev[i] as i32;
+                    let c = if i >= bpp { prev[i - bpp] as i32 } else { 0 };
+                    let p = a + b - c;
+                    let pa = (p - a).abs();
+                    let pb = (p - b).abs();
+                    let pc = (p - c).abs();
+                    let pred = if pa <= pb && pa <= pc {
+                        a
+                    } else if pb <= pc {
+                        b
+                    } else {
+                        c
+                    };
+                    row[i] = row[i].wrapping_add(pred as u8);
+                }
+            }
+            _ => return Err(corrupt("bad png predictor filter")),
+        }
+        out.extend_from_slice(&row);
+        prev = row;
+        if out.len() > MAX_STREAM {
+            return Err(unsupported("pdf stream too large"));
+        }
+    }
+    Ok(out)
+}
+
+fn ascii85_decode(data: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut group: Vec<u8> = Vec::new();
+    let mut i = 0;
+    if data.starts_with(b"<~") {
+        i = 2;
+    }
+    while i < data.len() {
+        let b = data[i];
+        i += 1;
+        if is_ws(b) {
+            continue;
+        }
+        if b == b'~' {
+            break;
+        }
+        if b == b'z' && group.is_empty() {
+            out.extend_from_slice(&[0, 0, 0, 0]);
+            continue;
+        }
+        if !(33..=117).contains(&b) {
+            return Err(corrupt("bad ascii85 data"));
+        }
+        group.push(b - 33);
+        if group.len() == 5 {
+            let mut val: u32 = 0;
+            for &g in &group {
+                val = val.wrapping_mul(85).wrapping_add(g as u32);
+            }
+            out.extend_from_slice(&val.to_be_bytes());
+            group.clear();
+        }
+    }
+    if !group.is_empty() {
+        let n = group.len();
+        while group.len() < 5 {
+            group.push(84);
+        }
+        let mut val: u32 = 0;
+        for &g in &group {
+            val = val.wrapping_mul(85).wrapping_add(g as u32);
+        }
+        out.extend_from_slice(&val.to_be_bytes()[..n - 1]);
+    }
+    Ok(out)
+}
+
+/// PDF LZWDecode (MSB-first codes, clear=256, EOD=257).
+fn lzw_decode(data: &[u8], early_change: bool) -> Result<Vec<u8>> {
+    let mut table: Vec<Vec<u8>> = (0..256).map(|i| vec![i as u8]).collect();
+    table.push(Vec::new()); // 256 clear
+    table.push(Vec::new()); // 257 EOD
+    let mut code_len = 9u32;
+    let mut bit_pos = 0usize;
+    let total_bits = data.len() * 8;
+    let mut prev: Option<Vec<u8>> = None;
+    let mut out = Vec::new();
+    let read_code = |bit_pos: &mut usize, len: u32| -> Option<u32> {
+        if *bit_pos + len as usize > total_bits {
+            return None;
+        }
+        let mut v = 0u32;
+        for _ in 0..len {
+            let byte = data[*bit_pos / 8];
+            let bit = (byte >> (7 - (*bit_pos % 8))) & 1;
+            v = (v << 1) | bit as u32;
+            *bit_pos += 1;
+        }
+        Some(v)
+    };
+    while let Some(code) = read_code(&mut bit_pos, code_len) {
+        if code == 256 {
+            table.truncate(258);
+            code_len = 9;
+            prev = None;
+            continue;
+        }
+        if code == 257 {
+            break;
+        }
+        let entry: Vec<u8> = if (code as usize) < table.len() && !table[code as usize].is_empty() {
+            table[code as usize].clone()
+        } else if code as usize == table.len() {
+            let p = prev.as_ref().ok_or(corrupt("bad lzw code"))?;
+            let mut e = p.clone();
+            e.push(p[0]);
+            e
+        } else {
+            return Err(corrupt("bad lzw code"));
+        };
+        out.extend_from_slice(&entry);
+        if out.len() > MAX_STREAM {
+            return Err(unsupported("pdf stream too large"));
+        }
+        if let Some(p) = &prev {
+            let mut new_entry = p.clone();
+            new_entry.push(entry[0]);
+            table.push(new_entry);
+            let limit = if early_change {
+                (1usize << code_len) - 1
+            } else {
+                1usize << code_len
+            };
+            if table.len() >= limit && code_len < 12 {
+                code_len += 1;
+            }
+        }
+        prev = Some(entry);
+    }
+    Ok(out)
+}
+
+// ------------------------------------------------------------------ canvas
+
+#[derive(Clone, Copy, Debug)]
+struct Matrix([f32; 6]);
+
+impl Matrix {
+    const IDENTITY: Matrix = Matrix([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+    fn mul(self, other: Matrix) -> Matrix {
+        // self ∘ other: apply other first, then self.
+        let [a1, b1, c1, d1, e1, f1] = self.0;
+        let [a2, b2, c2, d2, e2, f2] = other.0;
+        Matrix([
+            a1 * a2 + c1 * b2,
+            b1 * a2 + d1 * b2,
+            a1 * c2 + c1 * d2,
+            b1 * c2 + d1 * d2,
+            a1 * e2 + c1 * f2 + e1,
+            b1 * e2 + d1 * f2 + f1,
+        ])
+    }
+    fn point(self, x: f32, y: f32) -> (f32, f32) {
+        (
+            self.0[0] * x + self.0[2] * y + self.0[4],
+            self.0[1] * x + self.0[3] * y + self.0[5],
+        )
+    }
+    fn inverse(self) -> Option<Matrix> {
+        let [a, b, c, d, e, f] = self.0;
+        let det = a * d - b * c;
+        if det.abs() < 1e-12 {
+            return None;
+        }
+        Some(Matrix([
+            d / det,
+            -b / det,
+            -c / det,
+            a / det,
+            (c * f - d * e) / det,
+            (b * e - a * f) / det,
+        ]))
+    }
+    /// Average scale factor (for line widths / font sizes).
+    fn scale(self) -> f32 {
+        let sx = (self.0[0].powi(2) + self.0[1].powi(2)).sqrt();
+        let sy = (self.0[2].powi(2) + self.0[3].powi(2)).sqrt();
+        (sx + sy) / 2.0
+    }
+}
+
+struct Canvas {
+    w: u32,
+    h: u32,
+    pixels: Vec<u32>,
+}
+
+impl Canvas {
+    fn new(w: u32, h: u32) -> Canvas {
+        Canvas {
+            w,
+            h,
+            pixels: vec![0xFF_FFFFFF; (w * h) as usize],
+        }
+    }
+    fn fill_all(&mut self, argb: u32) {
+        self.pixels.fill(argb);
+    }
+    /// Source-over blend `rgb` (0xRRGGBB) with coverage 0..=1.
+    fn blend(&mut self, x: i32, y: i32, rgb: u32, coverage: f32, clip: Option<&[f32]>) {
+        if coverage <= 0.0 || x < 0 || y < 0 || x >= self.w as i32 || y >= self.h as i32 {
+            return;
+        }
+        let idx = (y as u32 * self.w + x as u32) as usize;
+        let mut cov = coverage.clamp(0.0, 1.0);
+        if let Some(clip) = clip {
+            cov *= clip[idx];
+            if cov <= 0.0 {
+                return;
+            }
+        }
+        let dst = self.pixels[idx];
+        let blend_ch =
+            |s: u32, d: u32| -> u32 { (s as f32 * cov + d as f32 * (1.0 - cov)).round() as u32 };
+        let r = blend_ch((rgb >> 16) & 0xff, (dst >> 16) & 0xff);
+        let g = blend_ch((rgb >> 8) & 0xff, (dst >> 8) & 0xff);
+        let b = blend_ch(rgb & 0xff, dst & 0xff);
+        self.pixels[idx] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+    }
+}
+
+/// One subpath: device-space points, whether closed.
+type Subpath = (Vec<(f32, f32)>, bool);
+
+fn winding_number(polys: &[Subpath], x: f32, y: f32) -> i32 {
+    let mut wn = 0i32;
+    for (pts, _) in polys {
+        if pts.len() < 2 {
+            continue;
+        }
+        for i in 0..pts.len() {
+            let (x1, y1) = pts[i];
+            let (x2, y2) = pts[(i + 1) % pts.len()];
+            if y1 <= y {
+                if y2 > y && is_left(x1, y1, x2, y2, x, y) > 0.0 {
+                    wn += 1;
+                }
+            } else if y2 <= y && is_left(x1, y1, x2, y2, x, y) < 0.0 {
+                wn -= 1;
+            }
+        }
+    }
+    wn
+}
+fn is_left(x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) -> f32 {
+    (x2 - x1) * (y - y1) - (x - x1) * (y2 - y1)
+}
+
+/// Coverage of a path at each pixel in its bbox, 4x4 supersampled.
+/// Returns (x0, y0, x1, y1, coverage) with coverage row-major over the bbox.
+fn path_coverage(
+    canvas_w: u32,
+    canvas_h: u32,
+    polys: &[Subpath],
+    even_odd: bool,
+) -> Option<(i32, i32, i32, i32, Vec<f32>)> {
+    let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+    let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for (pts, _) in polys {
+        for &(x, y) in pts {
+            if x.is_finite() && y.is_finite() {
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if !min_x.is_finite() {
+        return None;
+    }
+    let x0 = (min_x.floor() as i32).max(0);
+    let y0 = (min_y.floor() as i32).max(0);
+    let x1 = (max_x.ceil() as i32).min(canvas_w as i32);
+    let y1 = (max_y.ceil() as i32).min(canvas_h as i32);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    // Fast path: single axis-aligned rectangle.
+    if polys.len() == 1 && polys[0].0.len() == 4 {
+        let p = &polys[0].0;
+        let xs: Vec<f32> = p.iter().map(|q| q.0).collect();
+        let ys: Vec<f32> = p.iter().map(|q| q.1).collect();
+        let (rx0, rx1) = (
+            xs.iter().cloned().fold(f32::INFINITY, f32::min),
+            xs.iter().cloned().fold(f32::NEG_INFINITY, f32::max),
+        );
+        let (ry0, ry1) = (
+            ys.iter().cloned().fold(f32::INFINITY, f32::min),
+            ys.iter().cloned().fold(f32::NEG_INFINITY, f32::max),
+        );
+        if p.iter()
+            .all(|&(x, y)| (x == rx0 || x == rx1) && (y == ry0 || y == ry1))
+        {
+            let mut cov = vec![0f32; ((x1 - x0) * (y1 - y0)) as usize];
+            for y in y0..y1 {
+                let cy = ((y as f32 + 1.0).min(ry1) - (y as f32).max(ry0)).clamp(0.0, 1.0);
+                for x in x0..x1 {
+                    let cx = ((x as f32 + 1.0).min(rx1) - (x as f32).max(rx0)).clamp(0.0, 1.0);
+                    cov[((y - y0) * (x1 - x0) + (x - x0)) as usize] = cx * cy;
+                }
+            }
+            return Some((x0, y0, x1, y1, cov));
+        }
+    }
+    const SS: i32 = 4;
+    let mut cov = vec![0f32; ((x1 - x0) * (y1 - y0)) as usize];
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let mut hits = 0;
+            for sy in 0..SS {
+                for sx in 0..SS {
+                    let px = x as f32 + (sx as f32 + 0.5) / SS as f32;
+                    let py = y as f32 + (sy as f32 + 0.5) / SS as f32;
+                    let wn = winding_number(polys, px, py);
+                    let inside = if even_odd { wn % 2 != 0 } else { wn != 0 };
+                    if inside {
+                        hits += 1;
+                    }
+                }
+            }
+            if hits > 0 {
+                cov[((y - y0) * (x1 - x0) + (x - x0)) as usize] = hits as f32 / (SS * SS) as f32;
+            }
+        }
+    }
+    Some((x0, y0, x1, y1, cov))
+}
+
+fn fill_path(
+    canvas: &mut Canvas,
+    polys: &[Subpath],
+    even_odd: bool,
+    rgb: u32,
+    alpha: f32,
+    clip: Option<&[f32]>,
+) {
+    if alpha <= 0.0 {
+        return;
+    }
+    if let Some((x0, y0, x1, y1, cov)) = path_coverage(canvas.w, canvas.h, polys, even_odd) {
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let c = cov[((y - y0) * (x1 - x0) + (x - x0)) as usize];
+                if c > 0.0 {
+                    canvas.blend(x, y, rgb, c * alpha, clip);
+                }
+            }
+        }
+    }
+}
+
+/// Intersect the current clip mask with a path's coverage.
+fn clip_with_path(
+    canvas_w: u32,
+    canvas_h: u32,
+    current: Option<&Rc<Vec<f32>>>,
+    polys: &[Subpath],
+    even_odd: bool,
+) -> Rc<Vec<f32>> {
+    let mut mask = match current {
+        Some(m) => (**m).clone(),
+        None => vec![1.0f32; (canvas_w * canvas_h) as usize],
+    };
+    match path_coverage(canvas_w, canvas_h, polys, even_odd) {
+        Some((x0, y0, x1, y1, cov)) => {
+            for y in 0..canvas_h as i32 {
+                for x in 0..canvas_w as i32 {
+                    let idx = (y as u32 * canvas_w + x as u32) as usize;
+                    if x >= x0 && x < x1 && y >= y0 && y < y1 {
+                        mask[idx] *= cov[((y - y0) * (x1 - x0) + (x - x0)) as usize];
+                    } else {
+                        mask[idx] = 0.0;
+                    }
+                }
+            }
+        }
+        None => mask.iter_mut().for_each(|m| *m = 0.0),
+    }
+    Rc::new(mask)
+}
+
+/// Stroke outline polygons for a polyline (device space).
+fn stroke_outline(
+    pts: &[(f32, f32)],
+    closed: bool,
+    width: f32,
+    cap: u8,
+    join: u8,
+    miter_limit: f32,
+) -> Vec<Subpath> {
+    let half = (width / 2.0).max(0.05);
+    let mut points: Vec<(f32, f32)> = Vec::new();
+    for &p in pts {
+        if points
+            .last()
+            .map(|l: &(f32, f32)| (l.0 - p.0).abs() + (l.1 - p.1).abs() > 1e-6)
+            .unwrap_or(true)
+        {
+            points.push(p);
+        }
+    }
+    if closed && points.len() > 1 {
+        if (points[0].0 - points[points.len() - 1].0).abs() < 1e-6
+            && (points[0].1 - points[points.len() - 1].1).abs() < 1e-6
+        {
+            points.pop();
+        }
+    }
+    if points.is_empty() {
+        return Vec::new();
+    }
+    if points.len() == 1 {
+        // Degenerate: a dot if round/square cap.
+        if cap == 1 {
+            return vec![(circle_poly(points[0], half), true)];
+        }
+        if cap == 2 {
+            let (x, y) = points[0];
+            return vec![(
+                vec![
+                    (x - half, y - half),
+                    (x + half, y - half),
+                    (x + half, y + half),
+                    (x - half, y + half),
+                ],
+                true,
+            )];
+        }
+        return Vec::new();
+    }
+    let n = points.len();
+    let seg_count = if closed { n } else { n - 1 };
+    let dir = |i: usize| -> (f32, f32) {
+        let a = points[i % n];
+        let b = points[(i + 1) % n];
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let len = (dx * dx + dy * dy).sqrt().max(1e-9);
+        (dx / len, dy / len)
+    };
+    // Build left and right offset chains.
+    let mut left: Vec<(f32, f32)> = Vec::new();
+    let mut right: Vec<(f32, f32)> = Vec::new();
+    let join_points = |chain: &mut Vec<(f32, f32)>,
+                       vertex: (f32, f32),
+                       d_prev: (f32, f32),
+                       d_next: (f32, f32),
+                       side: f32| {
+        // Normal pointing to `side` (+1 left of direction, -1 right).
+        let n_prev = (-d_prev.1 * side, d_prev.0 * side);
+        let n_next = (-d_next.1 * side, d_next.0 * side);
+        let p_prev = (vertex.0 + n_prev.0 * half, vertex.1 + n_prev.1 * half);
+        let p_next = (vertex.0 + n_next.0 * half, vertex.1 + n_next.1 * half);
+        let cross = d_prev.0 * d_next.1 - d_prev.1 * d_next.0;
+        // Outside of the turn needs join geometry; inside just intersects.
+        let outside = cross * side < 0.0;
+        if !outside {
+            // Intersection of the two offset lines.
+            let denom = d_prev.0 * d_next.1 - d_prev.1 * d_next.0;
+            if denom.abs() > 1e-9 {
+                let t =
+                    ((p_next.0 - p_prev.0) * d_next.1 - (p_next.1 - p_prev.1) * d_next.0) / denom;
+                chain.push((p_prev.0 + d_prev.0 * t, p_prev.1 + d_prev.1 * t));
+            } else {
+                chain.push(p_prev);
+            }
+            return;
+        }
+        match join {
+            1 => {
+                // Round join: arc from p_prev to p_next around vertex.
+                chain.push(p_prev);
+                let a0 = n_prev.1.atan2(n_prev.0);
+                let mut a1 = n_next.1.atan2(n_next.0);
+                // Sweep the short way consistent with turn direction.
+                while a1 - a0 > std::f32::consts::PI {
+                    a1 -= 2.0 * std::f32::consts::PI;
+                }
+                while a1 - a0 < -std::f32::consts::PI {
+                    a1 += 2.0 * std::f32::consts::PI;
+                }
+                let steps = 8;
+                for i in 1..steps {
+                    let a = a0 + (a1 - a0) * i as f32 / steps as f32;
+                    chain.push((vertex.0 + a.cos() * half, vertex.1 + a.sin() * half));
+                }
+                chain.push(p_next);
+            }
+            2 => {
+                // Bevel.
+                chain.push(p_prev);
+                chain.push(p_next);
+            }
+            _ => {
+                // Miter, falling back to bevel past the limit.
+                let mx = n_prev.0 + n_next.0;
+                let my = n_prev.1 + n_next.1;
+                let mlen2 = mx * mx + my * my;
+                if mlen2 > 1e-9 {
+                    // miter point = vertex + m * (2*half/|m|^2) * ... derived
+                    // from offset-line intersection:
+                    let t = 2.0 * half / mlen2;
+                    let miter = (vertex.0 + mx * t, vertex.1 + my * t);
+                    let miter_len =
+                        ((miter.0 - vertex.0).powi(2) + (miter.1 - vertex.1).powi(2)).sqrt();
+                    if miter_len <= miter_limit.max(1.0) * half {
+                        chain.push(miter);
+                        return;
+                    }
+                }
+                chain.push(p_prev);
+                chain.push(p_next);
+            }
+        }
+    };
+    if closed {
+        for i in 0..n {
+            let d_prev = dir((i + n - 1) % n);
+            let d_next = dir(i);
+            join_points(&mut left, points[i], d_prev, d_next, 1.0);
+            join_points(&mut right, points[i], d_prev, d_next, -1.0);
+        }
+        // Two loops (outer + inner); filled even-odd by the caller.
+        return vec![(left, true), (right, true)];
+    }
+    // Open path: caps at both ends.
+    let d0 = dir(0);
+    let dn = dir(seg_count - 1);
+    let cap_points = |vertex: (f32, f32),
+                      d: (f32, f32),
+                      at_start: bool,
+                      left: &mut Vec<(f32, f32)>,
+                      right: &mut Vec<(f32, f32)>| {
+        let nrm = (-d.1, d.0);
+        let ext = if cap == 2 { half } else { 0.0 };
+        let sign = if at_start { -1.0 } else { 1.0 };
+        let c = (vertex.0 + d.0 * ext * sign, vertex.1 + d.1 * ext * sign);
+        if cap == 1 {
+            // Round cap handled by caller adding a circle; butt points here.
+            left.push((vertex.0 + nrm.0 * half, vertex.1 + nrm.1 * half));
+            right.push((vertex.0 - nrm.0 * half, vertex.1 - nrm.1 * half));
+        } else {
+            left.push((c.0 + nrm.0 * half, c.1 + nrm.1 * half));
+            right.push((c.0 - nrm.0 * half, c.1 - nrm.1 * half));
+        }
+    };
+    cap_points(points[0], d0, true, &mut left, &mut right);
+    for i in 1..n - 1 {
+        let d_prev = dir(i - 1);
+        let d_next = dir(i);
+        join_points(&mut left, points[i], d_prev, d_next, 1.0);
+        join_points(&mut right, points[i], d_prev, d_next, -1.0);
+    }
+    cap_points(points[n - 1], dn, false, &mut left, &mut right);
+    let mut poly = left;
+    poly.extend(right.iter().rev());
+    let mut out = vec![(poly, true)];
+    if cap == 1 {
+        out.push((circle_poly(points[0], half), true));
+        out.push((circle_poly(points[n - 1], half), true));
+    }
+    out
+}
+
+fn circle_poly(center: (f32, f32), r: f32) -> Vec<(f32, f32)> {
+    (0..20)
+        .map(|i| {
+            let a = i as f32 / 20.0 * 2.0 * std::f32::consts::PI;
+            (center.0 + a.cos() * r, center.1 + a.sin() * r)
+        })
+        .collect()
+}
+
+/// Split a polyline by a dash pattern (device units).
+fn dash_split(
+    pts: &[(f32, f32)],
+    closed: bool,
+    pattern: &[f32],
+    phase: f32,
+) -> Vec<(Vec<(f32, f32)>, bool)> {
+    if pattern.is_empty() || pattern.iter().all(|&v| v <= 0.0) {
+        return vec![(pts.to_vec(), closed)];
+    }
+    let total: f32 = pattern.iter().sum();
+    let mut idx = 0usize;
+    let mut remaining = pattern[0];
+    let mut on = true;
+    let mut skip = phase.rem_euclid(total);
+    while skip > 0.0 {
+        let take = skip.min(remaining);
+        remaining -= take;
+        skip -= take;
+        if remaining <= 0.0 {
+            idx = (idx + 1) % pattern.len();
+            on = !on;
+            remaining = pattern[idx];
+        }
+    }
+    let mut segments: Vec<(Vec<(f32, f32)>, bool)> = Vec::new();
+    let mut current: Vec<(f32, f32)> = Vec::new();
+    let n = pts.len();
+    let seg_count = if closed { n } else { n.saturating_sub(1) };
+    for i in 0..seg_count {
+        let a = pts[i % n];
+        let b = pts[(i + 1) % n];
+        let len = ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt();
+        if len < 1e-9 {
+            continue;
+        }
+        let dir = ((b.0 - a.0) / len, (b.1 - a.1) / len);
+        let mut travelled = 0.0f32;
+        let mut cursor = a;
+        if on && current.is_empty() {
+            current.push(cursor);
+        }
+        while travelled < len {
+            let step = remaining.min(len - travelled);
+            travelled += step;
+            remaining -= step;
+            cursor = (a.0 + dir.0 * travelled, a.1 + dir.1 * travelled);
+            if remaining <= 0.0 {
+                if on {
+                    current.push(cursor);
+                    if current.len() > 1 {
+                        segments.push((std::mem::take(&mut current), false));
+                    } else {
+                        current.clear();
+                    }
+                } else if current.is_empty() {
+                    current.push(cursor);
+                }
+                idx = (idx + 1) % pattern.len();
+                on = !on;
+                remaining = pattern[idx];
+                if on && current.is_empty() {
+                    current.push(cursor);
+                }
+            }
+        }
+        if on && (current.last() != Some(&b)) {
+            current.push(b);
+        }
+    }
+    if current.len() > 1 {
+        segments.push((current, false));
+    }
+    segments
+}
+
+// ------------------------------------------------------------------- color
+
+#[derive(Clone, Debug)]
+enum ColorSpace {
+    Gray,
+    Rgb,
+    Cmyk,
+    Indexed {
+        base: Box<ColorSpace>,
+        hival: u8,
+        lookup: Vec<u8>,
+    },
+    /// Separation/DeviceN/Lab/Pattern etc: approximated from components.
+    Approx(usize),
+}
+
+impl ColorSpace {
+    fn components(&self) -> usize {
+        match self {
+            ColorSpace::Gray | ColorSpace::Indexed { .. } => 1,
+            ColorSpace::Rgb => 3,
+            ColorSpace::Cmyk => 4,
+            ColorSpace::Approx(n) => *n,
+        }
+    }
+    fn to_rgb(&self, comps: &[f32]) -> u32 {
+        let c = |i: usize| comps.get(i).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+        let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
+        match self {
+            ColorSpace::Gray => {
+                let g = byte(c(0));
+                (g << 16) | (g << 8) | g
+            }
+            ColorSpace::Rgb => (byte(c(0)) << 16) | (byte(c(1)) << 8) | byte(c(2)),
+            ColorSpace::Cmyk => {
+                let (cy, m, y, k) = (c(0), c(1), c(2), c(3));
+                let r = byte((1.0 - cy) * (1.0 - k));
+                let g = byte((1.0 - m) * (1.0 - k));
+                let b = byte((1.0 - y) * (1.0 - k));
+                (r << 16) | (g << 8) | b
+            }
+            ColorSpace::Indexed {
+                base,
+                hival,
+                lookup,
+            } => {
+                let idx = (c(0) * 255.0).round() as usize;
+                let idx = idx.min(*hival as usize);
+                let n = base.components();
+                let start = idx * n;
+                if start + n <= lookup.len() {
+                    let comps: Vec<f32> = lookup[start..start + n]
+                        .iter()
+                        .map(|&v| v as f32 / 255.0)
+                        .collect();
+                    base.to_rgb(&comps)
+                } else {
+                    0
+                }
+            }
+            ColorSpace::Approx(n) => match n {
+                1 => {
+                    // Tint: 0 = white, 1 = black approximation.
+                    let g = byte(1.0 - c(0));
+                    (g << 16) | (g << 8) | g
+                }
+                3 => (byte(c(0)) << 16) | (byte(c(1)) << 8) | byte(c(2)),
+                4 => ColorSpace::Cmyk.to_rgb(comps),
+                _ => {
+                    let g = byte(c(0));
+                    (g << 16) | (g << 8) | g
+                }
+            },
+        }
+    }
+}
+
+// ------------------------------------------------------------------- fonts
+
+struct FontInfo {
+    base_font: String,
+    /// True for Type0/CID fonts (2-byte codes).
+    cid: bool,
+    /// code -> unicode string (ToUnicode, else encoding-derived for simple).
+    to_unicode: HashMap<u32, String>,
+    /// code -> glyph name from /Differences.
+    differences: HashMap<u32, String>,
+    /// Simple-font widths (1000-em units) by code.
+    widths: HashMap<u32, f32>,
+    /// CID widths by CID.
+    cid_widths: HashMap<u32, f32>,
+    default_width: f32,
+    embedded: Option<Rc<Font>>,
+    cid_to_gid: Option<Vec<u16>>,
+    /// Lazily loaded system substitute.
+    system: std::cell::RefCell<Option<Option<Rc<Font>>>>,
+}
+
+impl FontInfo {
+    fn glyph_font(&self) -> Option<Rc<Font>> {
+        if let Some(f) = &self.embedded {
+            return Some(f.clone());
+        }
+        let mut slot = self.system.borrow_mut();
+        if slot.is_none() {
+            *slot = Some(load_system_font(&self.base_font).map(Rc::new));
+        }
+        slot.as_ref().unwrap().clone()
+    }
+
+    fn width_of(&self, code: u32, unicode: Option<&str>) -> f32 {
+        if self.cid {
+            if let Some(w) = self.cid_widths.get(&code) {
+                return *w;
+            }
+        } else if let Some(w) = self.widths.get(&code) {
+            return *w;
+        }
+        if let (Some(font), Some(text)) = (self.glyph_font(), unicode) {
+            if let Some(ch) = text.chars().next() {
+                let gid = font.glyph_id(ch);
+                if gid != 0 {
+                    return font.advance(gid) / font.units_per_em() as f32 * 1000.0;
+                }
+            }
+        }
+        if self.cid {
+            self.default_width
+        } else if self.base_font.contains("Courier") {
+            600.0
+        } else {
+            500.0
+        }
+    }
+
+    /// Unicode text for a character code, if known.
+    fn unicode_of(&self, code: u32) -> Option<String> {
+        if let Some(s) = self.to_unicode.get(&code) {
+            return Some(s.clone());
+        }
+        if self.cid {
+            return None;
+        }
+        if let Some(name) = self.differences.get(&code) {
+            return glyph_name_unicode(name);
+        }
+        if code < 256 {
+            return Some(winansi_char(code as u8).to_string());
+        }
+        None
+    }
+
+    /// Glyph id in the glyph font for a code.
+    fn glyph_id(&self, font: &Font, code: u32, unicode: Option<&str>) -> u16 {
+        if self.cid && self.embedded.is_some() {
+            if let Some(map) = &self.cid_to_gid {
+                return map.get(code as usize).copied().unwrap_or(0);
+            }
+            // Identity mapping is the common case for embedded subsets.
+            if (code as u32) < font.num_glyphs() as u32 {
+                // Prefer unicode mapping when it resolves, since some
+                // producers use non-identity CIDs with ToUnicode.
+                if let Some(ch) = unicode.and_then(|s| s.chars().next()) {
+                    let gid = font.glyph_id(ch);
+                    if gid != 0 {
+                        return gid;
+                    }
+                }
+                return code as u16;
+            }
+        }
+        match unicode.and_then(|s| s.chars().next()) {
+            Some(ch) => font.glyph_id(ch),
+            None => 0,
+        }
+    }
+}
+
+/// WinAnsiEncoding byte -> char (Latin-1 plus the 0x80..0x9F block).
+fn winansi_char(b: u8) -> char {
+    match b {
+        0x80 => '\u{20AC}',
+        0x82 => '\u{201A}',
+        0x83 => '\u{0192}',
+        0x84 => '\u{201E}',
+        0x85 => '\u{2026}',
+        0x86 => '\u{2020}',
+        0x87 => '\u{2021}',
+        0x88 => '\u{02C6}',
+        0x89 => '\u{2030}',
+        0x8A => '\u{0160}',
+        0x8B => '\u{2039}',
+        0x8C => '\u{0152}',
+        0x8E => '\u{017D}',
+        0x91 => '\u{2018}',
+        0x92 => '\u{2019}',
+        0x93 => '\u{201C}',
+        0x94 => '\u{201D}',
+        0x95 => '\u{2022}',
+        0x96 => '\u{2013}',
+        0x97 => '\u{2014}',
+        0x98 => '\u{02DC}',
+        0x99 => '\u{2122}',
+        0x9A => '\u{0161}',
+        0x9B => '\u{203A}',
+        0x9C => '\u{0153}',
+        0x9E => '\u{017E}',
+        0x9F => '\u{0178}',
+        _ => b as char,
+    }
+}
+
+/// Adobe glyph name -> unicode (common names + uniXXXX/uXXXXX forms).
+fn glyph_name_unicode(name: &str) -> Option<String> {
+    let base = name.split('.').next().unwrap_or(name);
+    if let Some(hex) = base.strip_prefix("uni") {
+        if hex.len() % 4 == 0 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            let mut s = String::new();
+            for chunk in hex.as_bytes().chunks(4) {
+                let v = u32::from_str_radix(std::str::from_utf8(chunk).ok()?, 16).ok()?;
+                s.push(char::from_u32(v)?);
+            }
+            return Some(s);
+        }
+    }
+    if let Some(hex) = base.strip_prefix('u') {
+        if (4..=6).contains(&hex.len()) && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            let v = u32::from_str_radix(hex, 16).ok()?;
+            return char::from_u32(v).map(|c| c.to_string());
+        }
+    }
+    if base.len() == 1 {
+        return Some(base.to_string());
+    }
+    let ch = match base {
+        "space" => ' ',
+        "exclam" => '!',
+        "quotedbl" => '"',
+        "numbersign" => '#',
+        "dollar" => '$',
+        "percent" => '%',
+        "ampersand" => '&',
+        "quotesingle" | "quoteright" => '\u{2019}',
+        "quoteleft" => '\u{2018}',
+        "parenleft" => '(',
+        "parenright" => ')',
+        "asterisk" => '*',
+        "plus" => '+',
+        "comma" => ',',
+        "hyphen" | "minus" => '-',
+        "period" => '.',
+        "slash" => '/',
+        "zero" => '0',
+        "one" => '1',
+        "two" => '2',
+        "three" => '3',
+        "four" => '4',
+        "five" => '5',
+        "six" => '6',
+        "seven" => '7',
+        "eight" => '8',
+        "nine" => '9',
+        "colon" => ':',
+        "semicolon" => ';',
+        "less" => '<',
+        "equal" => '=',
+        "greater" => '>',
+        "question" => '?',
+        "at" => '@',
+        "bracketleft" => '[',
+        "backslash" => '\\',
+        "bracketright" => ']',
+        "asciicircum" => '^',
+        "underscore" => '_',
+        "grave" => '`',
+        "braceleft" => '{',
+        "bar" => '|',
+        "braceright" => '}',
+        "asciitilde" => '~',
+        "bullet" => '\u{2022}',
+        "endash" => '\u{2013}',
+        "emdash" => '\u{2014}',
+        "quotedblleft" => '\u{201C}',
+        "quotedblright" => '\u{201D}',
+        "ellipsis" => '\u{2026}',
+        "Euro" => '\u{20AC}',
+        "sterling" => '\u{00A3}',
+        "yen" => '\u{00A5}',
+        "copyright" => '\u{00A9}',
+        "registered" => '\u{00AE}',
+        "trademark" => '\u{2122}',
+        "degree" => '\u{00B0}',
+        "plusminus" => '\u{00B1}',
+        "multiply" => '\u{00D7}',
+        "divide" => '\u{00F7}',
+        "fi" => return Some("fi".into()),
+        "fl" => return Some("fl".into()),
+        "ffi" => return Some("ffi".into()),
+        "ffl" => return Some("ffl".into()),
+        "ff" => return Some("ff".into()),
+        _ => {
+            // Accented Latin names like "eacute", "Aacute", "ntilde".
+            return accented_name_unicode(base);
+        }
+    };
+    Some(ch.to_string())
+}
+
+fn accented_name_unicode(name: &str) -> Option<String> {
+    const SUFFIXES: &[(&str, char)] = &[
+        ("acute", '\u{0301}'),
+        ("grave", '\u{0300}'),
+        ("circumflex", '\u{0302}'),
+        ("tilde", '\u{0303}'),
+        ("dieresis", '\u{0308}'),
+        ("ring", '\u{030A}'),
+        ("cedilla", '\u{0327}'),
+        ("caron", '\u{030C}'),
+        ("breve", '\u{0306}'),
+        ("macron", '\u{0304}'),
+        ("ogonek", '\u{0328}'),
+        ("dotaccent", '\u{0307}'),
+        ("hungarumlaut", '\u{030B}'),
+    ];
+    for (suffix, mark) in SUFFIXES {
+        if let Some(base) = name.strip_suffix(suffix) {
+            if base.len() == 1 {
+                let mut s = base.to_string();
+                s.push(*mark);
+                // Precompose common Latin-1 via a tiny lookup is overkill;
+                // combining form renders acceptably with fallback fonts.
+                return Some(s);
+            }
+        }
+    }
+    match name {
+        "ae" => Some("æ".into()),
+        "AE" => Some("Æ".into()),
+        "oe" => Some("œ".into()),
+        "OE" => Some("Œ".into()),
+        "ss" | "germandbls" => Some("ß".into()),
+        "oslash" => Some("ø".into()),
+        "Oslash" => Some("Ø".into()),
+        "eth" => Some("ð".into()),
+        "Eth" => Some("Ð".into()),
+        "thorn" => Some("þ".into()),
+        "Thorn" => Some("Þ".into()),
+        "dotlessi" => Some("ı".into()),
+        "lslash" => Some("ł".into()),
+        "Lslash" => Some("Ł".into()),
+        _ => None,
+    }
+}
+
+/// System font substitution for Base-14 / non-embedded fonts.
+fn load_system_font(base_font: &str) -> Option<Font> {
+    let name = base_font
+        .split('+')
+        .last()
+        .unwrap_or(base_font)
+        .to_ascii_lowercase();
+    let bold = name.contains("bold");
+    let italic = name.contains("italic") || name.contains("oblique");
+    let family = if name.contains("courier") || name.contains("mono") {
+        "mono"
+    } else if name.contains("times")
+        || name.contains("serif")
+        || name.contains("roman")
+        || name.contains("georgia")
+        || name.contains("garamond")
+    {
+        "serif"
+    } else {
+        "sans"
+    };
+    let variant = match (bold, italic) {
+        (true, true) => "BoldItalic",
+        (true, false) => "Bold",
+        (false, true) => "Italic",
+        (false, false) => "Regular",
+    };
+    let mut candidates: Vec<String> = Vec::new();
+    let lib = match family {
+        "mono" => "LiberationMono",
+        "serif" => "LiberationSerif",
+        _ => "LiberationSans",
+    };
+    candidates.push(format!(
+        "/usr/share/fonts/truetype/liberation/{lib}-{variant}.ttf"
+    ));
+    candidates.push(format!(
+        "/usr/share/fonts/truetype/liberation/{lib}-Regular.ttf"
+    ));
+    let dejavu = match (family, bold, italic) {
+        ("mono", true, _) => "DejaVuSansMono-Bold",
+        ("mono", _, true) => "DejaVuSansMono-Oblique",
+        ("mono", _, _) => "DejaVuSansMono",
+        ("serif", true, _) => "DejaVuSerif-Bold",
+        ("serif", _, _) => "DejaVuSerif",
+        (_, true, _) => "DejaVuSans-Bold",
+        _ => "DejaVuSans",
+    };
+    candidates.push(format!("/usr/share/fonts/truetype/dejavu/{dejavu}.ttf"));
+    candidates.push("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf".into());
+    candidates.push("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf".into());
+    // Windows locations.
+    let win = match (family, bold, italic) {
+        ("mono", true, true) => "courbi.ttf",
+        ("mono", true, false) => "courbd.ttf",
+        ("mono", false, true) => "couri.ttf",
+        ("mono", false, false) => "cour.ttf",
+        ("serif", true, true) => "timesbi.ttf",
+        ("serif", true, false) => "timesbd.ttf",
+        ("serif", false, true) => "timesi.ttf",
+        ("serif", false, false) => "times.ttf",
+        (_, true, true) => "arialbi.ttf",
+        (_, true, false) => "arialbd.ttf",
+        (_, false, true) => "ariali.ttf",
+        _ => "arial.ttf",
+    };
+    candidates.push(format!("C:\\Windows\\Fonts\\{win}"));
+    candidates.push("C:\\Windows\\Fonts\\segoeui.ttf".into());
+    candidates.push("/System/Library/Fonts/Helvetica.ttc".into());
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(&path) {
+            if let Ok(font) = Font::load(bytes) {
+                return Some(font);
+            }
+        }
+    }
+    None
+}
+
+// -------------------------------------------------------------- interpreter
+
+#[derive(Clone)]
+struct GState {
+    ctm: Matrix,
+    fill_space: ColorSpace,
+    fill_comps: Vec<f32>,
+    stroke_space: ColorSpace,
+    stroke_comps: Vec<f32>,
+    line_width: f32,
+    cap: u8,
+    join: u8,
+    miter: f32,
+    dash: Vec<f32>,
+    dash_phase: f32,
+    fill_alpha: f32,
+    stroke_alpha: f32,
+    clip: Option<Rc<Vec<f32>>>,
+    // Text state
+    font_name: String,
+    font_size: f32,
+    char_space: f32,
+    word_space: f32,
+    h_scale: f32,
+    leading: f32,
+    rise: f32,
+    render_mode: u8,
+}
+
+impl GState {
+    fn new(ctm: Matrix) -> GState {
+        GState {
+            ctm,
+            fill_space: ColorSpace::Gray,
+            fill_comps: vec![0.0],
+            stroke_space: ColorSpace::Gray,
+            stroke_comps: vec![0.0],
+            line_width: 1.0,
+            cap: 0,
+            join: 0,
+            miter: 10.0,
+            dash: Vec::new(),
+            dash_phase: 0.0,
+            fill_alpha: 1.0,
+            stroke_alpha: 1.0,
+            clip: None,
+            font_name: String::new(),
+            font_size: 0.0,
+            char_space: 0.0,
+            word_space: 0.0,
+            h_scale: 100.0,
+            leading: 0.0,
+            rise: 0.0,
+            render_mode: 0,
+        }
+    }
+    fn fill_rgb(&self) -> u32 {
+        self.fill_space.to_rgb(&self.fill_comps)
+    }
+    fn stroke_rgb(&self) -> u32 {
+        self.stroke_space.to_rgb(&self.stroke_comps)
+    }
+}
+
+struct Interp<'a> {
+    doc: &'a PdfDocument,
+    canvas: &'a mut Canvas,
+    fonts: HashMap<String, Rc<FontInfo>>,
+    ops: u64,
+}
+
+impl<'a> Interp<'a> {
+    fn new(doc: &'a PdfDocument, canvas: &'a mut Canvas) -> Interp<'a> {
+        Interp {
+            doc,
+            canvas,
+            fonts: HashMap::new(),
+            ops: 0,
+        }
+    }
+
+    fn resource_dict(&self, resources: &Obj, category: &str) -> Vec<(String, Obj)> {
+        let res = self.doc.resolve(resources);
+        let Some(dict) = res.as_dict() else {
+            return Vec::new();
+        };
+        match self.doc.dict_resolved(dict, category) {
+            Some(Obj::Dict(d)) => d,
+            _ => Vec::new(),
+        }
+    }
+
+    fn colorspace(&self, resources: &Obj, obj: &Obj, depth: u32) -> ColorSpace {
+        if depth > 4 {
+            return ColorSpace::Gray;
+        }
+        match self.doc.resolve(obj) {
+            Obj::Name(n) => match n.as_str() {
+                "DeviceGray" | "G" | "CalGray" => ColorSpace::Gray,
+                "DeviceRGB" | "RGB" | "CalRGB" => ColorSpace::Rgb,
+                "DeviceCMYK" | "CMYK" => ColorSpace::Cmyk,
+                "Pattern" => ColorSpace::Approx(1),
+                other => {
+                    let spaces = self.resource_dict(resources, "ColorSpace");
+                    match dict_get(&spaces, other) {
+                        Some(cs) => {
+                            let cs = cs.clone();
+                            self.colorspace(resources, &cs, depth + 1)
+                        }
+                        None => ColorSpace::Gray,
+                    }
+                }
+            },
+            Obj::Array(a) if !a.is_empty() => {
+                let family = self.doc.resolve(&a[0]).as_name().unwrap_or("").to_string();
+                match family.as_str() {
+                    "ICCBased" => {
+                        if let Some(Obj::Stream(d, _)) = a.get(1).map(|o| self.doc.resolve(o)) {
+                            if let Some(alt) = dict_get(&d, "Alternate").cloned() {
+                                return self.colorspace(resources, &alt, depth + 1);
+                            }
+                            let n =
+                                dict_get(&d, "N").and_then(|o| o.as_i64()).unwrap_or(3) as usize;
+                            return ColorSpace::Approx(n);
+                        }
+                        ColorSpace::Rgb
+                    }
+                    "Indexed" | "I" => {
+                        let base = a
+                            .get(1)
+                            .map(|o| self.colorspace(resources, o, depth + 1))
+                            .unwrap_or(ColorSpace::Rgb);
+                        let hival = a
+                            .get(2)
+                            .and_then(|o| self.doc.resolve(o).as_i64())
+                            .unwrap_or(255)
+                            .clamp(0, 255) as u8;
+                        let lookup = match a.get(3).map(|o| self.doc.resolve(o)) {
+                            Some(Obj::Str(s)) => s,
+                            Some(Obj::Stream(d, raw)) => {
+                                self.doc.decode_stream(&d, &raw).unwrap_or_default()
+                            }
+                            _ => Vec::new(),
+                        };
+                        ColorSpace::Indexed {
+                            base: Box::new(base),
+                            hival,
+                            lookup,
+                        }
+                    }
+                    "Separation" => ColorSpace::Approx(1),
+                    "DeviceN" => {
+                        let n = match a.get(1).map(|o| self.doc.resolve(o)) {
+                            Some(Obj::Array(names)) => names.len(),
+                            _ => 1,
+                        };
+                        ColorSpace::Approx(n.max(1))
+                    }
+                    "Lab" => ColorSpace::Approx(3),
+                    "CalRGB" => ColorSpace::Rgb,
+                    "CalGray" => ColorSpace::Gray,
+                    "Pattern" => {
+                        if let Some(base) = a.get(1) {
+                            self.colorspace(resources, base, depth + 1)
+                        } else {
+                            ColorSpace::Approx(1)
+                        }
+                    }
+                    _ => ColorSpace::Gray,
+                }
+            }
+            _ => ColorSpace::Gray,
+        }
+    }
+
+    fn font_info(&mut self, resources: &Obj, name: &str) -> Option<Rc<FontInfo>> {
+        if let Some(f) = self.fonts.get(name) {
+            return Some(f.clone());
+        }
+        let fonts = self.resource_dict(resources, "Font");
+        let font_obj = dict_get(&fonts, name)?.clone();
+        let resolved = self.doc.resolve(&font_obj);
+        let dict = resolved.as_dict()?.clone();
+        let info = Rc::new(self.build_font_info(&dict));
+        self.fonts.insert(name.to_string(), info.clone());
+        Some(info)
+    }
+
+    fn build_font_info(&self, dict: &[(String, Obj)]) -> FontInfo {
+        let subtype = self
+            .doc
+            .dict_resolved(dict, "Subtype")
+            .and_then(|o| o.as_name().map(|s| s.to_string()))
+            .unwrap_or_default();
+        let base_font = self
+            .doc
+            .dict_resolved(dict, "BaseFont")
+            .and_then(|o| o.as_name().map(|s| s.to_string()))
+            .unwrap_or_default();
+        let mut info = FontInfo {
+            base_font,
+            cid: subtype == "Type0",
+            to_unicode: HashMap::new(),
+            differences: HashMap::new(),
+            widths: HashMap::new(),
+            cid_widths: HashMap::new(),
+            default_width: 1000.0,
+            embedded: None,
+            cid_to_gid: None,
+            system: std::cell::RefCell::new(None),
+        };
+        // Encoding differences.
+        if let Some(Obj::Dict(enc)) = self.doc.dict_resolved(dict, "Encoding") {
+            if let Some(Obj::Array(diffs)) = self.doc.dict_resolved(&enc, "Differences") {
+                let mut code: i64 = 0;
+                for item in &diffs {
+                    match self.doc.resolve(item) {
+                        Obj::Int(i) => code = i,
+                        Obj::Name(n) => {
+                            info.differences.insert(code as u32, n);
+                            code += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        // Simple widths.
+        let first_char = self
+            .doc
+            .dict_resolved(dict, "FirstChar")
+            .and_then(|o| o.as_i64())
+            .unwrap_or(0);
+        if let Some(Obj::Array(widths)) = self.doc.dict_resolved(dict, "Widths") {
+            for (i, w) in widths.iter().enumerate() {
+                if let Some(w) = self.doc.resolve(w).as_f32() {
+                    info.widths.insert((first_char + i as i64) as u32, w);
+                }
+            }
+        }
+        // ToUnicode CMap.
+        if let Some(Obj::Stream(d, raw)) = self.doc.dict_resolved(dict, "ToUnicode") {
+            if let Ok(bytes) = self.doc.decode_stream(&d, &raw) {
+                info.to_unicode = parse_tounicode(&bytes);
+            }
+        }
+        // Font descriptor (direct or via descendant for Type0).
+        let mut descriptor_dict: Option<Vec<(String, Obj)>> = None;
+        let mut descendant_dict: Option<Vec<(String, Obj)>> = None;
+        if info.cid {
+            if let Some(Obj::Array(desc)) = self.doc.dict_resolved(dict, "DescendantFonts") {
+                if let Some(first) = desc.first() {
+                    if let Some(d) = self.doc.resolve(first).as_dict().cloned() {
+                        if info.base_font.is_empty() {
+                            info.base_font = self
+                                .doc
+                                .dict_resolved(&d, "BaseFont")
+                                .and_then(|o| o.as_name().map(|s| s.to_string()))
+                                .unwrap_or_default();
+                        }
+                        descendant_dict = Some(d);
+                    }
+                }
+            }
+        }
+        let width_source = descendant_dict.clone().unwrap_or_else(|| dict.to_vec());
+        if let Some(dw) = self
+            .doc
+            .dict_resolved(&width_source, "DW")
+            .and_then(|o| o.as_f32())
+        {
+            info.default_width = dw;
+        }
+        if let Some(Obj::Array(w)) = self.doc.dict_resolved(&width_source, "W") {
+            parse_cid_widths(&w, self.doc, &mut info.cid_widths);
+        }
+        if let Some(Obj::Dict(fd)) = self.doc.dict_resolved(&width_source, "FontDescriptor") {
+            descriptor_dict = Some(fd);
+        }
+        if let Some(fd) = descriptor_dict {
+            if let Some(Obj::Stream(d, raw)) = self.doc.dict_resolved(&fd, "FontFile2") {
+                if let Ok(bytes) = self.doc.decode_stream(&d, &raw) {
+                    if let Ok(font) = Font::load(bytes) {
+                        info.embedded = Some(Rc::new(font));
+                    }
+                }
+            }
+            // FontFile3 (CFF) outlines are not decoded; system substitution
+            // by name/unicode is used instead.
+        }
+        if let Some(dd) = &descendant_dict {
+            match self.doc.dict_resolved(dd, "CIDToGIDMap") {
+                Some(Obj::Stream(d, raw)) => {
+                    if let Ok(bytes) = self.doc.decode_stream(&d, &raw) {
+                        info.cid_to_gid = Some(
+                            bytes
+                                .chunks(2)
+                                .map(|p| {
+                                    if p.len() == 2 {
+                                        ((p[0] as u16) << 8) | p[1] as u16
+                                    } else {
+                                        0
+                                    }
+                                })
+                                .collect(),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        info
+    }
+}
+
+fn parse_cid_widths(array: &[Obj], doc: &PdfDocument, out: &mut HashMap<u32, f32>) {
+    let mut i = 0;
+    while i < array.len() {
+        let Some(c) = doc.resolve(&array[i]).as_i64() else {
+            i += 1;
+            continue;
+        };
+        match array.get(i + 1).map(|o| doc.resolve(o)) {
+            Some(Obj::Array(widths)) => {
+                for (j, w) in widths.iter().enumerate() {
+                    if let Some(w) = doc.resolve(w).as_f32() {
+                        out.insert((c + j as i64) as u32, w);
+                    }
+                }
+                i += 2;
+            }
+            Some(Obj::Int(_)) | Some(Obj::Real(_)) => {
+                let c_last = doc.resolve(&array[i + 1]).as_i64().unwrap_or(c);
+                let w = array
+                    .get(i + 2)
+                    .and_then(|o| doc.resolve(o).as_f32())
+                    .unwrap_or(1000.0);
+                for cid in c..=c_last.min(c + 65535) {
+                    out.insert(cid as u32, w);
+                }
+                i += 3;
+            }
+            _ => i += 1,
+        }
+    }
+}
+
+/// Parse a ToUnicode CMap (bfchar / bfrange sections).
+fn parse_tounicode(data: &[u8]) -> HashMap<u32, String> {
+    let text = String::from_utf8_lossy(data);
+    let mut map = HashMap::new();
+    let hex_to_u32 = |s: &str| -> Option<u32> {
+        u32::from_str_radix(s.trim_matches(|c| c == '<' || c == '>'), 16).ok()
+    };
+    let hex_to_string = |s: &str| -> Option<String> {
+        let hex = s.trim_matches(|c| c == '<' || c == '>');
+        let bytes: Vec<u8> = (0..hex.len())
+            .step_by(2)
+            .filter_map(|i| u8::from_str_radix(hex.get(i..i + 2)?, 16).ok())
+            .collect();
+        // UTF-16BE.
+        let units: Vec<u16> = bytes
+            .chunks(2)
+            .map(|p| {
+                if p.len() == 2 {
+                    ((p[0] as u16) << 8) | p[1] as u16
+                } else {
+                    p[0] as u16
+                }
+            })
+            .collect();
+        Some(String::from_utf16_lossy(&units))
+    };
+    let mut mode = "";
+    for line in text.lines() {
+        let line = line.trim();
+        if line.contains("beginbfchar") {
+            mode = "char";
+            continue;
+        }
+        if line.contains("beginbfrange") {
+            mode = "range";
+            continue;
+        }
+        if line.contains("endbf") {
+            mode = "";
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        match mode {
+            "char" if tokens.len() >= 2 => {
+                if let (Some(code), Some(s)) = (hex_to_u32(tokens[0]), hex_to_string(tokens[1])) {
+                    map.insert(code, s);
+                }
+            }
+            "range" if tokens.len() >= 3 => {
+                let (Some(lo), Some(hi)) = (hex_to_u32(tokens[0]), hex_to_u32(tokens[1])) else {
+                    continue;
+                };
+                if tokens[2].starts_with('[') {
+                    // Array form may span tokens; collect hex strings.
+                    let joined = tokens[2..].join(" ");
+                    for (i, part) in joined
+                        .split(|c: char| c == '[' || c == ']' || c.is_whitespace())
+                        .filter(|p| p.starts_with('<'))
+                        .enumerate()
+                    {
+                        if let Some(s) = hex_to_string(part) {
+                            map.insert(lo + i as u32, s);
+                        }
+                    }
+                } else if let Some(base) = hex_to_string(tokens[2]) {
+                    // Increment last code unit per code.
+                    let mut units: Vec<u16> = base.encode_utf16().collect();
+                    for code in lo..=hi.min(lo + 65535) {
+                        map.insert(code, String::from_utf16_lossy(&units));
+                        if let Some(last) = units.last_mut() {
+                            *last = last.wrapping_add(1);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    map
+}
+
+// -------------------------------------------------------- content streams
+
+/// A path under construction, in user space (transformed at paint time so
+/// `cm` after path construction behaves per spec: coordinates are fixed
+/// when the path is constructed, so we transform immediately).
+#[derive(Default)]
+struct PathBuilder {
+    subpaths: Vec<Subpath>,
+    current: Vec<(f32, f32)>,
+    current_closed: bool,
+    start: Option<(f32, f32)>,
+    last: Option<(f32, f32)>,
+}
+
+impl PathBuilder {
+    fn finish_subpath(&mut self) {
+        if self.current.len() > 1 {
+            self.subpaths
+                .push((std::mem::take(&mut self.current), self.current_closed));
+        } else {
+            self.current.clear();
+        }
+        self.current_closed = false;
+    }
+    fn move_to(&mut self, p: (f32, f32)) {
+        self.finish_subpath();
+        self.current = vec![p];
+        self.start = Some(p);
+        self.last = Some(p);
+    }
+    fn line_to(&mut self, p: (f32, f32)) {
+        if self.current.is_empty() {
+            self.move_to(p);
+            return;
+        }
+        self.current.push(p);
+        self.last = Some(p);
+    }
+    fn curve_to(&mut self, c1: (f32, f32), c2: (f32, f32), end: (f32, f32)) {
+        let Some(p0) = self.last else {
+            self.move_to(end);
+            return;
+        };
+        // Adaptive-ish flattening: fixed 24 segments is smooth at preview
+        // scales and bounded.
+        let approx_len = ((end.0 - p0.0).powi(2) + (end.1 - p0.1).powi(2)).sqrt();
+        let steps = ((approx_len / 4.0) as usize).clamp(4, 48);
+        for i in 1..=steps {
+            let t = i as f32 / steps as f32;
+            let mt = 1.0 - t;
+            let x = mt.powi(3) * p0.0
+                + 3.0 * mt.powi(2) * t * c1.0
+                + 3.0 * mt * t.powi(2) * c2.0
+                + t.powi(3) * end.0;
+            let y = mt.powi(3) * p0.1
+                + 3.0 * mt.powi(2) * t * c1.1
+                + 3.0 * mt * t.powi(2) * c2.1
+                + t.powi(3) * end.1;
+            self.current.push((x, y));
+        }
+        self.last = Some(end);
+    }
+    fn close(&mut self) {
+        if let Some(start) = self.start {
+            self.current_closed = true;
+            self.last = Some(start);
+        }
+    }
+    fn take(&mut self) -> Vec<Subpath> {
+        self.finish_subpath();
+        self.start = None;
+        self.last = None;
+        std::mem::take(&mut self.subpaths)
+    }
+}
+
+impl<'a> Interp<'a> {
+    fn run(&mut self, content: &[u8], resources: &Obj, state: &mut GState, depth: u32) {
+        if depth > 12 {
+            return;
+        }
+        let mut lex = Lexer::new(content, 0);
+        let mut stack: Vec<Obj> = Vec::new();
+        let mut path = PathBuilder::default();
+        let mut saved: Vec<GState> = Vec::new();
+        let mut text_matrix = Matrix::IDENTITY;
+        let mut line_matrix = Matrix::IDENTITY;
+        let mut in_text = false;
+        let mut pending_clip: Option<bool> = None; // Some(even_odd)
+
+        loop {
+            self.ops += 1;
+            if self.ops > 4_000_000 {
+                return;
+            }
+            lex.skip_ws();
+            if lex.pos >= content.len() {
+                break;
+            }
+            let b = content[lex.pos];
+            // Operands: numbers, names, strings, arrays, dicts, booleans.
+            if b == b'/' || b == b'(' || b == b'[' || b == b'<' {
+                match lex.parse_object(0) {
+                    Ok(obj) => stack.push(obj),
+                    Err(_) => break,
+                }
+                continue;
+            }
+            let Some(op) = lex.keyword() else {
+                lex.pos += 1;
+                continue;
+            };
+            // Numeric operand?
+            if let Ok(v) = op.parse::<f64>() {
+                if op
+                    .chars()
+                    .next()
+                    .map(|c| c.is_ascii_digit() || c == '-' || c == '+' || c == '.')
+                    .unwrap_or(false)
+                {
+                    stack.push(Obj::Real(v));
+                    continue;
+                }
+            }
+            if op == "true" || op == "false" {
+                stack.push(Obj::Bool(op == "true"));
+                continue;
+            }
+            let nums = |stack: &[Obj], n: usize| -> Vec<f32> {
+                let start = stack.len().saturating_sub(n);
+                stack[start..]
+                    .iter()
+                    .map(|o| o.as_f32().unwrap_or(0.0))
+                    .collect()
+            };
+            match op.as_str() {
+                // ---- graphics state
+                "q" => saved.push(state.clone()),
+                "Q" => {
+                    if let Some(s) = saved.pop() {
+                        *state = s;
+                    }
+                }
+                "cm" => {
+                    let v = nums(&stack, 6);
+                    if v.len() == 6 {
+                        state.ctm = state.ctm.mul(Matrix([v[0], v[1], v[2], v[3], v[4], v[5]]));
+                    }
+                }
+                "w" => state.line_width = nums(&stack, 1).first().copied().unwrap_or(1.0),
+                "J" => state.cap = nums(&stack, 1).first().copied().unwrap_or(0.0) as u8,
+                "j" => state.join = nums(&stack, 1).first().copied().unwrap_or(0.0) as u8,
+                "M" => state.miter = nums(&stack, 1).first().copied().unwrap_or(10.0),
+                "d" => {
+                    if stack.len() >= 2 {
+                        if let Obj::Array(a) = &stack[stack.len() - 2] {
+                            state.dash = a.iter().filter_map(|o| o.as_f32()).collect();
+                        }
+                        state.dash_phase = stack[stack.len() - 1].as_f32().unwrap_or(0.0);
+                    }
+                }
+                "gs" => {
+                    if let Some(Obj::Name(name)) = stack.last().cloned() {
+                        self.apply_ext_gstate(resources, &name, state);
+                    }
+                }
+                "ri" | "i" => {}
+                // ---- color
+                "g" => {
+                    state.fill_space = ColorSpace::Gray;
+                    state.fill_comps = nums(&stack, 1);
+                }
+                "G" => {
+                    state.stroke_space = ColorSpace::Gray;
+                    state.stroke_comps = nums(&stack, 1);
+                }
+                "rg" => {
+                    state.fill_space = ColorSpace::Rgb;
+                    state.fill_comps = nums(&stack, 3);
+                }
+                "RG" => {
+                    state.stroke_space = ColorSpace::Rgb;
+                    state.stroke_comps = nums(&stack, 3);
+                }
+                "k" => {
+                    state.fill_space = ColorSpace::Cmyk;
+                    state.fill_comps = nums(&stack, 4);
+                }
+                "K" => {
+                    state.stroke_space = ColorSpace::Cmyk;
+                    state.stroke_comps = nums(&stack, 4);
+                }
+                "cs" => {
+                    if let Some(obj) = stack.last().cloned() {
+                        state.fill_space = self.colorspace(resources, &obj, 0);
+                    }
+                }
+                "CS" => {
+                    if let Some(obj) = stack.last().cloned() {
+                        state.stroke_space = self.colorspace(resources, &obj, 0);
+                    }
+                }
+                "sc" | "scn" => {
+                    let n = state.fill_space.components();
+                    state.fill_comps = nums(&stack, n);
+                }
+                "SC" | "SCN" => {
+                    let n = state.stroke_space.components();
+                    state.stroke_comps = nums(&stack, n);
+                }
+                // ---- path construction (device space immediately)
+                "m" => {
+                    let v = nums(&stack, 2);
+                    if v.len() == 2 {
+                        path.move_to(state.ctm.point(v[0], v[1]));
+                    }
+                }
+                "l" => {
+                    let v = nums(&stack, 2);
+                    if v.len() == 2 {
+                        path.line_to(state.ctm.point(v[0], v[1]));
+                    }
+                }
+                "c" => {
+                    let v = nums(&stack, 6);
+                    if v.len() == 6 {
+                        path.curve_to(
+                            state.ctm.point(v[0], v[1]),
+                            state.ctm.point(v[2], v[3]),
+                            state.ctm.point(v[4], v[5]),
+                        );
+                    }
+                }
+                "v" => {
+                    let v = nums(&stack, 4);
+                    if v.len() == 4 {
+                        if let Some(last_user) = path.last {
+                            path.curve_to(
+                                last_user,
+                                state.ctm.point(v[0], v[1]),
+                                state.ctm.point(v[2], v[3]),
+                            );
+                        }
+                    }
+                }
+                "y" => {
+                    let v = nums(&stack, 4);
+                    if v.len() == 4 {
+                        let end = state.ctm.point(v[2], v[3]);
+                        path.curve_to(state.ctm.point(v[0], v[1]), end, end);
+                    }
+                }
+                "h" => path.close(),
+                "re" => {
+                    let v = nums(&stack, 4);
+                    if v.len() == 4 {
+                        let (x, y, w, h) = (v[0], v[1], v[2], v[3]);
+                        path.move_to(state.ctm.point(x, y));
+                        path.line_to(state.ctm.point(x + w, y));
+                        path.line_to(state.ctm.point(x + w, y + h));
+                        path.line_to(state.ctm.point(x, y + h));
+                        path.close();
+                    }
+                }
+                // ---- clipping
+                "W" => pending_clip = Some(false),
+                "W*" => pending_clip = Some(true),
+                // ---- painting
+                "f" | "F" | "f*" | "S" | "s" | "B" | "B*" | "b" | "b*" | "n" => {
+                    let polys = path.take();
+                    if let Some(even_odd) = pending_clip.take() {
+                        state.clip = Some(clip_with_path(
+                            self.canvas.w,
+                            self.canvas.h,
+                            state.clip.as_ref(),
+                            &polys,
+                            even_odd,
+                        ));
+                    }
+                    let clip = state.clip.as_deref().map(|v| &**v);
+                    let do_fill = matches!(op.as_str(), "f" | "F" | "f*" | "B" | "B*" | "b" | "b*");
+                    let do_stroke = matches!(op.as_str(), "S" | "s" | "B" | "B*" | "b" | "b*");
+                    let close_first = matches!(op.as_str(), "s" | "b" | "b*");
+                    let even_odd = op.ends_with('*');
+                    if do_fill {
+                        fill_path(
+                            self.canvas,
+                            &polys,
+                            even_odd,
+                            state.fill_rgb(),
+                            state.fill_alpha,
+                            clip,
+                        );
+                    }
+                    if do_stroke {
+                        self.stroke_path(&polys, close_first, state);
+                    }
+                }
+                // ---- text
+                "BT" => {
+                    in_text = true;
+                    text_matrix = Matrix::IDENTITY;
+                    line_matrix = Matrix::IDENTITY;
+                }
+                "ET" => in_text = false,
+                "Tc" => state.char_space = nums(&stack, 1).first().copied().unwrap_or(0.0),
+                "Tw" => state.word_space = nums(&stack, 1).first().copied().unwrap_or(0.0),
+                "Tz" => state.h_scale = nums(&stack, 1).first().copied().unwrap_or(100.0),
+                "TL" => state.leading = nums(&stack, 1).first().copied().unwrap_or(0.0),
+                "Ts" => state.rise = nums(&stack, 1).first().copied().unwrap_or(0.0),
+                "Tr" => state.render_mode = nums(&stack, 1).first().copied().unwrap_or(0.0) as u8,
+                "Tf" => {
+                    if stack.len() >= 2 {
+                        if let Obj::Name(name) = &stack[stack.len() - 2] {
+                            state.font_name = name.clone();
+                        }
+                        state.font_size = stack[stack.len() - 1].as_f32().unwrap_or(0.0);
+                    }
+                }
+                "Td" | "TD" => {
+                    let v = nums(&stack, 2);
+                    if v.len() == 2 {
+                        if op == "TD" {
+                            state.leading = -v[1];
+                        }
+                        let t = Matrix([1.0, 0.0, 0.0, 1.0, v[0], v[1]]);
+                        line_matrix = t.mul(line_matrix);
+                        text_matrix = line_matrix;
+                    }
+                }
+                "Tm" => {
+                    let v = nums(&stack, 6);
+                    if v.len() == 6 {
+                        text_matrix = Matrix([v[0], v[1], v[2], v[3], v[4], v[5]]);
+                        line_matrix = text_matrix;
+                    }
+                }
+                "T*" => {
+                    let t = Matrix([1.0, 0.0, 0.0, 1.0, 0.0, -state.leading]);
+                    line_matrix = t.mul(line_matrix);
+                    text_matrix = line_matrix;
+                }
+                "Tj" => {
+                    if let Some(Obj::Str(bytes)) = stack.last().cloned() {
+                        self.show_text(resources, state, &bytes, &mut text_matrix, 0.0);
+                    }
+                }
+                "TJ" => {
+                    if let Some(Obj::Array(items)) = stack.last().cloned() {
+                        for item in &items {
+                            match item {
+                                Obj::Str(bytes) => {
+                                    self.show_text(resources, state, bytes, &mut text_matrix, 0.0);
+                                }
+                                other => {
+                                    if let Some(adj) = other.as_f32() {
+                                        // TJ numbers are in thousandths of em,
+                                        // subtracted from the advance.
+                                        let tx =
+                                            -adj / 1000.0 * state.font_size * state.h_scale / 100.0;
+                                        text_matrix =
+                                            Matrix([1.0, 0.0, 0.0, 1.0, tx, 0.0]).mul(text_matrix);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "'" | "\"" => {
+                    // Move to next line and show; " also sets Tw/Tc first.
+                    let bytes = match stack.last().cloned() {
+                        Some(Obj::Str(b)) => Some(b),
+                        _ => None,
+                    };
+                    if op == "\"" && stack.len() >= 3 {
+                        state.word_space = stack[stack.len() - 3].as_f32().unwrap_or(0.0);
+                        state.char_space = stack[stack.len() - 2].as_f32().unwrap_or(0.0);
+                    }
+                    let t = Matrix([1.0, 0.0, 0.0, 1.0, 0.0, -state.leading]);
+                    line_matrix = t.mul(line_matrix);
+                    text_matrix = line_matrix;
+                    if let Some(bytes) = bytes {
+                        self.show_text(resources, state, &bytes, &mut text_matrix, 0.0);
+                    }
+                }
+                // ---- XObjects and inline images
+                "Do" => {
+                    if let Some(Obj::Name(name)) = stack.last().cloned() {
+                        self.do_xobject(resources, &name, state, depth);
+                    }
+                }
+                "BI" => {
+                    self.inline_image(&mut lex, resources, state);
+                }
+                "sh" => {
+                    // Shading patterns are not rendered (documented limit).
+                }
+                "MP" | "DP" | "BMC" | "BDC" | "EMC" | "BX" | "EX" => {}
+                _ => {}
+            }
+            stack.clear();
+            let _ = in_text;
+        }
+    }
+
+    fn stroke_path(&mut self, polys: &[Subpath], close_first: bool, state: &GState) {
+        let width = state.line_width * state.ctm.scale();
+        let dash: Vec<f32> = state.dash.iter().map(|d| d * state.ctm.scale()).collect();
+        let phase = state.dash_phase * state.ctm.scale();
+        let clip = state.clip.as_deref().map(|v| &**v);
+        for (pts, closed) in polys {
+            let closed = *closed || close_first;
+            for (segment, seg_closed) in dash_split(pts, closed, &dash, phase) {
+                let outline = stroke_outline(
+                    &segment,
+                    seg_closed,
+                    width,
+                    state.cap,
+                    state.join,
+                    state.miter,
+                );
+                fill_path(
+                    self.canvas,
+                    &outline,
+                    seg_closed,
+                    state.stroke_rgb(),
+                    state.stroke_alpha,
+                    clip,
+                );
+            }
+        }
+    }
+
+    fn apply_ext_gstate(&mut self, resources: &Obj, name: &str, state: &mut GState) {
+        let gstates = self.resource_dict(resources, "ExtGState");
+        let Some(gs_obj) = dict_get(&gstates, name).cloned() else {
+            return;
+        };
+        let resolved = self.doc.resolve(&gs_obj);
+        let Some(dict) = resolved.as_dict() else {
+            return;
+        };
+        if let Some(v) = self.doc.dict_resolved(dict, "ca").and_then(|o| o.as_f32()) {
+            state.fill_alpha = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = self.doc.dict_resolved(dict, "CA").and_then(|o| o.as_f32()) {
+            state.stroke_alpha = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = self.doc.dict_resolved(dict, "LW").and_then(|o| o.as_f32()) {
+            state.line_width = v;
+        }
+        if let Some(v) = self.doc.dict_resolved(dict, "LC").and_then(|o| o.as_i64()) {
+            state.cap = v as u8;
+        }
+        if let Some(v) = self.doc.dict_resolved(dict, "LJ").and_then(|o| o.as_i64()) {
+            state.join = v as u8;
+        }
+        if let Some(v) = self.doc.dict_resolved(dict, "ML").and_then(|o| o.as_f32()) {
+            state.miter = v;
+        }
+        if let Some(Obj::Array(d)) = self.doc.dict_resolved(dict, "D") {
+            if let Some(Obj::Array(pattern)) = d.first().map(|o| self.doc.resolve(o)) {
+                state.dash = pattern
+                    .iter()
+                    .filter_map(|o| self.doc.resolve(o).as_f32())
+                    .collect();
+            }
+            if let Some(phase) = d.get(1).and_then(|o| self.doc.resolve(o).as_f32()) {
+                state.dash_phase = phase;
+            }
+        }
+    }
+
+    /// Show a string of character codes, advancing `text_matrix`.
+    fn show_text(
+        &mut self,
+        resources: &Obj,
+        state: &GState,
+        bytes: &[u8],
+        text_matrix: &mut Matrix,
+        _extra: f32,
+    ) {
+        if state.font_size == 0.0 || state.render_mode == 3 {
+            // Still advance for invisible text.
+            if state.font_size == 0.0 {
+                return;
+            }
+        }
+        let Some(font) = self.font_info(resources, &state.font_name.clone()) else {
+            return;
+        };
+        let codes: Vec<u32> = if font.cid {
+            bytes
+                .chunks(2)
+                .map(|p| {
+                    if p.len() == 2 {
+                        ((p[0] as u32) << 8) | p[1] as u32
+                    } else {
+                        p[0] as u32
+                    }
+                })
+                .collect()
+        } else {
+            bytes.iter().map(|&b| b as u32).collect()
+        };
+        let glyph_font = font.glyph_font();
+        for code in codes {
+            let unicode = font.unicode_of(code);
+            let width1000 = font.width_of(code, unicode.as_deref());
+            // Text rendering matrix: glyph space (1000-em units are scaled
+            // by font size) -> text space -> user space -> device.
+            let fs = state.font_size;
+            let text_space = Matrix([fs * state.h_scale / 100.0, 0.0, 0.0, fs, 0.0, state.rise]);
+            let render_matrix = state.ctm.mul(text_matrix.mul(text_space));
+            if state.render_mode != 3 {
+                if let Some(gf) = &glyph_font {
+                    let gid = font.glyph_id(gf, code, unicode.as_deref());
+                    if gid != 0 {
+                        let outline = gf.outline(gid);
+                        let upem = gf.units_per_em() as f32;
+                        let polys: Vec<Subpath> = outline
+                            .contours
+                            .iter()
+                            .map(|contour| {
+                                (flatten_contour(&contour.points, upem, render_matrix), true)
+                            })
+                            .filter(|(pts, _)| pts.len() > 2)
+                            .collect();
+                        let clip = state.clip.as_deref().map(|v| &**v);
+                        if matches!(state.render_mode, 0 | 2 | 4 | 6) {
+                            fill_path(
+                                self.canvas,
+                                &polys,
+                                false,
+                                state.fill_rgb(),
+                                state.fill_alpha,
+                                clip,
+                            );
+                        }
+                        if matches!(state.render_mode, 1 | 2 | 5 | 6) {
+                            // Stroke glyph outlines with a hairline.
+                            let mut stroke_state = state.clone();
+                            stroke_state.line_width = 1.0 / state.ctm.scale().max(0.01);
+                            self.stroke_path(&polys, true, &stroke_state);
+                        }
+                    }
+                } else {
+                    // No font available anywhere: placeholder box so the
+                    // text position is at least visible.
+                    let w = width1000 / 1000.0;
+                    let corners = [(0.0, 0.0), (w, 0.0), (w, 0.7), (0.0, 0.7)];
+                    let poly: Vec<(f32, f32)> = corners
+                        .iter()
+                        .map(|&(x, y)| render_matrix.point(x, y))
+                        .collect();
+                    let clip = state.clip.as_deref().map(|v| &**v);
+                    fill_path(
+                        self.canvas,
+                        &[(poly, true)],
+                        false,
+                        state.fill_rgb(),
+                        state.fill_alpha * 0.35,
+                        clip,
+                    );
+                }
+            }
+            let mut advance = width1000 / 1000.0 * fs + state.char_space;
+            if !font.cid && code == 32 {
+                advance += state.word_space;
+            }
+            advance *= state.h_scale / 100.0;
+            *text_matrix = Matrix([1.0, 0.0, 0.0, 1.0, advance, 0.0]).mul(*text_matrix);
+        }
+    }
+
+    fn do_xobject(&mut self, resources: &Obj, name: &str, state: &mut GState, depth: u32) {
+        let xobjects = self.resource_dict(resources, "XObject");
+        let Some(obj) = dict_get(&xobjects, name).cloned() else {
+            return;
+        };
+        let resolved = self.doc.resolve(&obj);
+        let Obj::Stream(dict, raw) = resolved else {
+            return;
+        };
+        let subtype = self
+            .doc
+            .dict_resolved(&dict, "Subtype")
+            .and_then(|o| o.as_name().map(|s| s.to_string()))
+            .unwrap_or_default();
+        match subtype.as_str() {
+            "Image" => self.draw_image(&dict, &raw, resources, state),
+            "Form" => {
+                let Ok(bytes) = self.doc.decode_stream(&dict, &raw) else {
+                    return;
+                };
+                let mut form_state = state.clone();
+                if let Some(Obj::Array(m)) = self.doc.dict_resolved(&dict, "Matrix") {
+                    let v: Vec<f32> = m
+                        .iter()
+                        .map(|o| self.doc.resolve(o).as_f32().unwrap_or(0.0))
+                        .collect();
+                    if v.len() == 6 {
+                        form_state.ctm = form_state
+                            .ctm
+                            .mul(Matrix([v[0], v[1], v[2], v[3], v[4], v[5]]));
+                    }
+                }
+                if let Some(Obj::Array(bbox)) = self.doc.dict_resolved(&dict, "BBox") {
+                    let v: Vec<f32> = bbox
+                        .iter()
+                        .map(|o| self.doc.resolve(o).as_f32().unwrap_or(0.0))
+                        .collect();
+                    if v.len() == 4 {
+                        let corners = [
+                            form_state.ctm.point(v[0], v[1]),
+                            form_state.ctm.point(v[2], v[1]),
+                            form_state.ctm.point(v[2], v[3]),
+                            form_state.ctm.point(v[0], v[3]),
+                        ];
+                        form_state.clip = Some(clip_with_path(
+                            self.canvas.w,
+                            self.canvas.h,
+                            form_state.clip.as_ref(),
+                            &[(corners.to_vec(), true)],
+                            false,
+                        ));
+                    }
+                }
+                let form_resources = self
+                    .doc
+                    .dict_resolved(&dict, "Resources")
+                    .unwrap_or_else(|| resources.clone());
+                self.run(&bytes, &form_resources, &mut form_state, depth + 1);
+            }
+            _ => {}
+        }
+    }
+
+    fn inline_image(&mut self, lex: &mut Lexer, resources: &Obj, state: &mut GState) {
+        // BI key value ... ID <data> EI ; abbreviations per spec table.
+        let mut dict: Vec<(String, Obj)> = Vec::new();
+        loop {
+            lex.skip_ws();
+            if lex.pos >= lex.data.len() {
+                return;
+            }
+            if lex.data[lex.pos..].starts_with(b"ID") {
+                lex.pos += 2;
+                // Single whitespace byte after ID is part of the syntax.
+                if lex.pos < lex.data.len() && is_ws(lex.data[lex.pos]) {
+                    lex.pos += 1;
+                }
+                break;
+            }
+            let Ok(key) = lex.parse_object(0) else { return };
+            let Obj::Name(key) = key else { return };
+            let Ok(value) = lex.parse_object(0) else {
+                return;
+            };
+            let full_key = match key.as_str() {
+                "W" => "Width",
+                "H" => "Height",
+                "BPC" => "BitsPerComponent",
+                "CS" => "ColorSpace",
+                "F" => "Filter",
+                "DP" => "DecodeParms",
+                "D" => "Decode",
+                "IM" => "ImageMask",
+                "I" => "Interpolate",
+                other => other,
+            };
+            let value = match (full_key, &value) {
+                ("ColorSpace", Obj::Name(n)) => Obj::Name(match n.as_str() {
+                    "G" => "DeviceGray".into(),
+                    "RGB" => "DeviceRGB".into(),
+                    "CMYK" => "DeviceCMYK".into(),
+                    "I" => "Indexed".into(),
+                    other => other.to_string(),
+                }),
+                ("Filter", Obj::Name(n)) => Obj::Name(match n.as_str() {
+                    "AHx" => "ASCIIHexDecode".into(),
+                    "A85" => "ASCII85Decode".into(),
+                    "LZW" => "LZWDecode".into(),
+                    "Fl" => "FlateDecode".into(),
+                    "RL" => "RunLengthDecode".into(),
+                    "CCF" => "CCITTFaxDecode".into(),
+                    "DCT" => "DCTDecode".into(),
+                    other => other.to_string(),
+                }),
+                _ => value,
+            };
+            dict.push((full_key.to_string(), value));
+        }
+        // Data runs to whitespace + EI + delimiter.
+        let start = lex.pos;
+        let mut end = lex.data.len();
+        let mut i = start;
+        while i + 2 < lex.data.len() {
+            if is_ws(lex.data[i])
+                && &lex.data[i + 1..i + 3] == b"EI"
+                && (i + 3 >= lex.data.len() || is_ws(lex.data[i + 3]) || is_delim(lex.data[i + 3]))
+            {
+                end = i;
+                lex.pos = i + 3;
+                break;
+            }
+            i += 1;
+        }
+        if end == lex.data.len() {
+            lex.pos = lex.data.len();
+        }
+        let raw = lex.data[start..end].to_vec();
+        self.draw_image(&dict, &raw, resources, state);
+    }
+
+    /// Draw an image XObject / inline image into the unit square under CTM.
+    fn draw_image(&mut self, dict: &[(String, Obj)], raw: &[u8], resources: &Obj, state: &GState) {
+        let width = self
+            .doc
+            .dict_resolved(dict, "Width")
+            .and_then(|o| o.as_i64())
+            .unwrap_or(0);
+        let height = self
+            .doc
+            .dict_resolved(dict, "Height")
+            .and_then(|o| o.as_i64())
+            .unwrap_or(0);
+        if width <= 0 || height <= 0 || width > 16384 || height > 16384 {
+            return;
+        }
+        let (width, height) = (width as u32, height as u32);
+        let is_mask = matches!(
+            self.doc.dict_resolved(dict, "ImageMask"),
+            Some(Obj::Bool(true))
+        );
+        let filters: Vec<String> = match self.doc.dict_resolved(dict, "Filter") {
+            Some(Obj::Name(n)) => vec![n],
+            Some(Obj::Array(a)) => a
+                .iter()
+                .filter_map(|o| self.doc.resolve(o).as_name().map(|s| s.to_string()))
+                .collect(),
+            _ => Vec::new(),
+        };
+        // Decode to RGBA pixels (alpha 255 unless mask/SMask).
+        let pixels: Option<Vec<u32>> = if filters.iter().any(|f| f == "DCTDecode" || f == "DCT") {
+            crate::jpeg::decode_jpeg(raw).ok().map(|img| img.pixels)
+        } else {
+            match self.doc.decode_stream(dict, raw) {
+                Ok(samples) => {
+                    self.samples_to_pixels(dict, &samples, width, height, is_mask, resources, state)
+                }
+                Err(_) => None,
+            }
+        };
+        let Some(mut pixels) = pixels else { return };
+        if pixels.len() < (width * height) as usize {
+            pixels.resize((width * height) as usize, 0);
+        }
+        // SMask alpha.
+        if let Some(Obj::Stream(sdict, sraw)) = self.doc.dict_resolved(dict, "SMask") {
+            if let Some(alpha) = self.decode_gray_image(&sdict, &sraw) {
+                let (aw, ah, alpha) = alpha;
+                for y in 0..height {
+                    for x in 0..width {
+                        let ax = (x as u64 * aw as u64 / width as u64) as u32;
+                        let ay = (y as u64 * ah as u64 / height as u64) as u32;
+                        let a = alpha[(ay * aw + ax) as usize];
+                        let idx = (y * width + x) as usize;
+                        pixels[idx] = (pixels[idx] & 0x00FF_FFFF) | ((a as u32) << 24);
+                    }
+                }
+            }
+        }
+        // Rasterize the transformed unit square with inverse mapping.
+        let corners = [
+            state.ctm.point(0.0, 0.0),
+            state.ctm.point(1.0, 0.0),
+            state.ctm.point(1.0, 1.0),
+            state.ctm.point(0.0, 1.0),
+        ];
+        let min_x = corners.iter().map(|c| c.0).fold(f32::INFINITY, f32::min);
+        let max_x = corners
+            .iter()
+            .map(|c| c.0)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let min_y = corners.iter().map(|c| c.1).fold(f32::INFINITY, f32::min);
+        let max_y = corners
+            .iter()
+            .map(|c| c.1)
+            .fold(f32::NEG_INFINITY, f32::max);
+        let x0 = (min_x.floor() as i32).max(0);
+        let y0 = (min_y.floor() as i32).max(0);
+        let x1 = (max_x.ceil() as i32).min(self.canvas.w as i32);
+        let y1 = (max_y.ceil() as i32).min(self.canvas.h as i32);
+        let Some(inverse) = state.ctm.inverse() else {
+            return;
+        };
+        let clip = state.clip.as_deref().map(|v| &**v);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let (u, v) = inverse.point(x as f32 + 0.5, y as f32 + 0.5);
+                if !(0.0..1.0).contains(&u) || !(0.0..1.0).contains(&v) {
+                    continue;
+                }
+                // First sample row is at the top of the unit square.
+                let sx = ((u * width as f32) as u32).min(width - 1);
+                let sy = (((1.0 - v) * height as f32) as u32).min(height - 1);
+                let px = pixels[(sy * width + sx) as usize];
+                let alpha = ((px >> 24) & 0xff) as f32 / 255.0;
+                self.canvas
+                    .blend(x, y, px & 0x00FF_FFFF, alpha * state.fill_alpha, clip);
+            }
+        }
+    }
+
+    fn decode_gray_image(&self, dict: &[(String, Obj)], raw: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+        let width = self.doc.dict_resolved(dict, "Width")?.as_i64()? as u32;
+        let height = self.doc.dict_resolved(dict, "Height")?.as_i64()? as u32;
+        let samples = self.doc.decode_stream(dict, raw).ok()?;
+        let bpc = self
+            .doc
+            .dict_resolved(dict, "BitsPerComponent")
+            .and_then(|o| o.as_i64())
+            .unwrap_or(8) as u32;
+        let mut out = Vec::with_capacity((width * height) as usize);
+        let mut reader = SampleReader::new(&samples, bpc);
+        for _ in 0..width * height {
+            out.push(reader.next_scaled());
+        }
+        Some((width, height, out))
+    }
+
+    fn samples_to_pixels(
+        &self,
+        dict: &[(String, Obj)],
+        samples: &[u8],
+        width: u32,
+        height: u32,
+        is_mask: bool,
+        resources: &Obj,
+        state: &GState,
+    ) -> Option<Vec<u32>> {
+        let bpc = self
+            .doc
+            .dict_resolved(dict, "BitsPerComponent")
+            .and_then(|o| o.as_i64())
+            .unwrap_or(if is_mask { 1 } else { 8 }) as u32;
+        let decode: Vec<f32> = match self.doc.dict_resolved(dict, "Decode") {
+            Some(Obj::Array(a)) => a
+                .iter()
+                .map(|o| self.doc.resolve(o).as_f32().unwrap_or(0.0))
+                .collect(),
+            _ => Vec::new(),
+        };
+        if is_mask {
+            // Stencil: sample 1 (or Decode [1 0] inverted) paints fill color.
+            let invert = decode.first().copied().unwrap_or(0.0) > 0.5;
+            let rgb = state.fill_rgb();
+            let mut reader = SampleReader::new(samples, 1);
+            let row_bits = width as usize;
+            let mut out = Vec::with_capacity((width * height) as usize);
+            for _y in 0..height {
+                reader.align_row(row_bits);
+                for _x in 0..width {
+                    let bit = reader.next_raw() != 0;
+                    let paint = bit ^ invert;
+                    out.push(if paint { 0xFF00_0000 | rgb } else { 0 });
+                }
+            }
+            return Some(out);
+        }
+        let space = match self.doc.dict_resolved(dict, "ColorSpace") {
+            Some(cs) => self.colorspace(resources, &cs, 0),
+            None => ColorSpace::Gray,
+        };
+        let components = space.components();
+        let mut reader = SampleReader::new(samples, bpc);
+        let row_samples = width as usize * components;
+        let mut out = Vec::with_capacity((width * height) as usize);
+        for _y in 0..height {
+            reader.align_row(row_samples);
+            for _x in 0..width {
+                let mut comps = Vec::with_capacity(components);
+                for c in 0..components {
+                    let raw = reader.next_raw();
+                    let max = ((1u64 << bpc) - 1) as f32;
+                    let mut v = raw as f32 / max;
+                    if decode.len() >= (c + 1) * 2 {
+                        let (dmin, dmax) = (decode[c * 2], decode[c * 2 + 1]);
+                        v = dmin + v * (dmax - dmin);
+                    }
+                    // Indexed colorspace wants the raw index, not scaled.
+                    if matches!(space, ColorSpace::Indexed { .. }) {
+                        v = raw as f32 / 255.0;
+                    }
+                    comps.push(v);
+                }
+                out.push(0xFF00_0000 | space.to_rgb(&comps));
+            }
+        }
+        Some(out)
+    }
+}
+
+/// Bit-packed sample reader with per-row byte alignment.
+struct SampleReader<'a> {
+    data: &'a [u8],
+    bpc: u32,
+    bit_pos: usize,
+    row_start_bit: usize,
+    row_samples: usize,
+    in_row: usize,
+}
+
+impl<'a> SampleReader<'a> {
+    fn new(data: &'a [u8], bpc: u32) -> SampleReader<'a> {
+        SampleReader {
+            data,
+            bpc: bpc.clamp(1, 16),
+            bit_pos: 0,
+            row_start_bit: 0,
+            row_samples: 0,
+            in_row: 0,
+        }
+    }
+    fn align_row(&mut self, row_samples: usize) {
+        if self.row_samples != 0 {
+            // Advance to the next byte boundary after the previous row.
+            let row_bits = self.row_samples * self.bpc as usize;
+            let next = self.row_start_bit + row_bits.div_ceil(8) * 8;
+            self.bit_pos = next;
+        }
+        self.row_start_bit = self.bit_pos;
+        self.row_samples = row_samples;
+        self.in_row = 0;
+    }
+    fn next_raw(&mut self) -> u32 {
+        let mut v = 0u32;
+        for _ in 0..self.bpc {
+            let byte = self.data.get(self.bit_pos / 8).copied().unwrap_or(0);
+            let bit = (byte >> (7 - (self.bit_pos % 8))) & 1;
+            v = (v << 1) | bit as u32;
+            self.bit_pos += 1;
+        }
+        self.in_row += 1;
+        v
+    }
+    fn next_scaled(&mut self) -> u8 {
+        let raw = self.next_raw();
+        let max = ((1u64 << self.bpc) - 1) as u32;
+        (raw * 255 / max.max(1)) as u8
+    }
+}
+
+/// Flatten a TrueType contour (quadratic, implied on-curve midpoints) into
+/// device-space polygon points. Glyph units are divided by `upem` first,
+/// then `matrix` (glyph em space -> device) is applied.
+fn flatten_contour(points: &[unify_text::Point], upem: f32, matrix: Matrix) -> Vec<(f32, f32)> {
+    if points.is_empty() {
+        return Vec::new();
+    }
+    // Expand to an explicit on/off-curve sequence.
+    let mut seq: Vec<(f32, f32, bool)> = Vec::new();
+    for p in points {
+        seq.push((p.x / upem, p.y / upem, p.on_curve));
+    }
+    // Determine start point.
+    let (start, start_idx) = if seq[0].2 {
+        ((seq[0].0, seq[0].1), 1)
+    } else if seq[seq.len() - 1].2 {
+        let last = seq[seq.len() - 1];
+        ((last.0, last.1), 0)
+    } else {
+        (
+            (
+                (seq[0].0 + seq[seq.len() - 1].0) / 2.0,
+                (seq[0].1 + seq[seq.len() - 1].1) / 2.0,
+            ),
+            0,
+        )
+    };
+    let mut out = vec![matrix.point(start.0, start.1)];
+    let mut current = start;
+    let n = seq.len();
+    let mut i = start_idx;
+    let mut visited = 0;
+    while visited < n {
+        let p = seq[i % n];
+        visited += 1;
+        i += 1;
+        if p.2 {
+            out.push(matrix.point(p.0, p.1));
+            current = (p.0, p.1);
+        } else {
+            // Quadratic control point; end is next on-curve or midpoint.
+            let next = seq[i % n];
+            let end = if next.2 {
+                (next.0, next.1)
+            } else {
+                ((p.0 + next.0) / 2.0, (p.1 + next.1) / 2.0)
+            };
+            if next.2 {
+                visited += 1;
+                i += 1;
+            }
+            let steps = 10;
+            for s in 1..=steps {
+                let t = s as f32 / steps as f32;
+                let mt = 1.0 - t;
+                let x = mt * mt * current.0 + 2.0 * mt * t * p.0 + t * t * end.0;
+                let y = mt * mt * current.1 + 2.0 * mt * t * p.1 + t * t * end.1;
+                out.push(matrix.point(x, y));
+            }
+            current = end;
+        }
+    }
+    out
+}
+
+/// Convenience: render the first page of a PDF to fit `max_w` x `max_h`.
+pub fn render_pdf_first_page(data: &[u8], max_w: u32, max_h: u32) -> Result<Image> {
+    let doc = PdfDocument::open(data)?;
+    doc.render_page_fit(0, max_w, max_h)
+}
+
+/// True if the bytes look like a PDF.
+pub fn is_pdf(data: &[u8]) -> bool {
+    find_subslice(&data[..data.len().min(1024)], b"%PDF-").is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(hex: &str) -> Vec<u8> {
+        (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+            .collect()
+    }
+    fn basic() -> Vec<u8> {
+        fixture(include_str!("pdf_fixture_basic.hex").trim())
+    }
+    fn px(img: &Image, x: u32, y: u32) -> (u32, u32, u32) {
+        let p = img.pixel(x, y);
+        ((p >> 16) & 0xff, (p >> 8) & 0xff, p & 0xff)
+    }
+    fn dark_count(img: &Image, x0: u32, y0: u32, x1: u32, y1: u32) -> usize {
+        let mut n = 0;
+        for y in y0..y1.min(img.height) {
+            for x in x0..x1.min(img.width) {
+                let (r, g, b) = px(img, x, y);
+                if r < 100 && g < 100 && b < 100 {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn basic_pages_and_vector() {
+        let doc = PdfDocument::open(&basic()).unwrap();
+        assert_eq!(doc.page_count(), 2);
+        assert_eq!(doc.page_size(0), Some((612.0, 792.0)));
+        assert_eq!(doc.page_size(1), Some((792.0, 612.0))); // rotated
+        let img = doc.render_page(0, 1.0).unwrap();
+        assert_eq!((img.width, img.height), (612, 792));
+        // Red rect 40..240 x, 700..760 y (PDF) -> device y 32..92.
+        assert_eq!(px(&img, 100, 60), (255, 0, 0));
+        // Blue stroked rect interior is white, border blue.
+        assert_eq!(px(&img, 140, 140), (255, 255, 255));
+        assert_eq!(px(&img, 40, 140), (0, 0, 255));
+        // Green curve blob around (450, 700) PDF -> device (450, 92).
+        let (r, g, b) = px(&img, 455, 100);
+        assert!(g > 100 && r < 80 && b < 80, "curve fill {r},{g},{b}");
+        // Orange clipped band at bottom (PDF y<200 -> device y>592),
+        // but yellow rect drawn after clip restore at PDF (500..580,100..180).
+        assert_eq!(px(&img, 100, 700), (255, 128, 0));
+        assert_eq!(px(&img, 540, 650), (255, 255, 0));
+        // Above the clip band, background stays white.
+        assert_eq!(px(&img, 100, 300), (255, 255, 255));
+    }
+
+    #[test]
+    fn basic_text_renders() {
+        let doc = PdfDocument::open(&basic()).unwrap();
+        let img = doc.render_page(0, 1.0).unwrap();
+        // "Hello PDF!" 36pt at PDF (40,540): device y ~ 792-540-36=216..252.
+        let dark = dark_count(&img, 35, 210, 320, 260);
+        assert!(dark > 300, "headline glyphs dark pixels: {dark}");
+        // Times-Bold blue line at y=500: blue-ish pixels present.
+        let mut blue = 0;
+        for y in 265..300 {
+            for x in 35..320 {
+                let (r, _g, b) = px(&img, x, y);
+                if b > 120 && r < 110 {
+                    blue += 1;
+                }
+            }
+        }
+        assert!(blue > 100, "blue text pixels: {blue}");
+        // Courier + WinAnsi lines.
+        assert!(dark_count(&img, 35, 315, 320, 345) > 80);
+        assert!(dark_count(&img, 35, 355, 320, 380) > 60);
+    }
+
+    #[test]
+    fn rotated_second_page() {
+        let doc = PdfDocument::open(&basic()).unwrap();
+        let img = doc.render_page(1, 1.0).unwrap();
+        assert_eq!((img.width, img.height), (792, 612));
+        // Red 300x300 square at PDF origin; rotated 90 CW it lands at
+        // device x 0..300, y 0..300 (top-left).
+        assert_eq!(px(&img, 100, 100), (255, 0, 0));
+        assert_eq!(px(&img, 700, 500), (255, 255, 255));
+        assert!(dark_count(&img, 0, 0, 792, 612) > 200, "page two text");
+    }
+
+    #[test]
+    fn xref_stream_and_object_stream() {
+        let data = fixture(include_str!("pdf_fixture_objstm.hex").trim());
+        let doc = PdfDocument::open(&data).unwrap();
+        assert_eq!(doc.page_count(), 1);
+        let img = doc.render_page(0, 1.0).unwrap();
+        // Green rect PDF (50..350, 600..700) -> device y 92..192.
+        assert_eq!(px(&img, 60, 100), (0, 128, 0));
+        // White text inside: some near-white pixels in the text band that
+        // are surrounded by green (count white in band).
+        let mut white = 0;
+        for y in 130..165 {
+            for x in 65..330 {
+                if px(&img, x, y) == (255, 255, 255) {
+                    white += 1;
+                }
+            }
+        }
+        assert!(white > 200, "white glyph pixels: {white}");
+    }
+
+    #[test]
+    fn images_dct_flate_mask_inline() {
+        let data = fixture(include_str!("pdf_fixture_images.hex").trim());
+        let doc = PdfDocument::open(&data).unwrap();
+        let img = doc.render_page(0, 1.0).unwrap();
+        // JPEG at PDF (40..240, 550..700) -> device y 92..242; gradient
+        // blue channel ~128, red increases with x.
+        let (r1, _g1, b1) = px(&img, 60, 150);
+        let (r2, _g2, _b2) = px(&img, 220, 150);
+        assert!(b1 > 90 && b1 < 170, "jpeg blue {b1}");
+        assert!(r2 > r1 + 60, "jpeg red gradient {r1} -> {r2}");
+        // Flate RGB image PDF (300..500, 500..700): red=255, green grows
+        // downward in image rows (top row green 0).
+        let (r, g, b) = px(&img, 400, 110);
+        assert!(r > 240 && g < 60 && b < 30, "flate top {r},{g},{b}");
+        let (r, g, _b) = px(&img, 400, 280);
+        assert!(r > 240 && g > 150, "flate bottom {r},{g}");
+        // Image mask blue checker PDF (40..200, 300..460) -> device
+        // y 332..492: both blue and white present.
+        let mut blue = 0;
+        let mut white = 0;
+        for y in 340..485 {
+            for x in 45..195 {
+                match px(&img, x, y) {
+                    (0, 0, 255) => blue += 1,
+                    (255, 255, 255) => white += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert!(blue > 1000 && white > 1000, "mask checker {blue}/{white}");
+        // Inline 2x2 image PDF (400..500, 200..300) -> device y 492..592.
+        // Top-left red, top-right green, bottom-left blue, bottom-right yellow.
+        assert_eq!(px(&img, 425, 517), (255, 0, 0));
+        assert_eq!(px(&img, 475, 517), (0, 255, 0));
+        assert_eq!(px(&img, 425, 567), (0, 0, 255));
+        assert_eq!(px(&img, 475, 567), (255, 255, 0));
+    }
+
+    #[test]
+    fn fit_and_first_page_helper() {
+        let img = render_pdf_first_page(&basic(), 306, 396).unwrap();
+        assert_eq!((img.width, img.height), (306, 396));
+        assert!(is_pdf(&basic()));
+        assert!(!is_pdf(b"not a pdf"));
+    }
+
+    #[test]
+    fn garbage_and_encrypted_rejected() {
+        assert!(PdfDocument::open(b"hello world").is_err());
+        assert!(PdfDocument::open(b"%PDF-1.7 garbage").is_err());
+        // Truncations/mutations must not panic.
+        let data = basic();
+        for cut in (0..data.len()).step_by(37) {
+            let _ = PdfDocument::open(&data[..cut]).map(|d| d.render_page(0, 0.25));
+        }
+        let mut mutated = data.clone();
+        for i in (0..mutated.len()).step_by(13) {
+            mutated[i] ^= 0xFF;
+            let _ = PdfDocument::open(&mutated).map(|d| d.render_page(0, 0.25));
+            mutated[i] ^= 0xFF;
+        }
+    }
+
+    #[test]
+    fn filters_ascii85_runlength_lzw() {
+        assert_eq!(
+            apply_filter("ASCII85Decode", b"87cURDZ", None).unwrap(),
+            b"Hello"
+        );
+        assert_eq!(
+            apply_filter(
+                "RunLengthDecode",
+                &[2, b'a', b'b', b'c', 254, b'x', 128],
+                None
+            )
+            .unwrap(),
+            b"abcxxx"
+        );
+        assert_eq!(
+            apply_filter("ASCIIHexDecode", b"48656c6c6f>", None).unwrap(),
+            b"Hello"
+        );
+        // LZW: encode "abababab" by hand via a tiny encoder in-test is
+        // overkill; verify clear/EOD handling and literal codes.
+        // Codes (9-bit): 256, 'a'(97), 'b'(98), 257.
+        let codes = [256u32, 97, 98, 257];
+        let mut bits: Vec<bool> = Vec::new();
+        for c in codes {
+            for i in (0..9).rev() {
+                bits.push((c >> i) & 1 == 1);
+            }
+        }
+        while bits.len() % 8 != 0 {
+            bits.push(false);
+        }
+        let bytes: Vec<u8> = bits
+            .chunks(8)
+            .map(|chunk| chunk.iter().fold(0u8, |acc, &b| (acc << 1) | b as u8))
+            .collect();
+        assert_eq!(apply_filter("LZWDecode", &bytes, None).unwrap(), b"ab");
+    }
+
+    #[test]
+    fn tounicode_and_glyph_names() {
+        let cmap = b"beginbfchar\n<0001> <0041>\n<0002> <00660069>\nendbfchar\n\
+                     beginbfrange\n<0010> <0012> <0030>\nendbfrange";
+        let map = parse_tounicode(cmap);
+        assert_eq!(map.get(&1).map(|s| s.as_str()), Some("A"));
+        assert_eq!(map.get(&2).map(|s| s.as_str()), Some("fi"));
+        assert_eq!(map.get(&0x10).map(|s| s.as_str()), Some("0"));
+        assert_eq!(map.get(&0x12).map(|s| s.as_str()), Some("2"));
+        assert_eq!(glyph_name_unicode("A"), Some("A".into()));
+        assert_eq!(glyph_name_unicode("uni20AC"), Some("€".into()));
+        assert_eq!(
+            glyph_name_unicode("eacute").map(|s| s.chars().count()),
+            Some(2)
+        );
+        assert_eq!(winansi_char(0x93), '\u{201C}');
+        assert_eq!(winansi_char(0xE9), 'é');
+    }
+}

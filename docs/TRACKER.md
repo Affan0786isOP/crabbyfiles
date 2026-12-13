@@ -63,3 +63,7 @@ Updated: 2026-12-13
 - 2026-12-13 (offline): shell integration — argv paths/--select/--register-shell CLI; Linux .desktop actions + mimeapps default + Nautilus/Dolphin/Nemo menus; Windows HKCU context menus/default handler/thumbnail-preview registration (COM skeleton, DLL not shipped), known folders, Recycle Bin via SHFileOperation; Settings → System toggles. Windows runtime untested. Local only.
 
 - 2026-12-13 (offline): WASM plugin runtime + host ABI; shell integration Linux/Windows registry plan. Local only.
+
+- 2026-12-13 (offline): migration wizard (Nautilus/Dolphin/.reg import, path equivalents, appearance, default manager) + PINNED sidebar; compare/sync UI; auto-organize UI. Local only.
+
+- 2026-12-13 (offline): PDF renderer; migration wizard, compare/sync + auto-organize UI. Local only.

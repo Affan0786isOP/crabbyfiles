@@ -125,6 +125,10 @@ pub(crate) const COMMANDS: &[(&str, &str, &str)] = &[
     ("arc-close", "Close Archive", "Esc"),
     ("check-updates", "Check for Updates", ""),
     ("reload-plugins", "Reload Plugins", ""),
+    ("migration", "Migration Assistant…", ""),
+    ("compare", "Compare / Sync Folders…", ""),
+    ("organize", "Auto-Organize Folder…", ""),
+    ("pin", "Pin / Unpin Folder in Sidebar", ""),
 ];
 
 fn fuzzy_score(query: &str, label: &str) -> Option<i32> {
@@ -947,6 +951,15 @@ impl App {
         if self.properties_wheel(delta_y) {
             return;
         }
+        if self.wizard_wheel(delta_y) {
+            return;
+        }
+        if self.compare_wheel(delta_y) {
+            return;
+        }
+        if self.organize_wheel(delta_y) {
+            return;
+        }
         if self.archive.session.is_some()
             && self.hover.x >= self.content_left(w)
             && self.hover.x < self.content_right(w)
@@ -1139,6 +1152,10 @@ impl App {
             "arc-extract" => self.archive_extract(false, false),
             "arc-extract-all" => self.archive_extract(true, false),
             "arc-close" => self.archive_close(),
+            "migration" => self.open_wizard(),
+            "compare" => self.open_compare(),
+            "organize" => self.open_organize(),
+            "pin" => self.toggle_pin_selected(),
             "network-connect" => self.open_network_dialog(None),
             "network-disconnect" => self.network_disconnect(),
             "select-all" => {
@@ -2982,6 +2999,9 @@ impl App {
         self.draw_tag_dialog(p, text, w, h);
         self.draw_properties(p, text, w, h);
         self.draw_ops(p, text, w, h);
+        self.draw_wizard(p, text, w, h);
+        self.draw_compare(p, text, w, h);
+        self.draw_organize(p, text, w, h);
         self.draw_update_dialog(p, text, w, h);
         self.draw_crash_prompt(p, text, w, h);
     }
@@ -3015,6 +3035,15 @@ impl App {
             return Some(false);
         }
         if self.ops_key(key) {
+            return Some(false);
+        }
+        if self.wizard_key(key, mods) {
+            return Some(false);
+        }
+        if self.compare_key(key, mods) {
+            return Some(false);
+        }
+        if self.organize_key(key) {
             return Some(false);
         }
         if self.nearby_net.incoming.is_some() {
@@ -3234,6 +3263,15 @@ impl App {
         if self.ops.visible() {
             return true;
         }
+        if self.wizard_text(s) {
+            return true;
+        }
+        if self.compare_text(s) {
+            return true;
+        }
+        if self.organize.is_some() {
+            return true;
+        }
         if self.nearby_net.incoming.is_some() {
             return true;
         }
@@ -3300,6 +3338,15 @@ impl App {
             return true;
         }
         if self.ops_click(x, y, w, h) {
+            return true;
+        }
+        if self.wizard_click(x, y, w, h) {
+            return true;
+        }
+        if self.compare_click(x, y, w, h) {
+            return true;
+        }
+        if self.organize_click(x, y, w, h) {
             return true;
         }
         if self.nearby_net.incoming.is_some() {

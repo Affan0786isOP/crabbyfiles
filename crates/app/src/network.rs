@@ -1198,8 +1198,9 @@ impl App {
 
     /// Sidebar NETWORK rows: (rect, saved-index or None for Connect…).
     pub(crate) fn network_sidebar_rows(&self, h: f32) -> (f32, Vec<(Rect, Option<usize>)>) {
-        let side_top = TABS_H + TOOLBAR_H;
-        let header_y = side_top + 48.0 + self.places.len() as f32 * 42.0 + 14.0;
+        // Below the PINNED section when favorites exist (zero-height
+        // otherwise, so the layout is unchanged without favorites).
+        let header_y = self.pinned_sidebar_bottom(h) + 14.0;
         let card_y = h - STATUS_H - self.terminal.height() - 104.0;
         let mut rows = Vec::new();
         let mut y = header_y + 18.0;

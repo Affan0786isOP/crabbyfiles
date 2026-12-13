@@ -26,7 +26,9 @@ mod a11y;
 mod archive_ui;
 mod crash;
 mod features;
+mod folder_tools;
 mod i18n;
+mod migration;
 mod nearby_net;
 mod network;
 mod ops_ui;
@@ -41,6 +43,8 @@ mod views;
 use a11y::FocusTarget;
 use archive_ui::ArchiveState;
 use features::{BatchDlg, GlobalSearch, IndexMsg, NearbyDlg, Palette, PreviewData};
+use folder_tools::{CompareDlg, OrganizeDlg};
+use migration::WizardDlg;
 use nearby_net::NearbyNet;
 use network::NetworkState;
 use ops_ui::OpsUi;
@@ -544,6 +548,9 @@ struct App {
     plugins: Vec<ui::WasmPlugin>,
     plugin_errors: Vec<String>,
     crash_prompt: Option<crash::CrashPrompt>,
+    wizard: Option<WizardDlg>,
+    compare: Option<CompareDlg>,
+    organize: Option<OrganizeDlg>,
     /// Last known window width (for RTL sidebar geometry in
     /// helpers that don't receive `w`).
     win_w: f32,
@@ -645,6 +652,9 @@ impl App {
             plugins: Vec::new(),
             plugin_errors: Vec::new(),
             crash_prompt: None,
+            wizard: None,
+            compare: None,
+            organize: None,
             win_w: 1180.0,
         };
         app.reload();
@@ -657,6 +667,19 @@ impl App {
             app.toggle_dual();
         }
         app.sync_address();
+        // Migration wizard: once on true first run (no settings file
+        // yet), unless suppressed; UNIFY_WIZARD=1 forces it open for
+        // screenshots/testing, =0 suppresses.
+        let wizard_env = std::env::var("UNIFY_WIZARD").ok();
+        let force = wizard_env
+            .as_deref()
+            .is_some_and(|v| !matches!(v, "0" | "false" | "no" | "off"));
+        let suppress = wizard_env
+            .as_deref()
+            .is_some_and(|v| matches!(v, "0" | "false" | "no" | "off"));
+        if force || (!suppress && app.settings.first_run && !app.settings.wizard_done) {
+            app.open_wizard();
+        }
         app
     }
 
@@ -1315,6 +1338,7 @@ impl App {
             };
             text.draw(p.framebuffer(), &label, lx, y + 24.0, t.font_size, t.text);
         }
+        self.draw_pinned_sidebar(&mut p, text, h);
         self.draw_network_sidebar(&mut p, text, h);
         self.draw_collections_sidebar(&mut p, text, h);
         self.draw_tags_sidebar(&mut p, text, h);
@@ -1821,6 +1845,9 @@ impl App {
                 item("batch-rename", i18n::t("menu.batch_rename"), ""),
                 item("nearby", i18n::t("menu.nearby"), ""),
                 item("tags", i18n::t("menu.tags"), ""),
+                item("pin", "Pin / Unpin in Sidebar".to_string(), ""),
+                item("compare", "Compare / Sync Folders…".to_string(), ""),
+                item("organize", "Auto-Organize Folder…".to_string(), ""),
                 item("add-shelf", i18n::t("menu.add_shelf"), "Ctrl+Shift+D"),
                 item("trash", i18n::t("menu.trash"), "Del"),
                 MenuEntry::Separator,
@@ -1863,6 +1890,10 @@ impl App {
                 MenuEntry::Separator,
                 item("duplicates", i18n::t("menu.duplicates"), ""),
                 item("treemap", i18n::t("menu.treemap"), ""),
+                item("compare", "Compare / Sync Folders…".to_string(), ""),
+                item("organize", "Auto-Organize This Folder…".to_string(), ""),
+                item("pin", "Pin / Unpin This Folder".to_string(), ""),
+                item("migration", "Migration Assistant…".to_string(), ""),
                 item("nearby", i18n::t("menu.nearby"), ""),
                 MenuEntry::Separator,
                 item("refresh", i18n::t("menu.refresh"), "F5"),
@@ -1947,6 +1978,10 @@ impl App {
             "new-folder" => self.new_folder(),
             "paste" => window.request_clipboard_text(),
             "tags" => self.open_tag_dialog(),
+            "pin" => self.toggle_pin_selected(),
+            "compare" => self.open_compare(),
+            "organize" => self.open_organize(),
+            "migration" => self.open_wizard(),
             "add-shelf" => self.add_selected_to_shelf(),
             "toggle-shelf" => self.toggle_shelf(),
             "paste-file" => self.paste_as_file(window),
@@ -2139,6 +2174,9 @@ impl App {
         }
         // Sidebar
         if x >= sidebar_x(w) && x < sidebar_x(w) + SIDEBAR_W {
+            if button == MouseButton::Left && self.pinned_sidebar_click(x, y, h) {
+                return;
+            }
             if button == MouseButton::Left && self.network_sidebar_click(x, y, h) {
                 return;
             }
@@ -2760,7 +2798,7 @@ fn main() {
     if let Some(status) = startup_status {
         app.tab().status = status;
     }
-    if unclean {
+    if unclean && app.wizard.is_none() {
         if let Ok(session) = unify_core::Session::load(&session_path) {
             if !session.tabs.is_empty() {
                 app.crash_prompt = Some(crash::CrashPrompt {
@@ -2881,6 +2919,12 @@ fn main() {
                 PathBuf::from(dest),
             ));
         }
+    }
+    if std::env::var_os("UNIFY_COMPARE").is_some() {
+        app.open_compare();
+    }
+    if std::env::var_os("UNIFY_ORGANIZE").is_some() {
+        app.open_organize();
     }
     if let Some(query) = std::env::var_os("UNIFY_GLOBAL_SEARCH") {
         app.open_global_search(Some(query.to_string_lossy().into_owned()));

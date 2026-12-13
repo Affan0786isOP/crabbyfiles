@@ -7,6 +7,27 @@ version (currently 0.1.0, pre-release).
 ## [Unreleased]
 
 ### Added
+- **Migration assistant, folder compare/sync, auto-organize** —
+  first-run wizard (once, skippable, reopenable from the palette):
+  imports pinned/bookmarked folders from Nautilus GTK bookmarks,
+  Dolphin `user-places.xbel`, and Windows Explorer `.reg` exports
+  (UTF-16LE/UTF-8, `hex(2):` values; Windows paths mapped to Linux
+  equivalents), shows a Windows↔Linux path table, theme/accent/
+  language pickers, and default-file-manager/context-menu opt-ins.
+  Imports pin into a new sidebar *PINNED* section (favorites;
+  pin/unpin from context menu/palette). Compare/sync dialog on the
+  core plans: diff view, direction, mirror-delete with second-click
+  confirm, SHA-256 compare, conflicts skipped. Auto-organize dialog:
+  rule presets, recursive option, dry-run preview, unique-ified
+  moves. All dry-run-first; nothing changes without confirmation.
+- **PDF rendering** — own std-only PDF renderer (`render::pdf`):
+  xref tables/streams, object streams, Flate/LZW/ASCII85/RunLength
+  filters, content-stream paths/clipping/colors/alpha, text with
+  embedded TrueType and Base-14 system substitution (WinAnsi,
+  Differences, ToUnicode, CID Identity-H), image/form XObjects and
+  inline images. First page shows in preview, Quick Look, and
+  gallery. Encrypted PDFs, Type3/CFF fonts, shadings, and
+  CCITT/JBIG2/JPX images are not rendered yet.
 - **Wasm plugin runtime** — own std-only WebAssembly interpreter
   (`ui::wasm`: MVP + sign-extension/multi-value/bulk-memory/
   saturating-truncation, fuel-budgeted, bounds-checked) and a

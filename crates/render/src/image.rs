@@ -108,6 +108,9 @@ pub fn decode_image(data: &[u8]) -> Result<Image> {
         crate::gif::decode_gif(data)
     } else if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
         crate::webp::decode_webp(data)
+    } else if crate::pdf::is_pdf(data) {
+        // First page, bounded so previews stay cheap.
+        crate::pdf::render_pdf_first_page(data, 1200, 1600)
     } else if data.starts_with(b"BM") {
         decode_bmp(data)
     } else if data.len() >= 2 && data[0] == b'P' && (b'1'..=b'6').contains(&data[1]) {

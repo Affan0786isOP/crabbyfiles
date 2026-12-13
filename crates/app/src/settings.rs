@@ -340,6 +340,10 @@ pub(crate) struct AppSettings {
     pub shell_default: bool,
     pub shell_context_menus: bool,
     pub shell_handlers: bool,
+    /// Migration wizard has been completed or skipped.
+    pub wizard_done: bool,
+    /// No settings file existed at load (true first run). Not persisted.
+    pub first_run: bool,
 }
 
 impl Default for AppSettings {
@@ -369,6 +373,8 @@ impl Default for AppSettings {
             shell_default: false,
             shell_context_menus: false,
             shell_handlers: false,
+            wizard_done: false,
+            first_run: false,
         }
     }
 }
@@ -386,11 +392,15 @@ fn string_array(cfg: &Config, path: &str) -> Vec<String> {
 
 impl AppSettings {
     pub(crate) fn load() -> Self {
-        let cfg = std::fs::read_to_string(settings_path())
+        let path = settings_path();
+        let first_run = !path.exists();
+        let cfg = std::fs::read_to_string(&path)
             .ok()
             .and_then(|s| Config::parse(&s).ok())
             .unwrap_or_default();
-        Self::from_config(&cfg)
+        let mut settings = Self::from_config(&cfg);
+        settings.first_run = first_run;
+        settings
     }
 
     pub(crate) fn from_config(cfg: &Config) -> Self {
@@ -463,6 +473,8 @@ impl AppSettings {
             shell_handlers: cfg
                 .get_bool("shell.thumbnail_preview_handlers")
                 .unwrap_or(false),
+            wizard_done: cfg.get_bool("migration.wizard_done").unwrap_or(false),
+            first_run: false,
         }
     }
 
@@ -523,6 +535,7 @@ impl AppSettings {
             "shell.thumbnail_preview_handlers",
             ConfigValue::Bool(self.shell_handlers),
         );
+        cfg.set("migration.wizard_done", ConfigValue::Bool(self.wizard_done));
     }
 
     pub(crate) fn shell_options(&self) -> platform::shell::ShellOptions {
@@ -923,7 +936,7 @@ impl App {
     }
     /// Push the shell toggles to the OS registration; on failure
     /// revert the toggles to what is actually registered.
-    fn apply_shell_settings(&mut self) {
+    pub(crate) fn apply_shell_settings(&mut self) {
         let result = platform::shell::apply(self.settings.shell_options());
         let (status, failed) = match result {
             Ok(status) => (status, None),

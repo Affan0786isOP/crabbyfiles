@@ -611,6 +611,50 @@ impl App {
                 }),
             );
         }
+        if let Some(dlg) = &self.wizard {
+            children.push(
+                b.node(
+                    Role::Dialog,
+                    format!(
+                        "Migration assistant, step {} of {}: {}",
+                        dlg.step + 1,
+                        crate::migration::WIZARD_STEPS.len(),
+                        crate::migration::WIZARD_STEPS[dlg.step]
+                    ),
+                    crate::migration::modal_rect(w, h),
+                )
+                .state(A11yState {
+                    focused: true,
+                    ..Default::default()
+                }),
+            );
+        }
+        if self.compare.is_some() {
+            children.push(
+                b.node(
+                    Role::Dialog,
+                    "Compare and sync folders",
+                    crate::migration::modal_rect(w, h),
+                )
+                .state(A11yState {
+                    focused: true,
+                    ..Default::default()
+                }),
+            );
+        }
+        if self.organize.is_some() {
+            children.push(
+                b.node(
+                    Role::Dialog,
+                    "Auto-organize folder",
+                    crate::migration::modal_rect(w, h),
+                )
+                .state(A11yState {
+                    focused: true,
+                    ..Default::default()
+                }),
+            );
+        }
         if let Some(dlg) = &self.properties {
             children.push(
                 b.node(
