@@ -1,44 +1,975 @@
-//! Windows backend stub (compiled only on Windows).
+//! Windows backend: direct Win32 FFI (user32 / gdi32 / kernel32 / shell32).
 //!
-//! TODO(win32): RegisterClassExW + CreateWindowExW, message pump translating
-//! WM_SIZE/WM_MOUSE*/WM_KEY*/WM_CHAR/WM_CLOSE/WM_SETFOCUS into `Event`,
-//! present via a DIB section + StretchDIBits (CPU path) matching the X11
-//! framebuffer contract. No external crates: direct user32/gdi32 FFI.
+//! No external crates. Mirrors the X11 backend's contract:
+//! - a window with a unified [`Event`] queue (mouse, wheel, keys, committed
+//!   text, focus, resize, close, clipboard paste, file drops),
+//! - `present` blits an ARGB8888 framebuffer (top-down DIB; in memory on
+//!   little-endian Windows that is BGRA, exactly the 32bpp `BI_RGB` layout),
+//! - the last presented frame is kept so `WM_PAINT` can repaint without
+//!   involving the app.
+//!
+//! Window state lives in a heap box whose pointer travels through
+//! `CREATESTRUCTW.lpCreateParams` into `GWLP_USERDATA` on `WM_NCCREATE`, so
+//! the window procedure can reach the event queue. The box is reclaimed in
+//! `Drop` after `DestroyWindow`.
 
-use crate::{Event, PlatformError, Window, WindowConfig};
-use std::time::Duration;
+use crate::{CursorShape, Event, Key, Modifiers, MouseButton, PlatformError, Window, WindowConfig};
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::ptr;
+use std::time::{Duration, Instant};
 
-pub struct WinWindow {
+// ---------------------------------------------------------------------------
+// Win32 types
+// ---------------------------------------------------------------------------
+
+type HWND = *mut c_void;
+type HINSTANCE = *mut c_void;
+type HDC = *mut c_void;
+type HCURSOR = *mut c_void;
+type HICON = *mut c_void;
+type HBRUSH = *mut c_void;
+type HMENU = *mut c_void;
+type HGLOBAL = *mut c_void;
+type HDROP = *mut c_void;
+type WPARAM = usize;
+type LPARAM = isize;
+type LRESULT = isize;
+type UINT = u32;
+type DWORD = u32;
+type WORD = u16;
+type LONG = i32;
+type BOOL = i32;
+type ATOM = u16;
+
+const TRUE: BOOL = 1;
+const FALSE: BOOL = 0;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Point {
+    x: LONG,
+    y: LONG,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Rect {
+    left: LONG,
+    top: LONG,
+    right: LONG,
+    bottom: LONG,
+}
+
+type WndProc = unsafe extern "system" fn(HWND, UINT, WPARAM, LPARAM) -> LRESULT;
+
+#[repr(C)]
+struct WndClassExW {
+    cb_size: UINT,
+    style: UINT,
+    lpfn_wnd_proc: Option<WndProc>,
+    cb_cls_extra: i32,
+    cb_wnd_extra: i32,
+    h_instance: HINSTANCE,
+    h_icon: HICON,
+    h_cursor: HCURSOR,
+    hbr_background: HBRUSH,
+    lpsz_menu_name: *const u16,
+    lpsz_class_name: *const u16,
+    h_icon_sm: HICON,
+}
+
+#[repr(C)]
+struct CreateStructW {
+    lp_create_params: *mut c_void,
+    h_instance: HINSTANCE,
+    h_menu: HMENU,
+    hwnd_parent: HWND,
+    cy: i32,
+    cx: i32,
+    y: i32,
+    x: i32,
+    style: LONG,
+    lpsz_name: *const u16,
+    lpsz_class: *const u16,
+    dw_ex_style: DWORD,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Msg {
+    hwnd: HWND,
+    message: UINT,
+    w_param: WPARAM,
+    l_param: LPARAM,
+    time: DWORD,
+    pt: Point,
+    l_private: DWORD,
+}
+
+#[repr(C)]
+struct PaintStruct {
+    hdc: HDC,
+    f_erase: BOOL,
+    rc_paint: Rect,
+    f_restore: BOOL,
+    f_inc_update: BOOL,
+    rgb_reserved: [u8; 32],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct BitmapInfoHeader {
+    bi_size: DWORD,
+    bi_width: LONG,
+    bi_height: LONG,
+    bi_planes: WORD,
+    bi_bit_count: WORD,
+    bi_compression: DWORD,
+    bi_size_image: DWORD,
+    bi_x_pels_per_meter: LONG,
+    bi_y_pels_per_meter: LONG,
+    bi_clr_used: DWORD,
+    bi_clr_important: DWORD,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct RgbQuad {
+    blue: u8,
+    green: u8,
+    red: u8,
+    reserved: u8,
+}
+
+#[repr(C)]
+struct BitmapInfo {
+    header: BitmapInfoHeader,
+    colors: [RgbQuad; 1],
+}
+
+// Messages
+const WM_DESTROY: UINT = 0x0002;
+const WM_SIZE: UINT = 0x0005;
+const WM_SETFOCUS: UINT = 0x0007;
+const WM_KILLFOCUS: UINT = 0x0008;
+const WM_PAINT: UINT = 0x000F;
+const WM_CLOSE: UINT = 0x0010;
+const WM_QUIT: UINT = 0x0012;
+const WM_ERASEBKGND: UINT = 0x0014;
+const WM_SETCURSOR: UINT = 0x0020;
+const WM_NCCREATE: UINT = 0x0081;
+const WM_NCDESTROY: UINT = 0x0082;
+const WM_KEYDOWN: UINT = 0x0100;
+const WM_KEYUP: UINT = 0x0101;
+const WM_CHAR: UINT = 0x0102;
+const WM_SYSKEYDOWN: UINT = 0x0104;
+const WM_SYSKEYUP: UINT = 0x0105;
+const WM_MOUSEMOVE: UINT = 0x0200;
+const WM_LBUTTONDOWN: UINT = 0x0201;
+const WM_LBUTTONUP: UINT = 0x0202;
+const WM_RBUTTONDOWN: UINT = 0x0204;
+const WM_RBUTTONUP: UINT = 0x0205;
+const WM_MBUTTONDOWN: UINT = 0x0207;
+const WM_MBUTTONUP: UINT = 0x0208;
+const WM_MOUSEWHEEL: UINT = 0x020A;
+const WM_XBUTTONDOWN: UINT = 0x020B;
+const WM_XBUTTONUP: UINT = 0x020C;
+const WM_MOUSEHWHEEL: UINT = 0x020E;
+const WM_DROPFILES: UINT = 0x0233;
+
+// Styles / flags
+const CS_VREDRAW: UINT = 0x0001;
+const CS_HREDRAW: UINT = 0x0002;
+const CS_DBLCLKS: UINT = 0x0008;
+const WS_OVERLAPPEDWINDOW: DWORD = 0x00CF_0000;
+const WS_VISIBLE: DWORD = 0x1000_0000;
+const CW_USEDEFAULT: i32 = i32::MIN;
+const SW_SHOW: i32 = 5;
+const GWLP_USERDATA: i32 = -21;
+const PM_REMOVE: UINT = 0x0001;
+const QS_ALLINPUT: DWORD = 0x04FF;
+const WAIT_TIMEOUT: DWORD = 0x0000_0102;
+const HTCLIENT: usize = 1;
+const MK_SHIFT: usize = 0x0004;
+const MK_CONTROL: usize = 0x0008;
+const DIB_RGB_COLORS: UINT = 0;
+const SRCCOPY: DWORD = 0x00CC_0020;
+const HALFTONE: i32 = 4;
+const CF_UNICODETEXT: UINT = 13;
+const GMEM_MOVEABLE: UINT = 0x0002;
+const ERROR_CLASS_ALREADY_EXISTS: DWORD = 1410;
+
+// Virtual keys
+const VK_BACK: usize = 0x08;
+const VK_TAB: usize = 0x09;
+const VK_RETURN: usize = 0x0D;
+const VK_SHIFT: i32 = 0x10;
+const VK_CONTROL: i32 = 0x11;
+const VK_MENU: i32 = 0x12;
+const VK_ESCAPE: usize = 0x1B;
+const VK_SPACE: usize = 0x20;
+const VK_PRIOR: usize = 0x21;
+const VK_NEXT: usize = 0x22;
+const VK_END: usize = 0x23;
+const VK_HOME: usize = 0x24;
+const VK_LEFT: usize = 0x25;
+const VK_UP: usize = 0x26;
+const VK_RIGHT: usize = 0x27;
+const VK_DOWN: usize = 0x28;
+const VK_DELETE: usize = 0x2E;
+const VK_LWIN: i32 = 0x5B;
+const VK_RWIN: i32 = 0x5C;
+
+// System cursor resource ids (MAKEINTRESOURCE)
+const IDC_ARROW: usize = 32512;
+const IDC_IBEAM: usize = 32513;
+const IDC_WAIT: usize = 32514;
+const IDC_CROSS: usize = 32515;
+const IDC_SIZENWSE: usize = 32642;
+const IDC_SIZEWE: usize = 32644;
+const IDC_SIZENS: usize = 32645;
+const IDC_SIZEALL: usize = 32646;
+const IDC_NO: usize = 32648;
+const IDC_HAND: usize = 32649;
+
+#[link(name = "user32")]
+extern "system" {
+    fn RegisterClassExW(wnd_class: *const WndClassExW) -> ATOM;
+    fn CreateWindowExW(
+        ex_style: DWORD,
+        class_name: *const u16,
+        window_name: *const u16,
+        style: DWORD,
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        parent: HWND,
+        menu: HMENU,
+        instance: HINSTANCE,
+        param: *mut c_void,
+    ) -> HWND;
+    fn DefWindowProcW(hwnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LRESULT;
+    fn DestroyWindow(hwnd: HWND) -> BOOL;
+    fn ShowWindow(hwnd: HWND, cmd_show: i32) -> BOOL;
+    fn UpdateWindow(hwnd: HWND) -> BOOL;
+    fn SetWindowTextW(hwnd: HWND, text: *const u16) -> BOOL;
+    fn GetClientRect(hwnd: HWND, rect: *mut Rect) -> BOOL;
+    fn AdjustWindowRectEx(rect: *mut Rect, style: DWORD, menu: BOOL, ex_style: DWORD) -> BOOL;
+    fn PeekMessageW(msg: *mut Msg, hwnd: HWND, min: UINT, max: UINT, remove: UINT) -> BOOL;
+    fn TranslateMessage(msg: *const Msg) -> BOOL;
+    fn DispatchMessageW(msg: *const Msg) -> LRESULT;
+    fn MsgWaitForMultipleObjects(
+        count: DWORD,
+        handles: *const c_void,
+        wait_all: BOOL,
+        milliseconds: DWORD,
+        wake_mask: DWORD,
+    ) -> DWORD;
+    fn BeginPaint(hwnd: HWND, paint: *mut PaintStruct) -> HDC;
+    fn EndPaint(hwnd: HWND, paint: *const PaintStruct) -> BOOL;
+    fn GetDC(hwnd: HWND) -> HDC;
+    fn ReleaseDC(hwnd: HWND, hdc: HDC) -> i32;
+    fn LoadCursorW(instance: HINSTANCE, cursor_name: *const u16) -> HCURSOR;
+    fn SetCursor(cursor: HCURSOR) -> HCURSOR;
+    fn SetWindowLongPtrW(hwnd: HWND, index: i32, new_long: isize) -> isize;
+    fn GetWindowLongPtrW(hwnd: HWND, index: i32) -> isize;
+    fn GetKeyState(vk: i32) -> i16;
+    fn ScreenToClient(hwnd: HWND, point: *mut Point) -> BOOL;
+    fn SetCapture(hwnd: HWND) -> HWND;
+    fn ReleaseCapture() -> BOOL;
+    fn OpenClipboard(hwnd: HWND) -> BOOL;
+    fn CloseClipboard() -> BOOL;
+    fn EmptyClipboard() -> BOOL;
+    fn SetClipboardData(format: UINT, mem: HGLOBAL) -> HGLOBAL;
+    fn GetClipboardData(format: UINT) -> HGLOBAL;
+    fn IsClipboardFormatAvailable(format: UINT) -> BOOL;
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn SetDIBitsToDevice(
+        hdc: HDC,
+        x_dest: i32,
+        y_dest: i32,
+        width: DWORD,
+        height: DWORD,
+        x_src: i32,
+        y_src: i32,
+        start_scan: UINT,
+        scan_lines: UINT,
+        bits: *const c_void,
+        bmi: *const BitmapInfo,
+        color_use: UINT,
+    ) -> i32;
+    fn StretchDIBits(
+        hdc: HDC,
+        x_dest: i32,
+        y_dest: i32,
+        dest_width: i32,
+        dest_height: i32,
+        x_src: i32,
+        y_src: i32,
+        src_width: i32,
+        src_height: i32,
+        bits: *const c_void,
+        bmi: *const BitmapInfo,
+        color_use: UINT,
+        rop: DWORD,
+    ) -> i32;
+    fn SetStretchBltMode(hdc: HDC, mode: i32) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetModuleHandleW(module_name: *const u16) -> HINSTANCE;
+    fn GetLastError() -> DWORD;
+    fn GlobalAlloc(flags: UINT, bytes: usize) -> HGLOBAL;
+    fn GlobalLock(mem: HGLOBAL) -> *mut c_void;
+    fn GlobalUnlock(mem: HGLOBAL) -> BOOL;
+    fn GlobalFree(mem: HGLOBAL) -> HGLOBAL;
+    fn GlobalSize(mem: HGLOBAL) -> usize;
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    fn DragAcceptFiles(hwnd: HWND, accept: BOOL);
+    fn DragQueryFileW(drop: HDROP, index: UINT, file: *mut u16, chars: UINT) -> UINT;
+    fn DragQueryPoint(drop: HDROP, point: *mut Point) -> BOOL;
+    fn DragFinish(drop: HDROP);
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn lo_word(v: isize) -> i32 {
+    (v & 0xFFFF) as i16 as i32
+}
+fn hi_word(v: isize) -> i32 {
+    ((v >> 16) & 0xFFFF) as i16 as i32
+}
+
+fn key_down(vk: i32) -> bool {
+    // High bit of GetKeyState = key currently down.
+    unsafe { GetKeyState(vk) < 0 }
+}
+
+fn current_modifiers() -> Modifiers {
+    Modifiers {
+        shift: key_down(VK_SHIFT),
+        ctrl: key_down(VK_CONTROL),
+        alt: key_down(VK_MENU),
+        meta: key_down(VK_LWIN) || key_down(VK_RWIN),
+    }
+}
+
+fn modifiers_from_mouse_wparam(w_param: WPARAM) -> Modifiers {
+    let mut m = current_modifiers();
+    m.shift = w_param & MK_SHIFT != 0;
+    m.ctrl = w_param & MK_CONTROL != 0;
+    m
+}
+
+fn key_from_vk(vk: usize) -> Key {
+    match vk {
+        VK_RETURN => Key::Enter,
+        VK_ESCAPE => Key::Escape,
+        VK_BACK => Key::Backspace,
+        VK_DELETE => Key::Delete,
+        VK_TAB => Key::Tab,
+        VK_SPACE => Key::Space,
+        VK_LEFT => Key::Left,
+        VK_RIGHT => Key::Right,
+        VK_UP => Key::Up,
+        VK_DOWN => Key::Down,
+        VK_HOME => Key::Home,
+        VK_END => Key::End,
+        VK_PRIOR => Key::PageUp,
+        VK_NEXT => Key::PageDown,
+        // F1..F24
+        0x70..=0x87 => Key::F((vk - 0x70 + 1) as u8),
+        // Letters: report lowercase; case/shift arrives via modifiers and
+        // the committed character via WM_CHAR -> Event::Text.
+        0x41..=0x5A => Key::Char((vk as u8 - b'A' + b'a') as char),
+        0x30..=0x39 => Key::Char(vk as u8 as char),
+        // Numpad digits
+        0x60..=0x69 => Key::Char((vk as u8 - 0x60 + b'0') as char),
+        other => Key::Unknown(other as u32),
+    }
+}
+
+fn cursor_resource(shape: CursorShape) -> usize {
+    match shape {
+        CursorShape::Default => IDC_ARROW,
+        CursorShape::Pointer => IDC_HAND,
+        CursorShape::Text => IDC_IBEAM,
+        CursorShape::Move => IDC_SIZEALL,
+        CursorShape::ResizeHorizontal => IDC_SIZEWE,
+        CursorShape::ResizeVertical => IDC_SIZENS,
+        CursorShape::ResizeDiagonal => IDC_SIZENWSE,
+        CursorShape::NotAllowed => IDC_NO,
+        CursorShape::Wait => IDC_WAIT,
+        CursorShape::Crosshair => IDC_CROSS,
+    }
+}
+
+unsafe fn apply_cursor(shape: CursorShape) {
+    let cursor = LoadCursorW(ptr::null_mut(), cursor_resource(shape) as *const u16);
+    if !cursor.is_null() {
+        SetCursor(cursor);
+    }
+}
+
+/// Blit an ARGB8888 frame into `hdc`, stretching to the client size when the
+/// frame and client sizes differ (e.g. mid-resize).
+unsafe fn blit(hdc: HDC, frame: &[u32], width: u32, height: u32, client_w: u32, client_h: u32) {
+    if width == 0 || height == 0 || frame.len() < (width as usize) * (height as usize) {
+        return;
+    }
+    let bmi = BitmapInfo {
+        header: BitmapInfoHeader {
+            bi_size: std::mem::size_of::<BitmapInfoHeader>() as DWORD,
+            bi_width: width as LONG,
+            bi_height: -(height as LONG), // top-down
+            bi_planes: 1,
+            bi_bit_count: 32,
+            bi_compression: 0, // BI_RGB
+            ..Default::default()
+        },
+        colors: [RgbQuad::default()],
+    };
+    let bits = frame.as_ptr() as *const c_void;
+    if width == client_w && height == client_h {
+        SetDIBitsToDevice(
+            hdc,
+            0,
+            0,
+            width,
+            height,
+            0,
+            0,
+            0,
+            height,
+            bits,
+            &bmi,
+            DIB_RGB_COLORS,
+        );
+    } else if client_w > 0 && client_h > 0 {
+        SetStretchBltMode(hdc, HALFTONE);
+        StretchDIBits(
+            hdc,
+            0,
+            0,
+            client_w as i32,
+            client_h as i32,
+            0,
+            0,
+            width as i32,
+            height as i32,
+            bits,
+            &bmi,
+            DIB_RGB_COLORS,
+            SRCCOPY,
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Window state + procedure
+// ---------------------------------------------------------------------------
+
+struct WindowState {
+    queue: VecDeque<Event>,
     width: u32,
     height: u32,
-    title: String,
+    cursor: CursorShape,
+    /// Last presented frame, repainted on WM_PAINT.
+    frame: Vec<u32>,
+    frame_width: u32,
+    frame_height: u32,
+    /// Pending high surrogate from WM_CHAR (UTF-16 code units).
+    pending_surrogate: Option<u16>,
+}
+
+impl WindowState {
+    fn new(width: u32, height: u32) -> Self {
+        Self {
+            queue: VecDeque::new(),
+            width,
+            height,
+            cursor: CursorShape::Default,
+            frame: Vec::new(),
+            frame_width: 0,
+            frame_height: 0,
+            pending_surrogate: None,
+        }
+    }
+}
+
+unsafe fn state_from_hwnd(hwnd: HWND) -> Option<&'static mut WindowState> {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState;
+    if ptr.is_null() {
+        None
+    } else {
+        Some(&mut *ptr)
+    }
+}
+
+unsafe extern "system" fn wnd_proc(
+    hwnd: HWND,
+    msg: UINT,
+    w_param: WPARAM,
+    l_param: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let create = &*(l_param as *const CreateStructW);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lp_create_params as isize);
+        return TRUE as LRESULT;
+    }
+    let Some(state) = state_from_hwnd(hwnd) else {
+        return DefWindowProcW(hwnd, msg, w_param, l_param);
+    };
+    match msg {
+        WM_SIZE => {
+            let (w, h) = (
+                lo_word(l_param).max(0) as u32,
+                hi_word(l_param).max(0) as u32,
+            );
+            if w > 0 && h > 0 && (w, h) != (state.width, state.height) {
+                state.width = w;
+                state.height = h;
+                state.queue.push_back(Event::Resize {
+                    width: w,
+                    height: h,
+                });
+            }
+            0
+        }
+        WM_PAINT => {
+            let mut paint = PaintStruct {
+                hdc: ptr::null_mut(),
+                f_erase: FALSE,
+                rc_paint: Rect::default(),
+                f_restore: FALSE,
+                f_inc_update: FALSE,
+                rgb_reserved: [0; 32],
+            };
+            let hdc = BeginPaint(hwnd, &mut paint);
+            if !hdc.is_null() {
+                blit(
+                    hdc,
+                    &state.frame,
+                    state.frame_width,
+                    state.frame_height,
+                    state.width,
+                    state.height,
+                );
+                EndPaint(hwnd, &paint);
+            }
+            0
+        }
+        WM_ERASEBKGND => TRUE as LRESULT, // we paint every pixel; avoid flicker
+        WM_CLOSE => {
+            // Don't destroy: the app decides (unsaved work, confirm dialogs).
+            state.queue.push_back(Event::Close);
+            0
+        }
+        WM_DESTROY => 0,
+        WM_NCDESTROY => {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            DefWindowProcW(hwnd, msg, w_param, l_param)
+        }
+        WM_SETFOCUS => {
+            state.queue.push_back(Event::Focus(true));
+            0
+        }
+        WM_KILLFOCUS => {
+            state.queue.push_back(Event::Focus(false));
+            0
+        }
+        WM_SETCURSOR => {
+            if (l_param as usize & 0xFFFF) == HTCLIENT {
+                apply_cursor(state.cursor);
+                TRUE as LRESULT
+            } else {
+                DefWindowProcW(hwnd, msg, w_param, l_param)
+            }
+        }
+        WM_MOUSEMOVE => {
+            state.queue.push_back(Event::MouseMove {
+                x: lo_word(l_param),
+                y: hi_word(l_param),
+                modifiers: modifiers_from_mouse_wparam(w_param),
+            });
+            0
+        }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+            SetCapture(hwnd);
+            let button = match msg {
+                WM_LBUTTONDOWN => MouseButton::Left,
+                WM_RBUTTONDOWN => MouseButton::Right,
+                WM_MBUTTONDOWN => MouseButton::Middle,
+                _ => MouseButton::Other(((w_param >> 16) & 0xFFFF) as u8),
+            };
+            state.queue.push_back(Event::MouseDown {
+                x: lo_word(l_param),
+                y: hi_word(l_param),
+                button,
+                modifiers: modifiers_from_mouse_wparam(w_param),
+            });
+            TRUE as LRESULT // required for XBUTTON messages
+        }
+        WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => {
+            ReleaseCapture();
+            let button = match msg {
+                WM_LBUTTONUP => MouseButton::Left,
+                WM_RBUTTONUP => MouseButton::Right,
+                WM_MBUTTONUP => MouseButton::Middle,
+                _ => MouseButton::Other(((w_param >> 16) & 0xFFFF) as u8),
+            };
+            state.queue.push_back(Event::MouseUp {
+                x: lo_word(l_param),
+                y: hi_word(l_param),
+                button,
+                modifiers: modifiers_from_mouse_wparam(w_param),
+            });
+            TRUE as LRESULT
+        }
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            // Wheel coords are screen-relative; delta is in 120ths of a
+            // notch, positive = wheel away from user / tilt right.
+            let mut pt = Point {
+                x: lo_word(l_param),
+                y: hi_word(l_param),
+            };
+            ScreenToClient(hwnd, &mut pt);
+            let notches = ((w_param >> 16) & 0xFFFF) as i16 as f32 / 120.0;
+            let lines = notches * 3.0; // standard Windows lines-per-notch
+            let (delta_x, delta_y) = if msg == WM_MOUSEWHEEL {
+                (0.0, -lines) // Event: positive dy = scroll down
+            } else {
+                (lines, 0.0)
+            };
+            state.queue.push_back(Event::Wheel {
+                x: pt.x,
+                y: pt.y,
+                delta_x,
+                delta_y,
+                modifiers: modifiers_from_mouse_wparam(w_param & 0xFFFF),
+            });
+            0
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
+            let pressed = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            // Let Alt+F4 etc. reach DefWindowProc so WM_CLOSE still fires,
+            // but report the key first.
+            state.queue.push_back(Event::Key {
+                key: key_from_vk(w_param),
+                pressed,
+                modifiers: current_modifiers(),
+            });
+            if msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP {
+                DefWindowProcW(hwnd, msg, w_param, l_param)
+            } else {
+                0
+            }
+        }
+        WM_CHAR => {
+            // wParam is a UTF-16 code unit; assemble surrogate pairs.
+            let unit = w_param as u16;
+            let text = if (0xD800..0xDC00).contains(&unit) {
+                state.pending_surrogate = Some(unit);
+                None
+            } else if let Some(high) = state.pending_surrogate.take() {
+                char::decode_utf16([high, unit]).next().and_then(|r| r.ok())
+            } else {
+                char::from_u32(unit as u32)
+            };
+            if let Some(c) = text {
+                if !c.is_control() {
+                    state.queue.push_back(Event::Text(c.to_string()));
+                }
+            }
+            0
+        }
+        WM_DROPFILES => {
+            let drop = w_param as HDROP;
+            let count = DragQueryFileW(drop, 0xFFFF_FFFF, ptr::null_mut(), 0);
+            let mut paths = Vec::new();
+            for i in 0..count {
+                let len = DragQueryFileW(drop, i, ptr::null_mut(), 0);
+                if len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u16; len as usize + 1];
+                let copied = DragQueryFileW(drop, i, buf.as_mut_ptr(), buf.len() as UINT);
+                if copied > 0 {
+                    buf.truncate(copied as usize);
+                    paths.push(std::path::PathBuf::from(String::from_utf16_lossy(&buf)));
+                }
+            }
+            let mut pt = Point::default();
+            DragQueryPoint(drop, &mut pt);
+            DragFinish(drop);
+            if !paths.is_empty() {
+                state.queue.push_back(Event::DropFiles {
+                    paths,
+                    x: pt.x,
+                    y: pt.y,
+                });
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, w_param, l_param),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WinWindow
+// ---------------------------------------------------------------------------
+
+pub struct WinWindow {
+    hwnd: HWND,
+    state: *mut WindowState,
 }
 
 impl WinWindow {
     pub fn new(config: &WindowConfig) -> Result<Self, PlatformError> {
-        // TODO(win32): create the actual HWND here.
-        Ok(Self {
-            width: config.width,
-            height: config.height,
-            title: config.title.clone(),
-        })
+        unsafe {
+            let instance = GetModuleHandleW(ptr::null());
+            let class_name = wide("UnifyExplorerWindow");
+            let class = WndClassExW {
+                cb_size: std::mem::size_of::<WndClassExW>() as UINT,
+                style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+                lpfn_wnd_proc: Some(wnd_proc),
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: instance,
+                h_icon: ptr::null_mut(),
+                h_cursor: LoadCursorW(ptr::null_mut(), IDC_ARROW as *const u16),
+                hbr_background: ptr::null_mut(),
+                lpsz_menu_name: ptr::null(),
+                lpsz_class_name: class_name.as_ptr(),
+                h_icon_sm: ptr::null_mut(),
+            };
+            if RegisterClassExW(&class) == 0 {
+                let err = GetLastError();
+                if err != ERROR_CLASS_ALREADY_EXISTS {
+                    return Err(PlatformError::NoDisplay(format!(
+                        "RegisterClassExW failed (error {err})"
+                    )));
+                }
+            }
+
+            // Size the window so the *client* area matches the config.
+            let mut rect = Rect {
+                left: 0,
+                top: 0,
+                right: config.width as LONG,
+                bottom: config.height as LONG,
+            };
+            AdjustWindowRectEx(&mut rect, WS_OVERLAPPEDWINDOW, FALSE, 0);
+
+            let state = Box::into_raw(Box::new(WindowState::new(config.width, config.height)));
+            let title = wide(&config.title);
+            let hwnd = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                title.as_ptr(),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                rect.right - rect.left,
+                rect.bottom - rect.top,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                instance,
+                state as *mut c_void,
+            );
+            if hwnd.is_null() {
+                let err = GetLastError();
+                drop(Box::from_raw(state));
+                return Err(PlatformError::NoDisplay(format!(
+                    "CreateWindowExW failed (error {err})"
+                )));
+            }
+            DragAcceptFiles(hwnd, TRUE);
+            // Record the real client size (DPI / theme metrics may differ).
+            let mut client = Rect::default();
+            if GetClientRect(hwnd, &mut client) != FALSE {
+                let (w, h) = (
+                    (client.right - client.left).max(0) as u32,
+                    (client.bottom - client.top).max(0) as u32,
+                );
+                if w > 0 && h > 0 {
+                    (*state).width = w;
+                    (*state).height = h;
+                }
+            }
+            ShowWindow(hwnd, SW_SHOW);
+            UpdateWindow(hwnd);
+            Ok(Self { hwnd, state })
+        }
+    }
+
+    fn state(&mut self) -> &mut WindowState {
+        // SAFETY: state box outlives the HWND; freed only in Drop after
+        // DestroyWindow, and the window procedure runs on this thread.
+        unsafe { &mut *self.state }
     }
 }
 
 impl Window for WinWindow {
     fn next_event(&mut self, timeout: Duration) -> Option<Event> {
-        // TODO(win32): MsgWaitForMultipleObjects + PeekMessageW translation.
-        std::thread::sleep(timeout);
-        None
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(event) = self.state().queue.pop_front() {
+                return Some(event);
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return None;
+            }
+            unsafe {
+                let ms = remaining.as_millis().min(DWORD::MAX as u128) as DWORD;
+                let result = MsgWaitForMultipleObjects(0, ptr::null(), FALSE, ms, QS_ALLINPUT);
+                if result == WAIT_TIMEOUT {
+                    return self.state().queue.pop_front();
+                }
+                // Drain everything queued; dispatch runs wnd_proc, which
+                // fills the event queue. TranslateMessage turns key-downs
+                // into WM_CHAR for text input.
+                let mut msg = Msg::default();
+                while PeekMessageW(&mut msg, ptr::null_mut(), 0, 0, PM_REMOVE) != FALSE {
+                    if msg.message == WM_QUIT {
+                        self.state().queue.push_back(Event::Close);
+                        continue;
+                    }
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
     }
-    fn present(&mut self, _framebuffer: &[u32], _width: u32, _height: u32) {
-        // TODO(win32): StretchDIBits of the ARGB framebuffer.
+
+    fn present(&mut self, framebuffer: &[u32], width: u32, height: u32) {
+        if width == 0 || height == 0 || framebuffer.len() < (width as usize) * (height as usize) {
+            return;
+        }
+        let (client_w, client_h) = {
+            let state = self.state();
+            state.frame.clear();
+            state
+                .frame
+                .extend_from_slice(&framebuffer[..(width as usize) * (height as usize)]);
+            state.frame_width = width;
+            state.frame_height = height;
+            (state.width, state.height)
+        };
+        unsafe {
+            let hdc = GetDC(self.hwnd);
+            if !hdc.is_null() {
+                blit(hdc, framebuffer, width, height, client_w, client_h);
+                ReleaseDC(self.hwnd, hdc);
+            }
+        }
     }
+
     fn set_title(&mut self, title: &str) {
-        self.title = title.to_owned();
-        // TODO(win32): SetWindowTextW.
+        let title = wide(title);
+        unsafe {
+            SetWindowTextW(self.hwnd, title.as_ptr());
+        }
     }
+
     fn size(&self) -> (u32, u32) {
-        (self.width, self.height)
+        let state = unsafe { &*self.state };
+        (state.width, state.height)
+    }
+
+    fn set_cursor(&mut self, shape: CursorShape) {
+        self.state().cursor = shape;
+        unsafe { apply_cursor(shape) };
+    }
+
+    fn set_clipboard_text(&mut self, text: String) {
+        let units = wide(&text);
+        unsafe {
+            if OpenClipboard(self.hwnd) == FALSE {
+                return;
+            }
+            EmptyClipboard();
+            let bytes = units.len() * std::mem::size_of::<u16>();
+            let mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+            if !mem.is_null() {
+                let dst = GlobalLock(mem) as *mut u16;
+                if !dst.is_null() {
+                    ptr::copy_nonoverlapping(units.as_ptr(), dst, units.len());
+                    GlobalUnlock(mem);
+                    if SetClipboardData(CF_UNICODETEXT, mem).is_null() {
+                        GlobalFree(mem);
+                    }
+                    // On success the system owns the memory.
+                } else {
+                    GlobalFree(mem);
+                }
+            }
+            CloseClipboard();
+        }
+    }
+
+    fn request_clipboard_text(&mut self) {
+        // The Win32 clipboard is synchronous (unlike X11 selections), so the
+        // text can be read now and queued as the same PasteText event.
+        let text = unsafe {
+            if IsClipboardFormatAvailable(CF_UNICODETEXT) == FALSE
+                || OpenClipboard(self.hwnd) == FALSE
+            {
+                None
+            } else {
+                let mem = GetClipboardData(CF_UNICODETEXT);
+                let text = if mem.is_null() {
+                    None
+                } else {
+                    let src = GlobalLock(mem) as *const u16;
+                    if src.is_null() {
+                        None
+                    } else {
+                        let max_units = GlobalSize(mem) / std::mem::size_of::<u16>();
+                        let mut len = 0usize;
+                        while len < max_units && *src.add(len) != 0 {
+                            len += 1;
+                        }
+                        let slice = std::slice::from_raw_parts(src, len);
+                        let text = String::from_utf16_lossy(slice).to_string();
+                        GlobalUnlock(mem);
+                        Some(text)
+                    }
+                };
+                CloseClipboard();
+                text
+            }
+        };
+        if let Some(text) = text {
+            self.state().queue.push_back(Event::PasteText(text));
+        }
+    }
+}
+
+impl Drop for WinWindow {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.hwnd.is_null() {
+                DestroyWindow(self.hwnd);
+            }
+            // Reclaim the state box now that no more messages can arrive.
+            drop(Box::from_raw(self.state));
+        }
     }
 }

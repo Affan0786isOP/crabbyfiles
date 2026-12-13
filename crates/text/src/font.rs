@@ -227,6 +227,12 @@ impl Font {
         self.line_gap
     }
 
+    /// Raw bytes of a table by tag (GSUB/GPOS/kern for the shaping layer).
+    pub(crate) fn table_data(&self, tag: &[u8; 4]) -> Option<&[u8]> {
+        let (off, len) = self.tables.get(tag).copied()?;
+        self.data.get(off..off + len)
+    }
+
     fn table_offset(&self, tag: &[u8; 4]) -> usize {
         self.tables.get(tag).map(|t| t.0).unwrap_or(0)
     }

@@ -1,13 +1,15 @@
 //! Platform layer: unified windowing/input events over the OS.
 //!
-//! No external crates. Linux uses direct libX11 FFI; Windows is a
-//! `cfg(windows)` stub structured for a Win32 implementation.
+//! No external crates. Linux uses direct libX11 FFI; Windows uses direct
+//! Win32 FFI (`cfg(windows)`). [`wayland`] holds the protocol notes and
+//! wire-format codec for a future native Wayland backend.
 
 use std::fmt;
 use std::time::Duration;
 
 pub mod clipboard;
 pub mod dnd;
+pub mod wayland;
 
 #[cfg(windows)]
 pub mod windows;

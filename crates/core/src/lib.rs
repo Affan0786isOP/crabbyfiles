@@ -13,6 +13,9 @@
 //! - [`archive`]: ZIP read/write, own CRC-32 + inflate/deflate, zip-slip safe extract
 //! - [`nearby`]: nearby-sharing protocol (identity, mDNS, PIN, TCP transfer)
 //! - [`loader`]: background directory loading over a channel
+//! - [`preview`]: EXIF/ID3/FLAC/PDF metadata, text + hex preview
+//! - [`watch`]: inotify filesystem watcher (Linux)
+//! - [`trash`]: freedesktop trash spec (files/ + info/.trashinfo)
 
 pub mod archive;
 pub mod duplicates;
@@ -20,9 +23,12 @@ pub mod entry;
 pub mod loader;
 pub mod nearby;
 pub mod ops;
+pub mod preview;
 pub mod rename;
 pub mod search;
 pub mod sha256;
+pub mod trash;
+pub mod watch;
 
 pub use archive::{
     crc32, deflate, extract_zip, inflate, list_zip, read_zip_entry, write_zip_file, ArchiveError,
@@ -45,3 +51,10 @@ pub use ops::{
 pub use rename::{batch_rename, plan_batch_rename, RenamePlan, RenameSpec};
 pub use search::{parse_query, Query, SearchIndex};
 pub use sha256::{sha256_hex, Sha256};
+
+pub use preview::{
+    detect_encoding, metadata_for, metadata_from_bytes, parse_exif, parse_flac, parse_id3v2,
+    parse_pdf, preview_hex, preview_text, preview_text_file, Metadata, TextEncoding, TextPreview,
+};
+pub use trash::{Trash, TrashItem};
+pub use watch::{WatchError, WatchEvent, WatchKind, Watcher};
