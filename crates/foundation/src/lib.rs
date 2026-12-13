@@ -7,7 +7,12 @@ pub mod color;
 pub mod config;
 pub mod crypto;
 pub mod geometry;
+pub mod i18n;
 
 pub use color::Color;
 pub use config::{Config, ConfigError, Value as ConfigValue};
 pub use geometry::{Point, Rect, Size};
+pub use i18n::{
+    format_date, format_date_long, format_integer, format_number, is_rtl_language,
+    month_name_short, plural_category, Date, Direction, Locale, MessageCatalog, PluralCategory,
+};

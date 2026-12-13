@@ -22,6 +22,9 @@ use unify_core::ops::{self, ConflictPolicy};
 use unify_core::{format_size, list_directory, places, sort_entries, Entry, Place, SortKey};
 use unify_text::{AlphaBitmap, Font};
 
+mod features;
+use features::{load_settings, BatchDlg, NearbyDlg, Palette, PreviewData};
+
 const TABS_H: f32 = 38.0;
 const TOOLBAR_H: f32 = 58.0;
 const HEADER_H: f32 = 38.0;
@@ -197,6 +200,19 @@ struct App {
     properties: Option<Vec<String>>,
     last_click: Option<(PathBuf, Instant)>,
     hover: Point,
+    preview_open: bool,
+    preview_cache: RefCell<Option<PreviewData>>,
+    quicklook: bool,
+    dual: bool,
+    pane_b: Option<TabState>,
+    active_pane: usize,
+    palette: Option<Palette>,
+    batch: Option<BatchDlg>,
+    nearby: Option<NearbyDlg>,
+    nearby_rx: Option<std::sync::mpsc::Receiver<String>>,
+    dup_view: Option<Vec<unify_core::DuplicateGroup>>,
+    treemap: Option<Vec<(String, u64, PathBuf, bool)>>,
+    overlay_scroll: f32,
 }
 
 impl App {
@@ -209,8 +225,13 @@ impl App {
         let id = tabs.open("Home");
         let mut states = HashMap::new();
         states.insert(id, TabState::new(start));
+        let settings = load_settings();
         let mut app = Self {
-            theme: Theme::light(),
+            theme: if settings.dark {
+                Theme::dark()
+            } else {
+                Theme::light()
+            },
             places: places(),
             tabs,
             states,
@@ -226,17 +247,43 @@ impl App {
             properties: None,
             last_click: None,
             hover: Point::ZERO,
+            preview_open: settings.preview,
+            preview_cache: RefCell::new(None),
+            quicklook: false,
+            dual: false,
+            pane_b: None,
+            active_pane: 0,
+            palette: None,
+            batch: None,
+            nearby: None,
+            nearby_rx: None,
+            dup_view: None,
+            treemap: None,
+            overlay_scroll: 0.0,
         };
         app.reload();
+        if settings.dual {
+            app.toggle_dual();
+        }
         app.sync_address();
         app
     }
 
     fn tab(&mut self) -> &mut TabState {
+        if self.dual && self.active_pane == 1 {
+            if let Some(state) = &mut self.pane_b {
+                return state;
+            }
+        }
         let id = self.tabs.active_id().expect("a tab is always open");
         self.states.get_mut(&id).expect("tab state")
     }
     fn tab_ref(&self) -> &TabState {
+        if self.dual && self.active_pane == 1 {
+            if let Some(state) = &self.pane_b {
+                return state;
+            }
+        }
         let id = self.tabs.active_id().expect("a tab is always open");
         &self.states[&id]
     }
@@ -246,6 +293,9 @@ impl App {
         self.address.set_text(p);
     }
     fn sync_title(&mut self) {
+        if self.active_pane == 1 {
+            return;
+        }
         let title = self.tab_ref().title();
         if let Some(id) = self.tabs.active_id() {
             self.tabs.rename(id, title);
@@ -535,7 +585,7 @@ fn search_rect(w: f32) -> Rect {
 fn tab_rects(app: &App, w: f32) -> Vec<(u64, Rect, Rect)> {
     // (id, tab rect, close rect)
     let n = app.tabs.tabs().len().max(1) as f32;
-    let tw = ((w - 60.0) / n).clamp(110.0, 200.0);
+    let tw = ((w - 330.0) / n).clamp(100.0, 200.0);
     app.tabs
         .tabs()
         .iter()
@@ -555,8 +605,8 @@ fn new_tab_rect(app: &App, w: f32) -> Rect {
         .unwrap_or(10.0);
     Rect::new(x, 6.0, 32.0, TABS_H - 8.0)
 }
-fn grid_cols(w: f32) -> usize {
-    (((w - SIDEBAR_W - 24.0) / CELL_W).floor() as usize).max(1)
+fn grid_cols(avail_w: f32) -> usize {
+    (((avail_w - 24.0) / CELL_W).floor() as usize).max(1)
 }
 
 impl App {
@@ -674,6 +724,7 @@ impl App {
                 t.text_muted,
             );
         }
+        self.draw_top_buttons(&mut p, text, w);
         let nt = new_tab_rect(self, w);
         p.rounded_rect(nt, 8.0, t.background);
         text.draw(
@@ -714,13 +765,11 @@ impl App {
                 },
             );
         }
-        self.draw_field(
-            &mut p,
-            text,
-            address_rect(w),
-            &self.address,
-            self.focus == Focus::Address,
-        );
+        if self.focus == Focus::Address {
+            self.draw_field(&mut p, text, address_rect(w), &self.address, true);
+        } else {
+            self.draw_breadcrumbs(&mut p, text, w);
+        }
         self.draw_field(
             &mut p,
             text,
@@ -802,7 +851,8 @@ impl App {
 
         // Header / view toggles
         let list_x = SIDEBAR_W;
-        let list_w = w - list_x;
+        let right = self.content_right(w);
+        let list_w = right - list_x;
         let header_y = ty + TOOLBAR_H;
         p.fill_rect(Rect::new(list_x, header_y, list_w, HEADER_H), t.surface);
         p.fill_rect(
@@ -814,8 +864,8 @@ impl App {
             for (label, key, x) in [
                 ("Name", SortKey::Name, list_x + 58.0),
                 ("Type", SortKey::Type, list_x + list_w * 0.44),
-                ("Size", SortKey::Size, w - 190.0),
-                ("Modified", SortKey::Modified, w - 120.0),
+                ("Size", SortKey::Size, right - 190.0),
+                ("Modified", SortKey::Modified, right - 120.0),
             ] {
                 let s = if self.sort_key == key {
                     format!("{label}{arrow}")
@@ -835,7 +885,7 @@ impl App {
             );
         }
         // toggle buttons at header right (drawn over Modified column edge is avoided by placing left of it in list mode)
-        let (grid_btn, hidden_btn) = toggle_rects(w);
+        let (grid_btn, hidden_btn) = toggle_rects(right);
         for (r, label, on) in [
             (grid_btn, if self.grid { "List" } else { "Grid" }, self.grid),
             (hidden_btn, "Hidden", self.show_hidden),
@@ -863,13 +913,18 @@ impl App {
         // Content
         let top = content_top();
         let content_h = h - top - STATUS_H;
-        p.push_clip(Rect::new(list_x, top, list_w, content_h));
-        if self.grid {
-            self.draw_grid(&mut p, text, w, top, content_h);
+        if self.dual {
+            self.draw_dual(&mut p, text, w, h);
         } else {
-            self.draw_list(&mut p, text, w, top, content_h);
+            p.push_clip(Rect::new(list_x, top, list_w, content_h));
+            if self.grid {
+                self.draw_grid(&mut p, text, right, top, content_h);
+            } else {
+                self.draw_list(&mut p, text, right, top, content_h);
+            }
+            p.pop_clip();
         }
-        p.pop_clip();
+        self.draw_preview_pane(&mut p, text, w, h);
 
         // Status bar
         let sy = h - STATUS_H;
@@ -942,6 +997,7 @@ impl App {
             }
         }
 
+        self.draw_overlays(&mut p, text, w, h);
         // Context menu on top
         if let Some(menu) = &self.menu {
             menu.render(&mut p, t, text);
@@ -949,6 +1005,7 @@ impl App {
     }
 
     fn draw_list(&self, p: &mut Painter, text: &TextRenderer, w: f32, top: f32, content_h: f32) {
+        // `w` is the content right edge (preview pane may occupy the rest).
         let t = &self.theme;
         let tab = self.tab_ref();
         let list_x = SIDEBAR_W;
@@ -1029,7 +1086,7 @@ impl App {
     fn draw_grid(&self, p: &mut Painter, text: &TextRenderer, w: f32, top: f32, content_h: f32) {
         let t = &self.theme;
         let tab = self.tab_ref();
-        let cols = grid_cols(w);
+        let cols = grid_cols(w - SIDEBAR_W);
         let first_row = (tab.scroll / CELL_H).floor().max(0.0) as usize;
         let rows = (content_h / CELL_H).ceil() as usize + 1;
         for row in first_row..first_row + rows {
@@ -1095,12 +1152,12 @@ fn toggle_rects(w: f32) -> (Rect, Rect) {
 impl App {
     fn entry_at(&self, x: f32, y: f32, w: f32, h: f32) -> Option<usize> {
         let top = content_top();
-        if x < SIDEBAR_W || y < top || y >= h - STATUS_H {
+        if x < SIDEBAR_W || x >= self.content_right(w) || y < top || y >= h - STATUS_H {
             return None;
         }
         let tab = self.tab_ref();
         let vi = if self.grid {
-            let cols = grid_cols(w);
+            let cols = grid_cols(self.content_right(w) - SIDEBAR_W);
             let col = ((x - SIDEBAR_W - 12.0) / CELL_W).floor();
             let row = ((y - top - 10.0 + tab.scroll) / CELL_H).floor();
             if col < 0.0 || row < 0.0 || col as usize >= cols {
@@ -1153,7 +1210,10 @@ impl App {
                 item("copy-path", "Copy Path", "Ctrl+Shift+C"),
                 item("copy-name", "Copy Name", ""),
                 MenuEntry::Separator,
+                item("quick-look", "Quick Look", "Space"),
                 item("rename", "Rename", "F2"),
+                item("batch-rename", "Batch Rename…", ""),
+                item("nearby", "Share Nearby…", ""),
                 item("trash", "Delete to Trash", "Del"),
                 MenuEntry::Separator,
                 item("properties", "Properties", ""),
@@ -1163,6 +1223,10 @@ impl App {
             vec![
                 item("new-folder", "New Folder", "Ctrl+Shift+N"),
                 item("paste", "Paste", "Ctrl+V"),
+                MenuEntry::Separator,
+                item("duplicates", "Find Duplicates", ""),
+                item("treemap", "Disk Usage Treemap", ""),
+                item("nearby", "Share Nearby…", ""),
                 MenuEntry::Separator,
                 item("refresh", "Refresh", "F5"),
                 MenuEntry::Item(
@@ -1237,6 +1301,9 @@ impl App {
                 self.grid = !self.grid;
                 self.tab().scroll = 0.0;
             }
+            "quick-look" | "batch-rename" | "nearby" | "duplicates" | "treemap" => {
+                self.run_command(id, window)
+            }
             _ => {}
         }
     }
@@ -1273,6 +1340,9 @@ impl App {
     ) {
         let (x, y) = (x as f32, y as f32);
         let p = Point::new(x, y);
+        if button == MouseButton::Left && self.overlay_click(x, y, w, h) {
+            return;
+        }
         if self.properties.is_some() {
             self.properties = None;
             return;
@@ -1291,6 +1361,16 @@ impl App {
         // Tabs
         if y < TABS_H {
             if button == MouseButton::Left {
+                for (id, r) in Self::top_buttons(w) {
+                    if r.contains(p) {
+                        match id {
+                            "theme" => self.toggle_theme(),
+                            "preview" => self.toggle_preview(),
+                            _ => self.toggle_dual(),
+                        }
+                        return;
+                    }
+                }
                 for (id, r, close) in tab_rects(self, w) {
                     if close.contains(p) {
                         self.close_tab(id);
@@ -1328,7 +1408,16 @@ impl App {
                     }
                 }
                 if address_rect(w).contains(p) {
+                    if self.focus != Focus::Address {
+                        for (r, path, _) in self.breadcrumb_rects(text, w) {
+                            if r.contains(p) {
+                                self.navigate(path);
+                                return;
+                            }
+                        }
+                    }
                     self.focus = Focus::Address;
+                    self.sync_address();
                     Self::field_click(&mut self.address, address_rect(w), x, text);
                     return;
                 }
@@ -1356,7 +1445,7 @@ impl App {
         // Header: sort + toggles
         if y < content_top() {
             if button == MouseButton::Left {
-                let (grid_btn, hidden_btn) = toggle_rects(w);
+                let (grid_btn, hidden_btn) = toggle_rects(self.content_right(w));
                 if grid_btn.contains(p) {
                     self.grid = !self.grid;
                     self.tab().scroll = 0.0;
@@ -1368,12 +1457,13 @@ impl App {
                     return;
                 }
                 if !self.grid {
-                    let list_w = w - SIDEBAR_W;
+                    let right = self.content_right(w);
+                    let list_w = right - SIDEBAR_W;
                     let key = if x < SIDEBAR_W + list_w * 0.44 {
                         SortKey::Name
-                    } else if x < w - 390.0 {
+                    } else if x < right - 390.0 {
                         SortKey::Type
-                    } else if x < w - 120.0 {
+                    } else if x < right - 120.0 {
                         SortKey::Size
                     } else {
                         SortKey::Modified
@@ -1391,6 +1481,9 @@ impl App {
         }
         // Content
         self.focus = Focus::None;
+        if self.dual_click(x, y, button, mods, w, h, text) {
+            return;
+        }
         match button {
             MouseButton::Right => {
                 if let Some(vi) = self.entry_at(x, y, w, h) {
@@ -1428,6 +1521,7 @@ impl App {
     }
 
     fn activate_tab(&mut self, id: u64) {
+        self.active_pane = 0;
         if self.tabs.activate(id) {
             self.menu = None;
             self.rename = None;
@@ -1463,7 +1557,7 @@ impl App {
             return;
         }
         let step = if self.grid {
-            delta * grid_cols(w) as isize
+            delta * grid_cols(self.content_right(w) - SIDEBAR_W) as isize
         } else {
             delta
         };
@@ -1497,7 +1591,11 @@ impl App {
             (ROW_H, content_top())
         };
         let _ = top;
-        let row = if self.grid { next / grid_cols(w) } else { next };
+        let row = if self.grid {
+            next / grid_cols(self.content_right(w) - SIDEBAR_W)
+        } else {
+            next
+        };
         let y = row as f32 * row_h;
         let tab = self.tab();
         if y < tab.scroll {
@@ -1507,6 +1605,9 @@ impl App {
 
     fn on_key(&mut self, key: Key, mods: Modifiers, w: f32, window: &mut dyn Window) -> bool {
         // returns true to quit
+        if let Some(quit) = self.overlay_key(key, mods, window) {
+            return quit;
+        }
         if let Some(menu) = &mut self.menu {
             let mk = match key {
                 Key::Up => Some(MenuKey::Up),
@@ -1599,6 +1700,14 @@ impl App {
                         self.refilter();
                         return false;
                     }
+                    'p' if mods.shift => {
+                        self.open_palette();
+                        return false;
+                    }
+                    'v' if mods.shift => {
+                        self.toggle_preview();
+                        return false;
+                    }
                     _ => {}
                 }
             }
@@ -1688,6 +1797,13 @@ impl App {
             Focus::None => {}
         }
         match key {
+            Key::F(6) => self.switch_pane(),
+            Key::Tab if self.dual => self.switch_pane(),
+            Key::Space => {
+                if !self.selected_entries().is_empty() {
+                    self.quicklook = true;
+                }
+            }
             Key::Down => self.move_selection(1, mods.shift, w),
             Key::Up => self.move_selection(-1, mods.shift, w),
             Key::Right if self.grid => {
@@ -1728,6 +1844,9 @@ impl App {
     }
 
     fn on_text(&mut self, s: &str) {
+        if self.overlay_text(s) {
+            return;
+        }
         match self.focus {
             Focus::Address => self.address.insert(s),
             Focus::Search => {
@@ -1800,16 +1919,7 @@ fn main() {
                 }
             }
             Some(Event::Wheel { delta_y, .. }) => {
-                let tab = app.tab_ref();
-                let content_h = height as f32 - content_top() - STATUS_H;
-                let total = if app.grid {
-                    (tab.visible.len() as f32 / grid_cols(width as f32) as f32).ceil() * CELL_H
-                } else {
-                    tab.visible.len() as f32 * ROW_H
-                };
-                let max = (total - content_h).max(0.0);
-                let step = if app.grid { CELL_H } else { ROW_H };
-                app.tab().scroll = (app.tab_ref().scroll + delta_y * step).clamp(0.0, max);
+                app.on_wheel(delta_y, width as f32, height as f32);
                 dirty = true;
             }
             Some(Event::Key {
@@ -1845,6 +1955,9 @@ fn main() {
             }
             Some(_) => {}
             None => {}
+        }
+        if app.poll_nearby() {
+            dirty = true;
         }
         if dirty {
             app.draw(&mut fb, &text);

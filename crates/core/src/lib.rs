@@ -16,12 +16,14 @@
 //! - [`preview`]: EXIF/ID3/FLAC/PDF metadata, text + hex preview
 //! - [`watch`]: inotify filesystem watcher (Linux)
 //! - [`trash`]: freedesktop trash spec (files/ + info/.trashinfo)
+//! - [`net`]: HTTP/1.1 + WebDAV + FTP clients
 
 pub mod archive;
 pub mod duplicates;
 pub mod entry;
 pub mod loader;
 pub mod nearby;
+pub mod net;
 pub mod ops;
 pub mod preview;
 pub mod rename;
@@ -58,3 +60,9 @@ pub use preview::{
 };
 pub use trash::{Trash, TrashItem};
 pub use watch::{WatchError, WatchEvent, WatchKind, Watcher};
+
+pub use net::{
+    base64_encode, build_http_request, decode_chunked, parse_list_line, parse_multistatus,
+    parse_pasv_response, percent_decode, percent_encode, DavClient, DavEntry, FtpClient, FtpEntry,
+    HttpClient, HttpResponse, NetError, Url,
+};

@@ -1,0 +1,1813 @@
+//! Phase: preview/details pane, quick look, themes + settings, dual pane,
+//! breadcrumbs, command palette, batch rename dialog, duplicate finder,
+//! disk-usage treemap, nearby-share dialog. Std-only, on our own crates.
+
+use crate::*;
+use foundation::{Config, ConfigValue};
+use render::image::decode_image;
+use render::Image;
+use std::net::ToSocketAddrs;
+use std::sync::mpsc::channel;
+use unify_core::duplicates::find_duplicates_in;
+use unify_core::nearby::{generate_pin, send_files, DeviceIdentity};
+use unify_core::preview::{metadata_for, preview_text_file};
+use unify_core::rename::{batch_rename, plan_batch_rename, RenameSpec};
+use unify_core::Kind;
+
+pub(crate) const PREVIEW_W: f32 = 304.0;
+
+pub(crate) struct PreviewData {
+    pub path: PathBuf,
+    pub title: String,
+    pub image: Option<Image>,
+    pub lines: Vec<String>,
+    pub fields: Vec<(String, String)>,
+}
+
+pub(crate) struct Palette {
+    pub field: TextField,
+    pub sel: usize,
+}
+pub(crate) struct BatchDlg {
+    pub field: TextField,
+    pub paths: Vec<PathBuf>,
+}
+pub(crate) struct NearbyDlg {
+    pub addr: TextField,
+    pub pin: TextField,
+    pub pin_focus: bool,
+    pub paths: Vec<PathBuf>,
+}
+
+pub(crate) const COMMANDS: &[(&str, &str, &str)] = &[
+    ("quick-look", "Quick Look", "Space"),
+    ("toggle-preview", "Toggle Preview Pane", "Ctrl+Shift+V"),
+    ("toggle-theme", "Toggle Dark / Light Theme", ""),
+    ("toggle-dual", "Toggle Dual Pane", "F6"),
+    ("switch-pane", "Switch Active Pane", "F6 / Tab"),
+    ("batch-rename", "Batch Rename Selected…", ""),
+    ("duplicates", "Find Duplicates in Folder", ""),
+    ("treemap", "Disk Usage Treemap", ""),
+    ("nearby", "Share Nearby…", ""),
+    ("new-folder", "New Folder", "Ctrl+Shift+N"),
+    ("new-tab", "New Tab", "Ctrl+T"),
+    ("refresh", "Refresh", "F5"),
+    ("toggle-hidden", "Toggle Hidden Files", "Ctrl+H"),
+    ("toggle-grid", "Toggle Grid / List View", ""),
+    ("properties", "Properties", ""),
+    ("copy-path", "Copy Path", "Ctrl+Shift+C"),
+    ("trash", "Delete Selected to Trash", "Del"),
+    ("go-home", "Go Home", ""),
+    ("go-up", "Go to Parent Folder", "Backspace"),
+    ("sort-name", "Sort by Name", ""),
+    ("sort-size", "Sort by Size", ""),
+    ("sort-date", "Sort by Modified Date", ""),
+    ("select-all", "Select All", "Ctrl+A"),
+];
+
+fn fuzzy_score(query: &str, label: &str) -> Option<i32> {
+    if query.is_empty() {
+        return Some(0);
+    }
+    let q: Vec<char> = query.to_lowercase().chars().collect();
+    let l: Vec<char> = label.to_lowercase().chars().collect();
+    let (mut qi, mut score, mut last) = (0usize, 0i32, None::<usize>);
+    for (i, c) in l.iter().enumerate() {
+        if qi < q.len() && *c == q[qi] {
+            score += 10;
+            if last == Some(i.wrapping_sub(1)) {
+                score += 6;
+            }
+            if i == 0 || l[i - 1] == ' ' {
+                score += 8;
+            }
+            last = Some(i);
+            qi += 1;
+        }
+    }
+    if qi != q.len() {
+        return None;
+    }
+    // Contiguous substring (especially at a word start) beats subsequence.
+    let qstr: String = q.iter().collect();
+    let lstr: String = l.iter().collect();
+    if let Some(pos) = lstr.find(&qstr) {
+        score += 60;
+        if pos == 0 || lstr.as_bytes()[pos - 1] == b' ' {
+            score += 40;
+        }
+    }
+    Some(score - l.len() as i32 / 4)
+}
+
+pub(crate) fn settings_path() -> PathBuf {
+    unify_core::home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".config/unify-explorer/settings.toml")
+}
+
+pub(crate) struct Settings {
+    pub dark: bool,
+    pub preview: bool,
+    pub dual: bool,
+}
+pub(crate) fn load_settings() -> Settings {
+    let cfg = std::fs::read_to_string(settings_path())
+        .ok()
+        .and_then(|s| Config::parse(&s).ok())
+        .unwrap_or_default();
+    Settings {
+        dark: cfg.get_string("appearance.theme") == Some("dark"),
+        preview: cfg.get_bool("appearance.preview_pane").unwrap_or(true),
+        dual: cfg.get_bool("appearance.dual_pane").unwrap_or(false),
+    }
+}
+
+impl App {
+    pub(crate) fn save_settings(&self) {
+        let path = settings_path();
+        let mut cfg = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| Config::parse(&s).ok())
+            .unwrap_or_default();
+        cfg.set(
+            "appearance.theme",
+            ConfigValue::String(if self.theme.is_dark() {
+                "dark".into()
+            } else {
+                "light".into()
+            }),
+        );
+        cfg.set(
+            "appearance.preview_pane",
+            ConfigValue::Bool(self.preview_open),
+        );
+        cfg.set("appearance.dual_pane", ConfigValue::Bool(self.dual));
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(&path, cfg.serialize());
+    }
+    pub(crate) fn toggle_theme(&mut self) {
+        self.theme = if self.theme.is_dark() {
+            Theme::light()
+        } else {
+            Theme::dark()
+        };
+        self.save_settings();
+        self.tab().status = format!(
+            "{} theme (saved to {})",
+            if self.theme.is_dark() {
+                "Dark"
+            } else {
+                "Light"
+            },
+            settings_path().display()
+        );
+    }
+    pub(crate) fn toggle_preview(&mut self) {
+        self.preview_open = !self.preview_open;
+        self.save_settings();
+    }
+    pub(crate) fn content_right(&self, w: f32) -> f32 {
+        if self.preview_open && w > 920.0 {
+            w - PREVIEW_W
+        } else {
+            w
+        }
+    }
+    pub(crate) fn toggle_dual(&mut self) {
+        self.dual = !self.dual;
+        if self.dual && self.pane_b.is_none() {
+            let cur = self.tab_ref().current.clone();
+            self.pane_b = Some(TabState::new(cur));
+            let saved = self.active_pane;
+            self.active_pane = 1;
+            self.reload();
+            self.active_pane = saved;
+        }
+        if !self.dual {
+            self.active_pane = 0;
+            self.sync_address();
+        }
+        self.save_settings();
+        self.tab().status = if self.dual {
+            "Dual pane on — F6/Tab switches pane".into()
+        } else {
+            "Dual pane off".into()
+        };
+    }
+    pub(crate) fn switch_pane(&mut self) {
+        if !self.dual {
+            self.toggle_dual();
+        }
+        self.active_pane = 1 - self.active_pane;
+        self.search.set_text("");
+        self.refilter();
+        self.sync_address();
+        self.focus = Focus::None;
+        self.tab().status = format!("Pane {} active", self.active_pane + 1);
+    }
+
+    // ---- preview ---------------------------------------------------------
+    fn build_preview(entry: &Entry) -> PreviewData {
+        let mut fields: Vec<(String, String)> = vec![("Type".into(), entry.kind.label().into())];
+        let mut lines = Vec::new();
+        let mut image = None;
+        if entry.is_dir {
+            let (files, folders) = unify_core::entry::folder_counts(&entry.path);
+            fields.push((
+                "Size".into(),
+                format_size(unify_core::folder_size(&entry.path)),
+            ));
+            fields.push((
+                "Contains".into(),
+                format!("{files} files, {folders} folders"),
+            ));
+            if let Ok(listing) = list_directory(&entry.path) {
+                lines = listing
+                    .entries
+                    .iter()
+                    .take(28)
+                    .map(|e| format!("{}{}", e.name, if e.is_dir { "/" } else { "" }))
+                    .collect();
+                if listing.entries.len() > 28 {
+                    lines.push(format!("… and {} more", listing.entries.len() - 28));
+                }
+            }
+        } else {
+            fields.push(("Size".into(), format_size(entry.size)));
+            if !entry.extension.is_empty() {
+                fields.push(("Extension".into(), format!(".{}", entry.extension)));
+            }
+            if matches!(
+                entry.extension.as_str(),
+                "png" | "bmp" | "ppm" | "pgm" | "pnm"
+            ) && entry.size <= 64 * 1024 * 1024
+            {
+                if let Ok(bytes) = std::fs::read(&entry.path) {
+                    if let Ok(img) = decode_image(&bytes) {
+                        fields.push((
+                            "Dimensions".into(),
+                            format!("{} × {} px", img.width, img.height),
+                        ));
+                        image = Some(img.thumbnail(560, 420));
+                    }
+                }
+            }
+            if image.is_none() && matches!(entry.kind, Kind::Text | Kind::Code) {
+                if let Some(tp) = preview_text_file(&entry.path, 40) {
+                    lines = tp.lines.iter().map(|l| l.replace('\t', "    ")).collect();
+                    if tp.truncated {
+                        lines.push("…".into());
+                    }
+                }
+            }
+            if entry.extension == "zip" {
+                if let Ok(entries) = std::fs::read(&entry.path)
+                    .map_err(|_| ())
+                    .and_then(|b| unify_core::list_zip(&b).map_err(|_| ()))
+                {
+                    lines = entries
+                        .iter()
+                        .take(28)
+                        .map(|e| format!("{}  ({})", e.name, format_size(e.uncompressed_size)))
+                        .collect();
+                }
+            }
+            if let Some(meta) = metadata_for(&entry.path) {
+                fields.push(("Format".into(), meta.kind.into()));
+                fields.extend(meta.fields);
+            }
+        }
+        fields.push((
+            "Modified".into(),
+            unify_core::entry::format_date(entry.modified_unix),
+        ));
+        fields.push(("Path".into(), entry.path.display().to_string()));
+        PreviewData {
+            path: entry.path.clone(),
+            title: entry.name.clone(),
+            image,
+            lines,
+            fields,
+        }
+    }
+    pub(crate) fn ensure_preview(&self) {
+        let sel = self.selected_entries();
+        let mut cache = self.preview_cache.borrow_mut();
+        match sel.first() {
+            Some(entry) if sel.len() == 1 => {
+                if cache.as_ref().map(|p| &p.path) != Some(&entry.path) {
+                    *cache = Some(Self::build_preview(entry));
+                }
+            }
+            _ => *cache = None,
+        }
+    }
+
+    fn blit(p: &mut Painter, img: &Image, x: f32, y: f32, max_w: f32, max_h: f32) -> f32 {
+        let scale = (max_w / img.width as f32)
+            .min(max_h / img.height as f32)
+            .min(1.0);
+        let dw = ((img.width as f32 * scale) as u32).max(1);
+        let dh = ((img.height as f32 * scale) as u32).max(1);
+        let scaled;
+        let img = if dw == img.width && dh == img.height {
+            img
+        } else {
+            scaled = img.scale_bilinear(dw, dh);
+            &scaled
+        };
+        let fb = p.framebuffer();
+        for row in 0..img.height {
+            for col in 0..img.width {
+                let px = img.pixel(col, row);
+                if px >> 24 != 0 {
+                    fb.set_pixel(
+                        x as i32 + col as i32,
+                        y as i32 + row as i32,
+                        Color::from_argb_u32(px),
+                    );
+                }
+            }
+        }
+        img.height as f32
+    }
+
+    pub(crate) fn draw_preview_pane(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
+        if !self.preview_open || w <= 920.0 {
+            return;
+        }
+        self.ensure_preview();
+        let t = &self.theme;
+        let x = w - PREVIEW_W;
+        let top = TABS_H + TOOLBAR_H;
+        let bottom = h - STATUS_H;
+        p.fill_rect(Rect::new(x, top, PREVIEW_W, bottom - top), t.surface);
+        p.fill_rect(Rect::new(x, top, 1.0, bottom - top), t.border);
+        text.draw(
+            p.framebuffer(),
+            "PREVIEW",
+            x + 18.0,
+            top + 30.0,
+            11.0,
+            t.text_muted,
+        );
+        let cache = self.preview_cache.borrow();
+        let Some(prev) = cache.as_ref() else {
+            text.draw(
+                p.framebuffer(),
+                "Select a file to preview it.",
+                x + 18.0,
+                top + 62.0,
+                13.5,
+                t.text_muted,
+            );
+            return;
+        };
+        let mut y = top + 58.0;
+        text.draw(
+            p.framebuffer(),
+            &text.fit(&prev.title, 16.0, PREVIEW_W - 36.0),
+            x + 18.0,
+            y,
+            16.0,
+            t.text,
+        );
+        y += 16.0;
+        if let Some(img) = &prev.image {
+            let ih = Self::blit(p, img, x + 18.0, y, PREVIEW_W - 36.0, 210.0);
+            p.border(
+                Rect::new(x + 18.0, y, PREVIEW_W - 36.0, ih),
+                6.0,
+                1.0,
+                t.border,
+            );
+            y += ih + 16.0;
+        } else if !prev.lines.is_empty() {
+            let box_h = (prev.lines.len().min(12) as f32) * 18.0 + 18.0;
+            p.rounded_rect(
+                Rect::new(x + 14.0, y, PREVIEW_W - 28.0, box_h),
+                8.0,
+                t.background,
+            );
+            p.border(
+                Rect::new(x + 14.0, y, PREVIEW_W - 28.0, box_h),
+                8.0,
+                1.0,
+                t.border,
+            );
+            for (i, line) in prev.lines.iter().take(12).enumerate() {
+                text.draw(
+                    p.framebuffer(),
+                    &text.fit(line, 12.0, PREVIEW_W - 52.0),
+                    x + 26.0,
+                    y + 24.0 + i as f32 * 18.0,
+                    12.0,
+                    t.text,
+                );
+            }
+            y += box_h + 16.0;
+        }
+        for (label, value) in &prev.fields {
+            if y > bottom - 24.0 {
+                break;
+            }
+            text.draw(
+                p.framebuffer(),
+                label,
+                x + 18.0,
+                y + 14.0,
+                12.0,
+                t.text_muted,
+            );
+            let v = text.fit(value, 12.5, PREVIEW_W - 118.0);
+            text.draw(p.framebuffer(), &v, x + 104.0, y + 14.0, 12.5, t.text);
+            y += 24.0;
+        }
+        text.draw(
+            p.framebuffer(),
+            "Space: quick look",
+            x + 18.0,
+            bottom - 16.0,
+            11.5,
+            t.text_muted,
+        );
+    }
+
+    pub(crate) fn draw_quicklook(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
+        if !self.quicklook {
+            return;
+        }
+        self.ensure_preview();
+        let t = &self.theme;
+        p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::from_argb_u32(0x9900_0000));
+        let bw = (w * 0.72).min(860.0);
+        let bh = (h * 0.8).min(640.0);
+        let r = Rect::new((w - bw) / 2.0, (h - bh) / 2.0, bw, bh);
+        p.shadow(
+            r,
+            16.0,
+            Point::new(0.0, 10.0),
+            32.0,
+            Color::from_argb_u32(0x6600_0000),
+        );
+        p.rounded_rect(r, 16.0, t.surface);
+        p.border(r, 16.0, 1.0, t.border);
+        let cache = self.preview_cache.borrow();
+        let Some(prev) = cache.as_ref() else {
+            text.draw(
+                p.framebuffer(),
+                "Nothing selected",
+                r.left() + 28.0,
+                r.top() + 48.0,
+                18.0,
+                t.text,
+            );
+            return;
+        };
+        text.draw(
+            p.framebuffer(),
+            &text.fit(&prev.title, 20.0, bw - 56.0),
+            r.left() + 28.0,
+            r.top() + 44.0,
+            20.0,
+            t.text,
+        );
+        let mut y = r.top() + 64.0;
+        if let Some(img) = &prev.image {
+            let ih = Self::blit(p, img, r.left() + 28.0, y, bw - 56.0, bh - 190.0);
+            y += ih + 18.0;
+        } else {
+            for line in prev.lines.iter().take(24) {
+                if y > r.bottom() - 90.0 {
+                    break;
+                }
+                text.draw(
+                    p.framebuffer(),
+                    &text.fit(line, 13.5, bw - 56.0),
+                    r.left() + 28.0,
+                    y + 14.0,
+                    13.5,
+                    t.text,
+                );
+                y += 21.0;
+            }
+            y += 8.0;
+        }
+        for (label, value) in prev.fields.iter().take(5) {
+            if y > r.bottom() - 44.0 {
+                break;
+            }
+            text.draw(
+                p.framebuffer(),
+                label,
+                r.left() + 28.0,
+                y + 14.0,
+                12.5,
+                t.text_muted,
+            );
+            text.draw(
+                p.framebuffer(),
+                &text.fit(value, 12.5, bw - 170.0),
+                r.left() + 130.0,
+                y + 14.0,
+                12.5,
+                t.text,
+            );
+            y += 23.0;
+        }
+        text.draw(
+            p.framebuffer(),
+            "Space or Esc to close",
+            r.left() + 28.0,
+            r.bottom() - 20.0,
+            12.0,
+            t.text_muted,
+        );
+    }
+}
+
+impl App {
+    // ---- breadcrumbs -----------------------------------------------------
+    pub(crate) fn breadcrumb_rects(
+        &self,
+        text: &TextRenderer,
+        w: f32,
+    ) -> Vec<(Rect, PathBuf, String)> {
+        let rect = address_rect(w);
+        let cur = self.tab_ref().current.clone();
+        let mut chain: Vec<PathBuf> = cur.ancestors().map(|p| p.to_path_buf()).collect();
+        chain.reverse();
+        let label = |p: &PathBuf| -> String {
+            p.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| p.display().to_string())
+        };
+        // Drop middle segments until it fits.
+        let avail = rect.width() - 24.0;
+        let measure = |segs: &[PathBuf]| -> f32 {
+            segs.iter()
+                .map(|p| text.width(&label(p), 13.5) + 26.0)
+                .sum()
+        };
+        let mut segs = chain.clone();
+        let mut elided = false;
+        while segs.len() > 2 && measure(&segs) > avail {
+            segs.remove(1);
+            elided = true;
+        }
+        let mut out = Vec::new();
+        let mut x = rect.left() + 10.0;
+        for (i, seg) in segs.iter().enumerate() {
+            if elided && i == 1 {
+                out.push((
+                    Rect::new(x, rect.top() + 5.0, 22.0, 26.0),
+                    seg.clone(),
+                    "…".into(),
+                ));
+                x += 30.0;
+            }
+            let lab = label(seg);
+            let sw = text.width(&lab, 13.5) + 16.0;
+            out.push((Rect::new(x, rect.top() + 5.0, sw, 26.0), seg.clone(), lab));
+            x += sw + 10.0;
+        }
+        out
+    }
+    pub(crate) fn draw_breadcrumbs(&self, p: &mut Painter, text: &TextRenderer, w: f32) {
+        let t = &self.theme;
+        let rect = address_rect(w);
+        p.rounded_rect(rect, 9.0, t.background);
+        p.border(rect, 9.0, 1.0, t.border);
+        let segs = self.breadcrumb_rects(text, w);
+        let n = segs.len();
+        for (i, (r, _, lab)) in segs.iter().enumerate() {
+            let last = i + 1 == n;
+            if r.contains(self.hover) && !last {
+                p.rounded_rect(*r, 6.0, t.surface_hover);
+            }
+            text.draw(
+                p.framebuffer(),
+                lab,
+                r.left() + 8.0,
+                r.center().y + 5.0,
+                13.5,
+                if last { t.text } else { t.accent },
+            );
+            if !last {
+                text.draw(
+                    p.framebuffer(),
+                    "›",
+                    r.right() + 1.0,
+                    r.center().y + 5.0,
+                    13.5,
+                    t.text_muted,
+                );
+            }
+        }
+    }
+
+    // ---- top buttons -----------------------------------------------------
+    pub(crate) fn top_buttons(w: f32) -> Vec<(&'static str, Rect)> {
+        let labels = [("dual", 58.0), ("preview", 78.0), ("theme", 66.0)];
+        let mut x = w - 10.0;
+        let mut out = Vec::new();
+        for (id, bw) in labels {
+            x -= bw;
+            out.push((id, Rect::new(x, 6.0, bw - 6.0, TABS_H - 8.0)));
+        }
+        out
+    }
+    pub(crate) fn draw_top_buttons(&self, p: &mut Painter, text: &TextRenderer, w: f32) {
+        let t = &self.theme;
+        for (id, r) in Self::top_buttons(w) {
+            let (label, on) = match id {
+                "theme" => (if t.is_dark() { "Light" } else { "Dark" }, t.is_dark()),
+                "preview" => ("Preview", self.preview_open),
+                _ => ("Dual", self.dual),
+            };
+            p.rounded_rect(r, 8.0, if on { t.surface_selected } else { t.background });
+            let tw = text.width(label, 12.5);
+            text.draw(
+                p.framebuffer(),
+                label,
+                r.left() + (r.width() - tw) / 2.0,
+                r.center().y + 4.5,
+                12.5,
+                t.text,
+            );
+        }
+    }
+
+    // ---- dual pane -------------------------------------------------------
+    pub(crate) fn pane_rects(&self, w: f32, h: f32) -> (Rect, Rect) {
+        let right = self.content_right(w);
+        let top = content_top();
+        let mid = SIDEBAR_W + (right - SIDEBAR_W) / 2.0;
+        (
+            Rect::new(SIDEBAR_W, top, mid - SIDEBAR_W, h - top - STATUS_H),
+            Rect::new(mid, top, right - mid, h - top - STATUS_H),
+        )
+    }
+    fn draw_pane(
+        &self,
+        p: &mut Painter,
+        text: &TextRenderer,
+        rect: Rect,
+        state: &TabState,
+        active: bool,
+    ) {
+        let t = &self.theme;
+        p.fill_rect(
+            Rect::new(rect.left(), rect.top() - HEADER_H, rect.width(), HEADER_H),
+            t.surface,
+        );
+        text.draw(
+            p.framebuffer(),
+            &text.fit(
+                &state.current.display().to_string(),
+                12.5,
+                rect.width() - 70.0,
+            ),
+            rect.left() + 14.0,
+            rect.top() - 14.0,
+            12.5,
+            if active { t.accent } else { t.text_muted },
+        );
+        if active {
+            p.fill_rect(
+                Rect::new(rect.left(), rect.top() - 3.0, rect.width(), 3.0),
+                t.accent,
+            );
+        }
+        p.push_clip(rect);
+        let first = (state.scroll / ROW_H).floor().max(0.0) as usize;
+        let visible = (rect.height() / ROW_H).ceil() as usize + 1;
+        for vi in first..(first + visible).min(state.visible.len()) {
+            let Some(entry) = state.visible.get(vi).and_then(|&i| state.entries.get(i)) else {
+                continue;
+            };
+            let y = rect.top() + vi as f32 * ROW_H - state.scroll;
+            if state.selected.contains(&entry.path) {
+                p.fill_rect(
+                    Rect::new(rect.left(), y, rect.width(), ROW_H),
+                    if active {
+                        t.surface_selected
+                    } else {
+                        t.surface_hover
+                    },
+                );
+            }
+            let icon = if entry.is_dir {
+                Color::rgb(245, 197, 66)
+            } else {
+                t.accent.with_alpha(46)
+            };
+            p.rounded_rect(
+                Rect::new(rect.left() + 12.0, y + 6.0, 24.0, 24.0),
+                6.0,
+                icon,
+            );
+            text.draw(
+                p.framebuffer(),
+                &text.fit(&entry.name, 13.5, rect.width() - 130.0),
+                rect.left() + 46.0,
+                y + 24.0,
+                13.5,
+                t.text,
+            );
+            let size = if entry.is_dir {
+                "—".into()
+            } else {
+                format_size(entry.size)
+            };
+            let sw = text.width(&size, 12.5);
+            text.draw(
+                p.framebuffer(),
+                &size,
+                rect.right() - 14.0 - sw,
+                y + 24.0,
+                12.5,
+                t.text_muted,
+            );
+        }
+        p.pop_clip();
+        p.fill_rect(
+            Rect::new(
+                rect.right() - 1.0,
+                rect.top() - HEADER_H,
+                1.0,
+                rect.height() + HEADER_H,
+            ),
+            t.border,
+        );
+    }
+    pub(crate) fn draw_dual(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
+        let (a, b) = self.pane_rects(w, h);
+        let primary = {
+            let id = self.tabs.active_id().expect("tab");
+            &self.states[&id]
+        };
+        self.draw_pane(p, text, a, primary, self.active_pane == 0);
+        if let Some(state) = &self.pane_b {
+            self.draw_pane(p, text, b, state, self.active_pane == 1);
+        }
+    }
+    /// Returns true if the click was handled as a dual-pane content click.
+    pub(crate) fn dual_click(
+        &mut self,
+        x: f32,
+        y: f32,
+        button: MouseButton,
+        mods: Modifiers,
+        w: f32,
+        h: f32,
+        text: &TextRenderer,
+    ) -> bool {
+        if !self.dual || y < content_top() || x < SIDEBAR_W || x >= self.content_right(w) {
+            return false;
+        }
+        let (a, b) = self.pane_rects(w, h);
+        let pane = if a.contains(Point::new(x, y)) { 0 } else { 1 };
+        let rect = if pane == 0 { a } else { b };
+        if pane != self.active_pane {
+            self.active_pane = pane;
+            self.search.set_text("");
+            self.refilter();
+            self.sync_address();
+        }
+        let vi = ((y - rect.top() + self.tab_ref().scroll) / ROW_H).floor() as usize;
+        match button {
+            MouseButton::Right => {
+                if vi < self.tab_ref().visible.len() {
+                    self.select_click(vi, Modifiers::NONE);
+                    self.open_menu(x, y, w, h, text, true);
+                } else {
+                    self.open_menu(x, y, w, h, text, false);
+                }
+            }
+            MouseButton::Left => {
+                if vi < self.tab_ref().visible.len() {
+                    let entry = self.visible_entry(vi).cloned();
+                    self.select_click(vi, mods);
+                    if let Some(entry) = entry {
+                        let now = Instant::now();
+                        let double = matches!(&self.last_click, Some((p, t)) if *p == entry.path && now.duration_since(*t) < Duration::from_millis(450));
+                        self.last_click = Some((entry.path.clone(), now));
+                        if double && !mods.primary() && !mods.shift {
+                            self.open_entry(&entry);
+                        }
+                    }
+                } else if !mods.primary() && !mods.shift {
+                    self.tab().selected.clear();
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+    pub(crate) fn on_wheel(&mut self, delta_y: f32, w: f32, h: f32) {
+        if self.dup_view.is_some() {
+            self.overlay_scroll = (self.overlay_scroll + delta_y * 3.0).max(0.0);
+            return;
+        }
+        if self.dual {
+            let (a, _) = self.pane_rects(w, h);
+            let pane = if self.hover.x < a.right() { 0 } else { 1 };
+            let saved = self.active_pane;
+            self.active_pane = pane;
+            let max = (self.tab_ref().visible.len() as f32 * ROW_H
+                - (h - content_top() - STATUS_H))
+                .max(0.0);
+            self.tab().scroll = (self.tab_ref().scroll + delta_y * ROW_H).clamp(0.0, max);
+            self.active_pane = saved;
+            return;
+        }
+        let tab = self.tab_ref();
+        let content_h = h - content_top() - STATUS_H;
+        let cols = grid_cols(self.content_right(w) - SIDEBAR_W);
+        let total = if self.grid {
+            (tab.visible.len() as f32 / cols as f32).ceil() * CELL_H
+        } else {
+            tab.visible.len() as f32 * ROW_H
+        };
+        let max = (total - content_h).max(0.0);
+        let step = if self.grid { CELL_H } else { ROW_H };
+        self.tab().scroll = (self.tab_ref().scroll + delta_y * step).clamp(0.0, max);
+    }
+
+    // ---- command palette -------------------------------------------------
+    pub(crate) fn palette_matches(&self) -> Vec<usize> {
+        let Some(pal) = &self.palette else {
+            return Vec::new();
+        };
+        let q = pal.field.text().trim().to_string();
+        let mut scored: Vec<(i32, usize)> = COMMANDS
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, label, _))| fuzzy_score(&q, label).map(|s| (s, i)))
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0));
+        scored.into_iter().map(|(_, i)| i).collect()
+    }
+    pub(crate) fn open_palette(&mut self) {
+        self.palette = Some(Palette {
+            field: TextField::new(ui::WidgetId(10), "Type a command…"),
+            sel: 0,
+        });
+        self.focus = Focus::None;
+    }
+    pub(crate) fn run_command(&mut self, id: &str, window: &mut dyn Window) {
+        match id {
+            "quick-look" => {
+                if !self.selected_entries().is_empty() {
+                    self.quicklook = true;
+                }
+            }
+            "toggle-preview" => self.toggle_preview(),
+            "toggle-theme" => self.toggle_theme(),
+            "toggle-dual" => self.toggle_dual(),
+            "switch-pane" => self.switch_pane(),
+            "batch-rename" => self.open_batch(),
+            "duplicates" => self.open_duplicates(),
+            "treemap" => self.open_treemap(),
+            "nearby" => self.open_nearby(),
+            "new-folder" => self.new_folder(),
+            "new-tab" => self.new_tab(),
+            "refresh" => self.reload(),
+            "toggle-hidden" => {
+                self.show_hidden = !self.show_hidden;
+                self.refilter();
+            }
+            "toggle-grid" => {
+                self.grid = !self.grid;
+                self.tab().scroll = 0.0;
+            }
+            "properties" => self.show_properties(),
+            "copy-path" => self.menu_action("copy-path", window),
+            "trash" => self.trash_selected(),
+            "go-home" => {
+                if let Some(home) = unify_core::home_dir() {
+                    self.navigate(home);
+                }
+            }
+            "go-up" => {
+                if let Some(parent) = self.tab_ref().current.parent().map(|p| p.to_path_buf()) {
+                    self.navigate(parent);
+                }
+            }
+            "sort-name" => {
+                self.sort_key = SortKey::Name;
+                self.reload();
+            }
+            "sort-size" => {
+                self.sort_key = SortKey::Size;
+                self.sort_asc = false;
+                self.reload();
+            }
+            "sort-date" => {
+                self.sort_key = SortKey::Modified;
+                self.sort_asc = false;
+                self.reload();
+            }
+            "select-all" => {
+                let paths: Vec<PathBuf> = self
+                    .tab_ref()
+                    .visible
+                    .iter()
+                    .filter_map(|&i| self.tab_ref().entries.get(i))
+                    .map(|e| e.path.clone())
+                    .collect();
+                self.tab().selected = paths.into_iter().collect();
+            }
+            _ => {}
+        }
+    }
+    fn draw_palette(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
+        let Some(pal) = &self.palette else { return };
+        let t = &self.theme;
+        p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::from_argb_u32(0x6600_0000));
+        let matches = self.palette_matches();
+        let bw = 560.0f32.min(w - 40.0);
+        let rows = matches.len().min(10);
+        let bh = 76.0 + rows as f32 * 38.0 + 14.0;
+        let r = Rect::new((w - bw) / 2.0, (h * 0.16).min(h - bh - 20.0), bw, bh);
+        p.shadow(
+            r,
+            14.0,
+            Point::new(0.0, 8.0),
+            28.0,
+            Color::from_argb_u32(0x5500_0000),
+        );
+        p.rounded_rect(r, 14.0, t.surface);
+        p.border(r, 14.0, 1.0, t.border);
+        self.draw_field(
+            p,
+            text,
+            Rect::new(r.left() + 16.0, r.top() + 14.0, bw - 32.0, 40.0),
+            &pal.field,
+            true,
+        );
+        if matches.is_empty() {
+            text.draw(
+                p.framebuffer(),
+                "No matching commands",
+                r.left() + 24.0,
+                r.top() + 92.0,
+                13.5,
+                t.text_muted,
+            );
+        }
+        for (row, &ci) in matches.iter().take(10).enumerate() {
+            let (_, label, shortcut) = COMMANDS[ci];
+            let y = r.top() + 66.0 + row as f32 * 38.0;
+            if row == pal.sel.min(matches.len().saturating_sub(1)) {
+                p.rounded_rect(
+                    Rect::new(r.left() + 10.0, y, bw - 20.0, 34.0),
+                    8.0,
+                    t.surface_selected,
+                );
+            }
+            text.draw(
+                p.framebuffer(),
+                label,
+                r.left() + 24.0,
+                y + 23.0,
+                14.0,
+                t.text,
+            );
+            if !shortcut.is_empty() {
+                let sw = text.width(shortcut, 12.0);
+                text.draw(
+                    p.framebuffer(),
+                    shortcut,
+                    r.right() - 24.0 - sw,
+                    y + 23.0,
+                    12.0,
+                    t.text_muted,
+                );
+            }
+        }
+    }
+
+    // ---- batch rename ----------------------------------------------------
+    pub(crate) fn open_batch(&mut self) {
+        let paths: Vec<PathBuf> = self
+            .selected_entries()
+            .iter()
+            .map(|e| e.path.clone())
+            .collect();
+        if paths.is_empty() {
+            self.tab().status = "Select files first for batch rename".into();
+            return;
+        }
+        let mut field = TextField::new(ui::WidgetId(11), "Pattern, e.g. {name} ({n}).{ext}");
+        field.set_text("{name} ({n}).{ext}");
+        field.select_all();
+        self.batch = Some(BatchDlg { field, paths });
+        self.focus = Focus::None;
+    }
+    fn draw_batch(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
+        let Some(batch) = &self.batch else { return };
+        let t = &self.theme;
+        p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::from_argb_u32(0x6600_0000));
+        let spec = RenameSpec {
+            pattern: batch.field.text().to_string(),
+            ..Default::default()
+        };
+        let plans = plan_batch_rename(&batch.paths, &spec);
+        let bw = 640.0f32.min(w - 40.0);
+        let rows = plans.len().min(10);
+        let bh = 168.0 + rows as f32 * 26.0;
+        let r = Rect::new((w - bw) / 2.0, (h - bh) / 2.0, bw, bh);
+        p.shadow(
+            r,
+            14.0,
+            Point::new(0.0, 8.0),
+            28.0,
+            Color::from_argb_u32(0x5500_0000),
+        );
+        p.rounded_rect(r, 14.0, t.surface);
+        p.border(r, 14.0, 1.0, t.border);
+        text.draw(
+            p.framebuffer(),
+            &format!("Batch rename {} item(s)", batch.paths.len()),
+            r.left() + 24.0,
+            r.top() + 40.0,
+            17.0,
+            t.text,
+        );
+        self.draw_field(
+            p,
+            text,
+            Rect::new(r.left() + 24.0, r.top() + 56.0, bw - 48.0, 38.0),
+            &batch.field,
+            true,
+        );
+        text.draw(
+            p.framebuffer(),
+            "Placeholders: {name} {ext} {n} {n:03} {date} {parent}",
+            r.left() + 24.0,
+            r.top() + 116.0,
+            12.0,
+            t.text_muted,
+        );
+        for (i, plan) in plans.iter().take(10).enumerate() {
+            let y = r.top() + 142.0 + i as f32 * 26.0;
+            let old = plan
+                .from
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let line = format!("{old}  →  {}", plan.new_name);
+            text.draw(
+                p.framebuffer(),
+                &text.fit(&line, 13.0, bw - 140.0),
+                r.left() + 24.0,
+                y,
+                13.0,
+                if plan.conflict { t.danger } else { t.text },
+            );
+            if plan.conflict {
+                text.draw(
+                    p.framebuffer(),
+                    "conflict",
+                    r.right() - 84.0,
+                    y,
+                    12.0,
+                    t.danger,
+                );
+            }
+        }
+        text.draw(
+            p.framebuffer(),
+            "Enter: rename    Esc: cancel",
+            r.left() + 24.0,
+            r.bottom() - 18.0,
+            12.0,
+            t.text_muted,
+        );
+    }
+
+    // ---- duplicates / treemap -------------------------------------------
+    pub(crate) fn open_duplicates(&mut self) {
+        let dir = self.tab_ref().current.clone();
+        self.tab().status = "Scanning for duplicates…".into();
+        let groups = find_duplicates_in(&dir);
+        let wasted: u64 = groups.iter().map(|g| g.wasted_bytes()).sum();
+        self.tab().status = format!(
+            "{} duplicate group(s), {} reclaimable",
+            groups.len(),
+            format_size(wasted)
+        );
+        self.dup_view = Some(groups);
+        self.overlay_scroll = 0.0;
+    }
+    pub(crate) fn open_treemap(&mut self) {
+        let mut items: Vec<(String, u64, PathBuf, bool)> = self
+            .tab_ref()
+            .entries
+            .iter()
+            .map(|e| {
+                let size = if e.is_dir {
+                    unify_core::folder_size(&e.path)
+                } else {
+                    e.size
+                };
+                (e.name.clone(), size.max(1), e.path.clone(), e.is_dir)
+            })
+            .collect();
+        items.sort_by(|a, b| b.1.cmp(&a.1));
+        self.treemap = Some(items);
+    }
+    fn content_overlay_rect(&self, w: f32, h: f32) -> Rect {
+        Rect::new(
+            SIDEBAR_W,
+            TABS_H + TOOLBAR_H,
+            self.content_right(w) - SIDEBAR_W,
+            h - TABS_H - TOOLBAR_H - STATUS_H,
+        )
+    }
+    fn draw_duplicates(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
+        let Some(groups) = &self.dup_view else { return };
+        let t = &self.theme;
+        let r = self.content_overlay_rect(w, h);
+        p.fill_rect(r, t.surface);
+        text.draw(
+            p.framebuffer(),
+            "Duplicate finder",
+            r.left() + 20.0,
+            r.top() + 36.0,
+            18.0,
+            t.text,
+        );
+        let wasted: u64 = groups.iter().map(|g| g.wasted_bytes()).sum();
+        text.draw(
+            p.framebuffer(),
+            &format!(
+                "{} group(s) · {} reclaimable · Esc to close",
+                groups.len(),
+                format_size(wasted)
+            ),
+            r.left() + 20.0,
+            r.top() + 60.0,
+            13.0,
+            t.text_muted,
+        );
+        if groups.is_empty() {
+            text.draw(
+                p.framebuffer(),
+                "No duplicates found in this folder.",
+                r.left() + 20.0,
+                r.top() + 96.0,
+                14.0,
+                t.text,
+            );
+        }
+        p.push_clip(Rect::new(
+            r.left(),
+            r.top() + 74.0,
+            r.width(),
+            r.height() - 74.0,
+        ));
+        let mut y = r.top() + 96.0 - self.overlay_scroll * 22.0;
+        for g in groups {
+            if y > r.top() + 60.0 {
+                text.draw(
+                    p.framebuffer(),
+                    &format!(
+                        "{} × {}  ({} wasted)",
+                        g.paths.len(),
+                        format_size(g.size),
+                        format_size(g.wasted_bytes())
+                    ),
+                    r.left() + 20.0,
+                    y,
+                    13.5,
+                    t.accent,
+                );
+            }
+            y += 22.0;
+            for path in &g.paths {
+                if y > r.top() + 60.0 && y < r.bottom() {
+                    text.draw(
+                        p.framebuffer(),
+                        &text.fit(&path.display().to_string(), 12.5, r.width() - 64.0),
+                        r.left() + 40.0,
+                        y,
+                        12.5,
+                        t.text,
+                    );
+                }
+                y += 20.0;
+            }
+            y += 8.0;
+            if y > r.bottom() + 40.0 {
+                break;
+            }
+        }
+        p.pop_clip();
+    }
+    fn draw_treemap(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
+        let Some(items) = &self.treemap else { return };
+        let t = &self.theme;
+        let r = self.content_overlay_rect(w, h);
+        p.fill_rect(r, t.surface);
+        let total: u64 = items.iter().map(|i| i.1).sum();
+        text.draw(
+            p.framebuffer(),
+            &format!(
+                "Disk usage — {} total · click a folder to open · Esc to close",
+                format_size(total)
+            ),
+            r.left() + 20.0,
+            r.top() + 34.0,
+            15.0,
+            t.text,
+        );
+        let area = Rect::new(
+            r.left() + 16.0,
+            r.top() + 50.0,
+            r.width() - 32.0,
+            r.height() - 66.0,
+        );
+        let palette = [
+            Color::rgb(59, 130, 246),
+            Color::rgb(16, 185, 129),
+            Color::rgb(245, 158, 11),
+            Color::rgb(139, 92, 246),
+            Color::rgb(236, 72, 153),
+            Color::rgb(20, 184, 166),
+            Color::rgb(249, 115, 22),
+            Color::rgb(100, 116, 139),
+        ];
+        fn layout(
+            items: &[(String, u64, PathBuf, bool)],
+            rect: Rect,
+            depth: usize,
+            out: &mut Vec<(Rect, usize)>,
+            offset: usize,
+        ) {
+            if items.is_empty() || rect.width() < 4.0 || rect.height() < 4.0 {
+                return;
+            }
+            if items.len() == 1 {
+                out.push((rect, offset));
+                return;
+            }
+            let total: u64 = items.iter().map(|i| i.1).sum();
+            // Split near half by size.
+            let (mut acc, mut split) = (0u64, 1usize);
+            for (i, item) in items.iter().enumerate() {
+                acc += item.1;
+                if acc * 2 >= total {
+                    split = (i + 1).min(items.len() - 1).max(1);
+                    break;
+                }
+            }
+            let first_total: u64 = items[..split].iter().map(|i| i.1).sum();
+            let frac = first_total as f32 / total.max(1) as f32;
+            if rect.width() >= rect.height() {
+                let w1 = rect.width() * frac;
+                layout(
+                    &items[..split],
+                    Rect::new(rect.left(), rect.top(), w1, rect.height()),
+                    depth + 1,
+                    out,
+                    offset,
+                );
+                layout(
+                    &items[split..],
+                    Rect::new(
+                        rect.left() + w1,
+                        rect.top(),
+                        rect.width() - w1,
+                        rect.height(),
+                    ),
+                    depth + 1,
+                    out,
+                    offset + split,
+                );
+            } else {
+                let h1 = rect.height() * frac;
+                layout(
+                    &items[..split],
+                    Rect::new(rect.left(), rect.top(), rect.width(), h1),
+                    depth + 1,
+                    out,
+                    offset,
+                );
+                layout(
+                    &items[split..],
+                    Rect::new(
+                        rect.left(),
+                        rect.top() + h1,
+                        rect.width(),
+                        rect.height() - h1,
+                    ),
+                    depth + 1,
+                    out,
+                    offset + split,
+                );
+            }
+        }
+        let mut tiles = Vec::new();
+        layout(items, area, 0, &mut tiles, 0);
+        for (tile, idx) in tiles {
+            let (name, size, _, is_dir) = &items[idx];
+            let inset = Rect::new(
+                tile.left() + 1.5,
+                tile.top() + 1.5,
+                (tile.width() - 3.0).max(1.0),
+                (tile.height() - 3.0).max(1.0),
+            );
+            p.rounded_rect(
+                inset,
+                6.0,
+                palette[idx % palette.len()].with_alpha(if *is_dir { 235 } else { 200 }),
+            );
+            if tile.width() > 74.0 && tile.height() > 40.0 {
+                text.draw(
+                    p.framebuffer(),
+                    &text.fit(name, 12.5, tile.width() - 16.0),
+                    tile.left() + 9.0,
+                    tile.top() + 22.0,
+                    12.5,
+                    Color::WHITE,
+                );
+                text.draw(
+                    p.framebuffer(),
+                    &format_size(*size),
+                    tile.left() + 9.0,
+                    tile.top() + 42.0,
+                    11.5,
+                    Color::WHITE.with_alpha(220),
+                );
+            }
+        }
+    }
+    pub(crate) fn treemap_click(&mut self, x: f32, y: f32, w: f32, h: f32) -> bool {
+        if self.treemap.is_none() {
+            return false;
+        }
+        // Recompute tiles the same way draw does (small N in a folder view).
+        let items = self.treemap.clone().unwrap();
+        let r = self.content_overlay_rect(w, h);
+        let area = Rect::new(
+            r.left() + 16.0,
+            r.top() + 50.0,
+            r.width() - 32.0,
+            r.height() - 66.0,
+        );
+        fn find(
+            items: &[(String, u64, PathBuf, bool)],
+            rect: Rect,
+            p: Point,
+            offset: usize,
+        ) -> Option<usize> {
+            if items.is_empty() || !rect.contains(p) {
+                return None;
+            }
+            if items.len() == 1 {
+                return Some(offset);
+            }
+            let total: u64 = items.iter().map(|i| i.1).sum();
+            let (mut acc, mut split) = (0u64, 1usize);
+            for (i, item) in items.iter().enumerate() {
+                acc += item.1;
+                if acc * 2 >= total {
+                    split = (i + 1).min(items.len() - 1).max(1);
+                    break;
+                }
+            }
+            let first_total: u64 = items[..split].iter().map(|i| i.1).sum();
+            let frac = first_total as f32 / total.max(1) as f32;
+            if rect.width() >= rect.height() {
+                let w1 = rect.width() * frac;
+                find(
+                    &items[..split],
+                    Rect::new(rect.left(), rect.top(), w1, rect.height()),
+                    p,
+                    offset,
+                )
+                .or_else(|| {
+                    find(
+                        &items[split..],
+                        Rect::new(
+                            rect.left() + w1,
+                            rect.top(),
+                            rect.width() - w1,
+                            rect.height(),
+                        ),
+                        p,
+                        offset + split,
+                    )
+                })
+            } else {
+                let h1 = rect.height() * frac;
+                find(
+                    &items[..split],
+                    Rect::new(rect.left(), rect.top(), rect.width(), h1),
+                    p,
+                    offset,
+                )
+                .or_else(|| {
+                    find(
+                        &items[split..],
+                        Rect::new(
+                            rect.left(),
+                            rect.top() + h1,
+                            rect.width(),
+                            rect.height() - h1,
+                        ),
+                        p,
+                        offset + split,
+                    )
+                })
+            }
+        }
+        if let Some(idx) = find(&items, area, Point::new(x, y), 0) {
+            let (_, _, path, is_dir) = items[idx].clone();
+            if is_dir {
+                self.treemap = None;
+                self.navigate(path);
+            } else {
+                self.treemap = None;
+                self.tab().selected = HashSet::from([path]);
+            }
+            return true;
+        }
+        false
+    }
+
+    // ---- nearby share ----------------------------------------------------
+    pub(crate) fn open_nearby(&mut self) {
+        let paths: Vec<PathBuf> = self
+            .selected_entries()
+            .iter()
+            .filter(|e| !e.is_dir)
+            .map(|e| e.path.clone())
+            .collect();
+        if paths.is_empty() {
+            self.tab().status = "Select file(s) to share nearby".into();
+            return;
+        }
+        let mut addr = TextField::new(
+            ui::WidgetId(12),
+            "Receiver address, e.g. 192.168.1.20:48123",
+        );
+        addr.set_text("");
+        let mut pin = TextField::new(ui::WidgetId(13), "PIN");
+        pin.set_text(generate_pin());
+        self.nearby = Some(NearbyDlg {
+            addr,
+            pin,
+            pin_focus: false,
+            paths,
+        });
+        self.focus = Focus::None;
+    }
+    fn draw_nearby(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
+        let Some(dlg) = &self.nearby else { return };
+        let t = &self.theme;
+        p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::from_argb_u32(0x6600_0000));
+        let bw = 560.0f32.min(w - 40.0);
+        let bh = 380.0;
+        let r = Rect::new((w - bw) / 2.0, (h - bh) / 2.0, bw, bh);
+        p.shadow(
+            r,
+            14.0,
+            Point::new(0.0, 8.0),
+            28.0,
+            Color::from_argb_u32(0x5500_0000),
+        );
+        p.rounded_rect(r, 14.0, t.surface);
+        p.border(r, 14.0, 1.0, t.border);
+        text.draw(
+            p.framebuffer(),
+            "Share nearby",
+            r.left() + 24.0,
+            r.top() + 42.0,
+            18.0,
+            t.text,
+        );
+        text.draw(
+            p.framebuffer(),
+            "Nearby devices",
+            r.left() + 24.0,
+            r.top() + 76.0,
+            13.0,
+            t.text_muted,
+        );
+        p.rounded_rect(
+            Rect::new(r.left() + 24.0, r.top() + 88.0, bw - 48.0, 54.0),
+            10.0,
+            t.background,
+        );
+        p.border(
+            Rect::new(r.left() + 24.0, r.top() + 88.0, bw - 48.0, 54.0),
+            10.0,
+            1.0,
+            t.border,
+        );
+        text.draw(
+            p.framebuffer(),
+            "Searching for nearby devices…",
+            r.left() + 40.0,
+            r.top() + 112.0,
+            13.5,
+            t.text,
+        );
+        text.draw(
+            p.framebuffer(),
+            "No devices found yet — enter the receiver address below.",
+            r.left() + 40.0,
+            r.top() + 132.0,
+            12.0,
+            t.text_muted,
+        );
+        text.draw(
+            p.framebuffer(),
+            &format!(
+                "Sending {} file(s). The receiver must enter this PIN.",
+                dlg.paths.len()
+            ),
+            r.left() + 24.0,
+            r.top() + 172.0,
+            13.0,
+            t.text_muted,
+        );
+        self.draw_field(
+            p,
+            text,
+            Rect::new(r.left() + 24.0, r.top() + 188.0, bw - 48.0, 40.0),
+            &dlg.addr,
+            !dlg.pin_focus,
+        );
+        text.draw(
+            p.framebuffer(),
+            "PIN (Tab to edit)",
+            r.left() + 24.0,
+            r.top() + 258.0,
+            12.5,
+            t.text_muted,
+        );
+        self.draw_field(
+            p,
+            text,
+            Rect::new(r.left() + 24.0, r.top() + 268.0, 160.0, 40.0),
+            &dlg.pin,
+            dlg.pin_focus,
+        );
+        let send = Rect::new(r.right() - 164.0, r.top() + 268.0, 140.0, 40.0);
+        p.rounded_rect(send, 9.0, t.accent);
+        text.draw(
+            p.framebuffer(),
+            "Send",
+            send.left() + 52.0,
+            send.center().y + 5.0,
+            14.0,
+            t.accent_text,
+        );
+        text.draw(
+            p.framebuffer(),
+            "Enter: send    Esc: cancel",
+            r.left() + 24.0,
+            r.bottom() - 20.0,
+            12.0,
+            t.text_muted,
+        );
+    }
+    pub(crate) fn nearby_send(&mut self) {
+        let Some(dlg) = self.nearby.take() else {
+            return;
+        };
+        let addr_text = dlg.addr.text().trim().to_string();
+        let pin = dlg.pin.text().trim().to_string();
+        let paths = dlg.paths.clone();
+        let Some(addr) = addr_text
+            .to_socket_addrs()
+            .ok()
+            .and_then(|mut it| it.next())
+        else {
+            self.tab().status = format!("Nearby: cannot resolve '{addr_text}' (use host:port)");
+            self.nearby = Some(dlg);
+            return;
+        };
+        let (tx, rx) = channel::<String>();
+        self.nearby_rx = Some(rx);
+        self.tab().status = format!("Nearby: sending {} file(s) to {addr}…", paths.len());
+        std::thread::spawn(move || {
+            let identity = DeviceIdentity::generate("Unify Explorer");
+            let msg = match send_files(addr, &identity, &pin, &paths) {
+                Ok(()) => format!("Nearby: sent {} file(s), verified by receiver", paths.len()),
+                Err(e) => format!("Nearby send failed: {e:?}"),
+            };
+            let _ = tx.send(msg);
+        });
+    }
+    pub(crate) fn poll_nearby(&mut self) -> bool {
+        if let Some(rx) = &self.nearby_rx {
+            if let Ok(msg) = rx.try_recv() {
+                self.tab().status = msg;
+                self.nearby_rx = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn draw_overlays(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
+        self.draw_duplicates(p, text, w, h);
+        self.draw_treemap(p, text, w, h);
+        self.draw_quicklook(p, text, w, h);
+        self.draw_batch(p, text, w, h);
+        self.draw_nearby(p, text, w, h);
+        self.draw_palette(p, text, w, h);
+    }
+
+    // ---- overlay input ---------------------------------------------------
+    fn edit_field_key(field: &mut TextField, key: Key, mods: Modifiers) {
+        match key {
+            Key::Backspace => field.backspace(),
+            Key::Delete => field.delete(),
+            Key::Left => field.move_left(mods.shift),
+            Key::Right => field.move_right(mods.shift),
+            Key::Home => field.home(mods.shift),
+            Key::End => field.end(mods.shift),
+            Key::Char('a') if mods.primary() => field.select_all(),
+            Key::Char('z') if mods.primary() => field.undo(),
+            Key::Char('y') if mods.primary() => field.redo(),
+            _ => {}
+        }
+    }
+    /// Some(quit) if an overlay consumed the key.
+    pub(crate) fn overlay_key(
+        &mut self,
+        key: Key,
+        mods: Modifiers,
+        window: &mut dyn Window,
+    ) -> Option<bool> {
+        if self.palette.is_some() {
+            match key {
+                Key::Escape => self.palette = None,
+                Key::Up => {
+                    if let Some(pal) = &mut self.palette {
+                        pal.sel = pal.sel.saturating_sub(1);
+                    }
+                }
+                Key::Down => {
+                    let n = self.palette_matches().len();
+                    if let Some(pal) = &mut self.palette {
+                        pal.sel = (pal.sel + 1).min(n.saturating_sub(1).min(9));
+                    }
+                }
+                Key::Enter => {
+                    let matches = self.palette_matches();
+                    let sel = self.palette.as_ref().map(|p| p.sel).unwrap_or(0);
+                    self.palette = None;
+                    if let Some(&ci) = matches.get(sel.min(matches.len().saturating_sub(1))) {
+                        self.run_command(COMMANDS[ci].0, window);
+                    }
+                }
+                _ => {
+                    if let Some(pal) = &mut self.palette {
+                        Self::edit_field_key(&mut pal.field, key, mods);
+                        pal.sel = 0;
+                    }
+                }
+            }
+            return Some(false);
+        }
+        if self.batch.is_some() {
+            match key {
+                Key::Escape => self.batch = None,
+                Key::Enter => {
+                    let batch = self.batch.take().unwrap();
+                    let spec = RenameSpec {
+                        pattern: batch.field.text().to_string(),
+                        ..Default::default()
+                    };
+                    match batch_rename(&batch.paths, &spec) {
+                        Ok(new_paths) => {
+                            self.reload();
+                            self.tab().selected = new_paths.into_iter().collect();
+                            self.tab().status = "Batch rename done".into();
+                        }
+                        Err(e) => {
+                            self.reload();
+                            self.tab().status = format!("Batch rename failed: {e:?}");
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(batch) = &mut self.batch {
+                        Self::edit_field_key(&mut batch.field, key, mods);
+                    }
+                }
+            }
+            return Some(false);
+        }
+        if self.nearby.is_some() {
+            match key {
+                Key::Escape => self.nearby = None,
+                Key::Tab => {
+                    if let Some(dlg) = &mut self.nearby {
+                        dlg.pin_focus = !dlg.pin_focus;
+                    }
+                }
+                Key::Enter => self.nearby_send(),
+                _ => {
+                    if let Some(dlg) = &mut self.nearby {
+                        if dlg.pin_focus {
+                            Self::edit_field_key(&mut dlg.pin, key, mods);
+                        } else {
+                            Self::edit_field_key(&mut dlg.addr, key, mods);
+                        }
+                    }
+                }
+            }
+            return Some(false);
+        }
+        if self.quicklook {
+            match key {
+                Key::Escape | Key::Space | Key::Enter => self.quicklook = false,
+                Key::Down | Key::Right => {
+                    self.move_selection(1, false, 1200.0);
+                }
+                Key::Up | Key::Left => {
+                    self.move_selection(-1, false, 1200.0);
+                }
+                _ => {}
+            }
+            return Some(false);
+        }
+        if self.dup_view.is_some() || self.treemap.is_some() {
+            if key == Key::Escape {
+                self.dup_view = None;
+                self.treemap = None;
+            }
+            return Some(false);
+        }
+        None
+    }
+    pub(crate) fn overlay_text(&mut self, s: &str) -> bool {
+        if let Some(pal) = &mut self.palette {
+            pal.field.insert(s);
+            pal.sel = 0;
+            return true;
+        }
+        if let Some(batch) = &mut self.batch {
+            batch.field.insert(s);
+            return true;
+        }
+        if let Some(dlg) = &mut self.nearby {
+            if dlg.pin_focus {
+                dlg.pin.insert(s);
+            } else {
+                dlg.addr.insert(s);
+            }
+            return true;
+        }
+        self.quicklook || self.dup_view.is_some() || self.treemap.is_some()
+    }
+    pub(crate) fn overlay_click(&mut self, x: f32, y: f32, w: f32, h: f32) -> bool {
+        if self.quicklook {
+            self.quicklook = false;
+            return true;
+        }
+        if self.palette.is_some() || self.batch.is_some() {
+            return true; // modal; keyboard driven
+        }
+        if self.nearby.is_some() {
+            let bw = 560.0f32.min(w - 40.0);
+            let r = Rect::new((w - bw) / 2.0, (h - 380.0) / 2.0, bw, 380.0);
+            let send = Rect::new(r.right() - 164.0, r.top() + 268.0, 140.0, 40.0);
+            if send.contains(Point::new(x, y)) {
+                self.nearby_send();
+            } else if Rect::new(r.left() + 24.0, r.top() + 268.0, 160.0, 40.0)
+                .contains(Point::new(x, y))
+            {
+                if let Some(dlg) = &mut self.nearby {
+                    dlg.pin_focus = true;
+                }
+            } else if Rect::new(r.left() + 24.0, r.top() + 188.0, bw - 48.0, 40.0)
+                .contains(Point::new(x, y))
+            {
+                if let Some(dlg) = &mut self.nearby {
+                    dlg.pin_focus = false;
+                }
+            }
+            return true;
+        }
+        if self.treemap.is_some() {
+            return self.treemap_click(x, y, w, h);
+        }
+        if self.dup_view.is_some() {
+            return true;
+        }
+        false
+    }
+}

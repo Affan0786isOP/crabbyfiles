@@ -25,3 +25,5 @@ Updated: 2026-12-13
 - 2026-12-13: App integration landed: context menus, live search, address editing, multi-select, copy/cut/paste, trash, F2 rename, grid view, sortable headers, history, tabs (Xvfb+xdotool verified, real FS effects). Image codecs PNG/BMP/PPM+thumbnails, crypto X25519/ChaCha20-Poly1305/HKDF (RFC vectors), TOML-subset config. 126 workspace tests green, 588 KiB binary.
 
 - 2026-12-13: Windows Win32 backend (workspace checks against windows-gnu target), Wayland wire codec. Preview/metadata (EXIF/ID3/FLAC/PDF/text/hex), freedesktop trash, inotify watcher, text shaping (GSUB ligatures, GPOS/kern), bidi, line breaking. 163 workspace tests green.
+
+- 2026-12-13: App: preview pane, quick look, dark mode persisted, dual pane, breadcrumbs, command palette, batch rename dialog, duplicates view, treemap, nearby dialog. Net FTP/WebDAV/HTTP, i18n, plugin API. 185 tests green. Local only per Roshan email; zip + push at completion.

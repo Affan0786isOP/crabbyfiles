@@ -1,0 +1,1366 @@
+//! Network file access, std only: a minimal HTTP/1.1 client (redirects,
+//! chunked transfer decoding, Basic auth), a WebDAV client built on it
+//! (PROPFIND/GET/PUT/DELETE/MKCOL), and an FTP client (passive mode).
+//!
+//! Everything is plain `TcpStream` + hand-rolled parsing. HTTPS is out of
+//! scope until our TLS stack lands; `https://` URLs return
+//! [`NetError::Unsupported`] rather than silently downgrading.
+
+use std::fmt;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::Duration;
+
+#[derive(Debug)]
+pub enum NetError {
+    Io(io::Error),
+    Invalid(String),
+    Unsupported(&'static str),
+    Http { status: u16, reason: String },
+    Ftp { code: u16, message: String },
+}
+
+impl fmt::Display for NetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            NetError::Io(e) => write!(f, "network io error: {e}"),
+            NetError::Invalid(m) => write!(f, "invalid: {m}"),
+            NetError::Unsupported(m) => write!(f, "unsupported: {m}"),
+            NetError::Http { status, reason } => write!(f, "http {status} {reason}"),
+            NetError::Ftp { code, message } => write!(f, "ftp {code} {message}"),
+        }
+    }
+}
+impl std::error::Error for NetError {}
+impl From<io::Error> for NetError {
+    fn from(e: io::Error) -> Self {
+        NetError::Io(e)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, NetError>;
+
+fn invalid<T>(msg: impl Into<String>) -> Result<T> {
+    Err(NetError::Invalid(msg.into()))
+}
+
+// ---------- URL ----------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Url {
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    /// Path including leading `/`, plus `?query` when present.
+    pub path: String,
+    pub username: Option<String>,
+    pub password: Option<String>,
+}
+
+impl Url {
+    pub fn parse(raw: &str) -> Result<Url> {
+        let Some((scheme, rest)) = raw.split_once("://") else {
+            return invalid(format!("missing scheme in url: {raw}"));
+        };
+        let scheme = scheme.to_ascii_lowercase();
+        let (authority, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, "/"),
+        };
+        let (userinfo, hostport) = match authority.rsplit_once('@') {
+            Some((user, hp)) => (Some(user), hp),
+            None => (None, authority),
+        };
+        let (username, password) = match userinfo {
+            Some(u) => match u.split_once(':') {
+                Some((name, pass)) => (Some(percent_decode(name)), Some(percent_decode(pass))),
+                None => (Some(percent_decode(u)), None),
+            },
+            None => (None, None),
+        };
+        let (host, port) = if let Some(stripped) = hostport.strip_prefix('[') {
+            // IPv6 literal [::1]:8080
+            let Some((host, tail)) = stripped.split_once(']') else {
+                return invalid(format!("bad ipv6 host in url: {raw}"));
+            };
+            let port = tail
+                .strip_prefix(':')
+                .map(|p| p.parse::<u16>())
+                .transpose()
+                .map_err(|_| NetError::Invalid(format!("bad port in url: {raw}")))?;
+            (host.to_string(), port)
+        } else {
+            match hostport.rsplit_once(':') {
+                Some((host, port)) => {
+                    let port = port
+                        .parse::<u16>()
+                        .map_err(|_| NetError::Invalid(format!("bad port in url: {raw}")))?;
+                    (host.to_string(), Some(port))
+                }
+                None => (hostport.to_string(), None),
+            }
+        };
+        if host.is_empty() {
+            return invalid(format!("missing host in url: {raw}"));
+        }
+        let port = port.unwrap_or(match scheme.as_str() {
+            "https" => 443,
+            "ftp" => 21,
+            _ => 80,
+        });
+        Ok(Url {
+            scheme,
+            host,
+            port,
+            path: if path.is_empty() {
+                "/".into()
+            } else {
+                path.to_string()
+            },
+            username,
+            password,
+        })
+    }
+
+    /// Resolve a possibly-relative redirect `Location` against this URL.
+    pub fn resolve(&self, location: &str) -> Result<Url> {
+        if location.contains("://") {
+            return Url::parse(location);
+        }
+        let mut url = self.clone();
+        if let Some(rest) = location.strip_prefix("//") {
+            return Url::parse(&format!("{}://{rest}", self.scheme));
+        }
+        if location.starts_with('/') {
+            url.path = location.to_string();
+        } else {
+            // Relative to the current directory.
+            let base = self.path.split('?').next().unwrap_or("/");
+            let dir = match base.rfind('/') {
+                Some(idx) => &base[..=idx],
+                None => "/",
+            };
+            url.path = format!("{dir}{location}");
+        }
+        Ok(url)
+    }
+
+    pub fn host_header(&self) -> String {
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        let default = match self.scheme.as_str() {
+            "https" => 443,
+            "ftp" => 21,
+            _ => 80,
+        };
+        if self.port == default {
+            host
+        } else {
+            format!("{host}:{}", self.port)
+        }
+    }
+}
+
+pub fn percent_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+pub fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(v) = u8::from_str_radix(hex, 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+pub fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0] as u32,
+            *chunk.get(1).unwrap_or(&0) as u32,
+            *chunk.get(2).unwrap_or(&0) as u32,
+        ];
+        let n = (b[0] << 16) | (b[1] << 8) | b[2];
+        out.push(TABLE[(n >> 18) as usize & 63] as char);
+        out.push(TABLE[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn basic_auth_header(username: &str, password: &str) -> String {
+    format!(
+        "Basic {}",
+        base64_encode(format!("{username}:{password}").as_bytes())
+    )
+}
+
+fn connect(host: &str, port: u16, timeout: Duration) -> Result<TcpStream> {
+    let mut last_err: Option<io::Error> = None;
+    for addr in (host, port).to_socket_addrs()? {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => {
+                stream.set_read_timeout(Some(timeout))?;
+                stream.set_write_timeout(Some(timeout))?;
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(NetError::Io(last_err.unwrap_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "host did not resolve")
+    })))
+}
+
+// ---------- HTTP/1.1 ----------
+
+#[derive(Clone, Debug)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub reason: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+    /// Final URL after redirects.
+    pub url: Url,
+}
+
+impl HttpResponse {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.body).into_owned()
+    }
+
+    pub fn is_success(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct HttpClient {
+    pub timeout: Duration,
+    pub user_agent: String,
+    pub max_redirects: usize,
+}
+
+impl Default for HttpClient {
+    fn default() -> Self {
+        HttpClient {
+            timeout: Duration::from_secs(30),
+            user_agent: "UnifyExplorer/0.1".to_string(),
+            max_redirects: 10,
+        }
+    }
+}
+
+/// Build a raw HTTP request. Pure, so request shape is unit-testable.
+pub fn build_http_request(
+    method: &str,
+    url: &Url,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    user_agent: &str,
+) -> Vec<u8> {
+    let mut out = format!(
+        "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {user_agent}\r\nAccept: */*\r\nConnection: close\r\n",
+        url.path,
+        url.host_header()
+    );
+    if let (Some(user), pass) = (&url.username, &url.password) {
+        out.push_str(&format!(
+            "Authorization: {}\r\n",
+            basic_auth_header(user, pass.as_deref().unwrap_or(""))
+        ));
+    }
+    for (name, value) in headers {
+        out.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if let Some(body) = body {
+        out.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    out.push_str("\r\n");
+    let mut bytes = out.into_bytes();
+    if let Some(body) = body {
+        bytes.extend_from_slice(body);
+    }
+    bytes
+}
+
+/// Decode a `Transfer-Encoding: chunked` body.
+pub fn decode_chunked(data: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    loop {
+        let Some(line_end) = find_crlf(&data[pos..]) else {
+            return invalid("truncated chunk header");
+        };
+        let line = String::from_utf8_lossy(&data[pos..pos + line_end]).into_owned();
+        let size_str = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_str, 16)
+            .map_err(|_| NetError::Invalid(format!("bad chunk size: {size_str}")))?;
+        pos += line_end + 2;
+        if size == 0 {
+            break; // trailers (if any) are ignored
+        }
+        if pos + size > data.len() {
+            return invalid("truncated chunk body");
+        }
+        out.extend_from_slice(&data[pos..pos + size]);
+        pos += size;
+        if data[pos..].starts_with(b"\r\n") {
+            pos += 2;
+        } else {
+            return invalid("chunk not terminated by CRLF");
+        }
+    }
+    Ok(out)
+}
+
+fn find_crlf(data: &[u8]) -> Option<usize> {
+    data.windows(2).position(|w| w == b"\r\n")
+}
+
+impl HttpClient {
+    pub fn get(&self, url: &str) -> Result<HttpResponse> {
+        self.request("GET", url, &[], None)
+    }
+
+    /// One request, following redirects for GET/HEAD (303 switches to GET).
+    pub fn request(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: Option<&[u8]>,
+    ) -> Result<HttpResponse> {
+        let mut current = Url::parse(url)?;
+        let mut method = method.to_string();
+        let mut body: Option<Vec<u8>> = body.map(<[u8]>::to_vec);
+        for _ in 0..=self.max_redirects {
+            let response = self.request_once(&method, &current, headers, body.as_deref())?;
+            let redirect = matches!(response.status, 301 | 302 | 303 | 307 | 308);
+            if !redirect {
+                return Ok(response);
+            }
+            let Some(location) = response.header("Location") else {
+                return Ok(response);
+            };
+            current = current.resolve(location)?;
+            if response.status == 303 && method != "HEAD" {
+                method = "GET".to_string();
+                body = None;
+            }
+        }
+        invalid("too many redirects")
+    }
+
+    fn request_once(
+        &self,
+        method: &str,
+        url: &Url,
+        headers: &[(String, String)],
+        body: Option<&[u8]>,
+    ) -> Result<HttpResponse> {
+        if url.scheme == "https" {
+            return Err(NetError::Unsupported("https until our TLS stack lands"));
+        }
+        if url.scheme != "http" {
+            return Err(NetError::Unsupported("only http:// urls"));
+        }
+        let mut stream = connect(&url.host, url.port, self.timeout)?;
+        stream.write_all(&build_http_request(
+            method,
+            url,
+            headers,
+            body,
+            &self.user_agent,
+        ))?;
+        let mut reader = BufReader::new(stream);
+
+        let mut status_line = String::new();
+        reader.read_line(&mut status_line)?;
+        let mut parts = status_line.trim_end().splitn(3, ' ');
+        let _version = parts.next().unwrap_or("");
+        let status: u16 = parts
+            .next()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| NetError::Invalid(format!("bad status line: {status_line:?}")))?;
+        let reason = parts.next().unwrap_or("").to_string();
+
+        let mut response_headers = Vec::new();
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
+            let line = line.trim_end_matches(['\r', '\n']);
+            if line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                response_headers.push((name.trim().to_string(), value.trim().to_string()));
+            }
+        }
+
+        let header = |name: &str| {
+            response_headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.clone())
+        };
+        let no_body = method == "HEAD" || status == 204 || status == 304 || status < 200;
+        let mut raw = Vec::new();
+        if !no_body {
+            if let Some(len) = header("Content-Length").and_then(|v| v.parse::<u64>().ok()) {
+                reader.take(len).read_to_end(&mut raw)?;
+            } else {
+                reader.read_to_end(&mut raw)?;
+            }
+        }
+        let body = if header("Transfer-Encoding")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+        {
+            decode_chunked(&raw)?
+        } else {
+            raw
+        };
+        Ok(HttpResponse {
+            status,
+            reason,
+            headers: response_headers,
+            body,
+            url: url.clone(),
+        })
+    }
+}
+
+// ---------- WebDAV ----------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DavEntry {
+    pub href: String,
+    pub display_name: String,
+    pub is_collection: bool,
+    pub content_length: Option<u64>,
+    pub content_type: Option<String>,
+    pub last_modified: Option<String>,
+    pub etag: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct DavClient {
+    pub http: HttpClient,
+    pub base: Url,
+}
+
+const PROPFIND_BODY: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+<D:propfind xmlns:D=\"DAV:\"><D:prop><D:displayname/><D:resourcetype/>\
+<D:getcontentlength/><D:getcontenttype/><D:getlastmodified/><D:getetag/>\
+</D:prop></D:propfind>";
+
+impl DavClient {
+    pub fn new(base_url: &str) -> Result<DavClient> {
+        Ok(DavClient {
+            http: HttpClient::default(),
+            base: Url::parse(base_url)?,
+        })
+    }
+
+    fn url_for(&self, path: &str) -> Url {
+        let mut url = self.base.clone();
+        if path.starts_with("http://") || path.starts_with("https://") {
+            if let Ok(parsed) = Url::parse(path) {
+                return parsed;
+            }
+        }
+        let base_path = self.base.path.trim_end_matches('/');
+        let rel = path.trim_start_matches('/');
+        url.path = if rel.is_empty() {
+            format!("{base_path}/")
+        } else {
+            format!("{base_path}/{}", percent_encode(rel))
+        };
+        url
+    }
+
+    fn url_string(&self, path: &str) -> String {
+        let url = self.url_for(path);
+        let auth = match (&url.username, &url.password) {
+            (Some(u), Some(p)) => format!("{}:{}@", percent_encode(u), percent_encode(p)),
+            (Some(u), None) => format!("{}@", percent_encode(u)),
+            _ => String::new(),
+        };
+        format!("{}://{}{}{}", url.scheme, auth, url.host_header(), url.path)
+    }
+
+    /// List a collection (`depth` 0 = itself, 1 = itself + children).
+    pub fn propfind(&self, path: &str, depth: u8) -> Result<Vec<DavEntry>> {
+        let headers = vec![
+            ("Depth".to_string(), depth.to_string()),
+            (
+                "Content-Type".to_string(),
+                "application/xml; charset=utf-8".to_string(),
+            ),
+        ];
+        let response = self.http.request(
+            "PROPFIND",
+            &self.url_string(path),
+            &headers,
+            Some(PROPFIND_BODY.as_bytes()),
+        )?;
+        if response.status != 207 {
+            return Err(NetError::Http {
+                status: response.status,
+                reason: response.reason,
+            });
+        }
+        parse_multistatus(&response.text())
+    }
+
+    pub fn get(&self, path: &str) -> Result<Vec<u8>> {
+        let response = self.http.get(&self.url_string(path))?;
+        if !response.is_success() {
+            return Err(NetError::Http {
+                status: response.status,
+                reason: response.reason,
+            });
+        }
+        Ok(response.body)
+    }
+
+    pub fn put(&self, path: &str, data: &[u8]) -> Result<()> {
+        let response = self
+            .http
+            .request("PUT", &self.url_string(path), &[], Some(data))?;
+        expect_success(&response)
+    }
+
+    pub fn delete(&self, path: &str) -> Result<()> {
+        let response = self
+            .http
+            .request("DELETE", &self.url_string(path), &[], None)?;
+        expect_success(&response)
+    }
+
+    pub fn mkcol(&self, path: &str) -> Result<()> {
+        let response = self
+            .http
+            .request("MKCOL", &self.url_string(path), &[], None)?;
+        expect_success(&response)
+    }
+}
+
+fn expect_success(response: &HttpResponse) -> Result<()> {
+    if response.is_success() {
+        Ok(())
+    } else {
+        Err(NetError::Http {
+            status: response.status,
+            reason: response.reason.clone(),
+        })
+    }
+}
+
+/// Parse a DAV `207 Multi-Status` XML body. Namespace-agnostic: tags are
+/// matched by local name, so `D:response`, `d:response` and `response`
+/// all work.
+pub fn parse_multistatus(xml: &str) -> Result<Vec<DavEntry>> {
+    let mut entries = Vec::new();
+    for response_xml in split_elements(xml, "response") {
+        let href = element_text(&response_xml, "href").unwrap_or_default();
+        if href.is_empty() {
+            continue;
+        }
+        let decoded_href = percent_decode(&href);
+        let display_name = element_text(&response_xml, "displayname")
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                decoded_href
+                    .trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("")
+                    .to_string()
+            });
+        let is_collection = split_elements(&response_xml, "collection")
+            .into_iter()
+            .next()
+            .is_some()
+            || response_xml.contains(":collection")
+            || href.ends_with('/');
+        entries.push(DavEntry {
+            href: decoded_href,
+            display_name,
+            is_collection,
+            content_length: element_text(&response_xml, "getcontentlength")
+                .and_then(|s| s.trim().parse().ok()),
+            content_type: element_text(&response_xml, "getcontenttype"),
+            last_modified: element_text(&response_xml, "getlastmodified"),
+            etag: element_text(&response_xml, "getetag"),
+        });
+    }
+    if entries.is_empty() && !xml.contains("multistatus") {
+        return invalid("not a DAV multistatus document");
+    }
+    Ok(entries)
+}
+
+/// Inner XML of every `<...:name>...</...:name>` element (non-nested use).
+fn split_elements(xml: &str, local_name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(open) = find_open_tag(rest, local_name) {
+        let after_open = &rest[open.end..];
+        if open.self_closing {
+            out.push(String::new());
+            rest = after_open;
+            continue;
+        }
+        match find_close_tag(after_open, local_name) {
+            Some((start, end)) => {
+                out.push(after_open[..start].to_string());
+                rest = &after_open[end..];
+            }
+            None => break,
+        }
+    }
+    out
+}
+
+struct TagMatch {
+    end: usize,
+    self_closing: bool,
+}
+
+fn tag_local_name(tag: &str) -> &str {
+    tag.rsplit(':').next().unwrap_or(tag)
+}
+
+/// Find `<prefix:name ...>` or `<name ...>`; returns offset just past `>`.
+fn find_open_tag(xml: &str, local_name: &str) -> Option<TagMatch> {
+    let mut search_from = 0;
+    while let Some(rel) = xml[search_from..].find('<') {
+        let lt = search_from + rel;
+        let rest = &xml[lt + 1..];
+        if rest.starts_with('/') || rest.starts_with('?') || rest.starts_with('!') {
+            search_from = lt + 1;
+            continue;
+        }
+        let name_end = rest
+            .find(|c: char| c.is_whitespace() || c == '>' || c == '/')
+            .unwrap_or(rest.len());
+        if tag_local_name(&rest[..name_end]) == local_name {
+            let gt = rest.find('>')?;
+            return Some(TagMatch {
+                end: lt + 1 + gt + 1,
+                self_closing: rest[..gt].trim_end().ends_with('/'),
+            });
+        }
+        search_from = lt + 1;
+    }
+    None
+}
+
+/// Find `</prefix:name>`; returns (start, end) offsets.
+fn find_close_tag(xml: &str, local_name: &str) -> Option<(usize, usize)> {
+    let mut search_from = 0;
+    while let Some(rel) = xml[search_from..].find("</") {
+        let lt = search_from + rel;
+        let rest = &xml[lt + 2..];
+        let name_end = rest
+            .find(|c: char| c.is_whitespace() || c == '>')
+            .unwrap_or(rest.len());
+        if tag_local_name(&rest[..name_end]) == local_name {
+            let gt = rest.find('>')?;
+            return Some((lt, lt + 2 + gt + 1));
+        }
+        search_from = lt + 2;
+    }
+    None
+}
+
+fn element_text(xml: &str, local_name: &str) -> Option<String> {
+    split_elements(xml, local_name)
+        .into_iter()
+        .next()
+        .map(|inner| xml_unescape(inner.trim()))
+}
+
+pub fn xml_unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(amp) = rest.find('&') {
+        out.push_str(&rest[..amp]);
+        let tail = &rest[amp..];
+        let Some(semi) = tail.find(';') else {
+            out.push_str(tail);
+            return out;
+        };
+        let entity = &tail[1..semi];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => entity
+                .strip_prefix("#x")
+                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()))
+                .and_then(char::from_u32),
+        };
+        match decoded {
+            Some(c) => out.push(c),
+            None => out.push_str(&tail[..=semi]),
+        }
+        rest = &tail[semi + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+// ---------- FTP ----------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FtpEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub size: u64,
+    /// Raw permission string (Unix listings), e.g. `drwxr-xr-x`.
+    pub permissions: String,
+    /// Raw date/time text as the server sent it.
+    pub modified: String,
+}
+
+pub struct FtpClient {
+    reader: BufReader<TcpStream>,
+    writer: TcpStream,
+    timeout: Duration,
+}
+
+impl FtpClient {
+    pub fn connect(host: &str, port: u16) -> Result<FtpClient> {
+        Self::connect_with_timeout(host, port, Duration::from_secs(30))
+    }
+
+    pub fn connect_with_timeout(host: &str, port: u16, timeout: Duration) -> Result<FtpClient> {
+        let stream = connect(host, port, timeout)?;
+        let writer = stream.try_clone()?;
+        let mut client = FtpClient {
+            reader: BufReader::new(stream),
+            writer,
+            timeout,
+        };
+        let (code, message) = client.read_reply()?;
+        if code != 220 {
+            return Err(NetError::Ftp { code, message });
+        }
+        Ok(client)
+    }
+
+    /// Read a (possibly multi-line) FTP reply: `230-...` continues until
+    /// a line starting `230 `.
+    fn read_reply(&mut self) -> Result<(u16, String)> {
+        let mut code: Option<u16> = None;
+        let mut message = String::new();
+        loop {
+            let mut line = String::new();
+            if self.reader.read_line(&mut line)? == 0 {
+                return invalid("ftp server closed connection");
+            }
+            let line = line.trim_end_matches(['\r', '\n']);
+            if line.len() >= 3 && line[..3].chars().all(|c| c.is_ascii_digit()) {
+                let this_code: u16 = line[..3].parse().unwrap_or(0);
+                let separator = line.as_bytes().get(3).copied();
+                match code {
+                    None => {
+                        code = Some(this_code);
+                        message = line[3..].trim_start_matches([' ', '-']).to_string();
+                        if separator != Some(b'-') {
+                            return Ok((this_code, message));
+                        }
+                    }
+                    Some(first) if this_code == first && separator == Some(b' ') => {
+                        return Ok((first, message));
+                    }
+                    _ => {}
+                }
+            }
+            // Continuation line of a multi-line reply.
+            if code.is_none() {
+                return invalid(format!("bad ftp reply: {line:?}"));
+            }
+        }
+    }
+
+    fn command(&mut self, command: &str) -> Result<(u16, String)> {
+        self.writer.write_all(command.as_bytes())?;
+        self.writer.write_all(b"\r\n")?;
+        self.read_reply()
+    }
+
+    fn expect(&mut self, command: &str, ok: &[u16]) -> Result<(u16, String)> {
+        let (code, message) = self.command(command)?;
+        if ok.contains(&code) {
+            Ok((code, message))
+        } else {
+            Err(NetError::Ftp { code, message })
+        }
+    }
+
+    pub fn login(&mut self, username: &str, password: &str) -> Result<()> {
+        let (code, message) = self.command(&format!("USER {username}"))?;
+        match code {
+            230 => Ok(()),
+            331 => {
+                self.expect(&format!("PASS {password}"), &[230])?;
+                Ok(())
+            }
+            _ => Err(NetError::Ftp { code, message }),
+        }
+    }
+
+    pub fn pwd(&mut self) -> Result<String> {
+        let (_, message) = self.expect("PWD", &[257])?;
+        // 257 "/path" is the current directory; quotes inside are doubled.
+        let Some(start) = message.find('"') else {
+            return Ok(message);
+        };
+        let rest = &message[start + 1..];
+        let mut path = String::new();
+        let mut chars = rest.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    path.push('"');
+                } else {
+                    break;
+                }
+            } else {
+                path.push(c);
+            }
+        }
+        Ok(path)
+    }
+
+    pub fn cwd(&mut self, path: &str) -> Result<()> {
+        self.expect(&format!("CWD {path}"), &[250])?;
+        Ok(())
+    }
+
+    pub fn cdup(&mut self) -> Result<()> {
+        self.expect("CDUP", &[200, 250])?;
+        Ok(())
+    }
+
+    fn passive_connect(&mut self) -> Result<TcpStream> {
+        let (_, message) = self.expect("PASV", &[227])?;
+        let (host, port) = parse_pasv_response(&message)?;
+        connect(&host, port, self.timeout)
+    }
+
+    /// Run a transfer command over a fresh passive data connection.
+    fn transfer(&mut self, command: &str) -> Result<Vec<u8>> {
+        let mut data = self.passive_connect()?;
+        let (code, message) = self.command(command)?;
+        if code != 150 && code != 125 {
+            return Err(NetError::Ftp { code, message });
+        }
+        let mut bytes = Vec::new();
+        data.read_to_end(&mut bytes)?;
+        drop(data);
+        let (code, message) = self.read_reply()?;
+        if code != 226 && code != 250 {
+            return Err(NetError::Ftp { code, message });
+        }
+        Ok(bytes)
+    }
+
+    pub fn list(&mut self, path: Option<&str>) -> Result<Vec<FtpEntry>> {
+        self.expect("TYPE I", &[200])?;
+        let command = match path {
+            Some(p) => format!("LIST {p}"),
+            None => "LIST".to_string(),
+        };
+        let bytes = self.transfer(&command)?;
+        let text = String::from_utf8_lossy(&bytes);
+        Ok(text.lines().filter_map(parse_list_line).collect())
+    }
+
+    pub fn retr(&mut self, path: &str) -> Result<Vec<u8>> {
+        self.expect("TYPE I", &[200])?;
+        self.transfer(&format!("RETR {path}"))
+    }
+
+    pub fn stor(&mut self, path: &str, data: &[u8]) -> Result<()> {
+        self.expect("TYPE I", &[200])?;
+        let mut stream = self.passive_connect()?;
+        let (code, message) = self.command(&format!("STOR {path}"))?;
+        if code != 150 && code != 125 {
+            return Err(NetError::Ftp { code, message });
+        }
+        stream.write_all(data)?;
+        drop(stream);
+        let (code, message) = self.read_reply()?;
+        if code != 226 && code != 250 {
+            return Err(NetError::Ftp { code, message });
+        }
+        Ok(())
+    }
+
+    pub fn delete(&mut self, path: &str) -> Result<()> {
+        self.expect(&format!("DELE {path}"), &[250])?;
+        Ok(())
+    }
+
+    pub fn mkdir(&mut self, path: &str) -> Result<()> {
+        self.expect(&format!("MKD {path}"), &[257])?;
+        Ok(())
+    }
+
+    pub fn quit(mut self) {
+        let _ = self.command("QUIT");
+    }
+}
+
+/// Parse `227 Entering Passive Mode (127,0,0,1,195,80).`
+pub fn parse_pasv_response(message: &str) -> Result<(String, u16)> {
+    let start = message
+        .find('(')
+        .ok_or_else(|| NetError::Invalid(format!("no pasv tuple in: {message}")))?;
+    let end = message
+        .find(')')
+        .ok_or_else(|| NetError::Invalid(format!("no pasv tuple in: {message}")))?;
+    let parts: Vec<u16> = message[start + 1..end]
+        .split(',')
+        .map(|p| p.trim().parse::<u16>())
+        .collect::<std::result::Result<_, _>>()
+        .map_err(|_| NetError::Invalid(format!("bad pasv tuple in: {message}")))?;
+    if parts.len() != 6 || parts.iter().any(|p| *p > 255) {
+        return invalid(format!("bad pasv tuple in: {message}"));
+    }
+    Ok((
+        format!("{}.{}.{}.{}", parts[0], parts[1], parts[2], parts[3]),
+        parts[4] * 256 + parts[5],
+    ))
+}
+
+/// Parse one `LIST` line, Unix (`-rw-r--r-- 1 user group 123 Jan 1 2020
+/// name`) or DOS (`01-01-20  10:00AM <DIR> name`) style.
+pub fn parse_list_line(line: &str) -> Option<FtpEntry> {
+    let line = line.trim_end();
+    if line.is_empty() || line.starts_with("total ") {
+        return None;
+    }
+    // DOS style: MM-DD-YY hh:mmAM <DIR>|size name
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    if fields.len() >= 4
+        && fields[0].len() == 8
+        && fields[0].as_bytes().get(2) == Some(&b'-')
+        && (fields[1].ends_with("AM") || fields[1].ends_with("PM"))
+    {
+        let is_dir = fields[2] == "<DIR>";
+        let size = if is_dir {
+            0
+        } else {
+            fields[2].parse().unwrap_or(0)
+        };
+        let name = fields[3..].join(" ");
+        return Some(FtpEntry {
+            name,
+            is_dir,
+            is_symlink: false,
+            size,
+            permissions: String::new(),
+            modified: format!("{} {}", fields[0], fields[1]),
+        });
+    }
+    // Unix style: perms links owner group size Mon day time/year name...
+    if fields.len() < 9 {
+        return None;
+    }
+    let permissions = fields[0];
+    if permissions.len() < 10
+        || !matches!(
+            permissions.as_bytes()[0],
+            b'-' | b'd' | b'l' | b'b' | b'c' | b'p' | b's'
+        )
+    {
+        return None;
+    }
+    let is_dir = permissions.starts_with('d');
+    let is_symlink = permissions.starts_with('l');
+    let size = fields[4].parse().unwrap_or(0);
+    let modified = format!("{} {} {}", fields[5], fields[6], fields[7]);
+    let mut name = fields[8..].join(" ");
+    if is_symlink {
+        if let Some((target, _)) = name.split_once(" -> ") {
+            name = target.to_string();
+        }
+    }
+    Some(FtpEntry {
+        name,
+        is_dir,
+        is_symlink,
+        size,
+        permissions: permissions.to_string(),
+        modified,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    /// Spawn a one-shot mock HTTP server; `handler` maps request text to
+    /// raw response bytes. Returns base URL and captured requests.
+    fn mock_http<F>(handler: F) -> (String, Arc<Mutex<Vec<String>>>)
+    where
+        F: Fn(&str) -> Vec<u8> + Send + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let captured_clone = captured.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut request = String::new();
+                let mut content_length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_length = v.trim().parse().unwrap_or(0);
+                    }
+                    request.push_str(&line);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                if content_length > 0 {
+                    let mut body = vec![0u8; content_length];
+                    let _ = reader.read_exact(&mut body);
+                    request.push_str(&String::from_utf8_lossy(&body));
+                }
+                let response = handler(&request);
+                captured_clone.lock().unwrap().push(request);
+                let _ = stream.write_all(&response);
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), captured)
+    }
+
+    #[test]
+    fn url_parse_and_resolve() {
+        let url = Url::parse("http://user:pass@example.com:8080/a/b?x=1").unwrap();
+        assert_eq!(url.host, "example.com");
+        assert_eq!(url.port, 8080);
+        assert_eq!(url.path, "/a/b?x=1");
+        assert_eq!(url.username.as_deref(), Some("user"));
+        assert_eq!(url.host_header(), "example.com:8080");
+        assert_eq!(Url::parse("ftp://ftp.example.com").unwrap().port, 21);
+        assert_eq!(url.resolve("/other").unwrap().path, "/other");
+        assert_eq!(url.resolve("c.txt").unwrap().path, "/a/c.txt");
+        assert_eq!(
+            url.resolve("http://other.test/x").unwrap().host,
+            "other.test"
+        );
+        assert!(Url::parse("no-scheme").is_err());
+    }
+
+    #[test]
+    fn chunked_decode() {
+        let data = b"4\r\nWiki\r\n5;ext=1\r\npedia\r\n0\r\nX-Trailer: 1\r\n\r\n";
+        assert_eq!(decode_chunked(data).unwrap(), b"Wikipedia");
+        assert!(decode_chunked(b"zz\r\nabc\r\n").is_err());
+        assert!(decode_chunked(b"5\r\nab").is_err());
+    }
+
+    #[test]
+    fn http_get_redirect_and_chunked() {
+        let (base, captured) = mock_http(|request| {
+            if request.starts_with("GET /old ") {
+                b"HTTP/1.1 302 Found\r\nLocation: /new\r\nContent-Length: 0\r\n\r\n".to_vec()
+            } else {
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\n5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n".to_vec()
+            }
+        });
+        let client = HttpClient::default();
+        let response = client.get(&format!("{base}/old")).unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.text(), "hello world");
+        assert_eq!(response.url.path, "/new");
+        assert_eq!(captured.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn http_basic_auth_and_content_length() {
+        let (base, captured) =
+            mock_http(|_| b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec());
+        let authed = base.replacen("http://", "http://alice:secret@", 1);
+        let response = HttpClient::default().get(&format!("{authed}/x")).unwrap();
+        assert_eq!(response.text(), "ok");
+        let request = captured.lock().unwrap()[0].clone();
+        assert!(request.contains(&format!(
+            "Authorization: Basic {}",
+            base64_encode(b"alice:secret")
+        )));
+    }
+
+    #[test]
+    fn https_is_unsupported_not_downgraded() {
+        let err = HttpClient::default()
+            .get("https://example.com/")
+            .unwrap_err();
+        assert!(matches!(err, NetError::Unsupported(_)));
+    }
+
+    const MULTISTATUS: &str = r#"<?xml version="1.0"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response>
+    <D:href>/dav/</D:href>
+    <D:propstat><D:prop>
+      <D:displayname>dav</D:displayname>
+      <D:resourcetype><D:collection/></D:resourcetype>
+    </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>/dav/report%20final.pdf</D:href>
+    <D:propstat><D:prop>
+      <D:displayname>report final.pdf</D:displayname>
+      <D:resourcetype/>
+      <D:getcontentlength>12345</D:getcontentlength>
+      <D:getcontenttype>application/pdf</D:getcontenttype>
+      <D:getlastmodified>Sat, 13 Dec 2026 00:00:00 GMT</D:getlastmodified>
+      <D:getetag>"abc123"</D:getetag>
+    </D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>
+  </D:response>
+  <D:response>
+    <D:href>/dav/a&amp;b.txt</D:href>
+    <D:propstat><D:prop><D:resourcetype/></D:prop></D:propstat>
+  </D:response>
+</D:multistatus>"#;
+
+    #[test]
+    fn multistatus_parse() {
+        let entries = parse_multistatus(MULTISTATUS).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert!(entries[0].is_collection);
+        assert_eq!(entries[1].display_name, "report final.pdf");
+        assert_eq!(entries[1].content_length, Some(12345));
+        assert_eq!(entries[1].etag.as_deref(), Some("\"abc123\""));
+        assert!(!entries[1].is_collection);
+        // No displayname: derived from href, entities unescaped.
+        assert_eq!(entries[2].display_name, "a&b.txt");
+        assert!(parse_multistatus("<html>nope</html>").is_err());
+    }
+
+    #[test]
+    fn webdav_against_mock() {
+        let (base, captured) = mock_http(|request| {
+            if request.starts_with("PROPFIND ") {
+                format!(
+                    "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n{}",
+                    MULTISTATUS.len(),
+                    MULTISTATUS
+                )
+                .into_bytes()
+            } else if request.starts_with("PUT ") || request.starts_with("MKCOL ") {
+                b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\n\r\n".to_vec()
+            } else if request.starts_with("DELETE ") {
+                b"HTTP/1.1 204 No Content\r\n\r\n".to_vec()
+            } else if request.starts_with("GET ") {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndata".to_vec()
+            } else {
+                b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n".to_vec()
+            }
+        });
+        let dav = DavClient::new(&format!("{base}/dav")).unwrap();
+        let entries = dav.propfind("", 1).unwrap();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(dav.get("report final.pdf").unwrap(), b"data");
+        dav.put("new file.txt", b"hello").unwrap();
+        dav.mkcol("folder").unwrap();
+        dav.delete("old.txt").unwrap();
+
+        let requests = captured.lock().unwrap();
+        assert!(requests[0].starts_with("PROPFIND /dav/ HTTP/1.1"));
+        assert!(requests[0].contains("Depth: 1"));
+        assert!(requests[0].contains("propfind"));
+        assert!(requests[1].starts_with("GET /dav/report%20final.pdf "));
+        assert!(requests[2].starts_with("PUT /dav/new%20file.txt "));
+        assert!(requests[2].ends_with("hello"));
+        assert!(requests[3].starts_with("MKCOL /dav/folder "));
+        assert!(requests[4].starts_with("DELETE /dav/old.txt "));
+    }
+
+    #[test]
+    fn pasv_and_list_parsing() {
+        let (host, port) =
+            parse_pasv_response("Entering Passive Mode (127,0,0,1,195,80).").unwrap();
+        assert_eq!(host, "127.0.0.1");
+        assert_eq!(port, 195 * 256 + 80);
+        assert!(parse_pasv_response("no tuple").is_err());
+
+        let file =
+            parse_list_line("-rw-r--r--    1 roshan   staff        1234 Dec 13  2026 my file.txt")
+                .unwrap();
+        assert_eq!(file.name, "my file.txt");
+        assert_eq!(file.size, 1234);
+        assert!(!file.is_dir);
+        let dir = parse_list_line("drwxr-xr-x 2 roshan staff 4096 Dec 13 00:01 Photos").unwrap();
+        assert!(dir.is_dir);
+        let link = parse_list_line("lrwxrwxrwx 1 a b 11 Jan  1  2020 link -> /target").unwrap();
+        assert!(link.is_symlink);
+        assert_eq!(link.name, "link");
+        let dos = parse_list_line("12-13-26  12:01AM       <DIR>          Documents").unwrap();
+        assert!(dos.is_dir);
+        assert_eq!(dos.name, "Documents");
+        assert!(parse_list_line("total 42").is_none());
+        assert!(parse_list_line("garbage").is_none());
+    }
+
+    /// In-process mock FTP server speaking just enough protocol.
+    fn mock_ftp() -> (u16, Arc<Mutex<Vec<String>>>, Arc<Mutex<Vec<u8>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let uploaded = Arc::new(Mutex::new(Vec::new()));
+        let (commands_c, uploaded_c) = (commands.clone(), uploaded.clone());
+        thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut writer = stream.try_clone().unwrap();
+            let mut reader = BufReader::new(stream);
+            let _ = writer.write_all(b"220-mock ftp\r\n220 ready\r\n");
+            let mut data_listener: Option<TcpListener> = None;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let line = line.trim_end().to_string();
+                commands_c.lock().unwrap().push(line.clone());
+                let mut reply = |text: &str| {
+                    let _ = writer.write_all(text.as_bytes());
+                };
+                if line.starts_with("USER ") {
+                    reply("331 password please\r\n");
+                } else if line.starts_with("PASS ") {
+                    reply("230 logged in\r\n");
+                } else if line == "PWD" {
+                    reply("257 \"/home/roshan\" is current\r\n");
+                } else if line.starts_with("CWD ") {
+                    reply("250 ok\r\n");
+                } else if line == "TYPE I" {
+                    reply("200 binary\r\n");
+                } else if line == "PASV" {
+                    let dl = TcpListener::bind("127.0.0.1:0").unwrap();
+                    let p = dl.local_addr().unwrap().port();
+                    reply(&format!(
+                        "227 Entering Passive Mode (127,0,0,1,{},{}).\r\n",
+                        p / 256,
+                        p % 256
+                    ));
+                    data_listener = Some(dl);
+                } else if line.starts_with("LIST") {
+                    reply("150 listing\r\n");
+                    let (mut data, _) = data_listener.take().unwrap().accept().unwrap();
+                    let _ = data.write_all(
+                        b"drwxr-xr-x 2 a b 4096 Dec 13 2026 Photos\r\n-rw-r--r-- 1 a b 5 Dec 13 2026 hello.txt\r\n",
+                    );
+                    drop(data);
+                    reply("226 done\r\n");
+                } else if line.starts_with("RETR ") {
+                    reply("150 sending\r\n");
+                    let (mut data, _) = data_listener.take().unwrap().accept().unwrap();
+                    let _ = data.write_all(b"hello");
+                    drop(data);
+                    reply("226 done\r\n");
+                } else if line.starts_with("STOR ") {
+                    reply("150 receiving\r\n");
+                    let (mut data, _) = data_listener.take().unwrap().accept().unwrap();
+                    let mut buf = Vec::new();
+                    let _ = data.read_to_end(&mut buf);
+                    *uploaded_c.lock().unwrap() = buf;
+                    reply("226 done\r\n");
+                } else if line == "QUIT" {
+                    reply("221 bye\r\n");
+                    break;
+                } else {
+                    reply("502 not implemented\r\n");
+                }
+            }
+        });
+        (port, commands, uploaded)
+    }
+
+    #[test]
+    fn ftp_against_mock() {
+        let (port, commands, uploaded) = mock_ftp();
+        let mut ftp = FtpClient::connect("127.0.0.1", port).unwrap();
+        ftp.login("roshan", "secret").unwrap();
+        assert_eq!(ftp.pwd().unwrap(), "/home/roshan");
+        ftp.cwd("Photos").unwrap();
+        let entries = ftp.list(None).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].is_dir);
+        assert_eq!(entries[1].name, "hello.txt");
+        assert_eq!(ftp.retr("hello.txt").unwrap(), b"hello");
+        ftp.stor("upload.bin", b"\x00\x01\x02").unwrap();
+        assert_eq!(*uploaded.lock().unwrap(), vec![0, 1, 2]);
+        ftp.quit();
+        let commands = commands.lock().unwrap();
+        assert!(commands.iter().any(|c| c == "USER roshan"));
+        assert!(commands.iter().any(|c| c == "PASV"));
+        assert!(commands.iter().any(|c| c == "STOR upload.bin"));
+    }
+}
