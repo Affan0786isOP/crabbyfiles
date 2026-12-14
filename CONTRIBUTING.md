@@ -1,14 +1,19 @@
 # Contributing to CrabbyFiles
 
-Thanks for looking. This project is spec-driven and deliberately
-dependency-free; please read this before opening a PR.
+Thanks for looking. This project is spec-driven, pure Rust, and
+built on our own engine; please read this before opening a PR.
 
 ## Ground rules
 
-- **No external crates.** Shipped code uses Rust `std` + OS APIs only.
-  If a feature needs a library, we write the subsystem ourselves from
-  the spec (see `docs/adr/0001-no-dependencies.md`). PRs adding
-  dependencies will be declined, however good the crate is.
+- **Pure-Rust crates only, by exception.** The engine — UI,
+  renderer, text, platform, file operations — is ours; no UI
+  frameworks, no webview, no C/C++ FFI crates, no native build
+  scripts. Audited pure-Rust crates are allowed where trust
+  matters most (crypto/TLS first), exact-pinned, justified in
+  writing, added to the CI allowlist, and covered by `cargo audit`
+  (see `docs/adr/0002-pure-rust-dependencies.md` and
+  `docs/DEPENDENCY_AUDIT.md`). A PR adding a dependency needs that
+  justification up front; expect it to be scrutinized.
 - **Spec first.** Implement against `docs/spec/BLUEPRINT.md` and
   `docs/spec/FEATURES.md`. For anything non-trivial, open an issue
   first so the design is agreed before code.
