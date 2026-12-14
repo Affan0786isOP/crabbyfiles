@@ -1,7 +1,10 @@
-//! Foundation types for CrabbyFiles: geometry and color.
+//! Foundation types for CrabbyFiles: geometry, color, crypto, TLS.
 //!
-//! Everything in this crate is dependency-free (std only) and shared by the
-//! renderer, text engine, UI engine, and application layers.
+//! Shared by the renderer, text engine, UI engine, and application
+//! layers. Pure Rust throughout: our own engine code plus, since
+//! ADR 0002, audited pure-Rust crypto crates behind the internal
+//! APIs in [`crypto`], [`aes`], and [`verify`] (no C, no
+//! frameworks; see docs/DEPENDENCY_AUDIT.md).
 
 pub mod aes;
 pub mod color;
