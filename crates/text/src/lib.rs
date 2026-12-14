@@ -1,7 +1,9 @@
 //! Dependency-free text engine foundations for CrabbyFiles.
 //!
 //! Implemented from the TrueType/OpenType specifications using only `std`:
-//! - TrueType font parsing: offset table, `cmap` formats 4 and 12, `head`,
+//! - TrueType font parsing: offset table (including `.ttc` collection
+//!   faces, sharing one copy of the file bytes), `cmap` formats 4 and
+//!   12, `head`,
 //!   `hhea`, `maxp`, `hmtx`, `loca`, and `glyf` (simple + composite outlines).
 //! - Glyph rasterization to an alpha-coverage bitmap by flattening quadratic
 //!   Bézier outlines and scanline-filling with supersampling.
