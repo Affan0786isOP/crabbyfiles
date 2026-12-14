@@ -11,7 +11,7 @@ command -v lb >/dev/null || { echo "live-build not installed (apt install live-b
 
 if [ "${SKIP_CARGO:-}" != "1" ]; then
   echo "== building CrabbyFiles (release) =="
-  (cd "$ROOT" && cargo build --release -p crabbyfiles)
+  (cd "$ROOT" && cargo build --release -p crabbyfiles -p crabby-shell)
 fi
 
 echo "== staging profile in $WORK =="
@@ -22,7 +22,9 @@ mkdir -p "$INC/usr/local/bin" "$INC/usr/share/applications" \
          "$INC/usr/share/icons/hicolor/256x256/apps" \
          "$INC/etc/skel/.config"
 install -m755 "$ROOT/target/release/crabbyfiles" "$INC/usr/local/bin/crabbyfiles"
+install -m755 "$ROOT/target/release/crabby-shell" "$INC/usr/local/bin/crabby-shell"
 install -m644 "$ROOT/packaging/linux/crabbyfiles.desktop" "$INC/usr/share/applications/"
+install -m644 "$ROOT/packaging/linux/crabby-shell.desktop" "$INC/usr/share/applications/"
 install -m644 "$ROOT/assets/icons/crabbyfiles-256.png" \
         "$INC/usr/share/icons/hicolor/256x256/apps/crabbyfiles.png"
 # Default file manager for directories

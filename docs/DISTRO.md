@@ -91,3 +91,16 @@ Conclusion: ISO build needs a real VM/CI runner (GitHub Actions ubuntu
 runner has the needed privileges) — see
 `packaging/distro/ci-distro-iso.yml.draft`. Scripts are validated to the
 debootstrap stage; bootability is **unproven**.
+
+## Crabby Shell v1 (2026-12-14)
+
+`crates/crabby-shell` ships in the ISO and autostarts as the session
+(Openbox remains only the WM underneath): taskbar with Start button,
+pinned apps, running indicators (launched-this-session; real window
+list needs a WM protocol), clock/date; start-menu launcher searching
+`.desktop` apps with keyboard navigation; task manager from `/proc`
+(CPU% deltas, RSS, SIGTERM end-task); control center (theme switch,
+network interfaces, system info; sound honestly not wired yet);
+utilities grid. Rendered with the own UI engine (platform/render/
+text/theme). Screenshots: `docs/screenshot-crabby-shell.png`,
+`docs/screenshot-crabby-shell-tasks.png`.

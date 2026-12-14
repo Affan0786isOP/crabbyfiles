@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Crabby Shell
+GenericName=Desktop Shell
+Comment=Taskbar, launcher, task manager and control center for Crabby Linux
+Exec=crabby-shell
+Icon=crabbyfiles
+Terminal=false
+Categories=System;Utility;
+Keywords=shell;taskbar;launcher;start menu;crabby;
+StartupNotify=true

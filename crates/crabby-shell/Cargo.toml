@@ -1,0 +1,13 @@
+[package]
+name = "crabby-shell"
+version = "0.1.2"
+edition = "2021"
+license = "MIT"
+description = "Crabby Shell: taskbar, launcher, task manager and control center on the Crabby UI engine"
+
+[dependencies]
+foundation = { path = "../foundation" }
+platform = { path = "../platform" }
+render = { path = "../render" }
+crabby-text = { path = "../text" }
+ui = { path = "../ui" }

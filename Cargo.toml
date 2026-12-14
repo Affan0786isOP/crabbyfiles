@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/foundation","crates/platform","crates/render","crates/text","crates/ui","crates/core","crates/app","crates/shell-dll"]
+members = ["crates/foundation","crates/platform","crates/render","crates/text","crates/ui","crates/core","crates/app","crates/shell-dll","crates/crabby-shell"]
 # crates/tls-rustls is the quarantined rustls prototype (ADR 0002
 # step 2, docs/RUSTLS_PROTOTYPE.md). It is excluded from this
 # workspace and carries its own Cargo.lock, so the shipped
