@@ -174,8 +174,9 @@ this" everywhere.
 - [ ] Installers: Windows (Inno Setup script exists — verify), Linux
       (.desktop/install.sh verified; consider Flatpak/AppImage),
       macOS .app bundle (script exists — verify on Mac)
-- [ ] Name/trademark/domain decision (see above) + reserve domain,
-      GitHub org, social handles
+- [x] Name/trademark/domain decision (see above) + reserve domain,
+      GitHub org, social handles (accounts live 2026-12-13; trademark
+      sanity check still open)
 - [ ] Crash-free first run: migration wizard, default settings,
       no-config startup on all three OSes
 - [ ] Update mechanism: manifest host + signing key configured, or
@@ -202,6 +203,23 @@ this" everywhere.
 - [ ] Built-in speed test (rustyfiles-style) so users verify claims
 - [ ] Flatpak/AppImage, winget, Homebrew cask submissions
 - [ ] Localization of deeper dialogs beyond main chrome
+
+## Platform accounts (done 2026-12-13)
+
+Official channels are live and cross-linked; full directory in
+[`docs/COMMUNITY.md`](COMMUNITY.md), voice/cadence/guardrails in
+[`docs/MARKETING.md`](MARKETING.md).
+
+- Website https://crabbyfiles.com · Email hello@crabbyfiles.com
+- X https://x.com/CrabbyFiles · Reddit https://www.reddit.com/user/crabbyfiles
+- Discord https://discord.gg/wnRcmRS4hj · YouTube https://www.youtube.com/@CrabbyFiles
+- Bluesky https://bsky.app/profile/crabbyfiles.com · Mastodon https://mastodon.social/@crabbyfiles
+- Instagram https://www.instagram.com/crabbyfiles · Product Hunt https://www.producthunt.com/@crabbyfiles
+- Hacker News https://news.ycombinator.com/user?id=crabbyfiles
+
+Announcement posts remain staggered per the sequence above
+(soft -> r/rust -> Show HN -> Product Hunt); drafts approved by Roshan,
+no fake engagement, honest benchmarks only.
 
 ## Risks
 
