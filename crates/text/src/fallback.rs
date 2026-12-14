@@ -1,7 +1,9 @@
 //! Font discovery and per-glyph fallback (std only).
 //!
-//! [`FontDatabase`] scans font directories, probing each `.ttf`/`.otf`
-//! file's `cmap` coverage and family name without keeping the bytes;
+//! [`FontDatabase`] scans font directories, probing each
+//! `.ttf`/`.otf`/`.ttc` file's `cmap` coverage and family name
+//! (every face of a collection registers separately) without
+//! keeping the bytes;
 //! fonts are loaded lazily on first use and cached. Resolution picks,
 //! in order: the caller's preferred families, then any font covering
 //! the character (color-emoji fonts only for emoji code points, and
@@ -11,8 +13,10 @@
 //! provides one (Noto Color Emoji does, via `ccmp`), and each run is
 //! shaped with that font's ligatures/Arabic forms/kerning.
 //!
-//! Honest limits: CFF-flavored fonts (`.otf` with `OTTO`) are skipped —
-//! no CFF outlines yet; `.ttc` collections are not unpacked; there is
+//! Honest limits: CFF-flavored fonts/faces (`.otf` with `OTTO`, and
+//! the CFF faces in e.g. Linux's NotoSansCJK `.ttc`) are skipped —
+//! no CFF outlines yet; glyf `.ttc` faces (Windows/macOS CJK fonts)
+//! are unpacked. There is
 //! no fontconfig integration (no alias/substitution rules, no weight/
 //! style matching beyond family preference order); color-bitmap emoji
 //! glyphs resolve and measure but rasterize empty until CBDT decoding.
@@ -24,9 +28,11 @@ use crate::font::{Font, GlyphId};
 use crate::segment::graphemes;
 use crate::shaping::{ShapedGlyph, Shaper};
 
-/// One probed font file.
+/// One probed font face (a plain file, or one face of a collection).
 pub struct FontFace {
     pub path: PathBuf,
+    /// Face index within a `.ttc` collection (0 for a plain font).
+    pub index: usize,
     pub family: Option<String>,
     /// Merged cmap coverage ranges.
     pub coverage: Vec<(u32, u32)>,
@@ -54,7 +60,7 @@ impl FontFace {
     pub fn load(&mut self) -> Option<(&Font, &Shaper)> {
         if self.loaded.is_none() {
             let bytes = std::fs::read(&self.path).ok()?;
-            let font = Font::load(bytes).ok()?;
+            let font = Font::load_face(bytes, self.index).ok()?;
             let shaper = Shaper::from_font(&font);
             self.loaded = Some((font, shaper));
         }
@@ -110,28 +116,34 @@ impl FontDatabase {
         self.faces.get_mut(index)
     }
 
-    /// Probe one font file. Returns false if it is not a loadable
-    /// glyf/CBDT font (CFF, TTC, corrupt).
-    pub fn add_file(&mut self, path: &Path) -> bool {
+    /// Probe one font file, registering every loadable face (a
+    /// `.ttc` collection contributes one face per glyf/CBDT member).
+    /// Returns how many faces were added (0 for CFF/corrupt files).
+    pub fn add_file(&mut self, path: &Path) -> usize {
         let Ok(bytes) = std::fs::read(path) else {
-            return false;
+            return 0;
         };
-        let Ok(font) = Font::load(bytes) else {
-            return false;
-        };
-        self.faces.push(FontFace {
-            path: path.to_path_buf(),
-            family: font.family_name(),
-            coverage: font.coverage(),
-            is_color_bitmap: font.is_color_bitmap(),
-            is_variable: font.is_variable(),
-            loaded: None,
-        });
-        self.resolve_cache.clear();
-        true
+        let mut added = 0;
+        for font in Font::load_faces(bytes) {
+            self.faces.push(FontFace {
+                path: path.to_path_buf(),
+                index: font.face_index(),
+                family: font.family_name(),
+                coverage: font.coverage(),
+                is_color_bitmap: font.is_color_bitmap(),
+                is_variable: font.is_variable(),
+                loaded: None,
+            });
+            added += 1;
+        }
+        if added > 0 {
+            self.resolve_cache.clear();
+        }
+        added
     }
 
-    /// Recursively scan a directory for `.ttf`/`.otf` files.
+    /// Recursively scan a directory for `.ttf`/`.otf`/`.ttc`/`.otc`
+    /// files.
     /// Returns how many faces were added.
     pub fn scan_dir(&mut self, dir: &Path) -> usize {
         let mut added = 0;
@@ -150,11 +162,12 @@ impl FontDatabase {
                     .extension()
                     .and_then(|e| e.to_str())
                     .map_or(false, |e| {
-                        e.eq_ignore_ascii_case("ttf") || e.eq_ignore_ascii_case("otf")
+                        ["ttf", "otf", "ttc", "otc"]
+                            .iter()
+                            .any(|ext| e.eq_ignore_ascii_case(ext))
                     })
-                    && self.add_file(&path)
                 {
-                    added += 1;
+                    added += self.add_file(&path);
                 }
             }
         }
@@ -361,9 +374,7 @@ mod tests {
             "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
             "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
         ] {
-            if db.add_file(Path::new(path)) {
-                added += 1;
-            }
+            added += db.add_file(Path::new(path));
         }
         if added < 3 {
             return None;
@@ -435,5 +446,39 @@ mod tests {
         }
         assert!(added >= 4);
         assert!(db.resolve('A').is_some());
+    }
+    #[test]
+    fn collection_file_registers_each_face() {
+        use crate::font::ttc_tests::{build_ttc, dejavu_pair, FaceSpec};
+        let Some((regular, bold)) = dejavu_pair() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("crabby-ttc-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("DejaVu.ttc");
+        std::fs::write(
+            &path,
+            build_ttc(&[FaceSpec::Embed(&regular), FaceSpec::Embed(&bold)]),
+        )
+        .unwrap();
+
+        let mut db = FontDatabase::new();
+        assert_eq!(db.add_file(&path), 2, "both collection faces register");
+        assert_eq!(db.face_count(), 2);
+        assert_eq!(db.faces()[0].index, 0);
+        assert_eq!(db.faces()[1].index, 1);
+        assert_eq!(db.faces()[0].family.as_deref(), Some("DejaVu Sans"));
+        // Lazy load re-reads the collection and picks the right face.
+        let (font, _) = db.face_mut(1).unwrap().load().expect("bold face loads");
+        assert!(font.full_name().unwrap_or_default().contains("Bold"));
+        assert!(db.resolve('A').is_some());
+        let runs = db.shape("Hi");
+        assert_eq!(runs.len(), 1);
+        assert!(runs[0].glyphs.iter().all(|g| g.glyph != 0));
+
+        // Directory scan picks up .ttc files too.
+        let mut scanned = FontDatabase::new();
+        assert_eq!(scanned.scan_dir(&dir), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
