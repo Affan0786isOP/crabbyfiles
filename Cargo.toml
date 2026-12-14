@@ -1,6 +1,15 @@
 [workspace]
 resolver = "2"
 members = ["crates/foundation","crates/platform","crates/render","crates/text","crates/ui","crates/core","crates/app","crates/shell-dll"]
+# crates/tls-rustls is the quarantined rustls prototype (ADR 0002
+# step 2, docs/RUSTLS_PROTOTYPE.md). It is excluded from this
+# workspace and carries its own Cargo.lock, so the shipped
+# workspace's dependency tree, lockfile, allowlist, and binary are
+# completely unchanged by the prototype (rustls's optional
+# aws-lc-rs/ring metadata would otherwise pollute the main
+# lockfile even though neither is ever built). CI builds/tests it
+# explicitly behind its non-default `prototype` feature.
+exclude = ["crates/tls-rustls"]
 
 [profile.release]
 opt-level = 3

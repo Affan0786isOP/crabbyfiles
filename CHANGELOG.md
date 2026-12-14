@@ -6,6 +6,22 @@ version (currently 0.1.2, pre-release).
 
 ## [Unreleased]
 
+### Added
+- **rustls TLS prototype, quarantined** (ADR 0002 migration step 2,
+  `docs/RUSTLS_PROTOTYPE.md`): `crates/tls-rustls/` wires rustls
+  0.23.48 (`default-features = false`, `custom-provider`, so no
+  aws-lc-rs/ring) to the pure-Rust rustls-rustcrypto 0.1.0-pre.0
+  CryptoProvider over RustCrypto/dalek primitives, behind a
+  non-default `prototype` feature in a crate excluded from the
+  shipped workspace with its own lockfile. The app still uses our
+  own TLS 1.3 client in every default build; the main dependency
+  tree is unchanged. Loopback interop tests (TLS 1.2+1.3,
+  RSA+ECDSA) run in CI with a prototype allowlist + cargo-audit;
+  OpenSSL interop verified manually in all four combinations.
+  Not a shipped path: the provider is a pre-release that says do
+  not use in production, and the blockers to a default switch are
+  listed in the prototype doc.
+
 ## [0.1.2] - 2026-12-14
 - **AUR packaging (ROADMAP Phase 3, step 1)** — source `PKGBUILD` +
   `.SRCINFO` in `packaging/aur/` for `crabbyfiles` 0.1.2-1: builds

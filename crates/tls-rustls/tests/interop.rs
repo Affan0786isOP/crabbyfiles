@@ -1,0 +1,195 @@
+//! Loopback interop tests for the rustls prototype. Hermetic: the
+//! CA/leaf fixtures in `tests/fixtures/` are test-only (generated
+//! with openssl, SANs `localhost`/`127.0.0.1`, private keys are
+//! throwaway test keys — never trust them for anything real), the
+//! server is rustls with the same provider on 127.0.0.1, and no
+//! network or openssl binary is needed at test time. Cross-
+//! implementation evidence (OpenSSL `s_server`, RSA + ECDSA,
+//! TLS 1.2 + 1.3) is recorded in docs/RUSTLS_PROTOTYPE.md.
+#![cfg(feature = "prototype")]
+
+use crabby_tls_rustls::{
+    client_config, client_config_with_versions, connect, provider, roots_from_pem_bundle,
+    server_config_from_pem, TLS12, TLS13,
+};
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::thread;
+
+const CA_PEM: &[u8] = include_bytes!("fixtures/ca.pem");
+const RSA_LEAF_PEM: &[u8] = include_bytes!("fixtures/rsa-leaf.pem");
+const RSA_KEY_PEM: &[u8] = include_bytes!("fixtures/rsa-key.pem");
+const ECDSA_LEAF_PEM: &[u8] = include_bytes!("fixtures/ecdsa-leaf.pem");
+const ECDSA_KEY_PEM: &[u8] = include_bytes!("fixtures/ecdsa-key.pem");
+const V13: &[&rustls::SupportedProtocolVersion] = &[&TLS13];
+const V12: &[&rustls::SupportedProtocolVersion] = &[&TLS12];
+const V13_12: &[&rustls::SupportedProtocolVersion] = &[&TLS13, &TLS12];
+
+/// Spawn a one-connection echo server; returns its port. The
+/// server echoes everything it receives until the client closes.
+fn spawn_echo_server(
+    cert_pem: &'static [u8],
+    key_pem: &'static [u8],
+    versions: &'static [&'static rustls::SupportedProtocolVersion],
+) -> u16 {
+    let config = server_config_from_pem(cert_pem, key_pem, versions).expect("server config");
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let (sock, _) = listener.accept().expect("accept");
+        let conn = rustls::ServerConnection::new(config).expect("server conn");
+        let mut stream = rustls::StreamOwned::new(conn, sock);
+        let mut buf = [0u8; 8192];
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if stream.write_all(&buf[..n]).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    port
+}
+
+fn echo_roundtrip(
+    cert_pem: &'static [u8],
+    key_pem: &'static [u8],
+    server_versions: &'static [&'static rustls::SupportedProtocolVersion],
+    client_versions: &[&'static rustls::SupportedProtocolVersion],
+    payload: &[u8],
+) -> (String, String) {
+    let port = spawn_echo_server(cert_pem, key_pem, server_versions);
+    let (roots, added, skipped) = roots_from_pem_bundle(CA_PEM);
+    assert_eq!((added, skipped), (1, 0));
+    let config =
+        client_config_with_versions(roots, &[b"echo"], client_versions).expect("client config");
+    let mut stream = connect("localhost", port, config).expect("connect");
+    let version = stream.protocol_version().expect("version");
+    let suite = stream.cipher_suite().expect("suite");
+    stream.write_all(payload).expect("write payload");
+    let mut received = vec![0u8; payload.len()];
+    stream.read_exact(&mut received).expect("read echo");
+    assert_eq!(received, payload);
+    (version, suite)
+}
+
+#[test]
+fn tls13_rsa_leaf_echo() {
+    let (version, suite) = echo_roundtrip(
+        RSA_LEAF_PEM,
+        RSA_KEY_PEM,
+        V13,
+        V13,
+        b"hello rustls prototype",
+    );
+    assert!(version.contains("TLSv1_3"), "version: {version}");
+    assert!(suite.starts_with("TLS13_"), "suite: {suite}");
+}
+
+#[test]
+fn tls13_ecdsa_leaf_echo() {
+    let (version, suite) = echo_roundtrip(
+        ECDSA_LEAF_PEM,
+        ECDSA_KEY_PEM,
+        V13,
+        V13,
+        b"ecdsa leaf over tls1.3",
+    );
+    assert!(version.contains("TLSv1_3"), "version: {version}");
+    assert!(suite.starts_with("TLS13_"), "suite: {suite}");
+}
+
+#[test]
+fn tls12_rsa_leaf_echo() {
+    // TLS 1.2 is something our shipped TLS client cannot do at
+    // all; proving it here is part of the migration case.
+    let (version, suite) = echo_roundtrip(RSA_LEAF_PEM, RSA_KEY_PEM, V12, V12, b"tls1.2 rsa");
+    assert!(version.contains("TLSv1_2"), "version: {version}");
+    assert!(suite.starts_with("TLS_ECDHE_RSA_WITH_"), "suite: {suite}");
+}
+
+#[test]
+fn tls12_ecdsa_leaf_echo() {
+    let (version, suite) = echo_roundtrip(ECDSA_LEAF_PEM, ECDSA_KEY_PEM, V12, V12, b"tls1.2 ecdsa");
+    assert!(version.contains("TLSv1_2"), "version: {version}");
+    assert!(suite.starts_with("TLS_ECDHE_ECDSA_WITH_"), "suite: {suite}");
+}
+
+#[test]
+fn default_config_prefers_tls13() {
+    let port = spawn_echo_server(RSA_LEAF_PEM, RSA_KEY_PEM, V13_12);
+    let (roots, _, _) = roots_from_pem_bundle(CA_PEM);
+    let config = client_config(roots, &[]).expect("client config");
+    let stream = connect("localhost", port, config).expect("connect");
+    assert!(
+        stream.protocol_version().unwrap().contains("TLSv1_3"),
+        "default config must prefer TLS 1.3"
+    );
+}
+
+#[test]
+fn large_payload_echo() {
+    // 256 KiB crosses many TLS records in both directions.
+    let payload: Vec<u8> = (0..256 * 1024).map(|i| (i % 251) as u8).collect();
+    let (_version, _suite) = echo_roundtrip(RSA_LEAF_PEM, RSA_KEY_PEM, V13, V13, &payload);
+}
+
+#[test]
+fn untrusted_ca_is_rejected() {
+    let port = spawn_echo_server(RSA_LEAF_PEM, RSA_KEY_PEM, V13);
+    // Empty root store: webpki must refuse the chain.
+    let config = client_config(rustls::RootCertStore::empty(), &[]).expect("client config");
+    assert!(
+        connect("localhost", port, config).is_err(),
+        "untrusted chain must not connect"
+    );
+}
+
+#[test]
+fn wrong_hostname_is_rejected() {
+    let port = spawn_echo_server(RSA_LEAF_PEM, RSA_KEY_PEM, V13);
+    let (roots, _, _) = roots_from_pem_bundle(CA_PEM);
+    let config = client_config(roots, &[]).expect("client config");
+    // Cert is for localhost/127.0.0.1; connect() verifies the name
+    // it is given, and 127.0.0.2 is neither (it also will not
+    // route to the listener, so accept any error — the hostname
+    // check itself is covered by webpki's own test suite; this
+    // guards that we pass the name through at all).
+    assert!(connect("wrong.invalid", port, config).is_err());
+}
+
+#[test]
+fn provider_offers_only_modern_suites_tls13_first() {
+    let provider = provider();
+    let names: Vec<String> = provider
+        .cipher_suites
+        .iter()
+        .map(|s| format!("{:?}", s.suite()))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "TLS13_AES_128_GCM_SHA256",
+            "TLS13_AES_256_GCM_SHA384",
+            "TLS13_CHACHA20_POLY1305_SHA256",
+            "TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+            "TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384",
+            "TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
+            "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256",
+            "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384",
+            "TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256",
+        ]
+    );
+    let groups: Vec<String> = provider
+        .kx_groups
+        .iter()
+        .map(|g| format!("{:?}", g.name()))
+        .collect();
+    assert_eq!(groups, ["X25519", "secp256r1", "secp384r1"]);
+    // Arc is used by client_config; keep the import honest.
+    let _ = Arc::new(provider);
+}

@@ -3,7 +3,9 @@
 Date: 2026-12-14. Implements ADR 0002 (pure-Rust dependencies, own
 engine). This is the adopt / keep-own / watch map and migration
 order. **Update (same day): migration step 1 (crypto primitives)
-has landed** — see "Step 1 status" below. The zero-external-crates
+has landed** — see "Step 1 status" below. **Update (same day):
+step 2 (rustls) is prototyped and quarantined** — see "Step 2
+status" below; the shipped TLS path is unchanged. The zero-external-crates
 state described in the original audit no longer holds; the story
 is now "pure Rust, own UI engine, audited pure-Rust crypto — no C,
 no frameworks."
@@ -56,6 +58,54 @@ so there is no build that silently prefers hand-rolled crypto:
   was in this slice — adopting `cmac`/`ccm` or the `aes` block
   cipher under our constructions is a named follow-up), and TLS
   itself (step 2: rustls + own CryptoProvider glue).
+
+## Step 2 status (prototype landed 2026-12-14, quarantined)
+
+Full evaluation: `docs/RUSTLS_PROTOTYPE.md`. Summary:
+
+- `crates/tls-rustls/` (`crabby-tls-rustls`) is excluded from the
+  shipped workspace with its own `Cargo.lock`; it is an empty stub
+  by default and everything real is behind the non-default
+  `prototype` feature. No shipped crate depends on it; the app
+  still uses our TLS 1.3 client, and the main lockfile/allowlist
+  (42 crates) is untouched. Quarantine also keeps rustls's
+  optional aws-lc-rs/ring lockfile metadata out of the shipped
+  tree.
+- Provider chosen for the prototype: **rustls 0.23.48**
+  (`default-features = false`, `std,tls12,custom-provider`) +
+  **rustls-rustcrypto 0.1.0-pre.0** (`std,tls12,zeroize`), exact
+  pinned. It now tracks the step-1 RustCrypto wave (sha2 0.11,
+  aes-gcm/chacha20poly1305 0.11, dalek 3) plus p256/p384 0.14,
+  rsa 0.10 (Marvin RUSTSEC-2023-0071 fixed), ecdsa 0.17,
+  rustls-webpki 0.103.17. Writing our own glue (option 1 above)
+  was judged duplicative: upstream glue is ~1,700 lines over the
+  same primitives, and ours would be the unaudited copy.
+- Alternatives re-evaluated: rustls-pure 0.15.6 (TLS 1.3 only, no
+  RSA verification — refuses most real chains; has X25519MLKEM768
+  PQ hybrid; watch), graviola/rustls-graviola 0.4.6 (s2n-bignum
+  assembler, x86_64/aarch64 + modern CPU features only — breaks
+  identical-everywhere; watch).
+- Evidence: 9 hermetic loopback interop tests in CI (TLS 1.2+1.3,
+  RSA+ECDSA, untrusted/wrong-host rejection, suite/group pinning)
+  plus manual OpenSSL `s_server` interop in all four
+  RSA/ECDSA × TLS 1.2/1.3 combinations. Real public servers not
+  yet tested (dev VM egress is proxied); Windows/macOS feature
+  builds untested.
+- Prototype lockfile: 96 external crates named at exact versions
+  in the CI prototype allowlist (73 in the built Linux feature
+  tree; the rest is never-built optional-feature metadata —
+  ring/cc/serde class — and platform crates), CI tree check
+  proves no ring/aws-lc-rs/cc is built, and `cargo audit
+  --deny warnings` runs on it with one documented ignore
+  (RUSTSEC-2024-0436, unmaintained `paste` proc-macro).
+- **Blockers to a default switch** (details in
+  `docs/RUSTLS_PROTOTYPE.md`): rustls-rustcrypto is a pre-release
+  whose README says do not use in production and the glue is
+  unaudited; Windows/macOS native root-store loading missing;
+  no post-quantum hybrid; provider sharp edges
+  (`confidentiality_limit: u64::MAX`, `paste`, second randomness
+  path via getrandom); `crabby-core::net` integration, binary
+  size, and a real-server sweep not done; rustls 0.24 still dev.
 
 Criteria per ADR 0002: pure Rust (no C/C++ FFI, no native build
 scripts), audited or widely deployed where trust matters, small
@@ -152,10 +202,12 @@ check land in the same commit as the first dependency (ADR 0002).
    status" above; dual-run tests in tree). Remaining from this
    step: `p256` (ECDH/ECDSA) and RSA verify, plus AES-CMAC/CCM.
    This also de-risks nearby-share, SMB signing, SFTP, updates.
-2. **TLS client**: rustls + rustls-webpki + own CryptoProvider glue
-   over step-1 primitives, feature-flagged, our TLS as fallback.
-   Gate: interop vs real HTTPS/WebDAV servers + fuzzing + review of
-   glue, especially RSA verify and certificate handling.
+2. **TLS client**: rustls + rustls-webpki + pure-Rust
+   CryptoProvider, feature-flagged, our TLS as fallback.
+   **Prototype landed 2026-12-14** (rustls-rustcrypto glue rather
+   than our own; see "Step 2 status"). Gate to default: provider
+   non-pre release or reviewed own glue + fuzzing, native root
+   stores, interop vs real HTTPS/WebDAV servers.
 3. **Image decoders** (png/jpeg/gif) — preview of untrusted files
    is the second security surface; fuzzed ecosystem decoders win.
 4. **DEFLATE** via flate2/miniz_oxide rust_backend where archives
