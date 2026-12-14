@@ -42,6 +42,8 @@ lb config \
   --binary-images iso-hybrid \
   --debian-installer none \
   --archive-areas "main contrib non-free-firmware" \
+  --security false \
+  --updates false \
   --iso-application "Crabby Linux (prototype)" \
   --iso-publisher "CrabbyFiles; https://crabbyfiles.com" \
   --iso-volume "CRABBY_LIVE" \
