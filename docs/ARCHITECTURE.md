@@ -1,17 +1,21 @@
 # Architecture
 
 CrabbyFiles is a complete file explorer **and** the UI engine it runs on,
-written entirely in Rust with **no dependencies above the operating system**:
-no UI framework, no windowing crate, no rendering or text crate, no
-third-party crates at all in the shipped product — Rust `std` plus OS APIs
-and protocols only (Win32/COM on Windows; X11/Wayland, D-Bus, POSIX on
-Linux). See `docs/adr/0001-no-dependencies.md` for the decision record.
+written entirely in Rust: **pure Rust, own UI engine, audited
+pure-Rust crypto — no C, no frameworks.** No UI framework, no
+windowing crate, no rendering or text crate; the only third-party
+crates in the shipped product are the pinned RustCrypto/dalek
+crypto primitives behind `foundation`'s internal APIs. Everything
+else is Rust `std` plus OS APIs and protocols (Win32/COM on
+Windows; X11/Wayland, D-Bus, POSIX on Linux). See
+`docs/adr/0002-pure-rust-dependencies.md` (supersedes ADR 0001) and
+`docs/DEPENDENCY_AUDIT.md`.
 
 ## Crate map
 
 | Crate | Role | Depends on |
 |---|---|---|
-| `crates/foundation` | Geometry, color, config (TOML subset), crypto (X25519, ChaCha20-Poly1305, AES-GCM, P-256, RSA/ECDSA/Ed25519 verify), TLS 1.3 client + X.509 chain verification, i18n | — |
+| `crates/foundation` | Geometry, color, config (TOML subset), crypto API (SHA-2/HMAC/HKDF, AES-GCM, ChaCha20-Poly1305, X25519, Ed25519 via audited pure-Rust crates; own P-256, RSA/ECDSA, AES-CMAC/CCM; own reference implementations kept labeled), TLS 1.3 client + X.509 chain verification, i18n | sha2, hmac, hkdf, aes-gcm, chacha20poly1305, x25519-dalek, ed25519-dalek (pinned) |
 | `crates/platform` | OS layer: window/events/present, clipboard (INCR/primary), drag-and-drop source+target, D-Bus client, shell integration. X11 (libX11 FFI), native Wayland client, Win32 + COM shell handlers | — |
 | `crates/render` | CPU renderer: framebuffer, anti-aliased SDF painter, damage present, Vulkan SDF/glyph pipeline, image codecs (PNG/JPEG/GIF/WebP/BMP/PPM), PDF page renderer + thumbnails | foundation, crabby-text |
 | `crates/text` (`crabby-text`) | Text engine: TrueType parsing, glyph rasterization, segmentation, shaping (GSUB/GPOS), bidi, line breaking, font fallback, variable fonts, Arabic/Indic | — |
@@ -27,13 +31,25 @@ backends (Direct3D/Vulkan) are optional acceleration, never a requirement.
 
 ## Dependency policy
 
-- **Zero third-party crates** in shipped code. Every parser (fonts, images,
-  ZIP, TLS, X.509, DNS-SD) is ours, written from the spec and fuzzed
-  (`crates/core/tests/fuzz_parsers.rs`).
-- OS libraries via FFI (libX11, Win32) are platform, not dependencies.
-- Dev-dependencies are allowed only inside the workspace.
-- Rationale: reliability across machines (no driver/framework lottery),
-  a single self-contained executable, and full control of memory/startup.
+- **Pure-Rust crates only** (ADR 0002): no C/C++ FFI, no native
+  build scripts, no UI frameworks/webview. Own engine stays ours.
+- Audited pure-Rust crates allowed where trust matters most:
+  crypto primitives landed 2026-12-14 (7 direct crates in
+  `foundation`, exact-pinned, dual-run tested against our labeled
+  reference implementations); TLS via rustls is next. Every parser
+  (fonts, images, ZIP, TLS, X.509, DNS-SD) is still ours, written
+  from the spec and fuzzed (`crates/core/tests/fuzz_parsers.rs`).
+- Every external crate (direct + transitive, 42 total) is named at
+  its exact version in the CI allowlist and covered by
+  `cargo audit` in the same workflow; bumping one updates
+  `Cargo.lock`, the allowlist, and `docs/DEPENDENCY_AUDIT.md`
+  together.
+- OS libraries via FFI (libX11, Win32) are platform, not
+  dependencies.
+- Rationale: reliability across machines (no driver/framework
+  lottery), a single self-contained executable, full control of
+  memory/startup — and audited code where hand-rolled crypto/TLS
+  would be the adoption and security risk.
 
 ## Budgets
 
@@ -43,7 +59,7 @@ backends (Direct3D/Vulkan) are optional acceleration, never a requirement.
 | Cold start | ≤ 300 ms | window ~6 ms, settle ~27 ms (small folder, Xvfb VM) |
 | Binary size | single file, small | ~3.7 MiB release with full feature set |
 | 100k-file folder | no freeze, 60 fps scroll target | virtualized lists; startup ~351 ms, scroll CPU halved in perf pass |
-| External crates | 0 | 0 |
+| External crates | few, pinned, pure Rust | 7 direct (42 with transitive), all crypto |
 
 VM numbers are indicative, not real-hardware guarantees.
 Details: `docs/PERFORMANCE.md`.
