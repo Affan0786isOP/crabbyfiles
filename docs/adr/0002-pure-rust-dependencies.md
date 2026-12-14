@@ -3,6 +3,17 @@
 Status: Accepted (2026-12-14). Supersedes ADR 0001
 ("No dependencies above the OS").
 
+Implementation update (2026-12-14): migration step 1 (crypto
+primitives — `sha2`/`hmac`/`hkdf`, `aes-gcm`, `chacha20poly1305`,
+`x25519-dalek`, `ed25519-dalek`, exact-pinned, default-on behind
+the existing internal APIs) has landed, with the CI
+zero-dependency check replaced by the named-crate allowlist +
+`cargo audit` in the same commit, as required below. "Zero
+dependencies" is therefore no longer claimed anywhere; the story
+is "pure Rust, own UI engine, audited pure-Rust crypto — no C, no
+frameworks." Details and remaining steps:
+`docs/DEPENDENCY_AUDIT.md`.
+
 ## Context
 
 ADR 0001 (std-only, everything hand-written including TLS 1.3,
