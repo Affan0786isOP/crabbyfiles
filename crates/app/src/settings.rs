@@ -18,6 +18,7 @@ use std::sync::OnceLock;
 pub(crate) enum ThemePref {
     Light,
     Dark,
+    Glass,
     System,
 }
 impl ThemePref {
@@ -25,6 +26,7 @@ impl ThemePref {
         match self {
             ThemePref::Light => "light",
             ThemePref::Dark => "dark",
+            ThemePref::Glass => "glass",
             ThemePref::System => "system",
         }
     }
@@ -32,6 +34,7 @@ impl ThemePref {
         match id {
             "light" => Some(ThemePref::Light),
             "dark" => Some(ThemePref::Dark),
+            "glass" => Some(ThemePref::Glass),
             "system" => Some(ThemePref::System),
             _ => None,
         }
@@ -39,7 +42,7 @@ impl ThemePref {
     pub(crate) fn is_dark(self) -> bool {
         match self {
             ThemePref::Light => false,
-            ThemePref::Dark => true,
+            ThemePref::Dark | ThemePref::Glass => true,
             ThemePref::System => system_dark(),
         }
     }
@@ -702,10 +705,12 @@ impl AppSettings {
     }
 
     pub(crate) fn theme(&self) -> Theme {
-        let base = if self.theme_pref.is_dark() {
-            Theme::dark()
-        } else {
-            Theme::light()
+        let base = match self.theme_pref {
+            ThemePref::Glass => Theme::glass(),
+            ThemePref::Dark => Theme::dark(),
+            ThemePref::Light => Theme::light(),
+            ThemePref::System if system_dark() => Theme::dark(),
+            ThemePref::System => Theme::light(),
         };
         let (row, _cell, spacing) = self.density.metrics();
         base.with_accent(self.accent_color())
@@ -1026,6 +1031,7 @@ fn layout(
                 &[
                     Act::Theme(ThemePref::Light),
                     Act::Theme(ThemePref::Dark),
+                    Act::Theme(ThemePref::Glass),
                     Act::Theme(ThemePref::System),
                 ],
             );
@@ -1905,6 +1911,7 @@ impl App {
                             let label = match pref {
                                 ThemePref::Light => i18n::t("settings.light"),
                                 ThemePref::Dark => i18n::t("settings.dark"),
+                                ThemePref::Glass => i18n::t("settings.glass"),
                                 ThemePref::System => i18n::t("common.system_pref"),
                             };
                             self.draw_segment(p, text, *rect, &label, s.theme_pref == *pref);

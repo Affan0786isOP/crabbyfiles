@@ -490,6 +490,95 @@ impl<'a> Painter<'a> {
         }
     }
 
+    /// Glass material panel: frosted backdrop blur + tint + SDF edge
+    /// highlight with a refraction offset near the rim.
+    ///
+    /// CPU mode samples the already-painted backdrop, averages a 3x3
+    /// tap grid spread by `blur` (box-blur approximation), shifts the
+    /// sample toward the panel centre near the edge (refraction),
+    /// blends `tint` over it, and adds a specular rim + top sheen.
+    /// Recording (GPU) mode has no backdrop texture in the scene, so
+    /// it approximates with a translucent gradient + rim border quad;
+    /// the Vulkan presenter blends it over the frame identically in
+    /// spirit. Technique inspired by the Rust glass-UI ecosystem
+    /// (rust-glass, glassloom, egui-glass); implementation is ours.
+    pub fn glass_panel(&mut self, rect: Rect, radius: f32, tint: Color, blur: f32) {
+        let (rect, radius, blur) = (self.rect_s(rect), self.s(radius), self.s(blur));
+        if matches!(self.target, Target::Scene(_)) {
+            let top = tint.lerp(Color::WHITE, 0.18);
+            self.rounded_rect_gradient_phys(rect, radius, top, tint);
+            self.border_phys(rect, radius, self.s(1.0), Color::WHITE.with_alpha(90));
+            return;
+        }
+        if rect.is_empty() {
+            return;
+        }
+        let r = clamp_radius(rect, radius);
+        let region = match rect.inflate(1.0).intersect(self.clip) {
+            Some(v) => v,
+            None => return,
+        };
+        // Snapshot backdrop (with blur margin) before writing.
+        let m = blur.ceil() as i32 + 2;
+        let sx0 = region.left().floor() as i32 - m;
+        let sy0 = region.top().floor() as i32 - m;
+        let sx1 = region.right().ceil() as i32 + m;
+        let sy1 = region.bottom().ceil() as i32 + m;
+        let (sw, sh) = ((sx1 - sx0).max(0) as usize, (sy1 - sy0).max(0) as usize);
+        let mut snap = vec![Color::TRANSPARENT; sw * sh];
+        for y in 0..sh {
+            for x in 0..sw {
+                snap[y * sw + x] = self.fb().get_pixel(sx0 + x as i32, sy0 + y as i32);
+            }
+        }
+        let sample = |snap: &[Color], x: f32, y: f32| -> Color {
+            let ix = ((x.round() as i32 - sx0).clamp(0, sw as i32 - 1)) as usize;
+            let iy = ((y.round() as i32 - sy0).clamp(0, sh as i32 - 1)) as usize;
+            snap[iy * sw + ix]
+        };
+        let cx0 = (region.left().floor() as i32).max((self.clip.left() - 0.5).ceil() as i32);
+        let cy0 = (region.top().floor() as i32).max((self.clip.top() - 0.5).ceil() as i32);
+        let cx1 = (region.right().ceil() as i32).min((self.clip.right() - 0.5).ceil() as i32);
+        let cy1 = (region.bottom().ceil() as i32).min((self.clip.bottom() - 0.5).ceil() as i32);
+        let center = rect.center();
+        for y in cy0..cy1 {
+            for x in cx0..cx1 {
+                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                let d = rounded_rect_sdf(px, py, rect, r);
+                let coverage = (0.5 - d).clamp(0.0, 1.0);
+                if coverage <= 0.0 {
+                    continue;
+                }
+                // Refraction: bend sample toward centre within 12px of rim.
+                let bend = ((1.0 + d / 12.0).clamp(0.0, 1.0)).powi(2) * 5.0;
+                let (dx, dy) = (center.x - px, center.y - py);
+                let len = (dx * dx + dy * dy).sqrt().max(1.0);
+                let (bx, by) = (px + dx / len * bend, py + dy / len * bend);
+                // 3x3 box blur taps.
+                let (mut rr, mut gg, mut bb, mut n) = (0f32, 0f32, 0f32, 0f32);
+                for oy in [-1.0, 0.0, 1.0] {
+                    for ox in [-1.0, 0.0, 1.0] {
+                        let c = sample(&snap, bx + ox * blur * 0.5, by + oy * blur * 0.5);
+                        rr += c.r as f32;
+                        gg += c.g as f32;
+                        bb += c.b as f32;
+                        n += 1.0;
+                    }
+                }
+                let backdrop = Color::rgb((rr / n) as u8, (gg / n) as u8, (bb / n) as u8);
+                let mut out = tint.blend_over(backdrop);
+                // Top sheen + specular rim.
+                let sheen =
+                    (1.0 - (py - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0) * 0.10;
+                out = out.lerp(Color::WHITE, sheen);
+                let rim = (1.0 - (d.abs() / 1.6)).clamp(0.0, 1.0);
+                out = Color::WHITE.with_alpha((rim * 110.0) as u8).blend_over(out);
+                self.fb()
+                    .set_pixel(x, y, out.with_alpha((coverage * 255.0) as u8));
+            }
+        }
+    }
+
     /// Soft drop shadow for a rounded rectangle: alpha falls off smoothly
     /// with distance from the shape (a blur approximation — no convolution
     /// passes, so it is cheap and resolution independent).
@@ -995,5 +1084,44 @@ mod tests {
         let dbg = format!("{:?}", scene.quads()[0]);
         assert!(dbg.contains("150.0"), "quad not scaled: {dbg}");
         assert!(dbg.contains("300.0"), "quad not scaled: {dbg}");
+    }
+
+    #[test]
+    fn glass_panel_blurs_backdrop_and_rims() {
+        // Sharp black/white split backdrop; glass over the seam must
+        // produce intermediate (blurred) pixels, not a hard edge.
+        let mut fb = Framebuffer::new(120, 80);
+        fb.fill(Color::WHITE);
+        {
+            let mut p = Painter::new(&mut fb);
+            p.fill_rect(Rect::new(60.0, 0.0, 60.0, 80.0), Color::BLACK);
+        }
+        {
+            let mut p = Painter::new(&mut fb);
+            p.glass_panel(
+                Rect::new(20.0, 10.0, 80.0, 60.0),
+                12.0,
+                Color::rgb(0x1e, 0x3a, 0x5f).with_alpha(90),
+                16.0,
+            );
+        }
+        let seam = fb.get_pixel(60, 40);
+        assert!(seam.r > 30 && seam.r < 225, "seam not blurred: {seam:?}");
+        // Outside panel untouched; rim brighter than interior near top edge.
+        assert_eq!(fb.get_pixel(2, 2), Color::WHITE);
+        assert!(fb.get_pixel(60, 10).luminance() > fb.get_pixel(60, 40).luminance());
+        // Recording mode records quads without panicking.
+        let mut scene = Scene::new(200, 120);
+        {
+            let mut p = Painter::recording(&mut scene);
+            p.glass_panel(
+                Rect::new(10.0, 10.0, 100.0, 60.0),
+                12.0,
+                Color::WHITE.with_alpha(80),
+                14.0,
+            );
+        }
+        scene.finish();
+        assert!(scene.stats().quads >= 2);
     }
 }

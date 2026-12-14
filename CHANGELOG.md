@@ -5,6 +5,7 @@ All notable changes to CrabbyFiles. Format loosely follows
 version (currently 0.1.1, pre-release).
 
 ## [Unreleased]
+- Glass theme (Settings → Appearance → Glass): own glass material — CPU backdrop blur + SDF rim/refraction, GPU translucent-gradient approximation; ecosystem doc + outreach (docs/ECOSYSTEM.md).
 
 ### Added
 - **CFF outline support (Type 2 charstrings)** — `.otf` fonts and
