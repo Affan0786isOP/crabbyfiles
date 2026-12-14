@@ -2158,10 +2158,58 @@ fn load_system_font(base_font: &str) -> Option<Font> {
     candidates.push(format!("C:\\Windows\\Fonts\\{win}"));
     candidates.push("C:\\Windows\\Fonts\\segoeui.ttf".into());
     candidates.push("/System/Library/Fonts/Helvetica.ttc".into());
-    for path in candidates {
-        if let Ok(bytes) = std::fs::read(&path) {
+    for path in &candidates {
+        if let Ok(bytes) = std::fs::read(path) {
             if let Ok(font) = Font::load(bytes) {
                 return Some(font);
+            }
+        }
+    }
+    // No fixed path hit (NixOS/Nix profiles, XDG font dirs): search
+    // the system font directories for the same file names, in the
+    // same preference order.
+    let names: Vec<&str> = candidates
+        .iter()
+        .filter_map(|path| path.rsplit('/').next())
+        .filter(|name| name.ends_with(".ttf"))
+        .collect();
+    fn collect(
+        dir: &std::path::Path,
+        depth: usize,
+        names: &[&str],
+        out: &mut Vec<std::path::PathBuf>,
+    ) {
+        if depth == 0 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect(&path, depth - 1, names, out);
+            } else if path
+                .file_name()
+                .is_some_and(|name| names.iter().any(|want| name == *want))
+            {
+                out.push(path);
+            }
+        }
+    }
+    let mut found = Vec::new();
+    for dir in crabby_text::system_font_dirs() {
+        collect(&dir, 4, &names, &mut found);
+    }
+    for name in names {
+        for path in found
+            .iter()
+            .filter(|path| path.file_name().is_some_and(|file_name| file_name == name))
+        {
+            if let Ok(bytes) = std::fs::read(path) {
+                if let Ok(font) = Font::load(bytes) {
+                    return Some(font);
+                }
             }
         }
     }

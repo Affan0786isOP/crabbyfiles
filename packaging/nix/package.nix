@@ -18,6 +18,7 @@
   libx11,
   vulkan-loader,
   dejavu_fonts,
+  liberation_ttf,
   makeWrapper,
 }:
 
@@ -49,9 +50,12 @@ rustPlatform.buildRustPackage {
   ];
 
   # Undo-of-copy tests move files to a trash dir under $HOME; the
-  # Nix sandbox HOME (/homeless-shelter) is unwritable.
+  # Nix sandbox HOME (/homeless-shelter) is unwritable. PDF text
+  # tests need a real font; the sandbox has none, so point
+  # XDG_DATA_DIRS at Liberation/DejaVu (found via system_font_dirs).
   preCheck = ''
     export HOME=$TMPDIR
+    export XDG_DATA_DIRS=${liberation_ttf}/share:${dejavu_fonts}/share
   '';
 
   postInstall = ''
