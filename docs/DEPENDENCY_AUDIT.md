@@ -1,10 +1,61 @@
 # Dependency audit: hand-rolled vs pure-Rust crates
 
 Date: 2026-12-14. Implements ADR 0002 (pure-Rust dependencies, own
-engine). No code migrated yet; this is the adopt / keep-own / watch
-map and migration order. Current state: **zero external crates** in
-all 8 workspace crates (~131k lines total; ~40k lines are the
-hand-rolled security/codec/protocol code audited here).
+engine). This is the adopt / keep-own / watch map and migration
+order. **Update (same day): migration step 1 (crypto primitives)
+has landed** — see "Step 1 status" below. The zero-external-crates
+state described in the original audit no longer holds; the story
+is now "pure Rust, own UI engine, audited pure-Rust crypto — no C,
+no frameworks."
+
+## Step 1 status (landed 2026-12-14)
+
+Production crypto primitives now run on audited pure-Rust crates
+behind the unchanged internal APIs in `foundation`
+(`crypto.rs`, `aes.rs`, `verify.rs`), default-on — no feature flag,
+so there is no build that silently prefers hand-rolled crypto:
+
+| Primitive | Crate (exact pin) | Notes |
+|---|---|---|
+| SHA-256/384/512 | `sha2 =0.11.3` | `default-features = false` |
+| HMAC-SHA256/384 | `hmac =0.13.0` | |
+| HKDF-SHA256 | `hkdf =0.13.0` | empty salt = zeros, as before |
+| AES-GCM 128/192/256 | `aes-gcm =0.11.1` | features `aes,alloc` only (no `getrandom`); AES-192 via the generic `AesGcm<Aes192, U12>` type |
+| ChaCha20-Poly1305 | `chacha20poly1305 =0.11.0` | feature `alloc` only (no `getrandom`) |
+| X25519 | `x25519-dalek =3.0.0` | `static_secrets,precomputed-tables,zeroize` |
+| Ed25519 sign/verify | `ed25519-dalek =3.0.0` | `fast,zeroize`; verification uses `verify_strict` |
+
+- Our own implementations are kept, clearly labeled
+  reference/fallback only: `foundation::crypto::reference`,
+  `foundation::aes::reference`, and `verify::*_reference`.
+  Dual-run tests check the crate-backed API against the reference
+  implementation and the RFC/FIPS/NIST vectors for every migrated
+  primitive (hashes/HMAC/HKDF over varied lengths and key sizes,
+  AEAD cross-decrypt both ways including AES-192 and the SMB GMAC
+  shape, X25519 incl. small-order peer, Ed25519 deterministic
+  signature equality + rejection cases). The duplicate hand-rolled
+  SHA-256 in `crabby-core` was removed; it delegates to
+  `foundation::crypto` now.
+- Full tree: 7 direct + 35 transitive = 42 external crates, all
+  exact-pinned in `Cargo.lock`, all named at exact versions in the
+  CI allowlist (`.github/workflows/ci.yml`), with `cargo audit
+  --deny warnings` in the same job — replacing the old
+  zero-dependency check in the same commit, per ADR 0002.
+- No C/native build deps: no crate in the tree has a `links`
+  attribute; build scripts present are Rust cfg probes
+  (`cpufeatures`, `curve25519-dalek` via `rustc_version`/`semver`,
+  proc-macro support). `libc` appears in `Cargo.lock` only as a
+  target-specific transitive dep of `cpufeatures` (aarch64/
+  loongarch64 CPU-feature detection) — pure-Rust FFI declarations,
+  no C compiled. Licenses are MIT/Apache-2.0/BSD-3-Clause class
+  (plus Unicode-3.0 for `unicode-ident`).
+- Deliberately **not** migrated in this slice: P-256 ECDH/ECDSA
+  and RSA verify (still ours; `p256`/`rsa` adoption is the next
+  crypto follow-up), AES block cipher + AES-CMAC + AES-CCM (still
+  ours, production for SMB signing/encryption; no CMAC/CCM crate
+  was in this slice — adopting `cmac`/`ccm` or the `aes` block
+  cipher under our constructions is a named follow-up), and TLS
+  itself (step 2: rustls + own CryptoProvider glue).
 
 Criteria per ADR 0002: pure Rust (no C/C++ FFI, no native build
 scripts), audited or widely deployed where trust matters, small
@@ -95,10 +146,11 @@ check land in the same commit as the first dependency (ADR 0002).
 
 ## Migration order
 
-1. **Crypto primitives behind existing internal APIs**
-   (`sha2`/`hmac`/`hkdf`, `aes-gcm`, `chacha20poly1305`,
-   `x25519-dalek`, `ed25519-dalek`, `p256`) — smallest trust win,
-   RFC-vector tests already exist, dual-run both implementations.
+1. **Crypto primitives behind existing internal APIs** — **done
+   2026-12-14** for `sha2`/`hmac`/`hkdf`, `aes-gcm`,
+   `chacha20poly1305`, `x25519-dalek`, `ed25519-dalek` (see "Step 1
+   status" above; dual-run tests in tree). Remaining from this
+   step: `p256` (ECDH/ECDSA) and RSA verify, plus AES-CMAC/CCM.
    This also de-risks nearby-share, SMB signing, SFTP, updates.
 2. **TLS client**: rustls + rustls-webpki + own CryptoProvider glue
    over step-1 primitives, feature-flagged, our TLS as fallback.
