@@ -2,7 +2,24 @@
 name = "foundation"
 version = "0.1.1"
 edition = "2021"
-description = "Geometry, color, and core types for CrabbyFiles. No external dependencies."
+description = "Geometry, color, and core types for CrabbyFiles. Pure Rust; audited pure-Rust crypto crates behind internal APIs (ADR 0002), no C, no frameworks."
 license = "MIT"
 
+# Dependency policy v2 (docs/adr/0002-pure-rust-dependencies.md): pure-Rust
+# crates only, exact-pinned, minimal features (no getrandom/libc, no
+# alloc/oid extras we do not use). The full transitive tree is allowlisted
+# in .github/workflows/ci.yml and covered by cargo-audit there. Bumping a
+# version means updating Cargo.lock, the CI allowlist, and
+# docs/DEPENDENCY_AUDIT.md in the same commit.
 [dependencies]
+sha2 = { version = "=0.11.3", default-features = false }
+hmac = { version = "=0.13.0", default-features = false }
+hkdf = { version = "=0.13.0", default-features = false }
+aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc"] }
+chacha20poly1305 = { version = "=0.11.0", default-features = false, features = ["alloc"] }
+x25519-dalek = { version = "=3.0.0", default-features = false, features = [
+    "static_secrets",
+    "precomputed-tables",
+    "zeroize",
+] }
+ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
