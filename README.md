@@ -1,5 +1,8 @@
 # CrabbyFiles 🦀
 
+[![CI](https://github.com/crabbyfiles/crabbyfiles/actions/workflows/ci.yml/badge.svg)](https://github.com/crabbyfiles/crabbyfiles/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/github/license/crabbyfiles/crabbyfiles)](LICENSE)
+
 **One file explorer, identical on Windows, Linux, and Mac.**
 Switch operating systems — keep your muscle memory.
 
@@ -84,16 +87,29 @@ Full catalogue: `docs/spec/FEATURES.md`.
 
 ![CrabbyFiles in dark mode](docs/screenshot-dark-mode.png)
 
-## Download / build
+## Download
 
-No signed release yet. Until the first GitHub Release, either grab a
-CI artifact (Actions tab → latest CI run → per-OS artifact; Windows
-includes `crabby_shell.dll` — keep it beside the exe) or build it:
+Downloads are published on GitHub Releases:
+**[github.com/crabbyfiles/crabbyfiles/releases](https://github.com/crabbyfiles/crabbyfiles/releases)**
+
+No signed release yet — builds are unsigned, so SmartScreen/Gatekeeper
+will warn. If no release is listed yet, grab a CI artifact instead
+([Actions tab](https://github.com/crabbyfiles/crabbyfiles/actions) →
+latest CI run → per-OS artifact; Windows includes `crabby_shell.dll` —
+keep it beside the exe), or build from source below. Website:
+[crabbyfiles.com](https://crabbyfiles.com).
+
+## Build from source
+
+Requires a stable Rust toolchain. There are no other dependencies —
+no third-party crates, nothing to install beyond Rust itself.
 
 ```bash
+git clone https://github.com/crabbyfiles/crabbyfiles.git
+cd crabbyfiles
 cargo build --release
 cargo test --workspace
-./target/release/crabbyfiles
+./target/release/crabbyfiles   # Windows: target\release\crabbyfiles.exe
 ```
 
 Linux needs a running X11 session (or XWayland) and a system font

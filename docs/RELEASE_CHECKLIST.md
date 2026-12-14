@@ -51,7 +51,7 @@ unless the exception is written next to it.
 ## Publish
 - [ ] Tag the release commit (`vX.Y.Z`) with clean git history.
 - [ ] Attach binaries/installers + checksums (SHA-256) to the release.
-- [ ] Push to GitHub (public repo: roshan1595/crabbyfiles).
+- [ ] Push to GitHub (public repo: crabbyfiles/crabbyfiles).
 - [ ] CI green on the release commit (fmt, tests, zero-deps, native
       Linux/Windows/macOS artifacts).
 - [ ] GitHub Release: tag, per-OS artifacts (Windows zip = exe +
