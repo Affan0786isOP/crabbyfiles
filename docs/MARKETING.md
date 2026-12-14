@@ -49,7 +49,8 @@ early bugs get fixed before the biggest audiences.
    and checksums, community channels open (see `COMMUNITY.md`). Share
    with a handful of testers on real Windows/Mac/Linux; fix
    first-contact bugs.
-2. **r/rust:** angle = from-scratch engine, zero dependencies, measured
+2. **r/rust:** angle = from-scratch engine, pure Rust + audited
+   crypto, measured
    numbers. Follow the sub's self-promo rules; disclose "I built this".
 3. **Show HN:** angle = identical file explorer on Windows/Linux/Mac,
    built from scratch in Rust. Be present in the comments all day;
@@ -88,9 +89,10 @@ Use these wordings (with their caveats) without re-approval. Anything
 stronger needs a fresh measurement first.
 
 - "One file explorer. Every OS." / identical UI on Windows, Linux, Mac.
-- Built entirely in Rust on our own UI engine, zero dependencies above
-  the operating system: no frameworks, no third-party crates, just Rust
-  `std` and OS APIs.
+- Built entirely in Rust on our own UI engine: pure Rust, own UI
+  engine, audited pure-Rust crypto — no C, no frameworks. (Never
+  claim "zero dependencies" — that stopped being true 2026-12-14
+  when the crypto primitives moved to RustCrypto/dalek.)
 - No telemetry, no ads, no account.
 - ~14 MiB idle RAM (measured, small folder, Linux VM; budget ≤30 MiB).
 - 100,000-file folders open without freezing (~350 ms in a weak VM;
