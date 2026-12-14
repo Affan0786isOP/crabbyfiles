@@ -1460,7 +1460,15 @@ mod tests {
         std::fs::write(dir.join("sub/tracked.txt"), "b").unwrap();
         std::fs::write(dir.join("loose.txt"), "x").unwrap();
         // Canonicalize: /tmp may be a symlink; git reports the real path.
+        // Windows canonicalize adds a \\?\ verbatim prefix git never
+        // emits, so strip it before comparing badge keys.
         let root = std::fs::canonicalize(&dir).unwrap();
+        let root = PathBuf::from(
+            root.to_string_lossy()
+                .strip_prefix(r"\\?\")
+                .map(str::to_string)
+                .unwrap_or_else(|| root.to_string_lossy().into_owned()),
+        );
         let badges = compute_git_badges(&dir);
         assert_eq!(
             badges.get(&root.join("sub/tracked.txt")),
