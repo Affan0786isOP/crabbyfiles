@@ -12,14 +12,19 @@
 //!
 //! Status: the thumbnail provider is implemented (read the
 //! `IStream`, decode, scale to fit, `CreateDIBSection` 32bpp
-//! top-down premultiplied BGRA, `WTSAT_ARGB`). The preview
-//! handler object is still `E_NOTIMPL` on create. Everything
-//! here is type-checked for `x86_64-pc-windows-gnu` and the
-//! pure parts (vtables, refcounting, stream reading, pixel
-//! conversion) are unit-tested on any OS, but this code has
-//! **never run on real Windows**; the IIDs below should still
-//! be verified against the Windows SDK headers
-//! (`thumbcache.h`, `shobjidl_core.h`) on a Windows box.
+//! top-down premultiplied BGRA, `WTSAT_ARGB`), and so is the
+//! preview handler: `IPreviewHandler` + `IInitializeWithStream`
+//! + `IInitializeWithFile` + `IObjectWithSite` + `IOleWindow` +
+//! `IPreviewHandlerVisuals`, decoding with the same injected
+//! decoder and painting into a child window of Explorer's
+//! preview pane (`StretchDIBits`, aspect-fitted, composited
+//! over the host background color). Everything here is
+//! type-checked for `x86_64-pc-windows-gnu` and the pure parts
+//! (vtables, refcounting, stream reading, pixel conversion,
+//! fit math, the handler state machine) are unit-tested on any
+//! OS, but this code has **never run on real Windows**; the
+//! IIDs below should still be verified against the Windows SDK
+//! headers (`thumbcache.h`, `shobjidl_core.h`) on a Windows box.
 //!
 //! Registration (CLSID keys, `SystemFileAssociations` ShellEx
 //! entries, PreviewHandlers list) is the per-user plan in
@@ -156,6 +161,112 @@ pub const CLSID_PREVIEW: Guid = Guid::new(
     0x4F08,
     [0xA6, 0xE1, 0x9D, 0x2C, 0x4B, 0x8F, 0x10, 0x57],
 );
+/// IID_IOleWindow (oleidl.h).
+pub const IID_IOLE_WINDOW: Guid = Guid::new(
+    0x0000_0114,
+    0x0000,
+    0x0000,
+    [0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46],
+);
+/// IID_IObjectWithSite (ocidl.h).
+pub const IID_IOBJECT_WITH_SITE: Guid = Guid::new(
+    0xFC48_01A3,
+    0x2BA9,
+    0x11CF,
+    [0xA2, 0x29, 0x00, 0xAA, 0x00, 0x3D, 0x73, 0x52],
+);
+/// IID_IInitializeWithFile (shobjidl_core.h).
+pub const IID_IINITIALIZE_WITH_FILE: Guid = Guid::new(
+    0xB7D1_4566,
+    0x0509,
+    0x4CCE,
+    [0xA7, 0x1F, 0x0A, 0x55, 0x42, 0x33, 0xBD, 0x9B],
+);
+/// IID_IPreviewHandlerVisuals (shobjidl_core.h).
+pub const IID_IPREVIEW_HANDLER_VISUALS: Guid = Guid::new(
+    0x196B_F9A5,
+    0xB346,
+    0x4EF0,
+    [0xAA, 0x1E, 0x5D, 0xCD, 0xB7, 0x67, 0x68, 0xB1],
+);
+
+/// Win32 `RECT` as handed to `IPreviewHandler::SetWindow` /
+/// `SetRect` (coordinates relative to the parent window).
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct PreviewRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl PreviewRect {
+    pub fn width(&self) -> i32 {
+        self.right - self.left
+    }
+    pub fn height(&self) -> i32 {
+        self.bottom - self.top
+    }
+}
+
+/// Largest centered rect with the image's aspect ratio that fits
+/// `container_w` x `container_h` (origin at 0,0). Upscaling is
+/// allowed: Explorer's preview pane expects the image to fill
+/// the pane, unlike thumbnails which never upscale. Pure; the
+/// paint path stretches the decoded pixels into this rect.
+pub fn fit_rect(container_w: i32, container_h: i32, image_w: u32, image_h: u32) -> PreviewRect {
+    if container_w <= 0 || container_h <= 0 || image_w == 0 || image_h == 0 {
+        return PreviewRect::default();
+    }
+    let (cw, ch) = (container_w as u64, container_h as u64);
+    let (iw, ih) = (image_w as u64, image_h as u64);
+    // Cross-multiply instead of floats: width-limited when
+    // cw/iw <= ch/ih, i.e. cw*ih <= ch*iw.
+    let (dw, dh) = if cw * ih <= ch * iw {
+        (cw, (ih * cw / iw).max(1).min(ch))
+    } else {
+        ((iw * ch / ih).max(1).min(cw), ch)
+    };
+    let left = (container_w - dw as i32) / 2;
+    let top = (container_h - dh as i32) / 2;
+    PreviewRect {
+        left,
+        top,
+        right: left + dw as i32,
+        bottom: top + dh as i32,
+    }
+}
+
+/// Decode size for a preview in `rect`: the decoder scales to
+/// fit `cx` x `cx` without upscaling, so ask for the pane's
+/// larger dimension, clamped so a huge pane cannot force an
+/// unbounded decode in Explorer's process and a tiny/unknown
+/// pane still gets a usable image.
+pub fn preview_decode_dimension(rect: PreviewRect) -> u32 {
+    let largest = rect.width().max(rect.height());
+    if largest <= 0 {
+        1024
+    } else {
+        (largest as u32).clamp(512, 4096)
+    }
+}
+
+/// Straight-alpha ARGB8888 composited over an opaque Win32
+/// `COLORREF` (`0x00BBGGRR`) background, as BGRA bytes for a
+/// 32bpp DIB. The preview window paints with `StretchDIBits`,
+/// which ignores alpha, so transparency must be resolved
+/// against the handler background color up front.
+pub fn composite_over_bg(argb: u32, colorref: u32) -> [u8; 4] {
+    let a = (argb >> 24) & 0xff;
+    let blend = |fg: u32, bg: u32| ((fg * a + bg * (255 - a) + 127) / 255) as u8;
+    [
+        blend(argb & 0xff, (colorref >> 16) & 0xff),
+        blend((argb >> 8) & 0xff, (colorref >> 8) & 0xff),
+        blend((argb >> 16) & 0xff, colorref & 0xff),
+        0xff,
+    ]
+}
 
 /// WTS_ALPHATYPE values for `GetThumbnail`.
 pub const WTSAT_UNKNOWN: u32 = 0;
@@ -554,8 +665,1058 @@ impl ThumbnailProvider {
     }
 }
 
-/// Class factory for both CLSIDs (preview handler object is not
-/// implemented yet; its factory returns E_NOTIMPL on create).
+// ---------------------------------------------------------------------------
+// Preview handler (IPreviewHandler + friends)
+// ---------------------------------------------------------------------------
+
+/// IPreviewHandler vtable (shobjidl_core.h): IUnknown +
+/// SetWindow/SetRect/DoPreview/Unload/SetFocus/QueryFocus/
+/// TranslateAccelerator. `hwnd` values are `isize` (HWND),
+/// rects are `*const PreviewRect`, the accelerator message is
+/// an opaque `MSG*`.
+#[repr(C)]
+pub struct IPreviewHandlerVtbl {
+    pub base: IUnknownVtbl,
+    pub set_window: unsafe extern "system" fn(*mut c_void, isize, *const PreviewRect) -> HResult,
+    pub set_rect: unsafe extern "system" fn(*mut c_void, *const PreviewRect) -> HResult,
+    pub do_preview: unsafe extern "system" fn(*mut c_void) -> HResult,
+    pub unload: unsafe extern "system" fn(*mut c_void) -> HResult,
+    pub set_focus: unsafe extern "system" fn(*mut c_void) -> HResult,
+    pub query_focus: unsafe extern "system" fn(*mut c_void, *mut isize) -> HResult,
+    pub translate_accelerator: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HResult,
+}
+
+/// IInitializeWithFile vtable: IUnknown + Initialize(path, mode).
+#[repr(C)]
+pub struct IInitializeWithFileVtbl {
+    pub base: IUnknownVtbl,
+    pub initialize: unsafe extern "system" fn(*mut c_void, *const u16, u32) -> HResult,
+}
+
+/// IObjectWithSite vtable (ocidl.h): IUnknown + SetSite/GetSite.
+#[repr(C)]
+pub struct IObjectWithSiteVtbl {
+    pub base: IUnknownVtbl,
+    pub set_site: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HResult,
+    pub get_site: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HResult,
+}
+
+/// IOleWindow vtable (oleidl.h): IUnknown + GetWindow/
+/// ContextSensitiveHelp.
+#[repr(C)]
+pub struct IOleWindowVtbl {
+    pub base: IUnknownVtbl,
+    pub get_window: unsafe extern "system" fn(*mut c_void, *mut isize) -> HResult,
+    pub context_sensitive_help: unsafe extern "system" fn(*mut c_void, i32) -> HResult,
+}
+
+/// Win32 `LOGFONTW` (wingdi.h), copied by
+/// `IPreviewHandlerVisuals::SetFont`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+#[allow(dead_code)] // fields are read by CreateFontIndirectW on Windows
+pub struct LogFontW {
+    pub height: i32,
+    pub width: i32,
+    pub escapement: i32,
+    pub orientation: i32,
+    pub weight: i32,
+    pub italic: u8,
+    pub underline: u8,
+    pub strike_out: u8,
+    pub char_set: u8,
+    pub out_precision: u8,
+    pub clip_precision: u8,
+    pub quality: u8,
+    pub pitch_and_family: u8,
+    pub face_name: [u16; 32],
+}
+
+/// IPreviewHandlerVisuals vtable: IUnknown +
+/// SetBackgroundColor/SetFont/SetTextColor. Colors are Win32
+/// `COLORREF` (`0x00BBGGRR`).
+#[repr(C)]
+pub struct IPreviewHandlerVisualsVtbl {
+    pub base: IUnknownVtbl,
+    pub set_background_color: unsafe extern "system" fn(*mut c_void, u32) -> HResult,
+    pub set_font: unsafe extern "system" fn(*mut c_void, *const LogFontW) -> HResult,
+    pub set_text_color: unsafe extern "system" fn(*mut c_void, u32) -> HResult,
+}
+
+// Interface slot indices inside PreviewHandler (each slot is one
+// vtable pointer at the head of the object, COM multi-interface
+// layout, same scheme as ThumbnailProvider).
+const SLOT_PREVIEW: usize = 0;
+const SLOT_STREAM: usize = 1;
+const SLOT_FILE: usize = 2;
+const SLOT_SITE: usize = 3;
+const SLOT_OLE_WINDOW: usize = 4;
+const SLOT_VISUALS: usize = 5;
+
+/// The preview handler object. Explorer (via the preview host)
+/// drives it as: `IInitializeWithStream`/`IInitializeWithFile`,
+/// `IObjectWithSite::SetSite`, `SetWindow`, `SetRect`,
+/// `DoPreview`, then `Unload` when the selection changes. We
+/// decode with the same injected decoder as thumbnails (image
+/// formats + PDF first page) and paint into a child window of
+/// the pane. Undecodable input returns `E_FAIL` from
+/// `DoPreview` so Explorer shows its own fallback.
+#[repr(C)]
+pub struct PreviewHandler {
+    preview_vtbl: *const IPreviewHandlerVtbl,
+    stream_vtbl: *const IInitializeWithStreamVtbl,
+    file_vtbl: *const IInitializeWithFileVtbl,
+    site_vtbl: *const IObjectWithSiteVtbl,
+    ole_window_vtbl: *const IOleWindowVtbl,
+    visuals_vtbl: *const IPreviewHandlerVisualsVtbl,
+    refs: AtomicU32,
+    /// IStream from IInitializeWithStream (owned reference).
+    stream: *mut c_void,
+    /// Site from IObjectWithSite (owned reference).
+    site: *mut c_void,
+    /// Path from IInitializeWithFile, if that path was used.
+    file_path: Option<std::path::PathBuf>,
+    /// Parent HWND from SetWindow (0 = not set yet).
+    parent: isize,
+    /// Our child HWND (Windows only; 0 elsewhere / not created).
+    child: isize,
+    rect: PreviewRect,
+    /// Decoded preview pixels (straight-alpha ARGB).
+    pixels: Option<ThumbnailPixels>,
+    /// `pixels` composited over `bgra_bg`, cached for painting.
+    bgra: Vec<u8>,
+    bgra_bg: u32,
+    /// COLORREF background (IPreviewHandlerVisuals), default white.
+    bg_color: u32,
+    /// COLORREF text color for the placeholder, default black.
+    text_color: u32,
+    font: Option<LogFontW>,
+    /// DoPreview succeeded; create the child on SetWindow if the
+    /// parent arrives after the decode.
+    preview_started: bool,
+}
+
+// SAFETY: same reasoning as ThumbnailProvider — atomic refcount,
+// Apartment threading model, window owned by the creating thread.
+unsafe impl Send for PreviewHandler {}
+unsafe impl Sync for PreviewHandler {}
+
+unsafe fn preview_from_slot(this: *mut c_void, slot: usize) -> *mut PreviewHandler {
+    (this as *mut u8).sub(slot * std::mem::size_of::<usize>()) as *mut PreviewHandler
+}
+
+unsafe fn preview_slot_ptr(handler: *mut PreviewHandler, slot: usize) -> *mut c_void {
+    (handler as *mut u8).add(slot * std::mem::size_of::<usize>()) as *mut c_void
+}
+
+/// Replace an owned COM pointer: AddRef the new one (if any),
+/// Release the old one (if any).
+unsafe fn replace_com_ptr(slot: &mut *mut c_void, new: *mut c_void) {
+    if !new.is_null() {
+        let vtbl = *(new as *const *const IUnknownVtbl);
+        ((*vtbl).add_ref)(new);
+    }
+    let old = std::mem::replace(slot, new);
+    if !old.is_null() {
+        let vtbl = *(old as *const *const IUnknownVtbl);
+        ((*vtbl).release)(old);
+    }
+}
+
+unsafe extern "system" fn preview_qi(
+    this: *mut c_void,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> HResult {
+    if out.is_null() || iid.is_null() {
+        return E_POINTER;
+    }
+    let handler = preview_from_slot(this, SLOT_PREVIEW);
+    let iid = &*iid;
+    let slot = if *iid == IID_IUNKNOWN || *iid == IID_IPREVIEW_HANDLER {
+        SLOT_PREVIEW
+    } else if *iid == IID_IINITIALIZE_WITH_STREAM {
+        SLOT_STREAM
+    } else if *iid == IID_IINITIALIZE_WITH_FILE {
+        SLOT_FILE
+    } else if *iid == IID_IOBJECT_WITH_SITE {
+        SLOT_SITE
+    } else if *iid == IID_IOLE_WINDOW {
+        SLOT_OLE_WINDOW
+    } else if *iid == IID_IPREVIEW_HANDLER_VISUALS {
+        SLOT_VISUALS
+    } else {
+        *out = std::ptr::null_mut();
+        return E_NOINTERFACE;
+    };
+    *out = preview_slot_ptr(handler, slot);
+    preview_add_ref(handler as *mut c_void);
+    S_OK
+}
+
+unsafe extern "system" fn preview_add_ref(this: *mut c_void) -> u32 {
+    let handler = preview_from_slot(this, SLOT_PREVIEW);
+    (*handler).refs.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+unsafe extern "system" fn preview_release(this: *mut c_void) -> u32 {
+    let handler = preview_from_slot(this, SLOT_PREVIEW);
+    let refs = (*handler).refs.fetch_sub(1, Ordering::SeqCst) - 1;
+    if refs == 0 {
+        // Tear down in Unload order, then free. The child window
+        // holds a raw pointer back to us, so it must die first.
+        preview_teardown(handler);
+        drop(Box::from_raw(handler));
+        OBJECT_COUNT.fetch_sub(1, Ordering::SeqCst);
+    }
+    refs
+}
+
+/// Destroy the child window and release stream/site. Shared by
+/// `Unload` and final `Release`. Does not touch the refcount.
+unsafe fn preview_teardown(handler: *mut PreviewHandler) {
+    #[cfg(windows)]
+    preview_window::destroy(handler);
+    (*handler).child = 0;
+    replace_com_ptr(&mut (*handler).stream, std::ptr::null_mut());
+    replace_com_ptr(&mut (*handler).site, std::ptr::null_mut());
+    (*handler).file_path = None;
+    (*handler).pixels = None;
+    (*handler).bgra = Vec::new();
+    (*handler).preview_started = false;
+    (*handler).parent = 0;
+}
+
+/// Per-slot IUnknown wrappers: each interface pointer is offset
+/// from the object head, so its vtable needs entry points that
+/// recover the object from that slot.
+macro_rules! preview_slot_wrappers {
+    ($qi:ident, $add_ref:ident, $release:ident, $slot:expr) => {
+        unsafe extern "system" fn $qi(
+            this: *mut c_void,
+            iid: *const Guid,
+            out: *mut *mut c_void,
+        ) -> HResult {
+            preview_qi(preview_from_slot(this, $slot) as *mut c_void, iid, out)
+        }
+        unsafe extern "system" fn $add_ref(this: *mut c_void) -> u32 {
+            preview_add_ref(preview_from_slot(this, $slot) as *mut c_void)
+        }
+        unsafe extern "system" fn $release(this: *mut c_void) -> u32 {
+            preview_release(preview_from_slot(this, $slot) as *mut c_void)
+        }
+    };
+}
+preview_slot_wrappers!(
+    preview_qi_stream,
+    preview_add_ref_stream,
+    preview_release_stream,
+    SLOT_STREAM
+);
+preview_slot_wrappers!(
+    preview_qi_file,
+    preview_add_ref_file,
+    preview_release_file,
+    SLOT_FILE
+);
+preview_slot_wrappers!(
+    preview_qi_site,
+    preview_add_ref_site,
+    preview_release_site,
+    SLOT_SITE
+);
+preview_slot_wrappers!(
+    preview_qi_ole_window,
+    preview_add_ref_ole_window,
+    preview_release_ole_window,
+    SLOT_OLE_WINDOW
+);
+preview_slot_wrappers!(
+    preview_qi_visuals,
+    preview_add_ref_visuals,
+    preview_release_visuals,
+    SLOT_VISUALS
+);
+
+unsafe extern "system" fn preview_initialize_stream(
+    this: *mut c_void,
+    stream: *mut c_void,
+    _mode: u32,
+) -> HResult {
+    if stream.is_null() {
+        return E_POINTER;
+    }
+    let handler = preview_from_slot(this, SLOT_STREAM);
+    replace_com_ptr(&mut (*handler).stream, stream);
+    (*handler).file_path = None;
+    S_OK
+}
+
+/// Read a NUL-terminated wide string, capped so a hostile or
+/// buggy host cannot make us scan unbounded memory.
+unsafe fn read_wide_string(ptr: *const u16) -> Option<Vec<u16>> {
+    if ptr.is_null() {
+        return None;
+    }
+    let mut units = Vec::new();
+    for i in 0..32_768 {
+        let unit = *ptr.add(i);
+        if unit == 0 {
+            break;
+        }
+        units.push(unit);
+    }
+    if units.is_empty() {
+        None
+    } else {
+        Some(units)
+    }
+}
+
+fn path_from_wide(units: &[u16]) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        std::path::PathBuf::from(std::ffi::OsString::from_wide(units))
+    }
+    #[cfg(not(windows))]
+    {
+        std::path::PathBuf::from(String::from_utf16_lossy(units))
+    }
+}
+
+unsafe extern "system" fn preview_initialize_file(
+    this: *mut c_void,
+    path: *const u16,
+    _mode: u32,
+) -> HResult {
+    let Some(units) = read_wide_string(path) else {
+        return E_POINTER;
+    };
+    let handler = preview_from_slot(this, SLOT_FILE);
+    replace_com_ptr(&mut (*handler).stream, std::ptr::null_mut());
+    (*handler).file_path = Some(path_from_wide(&units));
+    S_OK
+}
+
+unsafe extern "system" fn preview_set_site(this: *mut c_void, site: *mut c_void) -> HResult {
+    let handler = preview_from_slot(this, SLOT_SITE);
+    replace_com_ptr(&mut (*handler).site, site);
+    S_OK
+}
+
+unsafe extern "system" fn preview_get_site(
+    this: *mut c_void,
+    iid: *const Guid,
+    out: *mut *mut c_void,
+) -> HResult {
+    if out.is_null() || iid.is_null() {
+        return E_POINTER;
+    }
+    *out = std::ptr::null_mut();
+    let handler = preview_from_slot(this, SLOT_SITE);
+    let site = (*handler).site;
+    if site.is_null() {
+        return E_FAIL;
+    }
+    let vtbl = *(site as *const *const IUnknownVtbl);
+    ((*vtbl).query_interface)(site, iid, out)
+}
+
+unsafe extern "system" fn preview_get_window(this: *mut c_void, out: *mut isize) -> HResult {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let handler = preview_from_slot(this, SLOT_OLE_WINDOW);
+    let hwnd = if (*handler).child != 0 {
+        (*handler).child
+    } else {
+        (*handler).parent
+    };
+    *out = hwnd;
+    if hwnd == 0 {
+        E_FAIL
+    } else {
+        S_OK
+    }
+}
+
+unsafe extern "system" fn preview_context_sensitive_help(
+    _this: *mut c_void,
+    _enter_mode: i32,
+) -> HResult {
+    S_OK // no context-sensitive help mode to enter or leave
+}
+
+unsafe extern "system" fn preview_set_window(
+    this: *mut c_void,
+    parent: isize,
+    rect: *const PreviewRect,
+) -> HResult {
+    if rect.is_null() {
+        return E_POINTER;
+    }
+    let handler = preview_from_slot(this, SLOT_PREVIEW);
+    (*handler).parent = parent;
+    (*handler).rect = *rect;
+    #[cfg(windows)]
+    {
+        if (*handler).child != 0 {
+            preview_window::reparent_and_move(handler);
+        } else if (*handler).preview_started && parent != 0 {
+            // DoPreview ran before SetWindow; create now.
+            if !preview_window::create(handler) {
+                return E_FAIL;
+            }
+        }
+    }
+    S_OK
+}
+
+unsafe extern "system" fn preview_set_rect(this: *mut c_void, rect: *const PreviewRect) -> HResult {
+    if rect.is_null() {
+        return E_POINTER;
+    }
+    let handler = preview_from_slot(this, SLOT_PREVIEW);
+    (*handler).rect = *rect;
+    #[cfg(windows)]
+    preview_window::move_to_rect(handler);
+    S_OK
+}
+
+/// Read the preview source bytes: the Initialize stream, or the
+/// Initialize file (same 32 MiB cap as thumbnails — this runs
+/// in Explorer's preview host process).
+unsafe fn preview_source_bytes(handler: *mut PreviewHandler) -> Option<Vec<u8>> {
+    let stream = (*handler).stream;
+    if !stream.is_null() {
+        return read_stream_all(stream);
+    }
+    let path = (*handler).file_path.as_ref()?;
+    let metadata = std::fs::metadata(path).ok()?;
+    if metadata.len() > MAX_THUMBNAIL_STREAM_BYTES as u64 {
+        return None;
+    }
+    let data = std::fs::read(path).ok()?;
+    if data.len() > MAX_THUMBNAIL_STREAM_BYTES {
+        return None;
+    }
+    Some(data)
+}
+
+unsafe extern "system" fn preview_do_preview(this: *mut c_void) -> HResult {
+    let handler = preview_from_slot(this, SLOT_PREVIEW);
+    let Some(decoder) = THUMBNAIL_DECODER.get() else {
+        return E_NOTIMPL;
+    };
+    let Some(data) = preview_source_bytes(handler) else {
+        return E_FAIL; // not initialized, or source unreadable
+    };
+    let cx = preview_decode_dimension((*handler).rect);
+    // Same panic boundary as GetThumbnail (see there).
+    let decoded = std::panic::catch_unwind(|| decoder(&data, cx));
+    let pixels = match decoded {
+        Ok(Some(pixels)) => pixels,
+        _ => return E_FAIL,
+    };
+    if pixels.width == 0
+        || pixels.height == 0
+        || pixels.width > cx
+        || pixels.height > cx
+        || pixels.argb.len() != (pixels.width as usize) * (pixels.height as usize)
+    {
+        return E_FAIL;
+    }
+    (*handler).pixels = Some(pixels);
+    (*handler).bgra = Vec::new(); // force recomposite on paint
+    (*handler).preview_started = true;
+    #[cfg(windows)]
+    {
+        if (*handler).parent != 0 {
+            if (*handler).child == 0 && !preview_window::create(handler) {
+                return E_FAIL;
+            }
+            preview_window::move_to_rect(handler);
+            preview_window::invalidate(handler);
+        }
+    }
+    S_OK
+}
+
+unsafe extern "system" fn preview_unload(this: *mut c_void) -> HResult {
+    let handler = preview_from_slot(this, SLOT_PREVIEW);
+    preview_teardown(handler);
+    (*handler).rect = PreviewRect::default();
+    S_OK
+}
+
+unsafe extern "system" fn preview_set_focus(this: *mut c_void) -> HResult {
+    let handler = preview_from_slot(this, SLOT_PREVIEW);
+    #[cfg(windows)]
+    preview_window::set_focus(handler);
+    #[cfg(not(windows))]
+    let _ = handler;
+    S_OK
+}
+
+unsafe extern "system" fn preview_query_focus(this: *mut c_void, out: *mut isize) -> HResult {
+    if out.is_null() {
+        return E_POINTER;
+    }
+    let handler = preview_from_slot(this, SLOT_PREVIEW);
+    #[cfg(windows)]
+    {
+        let _ = handler;
+        *out = preview_window::get_focus();
+    }
+    #[cfg(not(windows))]
+    {
+        *out = if (*handler).child != 0 {
+            (*handler).child
+        } else {
+            (*handler).parent
+        };
+    }
+    S_OK
+}
+
+unsafe extern "system" fn preview_translate_accelerator(
+    _this: *mut c_void,
+    msg: *mut c_void,
+) -> HResult {
+    if msg.is_null() {
+        return E_POINTER;
+    }
+    // We handle no accelerators; S_FALSE tells the host to
+    // process the keystroke itself.
+    S_FALSE
+}
+
+unsafe extern "system" fn preview_set_background_color(this: *mut c_void, color: u32) -> HResult {
+    let handler = preview_from_slot(this, SLOT_VISUALS);
+    (*handler).bg_color = color;
+    #[cfg(windows)]
+    preview_window::invalidate(handler);
+    S_OK
+}
+
+unsafe extern "system" fn preview_set_font(this: *mut c_void, font: *const LogFontW) -> HResult {
+    let handler = preview_from_slot(this, SLOT_VISUALS);
+    (*handler).font = if font.is_null() { None } else { Some(*font) };
+    #[cfg(windows)]
+    preview_window::invalidate(handler);
+    S_OK
+}
+
+unsafe extern "system" fn preview_set_text_color(this: *mut c_void, color: u32) -> HResult {
+    let handler = preview_from_slot(this, SLOT_VISUALS);
+    (*handler).text_color = color;
+    #[cfg(windows)]
+    preview_window::invalidate(handler);
+    S_OK
+}
+
+static PREVIEW_VTBL: IPreviewHandlerVtbl = IPreviewHandlerVtbl {
+    base: IUnknownVtbl {
+        query_interface: preview_qi,
+        add_ref: preview_add_ref,
+        release: preview_release,
+    },
+    set_window: preview_set_window,
+    set_rect: preview_set_rect,
+    do_preview: preview_do_preview,
+    unload: preview_unload,
+    set_focus: preview_set_focus,
+    query_focus: preview_query_focus,
+    translate_accelerator: preview_translate_accelerator,
+};
+static PREVIEW_STREAM_VTBL: IInitializeWithStreamVtbl = IInitializeWithStreamVtbl {
+    base: IUnknownVtbl {
+        query_interface: preview_qi_stream,
+        add_ref: preview_add_ref_stream,
+        release: preview_release_stream,
+    },
+    initialize: preview_initialize_stream,
+};
+static PREVIEW_FILE_VTBL: IInitializeWithFileVtbl = IInitializeWithFileVtbl {
+    base: IUnknownVtbl {
+        query_interface: preview_qi_file,
+        add_ref: preview_add_ref_file,
+        release: preview_release_file,
+    },
+    initialize: preview_initialize_file,
+};
+static PREVIEW_SITE_VTBL: IObjectWithSiteVtbl = IObjectWithSiteVtbl {
+    base: IUnknownVtbl {
+        query_interface: preview_qi_site,
+        add_ref: preview_add_ref_site,
+        release: preview_release_site,
+    },
+    set_site: preview_set_site,
+    get_site: preview_get_site,
+};
+static PREVIEW_OLE_WINDOW_VTBL: IOleWindowVtbl = IOleWindowVtbl {
+    base: IUnknownVtbl {
+        query_interface: preview_qi_ole_window,
+        add_ref: preview_add_ref_ole_window,
+        release: preview_release_ole_window,
+    },
+    get_window: preview_get_window,
+    context_sensitive_help: preview_context_sensitive_help,
+};
+static PREVIEW_VISUALS_VTBL: IPreviewHandlerVisualsVtbl = IPreviewHandlerVisualsVtbl {
+    base: IUnknownVtbl {
+        query_interface: preview_qi_visuals,
+        add_ref: preview_add_ref_visuals,
+        release: preview_release_visuals,
+    },
+    set_background_color: preview_set_background_color,
+    set_font: preview_set_font,
+    set_text_color: preview_set_text_color,
+};
+
+impl PreviewHandler {
+    /// Create with refcount 1 (the caller's reference).
+    pub fn new() -> *mut PreviewHandler {
+        OBJECT_COUNT.fetch_add(1, Ordering::SeqCst);
+        Box::into_raw(Box::new(PreviewHandler {
+            preview_vtbl: &PREVIEW_VTBL,
+            stream_vtbl: &PREVIEW_STREAM_VTBL,
+            file_vtbl: &PREVIEW_FILE_VTBL,
+            site_vtbl: &PREVIEW_SITE_VTBL,
+            ole_window_vtbl: &PREVIEW_OLE_WINDOW_VTBL,
+            visuals_vtbl: &PREVIEW_VISUALS_VTBL,
+            refs: AtomicU32::new(1),
+            stream: std::ptr::null_mut(),
+            site: std::ptr::null_mut(),
+            file_path: None,
+            parent: 0,
+            child: 0,
+            rect: PreviewRect::default(),
+            pixels: None,
+            bgra: Vec::new(),
+            bgra_bg: 0,
+            bg_color: 0x00ff_ffff,
+            text_color: 0,
+            font: None,
+            preview_started: false,
+        }))
+    }
+}
+
+/// The preview child window (Windows only). The window class is
+/// registered once per process; each handler creates one child
+/// of the pane HWND and paints the decoded image fitted into
+/// the client area. `GWLP_USERDATA` holds the handler pointer;
+/// the handler destroys the window in `Unload`/`Release`
+/// before it can be freed, and `WM_DESTROY` clears the
+/// handler's child handle if Explorer tears the parent down
+/// first.
+#[cfg(windows)]
+mod preview_window {
+    use super::*;
+    use std::sync::Once;
+
+    type WndProc = unsafe extern "system" fn(isize, u32, usize, isize) -> isize;
+
+    #[repr(C)]
+    struct WndClassExW {
+        cb_size: u32,
+        style: u32,
+        lpfn_wnd_proc: Option<WndProc>,
+        cb_cls_extra: i32,
+        cb_wnd_extra: i32,
+        h_instance: isize,
+        h_icon: isize,
+        h_cursor: isize,
+        hbr_background: isize,
+        lpsz_menu_name: *const u16,
+        lpsz_class_name: *const u16,
+        h_icon_sm: isize,
+    }
+
+    #[repr(C)]
+    struct CreateStructW {
+        lp_create_params: *mut c_void,
+        h_instance: isize,
+        h_menu: isize,
+        hwnd_parent: isize,
+        cy: i32,
+        cx: i32,
+        y: i32,
+        x: i32,
+        style: i32,
+        lpsz_name: *const u16,
+        lpsz_class: *const u16,
+        dw_ex_style: u32,
+    }
+
+    #[repr(C)]
+    struct PaintStruct {
+        hdc: isize,
+        f_erase: i32,
+        rc_paint: PreviewRect,
+        f_restore: i32,
+        f_inc_update: i32,
+        rgb_reserved: [u8; 32],
+    }
+
+    #[repr(C)]
+    struct BitmapInfoHeader {
+        size: u32,
+        width: i32,
+        height: i32,
+        planes: u16,
+        bit_count: u16,
+        compression: u32,
+        size_image: u32,
+        x_pels_per_meter: i32,
+        y_pels_per_meter: i32,
+        clr_used: u32,
+        clr_important: u32,
+    }
+
+    const WM_DESTROY: u32 = 0x0002;
+    const WM_SIZE: u32 = 0x0005;
+    const WM_PAINT: u32 = 0x000f;
+    const WM_ERASEBKGND: u32 = 0x0014;
+    const WM_NCCREATE: u32 = 0x0081;
+    const GWLP_USERDATA: i32 = -21;
+    const WS_CHILD: u32 = 0x4000_0000;
+    const WS_VISIBLE: u32 = 0x1000_0000;
+    const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
+    const CS_HREDRAW: u32 = 0x0002;
+    const CS_VREDRAW: u32 = 0x0001;
+    const IDC_ARROW: usize = 32512;
+    const SRCCOPY: u32 = 0x00cc_0020;
+    const HALFTONE: i32 = 4;
+    const TRANSPARENT: i32 = 1;
+    const DT_CENTER: u32 = 0x0000_0001;
+    const DT_VCENTER: u32 = 0x0000_0004;
+    const DT_SINGLELINE: u32 = 0x0000_0020;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn RegisterClassExW(wnd_class: *const WndClassExW) -> u16;
+        fn CreateWindowExW(
+            ex_style: u32,
+            class_name: *const u16,
+            window_name: *const u16,
+            style: u32,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            parent: isize,
+            menu: isize,
+            instance: isize,
+            param: *mut c_void,
+        ) -> isize;
+        fn DefWindowProcW(hwnd: isize, msg: u32, w_param: usize, l_param: isize) -> isize;
+        fn DestroyWindow(hwnd: isize) -> i32;
+        fn MoveWindow(hwnd: isize, x: i32, y: i32, w: i32, h: i32, repaint: i32) -> i32;
+        fn SetParent(hwnd: isize, parent: isize) -> isize;
+        fn ShowWindow(hwnd: isize, cmd_show: i32) -> i32;
+        fn InvalidateRect(hwnd: isize, rect: *const PreviewRect, erase: i32) -> i32;
+        fn GetClientRect(hwnd: isize, rect: *mut PreviewRect) -> i32;
+        fn BeginPaint(hwnd: isize, paint: *mut PaintStruct) -> isize;
+        fn EndPaint(hwnd: isize, paint: *const PaintStruct) -> i32;
+        fn FillRect(hdc: isize, rect: *const PreviewRect, brush: isize) -> i32;
+        fn LoadCursorW(instance: isize, cursor_name: *const u16) -> isize;
+        fn SetWindowLongPtrW(hwnd: isize, index: i32, new_long: isize) -> isize;
+        fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
+        fn SetFocus(hwnd: isize) -> isize;
+        fn GetFocus() -> isize;
+        fn DrawTextW(
+            hdc: isize,
+            text: *const u16,
+            count: i32,
+            rect: *mut PreviewRect,
+            format: u32,
+        ) -> i32;
+    }
+
+    #[link(name = "gdi32")]
+    extern "system" {
+        fn CreateSolidBrush(color: u32) -> isize;
+        fn DeleteObject(obj: isize) -> i32;
+        fn StretchDIBits(
+            hdc: isize,
+            x_dest: i32,
+            y_dest: i32,
+            dest_width: i32,
+            dest_height: i32,
+            x_src: i32,
+            y_src: i32,
+            src_width: i32,
+            src_height: i32,
+            bits: *const c_void,
+            bmi: *const BitmapInfoHeader,
+            color_use: u32,
+            rop: u32,
+        ) -> i32;
+        fn SetStretchBltMode(hdc: isize, mode: i32) -> i32;
+        fn SetBrushOrgEx(hdc: isize, x: i32, y: i32, point: *mut c_void) -> i32;
+        fn SetBkMode(hdc: isize, mode: i32) -> i32;
+        fn SetTextColor(hdc: isize, color: u32) -> u32;
+        fn CreateFontIndirectW(font: *const LogFontW) -> isize;
+        fn SelectObject(hdc: isize, obj: isize) -> isize;
+    }
+
+    fn class_name() -> Vec<u16> {
+        "CrabbyFilesPreviewHandler\0".encode_utf16().collect()
+    }
+
+    fn ensure_class_registered() {
+        static REGISTER: Once = Once::new();
+        REGISTER.call_once(|| unsafe {
+            let name = class_name();
+            let class = WndClassExW {
+                cb_size: std::mem::size_of::<WndClassExW>() as u32,
+                style: CS_HREDRAW | CS_VREDRAW,
+                lpfn_wnd_proc: Some(preview_wnd_proc),
+                cb_cls_extra: 0,
+                cb_wnd_extra: 0,
+                h_instance: super::module_handle(),
+                h_icon: 0,
+                h_cursor: LoadCursorW(0, IDC_ARROW as *const u16),
+                hbr_background: 0, // we paint the background
+                lpsz_menu_name: std::ptr::null(),
+                lpsz_class_name: name.as_ptr(),
+                h_icon_sm: 0,
+            };
+            RegisterClassExW(&class);
+        });
+    }
+
+    /// Create the child window under the stored parent/rect.
+    /// Returns false when there is no parent or creation fails.
+    pub unsafe fn create(handler: *mut PreviewHandler) -> bool {
+        if (*handler).parent == 0 {
+            return false;
+        }
+        ensure_class_registered();
+        let name = class_name();
+        let rect = (*handler).rect;
+        let child = CreateWindowExW(
+            0,
+            name.as_ptr(),
+            std::ptr::null(),
+            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
+            rect.left,
+            rect.top,
+            rect.width().max(0),
+            rect.height().max(0),
+            (*handler).parent,
+            0,
+            super::module_handle(),
+            handler as *mut c_void,
+        );
+        if child == 0 {
+            return false;
+        }
+        (*handler).child = child;
+        ShowWindow(child, 5 /* SW_SHOW */);
+        true
+    }
+
+    pub unsafe fn destroy(handler: *mut PreviewHandler) {
+        let child = (*handler).child;
+        if child != 0 {
+            (*handler).child = 0;
+            DestroyWindow(child);
+        }
+    }
+
+    pub unsafe fn reparent_and_move(handler: *mut PreviewHandler) {
+        if (*handler).child != 0 && (*handler).parent != 0 {
+            SetParent((*handler).child, (*handler).parent);
+        }
+        move_to_rect(handler);
+    }
+
+    pub unsafe fn move_to_rect(handler: *mut PreviewHandler) {
+        let child = (*handler).child;
+        if child != 0 {
+            let rect = (*handler).rect;
+            MoveWindow(
+                child,
+                rect.left,
+                rect.top,
+                rect.width().max(0),
+                rect.height().max(0),
+                1,
+            );
+        }
+    }
+
+    pub unsafe fn invalidate(handler: *mut PreviewHandler) {
+        if (*handler).child != 0 {
+            InvalidateRect((*handler).child, std::ptr::null(), 0);
+        }
+    }
+
+    pub unsafe fn set_focus(handler: *mut PreviewHandler) {
+        let target = if (*handler).child != 0 {
+            (*handler).child
+        } else {
+            (*handler).parent
+        };
+        if target != 0 {
+            SetFocus(target);
+        }
+    }
+
+    pub unsafe fn get_focus() -> isize {
+        GetFocus()
+    }
+
+    unsafe fn paint(handler: *mut PreviewHandler, hwnd: isize) {
+        let mut ps = PaintStruct {
+            hdc: 0,
+            f_erase: 0,
+            rc_paint: PreviewRect::default(),
+            f_restore: 0,
+            f_inc_update: 0,
+            rgb_reserved: [0; 32],
+        };
+        let hdc = BeginPaint(hwnd, &mut ps);
+        if hdc == 0 {
+            return;
+        }
+        let mut client = PreviewRect::default();
+        GetClientRect(hwnd, &mut client);
+        let brush = CreateSolidBrush((*handler).bg_color);
+        if brush != 0 {
+            FillRect(hdc, &client, brush);
+            DeleteObject(brush);
+        }
+        match &(*handler).pixels {
+            Some(pixels) => {
+                // Recomposite when the background changed since
+                // the cache was built (visuals can arrive after
+                // DoPreview).
+                let expected = (pixels.width as usize) * (pixels.height as usize) * 4;
+                if (*handler).bgra.len() != expected || (*handler).bgra_bg != (*handler).bg_color {
+                    let bg = (*handler).bg_color;
+                    let mut bgra = Vec::with_capacity(expected);
+                    for &argb in &pixels.argb {
+                        bgra.extend_from_slice(&composite_over_bg(argb, bg));
+                    }
+                    (*handler).bgra = bgra;
+                    (*handler).bgra_bg = bg;
+                }
+                let dest = fit_rect(client.width(), client.height(), pixels.width, pixels.height);
+                if dest.width() > 0 && dest.height() > 0 {
+                    let header = BitmapInfoHeader {
+                        size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                        width: pixels.width as i32,
+                        height: -(pixels.height as i32), // top-down
+                        planes: 1,
+                        bit_count: 32,
+                        compression: 0, // BI_RGB
+                        size_image: 0,
+                        x_pels_per_meter: 0,
+                        y_pels_per_meter: 0,
+                        clr_used: 0,
+                        clr_important: 0,
+                    };
+                    SetStretchBltMode(hdc, HALFTONE);
+                    SetBrushOrgEx(hdc, 0, 0, std::ptr::null_mut());
+                    StretchDIBits(
+                        hdc,
+                        dest.left,
+                        dest.top,
+                        dest.width(),
+                        dest.height(),
+                        0,
+                        0,
+                        pixels.width as i32,
+                        pixels.height as i32,
+                        (*handler).bgra.as_ptr() as *const c_void,
+                        &header,
+                        0, // DIB_RGB_COLORS
+                        SRCCOPY,
+                    );
+                }
+            }
+            None => {
+                // Window exists but nothing decoded yet (host
+                // showed us early): honest placeholder in the
+                // host's colors/font.
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, (*handler).text_color);
+                let font = (*handler)
+                    .font
+                    .as_ref()
+                    .map(|font| CreateFontIndirectW(font))
+                    .unwrap_or(0);
+                let old_font = if font != 0 {
+                    SelectObject(hdc, font)
+                } else {
+                    0
+                };
+                let text: Vec<u16> = "No preview available".encode_utf16().collect();
+                let mut rect = client;
+                DrawTextW(
+                    hdc,
+                    text.as_ptr(),
+                    text.len() as i32,
+                    &mut rect,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+                );
+                if font != 0 {
+                    SelectObject(hdc, old_font);
+                    DeleteObject(font);
+                }
+            }
+        }
+        EndPaint(hwnd, &ps);
+    }
+
+    unsafe extern "system" fn preview_wnd_proc(
+        hwnd: isize,
+        msg: u32,
+        w_param: usize,
+        l_param: isize,
+    ) -> isize {
+        match msg {
+            WM_NCCREATE => {
+                let create = l_param as *const CreateStructW;
+                if !create.is_null() {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, (*create).lp_create_params as isize);
+                }
+                DefWindowProcW(hwnd, msg, w_param, l_param)
+            }
+            WM_PAINT => {
+                let handler = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PreviewHandler;
+                if handler.is_null() {
+                    DefWindowProcW(hwnd, msg, w_param, l_param)
+                } else {
+                    paint(handler, hwnd);
+                    0
+                }
+            }
+            WM_ERASEBKGND => 1, // WM_PAINT fills the background
+            WM_SIZE => {
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+                0
+            }
+            WM_DESTROY => {
+                let handler = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PreviewHandler;
+                if !handler.is_null() && (*handler).child == hwnd {
+                    (*handler).child = 0;
+                }
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                DefWindowProcW(hwnd, msg, w_param, l_param)
+            }
+            _ => DefWindowProcW(hwnd, msg, w_param, l_param),
+        }
+    }
+}
+
+/// Class factory for both CLSIDs (thumbnail provider and
+/// preview handler).
 #[repr(C)]
 pub struct ClassFactory {
     vtbl: *const IClassFactoryVtbl,
@@ -609,9 +1770,10 @@ unsafe extern "system" fn factory_create_instance(
     }
     let factory = this as *mut ClassFactory;
     if (*factory).clsid == CLSID_PREVIEW {
-        // TODO(ship): PreviewHandler object (IPreviewHandler +
-        // IInitializeWithStream + IObjectWithSite).
-        return E_NOTIMPL;
+        let handler = PreviewHandler::new();
+        let hr = preview_qi(handler as *mut c_void, iid, out);
+        preview_release(handler as *mut c_void);
+        return hr;
     }
     let provider = ThumbnailProvider::new();
     let hr = provider_qi(provider as *mut c_void, iid, out);
@@ -678,16 +1840,15 @@ pub fn dll_can_unload_now() -> HResult {
     }
 }
 
-/// Path of the module this code is running in (the DLL when
+/// Handle of the module this code is running in (the DLL when
 /// loaded by Explorer/regsvr32, the exe/test binary otherwise),
 /// via `GetModuleHandleExW(FROM_ADDRESS)` so no `DllMain`
-/// bookkeeping is needed.
+/// bookkeeping is needed. 0 on failure.
 #[cfg(windows)]
-fn module_path() -> Option<std::path::PathBuf> {
+fn module_handle() -> isize {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleExW(flags: u32, name: *const u16, module: *mut isize) -> i32;
-        fn GetModuleFileNameW(module: isize, buf: *mut u16, size: u32) -> u32;
     }
     const GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT: u32 = 0x0000_0002;
     const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x0000_0004;
@@ -695,11 +1856,27 @@ fn module_path() -> Option<std::path::PathBuf> {
     let ok = unsafe {
         GetModuleHandleExW(
             GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-            module_path as *const u16,
+            module_handle as *const u16,
             &mut module,
         )
     };
-    if ok == 0 || module == 0 {
+    if ok == 0 {
+        0
+    } else {
+        module
+    }
+}
+
+/// Path of the module this code is running in; see
+/// [`module_handle`].
+#[cfg(windows)]
+fn module_path() -> Option<std::path::PathBuf> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetModuleFileNameW(module: isize, buf: *mut u16, size: u32) -> u32;
+    }
+    let module = module_handle();
+    if module == 0 {
         return None;
     }
     let mut buf = vec![0u16; 1024];
@@ -875,8 +2052,95 @@ mod tests {
         }
     }
 
+    /// Test decoder: `IMG`-prefixed data decodes to a 4x2 image,
+    /// anything else fails. Registered once for this test binary
+    /// (the thumbnail tests tolerate either state).
+    fn fake_decoder(data: &[u8], _cx: u32) -> Option<ThumbnailPixels> {
+        if data.starts_with(b"IMG") {
+            Some(ThumbnailPixels {
+                width: 4,
+                height: 2,
+                argb: vec![0xffff_0000; 8],
+            })
+        } else {
+            None
+        }
+    }
+
     #[test]
-    fn preview_factory_is_not_implemented_yet() {
+    fn fit_rect_centers_and_preserves_aspect() {
+        // Wide image in a square pane: full width, centered.
+        assert_eq!(
+            fit_rect(100, 100, 4, 2),
+            PreviewRect {
+                left: 0,
+                top: 25,
+                right: 100,
+                bottom: 75
+            }
+        );
+        // Tall image in a wide pane: full height, centered.
+        assert_eq!(
+            fit_rect(200, 100, 1, 2),
+            PreviewRect {
+                left: 75,
+                top: 0,
+                right: 125,
+                bottom: 100
+            }
+        );
+        // Exact fit and degenerate inputs.
+        assert_eq!(
+            fit_rect(40, 20, 4, 2),
+            PreviewRect {
+                left: 0,
+                top: 0,
+                right: 40,
+                bottom: 20
+            }
+        );
+        assert_eq!(fit_rect(0, 100, 4, 2), PreviewRect::default());
+        assert_eq!(fit_rect(100, 100, 0, 2), PreviewRect::default());
+        // Extreme aspect still yields at least 1px.
+        assert_eq!(fit_rect(10, 10, 1000, 1).height(), 1);
+    }
+
+    #[test]
+    fn preview_decode_dimension_clamps() {
+        let rect = |w, h| PreviewRect {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        assert_eq!(preview_decode_dimension(rect(0, 0)), 1024);
+        assert_eq!(preview_decode_dimension(rect(100, 50)), 512);
+        assert_eq!(preview_decode_dimension(rect(800, 600)), 800);
+        assert_eq!(preview_decode_dimension(rect(9000, 100)), 4096);
+    }
+
+    #[test]
+    fn composite_over_bg_resolves_alpha() {
+        // Opaque red over white stays red (BGRA byte order).
+        assert_eq!(
+            composite_over_bg(0xffff_0000, 0x00ff_ffff),
+            [0, 0, 255, 255]
+        );
+        // Transparent over COLORREF blue (0x00BBGGRR) shows blue.
+        assert_eq!(
+            composite_over_bg(0x0012_3456, 0x00ff_0000),
+            [255, 0, 0, 255]
+        );
+        // Half-alpha black over white is mid gray.
+        assert_eq!(
+            composite_over_bg(0x8000_0000, 0x00ff_ffff),
+            [127, 127, 127, 255]
+        );
+    }
+
+    #[test]
+    fn factory_creates_preview_handler_with_all_interfaces() {
+        set_thumbnail_decoder(fake_decoder);
         unsafe {
             let mut factory: *mut c_void = std::ptr::null_mut();
             assert_eq!(
@@ -884,19 +2148,233 @@ mod tests {
                 S_OK
             );
             let fvtbl = *(factory as *const *const IClassFactoryVtbl);
-            let mut out: *mut c_void = std::ptr::null_mut();
+            let mut handler: *mut c_void = std::ptr::null_mut();
             assert_eq!(
                 ((*fvtbl).create_instance)(
                     factory,
                     std::ptr::null_mut(),
                     &IID_IPREVIEW_HANDLER,
-                    &mut out,
+                    &mut handler,
                 ),
-                E_NOTIMPL
+                S_OK
             );
-            assert!(out.is_null());
+            assert!(!handler.is_null());
+            let hvtbl = *(handler as *const *const IPreviewHandlerVtbl);
+            // Every advertised interface QIs to a distinct slot,
+            // and QI back to IPreviewHandler is identity-stable.
+            let mut slots = Vec::new();
+            for iid in [
+                IID_IINITIALIZE_WITH_STREAM,
+                IID_IINITIALIZE_WITH_FILE,
+                IID_IOBJECT_WITH_SITE,
+                IID_IOLE_WINDOW,
+                IID_IPREVIEW_HANDLER_VISUALS,
+            ] {
+                let mut iface: *mut c_void = std::ptr::null_mut();
+                assert_eq!(
+                    ((*hvtbl).base.query_interface)(handler, &iid, &mut iface),
+                    S_OK
+                );
+                assert!(!iface.is_null() && iface != handler);
+                assert!(!slots.contains(&iface));
+                slots.push(iface);
+                let mut back: *mut c_void = std::ptr::null_mut();
+                let ivtbl = *(iface as *const *const IUnknownVtbl);
+                assert_eq!(
+                    ((*ivtbl).query_interface)(iface, &IID_IPREVIEW_HANDLER, &mut back),
+                    S_OK
+                );
+                assert_eq!(back, handler);
+                // `back` is the preview-slot pointer, so it is
+                // released through the preview vtable.
+                ((*hvtbl).base.release)(back);
+            }
+            // The thumbnail interface is not on this object.
+            let mut none: *mut c_void = handler;
+            assert_eq!(
+                ((*hvtbl).base.query_interface)(handler, &IID_ITHUMBNAIL_PROVIDER, &mut none),
+                E_NOINTERFACE
+            );
+            assert!(none.is_null());
+            for iface in slots {
+                let ivtbl = *(iface as *const *const IUnknownVtbl);
+                ((*ivtbl).release)(iface);
+            }
+            assert_eq!(((*hvtbl).base.release)(handler), 0);
             ((*fvtbl).base.release)(factory);
         }
+    }
+
+    #[test]
+    fn preview_handler_lifecycle_stream_site_window_unload() {
+        set_thumbnail_decoder(fake_decoder);
+        unsafe {
+            let handler = PreviewHandler::new();
+            let hvtbl = *(handler as *const *const IPreviewHandlerVtbl);
+            let this = handler as *mut c_void;
+            // DoPreview before Initialize fails cleanly.
+            assert_eq!(((*hvtbl).do_preview)(this), E_FAIL);
+            // Initialize with a stream over decodable data.
+            let fake = Box::into_raw(Box::new(FakeStream {
+                vtbl: &FAKE_VTBL,
+                data: b"IMG-not-really".to_vec(),
+                pos: 0,
+                refs: AtomicU32::new(1),
+            }));
+            let mut stream_iface: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                ((*hvtbl).base.query_interface)(
+                    this,
+                    &IID_IINITIALIZE_WITH_STREAM,
+                    &mut stream_iface
+                ),
+                S_OK
+            );
+            let svtbl = *(stream_iface as *const *const IInitializeWithStreamVtbl);
+            assert_eq!(
+                ((*svtbl).initialize)(stream_iface, fake as *mut c_void, 0),
+                S_OK
+            );
+            // Site round-trip (the fake stream doubles as a site
+            // object: its QI returns itself).
+            let mut site_iface: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                ((*hvtbl).base.query_interface)(this, &IID_IOBJECT_WITH_SITE, &mut site_iface),
+                S_OK
+            );
+            let site_vtbl = *(site_iface as *const *const IObjectWithSiteVtbl);
+            let mut got_site: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                ((*site_vtbl).get_site)(site_iface, &IID_IUNKNOWN, &mut got_site),
+                E_FAIL
+            );
+            assert_eq!(
+                ((*site_vtbl).set_site)(site_iface, fake as *mut c_void),
+                S_OK
+            );
+            assert_eq!(
+                ((*site_vtbl).get_site)(site_iface, &IID_IUNKNOWN, &mut got_site),
+                S_OK
+            );
+            assert_eq!(got_site, fake as *mut c_void);
+            fake_release(got_site);
+            // Window + rect, then preview. Off Windows no child
+            // window is created, but the decode/state must work.
+            let rect = PreviewRect {
+                left: 0,
+                top: 0,
+                right: 800,
+                bottom: 600,
+            };
+            assert_eq!(((*hvtbl).set_window)(this, 0x1234, &rect), S_OK);
+            assert_eq!(
+                ((*hvtbl).set_window)(this, 0x1234, std::ptr::null()),
+                E_POINTER
+            );
+            assert_eq!(((*hvtbl).do_preview)(this), S_OK);
+            let pixels = (*handler).pixels.as_ref().expect("decoded");
+            assert_eq!((pixels.width, pixels.height), (4, 2));
+            let smaller = PreviewRect {
+                left: 10,
+                top: 10,
+                right: 210,
+                bottom: 110,
+            };
+            assert_eq!(((*hvtbl).set_rect)(this, &smaller), S_OK);
+            assert_eq!((*handler).rect, smaller);
+            // Focus/accelerator/visuals surface.
+            assert_eq!(((*hvtbl).set_focus)(this), S_OK);
+            let mut focus: isize = 0;
+            assert_eq!(((*hvtbl).query_focus)(this, &mut focus), S_OK);
+            #[cfg(not(windows))]
+            assert_eq!(focus, 0x1234);
+            assert_eq!(
+                ((*hvtbl).translate_accelerator)(this, std::ptr::null_mut()),
+                E_POINTER
+            );
+            let mut msg = [0u8; 48];
+            assert_eq!(
+                ((*hvtbl).translate_accelerator)(this, msg.as_mut_ptr() as *mut c_void),
+                S_FALSE
+            );
+            let mut visuals: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                ((*hvtbl).base.query_interface)(this, &IID_IPREVIEW_HANDLER_VISUALS, &mut visuals),
+                S_OK
+            );
+            let vvtbl = *(visuals as *const *const IPreviewHandlerVisualsVtbl);
+            assert_eq!(((*vvtbl).set_background_color)(visuals, 0x0020_2020), S_OK);
+            assert_eq!((*handler).bg_color, 0x0020_2020);
+            assert_eq!(((*vvtbl).set_text_color)(visuals, 0x00ff_ffff), S_OK);
+            assert_eq!(((*vvtbl).set_font)(visuals, std::ptr::null()), S_OK);
+            // IOleWindow reports the parent off Windows.
+            let mut ole: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                ((*hvtbl).base.query_interface)(this, &IID_IOLE_WINDOW, &mut ole),
+                S_OK
+            );
+            let ovtbl = *(ole as *const *const IOleWindowVtbl);
+            let mut hwnd: isize = 0;
+            assert_eq!(((*ovtbl).get_window)(ole, &mut hwnd), S_OK);
+            #[cfg(not(windows))]
+            assert_eq!(hwnd, 0x1234);
+            assert_eq!(((*ovtbl).context_sensitive_help)(ole, 1), S_OK);
+            // Unload clears everything; a second DoPreview fails.
+            assert_eq!(((*hvtbl).unload)(this), S_OK);
+            assert!((*handler).pixels.is_none());
+            assert_eq!(((*hvtbl).do_preview)(this), E_FAIL);
+            // Release every interface reference we took.
+            for iface in [stream_iface, site_iface, visuals, ole] {
+                let ivtbl = *(iface as *const *const IUnknownVtbl);
+                ((*ivtbl).release)(iface);
+            }
+            fake_release(fake as *mut c_void);
+            assert_eq!(preview_release(this), 0);
+        }
+    }
+
+    #[test]
+    fn preview_handler_file_initialize_and_undecodable() {
+        set_thumbnail_decoder(fake_decoder);
+        let dir = std::env::temp_dir().join(format!("crabby-preview-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("good.img");
+        let bad = dir.join("bad.img");
+        std::fs::write(&good, b"IMG-data").unwrap();
+        std::fs::write(&bad, b"nope").unwrap();
+        unsafe {
+            let handler = PreviewHandler::new();
+            let this = handler as *mut c_void;
+            let hvtbl = *(handler as *const *const IPreviewHandlerVtbl);
+            let mut file_iface: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                ((*hvtbl).base.query_interface)(this, &IID_IINITIALIZE_WITH_FILE, &mut file_iface),
+                S_OK
+            );
+            let fvtbl = *(file_iface as *const *const IInitializeWithFileVtbl);
+            let wide = |path: &std::path::Path| -> Vec<u16> {
+                path.to_string_lossy().encode_utf16().chain([0]).collect()
+            };
+            assert_eq!(
+                ((*fvtbl).initialize)(file_iface, std::ptr::null(), 0),
+                E_POINTER
+            );
+            assert_eq!(
+                ((*fvtbl).initialize)(file_iface, wide(&bad).as_ptr(), 0),
+                S_OK
+            );
+            assert_eq!(((*hvtbl).do_preview)(this), E_FAIL);
+            assert_eq!(
+                ((*fvtbl).initialize)(file_iface, wide(&good).as_ptr(), 0),
+                S_OK
+            );
+            assert_eq!(((*hvtbl).do_preview)(this), S_OK);
+            assert!((*handler).pixels.is_some());
+            let ivtbl = *(file_iface as *const *const IUnknownVtbl);
+            ((*ivtbl).release)(file_iface);
+            assert_eq!(preview_release(this), 0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // -- Fake IStream over a byte vec, for read_stream_all and

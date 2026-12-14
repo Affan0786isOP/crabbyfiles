@@ -5,6 +5,11 @@
 //! speaking the wire protocol from [`wayland`]; Windows uses direct
 //! Win32 FFI (`cfg(windows)`).
 
+// Several modules declare the Win32 functions they use locally
+// (windows.rs with pointer handles, windows_com.rs with isize
+// handles for the COM surface); the declarations are ABI-identical.
+#![allow(clashing_extern_declarations)]
+
 use std::fmt;
 use std::time::Duration;
 
