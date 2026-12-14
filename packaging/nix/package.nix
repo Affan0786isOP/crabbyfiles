@@ -48,6 +48,12 @@ rustPlatform.buildRustPackage {
     libx11
   ];
 
+  # Undo-of-copy tests move files to a trash dir under $HOME; the
+  # Nix sandbox HOME (/homeless-shelter) is unwritable.
+  preCheck = ''
+    export HOME=$TMPDIR
+  '';
+
   postInstall = ''
     # Desktop entry + hicolor icons, same files the AUR package and
     # packaging/linux/install.sh ship (single source of truth).
