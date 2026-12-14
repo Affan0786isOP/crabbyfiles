@@ -1140,6 +1140,18 @@ const STRINGS: &[(&str, [&str; 7])] = &[
         ],
     ),
     (
+        "settings.glass",
+        [
+            "Glass",
+            "Cristal",
+            "Verre",
+            "Glas",
+            "Стекло",
+            "ガラス",
+            "زجاجي",
+        ],
+    ),
+    (
         "settings.compact",
         [
             "Compact",
