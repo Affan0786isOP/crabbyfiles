@@ -121,7 +121,7 @@ jobs:
       - name: Build release binary
         run: cargo build --release -p crabbyfiles
       - name: GUI smoke (process, RAM, single-instance; screenshot best-effort)
-        run: .github/scripts/macos-smoke.sh target/release/crabbyfiles smoke-out
+        run: bash .github/scripts/macos-smoke.sh target/release/crabbyfiles smoke-out
       - name: Upload smoke artifacts
         if: always()
         uses: actions/upload-artifact@v4
