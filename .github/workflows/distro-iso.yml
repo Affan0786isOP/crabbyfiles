@@ -13,8 +13,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y live-build xorriso squashfs-tools debootstrap debian-archive-keyring libx11-dev
+      - name: Build CrabbyFiles (release)
+        run: cargo build --release -p crabbyfiles
       - name: Build ISO
-        run: sudo -E sh packaging/distro/build-iso.sh "$PWD/distro-build"
+        run: sudo -E env SKIP_CARGO=1 sh packaging/distro/build-iso.sh "$PWD/distro-build"
       - uses: actions/upload-artifact@v4
         with:
           name: crabby-linux-prototype-iso
