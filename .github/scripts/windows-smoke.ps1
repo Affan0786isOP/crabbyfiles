@@ -1,0 +1,162 @@
+# CrabbyFiles Windows GUI smoke test for GitHub Actions (windows-latest).
+# Hard asserts: GUI subsystem, window title, process alive, single instance.
+# Synthetic double-click (WM_LBUTTONDBLCLK sequence) is hard-asserted via
+# window-title change; tab "+" click is evidence-only (screenshot diff),
+# because tab count is not observable from outside the process.
+param(
+  [string]$Exe = "target/release/crabbyfiles.exe",
+  [string]$OutDir = "smoke-out"
+)
+$ErrorActionPreference = "Stop"
+New-Item -ItemType Directory -Force $OutDir | Out-Null
+$log = Join-Path $OutDir "windows-smoke.log"
+function Log($m) { $line = "[{0}] {1}" -f (Get-Date -Format "HH:mm:ss"), $m; Write-Host $line; Add-Content $log $line }
+$failures = @()
+function Check($name, $ok, $detail) {
+  if ($ok) { Log "PASS $name $detail" } else { Log "FAIL $name $detail"; $script:failures += $name }
+}
+
+# --- PE subsystem (2 = GUI, 3 = console) ---
+$bytes = [IO.File]::ReadAllBytes((Resolve-Path $Exe))
+$eLfanew = [BitConverter]::ToInt32($bytes, 0x3c)
+$subsystem = [BitConverter]::ToUInt16($bytes, $eLfanew + 24 + 68)
+Check "gui-subsystem" ($subsystem -eq 2) "subsystem=$subsystem (2=GUI)"
+
+# --- Isolated profile + fixture folders (folders only: any row click is safe) ---
+$root = Join-Path $env:RUNNER_TEMP "crabby-smoke"
+if (-not $env:RUNNER_TEMP) { $root = Join-Path $env:TEMP "crabby-smoke" }
+$fixture = Join-Path $root "Fixture"
+New-Item -ItemType Directory -Force (Join-Path $fixture "AlphaFolder") | Out-Null
+New-Item -ItemType Directory -Force (Join-Path $fixture "BetaFolder") | Out-Null
+"hello" | Set-Content (Join-Path $fixture "AlphaFolder\note.txt")
+$env:CRABBY_SETTINGS_FILE = Join-Path $root "profile\settings.toml"
+New-Item -ItemType Directory -Force (Split-Path $env:CRABBY_SETTINGS_FILE) | Out-Null
+$env:USERPROFILE = $root
+$env:HOME = $root
+
+Add-Type @"
+using System;
+using System.Runtime.InteropServices;
+public static class Win32 {
+  [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+  [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+}
+"@
+function Click($hwnd, $x, $y, [switch]$Double) {
+  $lp = [IntPtr](($y -shl 16) -bor ($x -band 0xffff))
+  [Win32]::PostMessage($hwnd, 0x0201, [IntPtr]1, $lp) | Out-Null  # WM_LBUTTONDOWN
+  Start-Sleep -Milliseconds 60
+  [Win32]::PostMessage($hwnd, 0x0202, [IntPtr]0, $lp) | Out-Null  # WM_LBUTTONUP
+  if ($Double) {
+    Start-Sleep -Milliseconds 80
+    # Exactly what Windows sends for click 2 with CS_DBLCLKS - the
+    # message whose absence caused the 3-click bug on real hardware.
+    [Win32]::PostMessage($hwnd, 0x0203, [IntPtr]1, $lp) | Out-Null # WM_LBUTTONDBLCLK
+    Start-Sleep -Milliseconds 60
+    [Win32]::PostMessage($hwnd, 0x0202, [IntPtr]0, $lp) | Out-Null
+  }
+}
+function Screenshot($name) {
+  try {
+    Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+    $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
+    $bmp = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+    $g = [System.Drawing.Graphics]::FromImage($bmp)
+    $g.CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+    $path = Join-Path $OutDir $name
+    $bmp.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
+    $g.Dispose(); $bmp.Dispose()
+    Log "screenshot $name ($($b.Width)x$($b.Height), $((Get-Item $path).Length) bytes)"
+    return $path
+  } catch { Log "screenshot $name FAILED: $_"; return $null }
+}
+function Ram($proc, $label) {
+  $proc.Refresh()
+  $ws = [math]::Round($proc.WorkingSet64 / 1MB, 1)
+  $priv = [math]::Round($proc.PrivateMemorySize64 / 1MB, 1)
+  Log "RAM $label working-set=${ws}MB private=${priv}MB cpu=$([math]::Round($proc.TotalProcessorTime.TotalSeconds,2))s"
+}
+
+$start = Get-Date
+$proc = Start-Process -FilePath (Resolve-Path $Exe) -ArgumentList "`"$fixture`"" -PassThru
+Log "launched pid=$($proc.Id) fixture=$fixture"
+$title = ""
+for ($i = 0; $i -lt 60; $i++) {
+  Start-Sleep -Milliseconds 500
+  $proc.Refresh()
+  if ($proc.HasExited) { break }
+  if ($proc.MainWindowTitle) { $title = $proc.MainWindowTitle; break }
+}
+Check "process-alive" (-not $proc.HasExited) "pid=$($proc.Id)"
+Check "window-title" ($title -like "*CrabbyFiles*") "title='$title'"
+$hwnd = $proc.MainWindowHandle
+Log "hwnd=$hwnd"
+[Win32]::SetForegroundWindow($hwnd) | Out-Null
+Start-Sleep -Seconds 2
+Ram $proc "t~5s"
+$shot1 = Screenshot "01-launch.png"
+
+# Wait until t=30s, measure RAM (indexer on tiny fixture profile)
+$elapsed = ((Get-Date) - $start).TotalSeconds
+if ($elapsed -lt 30) { Start-Sleep -Seconds (30 - $elapsed) }
+Ram $proc "t=30s"
+Check "alive-30s" (-not $proc.HasExited) ""
+
+# --- Synthetic double-click on first folder row ---
+# Layout (logical px @100%): sidebar 232 wide, content top 134
+# (tabs 38 + toolbar 58 + header 38), row height 36.
+$rect = New-Object Win32+RECT
+[Win32]::GetClientRect($hwnd, [ref]$rect) | Out-Null
+$cw = $rect.Right - $rect.Left; $ch = $rect.Bottom - $rect.Top
+Log "client size ${cw}x${ch}"
+$scale = $cw / 1180.0
+if ($scale -lt 0.5 -or $scale -gt 3) { $scale = 1.0 }
+$opened = $false
+foreach ($rowY in @(152, 188)) {
+  $x = [int](340 * $scale); $y = [int]($rowY * $scale)
+  Log "double-click attempt at client ($x,$y) scale=$scale"
+  Click $hwnd $x $y -Double
+  Start-Sleep -Seconds 2
+  $proc.Refresh(); $title = $proc.MainWindowTitle
+  Log "title after double-click: '$title'"
+  if ($title -like "AlphaFolder*" -or $title -like "BetaFolder*") { $opened = $true; break }
+}
+Check "double-click-opens-folder" $opened "title='$title'"
+$shot2 = Screenshot "02-after-double-click.png"
+
+# --- Tab "+" click (evidence-only: screenshot diff) ---
+# new_tab_rect: tab width = min(200, w-734), + at x=10+tw+4..+40, y 0..38
+$tw = [math]::Min(200, $cw / $scale - 734)
+$plusX = [int]((10 + $tw + 4 + 20) * $scale); $plusY = [int](19 * $scale)
+Log "tab + click at client ($plusX,$plusY)"
+Click $hwnd $plusX $plusY
+Start-Sleep -Seconds 2
+$shot3 = Screenshot "03-after-tab-plus.png"
+if ($shot2 -and $shot3) {
+  $h2 = (Get-FileHash $shot2).Hash; $h3 = (Get-FileHash $shot3).Hash
+  Log "tab-plus screenshot changed: $($h2 -ne $h3) (evidence only, not asserted)"
+}
+
+# --- Single instance: second launch must not create a second process ---
+$proc2 = Start-Process -FilePath (Resolve-Path $Exe) -ArgumentList "`"$(Join-Path $fixture 'BetaFolder')`"" -PassThru
+Start-Sleep -Seconds 4
+$count = @(Get-Process crabbyfiles -ErrorAction SilentlyContinue).Count
+Check "single-instance" ($count -eq 1) "crabbyfiles processes=$count (second launch pid=$($proc2.Id) exited=$($proc2.HasExited))"
+$proc.Refresh(); Log "title after second launch: '$($proc.MainWindowTitle)'"
+Screenshot "04-single-instance.png" | Out-Null
+
+# Wait until t=60s for final RAM
+$elapsed = ((Get-Date) - $start).TotalSeconds
+if ($elapsed -lt 60) { Start-Sleep -Seconds (60 - $elapsed) }
+Ram $proc "t=60s"
+Check "alive-60s" (-not $proc.HasExited) ""
+
+# Clean shutdown
+try { $proc.CloseMainWindow() | Out-Null; Start-Sleep -Seconds 3 } catch {}
+if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force; Log "force-killed after CloseMainWindow timeout" }
+else { Log "closed cleanly exit=$($proc.ExitCode)" }
+
+if ($failures.Count) { Log "RESULT FAIL: $($failures -join ', ')"; exit 1 }
+Log "RESULT PASS"
