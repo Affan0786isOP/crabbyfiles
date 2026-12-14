@@ -1,5 +1,5 @@
 //! TLS 1.3 client socket driver (RFC 8446) over [`crate::tls`] and
-//! [`crate::verify`], std only: TCP connect, full handshake with
+//! [`crate::verify`]: TCP connect, full handshake with
 //! encrypted-flight processing, certificate chain building to a root
 //! store, CertificateVerify + Finished verification, application-data
 //! `Read`/`Write`, KeyUpdate, alerts, and `close_notify`.
