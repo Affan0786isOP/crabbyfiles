@@ -364,14 +364,20 @@ extern "C" fn imp_draw_rect(this: Id, _cmd: Sel, rect: NSRect) {
             },
         };
         let _ = (this, rect);
+        // NSImageRep (not NSImage) selector: the 4-arg
+        // drawInRect:fromRect:operation:fraction: is NSImage-only
+        // and throws NSInvalidArgumentException on a rep - caught
+        // by macOS CI smoke on first real run.
         msg!(
             rep,
-            sel("drawInRect:fromRect:operation:fraction:"),
-            unsafe extern "C" fn(Id, Sel, NSRect, NSRect, u64, f64),
+            sel("drawInRect:fromRect:operation:fraction:respectFlipped:hints:"),
+            unsafe extern "C" fn(Id, Sel, NSRect, NSRect, u64, f64, Bool, Id),
             dest,
             NSRect::default(), // zero rect = whole image
             1,                 // NSCompositingOperationCopy
-            1.0
+            1.0,
+            YES, // respectFlipped: our view is flipped (top-left origin)
+            NIL
         );
         release(rep);
     }
