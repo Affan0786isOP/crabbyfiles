@@ -17,6 +17,7 @@ FIXTURE="$ROOT/Fixture"
 mkdir -p "$FIXTURE/AlphaFolder" "$FIXTURE/BetaFolder" "$ROOT/profile"
 echo hello > "$FIXTURE/AlphaFolder/note.txt"
 export CRABBY_SETTINGS_FILE="$ROOT/profile/settings.toml"
+printf '[migration]\nwizard_done = true\n' > "$CRABBY_SETTINGS_FILE"
 export HOME="$ROOT"
 
 log "arch=$(uname -m) exe=$EXE"
