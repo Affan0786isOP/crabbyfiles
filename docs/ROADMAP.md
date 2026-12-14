@@ -60,9 +60,11 @@ ADR 0001. In short: **pure Rust only; own UI engine/renderer/text;
 audited pure-Rust crates allowed for security-critical code
 (rustls/RustCrypto class); no C/C++ FFI crates, no UI frameworks
 (GPUI/egui/iced/wgpu), no webview.** Every dependency needs a written
-justification, a pin, and `cargo-audit` in CI. Until the first such
-crate lands, the CI zero-external-dependency check stays as-is; when
-it lands, CI switches to an allowlist check in the same commit.
+justification, a pin, and `cargo-audit` in CI. The first such
+crates landed 2026-12-14 (crypto primitives, migration step 1 in
+`docs/DEPENDENCY_AUDIT.md`); CI now enforces a named-crate
+allowlist plus `cargo audit` instead of the old
+zero-external-dependency check.
 
 GPUI specifically: respected, collaborated with (glassloom,
 rustyfiles), not adopted — pre-1.0 churn, a large crate tree, loss of
