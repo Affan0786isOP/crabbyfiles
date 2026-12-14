@@ -2040,9 +2040,37 @@ impl App {
         let tab = self.tab_ref();
         let mut p = painter;
         p.clear(t.background);
+        if t.is_glass() {
+            // Deep-sea backdrop the glass chrome refracts/blurs.
+            p.rounded_rect_gradient(
+                Rect::new(0.0, 0.0, w, h),
+                0.0,
+                Color::rgb(0x1e, 0x3a, 0x5f),
+                Color::rgb(0x0d, 0x1a, 0x2e),
+            );
+            p.circle(
+                Point::new(w * 0.82, h * 0.12),
+                180.0,
+                Color::rgb(0xf0, 0x64, 0x23).with_alpha(70),
+            );
+            p.circle(
+                Point::new(w * 0.15, h * 0.9),
+                220.0,
+                Color::rgb(0x2e, 0x7f, 0xb8).with_alpha(60),
+            );
+        }
 
         // Tabs bar
-        p.fill_rect(Rect::new(0.0, 0.0, w, TABS_H), t.surface_hover);
+        if t.is_glass() {
+            p.glass_panel(
+                Rect::new(6.0, 4.0, w - 12.0, TABS_H - 4.0),
+                14.0,
+                t.surface,
+                14.0,
+            );
+        } else {
+            p.fill_rect(Rect::new(0.0, 0.0, w, TABS_H), t.surface_hover);
+        }
         for (id, r, close) in tab_rects(self, w) {
             let active = self.tabs.active_id() == Some(id);
             p.rounded_rect(r, 8.0, if active { t.surface } else { t.background });
@@ -2087,7 +2115,16 @@ impl App {
 
         // Toolbar
         let ty = toolbar_y();
-        p.fill_rect(Rect::new(0.0, ty, w, TOOLBAR_H), t.surface);
+        if t.is_glass() {
+            p.glass_panel(
+                Rect::new(6.0, ty + 2.0, w - 12.0, TOOLBAR_H - 4.0),
+                14.0,
+                t.surface,
+                14.0,
+            );
+        } else {
+            p.fill_rect(Rect::new(0.0, ty, w, TOOLBAR_H), t.surface);
+        }
         p.fill_rect(Rect::new(0.0, ty + TOOLBAR_H - 1.0, w, 1.0), t.border);
         let can_back = tab.hist_idx > 0;
         let can_fwd = tab.hist_idx + 1 < tab.history.len();
@@ -2142,15 +2179,29 @@ impl App {
         let side_top = ty + TOOLBAR_H;
         let sx = sidebar_x(w);
         let rtl = i18n::is_rtl();
-        p.fill_rect(
-            Rect::new(
-                sx,
-                side_top,
-                SIDEBAR_W,
-                h - side_top - STATUS_H - self.terminal.height(),
-            ),
-            t.surface,
-        );
+        if t.is_glass() {
+            p.glass_panel(
+                Rect::new(
+                    sx + 6.0,
+                    side_top + 6.0,
+                    SIDEBAR_W - 12.0,
+                    h - side_top - STATUS_H - self.terminal.height() - 12.0,
+                ),
+                16.0,
+                t.surface,
+                16.0,
+            );
+        } else {
+            p.fill_rect(
+                Rect::new(
+                    sx,
+                    side_top,
+                    SIDEBAR_W,
+                    h - side_top - STATUS_H - self.terminal.height(),
+                ),
+                t.surface,
+            );
+        }
         p.fill_rect(
             Rect::new(
                 if rtl { sx } else { sx + SIDEBAR_W - 1.0 },
