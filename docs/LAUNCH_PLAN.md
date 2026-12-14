@@ -21,7 +21,7 @@ switch operating systems, keep your muscle memory.
   end-to-end encryption — AirDrop-style, cross-platform
 - Built from scratch in Rust: own UI engine, renderer, text engine,
   TLS 1.3, archive/image/PDF codecs, WASM plugin interpreter.
-  Zero dependencies above the OS.
+  Pure Rust, audited pure-Rust crypto — no C, no frameworks.
 - No telemetry, no ads, no account.
 
 **Audience, in order:**
@@ -31,7 +31,7 @@ switch operating systems, keep your muscle memory.
 2. Power users frustrated with Explorer/Finder slowness on huge folders
    and small-file copies.
 3. Rust / systems programmers who will appreciate the from-scratch
-   engine and zero-dependency constraint (HN, r/rust).
+   engine and pure-Rust constraint (HN, r/rust).
 
 **Anti-positioning (say it plainly, it builds trust):** not a pixel clone
 of Explorer; Windows now proven on one real machine (fixed2 retest pending),
@@ -86,7 +86,7 @@ horizontal 16:9 cuts.
 4. **Nearby sharing deep beat (90–110s):** QR pairing, trusted device,
    encrypted transfer with progress/pause.
 5. **Under the hood (110–120s):** "Own UI engine, own TLS, own codecs,
-   zero dependencies — 100k lines of Rust" + download CTA.
+   pure Rust, audited crypto — 100k lines of Rust" + download CTA.
 
 ## README hero rewrite (draft)
 
@@ -108,7 +108,8 @@ Switch operating systems — keep your muscle memory.
 - **Tiny and honest:** one 3.7 MB executable, ~14 MB idle RAM,
   no telemetry, no ads, no account.
 - **Built from scratch in Rust:** own UI engine, renderer, text engine,
-  TLS 1.3, and codecs. Zero dependencies above the OS.
+  TLS 1.3, and codecs. Pure Rust, audited pure-Rust crypto — no C,
+  no frameworks.
 
 [Download](#) · [User guide](docs/USER_GUIDE.md) ·
 [Performance numbers](docs/PERFORMANCE.md) · [Privacy](docs/PRIVACY.md)
@@ -133,7 +134,7 @@ early bugs get fixed before the biggest audiences.
    README hero, issue templates live. Share with a handful of testers
    on real Windows/Mac/Linux. Fix first-contact bugs.
 2. **r/rust + Hacker News "Show HN" (week 1):** angle = from-scratch
-   engine, zero dependencies, numbers. HN title style:
+   engine, pure Rust + audited crypto, numbers. HN title style:
    "Show HN: A file explorer that's identical on Windows/Linux/Mac,
    built from scratch in Rust". Be present in comments all day;
    honesty about untested platforms plays well here.
