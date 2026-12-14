@@ -13,10 +13,10 @@
 //! provides one (Noto Color Emoji does, via `ccmp`), and each run is
 //! shaped with that font's ligatures/Arabic forms/kerning.
 //!
-//! Honest limits: CFF-flavored fonts/faces (`.otf` with `OTTO`, and
-//! the CFF faces in e.g. Linux's NotoSansCJK `.ttc`) are skipped —
-//! no CFF outlines yet; glyf `.ttc` faces (Windows/macOS CJK fonts)
-//! are unpacked. There is
+//! CFF-flavored fonts/faces (`.otf` with `OTTO`, the CID-keyed
+//! faces in Linux's NotoSansCJK `.ttc`) load through the Type 2
+//! charstring interpreter, as do glyf `.ttc` faces (Windows/macOS
+//! CJK fonts). Honest limits: there is
 //! no fontconfig integration (no alias/substitution rules, no weight/
 //! style matching beyond family preference order); color-bitmap emoji
 //! glyphs resolve and measure but rasterize empty until CBDT decoding.
@@ -117,8 +117,8 @@ impl FontDatabase {
     }
 
     /// Probe one font file, registering every loadable face (a
-    /// `.ttc` collection contributes one face per glyf/CBDT member).
-    /// Returns how many faces were added (0 for CFF/corrupt files).
+    /// `.ttc` collection contributes one face per loadable member).
+    /// Returns how many faces were added (0 for corrupt files).
     pub fn add_file(&mut self, path: &Path) -> usize {
         let Ok(bytes) = std::fs::read(path) else {
             return 0;

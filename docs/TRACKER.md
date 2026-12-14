@@ -22,12 +22,16 @@ Updated: 2026-12-14
   profile (windows-latest). Still needs Roshan's PC: human tab `+`
   click feel, indexer RAM after 5 min on the 2.18M-file profile,
   125% DPI, GPU/Explorer interop.
-- **Announcement posts held** — X launch post, Discord welcome, Show
-  HN (and staggered r/rust / Product Hunt) drafted, awaiting Roshan's
-  approval; do not post.
-- **Code-signing purchase not approved** — research recommendation
-  below; no purchase until Roshan approves. SmartScreen warnings
-  remain until signed.
+- **Announcement posts** — launch posts live on Mastodon, Discord
+  #announcements, X, Bluesky (2026-12-14); r/rust post live
+  (reddit.com/r/rust/comments/1yknieo). Show HN submission blocked
+  by HN's site-wide temporary Show HN restriction (no post created;
+  do not bypass — retry when lifted). Product Hunt still staggered
+  after signing/Windows proof.
+- **Code signing** — SignPath Foundation application declined
+  2026-12-14 for insufficient public visibility (stars/community/
+  external mentions); Roshan chose grow-first and reapply later
+  over paid Azure. SmartScreen warnings remain until signed.
 - **Real-hardware tests** — macOS runtime now runs in CI
   (macos-latest arm64: full test suite + GUI smoke, window title,
   single-instance, screenshots); still needs a real Mac for
@@ -38,6 +42,21 @@ Updated: 2026-12-14
   assets in `brand/social/`), Instagram bio link (in app).
 
 ## Log
+- 2026-12-14: **CFF outlines (Type 2 charstrings).** New
+  `crates/text/src/cff.rs`: CFF table + DICT/INDEX parsing, CID
+  FDArray/FDSelect, local/global subrs, full Type 2 path/hint-mask/
+  flex/arithmetic operators, cubic flattening into the quadratic
+  outline model. `OTTO` fonts and CID-keyed faces now load, so
+  Linux Noto Sans/Serif CJK `.ttc` renders CJK filenames instead of
+  blank (the app already listed that path as a fallback candidate;
+  it previously never loaded). Verified against real fonts:
+  NotoSansCJK-Regular.ttc (all faces load, 中/文/あ/한 outlines +
+  raster coverage, ASCII-rendered glyphs checked visually) and
+  name-keyed URW NimbusSans-Regular.otf. Limits: CFF2 variable
+  unsupported, deprecated `seac` accents not composed, hinting
+  parsed not applied. 608 workspace tests green. Same day:
+  SignPath declined (visibility), r/rust launch post live, Show HN
+  blocked site-wide; repo topics + homepage + Discussions enabled.
 - 2026-12-14: **Windows + macOS CI testing.** Full workspace test
   suite now runs on windows-latest and macos-latest (arm64) plus
   GUI smoke jobs (`.github/scripts/windows-smoke.ps1`,
@@ -406,3 +425,9 @@ Updated: 2026-12-14
 - 2026-12-13 (offline): RAR5 stored reader; Android companion skeleton. Local only.
 
 - 2026-12-13 (offline): QA audit — 478 tests green, Windows all-targets check clean after fixing 1 warning (watch.rs test import); clippy not installed in VM (not downloaded, offline). PLAN/README/ARCHITECTURE/TRACKER status refreshed; docs/OVERNIGHT_SUMMARY.md written. Local only, no commit/push.
+
+## Vision: Crabby suite (agreed 2026-12-14)
+Phase 1: CrabbyFiles traction (signed builds, real users, Show HN).
+Phase 2: Crabby Task Manager on shared engine (trigger: signed + stranger feedback loop).
+Phase 3: Terminal + Text Editor + Image Viewer suite, shared settings/theme/search/nearby-share.
+Phase 4: Launcher/dock/search shell layer (not shell replacement).

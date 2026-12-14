@@ -6,6 +6,15 @@ version (currently 0.1.1, pre-release).
 
 ## [Unreleased]
 
+### Added
+- **CFF outline support (Type 2 charstrings)** — `.otf` fonts and
+  CID-keyed CFF faces (Linux Noto Sans/Serif CJK `.ttc`) now load
+  and render instead of being skipped, so CJK filenames no longer
+  render blank on Linux. Own interpreter (TN #5176/#5177):
+  FDArray/FDSelect, local/global subrs, hint masks, flex, cubic
+  flattening. CFF2 (variable) still unsupported; `seac` accents
+  are not composed.
+
 ### Fixed
 - **macOS crash on first frame** — the preview/framebuffer draw
   used the NSImage-only `drawInRect:fromRect:operation:fraction:`
