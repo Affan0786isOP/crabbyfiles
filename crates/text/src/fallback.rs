@@ -352,12 +352,34 @@ pub fn system_font_dirs() -> Vec<PathBuf> {
     } else {
         dirs.push(PathBuf::from("/usr/share/fonts"));
         dirs.push(PathBuf::from("/usr/local/share/fonts"));
+        // NixOS/Nix profiles keep fonts outside /usr: the system
+        // profile, the per-user profile, and whatever XDG_DATA_DIRS
+        // advertises (which on NixOS covers both, plus any font
+        // package a wrapper adds). Without these the Nix package
+        // rendered blank text.
+        dirs.push(PathBuf::from("/run/current-system/sw/share/fonts"));
+        if let Ok(xdg) = std::env::var("XDG_DATA_DIRS") {
+            dirs.extend(xdg_font_dirs(&xdg));
+        }
         if let Ok(home) = std::env::var("HOME") {
+            dirs.push(PathBuf::from(&home).join(".nix-profile/share/fonts"));
             dirs.push(PathBuf::from(&home).join(".fonts"));
             dirs.push(PathBuf::from(home).join(".local/share/fonts"));
         }
     }
+    dirs.dedup();
     dirs
+}
+
+/// `<entry>/fonts` for each absolute entry of an `XDG_DATA_DIRS`
+/// value (colon-separated; empty/relative entries are ignored, per
+/// the XDG base-directory spec).
+pub fn xdg_font_dirs(value: &str) -> Vec<PathBuf> {
+    value
+        .split(':')
+        .filter(|entry| entry.starts_with('/'))
+        .map(|entry| PathBuf::from(entry).join("fonts"))
+        .collect()
 }
 
 #[cfg(test)]
@@ -480,5 +502,22 @@ mod tests {
         let mut scanned = FontDatabase::new();
         assert_eq!(scanned.scan_dir(&dir), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xdg_font_dirs_keeps_absolute_entries_only() {
+        // NixOS shape: system + user profiles, plus junk to drop.
+        let dirs = xdg_font_dirs(
+            "/run/current-system/sw/share:/home/u/.nix-profile/share:relative::/nix/store/x-dejavu/share",
+        );
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/run/current-system/sw/share/fonts"),
+                PathBuf::from("/home/u/.nix-profile/share/fonts"),
+                PathBuf::from("/nix/store/x-dejavu/share/fonts"),
+            ]
+        );
+        assert!(xdg_font_dirs("").is_empty());
     }
 }
