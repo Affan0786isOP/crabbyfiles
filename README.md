@@ -13,6 +13,11 @@ Switch operating systems — keep your muscle memory.
 [Privacy](docs/PRIVACY.md) ·
 [Contributing](CONTRIBUTING.md)
 
+![CrabbyFiles demo: views, tabs, search, nearby sharing, settings and dark mode](docs/demo.gif)
+
+*18-second tour — views, tabs, search, nearby sharing, settings,
+dark mode. Prefer video? [MP4 version](docs/demo.mp4).*
+
 ![CrabbyFiles in light mode](docs/screenshot-light.png)
 
 Built entirely in Rust on our own UI engine, with **zero dependencies
