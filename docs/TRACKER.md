@@ -11,11 +11,61 @@ Updated: 2026-12-14
 | 3 UI Engine | Done (VM) | widgets/theme/focus/menus/tabs/dialogs/a11y tree; 4 views, settings, wizard |
 | 4 Explorer Core | Done (VM) | ops queue/undo/batch rename/duplicates/sync/tags/shelf/terminal/properties |
 | 5 Native Integration | Partial | XDND drag-out, INCR/primary clipboard, shell menus/default handler; IME + HiDPI landed (slice 6, X11/Wayland-mock verified, Windows/macOS code-only); Windows runtime untested |
-| 6 Search/Preview/Archives/Network/Nearby | Mostly done | index+content search, archives as folders, SMB/WebDAV/FTP/SFTP/HTTPS, encrypted nearby + QR/trust; OCR/NFS pending |
+| 6 Search/Preview/Archives/Network/Nearby | Mostly done | index+content search, archives as folders, SMB/WebDAV/FTP/SFTP/HTTPS, encrypted nearby + QR/trust; OCR feasibility researched (docs/OCR_FEASIBILITY.md, deferred post-1.0), NFS pending |
 | 7 GPU/A11y/i18n/Plugins | Partial | Vulkan quad compositing of the full UI (slice 2), AT-SPI runtime, 7-lang i18n+RTL, WASM plugins; real-GPU/Windows/Wayland-present + UIA/Orca verification pending |
-| 8 Release | In progress | packaging, signed updates, crash/session, fuzzing, perf pass; real-hardware validation + signing + license pending |
+| 8 Release | In progress | packaging, signed updates, crash/session, fuzzing, perf pass, v0.1.0 pre-release live; real-hardware validation + code signing pending (research done, purchase not approved) |
+
+## Pending / blocked (2026-12-14)
+- **fixed2 Windows retest** — needs Roshan's PC: double-click folder
+  open, tab `+` button human click, indexer RAM after 5 min on the
+  2.18M-file profile, launching twice (single-instance).
+- **Announcement posts held** — X launch post, Discord welcome, Show
+  HN (and staggered r/rust / Product Hunt) drafted, awaiting Roshan's
+  approval; do not post.
+- **Code-signing purchase not approved** — research recommendation
+  below; no purchase until Roshan approves. SmartScreen warnings
+  remain until signed.
+- **Real-hardware tests** — macOS runtime (never run on a real Mac),
+  nearby share over an actual LAN, real Wayland compositor, Orca
+  screen reader.
+- **Manual leftovers** — GitHub avatar/social preview (web UI only,
+  assets in `brand/social/`), Instagram bio link (in app).
 
 ## Log
+- 2026-12-14: **Launch-ops batch.** (a) Discord blueprint docs:
+  `docs/DISCORD.md` is the source of truth for the official server
+  (8 channels: #welcome/#announcements/#general/#support/#bug-reports/
+  #feature-requests/#showcase/#dev-log, verbatim topics, permissions/
+  slowmode, pinned texts, templates) so server and docs never drift.
+  (b) Inbound email wired: polling cron checks hello@crabbyfiles.com
+  (Resend) so inbound mail is no longer a manual check. (c) Demo GIF
+  live: 18-second tour (views, tabs, search, nearby sharing, settings,
+  dark mode) at `docs/demo.gif` (+ `docs/demo.mp4`), embedded at the
+  top of the README. (d) Brand rollout complete: crab avatar/headers
+  across X, Reddit, Discord, YouTube, Instagram, Bluesky, Mastodon;
+  crabbyfiles.com re-themed to brand with social row + Discord CTA in
+  production; 17-file brand kit in `brand/`. Remaining manual bits:
+  GitHub avatar/social preview, Instagram bio link.
+- 2026-12-14: **Code-signing research.** Recommendation: **Azure
+  Artifact Signing (formerly Trusted Signing), $9.99/month** — the
+  cheapest credible route for a US/CA individual developer; Microsoft-
+  managed certificates, SmartScreen reputation builds from a verified
+  identity, integrates with CI signing. Free alternative: **SignPath**
+  (free for qualifying open-source projects; application/approval
+  required, signing policy constraints, reputation accrues to the
+  SignPath identity). Traditional OV/EV certs ($200–400+/yr, EV now
+  buys little SmartScreen advantage) not recommended. **Purchase not
+  approved by Roshan** — no signing until he decides; unsigned
+  downloads keep the SmartScreen warning meanwhile.
+- 2026-12-14: **OCR feasibility researched** (`docs/OCR_FEASIBILITY.md`).
+  Tesseract bundling/shell-out and cloud OCR rejected (no-deps rule,
+  privacy); OS-native OCR (Windows.Media.Ocr, macOS Vision) is
+  high-quality but strands Linux; own neural OCR is a multi-week
+  project with 5–15 MB of weights. Recommendation: defer past 1.0,
+  then build our own classical std-only engine (binarize/deskew/
+  segment/template-classify) scoped to `content:` search over
+  screenshots and clean scans, Latin first, behind the existing
+  index pipeline; neural recognizer only if real use demands it.
 - 2026-12-14: **CJK `.ttc` font unpacking.** Text engine parses
   `ttcf` collections (`Font::load` = first loadable face,
   `load_face`/`load_faces`/`face_count` explicit; faces share one
