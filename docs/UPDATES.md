@@ -99,7 +99,7 @@ off any server, back it up like a code-signing key. Only the
 public half goes in the binary.
 
 ```rust
-// foundation::verify — our own Ed25519, no external tools needed.
+// foundation::verify — Ed25519 via ed25519-dalek, no external tools needed.
 let seed: [u8; 32] = /* 32 random bytes from the OS RNG, offline */;
 let public = foundation::verify::ed25519_public_key(&seed);
 // Paste `public` into UPDATE_PUBLIC_KEY in crates/core/src/update.rs.
@@ -109,9 +109,10 @@ let envelope = crabby_core::build_signed_manifest(&manifest, &seed);
 // Publish `envelope` at the manifest URL over HTTPS.
 ```
 
-Signing arithmetic is variable-time (BigUint), which is fine on an
-offline release machine and is why signing is not exposed in the
-app. Key rotation: ship a release signed by the old key whose
+Signing runs on `ed25519-dalek` (our own variable-time reference
+implementation is kept labeled in `foundation::verify` for
+dual-run tests, not used for signing). Keep the seed offline
+regardless; signing is not exposed in the app. Key rotation: ship a release signed by the old key whose
 binary pins the new key; there is no in-band rotation, by design.
 
 ## Crash logs and session restore
