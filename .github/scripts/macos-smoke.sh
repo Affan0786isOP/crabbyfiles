@@ -17,7 +17,7 @@ FIXTURE="$ROOT/Fixture"
 mkdir -p "$FIXTURE/AlphaFolder" "$FIXTURE/BetaFolder" "$ROOT/profile"
 echo hello > "$FIXTURE/AlphaFolder/note.txt"
 export CRABBY_SETTINGS_FILE="$ROOT/profile/settings.toml"
-printf '[migration]\nwizard_done = true\n' > "$CRABBY_SETTINGS_FILE"
+printf '[migration]\nwizard_done = true\n[nearby]\nvisibility = "hidden"\n' > "$CRABBY_SETTINGS_FILE"
 export HOME="$ROOT"
 
 log "arch=$(uname -m) exe=$EXE"
@@ -26,6 +26,12 @@ PID=$!
 log "launched pid=$PID"
 sleep 5
 kill -0 "$PID" 2>/dev/null; check process-alive $? "pid=$PID"
+if ! kill -0 "$PID" 2>/dev/null; then
+  wait "$PID"; log "app exit code: $?"
+  log "stderr:"; cat "$OUT/app-stderr.log" | tee -a "$LOG"
+  ls -lt "$HOME/Library/Logs/DiagnosticReports" 2>/dev/null | head -5 | tee -a "$LOG"
+  ls -R "$ROOT" 2>/dev/null | head -30 | tee -a "$LOG"
+fi
 ram() { ps -o rss=,pcpu= -p "$PID" 2>/dev/null | awk -v l="$1" '{printf "RAM %s rss=%.1fMB cpu=%s%%\n", l, $1/1024, $2}'; }
 ram "t~5s" | tee -a "$LOG"
 
