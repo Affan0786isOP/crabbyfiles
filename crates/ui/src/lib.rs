@@ -1,7 +1,8 @@
 //! UI engine: layout, widgets, theme, focus, virtualized lists, menus,
 //! tabs, dialogs, animation, accessibility tree.
-//! Depends only on our foundation/platform/render/text crates (std only
-//! overall); the platform dependency is for the D-Bus codec the AT-SPI
+//! Depends only on our foundation/platform/render/text crates (pure
+//! Rust overall; audited crypto crates enter only via foundation);
+//! the platform dependency is for the D-Bus codec the AT-SPI
 //! bridge payloads are built with.
 
 pub mod accessibility;
