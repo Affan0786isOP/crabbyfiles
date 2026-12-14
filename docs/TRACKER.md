@@ -431,3 +431,17 @@ Phase 1: CrabbyFiles traction (signed builds, real users, Show HN).
 Phase 2: Crabby Task Manager on shared engine (trigger: signed + stranger feedback loop).
 Phase 3: Terminal + Text Editor + Image Viewer suite, shared settings/theme/search/nearby-share.
 Phase 4: Launcher/dock/search shell layer (not shell replacement).
+
+## Long-term roadmap (agreed 2026-12-14)
+Full plan: `docs/ROADMAP.md`. Phases 0-5, gates not dates:
+0 CrabbyFiles traction (signed + stranger feedback) → 1 Crabby suite
+(Task Manager, Terminal/Editor/Viewer, engine extraction) → 2 shell
+layer (not replacement) → 3 distro packaging (AUR → Nix → Fedora →
+Debian, Flatpak evaluated) then Crabby spin → 4 Redox / Rust-for-Linux
+collaboration (respect Redox no-LLM-code rule) → 5 OS horizon (no new
+kernel, no "first pure-Rust OS" claim; Redox/COSMIC precedent credited).
+Dependency policy v2: `docs/adr/0002-pure-rust-dependencies.md`
+supersedes ADR 0001 — pure-Rust audited crates allowed (TLS/crypto
+first), no C/frameworks, own engine stays; GPUI collaborated with,
+not adopted. Migration not yet landed; zero-dependency CI check stays
+until first v2 crate, then allowlist + cargo-audit in same commit.

@@ -93,6 +93,29 @@ Full catalogue: `docs/spec/FEATURES.md`.
 
 ![CrabbyFiles in dark mode](docs/screenshot-dark-mode.png)
 
+## Vision
+
+CrabbyFiles is phase one. Rust compiles to native machine code with
+no runtime, so the same stack — own UI engine, renderer, text,
+platform layer — can grow into a **Crabby suite** (task manager,
+terminal, editor, viewer), then a **shell layer** (launcher, dock,
+notifications) that is identical on Windows, Linux, and Mac, then
+**distro packaging and a spin**, and in the long term a polished
+pure-Rust desktop that can sit on a Rust kernel (Redox) or a
+Rust-heavy Linux. We are not the first pure-Rust OS — Redox has built
+that since 2015, and Rust is now a permanent part of the Linux
+kernel — and we won't claim otherwise. The lane we are earning is
+the desktop ecosystem real users choose, built on reputation:
+shipping, honest disclosure, and collaboration with the Rust GUI
+community (`docs/ECOSYSTEM.md`).
+
+Dependency policy is evolving with that goal: today zero third-party
+crates; direction is **pure Rust only, own engine, audited pure-Rust
+crates for security-critical code (TLS/crypto), no C, no UI
+frameworks** — see `docs/adr/0002-pure-rust-dependencies.md`.
+
+Full plan, phases, and gates (not dates): [`docs/ROADMAP.md`](docs/ROADMAP.md).
+
 ## Download
 
 Downloads are published on GitHub Releases:
@@ -131,6 +154,9 @@ Windows Inno Setup `packaging/windows/crabbyfiles.iss` (see
 
 ## Docs
 
+- `docs/ROADMAP.md` — long-term phases: suite → shell → distro → OS
+- `docs/adr/0002-pure-rust-dependencies.md` — dependency policy v2
+- `docs/ECOSYSTEM.md` — Rust GUI collaborators and principles
 - `docs/spec/BLUEPRINT.md` — full product blueprint
 - `docs/spec/FEATURES.md` — researched feature catalogue
 - `docs/ARCHITECTURE.md` — crate map, dependency policy, honest status
