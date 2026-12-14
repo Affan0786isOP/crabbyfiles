@@ -20,12 +20,17 @@ dark mode. Prefer video? [MP4 version](docs/demo.mp4).*
 
 ![CrabbyFiles in light mode](docs/screenshot-light.png)
 
-Built entirely in Rust on our own UI engine, with **zero dependencies
-above the operating system**: no frameworks, no third-party crates, just
-Rust `std` and OS APIs. We wrote the platform layer, renderer, text
-engine, TLS 1.3, SSH, archive/image/PDF codecs, and even the WASM plugin
-interpreter ourselves. One self-contained executable, no telemetry, no
-ads, no account.
+Built entirely in Rust on our own UI engine: **pure Rust, own UI
+engine, audited pure-Rust crypto — no C, no frameworks.** We wrote the
+platform layer, renderer, text engine, TLS 1.3, SSH,
+archive/image/PDF codecs, and even the WASM plugin interpreter
+ourselves; the cryptographic primitives underneath (SHA-2/HMAC/HKDF,
+AES-GCM, ChaCha20-Poly1305, X25519, Ed25519) are the audited
+RustCrypto/dalek crates, exact-pinned and allowlisted in CI
+([ADR 0002](docs/adr/0002-pure-rust-dependencies.md),
+[dependency audit](docs/DEPENDENCY_AUDIT.md)), with our own
+implementations kept as labeled reference/fallback. One
+self-contained executable, no telemetry, no ads, no account.
 
 - **Fast where Explorer isn't** — 100,000-file folders open without
   freezing, a parallel copy engine for small files (~4× sequential in
@@ -37,8 +42,10 @@ ads, no account.
 
 ## Status — read this before downloading
 
-Pre-release **0.1.0**. **592 tests green**, zero external crates,
-~120k lines of Rust across 8 crates, developed spec-first
+Pre-release **0.1.0**. **620 tests green**, ~120k lines of Rust
+across 8 workspace crates plus 7 direct audited pure-Rust crypto
+crates (42 with transitive deps, all pinned and CI-allowlisted),
+developed spec-first
 (`docs/spec/BLUEPRINT.md`, `docs/TRACKER.md`).
 
 | Platform | State |
@@ -109,10 +116,14 @@ the desktop ecosystem real users choose, built on reputation:
 shipping, honest disclosure, and collaboration with the Rust GUI
 community (`docs/ECOSYSTEM.md`).
 
-Dependency policy is evolving with that goal: today zero third-party
-crates; direction is **pure Rust only, own engine, audited pure-Rust
-crates for security-critical code (TLS/crypto), no C, no UI
-frameworks** — see `docs/adr/0002-pure-rust-dependencies.md`.
+Dependency policy follows that goal: **pure Rust only, own engine,
+audited pure-Rust crates for security-critical code, no C, no UI
+frameworks** ([ADR 0002](docs/adr/0002-pure-rust-dependencies.md)).
+Step 1 has landed — crypto primitives (SHA-2/HMAC/HKDF, AES-GCM,
+ChaCha20-Poly1305, X25519, Ed25519) now run on RustCrypto/dalek
+behind our internal APIs, dual-run tested against our own
+reference implementations; TLS (rustls) is step 2. Full map:
+[`docs/DEPENDENCY_AUDIT.md`](docs/DEPENDENCY_AUDIT.md).
 
 Full plan, phases, and gates (not dates): [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
@@ -130,8 +141,10 @@ keep it beside the exe), or build from source below. Website:
 
 ## Build from source
 
-Requires a stable Rust toolchain. There are no other dependencies —
-no third-party crates, nothing to install beyond Rust itself.
+Requires a stable Rust toolchain. Cargo fetches the pinned
+pure-Rust crypto crates from crates.io (see `Cargo.lock`); there is
+nothing else to install and no C compiler or native library is
+needed for the dependencies.
 
 ```bash
 git clone https://github.com/crabbyfiles/crabbyfiles.git
@@ -144,7 +157,8 @@ cargo test --workspace
 Linux needs a running X11 session (or XWayland) and a system font
 (DejaVu/Noto). `EXPLORER_START_DIR=/path` chooses the starting folder.
 CI (`.github/workflows/ci.yml`) runs fmt + the full test suite +
-zero-dependency check on Linux and builds a native release binary on
+dependency allowlist + `cargo audit` on Linux and builds a native
+release binary on
 Linux, Windows, and macOS for every push to `main`.
 
 Packaging: Linux per-user installer `packaging/linux/install.sh`;
