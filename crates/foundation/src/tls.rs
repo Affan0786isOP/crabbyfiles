@@ -1,5 +1,10 @@
 //! TLS 1.3 client core (RFC 8446) and X.509 certificate parsing,
-//! implemented from the specifications, std only.
+//! implemented by us from the specifications. The cryptographic
+//! primitives it calls (hashes, AEADs, X25519, Ed25519) are the
+//! audited pure-Rust crates behind [`crate::crypto`]/[`crate::aes`]/
+//! [`crate::verify`] since ADR 0002; the TLS protocol and X.509
+//! code itself is still ours (rustls migration is step 2 in
+//! docs/DEPENDENCY_AUDIT.md).
 //!
 //! What is here:
 //! - Record layer encode/decode with length limits.
