@@ -5,7 +5,7 @@ Updated: 2026-12-13
 | Phase | Status | Notes |
 |---|---|---|
 | Spec & blueprint | Done | BLUEPRINT.md, FEATURES.md |
-| GitHub repo | Done | github.com/roshan1595/unify-explorer (private; rename to crabbyfiles pending), access verified |
+| GitHub repo | Done | github.com/crabbyfiles/crabbyfiles (public, MIT) |
 | 1 Foundation + Platform | Done (Linux); Windows/Wayland unverified | X11 + Win32 + native Wayland; crypto/TLS/i18n in foundation |
 | 2 Render + Text | Done (core) | CPU painter + damage present; PNG/JPEG/GIF/WebP/PDF; shaping/bidi/fallback/variable fonts |
 | 3 UI Engine | Done (VM) | widgets/theme/focus/menus/tabs/dialogs/a11y tree; 4 views, settings, wizard |
