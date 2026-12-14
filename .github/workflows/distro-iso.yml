@@ -1,0 +1,23 @@
+# Manual only; ISO artifacts are large, 7-day retention.
+name: Distro ISO (prototype)
+on:
+  workflow_dispatch:
+jobs:
+  iso:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install live-build + build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y live-build xorriso squashfs-tools debootstrap debian-archive-keyring libx11-dev
+      - name: Build ISO
+        run: sudo -E sh packaging/distro/build-iso.sh "$PWD/distro-build"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crabby-linux-prototype-iso
+          path: distro-build/*.iso
+          retention-days: 7
+          if-no-files-found: error
