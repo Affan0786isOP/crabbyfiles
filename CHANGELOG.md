@@ -5,6 +5,18 @@ All notable changes to CrabbyFiles. Format loosely follows
 version (currently 0.1.1, pre-release).
 
 ## [Unreleased]
+- **AUR packaging (ROADMAP Phase 3, step 1)** — source `PKGBUILD` +
+  `.SRCINFO` in `packaging/aur/` for `crabbyfiles` 0.1.1-1: builds
+  the tagged GitHub release with `cargo build --release --locked`
+  (fetch in `prepare()`, offline build/check), depends only on
+  `libx11` + `hicolor-icon-theme` (Vulkan/fonts are optdepends),
+  installs binary + desktop entry + hicolor icons + MIT license.
+  Ready to submit but **not yet on the AUR** — no AUR account/SSH
+  key exists yet; submission and per-release update procedure in
+  `docs/PACKAGING.md`. Recipe validated by simulating the
+  makepkg functions in a clean tree (no `makepkg` in the dev VM;
+  a real Arch `makepkg -si` + `namcap` run is still owed before
+  submission).
 - Glass theme (Settings → Appearance → Glass): own glass material — CPU backdrop blur + SDF rim/refraction, GPU translucent-gradient approximation; ecosystem doc + outreach (docs/ECOSYSTEM.md).
 
 ### Changed

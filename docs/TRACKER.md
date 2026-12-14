@@ -40,8 +40,35 @@ Updated: 2026-12-14
   Orca screen reader also pending.
 - **Manual leftovers** — GitHub avatar/social preview (web UI only,
   assets in `brand/social/`), Instagram bio link (in app).
+- **AUR submission** — recipe ready (`packaging/aur/`, see log);
+  blocked on a human creating the AUR account + registering an SSH
+  key (none exists yet), then a real Arch `makepkg -si` + `namcap`
+  run before first push. Procedure: `docs/PACKAGING.md`.
 
 ## Log
+- 2026-12-14: **AUR packaging (ROADMAP Phase 3 step 1).**
+  `packaging/aur/PKGBUILD` + `.SRCINFO` for `crabbyfiles` 0.1.1-1
+  (x86_64, MIT): source is the tagged GitHub release via
+  `git+https://github.com/crabbyfiles/crabbyfiles.git#tag=v0.1.1`
+  (`sha256sums=SKIP`, VCS source), `prepare()` runs
+  `cargo fetch --locked`, `build()` `cargo build --release
+  --locked --offline`, `check()` `cargo test --locked --offline`;
+  depends `libx11` + `hicolor-icon-theme` only (Vulkan loader and
+  DejaVu/Noto/CJK fonts are optdepends), `package()` installs
+  binary, desktop entry, scalable + 16–512 hicolor icons, and the
+  MIT license. pkgdesc claims only "pure Rust with its own UI
+  engine" — true of the v0.1.1 tag, which predates the audited
+  crypto migration; bump pkgver at the next tag. No `makepkg` in
+  the dev VM, so the recipe was validated by simulating the
+  makepkg functions in a clean `git archive HEAD` tree:
+  prepare/build/package all green (release build 2m25s, binary
+  5,231,592 bytes, `--version` prints `crabbyfiles 0.1.1`, ldd
+  shows only libX11 beyond libc/libm), `check()` 620 tests passed
+  / 2 ignored, and `.SRCINFO` verified field-for-field against the
+  PKGBUILD by script. NOT yet submitted: no AUR account/SSH key
+  exists (human step, not created); real Arch `makepkg -si` +
+  `namcap` still owed. Install/submission/update docs:
+  `docs/PACKAGING.md`; README packaging section updated.
 - 2026-12-14: **Crypto migration slice 1 (ADR 0002 step 1).**
   SHA-256/384/512 + HMAC + HKDF (`sha2 =0.11.3`, `hmac =0.13.0`,
   `hkdf =0.13.0`), AES-GCM 128/192/256 (`aes-gcm =0.11.1`),

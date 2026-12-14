@@ -1,0 +1,20 @@
+pkgbase = crabbyfiles
+	pkgdesc = Cross-platform file explorer in pure Rust with its own UI engine
+	pkgver = 0.1.1
+	pkgrel = 1
+	url = https://crabbyfiles.com
+	arch = x86_64
+	license = MIT
+	makedepends = cargo
+	makedepends = git
+	depends = libx11
+	depends = hicolor-icon-theme
+	optdepends = vulkan-icd-loader: GPU compositing (CPU renderer is the fallback)
+	optdepends = ttf-dejavu: system font for the UI text engine
+	optdepends = noto-fonts: broader script coverage for filenames and UI text
+	optdepends = noto-fonts-cjk: CJK filename rendering
+	options = !debug
+	source = crabbyfiles-0.1.1::git+https://github.com/crabbyfiles/crabbyfiles.git#tag=v0.1.1
+	sha256sums = SKIP
+
+pkgname = crabbyfiles

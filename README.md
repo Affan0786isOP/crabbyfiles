@@ -161,10 +161,14 @@ dependency allowlist + `cargo audit` on Linux and builds a native
 release binary on
 Linux, Windows, and macOS for every push to `main`.
 
-Packaging: Linux per-user installer `packaging/linux/install.sh`;
-Windows Inno Setup `packaging/windows/crabbyfiles.iss` (see
+Packaging: Arch/AUR recipe `packaging/aur/PKGBUILD` (ready to
+submit, not yet on the AUR — build it locally with `makepkg -si`
+from that directory); Linux per-user installer
+`packaging/linux/install.sh`; Windows Inno Setup
+`packaging/windows/crabbyfiles.iss` (see
 `packaging/windows/installer-notes.md`); macOS `.app` via
-`packaging/macos/make-app.sh` (unsigned).
+`packaging/macos/make-app.sh` (unsigned). Details and the AUR
+submission/update procedure: [`docs/PACKAGING.md`](docs/PACKAGING.md).
 
 ## Docs
 
@@ -177,6 +181,7 @@ Windows Inno Setup `packaging/windows/crabbyfiles.iss` (see
 - `docs/USER_GUIDE.md` — features and keyboard shortcuts
 - `docs/PERFORMANCE.md` — measured numbers and caveats
 - `docs/PRIVACY.md` — what does and doesn't leave your machine
+- `docs/PACKAGING.md` — per-platform packaging, AUR submission/update
 - `docs/RELEASE_CHECKLIST.md` — release gates
 - `docs/LAUNCH_PLAN.md` — positioning and pre-launch blockers
 - `docs/COMMUNITY.md` — platform directory and support channels
