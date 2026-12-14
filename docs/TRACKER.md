@@ -16,6 +16,7 @@ Updated: 2026-12-13
 | 8 Release | In progress | packaging, signed updates, crash/session, fuzzing, perf pass; real-hardware validation + signing + license pending |
 
 ## Log
+- 2026-12-13: **Community/marketing interconnect.** Official platform accounts live and cross-linked (website, X, Reddit, Discord, YouTube, Bluesky, Mastodon, Instagram, Product Hunt, Hacker News, hello@crabbyfiles.com); README Community section + Discord badge, `docs/COMMUNITY.md` directory/support, `docs/MARKETING.md` voice/cadence/guardrails/approved claims. Announcement posts still staggered (soft -> r/rust -> Show HN -> Product Hunt).
 - 2026-12-13: **Slice 6 — IME + HiDPI polish.** Logical-pixel UI
   everywhere; backends report `scale_factor()`, emit events in
   logical pixels, take device-pixel framebuffers. Painter applies

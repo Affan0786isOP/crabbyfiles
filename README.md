@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/crabbyfiles/crabbyfiles/actions/workflows/ci.yml/badge.svg)](https://github.com/crabbyfiles/crabbyfiles/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/github/license/crabbyfiles/crabbyfiles)](LICENSE)
+[![Discord](https://img.shields.io/badge/Discord-Join%20the%20server-5865F2?logo=discord&logoColor=white)](https://discord.gg/wnRcmRS4hj)
 
 **One file explorer, identical on Windows, Linux, and Mac.**
 Switch operating systems — keep your muscle memory.
@@ -133,7 +134,30 @@ Windows Inno Setup `packaging/windows/crabbyfiles.iss` (see
 - `docs/PRIVACY.md` — what does and doesn't leave your machine
 - `docs/RELEASE_CHECKLIST.md` — release gates
 - `docs/LAUNCH_PLAN.md` — positioning and pre-launch blockers
+- `docs/COMMUNITY.md` — platform directory and support channels
+- `docs/MARKETING.md` — brand voice, cadence, and approved claims
 - `CHANGELOG.md` — history
+
+## Community
+
+CrabbyFiles is pre-release and built in the open. Bug reports, real-hardware
+testing (especially Mac, Wayland, and real-LAN nearby sharing), and honest
+feedback are the most useful things you can send right now.
+
+- Website: [crabbyfiles.com](https://crabbyfiles.com)
+- Discord: [discord.gg/wnRcmRS4hj](https://discord.gg/wnRcmRS4hj) — chat, `#support`, `#feature-requests`
+- GitHub: [github.com/crabbyfiles/crabbyfiles](https://github.com/crabbyfiles/crabbyfiles) — issues and releases
+- X: [@CrabbyFiles](https://x.com/CrabbyFiles)
+- Reddit: [u/crabbyfiles](https://www.reddit.com/user/crabbyfiles)
+- YouTube: [@CrabbyFiles](https://www.youtube.com/@CrabbyFiles)
+- Bluesky: [@crabbyfiles.com](https://bsky.app/profile/crabbyfiles.com)
+- Mastodon: [@crabbyfiles@mastodon.social](https://mastodon.social/@crabbyfiles)
+- Instagram: [@crabbyfiles](https://www.instagram.com/crabbyfiles)
+- Product Hunt: [@crabbyfiles](https://www.producthunt.com/@crabbyfiles)
+- Hacker News: [crabbyfiles](https://news.ycombinator.com/user?id=crabbyfiles)
+- Email: [hello@crabbyfiles.com](mailto:hello@crabbyfiles.com)
+
+Full directory and where to ask what: [`docs/COMMUNITY.md`](docs/COMMUNITY.md).
 
 ## License
 
