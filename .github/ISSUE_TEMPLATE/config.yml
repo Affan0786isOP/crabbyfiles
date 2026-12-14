@@ -1,8 +1,8 @@
 blank_issues_enabled: true
 contact_links:
   - name: User guide
-    url: https://github.com/roshan1595/unify-explorer/blob/main/docs/USER_GUIDE.md
+    url: https://github.com/roshan1595/crabbyfiles/blob/main/docs/USER_GUIDE.md
     about: Check the guide and known limitations before filing.
   - name: Privacy
-    url: https://github.com/roshan1595/unify-explorer/blob/main/docs/PRIVACY.md
+    url: https://github.com/roshan1595/crabbyfiles/blob/main/docs/PRIVACY.md
     about: No telemetry — what the app does and doesn't send.

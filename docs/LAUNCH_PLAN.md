@@ -1,7 +1,9 @@
 # Launch Plan — CrabbyFiles
 
-Status: pre-launch. Nothing here ships until the pre-launch checklist's
-blocking items are done. The product is real and broad; the launch risk is
+Status: going public (2026-12-13). Repo: github.com/roshan1595/crabbyfiles.
+License decided: **MIT** (`LICENSE` in repo). CI restored
+(`.github/workflows/ci.yml`) — public-repo Actions are free. Soft launch
+first; announcement posts wait for the blocking items below. The product is real and broad; the launch risk is
 not features, it's first contact on real Windows/Mac hardware.
 
 ## Positioning
@@ -32,9 +34,8 @@ switch operating systems, keep your muscle memory.
    engine and zero-dependency constraint (HN, r/rust).
 
 **Anti-positioning (say it plainly, it builds trust):** not a pixel clone
-of Explorer; not yet proven on real Windows/Mac hardware at time of
-writing; some deeper dialogs English-only; unsigned builds until signing
-is sorted.
+of Explorer; Windows now proven on one real machine (fixed2 retest pending),
+Mac/Wayland not yet; unsigned builds until signing is sorted.
 
 ## Name: CrabbyFiles (decided 2026-12-13)
 
@@ -52,9 +53,8 @@ migration shims for pre-rename installs (legacy config dirs move on
 first launch, `UNIFY_*` env vars still honored, stale shell
 registrations cleaned up on apply).
 
-Remaining name tasks: rename the GitHub repo
-(`roshan1595/unify-explorer` → `crabbyfiles`) when convenient —
-GitHub redirects old URLs — and a trademark sanity check
+GitHub repo renamed to `roshan1595/crabbyfiles` (2026-12-13).
+Remaining name task: trademark sanity check
 (USPTO/EUIPO) before the public launch posts.
 
 ## Demo video scripts
@@ -164,11 +164,13 @@ this" everywhere.
       Gatekeeper flow documented
 - [ ] Wayland compositor test (GNOME + KDE) and X11 test
 - [ ] Nearby share over a real LAN, two physical devices, both directions
-- [ ] License decision (MIT/Apache-2.0 vs GPL vs proprietary) and
-      LICENSE file in repo — currently undecided/private; public launch
-      without a license means "all rights reserved" by default
-- [ ] Code signing: Windows Authenticode cert (or accept SmartScreen
-      warnings and document them), macOS Developer ID + notarization
+- [x] License decision: **MIT** (2026-12-13), `LICENSE` in repo,
+      `license = "MIT"` in every crate
+- [ ] Code signing (pending, user decision/budget): Windows
+      Authenticode cert or Azure Trusted Signing (or accept SmartScreen
+      warnings and document them in release notes), macOS Developer ID
+      ($99/yr) + notarization. Until then every release note must state
+      builds are unsigned with checksums for verification.
 - [ ] Installers: Windows (Inno Setup script exists — verify), Linux
       (.desktop/install.sh verified; consider Flatpak/AppImage),
       macOS .app bundle (script exists — verify on Mac)
@@ -183,7 +185,8 @@ this" everywhere.
 
 - [ ] Website: one page — hero demo, downloads per OS, screenshots,
       privacy statement, changelog link. Static, no trackers.
-- [ ] README hero + fresh screenshots + demo GIF (manual PNG push)
+- [x] README hero + curated screenshots (light/dark, tracked in git)
+- [ ] Demo GIF/video (30s cut, real hardware)
 - [ ] GitHub issue templates (bug/feature) + CONTRIBUTING refresh
       — added alongside this plan
 - [ ] Release notes + checksums (SHA-256) for every binary
