@@ -41,6 +41,7 @@ public static class Win32 {
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
   [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
   [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
 }
 "@
@@ -110,9 +111,9 @@ Check "alive-30s" (-not $proc.HasExited) ""
 $rect = New-Object Win32+RECT
 [Win32]::GetClientRect($hwnd, [ref]$rect) | Out-Null
 $cw = $rect.Right - $rect.Left; $ch = $rect.Bottom - $rect.Top
-Log "client size ${cw}x${ch}"
-$scale = $cw / 1180.0
-if ($scale -lt 0.5 -or $scale -gt 3) { $scale = 1.0 }
+$dpi = [Win32]::GetDpiForWindow($hwnd)
+$scale = if ($dpi -gt 0) { $dpi / 96.0 } else { 1.0 }
+Log "client size ${cw}x${ch} dpi=$dpi scale=$scale logical-w=$([int]($cw / $scale))"
 $opened = $false
 foreach ($rowY in @(152, 188)) {
   $x = [int](340 * $scale); $y = [int]($rowY * $scale)
