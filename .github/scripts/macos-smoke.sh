@@ -29,7 +29,9 @@ kill -0 "$PID" 2>/dev/null; check process-alive $? "pid=$PID"
 if ! kill -0 "$PID" 2>/dev/null; then
   wait "$PID"; log "app exit code: $?"
   log "stderr:"; cat "$OUT/app-stderr.log" | tee -a "$LOG"
-  ls -lt "$HOME/Library/Logs/DiagnosticReports" 2>/dev/null | head -5 | tee -a "$LOG"
+  ls -lt /Users/runner/Library/Logs/DiagnosticReports 2>/dev/null | head -5 | tee -a "$LOG"
+  cp /Users/runner/Library/Logs/DiagnosticReports/crabbyfiles*.ips "$OUT/" 2>/dev/null || true
+  for f in "$OUT"/*.ips; do [ -f "$f" ] && head -c 4000 "$f" | tee -a "$LOG"; done
   ls -R "$ROOT" 2>/dev/null | head -30 | tee -a "$LOG"
 fi
 ram() { ps -o rss=,pcpu= -p "$PID" 2>/dev/null | awk -v l="$1" '{printf "RAM %s rss=%.1fMB cpu=%s%%\n", l, $1/1024, $2}'; }
