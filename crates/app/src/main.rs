@@ -185,6 +185,14 @@ fn load_font() -> Option<Font> {
         "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
         "C:\\Windows\\Fonts\\arial.ttf",
+        // macOS: SFNS is the system UI font (variable TTF);
+        // Helvetica/Arial are the classic fallbacks. Without
+        // these the macOS build rendered icons with blank text
+        // (caught by macOS CI smoke screenshot).
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/Helvetica.ttc",
+        "/System/Library/Fonts/Supplemental/Arial.ttf",
+        "/Library/Fonts/Arial.ttf",
     ] {
         if let Ok(bytes) = std::fs::read(path) {
             if let Ok(font) = Font::load(bytes) {
@@ -218,6 +226,9 @@ fn load_mono_font() -> Option<Font> {
         "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
         "C:\\Windows\\Fonts\\consola.ttf",
         "C:\\Windows\\Fonts\\cour.ttf",
+        "/System/Library/Fonts/SFNSMono.ttf",
+        "/System/Library/Fonts/Menlo.ttc",
+        "/System/Library/Fonts/Supplemental/Courier New.ttf",
     ] {
         if let Ok(bytes) = std::fs::read(path) {
             if let Ok(font) = Font::load(bytes) {
@@ -283,6 +294,8 @@ impl TextRenderer {
                 "C:\\Windows\\Fonts\\msgothic.ttc",
                 "C:\\Windows\\Fonts\\mingliu.ttc",
                 "C:\\Windows\\Fonts\\simsun.ttc",
+                "/System/Library/Fonts/SFNS.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
                 "/System/Library/Fonts/PingFang.ttc",
                 "/System/Library/Fonts/AppleSDGothicNeo.ttc",
                 "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
