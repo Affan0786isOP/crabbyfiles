@@ -10,7 +10,10 @@ For a portable zip instead of the installer, use
 `package-zip.ps1` (native Windows) or `package-zip.sh` (cross from
 Linux): both build exe + DLL and write
 `dist/crabbyfiles-<version>-windows-x64.zip` with the two binaries
-side by side, plus README/docs.
+side by side, plus LICENSE, README, and docs. Both scripts print
+the zip's SHA-256 in `SHA256SUMS.txt` format; every published
+release asset must have a matching line in the release
+`SHA256SUMS.txt`.
 
 ## Build
 
@@ -35,7 +38,8 @@ side by side, plus README/docs.
   default shell. The default folder handler and the full context-menu set
   are opt-in inside the app (Settings -> System) or via
   `crabbyfiles --register-shell`; see `docs/SHELL_INTEGRATION.md`.
-  That code is type-checked but not yet runtime-tested on Windows.
+  The app itself is runtime-tested on real Windows 11 hardware;
+  shell-integration registration still needs a confirmation pass.
 - The DLL is installed beside the exe with `restartreplace`
   (Explorer may have it loaded during an upgrade), but handler
   registration is **not** done by the installer: it stays opt-in
@@ -49,15 +53,36 @@ side by side, plus README/docs.
   regsvr32 are removed by turning the toggle off,
   `--unregister-shell`, or `regsvr32 /u` before uninstalling.
 
+## Signing, SmartScreen, and checksums (current status)
+
+Builds are **unsigned**: no Authenticode certificate yet, so
+SmartScreen will show "Windows protected your PC" for the
+installer and the portable exe. Release notes must say so plainly
+and tell users to verify before choosing "More info → Run anyway":
+
+```powershell
+Get-FileHash .\crabbyfiles-windows-x86_64.zip -Algorithm SHA256
+```
+
+The hash must match that file's line in `SHA256SUMS.txt` on the
+same GitHub release. A mismatch means re-download from
+github.com/crabbyfiles/crabbyfiles/releases, never run it.
+Checksums prove the file is the one we published; they are not a
+substitute for code signing, which remains the fix for
+SmartScreen (options under evaluation: Azure Trusted Signing,
+SignPath for open source, or a traditional OV/EV certificate).
+
+License is MIT: `LicenseFile=` points at the repo `LICENSE`, and
+the installer and portable zip both ship a copy.
+`assets/icons/crabbyfiles.ico` (16–256, PNG entries generated
+from the icon PNGs) is set as `SetupIconFile`; embedding the icon
+in the exe's own resources is still TODO.
+
 ## Before shipping a public build
 
-- [ ] Generate `crabbyfiles.ico` from `assets/icon.svg` (sizes 16–256) and
-      set `SetupIconFile` + embed the icon in the exe resources.
-- [ ] Code-sign the exe, `crabby_shell.dll`, and the installer (unsigned builds trigger SmartScreen).
-- [ ] Decide the license and add `LicenseFile=` (currently undecided; the repo
-      is private with no license).
-- [ ] Test install/upgrade/uninstall on a clean Windows 10 and 11 VM.
-- [ ] Verify the Win32 backend on real hardware (it currently compiles against
-      the windows-gnu target; runtime verification is pending — see
-      `docs/ARCHITECTURE.md`).
+- [ ] Code-sign the exe, `crabby_shell.dll`, and the installer.
+- [ ] Embed `crabbyfiles.ico` in the exe resources.
+- [ ] Test install/upgrade/uninstall on a clean Windows 10 and 11 VM
+      (the `.iss` has not been compiled with ISCC in the Linux VM;
+      first compile happens on Windows/CI).
 - [ ] Consider MSIX / Microsoft Store packaging as an alternative channel.

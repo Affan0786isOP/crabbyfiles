@@ -2,9 +2,48 @@
 
 All notable changes to CrabbyFiles. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow the crate
-version (currently 0.1.0, pre-release).
+version (currently 0.1.1, pre-release).
 
 ## [Unreleased]
+
+## [0.1.1] - 2026-12-14
+
+### Added
+- **Windows Explorer preview handler** — `crabby_shell.dll` now
+  implements a full `IPreviewHandler` COM object (plus
+  `IInitializeWithStream`/`IInitializeWithFile`, `IObjectWithSite`,
+  `IOleWindow`, `IPreviewHandlerVisuals`) instead of returning
+  `E_NOTIMPL`: images and PDF first pages decode through the same
+  renderer as thumbnails and paint aspect-fitted into Explorer's
+  preview pane; `.pdf` is registered for thumbnail + preview.
+  Unit-tested (COM lifecycle, fit/composite math); not yet run
+  inside real Explorer.
+- **Embedded terminal on Windows (ConPTY)** — the built-in
+  terminal now works on Windows 10 1809+ via a ConPTY backend
+  behind the same session API as the Unix forkpty one, with the
+  ConPTY entry points loaded dynamically so older Windows still
+  starts (spawn reports unsupported there). Not yet run on real
+  Windows.
+- **TrueType Collection (`.ttc`) font support** — individual faces
+  are unpacked from `ttcf` collections and the fallback list
+  includes the Windows/macOS CJK collections (Microsoft
+  YaHei/JhengHei, Yu Gothic, MS Gothic, MingLiU, SimSun, PingFang,
+  Apple SD Gothic Neo), so CJK filenames render instead of blank.
+  CFF-flavored faces (e.g. Linux NotoSansCJK `.ttc`) are still
+  skipped until CFF outlines land.
+- **macOS download** — `crabbyfiles-macos-arm64.zip`
+  (`CrabbyFiles.app`, Apple Silicon, macOS 11+) ships as a standard
+  release asset (first added to v0.1.0). Still unsigned/unnotarized
+  and not yet run on a real Mac.
+
+### Changed
+- **Packaging polish** — Windows installer gets the MIT license
+  page, crab icon, and publisher/support URLs; every zip ships
+  `LICENSE`; macOS zip includes `INSTALL-MACOS.md`
+  (Gatekeeper/checksum steps); each release asset has a
+  `SHA256SUMS.txt` line. Builds remain unsigned on every OS.
+
+## [Pre-0.1.0 development notes]
 
 ### Changed
 - **Renamed to CrabbyFiles** (was Unify Explorer): binary
@@ -27,15 +66,6 @@ version (currently 0.1.0, pre-release).
   and baseline numbers in `docs/PERFORMANCE.md`.
 
 ### Added
-- **TrueType Collection (`.ttc`) font support** — the text engine
-  now unpacks individual faces from `ttcf` collections (shared
-  tables, one shared copy of the file bytes), the fallback database
-  registers every glyf face of a collection separately, and the
-  curated fallback list includes the Windows/macOS CJK collections
-  (Microsoft YaHei/JhengHei, Yu Gothic, MS Gothic, MingLiU, SimSun,
-  PingFang, Apple SD Gothic Neo), so CJK filenames render on those
-  systems instead of blank. CFF-flavored faces (e.g. Linux's
-  NotoSansCJK `.ttc`) are still skipped until CFF outlines land.
 - **Single-instance guard** — relaunching CrabbyFiles while it
   is running forwards the requested folders to the existing
   window (new tabs + focus) and exits, instead of spawning a

@@ -1,12 +1,16 @@
 # macOS support
 
-**Status: backend implemented, never run on a Mac.** As of 2026-12-13
-there is a Cocoa platform backend (`crates/platform/src/macos.rs`)
-written against the Objective-C runtime directly — no crates, no
-Objective-C source — plus an `.app` bundle script. It type-checks
-for `aarch64-apple-darwin` and `x86_64-apple-darwin` from the Linux
-dev VM. Nobody has launched it on macOS yet, so treat first contact
-as a smoke test, not a release.
+**Status: backend implemented, CI-built, never run on a Mac.**
+As of 2026-12-14 there is a Cocoa platform backend
+(`crates/platform/src/macos.rs`) written against the Objective-C
+runtime directly — no crates, no Objective-C source — plus an
+`.app` bundle script. CI builds it natively on `macos-latest`
+(Apple Silicon) on every push, and the v0.1.0 release ships that
+binary as `crabbyfiles-macos-arm64.zip` (`.app` + install notes +
+LICENSE, SHA-256 in the release `SHA256SUMS.txt`). It also
+type-checks for `x86_64-apple-darwin`, but no Intel/universal
+build is published yet. Nobody has launched it on macOS yet, so
+treat first contact as a smoke test, not a release.
 
 ## What exists
 
@@ -28,7 +32,11 @@ as a smoke test, not a release.
   `~/Library/Application Support/CrabbyFiles`.
 - Packaging: `packaging/macos/make-app.sh` + `Info.plist`
   (folder document type, `crabby-share://` URL scheme, local-network
-  usage description for nearby sharing).
+  usage description for nearby sharing), `package-zip.sh` for the
+  release zip. `make-app.sh` also runs on Linux (python3 builds
+  the `.icns`), so a CI binary can be repackaged from the dev VM.
+  User-facing Gatekeeper/checksum steps: `INSTALL-MACOS.md`,
+  shipped inside the zip.
 
 ## Known gaps
 
@@ -47,4 +55,6 @@ as a smoke test, not a release.
 cargo build --release
 packaging/macos/make-app.sh
 open "dist/CrabbyFiles.app"
+# or the release zip (prints its SHA256SUMS.txt line):
+packaging/macos/package-zip.sh
 ```

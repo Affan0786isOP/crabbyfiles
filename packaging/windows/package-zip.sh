@@ -44,6 +44,7 @@ mkdir -p "$stage_dir/docs"
 
 cp "$release_dir/crabbyfiles.exe" "$stage_dir/"
 cp "$release_dir/crabby_shell.dll" "$stage_dir/"
+cp "$repo_root/LICENSE" "$stage_dir/"
 cp "$repo_root/README.md" "$stage_dir/"
 cp "$repo_root/docs/USER_GUIDE.md" "$stage_dir/docs/"
 cp "$repo_root/docs/SHELL_INTEGRATION.md" "$stage_dir/docs/"
@@ -53,4 +54,8 @@ rm -f "$zip_path"
 (cd "$dist_dir" && zip -qr "$zip_path" "$stage_name")
 
 echo "Wrote $zip_path"
-echo "Contents: crabbyfiles.exe, crabby_shell.dll (keep them side by side), README.md, docs/"
+echo "Contents: crabbyfiles.exe, crabby_shell.dll (keep them side by side), LICENSE, README.md, docs/"
+if command -v sha256sum >/dev/null; then
+    (cd "$dist_dir" && sha256sum "$stage_name.zip")
+    echo "Add that line to the release SHA256SUMS.txt."
+fi
