@@ -26,3 +26,12 @@ copied).
   hosting community widgets.
 
 Community: https://discord.gg/wnRcmRS4hj
+
+## Beyond glass: OS, desktop, security ecosystem
+
+Full table + engagement angles in `docs/DEPENDENCY_AUDIT.md`:
+Redox (pure-Rust OS), COSMIC/iced (Rust desktop precedent),
+rustls + RustCrypto + dalek (audited crypto adoption),
+Servo (engine/text heritage), Zed/GPUI (peer GPU UI).
+Starred from the crabbyfiles account 2026-12-14; issues/discussions
+only with genuine questions or measurements, builder disclosed.
