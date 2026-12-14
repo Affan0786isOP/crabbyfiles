@@ -441,22 +441,22 @@ mod unix_impl {
         #[test]
         fn second_acquire_is_secondary_until_primary_drops() {
             let dir = temp_dir("lock");
-            let primary = match acquire_in(&dir, "k1") {
+            let primary = match acquire_in(&dir, "k-lock") {
                 Acquire::Primary(instance) => instance,
                 _ => panic!("first acquire must be primary"),
             };
             // flock conflicts across open file descriptions even
             // within one process, mirroring a second launch.
-            assert!(matches!(acquire_in(&dir, "k1"), Acquire::Secondary));
+            assert!(matches!(acquire_in(&dir, "k-lock"), Acquire::Secondary));
             // A different key (portable install / other profile)
             // is an independent instance.
-            let other = acquire_in(&dir, "k2");
+            let other = acquire_in(&dir, "k-lock2");
             assert!(matches!(other, Acquire::Primary(_)));
             drop(other);
             // Releasing the primary frees the lock: the next
             // launch becomes primary again (no stale state).
             drop(primary);
-            assert!(matches!(acquire_in(&dir, "k1"), Acquire::Primary(_)));
+            assert!(matches!(acquire_in(&dir, "k-lock"), Acquire::Primary(_)));
             let _ = std::fs::remove_dir_all(&dir);
         }
 
@@ -465,13 +465,13 @@ mod unix_impl {
             let dir = temp_dir("stale");
             // Simulate a crashed primary: socket file left behind,
             // lock free.
-            let (_, socket) = paths(&dir, "k1");
+            let (_, socket) = paths(&dir, "k-stale");
             std::fs::write(&socket, b"stale").unwrap();
-            let mut primary = match acquire_in(&dir, "k1") {
+            let mut primary = match acquire_in(&dir, "k-stale") {
                 Acquire::Primary(instance) => instance,
                 _ => panic!("stale socket must not block becoming primary"),
             };
-            assert!(forward_in(&dir, "k1", "hello"));
+            assert!(forward_in(&dir, "k-stale", "hello"));
             assert_eq!(poll_until(&mut primary, 1), vec!["hello".to_string()]);
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -479,12 +479,12 @@ mod unix_impl {
         #[test]
         fn forward_roundtrip_and_bad_payloads_dropped() {
             let dir = temp_dir("roundtrip");
-            let mut primary = match acquire_in(&dir, "k1") {
+            let mut primary = match acquire_in(&dir, "k-round") {
                 Acquire::Primary(instance) => instance,
                 _ => panic!("first acquire must be primary"),
             };
-            assert!(forward_in(&dir, "k1", "open\t/some/folder"));
-            assert!(forward_in(&dir, "k1", ""));
+            assert!(forward_in(&dir, "k-round", "open\t/some/folder"));
+            assert!(forward_in(&dir, "k-round", ""));
             // Per-connection reader threads may deliver out of
             // order; tab order for near-simultaneous launches is
             // not guaranteed.
@@ -493,7 +493,7 @@ mod unix_impl {
             assert_eq!(got, vec![String::new(), "open\t/some/folder".to_string()]);
             // Oversize and non-UTF8 payloads from a raw client are
             // dropped, and the server keeps serving afterwards.
-            let (_, socket) = paths(&dir, "k1");
+            let (_, socket) = paths(&dir, "k-round");
             for junk in [vec![b'x'; MAX_PAYLOAD + 1], vec![0xff, 0xfe]] {
                 let mut stream = UnixStream::connect(&socket).unwrap();
                 // Server stops reading at the cap and closes, so
@@ -501,7 +501,7 @@ mod unix_impl {
                 let _ = stream.write_all(&junk);
                 let _ = stream.shutdown(std::net::Shutdown::Write);
             }
-            assert!(forward_in(&dir, "k1", "after-junk"));
+            assert!(forward_in(&dir, "k-round", "after-junk"));
             assert_eq!(poll_until(&mut primary, 1), vec!["after-junk".to_string()]);
             // Nothing left over.
             std::thread::sleep(Duration::from_millis(50));
@@ -515,7 +515,7 @@ mod unix_impl {
             // Shorten the retry for the test by pointing at a dir
             // with no socket: delivery must report failure, not
             // hang or panic. (Takes FORWARD_RETRY.)
-            assert!(!forward_in(&dir, "k1", "hello"));
+            assert!(!forward_in(&dir, "k-nobody", "hello"));
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
