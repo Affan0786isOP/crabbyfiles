@@ -1,0 +1,31 @@
+# Manual only; ISO artifacts are large, 7-day retention.
+# Build runs in a Debian trixie container: Ubuntu's live-build is too old
+# for trixie (security suite + Contents layout changed).
+name: Distro ISO (prototype)
+on:
+  workflow_dispatch:
+jobs:
+  iso:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install build deps
+        run: sudo apt-get update && sudo apt-get install -y libx11-dev
+      - name: Build CrabbyFiles (release)
+        run: cargo build --release -p crabbyfiles
+      - name: Build ISO in Debian container
+        run: |
+          docker run --privileged --rm -v "$PWD:/work" -w /work \
+            -e SKIP_CARGO=1 -e DEBIAN_FRONTEND=noninteractive \
+            debian:trixie bash -c '
+              apt-get update &&
+              apt-get install -y live-build xorriso squashfs-tools debootstrap debian-archive-keyring &&
+              sh packaging/distro/build-iso.sh /work/distro-build'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crabby-linux-prototype-iso
+          path: distro-build/*.iso
+          retention-days: 7
+          if-no-files-found: error
