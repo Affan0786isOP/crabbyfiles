@@ -53,8 +53,5 @@ and we'll arrange a safe repro.
 
 ## License
 
-The project license is being finalized (see `docs/LAUNCH_PLAN.md`).
-Until a LICENSE file lands, contributions are accepted under the
-understanding they may be released under the project's eventual
-open-source license; if that doesn't work for you, open an issue
-before contributing code.
+CrabbyFiles is MIT-licensed (see `LICENSE`). By contributing, you
+agree your contributions are licensed under the same MIT terms.

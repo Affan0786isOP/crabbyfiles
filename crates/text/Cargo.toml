@@ -3,6 +3,6 @@ name = "crabby-text"
 version = "0.1.0"
 edition = "2021"
 description = "Dependency-free TrueType parsing, glyph rasterization, and text segmentation for CrabbyFiles"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 
 [dependencies]

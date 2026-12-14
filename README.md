@@ -1,78 +1,94 @@
 # CrabbyFiles 🦀
 
-**[crabbyfiles.com](https://crabbyfiles.com)**
-
 **One file explorer, identical on Windows, Linux, and Mac.**
 Switch operating systems — keep your muscle memory.
 
-Built entirely in Rust on our own UI engine, with **no dependencies above
-the operating system**: no frameworks, no third-party crates, just Rust
-`std` and OS APIs. Single self-contained executable, no telemetry, no ads,
-no account.
+[crabbyfiles.com](https://crabbyfiles.com) ·
+[User guide](docs/USER_GUIDE.md) ·
+[Performance](docs/PERFORMANCE.md) ·
+[Privacy](docs/PRIVACY.md) ·
+[Contributing](CONTRIBUTING.md)
 
-![CrabbyFiles shell](docs/screenshot-shell.png)
+![CrabbyFiles in light mode](docs/screenshot-light.png)
 
-## Status
+Built entirely in Rust on our own UI engine, with **zero dependencies
+above the operating system**: no frameworks, no third-party crates, just
+Rust `std` and OS APIs. We wrote the platform layer, renderer, text
+engine, TLS 1.3, SSH, archive/image/PDF codecs, and even the WASM plugin
+interpreter ourselves. One self-contained executable, no telemetry, no
+ads, no account.
 
-Pre-release **0.1.0**, developed spec-first in tracked phases
-(`docs/TRACKER.md`, `docs/PLAN.md`). ~100k lines of Rust across 7 crates,
-**488 tests green**, zero external crates. The Linux (X11) build is working
-and screenshot-verified, including GPU presentation (Vulkan swapchain where
-available, Auto/On/Off in Settings, CPU fallback), a parallel copy engine
-(10,000 small files ~4x faster than sequential in our VM benchmark), and
-async folder listing that streams huge directories without freezing. The
-Windows Win32 and macOS Cocoa backends compile and type-check (a real
-Windows `.exe` cross-compiles cleanly) but await runtime verification on
-real hardware, as does the native Wayland client on a real compositor.
-Honest status table: `docs/ARCHITECTURE.md`. Launch plan and pre-launch
-blockers: `docs/LAUNCH_PLAN.md`.
+- **Fast where Explorer isn't** — 100,000-file folders open without
+  freezing, a parallel copy engine for small files (~4× sequential in
+  our benchmark), instant indexed search including file contents.
+- **Nearby sharing, cross-platform** — AirDrop-style transfers between
+  Windows, Linux, and Mac with PIN/QR pairing and end-to-end encryption.
+- **Tiny and honest** — a few-megabyte binary, ~14 MiB idle RAM
+  (measured, small folder), no background services phoning home.
 
-Budgets: ≤30 MiB idle (measured ~14 MiB RSS small folder, Xvfb VM),
-≤300 ms cold start (window ~6 ms; settle ~27 ms small folder), 100k-file
-folders without freeze (~351 ms startup, 36.5 MiB RSS after the
-performance pass — see `docs/PERFORMANCE.md`), one binary (~3.7 MiB).
+## Status — read this before downloading
+
+Pre-release **0.1.0**. **592 tests green**, zero external crates,
+~120k lines of Rust across 8 crates, developed spec-first
+(`docs/spec/BLUEPRINT.md`, `docs/TRACKER.md`).
+
+| Platform | State |
+|---|---|
+| Linux (X11) | Working, screenshot- and test-verified |
+| Windows 11 | Runs on real hardware (Iris Xe, 125% scaling): views, preview, Quick Look, context menus, GPU compositing verified. Latest double-click/indexer-memory fixes are in, pending a confirmation retest |
+| macOS | Cocoa backend compiles for Apple Silicon + Intel; **not yet run on a real Mac** |
+| Linux (Wayland) | Native client verified against a mock compositor; **not yet on a real compositor** |
+
+Known limits, plainly: builds are **unsigned** (SmartScreen/Gatekeeper
+will warn), nearby sharing hasn't had a real-LAN test yet, the embedded
+terminal is Unix-only, translations aren't native-reviewed, and some
+network operations are synchronous. Bug reports with OS + version are
+gold — especially from Mac and Wayland users.
+
+Budgets: ≤30 MiB idle, ≤300 ms cold start, 100k-file folders without
+freeze. Measured numbers and methodology: `docs/PERFORMANCE.md`.
 
 ## Features
 
-- Own platform layer (Win32, Cocoa, X11, native Wayland) — no windowing
-  crates; clipboard, drag-out to other apps, shell integration
-- Own CPU renderer (damage-tracked present) + Vulkan GPU presentation
-  where available with CPU fallback — no GPU driver required; own
-  PNG/JPEG/GIF/WebP/PDF decoders
-- Own text engine (font parsing, fallback, variable fonts, shaping, bidi,
-  Arabic/Indic, rasterization)
-- Full widget set, light/dark/system theming, accents, density, animation,
-  AT-SPI accessibility runtime, 7 languages + RTL mirroring
-- Tabs (pin/session restore), dual pane, list/grid/column/gallery views,
-  breadcrumbs, command palette, settings, portable mode, migration wizard
-- Queued verified file operations with progress, pause, conflicts, undo;
-  parallel copy engine for small files, async streaming folder listing;
-  embedded terminal, drag shelf, Git badges, paste-clipboard-as-file
+- Tabs (pin/session restore), dual pane, list/grid/column/gallery
+  views, breadcrumbs, command palette, settings, portable mode,
+  migration wizard for OS switchers
+- Queued verified file operations: progress, pause, conflicts, undo;
+  parallel small-file copy, async streaming folder listing
 - Persistent search index + content search with operators
-  (`ext:`, `size:`, `dm:`, `content:"phrase"`, exclusions, OR), saved searches
+  (`ext:`, `size:`, `dm:`, `content:"phrase"`, exclusions, OR),
+  saved searches and collections
 - Batch rename, duplicate finder, folder compare/sync, auto-organize,
-  disk-usage treemap, tags/labels/ratings/collections, properties/permissions/hashes
-- Preview pane + Spacebar Quick Look (images, text, EXIF/ID3/FLAC, PDF, hex)
-- Archives as folders: ZIP/TAR/gzip/xz/bzip2/zstd/7z/RAR5-stored,
-  compress/extract; SMB/WebDAV/FTP/SFTP/HTTP(S) locations (own TLS 1.3 + SSH)
+  disk-usage treemap, tags/labels/ratings, properties/permissions/hashes
+- Preview pane + Spacebar Quick Look (images, text, EXIF/ID3/FLAC,
+  PDF, hex)
+- Archives as folders: ZIP/TAR/gzip/xz/bzip2/zstd/7z/RAR5-stored;
+  compress/extract
+- Network locations: SMB (signing + encryption), SFTP (own SSH-2),
+  WebDAV, FTP, HTTP(S) (own TLS 1.3)
 - **Nearby sharing**: mDNS discovery, PIN/QR pairing, trusted devices,
-  Noise-encrypted full-speed local transfer, progress/pause/resume
-- Sandboxed WASM plugins (own interpreter), signed auto-update mechanism,
-  crash handler + session restore; no telemetry
+  Noise-encrypted local transfer, progress/pause/resume
+- Own platform layer (Win32, Cocoa, X11, native Wayland), clipboard,
+  drag-out to other apps, shell integration
+- Own CPU renderer + Vulkan GPU compositing where available, CPU
+  fallback; own PNG/JPEG/GIF/WebP/PDF decoders
+- Own text engine: font parsing, fallback, variable fonts, shaping,
+  bidi, Arabic/Indic, IME composition, fractional HiDPI scaling
+- Light/dark/system theming, accents, density, animation,
+  AT-SPI accessibility, 7 languages + RTL mirroring
+- Embedded terminal (Unix), drag shelf, Git badges,
+  paste-clipboard-as-file, sandboxed WASM plugins, signed-update
+  mechanism, crash recovery
 
-Full catalogue: `docs/spec/FEATURES.md`. User guide: `docs/USER_GUIDE.md`.
+Full catalogue: `docs/spec/FEATURES.md`.
 
-## Screenshots
+![CrabbyFiles in dark mode](docs/screenshot-dark-mode.png)
 
-| | |
-|---|---|
-| ![Shell](docs/screenshot-shell.png) | ![Selected](docs/screenshot-selected.png) |
-| ![Context menu](docs/screenshot-menu.png) | ![Preview](docs/screenshot-preview.png) |
-| ![Dark mode](docs/screenshot-dark.png) | ![Command palette](docs/screenshot-palette.png) |
+## Download / build
 
-(`docs/screenshot-app2.png` — app integration build.)
-
-## Build & run
+No signed release yet. Until the first GitHub Release, either grab a
+CI artifact (Actions tab → latest CI run → per-OS artifact; Windows
+includes `crabby_shell.dll` — keep it beside the exe) or build it:
 
 ```bash
 cargo build --release
@@ -82,30 +98,27 @@ cargo test --workspace
 
 Linux needs a running X11 session (or XWayland) and a system font
 (DejaVu/Noto). `EXPLORER_START_DIR=/path` chooses the starting folder.
-CI (`.github/workflows/ci.yml`) runs fmt + the full test suite on Linux
-and builds a downloadable release binary natively on Linux, Windows, and
-macOS for every push to `main`.
+CI (`.github/workflows/ci.yml`) runs fmt + the full test suite +
+zero-dependency check on Linux and builds a native release binary on
+Linux, Windows, and macOS for every push to `main`.
 
-## Install / packaging
-
-- **Linux:** `packaging/linux/install.sh` — per-user install to `~/.local`
-  (binary, desktop entry, icons); `--uninstall` to remove.
-- **Windows:** `packaging/windows/crabbyfiles.iss` (Inno Setup) — see
-  `packaging/windows/installer-notes.md`.
-- **macOS:** `.app` bundle via `packaging/macos/make-app.sh` (unsigned —
-  Gatekeeper will warn until notarization is sorted).
-- Icon: `assets/icon.svg`; PNG sizes via `python3 tools/make-icon.py`
-  (standard library only).
+Packaging: Linux per-user installer `packaging/linux/install.sh`;
+Windows Inno Setup `packaging/windows/crabbyfiles.iss` (see
+`packaging/windows/installer-notes.md`); macOS `.app` via
+`packaging/macos/make-app.sh` (unsigned).
 
 ## Docs
 
 - `docs/spec/BLUEPRINT.md` — full product blueprint
 - `docs/spec/FEATURES.md` — researched feature catalogue
-- `docs/PLAN.md` — phased implementation plan (all phases in scope)
-- `docs/TRACKER.md` — live work tracker
-- `docs/ARCHITECTURE.md` — crate map, dependency policy, budgets, status
+- `docs/ARCHITECTURE.md` — crate map, dependency policy, honest status
 - `docs/USER_GUIDE.md` — features and keyboard shortcuts
+- `docs/PERFORMANCE.md` — measured numbers and caveats
+- `docs/PRIVACY.md` — what does and doesn't leave your machine
 - `docs/RELEASE_CHECKLIST.md` — release gates
-- `docs/LAUNCH_PLAN.md` — positioning, demo script, pre-launch blockers
-- `CHANGELOG.md` — history by phase
-- `docs/adr/` — architecture decision records
+- `docs/LAUNCH_PLAN.md` — positioning and pre-launch blockers
+- `CHANGELOG.md` — history
+
+## License
+
+MIT — see [LICENSE](LICENSE). Copyright © 2026 Roshan Kumar Singh.
