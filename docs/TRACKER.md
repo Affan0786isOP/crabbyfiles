@@ -1,6 +1,6 @@
 # Work Tracker
 
-Updated: 2026-12-13
+Updated: 2026-12-14
 
 | Phase | Status | Notes |
 |---|---|---|
@@ -16,6 +16,21 @@ Updated: 2026-12-13
 | 8 Release | In progress | packaging, signed updates, crash/session, fuzzing, perf pass; real-hardware validation + signing + license pending |
 
 ## Log
+- 2026-12-14: **CJK `.ttc` font unpacking.** Text engine parses
+  `ttcf` collections (`Font::load` = first loadable face,
+  `load_face`/`load_faces`/`face_count` explicit; faces share one
+  `Arc` copy of the bytes, shared tables resolve via absolute
+  offsets). Fallback DB registers each glyf face separately
+  (`FontFace.index`, `add_file` now returns faces added, scan picks
+  up `.ttc`/`.otc`); app fallback candidates add Windows/macOS CJK
+  collections (msyh/msjh/YuGothM/msgothic/mingliu/simsun `.ttc`,
+  PingFang, AppleSDGothicNeo) with matching preferences. Honest
+  limit: CFF faces still skipped — Linux NotoSansCJK `.ttc` is CFF,
+  so Linux CJK still needs a glyf TTF until CFF outlines land;
+  Windows/macOS CJK collections are glyf. 598 workspace tests
+  green (+6: synthetic collections incl. shared-directory and
+  leading-CFF faces, malformed headers, real Noto CJK collection
+  skipped cleanly, fallback registration/scan).
 - 2026-12-13: **Community/marketing interconnect.** Official platform accounts live and cross-linked (website, X, Reddit, Discord, YouTube, Bluesky, Mastodon, Instagram, Product Hunt, Hacker News, hello@crabbyfiles.com); README Community section + Discord badge, `docs/COMMUNITY.md` directory/support, `docs/MARKETING.md` voice/cadence/guardrails/approved claims. Announcement posts still staggered (soft -> r/rust -> Show HN -> Product Hunt).
 - 2026-12-13: **Slice 6 — IME + HiDPI polish.** Logical-pixel UI
   everywhere; backends report `scale_factor()`, emit events in
