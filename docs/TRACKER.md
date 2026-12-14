@@ -16,22 +16,46 @@ Updated: 2026-12-14
 | 8 Release | In progress | packaging, signed updates, crash/session, fuzzing, perf pass, v0.1.0 pre-release live; real-hardware validation + code signing pending (research done, purchase not approved) |
 
 ## Pending / blocked (2026-12-14)
-- **fixed2 Windows retest** — needs Roshan's PC: double-click folder
-  open, tab `+` button human click, indexer RAM after 5 min on the
-  2.18M-file profile, launching twice (single-instance).
+- **fixed2 Windows retest** — CI now proves double-click open
+  (WM_LBUTTONDBLCLK sequence), single-instance forwarding, GUI
+  subsystem, window title, and flat ~33 MB working set on a small
+  profile (windows-latest). Still needs Roshan's PC: human tab `+`
+  click feel, indexer RAM after 5 min on the 2.18M-file profile,
+  125% DPI, GPU/Explorer interop.
 - **Announcement posts held** — X launch post, Discord welcome, Show
   HN (and staggered r/rust / Product Hunt) drafted, awaiting Roshan's
   approval; do not post.
 - **Code-signing purchase not approved** — research recommendation
   below; no purchase until Roshan approves. SmartScreen warnings
   remain until signed.
-- **Real-hardware tests** — macOS runtime (never run on a real Mac),
-  nearby share over an actual LAN, real Wayland compositor, Orca
-  screen reader.
+- **Real-hardware tests** — macOS runtime now runs in CI
+  (macos-latest arm64: full test suite + GUI smoke, window title,
+  single-instance, screenshots); still needs a real Mac for
+  Retina/backing scale, Gatekeeper/notarization, Finder interop,
+  IME. Nearby share over an actual LAN, real Wayland compositor,
+  Orca screen reader also pending.
 - **Manual leftovers** — GitHub avatar/social preview (web UI only,
   assets in `brand/social/`), Instagram bio link (in app).
 
 ## Log
+- 2026-12-14: **Windows + macOS CI testing.** Full workspace test
+  suite now runs on windows-latest and macos-latest (arm64) plus
+  GUI smoke jobs (`.github/scripts/windows-smoke.ps1`,
+  `macos-smoke.sh`): launch in isolated profile, window title,
+  RAM at 30/60 s, single-instance forwarding, screenshot artifacts.
+  Windows additionally hard-asserts GUI subsystem and synthetic
+  double-click folder open via the exact WM_LBUTTONDBLCLK message
+  sequence; tab `+` click is screenshot-diff evidence only.
+  Measured: Windows working set 32.8 MB flat (private 14.6 MB),
+  macOS RSS ~96 MB flat. Bugs caught by first real runs and fixed:
+  git-badge test verbatim-path prefix (Windows), preview-handler
+  test fake HWND, single-instance test socket-fallback collision
+  (macOS), **macOS crash on first frame** (NSImageRep draw
+  selector), **macOS blank text** (no system font paths loaded).
+  CI proves: tests, launch/title/RAM/single-instance/double-click
+  on clean runner profiles. Still human/hardware: Roshan PC
+  indexer RAM on 2.18M-file profile + DPI/GPU/Explorer interop;
+  real Mac Retina/Gatekeeper/Finder/IME.
 - 2026-12-14: **Launch-ops batch.** (a) Discord blueprint docs:
   `docs/DISCORD.md` is the source of truth for the official server
   (8 channels: #welcome/#announcements/#general/#support/#bug-reports/
