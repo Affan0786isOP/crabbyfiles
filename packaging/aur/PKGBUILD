@@ -4,11 +4,9 @@
 # RustCrypto/dalek crates, exact-pinned in Cargo.lock. It is NOT
 # zero-dependency anymore — see docs/adr/0002-pure-rust-dependencies.md
 # and docs/DEPENDENCY_AUDIT.md in the source tree. (That migration
-# landed after the v0.1.1 tag pinned below; bump pkgver to the first
-# tag that contains it and this comment becomes literally true of
-# the packaged source too.)
+# v0.1.2 is the first tag containing that migration.)
 pkgname=crabbyfiles
-pkgver=0.1.1
+pkgver=0.1.2
 pkgrel=1
 pkgdesc="Cross-platform file explorer in pure Rust with its own UI engine"
 arch=('x86_64')
