@@ -6,6 +6,24 @@ version (currently 0.1.1, pre-release).
 
 ## [Unreleased]
 
+### Fixed
+- **macOS crash on first frame** — the preview/framebuffer draw
+  used the NSImage-only `drawInRect:fromRect:operation:fraction:`
+  selector on an `NSBitmapImageRep`, throwing
+  `NSInvalidArgumentException`. Now uses the NSImageRep
+  `respectFlipped:hints:` variant. Caught by the new macOS CI
+  GUI smoke on its first run.
+- **macOS blank text** — no macOS system font paths were in the
+  font loader, so the UI rendered icons with no labels. SFNS,
+  Helvetica, Arial (and Menlo/SFNSMono for mono) added.
+
+### Added
+- **Windows + macOS CI test/GUI-smoke jobs** — full test suite on
+  windows-latest and macos-latest (arm64); GUI smoke asserts
+  launch, window title, RAM, single-instance (Windows also GUI
+  subsystem + synthetic double-click folder open), with
+  screenshot/log artifacts.
+
 ## [0.1.1] - 2026-12-14
 
 ### Added
