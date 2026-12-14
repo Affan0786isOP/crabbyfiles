@@ -1,6 +1,6 @@
 # Launch Plan — CrabbyFiles
 
-Status: going public (2026-12-13). Repo: github.com/roshan1595/crabbyfiles.
+Status: going public (2026-12-13). Repo: github.com/crabbyfiles/crabbyfiles.
 License decided: **MIT** (`LICENSE` in repo). CI restored
 (`.github/workflows/ci.yml`) — public-repo Actions are free. Soft launch
 first; announcement posts wait for the blocking items below. The product is real and broad; the launch risk is
@@ -53,7 +53,7 @@ migration shims for pre-rename installs (legacy config dirs move on
 first launch, `UNIFY_*` env vars still honored, stale shell
 registrations cleaned up on apply).
 
-GitHub repo renamed to `roshan1595/crabbyfiles` (2026-12-13).
+GitHub repo is `crabbyfiles/crabbyfiles` (public).
 Remaining name task: trademark sanity check
 (USPTO/EUIPO) before the public launch posts.
 
