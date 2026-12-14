@@ -1,4 +1,6 @@
-//! NIST P-256 (secp256r1) ECDH key exchange, std only, for the TLS 1.3
+//! NIST P-256 (secp256r1) ECDH key exchange — still our own code
+//! in this slice (RustCrypto `p256` adoption is a named follow-up
+//! in docs/DEPENDENCY_AUDIT.md) — for the TLS 1.3
 //! `secp256r1` group (RFC 8446 §4.2.7; curve parameters per SEC 2 /
 //! FIPS 186-4, as also specified for IKE in RFC 5903).
 //!
