@@ -42,6 +42,28 @@ Updated: 2026-12-14
   assets in `brand/social/`), Instagram bio link (in app).
 
 ## Log
+- 2026-12-14: **Crypto migration slice 1 (ADR 0002 step 1).**
+  SHA-256/384/512 + HMAC + HKDF (`sha2 =0.11.3`, `hmac =0.13.0`,
+  `hkdf =0.13.0`), AES-GCM 128/192/256 (`aes-gcm =0.11.1`),
+  ChaCha20-Poly1305 (`chacha20poly1305 =0.11.0`), X25519
+  (`x25519-dalek =3.0.0`), Ed25519 sign/verify-strict
+  (`ed25519-dalek =3.0.0`) — exact-pinned, minimal features (no
+  `getrandom`), default-on behind the unchanged `foundation`
+  APIs; callers (TLS, nearby, SFTP, SMB, updates) untouched. Own
+  implementations kept labeled reference/fallback
+  (`crypto::reference`, `aes::reference`, `verify::*_reference`)
+  with dual-run tests vs crates + RFC/FIPS/NIST vectors for every
+  migrated primitive; duplicate core SHA-256 removed (delegates
+  to foundation). Skipped this slice: P-256, RSA verify,
+  AES block/CMAC/CCM (still ours, SMB production), TLS (step 2
+  rustls). CI zero-dependency check replaced same-commit by
+  named-crate allowlist (42 external crates incl. transitive) +
+  `cargo audit --deny warnings`; no `links`/native build deps in
+  tree (`libc` only target-specific via `cpufeatures`).
+  README/docs claims updated: no longer zero dependencies —
+  "pure Rust, own UI engine, audited pure-Rust crypto — no C, no
+  frameworks." 620 workspace tests green (2 ignored); Linux
+  release binary 5,000,064 → 5,231,608 bytes (+231,544, VM).
 - 2026-12-14: **CFF outlines (Type 2 charstrings).** New
   `crates/text/src/cff.rs`: CFF table + DICT/INDEX parsing, CID
   FDArray/FDSelect, local/global subrs, full Type 2 path/hint-mask/
