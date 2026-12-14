@@ -5,3 +5,6 @@ docs/screenshot-*.png
 /dist/
 !docs/screenshot-light.png
 !docs/screenshot-dark-mode.png
+
+/result
+/result-*

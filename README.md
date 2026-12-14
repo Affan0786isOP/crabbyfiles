@@ -161,7 +161,9 @@ dependency allowlist + `cargo audit` on Linux and builds a native
 release binary on
 Linux, Windows, and macOS for every push to `main`.
 
-Packaging: Arch/AUR recipe `packaging/aur/PKGBUILD` (ready to
+Packaging: Nix flake (`nix run github:crabbyfiles/crabbyfiles`,
+or `nix profile install github:crabbyfiles/crabbyfiles`; not yet
+in nixpkgs); Arch/AUR recipe `packaging/aur/PKGBUILD` (ready to
 submit, not yet on the AUR — build it locally with `makepkg -si`
 from that directory); Linux per-user installer
 `packaging/linux/install.sh`; Windows Inno Setup

@@ -9,6 +9,7 @@ zero-dependency; don't revive that claim in package descriptions.
 | Platform | Recipe | Status |
 |---|---|---|
 | Arch Linux (AUR) | `packaging/aur/PKGBUILD` + `.SRCINFO` | Ready to submit; not yet on the AUR (see below) |
+| Nix / NixOS | `flake.nix` + `packaging/nix/package.nix` | Working via flake; not yet in nixpkgs (see below) |
 | Linux (per-user) | `packaging/linux/install.sh` | Working |
 | Windows | `packaging/windows/crabbyfiles.iss` (Inno Setup) | Working, unsigned |
 | macOS | `packaging/macos/make-app.sh` | Working, unsigned/unnotarized |
@@ -78,6 +79,57 @@ Note on versions: `pkgver=0.1.2` pins the latest tagged release,
 the first tag containing the audited-crypto migration (ADR 0002
 step 1), so the packaged source contains the RustCrypto/dalek
 primitives the package description describes.
+
+## Nix / NixOS
+
+The flake at the repo root exposes `packages.<system>.crabbyfiles`
+(also `default`), `apps.default`, `checks.crabbyfiles`, and a dev
+shell, for `x86_64-linux` and `aarch64-linux`. The derivation is
+`packaging/nix/package.nix` (`rustPlatform.buildRustPackage`,
+callPackage-style so it can move into nixpkgs later unchanged in
+shape). It vendors exactly the crates pinned in `Cargo.lock`
+(`cargoLock.lockFile`, so no `cargoHash` to maintain), links only
+`libx11`, runs the full workspace test suite in `checkPhase`, and
+installs the same desktop entry + hicolor icons as the AUR package.
+The binary is wrapped so runtime discovery works where
+`/usr/share/fonts` and the usual library paths don't exist: the
+Vulkan loader is put on `LD_LIBRARY_PATH` (Vulkan is dlopen'd; CPU
+renderer is the fallback) and DejaVu is appended to `XDG_DATA_DIRS`
+as a last-resort font (system/profile fonts still win — the text
+engine searches `XDG_DATA_DIRS` and the NixOS system profile).
+
+```bash
+# Try it without installing:
+nix run github:crabbyfiles/crabbyfiles
+
+# Install into your profile:
+nix profile install github:crabbyfiles/crabbyfiles
+
+# From a checkout:
+nix build .#crabbyfiles
+./result/bin/crabbyfiles
+nix develop          # cargo/rustc/libx11 dev shell
+```
+
+NixOS, as a flake input:
+
+```nix
+# flake.nix inputs:
+#   crabbyfiles.url = "github:crabbyfiles/crabbyfiles";
+# configuration.nix:
+environment.systemPackages = [
+  inputs.crabbyfiles.packages.${pkgs.system}.default
+];
+```
+
+Home Manager: same package in `home.packages`. Needs an X11
+session (or XWayland). Not yet in nixpkgs — submission is a later
+rung (ROADMAP Phase 3); until then the flake is the supported
+route, and CI builds it on every push (`.github/workflows/ci.yml`,
+`nix` job). Per-release update: bump `version` in
+`packaging/nix/package.nix` (keep it equal to `crates/app/Cargo.toml`)
+and run `nix flake update` occasionally to refresh the pinned
+nixpkgs in `flake.lock`.
 
 ## Linux (per-user, any distro)
 
