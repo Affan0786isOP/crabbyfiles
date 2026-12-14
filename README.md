@@ -44,8 +44,8 @@ Pre-release **0.1.0**. **592 tests green**, zero external crates,
 | Platform | State |
 |---|---|
 | Linux (X11) | Working, screenshot- and test-verified |
-| Windows 11 | Runs on real hardware (Iris Xe, 125% scaling): views, preview, Quick Look, context menus, GPU compositing verified. Latest double-click/indexer-memory fixes are in, pending a confirmation retest |
-| macOS | Cocoa backend compiles for Apple Silicon + Intel; **not yet run on a real Mac** |
+| Windows 11 | Runs on real hardware (Iris Xe, 125% scaling): views, preview, Quick Look, context menus, GPU compositing verified. Double-click, single-instance, title and flat ~33 MB working set now proven in Windows CI; indexer RAM on a large real profile pending confirmation retest |
+| macOS | Runs in CI on Apple Silicon (full tests + GUI smoke: launch, title, single-instance, screenshots); real-Mac Retina/Gatekeeper/Finder checks pending |
 | Linux (Wayland) | Native client verified against a mock compositor; **not yet on a real compositor** |
 
 Known limits, plainly: builds are **unsigned** (SmartScreen/Gatekeeper
