@@ -6,6 +6,9 @@ use foundation::Color;
 pub enum ThemeKind {
     Light,
     Dark,
+    /// Frosted glass: translucent surfaces over a deep-sea gradient,
+    /// painted with Painter::glass_panel where chrome floats.
+    Glass,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -87,6 +90,26 @@ impl Theme {
         }
     }
 
+    pub fn glass() -> Self {
+        let mut t = Self::dark();
+        t.kind = ThemeKind::Glass;
+        t.background = hex(0x122238);
+        t.surface = Color::rgb(0x1e, 0x3a, 0x5f).with_alpha(150);
+        t.content = Color::rgb(0x16, 0x2c, 0x47).with_alpha(205);
+        t.control = Color::WHITE.with_alpha(28);
+        t.control_hover = Color::WHITE.with_alpha(46);
+        t.surface_hover = Color::WHITE.with_alpha(34);
+        t.surface_selected = Color::rgb(0xf0, 0x64, 0x23).with_alpha(90);
+        t.border = Color::WHITE.with_alpha(64);
+        t.radius_sm = 8.0;
+        t.radius_md = 12.0;
+        t.radius_lg = 16.0;
+        t
+    }
+    pub fn is_glass(&self) -> bool {
+        self.kind == ThemeKind::Glass
+    }
+
     fn metrics(kind: ThemeKind) -> Self {
         Self {
             kind,
@@ -117,7 +140,7 @@ impl Theme {
     }
 
     pub fn is_dark(&self) -> bool {
-        self.kind == ThemeKind::Dark
+        matches!(self.kind, ThemeKind::Dark | ThemeKind::Glass)
     }
 
     /// Recolor the accent family: accent itself, the selected-surface
@@ -169,6 +192,13 @@ mod tests {
         assert!(!l.is_dark() && d.is_dark());
     }
 
+    #[test]
+    fn glass_theme_translucent() {
+        let g = Theme::glass();
+        assert!(g.is_glass() && g.is_dark());
+        assert!(g.surface.a < 255 && g.border.a < 255);
+        assert!(g.radius_lg > Theme::dark().radius_lg);
+    }
     #[test]
     fn accent_recolors_selection_and_metrics_apply() {
         let rose = Color::rgb(0xe1, 0x1d, 0x48);
