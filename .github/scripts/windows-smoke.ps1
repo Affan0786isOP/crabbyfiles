@@ -31,6 +31,8 @@ New-Item -ItemType Directory -Force (Join-Path $fixture "BetaFolder") | Out-Null
 "hello" | Set-Content (Join-Path $fixture "AlphaFolder\note.txt")
 $env:CRABBY_SETTINGS_FILE = Join-Path $root "profile\settings.toml"
 New-Item -ItemType Directory -Force (Split-Path $env:CRABBY_SETTINGS_FILE) | Out-Null
+# Skip first-run migration wizard (modal; would eat synthetic clicks)
+"[migration]`nwizard_done = true" | Set-Content $env:CRABBY_SETTINGS_FILE
 $env:USERPROFILE = $root
 $env:HOME = $root
 
