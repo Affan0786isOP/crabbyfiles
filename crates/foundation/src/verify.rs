@@ -1,12 +1,17 @@
-//! Public-key signature verification from public specifications, std only:
-//! a small bignum, RSA PKCS#1 v1.5 and RSA-PSS (RFC 8017), ECDSA over
-//! NIST P-256 (FIPS 186-4 / SEC 2), Ed25519 (RFC 8032), and SHA-384/512
-//! (FIPS 180-4; SHA-256 lives in [`crate::crypto`]).
+//! Public-key signature verification: a small bignum, RSA PKCS#1
+//! v1.5 and RSA-PSS (RFC 8017), and ECDSA over NIST P-256 (FIPS
+//! 186-4 / SEC 2) implemented from public specifications, std only;
+//! Ed25519 (RFC 8032) backed by the pure-Rust `ed25519-dalek` crate
+//! since the ADR 0002 crypto migration (docs/DEPENDENCY_AUDIT.md
+//! step 1), with our own Ed25519 kept as the labeled
+//! `*_reference` fallback below. SHA-256/384/512 live in
+//! [`crate::crypto`] (RustCrypto `sha2`).
 //!
-//! Verification only — no private-key operations — so the usual
-//! secret-dependent timing concerns of signing do not apply; inputs are
-//! public keys, messages, and signatures. Malformed input returns
-//! `false` rather than panicking.
+//! RSA/ECDSA verification inputs are public keys, messages, and
+//! signatures, so secret-dependent timing does not apply there.
+//! Malformed input returns `false` rather than panicking. RSA and
+//! P-256 ECDSA remain our own code in this slice; adopting
+//! RustCrypto `rsa`/`p256` is a named follow-up.
 
 use crate::crypto::{sha256, Sha512};
 use std::cmp::Ordering;
@@ -795,6 +800,13 @@ fn parse_ecdsa_signature(signature: &[u8]) -> Option<(BigUint, BigUint)> {
 }
 
 // ------------------------------------------------------------------ Ed25519
+//
+// Production Ed25519 is `ed25519-dalek` (verify_strict for
+// verification). The BigUint implementation in this section is our
+// own, kept as REFERENCE / FALLBACK only (`*_reference` functions);
+// dual-run tests check dalek against it and the RFC 8032 / OpenSSL
+// vectors. Do not call the `*_reference` functions from new
+// production code.
 
 fn ed_p() -> BigUint {
     BigUint::one().shl_bits(255).sub(&BigUint::from_u64(19))
@@ -910,9 +922,11 @@ impl EdPoint {
     }
 }
 
-/// Ed25519 verification (RFC 8032 §5.1.7), cofactorless equation
-/// [S]B = R + [H(R‖A‖M)]A, with S range and small-order rejection.
-pub fn verify_ed25519(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+/// REFERENCE / FALLBACK Ed25519 verification (our own code, RFC
+/// 8032 §5.1.7), cofactorless equation [S]B = R + [H(R‖A‖M)]A, with
+/// S range and small-order rejection. Production verification is
+/// [`verify_ed25519`] (`ed25519-dalek`).
+pub fn verify_ed25519_reference(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
     if public_key.len() != 32 || signature.len() != 64 {
         return false;
     }
@@ -995,19 +1009,17 @@ fn ed_expand(seed: &[u8; 32]) -> (BigUint, [u8; 32], [u8; 32]) {
     (scalar, prefix, public)
 }
 
-/// Derive the Ed25519 public key for a 32-byte seed. Used by release
-/// tooling to publish the update-signing key; the app itself only
-/// verifies. Like the rest of this module the arithmetic is
-/// variable-time (BigUint), so signing belongs on an offline release
-/// machine, not in a network-facing process.
-pub fn ed25519_public_key(seed: &[u8; 32]) -> [u8; 32] {
+/// REFERENCE / FALLBACK Ed25519 public-key derivation (our own
+/// variable-time BigUint code). Production is
+/// [`ed25519_public_key`] (`ed25519-dalek`).
+pub fn ed25519_public_key_reference(seed: &[u8; 32]) -> [u8; 32] {
     ed_expand(seed).2
 }
 
-/// Ed25519 signing (RFC 8032 §5.1.6), deterministic nonce. Exists so
-/// release manifests can be signed with our own code (see
-/// `crabby_core::update`); variable-time, offline use only.
-pub fn sign_ed25519(seed: &[u8; 32], message: &[u8]) -> [u8; 64] {
+/// REFERENCE / FALLBACK Ed25519 signing (our own variable-time
+/// BigUint code, RFC 8032 §5.1.6). Production signing is
+/// [`sign_ed25519`] (`ed25519-dalek`).
+pub fn sign_ed25519_reference(seed: &[u8; 32], message: &[u8]) -> [u8; 64] {
     let (scalar, prefix, public) = ed_expand(seed);
     let p = ed_p();
     let d = ed_d(&p);
@@ -1027,6 +1039,45 @@ pub fn sign_ed25519(seed: &[u8; 32], message: &[u8]) -> [u8; 64] {
     signature[..32].copy_from_slice(&r_enc);
     signature[32..].copy_from_slice(&s.to_le_bytes_len(32));
     signature
+}
+
+/// Ed25519 verification (RFC 8032) via `ed25519-dalek`, using
+/// `verify_strict`: rejects small-order/weak public keys and R,
+/// non-canonical S, and the other malleability cases — matching
+/// (and strengthening) the reference implementation's checks.
+/// Malformed lengths return `false`.
+pub fn verify_ed25519(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    let Ok(public_key) = <&[u8; 32]>::try_from(public_key) else {
+        return false;
+    };
+    let Ok(signature) = <&[u8; 64]>::try_from(signature) else {
+        return false;
+    };
+    let Ok(verifying_key) = ed25519_dalek::VerifyingKey::from_bytes(public_key) else {
+        return false;
+    };
+    let signature = ed25519_dalek::Signature::from_bytes(signature);
+    verifying_key.verify_strict(message, &signature).is_ok()
+}
+
+/// Derive the Ed25519 public key for a 32-byte seed
+/// (`ed25519-dalek`). Used by release tooling to publish the
+/// update-signing key and by SFTP client authentication; the app
+/// itself mostly verifies.
+pub fn ed25519_public_key(seed: &[u8; 32]) -> [u8; 32] {
+    ed25519_dalek::SigningKey::from_bytes(seed)
+        .verifying_key()
+        .to_bytes()
+}
+
+/// Ed25519 signing (RFC 8032, deterministic nonce) via
+/// `ed25519-dalek`. Used for release manifests (see
+/// `crabby_core::update`) and SFTP client authentication.
+pub fn sign_ed25519(seed: &[u8; 32], message: &[u8]) -> [u8; 64] {
+    use ed25519_dalek::Signer as _;
+    ed25519_dalek::SigningKey::from_bytes(seed)
+        .sign(message)
+        .to_bytes()
 }
 
 // ------------------------------------------------------------- DER / SPKI
@@ -1540,6 +1591,42 @@ mod tests {
         );
         assert!(verify_ed25519(&public, msg, &sig));
         assert!(!verify_ed25519(&public, b"tampered", &sig));
+    }
+
+    /// Dual-run: `ed25519-dalek` (production) vs our reference
+    /// implementation — identical keys/signatures (Ed25519 signing
+    /// is deterministic), cross-verification, and agreement on
+    /// rejection cases.
+    #[test]
+    fn ed25519_dual_run_vs_reference() {
+        for i in 0..6u8 {
+            let seed = [i.wrapping_mul(37).wrapping_add(11); 32];
+            let public = ed25519_public_key(&seed);
+            assert_eq!(public, ed25519_public_key_reference(&seed), "seed {i}");
+            for msg in [&b""[..], b"hello", b"a longer message for ed25519 dual-run"] {
+                let sig = sign_ed25519(&seed, msg);
+                assert_eq!(sig, sign_ed25519_reference(&seed, msg), "sign seed {i}");
+                assert!(verify_ed25519(&public, msg, &sig));
+                assert!(verify_ed25519_reference(&public, msg, &sig));
+                assert!(!verify_ed25519(&public, b"other", &sig));
+                assert!(!verify_ed25519_reference(&public, b"other", &sig));
+                let bad = tampered(&sig);
+                assert!(!verify_ed25519(&public, msg, &bad));
+                assert!(!verify_ed25519_reference(&public, msg, &bad));
+            }
+        }
+        // Small-order public key (identity encoding) and malformed
+        // lengths are rejected by both.
+        let identity = {
+            let mut k = [0u8; 32];
+            k[0] = 1;
+            k
+        };
+        let sig = [0u8; 64];
+        assert!(!verify_ed25519(&identity, b"msg", &sig));
+        assert!(!verify_ed25519_reference(&identity, b"msg", &sig));
+        assert!(!verify_ed25519(&[0u8; 31], b"msg", &sig));
+        assert!(!verify_ed25519(&identity, b"msg", &[0u8; 63]));
     }
 
     #[test]

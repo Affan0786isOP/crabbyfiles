@@ -51,9 +51,10 @@ thread, linked from the others, is easier to follow and to fix.
 
 ## Contributing
 
-- Read [`CONTRIBUTING.md`](../CONTRIBUTING.md) first: no external crates
-  (Rust `std` + OS APIs only), spec-first, honest limits, and
-  parser-hardening rules.
+- Read [`CONTRIBUTING.md`](../CONTRIBUTING.md) first: pure Rust,
+  own engine, audited pure-Rust crates only by justified exception
+  (ADR 0002), spec-first, honest limits, and parser-hardening
+  rules.
 - Product spec: [`docs/spec/BLUEPRINT.md`](spec/BLUEPRINT.md) and
   [`docs/spec/FEATURES.md`](spec/FEATURES.md). Current status:
   [`docs/TRACKER.md`](TRACKER.md). Measured numbers and caveats:

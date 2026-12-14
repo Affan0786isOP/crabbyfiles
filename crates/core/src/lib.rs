@@ -1,13 +1,14 @@
 //! crabby-core: the file engine for CrabbyFiles.
 //!
-//! Std-only, no external dependencies. Plain synchronous functions plus a
+//! Pure Rust, own engine; audited pure-Rust crypto via foundation
+//! (ADR 0002), no C, no frameworks. Plain synchronous functions plus a
 //! channel-based loader thread for async-friendly use from a UI thread.
 //!
 //! Modules:
 //! - [`entry`]: directory enumeration, metadata, sorting, places, folder size
 //! - [`ops`]: copy/move/delete with progress, cancellation, conflicts, undo
 //! - [`rename`]: batch rename with pattern placeholders and find/replace
-//! - [`sha256`]: self-contained SHA-256 implementation
+//! - [`sha256`]: SHA-256 file hashing (delegates to foundation crypto)
 //! - [`duplicates`]: duplicate finder (size grouping, then hashing)
 //! - [`search`]: in-memory instant name index with query operators
 //! - [`index`]: persistent search index (own binary format,

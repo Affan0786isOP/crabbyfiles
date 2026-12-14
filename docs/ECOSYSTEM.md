@@ -1,7 +1,8 @@
 # Ecosystem & collaboration
 
-CrabbyFiles is zero-dependency above the OS, so we don't depend on
-other Rust GUI crates — but we learn from, credit, and collaborate
+CrabbyFiles depends on no Rust GUI crates — our engine is our own
+(audited pure-Rust crypto crates are the ADR 0002 exception) — but
+we learn from, credit, and collaborate
 with the people building them. Glass material technique inspiration:
 rust-glass, glassloom, egui-glass (implementation is ours; no code
 copied).

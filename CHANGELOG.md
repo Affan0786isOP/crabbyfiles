@@ -7,6 +7,28 @@ version (currently 0.1.1, pre-release).
 ## [Unreleased]
 - Glass theme (Settings → Appearance → Glass): own glass material — CPU backdrop blur + SDF rim/refraction, GPU translucent-gradient approximation; ecosystem doc + outreach (docs/ECOSYSTEM.md).
 
+### Changed
+- **Crypto primitives migrated to audited pure-Rust crates**
+  (ADR 0002 migration step 1, `docs/DEPENDENCY_AUDIT.md`):
+  SHA-256/384/512, HMAC, and HKDF now run on RustCrypto
+  `sha2`/`hmac`/`hkdf`, AES-GCM on `aes-gcm`, ChaCha20-Poly1305 on
+  `chacha20poly1305`, X25519 on `x25519-dalek`, and Ed25519
+  sign/verify on `ed25519-dalek` (`verify_strict`) — exact-pinned,
+  default-on, behind the unchanged `foundation` internal APIs, so
+  TLS/nearby/SFTP/SMB/update callers did not change. Our own
+  implementations remain as clearly labeled reference/fallback
+  (`crypto::reference`, `aes::reference`, `verify::*_reference`)
+  with dual-run tests against the crates and the RFC/FIPS/NIST
+  vectors; the duplicate hand-rolled SHA-256 in `crabby-core` was
+  removed. Still our own code: TLS 1.3/X.509 (rustls is step 2),
+  P-256, RSA, AES-CMAC/CCM. CrabbyFiles is therefore no longer
+  "zero dependencies": the story is **pure Rust, own UI engine,
+  audited pure-Rust crypto — no C, no frameworks** (7 direct
+  crates, 42 with transitive deps, all named at exact versions in
+  the CI allowlist with `cargo audit` replacing the old
+  zero-dependency check). Linux release binary 5,000,064 →
+  5,231,608 bytes (+0.22 MiB, VM build).
+
 ### Added
 - **CFF outline support (Type 2 charstrings)** — `.otf` fonts and
   CID-keyed CFF faces (Linux Noto Sans/Serif CJK `.ttc`) now load

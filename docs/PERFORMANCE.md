@@ -4,6 +4,13 @@ Budgets (from the blueprint): idle ≤ 30 MiB, cold start ≤ 300 ms,
 100k-entry folders scroll at 60 fps on the CPU renderer, single
 self-contained executable.
 
+Binary-size note (2026-12-14, Linux VM release build): the ADR 0002
+crypto migration (RustCrypto/dalek primitives) took the binary from
+5,000,064 to 5,231,608 bytes (+231,544 bytes, +4.6%, ~4.99 MiB) —
+well inside the audit's +0.5–1.5 MiB estimate for the TLS+crypto
+batch, before TLS itself migrates. Idle RAM not re-measured for
+this slice.
+
 ## How to measure
 
 `CRABBY_PERF_LOG=1` prints one line on exit:
