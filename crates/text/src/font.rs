@@ -1,10 +1,17 @@
 //! TrueType font parsing (std only).
 //!
-//! Supports TrueType-flavored OpenType fonts (glyf outlines). CFF-flavored
-//! fonts are rejected with [`FontError::UnsupportedFlavor`].
+//! Supports TrueType-flavored OpenType fonts (glyf outlines), including
+//! individual faces of TrueType Collections (`.ttc` / `.otc`, `ttcf`
+//! header) — the packaging Windows and macOS use for their CJK fonts
+//! (Microsoft YaHei, Yu Gothic, SimSun, PingFang, ...). Faces of one
+//! collection share a single copy of the file bytes. CFF-flavored
+//! fonts/faces are rejected with [`FontError::UnsupportedFlavor`]
+//! (so e.g. the CFF faces in Linux's NotoSansCJK `.ttc` are skipped
+//! until CFF outlines land).
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 
 /// A glyph index within a font. Glyph 0 is `.notdef`.
 pub type GlyphId = u16;
@@ -120,9 +127,13 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// A parsed TrueType font. Owns the font bytes.
+/// A parsed TrueType font. Owns the font bytes, shared (`Arc`) between
+/// faces unpacked from the same collection so a multi-face `.ttc` is
+/// held in memory once, not once per face.
 pub struct Font {
-    data: Vec<u8>,
+    data: Arc<Vec<u8>>,
+    /// Index of this face within its collection (0 for a plain font).
+    face_index: usize,
     tables: HashMap<[u8; 4], (usize, usize)>, // tag -> (offset, length)
     units_per_em: u16,
     num_glyphs: u16,
@@ -136,27 +147,135 @@ pub struct Font {
     cmap_format: u16,
 }
 
+/// Face offsets of a TrueType Collection (`ttcf`), or `None` when the
+/// bytes are a plain single font. Validates the header: version 1.x/2.x,
+/// a sane face count, and every offset pointing inside the file.
+/// Table offsets inside a collection are absolute (from the start of
+/// the file), and faces commonly share tables, so a face parses
+/// exactly like a plain font once its directory offset is known.
+fn collection_offsets(bytes: &[u8]) -> Result<Option<Vec<usize>>> {
+    let r = Reader::new(bytes);
+    if bytes.len() < 4 || &bytes[..4] != b"ttcf" {
+        return Ok(None);
+    }
+    let major = r.u16(4)?;
+    if major != 1 && major != 2 {
+        return Err(FontError::Malformed("unsupported ttcf version"));
+    }
+    let num_fonts = r.u32(8)? as usize;
+    // Real collections hold a handful of faces (Noto CJK: 10); the cap
+    // keeps a corrupt count from forcing a huge allocation.
+    if num_fonts == 0 || num_fonts > 256 {
+        return Err(FontError::Malformed("implausible ttcf face count"));
+    }
+    let mut offsets = Vec::with_capacity(num_fonts);
+    for i in 0..num_fonts {
+        let offset = r.u32(12 + i * 4)? as usize;
+        // Each offset must leave room for an sfnt offset table.
+        if offset.checked_add(12).map_or(true, |end| end > bytes.len()) {
+            return Err(FontError::Malformed("ttcf face offset past end of file"));
+        }
+        offsets.push(offset);
+    }
+    Ok(Some(offsets))
+}
+
 impl Font {
-    /// Parse a TrueType font from raw bytes (`.ttf`, or TrueType-flavored
-    /// `.otf`). TrueType Collections (`.ttc`) are not yet supported.
+    /// Parse a TrueType font from raw bytes (`.ttf`, TrueType-flavored
+    /// `.otf`, or a `.ttc` collection). For a collection this loads the
+    /// first face that parses (glyf/CBDT); use [`Font::load_face`] /
+    /// [`Font::load_faces`] to address faces explicitly.
     pub fn load(bytes: Vec<u8>) -> Result<Font> {
-        let r = Reader::new(&bytes);
-        let sfnt_version = r.u32(0)?;
+        let data = Arc::new(bytes);
+        match collection_offsets(&data)? {
+            None => Self::parse(data, 0, 0),
+            Some(offsets) => {
+                let mut last_err = FontError::Malformed("empty ttcf collection");
+                for (index, &offset) in offsets.iter().enumerate() {
+                    match Self::parse(Arc::clone(&data), offset, index) {
+                        Ok(font) => return Ok(font),
+                        Err(e) => last_err = e,
+                    }
+                }
+                Err(last_err)
+            }
+        }
+    }
+
+    /// Number of faces in the font bytes: the `ttcf` face count for a
+    /// collection, 1 for a plain font. Errors only on a malformed
+    /// collection header; individual faces may still fail to parse
+    /// (e.g. CFF faces).
+    pub fn face_count(bytes: &[u8]) -> Result<usize> {
+        Ok(collection_offsets(bytes)?.map_or(1, |offsets| offsets.len()))
+    }
+
+    /// Parse face `index` of a collection (index 0 for a plain font).
+    /// Strict: a CFF or corrupt face errors even if siblings parse.
+    pub fn load_face(bytes: Vec<u8>, index: usize) -> Result<Font> {
+        let data = Arc::new(bytes);
+        match collection_offsets(&data)? {
+            None if index == 0 => Self::parse(data, 0, 0),
+            None => Err(FontError::Malformed("face index out of range")),
+            Some(offsets) => {
+                let &offset = offsets
+                    .get(index)
+                    .ok_or(FontError::Malformed("face index out of range"))?;
+                Self::parse(data, offset, index)
+            }
+        }
+    }
+
+    /// Parse every loadable face of a collection (one face for a plain
+    /// font), skipping CFF/corrupt faces and duplicate directory
+    /// offsets. All returned faces share one copy of the file bytes;
+    /// each keeps its collection index in [`Font::face_index`].
+    pub fn load_faces(bytes: Vec<u8>) -> Vec<Font> {
+        let data = Arc::new(bytes);
+        let offsets = match collection_offsets(&data) {
+            Ok(Some(offsets)) => offsets,
+            Ok(None) => vec![0],
+            Err(_) => return Vec::new(),
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut faces = Vec::new();
+        for (index, offset) in offsets.into_iter().enumerate() {
+            if !seen.insert(offset) {
+                continue;
+            }
+            if let Ok(font) = Self::parse(Arc::clone(&data), offset, index) {
+                faces.push(font);
+            }
+        }
+        faces
+    }
+
+    /// Index of this face within its collection (0 for a plain font).
+    pub fn face_index(&self) -> usize {
+        self.face_index
+    }
+
+    /// Parse the sfnt directory at `base` (0 for a plain font, the
+    /// face's directory offset inside a collection). Table record
+    /// offsets are absolute from the start of `data` in both cases.
+    fn parse(data: Arc<Vec<u8>>, base: usize, face_index: usize) -> Result<Font> {
+        let r = Reader::new(&data);
+        let sfnt_version = r.u32(base)?;
         match sfnt_version {
             0x0001_0000 | 0x7472_7565 /* 'true' */ | 0x7479_7031 /* 'typ1' */ => {}
             0x4F54_544F /* 'OTTO' */ => return Err(FontError::UnsupportedFlavor),
             _ => return Err(FontError::BadMagic),
         }
-        let num_tables = r.u16(4)? as usize;
+        let num_tables = r.u16(base + 4)? as usize;
         let mut tables = HashMap::new();
         for i in 0..num_tables {
-            let rec = 12 + i * 16;
+            let rec = base + 12 + i * 16;
             let tag = [r.u8(rec)?, r.u8(rec + 1)?, r.u8(rec + 2)?, r.u8(rec + 3)?];
             let offset = r.u32(rec + 8)? as usize;
             let length = r.u32(rec + 12)? as usize;
             if offset
                 .checked_add(length)
-                .map_or(true, |end| end > bytes.len())
+                .map_or(true, |end| end > data.len())
             {
                 return Err(FontError::Malformed("table extends past end of file"));
             }
@@ -200,7 +319,8 @@ impl Font {
         let (cmap_offset, cmap_format) = choose_cmap(&r, cmap)?;
 
         Ok(Font {
-            data: bytes,
+            data,
+            face_index,
             tables,
             units_per_em,
             num_glyphs,
@@ -696,4 +816,208 @@ fn cmap_format12(r: &Reader, sub: usize, cp: u32) -> Option<GlyphId> {
         }
     }
     None
+}
+
+#[cfg(test)]
+pub(crate) mod ttc_tests {
+    use super::*;
+
+    /// One face of a synthetic collection for tests.
+    pub(crate) enum FaceSpec<'a> {
+        /// A whole plain font embedded in the collection, its table
+        /// record offsets relocated to absolute file offsets.
+        Embed(&'a [u8]),
+        /// Raw bytes at the face offset (e.g. an `OTTO` CFF stub).
+        Raw(&'a [u8]),
+        /// A second directory whose records point at the tables of
+        /// face N — how real collections share tables between faces.
+        SharedDir(usize),
+    }
+
+    fn num_tables(font: &[u8]) -> usize {
+        u16::from_be_bytes([font[4], font[5]]) as usize
+    }
+
+    /// Build a `ttcf` v1.0 collection from face specs.
+    pub(crate) fn build_ttc(specs: &[FaceSpec]) -> Vec<u8> {
+        let header = 12 + 4 * specs.len();
+        let mut offsets = Vec::with_capacity(specs.len());
+        let mut cursor = header;
+        for spec in specs {
+            cursor = (cursor + 3) & !3;
+            offsets.push(cursor);
+            cursor += match spec {
+                FaceSpec::Embed(font) | FaceSpec::Raw(font) => font.len(),
+                FaceSpec::SharedDir(of) => match &specs[*of] {
+                    FaceSpec::Embed(font) => 12 + 16 * num_tables(font),
+                    _ => panic!("SharedDir target must be Embed"),
+                },
+            };
+        }
+        let mut out = vec![0u8; cursor];
+        out[..4].copy_from_slice(b"ttcf");
+        out[4..6].copy_from_slice(&1u16.to_be_bytes()); // major
+        out[8..12].copy_from_slice(&(specs.len() as u32).to_be_bytes());
+        for (i, &offset) in offsets.iter().enumerate() {
+            out[12 + 4 * i..16 + 4 * i].copy_from_slice(&(offset as u32).to_be_bytes());
+        }
+        for (spec, &offset) in specs.iter().zip(&offsets) {
+            match spec {
+                FaceSpec::Embed(font) => {
+                    out[offset..offset + font.len()].copy_from_slice(font);
+                    // Relocate table offsets to absolute file offsets.
+                    for t in 0..num_tables(font) {
+                        let field = offset + 12 + 16 * t + 8;
+                        let rel = u32::from_be_bytes(out[field..field + 4].try_into().unwrap());
+                        out[field..field + 4].copy_from_slice(&(rel + offset as u32).to_be_bytes());
+                    }
+                }
+                FaceSpec::Raw(bytes) => {
+                    out[offset..offset + bytes.len()].copy_from_slice(bytes);
+                }
+                FaceSpec::SharedDir(of) => {
+                    let src = offsets[*of];
+                    let len = 12
+                        + 16 * num_tables(match &specs[*of] {
+                            FaceSpec::Embed(font) => font,
+                            _ => unreachable!(),
+                        });
+                    let dir: Vec<u8> = out[src..src + len].to_vec();
+                    out[offset..offset + len].copy_from_slice(&dir);
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn dejavu_pair() -> Option<(Vec<u8>, Vec<u8>)> {
+        let regular = std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf").ok()?;
+        let bold = std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf").ok()?;
+        Some((regular, bold))
+    }
+
+    #[test]
+    fn unpacks_collection_faces() {
+        let Some((regular, bold)) = dejavu_pair() else {
+            return;
+        };
+        let otto = *b"OTTO\0\0\0\0\0\0\0\0\0\0\0\0";
+        let ttc = build_ttc(&[
+            FaceSpec::Embed(&regular),
+            FaceSpec::Embed(&bold),
+            FaceSpec::SharedDir(0),
+            FaceSpec::Raw(&otto),
+        ]);
+        assert_eq!(Font::face_count(&ttc).unwrap(), 4);
+
+        // load() takes the first loadable face.
+        let first = Font::load(ttc.clone()).unwrap();
+        assert_eq!(first.face_index(), 0);
+        assert_eq!(first.family_name().as_deref(), Some("DejaVu Sans"));
+        assert!(!first.outline(first.glyph_id('A')).is_empty());
+
+        // Explicit faces keep their own name tables / glyphs.
+        let bold_face = Font::load_face(ttc.clone(), 1).unwrap();
+        assert_eq!(bold_face.face_index(), 1);
+        assert!(
+            bold_face.full_name().unwrap_or_default().contains("Bold"),
+            "bold face full name: {:?}",
+            bold_face.full_name()
+        );
+        assert!(bold_face.has_glyph('\u{4E2D}') == first.has_glyph('\u{4E2D}'));
+
+        // Shared-directory face resolves through face 0's tables.
+        let shared = Font::load_face(ttc.clone(), 2).unwrap();
+        assert_eq!(shared.glyph_id('A'), first.glyph_id('A'));
+        assert_eq!(
+            shared.outline(shared.glyph_id('A')),
+            first.outline(first.glyph_id('A'))
+        );
+
+        // CFF face errors strictly; out-of-range errors.
+        assert_eq!(
+            Font::load_face(ttc.clone(), 3).err(),
+            Some(FontError::UnsupportedFlavor)
+        );
+        assert!(Font::load_face(ttc.clone(), 4).is_err());
+
+        // load_faces skips the CFF face, keeps indices.
+        let faces = Font::load_faces(ttc);
+        assert_eq!(
+            faces.iter().map(|f| f.face_index()).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+        // Faces share one copy of the collection bytes.
+        assert!(Arc::ptr_eq(&faces[0].data, &faces[1].data));
+    }
+
+    #[test]
+    fn load_skips_leading_cff_face() {
+        let Some((regular, _)) = dejavu_pair() else {
+            return;
+        };
+        let otto = *b"OTTO\0\0\0\0\0\0\0\0\0\0\0\0";
+        let ttc = build_ttc(&[FaceSpec::Raw(&otto), FaceSpec::Embed(&regular)]);
+        let font = Font::load(ttc).unwrap();
+        assert_eq!(font.face_index(), 1);
+        assert_eq!(font.family_name().as_deref(), Some("DejaVu Sans"));
+    }
+
+    #[test]
+    fn plain_font_is_one_face() {
+        let Some((regular, _)) = dejavu_pair() else {
+            return;
+        };
+        assert_eq!(Font::face_count(&regular).unwrap(), 1);
+        assert_eq!(Font::load_face(regular.clone(), 0).unwrap().face_index(), 0);
+        assert!(Font::load_face(regular.clone(), 1).is_err());
+        assert_eq!(Font::load_faces(regular).len(), 1);
+    }
+
+    #[test]
+    fn rejects_malformed_collections() {
+        // Zero faces, implausible count, bad version, truncated
+        // offset array, offset past EOF: all error, none panic.
+        let mut zero = b"ttcf".to_vec();
+        zero.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 0]);
+        assert!(Font::load(zero).is_err());
+
+        let mut huge = b"ttcf".to_vec();
+        huge.extend_from_slice(&[0, 1, 0, 0]);
+        huge.extend_from_slice(&u32::MAX.to_be_bytes());
+        assert!(Font::face_count(&huge).is_err());
+
+        let mut bad_version = b"ttcf".to_vec();
+        bad_version.extend_from_slice(&[0, 9, 0, 0, 0, 0, 0, 1, 0, 0, 0, 16]);
+        bad_version.extend_from_slice(&[0; 16]);
+        assert!(Font::load(bad_version).is_err());
+
+        let mut truncated = b"ttcf".to_vec();
+        truncated.extend_from_slice(&[0, 1, 0, 0, 0, 0, 0, 2, 0, 0, 0, 20]);
+        assert!(Font::load(truncated).is_err());
+
+        let mut past_eof = b"ttcf".to_vec();
+        past_eof.extend_from_slice(&[0, 2, 0, 0, 0, 0, 0, 1]);
+        past_eof.extend_from_slice(&9999u32.to_be_bytes());
+        assert!(Font::load(past_eof.clone()).is_err());
+        assert!(Font::load_faces(past_eof).is_empty());
+    }
+
+    #[test]
+    fn real_cjk_collection_faces_are_cff_here() {
+        // Linux Noto CJK ships CFF faces in a .ttc: the collection
+        // header must parse and every face must be skipped cleanly
+        // (not misparsed) until CFF outlines land. Windows/macOS
+        // CJK collections are glyf and unpack via the path above.
+        let path = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc";
+        let Ok(bytes) = std::fs::read(path) else {
+            return;
+        };
+        assert!(Font::face_count(&bytes).unwrap() >= 5);
+        assert_eq!(
+            Font::load(bytes.clone()).err(),
+            Some(FontError::UnsupportedFlavor)
+        );
+        assert!(Font::load_faces(bytes).is_empty());
+    }
 }
