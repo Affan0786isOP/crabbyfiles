@@ -1,0 +1,3 @@
+#!/bin/sh
+# Crabby session: file manager front and center.
+crabbyfiles &
