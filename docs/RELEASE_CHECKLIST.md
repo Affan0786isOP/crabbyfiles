@@ -4,8 +4,10 @@ Run top to bottom for every release. Nothing ships with an unchecked box
 unless the exception is written next to it.
 
 ## Version & docs
-- [ ] Bump version in every `crates/*/Cargo.toml` and
-      `packaging/windows/crabbyfiles.iss` (`AppVersion`) — they must match.
+- [ ] Bump version in every `crates/*/Cargo.toml`,
+      `packaging/windows/crabbyfiles.iss` (`AppVersion`), and
+      `packaging/macos/Info.plist` (`CFBundleShortVersionString`/
+      `CFBundleVersion`) — they must match.
 - [ ] Update `CHANGELOG.md` (move Unreleased → version + date).
 - [ ] Update `docs/TRACKER.md` status table and log.
 - [ ] README status/features still accurate; screenshots current.
@@ -32,6 +34,20 @@ unless the exception is written next to it.
 - [ ] Exe + installer code-signed; SmartScreen behavior checked.
 - [ ] `.ico` embedded (exe resources + `SetupIconFile`).
 
+## macOS
+- [ ] `packaging/macos/package-zip.sh` from the release commit's
+      native (CI `macos-latest`) binary; zip contains
+      `CrabbyFiles.app` (exec bit set, `.icns`, LICENSE) +
+      `INSTALL-MACOS.md` + LICENSE.
+- [ ] Architecture stated honestly (arm64-only until a universal
+      build exists); minimum macOS version matches `Info.plist`
+      and the binary's `LC_BUILD_VERSION`.
+- [ ] Developer ID signed + notarized, Gatekeeper checked on a
+      clean Mac; until then release notes + `INSTALL-MACOS.md`
+      state unsigned/unnotarized and the right-click-Open steps.
+- [ ] Smoke test on a real Mac (still outstanding for v0.1.0:
+      CI-built only, never launched on macOS).
+
 ## Cross-platform
 - [ ] Nearby sharing between a real Windows and Linux machine (PIN match,
       file + folder transfer, wrong-PIN rejection).
@@ -55,7 +71,12 @@ unless the exception is written next to it.
 - [ ] CI green on the release commit (fmt, tests, zero-deps, native
       Linux/Windows/macOS artifacts).
 - [ ] GitHub Release: tag, per-OS artifacts (Windows zip = exe +
-      crabby_shell.dll + LICENSE), SHA-256 checksums, honest
-      known-limits + unsigned-build note in release notes.
+      crabby_shell.dll + LICENSE; macOS zip = .app +
+      INSTALL-MACOS.md + LICENSE), honest known-limits +
+      unsigned-build note in release notes.
+- [ ] `SHA256SUMS.txt` has one line per published asset, hashes
+      recomputed from the exact uploaded files (packaging scripts
+      print their line), and verification commands for each OS
+      are in the release notes.
 - [ ] Signing status stated: unsigned until Authenticode/Developer ID
       certs exist; never imply signed when not.

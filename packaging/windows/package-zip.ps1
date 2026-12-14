@@ -68,6 +68,7 @@ New-Item -ItemType Directory -Force -Path (Join-Path $StageDir 'docs') | Out-Nul
 
 Copy-Item $Exe $StageDir
 Copy-Item $Dll $StageDir
+Copy-Item (Join-Path $RepoRoot 'LICENSE') $StageDir
 Copy-Item (Join-Path $RepoRoot 'README.md') $StageDir
 Copy-Item (Join-Path $RepoRoot 'docs\USER_GUIDE.md') (Join-Path $StageDir 'docs')
 Copy-Item (Join-Path $RepoRoot 'docs\SHELL_INTEGRATION.md') (Join-Path $StageDir 'docs')
@@ -77,4 +78,7 @@ if (Test-Path $ZipPath) { Remove-Item $ZipPath -Force }
 Compress-Archive -Path $StageDir -DestinationPath $ZipPath
 
 Write-Host "Wrote $ZipPath"
-Write-Host "Contents: crabbyfiles.exe, crabby_shell.dll (keep them side by side), README.md, docs\"
+Write-Host "Contents: crabbyfiles.exe, crabby_shell.dll (keep them side by side), LICENSE, README.md, docs\"
+$Hash = (Get-FileHash $ZipPath -Algorithm SHA256).Hash.ToLower()
+Write-Host "$Hash  $StageName.zip"
+Write-Host "Add that line to the release SHA256SUMS.txt."

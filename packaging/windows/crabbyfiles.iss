@@ -21,10 +21,16 @@ AppId={{8F3A2C41-6D5E-4B7A-9C1D-2E4F6A8B0C12}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppPublisher={#AppPublisher}
+AppPublisherURL=https://crabbyfiles.com
+AppSupportURL=https://github.com/crabbyfiles/crabbyfiles/issues
+AppUpdatesURL=https://github.com/crabbyfiles/crabbyfiles/releases
+VersionInfoVersion={#AppVersion}.0
+VersionInfoProductName={#AppName}
+VersionInfoProductVersion={#AppVersion}.0
 DefaultDirName={autopf}\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
-LicenseFile=
+LicenseFile={#RepoRoot}\LICENSE
 OutputDir={#RepoRoot}\dist
 OutputBaseFilename=crabbyfiles-{#AppVersion}-setup
 Compression=lzma2
@@ -36,7 +42,9 @@ ArchitecturesInstallIn64BitMode=x64compatible
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 UninstallDisplayIcon={app}\{#AppExeName}
-; TODO(release): set SetupIconFile once a .ico is generated from assets\icon.svg.
+SetupIconFile={#RepoRoot}\assets\icons\crabbyfiles.ico
+; NOTE: installer is unsigned until Authenticode signing exists;
+; SmartScreen will warn. Never imply otherwise in release notes.
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -52,6 +60,7 @@ Source: "{#RepoRoot}\target\release\{#AppExeName}"; DestDir: "{app}"; Flags: ign
 ; (Settings -> System) or via regsvr32, never silent here.
 ; restartreplace: Explorer may have the DLL loaded on upgrade.
 Source: "{#RepoRoot}\target\release\{#ShellDllName}"; DestDir: "{app}"; Flags: ignoreversion restartreplace
+Source: "{#RepoRoot}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoRoot}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoRoot}\docs\USER_GUIDE.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 
