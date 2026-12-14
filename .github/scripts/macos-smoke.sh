@@ -32,6 +32,9 @@ if ! kill -0 "$PID" 2>/dev/null; then
   ls -lt /Users/runner/Library/Logs/DiagnosticReports 2>/dev/null | head -5 | tee -a "$LOG"
   cp /Users/runner/Library/Logs/DiagnosticReports/crabbyfiles*.ips "$OUT/" 2>/dev/null || true
   for f in "$OUT"/*.ips; do [ -f "$f" ] && head -c 4000 "$f" | tee -a "$LOG"; done
+  log "lldb backtrace attempt:"
+  timeout 90 lldb -b -o run -o "bt all" -o quit -- "$EXE" "$FIXTURE" >"$OUT/lldb.log" 2>&1 || true
+  tail -60 "$OUT/lldb.log" | tee -a "$LOG"
   ls -R "$ROOT" 2>/dev/null | head -30 | tee -a "$LOG"
 fi
 ram() { ps -o rss=,pcpu= -p "$PID" 2>/dev/null | awk -v l="$1" '{printf "RAM %s rss=%.1fMB cpu=%s%%\n", l, $1/1024, $2}'; }
