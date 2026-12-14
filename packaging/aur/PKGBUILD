@@ -1,0 +1,63 @@
+# Maintainer: Roshan Kumar Singh <hello@crabbyfiles.com>
+# CrabbyFiles is pure Rust on its own UI engine (no C, no UI
+# frameworks); cryptographic primitives are the audited pure-Rust
+# RustCrypto/dalek crates, exact-pinned in Cargo.lock. It is NOT
+# zero-dependency anymore — see docs/adr/0002-pure-rust-dependencies.md
+# and docs/DEPENDENCY_AUDIT.md in the source tree. (That migration
+# landed after the v0.1.1 tag pinned below; bump pkgver to the first
+# tag that contains it and this comment becomes literally true of
+# the packaged source too.)
+pkgname=crabbyfiles
+pkgver=0.1.1
+pkgrel=1
+pkgdesc="Cross-platform file explorer in pure Rust with its own UI engine"
+arch=('x86_64')
+url="https://crabbyfiles.com"
+license=('MIT')
+depends=('libx11' 'hicolor-icon-theme')
+optdepends=(
+  'vulkan-icd-loader: GPU compositing (CPU renderer is the fallback)'
+  'ttf-dejavu: system font for the UI text engine'
+  'noto-fonts: broader script coverage for filenames and UI text'
+  'noto-fonts-cjk: CJK filename rendering'
+)
+makedepends=('cargo' 'git')
+# The workspace release profile already sets lto/strip; makepkg's
+# debug package would have nothing useful to split out.
+options=('!debug')
+source=("$pkgname-$pkgver::git+https://github.com/crabbyfiles/crabbyfiles.git#tag=v$pkgver")
+sha256sums=('SKIP')
+
+prepare() {
+  cd "$srcdir/$pkgname-$pkgver"
+  # Fetch the exact-pinned crates from Cargo.lock up front so
+  # build()/check() can run offline, per Arch Rust packaging practice.
+  cargo fetch --locked
+}
+
+build() {
+  cd "$srcdir/$pkgname-$pkgver"
+  cargo build --release --locked --offline
+}
+
+check() {
+  cd "$srcdir/$pkgname-$pkgver"
+  cargo test --locked --offline
+}
+
+package() {
+  cd "$srcdir/$pkgname-$pkgver"
+  install -Dm755 "target/release/$pkgname" \
+    "$pkgdir/usr/bin/$pkgname"
+  install -Dm644 packaging/linux/crabbyfiles.desktop \
+    "$pkgdir/usr/share/applications/crabbyfiles.desktop"
+  install -Dm644 assets/icon.svg \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/crabbyfiles.svg"
+  local size
+  for size in 16 24 32 48 64 128 256 512; do
+    install -Dm644 "assets/icons/crabbyfiles-${size}.png" \
+      "$pkgdir/usr/share/icons/hicolor/${size}x${size}/apps/crabbyfiles.png"
+  done
+  install -Dm644 LICENSE \
+    "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}
