@@ -1,0 +1,93 @@
+# Crabby Linux — distro spin plan & prototype
+
+Status: **prototype / feasibility**, 2026-12-14. Not a released distro.
+No ISO is published yet; nothing here is a support commitment.
+
+## Why a spin
+
+Roadmap Phase 3: packaging ladder (AUR → Nix → Fedora → Debian), then a
+Crabby spin — a major-distro base with CrabbyFiles (later the Crabby suite
+and shell layer) as the default session. A spin is a packaging/curation
+project, not a kernel fork. COSMIC/Pop!_OS is the precedent: distro
+channel + app suite compounds reputation.
+
+An early live ISO also serves marketing honestly: "try CrabbyFiles as the
+default file manager in a live session, no install" — if it boots.
+
+## Base choice
+
+| Base | Tooling | Pros | Cons | Verdict |
+|---|---|---|---|---|
+| **Debian** (live-build) | `live-build`, Calamares in archive | Stable, huge archive, reproducible-ish, live-build scriptable in CI, security team | Older packages, Rust toolchain floor, branding is ours to do | **Prototype base** |
+| Arch (archiso) | `archiso` profile | Rolling, Rust-friendly audience, AUR synergy, current kernel | archiso needs Arch host/container, rolling = support churn, installer story weaker | Revisit for spin v2 |
+| Fedora (livemedia-creator / kiwi) | `livemedia-creator`, Anaconda | COSMIC-spin precedent, atomic variants, quality signal | Heavier tooling, Fedora review/trademark rules for "spin", slower iteration | Revisit at Phase 3 gate |
+| NixOS | Nix module + ISO image | Declarative, reproducible, we already ship a flake | Small desktop-user audience, steep contributor curve | Keep as package channel |
+
+Prototype decision: **Debian stable (trixie, glibc 2.41 — bookworm 2.36 is too old for binaries built on current Ubuntu) + live-build**, minimal
+X11 session (Openbox) because CrabbyFiles' Linux backend is X11-first
+(Wayland client exists but real-compositor verification is pending).
+XFCE/GNOME would bury the point and add ~500 MB; Openbox + tint2-style
+minimal chrome keeps the ISO small and CrabbyFiles front-and-center.
+When the Crabby shell layer exists, it replaces Openbox.
+
+## Prototype profile (`packaging/distro/`)
+
+- `build-iso.sh` — builds CrabbyFiles release binary, stages it into the
+  live-build tree, runs `lb config` + `lb build`, prints ISO size/sha256.
+- `live-build/config/package-lists/crabby.list.chroot` — minimal packages:
+  Xorg, Openbox, LightDM (autologin live user), NetworkManager, Firefox
+  ESR (optional, size), fonts, `libx11-6`.
+- `includes.chroot/` — CrabbyFiles binary + `.desktop` (default
+  `inode/directory` handler via `mimeapps.list`), Openbox autostart
+  launching CrabbyFiles, branding (hostname `crabby`, os-release overlay
+  hook, wallpaper placeholder).
+- Boot: BIOS + UEFI (live-build default), live user `crabby` autologin.
+- Installer: **not in prototype**. Calamares is the planned installer
+  (Debian archive package); adding it is step 2 after live boot proof.
+
+## Size estimate
+
+Minimal Debian live + Xorg/Openbox/LightDM/NetworkManager ≈ 700 MB–1 GB
+ISO; +Firefox ESR ≈ +200 MB; CrabbyFiles itself ≈ 5 MB. Target < 1.2 GB
+for the prototype, < 2 GB with installer + suite.
+
+## CI draft
+
+`.github/workflows/distro-iso.yml` is **not** added yet (workflow files
+need care + ISO artifacts are large). Draft job: ubuntu runner, install
+live-build/xorriso/squashfs-tools, run `packaging/distro/build-iso.sh`,
+upload ISO as artifact with 7-day retention, manual `workflow_dispatch`
+only. Add when prototype boots locally.
+
+## Gates before publishing an ISO on crabbyfiles.com
+
+1. Boots BIOS + UEFI in VM and on one real machine; live session reaches
+   CrabbyFiles without manual steps.
+2. Installer (Calamares) installs to disk, installed system boots,
+   updates work (`apt upgrade` from Debian + our repo/PPA for Crabby).
+3. Security update story documented; base release EOL tracked.
+4. Trademark/branding check: "Crabby Linux" name, Debian trademark
+   policy compliance (we are not Debian, say so).
+5. Support load accepted: ISO users file distro bugs, not just app bugs.
+
+## Honest limits
+
+- Prototype ≠ distro. No own package repo, no installer, no update
+  channel for CrabbyFiles inside the image yet.
+- X11 session only; Wayland session waits on real-compositor proof.
+- Signing: ISO checksums published; Secure Boot shim signing is Debian's
+  (inherited), our binary inside is unsigned like other downloads.
+
+## Prototype attempt log (2026-12-14)
+
+Attempted in Muse VM (Ubuntu 24.04 container): installed live-build/
+xorriso/squashfs-tools/debian-archive-keyring, fixed mirror config
+(`--mode debian`, deb.debian.org) and base (trixie for glibc), staged
+profile, debootstrap downloaded/extracted Debian base successfully.
+**Blocked:** sandbox lacks CAP_CHOWN/CAP_SYS_ADMIN, so chroot package
+configuration fails (`chown /var/mail: Operation not permitted`) and
+live-build cannot mount proc/dev. User-namespace workaround also denied.
+Conclusion: ISO build needs a real VM/CI runner (GitHub Actions ubuntu
+runner has the needed privileges) — see
+`packaging/distro/ci-distro-iso.yml.draft`. Scripts are validated to the
+debootstrap stage; bootability is **unproven**.

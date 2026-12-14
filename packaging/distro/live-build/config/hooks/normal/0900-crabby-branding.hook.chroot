@@ -1,0 +1,18 @@
+#!/bin/sh
+# Branding + autologin for the live prototype. Honest: based on Debian.
+set -e
+cat > /etc/os-release <<'EOF'
+PRETTY_NAME="Crabby Linux (prototype, based on Debian)"
+NAME="Crabby Linux"
+ID=crabby
+ID_LIKE=debian
+VERSION_ID="0.1-prototype"
+HOME_URL="https://crabbyfiles.com"
+EOF
+mkdir -p /etc/lightdm/lightdm.conf.d
+cat > /etc/lightdm/lightdm.conf.d/10-crabby-autologin.conf <<'EOF'
+[Seat:*]
+autologin-user=crabby
+autologin-session=openbox
+EOF
+chmod +x /etc/skel/.config/openbox/autostart || true
