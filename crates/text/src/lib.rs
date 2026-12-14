@@ -4,7 +4,9 @@
 //! - TrueType font parsing: offset table (including `.ttc` collection
 //!   faces, sharing one copy of the file bytes), `cmap` formats 4 and
 //!   12, `head`,
-//!   `hhea`, `maxp`, `hmtx`, `loca`, and `glyf` (simple + composite outlines).
+//!   `hhea`, `maxp`, `hmtx`, `loca`, and `glyf` (simple + composite outlines);
+//!   CFF-flavored OpenType (`.otf`, CID-keyed CJK `.ttc` faces) via
+//!   Type 2 charstrings (see `cff`).
 //! - Glyph rasterization to an alpha-coverage bitmap by flattening quadratic
 //!   Bézier outlines and scanline-filling with supersampling.
 //! - Text measurement (advance-width based).
@@ -21,6 +23,7 @@
 //!   modifiers, variation selectors, Hangul Jamo sequences).
 
 pub mod bidi;
+mod cff;
 pub mod complex;
 pub mod fallback;
 mod font;

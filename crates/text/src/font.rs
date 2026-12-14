@@ -5,9 +5,9 @@
 //! header) — the packaging Windows and macOS use for their CJK fonts
 //! (Microsoft YaHei, Yu Gothic, SimSun, PingFang, ...). Faces of one
 //! collection share a single copy of the file bytes. CFF-flavored
-//! fonts/faces are rejected with [`FontError::UnsupportedFlavor`]
-//! (so e.g. the CFF faces in Linux's NotoSansCJK `.ttc` are skipped
-//! until CFF outlines land).
+//! fonts/faces (`OTTO`, e.g. the CID-keyed faces in Linux's
+//! NotoSansCJK `.ttc`) parse through [`crate::cff`]; only CFF2
+//! (variable) is rejected with [`FontError::UnsupportedFlavor`].
 
 use std::collections::HashMap;
 use std::fmt;
@@ -63,7 +63,7 @@ pub enum FontError {
     UnexpectedEof,
     /// Not a TrueType/OpenType font (bad sfnt version).
     BadMagic,
-    /// CFF-flavored OpenType (`OTTO`) — glyf outlines required.
+    /// Unsupported flavor (CFF2 variable fonts).
     UnsupportedFlavor,
     /// A required table is missing; payload is the table tag.
     MissingTable(&'static str),
@@ -77,7 +77,7 @@ impl fmt::Display for FontError {
             FontError::UnexpectedEof => write!(f, "unexpected end of font data"),
             FontError::BadMagic => write!(f, "not a TrueType/OpenType font"),
             FontError::UnsupportedFlavor => {
-                write!(f, "CFF-flavored OpenType fonts are not supported yet")
+                write!(f, "unsupported font flavor (CFF2)")
             }
             FontError::MissingTable(tag) => write!(f, "missing required table {tag}"),
             FontError::Malformed(what) => write!(f, "malformed font: {what}"),
@@ -145,6 +145,9 @@ pub struct Font {
     /// Offset of the chosen cmap subtable.
     cmap_offset: usize,
     cmap_format: u16,
+    /// Parsed CFF table when outlines are Type 2 charstrings
+    /// instead of `glyf` (offsets relative to the table start).
+    cff: Option<crate::cff::Cff>,
 }
 
 /// Face offsets of a TrueType Collection (`ttcf`), or `None` when the
@@ -183,7 +186,7 @@ fn collection_offsets(bytes: &[u8]) -> Result<Option<Vec<usize>>> {
 impl Font {
     /// Parse a TrueType font from raw bytes (`.ttf`, TrueType-flavored
     /// `.otf`, or a `.ttc` collection). For a collection this loads the
-    /// first face that parses (glyf/CBDT); use [`Font::load_face`] /
+    /// first face that parses; use [`Font::load_face`] /
     /// [`Font::load_faces`] to address faces explicitly.
     pub fn load(bytes: Vec<u8>) -> Result<Font> {
         let data = Arc::new(bytes);
@@ -211,7 +214,7 @@ impl Font {
     }
 
     /// Parse face `index` of a collection (index 0 for a plain font).
-    /// Strict: a CFF or corrupt face errors even if siblings parse.
+    /// Strict: a corrupt face errors even if siblings parse.
     pub fn load_face(bytes: Vec<u8>, index: usize) -> Result<Font> {
         let data = Arc::new(bytes);
         match collection_offsets(&data)? {
@@ -227,7 +230,7 @@ impl Font {
     }
 
     /// Parse every loadable face of a collection (one face for a plain
-    /// font), skipping CFF/corrupt faces and duplicate directory
+    /// font), skipping corrupt faces and duplicate directory
     /// offsets. All returned faces share one copy of the file bytes;
     /// each keeps its collection index in [`Font::face_index`].
     pub fn load_faces(bytes: Vec<u8>) -> Vec<Font> {
@@ -262,8 +265,8 @@ impl Font {
         let r = Reader::new(&data);
         let sfnt_version = r.u32(base)?;
         match sfnt_version {
-            0x0001_0000 | 0x7472_7565 /* 'true' */ | 0x7479_7031 /* 'typ1' */ => {}
-            0x4F54_544F /* 'OTTO' */ => return Err(FontError::UnsupportedFlavor),
+            0x0001_0000 | 0x7472_7565 /* 'true' */ | 0x7479_7031 /* 'typ1' */
+            | 0x4F54_544F /* 'OTTO' (CFF outlines) */ => {}
             _ => return Err(FontError::BadMagic),
         }
         let num_tables = r.u16(base + 4)? as usize;
@@ -311,10 +314,18 @@ impl Font {
         // still load for cmap/advance/fallback purposes and rasterize to
         // empty until CBDT decoding lands.
         table("hmtx")?;
-        if !tables.contains_key(b"CBDT") {
-            table("loca")?;
-            table("glyf")?;
-        }
+        // Outlines come from glyf, CFF charstrings, or (color emoji)
+        // CBDT bitmaps. A font with none of them cannot render.
+        let cff = if tables.contains_key(b"glyf") || tables.contains_key(b"CBDT") {
+            if !tables.contains_key(b"CBDT") {
+                table("loca")?;
+            }
+            None
+        } else if let Some(&(off, len)) = tables.get(b"CFF ") {
+            Some(crate::cff::Cff::parse(&data[off..off + len])?)
+        } else {
+            return Err(FontError::MissingTable("glyf/CFF"));
+        };
         let (cmap, _) = table("cmap")?;
         let (cmap_offset, cmap_format) = choose_cmap(&r, cmap)?;
 
@@ -331,6 +342,7 @@ impl Font {
             line_gap,
             cmap_offset,
             cmap_format,
+            cff,
         })
     }
 
@@ -561,9 +573,19 @@ impl Font {
     /// The outline of a glyph in font units (y up), resolving composites.
     /// Empty glyphs (space, unmapped) return an empty outline.
     pub fn outline(&self, glyph: GlyphId) -> Outline {
+        if let Some(cff) = &self.cff {
+            let (off, len) = self.tables[b"CFF "];
+            return cff.outline(&self.data[off..off + len], glyph);
+        }
         let mut outline = Outline::default();
         self.outline_into(glyph, 0, &mut outline);
         outline
+    }
+
+    /// True when outlines are CFF Type 2 charstrings (`.otf`,
+    /// CID-keyed CJK faces) rather than TrueType `glyf`.
+    pub fn is_cff(&self) -> bool {
+        self.cff.is_some()
     }
 
     fn outline_into(&self, glyph: GlyphId, depth: u32, out: &mut Outline) {
@@ -934,14 +956,12 @@ pub(crate) mod ttc_tests {
             first.outline(first.glyph_id('A'))
         );
 
-        // CFF face errors strictly; out-of-range errors.
-        assert_eq!(
-            Font::load_face(ttc.clone(), 3).err(),
-            Some(FontError::UnsupportedFlavor)
-        );
+        // The bare OTTO stub (no tables) errors strictly;
+        // out-of-range errors too.
+        assert!(Font::load_face(ttc.clone(), 3).is_err());
         assert!(Font::load_face(ttc.clone(), 4).is_err());
 
-        // load_faces skips the CFF face, keeps indices.
+        // load_faces skips the stub face, keeps indices.
         let faces = Font::load_faces(ttc);
         assert_eq!(
             faces.iter().map(|f| f.face_index()).collect::<Vec<_>>(),
@@ -952,7 +972,7 @@ pub(crate) mod ttc_tests {
     }
 
     #[test]
-    fn load_skips_leading_cff_face() {
+    fn load_skips_leading_broken_face() {
         let Some((regular, _)) = dejavu_pair() else {
             return;
         };
@@ -1004,20 +1024,54 @@ pub(crate) mod ttc_tests {
     }
 
     #[test]
-    fn real_cjk_collection_faces_are_cff_here() {
-        // Linux Noto CJK ships CFF faces in a .ttc: the collection
-        // header must parse and every face must be skipped cleanly
-        // (not misparsed) until CFF outlines land. Windows/macOS
-        // CJK collections are glyf and unpack via the path above.
+    fn real_cjk_collection_faces_render_via_cff() {
+        // Linux Noto CJK ships CID-keyed CFF faces in a .ttc: they
+        // must load and produce real outlines (this is the font
+        // Linux users actually have for CJK filenames).
         let path = "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc";
         let Ok(bytes) = std::fs::read(path) else {
             return;
         };
         assert!(Font::face_count(&bytes).unwrap() >= 5);
-        assert_eq!(
-            Font::load(bytes.clone()).err(),
-            Some(FontError::UnsupportedFlavor)
-        );
-        assert!(Font::load_faces(bytes).is_empty());
+        let faces = Font::load_faces(bytes.clone());
+        assert!(faces.len() >= 5, "faces loaded: {}", faces.len());
+        assert!(faces.iter().all(|f| f.is_cff()));
+        let font = Font::load(bytes).unwrap();
+        assert!(font.is_cff());
+        for ch in ['\u{4E2D}', '\u{6587}', '\u{3042}', '\u{D55C}'] {
+            let gid = font.glyph_id(ch);
+            assert_ne!(gid, 0, "{ch} unmapped");
+            let outline = font.outline(gid);
+            assert!(!outline.is_empty(), "{ch} outline empty");
+            let (x0, y0, x1, y1) = outline.bounds().unwrap();
+            assert!(x1 > x0 && y1 > y0, "{ch} bounds degenerate");
+            let bitmap = font.rasterize(gid, 32.0);
+            assert!(!bitmap.is_empty(), "{ch} raster empty");
+            assert!(
+                bitmap.data.iter().filter(|&&a| a > 0).count() > 50,
+                "{ch} raster nearly blank"
+            );
+        }
+        // Space stays empty; advance is full-width-ish.
+        assert!(font.outline(font.glyph_id(' ')).is_empty());
+        assert!(font.advance(font.glyph_id('\u{4E2D}')) > 0.0);
+    }
+
+    #[test]
+    fn real_name_keyed_otf_renders_via_cff() {
+        // URW Nimbus Sans is a name-keyed CFF .otf (no FDArray).
+        let path = "/usr/share/fonts/opentype/urw-base35/NimbusSans-Regular.otf";
+        let Ok(bytes) = std::fs::read(path) else {
+            return;
+        };
+        let font = Font::load(bytes).unwrap();
+        assert!(font.is_cff());
+        for ch in ['A', 'g', 'R', '8'] {
+            let gid = font.glyph_id(ch);
+            assert_ne!(gid, 0, "{ch} unmapped");
+            assert!(!font.outline(gid).is_empty(), "{ch} outline empty");
+            assert!(!font.rasterize(gid, 32.0).is_empty(), "{ch} raster empty");
+        }
+        assert!(font.outline(font.glyph_id(' ')).is_empty());
     }
 }

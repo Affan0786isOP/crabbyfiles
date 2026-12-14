@@ -1,0 +1,909 @@
+//! CFF (Compact Font Format) outline parsing — Type 2 charstrings.
+//!
+//! This is what makes CJK text render on Linux: Noto Sans/Serif CJK
+//! ship as CID-keyed CFF faces inside a `.ttc`, and most `.otf` fonts
+//! (URW, Adobe, ...) are name-keyed CFF. Implemented from Adobe
+//! Technical Note #5176 (CFF) and #5177 (Type 2 charstrings), std
+//! only, like the rest of the text engine.
+//!
+//! Scope: header, Name/Top DICT/String/Global Subr INDEXes, Private
+//! DICT local subrs, CID FDArray/FDSelect, and the full Type 2
+//! path/hint/subr/arithmetic operator set. Cubic Bézier segments are
+//! flattened to on-curve polyline points (adaptive subdivision in
+//! font units) because [`Outline`] carries quadratic points; at
+//! text sizes the flattening error is far below a pixel.
+//!
+//! Limits: CFF2 (variable) is rejected by the caller; `seac`-style
+//! composite `endchar` (deprecated, absent from modern fonts) renders
+//! the base glyph only via its charstring, accents are not composed;
+//! hinting is parsed (so hint masks stay in sync) but not applied,
+//! same as the glyf path.
+
+use crate::font::{Contour, FontError, Outline, Point};
+
+type Result<T> = std::result::Result<T, FontError>;
+
+/// One INDEX: `(start, end)` byte ranges of each object, absolute
+/// within the CFF table slice, plus the offset just past the INDEX.
+struct Index {
+    objects: Vec<(usize, usize)>,
+    end: usize,
+}
+
+fn parse_index(data: &[u8], at: usize) -> Result<Index> {
+    let count = u16_at(data, at)? as usize;
+    if count == 0 {
+        return Ok(Index {
+            objects: Vec::new(),
+            end: at + 2,
+        });
+    }
+    let off_size = *data.get(at + 2).ok_or(FontError::UnexpectedEof)? as usize;
+    if !(1..=4).contains(&off_size) {
+        return Err(FontError::Malformed("CFF INDEX offset size"));
+    }
+    let offsets_at = at + 3;
+    let mut offsets = Vec::with_capacity(count + 1);
+    for i in 0..=count {
+        let mut value = 0usize;
+        for j in 0..off_size {
+            let byte = *data
+                .get(offsets_at + i * off_size + j)
+                .ok_or(FontError::UnexpectedEof)?;
+            value = (value << 8) | byte as usize;
+        }
+        offsets.push(value);
+    }
+    // Object data follows the offset array; offsets are 1-based.
+    let data_at = offsets_at + (count + 1) * off_size - 1;
+    let mut objects = Vec::with_capacity(count);
+    for i in 0..count {
+        let (start, end) = (data_at + offsets[i], data_at + offsets[i + 1]);
+        if start > end || end > data.len() {
+            return Err(FontError::Malformed("CFF INDEX object out of range"));
+        }
+        objects.push((start, end));
+    }
+    let end = data_at + offsets[count];
+    Ok(Index { objects, end })
+}
+
+fn u16_at(data: &[u8], at: usize) -> Result<u16> {
+    let b = data.get(at..at + 2).ok_or(FontError::UnexpectedEof)?;
+    Ok(u16::from_be_bytes([b[0], b[1]]))
+}
+
+/// A parsed DICT: operator -> operands. Two-byte operators are keyed
+/// as `1200 + second_byte` (the conventional encoding).
+fn parse_dict(data: &[u8]) -> Vec<(u16, Vec<f32>)> {
+    let mut entries = Vec::new();
+    let mut stack: Vec<f32> = Vec::new();
+    let mut i = 0usize;
+    while i < data.len() {
+        let b = data[i];
+        match b {
+            0..=21 => {
+                if b == 12 {
+                    let Some(&b2) = data.get(i + 1) else { break };
+                    entries.push((1200 + b2 as u16, std::mem::take(&mut stack)));
+                    i += 2;
+                } else {
+                    entries.push((b as u16, std::mem::take(&mut stack)));
+                    i += 1;
+                }
+            }
+            28 => {
+                let Some(bytes) = data.get(i + 1..i + 3) else {
+                    break;
+                };
+                stack.push(i16::from_be_bytes([bytes[0], bytes[1]]) as f32);
+                i += 3;
+            }
+            29 => {
+                let Some(bytes) = data.get(i + 1..i + 5) else {
+                    break;
+                };
+                stack.push(i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as f32);
+                i += 5;
+            }
+            30 => {
+                // Real number, nibble encoded.
+                let mut text = String::new();
+                i += 1;
+                'real: while i < data.len() {
+                    let byte = data[i];
+                    i += 1;
+                    for nibble in [byte >> 4, byte & 0xF] {
+                        match nibble {
+                            0..=9 => text.push((b'0' + nibble) as char),
+                            10 => text.push('.'),
+                            11 => text.push('E'),
+                            12 => text.push_str("E-"),
+                            14 => text.push('-'),
+                            15 => break 'real,
+                            _ => {}
+                        }
+                    }
+                }
+                stack.push(text.parse().unwrap_or(0.0));
+            }
+            32..=246 => {
+                stack.push(b as f32 - 139.0);
+                i += 1;
+            }
+            247..=250 => {
+                let Some(&b2) = data.get(i + 1) else { break };
+                stack.push((b as f32 - 247.0) * 256.0 + b2 as f32 + 108.0);
+                i += 2;
+            }
+            251..=254 => {
+                let Some(&b2) = data.get(i + 1) else { break };
+                stack.push(-(b as f32 - 251.0) * 256.0 - b2 as f32 - 108.0);
+                i += 2;
+            }
+            _ => break, // 22..=27, 31, 255 are reserved in DICTs
+        }
+    }
+    entries
+}
+
+fn dict_get<'a>(dict: &'a [(u16, Vec<f32>)], op: u16) -> Option<&'a [f32]> {
+    dict.iter()
+        .find(|(o, _)| *o == op)
+        .map(|(_, v)| v.as_slice())
+}
+
+/// Subr number bias (TN #5177): depends on the subr count.
+fn subr_bias(count: usize) -> i32 {
+    if count < 1240 {
+        107
+    } else if count < 33900 {
+        1131
+    } else {
+        32768
+    }
+}
+
+/// A parsed CFF table, ready to interpret charstrings. All offsets
+/// are relative to the start of the CFF table; the caller keeps the
+/// table bytes alive (they live inside the font's shared buffer).
+pub(crate) struct Cff {
+    /// CharStrings INDEX objects, one per glyph.
+    charstrings: Vec<(usize, usize)>,
+    global_subrs: Vec<(usize, usize)>,
+    /// Local subrs per Font DICT (one entry for name-keyed fonts).
+    local_subrs: Vec<Vec<(usize, usize)>>,
+    /// FDSelect: glyph -> Font DICT index (empty = always 0).
+    fd_select: Vec<u8>,
+}
+
+impl Cff {
+    /// Parse the `CFF ` table bytes.
+    pub(crate) fn parse(data: &[u8]) -> Result<Cff> {
+        if data.len() < 4 {
+            return Err(FontError::UnexpectedEof);
+        }
+        if data[0] != 1 {
+            // Major version 2 is CFF2 (variable fonts) — not yet.
+            return Err(FontError::UnsupportedFlavor);
+        }
+        let header_size = data[2] as usize;
+        if header_size < 4 || header_size > data.len() {
+            return Err(FontError::Malformed("CFF header size"));
+        }
+        let name_index = parse_index(data, header_size)?;
+        let top_index = parse_index(data, name_index.end)?;
+        let &(top_start, top_end) = top_index
+            .objects
+            .first()
+            .ok_or(FontError::Malformed("CFF Top DICT missing"))?;
+        let top = parse_dict(&data[top_start..top_end]);
+        // String INDEX, then Global Subr INDEX (sequential layout).
+        let string_index = parse_index(data, top_index.end)?;
+        let global_index = parse_index(data, string_index.end)?;
+
+        let charstrings_at = *dict_get(&top, 17)
+            .and_then(|v| v.first())
+            .ok_or(FontError::Malformed("CFF CharStrings offset missing"))?
+            as usize;
+        let charstrings = parse_index(data, charstrings_at)?.objects;
+        if charstrings.is_empty() {
+            return Err(FontError::Malformed("CFF CharStrings empty"));
+        }
+
+        // Local subrs: from the Top DICT Private (name-keyed) or from
+        // each FDArray Font DICT's Private (CID-keyed, e.g. Noto CJK).
+        let mut local_subrs = Vec::new();
+        let mut fd_select = Vec::new();
+        if let Some(fd_array_at) = dict_get(&top, 1236).and_then(|v| v.first()) {
+            let fd_index = parse_index(data, *fd_array_at as usize)?;
+            for &(start, end) in &fd_index.objects {
+                let font_dict = parse_dict(&data[start..end]);
+                local_subrs.push(private_subrs(data, &font_dict)?);
+            }
+            if local_subrs.is_empty() {
+                return Err(FontError::Malformed("CFF FDArray empty"));
+            }
+            if let Some(fd_select_at) = dict_get(&top, 1237).and_then(|v| v.first()) {
+                fd_select = parse_fd_select(data, *fd_select_at as usize, charstrings.len())?;
+            }
+        } else {
+            local_subrs.push(private_subrs(data, &top)?);
+        }
+
+        Ok(Cff {
+            charstrings,
+            global_subrs: global_index.objects,
+            local_subrs,
+            fd_select,
+        })
+    }
+
+    /// Interpret one glyph's Type 2 charstring into an outline.
+    /// Corrupt charstrings yield whatever path was built before the
+    /// error (usually empty) rather than panicking — same contract
+    /// as the glyf path.
+    pub(crate) fn outline(&self, data: &[u8], glyph: u16) -> Outline {
+        let Some(&(start, end)) = self.charstrings.get(glyph as usize) else {
+            return Outline::default();
+        };
+        let fd = self.fd_select.get(glyph as usize).copied().unwrap_or(0) as usize;
+        let local = self
+            .local_subrs
+            .get(fd)
+            .or_else(|| self.local_subrs.first())
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        let mut interp = Interp {
+            data,
+            global_subrs: &self.global_subrs,
+            local_subrs: local,
+            stack: Vec::new(),
+            transient: [0.0; 32],
+            x: 0.0,
+            y: 0.0,
+            contour: Vec::new(),
+            contours: Vec::new(),
+            have_point: false,
+            width_seen: false,
+            stem_count: 0,
+            depth: 0,
+            done: false,
+        };
+        interp.run(start, end);
+        interp.finish_contour();
+        Outline {
+            contours: interp
+                .contours
+                .into_iter()
+                .filter(|c| c.points.len() >= 2)
+                .collect(),
+        }
+    }
+}
+
+/// Local subrs from a DICT's Private entry (op 18: size, offset).
+/// The Subrs offset (Private op 19) is relative to the Private
+/// DICT's own start.
+fn private_subrs(data: &[u8], dict: &[(u16, Vec<f32>)]) -> Result<Vec<(usize, usize)>> {
+    let Some(private) = dict_get(dict, 18) else {
+        return Ok(Vec::new());
+    };
+    let (Some(&size), Some(&offset)) = (private.first(), private.get(1)) else {
+        return Ok(Vec::new());
+    };
+    let (size, offset) = (size as usize, offset as usize);
+    let Some(private_bytes) = data.get(offset..offset.saturating_add(size)) else {
+        return Err(FontError::Malformed("CFF Private DICT out of range"));
+    };
+    let private_dict = parse_dict(private_bytes);
+    let Some(subrs_rel) = dict_get(&private_dict, 19).and_then(|v| v.first()) else {
+        return Ok(Vec::new());
+    };
+    Ok(parse_index(data, offset + *subrs_rel as usize)?.objects)
+}
+
+/// FDSelect (format 0: one byte per glyph; format 3: ranges).
+fn parse_fd_select(data: &[u8], at: usize, glyphs: usize) -> Result<Vec<u8>> {
+    let format = *data.get(at).ok_or(FontError::UnexpectedEof)?;
+    let mut select = vec![0u8; glyphs];
+    match format {
+        0 => {
+            for (glyph, slot) in select.iter_mut().enumerate() {
+                *slot = *data.get(at + 1 + glyph).ok_or(FontError::UnexpectedEof)?;
+            }
+        }
+        3 => {
+            let ranges = u16_at(data, at + 1)? as usize;
+            let mut pos = at + 3;
+            for _ in 0..ranges {
+                let first = u16_at(data, pos)? as usize;
+                let fd = *data.get(pos + 2).ok_or(FontError::UnexpectedEof)?;
+                let next = u16_at(data, pos + 3)? as usize;
+                for slot in select.iter_mut().take(next.min(glyphs)).skip(first) {
+                    *slot = fd;
+                }
+                pos += 3;
+            }
+        }
+        _ => return Err(FontError::Malformed("CFF FDSelect format")),
+    }
+    Ok(select)
+}
+
+struct Interp<'a> {
+    data: &'a [u8],
+    global_subrs: &'a [(usize, usize)],
+    local_subrs: &'a [(usize, usize)],
+    stack: Vec<f32>,
+    transient: [f32; 32],
+    x: f32,
+    y: f32,
+    contour: Vec<Point>,
+    contours: Vec<Contour>,
+    have_point: bool,
+    /// The optional leading width operand has been consumed.
+    width_seen: bool,
+    stem_count: usize,
+    depth: u32,
+    done: bool,
+}
+
+impl Interp<'_> {
+    fn run(&mut self, mut pc: usize, end: usize) {
+        while pc < end && !self.done {
+            let b = self.data[pc];
+            pc += 1;
+            match b {
+                28 => {
+                    let Some(bytes) = self.data.get(pc..pc + 2) else {
+                        return;
+                    };
+                    self.stack
+                        .push(i16::from_be_bytes([bytes[0], bytes[1]]) as f32);
+                    pc += 2;
+                }
+                32..=246 => self.stack.push(b as f32 - 139.0),
+                247..=250 => {
+                    let Some(&b2) = self.data.get(pc) else { return };
+                    self.stack
+                        .push((b as f32 - 247.0) * 256.0 + b2 as f32 + 108.0);
+                    pc += 1;
+                }
+                251..=254 => {
+                    let Some(&b2) = self.data.get(pc) else { return };
+                    self.stack
+                        .push(-(b as f32 - 251.0) * 256.0 - b2 as f32 - 108.0);
+                    pc += 1;
+                }
+                255 => {
+                    // 16.16 fixed point.
+                    let Some(bytes) = self.data.get(pc..pc + 4) else {
+                        return;
+                    };
+                    let raw = i32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                    self.stack.push(raw as f32 / 65536.0);
+                    pc += 4;
+                }
+                12 => {
+                    let Some(&b2) = self.data.get(pc) else { return };
+                    pc += 1;
+                    self.escape_op(b2);
+                }
+                _ => {
+                    if !self.op(b, &mut pc, end) {
+                        return;
+                    }
+                }
+            }
+            if self.stack.len() > 513 {
+                return; // corrupt charstring; TN #5177 stack limit is 513
+            }
+        }
+    }
+
+    /// Drop the optional width operand: it may precede the first
+    /// stem/hint/moveto/endchar operator, making the operand count
+    /// odd where the operator itself takes pairs (or 1/5 for endchar
+    /// seac form). `pairwise` operators take an even count.
+    fn drop_width(&mut self, pairwise: bool) {
+        if self.width_seen {
+            return;
+        }
+        self.width_seen = true;
+        let odd = self.stack.len() % 2 == 1;
+        if odd == pairwise && !self.stack.is_empty() {
+            self.stack.remove(0);
+        }
+    }
+
+    fn finish_contour(&mut self) {
+        if self.contour.len() >= 2 {
+            // Drop a closing point identical to the start.
+            if let (Some(first), Some(last)) = (self.contour.first(), self.contour.last()) {
+                if first.x == last.x && first.y == last.y && self.contour.len() > 2 {
+                    self.contour.pop();
+                }
+            }
+            self.contours.push(Contour {
+                points: std::mem::take(&mut self.contour),
+            });
+        } else {
+            self.contour.clear();
+        }
+        self.have_point = false;
+    }
+
+    fn move_to(&mut self, x: f32, y: f32) {
+        self.finish_contour();
+        self.x = x;
+        self.y = y;
+        self.contour.push(Point {
+            x,
+            y,
+            on_curve: true,
+        });
+        self.have_point = true;
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        if !self.have_point {
+            self.move_to(self.x, self.y);
+        }
+        self.x = x;
+        self.y = y;
+        self.contour.push(Point {
+            x,
+            y,
+            on_curve: true,
+        });
+    }
+
+    fn curve_to(&mut self, c1: (f32, f32), c2: (f32, f32), end: (f32, f32)) {
+        if !self.have_point {
+            self.move_to(self.x, self.y);
+        }
+        let start = (self.x, self.y);
+        flatten_cubic(start, c1, c2, end, 0, &mut self.contour);
+        self.x = end.0;
+        self.y = end.1;
+    }
+
+    /// One-byte operator. Returns false to abort the charstring.
+    fn op(&mut self, b: u8, pc: &mut usize, end: usize) -> bool {
+        match b {
+            // hstem, vstem, hstemhm, vstemhm: count stems for masks.
+            1 | 3 | 18 | 23 => {
+                self.drop_width(true);
+                self.stem_count += self.stack.len() / 2;
+                self.stack.clear();
+            }
+            // vmoveto / rmoveto / hmoveto
+            4 => {
+                self.drop_width(true);
+                if let Some(&dy) = self.stack.last() {
+                    let (x, y) = (self.x, self.y + dy);
+                    self.move_to(x, y);
+                }
+                self.stack.clear();
+            }
+            21 => {
+                self.drop_width(true);
+                if self.stack.len() >= 2 {
+                    let n = self.stack.len();
+                    let (x, y) = (self.x + self.stack[n - 2], self.y + self.stack[n - 1]);
+                    self.move_to(x, y);
+                }
+                self.stack.clear();
+            }
+            22 => {
+                self.drop_width(true);
+                if let Some(&dx) = self.stack.last() {
+                    let (x, y) = (self.x + dx, self.y);
+                    self.move_to(x, y);
+                }
+                self.stack.clear();
+            }
+            // rlineto / hlineto / vlineto (alternating)
+            5 => {
+                let args = std::mem::take(&mut self.stack);
+                for pair in args.chunks_exact(2) {
+                    self.line_to(self.x + pair[0], self.y + pair[1]);
+                }
+            }
+            6 | 7 => {
+                let args = std::mem::take(&mut self.stack);
+                let mut horizontal = b == 6;
+                for &d in &args {
+                    if horizontal {
+                        self.line_to(self.x + d, self.y);
+                    } else {
+                        self.line_to(self.x, self.y + d);
+                    }
+                    horizontal = !horizontal;
+                }
+            }
+            // rrcurveto / hhcurveto / hvcurveto / vhcurveto / vvcurveto
+            8 => {
+                let args = std::mem::take(&mut self.stack);
+                for c in args.chunks_exact(6) {
+                    let p0 = (self.x, self.y);
+                    let c1 = (p0.0 + c[0], p0.1 + c[1]);
+                    let c2 = (c1.0 + c[2], c1.1 + c[3]);
+                    let e = (c2.0 + c[4], c2.1 + c[5]);
+                    self.curve_to(c1, c2, e);
+                }
+            }
+            27 => {
+                // hhcurveto: optional leading dy1, then groups of 4.
+                let mut args = std::mem::take(&mut self.stack);
+                let mut dy1 = 0.0;
+                if args.len() % 4 == 1 {
+                    dy1 = args.remove(0);
+                }
+                for (i, c) in args.chunks_exact(4).enumerate() {
+                    let p0 = (self.x, self.y);
+                    let c1 = (p0.0 + c[0], p0.1 + if i == 0 { dy1 } else { 0.0 });
+                    let c2 = (c1.0 + c[1], c1.1 + c[2]);
+                    let e = (c2.0 + c[3], c2.1);
+                    self.curve_to(c1, c2, e);
+                }
+            }
+            26 => {
+                // vvcurveto: optional leading dx1, then groups of 4.
+                let mut args = std::mem::take(&mut self.stack);
+                let mut dx1 = 0.0;
+                if args.len() % 4 == 1 {
+                    dx1 = args.remove(0);
+                }
+                for (i, c) in args.chunks_exact(4).enumerate() {
+                    let p0 = (self.x, self.y);
+                    let c1 = (p0.0 + if i == 0 { dx1 } else { 0.0 }, p0.1 + c[0]);
+                    let c2 = (c1.0 + c[1], c1.1 + c[2]);
+                    let e = (c2.0, c2.1 + c[3]);
+                    self.curve_to(c1, c2, e);
+                }
+            }
+            31 | 30 => {
+                // hvcurveto (31) / vhcurveto (30): groups of 4,
+                // alternating orientation, optional final delta.
+                let args = std::mem::take(&mut self.stack);
+                let mut horizontal_first = b == 31;
+                let mut i = 0;
+                while i + 4 <= args.len() {
+                    let c = &args[i..i + 4];
+                    let last_group = i + 4 >= args.len() - (args.len() % 4);
+                    let extra = if last_group && args.len() % 4 == 1 {
+                        args[args.len() - 1]
+                    } else {
+                        0.0
+                    };
+                    let p0 = (self.x, self.y);
+                    let (c1, c2, e) = if horizontal_first {
+                        let c1 = (p0.0 + c[0], p0.1);
+                        let c2 = (c1.0 + c[1], c1.1 + c[2]);
+                        let e = (c2.0 + extra, c2.1 + c[3]);
+                        (c1, c2, e)
+                    } else {
+                        let c1 = (p0.0, p0.1 + c[0]);
+                        let c2 = (c1.0 + c[1], c1.1 + c[2]);
+                        let e = (c2.0 + c[3], c2.1 + extra);
+                        (c1, c2, e)
+                    };
+                    self.curve_to(c1, c2, e);
+                    horizontal_first = !horizontal_first;
+                    i += 4;
+                }
+            }
+            // rcurveline / rlinecurve
+            24 => {
+                let args = std::mem::take(&mut self.stack);
+                let mut i = 0;
+                while i + 6 <= args.len().saturating_sub(2) {
+                    let c = &args[i..i + 6];
+                    let p0 = (self.x, self.y);
+                    let c1 = (p0.0 + c[0], p0.1 + c[1]);
+                    let c2 = (c1.0 + c[2], c1.1 + c[3]);
+                    let e = (c2.0 + c[4], c2.1 + c[5]);
+                    self.curve_to(c1, c2, e);
+                    i += 6;
+                }
+                if args.len() >= 2 {
+                    let n = args.len();
+                    self.line_to(self.x + args[n - 2], self.y + args[n - 1]);
+                }
+            }
+            25 => {
+                let args = std::mem::take(&mut self.stack);
+                let mut i = 0;
+                while i + 2 <= args.len().saturating_sub(6) {
+                    self.line_to(self.x + args[i], self.y + args[i + 1]);
+                    i += 2;
+                }
+                if args.len() >= 6 {
+                    let c = &args[args.len() - 6..];
+                    let p0 = (self.x, self.y);
+                    let c1 = (p0.0 + c[0], p0.1 + c[1]);
+                    let c2 = (c1.0 + c[2], c1.1 + c[3]);
+                    let e = (c2.0 + c[4], c2.1 + c[5]);
+                    self.curve_to(c1, c2, e);
+                }
+            }
+            // hintmask / cntrmask: stem operands may precede, then
+            // ceil(stem_count/8) mask bytes follow in the stream.
+            19 | 20 => {
+                if !self.stack.is_empty() {
+                    self.drop_width(true);
+                    self.stem_count += self.stack.len() / 2;
+                    self.stack.clear();
+                }
+                let mask_bytes = self.stem_count.div_ceil(8);
+                *pc = (*pc + mask_bytes).min(end);
+            }
+            // callsubr / callgsubr
+            10 | 29 => {
+                let Some(number) = self.stack.pop() else {
+                    return false;
+                };
+                let subrs = if b == 10 {
+                    self.local_subrs
+                } else {
+                    self.global_subrs
+                };
+                let index = number as i32 + subr_bias(subrs.len());
+                let Some(&(start, sub_end)) =
+                    usize::try_from(index).ok().and_then(|i| subrs.get(i))
+                else {
+                    return false;
+                };
+                if self.depth >= 10 {
+                    return false;
+                }
+                self.depth += 1;
+                self.run(start, sub_end);
+                self.depth -= 1;
+            }
+            11 => return false, // return: stop this (sub)charstring
+            14 => {
+                // endchar; 4/5 operands = deprecated seac composite,
+                // which we do not compose (base path already drawn).
+                self.done = true;
+                self.stack.clear();
+            }
+            _ => return false, // reserved/unknown operator
+        }
+        true
+    }
+
+    /// Two-byte (12 xx) operators: flex, arithmetic, storage.
+    fn escape_op(&mut self, b2: u8) {
+        match b2 {
+            // hflex / flex / hflex1 / flex1
+            34 => {
+                let a = std::mem::take(&mut self.stack);
+                if a.len() >= 7 {
+                    let p0 = (self.x, self.y);
+                    let c1 = (p0.0 + a[0], p0.1);
+                    let c2 = (c1.0 + a[1], c1.1 + a[2]);
+                    let e = (c2.0 + a[3], c2.1);
+                    self.curve_to(c1, c2, e);
+                    let p1 = (self.x, self.y);
+                    let c1 = (p1.0 + a[4], p1.1);
+                    let c2 = (c1.0 + a[5], c1.1 - a[2]);
+                    let e = (c2.0 + a[6], c2.1);
+                    self.curve_to(c1, c2, e);
+                }
+            }
+            35 => {
+                let a = std::mem::take(&mut self.stack);
+                if a.len() >= 12 {
+                    for c in a.chunks_exact(6).take(2) {
+                        let p0 = (self.x, self.y);
+                        let c1 = (p0.0 + c[0], p0.1 + c[1]);
+                        let c2 = (c1.0 + c[2], c1.1 + c[3]);
+                        let e = (c2.0 + c[4], c2.1 + c[5]);
+                        self.curve_to(c1, c2, e);
+                    }
+                }
+            }
+            36 => {
+                let a = std::mem::take(&mut self.stack);
+                if a.len() >= 9 {
+                    let p0 = (self.x, self.y);
+                    let c1 = (p0.0 + a[0], p0.1 + a[1]);
+                    let c2 = (c1.0 + a[2], c1.1 + a[3]);
+                    let e = (c2.0 + a[4], c2.1);
+                    self.curve_to(c1, c2, e);
+                    let p1 = (self.x, self.y);
+                    let c1 = (p1.0 + a[5], p1.1);
+                    let c2 = (c1.0 + a[6], c1.1 + a[7]);
+                    let e = (c2.0 + a[8], p0.1);
+                    self.curve_to(c1, c2, e);
+                }
+            }
+            37 => {
+                let a = std::mem::take(&mut self.stack);
+                if a.len() >= 11 {
+                    let start = (self.x, self.y);
+                    let mut dx = 0.0;
+                    let mut dy = 0.0;
+                    for c in a[..6].chunks_exact(6) {
+                        dx += c[0] + c[2] + c[4];
+                        dy += c[1] + c[3] + c[5];
+                        let p0 = (self.x, self.y);
+                        let c1 = (p0.0 + c[0], p0.1 + c[1]);
+                        let c2 = (c1.0 + c[2], c1.1 + c[3]);
+                        let e = (c2.0 + c[4], c2.1 + c[5]);
+                        self.curve_to(c1, c2, e);
+                    }
+                    let c = &a[6..11];
+                    dx += c[0] + c[2];
+                    dy += c[1] + c[3];
+                    let p0 = (self.x, self.y);
+                    let c1 = (p0.0 + c[0], p0.1 + c[1]);
+                    let c2 = (c1.0 + c[2], c1.1 + c[3]);
+                    // Final point closes back to the start's x or y,
+                    // whichever accumulated displacement is larger.
+                    let e = if dx.abs() > dy.abs() {
+                        (c2.0 + c[4], start.1)
+                    } else {
+                        (start.0, c2.1 + c[4])
+                    };
+                    self.curve_to(c1, c2, e);
+                }
+            }
+            // Arithmetic / storage (TN #5177 Table 3).
+            9 => {
+                if let Some(v) = self.stack.last_mut() {
+                    *v = v.abs();
+                }
+            }
+            10 | 11 | 12 | 15 | 24 => {
+                let Some(b) = self.stack.pop() else { return };
+                let Some(a) = self.stack.pop() else { return };
+                self.stack.push(match b2 {
+                    10 => a + b,
+                    11 => a - b,
+                    12 => {
+                        if b == 0.0 {
+                            0.0
+                        } else {
+                            a / b
+                        }
+                    }
+                    15 => {
+                        if a == b {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    }
+                    _ => a * b,
+                });
+            }
+            14 => {
+                if let Some(v) = self.stack.last_mut() {
+                    *v = -*v;
+                }
+            }
+            18 => {
+                self.stack.pop(); // drop
+            }
+            20 => {
+                // put: value index ->
+                let Some(idx) = self.stack.pop() else { return };
+                let Some(value) = self.stack.pop() else {
+                    return;
+                };
+                if let Some(slot) = self.transient.get_mut(idx as usize) {
+                    *slot = value;
+                }
+            }
+            21 => {
+                // get: index -> transient value
+                if let Some(idx) = self.stack.pop() {
+                    let value = self.transient.get(idx as usize).copied().unwrap_or(0.0);
+                    self.stack.push(value);
+                }
+            }
+            22 => {
+                // ifelse: a b c d -> a if c <= d else b
+                let (Some(d), Some(c), Some(b), Some(a)) = (
+                    self.stack.pop(),
+                    self.stack.pop(),
+                    self.stack.pop(),
+                    self.stack.pop(),
+                ) else {
+                    return;
+                };
+                self.stack.push(if c <= d { a } else { b });
+            }
+            23 => {
+                // random: deterministic 0.5 — outline shape must not
+                // vary between runs.
+                self.stack.push(0.5);
+            }
+            26 => {
+                if let Some(v) = self.stack.last_mut() {
+                    *v = v.max(0.0).sqrt();
+                }
+            }
+            27 => {
+                if let Some(&v) = self.stack.last() {
+                    self.stack.push(v); // dup
+                }
+            }
+            28 => {
+                let n = self.stack.len();
+                if n >= 2 {
+                    self.stack.swap(n - 1, n - 2); // exch
+                }
+            }
+            29 => {
+                // index: copy the element n deep (0 = top).
+                if let Some(idx) = self.stack.pop() {
+                    let value = self
+                        .stack
+                        .get(self.stack.len().saturating_sub(1 + idx as usize))
+                        .copied()
+                        .unwrap_or(0.0);
+                    self.stack.push(value);
+                }
+            }
+            30 => {
+                // roll: n j -> rotate top n elements by j.
+                let Some(j) = self.stack.pop() else { return };
+                let Some(n) = self.stack.pop() else { return };
+                let n = (n as usize).min(self.stack.len());
+                if n > 1 {
+                    let start = self.stack.len() - n;
+                    let shift = (j as i32).rem_euclid(n as i32) as usize;
+                    self.stack[start..].rotate_right(shift);
+                }
+            }
+            _ => {
+                // Reserved escape operators: clear the stack so a
+                // following path operator is not fed stale operands.
+                self.stack.clear();
+            }
+        }
+    }
+}
+
+/// Flatten a cubic Bézier into on-curve points appended to `out`
+/// (excluding the start, including the end). Tolerance is in font
+/// units: 0.5 units at 1000 upem is ~0.008 px at 16 px text.
+fn flatten_cubic(
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+    p3: (f32, f32),
+    depth: u32,
+    out: &mut Vec<Point>,
+) {
+    // Flatness: max distance of control points from the chord.
+    let flat = |p: (f32, f32)| {
+        let (dx, dy) = (p3.0 - p0.0, p3.1 - p0.1);
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 0.001 {
+            let (ex, ey) = (p.0 - p0.0, p.1 - p0.1);
+            (ex * ex + ey * ey).sqrt()
+        } else {
+            ((p.0 - p0.0) * dy - (p.1 - p0.1) * dx).abs() / len
+        }
+    };
+    if depth >= 12 || (flat(p1) < 0.5 && flat(p2) < 0.5) {
+        out.push(Point {
+            x: p3.0,
+            y: p3.1,
+            on_curve: true,
+        });
+        return;
+    }
+    let mid = |a: (f32, f32), b: (f32, f32)| ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+    let (a, b, c) = (mid(p0, p1), mid(p1, p2), mid(p2, p3));
+    let (d, e) = (mid(a, b), mid(b, c));
+    let m = mid(d, e);
+    flatten_cubic(p0, a, d, m, depth + 1, out);
+    flatten_cubic(m, e, c, p3, depth + 1, out);
+}
