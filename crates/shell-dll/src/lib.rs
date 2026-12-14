@@ -1,6 +1,7 @@
 //! `crabby_shell.dll` — Windows Explorer shell extension.
 //!
-//! Explorer thumbnail providers are in-proc COM servers, so
+//! Explorer thumbnail providers and preview handlers are
+//! in-proc COM servers, so
 //! they cannot live in `crabbyfiles.exe`; this cdylib is the
 //! DLL that ships beside the exe (installer + zip; see
 //! `packaging/windows/`). It is a thin composition layer:
@@ -9,8 +10,11 @@
 //!   `HBITMAP` creation and registry plan live in
 //!   `platform::windows_com` / `platform::shell`;
 //! - image decoding lives in `render::image`;
-//! - this crate wires the decoder into the provider and
-//!   re-exports the four standard COM DLL entry points.
+//! - this crate wires the decoder into the thumbnail provider
+//!   and the preview handler (`IPreviewHandler` & friends,
+//!   painting the decoded image/PDF first page into Explorer's
+//!   preview pane) and re-exports the four standard COM DLL
+//!   entry points.
 //!
 //! Registration is per-user (`HKCU`, no admin): either from
 //! the app (Settings → System thumbnail toggle, or
@@ -58,6 +62,7 @@ fn ensure_decoder_registered() {
 
 /// Standard COM entry point: Explorer asks for the class
 /// factory for our thumbnail-provider / preview-handler CLSID.
+/// The decoder is registered first so both handlers can decode.
 ///
 /// # Safety
 /// `clsid`, `iid`, and `out` must be valid pointers per COM rules.
@@ -165,5 +170,40 @@ mod tests {
             ((*vtbl).base.release)(out);
         }
         assert_eq!(DllCanUnloadNow(), windows_com::S_OK);
+    }
+    #[test]
+    fn preview_handler_creates_through_dll_entry_point() {
+        // The preview CLSID must produce a real handler (not
+        // E_NOTIMPL) with the decoder wired in by
+        // DllGetClassObject, on any OS.
+        let mut factory: *mut c_void = std::ptr::null_mut();
+        let hr = unsafe {
+            DllGetClassObject(
+                &windows_com::CLSID_PREVIEW,
+                &windows_com::IID_ICLASS_FACTORY,
+                &mut factory,
+            )
+        };
+        assert_eq!(hr, windows_com::S_OK);
+        unsafe {
+            let fvtbl = *(factory as *const *const windows_com::IClassFactoryVtbl);
+            let mut handler: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                ((*fvtbl).create_instance)(
+                    factory,
+                    std::ptr::null_mut(),
+                    &windows_com::IID_IPREVIEW_HANDLER,
+                    &mut handler,
+                ),
+                windows_com::S_OK
+            );
+            assert!(!handler.is_null());
+            let hvtbl = *(handler as *const *const windows_com::IPreviewHandlerVtbl);
+            // No Initialize yet: DoPreview fails cleanly.
+            assert_eq!(((*hvtbl).do_preview)(handler), windows_com::E_FAIL);
+            assert_eq!(((*hvtbl).unload)(handler), windows_com::S_OK);
+            assert_eq!(((*hvtbl).base.release)(handler), 0);
+            ((*fvtbl).base.release)(factory);
+        }
     }
 }

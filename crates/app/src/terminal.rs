@@ -1,9 +1,11 @@
-//! Embedded terminal: a real PTY running the user's shell (Linux
-//! `forkpty`), an ANSI/VT parser (SGR colors incl. 256/RGB, cursor
-//! movement, erase, scroll regions, alternate screen, OSC title), and
-//! scrollback. Rendering lives in `views.rs`; this module is the model
-//! plus the PTY session. Std-only; FFI straight to libc/libutil symbols
-//! already in the process. Non-Linux builds get an honest stub pane.
+//! Embedded terminal: a real PTY running the user's shell (Linux/
+//! macOS `forkpty`, Windows ConPTY), an ANSI/VT parser (SGR colors
+//! incl. 256/RGB, cursor movement, erase, scroll regions, alternate
+//! screen, OSC title), and scrollback. Rendering lives in
+//! `views.rs`; this module is the model plus the PTY session.
+//! Std-only; FFI straight to libc/libutil or kernel32 symbols
+//! already in the process. Other platforms (and Windows older
+//! than 10 1809, where ConPTY does not exist) get an honest stub.
 
 use foundation::Color;
 use platform::{Key, Modifiers};
@@ -789,7 +791,508 @@ mod pty {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+/// Pure helpers for the Windows ConPTY backend, compiled on
+/// Windows and in tests on any OS so the command-line, sizing
+/// and environment logic is unit-tested off Windows too.
+#[cfg(any(windows, test))]
+mod conpty_helpers {
+    /// ConPTY size is a Win32 `COORD` (i16 pair); clamp the
+    /// grid size into its range, never zero.
+    pub fn clamp_coord(cols: usize, rows: usize) -> (i16, i16) {
+        (
+            cols.clamp(1, i16::MAX as usize) as i16,
+            rows.clamp(1, i16::MAX as usize) as i16,
+        )
+    }
+
+    /// Shell to run: `%COMSPEC%` when set (the user's configured
+    /// command interpreter, normally cmd.exe), else cmd.exe.
+    pub fn choose_shell(comspec: Option<&str>) -> String {
+        match comspec.map(str::trim) {
+            Some(shell) if !shell.is_empty() => shell.to_string(),
+            _ => "cmd.exe".to_string(),
+        }
+    }
+
+    /// `CreateProcessW` command line for the shell: quoted when
+    /// the path contains spaces, NUL-terminated wide string.
+    /// The buffer must be mutable — CreateProcessW may write
+    /// into it.
+    pub fn command_line_wide(shell: &str) -> Vec<u16> {
+        let needs_quotes =
+            shell.contains([' ', '\t']) && !(shell.starts_with('"') && shell.ends_with('"'));
+        let line = if needs_quotes {
+            format!("\"{shell}\"")
+        } else {
+            shell.to_string()
+        };
+        line.encode_utf16().chain([0]).collect()
+    }
+
+    pub fn wide_nul(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain([0]).collect()
+    }
+
+    /// Environment block for `CreateProcessW`
+    /// (`CREATE_UNICODE_ENVIRONMENT`): `NAME=value\0` entries
+    /// sorted by name, double-NUL terminated, with `TERM` /
+    /// `COLORTERM` forced to what our VT parser speaks (same
+    /// values the Unix backend sets). Duplicate names keep the
+    /// last value; malformed names are dropped.
+    pub fn build_env_block(vars: impl IntoIterator<Item = (String, String)>) -> Vec<u16> {
+        let mut entries: Vec<(String, String)> = Vec::new();
+        let mut set = |name: &str, value: String| {
+            if name.is_empty() || name.contains('=') {
+                return;
+            }
+            if let Some(existing) = entries
+                .iter_mut()
+                .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            {
+                existing.1 = value;
+            } else {
+                entries.push((name.to_string(), value));
+            }
+        };
+        for (name, value) in vars {
+            set(&name, value);
+        }
+        set("TERM", "xterm-256color".to_string());
+        set("COLORTERM", "truecolor".to_string());
+        entries.sort_by(|a, b| a.0.to_ascii_uppercase().cmp(&b.0.to_ascii_uppercase()));
+        let mut block = Vec::new();
+        for (name, value) in entries {
+            block.extend(format!("{name}={value}").encode_utf16());
+            block.push(0);
+        }
+        block.push(0);
+        block
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod pty {
+    //! Windows ConPTY backend: `CreatePseudoConsole` over two
+    //! pipes, shell attached via `PROC_THREAD_ATTRIBUTE_
+    //! PSEUDOCONSOLE`. The ConPTY entry points are loaded
+    //! dynamically from kernel32 so the exe still starts on
+    //! Windows older than 10 1809 (where spawn then reports
+    //! the honest unsupported error instead). Output is VT
+    //! sequences, same as the Unix PTY, so the grid/parser
+    //! above is shared. Never run on real Windows yet — see
+    //! docs/SHELL_INTEGRATION.md sibling caveats; the pure
+    //! helpers are unit-tested on any OS.
+
+    use super::conpty_helpers::{
+        build_env_block, choose_shell, clamp_coord, command_line_wide, wide_nul,
+    };
+    use std::ffi::c_void;
+    use std::path::Path;
+    use std::sync::mpsc::{channel, Receiver};
+    use std::sync::OnceLock;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Coord {
+        x: i16,
+        y: i16,
+    }
+
+    #[repr(C)]
+    struct StartupInfoW {
+        cb: u32,
+        reserved: *mut u16,
+        desktop: *mut u16,
+        title: *mut u16,
+        x: u32,
+        y: u32,
+        x_size: u32,
+        y_size: u32,
+        x_count_chars: u32,
+        y_count_chars: u32,
+        fill_attribute: u32,
+        flags: u32,
+        show_window: u16,
+        reserved2_count: u16,
+        reserved2: *mut u8,
+        std_input: isize,
+        std_output: isize,
+        std_error: isize,
+    }
+
+    #[repr(C)]
+    struct StartupInfoExW {
+        startup_info: StartupInfoW,
+        attribute_list: *mut c_void,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessInformation {
+        process: isize,
+        thread: isize,
+        process_id: u32,
+        thread_id: u32,
+    }
+
+    type CreatePseudoConsoleFn =
+        unsafe extern "system" fn(Coord, isize, isize, u32, *mut isize) -> i32;
+    type ResizePseudoConsoleFn = unsafe extern "system" fn(isize, Coord) -> i32;
+    type ClosePseudoConsoleFn = unsafe extern "system" fn(isize);
+
+    #[derive(Clone, Copy)]
+    struct ConPtyFns {
+        create: CreatePseudoConsoleFn,
+        resize: ResizePseudoConsoleFn,
+        close: ClosePseudoConsoleFn,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreatePipe(
+            read_pipe: *mut isize,
+            write_pipe: *mut isize,
+            pipe_attributes: *const c_void,
+            size: u32,
+        ) -> i32;
+        fn CloseHandle(handle: isize) -> i32;
+        fn ReadFile(
+            file: isize,
+            buffer: *mut c_void,
+            bytes_to_read: u32,
+            bytes_read: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
+        fn WriteFile(
+            file: isize,
+            buffer: *const c_void,
+            bytes_to_write: u32,
+            bytes_written: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
+        fn CreateProcessW(
+            application_name: *const u16,
+            command_line: *mut u16,
+            process_attributes: *mut c_void,
+            thread_attributes: *mut c_void,
+            inherit_handles: i32,
+            creation_flags: u32,
+            environment: *mut c_void,
+            current_directory: *const u16,
+            startup_info: *const StartupInfoExW,
+            process_information: *mut ProcessInformation,
+        ) -> i32;
+        fn WaitForSingleObject(handle: isize, milliseconds: u32) -> u32;
+        fn TerminateProcess(process: isize, exit_code: u32) -> i32;
+        fn InitializeProcThreadAttributeList(
+            attribute_list: *mut c_void,
+            attribute_count: u32,
+            flags: u32,
+            size: *mut usize,
+        ) -> i32;
+        fn UpdateProcThreadAttribute(
+            attribute_list: *mut c_void,
+            flags: u32,
+            attribute: usize,
+            value: *mut c_void,
+            size: usize,
+            previous_value: *mut c_void,
+            return_size: *mut usize,
+        ) -> i32;
+        fn DeleteProcThreadAttributeList(attribute_list: *mut c_void);
+        fn GetModuleHandleW(module_name: *const u16) -> isize;
+        fn GetProcAddress(module: isize, proc_name: *const u8) -> *mut c_void;
+    }
+
+    /// Resolve the ConPTY entry points once. `None` on Windows
+    /// older than 10 1809, where they do not exist.
+    fn conpty_fns() -> Option<ConPtyFns> {
+        static FNS: OnceLock<Option<ConPtyFns>> = OnceLock::new();
+        *FNS.get_or_init(|| unsafe {
+            let kernel32 = GetModuleHandleW(wide_nul("kernel32.dll").as_ptr());
+            if kernel32 == 0 {
+                return None;
+            }
+            let create = GetProcAddress(kernel32, b"CreatePseudoConsole\0".as_ptr());
+            let resize = GetProcAddress(kernel32, b"ResizePseudoConsole\0".as_ptr());
+            let close = GetProcAddress(kernel32, b"ClosePseudoConsole\0".as_ptr());
+            if create.is_null() || resize.is_null() || close.is_null() {
+                return None;
+            }
+            Some(ConPtyFns {
+                create: std::mem::transmute::<*mut c_void, CreatePseudoConsoleFn>(create),
+                resize: std::mem::transmute::<*mut c_void, ResizePseudoConsoleFn>(resize),
+                close: std::mem::transmute::<*mut c_void, ClosePseudoConsoleFn>(close),
+            })
+        })
+    }
+
+    const PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE: usize = 0x0002_0016;
+    const EXTENDED_STARTUPINFO_PRESENT: u32 = 0x0008_0000;
+    const CREATE_UNICODE_ENVIRONMENT: u32 = 0x0000_0400;
+    const STARTF_USESTDHANDLES: u32 = 0x0000_0100;
+    const WAIT_OBJECT_0: u32 = 0;
+
+    pub struct PtySession {
+        fns: ConPtyFns,
+        hpc: isize,
+        /// Write end of the ConPTY input pipe.
+        input_write: isize,
+        process: isize,
+        pub rx: Receiver<Vec<u8>>,
+        pub exited: bool,
+    }
+
+    impl PtySession {
+        pub fn spawn(cwd: &Path, cols: usize, rows: usize) -> std::io::Result<Self> {
+            let fns = conpty_fns().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    crate::i18n::t("term.needs_pty"),
+                )
+            })?;
+            let shell = choose_shell(std::env::var("COMSPEC").ok().as_deref());
+            let mut env_block = build_env_block(std::env::vars_os().map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.to_string_lossy().into_owned(),
+                )
+            }));
+            let (x, y) = clamp_coord(cols, rows);
+            // Pipes: we write input_write, ConPTY reads
+            // input_read; ConPTY writes output_write, we read
+            // output_read.
+            let (mut input_read, mut input_write) = (0isize, 0isize);
+            let (mut output_read, mut output_write) = (0isize, 0isize);
+            // SAFETY: out-params are live locals; null security
+            // attributes = non-inheritable handles, which is
+            // what ConPTY wants (the attribute list, not handle
+            // inheritance, attaches the child).
+            unsafe {
+                if CreatePipe(&mut input_read, &mut input_write, std::ptr::null(), 0) == 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if CreatePipe(&mut output_read, &mut output_write, std::ptr::null(), 0) == 0 {
+                    let err = std::io::Error::last_os_error();
+                    CloseHandle(input_read);
+                    CloseHandle(input_write);
+                    return Err(err);
+                }
+            }
+            let mut hpc: isize = 0;
+            // SAFETY: pipe ends are valid; ownership of
+            // input_read/output_write passes to the pseudoconsole
+            // session, so we close our copies right after.
+            let hr = unsafe { (fns.create)(Coord { x, y }, input_read, output_write, 0, &mut hpc) };
+            unsafe {
+                CloseHandle(input_read);
+                CloseHandle(output_write);
+            }
+            if hr < 0 || hpc == 0 {
+                unsafe {
+                    CloseHandle(input_write);
+                    CloseHandle(output_read);
+                }
+                return Err(std::io::Error::from_raw_os_error(hr));
+            }
+            // Attribute list carrying the pseudoconsole handle.
+            let mut attr_size: usize = 0;
+            // SAFETY: sizing call with null list, per docs.
+            unsafe {
+                InitializeProcThreadAttributeList(std::ptr::null_mut(), 1, 0, &mut attr_size);
+            }
+            let mut attr_list = vec![0u8; attr_size];
+            let attr_ptr = attr_list.as_mut_ptr() as *mut c_void;
+            // SAFETY: attr_list is attr_size bytes, as queried.
+            let ok = unsafe {
+                InitializeProcThreadAttributeList(attr_ptr, 1, 0, &mut attr_size) != 0
+                    && UpdateProcThreadAttribute(
+                        attr_ptr,
+                        0,
+                        PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+                        hpc as *mut c_void,
+                        std::mem::size_of::<isize>(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    ) != 0
+            };
+            if !ok {
+                let err = std::io::Error::last_os_error();
+                unsafe {
+                    DeleteProcThreadAttributeList(attr_ptr);
+                    (fns.close)(hpc);
+                    CloseHandle(input_write);
+                    CloseHandle(output_read);
+                }
+                return Err(err);
+            }
+            let startup = StartupInfoExW {
+                startup_info: StartupInfoW {
+                    cb: std::mem::size_of::<StartupInfoExW>() as u32,
+                    reserved: std::ptr::null_mut(),
+                    desktop: std::ptr::null_mut(),
+                    title: std::ptr::null_mut(),
+                    x: 0,
+                    y: 0,
+                    x_size: 0,
+                    y_size: 0,
+                    x_count_chars: 0,
+                    y_count_chars: 0,
+                    fill_attribute: 0,
+                    // Zero std handles + USESTDHANDLES: the
+                    // child must not inherit our console handles;
+                    // ConPTY provides its stdio (MS sample).
+                    flags: STARTF_USESTDHANDLES,
+                    show_window: 0,
+                    reserved2_count: 0,
+                    reserved2: std::ptr::null_mut(),
+                    std_input: 0,
+                    std_output: 0,
+                    std_error: 0,
+                },
+                attribute_list: attr_ptr,
+            };
+            let cwd_wide = wide_nul(&cwd.to_string_lossy());
+            let mut process_info = ProcessInformation::default();
+            // Try in `cwd` first; a vanished folder falls back
+            // to our own directory (Unix backend ignores chdir
+            // failure the same way). Command line is rebuilt
+            // per attempt because CreateProcessW may modify it.
+            let mut spawned = false;
+            for dir in [cwd_wide.as_ptr(), std::ptr::null()] {
+                let mut cmdline = command_line_wide(&shell);
+                // SAFETY: all pointers are live for the call;
+                // inherit_handles = FALSE (ConPTY attribute
+                // attaches the child, pipes stay private).
+                let ok = unsafe {
+                    CreateProcessW(
+                        std::ptr::null(),
+                        cmdline.as_mut_ptr(),
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        0,
+                        EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                        env_block.as_mut_ptr() as *mut c_void,
+                        dir,
+                        &startup,
+                        &mut process_info,
+                    )
+                };
+                if ok != 0 {
+                    spawned = true;
+                    break;
+                }
+            }
+            // SAFETY: attribute list no longer needed either way.
+            unsafe { DeleteProcThreadAttributeList(attr_ptr) };
+            if !spawned {
+                let err = std::io::Error::last_os_error();
+                unsafe {
+                    (fns.close)(hpc);
+                    CloseHandle(input_write);
+                    CloseHandle(output_read);
+                }
+                return Err(err);
+            }
+            unsafe { CloseHandle(process_info.thread) };
+            let (tx, rx) = channel::<Vec<u8>>();
+            std::thread::spawn(move || {
+                // Owns output_read; closes it at EOF. EOF
+                // arrives when the pseudoconsole is closed
+                // (Drop) — a shell exit alone may leave the
+                // pipe open, which poll_exited covers.
+                loop {
+                    let mut buf = vec![0u8; 8192];
+                    let mut read: u32 = 0;
+                    // SAFETY: read into a live buffer from our
+                    // pipe handle.
+                    let ok = unsafe {
+                        ReadFile(
+                            output_read,
+                            buf.as_mut_ptr() as *mut c_void,
+                            buf.len() as u32,
+                            &mut read,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if ok == 0 || read == 0 {
+                        let _ = tx.send(Vec::new()); // EOF marker
+                        break;
+                    }
+                    buf.truncate(read as usize);
+                    if tx.send(buf).is_err() {
+                        break;
+                    }
+                }
+                unsafe { CloseHandle(output_read) };
+            });
+            Ok(Self {
+                fns,
+                hpc,
+                input_write,
+                process: process_info.process,
+                rx,
+                exited: false,
+            })
+        }
+
+        pub fn write(&self, bytes: &[u8]) {
+            let mut off = 0;
+            while off < bytes.len() {
+                let mut written: u32 = 0;
+                // SAFETY: write from a live slice to our pipe.
+                let ok = unsafe {
+                    WriteFile(
+                        self.input_write,
+                        bytes[off..].as_ptr() as *const c_void,
+                        (bytes.len() - off) as u32,
+                        &mut written,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok == 0 || written == 0 {
+                    break;
+                }
+                off += written as usize;
+            }
+        }
+
+        pub fn resize(&self, cols: usize, rows: usize) {
+            let (x, y) = clamp_coord(cols, rows);
+            // SAFETY: hpc is our live pseudoconsole handle.
+            unsafe { (self.fns.resize)(self.hpc, Coord { x, y }) };
+        }
+
+        pub fn poll_exited(&mut self) -> bool {
+            if self.exited {
+                return true;
+            }
+            // SAFETY: wait on our child process handle, no block.
+            if unsafe { WaitForSingleObject(self.process, 0) } == WAIT_OBJECT_0 {
+                self.exited = true;
+            }
+            self.exited
+        }
+    }
+
+    impl Drop for PtySession {
+        fn drop(&mut self) {
+            // SAFETY: terminate a still-running shell, close the
+            // pseudoconsole (reader thread then sees EOF and
+            // closes output_read itself), release our handles.
+            unsafe {
+                if WaitForSingleObject(self.process, 0) != WAIT_OBJECT_0 {
+                    TerminateProcess(self.process, 1);
+                }
+                (self.fns.close)(self.hpc);
+                CloseHandle(self.input_write);
+                CloseHandle(self.process);
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 mod pty {
     use std::path::Path;
     use std::sync::mpsc::Receiver;
@@ -1108,5 +1611,58 @@ mod tests {
         assert_eq!(g.screen_text(), vec!["a", "", "b", "c"]);
         g.feed(b"\x1b[M");
         assert_eq!(g.screen_text(), vec!["a", "b", "c", ""]);
+    }
+    #[test]
+    fn conpty_coord_and_shell_choice() {
+        use super::conpty_helpers::{choose_shell, clamp_coord};
+        assert_eq!(clamp_coord(80, 24), (80, 24));
+        assert_eq!(clamp_coord(0, 0), (1, 1));
+        assert_eq!(clamp_coord(usize::MAX, 40_000), (i16::MAX, i16::MAX));
+        assert_eq!(
+            choose_shell(Some(r"C:\Windows\System32\cmd.exe")),
+            r"C:\Windows\System32\cmd.exe"
+        );
+        assert_eq!(choose_shell(Some("  ")), "cmd.exe");
+        assert_eq!(choose_shell(None), "cmd.exe");
+    }
+
+    #[test]
+    fn conpty_command_line_quoting() {
+        use super::conpty_helpers::command_line_wide;
+        let decode = |units: Vec<u16>| String::from_utf16(&units[..units.len() - 1]).unwrap();
+        assert_eq!(decode(command_line_wide("cmd.exe")), "cmd.exe");
+        assert_eq!(
+            decode(command_line_wide(r"C:\Program Files\PowerShell\pwsh.exe")),
+            r#""C:\Program Files\PowerShell\pwsh.exe""#
+        );
+        // Already-quoted paths are left alone; always NUL-terminated.
+        let quoted = command_line_wide(r#""C:\Program Files\pwsh.exe""#);
+        assert_eq!(decode(quoted.clone()), r#""C:\Program Files\pwsh.exe""#);
+        assert_eq!(*quoted.last().unwrap(), 0);
+    }
+
+    #[test]
+    fn conpty_env_block_sorted_with_term() {
+        use super::conpty_helpers::build_env_block;
+        let block = build_env_block([
+            ("Path".to_string(), r"C:\Windows".to_string()),
+            ("TERM".to_string(), "dumb".to_string()),
+            ("bad=name".to_string(), "x".to_string()),
+            ("".to_string(), "y".to_string()),
+            ("APPDATA".to_string(), r"C:\Users\x".to_string()),
+        ]);
+        // Double-NUL terminated; decode entry by entry.
+        assert_eq!(&block[block.len() - 2..], &[0, 0]);
+        let text = String::from_utf16(&block).unwrap();
+        let entries: Vec<&str> = text.split('\0').filter(|e| !e.is_empty()).collect();
+        assert_eq!(
+            entries,
+            vec![
+                r"APPDATA=C:\Users\x",
+                "COLORTERM=truecolor",
+                r"Path=C:\Windows",
+                "TERM=xterm-256color",
+            ]
+        );
     }
 }

@@ -92,7 +92,7 @@ All registration is per-user (`HKCU`), never `HKLM`:
   keys) is the escape hatch.
 - **Thumbnail + preview handlers** — CLSID registration and
   `SystemFileAssociations\<ext>\ShellEx\...` entries for
-  jpg/jpeg/png/gif/webp/bmp, pointing at `crabby_shell.dll`
+  jpg/jpeg/png/gif/webp/bmp/pdf, pointing at `crabby_shell.dll`
   beside the exe. The DLL **ships** (installer and portable zip
   both include it; keep it beside `crabbyfiles.exe`): Explorer
   handlers are in-proc COM servers and cannot live in the main
@@ -102,12 +102,19 @@ All registration is per-user (`HKCU`), never `HKLM`:
   `crates/platform/src/windows_com.rs` and wires in the
   `render` image decoder. `GetThumbnail` is implemented: it
   reads the `IStream` Explorer hands over (32 MiB cap), decodes
-  PNG/JPEG/GIF/WebP/BMP with our own codecs, scales to fit the
-  requested size, and returns a 32bpp top-down `HBITMAP`
-  (premultiplied BGRA, `WTSAT_ARGB`); undecodable files return
-  `E_FAIL` so Explorer falls back to its own handler. The
-  **preview handler object is still `E_NOTIMPL`** on create, so
-  the preview pane registration is inert for now. If
+  PNG/JPEG/GIF/WebP/BMP (and PDF first page) with our own
+  codecs, scales to fit the requested size, and returns a 32bpp
+  top-down `HBITMAP` (premultiplied BGRA, `WTSAT_ARGB`);
+  undecodable files return `E_FAIL` so Explorer falls back to
+  its own handler. The **preview handler is implemented**:
+  `IPreviewHandler` + `IInitializeWithStream` +
+  `IInitializeWithFile` + `IObjectWithSite` + `IOleWindow` +
+  `IPreviewHandlerVisuals`, decoding with the same codecs
+  (32 MiB cap, decode size clamped to the pane) and painting
+  aspect-fitted into a child window of the preview pane,
+  composited over the host background color; undecodable files
+  return `E_FAIL` from `DoPreview` for Explorer's own fallback.
+  If
   `crabby_shell.dll` is missing beside the exe, the Settings
   thumbnail toggle is hidden (already-registered handlers can
   still be turned off) and Explorer ignores the registration.

@@ -570,6 +570,12 @@ pub const PREVIEW_CLSID: &str = "{7E3A9C42-5B2D-4F08-A6E1-9D2C4B8F1057}";
 /// ShellEx category GUIDs defined by Windows.
 pub const SHELLEX_THUMBNAIL: &str = "{BB2E617C-0920-11D1-9A0B-00C04FC2D6C1}";
 pub const SHELLEX_PREVIEW: &str = "{8895B1C6-B41F-4C1C-A562-0D564250836F}";
+/// Extensions our thumbnail + preview handlers register for:
+/// the image formats `render::image::decode_image` handles,
+/// plus PDF (first page). One list for the registry plan and
+/// its removals so they cannot drift apart.
+pub const HANDLER_EXTENSIONS: [&str; 7] =
+    [".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".pdf"];
 
 /// One registry value to write under `HKCU`. `name: None` is the
 /// key's default value.
@@ -705,7 +711,7 @@ pub fn windows_registry_plan(exe: &Path, options: ShellOptions) -> Vec<RegValue>
                 "Apartment".into(),
             ));
         }
-        for ext in [".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"] {
+        for ext in HANDLER_EXTENSIONS {
             plan.push(reg(
                 &format!(
                     r"Software\Classes\SystemFileAssociations\{ext}\ShellEx\{SHELLEX_THUMBNAIL}"
@@ -772,7 +778,7 @@ pub fn windows_registry_removals(options_off: ShellOptions) -> Vec<String> {
     if options_off.thumbnail_preview_handlers {
         keys.push(format!(r"Software\Classes\CLSID\{THUMBNAIL_CLSID}"));
         keys.push(format!(r"Software\Classes\CLSID\{PREVIEW_CLSID}"));
-        for ext in [".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp"] {
+        for ext in HANDLER_EXTENSIONS {
             keys.push(format!(
                 r"Software\Classes\SystemFileAssociations\{ext}\ShellEx\{SHELLEX_THUMBNAIL}"
             ));
@@ -1543,6 +1549,12 @@ mod tests {
         assert_eq!(
             find(&format!(
                 r"Software\Classes\SystemFileAssociations\.png\ShellEx\{SHELLEX_PREVIEW}"
+            )),
+            Some(PREVIEW_CLSID)
+        );
+        assert_eq!(
+            find(&format!(
+                r"Software\Classes\SystemFileAssociations\.pdf\ShellEx\{SHELLEX_PREVIEW}"
             )),
             Some(PREVIEW_CLSID)
         );
