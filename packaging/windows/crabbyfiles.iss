@@ -10,7 +10,7 @@
 ; See installer-notes.md before shipping.
 
 #define AppName "CrabbyFiles"
-#define AppVersion "0.1.0"
+#define AppVersion "0.1.1"
 #define AppPublisher "Roshan Kumar Singh"
 #define AppExeName "crabbyfiles.exe"
 #define ShellDllName "crabby_shell.dll"
