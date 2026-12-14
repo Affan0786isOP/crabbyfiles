@@ -4,8 +4,8 @@
 # - Build matrix produces a downloadable release binary per OS
 #   (Actions tab -> run -> Artifacts), so testers always grab a fresh
 #   native build instead of a stale cross-compiled one.
-# Tests currently run on Linux only; expand to Windows/macOS once the
-# first native builds are green and any platform-assuming tests are fixed.
+# Full test suite + GUI smoke run on Windows and macOS too (below);
+# real-hardware checks (DPI, Gatekeeper, Finder, LAN) still manual.
 name: CI
 
 on:
@@ -84,3 +84,48 @@ jobs:
           name: ${{ matrix.artifact }}
           path: ${{ matrix.binary }}
           if-no-files-found: error
+
+  test-windows:
+    name: Test + GUI smoke (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test workspace (Windows)
+        run: cargo test --workspace
+      - name: Build release binary + shell DLL
+        run: |
+          cargo build --release -p crabbyfiles
+          cargo build --release -p crabby-shell-dll
+      - name: GUI smoke (title, subsystem, RAM, double-click, single-instance)
+        shell: pwsh
+        run: .github/scripts/windows-smoke.ps1 -Exe target/release/crabbyfiles.exe -OutDir smoke-out
+      - name: Upload smoke artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-smoke
+          path: smoke-out
+          if-no-files-found: warn
+
+  test-macos:
+    name: Test + GUI smoke (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Test workspace (macOS)
+        run: cargo test --workspace
+      - name: Build release binary
+        run: cargo build --release -p crabbyfiles
+      - name: GUI smoke (process, RAM, single-instance; screenshot best-effort)
+        run: .github/scripts/macos-smoke.sh target/release/crabbyfiles smoke-out
+      - name: Upload smoke artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-smoke
+          path: smoke-out
+          if-no-files-found: warn
