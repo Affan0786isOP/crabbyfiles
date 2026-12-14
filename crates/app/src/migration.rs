@@ -1313,6 +1313,7 @@ impl App {
                             &i18n::t(match self.settings.theme_pref {
                                 ThemePref::Light => "settings.light",
                                 ThemePref::Dark => "settings.dark",
+                                ThemePref::Glass => "settings.glass",
                                 ThemePref::System => "common.system_pref",
                             }),
                         ),
