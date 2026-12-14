@@ -107,7 +107,7 @@ Post this as the first message in `#welcome` and pin it:
 ```text
 🦀 Welcome to CrabbyFiles — one file explorer, identical on Windows, Linux, and Mac. Switch OS, keep your muscle memory.
 
-Built from scratch in Rust: our own UI engine, renderer, and text engine. Zero dependencies above the operating system. No telemetry, no ads, no account. ~14 MB idle RAM.
+Built from scratch in Rust: our own UI engine, renderer, and text engine. Pure Rust, audited pure-Rust crypto — no C, no frameworks. No telemetry, no ads, no account. ~14 MB idle RAM.
 
 ⬇️ Downloads: https://crabbyfiles.com
 💻 Source (MIT): https://github.com/crabbyfiles/crabbyfiles
