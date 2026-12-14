@@ -1,0 +1,16 @@
+# Minimal X11 session: CrabbyFiles is the point, not the desktop.
+xserver-xorg-core
+xserver-xorg-video-all
+xserver-xorg-input-all
+openbox
+lightdm
+network-manager
+dbus-x11
+libx11-6
+fonts-dejavu-core
+fonts-noto-core
+xterm
+sudo
+live-boot
+live-config
+live-config-systemd
