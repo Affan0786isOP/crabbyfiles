@@ -27,6 +27,15 @@ version (currently 0.1.0, pre-release).
   and baseline numbers in `docs/PERFORMANCE.md`.
 
 ### Added
+- **TrueType Collection (`.ttc`) font support** — the text engine
+  now unpacks individual faces from `ttcf` collections (shared
+  tables, one shared copy of the file bytes), the fallback database
+  registers every glyf face of a collection separately, and the
+  curated fallback list includes the Windows/macOS CJK collections
+  (Microsoft YaHei/JhengHei, Yu Gothic, MS Gothic, MingLiU, SimSun,
+  PingFang, Apple SD Gothic Neo), so CJK filenames render on those
+  systems instead of blank. CFF-flavored faces (e.g. Linux's
+  NotoSansCJK `.ttc`) are still skipped until CFF outlines land.
 - **Single-instance guard** — relaunching CrabbyFiles while it
   is running forwards the requested folders to the existing
   window (new tabs + focus) and exits, instead of spawning a

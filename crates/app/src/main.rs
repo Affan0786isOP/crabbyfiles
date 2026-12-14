@@ -275,6 +275,17 @@ impl TextRenderer {
                 "C:\\Windows\\Fonts\\segoeui.ttf",
                 "C:\\Windows\\Fonts\\arial.ttf",
                 "C:\\Windows\\Fonts\\malgun.ttf",
+                // CJK fonts ship as glyf .ttc collections on
+                // Windows/macOS; every face registers separately.
+                "C:\\Windows\\Fonts\\msyh.ttc",
+                "C:\\Windows\\Fonts\\msjh.ttc",
+                "C:\\Windows\\Fonts\\YuGothM.ttc",
+                "C:\\Windows\\Fonts\\msgothic.ttc",
+                "C:\\Windows\\Fonts\\mingliu.ttc",
+                "C:\\Windows\\Fonts\\simsun.ttc",
+                "/System/Library/Fonts/PingFang.ttc",
+                "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
             ] {
                 db.add_file(std::path::Path::new(path));
             }
@@ -284,6 +295,16 @@ impl TextRenderer {
                 "DejaVu Sans",
                 "Droid Sans Fallback",
                 "Segoe UI",
+                "Microsoft YaHei",
+                "Microsoft JhengHei",
+                "Yu Gothic",
+                "PingFang SC",
+                "PingFang",
+                "Malgun Gothic",
+                "Apple SD Gothic Neo",
+                "MS Gothic",
+                "MingLiU",
+                "SimSun",
             ]);
             *slot = Some(db);
         }
