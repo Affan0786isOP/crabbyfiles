@@ -2260,15 +2260,57 @@ mod tests {
             fake_release(got_site);
             // Window + rect, then preview. Off Windows no child
             // window is created, but the decode/state must work.
+            // On Windows DoPreview creates a real child window, so
+            // the parent must be a real HWND (a fake one correctly
+            // fails CreateWindowExW with E_FAIL - caught by CI).
+            #[cfg(windows)]
+            let parent_hwnd: isize = {
+                #[link(name = "user32")]
+                extern "system" {
+                    fn CreateWindowExW(
+                        ex_style: u32,
+                        class_name: *const u16,
+                        window_name: *const u16,
+                        style: u32,
+                        x: i32,
+                        y: i32,
+                        w: i32,
+                        h: i32,
+                        parent: isize,
+                        menu: isize,
+                        instance: isize,
+                        param: *mut c_void,
+                    ) -> isize;
+                }
+                let class: Vec<u16> = "STATIC".encode_utf16().chain([0]).collect();
+                let hwnd = CreateWindowExW(
+                    0,
+                    class.as_ptr(),
+                    std::ptr::null(),
+                    0x8000_0000, // WS_POPUP, never shown
+                    0,
+                    0,
+                    800,
+                    600,
+                    0,
+                    0,
+                    module_handle(),
+                    std::ptr::null_mut(),
+                );
+                assert_ne!(hwnd, 0, "CreateWindowExW STATIC parent");
+                hwnd
+            };
+            #[cfg(not(windows))]
+            let parent_hwnd: isize = 0x1234;
             let rect = PreviewRect {
                 left: 0,
                 top: 0,
                 right: 800,
                 bottom: 600,
             };
-            assert_eq!(((*hvtbl).set_window)(this, 0x1234, &rect), S_OK);
+            assert_eq!(((*hvtbl).set_window)(this, parent_hwnd, &rect), S_OK);
             assert_eq!(
-                ((*hvtbl).set_window)(this, 0x1234, std::ptr::null()),
+                ((*hvtbl).set_window)(this, parent_hwnd, std::ptr::null()),
                 E_POINTER
             );
             assert_eq!(((*hvtbl).do_preview)(this), S_OK);
@@ -2287,7 +2329,7 @@ mod tests {
             let mut focus: isize = 0;
             assert_eq!(((*hvtbl).query_focus)(this, &mut focus), S_OK);
             #[cfg(not(windows))]
-            assert_eq!(focus, 0x1234);
+            assert_eq!(focus, parent_hwnd);
             assert_eq!(
                 ((*hvtbl).translate_accelerator)(this, std::ptr::null_mut()),
                 E_POINTER
@@ -2317,7 +2359,7 @@ mod tests {
             let mut hwnd: isize = 0;
             assert_eq!(((*ovtbl).get_window)(ole, &mut hwnd), S_OK);
             #[cfg(not(windows))]
-            assert_eq!(hwnd, 0x1234);
+            assert_eq!(hwnd, parent_hwnd);
             assert_eq!(((*ovtbl).context_sensitive_help)(ole, 1), S_OK);
             // Unload clears everything; a second DoPreview fails.
             assert_eq!(((*hvtbl).unload)(this), S_OK);
@@ -2330,6 +2372,14 @@ mod tests {
             }
             fake_release(fake as *mut c_void);
             assert_eq!(preview_release(this), 0);
+            #[cfg(windows)]
+            {
+                #[link(name = "user32")]
+                extern "system" {
+                    fn DestroyWindow(hwnd: isize) -> i32;
+                }
+                DestroyWindow(parent_hwnd);
+            }
         }
     }
 
