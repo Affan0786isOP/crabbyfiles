@@ -1,3 +1,4 @@
 #!/bin/sh
-# Crabby session: file manager front and center.
-crabbyfiles &
+# Crabby session: Crabby Shell is the desktop (taskbar/launcher/tasks/
+# control). Openbox is only the window manager underneath for now.
+crabby-shell &
