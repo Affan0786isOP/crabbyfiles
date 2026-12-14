@@ -63,7 +63,7 @@ namcap PKGBUILD *.pkg.tar.zst        # lint recipe and package
 
 # 3. Publish:
 git add PKGBUILD .SRCINFO
-git commit -m "Initial import: crabbyfiles 0.1.1-1"
+git commit -m "Initial import: crabbyfiles 0.1.2-1"
 git push
 ```
 
@@ -74,12 +74,10 @@ both files to the AUR repo, commit, push. The tag `v$pkgver` must
 exist on GitHub before pushing the AUR update, or user builds will
 fail to fetch the source.
 
-Note on versions: `pkgver=0.1.1` pins the latest tagged release.
-The audited-crypto migration (ADR 0002 step 1) landed after that
-tag, so the first AUR update after the next release tag is the one
-whose source actually contains the RustCrypto/dalek primitives;
-until then the package description deliberately only claims
-"pure Rust with its own UI engine", which is true of both.
+Note on versions: `pkgver=0.1.2` pins the latest tagged release,
+the first tag containing the audited-crypto migration (ADR 0002
+step 1), so the packaged source contains the RustCrypto/dalek
+primitives the package description describes.
 
 ## Linux (per-user, any distro)
 

@@ -13,7 +13,7 @@ Updated: 2026-12-14
 | 5 Native Integration | Partial | XDND drag-out, INCR/primary clipboard, shell menus/default handler; IME + HiDPI landed (slice 6, X11/Wayland-mock verified, Windows/macOS code-only); Windows runtime untested |
 | 6 Search/Preview/Archives/Network/Nearby | Mostly done | index+content search, archives as folders, SMB/WebDAV/FTP/SFTP/HTTPS, encrypted nearby + QR/trust; OCR feasibility researched (docs/OCR_FEASIBILITY.md, deferred post-1.0), NFS pending |
 | 7 GPU/A11y/i18n/Plugins | Partial | Vulkan quad compositing of the full UI (slice 2), AT-SPI runtime, 7-lang i18n+RTL, WASM plugins; real-GPU/Windows/Wayland-present + UIA/Orca verification pending |
-| 8 Release | In progress | packaging, signed updates, crash/session, fuzzing, perf pass, v0.1.0 pre-release live; real-hardware validation + code signing pending (research done, purchase not approved) |
+| 8 Release | In progress | packaging, signed updates, crash/session, fuzzing, perf pass, v0.1.2 pre-release; real-hardware validation + code signing pending (research done, purchase not approved) |
 
 ## Pending / blocked (2026-12-14)
 - **fixed2 Windows retest** — CI now proves double-click open
@@ -46,6 +46,10 @@ Updated: 2026-12-14
   run before first push. Procedure: `docs/PACKAGING.md`.
 
 ## Log
+- 2026-12-14: **v0.1.2 pre-release** — glass theme, audited
+  pure-Rust crypto migration, and AUR packaging (recipe bumped to
+  0.1.2-1, still not submitted) shipped; 620 tests. Builds remain
+  unsigned (SmartScreen/Gatekeeper will warn).
 - 2026-12-14: **AUR packaging (ROADMAP Phase 3 step 1).**
   `packaging/aur/PKGBUILD` + `.SRCINFO` for `crabbyfiles` 0.1.1-1
   (x86_64, MIT): source is the tagged GitHub release via

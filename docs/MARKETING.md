@@ -101,7 +101,7 @@ stronger needs a fresh measurement first.
   in our VM benchmark (0.31 s vs 1.27 s).
 - Nearby sharing between Windows/Linux/Mac with PIN/QR pairing and
   end-to-end encryption (real-LAN test still pending — say so).
-- Pre-release 0.1.0; 592 tests green at last full run (update the count
+- Pre-release 0.1.2; 620 tests green at last full run (update the count
   when citing); builds unsigned, so SmartScreen/Gatekeeper will warn.
 - Windows runs on real hardware (views, preview, Quick Look, context
   menus, GPU compositing verified); macOS backend compiles for Apple

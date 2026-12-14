@@ -2,11 +2,13 @@
 
 All notable changes to CrabbyFiles. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow the crate
-version (currently 0.1.1, pre-release).
+version (currently 0.1.2, pre-release).
 
 ## [Unreleased]
+
+## [0.1.2] - 2026-12-14
 - **AUR packaging (ROADMAP Phase 3, step 1)** — source `PKGBUILD` +
-  `.SRCINFO` in `packaging/aur/` for `crabbyfiles` 0.1.1-1: builds
+  `.SRCINFO` in `packaging/aur/` for `crabbyfiles` 0.1.2-1: builds
   the tagged GitHub release with `cargo build --release --locked`
   (fetch in `prepare()`, offline build/check), depends only on
   `libx11` + `hicolor-icon-theme` (Vulkan/fonts are optdepends),

@@ -42,7 +42,7 @@ self-contained executable, no telemetry, no ads, no account.
 
 ## Status — read this before downloading
 
-Pre-release **0.1.0**. **620 tests green**, ~120k lines of Rust
+Pre-release **0.1.2**. **620 tests green**, ~120k lines of Rust
 across 8 workspace crates plus 7 direct audited pure-Rust crypto
 crates (42 with transitive deps, all pinned and CI-allowlisted),
 developed spec-first
@@ -56,8 +56,8 @@ developed spec-first
 | Linux (Wayland) | Native client verified against a mock compositor; **not yet on a real compositor** |
 
 Known limits, plainly: builds are **unsigned** (SmartScreen/Gatekeeper
-will warn), nearby sharing hasn't had a real-LAN test yet, the embedded
-terminal is Unix-only, translations aren't native-reviewed, and some
+will warn), nearby sharing hasn't had a real-LAN test yet, the Windows ConPTY terminal and Explorer preview
+handler have not yet run on real Windows, translations aren't native-reviewed, and some
 network operations are synchronous. Bug reports with OS + version are
 gold — especially from Mac and Wayland users.
 
@@ -92,7 +92,7 @@ freeze. Measured numbers and methodology: `docs/PERFORMANCE.md`.
   bidi, Arabic/Indic, IME composition, fractional HiDPI scaling
 - Light/dark/system theming, accents, density, animation,
   AT-SPI accessibility, 7 languages + RTL mirroring
-- Embedded terminal (Unix), drag shelf, Git badges,
+- Embedded terminal (Unix + Windows ConPTY), drag shelf, Git badges,
   paste-clipboard-as-file, sandboxed WASM plugins, signed-update
   mechanism, crash recovery
 

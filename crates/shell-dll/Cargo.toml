@@ -1,6 +1,6 @@
 [package]
 name = "crabby-shell-dll"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 description = "Windows Explorer shell extension DLL (crabby_shell.dll): thumbnail provider COM server for CrabbyFiles. No external dependencies."
 license = "MIT"
