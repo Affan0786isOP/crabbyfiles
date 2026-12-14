@@ -104,6 +104,11 @@ pub extern "system" fn DllUnregisterServer() -> HResult {
 mod tests {
     use super::*;
 
+    /// COM object/lock counts are process-global, so tests that
+    /// create objects or assert on DllCanUnloadNow must not run
+    /// concurrently with each other.
+    static COM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// Minimal 2x1 24bpp BMP (red, green), bottom-up.
     fn tiny_bmp() -> Vec<u8> {
         let mut bmp = Vec::new();
@@ -142,6 +147,7 @@ mod tests {
 
     #[test]
     fn entry_points_are_callable_off_windows() {
+        let _guard = COM_TEST_LOCK.lock().unwrap();
         // On Windows these would touch the registry; the test
         // suite runs on Linux, where register/unregister are
         // E_NOTIMPL stubs and unload is S_OK (no live objects
@@ -162,9 +168,8 @@ mod tests {
         assert_eq!(hr, windows_com::S_OK);
         assert!(!out.is_null());
         assert_eq!(DllCanUnloadNow(), windows_com::S_FALSE);
-        // Release the factory; now the DLL may unload (unless a
-        // parallel test holds an object — this crate's tests
-        // create none besides this factory).
+        // Release the factory; now the DLL may unload
+        // (COM_TEST_LOCK keeps other object-creating tests out).
         unsafe {
             let vtbl = *(out as *const *const windows_com::IClassFactoryVtbl);
             ((*vtbl).base.release)(out);
@@ -173,6 +178,7 @@ mod tests {
     }
     #[test]
     fn preview_handler_creates_through_dll_entry_point() {
+        let _guard = COM_TEST_LOCK.lock().unwrap();
         // The preview CLSID must produce a real handler (not
         // E_NOTIMPL) with the decoder wired in by
         // DllGetClassObject, on any OS.
