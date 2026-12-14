@@ -2,7 +2,7 @@
 name = "crabby-core"
 version = "0.1.1"
 edition = "2021"
-description = "File engine for CrabbyFiles: enumeration, operations, search. Std only, no external dependencies."
+description = "File engine for CrabbyFiles: enumeration, operations, search. Pure Rust; audited pure-Rust crypto via foundation (ADR 0002)."
 license = "MIT"
 
 [dependencies]
