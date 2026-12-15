@@ -1444,7 +1444,7 @@ impl App {
         let Some(groups) = &self.dup_view else { return };
         let t = &self.theme;
         let r = self.content_overlay_rect(w, h);
-        p.fill_rect(r, t.surface);
+        p.fill_rect(r, t.dialog_surface());
         text.draw(
             p,
             &i18n::t("dup.title"),
@@ -1528,7 +1528,7 @@ impl App {
         let Some(items) = &self.treemap else { return };
         let t = &self.theme;
         let r = self.content_overlay_rect(w, h);
-        p.fill_rect(r, t.surface);
+        p.fill_rect(r, t.dialog_surface());
         let total: u64 = items.iter().map(|i| i.1).sum();
         text.draw(
             p,
