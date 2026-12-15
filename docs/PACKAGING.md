@@ -15,6 +15,9 @@ zero-dependency; don't revive that claim in package descriptions.
 | Windows (winget) | `packaging/windows/winget/` | Not submitted; needs a published setup.exe asset + hash (see there) |
 | macOS | `packaging/macos/make-app.sh` | Working, unsigned/unnotarized |
 
+Signing status/blockers for every platform: `docs/SIGNING.md`
+(`tools/signing/check-signing-readiness.sh` for the live report).
+
 Distro ladder and gates: `docs/ROADMAP.md` Phase 3
 (AUR → Nix → Fedora COPR → Debian → Flatpak).
 

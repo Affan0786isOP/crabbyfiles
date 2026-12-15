@@ -2,10 +2,12 @@
 //!
 //! What this is, honestly:
 //! - A catalog model for the Crabby suite only. Entries come from a
-//!   local manifest ([`builtin_catalog`] for the shipped preview, or a
-//!   signed manifest file loaded from disk). There is no remote store
-//!   service, no third-party catalog, no purchases, and no telemetry.
-//!   Every suite app is free and MIT-licensed; "Get" never charges.
+//!   local manifest ([`builtin_catalog`] for the shipped preview), a
+//!   signed manifest file loaded from disk, or a signed manifest
+//!   fetched over HTTPS ([`remote`]). There is no production remote
+//!   store service or signing key yet, no third-party catalog, no
+//!   purchases, and no telemetry. Every suite app is free and
+//!   MIT-licensed; "Get" never charges.
 //! - An install / update / uninstall state machine
 //!   ([`InstallState`] + [`Store::apply`]) with explicit legal
 //!   transitions; illegal transitions are errors, never silent no-ops.
@@ -18,18 +20,31 @@
 //!   shipped app pins no key and says so; the test/demo key in the CLI
 //!   is labeled test-only wherever it appears.
 //! - Download progress modeling ([`DownloadProgress`]: percent,
-//!   throughput, ETA) and update checking against a local manifest
-//!   file ([`check_updates`], [`load_signed_manifest_file`]).
+//!   throughput, ETA), update checking against a local manifest
+//!   file ([`check_updates`], [`load_signed_manifest_file`]), and
+//!   remote update checking / verified download / install staging
+//!   ([`remote`]: HTTPS via the Crabby TLS 1.3 stack, Ed25519
+//!   manifest verification, SHA-256 artifact verification).
 //!
-//! What this is not yet: a network downloader or an installer. The
-//! GUI drives the state machine with a clearly labeled simulated
-//! download; wiring real artifact fetch + staged install (the
-//! `crabby_core::update` pattern) is the follow-up once a release
-//! server and signing key exist.
+//! What this is not yet: a production store. No store server or
+//! production signing key exists, so the shipped app pins no key
+//! and its GUI downloads stay clearly labeled simulated until a
+//! remote manifest is configured (debug fixture or, later, the
+//! pinned production key). Staging never executes an installer;
+//! see `docs/SIGNING.md`.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
+
+pub mod remote;
+
+pub use remote::{
+    check_remote_updates, discard_staged, download_and_stage, fetch_bytes, fetch_remote_manifest,
+    install_staged, parse_pubkey_hex, pending_staged, remote_config_from_env, require_secure_url,
+    resolve_remote_config, stage_artifact_bytes, InstalledArtifact, RemoteConfig, RemoteError,
+    StagedInstall, STORE_MANIFEST_URL, STORE_PUBLIC_KEY,
+};
 
 // ------------------------------------------------------------------ version
 
@@ -337,7 +352,7 @@ pub fn builtin_catalog() -> Catalog {
             "com.crabbyfiles.store",
             "Crabby Store",
             "Suite catalog and signed updater (this app)",
-            "Browse the Crabby suite, see what is installed, and check for updates against an Ed25519-signed local manifest. Free apps only; no purchases and no telemetry.",
+            "Browse the Crabby suite, see what is installed, and check for updates against an Ed25519-signed manifest (local file or HTTPS). Free apps only; no purchases and no telemetry.",
             Category::Suite,
             Some("0.1.0"),
             Availability::Preview,
@@ -997,11 +1012,17 @@ impl Manifest {
             if !field_ok(&e.url) {
                 return invalid(format!("bad url for {}", e.app_id));
             }
+            // https, loopback http (local fixtures/dev servers
+            // only), or a local relative path. Plain http to any
+            // other host is refused even inside a signed manifest.
             let url_ok = e.url.starts_with("https://")
+                || e.url.starts_with("http://127.0.0.1")
+                || e.url.starts_with("http://localhost")
+                || e.url.starts_with("http://[::1]")
                 || (!e.url.contains("://") && !e.url.starts_with('/'));
             if !url_ok {
                 return invalid(format!(
-                    "url for {} must be https or a local relative path",
+                    "url for {} must be https, loopback http, or a local relative path",
                     e.app_id
                 ));
             }
@@ -1084,6 +1105,28 @@ impl SignedManifest {
     /// Parse the envelope. Does NOT verify — call [`Self::verify`]
     /// with the pinned key before trusting any entry.
     pub fn parse(text: &str) -> Result<SignedManifest, ManifestError> {
+        let (manifest, signature) = Self::parse_envelope(text, true)?;
+        Ok(SignedManifest {
+            manifest,
+            signature: signature.expect("required signature checked"),
+        })
+    }
+
+    /// Parse an *unsigned* manifest (release tooling input for
+    /// `--sign-manifest`). Refuses input that already carries a
+    /// signature line, so re-signing is never accidental.
+    pub fn parse_unsigned(text: &str) -> Result<Manifest, ManifestError> {
+        let (manifest, signature) = Self::parse_envelope(text, false)?;
+        if signature.is_some() {
+            return invalid("manifest already has a signature line");
+        }
+        Ok(manifest)
+    }
+
+    fn parse_envelope(
+        text: &str,
+        require_signature: bool,
+    ) -> Result<(Manifest, Option<[u8; 64]>), ManifestError> {
         if text.len() > MAX_MANIFEST_BYTES {
             return invalid("manifest too large");
         }
@@ -1139,19 +1182,17 @@ impl SignedManifest {
             entries,
         };
         manifest.validate()?;
-        let signature =
-            signature.ok_or_else(|| ManifestError::Invalid("missing signature".into()))?;
-        Ok(SignedManifest {
-            manifest,
-            signature,
-        })
+        if require_signature && signature.is_none() {
+            return invalid("missing signature");
+        }
+        Ok((manifest, signature))
     }
 }
 
-/// Load + verify a signed manifest from a local file. This is the
-/// P1 update-check transport: a file on disk (USB, shared folder,
-/// downloaded by hand). Network fetch is a later slice and must
-/// reuse this same verification before trusting entries.
+/// Load + verify a signed manifest from a local file (USB, shared
+/// folder, downloaded by hand). The remote transport in
+/// [`remote::fetch_remote_manifest`] reuses this same verification
+/// before trusting entries.
 pub fn load_signed_manifest_file(
     path: &Path,
     public_key: &[u8; 32],
@@ -1527,7 +1568,7 @@ mod tests {
                     version: v("0.1.4"),
                     size_bytes: artifact.len() as u64,
                     sha256_hex: hex_encode(&foundation::crypto::sha256(artifact)),
-                    url: "https://crabbyfiles.com/releases/crabbyfiles-0.1.4.zip".into(),
+                    url: "artifacts/crabbyfiles-0.1.4.zip".into(),
                     release_notes: "Bug fixes".into(),
                 },
                 ManifestEntry {
@@ -1567,7 +1608,7 @@ mod tests {
         let parsed = SignedManifest::parse(&tampered).unwrap();
         assert_eq!(parsed.verify(&pubkey), Err(ManifestError::BadSignature));
         // Point the URL elsewhere after signing.
-        let tampered = text.replace("crabbyfiles.com", "evil.example");
+        let tampered = text.replace("artifacts/crabbyfiles", "evil/crabbyfiles");
         let parsed = SignedManifest::parse(&tampered).unwrap();
         assert_eq!(parsed.verify(&pubkey), Err(ManifestError::BadSignature));
         // Right manifest, wrong pinned key.
@@ -1581,7 +1622,7 @@ mod tests {
     #[test]
     fn manifest_validation_refuses_http_and_duplicates() {
         let mut m = demo_manifest();
-        m.entries[0].url = "http://crabbyfiles.com/x.zip".into();
+        m.entries[0].url = "http://example.invalid/x.zip".into();
         assert!(SignedManifest::sign(m, &TEST_SEED).is_err());
         let mut m = demo_manifest();
         m.entries.push(m.entries[0].clone());

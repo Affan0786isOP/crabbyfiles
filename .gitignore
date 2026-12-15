@@ -8,3 +8,4 @@ docs/screenshot-*.png
 
 /result
 /result-*
+__pycache__/

@@ -421,6 +421,7 @@ dependencies = [
 name = "crabby-store"
 version = "0.1.3"
 dependencies = [
+ "crabby-core",
  "crabby-text",
  "foundation",
  "platform",

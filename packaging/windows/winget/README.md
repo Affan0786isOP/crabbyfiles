@@ -56,3 +56,20 @@ up as an installer.
 Per release after the first: publish the new setup.exe, then
 `wingetcreate update RoshanKumarSingh.CrabbyFiles -v <version>
 -u <installer-url>` and submit the PR.
+
+## Generating the manifest (real asset only)
+
+Once a real `crabbyfiles-<version>-setup.exe` is published, generate
+the three files from that exact asset (hash computed locally,
+cross-checked against `SHA256SUMS.txt` and the repo version;
+refuses placeholder/mismatched inputs):
+
+```sh
+tools/signing/generate-winget-manifest.py \
+  --version <version> \
+  --installer-file dist/crabbyfiles-<version>-setup.exe \
+  --installer-url https://github.com/crabbyfiles/crabbyfiles/releases/download/v<version>/crabbyfiles-<version>-setup.exe \
+  --sha256sums dist/SHA256SUMS.txt --repo-root . --out /tmp/winget-out
+```
+
+Signing status and blockers: `docs/SIGNING.md`.
