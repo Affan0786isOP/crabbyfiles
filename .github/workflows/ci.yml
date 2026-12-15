@@ -335,6 +335,34 @@ jobs:
             target/release/crabbyfiles.exe
             target/release/crabby_shell.dll
           if-no-files-found: error
+      - name: Build + silent-test Windows installer (Inno Setup)
+        shell: pwsh
+        run: |
+          $iscc = @("C:\Program Files (x86)\Inno Setup 6\ISCC.exe","C:\Program Files\Inno Setup 6\ISCC.exe") | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) { choco install innosetup -y --no-progress; $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
+          $ver = (Select-String -Path crates/app/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          & $iscc "/DAppVersion=$ver" packaging\windows\crabbyfiles.iss
+          if ($LASTEXITCODE) { throw "ISCC failed" }
+          $setup = "dist\crabbyfiles-$ver-setup.exe"
+          if (-not (Test-Path $setup)) { throw "installer missing" }
+          $dir = Join-Path $env:RUNNER_TEMP "CrabbyFilesInstall"
+          $p = Start-Process $setup -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART","/DIR=$dir","/TASKS=folderassoc" -Wait -PassThru
+          if ($p.ExitCode) { throw "silent install $($p.ExitCode)" }
+          foreach ($f in @("crabbyfiles.exe","crabby_shell.dll","unins000.exe")) { if (-not (Test-Path "$dir\$f")) { throw "missing $f" } }
+          foreach ($k in @("HKCU:\Software\Classes\Directory\shell\CrabbyFiles\command","HKCU:\Software\Classes\Directory\Background\shell\CrabbyFiles\command","HKCU:\Software\Classes\Drive\shell\CrabbyFiles\command")) { if (-not (Test-Path $k)) { throw "missing context menu $k" } }
+          if (-not (Test-Path "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\CrabbyFiles\CrabbyFiles.lnk")) { throw "missing Start Menu shortcut" }
+          $p = Start-Process "$dir\unins000.exe" -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/NORESTART" -Wait -PassThru
+          if ($p.ExitCode) { throw "silent uninstall $($p.ExitCode)" }
+          Start-Sleep 2
+          if (Test-Path "$dir\crabbyfiles.exe") { throw "exe left after uninstall" }
+          if (Test-Path "HKCU:\Software\Classes\Directory\shell\CrabbyFiles") { throw "context menu left after uninstall" }
+          Write-Host "Installer silent install/uninstall OK: $setup"
+      - name: Upload Windows installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: crabbyfiles-windows-installer
+          path: dist/crabbyfiles-*-setup.exe
+          if-no-files-found: error
       - name: GUI smoke (title, subsystem, RAM, double-click, single-instance)
         shell: pwsh
         run: .github/scripts/windows-smoke.ps1 -Exe target/release/crabbyfiles.exe -OutDir smoke-out
