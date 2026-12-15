@@ -63,7 +63,7 @@ agent.execute(AgentRequest::Undo)?;     // copy is trashed, not deleted
 | --- | --- |
 | Agent wanders the filesystem | Deny by default: canonical paths must lie inside a granted root. No roots, no access. |
 | `..` traversal, symlinked parents | Destinations are resolved via the canonical parent; sources are canonicalized. Escapes resolve outside the root and are denied. |
-| Symlink inside a copied folder points outside | Copy preflight walks the tree and denies any descendant symlink whose target leaves the roots; directory symlinks are refused outright. |
+| Symlink inside a copied folder points outside | Copy/move/trash preflight walks the tree and denies any descendant symlink whose target leaves the roots; directory symlinks are refused outright. Search never returns or content-matches an escaping symlink. Undo/redo re-validate recorded paths canonically, so a parent swapped for an escaping symlink after the mutation is refused. |
 | Read-only area gets modified | Read-only roots deny every mutation. When roots nest, the longest matching root wins, so a read-only subfolder inside a read-write root stays read-only. |
 | Accidental or malicious deletion | There is **no permanent-delete verb** and **no overwrite conflict policy** (`AgentConflict` has no `Overwrite` variant). The only deletion is `Trash`, which needs its own grant. |
 | Agent deletes/moves the granted root | Roots themselves can never be moved, renamed, or trashed. Copy/move into itself is rejected. |
@@ -74,7 +74,12 @@ agent.execute(AgentRequest::Undo)?;     // copy is trashed, not deleted
 
 Destination parents must already exist — agents create folders
 explicitly with `CreateDir`, so a typo cannot silently sprout a tree.
-Rename takes a bare file name, never a path.
+Rename takes a bare file name, never a path. The trash directory and
+audit file must lie outside every granted root — `Agent::new` rejects
+overlap instead of trusting the host to remember — and an audit sink
+whose parent does not exist fails at construction rather than silently
+dropping appends. `ReadText` reads at most cap+1 bytes (regular files
+only), so the read cap bounds memory, not just the returned string.
 
 ## Audit format
 
@@ -89,6 +94,37 @@ cannot tamper with its own trail):
 `agent.audit_log()` returns the same records in memory;
 `agent.audit_jsonl()` renders them as JSON lines.
 
+## Confirmation is the host's job (for now)
+
+`plan()` is advisory: `execute()` does not require a prior plan, an
+approval token, or proof that the executed request is the one the user
+approved. A host that needs user confirmation must gate the `execute`
+call itself and pass exactly the approved request. A future
+`require_confirmation` policy with single-use, request-bound approval
+tokens (hash of the canonical request + expiry) would let the core
+enforce this; until then, never expose bare `execute` to an
+untrusted caller and call it "confirmed".
+
+## MCP adapter: not yet implemented
+
+There is currently **no MCP (Model Context Protocol) server, JSON-RPC
+transport, or tool-schema layer** — the API is in-process Rust only,
+and nothing in the app constructs an `Agent` yet. An adapter should be
+a thin, host-owned shell over this API:
+
+- stdio JSON-RPC (`initialize`, `tools/list`, `tools/call`) mapping
+  1:1 onto `AgentRequest` variants, with JSON schemas generated from
+  the same definitions so they cannot drift;
+- roots, trash, audit file, and grants come from host configuration /
+  user consent UI, **never** from MCP client arguments;
+- mutations go through `plan()` + user approval (MCP elicitation or
+  host UI) before `execute`, per the confirmation note above;
+- `AgentError` variants map to structured tool errors (`OutsideRoot`
+  and `PermissionDenied` are final, not retryable);
+- no new verbs in the adapter: if it is not an `AgentRequest`, the
+  adapter must not invent it (especially no permanent delete, no
+  overwrite, no shell).
+
 ## Limits and non-goals
 
 - **Not an OS sandbox.** In-process code with direct filesystem access
@@ -102,6 +138,18 @@ cannot tamper with its own trail):
   grant and size cap.
 - **One session, serialized.** `Agent` is not `Sync`; drive it from one
   thread/task so audit sequence and undo stay coherent.
+- **Audit is not tamper-evident.** Records are append-only by
+  convention: no hash chain, signature, fsync, or write-ahead entry
+  (a crash mid-mutation can leave an effect with no record), sequence
+  numbers restart per session, and the actor name is an unauthenticated
+  host-supplied string. Treat the log as a review trail, not proof.
+- **No deny grant.** Access is `ReadOnly` or `ReadWrite`; there is no
+  way to carve a no-access subfolder out of a granted root (a nested
+  read-only root is still readable, including via search). Grant the
+  narrowest root instead. Likewise there is no per-verb grant beyond
+  trash/content-search, no sensitive-name denylist (`.env` inside a
+  read root is readable), and no cumulative quota/rate limit — caps
+  are per request.
 - Paths in responses are canonical (symlinks resolved).
 
 ## Host integration guidance
