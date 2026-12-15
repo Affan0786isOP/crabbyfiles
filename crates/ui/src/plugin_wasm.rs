@@ -113,7 +113,6 @@ fn scoped_path(state: &HostState, requested: &str) -> std::result::Result<PathBu
         }
         PathBuf::from(&state.current_dir).join(requested)
     };
-    let canonical = std::fs::canonicalize(&candidate).map_err(|_| STATUS_NOT_FOUND)?;
     let mut roots: Vec<PathBuf> = Vec::new();
     if !state.current_dir.is_empty() {
         if let Ok(root) = std::fs::canonicalize(&state.current_dir) {
@@ -125,6 +124,32 @@ fn scoped_path(state: &HostState, requested: &str) -> std::result::Result<PathBu
             roots.push(root);
         }
     }
+    let canonical = match std::fs::canonicalize(&candidate) {
+        Ok(c) => c,
+        Err(_) => {
+            // Nonexistent path: deny if it lexically escapes every
+            // root (e.g. "/etc" on Windows, where it does not exist
+            // and canonicalize fails), else report not-found. This
+            // keeps scope probing from distinguishing outside paths.
+            let lexical = normalize_lexical(&candidate);
+            // Canonical roots carry the Windows \\?\ verbatim
+            // prefix; strip it for the lexical comparison.
+            let lexical_roots: Vec<PathBuf> = roots
+                .iter()
+                .map(|r| {
+                    let s = r.to_string_lossy();
+                    PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s).to_string())
+                })
+                .collect();
+            if lexical_roots
+                .iter()
+                .any(|root| lexical == *root || lexical.starts_with(root))
+            {
+                return Err(STATUS_NOT_FOUND);
+            }
+            return Err(STATUS_DENIED);
+        }
+    };
     if roots
         .iter()
         .any(|root| canonical == *root || canonical.starts_with(root))
@@ -133,6 +158,21 @@ fn scoped_path(state: &HostState, requested: &str) -> std::result::Result<PathBu
     } else {
         Err(STATUS_DENIED)
     }
+}
+
+/// Lexically resolve `.`/`..` without touching the filesystem.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            std::path::Component::CurDir => {}
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
 }
 
 /// Result of running one plugin command.
