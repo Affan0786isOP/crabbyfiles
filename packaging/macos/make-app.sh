@@ -1,58 +1,115 @@
 #!/bin/sh
-# Build "CrabbyFiles.app" from a release binary.
+# Build "CrabbyFiles.app" (and optionally Crabby suite .app
+# bundles) from release binaries.
 #
 # Usage:
 #   packaging/macos/make-app.sh [path-to-binary] [output-dir]
+#   packaging/macos/make-app.sh --suite[=full|all|apps|tools|shell]
+#                               [--bin-dir=DIR] [--out=DIR]
+#   packaging/macos/make-app.sh --apps=terminal,text-editor
+#                               [--bin-dir=DIR] [--out=DIR]
 #
-# Defaults: target/release/crabbyfiles, output ./dist
+# Defaults: target/release/crabbyfiles, output ./dist. Core is
+# always built; --suite (full) adds everyday apps + system
+# tools, and the Crabby Shell layer is only in --suite=all /
+# --suite=shell / --apps=shell (opt-in, as on Windows/Linux).
+# The app list is packaging/suite-apps.tsv; each selected app
+# becomes "<Display Name>.app" beside CrabbyFiles.app. There is
+# no .pkg installer yet: users drag the bundles they want to
+# /Applications (see INSTALL-MACOS.md). A signed/notarized .pkg
+# with a component-choice page needs a Developer ID account.
+#
 # Works on macOS (iconutil) and on Linux (python3 fallback builds
 # the .icns from the same PNGs), so a CI macOS binary can be
-# repackaged into an .app from the Linux dev VM. The bundle is
+# repackaged into an .app from the Linux dev VM. The bundles are
 # NOT Developer ID signed or notarized: Gatekeeper will warn
 # until that exists. See packaging/macos/INSTALL-MACOS.md.
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-BIN=${1:-"$ROOT/target/release/crabbyfiles"}
-OUT=${2:-"$ROOT/dist"}
-[ -n "$OUT" ] || { echo "output dir must not be empty" >&2; exit 1; }
-APP="$OUT/CrabbyFiles.app"
+CATALOG="$ROOT/packaging/suite-apps.tsv"
+VERSION=$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
+    "$ROOT/crates/app/Cargo.toml" | head -n 1)
+[ -n "$VERSION" ] || VERSION=0.1.3
 
-if [ ! -f "$BIN" ]; then
-    echo "binary not found: $BIN" >&2
-    echo "build it first: cargo build --release" >&2
+BIN="" OUT="" BIN_DIR="" SUITE="" APPS=""
+for arg in "$@"; do
+    case "$arg" in
+        --suite|--suite=full) SUITE=full ;;
+        --suite=all|--suite=apps|--suite=tools|--suite=shell)
+            SUITE=${arg#--suite=} ;;
+        --apps=*) APPS=${arg#--apps=} ;;
+        --bin-dir=*) BIN_DIR=${arg#--bin-dir=} ;;
+        --out=*) OUT=${arg#--out=} ;;
+        --help|-h) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        --*) echo "error: unknown option $arg (see --help)" >&2; exit 1 ;;
+        *) if [ -z "$BIN" ]; then BIN=$arg
+           elif [ -z "$OUT" ]; then OUT=$arg
+           else echo "error: unexpected argument $arg" >&2; exit 1; fi ;;
+    esac
+done
+BIN=${BIN:-"$ROOT/target/release/crabbyfiles"}
+OUT=${OUT:-"$ROOT/dist"}
+[ -n "$OUT" ] || { echo "output dir must not be empty" >&2; exit 1; }
+if [ -z "$BIN_DIR" ]; then BIN_DIR=$(dirname "$BIN"); fi
+
+# Is catalog row ($1=id, $2=group) in the requested selection?
+selected() {
+    case ",$APPS," in *",$1,"*) return 0 ;; esac
+    case "$SUITE:$2" in
+        full:apps|full:tools|all:apps|all:tools|all:shell) return 0 ;;
+        apps:apps|tools:tools|shell:shell) return 0 ;;
+    esac
+    return 1
+}
+
+# Validate --apps ids and preflight every selected binary, so a
+# suite build never leaves a half-written set of bundles.
+if [ -n "$APPS" ]; then
+    old_ifs=$IFS; IFS=,
+    for id in $APPS; do
+        awk -F '\t' -v id="$id" '$1 == id { found=1 } END { exit !found }' \
+            "$CATALOG" || { echo "error: unknown app id '$id'" >&2; exit 1; }
+    done
+    IFS=$old_ifs
+fi
+missing=""
+[ -f "$BIN" ] || missing="$missing crabbyfiles($BIN)"
+while IFS="$(printf '\t')" read -r id binary display group categories comment; do
+    case "$id" in ''|'#'*|id|files) continue ;; esac
+    if selected "$id" "$group" && [ ! -f "$BIN_DIR/$binary" ]; then
+        missing="$missing $binary($BIN_DIR/$binary)"
+    fi
+done < "$CATALOG"
+if [ -n "$missing" ]; then
+    echo "error: missing binaries, no bundles written:$missing" >&2
+    echo "build them first: cargo build --release" >&2
     exit 1
 fi
-
-rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$BIN" "$APP/Contents/MacOS/crabbyfiles"
-chmod 755 "$APP/Contents/MacOS/crabbyfiles"
-cp "$ROOT/packaging/macos/Info.plist" "$APP/Contents/Info.plist"
-cp "$ROOT/LICENSE" "$APP/Contents/Resources/LICENSE"
 
 # Icon: .icns from the generated PNGs. Prefer iconutil on a Mac;
 # elsewhere assemble the (simple, documented) icns container with
 # python3. Type codes map to pixel sizes; @2x variants reuse the
-# double-size PNG.
-if command -v iconutil >/dev/null 2>&1; then
-    ICONSET=$(mktemp -d)/crabbyfiles.iconset
-    mkdir -p "$ICONSET"
-    for size in 16 32 128 256 512; do
-        src="$ROOT/assets/icons/crabbyfiles-$size.png"
-        [ -f "$src" ] && cp "$src" "$ICONSET/icon_${size}x${size}.png"
-        double=$((size * 2))
-        src2="$ROOT/assets/icons/crabbyfiles-$double.png"
-        [ -f "$src2" ] && cp "$src2" "$ICONSET/icon_${size}x${size}@2x.png"
-    done
-    src="$ROOT/brand/logo/crabbyfiles-icon-1024.png"
-    [ -f "$src" ] && cp "$src" "$ICONSET/icon_512x512@2x.png"
-    iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/crabbyfiles.icns"
-    rm -rf "$(dirname "$ICONSET")"
-elif command -v python3 >/dev/null 2>&1; then
-    ROOT="$ROOT" APP="$APP" python3 - <<'PY'
+# double-size PNG. Shared by every bundle until per-app icons exist.
+make_icns() { # $1 = destination .icns path
+    if command -v iconutil >/dev/null 2>&1; then
+        ICONSET=$(mktemp -d)/crabbyfiles.iconset
+        mkdir -p "$ICONSET"
+        for size in 16 32 128 256 512; do
+            src="$ROOT/assets/icons/crabbyfiles-$size.png"
+            [ -f "$src" ] && cp "$src" "$ICONSET/icon_${size}x${size}.png"
+            double=$((size * 2))
+            src2="$ROOT/assets/icons/crabbyfiles-$double.png"
+            [ -f "$src2" ] && cp "$src2" "$ICONSET/icon_${size}x${size}@2x.png"
+        done
+        src="$ROOT/brand/logo/crabbyfiles-icon-1024.png"
+        [ -f "$src" ] && cp "$src" "$ICONSET/icon_512x512@2x.png"
+        iconutil -c icns "$ICONSET" -o "$1"
+        rm -rf "$(dirname "$ICONSET")"
+    elif command -v python3 >/dev/null 2>&1; then
+        ROOT="$ROOT" ICNS="$1" python3 - <<'PY'
 import os, struct
-root, app = os.environ["ROOT"], os.environ["APP"]
+root, out = os.environ["ROOT"], os.environ["ICNS"]
 entries = [
     (b"icp4", "assets/icons/crabbyfiles-16.png"),
     (b"icp5", "assets/icons/crabbyfiles-32.png"),
@@ -74,14 +131,42 @@ for typ, rel in entries:
     assert data[:8] == b"\x89PNG\r\n\x1a\n", rel
     body += typ + struct.pack(">I", len(data) + 8) + data
 assert body, "no icon PNGs found"
-out = os.path.join(app, "Contents/Resources/crabbyfiles.icns")
 open(out, "wb").write(b"icns" + struct.pack(">I", len(body) + 8) + body)
-print("wrote", out)
 PY
-else
-    echo "warning: no iconutil or python3; bundle has no icon" >&2
-fi
+    else
+        echo "warning: no iconutil or python3; bundle has no icon" >&2
+    fi
+}
 
-echo "created $APP"
+make_bundle() { # $1=id $2=binary $3=display $4=source binary path
+    app="$OUT/$3.app"
+    rm -rf "$app"
+    mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+    cp "$4" "$app/Contents/MacOS/$2"
+    chmod 755 "$app/Contents/MacOS/$2"
+    if [ "$1" = files ]; then
+        cp "$ROOT/packaging/macos/Info.plist" "$app/Contents/Info.plist"
+    else
+        bundle_id="com.crabbyfiles.$(printf '%s' "$1" | tr -d '-')"
+        sed -e "s/__DISPLAY__/$3/g" -e "s/__BINARY__/$2/g" \
+            -e "s/__BUNDLE_ID__/$bundle_id/g" \
+            -e "s/__VERSION__/$VERSION/g" \
+            "$ROOT/packaging/macos/Info-suite.plist.in" \
+            > "$app/Contents/Info.plist"
+    fi
+    cp "$ROOT/LICENSE" "$app/Contents/Resources/LICENSE"
+    make_icns "$app/Contents/Resources/crabbyfiles.icns"
+    echo "created $app"
+}
+
+mkdir -p "$OUT"
+make_bundle files crabbyfiles CrabbyFiles "$BIN"
+while IFS="$(printf '\t')" read -r id binary display group categories comment; do
+    case "$id" in ''|'#'*|id|files) continue ;; esac
+    if selected "$id" "$group"; then
+        make_bundle "$id" "$binary" "$display" "$BIN_DIR/$binary"
+    fi
+done < "$CATALOG"
+
 echo "note: unsigned/unnotarized. For distribution: codesign --deep --options runtime \\"
-echo "  --sign 'Developer ID Application: ...' \"$APP\" && notarize."
+echo "  --sign 'Developer ID Application: ...' <each .app> && notarize."

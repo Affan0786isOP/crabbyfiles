@@ -1,0 +1,36 @@
+# Crabby suite app catalog: the single list every installer reads
+# or is checked against (packaging/check-suite-catalog.py).
+# Columns (tab-separated): id, binary, display name, group,
+# freedesktop Categories, comment.
+# Groups: core (always installed), apps (everyday apps),
+# tools (system tools), shell (opt-in shell layer, never a
+# shell replacement and never enabled by default).
+# Adding an app: add a row here, add its component/file/icon to
+# packaging/windows/crabbyfiles.iss, then run the checker.
+id	binary	display	group	categories	comment
+files	crabbyfiles	CrabbyFiles	core	System;FileTools;FileManager;Utility;	Cross-platform file explorer built entirely in Rust
+archive	crabby-archive	Crabby Archive	apps	Utility;Archiving;Compression;	Archive manager (ZIP, TAR, gzip, xz, bzip2, zstd, 7z, RAR5)
+browser	crabby-browser	Crabby Browser	apps	Network;WebBrowser;	Tabbed browser shell on the Crabby UI engine
+calculator	crabby-calculator	Crabby Calculator	apps	Utility;Calculator;	Standard, scientific and programmer calculator with unit conversion
+calendar	crabby-calendar	Crabby Calendar	apps	Office;Calendar;	Calendar with recurrence, reminders and ICS import/export
+clipboard	crabby-clipboard	Crabby Clipboard	apps	Utility;	Clipboard history with search, pins and sensitive-entry masking
+clock	crabby-clock	Crabby Clock	apps	Utility;Clock;	World clock, stopwatch, timers and alarms
+image-viewer	crabby-image-viewer	Crabby Image Viewer	apps	Graphics;Viewer;Photography;	Photo viewer with zoom, gallery and EXIF
+mail	crabby-mail	Crabby Mail	apps	Network;Email;	Local-first mail client (sync is still stubbed)
+media	crabby-media	Crabby Media	apps	AudioVideo;Player;	Music and video player and library
+notes	crabby-notes	Crabby Notes	apps	Office;TextEditor;	Notebooks, tags and markdown notes
+paint	crabby-paint	Crabby Paint	apps	Graphics;RasterGraphics;	Lightweight raster drawing
+pdf	crabby-pdf	Crabby PDF	apps	Office;Viewer;	PDF reader and editor-lite
+terminal	crabby-terminal	Crabby Terminal	apps	System;TerminalEmulator;	Tabbed terminal
+text-editor	crabby-text-editor	Crabby Text Editor	apps	Utility;TextEditor;	Tabbed text editor with syntax highlighting and find/replace
+backup	crabby-backup	Crabby Backup	tools	System;Archiving;	Local snapshot backup with verify and restore
+devmgr	crabby-devmgr	Crabby Device Manager	tools	System;HardwareSettings;	Hardware and device manager
+diskmgr	crabby-diskmgr	Crabby Disk Management	tools	System;Filesystem;	Disks, partitions and volumes tool
+eventviewer	crabby-eventviewer	Crabby Event Viewer	tools	System;Monitor;	System log viewer
+firewall	crabby-firewall	Crabby Firewall	tools	System;Security;Network;	Firewall status and rules manager
+recovery	crabby-recovery	Crabby Recovery	tools	System;	Restore points, backup status and gated recovery options
+security	crabby-security	Crabby Security Center	tools	System;Security;	Protection-status overview and privacy toggles (not an antivirus)
+services	crabby-services	Crabby Services	tools	System;	Service manager
+store	crabby-store	Crabby Store	tools	System;PackageManager;	Crabby suite app catalog and updater
+task-manager	crabby-task-manager	Crabby Task Manager	tools	System;Monitor;	CPU, memory and process manager
+shell	crabby-shell	Crabby Shell	shell	System;Utility;	Taskbar, launcher, task manager and control center (shell layer, not a shell replacement)
