@@ -10,6 +10,7 @@
 //! The binary (`src/main.rs`) is the chrome: toolbar, filmstrip,
 //! grid gallery, EXIF panel, slideshow, drag-and-drop, paste.
 
+pub mod agent;
 pub mod exif;
 pub mod gallery;
 pub mod view;

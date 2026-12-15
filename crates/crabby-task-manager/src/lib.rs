@@ -10,6 +10,8 @@
 
 use std::collections::HashMap;
 
+pub mod agent;
+
 /// Clock ticks per second (`USER_HZ`). 100 on Linux x86_64/arm64, which
 /// is what `/proc/<pid>/stat` utime/stime are reported in.
 pub const CLK_TCK: f64 = 100.0;

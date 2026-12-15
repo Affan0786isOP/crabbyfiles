@@ -8,6 +8,7 @@
 //! The PTY layer here is profile-aware (program + args), which the
 //! embedded pane's fixed-shell spawn is not.
 
+pub mod agent;
 pub mod profiles;
 pub mod session;
 pub mod tabs;
