@@ -2921,11 +2921,11 @@ pub fn apply(s: &mut Settings, id: &str, action: Action) -> (Effect, String) {
                         ),
                     )
                 }
-                None => (Effect::None, String::new()),
+                None => (Effect::None, format!("Unknown setting: {id}")),
             }
         }
         (_, Action::Choice(i)) => apply_choice_index(s, id, i),
-        _ => (Effect::None, String::new()),
+        _ => (Effect::None, format!("Unknown setting: {id}")),
     }
 }
 

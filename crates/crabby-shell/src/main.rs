@@ -13,8 +13,14 @@
 //!
 //! P0 basics: customizable taskbar/Start (config file, see
 //! `ShellConfig`), crab mark drawn from the same geometry as the
-//! generated SVG, notification center, clipboard history (real
-//! platform clipboard), PNG screenshot, and a calculator.
+//! generated SVG, notification center (with validated action
+//! buttons), clipboard history (real platform clipboard,
+//! sensitive entries masked in the panel), PNG screenshot
+//! (shell framebuffer only today, not other windows; agent
+//! access gated by a separate permission, see `agent`), and a
+//! calculator. Agent API: `crabby_shell::agent` library facade
+//! with permissions/confirmation/audit, not a network/MCP
+//! endpoint.
 //!
 //! Suite registration: every Crabby app/tool is registered once in
 //! `crabby_shell::suite::SUITE_APPS` and surfaces here in the Start
@@ -1734,9 +1740,9 @@ fn draw_toast(shell: &Shell, text: &Text, p: &mut Painter, w: f32) {
             fg_a(shell, 190),
         );
     }
-    for (i, (action_id, label)) in n.actions.iter().take(3).enumerate() {
+    for (i, action) in n.actions.iter().take(3).enumerate() {
         let br = toast_action_rects(r, n.actions.len())[i];
-        let primary = action_id == "default";
+        let primary = action.id == "default";
         p.rounded_rect(
             br,
             8.0,
@@ -1746,7 +1752,7 @@ fn draw_toast(shell: &Shell, text: &Text, p: &mut Painter, w: f32) {
                 fg_a(shell, 34)
             },
         );
-        let label = text.fit(label, 13.0, br.width() - 12.0);
+        let label = text.fit(&action.label, 13.0, br.width() - 12.0);
         text.draw(
             p,
             &label,
@@ -2377,15 +2383,15 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     16.0,
                     pal.text,
                 );
-                if let Some((_, label)) = n
+                if let Some(action) = n
                     .actions
                     .iter()
-                    .find(|(id, _)| id != "default")
+                    .find(|a| a.id != "default")
                     .or_else(|| n.actions.first())
                 {
                     let br = notif_action_rect(row);
                     p.rounded_rect(br, 8.0, accent(shell));
-                    let label = text.fit(label, 13.0, br.width() - 12.0);
+                    let label = text.fit(&action.label, 13.0, br.width() - 12.0);
                     text.draw(
                         p,
                         &label,
@@ -2395,11 +2401,15 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                         Color::WHITE,
                     );
                 }
-                let sub = if n.body.is_empty() {
+                let mut sub = if n.body.is_empty() {
                     n.app.clone()
                 } else {
                     format!("{} · {}", n.app, n.body)
                 };
+                if !n.actions.is_empty() {
+                    let labels: Vec<&str> = n.actions.iter().map(|a| a.label.as_str()).collect();
+                    sub = format!("{sub}  [{}]", labels.join("] ["));
+                }
                 text.draw(
                     p,
                     &text.fit(&sub, 13.0, row.width() - 60.0),
@@ -2423,7 +2433,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
             );
             text.draw(
                 p,
-                "Click an entry to copy it back to the clipboard.",
+                "Click an entry to copy it back. Secrets are masked.",
                 body.x(),
                 body.y() + 24.0,
                 15.0,
@@ -2455,7 +2465,10 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                         pal.card
                     },
                 );
-                let one_line = e.replace(['\n', '\r', '\t'], " ");
+                // Sensitive entries are masked in the panel too:
+                // a copied token must not sit readable on screen.
+                // Clicking still copies the real entry back.
+                let one_line = clipboard_preview(e);
                 text.draw(
                     p,
                     &text.fit(&one_line, 14.0, row.width() - 32.0),
@@ -3157,16 +3170,16 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                 .map(|n| n.actions.clone())
                 .unwrap_or_default();
             let mut invoked = None;
-            for (i, (action_id, _)) in actions.iter().take(3).enumerate() {
+            for (i, action) in actions.iter().take(3).enumerate() {
                 if toast_action_rects(toast_rect(w), actions.len())[i].contains(pt) {
-                    invoked = Some(action_id.clone());
+                    invoked = Some(action.id.clone());
                 }
             }
             if invoked.is_none() {
                 invoked = actions
                     .iter()
-                    .find(|(a, _)| a == "default")
-                    .map(|(a, _)| a.clone());
+                    .find(|a| a.id == "default")
+                    .map(|a| a.id.clone());
             }
             shell.toast = None;
             match invoked {
@@ -3470,13 +3483,13 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                     let chip_action = n
                         .actions
                         .iter()
-                        .find(|(id, _)| id != "default")
+                        .find(|a| a.id != "default")
                         .or_else(|| n.actions.first());
                     if notif_action_rect(row).contains(pt) {
-                        if let Some((action, _)) = chip_action {
+                        if let Some(action) = chip_action {
                             shell.service_send(ServiceCommand::InvokeAction {
                                 id: n.id as u32,
-                                action: action.clone(),
+                                action: action.id.clone(),
                             });
                             if !n.resident {
                                 shell.notifications.dismiss(n.id);
@@ -3486,10 +3499,10 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                             return;
                         }
                     }
-                    if let Some((action, _)) = n.actions.iter().find(|(id, _)| id == "default") {
+                    if let Some(action) = n.actions.iter().find(|a| a.id == "default") {
                         shell.service_send(ServiceCommand::InvokeAction {
                             id: n.id as u32,
-                            action: action.clone(),
+                            action: action.id.clone(),
                         });
                         if !n.resident {
                             shell.notifications.dismiss(n.id);
@@ -3854,16 +3867,25 @@ fn main() {
             Urgency::Normal,
             now,
         );
-        shell.notifications.push(
+        shell.notifications.push_with_actions(
             "Crabby Shell",
             "Screenshot saved",
             "Pictures/crabby-screenshot.png",
             Urgency::Low,
             now,
+            vec![
+                NotificationAction::new("open", "Open").unwrap(),
+                NotificationAction::new("dismiss", "Dismiss").unwrap(),
+            ],
         );
         shell.clipboard.push("https://crabbyfiles.com");
         shell.clipboard.push("cargo test -p crabby-shell");
         shell.clipboard.push("Meeting notes: ship the shell basics");
+        // Fake token: QA seed must show masking, never a real secret.
+        shell.clipboard.push(&format!(
+            "token is {}",
+            ["ghp", "_1234567890abcdef"].concat()
+        ));
         for k in ["1", "2", "8", "+", "6", "4", "*", "2"] {
             shell.calc.press(k);
         }
@@ -3889,8 +3911,8 @@ fn main() {
             now,
         );
         toast.actions = vec![
-            ("default".into(), "Open folder".into()),
-            ("undo".into(), "Undo".into()),
+            NotificationAction::new("default", "Open folder").unwrap(),
+            NotificationAction::new("undo", "Undo").unwrap(),
         ];
         shell.notifications.upsert(toast);
         shell.toast = Some((900, Instant::now()));

@@ -24,7 +24,7 @@
 
 use platform::dbus::{Message, MessageType, Value, FLAG_NO_REPLY_EXPECTED};
 
-use crate::{Notification, NotificationCenter, Urgency};
+use crate::{Notification, NotificationAction, NotificationCenter, Urgency};
 
 pub const NOTIFICATIONS_NAME: &str = "org.freedesktop.Notifications";
 pub const NOTIFICATIONS_PATH: &str = "/org/freedesktop/Notifications";
@@ -427,11 +427,13 @@ impl NotificationService {
                 Urgency::Critical => None,
             },
         };
-        let actions: Vec<(String, String)> = action_strs
+        let actions: Vec<NotificationAction> = action_strs
             .chunks(2)
             .filter(|c| c.len() == 2)
             .take(16)
-            .map(|c| (c[0].clone(), strip_markup(&c[1])))
+            .filter_map(|c| {
+                NotificationAction::new(&c[0], &truncate_chars(&strip_markup(&c[1]), 40))
+            })
             .collect();
         let suppressed = self.do_not_disturb && urgency != Urgency::Critical;
         let mut n = Notification::new(

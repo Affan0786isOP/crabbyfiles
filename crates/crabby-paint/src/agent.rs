@@ -182,6 +182,10 @@ impl AgentApi {
 
     /// Export by file extension (.png or .bmp). Writing a file
     /// is a control action: permission + confirmation + audit.
+    /// The target must not already exist (`create_new`): an
+    /// agent export never overwrites a user's file and never
+    /// follows a pre-planted symlink at the target path. Pick
+    /// a fresh name to re-export.
     pub fn export(&mut self, path: &Path, confirmed: bool, now: i64) -> Result<usize, String> {
         self.gate("export", confirmed, now)?;
         let ext = path
@@ -203,7 +207,15 @@ impl AgentApi {
                 return Err("export path must end in .png or .bmp".into());
             }
         };
-        match std::fs::write(path, &bytes) {
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .and_then(|mut f| {
+                use std::io::Write;
+                f.write_all(&bytes)
+            });
+        match written {
             Ok(()) => {
                 self.log(
                     now,
@@ -321,7 +333,12 @@ mod tests {
         assert!(n > 1000);
         assert_eq!(&std::fs::read(&path).unwrap()[..4], &[137, 80, 78, 71]);
         assert!(api.export(&dir.join("out.gif"), true, 204).is_err());
+        // Re-export over the existing file is refused, not an
+        // overwrite; the original bytes survive.
+        let before = std::fs::read(&path).unwrap();
+        assert!(api.export(&path, true, 205).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(api.audit().len(), 5);
+        assert_eq!(api.audit().len(), 6);
     }
 }
