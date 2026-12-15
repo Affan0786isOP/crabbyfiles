@@ -6,6 +6,14 @@ version (currently 0.1.3, pre-release).
 
 ## [Unreleased]
 
+### Performance
+- **Glass panel interior fast paths**: deep-interior pixels skip the
+  refraction direction/sqrt math, the specular-rim blend is skipped
+  away from the edge, and the top sheen is computed once per row.
+  Output is bit-identical (golden-pixel test); combined with the
+  region-sized downsampled backdrop snapshot and reused scratch
+  buffer, glass chrome allocates nothing in steady state.
+
 ### Fixed
 - **Arch Linux blank UI text + window-title mojibake** (issue #1,
   reported by u/zelenin on Reddit — thank you): font discovery no
