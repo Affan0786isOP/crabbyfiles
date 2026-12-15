@@ -10,7 +10,7 @@
 pub mod markdown;
 pub mod model;
 pub mod persist;
-pub mod png;
+pub use crabby_suite_ui::png;
 pub mod search;
 
 pub use markdown::{parse_inline, parse_markdown, Block, Span};

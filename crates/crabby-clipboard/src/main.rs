@@ -14,7 +14,7 @@
 //! Sensitive-looking entries are masked and never written to
 //! the store file.
 
-mod chrome;
+use crabby_suite_ui::chrome;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -477,18 +477,17 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     draw_sidebar(app, text, &mut p, 16.0, cy, sidebar_w, ch, &pal, glass);
     let main_x = 16.0 + sidebar_w + 14.0;
     let main_w = w - main_x - 16.0;
-    // Search field.
+    // Search field (shared suite-ui search bar; icon stays local).
     let search = Rect::new(main_x, cy, main_w, 42.0);
-    p.rounded_rect(search, 10.0, pal.field);
-    p.border(
+    chrome::search_bar(
+        text,
+        &mut p,
         search,
-        10.0,
-        if app.focus == Focus::Search { 1.8 } else { 1.0 },
-        if app.focus == Focus::Search {
-            CRAB
-        } else {
-            pal.border
-        },
+        &app.query,
+        "Search history  (kind:url, #pin, words)",
+        app.focus == Focus::Search,
+        &pal,
+        46.0,
     );
     kind_icon(
         &mut p,
@@ -496,31 +495,19 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         Point::new(main_x + 24.0, cy + 21.0),
         pal.faint,
     );
-    let shown = if app.query.is_empty() {
-        "Search history  (kind:url, #pin, words)".to_string()
-    } else {
-        app.query.clone()
-    };
-    text.draw(
-        &mut p,
-        &text.fit(&shown, 14.5, main_w - 70.0),
-        main_x + 46.0,
-        cy + 27.0,
-        14.5,
-        if app.query.is_empty() {
-            pal.faint
-        } else {
-            pal.ink
-        },
-    );
     app.hits.push(search, "search-field");
     if app.demo {
         let label = "DEMO DATA";
         let cw = text.width(label, 11.0) + 18.0;
-        let r = Rect::new(main_x + main_w - cw - 10.0, cy + 10.0, cw, 22.0);
-        p.rounded_rect(r, 11.0, CRAB.with_alpha(36));
-        p.border(r, 11.0, 1.0, CRAB.with_alpha(140));
-        text.draw_center(&mut p, label, r.x() + cw / 2.0, cy + 25.0, 11.0, CRAB, true);
+        chrome::status_pill(
+            text,
+            &mut p,
+            label,
+            main_x + main_w - cw - 10.0,
+            cy + 10.0,
+            &pal,
+            chrome::PillTone::Accent,
+        );
     }
 
     let list_y = cy + 56.0;

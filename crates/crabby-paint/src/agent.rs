@@ -310,7 +310,7 @@ mod tests {
         api.apply_filter("invert", true, 202).unwrap();
         assert!(api.info().unwrap().can_undo);
         // Under the target dir, not the system temp dir: the
-        // stored-deflate PNG is megabytes and temp may be small.
+        // exported PNG may be large and temp may be small.
         let base = std::env::var_os("CARGO_TARGET_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::env::current_dir().unwrap());

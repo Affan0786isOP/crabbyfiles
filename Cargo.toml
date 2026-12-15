@@ -6,6 +6,7 @@ members = [
     "crates/render",
     "crates/text",
     "crates/ui",
+    "crates/crabby-suite-ui",
     "crates/core",
     "crates/app",
     "crates/shell-dll",

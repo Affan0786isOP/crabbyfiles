@@ -134,6 +134,7 @@ dependencies = [
 name = "crabby-browser"
 version = "0.1.3"
 dependencies = [
+ "crabby-suite-ui",
  "crabby-text",
  "foundation",
  "platform",
@@ -145,6 +146,7 @@ dependencies = [
 name = "crabby-calculator"
 version = "0.1.3"
 dependencies = [
+ "crabby-suite-ui",
  "crabby-text",
  "foundation",
  "platform",
@@ -156,6 +158,7 @@ dependencies = [
 name = "crabby-calendar"
 version = "0.1.3"
 dependencies = [
+ "crabby-suite-ui",
  "crabby-text",
  "foundation",
  "platform",
@@ -167,6 +170,7 @@ dependencies = [
 name = "crabby-clipboard"
 version = "0.1.3"
 dependencies = [
+ "crabby-suite-ui",
  "crabby-text",
  "foundation",
  "platform",
@@ -178,6 +182,7 @@ dependencies = [
 name = "crabby-clock"
 version = "0.1.3"
 dependencies = [
+ "crabby-suite-ui",
  "crabby-text",
  "foundation",
  "platform",
@@ -274,6 +279,7 @@ dependencies = [
 name = "crabby-notes"
 version = "0.1.3"
 dependencies = [
+ "crabby-suite-ui",
  "crabby-text",
  "foundation",
  "platform",
@@ -285,6 +291,7 @@ dependencies = [
 name = "crabby-paint"
 version = "0.1.3"
 dependencies = [
+ "crabby-suite-ui",
  "crabby-text",
  "foundation",
  "platform",
@@ -362,6 +369,16 @@ dependencies = [
  "crabby-text",
  "foundation",
  "platform",
+ "render",
+ "ui",
+]
+
+[[package]]
+name = "crabby-suite-ui"
+version = "0.1.3"
+dependencies = [
+ "crabby-text",
+ "foundation",
  "render",
  "ui",
 ]

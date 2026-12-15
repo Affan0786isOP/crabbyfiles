@@ -13,7 +13,7 @@
 //! is the long-term work this shell is shaped for — see README.md.
 
 pub mod library;
-pub mod png;
+pub use crabby_suite_ui::png;
 pub mod session;
 pub mod tools;
 pub mod url;
