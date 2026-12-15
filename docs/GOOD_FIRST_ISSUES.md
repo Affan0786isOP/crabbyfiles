@@ -27,10 +27,31 @@ comment to claim it, ship a small PR.
   permission to quote).
 - Launch partners/creators: see crabbyfiles.com/creators.
 
+## Live issues (2026-12-15)
+
+- [#2 macOS real-hardware report](https://github.com/crabbyfiles/crabbyfiles/issues/2) — unclaimed
+- [#3 Wayland real-compositor report](https://github.com/crabbyfiles/crabbyfiles/issues/3) — unclaimed
+- [#4 Samba/Windows SMB interop](https://github.com/crabbyfiles/crabbyfiles/issues/4) — unclaimed (`help wanted`)
+- [#5 Translation review, one catalog](https://github.com/crabbyfiles/crabbyfiles/issues/5) — unclaimed
+- [#6 Keyboard shortcuts table](https://github.com/crabbyfiles/crabbyfiles/issues/6) — claimed by Rutonzu, PR #8 open
+- [#7 Arch makepkg + namcap](https://github.com/crabbyfiles/crabbyfiles/issues/7) — unclaimed
+- [#9 Orca screen-reader pass](https://github.com/crabbyfiles/crabbyfiles/issues/9) — unclaimed
+- [#10 Parser truncation/mutation tests](https://github.com/crabbyfiles/crabbyfiles/issues/10) — unclaimed
+- [#11 Screenshot refresh 100%/125%/150%](https://github.com/crabbyfiles/crabbyfiles/issues/11) — unclaimed
+
+Comment on an issue to claim it; a maintainer assigns it so two
+people do not duplicate work. First-time fork PRs show CI as
+`action_required` until a maintainer approves the run — that is
+GitHub policy, not a failure. The full fixing plan behind these
+issues is `docs/FIXING_BACKLOG.md`; credit rules are in
+`CONTRIBUTORS.md`.
+
 ## Good first issues (seed list)
 
 Each becomes a GitHub issue labelled `good first issue` +
-`help wanted` (+ `hacktoberfest` in season).
+`help wanted` (+ `hacktoberfest` in season). Items already live
+above are opened from this list; the rest are opened as slots
+free up, so the unclaimed list never drains to zero.
 
 1. **Native translation review** (one language per PR): review
    catalog strings for natural wording. Files: i18n catalogs.
