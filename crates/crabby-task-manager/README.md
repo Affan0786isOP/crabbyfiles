@@ -65,3 +65,18 @@ DEFLATE) is in the crate — no image dependencies.
   process and PNG round-trips through the engine's own decoder.
 - `src/main.rs` — the window: Light/Dark/Glass themes from the `ui`
   crate, KPI cards, process table, input.
+
+## Agent API
+
+`src/agent.rs` is a semantic agent facade (suite pattern:
+explicit permissions, confirmation, audit; library only, no
+MCP/network transport). Default grant is read-only system/
+process metadata; command lines need the separate
+`can_read_cmdline` grant (audited, never in audit details,
+and search cannot probe argv without it). Killing needs the
+separate `can_kill` grant plus explicit confirmation on
+every call and an exact pid+name match against the latest
+snapshot (re-sampled first on a live facade); PID 0/1,
+kernel threads and the task manager itself are refused.
+No kill-by-name/kill-all/suspend/priority/start verbs — see
+`actions()` for the full catalog.

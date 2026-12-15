@@ -52,3 +52,18 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
   state on this Linux VM (no `pwsh` here).
 - Not yet: text selection/copy-paste, split panes, find, settings,
   packaging/installer entry.
+
+## Agent API
+
+`src/agent.rs` is a semantic agent facade (suite pattern:
+explicit permissions, confirmation, audit; library only, no
+MCP/network transport). Default grant is read-only tab
+metadata. Screen text/titles/cwd need the separate
+`can_read_output` grant (audited, counts only in the audit).
+Opening a shell tab or running a program needs the separate
+`can_execute` grant plus explicit confirmation on every
+call; `run_argv` spawns one program directly with an argv
+array — there is no shell-string or keystroke-input verb,
+and shells/interpreters/exec-wrappers are refused as the
+program. See `actions()` for the full catalog, including
+honestly unavailable verbs.
