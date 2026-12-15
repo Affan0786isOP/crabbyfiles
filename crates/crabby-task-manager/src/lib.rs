@@ -8,6 +8,13 @@
 //! sampler for now (honest placeholder, see `sample_system`); kill uses
 //! `taskkill` on Windows and `kill(1)` elsewhere.
 
+pub mod agent;
+
+pub use agent::{
+    ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
+    ProcessSummary, SystemSummary,
+};
+
 use std::collections::HashMap;
 
 /// Clock ticks per second (`USER_HZ`). 100 on Linux x86_64/arm64, which

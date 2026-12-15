@@ -110,3 +110,41 @@ cannot tamper with its own trail):
    of retrying.
 4. Keep the audit file and trash outside granted roots, and review the
    audit log the way you would review shell history.
+
+## Suite app facades (Terminal, Task Manager, Text Editor, Image Viewer)
+
+The same pattern — explicit permissions, confirmation for control
+actions, an audit entry for every control attempt and sensitive
+read — is implemented as a library facade (`src/agent.rs`,
+`AgentApi` with an `actions()` catalog) in Crabby Terminal, Crabby
+Task Manager, Crabby Text Editor and Crabby Image Viewer.
+Sensitive surfaces get their own default-off grant and audited
+reads: terminal screen text/titles/cwd, process command lines,
+document bodies/search, EXIF (and GPS behind a further grant).
+Audit details carry ids, names and counts, never terminal output,
+command lines, document text, search queries or EXIF values.
+
+The two highest-risk verbs are shaped narrowly. Terminal
+execution needs a separate `can_execute` grant plus explicit
+confirmation on every call, is argv-only (`run_argv` spawns one
+program directly, no shell), and refuses shells, interpreters and
+exec-wrappers as the program; there is no shell-string or
+keystroke-input verb. Process killing needs a separate `can_kill`
+grant plus explicit confirmation on every call and an exact
+pid+name match against the latest snapshot (re-sampled first on a
+live facade); PID 0/1, kernel threads and the task manager itself
+are refused, and there is no kill-by-name or kill-all verb.
+Saving a document likewise needs its own grant plus confirmation,
+and save-as never overwrites another existing file. Verbs whose
+machinery does not exist (suspend/priority, formatting, image
+editing, wallpaper) are listed in `actions()` as unavailable with
+the reason instead of faking success.
+
+There is **no MCP server and no network/IPC transport** for these
+APIs yet. They are in-process library facades; a future suite
+agent bus (or MCP bridge) must authenticate the caller and map
+each tool 1:1 onto an `actions()` entry with the same permission,
+confirmation and audit gates — the transport must not become a
+way around them. The GUI binaries do not yet share their live
+state with these facades; a host constructs an `AgentApi` over
+the app model (tab set, snapshot, editor, gallery).

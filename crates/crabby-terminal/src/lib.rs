@@ -8,9 +8,15 @@
 //! The PTY layer here is profile-aware (program + args), which the
 //! embedded pane's fixed-shell spawn is not.
 
+pub mod agent;
 pub mod profiles;
 pub mod session;
 pub mod tabs;
+
+pub use agent::{
+    ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
+    ProfileInfo, TabSummary,
+};
 
 /// Shim for the two strings the included grid module asks the app
 /// crate's i18n for. English-only standalone utility for now.

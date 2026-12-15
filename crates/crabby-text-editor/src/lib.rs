@@ -19,6 +19,13 @@
 //!   comments, numbers, types, call sites). It is deliberately not a
 //!   parser: fast, predictable, and honest about being lexical.
 
+pub mod agent;
+
+pub use agent::{
+    ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
+    SearchMatch as AgentSearchMatch, TabSummary,
+};
+
 use std::path::{Path, PathBuf};
 
 // ------------------------------------------------------------------

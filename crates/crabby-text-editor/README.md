@@ -1,0 +1,25 @@
+# Crabby Text Editor
+
+Standalone tabbed editor on the Crabby UI engine (own
+platform/render/text/theme crates, pure Rust, no frameworks,
+no webview). Syntax highlighting, find/replace, undo/redo;
+the library half (`src/lib.rs`) is pure logic, unit-tested
+headlessly, and `src/main.rs` is presentation + input.
+
+```sh
+cargo run -p crabby-text-editor -- [FILE...]
+```
+
+## Agent API
+
+`src/agent.rs` is a semantic agent facade (suite pattern:
+explicit permissions, confirmation, audit; library only, no
+MCP/network transport). Default grant is read-only tab
+metadata; document bodies and in-document search need the
+separate `can_read_body` grant (audited with counts only —
+audit details never carry body text, queries or
+replacements). Editing is in-memory and undoable under
+`can_control`; writing to disk needs the separate `can_save`
+grant plus explicit confirmation on every call, and save-as
+never overwrites another existing file. No delete/rename/
+run/format verbs — see `actions()` for the full catalog.
