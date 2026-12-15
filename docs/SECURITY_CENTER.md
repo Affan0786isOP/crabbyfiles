@@ -86,8 +86,11 @@ crabby-text, ui).
 
 ## Known stubs / next steps
 
-- Windows/macOS probes (Defender/BitLocker, FileVault, per-app
-  privacy grants) return labeled "not verified" today.
+- Windows probes (netsh firewall, Defender, BitLocker, Get-HotFix)
+  and macOS probes (socketfilterfw, FileVault, SIP, Gatekeeper,
+  softwareupdate history) are implemented and parser-tested but
+  **unverified on hardware** (see WINMAC_BACKENDS.md). Per-app
+  privacy grants still return labeled "not verified".
 - No IPC transport for the agent API yet; no persistence wiring in
   the GUI yet (quarantine/audit/privacy serialize/parse exist and
   are tested; the GUI session is in-memory, quarantine files land

@@ -43,10 +43,10 @@ Stub / not implemented (honest placeholders, never fabricated):
 - Drive health: always `Unknown (SMART/NVMe health logs are not
   read yet)`. Future work: SMART via ATA/NVMe pass-through in the
   platform layer, or parsing `smartctl -j` where available.
-- Windows enumeration: empty snapshot with an explanatory note.
+- Windows enumeration: drive-letter volumes via kernel32 FFI (volume view, not physical layout; unverified on hardware).
   Planned: `GetLogicalDrives` + `IOCTL_DISK_GET_DRIVE_LAYOUT_EX` +
   `GetDiskFreeSpaceEx` behind the same API.
-- macOS enumeration: empty snapshot with an explanatory note.
+- macOS enumeration: `diskutil list/info` parsing (unverified on hardware).
   Planned: DiskArbitration (or `diskutil list -plist` parsing).
 - Destructive actions (format, create/delete/resize partition):
   described, risk-labelled, permission-checked and typed-

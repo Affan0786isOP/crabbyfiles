@@ -1,0 +1,640 @@
+//! Windows Defender Firewall (netsh) + macOS (Application Firewall /
+//! pf) backends.
+//!
+//! Both drive the platform's own tools with an argument vector (never
+//! a shell): `netsh advfirewall` on Windows,
+//! `/usr/libexec/ApplicationFirewall/socketfilterfw` and `pfctl` on
+//! macOS. Parsers are pure and fixture-tested on Linux; execution is
+//! cross-checked for `x86_64-pc-windows-gnu` / `aarch64-apple-darwin`
+//! but **not yet run on real Windows/macOS hardware**. Tool failures
+//! (missing admin rights for pfctl, localized netsh output, ...) are
+//! surfaced as warnings with an unavailable/partial snapshot rather
+//! than invented rules.
+//!
+//! Known limitation: `netsh` output is localized on non-English
+//! Windows; the parser understands the English field labels. When no
+//! rules parse but netsh answered, the snapshot says so explicitly.
+
+use crate::{
+    parse_netsh_rule, parse_pf_rules, Action, Backend, Direction, FirewallStatus, Profile,
+    Protocol, Rule, Snapshot,
+};
+
+// ---------- netsh parsers ----------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NetshProfile {
+    pub profile: Profile,
+    pub state_on: Option<bool>,
+    pub default_inbound: Option<Action>,
+    pub default_outbound: Option<Action>,
+}
+
+fn policy_action(word: &str) -> Option<Action> {
+    let w = word.trim().to_ascii_lowercase();
+    if w.starts_with("block") {
+        Some(Action::Block)
+    } else if w.starts_with("allow") {
+        Some(Action::Allow)
+    } else {
+        None
+    }
+}
+
+/// Parse `netsh advfirewall show allprofiles`:
+/// ```text
+/// Domain Profile Settings:
+/// ----------------------------------------------------------------------
+/// State                                 ON
+/// Firewall Policy                       BlockInbound,AllowOutbound
+/// ...
+/// Private Profile Settings:
+/// State                                 ON
+/// Firewall Policy                       BlockInbound,AllowOutbound
+/// Public Profile Settings:
+/// State                                 OFF
+/// ```
+pub fn parse_netsh_profiles(text: &str) -> Vec<NetshProfile> {
+    let mut out: Vec<NetshProfile> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let lower = line.to_ascii_lowercase();
+        if lower.ends_with("profile settings:") {
+            let profile = if lower.starts_with("public") {
+                Profile::Public
+            } else if lower.starts_with("private") || lower.starts_with("domain") {
+                // Domain is the managed variant of Private for our model.
+                Profile::Home
+            } else {
+                Profile::All
+            };
+            out.push(NetshProfile {
+                profile,
+                state_on: None,
+                default_inbound: None,
+                default_outbound: None,
+            });
+            continue;
+        }
+        let Some(cur) = out.last_mut() else { continue };
+        if let Some(rest) = line.strip_prefix("State") {
+            let v = rest.trim();
+            if v.eq_ignore_ascii_case("ON") {
+                cur.state_on = Some(true);
+            } else if v.eq_ignore_ascii_case("OFF") {
+                cur.state_on = Some(false);
+            }
+        } else if let Some(rest) = line.strip_prefix("Firewall Policy") {
+            // "BlockInbound,AllowOutbound"
+            for part in rest.trim().split(',') {
+                let part = part.trim();
+                if part.to_ascii_lowercase().ends_with("inbound")
+                    || part.eq_ignore_ascii_case("BlockInboundAlways")
+                {
+                    cur.default_inbound = policy_action(part);
+                } else if part.to_ascii_lowercase().ends_with("outbound") {
+                    cur.default_outbound = policy_action(part);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Parse `netsh advfirewall firewall show rule name=all` (many record
+/// blocks separated by dashed lines). Duplicate rule names are common
+/// on Windows, so ids get a `#n` suffix to stay unique in a snapshot.
+pub fn parse_netsh_rules(text: &str) -> Vec<Rule> {
+    let mut rules: Vec<Rule> = Vec::new();
+    let mut block = String::new();
+    let flush = |block: &str, rules: &mut Vec<Rule>| {
+        if block.contains("Rule Name:") {
+            if let Some(mut rule) = parse_netsh_rule(block) {
+                let dup = rules.iter().filter(|r| r.name == rule.name).count();
+                if dup > 0 {
+                    rule.id = format!("windows:{}#{}", rule.name, dup + 1);
+                }
+                rules.push(rule);
+            }
+        }
+    };
+    for line in text.lines() {
+        // netsh prints "Rule Name: X" then a dashed separator, then
+        // the fields — so records split on Rule Name, not on dashes.
+        if line.trim_start().starts_with("Rule Name:") && block.contains("Rule Name:") {
+            flush(&block, &mut rules);
+            block.clear();
+        }
+        block.push_str(line);
+        block.push('\n');
+    }
+    flush(&block, &mut rules);
+    rules
+}
+
+/// Build a snapshot from netsh profile + rule text. Pure.
+pub fn snapshot_from_netsh(profiles_text: &str, rules_text: Option<&str>) -> Snapshot {
+    let profiles = parse_netsh_profiles(profiles_text);
+    let rules = rules_text.map(parse_netsh_rules).unwrap_or_default();
+    let any_on = profiles.iter().any(|p| p.state_on == Some(true));
+    let all_known_off = !profiles.is_empty() && profiles.iter().all(|p| p.state_on == Some(false));
+    let enabled = if any_on {
+        Some(true)
+    } else if all_known_off {
+        Some(false)
+    } else {
+        None
+    };
+    let current = profiles
+        .iter()
+        .find(|p| p.state_on == Some(true))
+        .or_else(|| profiles.first());
+    let mut warnings = Vec::new();
+    if profiles.is_empty() {
+        warnings.push(
+            "netsh answered but no profile sections were understood (localized Windows output is not parsed yet)"
+                .into(),
+        );
+    }
+    if let Some(text) = rules_text {
+        if rules.is_empty() && text.contains("Rule Name") {
+            warnings.push("netsh listed rules but none could be parsed".into());
+        }
+    }
+    let detail = if profiles.is_empty() {
+        "Read from netsh advfirewall (profile state not understood)".to_string()
+    } else {
+        let parts: Vec<String> = profiles
+            .iter()
+            .map(|p| {
+                format!(
+                    "{} {}",
+                    p.profile.label(),
+                    match p.state_on {
+                        Some(true) => "ON",
+                        Some(false) => "OFF",
+                        None => "unknown",
+                    }
+                )
+            })
+            .collect();
+        format!(
+            "Windows Defender Firewall via netsh advfirewall: {} (unverified on hardware)",
+            parts.join(", ")
+        )
+    };
+    Snapshot {
+        status: FirewallStatus {
+            backend: Backend::WindowsDefender,
+            available: true,
+            enabled,
+            profile: current.map(|p| p.profile).unwrap_or(Profile::All),
+            default_inbound: current.and_then(|p| p.default_inbound),
+            default_outbound: current.and_then(|p| p.default_outbound),
+            detail,
+            privileged: crate::is_privileged(),
+        },
+        rules,
+        warnings,
+    }
+}
+
+// ---------- macOS parsers ----------
+
+/// `socketfilterfw --getglobalstate`:
+/// "Firewall is enabled. (State = 1)" / "Firewall is disabled. (State = 0)"
+/// State 2 = block all incoming.
+pub fn parse_socketfilterfw_state(text: &str) -> Option<bool> {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("state = 1") || lower.contains("state = 2") {
+        Some(true)
+    } else if lower.contains("state = 0") {
+        Some(false)
+    } else if lower.contains("firewall is enabled") {
+        Some(true)
+    } else if lower.contains("firewall is disabled") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// `socketfilterfw --listapps`:
+/// ```text
+/// ALF: total number of apps = 2
+///
+/// 1 :  /Applications/Safari.app
+///      ( Allow incoming connections )
+///
+/// 2 :  /usr/libexec/sshd-keygen-wrapper
+///      ( Block incoming connections )
+/// ```
+pub fn parse_socketfilterfw_apps(text: &str) -> Vec<Rule> {
+    let mut rules = Vec::new();
+    let mut pending_app: Option<String> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some((num, rest)) = line.split_once(':') {
+            if num.trim().parse::<u32>().is_ok() && rest.trim().starts_with('/') {
+                pending_app = Some(rest.trim().to_string());
+                continue;
+            }
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("incoming connections") {
+            if let Some(app) = pending_app.take() {
+                let action = if lower.contains("block") {
+                    Action::Block
+                } else {
+                    Action::Allow
+                };
+                let name = app.rsplit('/').next().unwrap_or(&app).to_string();
+                rules.push(Rule {
+                    id: format!("macapp:{app}"),
+                    name,
+                    enabled: true,
+                    action,
+                    direction: Direction::Inbound,
+                    protocol: Protocol::Any,
+                    ports: None,
+                    app: Some(app),
+                    remote: None,
+                    profile: Profile::All,
+                    backend: Backend::MacPf,
+                    handle: None,
+                    number: None,
+                    raw: line.to_string(),
+                });
+            }
+        }
+    }
+    rules
+}
+
+/// `pfctl -s info` first line: "Status: Enabled for 3 days 04:12:33"
+/// or "Status: Disabled".
+pub fn parse_pfctl_info(text: &str) -> Option<bool> {
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("Status:") {
+            let rest = rest.trim().to_ascii_lowercase();
+            if rest.starts_with("enabled") {
+                return Some(true);
+            }
+            if rest.starts_with("disabled") {
+                return Some(false);
+            }
+        }
+    }
+    None
+}
+
+/// Build a macOS snapshot from whatever could be read. Pure; the
+/// caller supplies `None` + a warning for each unreadable source.
+pub fn snapshot_from_macos(
+    global_state: Option<&str>,
+    listapps: Option<&str>,
+    pf_rules: Option<&str>,
+    pf_info: Option<&str>,
+    mut warnings: Vec<String>,
+) -> Snapshot {
+    let app_fw = global_state.and_then(parse_socketfilterfw_state);
+    let pf_on = pf_info.and_then(parse_pfctl_info);
+    let enabled = match (app_fw, pf_on) {
+        (Some(a), Some(p)) => Some(a || p),
+        (Some(a), None) => Some(a),
+        (None, Some(p)) => Some(p),
+        (None, None) => None,
+    };
+    let mut rules = listapps.map(parse_socketfilterfw_apps).unwrap_or_default();
+    if let Some(text) = pf_rules {
+        rules.extend(parse_pf_rules(text).rules);
+    }
+    let available = global_state.is_some() || pf_info.is_some() || pf_rules.is_some();
+    if !available && warnings.is_empty() {
+        warnings.push("Neither socketfilterfw nor pfctl could be read".into());
+    }
+    let detail = format!(
+        "macOS Application Firewall {} / pf {} via socketfilterfw+pfctl (unverified on hardware)",
+        match app_fw {
+            Some(true) => "ON",
+            Some(false) => "OFF",
+            None => "unknown",
+        },
+        match pf_on {
+            Some(true) => "enabled",
+            Some(false) => "disabled",
+            None => "unknown (pfctl usually needs root)",
+        },
+    );
+    Snapshot {
+        status: FirewallStatus {
+            backend: Backend::MacPf,
+            available,
+            enabled,
+            profile: Profile::All,
+            default_inbound: None,
+            default_outbound: None,
+            detail,
+            privileged: crate::is_privileged(),
+        },
+        rules,
+        warnings,
+    }
+}
+
+// ---------- execution ----------
+
+#[cfg(any(windows, target_os = "macos"))]
+fn run_capture(prog: &str, args: &[&str]) -> Result<String, String> {
+    let out = std::process::Command::new(prog)
+        .args(args)
+        .output()
+        .map_err(|e| format!("could not run {prog}: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    if out.status.success() {
+        Ok(stdout)
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let msg = if stderr.is_empty() {
+            stdout.trim().to_string()
+        } else {
+            stderr
+        };
+        Err(format!(
+            "{prog} {} failed: {}",
+            args.join(" "),
+            msg.lines().next().unwrap_or("").trim()
+        ))
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn detect_windows() -> Snapshot {
+    match run_capture("netsh", &["advfirewall", "show", "allprofiles"]) {
+        Ok(profiles) => {
+            let (rules, mut warnings) = match run_capture(
+                "netsh",
+                &["advfirewall", "firewall", "show", "rule", "name=all"],
+            ) {
+                Ok(text) => (Some(text), Vec::new()),
+                Err(e) => (None, vec![format!("Rule list not read: {e}")]),
+            };
+            let mut snap = snapshot_from_netsh(&profiles, rules.as_deref());
+            snap.warnings.append(&mut warnings);
+            snap
+        }
+        Err(e) => Snapshot {
+            status: FirewallStatus {
+                backend: Backend::WindowsDefender,
+                available: false,
+                enabled: None,
+                profile: Profile::All,
+                default_inbound: None,
+                default_outbound: None,
+                detail: format!("Windows Defender Firewall could not be read: {e}"),
+                privileged: crate::is_privileged(),
+            },
+            rules: Vec::new(),
+            warnings: vec![e],
+        },
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn detect_macos() -> Snapshot {
+    const SOCKETFILTERFW: &str = "/usr/libexec/ApplicationFirewall/socketfilterfw";
+    let mut warnings = Vec::new();
+    let mut grab = |prog: &str, args: &[&str], what: &str| -> Option<String> {
+        match run_capture(prog, args) {
+            Ok(t) => Some(t),
+            Err(e) => {
+                warnings.push(format!("{what} not read: {e}"));
+                None
+            }
+        }
+    };
+    let global = grab(
+        SOCKETFILTERFW,
+        &["--getglobalstate"],
+        "Application Firewall state",
+    );
+    let apps = grab(
+        SOCKETFILTERFW,
+        &["--listapps"],
+        "Application Firewall app list",
+    );
+    let pf_info = grab("pfctl", &["-s", "info"], "pf status");
+    let pf_rules = grab("pfctl", &["-sr"], "pf rules");
+    snapshot_from_macos(
+        global.as_deref(),
+        apps.as_deref(),
+        pf_rules.as_deref(),
+        pf_info.as_deref(),
+        warnings,
+    )
+}
+
+/// Windows token elevation (TokenElevation == 20) via advapi32 FFI.
+#[cfg(windows)]
+pub(crate) fn is_privileged_windows() -> bool {
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(process: isize, access: u32, token: *mut isize) -> i32;
+        fn GetTokenInformation(
+            token: isize,
+            class: u32,
+            info: *mut u8,
+            len: u32,
+            returned: *mut u32,
+        ) -> i32;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_ELEVATION: u32 = 20;
+    unsafe {
+        let mut token: isize = 0;
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elevated: u32 = 0;
+        let mut returned: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            TOKEN_ELEVATION,
+            &mut elevated as *mut u32 as *mut u8,
+            4,
+            &mut returned,
+        );
+        CloseHandle(token);
+        ok != 0 && elevated != 0
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn is_privileged_macos() -> bool {
+    extern "C" {
+        fn getuid() -> u32;
+    }
+    // SAFETY: getuid is a plain libc getter with no preconditions.
+    unsafe { getuid() == 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PROFILES: &str = "\
+Domain Profile Settings:
+----------------------------------------------------------------------
+State                                 ON
+Firewall Policy                       BlockInbound,AllowOutbound
+LocalFirewallRules                    N/A (GPO-store only)
+InboundUserNotification               Enable
+
+Private Profile Settings:
+----------------------------------------------------------------------
+State                                 ON
+Firewall Policy                       BlockInbound,AllowOutbound
+
+Public Profile Settings:
+----------------------------------------------------------------------
+State                                 OFF
+Firewall Policy                       BlockInbound,AllowOutbound
+Ok.
+";
+
+    const RULES: &str = "\
+Rule Name:                            Core Networking - DNS (UDP-Out)
+----------------------------------------------------------------------
+Enabled:                              Yes
+Direction:                            Out
+Profiles:                             Domain,Private,Public
+Grouping:                             Core Networking
+LocalIP:                              Any
+RemoteIP:                             Any
+Protocol:                             UDP
+LocalPort:                            Any
+RemotePort:                           53
+Edge traversal:                       No
+Action:                               Allow
+
+Rule Name:                            Crabby: SSH
+----------------------------------------------------------------------
+Enabled:                              Yes
+Direction:                            In
+Profiles:                             Private
+LocalIP:                              Any
+RemoteIP:                             192.168.1.0/24
+Protocol:                             TCP
+LocalPort:                            22
+RemotePort:                           Any
+Action:                               Allow
+
+Rule Name:                            Crabby: SSH
+----------------------------------------------------------------------
+Enabled:                              No
+Direction:                            In
+Profiles:                             Public
+LocalIP:                              Any
+RemoteIP:                             Any
+Protocol:                             TCP
+LocalPort:                            2222
+Action:                               Block
+Ok.
+";
+
+    #[test]
+    fn netsh_profiles_and_rules_fixture() {
+        let profiles = parse_netsh_profiles(PROFILES);
+        assert_eq!(profiles.len(), 3);
+        assert_eq!(profiles[0].profile, Profile::Home); // Domain
+        assert_eq!(profiles[0].state_on, Some(true));
+        assert_eq!(profiles[0].default_inbound, Some(Action::Block));
+        assert_eq!(profiles[0].default_outbound, Some(Action::Allow));
+        assert_eq!(profiles[2].profile, Profile::Public);
+        assert_eq!(profiles[2].state_on, Some(false));
+
+        let rules = parse_netsh_rules(RULES);
+        assert_eq!(rules.len(), 3);
+        assert_eq!(rules[0].direction, Direction::Outbound);
+        assert_eq!(rules[0].protocol, Protocol::Udp);
+        assert_eq!(rules[1].ports, Some((22, 22)));
+        assert_eq!(rules[1].profile, Profile::Home);
+        assert_eq!(rules[1].remote.as_deref(), Some("192.168.1.0/24"));
+        // Duplicate names get unique ids; disabled state is kept.
+        assert_ne!(rules[1].id, rules[2].id);
+        assert!(!rules[2].enabled);
+        assert_eq!(rules[2].action, Action::Block);
+
+        let snap = snapshot_from_netsh(PROFILES, Some(RULES));
+        assert!(snap.status.available);
+        assert_eq!(snap.status.enabled, Some(true));
+        assert_eq!(snap.rules.len(), 3);
+    }
+
+    #[test]
+    fn netsh_all_off_and_unparsed() {
+        let off = PROFILES.replace("ON", "OFF");
+        assert_eq!(snapshot_from_netsh(&off, None).status.enabled, Some(false));
+        let snap = snapshot_from_netsh("garbage", None);
+        assert_eq!(snap.status.enabled, None);
+        assert!(!snap.warnings.is_empty());
+    }
+
+    #[test]
+    fn macos_parsers_fixture() {
+        assert_eq!(
+            parse_socketfilterfw_state("Firewall is enabled. (State = 1)"),
+            Some(true)
+        );
+        assert_eq!(
+            parse_socketfilterfw_state("Firewall is disabled. (State = 0)"),
+            Some(false)
+        );
+        assert_eq!(
+            parse_socketfilterfw_state("State = 2"),
+            Some(true),
+            "block-all counts as on"
+        );
+        assert_eq!(parse_socketfilterfw_state("???"), None);
+
+        let apps = "\
+ALF: total number of apps = 2
+
+1 :  /Applications/Safari.app
+     ( Allow incoming connections )
+
+2 :  /usr/libexec/sshd-keygen-wrapper
+     ( Block incoming connections )
+";
+        let rules = parse_socketfilterfw_apps(apps);
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].action, Action::Allow);
+        assert_eq!(rules[0].app.as_deref(), Some("/Applications/Safari.app"));
+        assert_eq!(rules[1].action, Action::Block);
+        assert_eq!(rules[1].direction, Direction::Inbound);
+
+        assert_eq!(
+            parse_pfctl_info("Status: Enabled for 3 days 04:12:33  Debug: Urgent"),
+            Some(true)
+        );
+        assert_eq!(parse_pfctl_info("Status: Disabled"), Some(false));
+
+        let snap = snapshot_from_macos(
+            Some("Firewall is enabled. (State = 1)"),
+            Some(apps),
+            Some("pass in proto tcp from any to any port 22\nblock drop in proto udp from any to any port 53"),
+            None,
+            vec!["pf status not read: pfctl: /dev/pf: Permission denied".into()],
+        );
+        assert!(snap.status.available);
+        assert_eq!(snap.status.enabled, Some(true));
+        assert_eq!(snap.rules.len(), 4, "2 app rules + 2 pf rules");
+        assert_eq!(snap.warnings.len(), 1);
+    }
+}

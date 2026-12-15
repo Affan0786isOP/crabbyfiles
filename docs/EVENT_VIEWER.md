@@ -79,12 +79,13 @@ visual QA.
 
 ## Honest stubs / not yet
 
-- **Windows** Application / System / Security channels are listed
-  as stubs. Real support needs `EvtQuery`/`EvtRender` (wevtapi) in
-  the platform crate; no events are fabricated meanwhile.
-- **macOS** unified log is a stub pending `log show --style ndjson`
-  wiring (its JSON shape differs from journald's). Readable
-  `/var/log` files still work there.
+- **Windows** Application / System / Security channels are read via
+  wevtapi FFI (`EvtQuery`/`EvtNext`/`EvtRender` event XML).
+  Implemented and parser-tested, **unverified on hardware**; the
+  Security channel usually needs elevation, and localized message
+  text (publisher metadata) is not rendered yet.
+- **macOS** unified log via `log show --style ndjson --last 10m`.
+  Implemented and parser-tested, **unverified on hardware**.
 - No live tail/follow mode yet (Refresh reloads); no remote log
   sources; journal timestamps are UTC rather than local time
   (no timezone database dependency by design).

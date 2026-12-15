@@ -23,8 +23,8 @@ dishonest.
 | Linux Timeshift detection | Done, honest: binary/config presence + readable snapshot store (`/timeshift/snapshots`, `/run/timeshift/...`), points parsed from directory names + `info.json` comments/tags. Unreadable store = "No access", zero points claimed |
 | Linux Snapper detection | Done, honest: binary/configs + readable `/.snapshots`, points parsed from `info.xml` (date/description/type). Same no-access rule |
 | Btrfs | Detection only: root fstype from `/proc/mounts` + tools presence. Subvolume listing needs admin rights, so no snapshots are claimed; Snapper/Timeshift are the readable view |
-| Windows System Restore | **Stub**: catalogue + gates exist, WMI/VSS enumeration does not. Settings/WinRE are authoritative; no points invented |
-| macOS Time Machine | **Stub**: catalogue + gates exist, `tmutil` enumeration does not. System Settings is authoritative; no backups invented |
+| Windows System Restore | `vssadmin list shadows` + `reagentc /info` enumeration (needs elevation); applying stays in WinRE. Cross-checked, **unverified on hardware** |
+| macOS Time Machine | `tmutil destinationinfo/listbackups/status` enumeration; restoring stays in macOS Recovery. Cross-checked, **unverified on hardware** |
 | Create restore point | Gated plan only (see below); execution disabled, command preview shown for an admin terminal |
 | Restore / rollback | Disabled, denied + audited |
 | System reset options | Catalogued per OS with danger level and keeps-files flag; **all disabled**, "Why disabled?" dialog explains |
@@ -129,7 +129,7 @@ could be built in parallel without touching the root `Cargo.toml`.
   with device-identity proof (serial + size re-confirmed), checksum
   verification, and reboot-aware restore hand-off to WinRE/macOS
   Recovery/bootloader snapshot entries.
-- Windows VSS/WMI and macOS `tmutil` enumeration to replace the stubs.
+- Real-hardware verification of the Windows VSS / macOS `tmutil` enumeration.
 - Snapshot sizes via the helper (currently `None` on Linux rather
   than a guessed number).
 - Device enumeration for recovery-drive candidates.
