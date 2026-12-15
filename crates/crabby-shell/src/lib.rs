@@ -23,11 +23,17 @@ pub mod settings_time_language;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DesktopApp {
+    /// `.desktop` file stem (e.g. `firefox`), the id mimeapps.list
+    /// and autostart entries refer to. Empty when parsed from text
+    /// without a filename (tests); discovery fills it in.
+    pub id: String,
     pub name: String,
     pub exec: String,
     pub icon: String,
     pub comment: String,
     pub categories: String,
+    /// `MimeType=` list, semicolon-separated as written.
+    pub mime_types: String,
     pub terminal: bool,
 }
 
@@ -35,7 +41,8 @@ pub struct DesktopApp {
 /// for non-Application / NoDisplay / Hidden / missing Name+Exec.
 pub fn parse_desktop(text: &str) -> Option<DesktopApp> {
     let mut in_entry = false;
-    let (mut name, mut exec, mut icon, mut comment, mut cats) = (
+    let (mut name, mut exec, mut icon, mut comment, mut cats, mut mimes) = (
+        String::new(),
         String::new(),
         String::new(),
         String::new(),
@@ -62,6 +69,7 @@ pub fn parse_desktop(text: &str) -> Option<DesktopApp> {
             "Icon" => icon = v.into(),
             "Comment" if comment.is_empty() => comment = v.into(),
             "Categories" => cats = v.into(),
+            "MimeType" => mimes = v.into(),
             "Type" => typ = v.into(),
             "NoDisplay" => nodisplay = v == "true",
             "Hidden" => hidden = v == "true",
@@ -76,11 +84,13 @@ pub fn parse_desktop(text: &str) -> Option<DesktopApp> {
         return None;
     }
     Some(DesktopApp {
+        id: String::new(),
         name,
         exec,
         icon,
         comment,
         categories: cats,
+        mime_types: mimes,
         terminal,
     })
 }
@@ -140,7 +150,11 @@ pub fn discover_apps() -> Vec<DesktopApp> {
             let p = e.path();
             if p.extension().is_some_and(|x| x == "desktop") {
                 if let Ok(text) = std::fs::read_to_string(&p) {
-                    if let Some(app) = parse_desktop(&text) {
+                    if let Some(mut app) = parse_desktop(&text) {
+                        app.id = p
+                            .file_stem()
+                            .map(|s| s.to_string_lossy().into_owned())
+                            .unwrap_or_default();
                         if !apps.iter().any(|a| a.name == app.name) {
                             apps.push(app);
                         }
@@ -319,6 +333,29 @@ pub fn format_date(unix_secs: i64, offset_secs: i64) -> String {
     format!("{} {} {}", d, MON[(m - 1) as usize], y)
 }
 
+/// 12-hour clock with AM/PM, e.g. `1:05 PM`.
+pub fn format_clock_12h(unix_secs: i64, offset_secs: i64) -> String {
+    let t = (unix_secs + offset_secs).rem_euclid(86_400);
+    let (h24, m) = (t / 3600, (t % 3600) / 60);
+    let suffix = if h24 < 12 { "AM" } else { "PM" };
+    let h = match h24 % 12 {
+        0 => 12,
+        h => h,
+    };
+    format!("{h}:{m:02} {suffix}")
+}
+
+/// Date in a Settings-chosen style: `long` (15 Dec 2026),
+/// `iso` (2026-12-15), `short` (12/15/2026). Unknown -> long.
+pub fn format_date_style(unix_secs: i64, offset_secs: i64, style: &str) -> String {
+    let (y, mo, d, ..) = civil_from_unix(unix_secs, offset_secs);
+    match style {
+        "iso" => format!("{y:04}-{mo:02}-{d:02}"),
+        "short" => format!("{mo:02}/{d:02}/{y:04}"),
+        _ => format_date(unix_secs, offset_secs),
+    }
+}
+
 pub fn human_kb(kb: u64) -> String {
     if kb >= 1_048_576 {
         format!("{:.1} GiB", kb as f64 / 1_048_576.0)
@@ -335,8 +372,9 @@ mod tests {
 
     #[test]
     fn desktop_parse_and_filter() {
-        let a = parse_desktop("[Desktop Entry]\nType=Application\nName=Files\nExec=crabbyfiles %U\nIcon=crabbyfiles\nComment=Browse files\nCategories=Utility;FileManager;\n").unwrap();
+        let a = parse_desktop("[Desktop Entry]\nType=Application\nName=Files\nExec=crabbyfiles %U\nIcon=crabbyfiles\nComment=Browse files\nCategories=Utility;FileManager;\nMimeType=inode/directory;\n").unwrap();
         assert_eq!(a.name, "Files");
+        assert_eq!(a.mime_types, "inode/directory;");
         assert!(parse_desktop("[Desktop Entry]\nName=X\nExec=x\nNoDisplay=true\n").is_none());
         assert!(parse_desktop("[Desktop Entry]\nName=X\nExec=x\nType=Link\n").is_none());
         let apps = vec![a];
@@ -373,6 +411,11 @@ mod tests {
         assert_eq!(format_clock(3661, 3600), "02:01");
         assert_eq!(format_date(0, 0), "1 Jan 1970");
         assert_eq!(human_kb(2_097_152), "2.0 GiB");
+        assert_eq!(format_clock_12h(0, 0), "12:00 AM");
+        assert_eq!(format_clock_12h(13 * 3600 + 5 * 60, 0), "1:05 PM");
+        assert_eq!(format_date_style(0, 0, "iso"), "1970-01-01");
+        assert_eq!(format_date_style(0, 0, "short"), "01/01/1970");
+        assert_eq!(format_date_style(0, 0, "bogus"), "1 Jan 1970");
     }
 }
 
