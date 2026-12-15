@@ -1,0 +1,616 @@
+//! Local persistence and markdown import/export.
+//!
+//! The store file is a small line-oriented text format
+//! (`crabby-notes-store v1`): one record per line, tab-separated
+//! fields, backslash escaping for tabs/newlines/backslashes inside
+//! field values. It is diff-friendly, needs no dependencies, and
+//! loads strictly: unknown versions, malformed lines, duplicate
+//! ids and dangling references are errors, never silent data loss.
+//! Saves are atomic (write temp file, then rename).
+//!
+//! Markdown export writes one `.md` file per note with a small
+//! front-matter block (title, notebook, tags, flags, timestamps,
+//! attachment metadata). Import reads that front matter back, or
+//! falls back to the first `# heading` / file name as the title,
+//! so plain markdown files from anywhere import cleanly.
+
+use std::collections::HashSet;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use crate::model::{normalize_tag, Attachment, Id, Note, Notebook, Store};
+
+#[derive(Debug)]
+pub enum StoreError {
+    Io(std::io::Error),
+    Format(String),
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StoreError::Io(e) => write!(f, "{e}"),
+            StoreError::Format(m) => write!(f, "invalid store file: {m}"),
+        }
+    }
+}
+impl std::error::Error for StoreError {}
+impl From<std::io::Error> for StoreError {
+    fn from(e: std::io::Error) -> Self {
+        StoreError::Io(e)
+    }
+}
+
+type Result<T> = std::result::Result<T, StoreError>;
+
+fn fmt_err(msg: impl Into<String>) -> StoreError {
+    StoreError::Format(msg.into())
+}
+
+// ----- field escaping -----
+fn escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn unescape(s: &str) -> Result<String> {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                other => return Err(fmt_err(format!("bad escape \\{:?}", other))),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Ok(out)
+}
+
+const HEADER: &str = "crabby-notes-store\tv1";
+
+pub fn serialize_store(store: &Store) -> String {
+    let mut out = String::new();
+    out.push_str(HEADER);
+    out.push('\n');
+    out.push_str(&format!("next-id\t{}\n", store.next_id));
+    for nb in &store.notebooks {
+        out.push_str(&format!(
+            "notebook\t{}\t{:06x}\t{}\n",
+            nb.id,
+            nb.color_rgb & 0xff_ffff,
+            escape(&nb.name)
+        ));
+    }
+    for note in &store.notes {
+        out.push_str(&format!(
+            "note\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            note.id,
+            note.notebook_id
+                .map(|i| i.to_string())
+                .unwrap_or_else(|| "-".into()),
+            note.pinned as u8,
+            note.archived as u8,
+            note.trashed as u8,
+            note.created_at,
+            note.updated_at,
+            escape(&note.tags.join(",")),
+            escape(&note.title),
+        ));
+        out.push_str(&format!("body\t{}\t{}\n", note.id, escape(&note.body)));
+        for att in &note.attachments {
+            out.push_str(&format!(
+                "attachment\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                note.id,
+                att.id,
+                att.size_bytes,
+                escape(&att.mime),
+                escape(att.sha256_hex.as_deref().unwrap_or("-")),
+                escape(&att.file_name),
+                escape(&att.relative_path),
+            ));
+        }
+    }
+    out
+}
+
+fn parse_u64(s: &str, what: &str) -> Result<u64> {
+    s.parse().map_err(|_| fmt_err(format!("bad {what}: {s:?}")))
+}
+fn parse_i64(s: &str, what: &str) -> Result<i64> {
+    s.parse().map_err(|_| fmt_err(format!("bad {what}: {s:?}")))
+}
+fn parse_flag(s: &str) -> Result<bool> {
+    match s {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(fmt_err(format!("bad flag: {s:?}"))),
+    }
+}
+
+pub fn deserialize_store(text: &str) -> Result<Store> {
+    let mut lines = text.lines();
+    match lines.next() {
+        Some(HEADER) => {}
+        other => {
+            return Err(fmt_err(format!(
+                "expected {HEADER:?} header, got {other:?}"
+            )))
+        }
+    }
+    let mut store = Store::new();
+    let mut seen_ids: HashSet<Id> = HashSet::new();
+    let mut claim_id = |id: Id| -> Result<()> {
+        if id == 0 || !seen_ids.insert(id) {
+            return Err(fmt_err(format!("duplicate or zero id {id}")));
+        }
+        Ok(())
+    };
+    let mut have_next_id = false;
+
+    for (lineno, line) in lines.enumerate() {
+        if line.is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = line.split('\t').collect();
+        let at = |msg: String| fmt_err(format!("line {}: {msg}", lineno + 2));
+        match fields[0] {
+            "next-id" if fields.len() == 2 => {
+                store.next_id = parse_u64(fields[1], "next-id").map_err(|e| at(e.to_string()))?;
+                have_next_id = true;
+            }
+            "notebook" if fields.len() == 4 => {
+                let id = parse_u64(fields[1], "notebook id")?;
+                claim_id(id)?;
+                let color_rgb = u32::from_str_radix(fields[2], 16)
+                    .map_err(|_| at(format!("bad color {:?}", fields[2])))?;
+                store.notebooks.push(Notebook {
+                    id,
+                    name: unescape(fields[3])?,
+                    color_rgb,
+                });
+            }
+            "note" if fields.len() == 10 => {
+                let id = parse_u64(fields[1], "note id")?;
+                claim_id(id)?;
+                let notebook_id = if fields[2] == "-" {
+                    None
+                } else {
+                    Some(parse_u64(fields[2], "notebook ref")?)
+                };
+                let tags_raw = unescape(fields[8])?;
+                let mut tags: Vec<String> = tags_raw
+                    .split(',')
+                    .map(normalize_tag)
+                    .filter(|t| !t.is_empty())
+                    .collect();
+                tags.sort();
+                tags.dedup();
+                store.notes.push(Note {
+                    id,
+                    notebook_id,
+                    pinned: parse_flag(fields[3])?,
+                    archived: parse_flag(fields[4])?,
+                    trashed: parse_flag(fields[5])?,
+                    created_at: parse_i64(fields[6], "created_at")?,
+                    updated_at: parse_i64(fields[7], "updated_at")?,
+                    tags,
+                    title: unescape(fields[9])?,
+                    body: String::new(),
+                    attachments: Vec::new(),
+                });
+            }
+            "body" if fields.len() == 3 => {
+                let id = parse_u64(fields[1], "body note id")?;
+                let note = store
+                    .notes
+                    .iter_mut()
+                    .find(|n| n.id == id)
+                    .ok_or_else(|| at(format!("body for unknown note {id}")))?;
+                note.body = unescape(fields[2])?;
+            }
+            "attachment" if fields.len() == 8 => {
+                let note_id = parse_u64(fields[1], "attachment note id")?;
+                let att_id = parse_u64(fields[2], "attachment id")?;
+                claim_id(att_id)?;
+                let sha = unescape(fields[5])?;
+                let att = Attachment {
+                    id: att_id,
+                    size_bytes: parse_u64(fields[3], "attachment size")?,
+                    mime: unescape(fields[4])?,
+                    sha256_hex: if sha == "-" { None } else { Some(sha) },
+                    file_name: unescape(fields[6])?,
+                    relative_path: unescape(fields[7])?,
+                };
+                let note = store
+                    .notes
+                    .iter_mut()
+                    .find(|n| n.id == note_id)
+                    .ok_or_else(|| at(format!("attachment for unknown note {note_id}")))?;
+                note.attachments.push(att);
+            }
+            other => return Err(at(format!("unknown or malformed record {other:?}"))),
+        }
+    }
+
+    if !have_next_id {
+        return Err(fmt_err("missing next-id record"));
+    }
+    // Referential integrity + next_id must stay ahead of every id.
+    let notebook_ids: HashSet<Id> = store.notebooks.iter().map(|n| n.id).collect();
+    for note in &store.notes {
+        if let Some(nb) = note.notebook_id {
+            if !notebook_ids.contains(&nb) {
+                return Err(fmt_err(format!(
+                    "note {} references missing notebook {nb}",
+                    note.id
+                )));
+            }
+        }
+    }
+    if let Some(max_id) = seen_ids.iter().max() {
+        if store.next_id <= *max_id {
+            return Err(fmt_err("next-id is not ahead of existing ids"));
+        }
+    }
+    Ok(store)
+}
+
+/// Atomic save: write `<path>.tmp`, fsync-free rename over `<path>`.
+pub fn save_store(store: &Store, path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, serialize_store(store))?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+pub fn load_store(path: &Path) -> Result<Store> {
+    let text = std::fs::read_to_string(path)?;
+    deserialize_store(&text)
+}
+
+// ----- markdown import / export -----
+
+/// Filesystem-safe slug for a note title.
+pub fn slugify(title: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = true; // suppress leading dash
+    for ch in title.chars() {
+        if ch.is_alphanumeric() {
+            slug.extend(ch.to_lowercase());
+            last_dash = false;
+        } else if !last_dash {
+            slug.push('-');
+            last_dash = true;
+        }
+        if slug.chars().count() >= 60 {
+            break;
+        }
+    }
+    let slug = slug.trim_matches('-').to_string();
+    if slug.is_empty() {
+        "untitled-note".into()
+    } else {
+        slug
+    }
+}
+
+fn yaml_quote(s: &str) -> String {
+    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+fn yaml_unquote(s: &str) -> String {
+    let s = s.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        s[1..s.len() - 1]
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\")
+    } else {
+        s.to_string()
+    }
+}
+
+/// One note as a markdown document with front matter.
+pub fn export_note_markdown(store: &Store, note: &Note) -> String {
+    let mut out = String::from("---\n");
+    out.push_str(&format!("title: {}\n", yaml_quote(note.display_title())));
+    if let Some(nb) = note.notebook_id.and_then(|id| store.notebook(id)) {
+        out.push_str(&format!("notebook: {}\n", yaml_quote(&nb.name)));
+    }
+    if !note.tags.is_empty() {
+        out.push_str(&format!("tags: [{}]\n", note.tags.join(", ")));
+    }
+    out.push_str(&format!("pinned: {}\n", note.pinned));
+    out.push_str(&format!("archived: {}\n", note.archived));
+    out.push_str(&format!("created_at: {}\n", note.created_at));
+    out.push_str(&format!("updated_at: {}\n", note.updated_at));
+    for att in &note.attachments {
+        out.push_str(&format!(
+            "attachment: {} ({} bytes, {})\n",
+            att.relative_path, att.size_bytes, att.mime
+        ));
+    }
+    out.push_str("---\n\n");
+    out.push_str(&note.body);
+    if !note.body.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+/// Parsed import result, ready to insert into a store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportedNote {
+    pub title: String,
+    pub body: String,
+    pub notebook_name: Option<String>,
+    pub tags: Vec<String>,
+    pub pinned: bool,
+    pub archived: bool,
+}
+
+pub fn parse_imported_markdown(text: &str, fallback_title: &str) -> ImportedNote {
+    let mut title: Option<String> = None;
+    let mut notebook_name = None;
+    let mut tags: Vec<String> = Vec::new();
+    let mut pinned = false;
+    let mut archived = false;
+    let mut body = text;
+
+    if let Some(rest) = text
+        .strip_prefix("---\n")
+        .or_else(|| text.strip_prefix("---\r\n"))
+    {
+        if let Some(end) = rest.find("\n---") {
+            let (front, after) = rest.split_at(end);
+            for line in front.lines() {
+                let Some((key, value)) = line.split_once(':') else {
+                    continue;
+                };
+                let value = value.trim();
+                match key.trim() {
+                    "title" => title = Some(yaml_unquote(value)),
+                    "notebook" => notebook_name = Some(yaml_unquote(value)),
+                    "tags" => {
+                        let inner = value.trim_start_matches('[').trim_end_matches(']');
+                        tags = inner
+                            .split(',')
+                            .map(|t| normalize_tag(&yaml_unquote(t)))
+                            .filter(|t| !t.is_empty())
+                            .collect();
+                    }
+                    "pinned" => pinned = value == "true",
+                    "archived" => archived = value == "true",
+                    _ => {}
+                }
+            }
+            body = after
+                .strip_prefix("\n---\n")
+                .or_else(|| after.strip_prefix("\n---\r\n"))
+                .or_else(|| after.strip_prefix("\n---"))
+                .unwrap_or(after);
+            body = body.strip_prefix('\n').unwrap_or(body);
+        }
+    }
+
+    // Title fallback: first H1, then the caller's fallback (file
+    // name). An H1 used as the title stays in the body; notes keep
+    // their heading when re-exported.
+    let title = title
+        .filter(|t| !t.trim().is_empty())
+        .or_else(|| {
+            body.lines().find_map(|line| {
+                line.trim()
+                    .strip_prefix("# ")
+                    .map(|h| h.trim().to_string())
+                    .filter(|h| !h.is_empty())
+            })
+        })
+        .unwrap_or_else(|| fallback_title.to_string());
+
+    tags.sort();
+    tags.dedup();
+    ImportedNote {
+        title,
+        body: body.to_string(),
+        notebook_name,
+        tags,
+        pinned,
+        archived,
+    }
+}
+
+/// Insert an imported note, creating its notebook if needed.
+pub fn import_into(store: &mut Store, imported: ImportedNote, now: i64) -> Id {
+    let notebook_id = imported.notebook_name.as_ref().map(|name| {
+        store
+            .notebooks
+            .iter()
+            .find(|n| n.name.eq_ignore_ascii_case(name))
+            .map(|n| n.id)
+            .unwrap_or_else(|| store.create_notebook(name, 0x64748b))
+    });
+    let id = store.create_note(&imported.title, &imported.body, notebook_id, now);
+    for tag in &imported.tags {
+        store.add_tag(id, tag, now);
+    }
+    store.set_pinned(id, imported.pinned);
+    if imported.archived {
+        store.set_archived(id, true, now);
+    }
+    id
+}
+
+/// Export every non-trashed note to `<dir>/<slug>.md`, suffixing
+/// `-2`, `-3`, … on slug collisions. Returns the written paths.
+pub fn export_all_markdown(store: &Store, dir: &Path) -> Result<Vec<PathBuf>> {
+    std::fs::create_dir_all(dir)?;
+    let mut used: HashSet<String> = HashSet::new();
+    let mut written = Vec::new();
+    for note in store.notes.iter().filter(|n| !n.trashed) {
+        let base = slugify(note.display_title());
+        let mut name = format!("{base}.md");
+        let mut n = 2;
+        while !used.insert(name.clone()) {
+            name = format!("{base}-{n}.md");
+            n += 1;
+        }
+        let path = dir.join(name);
+        std::fs::write(&path, export_note_markdown(store, note))?;
+        written.push(path);
+    }
+    Ok(written)
+}
+
+/// Import every `.md` / `.markdown` file directly inside `dir`
+/// (sorted by file name for determinism). Returns imported ids.
+pub fn import_markdown_dir(store: &mut Store, dir: &Path, now: i64) -> Result<Vec<Id>> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let path = entry?.path();
+        let is_md = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
+            .unwrap_or(false);
+        if is_md && path.is_file() {
+            files.push(path);
+        }
+    }
+    files.sort();
+    let mut ids = Vec::new();
+    for path in files {
+        let text = std::fs::read_to_string(&path)?;
+        let fallback = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Untitled note")
+            .replace(['-', '_'], " ");
+        ids.push(import_into(
+            store,
+            parse_imported_markdown(&text, &fallback),
+            now,
+        ));
+    }
+    Ok(ids)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::demo_store;
+
+    #[test]
+    fn store_roundtrip_preserves_everything() {
+        let store = demo_store(1_700_000_000);
+        let text = serialize_store(&store);
+        let back = deserialize_store(&text).unwrap();
+        assert_eq!(back, store);
+        // Tricky characters survive escaping.
+        let mut s = Store::new();
+        let id = s.create_note("Tab\tand\\slash", "line1\nline2\t\\end", None, 5);
+        s.add_tag(id, "x", 5);
+        let back = deserialize_store(&serialize_store(&s)).unwrap();
+        assert_eq!(back.note(id).unwrap().title, "Tab\tand\\slash");
+        assert_eq!(back.note(id).unwrap().body, "line1\nline2\t\\end");
+    }
+
+    #[test]
+    fn store_rejects_corruption() {
+        assert!(deserialize_store("").is_err());
+        assert!(deserialize_store("crabby-notes-store\tv99\n").is_err());
+        assert!(
+            deserialize_store(&format!("{HEADER}\n")).is_err(),
+            "no next-id"
+        );
+        let dup = format!("{HEADER}\nnext-id\t9\nnotebook\t1\tff0000\tA\nnotebook\t1\t00ff00\tB\n");
+        assert!(deserialize_store(&dup).is_err(), "duplicate id");
+        let dangling =
+            format!("{HEADER}\nnext-id\t9\nnote\t1\t7\t0\t0\t0\t1\t1\t\tT\nbody\t1\tx\n");
+        assert!(deserialize_store(&dangling).is_err(), "missing notebook");
+        let stale = format!("{HEADER}\nnext-id\t1\nnotebook\t5\tff0000\tA\n");
+        assert!(deserialize_store(&stale).is_err(), "next-id behind ids");
+    }
+
+    #[test]
+    fn save_and_load_file() {
+        let dir = std::env::temp_dir().join(format!("crabby-notes-test-{}", std::process::id()));
+        let path = dir.join("store.txt");
+        let store = demo_store(42);
+        save_store(&store, &path).unwrap();
+        assert_eq!(load_store(&path).unwrap(), store);
+        assert!(
+            !path.with_extension("tmp").exists(),
+            "temp file renamed away"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn markdown_export_import_roundtrip() {
+        let store = demo_store(1_700_000_000);
+        let note = store.notes.iter().find(|n| n.pinned).unwrap();
+        let md = export_note_markdown(&store, note);
+        assert!(md.starts_with("---\n"));
+        let imported = parse_imported_markdown(&md, "fallback");
+        assert_eq!(imported.title, note.title);
+        assert_eq!(imported.notebook_name.as_deref(), Some("Personal"));
+        assert_eq!(imported.tags, note.tags);
+        assert!(imported.pinned);
+        assert!(imported.body.contains("demo data"));
+    }
+
+    #[test]
+    fn plain_markdown_import_fallbacks() {
+        let with_h1 = parse_imported_markdown("# My Heading\n\nbody\n", "file-name");
+        assert_eq!(with_h1.title, "My Heading");
+        let bare = parse_imported_markdown("just text\n", "file name");
+        assert_eq!(bare.title, "file name");
+        assert_eq!(bare.body, "just text\n");
+    }
+
+    #[test]
+    fn export_dir_and_reimport() {
+        let dir = std::env::temp_dir().join(format!("crabby-notes-md-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = demo_store(1_700_000_000);
+        let written = export_all_markdown(&store, &dir).unwrap();
+        // All non-trashed notes, unique file names.
+        assert_eq!(
+            written.len(),
+            store.notes.iter().filter(|n| !n.trashed).count()
+        );
+        let mut fresh = Store::new();
+        let ids = import_markdown_dir(&mut fresh, &dir, 99).unwrap();
+        assert_eq!(ids.len(), written.len());
+        assert!(fresh.notes.iter().any(|n| n.pinned));
+        assert!(fresh.notebooks.iter().any(|n| n.name == "Personal"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slugify_cases() {
+        assert_eq!(slugify("Hello, World!"), "hello-world");
+        assert_eq!(slugify("  --  "), "untitled-note");
+        assert_eq!(slugify("Café notes"), "café-notes");
+    }
+}

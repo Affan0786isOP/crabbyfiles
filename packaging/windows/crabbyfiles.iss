@@ -10,9 +10,7 @@
 ; See installer-notes.md before shipping.
 
 #define AppName "CrabbyFiles"
-#ifndef AppVersion
 #define AppVersion "0.1.3"
-#endif
 #define AppPublisher "Roshan Kumar Singh"
 #define AppExeName "crabbyfiles.exe"
 #define ShellDllName "crabby_shell.dll"
@@ -42,17 +40,11 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 ; Per-user install by default; no admin rights needed.
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
+PrivilegesRequiredOverridesAllowed=dialog commandline
 UninstallDisplayIcon={app}\{#AppExeName}
 UninstallDisplayName={#AppName} {#AppVersion}
-AppVerName={#AppName} {#AppVersion}
 CloseApplications=yes
 RestartApplications=no
-DirExistsWarning=no
-AllowNoIcons=yes
-UsePreviousAppDir=yes
-UsePreviousTasks=yes
-CreateUninstallRegKey=yes
 SetupIconFile={#RepoRoot}\assets\icons\crabbyfiles.ico
 ; NOTE: installer is unsigned until Authenticode signing exists;
 ; SmartScreen will warn. Never imply otherwise in release notes.
@@ -62,7 +54,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
-Name: "folderassoc"; Description: "Open folders with CrabbyFiles (directory, background and drive context menus)"; GroupDescription: "Shell integration:"
+Name: "folderassoc"; Description: "Open folders with CrabbyFiles (directory context menu)"; GroupDescription: "Shell integration:"; Flags: unchecked
 
 [Files]
 Source: "{#RepoRoot}\target\release\{#AppExeName}"; DestDir: "{app}"; Flags: ignoreversion
@@ -74,30 +66,30 @@ Source: "{#RepoRoot}\target\release\{#ShellDllName}"; DestDir: "{app}"; Flags: i
 Source: "{#RepoRoot}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoRoot}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoRoot}\docs\USER_GUIDE.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "{#RepoRoot}\docs\SHELL_INTEGRATION.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"
-Name: "{group}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
 Name: "{group}\User Guide"; Filename: "{app}\docs\USER_GUIDE.md"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: desktopicon
 
 [Registry]
-; Optional, per-user only context menus. Never replaces Explorer
-; as shell; default-handler registration stays opt-in in the app.
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\CrabbyFiles"; ValueType: string; ValueName: ""; ValueData: "Open with CrabbyFiles"; Flags: uninsdeletekey; Tasks: folderassoc
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\CrabbyFiles"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#AppExeName},0"; Flags: uninsdeletekey; Tasks: folderassoc
-Root: HKCU; Subkey: "Software\Classes\Directory\shell\CrabbyFiles\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%1"""; Flags: uninsdeletekey; Tasks: folderassoc
-Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\CrabbyFiles"; ValueType: string; ValueName: ""; ValueData: "Open with CrabbyFiles"; Flags: uninsdeletekey; Tasks: folderassoc
-Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\CrabbyFiles"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#AppExeName},0"; Flags: uninsdeletekey; Tasks: folderassoc
-Root: HKCU; Subkey: "Software\Classes\Directory\Background\shell\CrabbyFiles\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%V"""; Flags: uninsdeletekey; Tasks: folderassoc
-Root: HKCU; Subkey: "Software\Classes\Drive\shell\CrabbyFiles"; ValueType: string; ValueName: ""; ValueData: "Open with CrabbyFiles"; Flags: uninsdeletekey; Tasks: folderassoc
-Root: HKCU; Subkey: "Software\Classes\Drive\shell\CrabbyFiles"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#AppExeName},0"; Flags: uninsdeletekey; Tasks: folderassoc
-Root: HKCU; Subkey: "Software\Classes\Drive\shell\CrabbyFiles\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%1"""; Flags: uninsdeletekey; Tasks: folderassoc
+; Optional, per-user only: "Open with CrabbyFiles" on folders.
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\CrabbyFiles"; \
+  ValueType: string; ValueName: ""; ValueData: "Open with CrabbyFiles"; \
+  Flags: uninsdeletekey; Tasks: folderassoc
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\CrabbyFiles\command"; \
+  ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%1"""; \
+  Flags: uninsdeletekey; Tasks: folderassoc
 
 [UninstallRun]
-; Clean shell registration the app/DLL may have added, before files go.
-Filename: "{app}\{#AppExeName}"; Parameters: "--unregister-shell"; Flags: runhidden waituntilterminated; RunOnceId: "CrabbyUnregisterShell"
-Filename: "{sys}\regsvr32.exe"; Parameters: "/u /s ""{app}\{#ShellDllName}"""; Flags: runhidden waituntilterminated; RunOnceId: "CrabbyUnregisterDll"
+; Remove shell registration the app may have written opt-in
+; (default folder handler, context menus, thumbnail COM CLSID)
+; so uninstall does not leave registry entries pointing at a
+; deleted exe/DLL. Headless CLI; per-user (HKCU) like the
+; registration itself. skipifdoesntexist: never block uninstall.
+Filename: "{app}\{#AppExeName}"; Parameters: "--unregister-shell"; \
+  Flags: runhidden skipifdoesntexist; RunOnceId: "UnregisterShell"
 
 [Run]
 Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#AppName}}"; \

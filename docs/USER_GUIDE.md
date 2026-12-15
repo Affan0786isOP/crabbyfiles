@@ -1,13 +1,15 @@
 # CrabbyFiles — User Guide
 
-CrabbyFiles is a file explorer that looks and behaves the same on Windows
-and Linux, so switching systems doesn't mean relearning your file manager.
+CrabbyFiles is a file explorer that looks and behaves the same on Windows,
+Linux, and Mac, so switching systems doesn't mean relearning your file manager.
 It is a single self-contained program: pure Rust on our own UI
 engine, with audited pure-Rust cryptography — no C, no frameworks,
 nothing else to install.
 
-> Status: pre-release (0.1.3). The Linux build is the reference; the Windows
-> backend compiles but is still being verified on real hardware. See
+> Status: pre-release (0.1.3), unsigned. The Linux build is the
+> reference; Windows runs on real hardware (views, preview, menus,
+> GPU compositing verified; large-profile indexer RAM retest
+> pending) and macOS runs in CI (real-Mac checks pending). See
 > `docs/ARCHITECTURE.md` for an honest status table.
 
 ## Getting around
@@ -34,7 +36,10 @@ nothing else to install.
 - **Terminal** — Ctrl+` (or the *Term* button) opens a real shell in a
   bottom pane, starting in the current folder, with colors and scrollback
   (Shift+PageUp/PageDown or the wheel). Ctrl+` again hides it; the shell
-  keeps running. Linux only for now.
+  keeps running. On Linux/macOS it runs your `$SHELL`; on Windows
+  it uses ConPTY with PowerShell by default (PowerShell 7 `pwsh`,
+  then Windows PowerShell, then cmd), so `ls` and friends work.
+  The Windows terminal has not yet been verified on real hardware.
 
 ## Working with files
 
@@ -198,46 +203,46 @@ nothing else to install.
 
 | Shortcut | Action |
 |---|---|
-| `Ctrl+L` | Focus address bar (selects all) |
-| `Ctrl+F` | Focus search (current folder) |
-| `Ctrl+Shift+F` | Search everywhere (global index) |
-| `Ctrl+S` (in Search everywhere) | Save search as collection |
-| `Ctrl+T` / `Ctrl+W` | New tab / close tab |
-| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / previous tab |
-| `Ctrl+Shift+P` | Command palette |
-| `Ctrl+A` | Select all |
-| `Ctrl+C` / `Ctrl+X` / `Ctrl+V` | Copy / cut / paste |
-| `Ctrl+Shift+C` | Copy path |
-| `Ctrl+Shift+N` | New folder |
-| `Ctrl+H` | Show/hide hidden files |
-| `F2` | Rename |
-| `F5` | Refresh |
-| `F6` | Switch pane (dual pane) |
-| `Tab` / `Shift+Tab` | Cycle keyboard focus |
-| `Space` | Quick Look |
-| `Enter` | Open selection |
-| `Backspace` | Up one folder |
-| `Delete` | Move to Trash |
-| `↑` / `↓` (`Shift` extends) | Move selection |
-| `Ctrl+1` / `2` / `3` / `4` | List / Grid / Columns / Gallery view |
-| `Ctrl+Shift+V` | Toggle preview pane |
-| `Ctrl+`` | Toggle terminal pane |
-| `Ctrl+,` | Settings |
-| `Ctrl+Shift+D` | Toggle drag shelf |
-| `Ctrl+Alt+V` | Paste clipboard as file |
-| `Alt+Enter` | Properties dialog |
-| `←` / `→` | Move selection (grid/gallery); back / drill in (columns) |
-| `Esc` | Clear focus / clear search / close dialog / quit |
-| `Ctrl+Z` / `Ctrl+Y` | Undo / redo file operation (text fields: text undo) |
+| Ctrl+L | Focus address bar (selects all) |
+| Ctrl+F | Focus search (current folder) |
+| Ctrl+Shift+F | Search everywhere (global index) |
+| Ctrl+S (in Search everywhere) | Save search as collection |
+| Ctrl+T / Ctrl+W | New tab / close tab |
+| Ctrl+Tab / Ctrl+Shift+Tab | Next / previous tab |
+| Ctrl+Shift+P | Command palette |
+| Ctrl+A | Select all |
+| Ctrl+C / Ctrl+X / Ctrl+V | Copy / cut / paste |
+| Ctrl+Shift+C | Copy path |
+| Ctrl+Shift+N | New folder |
+| Ctrl+H | Show/hide hidden files |
+| F2 | Rename |
+| F5 | Refresh |
+| F6 or Tab (dual pane) | Switch pane |
+| Space | Quick Look |
+| Enter | Open selection |
+| Backspace | Up one folder |
+| Delete | Move to Trash |
+| ↑ / ↓ (Shift extends) | Move selection |
+| Ctrl+1 / 2 / 3 / 4 | List / Grid / Columns / Gallery view |
+| Ctrl+` | Toggle terminal pane |
+| Ctrl+, | Settings |
+| Ctrl+Shift+D | Toggle drag shelf |
+| Ctrl+Alt+V | Paste clipboard as file |
+| Alt+Enter | Properties dialog |
+| ← / → | Move selection (grid/gallery); back / drill in (columns) |
+| Esc | Clear search / close dialog / quit |
+| Ctrl+Z / Ctrl+Y | Undo / redo file operation (text fields: text undo) |
 
-In text fields: `Home`/`End`, `Shift`+arrows to select, `Ctrl+A` select all.
+In text fields: Home/End, Shift+arrows to select, Ctrl+A select all.
 
 ## Settings
 
 Press **Ctrl+,** (or the ⚙ button, the command palette, or right-click →
 *Settings…*). Changes apply immediately and save automatically:
 
-- **Appearance** — Light / Dark / System theme (System follows your OS),
+- **Appearance** — Light / Dark / System / Glass theme (System follows
+  your OS; Glass adds translucent chrome with opaque Settings,
+  dialog, and menu panels so text stays readable),
   accent color, density (Compact / Comfortable / Spacious), font size,
   preview pane, dual pane, and **language** (System, English, Español,
   Français, Deutsch, Русский, 日本語, العربية). The main interface —
@@ -269,7 +274,8 @@ Press **Ctrl+,** (or the ⚙ button, the command palette, or right-click →
   and on Windows *Thumbnail + preview handlers* (Explorer
   thumbnails via `crabby_shell.dll` beside the exe, included in
   the installer/zip; the toggle is hidden if the DLL is
-  missing, and the preview handler is not implemented yet). The same registration is available headlessly:
+  missing). The preview handler is implemented but not yet
+  verified on real Windows. The same registration is available headlessly:
   `crabbyfiles --register-shell`, `--unregister-shell`,
   `--shell-status`. Details and exact files/registry keys:
   `docs/SHELL_INTEGRATION.md`. On Windows, Delete moves items to
@@ -330,5 +336,10 @@ folder beside the executable instead — handy for a USB stick.
 - **Linux:** `cargo build --release && packaging/linux/install.sh`
   (installs to `~/.local`; `--uninstall` removes it;
   `--context-menus` also adds Nautilus/Dolphin/Nemo entries).
-- **Windows:** see `packaging/windows/installer-notes.md`.
-- **macOS:** not supported yet — see `packaging/macos-notes.md`.
+- **Windows:** Inno Setup installer (`packaging/windows/crabbyfiles.iss`),
+  per-user and unsigned (SmartScreen will warn); silent install:
+  `crabbyfiles-<version>-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`.
+  Details: `packaging/windows/installer-notes.md`.
+- **macOS:** unsigned `.app` via `packaging/macos/make-app.sh`
+  (Gatekeeper will warn; real-Mac verification pending) — see
+  `packaging/macos/INSTALL-MACOS.md`.

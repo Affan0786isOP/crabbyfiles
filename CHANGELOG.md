@@ -17,6 +17,14 @@ version (currently 0.1.3, pre-release).
   (buttons + keyboard), and PNG screenshots to `~/Pictures`
   (own stored-deflate PNG encoder, no new dependencies; captures the
   shell surface). Pure logic unit-tested in `crates/crabby-shell`.
+
+### Performance
+- **Glass panel interior fast paths**: deep-interior pixels skip the
+  refraction direction/sqrt math, the specular-rim blend is skipped
+  away from the edge, and the top sheen is computed once per row.
+  Output is bit-identical (golden-pixel test); combined with the
+  region-sized downsampled backdrop snapshot and reused scratch
+  buffer, glass chrome allocates nothing in steady state.
 - **Crabby Settings / Control Center basics** (shell): Display,
   Sound, Network, Personalization, Accounts, Privacy and
   Accessibility categories with sidebar navigation (click, Up/Down,
@@ -27,52 +35,12 @@ version (currently 0.1.3, pre-release).
   rest are honestly labelled stored preferences. Telemetry locked
   off. Screenshot: `docs/screenshot-crabby-settings.png`.
 
-- **Crabby Task Manager** (`crates/crabby-task-manager`): standalone
-  CPU/memory/process manager on the own UI engine. Linux sampler reads
-  `/proc` directly (per-core bars, 60-sample history, stable sorting,
-  search, guarded End task/Force kill with confirm); Windows/macOS
-  compile with an honestly-labelled empty sampler for now. Light/Dark/
-  Glass, `--once` text table, headless `--render` PNG. Screenshots:
-  `docs/screenshot-task-manager-glass.png` (light/dark alongside).
-- **Crabby Terminal** (`crates/crabby-terminal`): standalone tabbed
-  terminal on the own UI engine, PowerShell and bash profiles on every
-  OS (a missing profile opens an explanatory tab, never a silent
-  substitute), real PTY per tab (forkpty / ConPTY), ANSI/VT with
-  scrollback and OSC titles. Screenshot:
-  `docs/screenshot-crabby-terminal.png`.
-- **Agent semantic API** (`crates/core/src/agent.rs`,
-  `docs/AGENT_API.md`): safe typed file operations for agents with
-  capability roots (deny by default), no permanent-delete or overwrite
-  verbs, dry-run plans, append-only audit log, and undo/redo.
-- **Crabby Text Editor** (`crates/crabby-text-editor`,
-  `docs/TEXT_EDITOR.md`): standalone tabbed editor on the own engine
-  with syntax highlighting, find/replace, undo/redo, light/dark.
-  Screenshot: `docs/screenshot-text-editor.png`.
-- **Crabby Image Viewer** (`crates/crabby-image-viewer`,
-  `docs/CRABBY_IMAGE_VIEWER.md`): standalone viewer with folder
-  gallery, cursor-anchored zoom, rotate, animated GIF, EXIF panel,
-  slideshow. Screenshots: `docs/screenshot-crabby-image-viewer.png`
-  (gallery/EXIF alongside).
-
-### Community
-- **First external contribution merged**: thank you
-  [@Rutonzu](https://github.com/Rutonzu), who claimed
-  [issue #6](https://github.com/crabbyfiles/crabbyfiles/issues/6)
-  and verified the user guide's keyboard shortcuts table against
-  the app's key handlers in
-  [PR #8](https://github.com/crabbyfiles/crabbyfiles/pull/8)
-  (merged 2026-12-15). Credited in `CONTRIBUTORS.md` and the
-  README contributor row.
-
-### Performance
-- **Glass panel interior fast paths**: deep-interior pixels skip the
-  refraction direction/sqrt math, the specular-rim blend is skipped
-  away from the edge, and the top sheen is computed once per row.
-  Output is bit-identical (golden-pixel test); combined with the
-  region-sized downsampled backdrop snapshot and reused scratch
-  buffer, glass chrome allocates nothing in steady state.
-
 ### Fixed
+- **Glass dialogs/menus/Settings are opaque**: in the glass theme,
+  Settings, dialogs, menus, Quick Look, and other overlay panels
+  now paint solid fills instead of translucent tints, so the file
+  list no longer shows through their text. Glass chrome (tabs,
+  toolbar, sidebar) is unchanged; light/dark are pixel-identical.
 - **Arch Linux blank UI text + window-title mojibake** (issue #1,
   reported by u/zelenin on Reddit — thank you): font discovery no
   longer trusts fixed Debian paths
@@ -89,6 +57,9 @@ version (currently 0.1.3, pre-release).
   `CRABBY_FONT_DIRS` overrides the search dirs.
 
 ### Added
+- **First community contribution merged**: Rutonzu verified the
+  user guide's keyboard shortcuts table against the key handlers
+  (issue #6, PR #8) — thank you, and welcome.
 - **rustls TLS prototype, quarantined** (ADR 0002 migration step 2,
   `docs/RUSTLS_PROTOTYPE.md`): `crates/tls-rustls/` wires rustls
   0.23.48 (`default-features = false`, `custom-provider`, so no
@@ -103,6 +74,17 @@ version (currently 0.1.3, pre-release).
   Not a shipped path: the provider is a pre-release that says do
   not use in production, and the blockers to a default switch are
   listed in the prototype doc.
+
+### Changed
+- **Windows terminal defaults to PowerShell**: the embedded
+  ConPTY terminal now runs PowerShell 7 (`pwsh.exe`) when present,
+  then Windows PowerShell (`powershell.exe`), then `%COMSPEC%`/cmd
+  — so Unix-style aliases like `ls` work out of the box instead of
+  landing in cmd.exe. Not yet verified on real Windows hardware.
+- **Windows installer**: Inno Setup script bumped to 0.1.3;
+  silent install (`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`,
+  per-user, no admin) documented for winget-style deployment.
+  Builds remain unsigned.
 
 ## [0.1.3] - 2026-12-14
 - **AUR packaging (ROADMAP Phase 3, step 1)** — source `PKGBUILD` +

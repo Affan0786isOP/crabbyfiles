@@ -1,6 +1,6 @@
 # Work Tracker
 
-Updated: 2026-12-14
+Updated: 2026-12-15
 
 | Phase | Status | Notes |
 |---|---|---|
@@ -13,9 +13,9 @@ Updated: 2026-12-14
 | 5 Native Integration | Partial | XDND drag-out, INCR/primary clipboard, shell menus/default handler; IME + HiDPI landed (slice 6, X11/Wayland-mock verified, Windows/macOS code-only); Windows runtime untested |
 | 6 Search/Preview/Archives/Network/Nearby | Mostly done | index+content search, archives as folders, SMB/WebDAV/FTP/SFTP/HTTPS, encrypted nearby + QR/trust; OCR feasibility researched (docs/OCR_FEASIBILITY.md, deferred post-1.0), NFS pending |
 | 7 GPU/A11y/i18n/Plugins | Partial | Vulkan quad compositing of the full UI (slice 2), AT-SPI runtime, 7-lang i18n+RTL, WASM plugins; real-GPU/Windows/Wayland-present + UIA/Orca verification pending |
-| 8 Release | In progress | packaging, signed updates, crash/session, fuzzing, perf pass, v0.1.2 pre-release; real-hardware validation + code signing pending (research done, purchase not approved) |
+| 8 Release | In progress | packaging, signed updates, crash/session, fuzzing, perf pass, v0.1.3 pre-release; real-hardware validation + code signing pending (research done, purchase not approved) |
 
-## Pending / blocked (2026-12-14)
+## Pending / blocked (2026-12-15)
 - **fixed2 Windows retest** — CI now proves double-click open
   (WM_LBUTTONDBLCLK sequence), single-instance forwarding, GUI
   subsystem, window title, and flat ~33 MB working set on a small
@@ -23,8 +23,10 @@ Updated: 2026-12-14
   click feel, indexer RAM after 5 min on the 2.18M-file profile,
   125% DPI, GPU/Explorer interop.
 - **Announcement posts** — launch posts live on Mastodon, Discord
-  #announcements, X, Bluesky (2026-12-14); r/rust post live
-  (reddit.com/r/rust/comments/1yknieo). Show HN submission blocked
+  #announcements, X, Bluesky (2026-12-14). r/rust launch post was
+  filter/moderator-removed; do not post/comment/vote as u/crabbyfiles
+  while the Reddit ban/appeal is pending, and do not post/like on
+  users.rust-lang.org while that account is on hold. Show HN blocked
   by HN's site-wide temporary Show HN restriction (no post created;
   do not bypass — retry when lifted). Product Hunt still staggered
   after signing/Windows proof.
@@ -38,14 +40,35 @@ Updated: 2026-12-14
   Retina/backing scale, Gatekeeper/notarization, Finder interop,
   IME. Nearby share over an actual LAN, real Wayland compositor,
   Orca screen reader also pending.
-- **Manual leftovers** — GitHub avatar/social preview (web UI only,
-  assets in `brand/social/`), Instagram bio link (in app).
-- **AUR submission** — recipe ready (`packaging/aur/`, see log);
-  blocked on a human creating the AUR account + registering an SSH
-  key (none exists yet), then a real Arch `makepkg -si` + `namcap`
-  run before first push. Procedure: `docs/PACKAGING.md`.
+- **AUR submission** — recipe ready (`packaging/aur/`, bumped to
+  0.1.3-1); AUR registration is temporarily closed site-wide (daily
+  watch pings Roshan when it reopens), then account + SSH key and a
+  real Arch `makepkg -si` + `namcap` run before first push.
+  Procedure: `docs/PACKAGING.md`.
 
 ## Log
+- 2026-12-15: **Glass interior fast paths + creator Batch 1.**
+  CPU glass panel: deep-interior pixels skip refraction sqrt/direction
+  math (bend is exactly 0 past 12px), rim blend skipped beyond 1.6px
+  of the edge, top sheen hoisted per row — bit-identical output,
+  pinned by a golden-pixel test. Earlier same day: region-sized
+  downsampled backdrop snapshot with reused buffer. Creator Batch 1
+  (15 emails) sent; first replies Tool Finder (admin-fee listing,
+  exact fee asked, nothing paid) and No Boilerplate (AI-disclosure
+  concern — full disclosure replied and now in README/site FAQ, and
+  included in future outreach). Batch 2 queued 2026-12-16.
+  Repo at 4 stars, 0 open issues; v0.1.3 downloads starting
+  (Linux 2 / macOS 1 / Windows 1 at morning check). First real-user
+  verification: u/zelenin confirmed v0.1.3 fixes Arch blank text.
+- 2026-12-15: **Docs audit.** Retired stale claims across README/
+  docs: v0.1.3 everywhere current, zero-dependency wording only as
+  retired/history (ADR 0001 superseded, blueprint/OCR aligned to
+  ADR 0002), Rutonzu PR #8 credited as merged (CONTRIBUTORS,
+  README, CHANGELOG), Windows terminal PowerShell default and
+  glass opaque overlay panels documented (README, user guide,
+  changelog), installer silent-install switches documented,
+  ARCHITECTURE/SHELL_INTEGRATION status refreshed (Windows real
+  hardware, macOS CI). Relative-link check: 0 broken.
 - 2026-12-15: **Crabby Image Viewer (standalone, own engine).**
   New `crates/crabby-image-viewer` binary on platform/render/text/ui:
   folder gallery (filmstrip + grid, natural sort), cursor-anchored
@@ -504,5 +527,5 @@ kernel, no "first pure-Rust OS" claim; Redox/COSMIC precedent credited).
 Dependency policy v2: `docs/adr/0002-pure-rust-dependencies.md`
 supersedes ADR 0001 — pure-Rust audited crates allowed (TLS/crypto
 first), no C/frameworks, own engine stays; GPUI collaborated with,
-not adopted. Migration not yet landed; zero-dependency CI check stays
-until first v2 crate, then allowlist + cargo-audit in same commit.
+not adopted. Migration step 1 (audited pure-Rust crypto) landed
+2026-12-14; CI uses the named-crate allowlist + cargo-audit.

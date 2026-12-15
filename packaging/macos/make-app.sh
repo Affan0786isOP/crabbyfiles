@@ -15,6 +15,7 @@ set -eu
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 BIN=${1:-"$ROOT/target/release/crabbyfiles"}
 OUT=${2:-"$ROOT/dist"}
+[ -n "$OUT" ] || { echo "output dir must not be empty" >&2; exit 1; }
 APP="$OUT/CrabbyFiles.app"
 
 if [ ! -f "$BIN" ]; then

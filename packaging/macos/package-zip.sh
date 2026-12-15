@@ -17,6 +17,10 @@ set -eu
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 BIN=${1:-"$ROOT/target/release/crabbyfiles"}
 ARCH=${2:-$(uname -m)}
+case "$ARCH" in
+    arm64|x86_64) ;;
+    *) echo "unsupported arch: $ARCH (expected arm64 or x86_64; pass it explicitly when repackaging a CI binary)" >&2; exit 1 ;;
+esac
 DIST="$ROOT/dist"
 STAGE="$DIST/crabbyfiles-macos-$ARCH"
 

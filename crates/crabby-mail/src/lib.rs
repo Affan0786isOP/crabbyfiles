@@ -1,0 +1,3738 @@
+//! Crabby Mail core: a local-first mail model on the Crabby suite.
+//!
+//! Implemented here (dependency-free, unit-tested):
+//! - account / folder model (Inbox, Outbox, Sent, Drafts, Trash,
+//!   Spam, Archive, plus custom folders),
+//! - message model with flags (read/unread, flagged, answered,
+//!   draft, deleted), labels and attachment metadata,
+//! - MIME header parsing basics: header unfolding, RFC 2047
+//!   encoded-words (B and Q), address lists, RFC 2822 dates,
+//!   `multipart/*` walking with `text/plain` extraction and
+//!   attachment metadata, base64 / quoted-printable bodies,
+//! - thread grouping (References / In-Reply-To, with a
+//!   normalized-subject fallback for reply chains),
+//! - search / filter, compose drafts with autosave state,
+//! - rules / filters (conditions -> move, mark read, flag, label),
+//! - a local JSON store on disk under an app-data-dir abstraction.
+//!
+//! Honest stub: IMAP sync and SMTP sending are NOT implemented.
+//! [`sync_account`] and [`send_message`] always return
+//! [`SyncError::NotImplemented`]; the UI shows a "not connected"
+//! state and queued mail lands in the Outbox, never a fake "sent".
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+pub type AccountId = String;
+pub type FolderId = String;
+pub type MessageId = String;
+
+// ---------- addresses ----------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Address {
+    pub name: Option<String>,
+    pub email: String,
+}
+
+impl Address {
+    pub fn new(name: Option<&str>, email: &str) -> Self {
+        Self {
+            name: name.map(|n| n.trim().trim_matches('"').to_string()),
+            email: email.trim().to_string(),
+        }
+    }
+
+    /// Parse `Display Name <user@example.com>`, `"Quoted, Name"
+    /// <user@example.com>` or a bare `user@example.com`.
+    pub fn parse(raw: &str) -> Option<Address> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        if let (Some(lt), Some(gt)) = (raw.find('<'), raw.rfind('>')) {
+            if gt <= lt {
+                return None;
+            }
+            let email = raw[lt + 1..gt].trim().to_string();
+            if !is_valid_email(&email) {
+                return None;
+            }
+            let name = raw[..lt].trim().trim_matches('"').trim().to_string();
+            return Some(Address {
+                name: if name.is_empty() { None } else { Some(name) },
+                email,
+            });
+        }
+        if is_valid_email(raw) {
+            return Some(Address {
+                name: None,
+                email: raw.to_string(),
+            });
+        }
+        None
+    }
+
+    pub fn display(&self) -> String {
+        match &self.name {
+            Some(n) if !n.is_empty() => n.clone(),
+            _ => self.email.clone(),
+        }
+    }
+
+    pub fn full(&self) -> String {
+        match &self.name {
+            Some(n) if !n.is_empty() => format!("{n} <{}>", self.email),
+            _ => self.email.clone(),
+        }
+    }
+
+    /// Two-letter avatar initials from the display name (or email).
+    pub fn initials(&self) -> String {
+        let src = self.display();
+        let mut parts = src.split(|c: char| c.is_whitespace() || c == '.' || c == '@');
+        let first = parts.next().and_then(|p| p.chars().next());
+        let second = parts.find(|p| !p.is_empty()).and_then(|p| p.chars().next());
+        let mut out = String::new();
+        if let Some(c) = first {
+            out.extend(c.to_uppercase());
+        }
+        if let Some(c) = second {
+            out.extend(c.to_uppercase());
+        }
+        if out.is_empty() {
+            out.push('?');
+        }
+        out
+    }
+}
+
+/// Deliberately small validation: one `@`, non-empty local part,
+/// a dotted domain, no whitespace or angle brackets. Full RFC 5322
+/// validation belongs with the future SMTP layer.
+pub fn is_valid_email(email: &str) -> bool {
+    let email = email.trim();
+    if email.is_empty()
+        || email
+            .chars()
+            .any(|c| c.is_whitespace() || c == '<' || c == '>')
+    {
+        return false;
+    }
+    let mut it = email.split('@');
+    let (local, domain) = match (it.next(), it.next(), it.next()) {
+        (Some(l), Some(d), None) => (l, d),
+        _ => return false,
+    };
+    !local.is_empty()
+        && domain.len() >= 4
+        && domain.contains('.')
+        && !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && domain
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+}
+
+/// Split an address list on commas that are not inside quotes or
+/// angle brackets, then parse each entry (invalid ones are skipped).
+pub fn parse_address_list(raw: &str) -> Vec<Address> {
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_quotes = false;
+    let mut depth = 0i32;
+    for ch in raw.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                cur.push(ch);
+            }
+            '<' if !in_quotes => {
+                depth += 1;
+                cur.push(ch);
+            }
+            '>' if !in_quotes => {
+                depth -= 1;
+                cur.push(ch);
+            }
+            ',' if !in_quotes && depth <= 0 => {
+                parts.push(std::mem::take(&mut cur));
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if !cur.trim().is_empty() {
+        parts.push(cur);
+    }
+    parts.iter().filter_map(|p| Address::parse(p)).collect()
+}
+
+// ---------- accounts and folders ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlsMode {
+    None,
+    StartTls,
+    ImplicitTls,
+}
+
+impl TlsMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TlsMode::None => "none",
+            TlsMode::StartTls => "starttls",
+            TlsMode::ImplicitTls => "implicit-tls",
+        }
+    }
+    pub fn from_str(s: &str) -> Option<TlsMode> {
+        match s {
+            "none" => Some(TlsMode::None),
+            "starttls" => Some(TlsMode::StartTls),
+            "implicit-tls" => Some(TlsMode::ImplicitTls),
+            _ => None,
+        }
+    }
+}
+
+/// Server settings only. Passwords are never stored in the local
+/// JSON store; a future sync layer must take them from the OS
+/// credential vault at connect time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerConfig {
+    pub host: String,
+    pub port: u16,
+    pub tls: TlsMode,
+    pub username: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncState {
+    /// No server configured at all.
+    NotConfigured,
+    /// The built-in local sample mailbox.
+    DemoLocal,
+    /// Server settings exist but sync is not implemented yet.
+    OfflineStub,
+}
+
+impl SyncState {
+    pub fn label(self) -> &'static str {
+        match self {
+            SyncState::NotConfigured => "Not connected",
+            SyncState::DemoLocal => "Demo data - local only",
+            SyncState::OfflineStub => "Not connected - sync not implemented",
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SyncState::NotConfigured => "not-configured",
+            SyncState::DemoLocal => "demo-local",
+            SyncState::OfflineStub => "offline-stub",
+        }
+    }
+    pub fn from_str(s: &str) -> Option<SyncState> {
+        match s {
+            "not-configured" => Some(SyncState::NotConfigured),
+            "demo-local" => Some(SyncState::DemoLocal),
+            "offline-stub" => Some(SyncState::OfflineStub),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Account {
+    pub id: AccountId,
+    pub display_name: String,
+    pub email: String,
+    pub imap: Option<ServerConfig>,
+    pub smtp: Option<ServerConfig>,
+    pub sync_state: SyncState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FolderKind {
+    Inbox,
+    Outbox,
+    Sent,
+    Drafts,
+    Trash,
+    Spam,
+    Archive,
+    Custom,
+}
+
+impl FolderKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            FolderKind::Inbox => "Inbox",
+            FolderKind::Outbox => "Outbox",
+            FolderKind::Sent => "Sent",
+            FolderKind::Drafts => "Drafts",
+            FolderKind::Trash => "Trash",
+            FolderKind::Spam => "Spam",
+            FolderKind::Archive => "Archive",
+            FolderKind::Custom => "Folder",
+        }
+    }
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FolderKind::Inbox => "inbox",
+            FolderKind::Outbox => "outbox",
+            FolderKind::Sent => "sent",
+            FolderKind::Drafts => "drafts",
+            FolderKind::Trash => "trash",
+            FolderKind::Spam => "spam",
+            FolderKind::Archive => "archive",
+            FolderKind::Custom => "custom",
+        }
+    }
+    pub fn from_str(s: &str) -> Option<FolderKind> {
+        Some(match s {
+            "inbox" => FolderKind::Inbox,
+            "outbox" => FolderKind::Outbox,
+            "sent" => FolderKind::Sent,
+            "drafts" => FolderKind::Drafts,
+            "trash" => FolderKind::Trash,
+            "spam" => FolderKind::Spam,
+            "archive" => FolderKind::Archive,
+            "custom" => FolderKind::Custom,
+            _ => return None,
+        })
+    }
+    pub fn is_system(self) -> bool {
+        self != FolderKind::Custom
+    }
+    /// System folders created for every account, in display order.
+    pub const SYSTEM: [FolderKind; 7] = [
+        FolderKind::Inbox,
+        FolderKind::Outbox,
+        FolderKind::Sent,
+        FolderKind::Drafts,
+        FolderKind::Archive,
+        FolderKind::Spam,
+        FolderKind::Trash,
+    ];
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Folder {
+    pub id: FolderId,
+    pub account_id: AccountId,
+    pub name: String,
+    pub kind: FolderKind,
+    pub parent_id: Option<FolderId>,
+}
+
+// ---------- messages ----------
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Flags {
+    pub read: bool,
+    pub flagged: bool,
+    pub answered: bool,
+    pub draft: bool,
+    pub deleted: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Attachment {
+    pub filename: String,
+    pub content_type: String,
+    pub size_bytes: u64,
+}
+
+impl Attachment {
+    pub fn size_label(&self) -> String {
+        human_bytes(self.size_bytes)
+    }
+}
+
+pub fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = n as f64;
+    let mut i = 0;
+    while v >= 1024.0 && i < UNITS.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{n} B")
+    } else if v >= 100.0 {
+        format!("{v:.0} {}", UNITS[i])
+    } else {
+        format!("{v:.1} {}", UNITS[i])
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Message {
+    pub id: MessageId,
+    pub account_id: AccountId,
+    pub folder_id: FolderId,
+    /// RFC 5322 `Message-ID` header value, without angle brackets.
+    pub message_id_header: Option<String>,
+    pub in_reply_to: Option<String>,
+    pub references: Vec<String>,
+    pub from: Address,
+    pub to: Vec<Address>,
+    pub cc: Vec<Address>,
+    pub bcc: Vec<Address>,
+    pub subject: String,
+    pub date_unix: i64,
+    pub body_text: String,
+    /// Kept for a future HTML renderer; the P1 reading pane shows
+    /// `body_text` only and never renders remote HTML.
+    pub body_html: Option<String>,
+    pub flags: Flags,
+    pub attachments: Vec<Attachment>,
+    pub labels: Vec<String>,
+}
+
+impl Message {
+    pub fn is_unread(&self) -> bool {
+        !self.flags.read
+    }
+    pub fn has_attachment(&self) -> bool {
+        !self.attachments.is_empty()
+    }
+    /// One-line preview: body whitespace collapsed, truncated.
+    pub fn snippet(&self, max_chars: usize) -> String {
+        let flat: String = self
+            .body_text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if flat.chars().count() <= max_chars {
+            flat
+        } else {
+            let cut: String = flat.chars().take(max_chars.saturating_sub(1)).collect();
+            format!("{}…", cut.trim_end())
+        }
+    }
+    pub fn subject_display(&self) -> &str {
+        if self.subject.trim().is_empty() {
+            "(no subject)"
+        } else {
+            &self.subject
+        }
+    }
+}
+
+/// Strip `Re:` / `Fwd:` / `Fw:` prefixes and `[list]` tags,
+/// repeatedly, for thread grouping.
+pub fn normalize_subject(subject: &str) -> String {
+    let mut s = subject.trim().to_string();
+    loop {
+        let lower = s.to_ascii_lowercase();
+        let mut stripped = None;
+        for prefix in ["re:", "fwd:", "fw:"] {
+            if lower.starts_with(prefix) {
+                stripped = Some(s[prefix.len()..].trim_start().to_string());
+                break;
+            }
+        }
+        if stripped.is_none() && s.starts_with('[') {
+            if let Some(end) = s.find(']') {
+                stripped = Some(s[end + 1..].trim_start().to_string());
+            }
+        }
+        match stripped {
+            Some(next) if next != s => s = next,
+            _ => break,
+        }
+    }
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+pub fn is_reply_subject(subject: &str) -> bool {
+    let lower = subject.trim().to_ascii_lowercase();
+    lower.starts_with("re:") || lower.starts_with("fwd:") || lower.starts_with("fw:")
+}
+
+// ---------- the store ----------
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MailStore {
+    pub accounts: Vec<Account>,
+    pub folders: Vec<Folder>,
+    pub messages: Vec<Message>,
+    pub drafts: Vec<ComposeDraft>,
+    pub rules: Vec<Rule>,
+    next_id: u64,
+}
+
+impl MailStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn fresh_id(&mut self, prefix: &str) -> String {
+        self.next_id += 1;
+        format!("{prefix}-{}", self.next_id)
+    }
+
+    /// Add an account and its seven system folders.
+    pub fn add_account(&mut self, display_name: &str, email: &str) -> AccountId {
+        let id = self.fresh_id("account");
+        self.accounts.push(Account {
+            id: id.clone(),
+            display_name: display_name.to_string(),
+            email: email.to_string(),
+            imap: None,
+            smtp: None,
+            sync_state: SyncState::NotConfigured,
+        });
+        for kind in FolderKind::SYSTEM {
+            self.folders.push(Folder {
+                id: format!("{id}-{}", kind.as_str()),
+                account_id: id.clone(),
+                name: kind.label().to_string(),
+                kind,
+                parent_id: None,
+            });
+        }
+        id
+    }
+
+    pub fn account(&self, id: &str) -> Option<&Account> {
+        self.accounts.iter().find(|a| a.id == id)
+    }
+
+    pub fn folder(&self, id: &str) -> Option<&Folder> {
+        self.folders.iter().find(|f| f.id == id)
+    }
+
+    pub fn system_folder(&self, account_id: &str, kind: FolderKind) -> Option<&Folder> {
+        self.folders
+            .iter()
+            .find(|f| f.account_id == account_id && f.kind == kind)
+    }
+
+    pub fn account_folders(&self, account_id: &str) -> Vec<&Folder> {
+        self.folders
+            .iter()
+            .filter(|f| f.account_id == account_id)
+            .collect()
+    }
+
+    pub fn add_custom_folder(
+        &mut self,
+        account_id: &str,
+        name: &str,
+        parent_id: Option<&str>,
+    ) -> Result<FolderId, String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("folder name is empty".into());
+        }
+        if self.account(account_id).is_none() {
+            return Err(format!("unknown account {account_id}"));
+        }
+        if let Some(pid) = parent_id {
+            if self.folder(pid).is_none() {
+                return Err(format!("unknown parent folder {pid}"));
+            }
+        }
+        let dup = self.folders.iter().any(|f| {
+            f.account_id == account_id
+                && f.parent_id.as_deref() == parent_id
+                && f.name.eq_ignore_ascii_case(name)
+        });
+        if dup {
+            return Err(format!("a folder named {name:?} already exists here"));
+        }
+        let id = self.fresh_id("folder");
+        self.folders.push(Folder {
+            id: id.clone(),
+            account_id: account_id.to_string(),
+            name: name.to_string(),
+            kind: FolderKind::Custom,
+            parent_id: parent_id.map(str::to_string),
+        });
+        Ok(id)
+    }
+
+    /// Insert a message; assigns an id when `msg.id` is empty.
+    /// Returns the stored id.
+    pub fn add_message(&mut self, mut msg: Message) -> MessageId {
+        if msg.id.is_empty() {
+            msg.id = self.fresh_id("msg");
+        }
+        let id = msg.id.clone();
+        self.messages.push(msg);
+        id
+    }
+
+    pub fn message(&self, id: &str) -> Option<&Message> {
+        self.messages.iter().find(|m| m.id == id)
+    }
+
+    pub fn message_mut(&mut self, id: &str) -> Option<&mut Message> {
+        self.messages.iter_mut().find(|m| m.id == id)
+    }
+
+    /// Messages in a folder, newest first.
+    pub fn folder_messages(&self, folder_id: &str) -> Vec<&Message> {
+        let mut out: Vec<&Message> = self
+            .messages
+            .iter()
+            .filter(|m| m.folder_id == folder_id)
+            .collect();
+        out.sort_by(|a, b| b.date_unix.cmp(&a.date_unix).then_with(|| b.id.cmp(&a.id)));
+        out
+    }
+
+    pub fn unread_count(&self, folder_id: &str) -> usize {
+        self.messages
+            .iter()
+            .filter(|m| m.folder_id == folder_id && m.is_unread())
+            .count()
+    }
+
+    pub fn mark_read(&mut self, id: &str, read: bool) -> bool {
+        match self.message_mut(id) {
+            Some(m) => {
+                m.flags.read = read;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Toggle the flag/star. Returns the new state.
+    pub fn toggle_flag(&mut self, id: &str) -> Option<bool> {
+        let m = self.message_mut(id)?;
+        m.flags.flagged = !m.flags.flagged;
+        Some(m.flags.flagged)
+    }
+
+    pub fn move_message(&mut self, id: &str, folder_id: &str) -> bool {
+        if self.folder(folder_id).is_none() {
+            return false;
+        }
+        match self.message_mut(id) {
+            Some(m) => {
+                m.folder_id = folder_id.to_string();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Move to the owning account's Trash. Already in Trash means
+    /// the caller should offer permanent deletion instead.
+    pub fn trash_message(&mut self, id: &str) -> bool {
+        let Some(account_id) = self.message(id).map(|m| m.account_id.clone()) else {
+            return false;
+        };
+        let Some(trash) = self
+            .system_folder(&account_id, FolderKind::Trash)
+            .map(|f| f.id.clone())
+        else {
+            return false;
+        };
+        if self.message(id).map(|m| m.folder_id.as_str()) == Some(trash.as_str()) {
+            return false;
+        }
+        self.move_message(id, &trash)
+    }
+
+    pub fn delete_permanently(&mut self, id: &str) -> bool {
+        let before = self.messages.len();
+        self.messages.retain(|m| m.id != id);
+        self.messages.len() != before
+    }
+
+    pub fn search(&self, query: &SearchQuery) -> Vec<&Message> {
+        let tokens: Vec<String> = query
+            .text
+            .to_ascii_lowercase()
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        let from_needle = query.from_contains.as_ref().map(|s| s.to_ascii_lowercase());
+        let mut out: Vec<&Message> = self
+            .messages
+            .iter()
+            .filter(|m| {
+                if let Some(fid) = &query.folder_id {
+                    if &m.folder_id != fid {
+                        return false;
+                    }
+                }
+                if query.unread_only && !m.is_unread() {
+                    return false;
+                }
+                if query.flagged_only && !m.flags.flagged {
+                    return false;
+                }
+                if query.has_attachment && !m.has_attachment() {
+                    return false;
+                }
+                if let Some(after) = query.after_unix {
+                    if m.date_unix < after {
+                        return false;
+                    }
+                }
+                if let Some(before) = query.before_unix {
+                    if m.date_unix > before {
+                        return false;
+                    }
+                }
+                if let Some(needle) = &from_needle {
+                    let hay = format!("{} {}", m.from.display(), m.from.email).to_ascii_lowercase();
+                    if !hay.contains(needle.as_str()) {
+                        return false;
+                    }
+                }
+                if !tokens.is_empty() {
+                    let mut hay = String::new();
+                    hay.push_str(&m.subject.to_ascii_lowercase());
+                    hay.push(' ');
+                    hay.push_str(&m.from.display().to_ascii_lowercase());
+                    hay.push(' ');
+                    hay.push_str(&m.from.email.to_ascii_lowercase());
+                    for a in m.to.iter().chain(m.cc.iter()) {
+                        hay.push(' ');
+                        hay.push_str(&a.display().to_ascii_lowercase());
+                        hay.push(' ');
+                        hay.push_str(&a.email.to_ascii_lowercase());
+                    }
+                    hay.push(' ');
+                    hay.push_str(&m.body_text.to_ascii_lowercase());
+                    for l in &m.labels {
+                        hay.push(' ');
+                        hay.push_str(&l.to_ascii_lowercase());
+                    }
+                    if !tokens.iter().all(|t| hay.contains(t.as_str())) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .collect();
+        out.sort_by(|a, b| b.date_unix.cmp(&a.date_unix).then_with(|| b.id.cmp(&a.id)));
+        out
+    }
+
+    pub fn threads_in_folder(&self, folder_id: &str) -> Vec<Thread> {
+        group_threads(&self.folder_messages(folder_id))
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SearchQuery {
+    /// Free text; every whitespace token must match somewhere in
+    /// subject, participants, body or labels.
+    pub text: String,
+    pub folder_id: Option<FolderId>,
+    pub unread_only: bool,
+    pub flagged_only: bool,
+    pub has_attachment: bool,
+    pub from_contains: Option<String>,
+    pub after_unix: Option<i64>,
+    pub before_unix: Option<i64>,
+}
+
+// ---------- threading ----------
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Thread {
+    /// Normalized subject of the thread (display subject).
+    pub subject: String,
+    /// Message ids, oldest first.
+    pub message_ids: Vec<MessageId>,
+    pub latest_unix: i64,
+    pub unread_count: usize,
+    /// Unique sender display names, in first-seen order.
+    pub participants: Vec<String>,
+}
+
+impl Thread {
+    pub fn count(&self) -> usize {
+        self.message_ids.len()
+    }
+}
+
+/// Group messages into threads. Primary linkage is the
+/// References / In-Reply-To header graph; messages whose headers
+/// are missing still join a thread when they share a normalized
+/// subject and at least one of them is a `Re:`/`Fwd:` reply (so two
+/// unrelated messages that happen to share a subject stay apart).
+/// Threads come back newest-activity first.
+pub fn group_threads(messages: &[&Message]) -> Vec<Thread> {
+    let n = messages.len();
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn find(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    fn union(parent: &mut [usize], a: usize, b: usize) {
+        let (ra, rb) = (find(parent, a), find(parent, b));
+        if ra != rb {
+            parent[rb] = ra;
+        }
+    }
+
+    let mut by_header: HashMap<&str, usize> = HashMap::new();
+    for (i, m) in messages.iter().enumerate() {
+        if let Some(h) = &m.message_id_header {
+            by_header.insert(h.as_str(), i);
+        }
+    }
+    for (i, m) in messages.iter().enumerate() {
+        let mut linked: Vec<&str> = m.references.iter().map(String::as_str).collect();
+        if let Some(irt) = &m.in_reply_to {
+            linked.push(irt.as_str());
+        }
+        for h in linked {
+            if let Some(&j) = by_header.get(h) {
+                union(&mut parent, i, j);
+            }
+        }
+    }
+    // Normalized-subject fallback for reply chains without headers.
+    let mut by_subject: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, m) in messages.iter().enumerate() {
+        let key = normalize_subject(&m.subject).to_ascii_lowercase();
+        if !key.is_empty() {
+            by_subject.entry(key).or_default().push(i);
+        }
+    }
+    for idxs in by_subject.values() {
+        if idxs.len() > 1 && idxs.iter().any(|&i| is_reply_subject(&messages[i].subject)) {
+            for &j in &idxs[1..] {
+                union(&mut parent, idxs[0], j);
+            }
+        }
+    }
+
+    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+    for i in 0..n {
+        let r = find(&mut parent, i);
+        groups.entry(r).or_default().push(i);
+    }
+    let mut threads: Vec<Thread> = groups
+        .into_values()
+        .map(|mut idxs| {
+            idxs.sort_by(|&a, &b| {
+                messages[a]
+                    .date_unix
+                    .cmp(&messages[b].date_unix)
+                    .then_with(|| messages[a].id.cmp(&messages[b].id))
+            });
+            let mut participants: Vec<String> = Vec::new();
+            for &i in &idxs {
+                let name = messages[i].from.display();
+                if !participants.contains(&name) {
+                    participants.push(name);
+                }
+            }
+            Thread {
+                subject: normalize_subject(&messages[idxs[0]].subject),
+                message_ids: idxs.iter().map(|&i| messages[i].id.clone()).collect(),
+                latest_unix: idxs
+                    .iter()
+                    .map(|&i| messages[i].date_unix)
+                    .max()
+                    .unwrap_or(0),
+                unread_count: idxs.iter().filter(|&&i| messages[i].is_unread()).count(),
+                participants,
+            }
+        })
+        .collect();
+    threads.sort_by(|a, b| {
+        b.latest_unix
+            .cmp(&a.latest_unix)
+            .then_with(|| a.subject.cmp(&b.subject))
+    });
+    threads
+}
+
+// ---------- dates (no chrono: civil-date arithmetic) ----------
+
+/// Days since 1970-01-01 for a civil date (Howard Hinnant's
+/// algorithm), valid for negative years too.
+pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Inverse of [`days_from_civil`]: (year, month, day).
+pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+const MONTHS: [&str; 12] = [
+    "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+];
+const WEEKDAYS: [&str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+
+/// Parse an RFC 2822 date such as
+/// `Tue, 15 Dec 2026 16:33:57 -0500` (zone names GMT/UT/EST...
+/// and obsolete two-digit years are handled) into Unix seconds.
+pub fn parse_rfc2822_date(raw: &str) -> Option<i64> {
+    let cleaned: String = raw.split('(').next().unwrap_or(raw).replace(',', " ");
+    let toks: Vec<&str> = cleaned.split_whitespace().collect();
+    // Skip an optional weekday token.
+    let toks: &[&str] = match toks.first() {
+        Some(t)
+            if t.chars().all(|c| c.is_ascii_alphabetic())
+                && t.len() <= 3
+                && !MONTHS.contains(t) =>
+        {
+            &toks[1..]
+        }
+        _ => &toks[..],
+    };
+    if toks.len() < 4 {
+        return None;
+    }
+    let day: u32 = toks[0].parse().ok()?;
+    let month = MONTHS.iter().position(|m| *m == toks[1])? as u32 + 1;
+    let mut year: i64 = toks[2].parse().ok()?;
+    if year < 100 {
+        year += if year < 50 { 2000 } else { 1900 };
+    }
+    let mut time = toks[3].split(':');
+    let hh: i64 = time.next()?.parse().ok()?;
+    let mm: i64 = time.next().unwrap_or("0").parse().ok()?;
+    let ss: i64 = time.next().unwrap_or("0").parse().ok()?;
+    let offset_secs: i64 = match toks.get(4) {
+        None => 0,
+        Some(z) => {
+            let z = *z;
+            if (z.starts_with('+') || z.starts_with('-')) && z.len() == 5 {
+                let sign = if z.starts_with('-') { -1 } else { 1 };
+                let zh: i64 = z[1..3].parse().ok()?;
+                let zm: i64 = z[3..5].parse().ok()?;
+                sign * (zh * 3600 + zm * 60)
+            } else {
+                match z.to_ascii_uppercase().as_str() {
+                    "UT" | "GMT" | "UTC" | "Z" => 0,
+                    "EST" => -5 * 3600,
+                    "EDT" => -4 * 3600,
+                    "CST" => -6 * 3600,
+                    "CDT" => -5 * 3600,
+                    "MST" => -7 * 3600,
+                    "MDT" => -6 * 3600,
+                    "PST" => -8 * 3600,
+                    "PDT" => -7 * 3600,
+                    _ => 0,
+                }
+            }
+        }
+    };
+    if !(1..=31).contains(&day) || hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
+    Some(days_from_civil(year, month, day) * 86_400 + hh * 3600 + mm * 60 + ss - offset_secs)
+}
+
+/// Short list label in UTC: `16:33` today, `Yesterday`, a weekday
+/// within the last week, else `15 Dec` / `15 Dec 2025`.
+/// (Local-timezone rendering is a platform-layer concern for the
+/// GUI; the core keeps one honest, testable UTC label.)
+pub fn format_date_label(unix: i64, now_unix: i64) -> String {
+    let day = unix.div_euclid(86_400);
+    let today = now_unix.div_euclid(86_400);
+    let secs = unix.rem_euclid(86_400);
+    if day == today {
+        return format!("{:02}:{:02}", secs / 3600, (secs % 3600) / 60);
+    }
+    if day == today - 1 {
+        return "Yesterday".into();
+    }
+    if today - day >= 2 && today - day < 7 {
+        // 1970-01-01 was a Thursday; WEEKDAYS starts at Thu.
+        return WEEKDAYS[day.rem_euclid(7) as usize].to_string();
+    }
+    let (y, m, d) = civil_from_days(day);
+    let (now_y, _, _) = civil_from_days(today);
+    if y == now_y {
+        format!("{d} {}", MONTHS[(m - 1) as usize])
+    } else {
+        format!("{d} {} {y}", MONTHS[(m - 1) as usize])
+    }
+}
+
+/// Full reading-pane label, UTC: `Tue 15 Dec 2026, 16:33 UTC`.
+pub fn format_date_full(unix: i64) -> String {
+    let day = unix.div_euclid(86_400);
+    let secs = unix.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(day);
+    format!(
+        "{} {d} {} {y}, {:02}:{:02} UTC",
+        WEEKDAYS[day.rem_euclid(7) as usize],
+        MONTHS[(m - 1) as usize],
+        secs / 3600,
+        (secs % 3600) / 60
+    )
+}
+
+// ---------- MIME parsing basics ----------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Header {
+    pub name: String,
+    pub value: String,
+}
+
+/// Split a raw message/part into unfolded headers and body.
+/// Continuation lines (starting with space/tab) fold into the
+/// previous header. Header names are lowercased.
+pub fn parse_headers(raw: &str) -> (Vec<Header>, &str) {
+    let mut headers: Vec<Header> = Vec::new();
+    let mut rest = raw;
+    loop {
+        let (line, next) = match rest.find('\n') {
+            Some(i) => (&rest[..i], &rest[i + 1..]),
+            None => (rest, ""),
+        };
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.is_empty() {
+            return (headers, next);
+        }
+        if (line.starts_with(' ') || line.starts_with('\t')) && !headers.is_empty() {
+            let last = headers.last_mut().unwrap();
+            last.value.push(' ');
+            last.value.push_str(line.trim());
+        } else if let Some(colon) = line.find(':') {
+            headers.push(Header {
+                name: line[..colon].trim().to_ascii_lowercase(),
+                value: line[colon + 1..].trim().to_string(),
+            });
+        } else {
+            // Not a header line: treat the remainder as body.
+            return (headers, rest);
+        }
+        if next.is_empty() {
+            return (headers, "");
+        }
+        rest = next;
+    }
+}
+
+pub fn get_header<'a>(headers: &'a [Header], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|h| h.name == name)
+        .map(|h| h.value.as_str())
+}
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+pub fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    let mut vals: Vec<u8> = Vec::new();
+    for ch in input.chars() {
+        if ch.is_whitespace() || ch == '=' {
+            continue;
+        }
+        let v = B64.iter().position(|&b| b as char == ch)? as u8;
+        vals.push(v);
+    }
+    let mut out = Vec::with_capacity(vals.len() * 3 / 4);
+    for chunk in vals.chunks(4) {
+        if chunk.len() < 2 {
+            return None;
+        }
+        let n = chunk.iter().fold(0u32, |acc, &v| (acc << 6) | v as u32) << (6 * (4 - chunk.len()));
+        out.push((n >> 16) as u8);
+        if chunk.len() > 2 {
+            out.push((n >> 8) as u8);
+        }
+        if chunk.len() > 3 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
+}
+
+pub fn base64_encode(data: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let n = chunk.iter().fold(0u32, |acc, &b| (acc << 8) | b as u32) << (8 * (3 - chunk.len()));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(B64[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// Quoted-printable decode. `header_q` treats `_` as a space
+/// (RFC 2047 Q-encoding); soft line breaks (`=\n`) are removed.
+pub fn decode_quoted_printable(input: &str, header_q: bool) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'=' => {
+                if i + 1 < bytes.len() && (bytes[i + 1] == b'\n' || bytes[i + 1] == b'\r') {
+                    // Soft break: skip = and the CRLF/LF.
+                    i += 1;
+                    while i < bytes.len() && (bytes[i] == b'\r' || bytes[i] == b'\n') {
+                        i += 1;
+                    }
+                } else if i + 2 < bytes.len() {
+                    let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                    if let Ok(v) = u8::from_str_radix(hex, 16) {
+                        out.push(v);
+                        i += 3;
+                    } else {
+                        out.push(b'=');
+                        i += 1;
+                    }
+                } else {
+                    out.push(b'=');
+                    i += 1;
+                }
+            }
+            b'_' if header_q => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Decode RFC 2047 encoded-words (`=?UTF-8?B?...?=`,
+/// `=?ISO-8859-1?Q?...?=`) in a header value. Unknown charsets
+/// fall back to lossy UTF-8 / Latin-1 mapping; adjacent encoded
+/// words separated only by whitespace join without the space.
+pub fn decode_header_value(value: &str) -> String {
+    let mut out = String::new();
+    let mut rest = value;
+    let mut last_was_encoded = false;
+    loop {
+        let Some(start) = rest.find("=?") else {
+            out.push_str(rest);
+            break;
+        };
+        let between = &rest[..start];
+        if !(last_was_encoded && between.trim().is_empty()) {
+            out.push_str(between);
+        }
+        let after = &rest[start + 2..];
+        let parsed = (|| -> Option<(String, usize)> {
+            let q1 = after.find('?')?;
+            let charset = &after[..q1];
+            let after = &after[q1 + 1..];
+            let q2 = after.find('?')?;
+            let encoding = &after[..q2];
+            let after = &after[q2 + 1..];
+            let end = after.find("?=")?;
+            let payload = &after[..end];
+            let bytes = match encoding.to_ascii_uppercase().as_str() {
+                "B" => base64_decode(payload)?,
+                "Q" => decode_quoted_printable(payload, true),
+                _ => return None,
+            };
+            let text = if charset.eq_ignore_ascii_case("iso-8859-1")
+                || charset.eq_ignore_ascii_case("latin1")
+            {
+                bytes.iter().map(|&b| b as char).collect::<String>()
+            } else {
+                String::from_utf8_lossy(&bytes).into_owned()
+            };
+            // Bytes consumed from `rest`: "=?" + charset?enc?payload?=
+            Some((text, 2 + q1 + 1 + q2 + 1 + end + 2))
+        })();
+        match parsed {
+            Some((text, consumed)) => {
+                out.push_str(&text);
+                rest = &rest[start + consumed..];
+                last_was_encoded = true;
+            }
+            None => {
+                out.push_str("=?");
+                rest = &rest[start + 2..];
+                last_was_encoded = false;
+            }
+        }
+    }
+    out
+}
+
+fn strip_angle_id(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    let inner = if raw.starts_with('<') && raw.ends_with('>') && raw.len() > 2 {
+        &raw[1..raw.len() - 1]
+    } else {
+        raw
+    };
+    let inner = inner.trim();
+    if inner.is_empty() {
+        None
+    } else {
+        Some(inner.to_string())
+    }
+}
+
+fn parse_id_list(raw: &str) -> Vec<String> {
+    raw.split_whitespace().filter_map(strip_angle_id).collect()
+}
+
+/// `text/plain; charset="utf-8"; boundary=abc` ->
+/// ("text/plain", [("charset","utf-8"), ("boundary","abc")]).
+fn parse_content_type(raw: &str) -> (String, Vec<(String, String)>) {
+    let mut parts = raw.split(';');
+    let main = parts
+        .next()
+        .unwrap_or("text/plain")
+        .trim()
+        .to_ascii_lowercase();
+    let mut params = Vec::new();
+    for p in parts {
+        if let Some(eq) = p.find('=') {
+            let k = p[..eq].trim().to_ascii_lowercase();
+            let v = p[eq + 1..].trim().trim_matches('"').to_string();
+            params.push((k, v));
+        }
+    }
+    (main, params)
+}
+
+fn param<'a>(params: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    params
+        .iter()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.as_str())
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ParsedMessage {
+    pub from: Option<Address>,
+    pub to: Vec<Address>,
+    pub cc: Vec<Address>,
+    pub subject: String,
+    pub date_unix: Option<i64>,
+    pub message_id: Option<String>,
+    pub in_reply_to: Option<String>,
+    pub references: Vec<String>,
+    pub content_type: String,
+    pub body_text: String,
+    pub body_html: Option<String>,
+    pub attachments: Vec<Attachment>,
+    pub headers: Vec<Header>,
+}
+
+fn decode_transfer(body: &str, encoding: Option<&str>) -> Vec<u8> {
+    match encoding
+        .unwrap_or("7bit")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "base64" => base64_decode(body).unwrap_or_else(|| body.as_bytes().to_vec()),
+        "quoted-printable" => decode_quoted_printable(body, false),
+        _ => body.as_bytes().to_vec(),
+    }
+}
+
+fn collect_parts(
+    headers: &[Header],
+    body: &str,
+    text: &mut Option<String>,
+    html: &mut Option<String>,
+    attachments: &mut Vec<Attachment>,
+    depth: usize,
+) {
+    let (ctype, params) =
+        parse_content_type(get_header(headers, "content-type").unwrap_or("text/plain"));
+    let disposition = get_header(headers, "content-disposition").unwrap_or("");
+    let filename = param(&params, "name")
+        .map(str::to_string)
+        .or_else(|| {
+            let (_, dparams) = parse_content_type(disposition);
+            param(&dparams, "filename").map(str::to_string)
+        })
+        .map(|f| decode_header_value(&f));
+
+    if ctype.starts_with("multipart/") && depth < 8 {
+        if let Some(boundary) = param(&params, "boundary") {
+            let marker = format!("--{boundary}");
+            for chunk in body.split(&marker).skip(1) {
+                let chunk = chunk.strip_prefix("--").unwrap_or(chunk);
+                let chunk = chunk
+                    .strip_prefix("\r\n")
+                    .or_else(|| chunk.strip_prefix('\n'))
+                    .unwrap_or(chunk);
+                if chunk.trim().is_empty() {
+                    continue;
+                }
+                let (ph, pbody) = parse_headers(chunk);
+                collect_parts(&ph, pbody, text, html, attachments, depth + 1);
+            }
+            return;
+        }
+    }
+
+    let encoding = get_header(headers, "content-transfer-encoding");
+    let is_attachment = disposition
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("attachment")
+        || filename.is_some();
+    if is_attachment {
+        let bytes = decode_transfer(body, encoding);
+        attachments.push(Attachment {
+            filename: filename.unwrap_or_else(|| "attachment".into()),
+            content_type: ctype,
+            size_bytes: bytes.len() as u64,
+        });
+        return;
+    }
+    match ctype.as_str() {
+        "text/html" => {
+            if html.is_none() {
+                *html = Some(
+                    String::from_utf8_lossy(&decode_transfer(body, encoding))
+                        .trim()
+                        .to_string(),
+                );
+            }
+        }
+        _ => {
+            // text/plain and anything else textual: first wins.
+            if text.is_none() {
+                *text = Some(
+                    String::from_utf8_lossy(&decode_transfer(body, encoding))
+                        .replace("\r\n", "\n")
+                        .trim()
+                        .to_string(),
+                );
+            }
+        }
+    }
+}
+
+/// Parse a raw RFC 5322 / MIME message into the fields Crabby
+/// Mail stores. Charset handling is UTF-8 lossy (plus Latin-1 in
+/// encoded-words); full charset transcoding is future work.
+pub fn parse_mime_message(raw: &str) -> ParsedMessage {
+    let (headers, body) = parse_headers(raw);
+    let decoded = |name: &str| get_header(&headers, name).map(decode_header_value);
+    let (content_type, _) =
+        parse_content_type(get_header(&headers, "content-type").unwrap_or("text/plain"));
+    let mut text = None;
+    let mut html = None;
+    let mut attachments = Vec::new();
+    collect_parts(&headers, body, &mut text, &mut html, &mut attachments, 0);
+    ParsedMessage {
+        from: decoded("from").and_then(|v| Address::parse(&v)),
+        to: decoded("to")
+            .map(|v| parse_address_list(&v))
+            .unwrap_or_default(),
+        cc: decoded("cc")
+            .map(|v| parse_address_list(&v))
+            .unwrap_or_default(),
+        subject: decoded("subject").unwrap_or_default(),
+        date_unix: get_header(&headers, "date").and_then(parse_rfc2822_date),
+        message_id: get_header(&headers, "message-id").and_then(strip_angle_id),
+        in_reply_to: get_header(&headers, "in-reply-to").and_then(strip_angle_id),
+        references: get_header(&headers, "references")
+            .map(parse_id_list)
+            .unwrap_or_default(),
+        content_type,
+        body_text: text.unwrap_or_default(),
+        body_html: html,
+        attachments,
+        headers,
+    }
+}
+
+impl ParsedMessage {
+    /// Convert into a stored [`Message`] in the given folder.
+    pub fn into_message(
+        self,
+        account_id: &str,
+        folder_id: &str,
+        fallback_date_unix: i64,
+    ) -> Message {
+        Message {
+            id: String::new(),
+            account_id: account_id.to_string(),
+            folder_id: folder_id.to_string(),
+            message_id_header: self.message_id,
+            in_reply_to: self.in_reply_to,
+            references: self.references,
+            from: self
+                .from
+                .unwrap_or_else(|| Address::new(Some("Unknown sender"), "unknown@invalid")),
+            to: self.to,
+            cc: self.cc,
+            bcc: Vec::new(),
+            subject: self.subject,
+            date_unix: self.date_unix.unwrap_or(fallback_date_unix),
+            body_text: self.body_text,
+            body_html: self.body_html,
+            flags: Flags::default(),
+            attachments: self.attachments,
+            labels: Vec::new(),
+        }
+    }
+}
+
+// ---------- compose drafts + autosave ----------
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ComposeDraft {
+    pub id: String,
+    pub account_id: AccountId,
+    /// Raw recipient entries as typed; validated on queue.
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub bcc: Vec<String>,
+    pub subject: String,
+    pub body: String,
+    pub in_reply_to: Option<String>,
+    pub attachment_names: Vec<String>,
+    pub created_unix: i64,
+    pub updated_unix: i64,
+    /// Bumps on every edit; the autosave writer stores the
+    /// revision it persisted so stale writes are detectable.
+    pub revision: u64,
+    pub dirty: bool,
+    pub last_saved_unix: Option<i64>,
+}
+
+impl ComposeDraft {
+    pub fn new(id: &str, account_id: &str, now_unix: i64) -> Self {
+        Self {
+            id: id.to_string(),
+            account_id: account_id.to_string(),
+            to: Vec::new(),
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            subject: String::new(),
+            body: String::new(),
+            in_reply_to: None,
+            attachment_names: Vec::new(),
+            created_unix: now_unix,
+            updated_unix: now_unix,
+            revision: 0,
+            dirty: false,
+            last_saved_unix: None,
+        }
+    }
+
+    fn touch(&mut self, now_unix: i64) {
+        self.updated_unix = now_unix;
+        self.revision += 1;
+        self.dirty = true;
+    }
+
+    pub fn edit_subject(&mut self, subject: String, now_unix: i64) {
+        self.subject = subject;
+        self.touch(now_unix);
+    }
+    pub fn edit_body(&mut self, body: String, now_unix: i64) {
+        self.body = body;
+        self.touch(now_unix);
+    }
+    pub fn edit_recipients(&mut self, to: Vec<String>, now_unix: i64) {
+        self.to = to;
+        self.touch(now_unix);
+    }
+
+    /// Autosave when there are unsaved edits and the user has
+    /// paused for at least `idle_secs`.
+    pub fn should_autosave(&self, now_unix: i64, idle_secs: i64) -> bool {
+        self.dirty && now_unix - self.updated_unix >= idle_secs
+    }
+
+    pub fn mark_saved(&mut self, now_unix: i64) {
+        self.dirty = false;
+        self.last_saved_unix = Some(now_unix);
+    }
+
+    pub fn autosave_label(&self) -> String {
+        if self.dirty {
+            "Unsaved changes".into()
+        } else if let Some(t) = self.last_saved_unix {
+            format!("Autosaved locally at {} UTC", format_date_label(t, t))
+        } else {
+            "Not saved yet".into()
+        }
+    }
+
+    /// Blocking problems that stop queueing to the Outbox.
+    pub fn validate(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        let all: Vec<&String> = self.to.iter().chain(&self.cc).chain(&self.bcc).collect();
+        if self.to.iter().all(|t| t.trim().is_empty()) {
+            errors.push("add at least one recipient".into());
+        }
+        for entry in all {
+            for addr in entry.split(',') {
+                let addr = addr.trim();
+                if !addr.is_empty() && Address::parse(addr).is_none() {
+                    errors.push(format!("invalid address: {addr}"));
+                }
+            }
+        }
+        errors
+    }
+
+    /// Non-blocking nudges shown before queueing.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.subject.trim().is_empty() {
+            out.push("no subject".into());
+        }
+        if self.body.trim().is_empty() {
+            out.push("empty body".into());
+        }
+        out
+    }
+
+    pub fn recipient_addresses(&self) -> Vec<Address> {
+        self.to.iter().flat_map(|t| parse_address_list(t)).collect()
+    }
+
+    /// Materialize as a Drafts-folder message.
+    pub fn to_message(&self, folder_id: &str, from: Address, now_unix: i64) -> Message {
+        Message {
+            id: format!("draft-msg-{}", self.id),
+            account_id: self.account_id.clone(),
+            folder_id: folder_id.to_string(),
+            message_id_header: None,
+            in_reply_to: self.in_reply_to.clone(),
+            references: Vec::new(),
+            from,
+            to: self.recipient_addresses(),
+            cc: self.cc.iter().flat_map(|t| parse_address_list(t)).collect(),
+            bcc: self
+                .bcc
+                .iter()
+                .flat_map(|t| parse_address_list(t))
+                .collect(),
+            subject: self.subject.clone(),
+            date_unix: now_unix,
+            body_text: self.body.clone(),
+            body_html: None,
+            flags: Flags {
+                read: true,
+                draft: true,
+                ..Flags::default()
+            },
+            attachments: self
+                .attachment_names
+                .iter()
+                .map(|n| Attachment {
+                    filename: n.clone(),
+                    content_type: "application/octet-stream".into(),
+                    size_bytes: 0,
+                })
+                .collect(),
+            labels: Vec::new(),
+        }
+    }
+
+    /// Queue for sending. SMTP is not implemented, so this only
+    /// ever produces a `QueuedOfflineStub` Outbox entry - the UI
+    /// must say "queued", never "sent".
+    pub fn queue_outbox(&self, now_unix: i64) -> Result<OutboxEntry, Vec<String>> {
+        let errors = self.validate();
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        Ok(OutboxEntry {
+            draft_id: self.id.clone(),
+            queued_unix: now_unix,
+            state: OutboxState::QueuedOfflineStub,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutboxState {
+    QueuedOfflineStub,
+}
+
+impl OutboxState {
+    pub fn label(self) -> &'static str {
+        match self {
+            OutboxState::QueuedOfflineStub => {
+                "Queued in Outbox - SMTP sending is not implemented yet"
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OutboxEntry {
+    pub draft_id: String,
+    pub queued_unix: i64,
+    pub state: OutboxState,
+}
+
+// ---------- rules / filters ----------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Condition {
+    FromContains(String),
+    ToContains(String),
+    SubjectContains(String),
+    BodyContains(String),
+    HasAttachment,
+    IsUnread,
+}
+
+impl Condition {
+    pub fn matches(&self, msg: &Message) -> bool {
+        let contains = |hay: &str, needle: &str| {
+            hay.to_ascii_lowercase()
+                .contains(&needle.to_ascii_lowercase())
+        };
+        match self {
+            Condition::FromContains(n) => {
+                contains(&msg.from.display(), n) || contains(&msg.from.email, n)
+            }
+            Condition::ToContains(n) => msg
+                .to
+                .iter()
+                .chain(&msg.cc)
+                .any(|a| contains(&a.display(), n) || contains(&a.email, n)),
+            Condition::SubjectContains(n) => contains(&msg.subject, n),
+            Condition::BodyContains(n) => contains(&msg.body_text, n),
+            Condition::HasAttachment => msg.has_attachment(),
+            Condition::IsUnread => msg.is_unread(),
+        }
+    }
+    pub fn describe(&self) -> String {
+        match self {
+            Condition::FromContains(n) => format!("from contains {n:?}"),
+            Condition::ToContains(n) => format!("to contains {n:?}"),
+            Condition::SubjectContains(n) => format!("subject contains {n:?}"),
+            Condition::BodyContains(n) => format!("body contains {n:?}"),
+            Condition::HasAttachment => "has attachment".into(),
+            Condition::IsUnread => "is unread".into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuleAction {
+    MoveToFolder(FolderId),
+    MarkRead,
+    Flag,
+    AddLabel(String),
+    MoveToTrash,
+}
+
+impl RuleAction {
+    pub fn describe(&self) -> String {
+        match self {
+            RuleAction::MoveToFolder(f) => format!("move to folder {f}"),
+            RuleAction::MarkRead => "mark read".into(),
+            RuleAction::Flag => "flag".into(),
+            RuleAction::AddLabel(l) => format!("add label {l:?}"),
+            RuleAction::MoveToTrash => "move to trash".into(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MatchMode {
+    All,
+    Any,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rule {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub mode: MatchMode,
+    pub conditions: Vec<Condition>,
+    pub actions: Vec<RuleAction>,
+    pub stop_processing: bool,
+}
+
+impl Rule {
+    pub fn matches(&self, msg: &Message) -> bool {
+        if !self.enabled || self.conditions.is_empty() {
+            return false;
+        }
+        match self.mode {
+            MatchMode::All => self.conditions.iter().all(|c| c.matches(msg)),
+            MatchMode::Any => self.conditions.iter().any(|c| c.matches(msg)),
+        }
+    }
+}
+
+/// Run the store's rules over one message, in order. Returns a
+/// human-readable log of what fired (empty = no rule matched).
+pub fn apply_rules(store: &mut MailStore, message_id: &str) -> Vec<String> {
+    let mut log = Vec::new();
+    let rules = store.rules.clone();
+    for rule in &rules {
+        let Some(msg) = store.message(message_id).cloned() else {
+            break;
+        };
+        if !rule.matches(&msg) {
+            continue;
+        }
+        for action in &rule.actions {
+            match action {
+                RuleAction::MoveToFolder(fid) => {
+                    if store.move_message(message_id, fid) {
+                        log.push(format!("{}: {}", rule.name, action.describe()));
+                    }
+                }
+                RuleAction::MoveToTrash => {
+                    if store.trash_message(message_id) {
+                        log.push(format!("{}: {}", rule.name, action.describe()));
+                    }
+                }
+                RuleAction::MarkRead => {
+                    store.mark_read(message_id, true);
+                    log.push(format!("{}: {}", rule.name, action.describe()));
+                }
+                RuleAction::Flag => {
+                    if let Some(m) = store.message_mut(message_id) {
+                        m.flags.flagged = true;
+                    }
+                    log.push(format!("{}: {}", rule.name, action.describe()));
+                }
+                RuleAction::AddLabel(label) => {
+                    if let Some(m) = store.message_mut(message_id) {
+                        if !m.labels.contains(label) {
+                            m.labels.push(label.clone());
+                        }
+                    }
+                    log.push(format!("{}: {}", rule.name, action.describe()));
+                }
+            }
+        }
+        if rule.stop_processing {
+            break;
+        }
+    }
+    log
+}
+
+// ---------- sync: honest stub ----------
+
+pub const IMAP_IMPLEMENTED: bool = false;
+pub const SMTP_IMPLEMENTED: bool = false;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SyncError {
+    UnknownAccount(String),
+    NotImplemented(&'static str),
+}
+
+impl std::fmt::Display for SyncError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SyncError::UnknownAccount(id) => write!(f, "unknown account {id}"),
+            SyncError::NotImplemented(what) => {
+                write!(f, "{what} is not implemented yet in Crabby Mail P1")
+            }
+        }
+    }
+}
+impl std::error::Error for SyncError {}
+
+/// IMAP sync entry point. Always errors in P1 - there is no
+/// network code behind this yet, and pretending otherwise would
+/// be a fake connected state.
+pub fn sync_account(store: &MailStore, account_id: &str) -> Result<(), SyncError> {
+    if store.account(account_id).is_none() {
+        return Err(SyncError::UnknownAccount(account_id.to_string()));
+    }
+    Err(SyncError::NotImplemented("IMAP sync"))
+}
+
+/// SMTP send entry point. Always errors in P1; compose queues to
+/// the Outbox instead (see [`ComposeDraft::queue_outbox`]).
+pub fn send_message(_draft: &ComposeDraft) -> Result<(), SyncError> {
+    Err(SyncError::NotImplemented("SMTP sending"))
+}
+
+// ---------- demo mailbox (clearly labeled sample data) ----------
+
+fn demo_msg(
+    account: &str,
+    folder: &str,
+    from: (&str, &str),
+    to: &[(&str, &str)],
+    subject: &str,
+    date_unix: i64,
+    body: &str,
+    flags: Flags,
+) -> Message {
+    Message {
+        id: String::new(),
+        account_id: account.to_string(),
+        folder_id: folder.to_string(),
+        message_id_header: None,
+        in_reply_to: None,
+        references: Vec::new(),
+        from: Address::new(Some(from.0), from.1),
+        to: to.iter().map(|(n, e)| Address::new(Some(n), e)).collect(),
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        subject: subject.to_string(),
+        date_unix,
+        body_text: body.to_string(),
+        body_html: None,
+        flags,
+        attachments: Vec::new(),
+        labels: Vec::new(),
+    }
+}
+
+/// The built-in sample mailbox shown until real accounts exist.
+/// Every address is an example/local address and the account is
+/// labeled demo; dates are relative to `now_unix` so Today /
+/// Yesterday labels stay truthful whenever it is opened.
+pub fn demo_mailbox(now_unix: i64) -> MailStore {
+    let hour = 3600;
+    let day = 86_400;
+    let mut store = MailStore::new();
+    let acc = store.add_account("Demo account", "demo@crabby.local");
+    if let Some(a) = store.accounts.iter_mut().find(|a| a.id == acc) {
+        a.sync_state = SyncState::DemoLocal;
+    }
+    let fid =
+        |store: &MailStore, kind: FolderKind| store.system_folder(&acc, kind).unwrap().id.clone();
+    let inbox = fid(&store, FolderKind::Inbox);
+    let sent = fid(&store, FolderKind::Sent);
+    let drafts_f = fid(&store, FolderKind::Drafts);
+    let trash = fid(&store, FolderKind::Trash);
+    let spam = fid(&store, FolderKind::Spam);
+    let projects = store
+        .add_custom_folder(&acc, "Projects", None)
+        .expect("demo custom folder");
+    let me = ("Demo User", "demo@crabby.local");
+
+    // Thread: three messages linked by References headers.
+    let mut root = demo_msg(
+        &acc,
+        &inbox,
+        ("Maya Chen", "maya@example.com"),
+        &[me],
+        "Crabby suite design review",
+        now_unix - 26 * hour,
+        "Hi,\n\nI put together the first pass of the suite layout: a navy folder pane, a paper-white message list and a calm reading pane, so it feels familiar to Windows users without copying anyone's identity.\n\nCould you look at the spacing in the three-pane view before Friday? The attachment has the notes from today's session.\n\nThanks,\nMaya",
+        Flags { read: true, ..Flags::default() },
+    );
+    root.message_id_header = Some("suite-review-1@example.com".into());
+    root.attachments.push(Attachment {
+        filename: "design-notes.pdf".into(),
+        content_type: "application/pdf".into(),
+        size_bytes: 248_120,
+    });
+    store.add_message(root);
+
+    let mut reply = demo_msg(
+        &acc,
+        &inbox,
+        ("Alex Rivera", "alex@example.com"),
+        &[me, ("Maya Chen", "maya@example.com")],
+        "Re: Crabby suite design review",
+        now_unix - 3 * hour,
+        "The three-pane layout reads well. Two small things:\n\n1. The unread count pills need a touch more contrast on the navy pane.\n2. Glass should stay on the chrome only; the reading pane must stay opaque so long messages remain readable.\n\nOtherwise this is ready for the P1 screenshot pass.\n\nAlex",
+        Flags::default(),
+    );
+    reply.message_id_header = Some("suite-review-2@example.com".into());
+    reply.in_reply_to = Some("suite-review-1@example.com".into());
+    reply.references = vec!["suite-review-1@example.com".into()];
+    store.add_message(reply);
+
+    let mut latest = demo_msg(
+        &acc,
+        &inbox,
+        ("Maya Chen", "maya@example.com"),
+        &[me],
+        "Re: Crabby suite design review",
+        now_unix - 1 * hour,
+        "Agreed on both points. I have updated the layout notes and attached the revised spacing spec.\n\nSummary of what changed:\n- Folder pane keeps the deep navy identity in Light, Dark and Glass.\n- Message list and reading pane stay opaque paper surfaces.\n- Compose opens as an opaque dialog card, even in Glass.\n\nIf this looks right, I will lock the design tokens for the rest of the suite apps.\n\nMaya",
+        Flags { flagged: true, ..Flags::default() },
+    );
+    latest.message_id_header = Some("suite-review-3@example.com".into());
+    latest.in_reply_to = Some("suite-review-2@example.com".into());
+    latest.references = vec![
+        "suite-review-1@example.com".into(),
+        "suite-review-2@example.com".into(),
+    ];
+    latest.attachments.push(Attachment {
+        filename: "spacing-spec.pdf".into(),
+        content_type: "application/pdf".into(),
+        size_bytes: 96_400,
+    });
+    latest.labels.push("Design".into());
+    store.add_message(latest);
+
+    let mut invoice = demo_msg(
+        &acc,
+        &inbox,
+        ("Priya Nair", "priya@example.com"),
+        &[me],
+        "Invoice for December hosting",
+        now_unix - 5 * hour,
+        "Hello,\n\nAttached is the invoice for December hosting. Payment is due within 14 days; the PDF has the full breakdown.\n\nRegards,\nPriya",
+        Flags::default(),
+    );
+    invoice.attachments.push(Attachment {
+        filename: "invoice-december.pdf".into(),
+        content_type: "application/pdf".into(),
+        size_bytes: 58_210,
+    });
+    store.add_message(invoice);
+
+    store.add_message(demo_msg(
+        &acc,
+        &inbox,
+        ("Crabby CI", "ci@crabby.local"),
+        &[me],
+        "Nightly build passed on Windows, Linux and macOS",
+        now_unix - 30 * hour,
+        "The nightly build is green on all three platforms, including the GUI smoke tests.\n\nThis is a demo message in the local sample mailbox; no real CI mail was received.",
+        Flags { read: true, ..Flags::default() },
+    ));
+    store.add_message(demo_msg(
+        &acc,
+        &inbox,
+        ("Sam Ortiz", "sam@example.com"),
+        &[me],
+        "Lunch on Friday?",
+        now_unix - 3 * day,
+        "Are you free for lunch on Friday around noon? There is a new place near the office I have been meaning to try.\n\nSam",
+        Flags { read: true, ..Flags::default() },
+    ));
+    let mut news = demo_msg(
+        &acc,
+        &inbox,
+        ("Rust UI Weekly", "news@example.com"),
+        &[me],
+        "Rendering text without a framework",
+        now_unix - 4 * day,
+        "This week: glyph rasterization, shaping basics, and why a small own-engine text stack can stay fast and dependency-light.\n\nYou are receiving this demo newsletter because it ships with the sample mailbox.",
+        Flags { read: true, ..Flags::default() },
+    );
+    news.labels.push("Newsletter".into());
+    store.add_message(news);
+
+    store.add_message(demo_msg(
+        &acc,
+        &sent,
+        me,
+        &[("Alex Rivera", "alex@example.com")],
+        "Notes from today's sync",
+        now_unix - 2 * day,
+        "Alex,\n\nQuick recap: Mail P1 is local-first, the folder model and threading are in, and network sync stays stubbed until the IMAP layer is reviewed.\n\nDemo User",
+        Flags { read: true, ..Flags::default() },
+    ));
+
+    let mut draft_msg = demo_msg(
+        &acc,
+        &drafts_f,
+        me,
+        &[("Maya Chen", "maya@example.com")],
+        "Proposal outline",
+        now_unix - 6 * hour,
+        "Draft outline:\n\n1. Local store and threading\n2. Compose with autosave\n3. Rules and search\n4. IMAP/SMTP after review",
+        Flags { read: true, draft: true, ..Flags::default() },
+    );
+    draft_msg.id = "draft-msg-demo-draft-1".into();
+    store.add_message(draft_msg);
+    let mut draft = ComposeDraft::new("demo-draft-1", &acc, now_unix - 6 * hour);
+    draft.to = vec!["maya@example.com".into()];
+    draft.subject = "Proposal outline".into();
+    draft.body = "Draft outline:\n\n1. Local store and threading\n2. Compose with autosave\n3. Rules and search\n4. IMAP/SMTP after review".into();
+    draft.mark_saved(now_unix - 6 * hour);
+    store.drafts.push(draft);
+
+    store.add_message(demo_msg(
+        &acc,
+        &projects,
+        ("Maya Chen", "maya@example.com"),
+        &[me],
+        "Milestone checklist for Mail P1",
+        now_unix - 2 * day - 4 * hour,
+        "Checklist:\n\n- Account and folder model\n- Thread grouping and search\n- Compose draft with autosave state\n- Rules model\n- JSON local store\n- Light, Dark and Glass screenshot QA",
+        Flags { read: true, flagged: true, ..Flags::default() },
+    ));
+    store.add_message(demo_msg(
+        &acc,
+        &spam,
+        ("Prize Center", "prizes@example.invalid"),
+        &[me],
+        "You won a prize (demo spam)",
+        now_unix - 8 * hour,
+        "This is sample spam so the Spam folder is not empty in the demo mailbox. Nothing here is real.",
+        Flags::default(),
+    ));
+    store.add_message(demo_msg(
+        &acc,
+        &trash,
+        ("Old Offers", "offers@example.com"),
+        &[me],
+        "Last week's promotional offer",
+        now_unix - 6 * day,
+        "An old demo offer, already in Trash.",
+        Flags {
+            read: true,
+            ..Flags::default()
+        },
+    ));
+
+    store.rules.push(Rule {
+        id: "rule-ci".into(),
+        name: "Flag CI mail".into(),
+        enabled: true,
+        mode: MatchMode::All,
+        conditions: vec![Condition::FromContains("ci@crabby.local".into())],
+        actions: vec![RuleAction::Flag, RuleAction::AddLabel("CI".into())],
+        stop_processing: false,
+    });
+    store.rules.push(Rule {
+        id: "rule-invoices".into(),
+        name: "Label invoices".into(),
+        enabled: true,
+        mode: MatchMode::All,
+        conditions: vec![Condition::SubjectContains("invoice".into())],
+        actions: vec![RuleAction::AddLabel("Finance".into())],
+        stop_processing: false,
+    });
+    store
+}
+
+// ---------- minimal JSON (store format, no dependencies) ----------
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Json {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(Vec<(String, Json)>),
+}
+
+impl Json {
+    pub fn get(&self, key: &str) -> Option<&Json> {
+        match self {
+            Json::Obj(pairs) => pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            Json::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            Json::Num(n) => Some(*n as i64),
+            _ => None,
+        }
+    }
+    pub fn as_u64(&self) -> Option<u64> {
+        match self {
+            Json::Num(n) if *n >= 0.0 => Some(*n as u64),
+            _ => None,
+        }
+    }
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            Json::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+    pub fn as_arr(&self) -> Option<&[Json]> {
+        match self {
+            Json::Arr(a) => Some(a),
+            _ => None,
+        }
+    }
+    fn str_or(&self, key: &str, fallback: &str) -> String {
+        self.get(key)
+            .and_then(Json::as_str)
+            .unwrap_or(fallback)
+            .to_string()
+    }
+
+    pub fn to_string_pretty(&self) -> String {
+        let mut out = String::new();
+        self.write(&mut out, 0);
+        out.push('\n');
+        out
+    }
+
+    fn write(&self, out: &mut String, indent: usize) {
+        match self {
+            Json::Null => out.push_str("null"),
+            Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Json::Num(n) => {
+                if n.fract() == 0.0 && n.abs() < 9.007_199_254_740_992e15 {
+                    out.push_str(&format!("{}", *n as i64));
+                } else {
+                    out.push_str(&format!("{n}"));
+                }
+            }
+            Json::Str(s) => write_json_string(out, s),
+            Json::Arr(items) => {
+                if items.is_empty() {
+                    out.push_str("[]");
+                    return;
+                }
+                out.push_str("[\n");
+                for (i, item) in items.iter().enumerate() {
+                    out.push_str(&"  ".repeat(indent + 1));
+                    item.write(out, indent + 1);
+                    if i + 1 < items.len() {
+                        out.push(',');
+                    }
+                    out.push('\n');
+                }
+                out.push_str(&"  ".repeat(indent));
+                out.push(']');
+            }
+            Json::Obj(pairs) => {
+                if pairs.is_empty() {
+                    out.push_str("{}");
+                    return;
+                }
+                out.push_str("{\n");
+                for (i, (k, v)) in pairs.iter().enumerate() {
+                    out.push_str(&"  ".repeat(indent + 1));
+                    write_json_string(out, k);
+                    out.push_str(": ");
+                    v.write(out, indent + 1);
+                    if i + 1 < pairs.len() {
+                        out.push(',');
+                    }
+                    out.push('\n');
+                }
+                out.push_str(&"  ".repeat(indent));
+                out.push('}');
+            }
+        }
+    }
+}
+
+fn write_json_string(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+pub fn parse_json(input: &str) -> Result<Json, String> {
+    let bytes = input.as_bytes();
+    let mut pos = 0usize;
+    let value = parse_json_value(bytes, &mut pos)?;
+    skip_ws(bytes, &mut pos);
+    if pos != bytes.len() {
+        return Err(format!("trailing data at byte {pos}"));
+    }
+    Ok(value)
+}
+
+fn skip_ws(bytes: &[u8], pos: &mut usize) {
+    while *pos < bytes.len() && matches!(bytes[*pos], b' ' | b'\t' | b'\n' | b'\r') {
+        *pos += 1;
+    }
+}
+
+fn parse_json_value(bytes: &[u8], pos: &mut usize) -> Result<Json, String> {
+    skip_ws(bytes, pos);
+    let Some(&b) = bytes.get(*pos) else {
+        return Err("unexpected end of JSON".into());
+    };
+    match b {
+        b'{' => {
+            *pos += 1;
+            let mut pairs = Vec::new();
+            skip_ws(bytes, pos);
+            if bytes.get(*pos) == Some(&b'}') {
+                *pos += 1;
+                return Ok(Json::Obj(pairs));
+            }
+            loop {
+                skip_ws(bytes, pos);
+                let key = match parse_json_value(bytes, pos)? {
+                    Json::Str(s) => s,
+                    _ => return Err(format!("object key must be a string at byte {pos}")),
+                };
+                skip_ws(bytes, pos);
+                if bytes.get(*pos) != Some(&b':') {
+                    return Err(format!("expected ':' at byte {pos}"));
+                }
+                *pos += 1;
+                let value = parse_json_value(bytes, pos)?;
+                pairs.push((key, value));
+                skip_ws(bytes, pos);
+                match bytes.get(*pos) {
+                    Some(b',') => *pos += 1,
+                    Some(b'}') => {
+                        *pos += 1;
+                        return Ok(Json::Obj(pairs));
+                    }
+                    _ => return Err(format!("expected ',' or '}}' at byte {pos}")),
+                }
+            }
+        }
+        b'[' => {
+            *pos += 1;
+            let mut items = Vec::new();
+            skip_ws(bytes, pos);
+            if bytes.get(*pos) == Some(&b']') {
+                *pos += 1;
+                return Ok(Json::Arr(items));
+            }
+            loop {
+                items.push(parse_json_value(bytes, pos)?);
+                skip_ws(bytes, pos);
+                match bytes.get(*pos) {
+                    Some(b',') => *pos += 1,
+                    Some(b']') => {
+                        *pos += 1;
+                        return Ok(Json::Arr(items));
+                    }
+                    _ => return Err(format!("expected ',' or ']' at byte {pos}")),
+                }
+            }
+        }
+        b'"' => Ok(Json::Str(parse_json_string(bytes, pos)?)),
+        b't' => expect_lit(bytes, pos, "true", Json::Bool(true)),
+        b'f' => expect_lit(bytes, pos, "false", Json::Bool(false)),
+        b'n' => expect_lit(bytes, pos, "null", Json::Null),
+        _ => {
+            let start = *pos;
+            while *pos < bytes.len()
+                && matches!(bytes[*pos], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+            {
+                *pos += 1;
+            }
+            let text = std::str::from_utf8(&bytes[start..*pos])
+                .map_err(|_| "invalid number".to_string())?;
+            text.parse::<f64>()
+                .map(Json::Num)
+                .map_err(|_| format!("invalid number {text:?}"))
+        }
+    }
+}
+
+fn expect_lit(bytes: &[u8], pos: &mut usize, lit: &str, value: Json) -> Result<Json, String> {
+    if bytes[*pos..].starts_with(lit.as_bytes()) {
+        *pos += lit.len();
+        Ok(value)
+    } else {
+        Err(format!("invalid literal at byte {pos}"))
+    }
+}
+
+fn parse_json_string(bytes: &[u8], pos: &mut usize) -> Result<String, String> {
+    // Caller guarantees bytes[*pos] == '"'.
+    *pos += 1;
+    let mut out = String::new();
+    loop {
+        let Some(&b) = bytes.get(*pos) else {
+            return Err("unterminated JSON string".into());
+        };
+        *pos += 1;
+        match b {
+            b'"' => return Ok(out),
+            b'\\' => {
+                let Some(&esc) = bytes.get(*pos) else {
+                    return Err("unterminated JSON escape".into());
+                };
+                *pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'b' => out.push('\u{0008}'),
+                    b'f' => out.push('\u{000c}'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'u' => {
+                        let read4 = |bytes: &[u8], pos: &mut usize| -> Result<u32, String> {
+                            if *pos + 4 > bytes.len() {
+                                return Err("short \\u escape".into());
+                            }
+                            let hex = std::str::from_utf8(&bytes[*pos..*pos + 4])
+                                .map_err(|_| "bad \\u escape".to_string())?;
+                            *pos += 4;
+                            u32::from_str_radix(hex, 16).map_err(|_| "bad \\u escape".to_string())
+                        };
+                        let mut cp = read4(bytes, pos)?;
+                        if (0xd800..0xdc00).contains(&cp) && bytes[*pos..].starts_with(b"\\u") {
+                            *pos += 2;
+                            let lo = read4(bytes, pos)?;
+                            if (0xdc00..0xe000).contains(&lo) {
+                                cp = 0x1_0000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+                            }
+                        }
+                        out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
+                    }
+                    _ => return Err(format!("invalid JSON escape \\{}", esc as char)),
+                }
+            }
+            _ => {
+                // Copy the full UTF-8 sequence for this byte.
+                let start = *pos - 1;
+                let mut end = *pos;
+                while end < bytes.len() && (bytes[end] & 0xc0) == 0x80 {
+                    end += 1;
+                }
+                let s = std::str::from_utf8(&bytes[start..end])
+                    .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
+                out.push_str(s);
+                *pos = end;
+            }
+        }
+    }
+}
+
+// ---------- store <-> JSON + disk ----------
+
+fn addr_json(a: &Address) -> Json {
+    Json::Obj(vec![
+        (
+            "name".into(),
+            a.name.clone().map(Json::Str).unwrap_or(Json::Null),
+        ),
+        ("email".into(), Json::Str(a.email.clone())),
+    ])
+}
+
+fn addr_from_json(j: &Json) -> Address {
+    Address {
+        name: j.get("name").and_then(Json::as_str).map(str::to_string),
+        email: j.str_or("email", ""),
+    }
+}
+
+fn addrs_json(list: &[Address]) -> Json {
+    Json::Arr(list.iter().map(addr_json).collect())
+}
+
+fn addrs_from_json(j: Option<&Json>) -> Vec<Address> {
+    j.and_then(Json::as_arr)
+        .map(|a| a.iter().map(addr_from_json).collect())
+        .unwrap_or_default()
+}
+
+fn strings_json(list: &[String]) -> Json {
+    Json::Arr(list.iter().cloned().map(Json::Str).collect())
+}
+
+fn strings_from_json(j: Option<&Json>) -> Vec<String> {
+    j.and_then(Json::as_arr)
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn server_json(s: &Option<ServerConfig>) -> Json {
+    match s {
+        None => Json::Null,
+        Some(s) => Json::Obj(vec![
+            ("host".into(), Json::Str(s.host.clone())),
+            ("port".into(), Json::Num(s.port as f64)),
+            ("tls".into(), Json::Str(s.tls.as_str().into())),
+            ("username".into(), Json::Str(s.username.clone())),
+        ]),
+    }
+}
+
+fn server_from_json(j: Option<&Json>) -> Option<ServerConfig> {
+    let j = j?;
+    if matches!(j, Json::Null) {
+        return None;
+    }
+    Some(ServerConfig {
+        host: j.str_or("host", ""),
+        port: j.get("port").and_then(Json::as_u64).unwrap_or(0) as u16,
+        tls: j
+            .get("tls")
+            .and_then(Json::as_str)
+            .and_then(TlsMode::from_str)
+            .unwrap_or(TlsMode::ImplicitTls),
+        username: j.str_or("username", ""),
+    })
+}
+
+fn condition_json(c: &Condition) -> Json {
+    let (kind, value) = match c {
+        Condition::FromContains(v) => ("from-contains", Some(v.clone())),
+        Condition::ToContains(v) => ("to-contains", Some(v.clone())),
+        Condition::SubjectContains(v) => ("subject-contains", Some(v.clone())),
+        Condition::BodyContains(v) => ("body-contains", Some(v.clone())),
+        Condition::HasAttachment => ("has-attachment", None),
+        Condition::IsUnread => ("is-unread", None),
+    };
+    Json::Obj(vec![
+        ("kind".into(), Json::Str(kind.into())),
+        ("value".into(), value.map(Json::Str).unwrap_or(Json::Null)),
+    ])
+}
+
+fn condition_from_json(j: &Json) -> Option<Condition> {
+    let v = || {
+        j.get("value")
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    Some(match j.get("kind").and_then(Json::as_str)? {
+        "from-contains" => Condition::FromContains(v()),
+        "to-contains" => Condition::ToContains(v()),
+        "subject-contains" => Condition::SubjectContains(v()),
+        "body-contains" => Condition::BodyContains(v()),
+        "has-attachment" => Condition::HasAttachment,
+        "is-unread" => Condition::IsUnread,
+        _ => return None,
+    })
+}
+
+fn action_json(a: &RuleAction) -> Json {
+    let (kind, value) = match a {
+        RuleAction::MoveToFolder(f) => ("move-to-folder", Some(f.clone())),
+        RuleAction::MarkRead => ("mark-read", None),
+        RuleAction::Flag => ("flag", None),
+        RuleAction::AddLabel(l) => ("add-label", Some(l.clone())),
+        RuleAction::MoveToTrash => ("move-to-trash", None),
+    };
+    Json::Obj(vec![
+        ("kind".into(), Json::Str(kind.into())),
+        ("value".into(), value.map(Json::Str).unwrap_or(Json::Null)),
+    ])
+}
+
+fn action_from_json(j: &Json) -> Option<RuleAction> {
+    let v = || {
+        j.get("value")
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .to_string()
+    };
+    Some(match j.get("kind").and_then(Json::as_str)? {
+        "move-to-folder" => RuleAction::MoveToFolder(v()),
+        "mark-read" => RuleAction::MarkRead,
+        "flag" => RuleAction::Flag,
+        "add-label" => RuleAction::AddLabel(v()),
+        "move-to-trash" => RuleAction::MoveToTrash,
+        _ => return None,
+    })
+}
+
+impl MailStore {
+    pub fn to_json(&self) -> Json {
+        Json::Obj(vec![
+            ("format".into(), Json::Str("crabby-mail-store".into())),
+            ("version".into(), Json::Num(1.0)),
+            ("next_id".into(), Json::Num(self.next_id as f64)),
+            (
+                "accounts".into(),
+                Json::Arr(
+                    self.accounts
+                        .iter()
+                        .map(|a| {
+                            Json::Obj(vec![
+                                ("id".into(), Json::Str(a.id.clone())),
+                                ("display_name".into(), Json::Str(a.display_name.clone())),
+                                ("email".into(), Json::Str(a.email.clone())),
+                                ("imap".into(), server_json(&a.imap)),
+                                ("smtp".into(), server_json(&a.smtp)),
+                                ("sync_state".into(), Json::Str(a.sync_state.as_str().into())),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "folders".into(),
+                Json::Arr(
+                    self.folders
+                        .iter()
+                        .map(|f| {
+                            Json::Obj(vec![
+                                ("id".into(), Json::Str(f.id.clone())),
+                                ("account_id".into(), Json::Str(f.account_id.clone())),
+                                ("name".into(), Json::Str(f.name.clone())),
+                                ("kind".into(), Json::Str(f.kind.as_str().into())),
+                                (
+                                    "parent_id".into(),
+                                    f.parent_id.clone().map(Json::Str).unwrap_or(Json::Null),
+                                ),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "messages".into(),
+                Json::Arr(
+                    self.messages
+                        .iter()
+                        .map(|m| {
+                            Json::Obj(vec![
+                                ("id".into(), Json::Str(m.id.clone())),
+                                ("account_id".into(), Json::Str(m.account_id.clone())),
+                                ("folder_id".into(), Json::Str(m.folder_id.clone())),
+                                (
+                                    "message_id_header".into(),
+                                    m.message_id_header
+                                        .clone()
+                                        .map(Json::Str)
+                                        .unwrap_or(Json::Null),
+                                ),
+                                (
+                                    "in_reply_to".into(),
+                                    m.in_reply_to.clone().map(Json::Str).unwrap_or(Json::Null),
+                                ),
+                                ("references".into(), strings_json(&m.references)),
+                                ("from".into(), addr_json(&m.from)),
+                                ("to".into(), addrs_json(&m.to)),
+                                ("cc".into(), addrs_json(&m.cc)),
+                                ("bcc".into(), addrs_json(&m.bcc)),
+                                ("subject".into(), Json::Str(m.subject.clone())),
+                                ("date_unix".into(), Json::Num(m.date_unix as f64)),
+                                ("body_text".into(), Json::Str(m.body_text.clone())),
+                                (
+                                    "body_html".into(),
+                                    m.body_html.clone().map(Json::Str).unwrap_or(Json::Null),
+                                ),
+                                (
+                                    "flags".into(),
+                                    Json::Obj(vec![
+                                        ("read".into(), Json::Bool(m.flags.read)),
+                                        ("flagged".into(), Json::Bool(m.flags.flagged)),
+                                        ("answered".into(), Json::Bool(m.flags.answered)),
+                                        ("draft".into(), Json::Bool(m.flags.draft)),
+                                        ("deleted".into(), Json::Bool(m.flags.deleted)),
+                                    ]),
+                                ),
+                                (
+                                    "attachments".into(),
+                                    Json::Arr(
+                                        m.attachments
+                                            .iter()
+                                            .map(|a| {
+                                                Json::Obj(vec![
+                                                    (
+                                                        "filename".into(),
+                                                        Json::Str(a.filename.clone()),
+                                                    ),
+                                                    (
+                                                        "content_type".into(),
+                                                        Json::Str(a.content_type.clone()),
+                                                    ),
+                                                    (
+                                                        "size_bytes".into(),
+                                                        Json::Num(a.size_bytes as f64),
+                                                    ),
+                                                ])
+                                            })
+                                            .collect(),
+                                    ),
+                                ),
+                                ("labels".into(), strings_json(&m.labels)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "drafts".into(),
+                Json::Arr(
+                    self.drafts
+                        .iter()
+                        .map(|d| {
+                            Json::Obj(vec![
+                                ("id".into(), Json::Str(d.id.clone())),
+                                ("account_id".into(), Json::Str(d.account_id.clone())),
+                                ("to".into(), strings_json(&d.to)),
+                                ("cc".into(), strings_json(&d.cc)),
+                                ("bcc".into(), strings_json(&d.bcc)),
+                                ("subject".into(), Json::Str(d.subject.clone())),
+                                ("body".into(), Json::Str(d.body.clone())),
+                                (
+                                    "in_reply_to".into(),
+                                    d.in_reply_to.clone().map(Json::Str).unwrap_or(Json::Null),
+                                ),
+                                ("attachment_names".into(), strings_json(&d.attachment_names)),
+                                ("created_unix".into(), Json::Num(d.created_unix as f64)),
+                                ("updated_unix".into(), Json::Num(d.updated_unix as f64)),
+                                ("revision".into(), Json::Num(d.revision as f64)),
+                                ("dirty".into(), Json::Bool(d.dirty)),
+                                (
+                                    "last_saved_unix".into(),
+                                    d.last_saved_unix
+                                        .map(|t| Json::Num(t as f64))
+                                        .unwrap_or(Json::Null),
+                                ),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+            (
+                "rules".into(),
+                Json::Arr(
+                    self.rules
+                        .iter()
+                        .map(|r| {
+                            Json::Obj(vec![
+                                ("id".into(), Json::Str(r.id.clone())),
+                                ("name".into(), Json::Str(r.name.clone())),
+                                ("enabled".into(), Json::Bool(r.enabled)),
+                                (
+                                    "mode".into(),
+                                    Json::Str(
+                                        match r.mode {
+                                            MatchMode::All => "all",
+                                            MatchMode::Any => "any",
+                                        }
+                                        .into(),
+                                    ),
+                                ),
+                                (
+                                    "conditions".into(),
+                                    Json::Arr(r.conditions.iter().map(condition_json).collect()),
+                                ),
+                                (
+                                    "actions".into(),
+                                    Json::Arr(r.actions.iter().map(action_json).collect()),
+                                ),
+                                ("stop_processing".into(), Json::Bool(r.stop_processing)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+        ])
+    }
+
+    pub fn from_json(j: &Json) -> Result<MailStore, String> {
+        if j.get("format").and_then(Json::as_str) != Some("crabby-mail-store") {
+            return Err("not a crabby-mail store file".into());
+        }
+        let version = j.get("version").and_then(Json::as_i64).unwrap_or(0);
+        if version != 1 {
+            return Err(format!("unsupported store version {version}"));
+        }
+        let mut store = MailStore::new();
+        store.next_id = j.get("next_id").and_then(Json::as_u64).unwrap_or(0);
+        for a in j.get("accounts").and_then(Json::as_arr).unwrap_or(&[]) {
+            store.accounts.push(Account {
+                id: a.str_or("id", ""),
+                display_name: a.str_or("display_name", ""),
+                email: a.str_or("email", ""),
+                imap: server_from_json(a.get("imap")),
+                smtp: server_from_json(a.get("smtp")),
+                sync_state: a
+                    .get("sync_state")
+                    .and_then(Json::as_str)
+                    .and_then(SyncState::from_str)
+                    .unwrap_or(SyncState::NotConfigured),
+            });
+        }
+        for f in j.get("folders").and_then(Json::as_arr).unwrap_or(&[]) {
+            store.folders.push(Folder {
+                id: f.str_or("id", ""),
+                account_id: f.str_or("account_id", ""),
+                name: f.str_or("name", ""),
+                kind: f
+                    .get("kind")
+                    .and_then(Json::as_str)
+                    .and_then(FolderKind::from_str)
+                    .unwrap_or(FolderKind::Custom),
+                parent_id: f
+                    .get("parent_id")
+                    .and_then(Json::as_str)
+                    .map(str::to_string),
+            });
+        }
+        for m in j.get("messages").and_then(Json::as_arr).unwrap_or(&[]) {
+            let flags = m.get("flags");
+            let flag = |k: &str| {
+                flags
+                    .and_then(|f| f.get(k))
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false)
+            };
+            store.messages.push(Message {
+                id: m.str_or("id", ""),
+                account_id: m.str_or("account_id", ""),
+                folder_id: m.str_or("folder_id", ""),
+                message_id_header: m
+                    .get("message_id_header")
+                    .and_then(Json::as_str)
+                    .map(str::to_string),
+                in_reply_to: m
+                    .get("in_reply_to")
+                    .and_then(Json::as_str)
+                    .map(str::to_string),
+                references: strings_from_json(m.get("references")),
+                from: m
+                    .get("from")
+                    .map(addr_from_json)
+                    .unwrap_or_else(|| Address::new(Some("Unknown sender"), "unknown@invalid")),
+                to: addrs_from_json(m.get("to")),
+                cc: addrs_from_json(m.get("cc")),
+                bcc: addrs_from_json(m.get("bcc")),
+                subject: m.str_or("subject", ""),
+                date_unix: m.get("date_unix").and_then(Json::as_i64).unwrap_or(0),
+                body_text: m.str_or("body_text", ""),
+                body_html: m
+                    .get("body_html")
+                    .and_then(Json::as_str)
+                    .map(str::to_string),
+                flags: Flags {
+                    read: flag("read"),
+                    flagged: flag("flagged"),
+                    answered: flag("answered"),
+                    draft: flag("draft"),
+                    deleted: flag("deleted"),
+                },
+                attachments: m
+                    .get("attachments")
+                    .and_then(Json::as_arr)
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|a| Attachment {
+                                filename: a.str_or("filename", "attachment"),
+                                content_type: a.str_or("content_type", "application/octet-stream"),
+                                size_bytes: a.get("size_bytes").and_then(Json::as_u64).unwrap_or(0),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                labels: strings_from_json(m.get("labels")),
+            });
+        }
+        for d in j.get("drafts").and_then(Json::as_arr).unwrap_or(&[]) {
+            store.drafts.push(ComposeDraft {
+                id: d.str_or("id", ""),
+                account_id: d.str_or("account_id", ""),
+                to: strings_from_json(d.get("to")),
+                cc: strings_from_json(d.get("cc")),
+                bcc: strings_from_json(d.get("bcc")),
+                subject: d.str_or("subject", ""),
+                body: d.str_or("body", ""),
+                in_reply_to: d
+                    .get("in_reply_to")
+                    .and_then(Json::as_str)
+                    .map(str::to_string),
+                attachment_names: strings_from_json(d.get("attachment_names")),
+                created_unix: d.get("created_unix").and_then(Json::as_i64).unwrap_or(0),
+                updated_unix: d.get("updated_unix").and_then(Json::as_i64).unwrap_or(0),
+                revision: d.get("revision").and_then(Json::as_u64).unwrap_or(0),
+                dirty: d.get("dirty").and_then(Json::as_bool).unwrap_or(false),
+                last_saved_unix: d.get("last_saved_unix").and_then(Json::as_i64),
+            });
+        }
+        for r in j.get("rules").and_then(Json::as_arr).unwrap_or(&[]) {
+            store.rules.push(Rule {
+                id: r.str_or("id", ""),
+                name: r.str_or("name", ""),
+                enabled: r.get("enabled").and_then(Json::as_bool).unwrap_or(true),
+                mode: if r.get("mode").and_then(Json::as_str) == Some("any") {
+                    MatchMode::Any
+                } else {
+                    MatchMode::All
+                },
+                conditions: r
+                    .get("conditions")
+                    .and_then(Json::as_arr)
+                    .map(|a| a.iter().filter_map(condition_from_json).collect())
+                    .unwrap_or_default(),
+                actions: r
+                    .get("actions")
+                    .and_then(Json::as_arr)
+                    .map(|a| a.iter().filter_map(action_from_json).collect())
+                    .unwrap_or_default(),
+                stop_processing: r
+                    .get("stop_processing")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(false),
+            });
+        }
+        Ok(store)
+    }
+
+    pub fn serialize(&self) -> String {
+        self.to_json().to_string_pretty()
+    }
+
+    pub fn deserialize(text: &str) -> Result<MailStore, String> {
+        MailStore::from_json(&parse_json(text)?)
+    }
+
+    /// Atomic save: write a sibling temp file, then rename over
+    /// the target so a crash mid-write cannot truncate the store.
+    pub fn save_to_path(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, self.serialize())?;
+        std::fs::rename(&tmp, path)
+    }
+
+    pub fn load_from_path(path: &Path) -> Result<MailStore, String> {
+        let text =
+            std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+        MailStore::deserialize(&text)
+    }
+}
+
+/// Pure app-data-dir resolution (testable): explicit override
+/// wins, then the per-OS convention.
+pub fn resolve_app_data_dir(
+    override_dir: Option<&str>,
+    appdata: Option<&str>,
+    home: Option<&str>,
+    xdg_data_home: Option<&str>,
+    os: &str,
+) -> PathBuf {
+    if let Some(d) = override_dir.filter(|d| !d.is_empty()) {
+        return PathBuf::from(d);
+    }
+    match os {
+        "windows" => appdata
+            .map(|a| PathBuf::from(a).join("CrabbyMail"))
+            .unwrap_or_else(|| PathBuf::from("CrabbyMail")),
+        "macos" => home
+            .map(|h| {
+                PathBuf::from(h)
+                    .join("Library")
+                    .join("Application Support")
+                    .join("CrabbyMail")
+            })
+            .unwrap_or_else(|| PathBuf::from("CrabbyMail")),
+        _ => {
+            if let Some(x) = xdg_data_home.filter(|x| !x.is_empty()) {
+                PathBuf::from(x).join("crabby-mail")
+            } else if let Some(h) = home {
+                PathBuf::from(h)
+                    .join(".local")
+                    .join("share")
+                    .join("crabby-mail")
+            } else {
+                PathBuf::from("crabby-mail")
+            }
+        }
+    }
+}
+
+/// App data directory for this process:
+/// `CRABBY_MAIL_DATA_DIR` override, else `%APPDATA%\CrabbyMail`
+/// (Windows), `~/Library/Application Support/CrabbyMail` (macOS),
+/// `$XDG_DATA_HOME/crabby-mail` or `~/.local/share/crabby-mail`.
+pub fn app_data_dir() -> PathBuf {
+    let env = |k: &str| std::env::var(k).ok();
+    resolve_app_data_dir(
+        env("CRABBY_MAIL_DATA_DIR").as_deref(),
+        env("APPDATA").as_deref(),
+        env("HOME").as_deref(),
+        env("XDG_DATA_HOME").as_deref(),
+        std::env::consts::OS,
+    )
+}
+
+pub fn store_path_in(dir: &Path) -> PathBuf {
+    dir.join("mailbox.json")
+}
+
+// ---------- CLI ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemeChoice {
+    Light,
+    Dark,
+    Glass,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewChoice {
+    Inbox,
+    Compose,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Args {
+    pub theme: Option<ThemeChoice>,
+    pub render: Option<String>,
+    pub view: ViewChoice,
+    pub once: bool,
+    pub help: bool,
+}
+
+impl Default for Args {
+    fn default() -> Self {
+        Self {
+            theme: None,
+            render: None,
+            view: ViewChoice::Inbox,
+            once: false,
+            help: false,
+        }
+    }
+}
+
+pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
+    match s.to_ascii_lowercase().as_str() {
+        "light" => Some(ThemeChoice::Light),
+        "dark" => Some(ThemeChoice::Dark),
+        "glass" => Some(ThemeChoice::Glass),
+        _ => None,
+    }
+}
+
+pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String> {
+    let mut a = Args::default();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--help" | "-h" => a.help = true,
+            "--once" => a.once = true,
+            "--theme" => {
+                let v = it.next().ok_or("--theme needs light|dark|glass")?;
+                a.theme = Some(parse_theme(&v).ok_or(format!("unknown theme {v:?}"))?);
+            }
+            "--render" => {
+                a.render = Some(it.next().ok_or("--render needs a .png path")?);
+            }
+            "--view" => {
+                let v = it.next().ok_or("--view needs inbox|compose")?;
+                a.view = match v.as_str() {
+                    "inbox" => ViewChoice::Inbox,
+                    "compose" => ViewChoice::Compose,
+                    _ => return Err(format!("unknown view {v:?} (inbox|compose)")),
+                };
+            }
+            other if other.starts_with("--theme=") => {
+                let v = &other["--theme=".len()..];
+                a.theme = Some(parse_theme(v).ok_or(format!("unknown theme {v:?}"))?);
+            }
+            other if other.starts_with("--render=") => {
+                a.render = Some(other["--render=".len()..].to_string());
+            }
+            other if other.starts_with("--view=") => {
+                let v = &other["--view=".len()..];
+                a.view = match v {
+                    "inbox" => ViewChoice::Inbox,
+                    "compose" => ViewChoice::Compose,
+                    _ => return Err(format!("unknown view {v:?} (inbox|compose)")),
+                };
+            }
+            other => return Err(format!("unknown argument {other:?} (try --help)")),
+        }
+    }
+    Ok(a)
+}
+
+pub const HELP: &str = "\
+Crabby Mail - local-first mail on the Crabby UI engine (P1)
+
+Usage: crabby-mail [--theme light|dark|glass] [--view inbox|compose]
+                   [--render out.png] [--once]
+
+  --theme <name>   Start in Light, Dark or Glass (default: light;
+                   env CRABBY_MAIL_THEME works too)
+  --view <name>    Start on the inbox or with compose open
+  --render <path>  Render one frame headlessly to a PNG and exit
+                   (env CRABBY_MAIL_RENDER works too)
+  --once           Print a one-shot mailbox summary and exit
+  --help           This text
+
+P1 is local-only: the mailbox is demo data stored as JSON under
+the app data dir (CRABBY_MAIL_DATA_DIR overrides it). IMAP sync
+and SMTP sending are not implemented yet; composed mail queues
+in the Outbox and is never shown as sent.
+
+In the window: click folders and messages, type in Search to
+filter, Up/Down to move, Delete moves to Trash, New mail opens
+compose (Tab moves between fields).
+";
+
+// ---------- PNG writer (fixed-Huffman DEFLATE, no dependencies) ----------
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for chunk in data.chunks(5552) {
+        for &x in chunk {
+            a += x as u32;
+            b += a;
+        }
+        a %= 65_521;
+        b %= 65_521;
+    }
+    (b << 16) | a
+}
+
+fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc_data = Vec::with_capacity(4 + data.len());
+    crc_data.extend_from_slice(kind);
+    crc_data.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+}
+
+/// Encode an ARGB framebuffer (`0xAARRGGBB`) as an RGB PNG with
+/// per-row filter choice and a small fixed-Huffman DEFLATE
+/// compressor, so screenshots stay small with zero dependencies.
+pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    let stride = w * 3;
+    let mut raw = Vec::with_capacity(h * (1 + stride));
+    let mut prev = vec![0u8; stride];
+    for y in 0..h {
+        let mut row = vec![0u8; stride];
+        for x in 0..w {
+            let px = pixels.get(y * w + x).copied().unwrap_or(0xff00_0000);
+            row[x * 3] = ((px >> 16) & 0xff) as u8;
+            row[x * 3 + 1] = ((px >> 8) & 0xff) as u8;
+            row[x * 3 + 2] = (px & 0xff) as u8;
+        }
+        let cost = |f: &[u8]| {
+            f.iter()
+                .map(|b| (*b as i8).unsigned_abs() as u32)
+                .sum::<u32>()
+        };
+        let sub: Vec<u8> = (0..stride)
+            .map(|i| row[i].wrapping_sub(if i >= 3 { row[i - 3] } else { 0 }))
+            .collect();
+        let up: Vec<u8> = (0..stride).map(|i| row[i].wrapping_sub(prev[i])).collect();
+        let (kind, data) = [(0u8, &row), (1, &sub), (2, &up)]
+            .into_iter()
+            .min_by_key(|(_, f)| cost(f))
+            .unwrap();
+        raw.push(kind);
+        raw.extend_from_slice(data);
+        prev = row;
+    }
+    let mut zlib = vec![0x78, 0x9c];
+    zlib.extend_from_slice(&deflate_fixed(&raw));
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    png_chunk(&mut png, b"IHDR", &ihdr);
+    png_chunk(&mut png, b"IDAT", &zlib);
+    png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+struct BitWriter {
+    out: Vec<u8>,
+    acc: u32,
+    nbits: u32,
+}
+
+impl BitWriter {
+    fn bits(&mut self, value: u32, n: u32) {
+        self.acc |= value << self.nbits;
+        self.nbits += n;
+        while self.nbits >= 8 {
+            self.out.push((self.acc & 0xff) as u8);
+            self.acc >>= 8;
+            self.nbits -= 8;
+        }
+    }
+    fn code(&mut self, code: u32, n: u32) {
+        self.bits(code.reverse_bits() >> (32 - n), n);
+    }
+    fn finish(mut self) -> Vec<u8> {
+        if self.nbits > 0 {
+            self.out.push((self.acc & 0xff) as u8);
+        }
+        self.out
+    }
+}
+
+fn lit_code(sym: u16) -> (u32, u32) {
+    match sym {
+        0..=143 => (0x30 + sym as u32, 8),
+        144..=255 => (0x190 + (sym as u32 - 144), 9),
+        256..=279 => (sym as u32 - 256, 7),
+        _ => (0xc0 + (sym as u32 - 280), 8),
+    }
+}
+
+const LEN_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+];
+const LEN_EXTRA: [u32; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const DIST_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const DIST_EXTRA: [u32; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+];
+
+fn deflate_fixed(data: &[u8]) -> Vec<u8> {
+    let mut bw = BitWriter {
+        out: Vec::with_capacity(data.len() / 4 + 16),
+        acc: 0,
+        nbits: 0,
+    };
+    bw.bits(1, 1); // BFINAL
+    bw.bits(0b01, 2); // BTYPE = fixed Huffman
+
+    const HASH_BITS: u32 = 15;
+    let hash = |i: usize| -> usize {
+        let v = (data[i] as u32) << 16 | (data[i + 1] as u32) << 8 | data[i + 2] as u32;
+        ((v.wrapping_mul(0x9e37_79b1)) >> (32 - HASH_BITS)) as usize
+    };
+    let mut head = vec![usize::MAX; 1 << HASH_BITS];
+    let mut prev = vec![usize::MAX; data.len()];
+
+    let mut i = 0;
+    while i < data.len() {
+        let mut best_len = 0usize;
+        let mut best_dist = 0usize;
+        if i + 3 <= data.len() {
+            let h = hash(i);
+            let mut cand = head[h];
+            let mut tries = 0;
+            while cand != usize::MAX && i - cand <= 32_768 && tries < 32 {
+                let max_len = (data.len() - i).min(258);
+                let mut len = 0;
+                while len < max_len && data[cand + len] == data[i + len] {
+                    len += 1;
+                }
+                if len > best_len {
+                    best_len = len;
+                    best_dist = i - cand;
+                    if len >= max_len {
+                        break;
+                    }
+                }
+                cand = prev[cand];
+                tries += 1;
+            }
+            prev[i] = head[h];
+            head[h] = i;
+        }
+        if best_len >= 3 {
+            let len = best_len as u16;
+            let sym = (0..29).rev().find(|&s| LEN_BASE[s] <= len).unwrap_or(0);
+            let (code, n) = lit_code(257 + sym as u16);
+            bw.code(code, n);
+            if LEN_EXTRA[sym] > 0 {
+                bw.bits((len - LEN_BASE[sym]) as u32, LEN_EXTRA[sym]);
+            }
+            let dist = best_dist as u16;
+            let dsym = (0..30).rev().find(|&s| DIST_BASE[s] <= dist).unwrap_or(0);
+            bw.code(dsym as u32, 5);
+            if DIST_EXTRA[dsym] > 0 {
+                bw.bits((dist - DIST_BASE[dsym]) as u32, DIST_EXTRA[dsym]);
+            }
+            // Index the positions we skip over, cheaply.
+            let end = (i + best_len).min(data.len());
+            let mut j = i + 1;
+            while j + 3 <= data.len() && j < end {
+                let h = hash(j);
+                prev[j] = head[h];
+                head[h] = j;
+                j += 1;
+            }
+            i = end;
+        } else {
+            let (code, n) = lit_code(data[i] as u16);
+            bw.code(code, n);
+            i += 1;
+        }
+    }
+    let (code, n) = lit_code(256);
+    bw.code(code, n);
+    bw.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 1_767_225_600; // fixed reference instant
+
+    #[test]
+    fn address_parsing_and_validation() {
+        let a = Address::parse("Maya Chen <maya@example.com>").unwrap();
+        assert_eq!(a.name.as_deref(), Some("Maya Chen"));
+        assert_eq!(a.initials(), "MC");
+        let b = Address::parse("\"Chen, Maya\" <maya@example.com>").unwrap();
+        assert_eq!(b.name.as_deref(), Some("Chen, Maya"));
+        let c = Address::parse("sam@example.com").unwrap();
+        assert_eq!(c.display(), "sam@example.com");
+        assert!(Address::parse("not an address").is_none());
+        assert!(Address::parse("missing@dot").is_none());
+        assert!(!is_valid_email("two@@example.com"));
+        let list = parse_address_list("\"Chen, Maya\" <maya@example.com>, sam@example.com");
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[1].email, "sam@example.com");
+    }
+
+    #[test]
+    fn account_gets_system_folders_and_custom_folder_rules() {
+        let mut store = MailStore::new();
+        let acc = store.add_account("Demo", "demo@crabby.local");
+        assert_eq!(store.account_folders(&acc).len(), 7);
+        for kind in FolderKind::SYSTEM {
+            assert!(store.system_folder(&acc, kind).is_some(), "{kind:?}");
+        }
+        let projects = store.add_custom_folder(&acc, "Projects", None).unwrap();
+        assert!(store.add_custom_folder(&acc, "projects", None).is_err());
+        assert!(store.add_custom_folder(&acc, "  ", None).is_err());
+        assert!(store.add_custom_folder("nope", "X", None).is_err());
+        // Same name under a different parent is fine.
+        assert!(store
+            .add_custom_folder(&acc, "Projects", Some(&projects))
+            .is_ok());
+    }
+
+    #[test]
+    fn demo_mailbox_shape_and_counts() {
+        let store = demo_mailbox(NOW);
+        let acc = &store.accounts[0];
+        assert_eq!(acc.sync_state, SyncState::DemoLocal);
+        let inbox = store.system_folder(&acc.id, FolderKind::Inbox).unwrap();
+        assert_eq!(store.folder_messages(&inbox.id).len(), 7);
+        assert_eq!(store.unread_count(&inbox.id), 3);
+        // Newest first.
+        let msgs = store.folder_messages(&inbox.id);
+        assert!(msgs[0].date_unix >= msgs[1].date_unix);
+        assert_eq!(msgs[0].subject, "Re: Crabby suite design review");
+        assert!(store
+            .folders
+            .iter()
+            .any(|f| f.kind == FolderKind::Custom && f.name == "Projects"));
+        assert_eq!(store.drafts.len(), 1);
+        assert_eq!(store.rules.len(), 2);
+    }
+
+    #[test]
+    fn flags_move_trash_delete() {
+        let mut store = demo_mailbox(NOW);
+        let acc = store.accounts[0].id.clone();
+        let inbox = store
+            .system_folder(&acc, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        let id = store.folder_messages(&inbox)[0].id.clone();
+        assert!(store.message(&id).unwrap().is_unread());
+        assert!(store.mark_read(&id, true));
+        assert!(!store.message(&id).unwrap().is_unread());
+        let was = store.message(&id).unwrap().flags.flagged;
+        assert_eq!(store.toggle_flag(&id), Some(!was));
+        assert!(store.trash_message(&id));
+        assert_eq!(
+            store.message(&id).unwrap().folder_id,
+            store.system_folder(&acc, FolderKind::Trash).unwrap().id
+        );
+        // Trashing again is a no-op, permanent delete works.
+        assert!(!store.trash_message(&id));
+        assert!(store.delete_permanently(&id));
+        assert!(store.message(&id).is_none());
+    }
+
+    #[test]
+    fn threading_by_references_and_subject_fallback() {
+        let store = demo_mailbox(NOW);
+        let acc = store.accounts[0].id.clone();
+        let inbox = store
+            .system_folder(&acc, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        let threads = store.threads_in_folder(&inbox);
+        let review = threads
+            .iter()
+            .find(|t| t.subject == "Crabby suite design review")
+            .expect("review thread");
+        assert_eq!(review.count(), 3);
+        assert_eq!(review.unread_count, 2);
+        assert_eq!(review.participants, vec!["Maya Chen", "Alex Rivera"]);
+        // Oldest first inside the thread.
+        let dates: Vec<i64> = review
+            .message_ids
+            .iter()
+            .map(|id| store.message(id).unwrap().date_unix)
+            .collect();
+        assert!(dates[0] < dates[1] && dates[1] < dates[2]);
+
+        // Same subject without Re: and without headers stays apart.
+        let mut s2 = MailStore::new();
+        let a2 = s2.add_account("D", "d@example.com");
+        let ib = s2.system_folder(&a2, FolderKind::Inbox).unwrap().id.clone();
+        for (from, subj) in [("A", "Hello"), ("B", "Hello"), ("C", "Re: Hello")] {
+            s2.add_message(demo_msg(
+                &a2,
+                &ib,
+                (from, "x@example.com"),
+                &[],
+                subj,
+                NOW,
+                "body",
+                Flags::default(),
+            ));
+        }
+        let t2 = s2.threads_in_folder(&ib);
+        assert_eq!(t2.len(), 1, "reply joins the subject group");
+        assert_eq!(t2[0].count(), 3);
+        assert_eq!(
+            normalize_subject("Re: Fwd: [list]  Hello   world"),
+            "Hello world"
+        );
+    }
+
+    #[test]
+    fn search_filters() {
+        let store = demo_mailbox(NOW);
+        let acc = store.accounts[0].id.clone();
+        let inbox = store
+            .system_folder(&acc, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        let q = SearchQuery {
+            text: "maya revised".into(),
+            folder_id: Some(inbox.clone()),
+            ..SearchQuery::default()
+        };
+        let hits = store.search(&q);
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].subject.contains("design review"));
+
+        let unread = store.search(&SearchQuery {
+            folder_id: Some(inbox.clone()),
+            unread_only: true,
+            ..SearchQuery::default()
+        });
+        assert_eq!(unread.len(), 3);
+        let flagged = store.search(&SearchQuery {
+            flagged_only: true,
+            ..SearchQuery::default()
+        });
+        assert_eq!(flagged.len(), 2); // inbox latest + Projects checklist
+        let attach = store.search(&SearchQuery {
+            folder_id: Some(inbox),
+            has_attachment: true,
+            ..SearchQuery::default()
+        });
+        assert_eq!(attach.len(), 3);
+        let from = store.search(&SearchQuery {
+            from_contains: Some("priya".into()),
+            ..SearchQuery::default()
+        });
+        assert_eq!(from.len(), 1);
+        let none = store.search(&SearchQuery {
+            text: "zzz-no-match".into(),
+            ..SearchQuery::default()
+        });
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn mime_headers_unfold_and_encoded_words() {
+        let raw = "From: =?UTF-8?Q?Maya_Chen?= <maya@example.com>\r\n\
+                   Subject: =?UTF-8?B?Q3JhYmJ5IE1haWw=?= =?UTF-8?Q?_P1?=\r\n\
+                   X-Long: first part\r\n\tsecond part\r\n\
+                   Date: Tue, 15 Dec 2026 16:33:57 -0500\r\n\
+                   Message-ID: <abc@example.com>\r\n\
+                   References: <one@example.com> <two@example.com>\r\n\
+                   \r\n\
+                   Hello body.\r\n";
+        let parsed = parse_mime_message(raw);
+        assert_eq!(parsed.from.unwrap().name.as_deref(), Some("Maya Chen"));
+        assert_eq!(parsed.subject, "Crabby Mail P1");
+        assert_eq!(
+            get_header(&parsed.headers, "x-long"),
+            Some("first part second part")
+        );
+        assert_eq!(parsed.message_id.as_deref(), Some("abc@example.com"));
+        assert_eq!(parsed.references.len(), 2);
+        assert_eq!(parsed.body_text, "Hello body.");
+        // 16:33:57 at -0500 == 21:33:57 UTC.
+        assert_eq!(
+            parsed.date_unix,
+            Some(days_from_civil(2026, 12, 15) * 86_400 + 21 * 3600 + 33 * 60 + 57)
+        );
+    }
+
+    #[test]
+    fn mime_multipart_text_and_attachment() {
+        let pdf_b64 = base64_encode(b"%PDF-fake-content");
+        let raw = format!(
+            "From: Priya <priya@example.com>\n\
+             To: demo@crabby.local\n\
+             Subject: Invoice\n\
+             Content-Type: multipart/mixed; boundary=\"BOUND\"\n\
+             \n\
+             --BOUND\n\
+             Content-Type: text/plain; charset=utf-8\n\
+             Content-Transfer-Encoding: quoted-printable\n\
+             \n\
+             Hello=2C attached is the invoice=\n\
+             for December.\n\
+             --BOUND\n\
+             Content-Type: application/pdf; name=\"invoice.pdf\"\n\
+             Content-Disposition: attachment; filename=\"invoice.pdf\"\n\
+             Content-Transfer-Encoding: base64\n\
+             \n\
+             {pdf_b64}\n\
+             --BOUND--\n"
+        );
+        let parsed = parse_mime_message(&raw);
+        assert!(parsed
+            .body_text
+            .contains("Hello, attached is the invoicefor December."));
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(parsed.attachments[0].filename, "invoice.pdf");
+        assert_eq!(parsed.attachments[0].size_bytes, 17);
+        assert_eq!(parsed.to.len(), 1);
+    }
+
+    #[test]
+    fn date_parsing_and_labels() {
+        // 1970-01-01 00:00:00 UTC == 0.
+        assert_eq!(
+            parse_rfc2822_date("Thu, 1 Jan 1970 00:00:00 +0000"),
+            Some(0)
+        );
+        assert_eq!(parse_rfc2822_date("1 Jan 1970 01:00:00 GMT"), Some(3600));
+        assert_eq!(
+            parse_rfc2822_date("Thu, 1 Jan 70 00:00 EST"),
+            Some(5 * 3600)
+        );
+        assert!(parse_rfc2822_date("not a date").is_none());
+        // Round-trip civil conversions across a wide range.
+        for day in [-10_000, -1, 0, 1, 20_000, 50_000] {
+            let (y, m, d) = civil_from_days(day);
+            assert_eq!(days_from_civil(y, m, d), day);
+        }
+        let noon = days_from_civil(2026, 12, 15) * 86_400 + 12 * 3600;
+        assert_eq!(format_date_label(noon, noon + 3600), "12:00");
+        assert_eq!(format_date_label(noon - 86_400, noon), "Yesterday");
+        assert_eq!(format_date_label(noon - 3 * 86_400, noon), "Sat");
+        assert_eq!(
+            format_date_label(days_from_civil(2026, 1, 5) * 86_400, noon),
+            "5 Jan"
+        );
+        assert!(format_date_full(noon).starts_with("Tue 15 Dec 2026"));
+    }
+
+    #[test]
+    fn compose_autosave_validate_queue() {
+        let mut draft = ComposeDraft::new("d1", "account-1", NOW);
+        assert!(!draft.should_autosave(NOW + 60, 5));
+        draft.edit_subject("Hello".into(), NOW + 10);
+        draft.edit_body("Body text".into(), NOW + 12);
+        assert_eq!(draft.revision, 2);
+        assert!(draft.dirty);
+        assert!(!draft.should_autosave(NOW + 14, 5), "still typing");
+        assert!(draft.should_autosave(NOW + 20, 5));
+        draft.mark_saved(NOW + 20);
+        assert!(!draft.dirty);
+        assert!(draft.autosave_label().contains("Autosaved locally"));
+
+        // No recipient yet: validation blocks queueing.
+        assert!(!draft.validate().is_empty());
+        assert!(draft.queue_outbox(NOW).is_err());
+        draft.edit_recipients(vec!["not-an-address".into()], NOW);
+        assert!(draft
+            .validate()
+            .iter()
+            .any(|e| e.contains("invalid address")));
+        draft.edit_recipients(vec!["maya@example.com".into()], NOW);
+        assert!(draft.validate().is_empty());
+        let entry = draft.queue_outbox(NOW).unwrap();
+        assert_eq!(entry.state, OutboxState::QueuedOfflineStub);
+        assert!(entry.state.label().contains("not implemented"));
+
+        let msg = draft.to_message(
+            "folder-drafts",
+            Address::new(Some("Demo"), "demo@crabby.local"),
+            NOW,
+        );
+        assert!(msg.flags.draft && msg.flags.read);
+        assert_eq!(msg.to[0].email, "maya@example.com");
+    }
+
+    #[test]
+    fn rules_apply_and_stop() {
+        let mut store = demo_mailbox(NOW);
+        let acc = store.accounts[0].id.clone();
+        let inbox = store
+            .system_folder(&acc, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        let invoice_id = store
+            .folder_messages(&inbox)
+            .iter()
+            .find(|m| m.subject.contains("Invoice"))
+            .unwrap()
+            .id
+            .clone();
+        let log = apply_rules(&mut store, &invoice_id);
+        assert_eq!(log, vec!["Label invoices: add label \"Finance\""]);
+        assert!(store
+            .message(&invoice_id)
+            .unwrap()
+            .labels
+            .contains(&"Finance".to_string()));
+        // Idempotent label, no duplicate.
+        apply_rules(&mut store, &invoice_id);
+        assert_eq!(store.message(&invoice_id).unwrap().labels.len(), 1);
+
+        // Disabled rule never fires; stop_processing halts the chain.
+        let mut s2 = MailStore::new();
+        let a2 = s2.add_account("D", "d@example.com");
+        let ib = s2.system_folder(&a2, FolderKind::Inbox).unwrap().id.clone();
+        let mid = s2.add_message(demo_msg(
+            &a2,
+            &ib,
+            ("CI", "ci@example.com"),
+            &[],
+            "build",
+            NOW,
+            "ok",
+            Flags::default(),
+        ));
+        s2.rules = vec![
+            Rule {
+                id: "r1".into(),
+                name: "off".into(),
+                enabled: false,
+                mode: MatchMode::All,
+                conditions: vec![Condition::FromContains("ci@".into())],
+                actions: vec![RuleAction::MarkRead],
+                stop_processing: false,
+            },
+            Rule {
+                id: "r2".into(),
+                name: "flag-stop".into(),
+                enabled: true,
+                mode: MatchMode::Any,
+                conditions: vec![
+                    Condition::SubjectContains("nope".into()),
+                    Condition::FromContains("ci@".into()),
+                ],
+                actions: vec![RuleAction::Flag],
+                stop_processing: true,
+            },
+            Rule {
+                id: "r3".into(),
+                name: "never".into(),
+                enabled: true,
+                mode: MatchMode::All,
+                conditions: vec![Condition::IsUnread],
+                actions: vec![RuleAction::MarkRead],
+                stop_processing: false,
+            },
+        ];
+        let log = apply_rules(&mut s2, &mid);
+        assert_eq!(log, vec!["flag-stop: flag"]);
+        assert!(s2.message(&mid).unwrap().flags.flagged);
+        assert!(s2.message(&mid).unwrap().is_unread(), "r3 was stopped");
+    }
+
+    #[test]
+    fn sync_and_send_are_honest_stubs() {
+        let store = demo_mailbox(NOW);
+        let acc = store.accounts[0].id.clone();
+        assert!(!IMAP_IMPLEMENTED && !SMTP_IMPLEMENTED);
+        assert!(matches!(
+            sync_account(&store, &acc),
+            Err(SyncError::NotImplemented(_))
+        ));
+        assert!(matches!(
+            sync_account(&store, "ghost"),
+            Err(SyncError::UnknownAccount(_))
+        ));
+        let draft = ComposeDraft::new("d", &acc, NOW);
+        assert!(send_message(&draft).is_err());
+        assert!(SyncState::DemoLocal.label().contains("Demo"));
+    }
+
+    #[test]
+    fn json_round_trip_store() {
+        let mut store = demo_mailbox(NOW);
+        // Exercise escaping: quotes, newline, unicode, control char.
+        store.messages[0].subject = "Quote \" and \\ and \u{1} crab".into();
+        store.messages[0].body_text = "line one\nline two\t- done".into();
+        let text = store.serialize();
+        let back = MailStore::deserialize(&text).unwrap();
+        assert_eq!(back.accounts, store.accounts);
+        assert_eq!(back.folders, store.folders);
+        assert_eq!(back.messages, store.messages);
+        assert_eq!(back.drafts, store.drafts);
+        assert_eq!(back.rules, store.rules);
+        assert!(MailStore::deserialize("{}").is_err());
+        assert!(MailStore::deserialize("not json").is_err());
+        // JSON primitives.
+        let v = parse_json(r#"{"a":[1,-2.5,true,null,"xé😀"]}"#).unwrap();
+        assert_eq!(v.get("a").unwrap().as_arr().unwrap().len(), 5);
+        assert!(parse_json("[1,]").is_err());
+    }
+
+    #[test]
+    fn store_save_load_on_disk() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir =
+            std::env::temp_dir().join(format!("crabby-mail-test-{}-{unique}", std::process::id()));
+        let path = store_path_in(&dir);
+        let store = demo_mailbox(NOW);
+        store.save_to_path(&path).unwrap();
+        let back = MailStore::load_from_path(&path).unwrap();
+        assert_eq!(back.messages.len(), store.messages.len());
+        assert!(
+            !path.with_extension("json.tmp").exists(),
+            "tmp renamed away"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_data_dir_resolution() {
+        assert_eq!(
+            resolve_app_data_dir(Some("/tmp/x"), None, None, None, "linux"),
+            PathBuf::from("/tmp/x")
+        );
+        assert_eq!(
+            resolve_app_data_dir(
+                None,
+                Some("C:\\Users\\r\\AppData\\Roaming"),
+                None,
+                None,
+                "windows"
+            ),
+            PathBuf::from("C:\\Users\\r\\AppData\\Roaming").join("CrabbyMail")
+        );
+        assert_eq!(
+            resolve_app_data_dir(None, None, Some("/home/r"), None, "macos"),
+            PathBuf::from("/home/r/Library/Application Support/CrabbyMail")
+        );
+        assert_eq!(
+            resolve_app_data_dir(None, None, Some("/home/r"), Some("/data"), "linux"),
+            PathBuf::from("/data/crabby-mail")
+        );
+        assert_eq!(
+            resolve_app_data_dir(None, None, Some("/home/r"), None, "linux"),
+            PathBuf::from("/home/r/.local/share/crabby-mail")
+        );
+    }
+
+    #[test]
+    fn cli_args() {
+        let a = parse_args(
+            ["--theme", "dark", "--view=compose", "--render=/tmp/x.png"]
+                .into_iter()
+                .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(a.theme, Some(ThemeChoice::Dark));
+        assert_eq!(a.view, ViewChoice::Compose);
+        assert_eq!(a.render.as_deref(), Some("/tmp/x.png"));
+        assert!(parse_args(["--nope"].into_iter().map(String::from)).is_err());
+        assert!(parse_args(["--theme", "neon"].into_iter().map(String::from)).is_err());
+    }
+
+    #[test]
+    fn png_encoder_signature_and_size() {
+        let px = vec![0xff12_3456u32; 64 * 48];
+        let png = encode_png_argb(&px, 64, 48);
+        assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert_eq!(&png[12..16], b"IHDR");
+        // Solid color compresses far below the raw size.
+        assert!(png.len() < 64 * 48);
+        let noise: Vec<u32> = (0..128 * 96)
+            .map(|i| 0xff00_0000 | (((i as u32).wrapping_mul(2654435761u32)) >> 8) & 0xff_ffff)
+            .collect();
+        let png2 = encode_png_argb(&noise, 128, 96);
+        assert_eq!(&png2[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+    }
+
+    #[test]
+    fn snippet_and_human_bytes() {
+        let store = demo_mailbox(NOW);
+        let m = &store.messages[0];
+        let s = m.snippet(40);
+        assert!(s.chars().count() <= 40);
+        assert!(!s.contains('\n'));
+        assert_eq!(human_bytes(512), "512 B");
+        assert_eq!(human_bytes(96_400), "94.1 KB");
+        assert_eq!(human_bytes(5 * 1024 * 1024), "5.0 MB");
+    }
+}

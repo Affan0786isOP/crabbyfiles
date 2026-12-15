@@ -1,0 +1,205 @@
+//! Recent files model: most-recent-first, deduped by path,
+//! remembers the last-read page, persisted as JSON in the
+//! app config directory (path chosen by the GUI layer).
+
+use std::path::{Path, PathBuf};
+
+use crate::json::Json;
+
+pub const MAX_RECENT: usize = 12;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecentEntry {
+    pub path: PathBuf,
+    pub title: String,
+    /// Zero-based page to reopen at.
+    pub last_page: usize,
+    pub opened_unix: u64,
+}
+
+impl RecentEntry {
+    pub fn display_name(&self) -> String {
+        if !self.title.trim().is_empty() {
+            return self.title.clone();
+        }
+        self.path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.path.display().to_string())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecentFiles {
+    pub entries: Vec<RecentEntry>,
+}
+
+impl RecentFiles {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record an open (or re-open): moves the path to the front,
+    /// updates title/page, caps the list.
+    pub fn record(&mut self, path: PathBuf, title: String, last_page: usize, opened_unix: u64) {
+        self.entries.retain(|e| e.path != path);
+        self.entries.insert(
+            0,
+            RecentEntry {
+                path,
+                title,
+                last_page,
+                opened_unix,
+            },
+        );
+        self.entries.truncate(MAX_RECENT);
+    }
+
+    /// Update just the remembered page (called on page change /
+    /// close, without reordering the list).
+    pub fn set_last_page(&mut self, path: &Path, page: usize) {
+        if let Some(e) = self.entries.iter_mut().find(|e| e.path == path) {
+            e.last_page = page;
+        }
+    }
+
+    pub fn remove(&mut self, path: &Path) {
+        self.entries.retain(|e| e.path != path);
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    /// Drop entries whose file no longer exists.
+    pub fn prune_missing(&mut self) -> usize {
+        let before = self.entries.len();
+        self.entries.retain(|e| e.path.exists());
+        before - self.entries.len()
+    }
+
+    pub fn to_json(&self) -> Json {
+        Json::obj(vec![
+            ("app", Json::Str("crabby-pdf".into())),
+            ("version", Json::Num(1.0)),
+            (
+                "recent",
+                Json::Arr(
+                    self.entries
+                        .iter()
+                        .map(|e| {
+                            Json::obj(vec![
+                                ("path", Json::Str(e.path.display().to_string())),
+                                ("title", Json::Str(e.title.clone())),
+                                ("last_page", Json::Num(e.last_page as f64)),
+                                ("opened_unix", Json::Num(e.opened_unix as f64)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            ),
+        ])
+    }
+
+    pub fn from_json(v: &Json) -> RecentFiles {
+        let mut out = RecentFiles::new();
+        if let Some(arr) = v.get("recent").and_then(|a| a.as_arr()) {
+            for item in arr {
+                if let Some(path) = item.get("path").and_then(|p| p.as_str()) {
+                    out.entries.push(RecentEntry {
+                        path: PathBuf::from(path),
+                        title: item
+                            .get("title")
+                            .and_then(|t| t.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        last_page: item.get("last_page").and_then(|n| n.as_u64()).unwrap_or(0)
+                            as usize,
+                        opened_unix: item
+                            .get("opened_unix")
+                            .and_then(|n| n.as_u64())
+                            .unwrap_or(0),
+                    });
+                }
+            }
+        }
+        out.entries.truncate(MAX_RECENT);
+        out
+    }
+
+    pub fn save(&self, file: &Path) -> std::io::Result<()> {
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(file, self.to_json().to_pretty())
+    }
+
+    pub fn load(file: &Path) -> RecentFiles {
+        // Recent files are a convenience: any failure (missing,
+        // corrupt) degrades to an empty list, never a crash.
+        std::fs::read_to_string(file)
+            .ok()
+            .and_then(|text| Json::parse(&text).ok())
+            .map(|json| Self::from_json(&json))
+            .unwrap_or_default()
+    }
+}
+
+/// Default config location per OS, matching the suite's
+/// conventions (no registry, plain files).
+pub fn default_recent_path() -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return PathBuf::from(appdata)
+                .join("Crabby")
+                .join("crabby-pdf-recent.json");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join("Library/Application Support/Crabby/crabby-pdf-recent.json");
+        }
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        return PathBuf::from(xdg).join("crabby/crabby-pdf-recent.json");
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home).join(".config/crabby/crabby-pdf-recent.json");
+    }
+    PathBuf::from("crabby-pdf-recent.json")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_dedupes_and_caps() {
+        let mut r = RecentFiles::new();
+        r.record(PathBuf::from("/a/one.pdf"), "One".into(), 0, 1);
+        r.record(PathBuf::from("/a/two.pdf"), "Two".into(), 2, 2);
+        r.record(PathBuf::from("/a/one.pdf"), "One".into(), 5, 3);
+        assert_eq!(r.entries.len(), 2);
+        assert_eq!(r.entries[0].display_name(), "One");
+        assert_eq!(r.entries[0].last_page, 5);
+        for i in 0..20 {
+            r.record(PathBuf::from(format!("/a/f{i}.pdf")), String::new(), 0, i);
+        }
+        assert_eq!(r.entries.len(), MAX_RECENT);
+        assert_eq!(r.entries[0].display_name(), "f19.pdf");
+    }
+
+    #[test]
+    fn json_round_trip_and_last_page() {
+        let mut r = RecentFiles::new();
+        r.record(PathBuf::from("/docs/report.pdf"), "Report".into(), 3, 42);
+        let back = RecentFiles::from_json(&Json::parse(&r.to_json().to_pretty()).unwrap());
+        assert_eq!(back, r);
+        let mut back = back;
+        back.set_last_page(Path::new("/docs/report.pdf"), 7);
+        assert_eq!(back.entries[0].last_page, 7);
+    }
+}

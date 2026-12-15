@@ -12,6 +12,7 @@ zero-dependency; don't revive that claim in package descriptions.
 | Nix / NixOS | `flake.nix` + `packaging/nix/package.nix` | Working via flake; not yet in nixpkgs (see below) |
 | Linux (per-user) | `packaging/linux/install.sh` | Working |
 | Windows | `packaging/windows/crabbyfiles.iss` (Inno Setup) | Working, unsigned |
+| Windows (winget) | `packaging/windows/winget/` | Not submitted; needs a published setup.exe asset + hash (see there) |
 | macOS | `packaging/macos/make-app.sh` | Working, unsigned/unnotarized |
 
 Distro ladder and gates: `docs/ROADMAP.md` Phase 3
@@ -48,7 +49,11 @@ makepkg -si
 
 No AUR account or AUR SSH key exists yet, and creating one is a
 human step (the AUR requires an account with an SSH public key
-registered at <https://aur.archlinux.org>). Once that exists:
+registered at <https://aur.archlinux.org>). AUR registration has
+also been temporarily closed site-wide (checked 2026-12-14; a
+daily watch pings Roshan when it reopens), so this is blocked on
+both registration reopening and the human account step. Once
+that exists:
 
 ```bash
 # 1. Register the SSH key on the AUR account, then clone the
@@ -64,7 +69,7 @@ namcap PKGBUILD *.pkg.tar.zst        # lint recipe and package
 
 # 3. Publish:
 git add PKGBUILD .SRCINFO
-git commit -m "Initial import: crabbyfiles 0.1.2-1"
+git commit -m "Initial import: crabbyfiles 0.1.3-1"
 git push
 ```
 
@@ -75,10 +80,10 @@ both files to the AUR repo, commit, push. The tag `v$pkgver` must
 exist on GitHub before pushing the AUR update, or user builds will
 fail to fetch the source.
 
-Note on versions: `pkgver=0.1.2` pins the latest tagged release,
-the first tag containing the audited-crypto migration (ADR 0002
-step 1), so the packaged source contains the RustCrypto/dalek
-primitives the package description describes.
+Note on versions: `pkgver=0.1.3` pins the latest tagged release.
+The audited-crypto migration (ADR 0002 step 1) landed in v0.1.2,
+so the packaged source contains the RustCrypto/dalek primitives
+the package description describes.
 
 ## Nix / NixOS
 
@@ -148,6 +153,10 @@ and a system font (DejaVu/Noto).
 
 Windows: Inno Setup script in `packaging/windows/` (see
 `installer-notes.md` there); builds are unsigned, SmartScreen will
-warn. macOS: `packaging/macos/make-app.sh` builds the unsigned
+warn. Silent install/uninstall switches and the (not yet
+submitted) winget manifest plan are documented in
+`installer-notes.md` and `packaging/windows/winget/README.md`.
+Uninstall also runs `crabbyfiles --unregister-shell` so opt-in
+shell registration does not outlive the app. macOS: `packaging/macos/make-app.sh` builds the unsigned
 `.app`; see `packaging/macos/INSTALL-MACOS.md`. Release zips for
 all three OSes are on GitHub Releases.

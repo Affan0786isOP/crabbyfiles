@@ -3340,6 +3340,7 @@ impl App {
         } else {
             self.select_click(next, Modifiers::NONE);
         }
+        self.sync_kb_focus_row(next);
         // keep visible
         let (row_h, top) = if self.is_grid() {
             (self.cell_h(), content_top())
@@ -3358,6 +3359,27 @@ impl App {
             tab.scroll = y;
         }
         self.ensure_view_selection_visible(w, 760.0);
+    }
+
+    /// Home/End: select first/last row, syncing focus ring + scroll.
+    fn jump_selection(&mut self, vi: usize, extend: bool, w: f32, h: f32) {
+        if self.tab_ref().visible.is_empty() {
+            return;
+        }
+        let vi = vi.min(self.tab_ref().visible.len() - 1);
+        self.select_click(
+            vi,
+            if extend {
+                Modifiers {
+                    shift: true,
+                    ..Default::default()
+                }
+            } else {
+                Modifiers::NONE
+            },
+        );
+        self.sync_kb_focus_row(vi);
+        self.scroll_row_into_view(vi, w, h);
     }
 
     fn on_key(
@@ -3631,13 +3653,19 @@ impl App {
             }
             Key::Down => self.move_selection(1, mods.shift, w),
             Key::Up => self.move_selection(-1, mods.shift, w),
+            Key::PageDown => self.move_selection(10, mods.shift, w),
+            Key::PageUp => self.move_selection(-10, mods.shift, w),
+            Key::Home => self.jump_selection(0, mods.shift, w, h),
+            Key::End => {
+                let last = self.tab_ref().visible.len().saturating_sub(1);
+                self.jump_selection(last, mods.shift, w, h);
+            }
             Key::Right => match self.view {
                 ViewMode::Grid => {
                     let cur = self.tab_ref().anchor.unwrap_or(0);
-                    self.select_click(
-                        (cur + 1).min(self.tab_ref().visible.len().saturating_sub(1)),
-                        Modifiers::NONE,
-                    );
+                    let next = (cur + 1).min(self.tab_ref().visible.len().saturating_sub(1));
+                    self.select_click(next, Modifiers::NONE);
+                    self.sync_kb_focus_row(next);
                 }
                 ViewMode::Gallery => self.gallery_step(1),
                 ViewMode::Columns => {
@@ -3653,7 +3681,9 @@ impl App {
             Key::Left => match self.view {
                 ViewMode::Grid => {
                     let cur = self.tab_ref().anchor.unwrap_or(0);
-                    self.select_click(cur.saturating_sub(1), Modifiers::NONE);
+                    let next = cur.saturating_sub(1);
+                    self.select_click(next, Modifiers::NONE);
+                    self.sync_kb_focus_row(next);
                 }
                 ViewMode::Gallery => self.gallery_step(-1),
                 ViewMode::Columns => {

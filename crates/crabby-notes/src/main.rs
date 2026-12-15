@@ -1,0 +1,2184 @@
+//! Crabby Notes — three-pane markdown notes on the Crabby UI engine
+//! (own platform/render/text/theme crates, no frameworks, no new
+//! dependencies, no emojis: icons are drawn vector shapes).
+//!
+//! Layout is Windows-familiar (title bar, navigation pane, list,
+//! content) with the Crabby navy / crab-orange / paper identity.
+//! Light, Dark and Glass themes; in Glass only the chrome
+//! (title bar, sidebar, list) is translucent — the editor paper
+//! and any overlay stay opaque for readability.
+//!
+//!   crabby-notes [--theme light|dark|glass] [--store PATH]
+//!   crabby-notes --demo                 (seeded demo notes)
+//!   crabby-notes --render out.png       (headless screenshot)
+//! Env equivalents: CRABBY_NOTES_THEME / _RENDER / _STORE.
+//!
+//! In the window: click a notebook/tag/view, click a note, tick
+//! checkboxes in the editor, type in search to full-text search,
+//! Ctrl+N new note, Ctrl+F search, Ctrl+S save, Up/Down move in
+//! the list, Delete moves the selected note to Trash. Clicking
+//! the title or body edits it (append-style P1 editor).
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crabby_notes::markdown::Block;
+use crabby_notes::{
+    demo_store, encode_png_argb, export_note_markdown, load_store, now_unix, parse_markdown,
+    relative_date, save_store, slugify, Id, SearchIndex, Span, Store, View,
+};
+use crabby_text::{AlphaBitmap, Font};
+use foundation::{Color, Point, Rect};
+use platform::{create_window, Event, Key, MouseButton, WindowConfig};
+use render::{Framebuffer, Painter};
+use ui::{Theme, ThemeKind};
+
+const CRAB: Color = Color::rgb(0xf0, 0x64, 0x23);
+const TITLE_H: f32 = 52.0;
+const STATUS_H: f32 = 30.0;
+const SIDEBAR_W: f32 = 230.0;
+const LIST_W: f32 = 338.0;
+
+// ---------- text (same glyph-cache approach as the explorer/shell) ----------
+struct Text {
+    font: Option<Font>,
+    cache: RefCell<HashMap<(char, u32), (AlphaBitmap, f32)>>,
+}
+impl Text {
+    fn load() -> Self {
+        Self {
+            font: crabby_text::load_ui_font(),
+            cache: RefCell::new(HashMap::new()),
+        }
+    }
+    fn width(&self, s: &str, size: f32) -> f32 {
+        self.font
+            .as_ref()
+            .map(|f| f.measure(s, size))
+            .unwrap_or(s.len() as f32 * size * 0.55)
+    }
+    fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
+        self.draw_styled(p, s, x, baseline, size, color, false);
+    }
+    fn draw_styled(
+        &self,
+        p: &mut Painter,
+        s: &str,
+        x: f32,
+        baseline: f32,
+        size: f32,
+        color: Color,
+        bold: bool,
+    ) {
+        let Some(font) = &self.font else { return };
+        let k = p.scale();
+        let ds = size * k;
+        let mut pen = x;
+        for ch in s.chars() {
+            let key = (ch, (ds * 16.0).round() as u32);
+            let mut cache = self.cache.borrow_mut();
+            if !cache.contains_key(&key) {
+                let gid = font.glyph_id(ch);
+                let adv = font.advance(gid) * size / font.units_per_em() as f32;
+                cache.insert(key, (font.rasterize(gid, ds), adv));
+            }
+            let (bmp, adv) = &cache[&key];
+            let adv = *adv;
+            p.glyph_at(
+                bmp,
+                pen + bmp.left as f32 / k,
+                baseline - bmp.top as f32 / k,
+                color,
+            );
+            if bold {
+                p.glyph_at(
+                    bmp,
+                    pen + bmp.left as f32 / k + 0.7,
+                    baseline - bmp.top as f32 / k,
+                    color,
+                );
+            }
+            drop(cache);
+            pen += adv;
+        }
+    }
+    fn fit(&self, s: &str, size: f32, max: f32) -> String {
+        if max <= 0.0 {
+            return String::new();
+        }
+        if self.width(s, size) <= max {
+            return s.into();
+        }
+        let mut out = String::new();
+        for ch in s.chars() {
+            if self.width(&out, size) + self.width("…", size) > max {
+                break;
+            }
+            out.push(ch);
+        }
+        out.push('…');
+        out
+    }
+    /// Word-wrap plain text to at most `max_lines` lines.
+    fn wrap_plain(&self, s: &str, size: f32, max_w: f32, max_lines: usize) -> Vec<String> {
+        let mut lines: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        for word in s.split_whitespace() {
+            let trial = if cur.is_empty() {
+                word.to_string()
+            } else {
+                format!("{cur} {word}")
+            };
+            if self.width(&trial, size) <= max_w || cur.is_empty() {
+                cur = trial;
+            } else {
+                lines.push(std::mem::take(&mut cur));
+                cur = word.to_string();
+                if lines.len() == max_lines {
+                    break;
+                }
+            }
+        }
+        if lines.len() < max_lines && !cur.is_empty() {
+            lines.push(cur);
+        }
+        if lines.len() == max_lines {
+            if let Some(last) = lines.last_mut() {
+                *last = self.fit(last, size, max_w);
+            }
+        }
+        lines
+    }
+}
+
+// ---------- palette: navy chrome, paper content, crab accent ----------
+#[derive(Clone, Copy)]
+struct Pal {
+    chrome: Color,
+    sidebar: Color,
+    list_bg: Color,
+    card: Color,
+    card_sel: Color,
+    paper: Color,
+    ink: Color,
+    muted: Color,
+    faint: Color,
+    border: Color,
+    chip: Color,
+    code_bg: Color,
+    field: Color,
+}
+fn hex(v: u32) -> Color {
+    Color::from_argb_u32(0xff00_0000 | v)
+}
+fn palette(kind: ThemeKind) -> Pal {
+    match kind {
+        ThemeKind::Light => Pal {
+            chrome: hex(0x10243e),
+            sidebar: hex(0x142c4c),
+            list_bg: hex(0xf3eee3),
+            card: hex(0xffffff),
+            card_sel: hex(0xffe9dc),
+            paper: hex(0xfffdf6),
+            ink: hex(0x1c2b3a),
+            muted: hex(0x5d6b7a),
+            faint: hex(0x8a97a5),
+            border: hex(0xe0d8c6),
+            chip: hex(0xf1e8d8),
+            code_bg: hex(0xf3eee1),
+            field: hex(0xffffff),
+        },
+        ThemeKind::Dark => Pal {
+            chrome: hex(0x0b1828),
+            sidebar: hex(0x0f2138),
+            list_bg: hex(0x13253c),
+            card: hex(0x1a3049),
+            card_sel: hex(0x274263),
+            paper: hex(0x12263f),
+            ink: hex(0xe9eff7),
+            muted: hex(0xa9b8c9),
+            faint: hex(0x7d90a6),
+            border: hex(0x27405e),
+            chip: hex(0x1e3550),
+            code_bg: hex(0x0d1d31),
+            field: hex(0x0f2138),
+        },
+        ThemeKind::Glass => Pal {
+            chrome: Color::rgb(0x16, 0x30, 0x4f).with_alpha(150),
+            sidebar: Color::rgb(0x14, 0x2c, 0x4c).with_alpha(140),
+            list_bg: Color::rgb(0x1a, 0x34, 0x56).with_alpha(130),
+            card: Color::WHITE.with_alpha(26),
+            card_sel: CRAB.with_alpha(78),
+            paper: hex(0x162c47), // opaque: content never bleeds through
+            ink: hex(0xf2f6fb),
+            muted: hex(0xc3d2e2),
+            faint: hex(0x93a9bf),
+            border: Color::WHITE.with_alpha(55),
+            chip: Color::WHITE.with_alpha(32),
+            code_bg: hex(0x0f243e),
+            field: Color::WHITE.with_alpha(30),
+        },
+    }
+}
+
+// ---------- vector icons (no emojis anywhere) ----------
+#[derive(Clone, Copy, PartialEq)]
+enum Icon {
+    Note,
+    Pin,
+    Archive,
+    Trash,
+    Tag,
+    Search,
+    Plus,
+    Book,
+    Check,
+    Restore,
+    Export,
+}
+fn icon(p: &mut Painter, kind: Icon, c: Point, s: f32, color: Color) {
+    // s = half-size of the icon box.
+    let (x, y) = (c.x, c.y);
+    match kind {
+        Icon::Note => {
+            p.border(
+                Rect::new(x - s * 0.7, y - s, s * 1.4, s * 2.0),
+                2.0,
+                1.6,
+                color,
+            );
+            for i in 0..3 {
+                let ly = y - s * 0.45 + i as f32 * s * 0.45;
+                p.line(
+                    Point::new(x - s * 0.4, ly),
+                    Point::new(x + s * 0.4, ly),
+                    1.4,
+                    color,
+                );
+            }
+        }
+        Icon::Book => {
+            p.border(
+                Rect::new(x - s * 0.85, y - s, s * 1.7, s * 2.0),
+                2.0,
+                1.6,
+                color,
+            );
+            p.line(
+                Point::new(x - s * 0.45, y - s),
+                Point::new(x - s * 0.45, y + s),
+                1.6,
+                color,
+            );
+        }
+        Icon::Pin => {
+            p.circle(Point::new(x, y - s * 0.35), s * 0.62, color);
+            p.polygon(
+                &[
+                    Point::new(x - s * 0.45, y + s * 0.1),
+                    Point::new(x + s * 0.45, y + s * 0.1),
+                    Point::new(x, y + s),
+                ],
+                color,
+            );
+        }
+        Icon::Archive => {
+            p.border(
+                Rect::new(x - s, y - s * 0.85, s * 2.0, s * 0.55),
+                2.0,
+                1.6,
+                color,
+            );
+            p.border(
+                Rect::new(x - s * 0.8, y - s * 0.3, s * 1.6, s * 1.15),
+                2.0,
+                1.6,
+                color,
+            );
+            p.line(
+                Point::new(x - s * 0.35, y + s * 0.25),
+                Point::new(x + s * 0.35, y + s * 0.25),
+                1.6,
+                color,
+            );
+        }
+        Icon::Trash => {
+            p.line(
+                Point::new(x - s, y - s * 0.7),
+                Point::new(x + s, y - s * 0.7),
+                1.8,
+                color,
+            );
+            p.line(
+                Point::new(x - s * 0.35, y - s * 0.7),
+                Point::new(x - s * 0.35, y - s),
+                1.6,
+                color,
+            );
+            p.line(
+                Point::new(x + s * 0.35, y - s * 0.7),
+                Point::new(x + s * 0.35, y - s),
+                1.6,
+                color,
+            );
+            p.line(
+                Point::new(x - s * 0.35, y - s),
+                Point::new(x + s * 0.35, y - s),
+                1.6,
+                color,
+            );
+            p.polygon(
+                &[
+                    Point::new(x - s * 0.75, y - s * 0.55),
+                    Point::new(x + s * 0.75, y - s * 0.55),
+                    Point::new(x + s * 0.55, y + s),
+                    Point::new(x - s * 0.55, y + s),
+                ],
+                color.with_alpha(0),
+            );
+            p.line(
+                Point::new(x - s * 0.75, y - s * 0.55),
+                Point::new(x - s * 0.55, y + s),
+                1.6,
+                color,
+            );
+            p.line(
+                Point::new(x + s * 0.75, y - s * 0.55),
+                Point::new(x + s * 0.55, y + s),
+                1.6,
+                color,
+            );
+            p.line(
+                Point::new(x - s * 0.55, y + s),
+                Point::new(x + s * 0.55, y + s),
+                1.6,
+                color,
+            );
+            p.line(
+                Point::new(x, y - s * 0.25),
+                Point::new(x, y + s * 0.65),
+                1.4,
+                color,
+            );
+        }
+        Icon::Tag => {
+            p.polygon(
+                &[
+                    Point::new(x - s, y - s * 0.6),
+                    Point::new(x + s * 0.2, y - s * 0.6),
+                    Point::new(x + s, y + s * 0.2),
+                    Point::new(x + s * 0.2, y + s),
+                    Point::new(x - s, y + s * 0.2),
+                ],
+                color.with_alpha(0),
+            );
+            let pts = [
+                Point::new(x - s, y - s * 0.6),
+                Point::new(x + s * 0.2, y - s * 0.6),
+                Point::new(x + s, y + s * 0.2),
+                Point::new(x + s * 0.2, y + s),
+                Point::new(x - s, y + s * 0.2),
+                Point::new(x - s, y - s * 0.6),
+            ];
+            for w in pts.windows(2) {
+                p.line(w[0], w[1], 1.6, color);
+            }
+            p.circle(Point::new(x - s * 0.55, y - s * 0.15), s * 0.22, color);
+        }
+        Icon::Search => {
+            p.circle_border(Point::new(x - s * 0.25, y - s * 0.25), s * 0.72, 1.8, color);
+            p.line(
+                Point::new(x + s * 0.3, y + s * 0.3),
+                Point::new(x + s * 0.95, y + s * 0.95),
+                2.0,
+                color,
+            );
+        }
+        Icon::Plus => {
+            p.line(Point::new(x - s, y), Point::new(x + s, y), 2.0, color);
+            p.line(Point::new(x, y - s), Point::new(x, y + s), 2.0, color);
+        }
+        Icon::Check => {
+            p.line(
+                Point::new(x - s, y),
+                Point::new(x - s * 0.3, y + s * 0.7),
+                2.0,
+                color,
+            );
+            p.line(
+                Point::new(x - s * 0.3, y + s * 0.7),
+                Point::new(x + s, y - s * 0.8),
+                2.0,
+                color,
+            );
+        }
+        Icon::Restore => {
+            p.circle_border(c, s * 0.85, 1.7, color);
+            p.polygon(
+                &[
+                    Point::new(x - s * 0.15, y - s * 1.15),
+                    Point::new(x - s * 0.95, y - s * 0.55),
+                    Point::new(x + s * 0.15, y - s * 0.45),
+                ],
+                color,
+            );
+        }
+        Icon::Export => {
+            p.line(Point::new(x, y + s * 0.5), Point::new(x, y - s), 1.8, color);
+            p.line(
+                Point::new(x - s * 0.55, y - s * 0.45),
+                Point::new(x, y - s),
+                1.8,
+                color,
+            );
+            p.line(
+                Point::new(x + s * 0.55, y - s * 0.45),
+                Point::new(x, y - s),
+                1.8,
+                color,
+            );
+            p.line(
+                Point::new(x - s, y + s * 0.35),
+                Point::new(x - s, y + s),
+                1.7,
+                color,
+            );
+            p.line(
+                Point::new(x + s, y + s * 0.35),
+                Point::new(x + s, y + s),
+                1.7,
+                color,
+            );
+            p.line(
+                Point::new(x - s, y + s),
+                Point::new(x + s, y + s),
+                1.7,
+                color,
+            );
+        }
+    }
+}
+
+/// Simple crab mark: shell, eye stalks, claws, legs. Vector only.
+fn crab_mark(p: &mut Painter, c: Point, s: f32) {
+    // Legs.
+    for side in [-1.0f32, 1.0] {
+        for i in 0..3 {
+            let y = c.y + s * (0.15 + i as f32 * 0.32);
+            p.line(
+                Point::new(c.x + side * s * 0.85, y),
+                Point::new(c.x + side * s * 1.45, y + s * 0.38),
+                2.2,
+                CRAB,
+            );
+        }
+        // Claw.
+        p.circle(
+            Point::new(c.x + side * s * 1.25, c.y - s * 0.55),
+            s * 0.42,
+            CRAB,
+        );
+        p.circle(
+            Point::new(c.x + side * s * 1.42, c.y - s * 0.78),
+            s * 0.24,
+            Color::rgb(0x10, 0x24, 0x3e),
+        );
+        // Eye stalk + eye.
+        p.line(
+            Point::new(c.x + side * s * 0.32, c.y - s * 0.55),
+            Point::new(c.x + side * s * 0.38, c.y - s * 1.0),
+            2.0,
+            CRAB,
+        );
+        p.circle(
+            Point::new(c.x + side * s * 0.38, c.y - s * 1.08),
+            s * 0.2,
+            Color::WHITE,
+        );
+        p.circle(
+            Point::new(c.x + side * s * 0.38, c.y - s * 1.08),
+            s * 0.1,
+            hex(0x10243e),
+        );
+    }
+    // Shell.
+    p.rounded_rect(
+        Rect::new(c.x - s, c.y - s * 0.62, s * 2.0, s * 1.35),
+        s * 0.62,
+        CRAB,
+    );
+    p.rounded_rect(
+        Rect::new(c.x - s * 0.72, c.y - s * 0.42, s * 1.44, s * 0.5),
+        s * 0.25,
+        Color::WHITE.with_alpha(46),
+    );
+}
+
+// ---------- app ----------
+#[derive(Clone, Copy, PartialEq)]
+enum Focus {
+    None,
+    Search,
+    Title,
+    Body,
+}
+
+struct Layout {
+    title: Rect,
+    sidebar: Rect,
+    list: Rect,
+    editor: Rect,
+    status: Rect,
+}
+fn layout(w: f32, h: f32) -> Layout {
+    let body_h = (h - TITLE_H - STATUS_H).max(80.0);
+    let sidebar_w = SIDEBAR_W.min(w * 0.3);
+    let list_w = LIST_W.min((w - sidebar_w) * 0.42);
+    Layout {
+        title: Rect::new(0.0, 0.0, w, TITLE_H),
+        sidebar: Rect::new(0.0, TITLE_H, sidebar_w, body_h),
+        list: Rect::new(sidebar_w, TITLE_H, list_w, body_h),
+        editor: Rect::new(
+            sidebar_w + list_w,
+            TITLE_H,
+            (w - sidebar_w - list_w).max(80.0),
+            body_h,
+        ),
+        status: Rect::new(0.0, h - STATUS_H, w, STATUS_H),
+    }
+}
+fn theme_seg_rect(i: usize, w: f32) -> Rect {
+    Rect::new(w - 248.0 + i as f32 * 78.0, 11.0, 72.0, 30.0)
+}
+fn new_note_rect(list: Rect) -> Rect {
+    Rect::new(list.right() - 118.0, list.y() + 14.0, 104.0, 34.0)
+}
+fn search_rect(list: Rect) -> Rect {
+    Rect::new(list.x() + 14.0, list.y() + 58.0, list.width() - 28.0, 36.0)
+}
+fn editor_action_rect(i: usize, editor: Rect) -> Rect {
+    // Right-aligned Pin / Archive / Trash / Export buttons.
+    Rect::new(
+        editor.right() - 18.0 - (4 - i) as f32 * 102.0,
+        editor.y() + 16.0,
+        94.0,
+        34.0,
+    )
+}
+
+struct App {
+    theme: Theme,
+    store: Store,
+    index: SearchIndex,
+    view: View,
+    selected: Option<Id>,
+    query: String,
+    focus: Focus,
+    hover: Point,
+    status: String,
+    store_path: Option<PathBuf>,
+    demo: bool,
+    list_scroll: usize,
+    editor_scroll: f32,
+    // Hit rects recorded during draw.
+    nav_rects: Vec<(Rect, View)>,
+    card_rects: Vec<(Rect, Id)>,
+    checkbox_rects: Vec<(Rect, usize)>,
+}
+
+impl App {
+    fn new(theme: Theme, store: Store, store_path: Option<PathBuf>, demo: bool) -> Self {
+        let index = SearchIndex::build(&store);
+        let selected = store.list(&View::All).first().map(|n| n.id);
+        Self {
+            theme,
+            store,
+            index,
+            view: View::All,
+            selected,
+            query: String::new(),
+            focus: Focus::None,
+            hover: Point::new(-100.0, -100.0),
+            status: if demo {
+                "Demo data — edits are not saved. Use --store PATH for a real notebook.".into()
+            } else {
+                "Ready".into()
+            },
+            store_path,
+            demo,
+            list_scroll: 0,
+            editor_scroll: 0.0,
+            nav_rects: Vec::new(),
+            card_rects: Vec::new(),
+            checkbox_rects: Vec::new(),
+        }
+    }
+
+    fn visible_ids(&self) -> Vec<Id> {
+        if self.query.trim().is_empty() {
+            self.store.list(&self.view).iter().map(|n| n.id).collect()
+        } else {
+            self.index
+                .search(&self.query)
+                .iter()
+                .map(|h| h.note_id)
+                .collect()
+        }
+    }
+
+    fn after_change(&mut self, msg: impl Into<String>) {
+        self.index = SearchIndex::build(&self.store);
+        self.status = msg.into();
+        if let Some(path) = &self.store_path {
+            if let Err(e) = save_store(&self.store, path) {
+                self.status = format!("Save failed: {e}");
+            }
+        }
+        // Keep selection valid for the current view/query.
+        let ids = self.visible_ids();
+        if self.selected.map(|id| !ids.contains(&id)).unwrap_or(true) {
+            self.selected = ids.first().copied();
+        }
+    }
+
+    fn select(&mut self, id: Id) {
+        if self.selected != Some(id) {
+            self.selected = Some(id);
+            self.editor_scroll = 0.0;
+        }
+    }
+
+    fn new_note(&mut self) {
+        let notebook = match &self.view {
+            View::Notebook(id) => Some(*id),
+            _ => None,
+        };
+        if matches!(self.view, View::Trash | View::Archived) {
+            self.view = View::All;
+        }
+        self.query.clear();
+        let id =
+            self.store
+                .create_note("Untitled note", "# Untitled note\n\n", notebook, now_unix());
+        self.selected = Some(id);
+        self.focus = Focus::Title;
+        self.list_scroll = 0;
+        self.editor_scroll = 0.0;
+        self.after_change("New note created — type a title, then click the body to write.");
+        self.selected = Some(id);
+    }
+
+    fn move_selection(&mut self, delta: i32) {
+        let ids = self.visible_ids();
+        if ids.is_empty() {
+            return;
+        }
+        let cur = self
+            .selected
+            .and_then(|id| ids.iter().position(|x| *x == id))
+            .unwrap_or(0) as i32;
+        let next = (cur + delta).clamp(0, ids.len() as i32 - 1) as usize;
+        self.select(ids[next]);
+        if next < self.list_scroll {
+            self.list_scroll = next;
+        } else if next >= self.list_scroll + 6 {
+            self.list_scroll = next - 5;
+        }
+    }
+
+    fn editor_action(&mut self, i: usize) {
+        let Some(id) = self.selected else { return };
+        let Some(note) = self.store.note(id).cloned() else {
+            return;
+        };
+        let now = now_unix();
+        match i {
+            0 => {
+                self.store.set_pinned(id, !note.pinned);
+                self.after_change(if note.pinned {
+                    "Unpinned."
+                } else {
+                    "Pinned to the top of the list."
+                });
+                self.selected = Some(id);
+            }
+            1 => {
+                if note.trashed || note.archived {
+                    self.store.restore(id, now);
+                    self.after_change("Restored to All Notes.");
+                } else {
+                    self.store.set_archived(id, true, now);
+                    self.after_change("Archived. Find it under Archived in the sidebar.");
+                }
+            }
+            2 => {
+                if note.trashed {
+                    self.store.purge(id);
+                    self.after_change("Deleted permanently.");
+                } else {
+                    self.store.trash(id, now);
+                    self.after_change("Moved to Trash. Restore it from the Trash view.");
+                }
+            }
+            _ => {
+                let file = format!("{}.md", slugify(note.display_title()));
+                let dir = self
+                    .store_path
+                    .as_ref()
+                    .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let path = dir.join(&file);
+                match std::fs::write(&path, export_note_markdown(&self.store, &note)) {
+                    Ok(()) => self.status = format!("Exported markdown to {}", path.display()),
+                    Err(e) => self.status = format!("Export failed: {e}"),
+                }
+            }
+        }
+    }
+
+    fn click(&mut self, pt: Point, w: f32, h: f32) {
+        let l = layout(w, h);
+        for (i, kind) in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass]
+            .iter()
+            .enumerate()
+        {
+            if theme_seg_rect(i, w).contains(pt) {
+                self.theme = theme_from(*kind);
+                self.status = format!("{} theme.", ["Light", "Dark", "Glass"][i]);
+                return;
+            }
+        }
+        if new_note_rect(l.list).contains(pt) {
+            self.new_note();
+            return;
+        }
+        if search_rect(l.list).contains(pt) {
+            self.focus = Focus::Search;
+            return;
+        }
+        for (rect, view) in self.nav_rects.clone() {
+            if rect.contains(pt) {
+                self.view = view;
+                self.query.clear();
+                self.list_scroll = 0;
+                self.focus = Focus::None;
+                let ids = self.visible_ids();
+                self.selected = ids.first().copied();
+                self.editor_scroll = 0.0;
+                return;
+            }
+        }
+        for (rect, id) in self.card_rects.clone() {
+            if rect.contains(pt) {
+                self.select(id);
+                self.focus = Focus::None;
+                return;
+            }
+        }
+        if self.selected.is_some() {
+            for i in 0..4 {
+                if editor_action_rect(i, l.editor).contains(pt) {
+                    self.editor_action(i);
+                    return;
+                }
+            }
+            for (rect, index) in self.checkbox_rects.clone() {
+                if rect.contains(pt) {
+                    if let Some(id) = self.selected {
+                        if self.store.toggle_checkbox(id, index, now_unix()) {
+                            self.after_change("Checklist updated.");
+                            self.selected = Some(id);
+                        }
+                    }
+                    return;
+                }
+            }
+            // Title field, then body.
+            let title_rect = Rect::new(
+                l.editor.x() + 28.0,
+                l.editor.y() + 12.0,
+                (l.editor.width() - 470.0).max(120.0),
+                42.0,
+            );
+            if title_rect.contains(pt) {
+                self.focus = Focus::Title;
+                return;
+            }
+            if l.editor.contains(pt) {
+                self.focus = Focus::Body;
+                return;
+            }
+        }
+        self.focus = Focus::None;
+    }
+
+    fn type_text(&mut self, s: &str) {
+        let now = now_unix();
+        match self.focus {
+            Focus::Search => {
+                self.query.push_str(s);
+                self.list_scroll = 0;
+                let ids = self.visible_ids();
+                self.selected = ids.first().copied();
+            }
+            Focus::Title => {
+                if let Some(id) = self.selected {
+                    if let Some(note) = self.store.note(id) {
+                        let mut title = note.title.clone();
+                        title.push_str(s);
+                        self.store.set_title(id, &title, now);
+                        self.index = SearchIndex::build(&self.store);
+                    }
+                }
+            }
+            Focus::Body => {
+                if let Some(id) = self.selected {
+                    if let Some(note) = self.store.note(id) {
+                        let mut body = note.body.clone();
+                        body.push_str(s);
+                        self.store.set_body(id, &body, now);
+                        self.index = SearchIndex::build(&self.store);
+                    }
+                }
+            }
+            Focus::None => {}
+        }
+    }
+
+    fn backspace(&mut self) {
+        let now = now_unix();
+        match self.focus {
+            Focus::Search => {
+                self.query.pop();
+                let ids = self.visible_ids();
+                self.selected = ids.first().copied();
+            }
+            Focus::Title => {
+                if let Some(id) = self.selected {
+                    if let Some(note) = self.store.note(id) {
+                        let mut title = note.title.clone();
+                        title.pop();
+                        self.store.set_title(id, &title, now);
+                        self.index = SearchIndex::build(&self.store);
+                    }
+                }
+            }
+            Focus::Body => {
+                if let Some(id) = self.selected {
+                    if let Some(note) = self.store.note(id) {
+                        let mut body = note.body.clone();
+                        body.pop();
+                        self.store.set_body(id, &body, now);
+                        self.index = SearchIndex::build(&self.store);
+                    }
+                }
+            }
+            Focus::None => {}
+        }
+    }
+
+    fn save_now(&mut self) {
+        match &self.store_path {
+            Some(path) => match save_store(&self.store, path) {
+                Ok(()) => self.status = format!("Saved to {}", path.display()),
+                Err(e) => self.status = format!("Save failed: {e}"),
+            },
+            None => {
+                self.status =
+                    "Demo data is not saved. Start with --store PATH for a real notebook.".into()
+            }
+        }
+    }
+}
+
+fn theme_from(kind: ThemeKind) -> Theme {
+    let base = match kind {
+        ThemeKind::Light => Theme::light(),
+        ThemeKind::Dark => Theme::dark(),
+        ThemeKind::Glass => Theme::glass(),
+    };
+    base.with_accent(CRAB)
+}
+
+// ---------- drawing ----------
+fn chip(text: &Text, p: &mut Painter, label: &str, x: f32, y: f32, pal: &Pal) -> f32 {
+    let w = text.width(label, 11.5) + 18.0;
+    p.rounded_rect(Rect::new(x, y, w, 22.0), 11.0, pal.chip);
+    text.draw(p, label, x + 9.0, y + 15.5, 11.5, pal.muted);
+    w
+}
+
+fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+    let kind = app.theme.kind;
+    let pal = palette(kind);
+    let glass = kind == ThemeKind::Glass;
+    let l = layout(w, h);
+    let mut p = Painter::new(fb);
+    p.set_scale(scale);
+
+    // Background.
+    if glass {
+        p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, hex(0x1d3d63), hex(0x0a1626));
+        p.circle(Point::new(w - 140.0, 60.0), 190.0, CRAB.with_alpha(52));
+        p.circle(
+            Point::new(120.0, h - 40.0),
+            220.0,
+            Color::rgb(0x1f, 0x9d, 0x6b).with_alpha(44),
+        );
+    } else {
+        p.fill_rect(Rect::new(0.0, 0.0, w, h), pal.list_bg);
+    }
+
+    draw_titlebar(app, text, &mut p, &l, &pal, glass, w);
+    draw_sidebar(app, text, &mut p, &l, &pal, glass);
+    draw_list(app, text, &mut p, &l, &pal, glass);
+    draw_editor(app, text, &mut p, &l, &pal, glass);
+
+    // Status bar: opaque in every theme.
+    let status_bg = if glass { hex(0x10243e) } else { pal.chrome };
+    p.fill_rect(l.status, status_bg);
+    let status = text.fit(&app.status, 12.0, (w - 470.0).max(80.0));
+    text.draw(
+        &mut p,
+        &status,
+        14.0,
+        h - 10.0,
+        12.0,
+        Color::WHITE.with_alpha(215),
+    );
+    let right = if app.demo {
+        "Demo data  ·  Ctrl+N new  ·  Ctrl+F search"
+    } else {
+        "Saved locally  ·  Ctrl+N new  ·  Ctrl+F search  ·  Ctrl+S save"
+    };
+    let rw = text.width(right, 12.0);
+    text.draw(
+        &mut p,
+        right,
+        w - rw - 14.0,
+        h - 10.0,
+        12.0,
+        Color::WHITE.with_alpha(165),
+    );
+}
+
+fn chrome_panel(p: &mut Painter, r: Rect, fill: Color, glass: bool) {
+    if glass {
+        p.glass_panel(r, 0.0, fill, 7.0);
+    } else {
+        p.fill_rect(r, fill);
+    }
+}
+
+fn draw_titlebar(
+    app: &App,
+    text: &Text,
+    p: &mut Painter,
+    l: &Layout,
+    pal: &Pal,
+    glass: bool,
+    w: f32,
+) {
+    chrome_panel(p, l.title, pal.chrome, glass);
+    p.fill_rect(
+        Rect::new(0.0, TITLE_H - 1.0, w, 1.0),
+        Color::WHITE.with_alpha(38),
+    );
+    crab_mark(p, Point::new(38.0, 27.0), 11.0);
+    text.draw_styled(p, "Crabby Notes", 66.0, 33.0, 17.0, Color::WHITE, true);
+    let mut x = 66.0 + text.width("Crabby Notes", 17.0) + 14.0;
+    if app.demo {
+        let label = "DEMO DATA";
+        let bw = text.width(label, 10.5) + 16.0;
+        p.rounded_rect(Rect::new(x, 16.0, bw, 20.0), 10.0, CRAB);
+        text.draw_styled(p, label, x + 8.0, 30.0, 10.5, Color::WHITE, true);
+        x += bw + 12.0;
+    }
+    let sub = text.fit(
+        "Notebooks, tags and markdown — stored locally",
+        12.5,
+        (w - 560.0).max(0.0),
+    );
+    if !sub.is_empty() && x + text.width(&sub, 12.5) < w - 262.0 {
+        text.draw(p, &sub, x, 32.0, 12.5, Color::WHITE.with_alpha(175));
+    }
+    // Theme segmented control.
+    let track = Rect::new(w - 254.0, 9.0, 240.0, 34.0);
+    p.rounded_rect(track, 9.0, Color::WHITE.with_alpha(28));
+    for (i, (label, kind)) in [
+        ("Light", ThemeKind::Light),
+        ("Dark", ThemeKind::Dark),
+        ("Glass", ThemeKind::Glass),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let r = theme_seg_rect(i, w);
+        let active = app.theme.kind == *kind;
+        if active {
+            p.rounded_rect(r, 7.0, CRAB);
+        } else if r.contains(app.hover) {
+            p.rounded_rect(r, 7.0, Color::WHITE.with_alpha(34));
+        }
+        let tw = text.width(label, 13.0);
+        text.draw_styled(
+            p,
+            label,
+            r.center().x - tw / 2.0,
+            r.center().y + 4.5,
+            13.0,
+            Color::WHITE,
+            active,
+        );
+    }
+}
+
+fn nav_row(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    l: &Layout,
+    y: f32,
+    view: View,
+    label: &str,
+    count: usize,
+    icon_kind: Option<Icon>,
+    dot: Option<Color>,
+) {
+    let r = Rect::new(l.sidebar.x() + 10.0, y, l.sidebar.width() - 20.0, 34.0);
+    let active = app.view == view && app.query.trim().is_empty();
+    if active {
+        p.rounded_rect(r, 8.0, CRAB.with_alpha(235));
+    } else if r.contains(app.hover) {
+        p.rounded_rect(r, 8.0, Color::WHITE.with_alpha(30));
+    }
+    if let Some(dot) = dot {
+        p.circle(Point::new(r.x() + 20.0, r.center().y), 6.0, dot);
+        p.circle_border(
+            Point::new(r.x() + 20.0, r.center().y),
+            6.0,
+            1.2,
+            Color::WHITE.with_alpha(90),
+        );
+    } else if let Some(kind) = icon_kind {
+        icon(
+            p,
+            kind,
+            Point::new(r.x() + 20.0, r.center().y),
+            8.0,
+            Color::WHITE.with_alpha(225),
+        );
+    }
+    let label = text.fit(label, 13.5, r.width() - 84.0);
+    text.draw_styled(
+        p,
+        &label,
+        r.x() + 38.0,
+        r.center().y + 4.5,
+        13.5,
+        Color::WHITE,
+        active,
+    );
+    let count_s = count.to_string();
+    let cw = text.width(&count_s, 12.0);
+    text.draw(
+        p,
+        &count_s,
+        r.right() - cw - 12.0,
+        r.center().y + 4.0,
+        12.0,
+        Color::WHITE.with_alpha(180),
+    );
+    app.nav_rects.push((r, view));
+}
+
+fn section_label(text: &Text, p: &mut Painter, x: f32, y: f32, label: &str) {
+    text.draw_styled(p, label, x, y, 10.5, Color::WHITE.with_alpha(150), true);
+}
+
+fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal, glass: bool) {
+    chrome_panel(p, l.sidebar, pal.sidebar, glass);
+    p.fill_rect(
+        Rect::new(
+            l.sidebar.right() - 1.0,
+            l.sidebar.y(),
+            1.0,
+            l.sidebar.height(),
+        ),
+        Color::WHITE.with_alpha(30),
+    );
+    app.nav_rects.clear();
+    let x = l.sidebar.x() + 20.0;
+    let mut y = l.sidebar.y() + 16.0;
+
+    section_label(text, p, x, y + 10.0, "LIBRARY");
+    y += 22.0;
+    let rows: [(View, &str, Icon); 3] = [
+        (View::All, "All Notes", Icon::Note),
+        (View::Pinned, "Pinned", Icon::Pin),
+        (View::Unfiled, "Unfiled", Icon::Book),
+    ];
+    for (view, label, ic) in rows {
+        let count = app.store.count(&view);
+        nav_row(app, text, p, l, y, view, label, count, Some(ic), None);
+        y += 38.0;
+    }
+
+    y += 12.0;
+    section_label(text, p, x, y + 10.0, "NOTEBOOKS");
+    y += 22.0;
+    let notebooks = app.store.notebooks.clone();
+    if notebooks.is_empty() {
+        text.draw(
+            p,
+            "No notebooks yet",
+            x + 8.0,
+            y + 18.0,
+            12.5,
+            Color::WHITE.with_alpha(150),
+        );
+        y += 30.0;
+    }
+    for nb in &notebooks {
+        let count = app.store.notebook_note_count(nb.id);
+        nav_row(
+            app,
+            text,
+            p,
+            l,
+            y,
+            View::Notebook(nb.id),
+            &nb.name,
+            count,
+            None,
+            Some(hex(nb.color_rgb)),
+        );
+        y += 38.0;
+    }
+
+    y += 12.0;
+    section_label(text, p, x, y + 10.0, "TAGS");
+    y += 22.0;
+    let tags = app.store.tag_counts();
+    if tags.is_empty() {
+        text.draw(
+            p,
+            "No tags yet",
+            x + 8.0,
+            y + 18.0,
+            12.5,
+            Color::WHITE.with_alpha(150),
+        );
+        y += 30.0;
+    }
+    for (tag, count) in tags.iter().take(6) {
+        if y + 38.0 > l.sidebar.bottom() - 96.0 {
+            break;
+        }
+        nav_row(
+            app,
+            text,
+            p,
+            l,
+            y,
+            View::Tag(tag.clone()),
+            &format!("#{tag}"),
+            *count,
+            Some(Icon::Tag),
+            None,
+        );
+        y += 38.0;
+    }
+
+    // Archived / Trash pinned to the bottom of the sidebar.
+    let bottom = l.sidebar.bottom() - 88.0;
+    p.fill_rect(
+        Rect::new(
+            l.sidebar.x() + 16.0,
+            bottom - 8.0,
+            l.sidebar.width() - 32.0,
+            1.0,
+        ),
+        Color::WHITE.with_alpha(34),
+    );
+    let archived = app.store.count(&View::Archived);
+    nav_row(
+        app,
+        text,
+        p,
+        l,
+        bottom,
+        View::Archived,
+        "Archived",
+        archived,
+        Some(Icon::Archive),
+        None,
+    );
+    let trash = app.store.count(&View::Trash);
+    nav_row(
+        app,
+        text,
+        p,
+        l,
+        bottom + 40.0,
+        View::Trash,
+        "Trash",
+        trash,
+        Some(Icon::Trash),
+        None,
+    );
+}
+
+fn draw_list(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal, glass: bool) {
+    chrome_panel(p, l.list, pal.list_bg, glass);
+    p.fill_rect(
+        Rect::new(l.list.right() - 1.0, l.list.y(), 1.0, l.list.height()),
+        pal.border,
+    );
+    app.card_rects.clear();
+
+    let searching = !app.query.trim().is_empty();
+    let heading = if searching {
+        "Search results".to_string()
+    } else {
+        app.view.label(&app.store)
+    };
+    let ids = app.visible_ids();
+    let heading = text.fit(&heading, 19.0, l.list.width() - 150.0);
+    text.draw_styled(
+        p,
+        &heading,
+        l.list.x() + 16.0,
+        l.list.y() + 36.0,
+        19.0,
+        pal.ink,
+        true,
+    );
+    let count_label = format!(
+        "{} {}",
+        ids.len(),
+        if ids.len() == 1 { "note" } else { "notes" }
+    );
+    text.draw(
+        p,
+        &count_label,
+        l.list.x() + 16.0,
+        l.list.y() + 54.0,
+        12.0,
+        pal.muted,
+    );
+
+    // New Note button.
+    let nr = new_note_rect(l.list);
+    p.rounded_rect(
+        nr,
+        8.0,
+        if nr.contains(app.hover) {
+            CRAB.lerp(Color::WHITE, 0.12)
+        } else {
+            CRAB
+        },
+    );
+    icon(
+        p,
+        Icon::Plus,
+        Point::new(nr.x() + 18.0, nr.center().y),
+        6.0,
+        Color::WHITE,
+    );
+    text.draw_styled(
+        p,
+        "New Note",
+        nr.x() + 32.0,
+        nr.center().y + 4.5,
+        13.5,
+        Color::WHITE,
+        true,
+    );
+
+    // Search field.
+    let sr = search_rect(l.list);
+    p.rounded_rect(sr, 9.0, pal.field);
+    p.border(
+        sr,
+        9.0,
+        if app.focus == Focus::Search { 2.0 } else { 1.0 },
+        if app.focus == Focus::Search {
+            CRAB
+        } else {
+            pal.border
+        },
+    );
+    icon(
+        p,
+        Icon::Search,
+        Point::new(sr.x() + 20.0, sr.center().y),
+        7.5,
+        pal.faint,
+    );
+    if app.query.is_empty() {
+        text.draw(
+            p,
+            "Search notes, #tags…",
+            sr.x() + 38.0,
+            sr.center().y + 4.5,
+            13.0,
+            pal.faint,
+        );
+    } else {
+        let q = text.fit(&app.query, 13.5, sr.width() - 52.0);
+        text.draw(p, &q, sr.x() + 38.0, sr.center().y + 4.5, 13.5, pal.ink);
+    }
+
+    // Cards.
+    let top = l.list.y() + 106.0;
+    let card_h = 104.0;
+    let gap = 10.0;
+    let visible = (((l.list.bottom() - top - 10.0) / (card_h + gap)).floor() as usize).max(1);
+    app.list_scroll = app.list_scroll.min(ids.len().saturating_sub(1));
+    if ids.is_empty() {
+        let msg = if searching {
+            "No notes match that search."
+        } else {
+            "Nothing here yet. Create a note to get started."
+        };
+        for (i, line) in text
+            .wrap_plain(msg, 13.0, l.list.width() - 48.0, 3)
+            .iter()
+            .enumerate()
+        {
+            text.draw(
+                p,
+                line,
+                l.list.x() + 24.0,
+                top + 28.0 + i as f32 * 19.0,
+                13.0,
+                pal.muted,
+            );
+        }
+        return;
+    }
+    let now = now_unix();
+    for (slot, id) in ids.iter().skip(app.list_scroll).take(visible).enumerate() {
+        let Some(note) = app.store.note(*id).cloned() else {
+            continue;
+        };
+        let r = Rect::new(
+            l.list.x() + 14.0,
+            top + slot as f32 * (card_h + gap),
+            l.list.width() - 28.0,
+            card_h,
+        );
+        let selected = app.selected == Some(*id);
+        if selected {
+            p.shadow(
+                r,
+                10.0,
+                Point::new(0.0, 3.0),
+                10.0,
+                Color::BLACK.with_alpha(46),
+            );
+        }
+        p.rounded_rect(r, 10.0, if selected { pal.card_sel } else { pal.card });
+        p.border(
+            r,
+            10.0,
+            if selected { 1.6 } else { 1.0 },
+            if selected { CRAB } else { pal.border },
+        );
+        if note.pinned {
+            icon(
+                p,
+                Icon::Pin,
+                Point::new(r.right() - 18.0, r.y() + 18.0),
+                7.0,
+                CRAB,
+            );
+        }
+        let title = text.fit(
+            note.display_title(),
+            14.5,
+            r.width() - (if note.pinned { 52.0 } else { 28.0 }),
+        );
+        text.draw_styled(p, &title, r.x() + 14.0, r.y() + 24.0, 14.5, pal.ink, true);
+        let excerpt = note.excerpt(150);
+        for (i, line) in text
+            .wrap_plain(&excerpt, 12.5, r.width() - 28.0, 2)
+            .iter()
+            .enumerate()
+        {
+            text.draw(
+                p,
+                line,
+                r.x() + 14.0,
+                r.y() + 44.0 + i as f32 * 17.0,
+                12.5,
+                pal.muted,
+            );
+        }
+        // Meta row: date, notebook, first tag, checklist progress.
+        let mut meta = relative_date(now, note.updated_at);
+        if let Some(nb) = note.notebook_id.and_then(|nb| app.store.notebook(nb)) {
+            meta.push_str(&format!("  ·  {}", nb.name));
+        }
+        if let Some(tag) = note.tags.first() {
+            meta.push_str(&format!("  ·  #{tag}"));
+        }
+        if note.archived {
+            meta.push_str("  ·  Archived");
+        }
+        let meta = text.fit(&meta, 11.5, r.width() - 110.0);
+        text.draw(p, &meta, r.x() + 14.0, r.bottom() - 12.0, 11.5, pal.faint);
+        let (done, total) = note.checklist_progress();
+        if total > 0 {
+            let label = format!("{done}/{total}");
+            let lw = text.width(&label, 11.5);
+            let bar = Rect::new(r.right() - 14.0 - lw - 58.0, r.bottom() - 19.0, 50.0, 6.0);
+            p.rounded_rect(bar, 3.0, pal.chip);
+            if done > 0 {
+                p.rounded_rect(
+                    Rect::new(
+                        bar.x(),
+                        bar.y(),
+                        bar.width() * done as f32 / total as f32,
+                        bar.height(),
+                    ),
+                    3.0,
+                    Color::rgb(0x1f, 0x9d, 0x6b),
+                );
+            }
+            text.draw(
+                p,
+                &label,
+                r.right() - 14.0 - lw,
+                r.bottom() - 12.0,
+                11.5,
+                pal.muted,
+            );
+        }
+        app.card_rects.push((r, *id));
+    }
+    if ids.len() > visible {
+        let label = format!(
+            "{} of {} — scroll for more",
+            visible.min(ids.len()),
+            ids.len()
+        );
+        let lw = text.width(&label, 11.0);
+        text.draw(
+            p,
+            &label,
+            l.list.center().x - lw / 2.0,
+            l.list.bottom() - 8.0,
+            11.0,
+            pal.faint,
+        );
+    }
+}
+
+fn draw_editor(app: &mut App, text: &Text, p: &mut Painter, l: &Layout, pal: &Pal, glass: bool) {
+    // Editor paper is opaque in every theme, Glass included.
+    p.fill_rect(l.editor, pal.paper);
+    app.checkbox_rects.clear();
+    let Some(note) = app.selected.and_then(|id| app.store.note(id).cloned()) else {
+        crab_mark(
+            p,
+            Point::new(l.editor.center().x, l.editor.center().y - 60.0),
+            26.0,
+        );
+        let msg = "Select a note, or create a new one.";
+        let mw = text.width(msg, 15.0);
+        text.draw(
+            p,
+            msg,
+            l.editor.center().x - mw / 2.0,
+            l.editor.center().y + 24.0,
+            15.0,
+            pal.muted,
+        );
+        return;
+    };
+    let x = l.editor.x() + 28.0;
+    let content_w = (l.editor.width() - 56.0).max(160.0);
+
+    // Title (editable field).
+    let title_w = (l.editor.width() - 470.0).max(120.0);
+    if app.focus == Focus::Title {
+        p.border(
+            Rect::new(x - 8.0, l.editor.y() + 10.0, title_w + 16.0, 44.0),
+            8.0,
+            2.0,
+            CRAB,
+        );
+    }
+    let title = text.fit(note.display_title(), 24.0, title_w);
+    text.draw_styled(p, &title, x, l.editor.y() + 40.0, 24.0, pal.ink, true);
+
+    // Action buttons.
+    let actions: [(&str, Icon); 4] = [
+        (if note.pinned { "Unpin" } else { "Pin" }, Icon::Pin),
+        (
+            if note.trashed || note.archived {
+                "Restore"
+            } else {
+                "Archive"
+            },
+            if note.trashed || note.archived {
+                Icon::Restore
+            } else {
+                Icon::Archive
+            },
+        ),
+        (if note.trashed { "Delete" } else { "Trash" }, Icon::Trash),
+        ("Export", Icon::Export),
+    ];
+    for (i, (label, ic)) in actions.iter().enumerate() {
+        let r = editor_action_rect(i, l.editor);
+        let danger = i == 2;
+        p.rounded_rect(
+            r,
+            8.0,
+            if r.contains(app.hover) {
+                pal.chip
+            } else {
+                pal.card
+            },
+        );
+        p.border(r, 8.0, 1.0, pal.border);
+        let color = if danger { hex(0xdc2626) } else { pal.muted };
+        icon(p, *ic, Point::new(r.x() + 17.0, r.center().y), 7.0, color);
+        text.draw(
+            p,
+            label,
+            r.x() + 30.0,
+            r.center().y + 4.5,
+            12.5,
+            if danger { color } else { pal.ink },
+        );
+    }
+
+    // Meta line + tag chips.
+    let now = now_unix();
+    let mut meta = format!(
+        "Edited {}  ·  {} words",
+        relative_date(now, note.updated_at),
+        note.word_count()
+    );
+    if let Some(nb) = note.notebook_id.and_then(|id| app.store.notebook(id)) {
+        meta = format!("{}  ·  {}", nb.name, meta);
+    }
+    if note.trashed {
+        meta.push_str("  ·  In Trash");
+    } else if note.archived {
+        meta.push_str("  ·  Archived");
+    }
+    let meta = text.fit(&meta, 12.5, content_w);
+    text.draw(p, &meta, x, l.editor.y() + 66.0, 12.5, pal.muted);
+    let mut chip_x = x;
+    let chip_y = l.editor.y() + 76.0;
+    for tag in &note.tags {
+        let label = format!("#{tag}");
+        if chip_x + text.width(&label, 11.5) + 18.0 > x + content_w {
+            break;
+        }
+        chip_x += chip(text, p, &label, chip_x, chip_y, pal) + 8.0;
+    }
+    if app.demo {
+        let label = "demo note";
+        if chip_x + text.width(label, 11.5) + 18.0 <= x + content_w {
+            chip(text, p, label, chip_x, chip_y, pal);
+        }
+    }
+    p.fill_rect(
+        Rect::new(x, l.editor.y() + 110.0, content_w, 1.0),
+        pal.border,
+    );
+
+    // Body blocks, clipped and scrolled.
+    let body_top = l.editor.y() + 124.0;
+    let attach_h = if note.attachments.is_empty() {
+        0.0
+    } else {
+        44.0
+    };
+    let body_rect = Rect::new(
+        l.editor.x(),
+        body_top,
+        l.editor.width(),
+        (l.editor.bottom() - body_top - attach_h).max(40.0),
+    );
+    p.push_clip(body_rect);
+    let mut y = body_top + 8.0 - app.editor_scroll;
+    for block in parse_markdown(&note.body) {
+        y = draw_block(app, text, p, &block, x, y, content_w, pal, body_rect);
+        if y > body_rect.bottom() + 80.0 {
+            break;
+        }
+    }
+    if app.focus == Focus::Body {
+        // Append cursor after the last block.
+        p.fill_rect(Rect::new(x, y + 2.0, 2.0, 18.0), CRAB);
+        text.draw(
+            p,
+            "typing appends to the note — Esc to stop",
+            x + 10.0,
+            y + 16.0,
+            12.0,
+            pal.faint,
+        );
+    }
+    p.pop_clip();
+
+    // Attachments footer (metadata model; files live beside the store).
+    if !note.attachments.is_empty() {
+        let fy = l.editor.bottom() - 40.0;
+        p.fill_rect(Rect::new(x, fy - 8.0, content_w, 1.0), pal.border);
+        let mut ax = x;
+        for att in &note.attachments {
+            let label = format!("{}  ·  {}", att.file_name, att.size_label());
+            let w = text.width(&label, 12.0) + 40.0;
+            if ax + w > x + content_w {
+                break;
+            }
+            let r = Rect::new(ax, fy, w, 28.0);
+            p.rounded_rect(r, 8.0, pal.chip);
+            icon(
+                p,
+                Icon::Note,
+                Point::new(r.x() + 15.0, r.center().y),
+                6.5,
+                pal.muted,
+            );
+            text.draw(p, &label, r.x() + 28.0, r.center().y + 4.0, 12.0, pal.ink);
+            ax += w + 10.0;
+        }
+    }
+    let _ = glass;
+}
+
+/// Wrap styled spans into lines of (word, span-style) tokens.
+fn wrap_spans(text: &Text, spans: &[Span], size: f32, max_w: f32) -> Vec<Vec<(String, Span)>> {
+    let space_w = text.width(" ", size);
+    let mut lines: Vec<Vec<(String, Span)>> = Vec::new();
+    let mut cur: Vec<(String, Span)> = Vec::new();
+    let mut cur_w = 0.0f32;
+    for span in spans {
+        for word in span.text.split_whitespace() {
+            let ww = text.width(word, size);
+            let extra = if cur.is_empty() { ww } else { space_w + ww };
+            if cur_w + extra > max_w && !cur.is_empty() {
+                lines.push(std::mem::take(&mut cur));
+                cur_w = 0.0;
+            }
+            if !cur.is_empty() {
+                cur_w += space_w;
+            }
+            cur.push((word.to_string(), span.clone()));
+            cur_w += ww;
+        }
+    }
+    if !cur.is_empty() || lines.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
+fn draw_span_lines(
+    text: &Text,
+    p: &mut Painter,
+    spans: &[Span],
+    x: f32,
+    mut y: f32,
+    max_w: f32,
+    size: f32,
+    line_h: f32,
+    pal: &Pal,
+    base: Color,
+    strike_all: bool,
+) -> f32 {
+    let space_w = text.width(" ", size);
+    for line in wrap_spans(text, spans, size, max_w) {
+        let mut pen = x;
+        for (word, span) in &line {
+            let color = if span.link.is_some() {
+                hex(0x2f6fed)
+            } else if span.code {
+                CRAB
+            } else {
+                base
+            };
+            if span.code {
+                p.rounded_rect(
+                    Rect::new(
+                        pen - 3.0,
+                        y - size + 2.0,
+                        text.width(word, size) + 6.0,
+                        size + 6.0,
+                    ),
+                    4.0,
+                    pal.code_bg,
+                );
+            }
+            text.draw_styled(p, word, pen, y, size, color, span.bold);
+            let ww = text.width(word, size);
+            if span.link.is_some() {
+                p.fill_rect(Rect::new(pen, y + 3.0, ww, 1.2), hex(0x2f6fed));
+            }
+            if span.strike || strike_all {
+                p.fill_rect(Rect::new(pen, y - size * 0.32, ww, 1.4), pal.muted);
+            }
+            pen += ww + space_w;
+        }
+        y += line_h;
+    }
+    y
+}
+
+fn draw_block(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    block: &Block,
+    x: f32,
+    y: f32,
+    w: f32,
+    pal: &Pal,
+    clip: Rect,
+) -> f32 {
+    match block {
+        Block::Heading { level, spans } => {
+            let (size, before, after) = match level {
+                1 => (25.0, 14.0, 12.0),
+                2 => (19.0, 12.0, 10.0),
+                _ => (16.0, 10.0, 8.0),
+            };
+            let mut spans = spans.clone();
+            for s in &mut spans {
+                s.bold = true;
+            }
+            let end = draw_span_lines(
+                text,
+                p,
+                &spans,
+                x,
+                y + before + size * 0.8,
+                w,
+                size,
+                size * 1.3,
+                pal,
+                pal.ink,
+                false,
+            );
+            end + after - size * 0.3
+        }
+        Block::Paragraph { spans } => {
+            draw_span_lines(
+                text,
+                p,
+                spans,
+                x,
+                y + 15.0,
+                w,
+                14.5,
+                22.0,
+                pal,
+                pal.ink,
+                false,
+            ) + 8.0
+        }
+        Block::Bullet { depth, spans } => {
+            let indent = *depth as f32 * 22.0;
+            p.circle(Point::new(x + indent + 5.0, y + 10.0), 3.2, CRAB);
+            draw_span_lines(
+                text,
+                p,
+                spans,
+                x + indent + 20.0,
+                y + 15.0,
+                w - indent - 20.0,
+                14.5,
+                22.0,
+                pal,
+                pal.ink,
+                false,
+            ) + 3.0
+        }
+        Block::Ordered {
+            depth,
+            number,
+            spans,
+        } => {
+            let indent = *depth as f32 * 22.0;
+            let label = format!("{number}.");
+            text.draw_styled(p, &label, x + indent, y + 15.0, 14.5, CRAB, true);
+            draw_span_lines(
+                text,
+                p,
+                spans,
+                x + indent + 26.0,
+                y + 15.0,
+                w - indent - 26.0,
+                14.5,
+                22.0,
+                pal,
+                pal.ink,
+                false,
+            ) + 3.0
+        }
+        Block::Checkbox {
+            depth,
+            checked,
+            index,
+            spans,
+        } => {
+            let indent = *depth as f32 * 22.0;
+            let box_rect = Rect::new(x + indent, y + 2.0, 19.0, 19.0);
+            if *checked {
+                p.rounded_rect(box_rect, 5.0, Color::rgb(0x1f, 0x9d, 0x6b));
+                icon(p, Icon::Check, box_rect.center(), 5.5, Color::WHITE);
+            } else {
+                p.rounded_rect(box_rect, 5.0, pal.card);
+                p.border(box_rect, 5.0, 1.6, pal.faint);
+            }
+            if box_rect.bottom() > clip.y() && box_rect.y() < clip.bottom() {
+                // Generous hit area around the box.
+                app.checkbox_rects.push((
+                    Rect::new(box_rect.x() - 4.0, box_rect.y() - 4.0, 30.0, 28.0),
+                    *index,
+                ));
+            }
+            let base = if *checked { pal.muted } else { pal.ink };
+            draw_span_lines(
+                text,
+                p,
+                spans,
+                x + indent + 30.0,
+                y + 16.0,
+                w - indent - 30.0,
+                14.5,
+                22.0,
+                pal,
+                base,
+                *checked,
+            ) + 4.0
+        }
+        Block::Code {
+            language,
+            text: code,
+        } => {
+            let lines: Vec<&str> = code.lines().collect();
+            let box_h = 30.0 + lines.len().max(1) as f32 * 19.0 + 10.0;
+            let r = Rect::new(x, y + 4.0, w, box_h);
+            p.rounded_rect(r, 10.0, pal.code_bg);
+            p.border(r, 10.0, 1.0, pal.border);
+            let label = if language.is_empty() {
+                "code"
+            } else {
+                language.as_str()
+            };
+            text.draw_styled(p, label, x + 14.0, y + 24.0, 11.0, pal.faint, true);
+            for (i, line) in lines.iter().enumerate() {
+                let line = text.fit(line, 13.0, w - 28.0);
+                text.draw(
+                    p,
+                    &line,
+                    x + 14.0,
+                    y + 46.0 + i as f32 * 19.0,
+                    13.0,
+                    pal.ink,
+                );
+            }
+            y + box_h + 14.0
+        }
+        Block::Quote { spans } => {
+            let end = draw_span_lines(
+                text,
+                p,
+                spans,
+                x + 18.0,
+                y + 15.0,
+                w - 18.0,
+                14.5,
+                22.0,
+                pal,
+                pal.muted,
+                false,
+            );
+            p.rounded_rect(
+                Rect::new(x, y + 2.0, 4.0, (end - y - 6.0).max(18.0)),
+                2.0,
+                CRAB,
+            );
+            end + 8.0
+        }
+        Block::Rule => {
+            p.fill_rect(Rect::new(x, y + 10.0, w, 1.0), pal.border);
+            y + 22.0
+        }
+    }
+}
+
+// ---------- entry ----------
+struct Args {
+    theme: Option<ThemeKind>,
+    render: Option<String>,
+    store: Option<PathBuf>,
+    demo: bool,
+    help: bool,
+}
+fn parse_args() -> Result<Args, String> {
+    let mut a = Args {
+        theme: None,
+        render: None,
+        store: None,
+        demo: false,
+        help: false,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        let (key, inline) = match arg.split_once('=') {
+            Some((k, v)) => (k.to_string(), Some(v.to_string())),
+            None => (arg.clone(), None),
+        };
+        let value =
+            |it: &mut std::iter::Skip<std::env::Args>, name: &str| -> Result<String, String> {
+                inline
+                    .clone()
+                    .or_else(|| it.next())
+                    .ok_or_else(|| format!("{name} needs a value"))
+            };
+        match key.as_str() {
+            "--help" | "-h" => a.help = true,
+            "--demo" => a.demo = true,
+            "--theme" => {
+                let v = value(&mut it, "--theme")?;
+                a.theme = Some(match v.to_ascii_lowercase().as_str() {
+                    "light" => ThemeKind::Light,
+                    "dark" => ThemeKind::Dark,
+                    "glass" => ThemeKind::Glass,
+                    _ => return Err(format!("unknown theme {v:?} (light|dark|glass)")),
+                });
+            }
+            "--render" => a.render = Some(value(&mut it, "--render")?),
+            "--store" => a.store = Some(PathBuf::from(value(&mut it, "--store")?)),
+            other => return Err(format!("unknown argument {other:?} (try --help)")),
+        }
+    }
+    Ok(a)
+}
+
+const HELP: &str = "\
+Crabby Notes — notebooks, tags and markdown notes on the Crabby engine
+
+Usage: crabby-notes [--theme light|dark|glass] [--store PATH] [--demo]
+                    [--render out.png]
+
+  --theme <name>   Start in Light, Dark or Glass (default: light;
+                   env CRABBY_NOTES_THEME works too)
+  --store <path>   Local store file (created empty if missing;
+                   env CRABBY_NOTES_STORE works too)
+  --demo           Seeded demo notes, never saved (the default
+                   when no --store is given)
+  --render <path>  Render one frame headlessly to a PNG and exit
+                   (env CRABBY_NOTES_RENDER works too)
+  --help           This text
+
+In the window: click views/notebooks/tags and notes, tick
+checkboxes, type in search for full-text search (#tag filters),
+Ctrl+N new note, Ctrl+F search, Ctrl+S save, Up/Down move in the
+list, Delete trashes the selected note. Click the title or body
+to edit (append-style P1 editor).
+";
+
+fn main() {
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("crabby-notes: {e}");
+            std::process::exit(2);
+        }
+    };
+    if args.help {
+        print!("{HELP}");
+        return;
+    }
+    let kind = args
+        .theme
+        .or_else(|| {
+            std::env::var("CRABBY_NOTES_THEME").ok().and_then(|v| {
+                match v.to_ascii_lowercase().as_str() {
+                    "light" => Some(ThemeKind::Light),
+                    "dark" => Some(ThemeKind::Dark),
+                    "glass" => Some(ThemeKind::Glass),
+                    _ => None,
+                }
+            })
+        })
+        .unwrap_or(ThemeKind::Light);
+
+    let store_path = if args.demo {
+        None
+    } else {
+        args.store
+            .clone()
+            .or_else(|| std::env::var_os("CRABBY_NOTES_STORE").map(PathBuf::from))
+    };
+    let (store, demo) = match &store_path {
+        None => (demo_store(now_unix()), true),
+        Some(path) if path.exists() => match load_store(path) {
+            Ok(s) => (s, false),
+            Err(e) => {
+                eprintln!("crabby-notes: cannot load {}: {e}", path.display());
+                std::process::exit(1);
+            }
+        },
+        Some(path) => {
+            let s = Store::new();
+            if let Err(e) = save_store(&s, path) {
+                eprintln!("crabby-notes: cannot create {}: {e}", path.display());
+                std::process::exit(1);
+            }
+            (s, false)
+        }
+    };
+
+    let mut app = App::new(theme_from(kind), store, store_path, demo);
+    let text = Text::load();
+
+    if let Some(path) = args
+        .render
+        .clone()
+        .or_else(|| std::env::var("CRABBY_NOTES_RENDER").ok())
+    {
+        let (w, h) = (1440u32, 900u32);
+        let mut fb = Framebuffer::new(w, h);
+        draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
+        let png = encode_png_argb(fb.pixels(), w, h);
+        if let Some(parent) = PathBuf::from(&path).parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        std::fs::write(&path, png).expect("write screenshot png");
+        println!("rendered {path} ({w}x{h})");
+        return;
+    }
+
+    let config = WindowConfig {
+        title: "Crabby Notes".into(),
+        width: 1280,
+        height: 820,
+    };
+    let mut window = match create_window(&config) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("crabby-notes: {e}");
+            std::process::exit(1);
+        }
+    };
+    let (mut w, mut h) = window.size();
+    let mut dirty = true;
+    loop {
+        match window.next_event(Duration::from_millis(80)) {
+            Some(Event::Close) => break,
+            Some(Event::Resize { width, height }) => {
+                w = width;
+                h = height;
+                dirty = true;
+            }
+            Some(Event::MouseMove { x, y, .. }) => {
+                app.hover = Point::new(x as f32, y as f32);
+                dirty = true;
+            }
+            Some(Event::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                ..
+            }) => {
+                app.click(Point::new(x as f32, y as f32), w as f32, h as f32);
+                dirty = true;
+            }
+            Some(Event::Wheel { x, y, delta_y, .. }) => {
+                let l = layout(w as f32, h as f32);
+                let pt = Point::new(x as f32, y as f32);
+                if l.list.contains(pt) {
+                    let ids = app.visible_ids().len();
+                    if delta_y > 0.0 {
+                        app.list_scroll = (app.list_scroll + 1).min(ids.saturating_sub(1));
+                    } else if delta_y < 0.0 {
+                        app.list_scroll = app.list_scroll.saturating_sub(1);
+                    }
+                } else if l.editor.contains(pt) {
+                    app.editor_scroll = (app.editor_scroll + delta_y * 42.0).clamp(0.0, 4000.0);
+                }
+                dirty = true;
+            }
+            Some(Event::Text(s)) => {
+                if app.focus != Focus::None {
+                    app.type_text(&s);
+                    dirty = true;
+                }
+            }
+            Some(Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+            }) => {
+                let primary = modifiers.primary();
+                match key {
+                    Key::Char(c) if primary && c.eq_ignore_ascii_case(&'n') => app.new_note(),
+                    Key::Char(c) if primary && c.eq_ignore_ascii_case(&'f') => {
+                        app.focus = Focus::Search
+                    }
+                    Key::Char(c) if primary && c.eq_ignore_ascii_case(&'s') => app.save_now(),
+                    Key::Escape => {
+                        if app.focus == Focus::Search && !app.query.is_empty() {
+                            app.query.clear();
+                            let ids = app.visible_ids();
+                            app.selected = ids.first().copied();
+                        }
+                        app.focus = Focus::None;
+                    }
+                    Key::Backspace => app.backspace(),
+                    Key::Enter => {
+                        if app.focus == Focus::Body {
+                            app.type_text("\n");
+                        } else if app.focus == Focus::Title {
+                            app.focus = Focus::Body;
+                        }
+                    }
+                    Key::Down if app.focus == Focus::None || app.focus == Focus::Search => {
+                        app.move_selection(1)
+                    }
+                    Key::Up if app.focus == Focus::None || app.focus == Focus::Search => {
+                        app.move_selection(-1)
+                    }
+                    Key::Delete if app.focus == Focus::None => {
+                        if let Some(id) = app.selected {
+                            app.store.trash(id, now_unix());
+                            app.after_change("Moved to Trash. Restore it from the Trash view.");
+                        }
+                    }
+                    _ => {}
+                }
+                dirty = true;
+            }
+            _ => {}
+        }
+        if dirty {
+            let scale = window.scale_factor();
+            let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
+            let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
+            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
+            window.present(fb.pixels(), pw, ph);
+            dirty = false;
+        }
+    }
+    // Final save on close when backed by a real store.
+    if let Some(path) = &app.store_path {
+        let _ = save_store(&app.store, path);
+    }
+}

@@ -1,0 +1,1878 @@
+//! Crabby Security Center — standalone app on the Crabby UI engine
+//! (own platform/render/text/theme crates, no frameworks, no new
+//! dependencies, no emojis: icons are vector-drawn).
+//!
+//! Honest by design: this is not an antivirus. It shows what
+//! read-only probes verified, labels the rest "not verified",
+//! hashes/quarantines files, runs ClamAV only when installed, and
+//! gates agent access behind deny-by-default scopes with a
+//! tamper-evident audit log.
+//!
+//!   crabby-security [--theme light|dark|glass]
+//!   crabby-security --render out.png [--page overview|scan|privacy|agent]
+//!   crabby-security --once | --json | --hash FILE | --scan FILE
+//! Env equivalents: CRABBY_SEC_THEME, CRABBY_SEC_RENDER.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::time::Duration;
+
+use crabby_security::*;
+use crabby_text::{AlphaBitmap, Font};
+use foundation::{Color, Point, Rect};
+use platform::{create_window, Event, Key, MouseButton, WindowConfig};
+use render::{Framebuffer, Painter};
+use ui::{Theme, ThemeKind};
+
+const BRAND: Color = Color::rgb(0xf0, 0x64, 0x23);
+const GREEN: Color = Color::rgb(0x16, 0xa3, 0x4a);
+const AMBER: Color = Color::rgb(0xd9, 0x77, 0x06);
+const RED: Color = Color::rgb(0xdc, 0x26, 0x26);
+const GREY: Color = Color::rgb(0x8a, 0x94, 0xa6);
+const BLUE: Color = Color::rgb(0x25, 0x63, 0xeb);
+
+// ---------- text (same glyph-cache approach as the explorer/shell) ----------
+struct Text {
+    font: Option<Font>,
+    cache: RefCell<HashMap<(char, u32), (AlphaBitmap, f32)>>,
+}
+impl Text {
+    fn load() -> Self {
+        Self {
+            font: crabby_text::load_ui_font(),
+            cache: RefCell::new(HashMap::new()),
+        }
+    }
+    fn width(&self, s: &str, size: f32) -> f32 {
+        self.font
+            .as_ref()
+            .map(|f| f.measure(s, size))
+            .unwrap_or(s.len() as f32 * size * 0.55)
+    }
+    fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
+        let Some(font) = &self.font else { return };
+        let k = p.scale();
+        let ds = size * k;
+        let mut pen = x;
+        for ch in s.chars() {
+            let key = (ch, (ds * 16.0).round() as u32);
+            let mut cache = self.cache.borrow_mut();
+            if !cache.contains_key(&key) {
+                let gid = font.glyph_id(ch);
+                let adv = font.advance(gid) * size / font.units_per_em() as f32;
+                cache.insert(key, (font.rasterize(gid, ds), adv));
+            }
+            let (bmp, adv) = &cache[&key];
+            let adv = *adv;
+            p.glyph_at(
+                bmp,
+                pen + bmp.left as f32 / k,
+                baseline - bmp.top as f32 / k,
+                color,
+            );
+            drop(cache);
+            pen += adv;
+        }
+    }
+    fn draw_center(
+        &self,
+        p: &mut Painter,
+        s: &str,
+        cx: f32,
+        baseline: f32,
+        size: f32,
+        color: Color,
+    ) {
+        self.draw(p, s, cx - self.width(s, size) / 2.0, baseline, size, color);
+    }
+    fn fit(&self, s: &str, size: f32, max: f32) -> String {
+        if self.width(s, size) <= max {
+            return s.into();
+        }
+        let mut out = String::new();
+        for ch in s.chars() {
+            if self.width(&out, size) + self.width("…", size) > max {
+                break;
+            }
+            out.push(ch);
+        }
+        out.push('…');
+        out
+    }
+    /// Greedy word wrap, at most `max_lines` lines (last one ellipsized).
+    fn wrap(&self, s: &str, size: f32, max_w: f32, max_lines: usize) -> Vec<String> {
+        let mut lines: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        for word in s.split_whitespace() {
+            let trial = if cur.is_empty() {
+                word.to_string()
+            } else {
+                format!("{cur} {word}")
+            };
+            if self.width(&trial, size) <= max_w {
+                cur = trial;
+            } else {
+                if !cur.is_empty() {
+                    lines.push(std::mem::take(&mut cur));
+                }
+                cur = word.to_string();
+                if lines.len() == max_lines {
+                    break;
+                }
+            }
+        }
+        if lines.len() < max_lines && !cur.is_empty() {
+            lines.push(cur);
+        }
+        if let Some(last) = lines.last_mut() {
+            *last = self.fit(last, size, max_w);
+        }
+        lines
+    }
+}
+
+// ---------- app state ----------
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Overview,
+    Scan,
+    Privacy,
+    Agent,
+}
+impl Page {
+    const ALL: [Page; 4] = [Page::Overview, Page::Scan, Page::Privacy, Page::Agent];
+    fn label(self) -> &'static str {
+        match self {
+            Page::Overview => "Overview",
+            Page::Scan => "Scan & quarantine",
+            Page::Privacy => "Privacy",
+            Page::Agent => "Agent API & audit",
+        }
+    }
+    fn from_id(s: &str) -> Page {
+        match s {
+            "scan" => Page::Scan,
+            "privacy" => Page::Privacy,
+            "agent" => Page::Agent,
+            _ => Page::Overview,
+        }
+    }
+}
+
+enum Dialog {
+    Info { title: String, body: String },
+    ConfirmGrant(AgentScope),
+}
+
+struct App {
+    theme: Theme,
+    page: Page,
+    report: ProtectionReport,
+    policy: AgentPolicy,
+    privacy: PrivacySettings,
+    engine: ScanEngine,
+    quarantine: QuarantineStore,
+    audit: AuditLog,
+    last_scan: Option<ScanResult>,
+    hover: Point,
+    status: String,
+    dialog: Option<Dialog>,
+}
+
+impl App {
+    fn new(theme: Theme) -> Self {
+        let policy = AgentPolicy::new();
+        let engine = detect_scan_engine();
+        let report = probe_all(&policy, &engine);
+        let mut audit = AuditLog::new();
+        audit.append_local(
+            "security.center.opened",
+            &report.hostname,
+            "session audit started; agent scopes deny-by-default",
+        );
+        Self {
+            theme,
+            page: Page::Overview,
+            report,
+            policy,
+            privacy: PrivacySettings::new(),
+            engine,
+            quarantine: QuarantineStore::new(),
+            audit,
+            last_scan: None,
+            hover: Point::new(-100.0, -100.0),
+            status: "Probes are read-only. Nothing was changed on this system.".into(),
+            dialog: None,
+        }
+    }
+    fn refresh(&mut self) {
+        self.engine = detect_scan_engine();
+        self.report = probe_all(&self.policy, &self.engine);
+        self.status = "Re-checked. Probes are read-only; nothing was changed.".into();
+    }
+    fn agent_api_enabled(&self) -> bool {
+        self.privacy
+            .get("agent-api")
+            .map(|t| t.enabled)
+            .unwrap_or(false)
+    }
+    fn hash_self(&mut self, scan: bool) {
+        let exe = match std::env::current_exe() {
+            Ok(e) => e,
+            Err(e) => {
+                self.status = format!("Could not locate this app binary: {e}");
+                return;
+            }
+        };
+        let result = if scan {
+            scan_file(&exe, &self.engine)
+        } else {
+            hash_file(&exe).map(|hash| ScanResult {
+                hash,
+                verdict: ScanVerdict::NotScanned {
+                    reason: "hash only; no scan was requested".into(),
+                },
+                scanned_unix: now_unix(),
+            })
+        };
+        match result {
+            Ok(r) => {
+                self.audit.append_local(
+                    if scan {
+                        "security.scan.file"
+                    } else {
+                        "security.hash.file"
+                    },
+                    &r.hash.path.to_string_lossy(),
+                    &r.verdict.label(),
+                );
+                self.status = r.verdict.label();
+                self.last_scan = Some(r);
+            }
+            Err(e) => self.status = e,
+        }
+    }
+    fn scan_dropped(&mut self, path: std::path::PathBuf) {
+        self.page = Page::Scan;
+        match scan_file(&path, &self.engine) {
+            Ok(r) => {
+                self.audit.append_local(
+                    "security.scan.file",
+                    &r.hash.path.to_string_lossy(),
+                    &r.verdict.label(),
+                );
+                self.status = r.verdict.label();
+                self.last_scan = Some(r);
+            }
+            Err(e) => self.status = e,
+        }
+    }
+    fn toggle_privacy(&mut self, id: &'static str) {
+        let cur = self.privacy.get(id).map(|t| t.enabled).unwrap_or(false);
+        match self.privacy.set(id, !cur) {
+            Ok(_) => {
+                let t = self.privacy.get(id).unwrap();
+                self.audit.append_local(
+                    "security.privacy.set",
+                    id,
+                    if t.enabled { "on" } else { "off" },
+                );
+                self.status = if t.source == ToggleSource::SystemModel {
+                    format!(
+                        "\"{}\" recorded as a model only; change it in system settings to apply.",
+                        t.label
+                    )
+                } else {
+                    format!(
+                        "\"{}\" is now {}.",
+                        t.label,
+                        if t.enabled { "on" } else { "off" }
+                    )
+                };
+                if id == "agent-api" {
+                    self.report = probe_all(&self.policy, &self.engine);
+                }
+            }
+            Err(e) => {
+                self.dialog = Some(Dialog::Info {
+                    title: "Locked setting".into(),
+                    body: e,
+                });
+            }
+        }
+    }
+    fn toggle_scope(&mut self, scope: AgentScope) {
+        if self.policy.is_granted(scope) {
+            let _ = self.policy.set_granted(scope, false);
+            self.audit
+                .append_local("security.permissions.revoke", scope.id(), "revoked by user");
+            self.status = format!("Revoked agent scope {}.", scope.id());
+            self.report = probe_all(&self.policy, &self.engine);
+        } else if scope.is_write() {
+            // Granting write access always goes through an opaque
+            // confirmation dialog first.
+            self.dialog = Some(Dialog::ConfirmGrant(scope));
+        } else {
+            match self.policy.set_granted(scope, true) {
+                Ok(()) => {
+                    self.audit.append_local(
+                        "security.permissions.grant",
+                        scope.id(),
+                        "granted by user",
+                    );
+                    self.status = format!(
+                        "Granted {}. It takes effect only while the Agent API privacy toggle is on.",
+                        scope.id()
+                    );
+                    self.report = probe_all(&self.policy, &self.engine);
+                }
+                Err(e) => {
+                    self.dialog = Some(Dialog::Info {
+                        title: "Cannot grant".into(),
+                        body: e,
+                    })
+                }
+            }
+        }
+    }
+    fn confirm_dialog(&mut self) {
+        if let Some(Dialog::ConfirmGrant(scope)) = self.dialog.take() {
+            match self.policy.set_granted(scope, true) {
+                Ok(()) => {
+                    self.audit.append_local(
+                        "security.permissions.grant",
+                        scope.id(),
+                        "write scope granted after confirmation",
+                    );
+                    self.status = format!(
+                        "Granted write scope {}. Each agent action still needs your confirmation.",
+                        scope.id()
+                    );
+                    self.report = probe_all(&self.policy, &self.engine);
+                }
+                Err(e) => self.status = e,
+            }
+        } else {
+            self.dialog = None;
+        }
+    }
+}
+
+// ---------- layout ----------
+struct Layout {
+    sidebar: Rect,
+    nav: [Rect; 4],
+    content: Rect,
+    theme_btns: [Rect; 3],
+    refresh_btn: Rect,
+    about_btn: Rect,
+    footer: Rect,
+}
+
+fn layout(w: f32, h: f32) -> Layout {
+    let sidebar = Rect::new(0.0, 0.0, 236.0, h);
+    let nav = [
+        Rect::new(16.0, 118.0, 204.0, 44.0),
+        Rect::new(16.0, 168.0, 204.0, 44.0),
+        Rect::new(16.0, 218.0, 204.0, 44.0),
+        Rect::new(16.0, 268.0, 204.0, 44.0),
+    ];
+    let content = Rect::new(260.0, 0.0, w - 260.0 - 24.0, h);
+    let refresh_btn = Rect::new(content.right() - 92.0, 20.0, 92.0, 36.0);
+    let tx = refresh_btn.x() - 12.0 - 192.0;
+    let theme_btns = [
+        Rect::new(tx, 20.0, 64.0, 36.0),
+        Rect::new(tx + 64.0, 20.0, 64.0, 36.0),
+        Rect::new(tx + 128.0, 20.0, 64.0, 36.0),
+    ];
+    Layout {
+        sidebar,
+        nav,
+        content,
+        theme_btns,
+        refresh_btn,
+        about_btn: Rect::new(16.0, h - 116.0, 204.0, 40.0),
+        footer: Rect::new(content.x(), h - 40.0, content.width(), 28.0),
+    }
+}
+
+fn status_color(s: Status) -> Color {
+    match s {
+        Status::Protected => GREEN,
+        Status::Attention => AMBER,
+        Status::AtRisk => RED,
+        Status::Unknown => GREY,
+        Status::NotAvailable => GREY,
+    }
+}
+
+// ---------- vector icons (no emojis, no icon font) ----------
+fn icon_shield(p: &mut Painter, cx: f32, cy: f32, r: f32, color: Color) {
+    let pts = [
+        Point::new(cx, cy - r),
+        Point::new(cx + r * 0.82, cy - r * 0.62),
+        Point::new(cx + r * 0.82, cy + r * 0.15),
+        Point::new(cx, cy + r),
+        Point::new(cx - r * 0.82, cy + r * 0.15),
+        Point::new(cx - r * 0.82, cy - r * 0.62),
+    ];
+    p.polygon(&pts, color);
+}
+fn icon_check(p: &mut Painter, cx: f32, cy: f32, r: f32, color: Color) {
+    p.line(
+        Point::new(cx - r * 0.55, cy + r * 0.05),
+        Point::new(cx - r * 0.12, cy + r * 0.5),
+        2.4,
+        color,
+    );
+    p.line(
+        Point::new(cx - r * 0.12, cy + r * 0.5),
+        Point::new(cx + r * 0.6, cy - r * 0.45),
+        2.4,
+        color,
+    );
+}
+fn icon_warn(p: &mut Painter, cx: f32, cy: f32, r: f32, color: Color) {
+    let pts = [
+        Point::new(cx, cy - r * 0.85),
+        Point::new(cx + r * 0.9, cy + r * 0.7),
+        Point::new(cx - r * 0.9, cy + r * 0.7),
+    ];
+    p.polygon(&pts, color);
+    p.line(
+        Point::new(cx, cy - r * 0.25),
+        Point::new(cx, cy + r * 0.3),
+        2.4,
+        Color::WHITE,
+    );
+    p.circle(Point::new(cx, cy + r * 0.48), 1.6, Color::WHITE);
+}
+fn icon_status(p: &mut Painter, cx: f32, cy: f32, s: Status) {
+    let c = status_color(s);
+    match s {
+        Status::Protected => {
+            p.circle(Point::new(cx, cy), 11.0, c);
+            icon_check(p, cx, cy, 8.0, Color::WHITE);
+        }
+        Status::Attention => icon_warn(p, cx, cy, 12.0, c),
+        Status::AtRisk => {
+            p.circle(Point::new(cx, cy), 11.0, c);
+            p.line(
+                Point::new(cx - 4.5, cy - 4.5),
+                Point::new(cx + 4.5, cy + 4.5),
+                2.6,
+                Color::WHITE,
+            );
+            p.line(
+                Point::new(cx + 4.5, cy - 4.5),
+                Point::new(cx - 4.5, cy + 4.5),
+                2.6,
+                Color::WHITE,
+            );
+        }
+        Status::Unknown | Status::NotAvailable => {
+            p.circle_border(Point::new(cx, cy), 10.5, 2.0, c);
+            p.line(Point::new(cx, cy - 4.5), Point::new(cx, cy + 1.5), 2.4, c);
+            p.circle(Point::new(cx, cy + 4.8), 1.6, c);
+        }
+    }
+}
+fn icon_category(p: &mut Painter, cat: Category, cx: f32, cy: f32, color: Color) {
+    match cat {
+        Category::Firewall => {
+            // Brick wall.
+            for row in 0..3 {
+                let y = cy - 9.0 + row as f32 * 7.0;
+                let off = if row % 2 == 0 { 0.0 } else { 6.0 };
+                for col in 0..3 {
+                    let x = cx - 13.0 + off + col as f32 * 9.0;
+                    if x + 8.0 <= cx + 14.0 {
+                        p.rounded_rect(Rect::new(x, y, 8.0, 5.5), 1.5, color);
+                    }
+                }
+            }
+        }
+        Category::Updates => {
+            // Circular arrow (arc segments + head).
+            let mut prev: Option<Point> = None;
+            for i in 0..=20 {
+                let a = -0.4 + (i as f32 / 20.0) * 4.6;
+                let pt = Point::new(cx + a.cos() * 10.0, cy + a.sin() * 10.0);
+                if let Some(pr) = prev {
+                    p.line(pr, pt, 2.4, color);
+                }
+                prev = Some(pt);
+            }
+            let tip = Point::new(cx + (-0.4f32).cos() * 10.0, cy + (-0.4f32).sin() * 10.0);
+            p.polygon(
+                &[
+                    tip,
+                    Point::new(tip.x - 7.0, tip.y - 1.0),
+                    Point::new(tip.x - 1.0, tip.y + 7.0),
+                ],
+                color,
+            );
+        }
+        Category::DiskEncryption => {
+            // Padlock.
+            p.circle_border(Point::new(cx, cy - 4.0), 6.5, 2.6, color);
+            p.rounded_rect(Rect::new(cx - 10.0, cy - 4.0, 20.0, 15.0), 3.0, color);
+            p.circle(Point::new(cx, cy + 2.5), 2.6, Color::WHITE);
+            p.line(
+                Point::new(cx, cy + 4.0),
+                Point::new(cx, cy + 7.5),
+                2.6,
+                Color::WHITE,
+            );
+        }
+        Category::Account => {
+            p.circle(Point::new(cx, cy - 5.0), 6.0, color);
+            p.polygon(
+                &[
+                    Point::new(cx - 11.0, cy + 11.0),
+                    Point::new(cx - 8.0, cy + 2.0),
+                    Point::new(cx + 8.0, cy + 2.0),
+                    Point::new(cx + 11.0, cy + 11.0),
+                ],
+                color,
+            );
+        }
+        Category::AppPermissions => {
+            for dx in [-11.0, 1.0] {
+                for dy in [-11.0, 1.0] {
+                    p.rounded_rect(Rect::new(cx + dx, cy + dy, 10.0, 10.0), 2.5, color);
+                }
+            }
+        }
+        Category::AgentApi => {
+            // Agent head: antenna + rounded rect + eyes.
+            p.line(
+                Point::new(cx, cy - 8.0),
+                Point::new(cx, cy - 14.0),
+                2.4,
+                color,
+            );
+            p.circle(Point::new(cx, cy - 15.5), 2.6, color);
+            p.rounded_rect(Rect::new(cx - 12.0, cy - 8.0, 24.0, 19.0), 5.0, color);
+            p.circle(Point::new(cx - 5.0, cy), 2.2, Color::WHITE);
+            p.circle(Point::new(cx + 5.0, cy), 2.2, Color::WHITE);
+            p.line(
+                Point::new(cx - 5.0, cy + 6.0),
+                Point::new(cx + 5.0, cy + 6.0),
+                2.2,
+                Color::WHITE,
+            );
+        }
+        Category::MalwareScan => {
+            icon_shield(p, cx, cy, 13.0, color);
+            p.circle_border(Point::new(cx + 1.0, cy - 1.0), 4.5, 2.2, Color::WHITE);
+            p.line(
+                Point::new(cx + 4.5, cy + 2.5),
+                Point::new(cx + 8.0, cy + 6.0),
+                2.4,
+                Color::WHITE,
+            );
+        }
+    }
+}
+fn icon_nav(p: &mut Painter, page: Page, cx: f32, cy: f32, color: Color) {
+    match page {
+        Page::Overview => icon_shield(p, cx, cy, 11.0, color),
+        Page::Scan => icon_category(p, Category::MalwareScan, cx, cy, color),
+        Page::Privacy => icon_category(p, Category::DiskEncryption, cx, cy, color),
+        Page::Agent => icon_category(p, Category::AgentApi, cx, cy, color),
+    }
+}
+
+// ---------- drawing ----------
+fn panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
+    let t = &app.theme;
+    if t.is_glass() {
+        p.shadow(
+            r,
+            radius,
+            Point::new(0.0, 6.0),
+            18.0,
+            Color::BLACK.with_alpha(90),
+        );
+        p.glass_panel(r, radius, t.content, 6.0);
+    } else {
+        p.rounded_rect(r, radius, t.content);
+    }
+    p.border(r, radius, 1.0, t.border);
+}
+
+fn pill(text: &Text, p: &mut Painter, label: &str, right: f32, cy: f32, color: Color) -> Rect {
+    let w = text.width(label, 12.0) + 38.0;
+    let r = Rect::new(right - w, cy - 13.0, w, 26.0);
+    p.rounded_rect(r, 13.0, color.with_alpha(34));
+    p.border(r, 13.0, 1.0, color.with_alpha(160));
+    p.circle(Point::new(r.x() + 13.0, cy), 4.0, color);
+    text.draw(p, label, r.x() + 22.0, cy + 4.5, 12.0, color);
+    r
+}
+
+fn button(
+    app: &App,
+    text: &Text,
+    p: &mut Painter,
+    r: Rect,
+    label: &str,
+    filled: bool,
+    enabled: bool,
+) {
+    let t = &app.theme;
+    let hover = enabled && r.contains(app.hover);
+    if filled {
+        let c = if t.is_glass() { BRAND } else { t.accent };
+        p.rounded_rect(r, 10.0, c.with_alpha(if enabled { 255 } else { 80 }));
+        text.draw_center(
+            p,
+            label,
+            r.center().x,
+            r.center().y + 5.0,
+            13.5,
+            Color::WHITE.with_alpha(if enabled { 255 } else { 160 }),
+        );
+    } else {
+        p.rounded_rect(r, 10.0, if hover { t.control_hover } else { t.control });
+        p.border(r, 10.0, 1.0, t.border);
+        text.draw_center(
+            p,
+            label,
+            r.center().x,
+            r.center().y + 5.0,
+            13.5,
+            t.text.with_alpha(if enabled { 255 } else { 110 }),
+        );
+    }
+}
+
+fn toggle_switch(
+    p: &mut Painter,
+    right: f32,
+    cy: f32,
+    on: bool,
+    locked: bool,
+    accent: Color,
+    track_off: Color,
+) {
+    let r = Rect::new(right - 52.0, cy - 15.0, 52.0, 30.0);
+    let track = if on { accent } else { track_off };
+    p.rounded_rect(r, 15.0, track.with_alpha(if locked { 140 } else { 255 }));
+    let knob_x = if on { r.right() - 15.0 } else { r.x() + 15.0 };
+    p.circle(Point::new(knob_x, cy), 11.0, Color::WHITE);
+    if locked {
+        // Tiny padlock dot on the knob: locked state is visible.
+        p.circle(Point::new(knob_x, cy), 3.2, GREY);
+    }
+}
+
+fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+    let t = &app.theme;
+    let l = layout(w, h);
+    let mut p = Painter::new(fb);
+    p.set_scale(scale);
+
+    if t.is_glass() {
+        p.rounded_rect_gradient(
+            Rect::new(0.0, 0.0, w, h),
+            0.0,
+            Color::rgb(0x1e, 0x3a, 0x5f),
+            Color::rgb(0x10, 0x1e, 0x33),
+        );
+        p.circle(Point::new(w * 0.88, h * 0.08), 170.0, BRAND.with_alpha(30));
+        p.circle(
+            Point::new(w * 0.05, h * 0.95),
+            150.0,
+            Color::rgb(0x4c, 0xc2, 0xff).with_alpha(24),
+        );
+    } else {
+        p.clear(t.background);
+    }
+
+    // Sidebar.
+    if t.is_glass() {
+        p.glass_panel(Rect::new(8.0, 8.0, 220.0, h - 16.0), 16.0, t.surface, 6.0);
+        p.border(Rect::new(8.0, 8.0, 220.0, h - 16.0), 16.0, 1.0, t.border);
+    } else {
+        p.fill_rect(l.sidebar, t.surface);
+        p.line(Point::new(236.0, 0.0), Point::new(236.0, h), 1.0, t.border);
+    }
+    // Crab mark + wordmark.
+    let cy = 44.0;
+    p.circle(Point::new(44.0, cy), 17.0, BRAND);
+    p.circle(Point::new(38.0, cy - 5.0), 3.2, Color::WHITE);
+    p.circle(Point::new(50.0, cy - 5.0), 3.2, Color::WHITE);
+    p.circle(
+        Point::new(38.0, cy - 5.0),
+        1.5,
+        Color::rgb(0x1b, 0x1b, 0x1b),
+    );
+    p.circle(
+        Point::new(50.0, cy - 5.0),
+        1.5,
+        Color::rgb(0x1b, 0x1b, 0x1b),
+    );
+    text.draw(&mut p, "Crabby", 72.0, 42.0, 19.0, t.text);
+    text.draw(&mut p, "Security Center", 72.0, 62.0, 14.0, t.text_muted);
+    text.draw(&mut p, "Not an antivirus.", 28.0, 92.0, 12.5, t.text_faint);
+    text.draw(
+        &mut p,
+        "Verified status, honestly labeled.",
+        28.0,
+        108.0,
+        12.5,
+        t.text_faint,
+    );
+
+    for (i, page) in Page::ALL.into_iter().enumerate() {
+        let r = l.nav[i];
+        let active = app.page == page;
+        if active {
+            p.rounded_rect(
+                r,
+                10.0,
+                if t.is_glass() {
+                    BRAND.with_alpha(70)
+                } else {
+                    t.surface_selected
+                },
+            );
+        } else if r.contains(app.hover) {
+            p.rounded_rect(r, 10.0, t.surface_hover);
+        }
+        let col = if active && !t.is_glass() {
+            t.accent
+        } else if active {
+            Color::WHITE
+        } else {
+            t.text_muted
+        };
+        icon_nav(&mut p, page, r.x() + 26.0, r.center().y, col);
+        text.draw(
+            &mut p,
+            page.label(),
+            r.x() + 50.0,
+            r.center().y + 5.0,
+            14.0,
+            if active { t.text } else { t.text_muted },
+        );
+        if page == Page::Overview {
+            let s = app.report.score;
+            let badge = format!("{}", s.value);
+            pill(
+                text,
+                &mut p,
+                &badge,
+                r.right() - 10.0,
+                r.center().y,
+                status_color(if s.at_risk > 0 {
+                    Status::AtRisk
+                } else if s.attention > 0 {
+                    Status::Attention
+                } else {
+                    Status::Protected
+                }),
+            );
+        }
+    }
+    button(
+        app,
+        text,
+        &mut p,
+        l.about_btn,
+        "What this tool does",
+        false,
+        true,
+    );
+    text.draw(
+        &mut p,
+        &text.fit(&app.report.hostname, 12.0, 200.0),
+        28.0,
+        h - 48.0,
+        12.0,
+        t.text_faint,
+    );
+    text.draw(
+        &mut p,
+        &format!("{} · read-only probes", app.report.os),
+        28.0,
+        h - 30.0,
+        12.0,
+        t.text_faint,
+    );
+
+    // Header.
+    text.draw(&mut p, app.page.label(), l.content.x(), 40.0, 24.0, t.text);
+    let sub = match app.page {
+        Page::Overview => "What read-only probes verified on this device, and what they could not.",
+        Page::Scan => "Hash and quarantine files. Scanning happens only with a real engine.",
+        Page::Privacy => {
+            "Crabby privacy promises and toggles. System settings are labeled as models."
+        }
+        Page::Agent => "Deny-by-default agent scopes. Every decision lands in the audit log.",
+    };
+    text.draw(&mut p, sub, l.content.x() + 1.0, 62.0, 13.0, t.text_muted);
+
+    let seg = Rect::new(l.theme_btns[0].x(), l.theme_btns[0].y(), 192.0, 36.0);
+    p.rounded_rect(seg, 10.0, t.control);
+    p.border(seg, 10.0, 1.0, t.border);
+    for (i, (label, kind)) in [
+        ("Light", ThemeKind::Light),
+        ("Dark", ThemeKind::Dark),
+        ("Glass", ThemeKind::Glass),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let r = l.theme_btns[i];
+        if t.kind == kind {
+            p.rounded_rect(
+                Rect::new(r.x() + 3.0, r.y() + 3.0, r.width() - 6.0, r.height() - 6.0),
+                8.0,
+                if t.is_glass() { BRAND } else { t.accent },
+            );
+        }
+        text.draw_center(
+            &mut p,
+            label,
+            r.center().x,
+            r.center().y + 5.0,
+            13.0,
+            if t.kind == kind {
+                Color::WHITE
+            } else {
+                t.text_muted
+            },
+        );
+    }
+    button(app, text, &mut p, l.refresh_btn, "Re-check", false, true);
+
+    match app.page {
+        Page::Overview => draw_overview(app, text, &mut p, &l),
+        Page::Scan => draw_scan(app, text, &mut p, &l),
+        Page::Privacy => draw_privacy(app, text, &mut p, &l),
+        Page::Agent => draw_agent(app, text, &mut p, &l),
+    }
+
+    // Footer status.
+    text.draw(
+        &mut p,
+        &text.fit(&app.status, 12.5, l.footer.width()),
+        l.footer.x(),
+        l.footer.center().y + 4.0,
+        12.5,
+        t.text_faint,
+    );
+
+    if app.dialog.is_some() {
+        draw_dialog(app, text, &mut p, w, h);
+    }
+}
+
+fn score_ring(p: &mut Painter, cx: f32, cy: f32, r: f32, value: u32, color: Color, track: Color) {
+    let steps = 72;
+    let frac = value as f32 / 100.0;
+    for i in 0..steps {
+        let a0 = -std::f32::consts::FRAC_PI_2 + (i as f32 / steps as f32) * std::f32::consts::TAU;
+        let a1 =
+            -std::f32::consts::FRAC_PI_2 + ((i + 1) as f32 / steps as f32) * std::f32::consts::TAU;
+        let c = if (i as f32 / steps as f32) < frac {
+            color
+        } else {
+            track
+        };
+        p.line(
+            Point::new(cx + a0.cos() * r, cy + a0.sin() * r),
+            Point::new(cx + a1.cos() * r, cy + a1.sin() * r),
+            9.0,
+            c,
+        );
+    }
+}
+
+fn draw_overview(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+    let t = &app.theme;
+    let c = l.content;
+    let score = app.report.score;
+    let top = Rect::new(c.x(), 84.0, c.width(), 150.0);
+    panel(app, p, top, t.radius_lg);
+    let ring_color = if score.at_risk > 0 {
+        RED
+    } else if score.attention > 0 {
+        AMBER
+    } else {
+        GREEN
+    };
+    score_ring(
+        p,
+        top.x() + 86.0,
+        top.center().y,
+        52.0,
+        score.value,
+        ring_color,
+        t.control_hover,
+    );
+    text.draw_center(
+        p,
+        &score.value.to_string(),
+        top.x() + 86.0,
+        top.center().y + 8.0,
+        34.0,
+        t.text,
+    );
+    text.draw_center(
+        p,
+        "/ 100 verified",
+        top.x() + 86.0,
+        top.center().y + 28.0,
+        11.0,
+        t.text_faint,
+    );
+
+    let tx = top.x() + 172.0;
+    text.draw(
+        p,
+        &format!("Protection: {}", score.grade()),
+        tx,
+        top.y() + 42.0,
+        21.0,
+        t.text,
+    );
+    for (i, line) in text
+        .wrap(&score.summary(), 13.5, 430.0, 2)
+        .iter()
+        .enumerate()
+    {
+        text.draw(
+            p,
+            line,
+            tx,
+            top.y() + 66.0 + i as f32 * 19.0,
+            13.5,
+            t.text_muted,
+        );
+    }
+    text.draw(
+        p,
+        "Unverified checks neither help nor hurt the score.",
+        tx,
+        top.bottom() - 18.0,
+        12.0,
+        t.text_faint,
+    );
+
+    // Top recommendations on the right of the score panel.
+    let rx = top.right() - 300.0;
+    text.draw(p, "DO FIRST", rx, top.y() + 34.0, 11.5, t.text_faint);
+    let recs = app.report.recommendations();
+    if recs.is_empty() {
+        text.draw(
+            p,
+            "Nothing outstanding from verified checks.",
+            rx,
+            top.y() + 58.0,
+            13.0,
+            t.text_muted,
+        );
+    }
+    for (i, rec) in recs.iter().take(3).enumerate() {
+        let y = top.y() + 58.0 + i as f32 * 30.0;
+        let col = if rec.priority == 0 {
+            RED
+        } else if rec.priority == 1 {
+            AMBER
+        } else {
+            GREY
+        };
+        p.circle(Point::new(rx + 5.0, y - 4.0), 4.0, col);
+        text.draw(
+            p,
+            &text.fit(&rec.action, 12.5, 268.0),
+            rx + 18.0,
+            y,
+            12.5,
+            t.text,
+        );
+    }
+
+    // Check rows.
+    let list_y = top.bottom() + 16.0;
+    let row_h = 64.0;
+    let list = Rect::new(
+        c.x(),
+        list_y,
+        c.width(),
+        row_h * app.report.checks.len() as f32 + 8.0,
+    );
+    panel(app, p, list, t.radius_lg);
+    for (i, check) in app.report.checks.iter().enumerate() {
+        let ry = list.y() + 4.0 + i as f32 * row_h;
+        if i > 0 {
+            p.line(
+                Point::new(list.x() + 18.0, ry),
+                Point::new(list.right() - 18.0, ry),
+                1.0,
+                t.border.with_alpha(140),
+            );
+        }
+        let cy = ry + row_h / 2.0;
+        p.circle(
+            Point::new(list.x() + 40.0, cy),
+            21.0,
+            status_color(check.status).with_alpha(30),
+        );
+        icon_category(
+            p,
+            check.category,
+            list.x() + 40.0,
+            cy,
+            status_color(check.status),
+        );
+        let tx = list.x() + 76.0;
+        text.draw(p, &check.title, tx, cy - 6.0, 15.0, t.text);
+        let detail_w = list.width() - 76.0 - 190.0;
+        text.draw(
+            p,
+            &text.fit(&check.detail, 12.5, detail_w),
+            tx,
+            cy + 14.0,
+            12.5,
+            t.text_muted,
+        );
+        icon_status(p, list.right() - 168.0, cy, check.status);
+        pill(
+            text,
+            p,
+            check.status.label(),
+            list.right() - 18.0,
+            cy,
+            status_color(check.status),
+        );
+    }
+}
+
+// Scan page rects (shared by draw + click).
+struct ScanLayout {
+    hash_btn: Rect,
+    scan_btn: Rect,
+    quarantine_btn: Rect,
+}
+fn scan_layout(l: &Layout) -> ScanLayout {
+    let c = l.content;
+    let y = 84.0 + 132.0 + 16.0;
+    ScanLayout {
+        hash_btn: Rect::new(c.x() + 20.0, y + 118.0, 196.0, 40.0),
+        scan_btn: Rect::new(c.x() + 228.0, y + 118.0, 216.0, 40.0),
+        quarantine_btn: Rect::new(c.x() + 456.0, y + 118.0, 216.0, 40.0),
+    }
+}
+
+fn draw_scan(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+    let t = &app.theme;
+    let c = l.content;
+    let sl = scan_layout(l);
+
+    let engine_card = Rect::new(c.x(), 84.0, c.width(), 132.0);
+    panel(app, p, engine_card, t.radius_lg);
+    icon_category(
+        p,
+        Category::MalwareScan,
+        engine_card.x() + 44.0,
+        engine_card.center().y,
+        if app.engine.is_available() {
+            GREEN
+        } else {
+            AMBER
+        },
+    );
+    text.draw(
+        p,
+        &app.engine.label(),
+        engine_card.x() + 84.0,
+        engine_card.y() + 44.0,
+        19.0,
+        t.text,
+    );
+    let body = if app.engine.is_available() {
+        "Crabby can run ClamAV on files you choose. A \"no detection\" result means this engine, with its current signatures, found nothing — it is not a guarantee a file is safe."
+    } else {
+        "Crabby Security Center is not an antivirus and will not pretend otherwise. Without an engine it can identify files by SHA-256 and quarantine them, but it cannot declare anything clean. Install ClamAV for real scanning."
+    };
+    for (i, line) in text
+        .wrap(body, 13.0, engine_card.width() - 120.0, 3)
+        .iter()
+        .enumerate()
+    {
+        text.draw(
+            p,
+            line,
+            engine_card.x() + 84.0,
+            engine_card.y() + 70.0 + i as f32 * 19.0,
+            13.0,
+            t.text_muted,
+        );
+    }
+
+    let actions = Rect::new(c.x(), engine_card.bottom() + 16.0, c.width(), 186.0);
+    panel(app, p, actions, t.radius_lg);
+    text.draw(
+        p,
+        "Check a file",
+        actions.x() + 20.0,
+        actions.y() + 34.0,
+        16.0,
+        t.text,
+    );
+    text.draw(
+        p,
+        "Drop a file anywhere in this window, or try it on this app binary:",
+        actions.x() + 20.0,
+        actions.y() + 58.0,
+        13.0,
+        t.text_muted,
+    );
+    match &app.last_scan {
+        Some(r) => {
+            text.draw(
+                p,
+                &text.fit(&r.hash.path.to_string_lossy(), 13.0, actions.width() - 40.0),
+                actions.x() + 20.0,
+                actions.y() + 86.0,
+                13.0,
+                t.text,
+            );
+            text.draw(
+                p,
+                &format!(
+                    "SHA-256 {} · {}",
+                    short_hash(&r.hash.sha256),
+                    human_bytes(r.hash.size)
+                ),
+                actions.x() + 20.0,
+                actions.y() + 106.0,
+                12.5,
+                t.text_muted,
+            );
+        }
+        None => {
+            text.draw(
+                p,
+                "No file checked yet this session.",
+                actions.x() + 20.0,
+                actions.y() + 92.0,
+                13.0,
+                t.text_faint,
+            );
+        }
+    }
+    button(app, text, p, sl.hash_btn, "Hash this app", false, true);
+    button(
+        app,
+        text,
+        p,
+        sl.scan_btn,
+        "Scan this app",
+        true,
+        app.engine.is_available(),
+    );
+    button(
+        app,
+        text,
+        p,
+        sl.quarantine_btn,
+        "Quarantine checked file",
+        false,
+        app.last_scan.is_some(),
+    );
+
+    let q = Rect::new(c.x(), actions.bottom() + 16.0, c.width(), 252.0);
+    panel(app, p, q, t.radius_lg);
+    text.draw(p, "Quarantine", q.x() + 20.0, q.y() + 34.0, 16.0, t.text);
+    pill(
+        text,
+        p,
+        &format!("{} held", app.quarantine.held().len()),
+        q.right() - 20.0,
+        q.y() + 28.0,
+        if app.quarantine.held().is_empty() {
+            GREY
+        } else {
+            AMBER
+        },
+    );
+    if app.quarantine.entries.is_empty() {
+        text.draw(
+            p,
+            "Nothing quarantined. Held files are moved out of reach, stripped of",
+            q.x() + 20.0,
+            q.y() + 66.0,
+            13.0,
+            t.text_muted,
+        );
+        text.draw(
+            p,
+            "execute permission, and recorded by hash so restore is exact.",
+            q.x() + 20.0,
+            q.y() + 86.0,
+            13.0,
+            t.text_muted,
+        );
+        text.draw(
+            p,
+            "System paths are refused: quarantining OS binaries breaks the machine.",
+            q.x() + 20.0,
+            q.y() + 116.0,
+            12.5,
+            t.text_faint,
+        );
+        text.draw(
+            p,
+            "HOW IT WORKS",
+            q.x() + 20.0,
+            q.y() + 156.0,
+            11.5,
+            t.text_faint,
+        );
+        for (i, line) in [
+            "1. The file is hashed, then moved under its hash name; the copy is re-hashed before the original is removed.",
+            "2. Held files lose execute permission and are owner-only (0600) on unix.",
+            "3. Restore puts the exact bytes back and refuses to overwrite an existing file.",
+        ]
+        .iter()
+        .enumerate()
+        {
+            text.draw(p, &text.fit(line, 12.5, q.width() - 40.0), q.x() + 20.0, q.y() + 182.0 + i as f32 * 22.0, 12.5, t.text_muted);
+        }
+    } else {
+        for (i, e) in app.quarantine.entries.iter().take(4).enumerate() {
+            let y = q.y() + 68.0 + i as f32 * 30.0;
+            icon_status(p, q.x() + 32.0, y - 5.0, Status::Attention);
+            text.draw(
+                p,
+                &text.fit(
+                    &format!(
+                        "{} · {} · {}",
+                        e.original_path.display(),
+                        short_hash(&e.sha256),
+                        e.state.label()
+                    ),
+                    13.0,
+                    q.width() - 80.0,
+                ),
+                q.x() + 56.0,
+                y,
+                13.0,
+                t.text,
+            );
+        }
+    }
+}
+
+fn privacy_row(l: &Layout, i: usize) -> Rect {
+    Rect::new(
+        l.content.x(),
+        84.0 + i as f32 * 76.0,
+        l.content.width(),
+        68.0,
+    )
+}
+
+fn draw_privacy(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+    let t = &app.theme;
+    for (i, tog) in app.privacy.toggles.iter().enumerate() {
+        let r = privacy_row(l, i);
+        panel(app, p, r, t.radius_md);
+        text.draw(p, tog.label, r.x() + 20.0, r.y() + 28.0, 15.0, t.text);
+        if tog.locked {
+            pill(
+                text,
+                p,
+                "Locked promise",
+                r.x() + 20.0 + text.width(tog.label, 15.0) + 150.0,
+                r.y() + 22.0,
+                BLUE,
+            );
+        } else if tog.source == ToggleSource::SystemModel {
+            pill(
+                text,
+                p,
+                "System model only",
+                r.x() + 20.0 + text.width(tog.label, 15.0) + 168.0,
+                r.y() + 22.0,
+                GREY,
+            );
+        }
+        text.draw(
+            p,
+            &text.fit(tog.description, 12.5, r.width() - 110.0),
+            r.x() + 20.0,
+            r.y() + 50.0,
+            12.5,
+            t.text_muted,
+        );
+        toggle_switch(
+            p,
+            r.right() - 20.0,
+            r.center().y,
+            tog.enabled,
+            tog.locked,
+            if t.is_glass() { BRAND } else { t.accent },
+            if t.is_glass() {
+                Color::rgb(0x2c, 0x44, 0x63)
+            } else {
+                t.control_hover
+            },
+        );
+    }
+}
+
+fn agent_scope_row(l: &Layout, i: usize) -> Rect {
+    Rect::new(l.content.x(), 212.0 + i as f32 * 58.0, 470.0, 50.0)
+}
+
+fn draw_agent(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+    let t = &app.theme;
+    let c = l.content;
+    let head = Rect::new(c.x(), 84.0, c.width(), 96.0);
+    panel(app, p, head, t.radius_lg);
+    icon_category(
+        p,
+        Category::AgentApi,
+        head.x() + 42.0,
+        head.center().y,
+        if app.agent_api_enabled() {
+            AMBER
+        } else {
+            GREEN
+        },
+    );
+    text.draw(
+        p,
+        if app.agent_api_enabled() {
+            "Agent API is on"
+        } else {
+            "Agent API is off"
+        },
+        head.x() + 80.0,
+        head.y() + 40.0,
+        18.0,
+        t.text,
+    );
+    let body = if app.agent_api_enabled() {
+        "Granted scopes below are live. Read scopes answer immediately; every write still asks you first, and every decision is written to the hash-chained audit log."
+    } else {
+        "Turn it on in Privacy to let agents use granted scopes. Until then every agent request is denied, whatever is granted below."
+    };
+    for (i, line) in text
+        .wrap(body, 13.0, head.width() - 116.0, 2)
+        .iter()
+        .enumerate()
+    {
+        text.draw(
+            p,
+            line,
+            head.x() + 80.0,
+            head.y() + 64.0 + i as f32 * 19.0,
+            13.0,
+            t.text_muted,
+        );
+    }
+
+    for (i, perm) in app.policy.permissions.iter().enumerate() {
+        let r = agent_scope_row(l, i);
+        panel(app, p, r, t.radius_md);
+        text.draw(
+            p,
+            perm.scope.label(),
+            r.x() + 16.0,
+            r.y() + 24.0,
+            14.0,
+            t.text,
+        );
+        let meta = format!(
+            "{}{}",
+            perm.scope.id(),
+            if !perm.scope.delegable() {
+                " · never delegable"
+            } else if perm.scope.is_write() {
+                " · write, confirms each time"
+            } else {
+                " · read-only"
+            }
+        );
+        text.draw(p, &meta, r.x() + 16.0, r.y() + 43.0, 11.5, t.text_faint);
+        toggle_switch(
+            p,
+            r.right() - 16.0,
+            r.center().y,
+            perm.granted,
+            !perm.scope.delegable(),
+            if t.is_glass() { BRAND } else { t.accent },
+            if t.is_glass() {
+                Color::rgb(0x2c, 0x44, 0x63)
+            } else {
+                t.control_hover
+            },
+        );
+    }
+
+    // Audit viewer.
+    let ax = c.x() + 486.0;
+    let audit = Rect::new(ax, 212.0, c.right() - ax, 58.0 * 7.0 - 8.0);
+    panel(app, p, audit, t.radius_md);
+    let valid = app.audit.verify().is_ok();
+    pill(
+        text,
+        p,
+        if valid { "Chain valid" } else { "Chain broken" },
+        audit.right() - 14.0,
+        audit.y() + 24.0,
+        if valid { GREEN } else { RED },
+    );
+    text.draw(
+        p,
+        &format!("{} entries", app.audit.entries.len()),
+        audit.x() + 16.0,
+        audit.y() + 29.0,
+        13.0,
+        t.text_muted,
+    );
+    let entries: Vec<&AuditEntry> = app.audit.tail(7).iter().rev().collect();
+    if entries.is_empty() {
+        text.draw(
+            p,
+            "No agent actions recorded yet.",
+            audit.x() + 16.0,
+            audit.y() + 64.0,
+            13.0,
+            t.text_faint,
+        );
+    }
+    for (i, e) in entries.iter().enumerate() {
+        let y = audit.y() + 66.0 + i as f32 * 50.0;
+        if i > 0 {
+            p.line(
+                Point::new(audit.x() + 16.0, y - 18.0),
+                Point::new(audit.right() - 16.0, y - 18.0),
+                1.0,
+                t.border.with_alpha(130),
+            );
+        }
+        let col = match e.decision.as_str() {
+            "allow" => GREEN,
+            "confirm" => AMBER,
+            _ => RED,
+        };
+        p.circle(Point::new(audit.x() + 22.0, y - 4.0), 4.5, col);
+        text.draw(
+            p,
+            &text.fit(
+                &format!("#{} {} · {}", e.seq, e.actor, e.action),
+                12.5,
+                audit.width() - 60.0,
+            ),
+            audit.x() + 36.0,
+            y,
+            12.5,
+            t.text,
+        );
+        text.draw(
+            p,
+            &text.fit(
+                &format!("{} · {}", e.decision, e.detail),
+                11.5,
+                audit.width() - 60.0,
+            ),
+            audit.x() + 36.0,
+            y + 17.0,
+            11.5,
+            t.text_faint,
+        );
+    }
+    // Section labels last, so panel shadows cannot wash over them.
+    text.draw(
+        p,
+        "SCOPES (click to grant / revoke)",
+        c.x() + 2.0,
+        202.0,
+        11.5,
+        t.text_faint,
+    );
+    text.draw(
+        p,
+        "AUDIT LOG (hash-chained)",
+        ax + 2.0,
+        202.0,
+        11.5,
+        t.text_faint,
+    );
+}
+
+fn dialog_rect(w: f32, h: f32) -> Rect {
+    Rect::new(w / 2.0 - 280.0, h / 2.0 - 150.0, 560.0, 300.0)
+}
+fn dialog_buttons(w: f32, h: f32) -> (Rect, Rect) {
+    let d = dialog_rect(w, h);
+    (
+        Rect::new(d.right() - 292.0, d.bottom() - 64.0, 132.0, 42.0),
+        Rect::new(d.right() - 148.0, d.bottom() - 64.0, 132.0, 42.0),
+    )
+}
+
+fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let t = &app.theme;
+    // Scrim + fully opaque dialog (never glass-translucent: text
+    // over a busy page must stay readable).
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(120));
+    let d = dialog_rect(w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(140),
+    );
+    p.rounded_rect(d, 16.0, t.dialog_surface());
+    p.border(d, 16.0, 1.0, t.border);
+    let (title, body, confirm_label) = match &app.dialog {
+        Some(Dialog::Info { title, body }) => (title.clone(), body.clone(), "Got it"),
+        Some(Dialog::ConfirmGrant(scope)) => (
+            format!("Grant {}?", scope.label()),
+            format!(
+                "This is a write scope ({}). Agents will still need your confirmation for every single action, and each decision is audit-logged. You can revoke it here at any time.",
+                scope.id()
+            ),
+            "Grant scope",
+        ),
+        None => return,
+    };
+    icon_shield(p, d.x() + 44.0, d.y() + 44.0, 17.0, BRAND);
+    icon_check(p, d.x() + 44.0, d.y() + 44.0, 10.0, Color::WHITE);
+    text.draw(
+        p,
+        &text.fit(&title, 19.0, d.width() - 110.0),
+        d.x() + 76.0,
+        d.y() + 51.0,
+        19.0,
+        t.text,
+    );
+    for (i, line) in text
+        .wrap(&body, 14.0, d.width() - 56.0, 7)
+        .iter()
+        .enumerate()
+    {
+        text.draw(
+            p,
+            line,
+            d.x() + 28.0,
+            d.y() + 96.0 + i as f32 * 21.0,
+            14.0,
+            t.text_muted,
+        );
+    }
+    let (cancel, confirm) = dialog_buttons(w, h);
+    if matches!(app.dialog, Some(Dialog::ConfirmGrant(_))) {
+        button(app, text, p, cancel, "Cancel", false, true);
+    }
+    button(app, text, p, confirm, confirm_label, true, true);
+}
+
+// ---------- input ----------
+fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
+    let pt = Point::new(x, y);
+    if app.dialog.is_some() {
+        let (cancel, confirm) = dialog_buttons(w, h);
+        if confirm.contains(pt) {
+            app.confirm_dialog();
+        } else if cancel.contains(pt) || !dialog_rect(w, h).contains(pt) {
+            app.dialog = None;
+        }
+        return;
+    }
+    let l = layout(w, h);
+    for (i, kind) in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass]
+        .into_iter()
+        .enumerate()
+    {
+        if l.theme_btns[i].contains(pt) {
+            app.theme = match kind {
+                ThemeKind::Light => Theme::light(),
+                ThemeKind::Dark => Theme::dark(),
+                ThemeKind::Glass => Theme::glass(),
+            };
+            return;
+        }
+    }
+    if l.refresh_btn.contains(pt) {
+        app.refresh();
+        return;
+    }
+    for (i, page) in Page::ALL.into_iter().enumerate() {
+        if l.nav[i].contains(pt) {
+            app.page = page;
+            return;
+        }
+    }
+    if l.about_btn.contains(pt) {
+        app.dialog = Some(Dialog::Info {
+            title: "What this tool does".into(),
+            body: "Crabby Security Center reports protection status from read-only probes and labels anything it cannot verify as \"not verified\" instead of guessing. It hashes and quarantines files, runs ClamAV only when it is installed, and gates AI-agent access behind scopes you grant, with a tamper-evident audit log. It is not an antivirus, it does not change system settings, and it sends no telemetry.".into(),
+        });
+        return;
+    }
+    match app.page {
+        Page::Overview => {}
+        Page::Scan => {
+            let sl = scan_layout(&l);
+            if sl.hash_btn.contains(pt) {
+                app.hash_self(false);
+            } else if sl.scan_btn.contains(pt) {
+                if app.engine.is_available() {
+                    app.hash_self(true);
+                } else {
+                    app.dialog = Some(Dialog::Info {
+                        title: "No scan engine".into(),
+                        body: "ClamAV was not found on this system, so there is nothing honest to run. Crabby will not simulate a scan or call a file clean. Install ClamAV (or your platform antivirus) and re-check; hashing and quarantine work without it.".into(),
+                    });
+                }
+            } else if sl.quarantine_btn.contains(pt) {
+                if let Some(r) = &app.last_scan {
+                    let path = r.hash.path.clone();
+                    let dir = std::env::temp_dir().join("crabby-quarantine");
+                    match app.quarantine.quarantine_file(
+                        &path,
+                        &dir,
+                        "quarantined from Security Center",
+                    ) {
+                        Ok(id) => {
+                            app.audit.append_local(
+                                "security.quarantine.add",
+                                &path.to_string_lossy(),
+                                &format!("entry {id}"),
+                            );
+                            app.status = format!("Quarantined as entry {id} in {}.", dir.display());
+                        }
+                        Err(e) => {
+                            app.dialog = Some(Dialog::Info {
+                                title: "Quarantine refused".into(),
+                                body: e,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        Page::Privacy => {
+            for (i, tog) in app.privacy.toggles.iter().enumerate() {
+                if privacy_row(&l, i).contains(pt) {
+                    let id = tog.id;
+                    app.toggle_privacy(id);
+                    return;
+                }
+            }
+        }
+        Page::Agent => {
+            for (i, perm) in app.policy.permissions.iter().enumerate() {
+                if agent_scope_row(&l, i).contains(pt) {
+                    let scope = perm.scope;
+                    app.toggle_scope(scope);
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn theme_from(choice: ThemeChoice) -> Theme {
+    match choice {
+        ThemeChoice::Light => Theme::light(),
+        ThemeChoice::Dark => Theme::dark(),
+        ThemeChoice::Glass => Theme::glass(),
+    }
+}
+
+fn print_once() {
+    let policy = AgentPolicy::new();
+    let engine = detect_scan_engine();
+    let report = probe_all(&policy, &engine);
+    println!(
+        "Crabby Security Center — {} ({}) · score {}/100 ({})",
+        report.hostname,
+        report.os,
+        report.score.value,
+        report.score.grade()
+    );
+    println!("{}", report.score.summary());
+    println!(
+        "Scan engine: {} · this tool is not an antivirus",
+        engine.label()
+    );
+    for c in &report.checks {
+        println!("\n[{}] {}", c.status.label(), c.title);
+        println!("  {}", c.detail);
+        println!("  evidence: {}", c.evidence);
+        if let Some(r) = &c.recommendation {
+            println!("  next: {r}");
+        }
+    }
+    let recs = report.recommendations();
+    if !recs.is_empty() {
+        println!("\nRecommendations (worst first):");
+        for r in recs {
+            println!("  - {}: {}", r.category.label(), r.action);
+        }
+    }
+}
+
+fn render_png(app: &mut App, text: &Text, path: &str) {
+    // Real session state for the screenshot: on the scan page, hash
+    // this binary for real; nothing is staged or faked.
+    if app.page == Page::Scan && app.last_scan.is_none() {
+        app.hash_self(app.engine.is_available());
+    }
+    let (w, h) = (1180u32, 800u32);
+    let mut fb = Framebuffer::new(w, h);
+    draw(app, text, &mut fb, w as f32, h as f32, 1.0);
+    let png = encode_png_argb(fb.pixels(), w, h);
+    std::fs::write(path, png).expect("write screenshot png");
+    println!("rendered {path} ({w}x{h})");
+}
+
+fn main() {
+    let args = match parse_args(std::env::args().skip(1)) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("crabby-security: {e}");
+            std::process::exit(2);
+        }
+    };
+    if args.help {
+        print!("{HELP}");
+        return;
+    }
+    if let Some(file) = &args.hash {
+        match hash_file(std::path::Path::new(file)) {
+            Ok(h) => println!(
+                "{}  {}  ({})",
+                h.sha256,
+                h.path.display(),
+                human_bytes(h.size)
+            ),
+            Err(e) => {
+                eprintln!("crabby-security: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if let Some(file) = &args.scan {
+        let engine = detect_scan_engine();
+        match scan_file(std::path::Path::new(file), &engine) {
+            Ok(r) => {
+                println!("{}  {}", r.hash.sha256, r.hash.path.display());
+                println!("{}", r.verdict.label());
+                if matches!(r.verdict, ScanVerdict::Detected { .. }) {
+                    std::process::exit(3);
+                }
+            }
+            Err(e) => {
+                eprintln!("crabby-security: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.once {
+        print_once();
+        return;
+    }
+    if args.json {
+        let policy = AgentPolicy::new();
+        let engine = detect_scan_engine();
+        let report = probe_all(&policy, &engine);
+        println!("{}", api_status(&report, &policy, &engine));
+        println!("{}", api_list_checks(&report));
+        println!("{}", api_list_actions(&policy, false));
+        return;
+    }
+
+    let choice = args
+        .theme
+        .or_else(|| {
+            std::env::var("CRABBY_SEC_THEME")
+                .ok()
+                .and_then(|v| parse_theme(&v))
+        })
+        .unwrap_or(ThemeChoice::Glass);
+    let mut app = App::new(theme_from(choice));
+    if let Some(page) = &args.page {
+        app.page = Page::from_id(page);
+    }
+    let text = Text::load();
+
+    if let Some(path) = args
+        .render
+        .clone()
+        .or_else(|| std::env::var("CRABBY_SEC_RENDER").ok())
+    {
+        render_png(&mut app, &text, &path);
+        return;
+    }
+
+    let config = WindowConfig {
+        title: "Crabby Security Center".into(),
+        width: 1180,
+        height: 800,
+    };
+    let mut window = match create_window(&config) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("crabby-security: {e}");
+            std::process::exit(1);
+        }
+    };
+    let (mut w, mut h) = window.size();
+    loop {
+        let mut dirty = true;
+        match window.next_event(Duration::from_millis(250)) {
+            Some(Event::Close) => break,
+            Some(Event::Resize { width, height }) => {
+                w = width;
+                h = height;
+            }
+            Some(Event::MouseMove { x, y, .. }) => app.hover = Point::new(x as f32, y as f32),
+            Some(Event::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                ..
+            }) => click(&mut app, x as f32, y as f32, w as f32, h as f32),
+            Some(Event::DropFiles { paths, .. }) => {
+                if let Some(first) = paths.into_iter().next() {
+                    app.scan_dropped(first);
+                }
+            }
+            Some(Event::Key {
+                key, pressed: true, ..
+            }) => match key {
+                Key::Escape => app.dialog = None,
+                Key::Char('1') => app.page = Page::Overview,
+                Key::Char('2') => app.page = Page::Scan,
+                Key::Char('3') => app.page = Page::Privacy,
+                Key::Char('4') => app.page = Page::Agent,
+                Key::Char('r') | Key::F(5) => app.refresh(),
+                _ => dirty = false,
+            },
+            _ => dirty = false,
+        }
+        if dirty {
+            let scale = window.scale_factor();
+            let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
+            let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
+            draw(&app, &text, &mut fb, w as f32, h as f32, scale);
+            window.present(fb.pixels(), pw, ph);
+        }
+    }
+}

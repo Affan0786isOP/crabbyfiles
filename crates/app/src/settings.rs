@@ -2584,10 +2584,10 @@ impl App {
             confirm.left() + (confirm.width() - tw) / 2.0,
             confirm.center().y + 5.0,
             13.0,
-            Color::WHITE,
+            t.danger_text,
         );
     }
-    fn confirm_rects(r: Rect) -> (Rect, Rect) {
+    pub(crate) fn confirm_rects(r: Rect) -> (Rect, Rect) {
         // (cancel, confirm); RTL mirrors: cancel right, confirm left.
         let cancel = Rect::new(r.left() + 24.0, r.bottom() - 60.0, 160.0, 36.0);
         let confirm = Rect::new(r.right() - 184.0, r.bottom() - 60.0, 160.0, 36.0);

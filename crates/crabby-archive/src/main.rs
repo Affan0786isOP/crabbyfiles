@@ -1,0 +1,890 @@
+//! Crabby Archive — standalone archive manager on the Crabby UI
+//! engine (own platform/render/text/theme crates, no frameworks).
+//!
+//! Open/list/extract/test ZIP, TAR, TAR.GZ, gzip/xz/bzip2/zstd, 7z
+//! and RAR5 (stored) via crabby-core; create ZIP/TAR/TAR.GZ from a
+//! drag-and-drop queue. Password-protected entries are detected and
+//! flagged; decryption is not supported yet and is never faked.
+//!
+//! Usage: crabby-archive [--theme light|dark|glass] [ARCHIVE]
+//! Drop an archive on the window to open it; drop other files to
+//! queue them for a new archive. Keys: E extract all, T test.
+//! QA hooks: CRABBY_ARCHIVE_RENDER=/path/out.ppm renders headless
+//! and exits; CRABBY_ARCHIVE_DEMO=1 loads the labeled sample
+//! archive, queues two sample files, and runs the integrity test.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crabby_archive::{
+    format_label, format_size, looks_like_archive, sample_archive, ArchiveDoc, CreateSpec,
+    DropQueue, Overwrite, QueueState, SortKey,
+};
+use crabby_text::{AlphaBitmap, Font};
+use foundation::{Color, Point, Rect};
+use platform::{create_window, Event, Key, MouseButton, WindowConfig};
+use render::{Framebuffer, Painter};
+use ui::{Theme, ThemeKind};
+
+const CRAB: Color = Color::rgb(0xf0, 0x64, 0x23);
+const NAVY: Color = Color::rgb(0x12, 0x22, 0x38);
+const TITLE_H: f32 = 52.0;
+const CMD_H: f32 = 48.0;
+const STATUS_H: f32 = 30.0;
+const SIDE_W: f32 = 272.0;
+const ROW_H: f32 = 34.0;
+
+// ---------- text (same pattern as crabby-terminal) ----------
+struct Text {
+    font: Option<Font>,
+    cache: RefCell<HashMap<(char, u32), AlphaBitmap>>,
+}
+impl Text {
+    fn load() -> Self {
+        Self {
+            font: crabby_text::load_ui_font(),
+            cache: RefCell::new(HashMap::new()),
+        }
+    }
+    fn width(&self, s: &str, size: f32) -> f32 {
+        self.font
+            .as_ref()
+            .map(|f| f.measure(s, size))
+            .unwrap_or(s.len() as f32 * size * 0.55)
+    }
+    fn fit(&self, s: &str, size: f32, max: f32) -> String {
+        if self.width(s, size) <= max {
+            return s.into();
+        }
+        let mut out = String::new();
+        for ch in s.chars() {
+            if self.width(&out, size) + self.width("…", size) > max {
+                break;
+            }
+            out.push(ch);
+        }
+        out.push('…');
+        out
+    }
+    fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
+        let Some(font) = &self.font else { return };
+        let k = p.scale();
+        let mut pen = x;
+        for ch in s.chars() {
+            let adv = font.advance(font.glyph_id(ch)) * size / font.units_per_em() as f32;
+            let ds = size * k;
+            let key = (ch, (ds * 16.0).round() as u32);
+            let mut cache = self.cache.borrow_mut();
+            if !cache.contains_key(&key) {
+                cache.insert(key, font.rasterize(font.glyph_id(ch), ds));
+            }
+            let bmp = &cache[&key];
+            p.glyph_at(
+                bmp,
+                pen + bmp.left as f32 / k,
+                baseline - bmp.top as f32 / k,
+                color,
+            );
+            drop(cache);
+            pen += adv;
+        }
+    }
+    fn draw_right(
+        &self,
+        p: &mut Painter,
+        s: &str,
+        right: f32,
+        baseline: f32,
+        size: f32,
+        color: Color,
+    ) {
+        let w = self.width(s, size);
+        self.draw(p, s, right - w, baseline, size, color);
+    }
+}
+
+// ---------- app ----------
+struct App {
+    theme: Theme,
+    doc: ArchiveDoc,
+    is_sample: bool,
+    selected: Option<usize>,
+    scroll: usize,
+    hover: Point,
+    drag_over: bool,
+    queue: DropQueue,
+    spec: CreateSpec,
+    status: String,
+}
+
+impl App {
+    fn new(theme: Theme) -> Self {
+        Self {
+            theme,
+            doc: sample_archive(),
+            is_sample: true,
+            selected: Some(1),
+            scroll: 0,
+            hover: Point::new(-100.0, -100.0),
+            drag_over: false,
+            queue: DropQueue::new(),
+            spec: CreateSpec::default(),
+            status: "Sample archive shown. Drop a real archive to open it, or drop files to queue a new one.".into(),
+        }
+    }
+    fn open(&mut self, path: PathBuf) {
+        match ArchiveDoc::open_path(&path) {
+            Ok(doc) => {
+                self.status =
+                    if doc.has_encrypted() {
+                        format!(
+                        "Opened {} — {} password-protected entr{} (decryption not supported yet)",
+                        doc.display_name,
+                        doc.encrypted_count(),
+                        if doc.encrypted_count() == 1 { "y" } else { "ies" }
+                    )
+                    } else {
+                        format!("Opened {} — {} files", doc.display_name, doc.file_count())
+                    };
+                self.doc = doc;
+                self.is_sample = false;
+                self.selected = None;
+                self.scroll = 0;
+            }
+            Err(e) => self.status = format!("Could not open {}: {e}", path.display()),
+        }
+    }
+    fn extract_dest(&self) -> PathBuf {
+        let base = self
+            .doc
+            .path
+            .as_ref()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+        let stem = self
+            .doc
+            .display_name
+            .trim_end_matches(" (sample)")
+            .rsplit('.')
+            .last()
+            .unwrap_or("archive")
+            .to_string();
+        let stem = if stem.is_empty() || stem == self.doc.display_name {
+            "archive".to_string()
+        } else {
+            self.doc
+                .display_name
+                .trim_end_matches(" (sample)")
+                .strip_suffix(&format!(".{stem}"))
+                .unwrap_or("archive")
+                .to_string()
+        };
+        base.join(format!("{stem}-extracted"))
+    }
+    fn extract(&mut self, only_selected: bool) {
+        let dest = self.extract_dest();
+        let result = if only_selected {
+            match self.selected {
+                Some(i) => self.doc.extract(&[i], &dest, Overwrite::Skip),
+                None => {
+                    self.status = "Select an entry first, or use Extract All.".into();
+                    return;
+                }
+            }
+        } else {
+            self.doc.extract_all(&dest, Overwrite::Skip)
+        };
+        self.status = match result {
+            Ok(r) => format!(
+                "Extracted {} file{} ({}) to {}{}",
+                r.written.len(),
+                if r.written.len() == 1 { "" } else { "s" },
+                format_size(r.bytes_written),
+                dest.display(),
+                if r.skipped.is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {} already existed, skipped", r.skipped.len())
+                }
+            ),
+            Err(e) => format!("Extract failed: {e}"),
+        };
+    }
+    fn test(&mut self) {
+        self.status = self.doc.test_integrity().summary();
+    }
+    fn create(&mut self) {
+        if self.queue.ready_count() == 0 {
+            self.status = "Queue is empty — drop files on the window first.".into();
+            return;
+        }
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let mut out = cwd.join(format!("crabby-archive.{}", self.spec.format.extension()));
+        let mut n = 1;
+        while out.exists() {
+            out = cwd.join(format!(
+                "crabby-archive-{n}.{}",
+                self.spec.format.extension()
+            ));
+            n += 1;
+        }
+        match self.queue.create_file(self.spec, &out) {
+            Ok((bytes, warnings)) => {
+                self.status = format!(
+                    "Created {} ({}, {}){}",
+                    out.display(),
+                    self.spec.format.label(),
+                    format_size(bytes),
+                    if warnings.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" — {}", warnings.join("; "))
+                    }
+                );
+                self.queue.clear();
+                self.open(out);
+            }
+            Err(e) => self.status = format!("Create failed: {e}"),
+        }
+    }
+    fn drop_files(&mut self, paths: Vec<PathBuf>) {
+        self.drag_over = false;
+        if paths.len() == 1 && looks_like_archive(&paths[0]) {
+            self.open(paths.into_iter().next().unwrap());
+            return;
+        }
+        let added = self.queue.add_paths(&paths);
+        self.status = format!(
+            "Queued {added} item{} for a new {} archive ({} ready). Pick format/level, then Create.",
+            if added == 1 { "" } else { "s" },
+            self.spec.format.label(),
+            self.queue.ready_count()
+        );
+    }
+    fn cycle_theme(&mut self) {
+        self.theme = match self.theme.kind {
+            ThemeKind::Light => Theme::dark(),
+            ThemeKind::Dark => Theme::glass(),
+            ThemeKind::Glass => Theme::light(),
+        };
+    }
+    fn theme_label(&self) -> &'static str {
+        match self.theme.kind {
+            ThemeKind::Light => "Light",
+            ThemeKind::Dark => "Dark",
+            ThemeKind::Glass => "Glass",
+        }
+    }
+}
+
+// ---------- layout ----------
+#[derive(Clone, Copy, PartialEq)]
+enum Btn {
+    ExtractAll,
+    ExtractSelected,
+    Test,
+    Format,
+    Level,
+    Create,
+    ClearQueue,
+    Theme,
+}
+
+fn buttons(w: f32, app: &App) -> Vec<(Btn, Rect, String, bool)> {
+    // (id, rect, label, primary)
+    let y = TITLE_H + 8.0;
+    let mut x = 14.0;
+    let mut out = Vec::new();
+    let mut push =
+        |id: Btn, label: String, width: f32, primary: bool, gap: f32, out: &mut Vec<_>| {
+            out.push((id, Rect::new(x, y, width, 32.0), label, primary));
+            x += width + 8.0 + gap;
+        };
+    push(
+        Btn::ExtractAll,
+        "Extract All".into(),
+        104.0,
+        true,
+        0.0,
+        &mut out,
+    );
+    push(
+        Btn::ExtractSelected,
+        "Extract Selected".into(),
+        138.0,
+        false,
+        0.0,
+        &mut out,
+    );
+    push(Btn::Test, "Test".into(), 64.0, false, 14.0, &mut out);
+    push(
+        Btn::Format,
+        format!("Format: {}", app.spec.format.label()),
+        118.0,
+        false,
+        0.0,
+        &mut out,
+    );
+    push(
+        Btn::Level,
+        format!("Level: {}", app.spec.level.label()),
+        196.0,
+        false,
+        0.0,
+        &mut out,
+    );
+    push(
+        Btn::Create,
+        format!("Create Archive ({})", app.queue.ready_count()),
+        168.0,
+        app.queue.ready_count() > 0,
+        0.0,
+        &mut out,
+    );
+    push(
+        Btn::ClearQueue,
+        "Clear Queue".into(),
+        104.0,
+        false,
+        0.0,
+        &mut out,
+    );
+    out.push((
+        Btn::Theme,
+        Rect::new(w - 132.0, 10.0, 118.0, 32.0),
+        format!("Theme: {}", app.theme_label()),
+        false,
+    ));
+    out
+}
+
+fn table_rect(w: f32, h: f32) -> Rect {
+    Rect::new(
+        SIDE_W + 14.0,
+        TITLE_H + CMD_H + 12.0,
+        (w - SIDE_W - 28.0).max(200.0),
+        (h - TITLE_H - CMD_H - STATUS_H - 24.0).max(120.0),
+    )
+}
+
+// ---------- drawing ----------
+fn draw_folder(p: &mut Painter, x: f32, y: f32) {
+    let c = Color::rgb(0xf2, 0xc1, 0x4c);
+    p.rounded_rect(Rect::new(x, y + 3.0, 20.0, 14.0), 3.0, c);
+    p.rounded_rect(Rect::new(x, y, 10.0, 6.0), 2.0, c);
+}
+fn draw_file(p: &mut Painter, x: f32, y: f32, t: &Theme) {
+    p.rounded_rect(Rect::new(x + 3.0, y, 14.0, 18.0), 2.0, t.control);
+    p.border(Rect::new(x + 3.0, y, 14.0, 18.0), 2.0, 1.0, t.border);
+    p.fill_rect(Rect::new(x + 6.0, y + 5.0, 8.0, 2.0), CRAB);
+    p.fill_rect(Rect::new(x + 6.0, y + 9.0, 8.0, 2.0), t.text_faint);
+    p.fill_rect(Rect::new(x + 6.0, y + 13.0, 5.0, 2.0), t.text_faint);
+}
+
+fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+    let t = &app.theme;
+    let mut p = Painter::new(fb);
+    p.set_scale(scale);
+    if t.is_glass() {
+        p.rounded_rect_gradient(
+            Rect::new(0.0, 0.0, w, h),
+            0.0,
+            NAVY,
+            Color::rgb(0x1d, 0x3a, 0x5f),
+        );
+    } else {
+        p.fill_rect(Rect::new(0.0, 0.0, w, h), t.background);
+    }
+
+    // Title bar.
+    p.fill_rect(Rect::new(0.0, 0.0, w, TITLE_H), t.surface);
+    p.fill_rect(Rect::new(0.0, TITLE_H - 1.0, w, 1.0), t.border);
+    p.rounded_rect(Rect::new(14.0, 10.0, 32.0, 32.0), 8.0, CRAB);
+    text.draw(&mut p, "C", 24.0, 33.0, 18.0, Color::WHITE);
+    text.draw(&mut p, "Crabby Archive", 56.0, 25.0, 16.0, t.text);
+    let sub = format!(
+        "{}  ·  {}  ·  {} files  ·  {}{}",
+        app.doc.display_name,
+        format_label(app.doc.format),
+        app.doc.file_count(),
+        format_size(app.doc.archive_size),
+        if app.is_sample { "  ·  SAMPLE" } else { "" }
+    );
+    text.draw(
+        &mut p,
+        &text.fit(&sub, 12.0, w - 430.0),
+        56.0,
+        43.0,
+        12.0,
+        t.text_muted,
+    );
+
+    // Command bar buttons.
+    for (_, r, label, primary) in buttons(w, app) {
+        let hov = r.contains(app.hover);
+        let (fill, fg) = if primary {
+            (CRAB, Color::WHITE)
+        } else if hov {
+            (t.control_hover, t.text)
+        } else {
+            (t.control, t.text)
+        };
+        p.rounded_rect(r, 6.0, fill);
+        if !primary {
+            p.border(r, 6.0, 1.0, t.border);
+        }
+        let label = text.fit(&label, 13.0, r.width() - 14.0);
+        let lw = text.width(&label, 13.0);
+        text.draw(
+            &mut p,
+            &label,
+            r.center().x - lw / 2.0,
+            r.center().y + 4.5,
+            13.0,
+            fg,
+        );
+    }
+
+    // Sidebar: archive info + create queue.
+    let side = Rect::new(
+        14.0,
+        TITLE_H + CMD_H + 12.0,
+        SIDE_W - 14.0,
+        h - TITLE_H - CMD_H - STATUS_H - 24.0,
+    );
+    if t.is_glass() {
+        p.glass_panel(side, 12.0, t.surface, 18.0);
+    } else {
+        p.rounded_rect(side, 10.0, t.surface);
+        p.border(side, 10.0, 1.0, t.border);
+    }
+    let sx = side.x() + 16.0;
+    let mut sy = side.y() + 30.0;
+    text.draw(&mut p, "Archive", sx, sy, 14.0, t.text);
+    sy += 12.0;
+    let info: Vec<(String, String)> = vec![
+        ("Format".into(), format_label(app.doc.format).into()),
+        ("Archive size".into(), format_size(app.doc.archive_size)),
+        ("Files".into(), app.doc.file_count().to_string()),
+        ("Unpacked".into(), format_size(app.doc.total_unpacked())),
+        (
+            "Password-protected".into(),
+            if app.doc.has_encrypted() {
+                format!("{} entries", app.doc.encrypted_count())
+            } else {
+                "None detected".into()
+            },
+        ),
+    ];
+    for (k, v) in info {
+        sy += 22.0;
+        text.draw(&mut p, &k, sx, sy, 12.5, t.text_muted);
+        text.draw_right(&mut p, &v, side.right() - 16.0, sy, 12.5, t.text);
+    }
+    sy += 34.0;
+    p.fill_rect(Rect::new(sx, sy - 14.0, side.width() - 32.0, 1.0), t.border);
+    text.draw(&mut p, "Create queue", sx, sy + 8.0, 14.0, t.text);
+    sy += 30.0;
+    if app.queue.items.is_empty() {
+        let hint = Rect::new(sx, sy, side.width() - 32.0, 86.0);
+        p.rounded_rect(hint, 8.0, t.control);
+        p.border(hint, 8.0, 1.0, if app.drag_over { CRAB } else { t.border });
+        text.draw(
+            &mut p,
+            "Drop files here to queue",
+            sx + 14.0,
+            sy + 30.0,
+            12.5,
+            t.text_muted,
+        );
+        text.draw(
+            &mut p,
+            "them for a new archive.",
+            sx + 14.0,
+            sy + 50.0,
+            12.5,
+            t.text_muted,
+        );
+        text.draw(
+            &mut p,
+            "Drop an archive to open it.",
+            sx + 14.0,
+            sy + 70.0,
+            12.5,
+            t.text_faint,
+        );
+    } else {
+        for item in app.queue.items.iter().take(9) {
+            let (mark, color) = match item.state {
+                QueueState::Ready => ("Ready", t.text_muted),
+                QueueState::Missing => ("Missing", t.danger),
+                QueueState::Duplicate => ("Duplicate name", t.danger),
+            };
+            if item.is_dir {
+                draw_folder(&mut p, sx, sy - 13.0);
+            } else {
+                draw_file(&mut p, sx, sy - 14.0, t);
+            }
+            let name = text.fit(&item.archive_name, 12.5, side.width() - 130.0);
+            text.draw(&mut p, &name, sx + 28.0, sy, 12.5, t.text);
+            text.draw_right(&mut p, mark, side.right() - 16.0, sy, 11.5, color);
+            sy += 24.0;
+        }
+        if app.queue.items.len() > 9 {
+            text.draw(
+                &mut p,
+                &format!("+ {} more", app.queue.items.len() - 9),
+                sx + 28.0,
+                sy,
+                12.0,
+                t.text_faint,
+            );
+        }
+    }
+
+    // Contents table.
+    let table = table_rect(w, h);
+    if t.is_glass() {
+        p.glass_panel(table, 12.0, t.content, 18.0);
+    } else {
+        p.rounded_rect(table, 10.0, t.content);
+        p.border(table, 10.0, 1.0, t.border);
+    }
+    let cols: [(&str, f32, bool); 6] = [
+        ("Name", 0.0, false),
+        ("Size", 380.0, true),
+        ("Packed", 470.0, true),
+        ("Ratio", 530.0, true),
+        ("Method", 625.0, false),
+        ("Protection", 740.0, false),
+    ];
+    let tx = table.x() + 16.0;
+    let tw = table.width() - 32.0;
+    let col_x = |off: f32| tx + off.min(tw - 60.0) * (tw / 860.0).min(1.0);
+    let header_y = table.y() + 26.0;
+    for (label, off, right) in cols {
+        if right {
+            text.draw_right(
+                &mut p,
+                label,
+                col_x(off) + 70.0,
+                header_y,
+                12.0,
+                t.text_muted,
+            );
+        } else {
+            text.draw(&mut p, label, col_x(off), header_y, 12.0, t.text_muted);
+        }
+    }
+    p.fill_rect(
+        Rect::new(
+            table.x() + 12.0,
+            table.y() + 36.0,
+            table.width() - 24.0,
+            1.0,
+        ),
+        t.border,
+    );
+
+    let entries = app.doc.visible_entries("", SortKey::ArchiveOrder);
+    let visible = ((table.height() - 48.0) / ROW_H).floor().max(1.0) as usize;
+    let start = app.scroll.min(entries.len().saturating_sub(1));
+    for (vi, entry) in entries.iter().skip(start).take(visible).enumerate() {
+        let ry = table.y() + 42.0 + vi as f32 * ROW_H;
+        let row = Rect::new(table.x() + 8.0, ry, table.width() - 16.0, ROW_H - 2.0);
+        if app.selected == Some(entry.index) {
+            p.rounded_rect(row, 6.0, t.surface_selected);
+        } else if row.contains(app.hover) {
+            p.rounded_rect(row, 6.0, t.surface_hover);
+        }
+        let base = ry + 21.0;
+        if entry.is_dir {
+            draw_folder(&mut p, tx, ry + 7.0);
+        } else {
+            draw_file(&mut p, tx, ry + 6.0, t);
+        }
+        let name = text.fit(&entry.name, 13.0, col_x(380.0) - tx - 40.0);
+        text.draw(&mut p, &name, tx + 30.0, base, 13.0, t.text);
+        if !entry.is_dir {
+            text.draw_right(
+                &mut p,
+                &format_size(entry.size),
+                col_x(380.0) + 70.0,
+                base,
+                12.5,
+                t.text_muted,
+            );
+            let packed = entry
+                .packed_size
+                .map(format_size)
+                .unwrap_or_else(|| "-".into());
+            text.draw_right(
+                &mut p,
+                &packed,
+                col_x(470.0) + 70.0,
+                base,
+                12.5,
+                t.text_muted,
+            );
+            let ratio = entry
+                .ratio_percent()
+                .map(|r| format!("{r:.0}%"))
+                .unwrap_or_else(|| "-".into());
+            text.draw_right(
+                &mut p,
+                &ratio,
+                col_x(530.0) + 70.0,
+                base,
+                12.5,
+                t.text_muted,
+            );
+        }
+        text.draw(
+            &mut p,
+            &entry.method,
+            col_x(625.0),
+            base,
+            12.5,
+            t.text_muted,
+        );
+        let prot = entry.encryption.label();
+        let prot_color = if entry.encryption.is_encrypted() {
+            t.danger
+        } else {
+            t.text_faint
+        };
+        text.draw(&mut p, prot, col_x(740.0), base, 12.5, prot_color);
+    }
+    if entries.len() > visible {
+        text.draw_right(
+            &mut p,
+            &format!(
+                "{} of {} entries",
+                visible.min(entries.len()),
+                entries.len()
+            ),
+            table.right() - 16.0,
+            table.bottom() - 10.0,
+            11.5,
+            t.text_faint,
+        );
+    }
+    if app.drag_over {
+        p.border(Rect::new(4.0, 4.0, w - 8.0, h - 8.0), 12.0, 2.5, CRAB);
+    }
+
+    // Status bar.
+    p.fill_rect(Rect::new(0.0, h - STATUS_H, w, STATUS_H), t.surface);
+    p.fill_rect(Rect::new(0.0, h - STATUS_H, w, 1.0), t.border);
+    let status = text.fit(&app.status, 12.0, w - 470.0);
+    text.draw(&mut p, &status, 14.0, h - 10.0, 12.0, t.text_muted);
+    text.draw_right(
+        &mut p,
+        "E extract  ·  T test  ·  drop archive to open, files to queue",
+        w - 14.0,
+        h - 10.0,
+        12.0,
+        t.text_faint,
+    );
+}
+
+fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
+    let pt = Point::new(x, y);
+    for (id, r, _, _) in buttons(w, app) {
+        if r.contains(pt) {
+            match id {
+                Btn::ExtractAll => app.extract(false),
+                Btn::ExtractSelected => app.extract(true),
+                Btn::Test => app.test(),
+                Btn::Format => {
+                    app.spec.format = app.spec.format.next();
+                    app.status = format!("New archives will be {}.", app.spec.format.label());
+                }
+                Btn::Level => {
+                    app.spec.level = app.spec.level.next();
+                    app.status = format!("Compression level: {}.", app.spec.level.label());
+                }
+                Btn::Create => app.create(),
+                Btn::ClearQueue => {
+                    app.queue.clear();
+                    app.status = "Create queue cleared.".into();
+                }
+                Btn::Theme => app.cycle_theme(),
+            }
+            return;
+        }
+    }
+    let table = table_rect(w, h);
+    if table.contains(pt) && y > table.y() + 42.0 {
+        let vi = ((y - table.y() - 42.0) / ROW_H).floor() as usize;
+        let entries = app.doc.visible_entries("", SortKey::ArchiveOrder);
+        if let Some(entry) = entries.get(app.scroll + vi) {
+            app.selected = Some(entry.index);
+            app.status = format!(
+                "{} — {}{}",
+                entry.name,
+                format_size(entry.size),
+                if entry.encryption.is_encrypted() {
+                    " — password-protected (decryption not supported yet)"
+                } else {
+                    ""
+                }
+            );
+        }
+    }
+}
+
+fn parse_args() -> (Theme, Option<PathBuf>) {
+    let mut theme = Theme::light();
+    let mut path = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                println!(
+                    "Crabby Archive — archive manager on the Crabby engine\n\
+                     Usage: crabby-archive [--theme light|dark|glass] [ARCHIVE]"
+                );
+                std::process::exit(0);
+            }
+            "--theme" => match args.next().as_deref() {
+                Some("dark") => theme = Theme::dark(),
+                Some("glass") => theme = Theme::glass(),
+                _ => theme = Theme::light(),
+            },
+            other if !other.starts_with('-') => path = Some(PathBuf::from(other)),
+            _ => {}
+        }
+    }
+    if let Ok(v) = std::env::var("CRABBY_ARCHIVE_THEME") {
+        theme = match v.as_str() {
+            "dark" => Theme::dark(),
+            "glass" => Theme::glass(),
+            _ => Theme::light(),
+        };
+    }
+    (theme, path)
+}
+
+fn main() {
+    let (theme, path) = parse_args();
+    let text = Text::load();
+    let mut app = App::new(theme);
+    if let Some(path) = path {
+        app.open(path);
+    }
+    if std::env::var_os("CRABBY_ARCHIVE_DEMO").is_some() {
+        // Screenshot QA: labeled sample + real queued files + test.
+        let demo_dir = std::env::temp_dir().join("crabby-archive-demo");
+        let _ = std::fs::create_dir_all(&demo_dir);
+        let a = demo_dir.join("report.txt");
+        let b = demo_dir.join("photo-index.csv");
+        let _ = std::fs::write(&a, "quarterly report (sample queue file)\n".repeat(20));
+        let _ = std::fs::write(&b, "file,bytes\nbeach.jpg,204800\n");
+        app.queue.add_paths(&[a, b]);
+        app.test();
+        app.status = format!(
+            "{}  ·  Sample archive; drop a real archive to open it.",
+            app.status
+        );
+    }
+
+    if let Ok(path) = std::env::var("CRABBY_ARCHIVE_RENDER") {
+        let (w, h) = (1280u32, 800u32);
+        let mut fb = Framebuffer::new(w, h);
+        draw(&app, &text, &mut fb, w as f32, h as f32, 1.0);
+        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+        for px in fb.pixels() {
+            ppm.extend_from_slice(&[
+                ((px >> 16) & 0xff) as u8,
+                ((px >> 8) & 0xff) as u8,
+                (px & 0xff) as u8,
+            ]);
+        }
+        std::fs::write(&path, ppm).expect("write render");
+        println!("rendered {path}");
+        return;
+    }
+
+    let config = WindowConfig {
+        title: "Crabby Archive".into(),
+        width: 1180,
+        height: 760,
+    };
+    let mut window = match create_window(&config) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("crabby-archive: {e}");
+            std::process::exit(1);
+        }
+    };
+    let (mut w, mut h) = window.size();
+    let mut dirty = true;
+    loop {
+        match window.next_event(Duration::from_millis(50)) {
+            Some(Event::Close) => break,
+            Some(Event::Resize { width, height }) => {
+                w = width;
+                h = height;
+                dirty = true;
+            }
+            Some(Event::MouseMove { x, y, .. }) => {
+                app.hover = Point::new(x as f32, y as f32);
+                dirty = true;
+            }
+            Some(Event::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                ..
+            }) => {
+                click(&mut app, x as f32, y as f32, w as f32, h as f32);
+                dirty = true;
+            }
+            Some(Event::Wheel { delta_y, .. }) => {
+                let max = app.doc.entries.len().saturating_sub(1);
+                if delta_y > 0.0 {
+                    app.scroll = (app.scroll + 3).min(max);
+                } else if delta_y < 0.0 {
+                    app.scroll = app.scroll.saturating_sub(3);
+                }
+                dirty = true;
+            }
+            Some(Event::DragOver { .. }) => {
+                app.drag_over = true;
+                dirty = true;
+            }
+            Some(Event::DragLeave) => {
+                app.drag_over = false;
+                dirty = true;
+            }
+            Some(Event::DropFiles { paths, .. }) => {
+                app.drop_files(paths);
+                dirty = true;
+            }
+            Some(Event::Key {
+                key, pressed: true, ..
+            }) => {
+                if let Key::Char(c) = key {
+                    match c.to_ascii_lowercase() {
+                        'e' => app.extract(false),
+                        't' => app.test(),
+                        _ => {}
+                    }
+                    dirty = true;
+                }
+            }
+            _ => {}
+        }
+        if dirty {
+            let scale = window.scale_factor();
+            let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
+            let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
+            draw(&app, &text, &mut fb, w as f32, h as f32, scale);
+            window.present(fb.pixels(), pw, ph);
+            dirty = false;
+        }
+    }
+}

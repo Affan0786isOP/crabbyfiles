@@ -48,10 +48,16 @@ release asset must have a matching line in the release
   admin). The preview handler object is still `E_NOTIMPL`; only
   thumbnails are implemented. See `docs/SHELL_INTEGRATION.md`.
 - Uninstaller removes the app, the DLL, shortcuts, and the
-  context-menu keys. User settings (`%AppData%`-style config)
-  are left alone. Handler registry keys written by the app /
-  regsvr32 are removed by turning the toggle off,
-  `--unregister-shell`, or `regsvr32 /u` before uninstalling.
+  context-menu keys, and first runs
+  `crabbyfiles.exe --unregister-shell` (`[UninstallRun]`,
+  hidden, skipped if the exe is already gone) so opt-in shell
+  registration written by the app (default folder handler,
+  context menus, thumbnail COM CLSID) does not point at deleted
+  binaries. Caveat: registration is per-user (HKCU), so an
+  all-users install uninstalled from a different admin account
+  cannot clean the original user's keys; that user can run
+  `--unregister-shell` / `regsvr32 /u crabby_shell.dll` manually.
+  User settings (`%AppData%`-style config) are left alone.
 
 ## Signing, SmartScreen, and checksums (current status)
 
@@ -87,16 +93,20 @@ in the exe's own resources is still TODO.
       first compile happens on Windows/CI).
 - [ ] Consider MSIX / Microsoft Store packaging as an alternative channel.
 
-## Silent install (winget-ready)
-Inno Setup supports silent install: `crabbyfiles-<version>-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`
-Per-user by default (no admin). Optional tasks: `/TASKS="desktopicon,folderassoc"`.
-This is the switch winget/Scoop/Chocolatey manifests should use once a signed installer is published in a release.
+## Silent install / uninstall (winget-ready)
 
-## CI build + test
-CI (test-windows job) compiles this script with ISCC, silent-installs
-to a temp dir with /TASKS=folderassoc, verifies exe/DLL/uninstaller,
-all three context-menu keys and the Start Menu shortcut, then
-silent-uninstalls and verifies exe + context menu are gone. The
-installer is uploaded as the `crabbyfiles-windows-installer`
-artifact. User docs: docs/WINDOWS_INSTALLER.md. Draft winget
-manifests: packaging/windows/winget/ (fill real SHA256 at release).
+```bat
+crabbyfiles-<version>-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+"%LocalAppData%\Programs\CrabbyFiles\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+```
+
+Per-user by default (no admin); `/CURRENTUSER` / `/ALLUSERS`
+force the scope (`PrivilegesRequiredOverridesAllowed=dialog
+commandline`), `/DIR="C:\path"` overrides the install dir, and
+optional tasks are `/TASKS="desktopicon,folderassoc"` (both
+unchecked by default, including in silent installs). The
+post-install launch is `skipifsilent`, so silent installs never
+open the app. These are the switches winget/Scoop/Chocolatey
+manifests should use; the winget manifest plan and its blockers
+(no published `setup.exe` release asset or hash yet; signing
+preferred but not a winget requirement) are in `winget/README.md`.

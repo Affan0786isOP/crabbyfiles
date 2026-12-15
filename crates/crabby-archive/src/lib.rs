@@ -1,0 +1,1123 @@
+//! Crabby Archive — standalone archive manager model for the Crabby
+//! suite. All container/codec work is delegated to `crabby-core`
+//! (own ZIP/TAR/gzip/xz/bzip2/zstd/7z/RAR5 readers, ZIP/TAR/gzip
+//! writers, zip-slip-safe extraction); this crate is the app layer:
+//! open/list model, selective extraction with preflight path-slip
+//! protection, create-archive spec (format + compression level),
+//! password-protection detection, integrity testing, and the
+//! drag-and-drop queue.
+//!
+//! Honest capability notes (P1):
+//! - Reading: ZIP, TAR, TAR.GZ, gzip/xz/bzip2/zstd single-file or
+//!   tar-wrapping streams, 7z (copy/LZMA/LZMA2/deflate/bzip2/delta),
+//!   RAR5 stored entries (compressed RAR entries list only).
+//! - Writing: ZIP, TAR, TAR.GZ only. 7z/RAR writing is not
+//!   implemented in crabby-core and is not offered here.
+//! - Compression levels map onto the one deflate encoder core has:
+//!   `Store` stores, every other level deflates (and stores when
+//!   deflate would grow the entry). The level is kept in the spec so
+//!   the UI contract is stable when core grows level support.
+//! - Passwords: detection only. Encrypted entries are flagged and
+//!   refused for extract/test; no decryption is attempted and no
+//!   password prompt is faked. ZIP detection reads the central
+//!   directory general-purpose flag bit 0 (core's `ZipEntry` drops
+//!   flags, so this crate parses that one field itself); RAR5 uses
+//!   core's encryption-extra-record flag; 7z AES surfaces as core's
+//!   `Unsupported` error at open time and is reported as such.
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crabby_core::archive::{
+    detect_format, list_archive, list_zip, read_archive_entry, safe_join, ArchiveError,
+    ArchiveFormat, ZipWriter,
+};
+use crabby_core::tar::{gzip, TarWriter};
+
+pub type Result<T> = std::result::Result<T, ArchiveError>;
+
+/// Whether an entry is password-protected, as far as we can tell
+/// without a password. `Unknown` is used where the format can hide
+/// encryption behind data we do not parse (never silently `No`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Encryption {
+    No,
+    Yes,
+    Unknown(&'static str),
+}
+
+impl Encryption {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Encryption::No => "-",
+            Encryption::Yes => "Password",
+            Encryption::Unknown(_) => "Unknown",
+        }
+    }
+    pub fn is_encrypted(&self) -> bool {
+        matches!(self, Encryption::Yes)
+    }
+}
+
+/// One row of the archive-contents table.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EntryView {
+    pub index: usize,
+    pub name: String,
+    pub size: u64,
+    pub packed_size: Option<u64>,
+    pub is_dir: bool,
+    pub modified_unix: Option<i64>,
+    pub method: String,
+    pub encryption: Encryption,
+    /// Link entries are refused at extract time (targets can escape).
+    pub is_link: bool,
+}
+
+impl EntryView {
+    pub fn ratio_percent(&self) -> Option<f64> {
+        match self.packed_size {
+            Some(p) if self.size > 0 => Some(p as f64 * 100.0 / self.size as f64),
+            _ => None,
+        }
+    }
+    pub fn file_name(&self) -> &str {
+        self.name
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or(&self.name)
+    }
+}
+
+pub fn format_label(format: ArchiveFormat) -> &'static str {
+    match format {
+        ArchiveFormat::Zip => "ZIP",
+        ArchiveFormat::Tar => "TAR",
+        ArchiveFormat::Gzip => "gzip",
+        ArchiveFormat::Xz => "xz",
+        ArchiveFormat::Bzip2 => "bzip2",
+        ArchiveFormat::Zstd => "zstd",
+        ArchiveFormat::SevenZip => "7z",
+        ArchiveFormat::Rar => "RAR",
+    }
+}
+
+fn zip_method_label(method: u16) -> String {
+    match method {
+        0 => "Stored".into(),
+        8 => "Deflate".into(),
+        9 => "Deflate64".into(),
+        12 => "bzip2".into(),
+        14 => "LZMA".into(),
+        93 => "zstd".into(),
+        95 => "xz".into(),
+        99 => "AES".into(),
+        other => format!("Method {other}"),
+    }
+}
+
+/// General-purpose bit flags per ZIP central-directory entry, in
+/// entry order. Bit 0 = encrypted. `None` if the directory cannot
+/// be walked (caller then reports `Encryption::Unknown`).
+fn zip_entry_flags(data: &[u8]) -> Option<Vec<u16>> {
+    if data.len() < 22 {
+        return None;
+    }
+    let search_start = data.len().saturating_sub(22 + 65536);
+    let mut eocd = None;
+    for i in (search_start..=data.len() - 22).rev() {
+        if &data[i..i + 4] == b"PK\x05\x06" {
+            let comment = u16::from_le_bytes([data[i + 20], data[i + 21]]) as usize;
+            if i + 22 + comment == data.len() {
+                eocd = Some(i);
+                break;
+            }
+        }
+    }
+    let eocd = eocd?;
+    let total = u16::from_le_bytes([data[eocd + 10], data[eocd + 11]]) as usize;
+    let mut pos = u32::from_le_bytes([
+        data[eocd + 16],
+        data[eocd + 17],
+        data[eocd + 18],
+        data[eocd + 19],
+    ]) as usize;
+    let mut flags = Vec::with_capacity(total);
+    for _ in 0..total {
+        if data.get(pos..pos + 4) != Some(b"PK\x01\x02") {
+            return None;
+        }
+        let u16at = |o: usize| -> Option<u16> {
+            data.get(pos + o..pos + o + 2)
+                .map(|s| u16::from_le_bytes([s[0], s[1]]))
+        };
+        flags.push(u16at(8)?);
+        let name = u16at(28)? as usize;
+        let extra = u16at(30)? as usize;
+        let comment = u16at(32)? as usize;
+        pos += 46 + name + extra + comment;
+    }
+    Some(flags)
+}
+
+/// An opened archive: bytes retained so entries can be read/tested/
+/// extracted without re-opening the file.
+#[derive(Clone, Debug)]
+pub struct ArchiveDoc {
+    pub path: Option<PathBuf>,
+    pub display_name: String,
+    pub format: ArchiveFormat,
+    pub entries: Vec<EntryView>,
+    pub archive_size: u64,
+    data: Vec<u8>,
+}
+
+impl ArchiveDoc {
+    pub fn open_path(path: &Path) -> Result<Self> {
+        let data = fs::read(path)?;
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        let mut doc = Self::open_bytes(name, data)?;
+        doc.path = Some(path.to_path_buf());
+        Ok(doc)
+    }
+
+    pub fn open_bytes(display_name: String, data: Vec<u8>) -> Result<Self> {
+        let format =
+            detect_format(&data).ok_or(ArchiveError::Unsupported("unrecognized archive format"))?;
+        let entries = build_entries(format, &data)?;
+        Ok(Self {
+            path: None,
+            display_name,
+            format,
+            entries,
+            archive_size: data.len() as u64,
+            data,
+        })
+    }
+
+    pub fn total_unpacked(&self) -> u64 {
+        self.entries
+            .iter()
+            .filter(|e| !e.is_dir)
+            .map(|e| e.size)
+            .sum()
+    }
+    pub fn file_count(&self) -> usize {
+        self.entries.iter().filter(|e| !e.is_dir).count()
+    }
+    pub fn encrypted_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| e.encryption.is_encrypted())
+            .count()
+    }
+    pub fn has_encrypted(&self) -> bool {
+        self.encrypted_count() > 0
+    }
+
+    pub fn visible_entries(&self, query: &str, sort: SortKey) -> Vec<EntryView> {
+        let q = query.to_lowercase();
+        let mut out: Vec<EntryView> = self
+            .entries
+            .iter()
+            .filter(|e| q.is_empty() || e.name.to_lowercase().contains(&q))
+            .cloned()
+            .collect();
+        match sort {
+            SortKey::ArchiveOrder => {}
+            SortKey::Name => out.sort_by(|a, b| {
+                b.is_dir
+                    .cmp(&a.is_dir)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            }),
+            SortKey::SizeDesc => out.sort_by_key(|e| std::cmp::Reverse(e.size)),
+            SortKey::SizeAsc => out.sort_by_key(|e| e.size),
+        }
+        out
+    }
+
+    pub fn read_entry(&self, index: usize) -> Result<Vec<u8>> {
+        let entry = self
+            .entries
+            .get(index)
+            .ok_or(ArchiveError::Invalid("archive entry index"))?;
+        if entry.encryption.is_encrypted() {
+            return Err(ArchiveError::Unsupported(
+                "password-protected entry (decryption not supported yet)",
+            ));
+        }
+        read_archive_entry(&self.data, index)
+    }
+
+    /// Integrity-test every file entry: fully decode it (ZIP/7z CRC
+    /// checks run inside core) and compare decoded length with the
+    /// listed size. Encrypted entries are reported, not decoded.
+    pub fn test_integrity(&self) -> IntegrityReport {
+        let mut results = Vec::new();
+        for entry in &self.entries {
+            let status = if entry.is_dir {
+                EntryStatus::Directory
+            } else if entry.encryption.is_encrypted() {
+                EntryStatus::EncryptedSkipped
+            } else if entry.is_link {
+                EntryStatus::LinkSkipped
+            } else {
+                match read_archive_entry(&self.data, entry.index) {
+                    Ok(bytes) if bytes.len() as u64 == entry.size => EntryStatus::Ok,
+                    Ok(bytes) => EntryStatus::Failed(format!(
+                        "size mismatch: listed {}, decoded {}",
+                        entry.size,
+                        bytes.len()
+                    )),
+                    Err(e) => EntryStatus::Failed(e.to_string()),
+                }
+            };
+            results.push((entry.name.clone(), status));
+        }
+        IntegrityReport { results }
+    }
+
+    /// Extract selected entry indices under `dest`. Safety contract:
+    /// *every* selected entry is preflighted before anything is
+    /// written — path-slip via core's `safe_join`, link entries, and
+    /// encrypted entries abort the whole operation unwritten.
+    pub fn extract(
+        &self,
+        indices: &[usize],
+        dest: &Path,
+        overwrite: Overwrite,
+    ) -> Result<ExtractReport> {
+        let mut plan: Vec<(&EntryView, PathBuf)> = Vec::new();
+        for &index in indices {
+            let entry = self
+                .entries
+                .get(index)
+                .ok_or(ArchiveError::Invalid("archive entry index"))?;
+            if entry.is_link {
+                return Err(ArchiveError::UnsafePath(format!(
+                    "{} (link entry)",
+                    entry.name
+                )));
+            }
+            if entry.encryption.is_encrypted() {
+                return Err(ArchiveError::Unsupported(
+                    "password-protected entry (decryption not supported yet)",
+                ));
+            }
+            let path = safe_join(dest, &entry.name)?;
+            plan.push((entry, path));
+        }
+        fs::create_dir_all(dest)?;
+        let mut report = ExtractReport::default();
+        for (entry, path) in plan {
+            if entry.is_dir {
+                fs::create_dir_all(&path)?;
+                continue;
+            }
+            if path.exists() {
+                match overwrite {
+                    Overwrite::Fail => {
+                        return Err(ArchiveError::Invalid("destination file exists"));
+                    }
+                    Overwrite::Skip => {
+                        report.skipped.push(path);
+                        continue;
+                    }
+                    Overwrite::Replace => {}
+                }
+            }
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let bytes = read_archive_entry(&self.data, entry.index)?;
+            fs::write(&path, &bytes)?;
+            report.bytes_written += bytes.len() as u64;
+            report.written.push(path);
+        }
+        Ok(report)
+    }
+
+    pub fn extract_all(&self, dest: &Path, overwrite: Overwrite) -> Result<ExtractReport> {
+        let all: Vec<usize> = (0..self.entries.len()).collect();
+        self.extract(&all, dest, overwrite)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortKey {
+    ArchiveOrder,
+    Name,
+    SizeDesc,
+    SizeAsc,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Overwrite {
+    Fail,
+    Skip,
+    Replace,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExtractReport {
+    pub written: Vec<PathBuf>,
+    pub skipped: Vec<PathBuf>,
+    pub bytes_written: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EntryStatus {
+    Ok,
+    Directory,
+    EncryptedSkipped,
+    LinkSkipped,
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IntegrityReport {
+    pub results: Vec<(String, EntryStatus)>,
+}
+
+impl IntegrityReport {
+    pub fn ok_count(&self) -> usize {
+        self.results
+            .iter()
+            .filter(|(_, s)| *s == EntryStatus::Ok)
+            .count()
+    }
+    pub fn failed(&self) -> Vec<&(String, EntryStatus)> {
+        self.results
+            .iter()
+            .filter(|(_, s)| matches!(s, EntryStatus::Failed(_)))
+            .collect()
+    }
+    pub fn is_clean(&self) -> bool {
+        self.failed().is_empty()
+    }
+    pub fn summary(&self) -> String {
+        let failed = self.failed().len();
+        let encrypted = self
+            .results
+            .iter()
+            .filter(|(_, s)| *s == EntryStatus::EncryptedSkipped)
+            .count();
+        let mut s = format!("Test: {} OK", self.ok_count());
+        if failed > 0 {
+            s += &format!(", {failed} FAILED");
+        }
+        if encrypted > 0 {
+            s += &format!(", {encrypted} password-protected (not tested)");
+        }
+        s
+    }
+}
+
+fn build_entries(format: ArchiveFormat, data: &[u8]) -> Result<Vec<EntryView>> {
+    match format {
+        ArchiveFormat::Zip => {
+            let flags = zip_entry_flags(data);
+            Ok(list_zip(data)?
+                .into_iter()
+                .enumerate()
+                .map(|(index, e)| {
+                    let encryption = match (&flags, e.method) {
+                        (_, 99) => Encryption::Yes,
+                        (Some(f), _) if f.get(index).is_some_and(|f| f & 1 != 0) => Encryption::Yes,
+                        (Some(_), _) => Encryption::No,
+                        (None, _) => Encryption::Unknown("central directory flags unreadable"),
+                    };
+                    let unix_mode = e.external_attrs >> 16;
+                    EntryView {
+                        index,
+                        name: e.name,
+                        size: e.uncompressed_size,
+                        packed_size: Some(e.compressed_size),
+                        is_dir: e.is_dir,
+                        modified_unix: None,
+                        method: zip_method_label(e.method),
+                        encryption,
+                        is_link: unix_mode & 0o170000 == 0o120000,
+                    }
+                })
+                .collect())
+        }
+        ArchiveFormat::Rar => Ok(crabby_core::rar::list_rar(data)?
+            .into_iter()
+            .enumerate()
+            .map(|(index, e)| EntryView {
+                index,
+                name: e.name,
+                size: e.size,
+                packed_size: Some(e.packed_size),
+                is_dir: e.is_dir,
+                modified_unix: e.mtime_unix,
+                method: if e.method == 0 {
+                    "Stored".into()
+                } else {
+                    format!("RAR method {}", e.method)
+                },
+                encryption: if e.encrypted {
+                    Encryption::Yes
+                } else {
+                    Encryption::No
+                },
+                is_link: e.link_target.is_some(),
+            })
+            .collect()),
+        ArchiveFormat::SevenZip => Ok(crabby_core::sevenzip::list_7z(data)?
+            .into_iter()
+            .enumerate()
+            .map(|(index, e)| EntryView {
+                index,
+                name: e.name,
+                size: e.size,
+                packed_size: None,
+                is_dir: e.is_dir,
+                modified_unix: e.mtime_unix,
+                method: "7z".into(),
+                // An AES coder makes core's parser fail at open with
+                // Unsupported("AES-256 encrypted 7z"), so a listed
+                // archive has no encrypted folder we know of;
+                // per-entry state is not exposed by core.
+                encryption: Encryption::Unknown("7z per-entry state not exposed by core"),
+                is_link: false,
+            })
+            .collect()),
+        // TAR and the single-file wrappers have no password feature.
+        _ => Ok(list_archive(data)?
+            .into_iter()
+            .enumerate()
+            .map(|(index, e)| EntryView {
+                index,
+                name: e.name,
+                size: e.size,
+                packed_size: None,
+                is_dir: e.is_dir,
+                modified_unix: e.modified_unix,
+                method: format_label(format).into(),
+                encryption: Encryption::No,
+                is_link: e.mode.is_some_and(|m| m & 0o170000 == 0o120000),
+            })
+            .collect()),
+    }
+}
+
+// ---------- create archive ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreateFormat {
+    Zip,
+    Tar,
+    TarGz,
+}
+
+impl CreateFormat {
+    pub fn label(&self) -> &'static str {
+        match self {
+            CreateFormat::Zip => "ZIP",
+            CreateFormat::Tar => "TAR",
+            CreateFormat::TarGz => "TAR.GZ",
+        }
+    }
+    pub fn extension(&self) -> &'static str {
+        match self {
+            CreateFormat::Zip => "zip",
+            CreateFormat::Tar => "tar",
+            CreateFormat::TarGz => "tar.gz",
+        }
+    }
+    pub fn next(&self) -> Self {
+        match self {
+            CreateFormat::Zip => CreateFormat::Tar,
+            CreateFormat::Tar => CreateFormat::TarGz,
+            CreateFormat::TarGz => CreateFormat::Zip,
+        }
+    }
+    /// Only ZIP/TAR/TAR.GZ are writable in core today; 7z/RAR are
+    /// read-only and deliberately not offered for creation.
+    pub fn all() -> [CreateFormat; 3] {
+        [CreateFormat::Zip, CreateFormat::Tar, CreateFormat::TarGz]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompressionLevel {
+    Store,
+    Fast,
+    Normal,
+    Maximum,
+}
+
+impl CompressionLevel {
+    pub fn label(&self) -> &'static str {
+        match self {
+            CompressionLevel::Store => "Store (no compression)",
+            CompressionLevel::Fast => "Fast",
+            CompressionLevel::Normal => "Normal",
+            CompressionLevel::Maximum => "Maximum",
+        }
+    }
+    pub fn next(&self) -> Self {
+        match self {
+            CompressionLevel::Store => CompressionLevel::Fast,
+            CompressionLevel::Fast => CompressionLevel::Normal,
+            CompressionLevel::Normal => CompressionLevel::Maximum,
+            CompressionLevel::Maximum => CompressionLevel::Store,
+        }
+    }
+    /// Core's deflate is a single-speed encoder today: Store stores,
+    /// all other levels deflate. Explicit so the UI never promises a
+    /// ratio difference that does not exist yet.
+    pub fn compresses(&self) -> bool {
+        !matches!(self, CompressionLevel::Store)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CreateSpec {
+    pub format: CreateFormat,
+    pub level: CompressionLevel,
+}
+
+impl Default for CreateSpec {
+    fn default() -> Self {
+        Self {
+            format: CreateFormat::Zip,
+            level: CompressionLevel::Normal,
+        }
+    }
+}
+
+/// One file/dir to place in a new archive (read into memory; P1 is
+/// desktop-utility scale, streaming is a follow-up).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreateItem {
+    pub archive_name: String,
+    pub data: Vec<u8>,
+    pub is_dir: bool,
+}
+
+/// Build real archive bytes. Names are validated with the same
+/// path-slip rules as extraction; duplicates are rejected.
+pub fn create_archive(spec: CreateSpec, items: &[CreateItem]) -> Result<Vec<u8>> {
+    if items.is_empty() {
+        return Err(ArchiveError::Invalid("nothing to archive"));
+    }
+    let mut seen = HashSet::new();
+    for item in items {
+        safe_join(Path::new("/__crabby_archive__"), &item.archive_name)?;
+        if !seen.insert(item.archive_name.trim_end_matches('/').to_string()) {
+            return Err(ArchiveError::Invalid("duplicate archive entry name"));
+        }
+    }
+    match spec.format {
+        CreateFormat::Zip => {
+            let mut w = ZipWriter::new();
+            for item in items {
+                if item.is_dir {
+                    w.add_dir(&item.archive_name);
+                } else {
+                    w.add_file(&item.archive_name, &item.data, spec.level.compresses());
+                }
+            }
+            Ok(w.finish())
+        }
+        CreateFormat::Tar | CreateFormat::TarGz => {
+            let mut w = TarWriter::new();
+            for item in items {
+                if item.is_dir {
+                    w.add_dir(&item.archive_name, 0o755, 0);
+                } else {
+                    w.add_file(&item.archive_name, &item.data, 0o644, 0);
+                }
+            }
+            let tar = w.finish();
+            if spec.format == CreateFormat::TarGz && spec.level.compresses() {
+                Ok(gzip(&tar, 0, None))
+            } else {
+                // TAR.GZ at Store level returns plain tar rather than
+                // silently compressing anyway.
+                Ok(tar)
+            }
+        }
+    }
+}
+
+// ---------- drag-and-drop / create queue ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QueueState {
+    Ready,
+    Missing,
+    Duplicate,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QueueItem {
+    pub path: PathBuf,
+    pub archive_name: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub state: QueueState,
+}
+
+/// Files dropped/picked for a new archive. Adding the same path
+/// twice is ignored; missing paths stay visible (marked).
+#[derive(Clone, Debug, Default)]
+pub struct DropQueue {
+    pub items: Vec<QueueItem>,
+}
+
+impl DropQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_paths(&mut self, paths: &[PathBuf]) -> usize {
+        let mut added = 0;
+        for path in paths {
+            if self.items.iter().any(|i| &i.path == path) {
+                continue;
+            }
+            let meta = fs::metadata(path).ok();
+            let archive_name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "item".into());
+            let duplicate_name = self
+                .items
+                .iter()
+                .any(|i| i.archive_name == archive_name && i.state == QueueState::Ready);
+            self.items.push(QueueItem {
+                path: path.clone(),
+                archive_name,
+                is_dir: meta.as_ref().is_some_and(|m| m.is_dir()),
+                size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
+                state: if meta.is_none() {
+                    QueueState::Missing
+                } else if duplicate_name {
+                    QueueState::Duplicate
+                } else {
+                    QueueState::Ready
+                },
+            });
+            added += 1;
+        }
+        added
+    }
+
+    pub fn remove(&mut self, index: usize) -> bool {
+        if index < self.items.len() {
+            self.items.remove(index);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn move_item(&mut self, index: usize, delta: isize) -> bool {
+        let target = index as isize + delta;
+        if index >= self.items.len() || target < 0 || target as usize >= self.items.len() {
+            return false;
+        }
+        self.items.swap(index, target as usize);
+        true
+    }
+
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+
+    pub fn ready_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|i| i.state == QueueState::Ready)
+            .count()
+    }
+
+    /// Expand ready items into create items, walking directories
+    /// recursively. Symlinks are skipped (never followed) and
+    /// reported in the warnings.
+    pub fn expand(&self) -> Result<(Vec<CreateItem>, Vec<String>)> {
+        let mut out = Vec::new();
+        let mut warnings = Vec::new();
+        for item in self.items.iter().filter(|i| i.state == QueueState::Ready) {
+            expand_path(&item.path, &item.archive_name, &mut out, &mut warnings)?;
+        }
+        Ok((out, warnings))
+    }
+
+    pub fn create_file(&self, spec: CreateSpec, out_path: &Path) -> Result<(u64, Vec<String>)> {
+        let (items, warnings) = self.expand()?;
+        let bytes = create_archive(spec, &items)?;
+        fs::write(out_path, &bytes)?;
+        Ok((bytes.len() as u64, warnings))
+    }
+}
+
+fn expand_path(
+    path: &Path,
+    archive_name: &str,
+    out: &mut Vec<CreateItem>,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        warnings.push(format!("skipped symlink: {}", path.display()));
+        return Ok(());
+    }
+    if meta.is_dir() {
+        out.push(CreateItem {
+            archive_name: archive_name.to_string(),
+            data: Vec::new(),
+            is_dir: true,
+        });
+        let mut children: Vec<PathBuf> = fs::read_dir(path)?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .collect();
+        children.sort();
+        for child in children {
+            let name = child
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            expand_path(&child, &format!("{archive_name}/{name}"), out, warnings)?;
+        }
+    } else {
+        out.push(CreateItem {
+            archive_name: archive_name.to_string(),
+            data: fs::read(path)?,
+            is_dir: false,
+        });
+    }
+    Ok(())
+}
+
+/// True when a dropped/picked path looks like an archive we can open
+/// (by magic bytes, not extension).
+pub fn looks_like_archive(path: &Path) -> bool {
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    use std::io::Read;
+    let mut head = [0u8; 512];
+    let n = f.read(&mut head).unwrap_or(0);
+    detect_format(&head[..n]).is_some()
+}
+
+pub fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+/// Sample archive for first launch / screenshot QA: real ZIP bytes
+/// built through the same create path users hit; the caller labels
+/// it as a sample.
+pub fn sample_archive() -> ArchiveDoc {
+    let text = "Crabby Archive sample document.\n".repeat(40);
+    let items = vec![
+        CreateItem {
+            archive_name: "Documents".into(),
+            data: vec![],
+            is_dir: true,
+        },
+        CreateItem {
+            archive_name: "Documents/readme.txt".into(),
+            data: text.into_bytes(),
+            is_dir: false,
+        },
+        CreateItem {
+            archive_name: "Documents/notes.md".into(),
+            data: b"# Notes\n\nDrop a real archive on this window to open it.\n".repeat(12),
+            is_dir: false,
+        },
+        CreateItem {
+            archive_name: "Photos".into(),
+            data: vec![],
+            is_dir: true,
+        },
+        CreateItem {
+            archive_name: "Photos/index.csv".into(),
+            data: b"file,bytes\nbeach.jpg,204800\nfamily.jpg,183104\n".repeat(8),
+            is_dir: false,
+        },
+        CreateItem {
+            archive_name: "backup-manifest.json".into(),
+            data: b"{\"app\":\"crabby-archive\",\"sample\":true}\n".repeat(6),
+            is_dir: false,
+        },
+    ];
+    let bytes = create_archive(CreateSpec::default(), &items).expect("sample zip");
+    ArchiveDoc::open_bytes("sample-archive.zip (sample)".into(), bytes).expect("sample opens")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tempdir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-archive-app-test-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn items() -> Vec<CreateItem> {
+        vec![
+            CreateItem {
+                archive_name: "docs".into(),
+                data: vec![],
+                is_dir: true,
+            },
+            CreateItem {
+                archive_name: "docs/hello.txt".into(),
+                data: b"hello crabby archive ".repeat(30),
+                is_dir: false,
+            },
+            CreateItem {
+                archive_name: "data.bin".into(),
+                data: (0..5000u32).map(|i| (i % 251) as u8).collect(),
+                is_dir: false,
+            },
+        ]
+    }
+
+    #[test]
+    fn zip_round_trip_create_open_extract() {
+        let bytes = create_archive(CreateSpec::default(), &items()).unwrap();
+        let doc = ArchiveDoc::open_bytes("a.zip".into(), bytes).unwrap();
+        assert_eq!(doc.format, ArchiveFormat::Zip);
+        assert_eq!(doc.file_count(), 2);
+        assert!(!doc.has_encrypted());
+        let hello = doc
+            .entries
+            .iter()
+            .find(|e| e.name == "docs/hello.txt")
+            .unwrap();
+        assert_eq!(hello.method, "Deflate");
+        assert!(hello.ratio_percent().unwrap() < 50.0);
+        assert_eq!(
+            doc.read_entry(hello.index).unwrap(),
+            b"hello crabby archive ".repeat(30)
+        );
+        let dir = tempdir("zip-rt");
+        let report = doc.extract_all(&dir, Overwrite::Fail).unwrap();
+        assert_eq!(report.written.len(), 2);
+        assert_eq!(
+            fs::read(dir.join("docs/hello.txt")).unwrap(),
+            b"hello crabby archive ".repeat(30)
+        );
+        assert!(doc.extract_all(&dir, Overwrite::Fail).is_err());
+        let skipped = doc.extract_all(&dir, Overwrite::Skip).unwrap();
+        assert_eq!(skipped.skipped.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tar_and_targz_round_trip() {
+        for format in [CreateFormat::Tar, CreateFormat::TarGz] {
+            let spec = CreateSpec {
+                format,
+                level: CompressionLevel::Normal,
+            };
+            let bytes = create_archive(spec, &items()).unwrap();
+            let doc = ArchiveDoc::open_bytes("a.tar".into(), bytes).unwrap();
+            assert_eq!(doc.file_count(), 2, "{format:?}");
+            assert!(doc.test_integrity().is_clean(), "{format:?}");
+            let dir = tempdir(&format!("tar-{}", format.extension()));
+            doc.extract_all(&dir, Overwrite::Replace).unwrap();
+            assert!(dir.join("docs/hello.txt").exists());
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn store_level_does_not_compress() {
+        let stored = create_archive(
+            CreateSpec {
+                format: CreateFormat::Zip,
+                level: CompressionLevel::Store,
+            },
+            &items(),
+        )
+        .unwrap();
+        let deflated = create_archive(CreateSpec::default(), &items()).unwrap();
+        assert!(stored.len() > deflated.len());
+        let doc = ArchiveDoc::open_bytes("s.zip".into(), stored).unwrap();
+        assert!(doc
+            .entries
+            .iter()
+            .filter(|e| !e.is_dir)
+            .all(|e| e.method == "Stored"));
+    }
+
+    #[test]
+    fn path_slip_entries_rejected_before_any_write() {
+        let mut w = ZipWriter::new();
+        w.add_file("good.txt", b"good", false);
+        w.add_file("../evil.txt", b"evil", false);
+        let doc = ArchiveDoc::open_bytes("evil.zip".into(), w.finish()).unwrap();
+        let dir = tempdir("slip");
+        let dest = dir.join("out");
+        let err = doc.extract_all(&dest, Overwrite::Replace).unwrap_err();
+        assert!(matches!(err, ArchiveError::UnsafePath(_)), "{err}");
+        assert!(!dest.join("good.txt").exists(), "preflight wrote a file");
+        assert!(!dir.join("evil.txt").exists(), "path slip escaped");
+        for name in ["/abs.txt", "C:\\win.txt", "a/../../b.txt"] {
+            let mut w = ZipWriter::new();
+            w.add_file(name, b"x", false);
+            let doc = ArchiveDoc::open_bytes("e.zip".into(), w.finish()).unwrap();
+            assert!(
+                doc.extract_all(&dest, Overwrite::Replace).is_err(),
+                "{name} must be rejected"
+            );
+        }
+        let bad = vec![CreateItem {
+            archive_name: "../evil.txt".into(),
+            data: b"x".to_vec(),
+            is_dir: false,
+        }];
+        assert!(create_archive(CreateSpec::default(), &bad).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encrypted_zip_flag_detected_and_refused() {
+        let mut bytes = create_archive(
+            CreateSpec {
+                format: CreateFormat::Zip,
+                level: CompressionLevel::Store,
+            },
+            &[CreateItem {
+                archive_name: "secret.txt".into(),
+                data: b"classified".to_vec(),
+                is_dir: false,
+            }],
+        )
+        .unwrap();
+        bytes[6] |= 1; // local header flags
+        let cd = bytes.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+        bytes[cd + 8] |= 1; // central directory flags
+        let doc = ArchiveDoc::open_bytes("secret.zip".into(), bytes).unwrap();
+        assert!(doc.has_encrypted());
+        assert_eq!(doc.entries[0].encryption, Encryption::Yes);
+        assert!(doc.read_entry(0).is_err());
+        let dir = tempdir("enc");
+        assert!(doc.extract_all(&dir, Overwrite::Replace).is_err());
+        let report = doc.test_integrity();
+        assert_eq!(report.results[0].1, EntryStatus::EncryptedSkipped);
+        assert!(report.summary().contains("password-protected"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn integrity_test_catches_corruption() {
+        let mut bytes = create_archive(
+            CreateSpec {
+                format: CreateFormat::Zip,
+                level: CompressionLevel::Store,
+            },
+            &[CreateItem {
+                archive_name: "a.txt".into(),
+                data: b"integrity matters here".to_vec(),
+                is_dir: false,
+            }],
+        )
+        .unwrap();
+        let pos = bytes.windows(9).position(|w| w == b"integrity").unwrap();
+        bytes[pos] ^= 0xFF;
+        let doc = ArchiveDoc::open_bytes("bad.zip".into(), bytes).unwrap();
+        let report = doc.test_integrity();
+        assert!(!report.is_clean());
+        assert_eq!(report.failed().len(), 1);
+        assert!(report.summary().contains("FAILED"));
+    }
+
+    #[test]
+    fn drop_queue_dedupe_missing_and_expand() {
+        let dir = tempdir("queue");
+        fs::create_dir_all(dir.join("folder/sub")).unwrap();
+        fs::write(dir.join("folder/a.txt"), b"aaa").unwrap();
+        fs::write(dir.join("folder/sub/b.txt"), b"bbbb").unwrap();
+        fs::write(dir.join("top.txt"), b"top").unwrap();
+        let mut q = DropQueue::new();
+        let added = q.add_paths(&[
+            dir.join("folder"),
+            dir.join("top.txt"),
+            dir.join("folder"),
+            dir.join("nope.txt"),
+        ]);
+        assert_eq!(added, 3);
+        assert_eq!(q.ready_count(), 2);
+        assert_eq!(q.items[2].state, QueueState::Missing);
+        assert!(q.move_item(1, -1));
+        assert_eq!(q.items[0].archive_name, "top.txt");
+        assert!(q.remove(2));
+        let out = dir.join("made.zip");
+        let (written, warnings) = q.create_file(CreateSpec::default(), &out).unwrap();
+        assert!(written > 0 && warnings.is_empty());
+        let doc = ArchiveDoc::open_path(&out).unwrap();
+        let names: Vec<&str> = doc.entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"folder/a.txt"), "{names:?}");
+        assert!(names.contains(&"folder/sub/b.txt"), "{names:?}");
+        assert!(names.contains(&"top.txt"), "{names:?}");
+        assert!(looks_like_archive(&out));
+        assert!(!looks_like_archive(&dir.join("top.txt")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn duplicate_names_and_empty_create_rejected() {
+        assert!(create_archive(CreateSpec::default(), &[]).is_err());
+        let dup = vec![
+            CreateItem {
+                archive_name: "a.txt".into(),
+                data: b"1".to_vec(),
+                is_dir: false,
+            },
+            CreateItem {
+                archive_name: "a.txt".into(),
+                data: b"2".to_vec(),
+                is_dir: false,
+            },
+        ];
+        assert!(create_archive(CreateSpec::default(), &dup).is_err());
+    }
+
+    #[test]
+    fn filter_sort_and_sample() {
+        let doc = sample_archive();
+        assert!(doc.display_name.contains("sample"));
+        assert_eq!(doc.visible_entries("notes", SortKey::ArchiveOrder).len(), 1);
+        let by_size = doc.visible_entries("", SortKey::SizeDesc);
+        assert!(by_size.windows(2).all(|w| w[0].size >= w[1].size));
+        assert!(doc.test_integrity().is_clean());
+        assert_eq!(format_size(512), "512 B");
+        assert_eq!(format_size(2048), "2.0 KB");
+    }
+
+    #[test]
+    fn unknown_format_is_honest_error() {
+        let err = ArchiveDoc::open_bytes("x.bin".into(), b"not an archive".to_vec()).unwrap_err();
+        assert!(matches!(err, ArchiveError::Unsupported(_)));
+    }
+}

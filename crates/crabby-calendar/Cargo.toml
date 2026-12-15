@@ -1,0 +1,17 @@
+[package]
+name = "crabby-calendar"
+version = "0.1.3"
+edition = "2021"
+license = "MIT"
+description = "Crabby Calendar: month/week/day/agenda calendar with recurrence, reminders and ICS import/export on the Crabby UI engine"
+
+[[bin]]
+name = "crabby-calendar"
+path = "src/main.rs"
+
+[dependencies]
+foundation = { path = "../foundation" }
+platform = { path = "../platform" }
+render = { path = "../render" }
+crabby-text = { path = "../text" }
+ui = { path = "../ui" }

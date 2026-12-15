@@ -1,0 +1,964 @@
+//! ICS (RFC 5545 iCalendar) import/export basics.
+//!
+//! Supported on import: `VCALENDAR` with `X-WR-CALNAME`, `VEVENT`
+//! with UID / SUMMARY / DESCRIPTION / LOCATION / STATUS / ATTENDEE,
+//! DTSTART / DTEND / DURATION (date, floating, UTC `Z`, and
+//! `TZID=` forms), RRULE (FREQ/INTERVAL/COUNT/UNTIL/BYDAY/
+//! BYMONTHDAY/BYMONTH), EXDATE / RDATE (multi-value), and `VALARM`
+//! with ACTION + relative TRIGGER. Line unfolding and text escaping
+//! follow the RFC. Unknown properties/components are skipped, not
+//! fatal; malformed known values produce an error naming the line.
+//!
+//! Timezones: a `TZID` naming a fixed offset (`UTC+05:30`) resolves
+//! to a fixed-offset zone; any other name is preserved as
+//! [`TzKind::NamedUnresolved`] — we have no tz database yet, so we
+//! do not invent DST conversions. Export writes the TZID back, so
+//! named zones round-trip even while unresolved.
+//!
+//! [`TzKind::NamedUnresolved`]: crate::datetime::TzKind::NamedUnresolved
+
+use crate::datetime::{Date, DateTime, TimeOfDay, TimeZone, TzKind};
+use crate::model::{
+    Calendar, Event, EventStatus, Frequency, RecurrenceRule, Reminder, ReminderAction, WeekdayRule,
+};
+use std::fmt;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IcsError {
+    pub line: usize, // 1-based, 0 = whole document
+    pub message: String,
+}
+
+impl fmt::Display for IcsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.line > 0 {
+            write!(f, "ICS line {}: {}", self.line, self.message)
+        } else {
+            write!(f, "ICS: {}", self.message)
+        }
+    }
+}
+impl std::error::Error for IcsError {}
+
+fn err(line: usize, message: impl Into<String>) -> IcsError {
+    IcsError {
+        line,
+        message: message.into(),
+    }
+}
+
+/// Result of parsing one `.ics` document: one calendar (named by
+/// `X-WR-CALNAME` when present) plus its events, already assigned to
+/// that calendar's id.
+#[derive(Clone, Debug, PartialEq)]
+pub struct IcsImport {
+    pub calendar: Calendar,
+    pub events: Vec<Event>,
+    /// Non-fatal notes (skipped components, unresolved zones, ...).
+    pub warnings: Vec<String>,
+}
+
+struct Prop {
+    line: usize,
+    name: String,
+    params: Vec<(String, String)>,
+    value: String,
+}
+
+impl Prop {
+    fn param(&self, key: &str) -> Option<&str> {
+        self.params
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// Unfold continuation lines (CRLF/LF followed by space/tab).
+fn unfold(input: &str) -> Vec<(usize, String)> {
+    let mut out: Vec<(usize, String)> = Vec::new();
+    for (i, raw) in input.lines().enumerate() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if (line.starts_with(' ') || line.starts_with('\t')) && !out.is_empty() {
+            out.last_mut().unwrap().1.push_str(&line[1..]);
+        } else if !line.is_empty() {
+            out.push((i + 1, line.to_string()));
+        }
+    }
+    out
+}
+
+fn parse_prop(line: usize, text: &str) -> Result<Prop, IcsError> {
+    // Split name/params from value at the first ':' outside quotes.
+    let mut in_quotes = false;
+    let mut split = None;
+    for (i, c) in text.char_indices() {
+        match c {
+            '"' => in_quotes = !in_quotes,
+            ':' if !in_quotes => {
+                split = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let Some(split) = split else {
+        return Err(err(line, format!("property without ':' : {text:?}")));
+    };
+    let (head, value) = (&text[..split], &text[split + 1..]);
+    let mut parts = head.split(';');
+    let name = parts.next().unwrap_or("").trim().to_ascii_uppercase();
+    let params = parts
+        .filter_map(|p| {
+            let (k, v) = p.split_once('=')?;
+            Some((
+                k.trim().to_ascii_uppercase(),
+                v.trim().trim_matches('"').to_string(),
+            ))
+        })
+        .collect();
+    Ok(Prop {
+        line,
+        name,
+        params,
+        value: value.to_string(),
+    })
+}
+
+/// RFC 5545 text unescaping.
+pub fn unescape_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') | Some('N') => out.push('\n'),
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// RFC 5545 text escaping.
+pub fn escape_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            ';' => out.push_str("\\;"),
+            ',' => out.push_str("\\,"),
+            '\n' => out.push_str("\\n"),
+            '\r' => {}
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Parse `20261215`, `20261215T093000`, `20261215T093000Z`.
+fn parse_ics_datetime(value: &str) -> Option<(DateTime, bool, bool)> {
+    // returns (datetime, is_date_only, is_utc)
+    let v = value.trim();
+    let (v, is_utc) = match v.strip_suffix('Z') {
+        Some(rest) => (rest, true),
+        None => (v, false),
+    };
+    let date = parse_ics_date(v.get(..8)?)?;
+    if v.len() == 8 {
+        return Some((DateTime::midnight(date), true, is_utc));
+    }
+    let time_part = v.get(9..)?;
+    if !v[8..].starts_with('T') || time_part.len() < 6 {
+        return None;
+    }
+    let h: u32 = time_part.get(..2)?.parse().ok()?;
+    let m: u32 = time_part.get(2..4)?.parse().ok()?;
+    let s: u32 = time_part.get(4..6)?.parse().ok()?;
+    Some((DateTime::new(date, TimeOfDay::new(h, m, s)?), false, is_utc))
+}
+
+fn parse_ics_date(v: &str) -> Option<Date> {
+    if v.len() != 8 {
+        return None;
+    }
+    Date::new(
+        v.get(..4)?.parse().ok()?,
+        v.get(4..6)?.parse().ok()?,
+        v.get(6..8)?.parse().ok()?,
+    )
+}
+
+/// Parse an ICS duration: `P1W`, `P2DT3H4M5S`, `-PT15M`, `PT0S`.
+/// Returns signed seconds.
+pub fn parse_ics_duration(value: &str) -> Option<i64> {
+    let v = value.trim();
+    let (sign, v) = match v.strip_prefix('-') {
+        Some(rest) => (-1i64, rest),
+        None => (1i64, v.strip_prefix('+').unwrap_or(v)),
+    };
+    let v = v.strip_prefix('P')?;
+    if let Some(weeks) = v.strip_suffix('W') {
+        return Some(sign * weeks.parse::<i64>().ok()? * 7 * 86_400);
+    }
+    let (date_part, time_part) = match v.split_once('T') {
+        Some((d, t)) => (d, t),
+        None => (v, ""),
+    };
+    let mut total: i64 = 0;
+    let mut num = String::new();
+    for c in date_part.chars() {
+        if c.is_ascii_digit() {
+            num.push(c);
+        } else if c == 'D' {
+            total += num.parse::<i64>().ok()? * 86_400;
+            num.clear();
+        } else {
+            return None;
+        }
+    }
+    if !num.is_empty() {
+        return None;
+    }
+    for c in time_part.chars() {
+        if c.is_ascii_digit() {
+            num.push(c);
+        } else {
+            let mult = match c {
+                'H' => 3600,
+                'M' => 60,
+                'S' => 1,
+                _ => return None,
+            };
+            total += num.parse::<i64>().ok()? * mult;
+            num.clear();
+        }
+    }
+    if !num.is_empty() {
+        return None;
+    }
+    Some(sign * total)
+}
+
+/// Format seconds as an ICS duration (`-PT15M`, `P1D`, `PT1H30M`).
+pub fn format_ics_duration(seconds: i64) -> String {
+    if seconds == 0 {
+        return "PT0S".into();
+    }
+    let sign = if seconds < 0 { "-" } else { "" };
+    let abs = seconds.unsigned_abs();
+    let (d, h, m, s) = (
+        abs / 86_400,
+        (abs % 86_400) / 3600,
+        (abs % 3600) / 60,
+        abs % 60,
+    );
+    let mut out = format!("{sign}P");
+    if d > 0 {
+        out += &format!("{d}D");
+    }
+    if h > 0 || m > 0 || s > 0 {
+        out.push('T');
+        if h > 0 {
+            out += &format!("{h}H");
+        }
+        if m > 0 {
+            out += &format!("{m}M");
+        }
+        if s > 0 {
+            out += &format!("{s}S");
+        }
+    }
+    out
+}
+
+pub fn parse_rrule(value: &str, line: usize) -> Result<RecurrenceRule, IcsError> {
+    let mut freq = None;
+    let mut parts: Vec<(String, String)> = Vec::new();
+    for part in value.split(';') {
+        let Some((k, v)) = part.split_once('=') else {
+            return Err(err(line, format!("bad RRULE part {part:?}")));
+        };
+        parts.push((k.trim().to_ascii_uppercase(), v.trim().to_string()));
+    }
+    for (k, v) in &parts {
+        if k == "FREQ" {
+            freq = Frequency::from_ics_name(v);
+        }
+    }
+    let Some(freq) = freq else {
+        return Err(err(
+            line,
+            format!("RRULE without supported FREQ: {value:?}"),
+        ));
+    };
+    let mut r = RecurrenceRule::new(freq);
+    for (k, v) in &parts {
+        match k.as_str() {
+            "FREQ" => {}
+            "INTERVAL" => {
+                r.interval = v
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&i| i >= 1)
+                    .ok_or_else(|| err(line, format!("bad RRULE INTERVAL {v:?}")))?;
+            }
+            "COUNT" => {
+                r.count = Some(
+                    v.parse::<u32>()
+                        .map_err(|_| err(line, format!("bad RRULE COUNT {v:?}")))?,
+                );
+            }
+            "UNTIL" => {
+                let (dt, date_only, _utc) = parse_ics_datetime(v)
+                    .ok_or_else(|| err(line, format!("bad RRULE UNTIL {v:?}")))?;
+                // Date-only UNTIL covers the whole day.
+                r.until = Some(if date_only {
+                    dt.add_seconds(86_399)
+                } else {
+                    dt
+                });
+            }
+            "BYDAY" | "BYWEEKDAY" => {
+                for item in v.split(',') {
+                    r.by_weekday.push(
+                        WeekdayRule::parse_ics(item)
+                            .ok_or_else(|| err(line, format!("bad BYDAY entry {item:?}")))?,
+                    );
+                }
+            }
+            "BYMONTHDAY" => {
+                for item in v.split(',') {
+                    r.by_month_day.push(
+                        item.trim()
+                            .parse::<i8>()
+                            .map_err(|_| err(line, format!("bad BYMONTHDAY entry {item:?}")))?,
+                    );
+                }
+            }
+            "BYMONTH" => {
+                for item in v.split(',') {
+                    r.by_month.push(
+                        item.trim()
+                            .parse::<u8>()
+                            .map_err(|_| err(line, format!("bad BYMONTH entry {item:?}")))?,
+                    );
+                }
+            }
+            // WKST/BYSETPOS/BYYEARDAY/etc: not in the supported subset.
+            // They are ignored rather than failing the whole import;
+            // parse_ics reports them as warnings via this marker.
+            other => {
+                return Err(err(
+                    line,
+                    format!("unsupported RRULE part {other} (supported: FREQ, INTERVAL, COUNT, UNTIL, BYDAY, BYMONTHDAY, BYMONTH)"),
+                ));
+            }
+        }
+    }
+    Ok(r)
+}
+
+pub fn format_rrule(rule: &RecurrenceRule) -> String {
+    let mut parts = vec![format!("FREQ={}", rule.freq.ics_name())];
+    if rule.interval > 1 {
+        parts.push(format!("INTERVAL={}", rule.interval));
+    }
+    if let Some(count) = rule.count {
+        parts.push(format!("COUNT={count}"));
+    }
+    if let Some(until) = rule.until {
+        parts.push(format!("UNTIL={}", format_ics_datetime(until, false)));
+    }
+    if !rule.by_month.is_empty() {
+        let v: Vec<String> = rule.by_month.iter().map(|m| m.to_string()).collect();
+        parts.push(format!("BYMONTH={}", v.join(",")));
+    }
+    if !rule.by_weekday.is_empty() {
+        let v: Vec<String> = rule.by_weekday.iter().map(|w| w.ics()).collect();
+        parts.push(format!("BYDAY={}", v.join(",")));
+    }
+    if !rule.by_month_day.is_empty() {
+        let v: Vec<String> = rule.by_month_day.iter().map(|d| d.to_string()).collect();
+        parts.push(format!("BYMONTHDAY={}", v.join(",")));
+    }
+    parts.join(";")
+}
+
+fn format_ics_date(d: Date) -> String {
+    format!("{:04}{:02}{:02}", d.year, d.month, d.day)
+}
+
+fn format_ics_datetime(dt: DateTime, utc: bool) -> String {
+    format!(
+        "{}T{:02}{:02}{:02}{}",
+        format_ics_date(dt.date),
+        dt.time.hour,
+        dt.time.minute,
+        dt.time.second,
+        if utc { "Z" } else { "" }
+    )
+}
+
+/// One `DTSTART`-style property decoded: wall time + zone + all-day.
+struct DecodedTime {
+    wall: DateTime,
+    zone: TimeZone,
+    date_only: bool,
+}
+
+fn decode_time_prop(prop: &Prop, warnings: &mut Vec<String>) -> Result<DecodedTime, IcsError> {
+    let (wall, date_only, is_utc) = parse_ics_datetime(&prop.value).ok_or_else(|| {
+        err(
+            prop.line,
+            format!("bad date-time {:?} in {}", prop.value, prop.name),
+        )
+    })?;
+    let value_is_date = prop
+        .param("VALUE")
+        .map(|v| v.eq_ignore_ascii_case("DATE"))
+        .unwrap_or(false);
+    let zone = if is_utc {
+        TimeZone::utc()
+    } else if let Some(tzid) = prop.param("TZID") {
+        let zone = TimeZone::named_unresolved(tzid);
+        if zone.kind == TzKind::NamedUnresolved {
+            warnings.push(format!(
+                "line {}: timezone {tzid:?} preserved but offset unresolved (no tz database yet); times shown as wall time",
+                prop.line
+            ));
+        }
+        zone
+    } else {
+        TimeZone::floating()
+    };
+    Ok(DecodedTime {
+        wall,
+        zone,
+        date_only: date_only || value_is_date,
+    })
+}
+
+/// Parse an `.ics` document. `calendar_id`/`color_hex` identify the
+/// calendar the events land in; its name comes from `X-WR-CALNAME`
+/// when present, else `fallback_name`.
+pub fn parse_ics(
+    input: &str,
+    calendar_id: &str,
+    fallback_name: &str,
+    color_hex: &str,
+) -> Result<IcsImport, IcsError> {
+    let lines = unfold(input);
+    let mut calendar = Calendar::new(calendar_id, fallback_name, color_hex);
+    let mut events = Vec::new();
+    let mut warnings = Vec::new();
+
+    // Component stack; we collect VEVENT and nested VALARM props.
+    let mut stack: Vec<String> = Vec::new();
+    let mut current_event: Vec<Prop> = Vec::new();
+    let mut current_alarms: Vec<Vec<Prop>> = Vec::new();
+    let mut current_alarm: Option<Vec<Prop>> = None;
+    let mut saw_calendar = false;
+    let mut uid_counter = 0u32;
+
+    for (line_no, text) in &lines {
+        let prop = parse_prop(*line_no, text)?;
+        match (
+            prop.name.as_str(),
+            prop.value.trim().to_ascii_uppercase().as_str(),
+        ) {
+            ("BEGIN", "VCALENDAR") => {
+                saw_calendar = true;
+                stack.push("VCALENDAR".into());
+            }
+            ("BEGIN", "VEVENT") => {
+                stack.push("VEVENT".into());
+                current_event = Vec::new();
+                current_alarms = Vec::new();
+            }
+            ("BEGIN", "VALARM") => {
+                stack.push("VALARM".into());
+                current_alarm = Some(Vec::new());
+            }
+            ("BEGIN", other) => {
+                warnings.push(format!(
+                    "line {line_no}: skipped unsupported component {other}"
+                ));
+                stack.push(other.to_string());
+            }
+            ("END", "VALARM") => {
+                stack.pop();
+                if let Some(alarm) = current_alarm.take() {
+                    current_alarms.push(alarm);
+                }
+            }
+            ("END", "VEVENT") => {
+                stack.pop();
+                uid_counter += 1;
+                let event = build_event(
+                    &current_event,
+                    &current_alarms,
+                    calendar_id,
+                    uid_counter,
+                    &mut warnings,
+                )?;
+                events.push(event);
+                current_event = Vec::new();
+                current_alarms = Vec::new();
+            }
+            ("END", _) => {
+                stack.pop();
+            }
+            _ => match stack.last().map(|s| s.as_str()) {
+                Some("VALARM") => {
+                    if let Some(alarm) = current_alarm.as_mut() {
+                        alarm.push(prop);
+                    }
+                }
+                Some("VEVENT") => current_event.push(prop),
+                Some("VCALENDAR") => {
+                    if prop.name == "X-WR-CALNAME" {
+                        calendar.name = unescape_text(&prop.value);
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    if !saw_calendar {
+        return Err(err(0, "no BEGIN:VCALENDAR found; not an ICS document"));
+    }
+    Ok(IcsImport {
+        calendar,
+        events,
+        warnings,
+    })
+}
+
+fn build_event(
+    props: &[Prop],
+    alarms: &[Vec<Prop>],
+    calendar_id: &str,
+    fallback_uid: u32,
+    warnings: &mut Vec<String>,
+) -> Result<Event, IcsError> {
+    let get = |name: &str| props.iter().find(|p| p.name == name);
+    let start_prop = get("DTSTART").ok_or_else(|| err(0, "VEVENT without DTSTART"))?;
+    let start = decode_time_prop(start_prop, warnings)?;
+
+    let end = if let Some(end_prop) = get("DTEND") {
+        decode_time_prop(end_prop, warnings)?.wall
+    } else if let Some(dur_prop) = get("DURATION") {
+        let secs = parse_ics_duration(&dur_prop.value)
+            .ok_or_else(|| err(dur_prop.line, format!("bad DURATION {:?}", dur_prop.value)))?;
+        start.wall.add_seconds(secs)
+    } else if start.date_only {
+        start.wall.add_days(1) // RFC: date DTSTART defaults to 1 day
+    } else {
+        start.wall // RFC: date-time DTSTART defaults to zero duration
+    };
+
+    let mut event = Event::new(
+        get("UID")
+            .map(|p| unescape_text(&p.value))
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| format!("imported-{fallback_uid}@crabby-calendar")),
+        calendar_id,
+        get("SUMMARY")
+            .map(|p| unescape_text(&p.value))
+            .unwrap_or_else(|| "(no title)".into()),
+        start.wall,
+        end,
+    );
+    event.all_day = start.date_only;
+    event.timezone = start.zone;
+    if let Some(p) = get("DESCRIPTION") {
+        event.description = unescape_text(&p.value);
+    }
+    if let Some(p) = get("LOCATION") {
+        event.location = unescape_text(&p.value);
+    }
+    if let Some(p) = get("STATUS") {
+        event.status = match p.value.trim().to_ascii_uppercase().as_str() {
+            "TENTATIVE" => EventStatus::Tentative,
+            "CANCELLED" => EventStatus::Cancelled,
+            _ => EventStatus::Confirmed,
+        };
+    }
+    for p in props.iter().filter(|p| p.name == "ATTENDEE") {
+        let who = p
+            .param("CN")
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| p.value.trim().trim_start_matches("mailto:").to_string());
+        if !who.is_empty() {
+            event.attendees.push(who);
+        }
+    }
+    if let Some(p) = get("RRULE") {
+        match parse_rrule(&p.value, p.line) {
+            Ok(rule) => event.recurrence = Some(rule),
+            Err(e) => warnings.push(format!(
+                "{e}; event {:?} imported without recurrence",
+                event.title
+            )),
+        }
+    }
+    for (name, target) in [("EXDATE", 0), ("RDATE", 1)] {
+        for p in props.iter().filter(|p| p.name == name) {
+            for item in p.value.split(',') {
+                let item = item.trim();
+                if item.is_empty() {
+                    continue;
+                }
+                // RDATE can carry PERIOD values (start/end); take start.
+                let item = item.split('/').next().unwrap_or(item);
+                let single = Prop {
+                    line: p.line,
+                    name: p.name.clone(),
+                    params: p.params.clone(),
+                    value: item.to_string(),
+                };
+                let decoded = decode_time_prop(&single, warnings)?;
+                if target == 0 {
+                    event.exdates.push(decoded.wall);
+                } else {
+                    event.rdates.push(decoded.wall);
+                }
+            }
+        }
+    }
+    for alarm in alarms {
+        let action = alarm
+            .iter()
+            .find(|p| p.name == "ACTION")
+            .map(|p| ReminderAction::from_ics_name(&p.value))
+            .unwrap_or(ReminderAction::Display);
+        if let Some(trigger) = alarm.iter().find(|p| p.name == "TRIGGER") {
+            let related_end = trigger
+                .param("RELATED")
+                .map(|v| v.eq_ignore_ascii_case("END"))
+                .unwrap_or(false);
+            if let Some(secs) = parse_ics_duration(&trigger.value) {
+                // TRIGGER:-PT15M = 15 min before start. A trigger
+                // relative to END is converted to start-relative
+                // using this event's duration.
+                let minutes_before = if related_end {
+                    (event.duration_seconds() - secs) / 60
+                } else {
+                    -secs / 60
+                };
+                event.reminders.push(Reminder {
+                    minutes_before,
+                    action,
+                });
+            } else if parse_ics_datetime(&trigger.value).is_some() {
+                warnings.push(format!(
+                    "line {}: absolute TRIGGER times are not supported; reminder skipped",
+                    trigger.line
+                ));
+            } else {
+                warnings.push(format!(
+                    "line {}: unparseable TRIGGER {:?}; reminder skipped",
+                    trigger.line, trigger.value
+                ));
+            }
+        }
+    }
+    Ok(event)
+}
+
+/// Fold a content line to <= 75 octets per RFC 5545, never splitting
+/// a UTF-8 character. Continuation lines start with one space.
+fn fold_line(line: &str, out: &mut String) {
+    let mut first = true;
+    let mut rest = line;
+    loop {
+        let budget = if first { 75 } else { 74 };
+        if rest.len() <= budget {
+            if !first {
+                out.push(' ');
+            }
+            out.push_str(rest);
+            out.push_str("\r\n");
+            return;
+        }
+        let mut cut = budget;
+        while !rest.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        if !first {
+            out.push(' ');
+        }
+        out.push_str(&rest[..cut]);
+        out.push_str("\r\n");
+        rest = &rest[cut..];
+        first = false;
+    }
+}
+
+fn push_prop(out: &mut String, line: String) {
+    fold_line(&line, out);
+}
+
+/// `DTSTART` / `DTEND` / `EXDATE` style property for a wall time in
+/// the event's zone. UTC zones write the `Z` form; fixed/named zones
+/// write `TZID=`; floating writes bare local time; all-day writes
+/// `VALUE=DATE`.
+fn time_prop(name: &str, wall: DateTime, event: &Event) -> String {
+    if event.all_day {
+        format!("{name};VALUE=DATE:{}", format_ics_date(wall.date))
+    } else {
+        match event.timezone.kind {
+            TzKind::Utc => format!("{name}:{}", format_ics_datetime(wall, true)),
+            TzKind::Floating => format!("{name}:{}", format_ics_datetime(wall, false)),
+            TzKind::FixedOffset | TzKind::NamedUnresolved => {
+                // Param values containing ':' (UTC+05:30) must be quoted.
+                let tzid = if event.timezone.id.contains([':', ';', ',']) {
+                    format!("\"{}\"", event.timezone.id)
+                } else {
+                    event.timezone.id.clone()
+                };
+                format!("{name};TZID={tzid}:{}", format_ics_datetime(wall, false))
+            }
+        }
+    }
+}
+
+/// Serialise one calendar + its events to an ICS document.
+/// `dtstamp` is written as each event's DTSTAMP (pass "now" in UTC).
+pub fn write_ics(calendar: &Calendar, events: &[Event], dtstamp_utc: DateTime) -> String {
+    let mut out = String::new();
+    push_prop(&mut out, "BEGIN:VCALENDAR".into());
+    push_prop(&mut out, "VERSION:2.0".into());
+    push_prop(&mut out, "PRODID:-//Crabby Calendar//EN".into());
+    push_prop(
+        &mut out,
+        format!("X-WR-CALNAME:{}", escape_text(&calendar.name)),
+    );
+    for event in events.iter().filter(|e| e.calendar_id == calendar.id) {
+        push_prop(&mut out, "BEGIN:VEVENT".into());
+        push_prop(&mut out, format!("UID:{}", escape_text(&event.id)));
+        push_prop(
+            &mut out,
+            format!("DTSTAMP:{}", format_ics_datetime(dtstamp_utc, true)),
+        );
+        push_prop(&mut out, time_prop("DTSTART", event.start, event));
+        push_prop(&mut out, time_prop("DTEND", event.end, event));
+        push_prop(&mut out, format!("SUMMARY:{}", escape_text(&event.title)));
+        if !event.description.is_empty() {
+            push_prop(
+                &mut out,
+                format!("DESCRIPTION:{}", escape_text(&event.description)),
+            );
+        }
+        if !event.location.is_empty() {
+            push_prop(
+                &mut out,
+                format!("LOCATION:{}", escape_text(&event.location)),
+            );
+        }
+        match event.status {
+            EventStatus::Tentative => push_prop(&mut out, "STATUS:TENTATIVE".into()),
+            EventStatus::Cancelled => push_prop(&mut out, "STATUS:CANCELLED".into()),
+            EventStatus::Confirmed => {}
+        }
+        for attendee in &event.attendees {
+            push_prop(
+                &mut out,
+                format!("ATTENDEE;CN={}:mailto:{}", escape_text(attendee), attendee),
+            );
+        }
+        if let Some(rule) = &event.recurrence {
+            push_prop(&mut out, format!("RRULE:{}", format_rrule(rule)));
+        }
+        if !event.exdates.is_empty() {
+            // One EXDATE property per value keeps the zone params
+            // simple and unambiguous.
+            for ex in &event.exdates {
+                push_prop(&mut out, time_prop("EXDATE", *ex, event));
+            }
+        }
+        if !event.rdates.is_empty() {
+            for rd in &event.rdates {
+                push_prop(&mut out, time_prop("RDATE", *rd, event));
+            }
+        }
+        for reminder in &event.reminders {
+            push_prop(&mut out, "BEGIN:VALARM".into());
+            push_prop(&mut out, format!("ACTION:{}", reminder.action.ics_name()));
+            push_prop(
+                &mut out,
+                format!(
+                    "TRIGGER:{}",
+                    format_ics_duration(-reminder.minutes_before * 60)
+                ),
+            );
+            push_prop(
+                &mut out,
+                format!("DESCRIPTION:{}", escape_text(&event.title)),
+            );
+            push_prop(&mut out, "END:VALARM".into());
+        }
+        push_prop(&mut out, "END:VEVENT".into());
+    }
+    push_prop(&mut out, "END:VCALENDAR".into());
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::datetime::Weekday;
+    use crate::model::WeekdayRule;
+
+    fn d(y: i32, m: u32, day: u32) -> Date {
+        Date::new(y, m, day).unwrap()
+    }
+
+    const SAMPLE: &str = "BEGIN:VCALENDAR\r\n\
+VERSION:2.0\r\n\
+PRODID:-//Example//EN\r\n\
+X-WR-CALNAME:Work\\, Main\r\n\
+BEGIN:VEVENT\r\n\
+UID:standup-1@example.com\r\n\
+DTSTAMP:20261201T120000Z\r\n\
+DTSTART;TZID=America/New_York:20261214T093000\r\n\
+DTEND;TZID=America/New_York:20261214T094500\r\n\
+SUMMARY:Team standup\\; daily sync\r\n\
+DESCRIPTION:Notes\\nBring updates\r\n\
+LOCATION:Room 4\\, Building B\r\n\
+RRULE:FREQ=WEEKLY;BYDAY=MO,WE,FR;UNTIL=20261225T235959\r\n\
+EXDATE;TZID=America/New_York:20261223T093000\r\n\
+BEGIN:VALARM\r\n\
+ACTION:DISPLAY\r\n\
+TRIGGER:-PT10M\r\n\
+END:VALARM\r\n\
+END:VEVENT\r\n\
+BEGIN:VEVENT\r\n\
+UID:holiday-1@example.com\r\n\
+DTSTART;VALUE=DATE:20261225\r\n\
+DTEND;VALUE=DATE:20261226\r\n\
+SUMMARY:Christmas Day\r\n\
+END:VEVENT\r\n\
+BEGIN:VEVENT\r\n\
+UID:flight-1@example.com\r\n\
+DTSTART:20261218T140000Z\r\n\
+DURATION:PT2H30M\r\n\
+SUMMARY:Flight to Chicago\r\n\
+END:VEVENT\r\n\
+END:VCALENDAR\r\n";
+
+    #[test]
+    fn parse_sample() {
+        let imp = parse_ics(SAMPLE, "work", "Fallback", "#1E3A5F").unwrap();
+        assert_eq!(imp.calendar.name, "Work, Main");
+        assert_eq!(imp.events.len(), 3);
+        let standup = &imp.events[0];
+        assert_eq!(standup.title, "Team standup; daily sync");
+        assert_eq!(standup.description, "Notes\nBring updates");
+        assert_eq!(standup.location, "Room 4, Building B");
+        assert_eq!(standup.timezone.id, "America/New_York");
+        assert_eq!(standup.timezone.kind, TzKind::NamedUnresolved);
+        assert!(imp.warnings.iter().any(|w| w.contains("unresolved")));
+        let rule = standup.recurrence.as_ref().unwrap();
+        assert_eq!(rule.freq, Frequency::Weekly);
+        assert_eq!(rule.by_weekday.len(), 3);
+        assert_eq!(standup.exdates.len(), 1);
+        assert_eq!(standup.reminders, vec![Reminder::display(10)]);
+        // Expansion honours EXDATE (Dec 23 removed).
+        let occ = standup.occurrences_between(
+            DateTime::midnight(d(2026, 12, 1)),
+            DateTime::midnight(d(2027, 1, 10)),
+        );
+        assert_eq!(occ.len(), 5);
+
+        let holiday = &imp.events[1];
+        assert!(holiday.all_day);
+        assert_eq!(holiday.end.iso(), "2026-12-26 00:00");
+
+        let flight = &imp.events[2];
+        assert_eq!(flight.timezone.kind, TzKind::Utc);
+        assert_eq!(flight.end.iso(), "2026-12-18 16:30");
+    }
+
+    #[test]
+    fn round_trip() {
+        let imp = parse_ics(SAMPLE, "work", "Fallback", "#1E3A5F").unwrap();
+        let stamp = DateTime::at(d(2026, 12, 15), 12, 0);
+        let text = write_ics(&imp.calendar, &imp.events, stamp);
+        assert!(text.contains("\r\n"));
+        assert!(text.lines().all(|l| l.len() <= 75));
+        let imp2 = parse_ics(&text, "work", "Fallback", "#1E3A5F").unwrap();
+        assert_eq!(imp2.calendar.name, imp.calendar.name);
+        assert_eq!(imp2.events.len(), imp.events.len());
+        for (a, b) in imp.events.iter().zip(&imp2.events) {
+            assert_eq!(a.id, b.id);
+            assert_eq!(a.title, b.title);
+            assert_eq!(a.start, b.start);
+            assert_eq!(a.end, b.end);
+            assert_eq!(a.all_day, b.all_day);
+            assert_eq!(a.timezone, b.timezone);
+            assert_eq!(a.recurrence, b.recurrence);
+            assert_eq!(a.exdates, b.exdates);
+            assert_eq!(a.reminders, b.reminders);
+            assert_eq!(a.location, b.location);
+        }
+    }
+
+    #[test]
+    fn fixed_offset_and_floating_round_trip() {
+        let cal = Calendar::new("c", "Personal", "#F06423");
+        let mut e = Event::new(
+            "e1",
+            "c",
+            "Call with family, long title that should fold across lines in the exported file for sure",
+            DateTime::at(d(2026, 12, 20), 19, 0),
+            DateTime::at(d(2026, 12, 20), 20, 0),
+        );
+        e.timezone = TimeZone::fixed(330);
+        e.reminders = vec![Reminder::display(1440)];
+        let mut r = RecurrenceRule::every(Frequency::Monthly, 1);
+        r.by_weekday = vec![WeekdayRule::nth(-1, Weekday::Fri)];
+        e.recurrence = Some(r);
+        let text = write_ics(&cal, &[e], DateTime::at(d(2026, 12, 15), 0, 0));
+        assert!(text.contains("TZID=\"UTC+05:30\":"));
+        assert!(text.contains("TRIGGER:-P1D"));
+        assert!(text.contains("BYDAY=-1FR"));
+        assert!(text.lines().all(|l| l.len() <= 75), "{text}");
+        let imp = parse_ics(&text, "c", "Personal", "#F06423").unwrap();
+        assert_eq!(imp.events[0].timezone, TimeZone::fixed(330));
+        assert_eq!(imp.events[0].reminders, vec![Reminder::display(1440)]);
+        assert!(imp.events[0].title.starts_with("Call with family"));
+    }
+
+    #[test]
+    fn durations_and_errors() {
+        assert_eq!(parse_ics_duration("-PT15M"), Some(-900));
+        assert_eq!(parse_ics_duration("P1DT2H"), Some(93_600));
+        assert_eq!(parse_ics_duration("P2W"), Some(1_209_600));
+        assert_eq!(parse_ics_duration("PT0S"), Some(0));
+        assert_eq!(parse_ics_duration("nonsense"), None);
+        assert_eq!(format_ics_duration(-900), "-PT15M");
+        assert_eq!(format_ics_duration(86_400), "P1D");
+        assert_eq!(format_ics_duration(5400), "PT1H30M");
+        assert!(parse_ics("not a calendar", "c", "X", "#000000").is_err());
+        // Unsupported RRULE part: event still imports, with a warning.
+        let doc = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:u1\nDTSTART:20261215T090000\nSUMMARY:X\nRRULE:FREQ=DAILY;BYSETPOS=1\nEND:VEVENT\nEND:VCALENDAR\n";
+        let imp = parse_ics(doc, "c", "X", "#000000").unwrap();
+        assert_eq!(imp.events.len(), 1);
+        assert!(imp.events[0].recurrence.is_none());
+        assert!(imp.warnings.iter().any(|w| w.contains("BYSETPOS")));
+    }
+
+    #[test]
+    fn unfolded_and_escaped() {
+        let doc = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:u2\nDTSTART:20261215T090000\nSUMMARY:A very long ti\n tle folded\nEND:VEVENT\nEND:VCALENDAR\n";
+        let imp = parse_ics(doc, "c", "X", "#000000").unwrap();
+        assert_eq!(imp.events[0].title, "A very long title folded");
+        assert_eq!(escape_text("a;b,c\\d\ne"), "a\\;b\\,c\\\\d\\ne");
+        assert_eq!(unescape_text("a\\;b\\,c\\\\d\\ne"), "a;b,c\\d\ne");
+    }
+}

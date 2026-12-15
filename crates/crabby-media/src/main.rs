@@ -1,0 +1,1554 @@
+//! Crabby Media — music/video player + library UI on the Crabby UI
+//! engine (own platform/render/text/theme crates, no frameworks).
+//!
+//! Honest P1 scope: library scan, tags, search, playlists, queue,
+//! shuffle/repeat/seek and subtitle selection are real model code
+//! (see the library crate). Audio/video *output* is a labeled stub —
+//! no decoder or device is wired yet, and the transport says so.
+//! With no folder arguments the catalog is built-in demo data and
+//! the title bar labels it "Demo data".
+//!
+//! Usage: crabby-media [folder ...]   (scan real folders)
+//! Env hooks for screenshots/tests:
+//!   CRABBY_MEDIA_RENDER=/path/out.ppm   headless render, then exit
+//!   CRABBY_MEDIA_THEME=light|dark|glass
+//!   CRABBY_MEDIA_VIEW=library|songs|videos|albums|artists|playlists|recent
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crabby_media::demo::demo_library;
+use crabby_media::{
+    format_duration, AudioOutput, Library, MediaKind, PlaybackState, Player, Playlist, Query,
+    RecentlyPlayed, RepeatMode, ScanOptions, SortOrder, Track,
+};
+use crabby_text::{AlphaBitmap, Font};
+use foundation::{Color, Point, Rect};
+use platform::{create_window, Event, Key, MouseButton, WindowConfig};
+use render::{Framebuffer, Painter};
+use ui::{Theme, ThemeKind};
+
+// ---------- brand palette (navy / crab / paper) ----------
+const NAVY: Color = Color::rgb(0x12, 0x2a, 0x45);
+const NAVY_DEEP: Color = Color::rgb(0x0d, 0x1f, 0x36);
+const CRAB: Color = Color::rgb(0xf0, 0x64, 0x23);
+const PAPER: Color = Color::rgb(0xf7, 0xf2, 0xe9);
+const PAPER_CARD: Color = Color::rgb(0xff, 0xfd, 0xf8);
+
+// ---------- text (same approach as crabby-shell) ----------
+struct Text {
+    font: Option<Font>,
+    cache: RefCell<HashMap<(char, u32), (AlphaBitmap, f32)>>,
+}
+impl Text {
+    fn load() -> Self {
+        Self {
+            font: crabby_text::load_ui_font(),
+            cache: RefCell::new(HashMap::new()),
+        }
+    }
+    fn width(&self, s: &str, size: f32) -> f32 {
+        self.font
+            .as_ref()
+            .map(|f| f.measure(s, size))
+            .unwrap_or(s.len() as f32 * size * 0.55)
+    }
+    fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
+        let Some(font) = &self.font else { return };
+        let k = p.scale();
+        let ds = size * k;
+        let mut pen = x;
+        for ch in s.chars() {
+            let key = (ch, (ds * 16.0).round() as u32);
+            let mut cache = self.cache.borrow_mut();
+            if !cache.contains_key(&key) {
+                let gid = font.glyph_id(ch);
+                let adv = font.advance(gid) * size / font.units_per_em() as f32;
+                cache.insert(key, (font.rasterize(gid, ds), adv));
+            }
+            let (bmp, adv) = &cache[&key];
+            let adv = *adv;
+            p.glyph_at(
+                bmp,
+                pen + bmp.left as f32 / k,
+                baseline - bmp.top as f32 / k,
+                color,
+            );
+            drop(cache);
+            pen += adv;
+        }
+    }
+    fn fit(&self, s: &str, size: f32, max: f32) -> String {
+        if self.width(s, size) <= max {
+            return s.into();
+        }
+        let mut out = String::new();
+        for ch in s.chars() {
+            if self.width(&out, size) + self.width("…", size) > max {
+                break;
+            }
+            out.push(ch);
+        }
+        out.push('…');
+        out
+    }
+    fn draw_fit(
+        &self,
+        p: &mut Painter,
+        s: &str,
+        x: f32,
+        baseline: f32,
+        size: f32,
+        max: f32,
+        color: Color,
+    ) {
+        let s = self.fit(s, size, max);
+        self.draw(p, &s, x, baseline, size, color);
+    }
+    fn draw_right(
+        &self,
+        p: &mut Painter,
+        s: &str,
+        right: f32,
+        baseline: f32,
+        size: f32,
+        color: Color,
+    ) {
+        let w = self.width(s, size);
+        self.draw(p, s, right - w, baseline, size, color);
+    }
+}
+
+// ---------- app state ----------
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum View {
+    Library,
+    Songs,
+    Videos,
+    Albums,
+    Artists,
+    Playlists,
+    Recent,
+}
+
+impl View {
+    fn title(self) -> &'static str {
+        match self {
+            View::Library => "Library",
+            View::Songs => "Songs",
+            View::Videos => "Videos",
+            View::Albums => "Albums",
+            View::Artists => "Artists",
+            View::Playlists => "Playlists",
+            View::Recent => "Recently played",
+        }
+    }
+}
+
+struct App {
+    library: Library,
+    playlists: Vec<Playlist>,
+    player: Player,
+    recent: RecentlyPlayed,
+    theme: Theme,
+    view: View,
+    query: String,
+    selected: Option<u64>,
+    demo: bool,
+    status: String,
+    last_click: Option<(u64, Instant)>,
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl App {
+    fn new(view: View, kind: ThemeKind, folders: &[PathBuf]) -> Self {
+        let (library, playlists, demo, status) = if folders.is_empty() {
+            let (lib, playlists) = demo_library();
+            (lib, playlists, true, "Demo catalog loaded".to_string())
+        } else {
+            let mut lib = Library::new();
+            let report = lib.scan(folders, &ScanOptions::default());
+            let status = format!(
+                "Scanned {} audio, {} video ({} errors)",
+                report.audio, report.video, report.errors
+            );
+            (lib, Vec::new(), false, status)
+        };
+        let theme = match kind {
+            ThemeKind::Light => Theme::light().with_accent(CRAB),
+            ThemeKind::Dark => Theme::dark().with_accent(CRAB),
+            ThemeKind::Glass => Theme::glass(),
+        };
+        let mut app = Self {
+            library,
+            playlists,
+            player: Player::new(now_secs() ^ 0xC0FF_EE15),
+            recent: RecentlyPlayed::default(),
+            theme,
+            view,
+            query: String::new(),
+            selected: None,
+            demo,
+            status,
+            last_click: None,
+        };
+        // Start on the first playlist (or first tracks) so the
+        // now-playing bar and queue show real model state.
+        let queue: Vec<u64> = if let Some(pl) = app.playlists.first() {
+            let mut q = pl.track_ids.clone();
+            // A couple more after the playlist so "Up next" is full.
+            for t in app.library.tracks() {
+                if q.len() >= 6 {
+                    break;
+                }
+                if t.kind == MediaKind::Audio && !q.contains(&t.id) {
+                    q.push(t.id);
+                }
+            }
+            q
+        } else {
+            app.library.tracks().iter().take(12).map(|t| t.id).collect()
+        };
+        if !queue.is_empty() {
+            app.player
+                .play_queue(&app.library, queue, 0, &mut app.recent, now_secs());
+            // Screenshot-friendly position; harmless in live use.
+            if app.demo {
+                app.player.seek(&app.library, 134.0);
+            }
+            app.selected = app.player.current_id();
+        }
+        app
+    }
+
+    fn visible(&self) -> Vec<Track> {
+        let base: Vec<Track> = match self.view {
+            View::Playlists => self
+                .playlists
+                .first()
+                .map(|pl| {
+                    pl.track_ids
+                        .iter()
+                        .filter_map(|id| self.library.get(*id).cloned())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            View::Recent => self
+                .recent
+                .ids()
+                .iter()
+                .filter_map(|id| self.library.get(*id).cloned())
+                .collect(),
+            _ => {
+                let query = Query {
+                    text: self.query.clone(),
+                    kind: match self.view {
+                        View::Songs => Some(MediaKind::Audio),
+                        View::Videos => Some(MediaKind::Video),
+                        _ => None,
+                    },
+                    sort: match self.view {
+                        View::Albums => SortOrder::Album,
+                        View::Artists => SortOrder::Artist,
+                        _ => SortOrder::Title,
+                    },
+                    ..Query::default()
+                };
+                self.library.search(&query).into_iter().cloned().collect()
+            }
+        };
+        if self.query.is_empty() || !matches!(self.view, View::Playlists | View::Recent) {
+            return base;
+        }
+        let q = Query::text(self.query.clone());
+        base.into_iter().filter(|t| q.matches(t)).collect()
+    }
+
+    fn play_track(&mut self, id: u64) {
+        let ids: Vec<u64> = self.visible().iter().map(|t| t.id).collect();
+        if let Some(idx) = ids.iter().position(|t| *t == id) {
+            self.player
+                .play_queue(&self.library, ids, idx, &mut self.recent, now_secs());
+            self.selected = Some(id);
+            self.status = format!(
+                "Playing (stub output): {}",
+                self.library.get(id).map(|t| t.title.as_str()).unwrap_or("")
+            );
+        }
+    }
+}
+
+// ---------- layout ----------
+const TITLE_H: f32 = 52.0;
+const SIDE_W: f32 = 216.0;
+const RIGHT_W: f32 = 264.0;
+const NOW_H: f32 = 118.0;
+const ROW_H: f32 = 42.0;
+
+fn right_panel(w: f32) -> Option<Rect> {
+    if w >= 1080.0 {
+        Some(Rect::new(w - RIGHT_W, TITLE_H, RIGHT_W, 0.0))
+    } else {
+        None
+    }
+}
+fn main_rect(w: f32, h: f32) -> Rect {
+    let right = if right_panel(w).is_some() {
+        RIGHT_W
+    } else {
+        0.0
+    };
+    Rect::new(SIDE_W, TITLE_H, w - SIDE_W - right, h - TITLE_H - NOW_H)
+}
+fn rows_top(h: f32) -> f32 {
+    let _ = h;
+    TITLE_H + 104.0
+}
+fn nav_rect(i: usize) -> Rect {
+    Rect::new(12.0, TITLE_H + 56.0 + i as f32 * 40.0, SIDE_W - 24.0, 34.0)
+}
+fn theme_seg_rect(w: f32, i: usize) -> Rect {
+    Rect::new(w - 252.0 + i as f32 * 76.0, 10.0, 70.0, 32.0)
+}
+fn search_rect(w: f32) -> Rect {
+    Rect::new(w - 252.0 - 268.0, 10.0, 252.0, 32.0)
+}
+fn transport_cx(w: f32) -> f32 {
+    w / 2.0 + 30.0
+}
+fn play_rect(w: f32, h: f32) -> Rect {
+    Rect::new(transport_cx(w) - 26.0, h - NOW_H + 14.0, 52.0, 52.0)
+}
+fn progress_rect(w: f32, h: f32) -> Rect {
+    Rect::new(transport_cx(w) - 210.0, h - NOW_H + 76.0, 420.0, 14.0)
+}
+
+// ---------- icons (vector, no emoji) ----------
+fn crab_mark(p: &mut Painter, cx: f32, cy: f32, s: f32) {
+    // Legs
+    for (dx, dy) in [(-1.0, 0.55), (-1.05, 0.15), (1.0, 0.55), (1.05, 0.15)] {
+        p.line(
+            Point::new(cx + dx * s * 0.55, cy + dy * s * 0.4),
+            Point::new(cx + dx * s, cy + dy * s + s * 0.28),
+            s * 0.14,
+            CRAB,
+        );
+    }
+    // Claws
+    p.circle(Point::new(cx - s * 0.85, cy - s * 0.55), s * 0.34, CRAB);
+    p.circle(Point::new(cx + s * 0.85, cy - s * 0.55), s * 0.34, CRAB);
+    // Body
+    p.rounded_rect(
+        Rect::new(cx - s * 0.72, cy - s * 0.48, s * 1.44, s * 0.96),
+        s * 0.48,
+        CRAB,
+    );
+    // Eyes
+    p.circle(
+        Point::new(cx - s * 0.28, cy - s * 0.12),
+        s * 0.11,
+        Color::WHITE,
+    );
+    p.circle(
+        Point::new(cx + s * 0.28, cy - s * 0.12),
+        s * 0.11,
+        Color::WHITE,
+    );
+}
+
+fn icon_note(p: &mut Painter, cx: f32, cy: f32, s: f32, color: Color) {
+    p.circle(Point::new(cx - s * 0.32, cy + s * 0.42), s * 0.30, color);
+    p.circle(Point::new(cx + s * 0.42, cy + s * 0.28), s * 0.30, color);
+    p.line(
+        Point::new(cx - s * 0.05, cy + s * 0.42),
+        Point::new(cx - s * 0.05, cy - s * 0.55),
+        s * 0.16,
+        color,
+    );
+    p.line(
+        Point::new(cx + s * 0.68, cy + s * 0.28),
+        Point::new(cx + s * 0.68, cy - s * 0.68),
+        s * 0.16,
+        color,
+    );
+    p.line(
+        Point::new(cx - s * 0.05, cy - s * 0.55),
+        Point::new(cx + s * 0.68, cy - s * 0.68),
+        s * 0.22,
+        color,
+    );
+}
+
+fn icon_film(p: &mut Painter, cx: f32, cy: f32, s: f32, color: Color) {
+    let r = Rect::new(cx - s * 0.75, cy - s * 0.55, s * 1.5, s * 1.1);
+    p.border(r, 3.0, 1.6, color);
+    p.polygon(
+        &[
+            Point::new(cx - s * 0.22, cy - s * 0.32),
+            Point::new(cx - s * 0.22, cy + s * 0.32),
+            Point::new(cx + s * 0.38, cy),
+        ],
+        color,
+    );
+}
+
+fn icon_disc(p: &mut Painter, cx: f32, cy: f32, s: f32, color: Color) {
+    p.circle_border(Point::new(cx, cy), s * 0.72, 1.8, color);
+    p.circle(Point::new(cx, cy), s * 0.20, color);
+}
+
+fn icon_person(p: &mut Painter, cx: f32, cy: f32, s: f32, color: Color) {
+    p.circle(Point::new(cx, cy - s * 0.38), s * 0.34, color);
+    p.rounded_rect(
+        Rect::new(cx - s * 0.55, cy + s * 0.12, s * 1.1, s * 0.62),
+        s * 0.3,
+        color,
+    );
+}
+
+fn icon_list(p: &mut Painter, cx: f32, cy: f32, s: f32, color: Color) {
+    for i in 0..3 {
+        let y = cy - s * 0.5 + i as f32 * s * 0.5;
+        p.circle(Point::new(cx - s * 0.62, y), s * 0.13, color);
+        p.line(
+            Point::new(cx - s * 0.32, y),
+            Point::new(cx + s * 0.72, y),
+            s * 0.16,
+            color,
+        );
+    }
+}
+
+fn icon_clock(p: &mut Painter, cx: f32, cy: f32, s: f32, color: Color) {
+    p.circle_border(Point::new(cx, cy), s * 0.72, 1.8, color);
+    p.line(
+        Point::new(cx, cy),
+        Point::new(cx, cy - s * 0.45),
+        1.8,
+        color,
+    );
+    p.line(
+        Point::new(cx, cy),
+        Point::new(cx + s * 0.35, cy),
+        1.8,
+        color,
+    );
+}
+
+fn icon_play(p: &mut Painter, cx: f32, cy: f32, s: f32, color: Color) {
+    p.polygon(
+        &[
+            Point::new(cx - s * 0.42, cy - s * 0.62),
+            Point::new(cx - s * 0.42, cy + s * 0.62),
+            Point::new(cx + s * 0.68, cy),
+        ],
+        color,
+    );
+}
+
+fn icon_pause(p: &mut Painter, cx: f32, cy: f32, s: f32, color: Color) {
+    p.rounded_rect(
+        Rect::new(cx - s * 0.52, cy - s * 0.62, s * 0.36, s * 1.24),
+        2.0,
+        color,
+    );
+    p.rounded_rect(
+        Rect::new(cx + s * 0.16, cy - s * 0.62, s * 0.36, s * 1.24),
+        2.0,
+        color,
+    );
+}
+
+fn icon_next(p: &mut Painter, cx: f32, cy: f32, s: f32, color: Color, flip: bool) {
+    let d = if flip { -1.0 } else { 1.0 };
+    p.polygon(
+        &[
+            Point::new(cx - d * s * 0.62, cy - s * 0.58),
+            Point::new(cx - d * s * 0.62, cy + s * 0.58),
+            Point::new(cx + d * s * 0.28, cy),
+        ],
+        color,
+    );
+    p.rounded_rect(
+        Rect::new(
+            cx + d * s * 0.38 - s * 0.09,
+            cy - s * 0.58,
+            s * 0.18,
+            s * 1.16,
+        ),
+        2.0,
+        color,
+    );
+}
+
+fn icon_shuffle(p: &mut Painter, cx: f32, cy: f32, s: f32, color: Color) {
+    p.line(
+        Point::new(cx - s * 0.8, cy - s * 0.45),
+        Point::new(cx + s * 0.45, cy + s * 0.45),
+        1.8,
+        color,
+    );
+    p.line(
+        Point::new(cx - s * 0.8, cy + s * 0.45),
+        Point::new(cx + s * 0.45, cy - s * 0.45),
+        1.8,
+        color,
+    );
+    for dy in [-0.45, 0.45] {
+        p.polygon(
+            &[
+                Point::new(cx + s * 0.42, cy + dy * s - s * 0.22),
+                Point::new(cx + s * 0.42, cy + dy * s + s * 0.22),
+                Point::new(cx + s * 0.85, cy + dy * s),
+            ],
+            color,
+        );
+    }
+}
+
+fn icon_repeat(p: &mut Painter, cx: f32, cy: f32, s: f32, color: Color) {
+    p.circle_border(Point::new(cx, cy), s * 0.58, 1.8, color);
+    p.polygon(
+        &[
+            Point::new(cx + s * 0.30, cy - s * 0.88),
+            Point::new(cx + s * 0.92, cy - s * 0.52),
+            Point::new(cx + s * 0.34, cy - s * 0.22),
+        ],
+        color,
+    );
+}
+
+fn icon_volume(p: &mut Painter, cx: f32, cy: f32, s: f32, color: Color) {
+    p.polygon(
+        &[
+            Point::new(cx - s * 0.75, cy - s * 0.25),
+            Point::new(cx - s * 0.35, cy - s * 0.25),
+            Point::new(cx + s * 0.15, cy - s * 0.65),
+            Point::new(cx + s * 0.15, cy + s * 0.65),
+            Point::new(cx - s * 0.35, cy + s * 0.25),
+            Point::new(cx - s * 0.75, cy + s * 0.25),
+        ],
+        color,
+    );
+    p.line(
+        Point::new(cx + s * 0.38, cy - s * 0.38),
+        Point::new(cx + s * 0.62, cy),
+        1.8,
+        color,
+    );
+    p.line(
+        Point::new(cx + s * 0.62, cy),
+        Point::new(cx + s * 0.38, cy + s * 0.38),
+        1.8,
+        color,
+    );
+}
+
+fn pill(p: &mut Painter, text: &Text, label: &str, x: f32, y: f32, fill: Color, fg: Color) -> f32 {
+    let w = text.width(label, 11.0) + 18.0;
+    p.rounded_rect(Rect::new(x, y, w, 20.0), 10.0, fill);
+    text.draw(p, label, x + 9.0, y + 14.5, 11.0, fg);
+    w
+}
+
+// ---------- drawing ----------
+fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+    let t = &app.theme;
+    let glass = t.is_glass();
+    let dark = t.is_dark();
+    let mut p = Painter::new(fb);
+    p.set_scale(scale);
+
+    // Background: paper (light), deep navy (dark), gradient (glass).
+    if glass {
+        p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, NAVY, NAVY_DEEP);
+        p.circle(Point::new(w * 0.86, h * 0.16), 170.0, CRAB.with_alpha(34));
+        p.circle(
+            Point::new(w * 0.10, h * 0.88),
+            130.0,
+            Color::rgb(0x4c, 0xc2, 0xff).with_alpha(26),
+        );
+    } else if dark {
+        p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::rgb(0x10, 0x1a, 0x28));
+    } else {
+        p.fill_rect(Rect::new(0.0, 0.0, w, h), PAPER);
+    }
+    let content_bg = if glass {
+        t.dialog_surface() // opaque content; glass is chrome only
+    } else if dark {
+        Color::rgb(0x16, 0x23, 0x35)
+    } else {
+        PAPER_CARD
+    };
+    let ink = if dark {
+        Color::WHITE
+    } else {
+        Color::rgb(0x1c, 0x2b, 0x3a)
+    };
+    let muted = if dark {
+        Color::rgb(0xa9, 0xbc, 0xd2)
+    } else {
+        Color::rgb(0x5d, 0x6b, 0x7a)
+    };
+    let line_c = if dark {
+        Color::WHITE.with_alpha(36)
+    } else {
+        Color::rgb(0xe3, 0xda, 0xc9)
+    };
+
+    draw_titlebar(app, text, &mut p, w);
+    draw_sidebar(app, text, &mut p, h, glass);
+
+    // Main content card
+    let main = main_rect(w, h);
+    p.fill_rect(main, content_bg);
+    draw_main(app, text, &mut p, main, ink, muted, line_c, dark);
+
+    if let Some(mut right) = right_panel(w) {
+        right = Rect::new(right.x(), TITLE_H, RIGHT_W, h - TITLE_H - NOW_H);
+        if glass {
+            p.glass_panel(right, 0.0, NAVY.with_alpha(170), 6.0);
+        } else {
+            p.fill_rect(
+                right,
+                if dark {
+                    Color::rgb(0x12, 0x1e, 0x30)
+                } else {
+                    Color::rgb(0xf1, 0xe9, 0xda)
+                },
+            );
+        }
+        p.line(
+            Point::new(right.x(), TITLE_H),
+            Point::new(right.x(), h - NOW_H),
+            1.0,
+            line_c,
+        );
+        draw_right(app, text, &mut p, right, ink, muted, line_c, dark);
+    }
+
+    draw_nowbar(app, text, &mut p, w, h, ink, muted, line_c, dark, glass);
+}
+
+fn draw_titlebar(app: &App, text: &Text, p: &mut Painter, w: f32) {
+    p.fill_rect(Rect::new(0.0, 0.0, w, TITLE_H), NAVY_DEEP);
+    crab_mark(p, 30.0, 27.0, 15.0);
+    text.draw(p, "Crabby Media", 56.0, 33.0, 17.0, Color::WHITE);
+    if app.demo {
+        pill(
+            p,
+            text,
+            "DEMO DATA",
+            56.0 + text.width("Crabby Media", 17.0) + 12.0,
+            16.0,
+            CRAB,
+            Color::WHITE,
+        );
+    }
+    // Search field
+    let sr = search_rect(w);
+    p.rounded_rect(sr, 8.0, Color::WHITE.with_alpha(24));
+    p.border(sr, 8.0, 1.0, Color::WHITE.with_alpha(52));
+    // magnifier
+    p.circle_border(
+        Point::new(sr.x() + 16.0, sr.y() + 15.0),
+        6.0,
+        1.8,
+        Color::WHITE.with_alpha(190),
+    );
+    p.line(
+        Point::new(sr.x() + 20.5, sr.y() + 19.5),
+        Point::new(sr.x() + 25.0, sr.y() + 24.0),
+        1.8,
+        Color::WHITE.with_alpha(190),
+    );
+    if app.query.is_empty() {
+        text.draw(
+            p,
+            "Search title, artist, album",
+            sr.x() + 34.0,
+            sr.y() + 21.0,
+            13.0,
+            Color::WHITE.with_alpha(150),
+        );
+    } else {
+        text.draw_fit(
+            p,
+            &app.query,
+            sr.x() + 34.0,
+            sr.y() + 21.0,
+            13.0,
+            sr.width() - 42.0,
+            Color::WHITE,
+        );
+    }
+    // Theme segmented control
+    for (i, (label, kind)) in [
+        ("Light", ThemeKind::Light),
+        ("Dark", ThemeKind::Dark),
+        ("Glass", ThemeKind::Glass),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let r = theme_seg_rect(w, i);
+        let active = app.theme.kind == *kind;
+        p.rounded_rect(
+            r,
+            8.0,
+            if active {
+                CRAB
+            } else {
+                Color::WHITE.with_alpha(20)
+            },
+        );
+        let tw = text.width(label, 12.5);
+        text.draw(
+            p,
+            label,
+            r.x() + (r.width() - tw) / 2.0,
+            r.y() + 21.0,
+            12.5,
+            if active {
+                Color::WHITE
+            } else {
+                Color::WHITE.with_alpha(200)
+            },
+        );
+    }
+}
+
+fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, h: f32, glass: bool) {
+    let side = Rect::new(0.0, TITLE_H, SIDE_W, h - TITLE_H - NOW_H);
+    if glass {
+        p.glass_panel(side, 0.0, NAVY.with_alpha(165), 6.0);
+    } else {
+        p.fill_rect(side, NAVY);
+    }
+    text.draw(
+        p,
+        "BROWSE",
+        20.0,
+        TITLE_H + 34.0,
+        11.0,
+        Color::WHITE.with_alpha(140),
+    );
+    let lib = &app.library;
+    let nav: [(View, &str, usize); 7] = [
+        (View::Library, "Library", lib.len()),
+        (View::Songs, "Songs", lib.count_kind(MediaKind::Audio)),
+        (View::Videos, "Videos", lib.count_kind(MediaKind::Video)),
+        (View::Albums, "Albums", lib.albums().len()),
+        (View::Artists, "Artists", lib.artists().len()),
+        (View::Playlists, "Playlists", app.playlists.len()),
+        (View::Recent, "Recently played", app.recent.ids().len()),
+    ];
+    for (i, (view, label, count)) in nav.iter().enumerate() {
+        let r = nav_rect(i);
+        let active = app.view == *view;
+        if active {
+            p.rounded_rect(r, 8.0, CRAB.with_alpha(235));
+        }
+        let fg = if active {
+            Color::WHITE
+        } else {
+            Color::WHITE.with_alpha(215)
+        };
+        let (cx, cy) = (r.x() + 20.0, r.y() + r.height() / 2.0);
+        match view {
+            View::Library => icon_list(p, cx, cy, 11.0, fg),
+            View::Songs => icon_note(p, cx, cy, 11.0, fg),
+            View::Videos => icon_film(p, cx, cy, 11.0, fg),
+            View::Albums => icon_disc(p, cx, cy, 11.0, fg),
+            View::Artists => icon_person(p, cx, cy, 11.0, fg),
+            View::Playlists => icon_list(p, cx, cy, 11.0, fg),
+            View::Recent => icon_clock(p, cx, cy, 11.0, fg),
+        }
+        text.draw(p, label, r.x() + 42.0, r.y() + 22.0, 13.5, fg);
+        text.draw_right(
+            p,
+            &count.to_string(),
+            r.right() - 12.0,
+            r.y() + 22.0,
+            12.5,
+            fg.with_alpha(180),
+        );
+    }
+
+    // Honest stub card at the sidebar foot.
+    let card = Rect::new(12.0, h - NOW_H - 118.0, SIDE_W - 24.0, 106.0);
+    p.rounded_rect(card, 10.0, Color::WHITE.with_alpha(18));
+    p.border(card, 10.0, 1.0, Color::WHITE.with_alpha(44));
+    pill(
+        p,
+        text,
+        "P1 PREVIEW",
+        card.x() + 12.0,
+        card.y() + 12.0,
+        CRAB,
+        Color::WHITE,
+    );
+    text.draw(
+        p,
+        "Stub output: no audio",
+        card.x() + 12.0,
+        card.y() + 52.0,
+        12.5,
+        Color::WHITE,
+    );
+    text.draw(
+        p,
+        "device wired yet. Library,",
+        card.x() + 12.0,
+        card.y() + 70.0,
+        12.5,
+        Color::WHITE.with_alpha(190),
+    );
+    text.draw(
+        p,
+        "queue and tags are real.",
+        card.x() + 12.0,
+        card.y() + 88.0,
+        12.5,
+        Color::WHITE.with_alpha(190),
+    );
+}
+
+fn draw_main(
+    app: &App,
+    text: &Text,
+    p: &mut Painter,
+    main: Rect,
+    ink: Color,
+    muted: Color,
+    line_c: Color,
+    dark: bool,
+) {
+    let x = main.x() + 24.0;
+    text.draw(p, app.view.title(), x, main.y() + 42.0, 26.0, ink);
+    let visible = app.visible();
+    let subtitle = if app.view == View::Playlists {
+        match app.playlists.first() {
+            Some(pl) => {
+                let (secs, unknown) = pl.total_duration(&app.library);
+                format!(
+                    "{} - {} tracks, {}{}",
+                    pl.name,
+                    pl.track_ids.len(),
+                    format_duration(Some(secs)),
+                    if unknown > 0 {
+                        format!(" (+{unknown} unknown)")
+                    } else {
+                        String::new()
+                    }
+                )
+            }
+            None => "No playlists yet".to_string(),
+        }
+    } else {
+        format!(
+            "{} items - {} songs, {} videos{}",
+            visible.len(),
+            app.library.count_kind(MediaKind::Audio),
+            app.library.count_kind(MediaKind::Video),
+            if app.demo { " - demo catalog" } else { "" }
+        )
+    };
+    text.draw_fit(
+        p,
+        &subtitle,
+        x,
+        main.y() + 66.0,
+        13.0,
+        main.width() - 48.0,
+        muted,
+    );
+
+    // Column header
+    let head_y = main.y() + 92.0;
+    let col_title = x + 34.0;
+    let col_artist = main.x() + main.width() * 0.46;
+    let col_album = main.x() + main.width() * 0.68;
+    let col_time = main.right() - 24.0;
+    for (label, cx) in [
+        ("Title", col_title),
+        ("Artist", col_artist),
+        ("Album", col_album),
+    ] {
+        text.draw(p, label, cx, head_y, 11.5, muted);
+    }
+    text.draw_right(p, "Time", col_time, head_y, 11.5, muted);
+    p.line(
+        Point::new(x, head_y + 10.0),
+        Point::new(main.right() - 24.0, head_y + 10.0),
+        1.0,
+        line_c,
+    );
+
+    let current = app.player.current_id();
+    let top = rows_top(0.0);
+    let max_rows = ((main.bottom() - top) / ROW_H).floor() as usize;
+    for (i, track) in visible.iter().take(max_rows).enumerate() {
+        let ry = top + i as f32 * ROW_H;
+        let row = Rect::new(main.x() + 12.0, ry, main.width() - 24.0, ROW_H - 4.0);
+        let is_current = current == Some(track.id);
+        let is_selected = app.selected == Some(track.id);
+        if is_current {
+            p.rounded_rect(row, 8.0, CRAB.with_alpha(if dark { 52 } else { 34 }));
+        } else if is_selected {
+            p.rounded_rect(
+                row,
+                8.0,
+                if dark {
+                    Color::WHITE.with_alpha(22)
+                } else {
+                    NAVY.with_alpha(18)
+                },
+            );
+        } else if i % 2 == 1 {
+            p.rounded_rect(
+                row,
+                8.0,
+                if dark {
+                    Color::WHITE.with_alpha(10)
+                } else {
+                    NAVY.with_alpha(10)
+                },
+            );
+        }
+        let base = ry + 25.0;
+        // Kind / playing glyph
+        let (gx, gy) = (x + 10.0, ry + ROW_H / 2.0 - 2.0);
+        if is_current && app.player.state == PlaybackState::Playing {
+            // Equalizer bars
+            for (j, bh) in [8.0, 14.0, 10.0].iter().enumerate() {
+                p.rounded_rect(
+                    Rect::new(gx - 8.0 + j as f32 * 6.0, gy + 7.0 - bh, 3.5, *bh),
+                    1.5,
+                    CRAB,
+                );
+            }
+        } else if track.kind == MediaKind::Video {
+            icon_film(p, gx, gy, 10.0, muted);
+        } else {
+            icon_note(p, gx, gy, 10.0, muted);
+        }
+        let title_color = if is_current { CRAB } else { ink };
+        // Reserve badge space only on rows that actually show badges.
+        let badge_reserve = match (track.kind == MediaKind::Video, !track.subtitles.is_empty()) {
+            (true, true) => 116.0,
+            (true, false) => 72.0,
+            (false, true) => 52.0,
+            (false, false) => 14.0,
+        };
+        text.draw_fit(
+            p,
+            &track.title,
+            col_title,
+            base,
+            14.0,
+            col_artist - col_title - badge_reserve,
+            title_color,
+        );
+        // Badges after the title block: VIDEO / CC, with a clear gap
+        // before the Artist column.
+        let mut badge_x = col_artist - 66.0;
+        if track.kind == MediaKind::Video {
+            pill(p, text, "VIDEO", badge_x, ry + 9.0, NAVY, Color::WHITE);
+            badge_x -= 46.0;
+        }
+        if !track.subtitles.is_empty() {
+            pill(p, text, "CC", badge_x, ry + 9.0, CRAB, Color::WHITE);
+        }
+        text.draw_fit(
+            p,
+            track.display_artist(),
+            col_artist,
+            base,
+            13.5,
+            col_album - col_artist - 14.0,
+            muted,
+        );
+        text.draw_fit(
+            p,
+            track.display_album(),
+            col_album,
+            base,
+            13.5,
+            col_time - col_album - 64.0,
+            muted,
+        );
+        text.draw_right(p, &track.duration_label(), col_time, base, 13.5, muted);
+    }
+    if visible.is_empty() {
+        text.draw(p, "Nothing here yet.", x, top + 32.0, 14.0, muted);
+        text.draw(
+            p,
+            "Add a folder: crabby-media ~/Music",
+            x,
+            top + 56.0,
+            13.0,
+            muted,
+        );
+    }
+}
+
+fn draw_right(
+    app: &App,
+    text: &Text,
+    p: &mut Painter,
+    right: Rect,
+    ink: Color,
+    muted: Color,
+    line_c: Color,
+    dark: bool,
+) {
+    let x = right.x() + 20.0;
+    let inner_w = right.width() - 40.0;
+    let mut y = right.y() + 36.0;
+    text.draw(p, "Up next", x, y, 16.0, ink);
+    if app.player.shuffle {
+        pill(
+            p,
+            text,
+            "SHUFFLE",
+            right.right() - 92.0,
+            y - 16.0,
+            CRAB,
+            Color::WHITE,
+        );
+    }
+    y += 16.0;
+    let up_next = app.player.up_next(5);
+    if up_next.is_empty() {
+        text.draw(p, "Queue is empty", x, y + 18.0, 13.0, muted);
+        y += 34.0;
+    }
+    for id in &up_next {
+        if let Some(track) = app.library.get(*id) {
+            icon_note(p, x + 8.0, y + 16.0, 9.0, muted);
+            text.draw_fit(
+                p,
+                &track.title,
+                x + 26.0,
+                y + 15.0,
+                13.5,
+                inner_w - 76.0,
+                ink,
+            );
+            text.draw_fit(
+                p,
+                track.display_artist(),
+                x + 26.0,
+                y + 33.0,
+                12.0,
+                inner_w - 76.0,
+                muted,
+            );
+            text.draw_right(
+                p,
+                &track.duration_label(),
+                right.right() - 20.0,
+                y + 15.0,
+                12.5,
+                muted,
+            );
+        }
+        y += 44.0;
+    }
+
+    y += 10.0;
+    p.line(
+        Point::new(x, y),
+        Point::new(right.right() - 20.0, y),
+        1.0,
+        line_c,
+    );
+    y += 32.0;
+    text.draw(p, "Playlists", x, y, 16.0, ink);
+    y += 14.0;
+    for pl in &app.playlists {
+        let (secs, _) = pl.total_duration(&app.library);
+        icon_list(p, x + 8.0, y + 16.0, 9.0, muted);
+        text.draw_fit(p, &pl.name, x + 26.0, y + 15.0, 13.5, inner_w - 90.0, ink);
+        text.draw_fit(
+            p,
+            &format!("{} tracks", pl.track_ids.len()),
+            x + 26.0,
+            y + 33.0,
+            12.0,
+            inner_w - 90.0,
+            muted,
+        );
+        text.draw_right(
+            p,
+            &format_duration(Some(secs)),
+            right.right() - 20.0,
+            y + 15.0,
+            12.5,
+            muted,
+        );
+        y += 44.0;
+    }
+
+    y += 10.0;
+    p.line(
+        Point::new(x, y),
+        Point::new(right.right() - 20.0, y),
+        1.0,
+        line_c,
+    );
+    y += 32.0;
+    text.draw(p, "Subtitles", x, y, 16.0, ink);
+    y += 22.0;
+    // Show subtitle tracks for the current item when it has any,
+    // else for the first video in the library (labeled as such).
+    let (owner, tracks) = subtitle_owner(app);
+    if let Some(owner) = owner {
+        text.draw_fit(p, &owner, x, y, 12.5, inner_w, muted);
+        y += 10.0;
+        for (i, sub) in tracks.iter().enumerate() {
+            let active = app.player.subtitles.active == Some(i)
+                && app
+                    .player
+                    .current(&app.library)
+                    .map(|t| t.title.clone())
+                    .as_deref()
+                    == Some(owner.as_str());
+            let row = Rect::new(x, y, inner_w, 30.0);
+            if active {
+                p.rounded_rect(row, 7.0, CRAB.with_alpha(if dark { 60 } else { 38 }));
+            }
+            pill(
+                p,
+                text,
+                "CC",
+                x + 6.0,
+                y + 5.0,
+                if active { CRAB } else { NAVY },
+                Color::WHITE,
+            );
+            text.draw_fit(p, &sub.label, x + 48.0, y + 20.0, 13.0, inner_w - 56.0, ink);
+            y += 36.0;
+        }
+    } else {
+        text.draw(p, "No subtitle tracks found", x, y, 12.5, muted);
+    }
+}
+
+fn subtitle_owner(app: &App) -> (Option<String>, Vec<crabby_media::SubtitleTrack>) {
+    if let Some(current) = app.player.current(&app.library) {
+        if !current.subtitles.is_empty() {
+            return (Some(current.title.clone()), current.subtitles.clone());
+        }
+    }
+    for track in app.library.tracks() {
+        if !track.subtitles.is_empty() {
+            return (Some(track.title.clone()), track.subtitles.clone());
+        }
+    }
+    (None, Vec::new())
+}
+
+fn draw_nowbar(
+    app: &App,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    ink: Color,
+    muted: Color,
+    line_c: Color,
+    dark: bool,
+    glass: bool,
+) {
+    let bar = Rect::new(0.0, h - NOW_H, w, NOW_H);
+    if glass {
+        p.glass_panel(bar, 0.0, NAVY_DEEP.with_alpha(215), 7.0);
+    } else {
+        p.fill_rect(
+            bar,
+            if dark {
+                Color::rgb(0x0c, 0x17, 0x26)
+            } else {
+                Color::rgb(0xef, 0xe6, 0xd6)
+            },
+        );
+    }
+    p.line(
+        Point::new(0.0, h - NOW_H),
+        Point::new(w, h - NOW_H),
+        1.0,
+        line_c,
+    );
+    let bar_ink = if glass || dark { Color::WHITE } else { ink };
+    let bar_muted = if glass || dark {
+        Color::WHITE.with_alpha(185)
+    } else {
+        muted
+    };
+
+    let current = app.player.current(&app.library).cloned();
+    // Album art tile (generated gradient + glyph; no fake cover art)
+    let art = Rect::new(20.0, h - NOW_H + 17.0, 84.0, 84.0);
+    p.rounded_rect_gradient(art, 10.0, NAVY, CRAB);
+    match current.as_ref().map(|t| t.kind) {
+        Some(MediaKind::Video) => icon_film(p, art.x() + 42.0, art.y() + 42.0, 22.0, Color::WHITE),
+        _ => icon_note(p, art.x() + 42.0, art.y() + 42.0, 22.0, Color::WHITE),
+    }
+    let (title, artist) = match &current {
+        Some(t) => (t.title.clone(), t.display_artist().to_string()),
+        None => ("Nothing playing".to_string(), "Pick a track".to_string()),
+    };
+    text.draw_fit(p, &title, 120.0, h - NOW_H + 48.0, 16.0, 250.0, bar_ink);
+    text.draw_fit(p, &artist, 120.0, h - NOW_H + 70.0, 13.0, 250.0, bar_muted);
+    let state_label = match app.player.state {
+        PlaybackState::Playing => "Playing - stub output",
+        PlaybackState::Paused => "Paused - stub output",
+        PlaybackState::Stopped => "Stopped - stub output",
+    };
+    pill(
+        p,
+        text,
+        state_label,
+        120.0,
+        h - NOW_H + 80.0,
+        CRAB,
+        Color::WHITE,
+    );
+
+    // Transport
+    let cx = transport_cx(w);
+    let cy = h - NOW_H + 40.0;
+    let shuffle_c = if app.player.shuffle { CRAB } else { bar_muted };
+    icon_shuffle(p, cx - 128.0, cy, 13.0, shuffle_c);
+    icon_next(p, cx - 72.0, cy, 15.0, bar_ink, true);
+    let pr = play_rect(w, h);
+    p.circle(Point::new(pr.x() + 26.0, pr.y() + 26.0), 26.0, CRAB);
+    if app.player.state == PlaybackState::Playing {
+        icon_pause(p, pr.x() + 26.0, pr.y() + 26.0, 13.0, Color::WHITE);
+    } else {
+        icon_play(p, pr.x() + 27.0, pr.y() + 26.0, 13.0, Color::WHITE);
+    }
+    icon_next(p, cx + 72.0, cy, 15.0, bar_ink, false);
+    let repeat_c = if app.player.repeat != RepeatMode::Off {
+        CRAB
+    } else {
+        bar_muted
+    };
+    icon_repeat(p, cx + 128.0, cy, 13.0, repeat_c);
+    if app.player.repeat == RepeatMode::One {
+        text.draw(p, "1", cx + 138.0, cy - 8.0, 11.0, CRAB);
+    }
+
+    // Progress
+    let prog = progress_rect(w, h);
+    let track_y = prog.y() + 5.0;
+    p.rounded_rect(
+        Rect::new(prog.x(), track_y, prog.width(), 5.0),
+        2.5,
+        bar_muted.with_alpha(90),
+    );
+    if let Some(frac) = app.player.progress(&app.library) {
+        let fill_w = (prog.width() * frac).max(5.0);
+        p.rounded_rect(Rect::new(prog.x(), track_y, fill_w, 5.0), 2.5, CRAB);
+        p.circle(Point::new(prog.x() + fill_w, track_y + 2.5), 7.0, CRAB);
+    }
+    text.draw(
+        p,
+        &format_duration(Some(app.player.position_secs)),
+        prog.x(),
+        prog.y() + 30.0,
+        12.0,
+        bar_muted,
+    );
+    let total = current
+        .as_ref()
+        .map(|t| t.duration_label())
+        .unwrap_or_else(|| "--:--".to_string());
+    text.draw_right(p, &total, prog.right(), prog.y() + 30.0, 12.0, bar_muted);
+
+    // Right cluster: subtitles, volume, output honesty
+    let rx = w - 300.0;
+    let sub_label = match &current {
+        Some(t) if !t.subtitles.is_empty() => app.player.subtitles.label(&t.subtitles),
+        _ => "Subtitles: none for this track".to_string(),
+    };
+    pill(p, text, "CC", rx, h - NOW_H + 22.0, NAVY, Color::WHITE);
+    text.draw_fit(
+        p,
+        &sub_label,
+        rx + 44.0,
+        h - NOW_H + 37.0,
+        12.5,
+        230.0,
+        bar_muted,
+    );
+    icon_volume(p, rx + 14.0, h - NOW_H + 66.0, 13.0, bar_muted);
+    let vol = Rect::new(rx + 40.0, h - NOW_H + 63.0, 120.0, 5.0);
+    p.rounded_rect(vol, 2.5, bar_muted.with_alpha(90));
+    let level = if app.player.muted {
+        0.0
+    } else {
+        app.player.volume
+    };
+    p.rounded_rect(
+        Rect::new(vol.x(), vol.y(), (vol.width() * level).max(0.0), 5.0),
+        2.5,
+        CRAB,
+    );
+    text.draw(
+        p,
+        if app.player.muted { "Muted" } else { "Volume" },
+        rx + 172.0,
+        h - NOW_H + 70.0,
+        12.0,
+        bar_muted,
+    );
+    text.draw_fit(
+        p,
+        app.player.output.label(),
+        rx,
+        h - NOW_H + 98.0,
+        11.5,
+        280.0,
+        bar_muted,
+    );
+}
+
+// ---------- input ----------
+fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
+    let pt = Point::new(x, y);
+    for (i, kind) in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass]
+        .iter()
+        .enumerate()
+    {
+        if theme_seg_rect(w, i).contains(pt) {
+            app.theme = match kind {
+                ThemeKind::Light => Theme::light().with_accent(CRAB),
+                ThemeKind::Dark => Theme::dark().with_accent(CRAB),
+                ThemeKind::Glass => Theme::glass(),
+            };
+            return;
+        }
+    }
+    let views = [
+        View::Library,
+        View::Songs,
+        View::Videos,
+        View::Albums,
+        View::Artists,
+        View::Playlists,
+        View::Recent,
+    ];
+    for (i, view) in views.iter().enumerate() {
+        if nav_rect(i).contains(pt) {
+            app.view = *view;
+            return;
+        }
+    }
+    // Transport
+    let cx = transport_cx(w);
+    let cy = h - NOW_H + 40.0;
+    let near = |tx: f32, ty: f32, r: f32| (x - tx).abs() < r && (y - ty).abs() < r;
+    if play_rect(w, h).contains(pt) {
+        app.player.toggle(&app.library, &mut app.recent, now_secs());
+        return;
+    }
+    if near(cx - 72.0, cy, 24.0) {
+        app.player
+            .previous(&app.library, &mut app.recent, now_secs());
+        app.selected = app.player.current_id();
+        return;
+    }
+    if near(cx + 72.0, cy, 24.0) {
+        app.player.next(&app.library, &mut app.recent, now_secs());
+        app.selected = app.player.current_id();
+        return;
+    }
+    if near(cx - 128.0, cy, 24.0) {
+        let on = !app.player.shuffle;
+        app.player.set_shuffle(on);
+        app.status = if on {
+            "Shuffle on".into()
+        } else {
+            "Shuffle off".into()
+        };
+        return;
+    }
+    if near(cx + 128.0, cy, 24.0) {
+        app.player.repeat = app.player.repeat.cycle();
+        app.status = app.player.repeat.label().into();
+        return;
+    }
+    let prog = progress_rect(w, h);
+    if prog.contains(pt) {
+        if let Some(duration) = app
+            .player
+            .current(&app.library)
+            .and_then(|t| t.duration_secs)
+        {
+            let frac = ((x - prog.x()) / prog.width()).clamp(0.0, 1.0) as f64;
+            app.player.seek(&app.library, duration * frac);
+        }
+        return;
+    }
+    // Volume bar
+    let vol = Rect::new(w - 300.0 + 40.0, h - NOW_H + 54.0, 120.0, 24.0);
+    if vol.contains(pt) {
+        app.player
+            .set_volume(((x - vol.x()) / vol.width()).clamp(0.0, 1.0));
+        return;
+    }
+    // Rows: click selects, second click on same row plays.
+    let main = main_rect(w, h);
+    if main.contains(pt) && y >= rows_top(h) {
+        let idx = ((y - rows_top(h)) / ROW_H) as usize;
+        let visible = app.visible();
+        if let Some(track) = visible.get(idx) {
+            let id = track.id;
+            let double = matches!(
+                app.last_click,
+                Some((last_id, at)) if last_id == id && at.elapsed() < Duration::from_millis(450)
+            );
+            app.selected = Some(id);
+            app.last_click = Some((id, Instant::now()));
+            if double {
+                app.play_track(id);
+            }
+        }
+    }
+}
+
+fn main() {
+    let view = match std::env::var("CRABBY_MEDIA_VIEW").as_deref() {
+        Ok("songs") => View::Songs,
+        Ok("videos") => View::Videos,
+        Ok("albums") => View::Albums,
+        Ok("artists") => View::Artists,
+        Ok("playlists") => View::Playlists,
+        Ok("recent") => View::Recent,
+        _ => View::Library,
+    };
+    let kind = match std::env::var("CRABBY_MEDIA_THEME").as_deref() {
+        Ok("dark") => ThemeKind::Dark,
+        Ok("glass") => ThemeKind::Glass,
+        _ => ThemeKind::Light,
+    };
+    let folders: Vec<PathBuf> = std::env::args().skip(1).map(PathBuf::from).collect();
+    let mut app = App::new(view, kind, &folders);
+    let text = Text::load();
+
+    if let Ok(path) = std::env::var("CRABBY_MEDIA_RENDER") {
+        let (w, h) = (1280u32, 800u32);
+        let mut fb = Framebuffer::new(w, h);
+        draw(&app, &text, &mut fb, w as f32, h as f32, 1.0);
+        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+        for px in fb.pixels() {
+            ppm.extend_from_slice(&[
+                ((px >> 16) & 0xff) as u8,
+                ((px >> 8) & 0xff) as u8,
+                (px & 0xff) as u8,
+            ]);
+        }
+        std::fs::write(&path, ppm).expect("write render");
+        println!("rendered {path} ({})", app.status);
+        return;
+    }
+
+    let config = WindowConfig {
+        title: "Crabby Media".into(),
+        width: 1280,
+        height: 800,
+    };
+    let mut window = match create_window(&config) {
+        Ok(win) => win,
+        Err(e) => {
+            eprintln!("crabby-media: {e}");
+            std::process::exit(1);
+        }
+    };
+    let (mut w, mut h) = window.size();
+    let mut last_tick = Instant::now();
+    loop {
+        let event = window.next_event(Duration::from_millis(250));
+        let dt = last_tick.elapsed().as_secs_f64();
+        last_tick = Instant::now();
+        if app
+            .player
+            .tick(&app.library, dt, &mut app.recent, now_secs())
+        {
+            app.selected = app.player.current_id();
+        }
+        match event {
+            Some(Event::Close) => break,
+            Some(Event::Resize { width, height }) => {
+                w = width;
+                h = height;
+            }
+            Some(Event::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                ..
+            }) => click(&mut app, x as f32, y as f32, w as f32, h as f32),
+            Some(Event::Text(s)) => {
+                for ch in s.chars() {
+                    if ch == ' ' && app.query.is_empty() {
+                        app.player.toggle(&app.library, &mut app.recent, now_secs());
+                    } else if !ch.is_control() {
+                        app.query.push(ch);
+                    }
+                }
+            }
+            Some(Event::Key {
+                key, pressed: true, ..
+            }) => match key {
+                Key::Escape => app.query.clear(),
+                Key::Backspace => {
+                    app.query.pop();
+                }
+                Key::Space if app.query.is_empty() => {
+                    app.player.toggle(&app.library, &mut app.recent, now_secs())
+                }
+                Key::Left => app.player.seek_by(&app.library, -10.0),
+                Key::Right => app.player.seek_by(&app.library, 10.0),
+                Key::Enter => {
+                    if let Some(id) = app.selected {
+                        app.play_track(id);
+                    }
+                }
+                Key::Down | Key::Up => {
+                    let visible = app.visible();
+                    if !visible.is_empty() {
+                        let pos = app
+                            .selected
+                            .and_then(|id| visible.iter().position(|t| t.id == id))
+                            .unwrap_or(0);
+                        let next = if key == Key::Down {
+                            (pos + 1).min(visible.len() - 1)
+                        } else {
+                            pos.saturating_sub(1)
+                        };
+                        app.selected = Some(visible[next].id);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        let scale = window.scale_factor();
+        let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
+        let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
+        draw(&app, &text, &mut fb, w as f32, h as f32, scale);
+        window.present(fb.pixels(), pw, ph);
+    }
+}

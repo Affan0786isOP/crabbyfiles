@@ -15,7 +15,7 @@ Not an MVP. The target is a finished product that can replace Windows File
 Explorer and the Linux file managers (Nautilus/Dolphin/Thunar) for daily
 use, and feel better than all of them: faster, lighter, consistent.
 
-## 2. Dependency policy — what "no dependency" means
+## 2. Dependency policy — pure Rust, own engine, audited crypto
 
 We own the entire stack above the operating system:
 
@@ -27,9 +27,13 @@ We own the entire stack above the operating system:
   Vulkan on Linux) as acceleration.
 - **No text crate** — our own font parsing, shaping, layout, and rasterizer
   (see §4.3; this is the hardest subsystem and gets real investment).
-- **No third-party crates at all** in the shipped product, beyond the Rust
-  standard library. Image codecs, archive formats, search index, config
-  format: ours, or OS-provided where the OS is the right owner (e.g. shell
+- **No third-party crates by default** in the shipped product, beyond
+  the Rust standard library — with one audited exception class:
+  exact-pinned pure-Rust cryptography (RustCrypto/dalek) under
+  ADR 0002, allowlisted and `cargo audit`-checked in CI. Pure Rust,
+  own UI engine, audited pure-Rust crypto — no C, no frameworks.
+  Image codecs, archive formats, search index, config format: ours,
+  or OS-provided where the OS is the right owner (e.g. shell
   thumbnail providers, OS clipboard formats).
 
 The only things below us are the OS itself: Win32/COM on Windows;
@@ -130,8 +134,8 @@ where security bugs live.
   progress, pause/resume, and folder support. Discovery via mDNS/DNS-SD on
   LAN plus Bluetooth LE advertisement where available; pairing by PIN/QR
   for first contact, trusted-device list after; end-to-end encrypted
-  transfer (our own Rust implementation of a modern Noise-style handshake —
-  no third-party crypto crates); visibility controls (everyone / contacts /
+  transfer (our own Noise-style handshake over audited pure-Rust
+  crypto primitives, ADR 0002); visibility controls (everyone / contacts /
   trusted only / hidden), receive folder setting, auto-accept for trusted
   devices optional. Works Windows↔Linux↔Windows between our explorer
   installs; companion Android app later so phone↔PC sharing is first-class.

@@ -1,0 +1,2804 @@
+//! Crabby Browser — standalone browser shell on the Crabby UI
+//! engine (own platform/render/text/theme crates, no frameworks,
+//! no webview, no emojis: every icon is drawn vector geometry).
+//!
+//! P1 scope, honestly: tabs, address bar with search fallback,
+//! back/forward, history, bookmarks, downloads list, find-in-page,
+//! reader-mode text extraction (sample article), privacy settings
+//! and clear-data, Light/Dark/Glass themes. There is NO web engine
+//! yet — external URLs land on an explanatory page instead of
+//! pretending to render. Own HTML/CSS/JS engine is long-term work.
+//!
+//!   crabby-browser [--theme light|dark|glass] [URL]
+//!   crabby-browser --render out.png [--page start|history|
+//!       bookmarks|downloads|settings|web|about|menu|find|clear|reader]
+//!   crabby-browser --once   (text summary, then exit)
+//! Env equivalents: CRABBY_BROWSER_THEME / _RENDER / _PAGE.
+//! Keys: Ctrl+T/W/L/F/D/H/J, Ctrl+Tab, Ctrl+1..9, Ctrl+Shift+T
+//! restore closed, Alt+Left/Right, Ctrl +/-/0 zoom, F5 reload.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crabby_browser::*;
+use crabby_text::{AlphaBitmap, Font};
+use foundation::{Color, Point, Rect};
+use platform::{create_window, Event, Key, MouseButton, WindowConfig};
+use render::{Framebuffer, Painter};
+use ui::{Theme, ThemeKind};
+
+const NAVY: Color = Color::rgb(0x12, 0x22, 0x38);
+const NAVY2: Color = Color::rgb(0x1e, 0x3a, 0x5f);
+const CRAB: Color = Color::rgb(0xf0, 0x64, 0x23);
+const PAPER: Color = Color::rgb(0xf7, 0xf3, 0xec);
+const GREEN: Color = Color::rgb(0x2e, 0x9e, 0x5b);
+
+const TAB_BAR_H: f32 = 44.0;
+const TOOLBAR_H: f32 = 52.0;
+const BOOKMARKS_H: f32 = 34.0;
+const STATUS_H: f32 = 28.0;
+const CHROME_H: f32 = TAB_BAR_H + TOOLBAR_H + BOOKMARKS_H;
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+// ---------- text (same glyph-cache approach as the other apps) ----------
+struct Text {
+    font: Option<Font>,
+    cache: RefCell<HashMap<(char, u32), (AlphaBitmap, f32)>>,
+}
+impl Text {
+    fn load() -> Self {
+        Self {
+            font: crabby_text::load_ui_font(),
+            cache: RefCell::new(HashMap::new()),
+        }
+    }
+    fn width(&self, s: &str, size: f32) -> f32 {
+        self.font
+            .as_ref()
+            .map(|f| f.measure(s, size))
+            .unwrap_or(s.len() as f32 * size * 0.55)
+    }
+    fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
+        let Some(font) = &self.font else { return };
+        let k = p.scale();
+        let ds = size * k;
+        let mut pen = x;
+        for ch in s.chars() {
+            let key = (ch, (ds * 16.0).round() as u32);
+            let mut cache = self.cache.borrow_mut();
+            if !cache.contains_key(&key) {
+                let gid = font.glyph_id(ch);
+                let adv = font.advance(gid) * size / font.units_per_em() as f32;
+                cache.insert(key, (font.rasterize(gid, ds), adv));
+            }
+            let (bmp, adv) = &cache[&key];
+            let adv = *adv;
+            p.glyph_at(
+                bmp,
+                pen + bmp.left as f32 / k,
+                baseline - bmp.top as f32 / k,
+                color,
+            );
+            drop(cache);
+            pen += adv;
+        }
+    }
+    fn draw_right(&self, p: &mut Painter, s: &str, right: f32, baseline: f32, size: f32, c: Color) {
+        self.draw(p, s, right - self.width(s, size), baseline, size, c);
+    }
+    fn draw_center(&self, p: &mut Painter, s: &str, cx: f32, baseline: f32, size: f32, c: Color) {
+        self.draw(p, s, cx - self.width(s, size) / 2.0, baseline, size, c);
+    }
+    fn fit(&self, s: &str, size: f32, max: f32) -> String {
+        if max <= 0.0 {
+            return String::new();
+        }
+        if self.width(s, size) <= max {
+            return s.into();
+        }
+        let mut out = String::new();
+        for ch in s.chars() {
+            if self.width(&out, size) + self.width("…", size) > max {
+                break;
+            }
+            out.push(ch);
+        }
+        out.push('…');
+        out
+    }
+    fn wrap(&self, s: &str, size: f32, max: f32) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut line = String::new();
+        for word in s.split_whitespace() {
+            let candidate = if line.is_empty() {
+                word.to_string()
+            } else {
+                format!("{line} {word}")
+            };
+            if self.width(&candidate, size) > max && !line.is_empty() {
+                lines.push(line);
+                line = word.to_string();
+            } else {
+                line = candidate;
+            }
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
+        lines
+    }
+}
+
+// ---------- vector icons (no emojis, no icon font) ----------
+fn icon_x(p: &mut Painter, c: Point, r: f32, color: Color) {
+    p.line(
+        Point::new(c.x - r, c.y - r),
+        Point::new(c.x + r, c.y + r),
+        1.6,
+        color,
+    );
+    p.line(
+        Point::new(c.x + r, c.y - r),
+        Point::new(c.x - r, c.y + r),
+        1.6,
+        color,
+    );
+}
+fn icon_plus(p: &mut Painter, c: Point, r: f32, color: Color) {
+    p.line(
+        Point::new(c.x - r, c.y),
+        Point::new(c.x + r, c.y),
+        1.8,
+        color,
+    );
+    p.line(
+        Point::new(c.x, c.y - r),
+        Point::new(c.x, c.y + r),
+        1.8,
+        color,
+    );
+}
+fn icon_chevron(p: &mut Painter, c: Point, r: f32, dir: f32, color: Color) {
+    p.line(
+        Point::new(c.x + dir * r * 0.6, c.y - r),
+        Point::new(c.x - dir * r * 0.6, c.y),
+        2.0,
+        color,
+    );
+    p.line(
+        Point::new(c.x - dir * r * 0.6, c.y),
+        Point::new(c.x + dir * r * 0.6, c.y + r),
+        2.0,
+        color,
+    );
+}
+fn icon_reload(p: &mut Painter, c: Point, r: f32, color: Color) {
+    let mut prev: Option<Point> = None;
+    for i in 0..=20 {
+        let a = -0.5 + (i as f32 / 20.0) * 4.6; // arc leaving a gap top-right
+        let pt = Point::new(c.x + r * a.cos(), c.y + r * a.sin());
+        if let Some(pr) = prev {
+            p.line(pr, pt, 2.0, color);
+        }
+        prev = Some(pt);
+    }
+    let tip = Point::new(c.x + r * (-0.5f32).cos(), c.y + r * (-0.5f32).sin());
+    p.polygon(
+        &[
+            tip,
+            Point::new(tip.x - 1.0, tip.y - 7.0),
+            Point::new(tip.x + 6.0, tip.y - 1.0),
+        ],
+        color,
+    );
+}
+fn icon_home(p: &mut Painter, c: Point, r: f32, color: Color) {
+    p.polygon(
+        &[
+            Point::new(c.x - r, c.y - r * 0.1),
+            Point::new(c.x, c.y - r),
+            Point::new(c.x + r, c.y - r * 0.1),
+            Point::new(c.x + r * 0.72, c.y - r * 0.1),
+            Point::new(c.x + r * 0.72, c.y + r),
+            Point::new(c.x - r * 0.72, c.y + r),
+            Point::new(c.x - r * 0.72, c.y - r * 0.1),
+        ],
+        color,
+    );
+}
+fn icon_lock(p: &mut Painter, c: Point, color: Color) {
+    p.rounded_rect(Rect::new(c.x - 6.0, c.y - 1.0, 12.0, 9.0), 2.0, color);
+    let mut prev: Option<Point> = None;
+    for i in 0..=12 {
+        let a = std::f32::consts::PI + (i as f32 / 12.0) * std::f32::consts::PI;
+        let pt = Point::new(c.x + 4.5 * a.cos(), c.y - 1.0 + 5.0 * a.sin());
+        if let Some(pr) = prev {
+            p.line(pr, pt, 1.8, color);
+        }
+        prev = Some(pt);
+    }
+}
+fn icon_globe(p: &mut Painter, c: Point, r: f32, color: Color) {
+    p.circle_border(c, r, 1.6, color);
+    p.line(
+        Point::new(c.x - r, c.y),
+        Point::new(c.x + r, c.y),
+        1.2,
+        color,
+    );
+    // Meridian ellipse as two arcs.
+    for sign in [-1.0f32, 1.0] {
+        let mut prev: Option<Point> = None;
+        for i in 0..=16 {
+            let a = -std::f32::consts::FRAC_PI_2 + (i as f32 / 16.0) * std::f32::consts::PI;
+            let pt = Point::new(c.x + sign * r * 0.45 * a.cos(), c.y + r * a.sin());
+            if let Some(pr) = prev {
+                p.line(pr, pt, 1.2, color);
+            }
+            prev = Some(pt);
+        }
+    }
+}
+fn icon_star(p: &mut Painter, c: Point, r: f32, color: Color, filled: bool) {
+    let mut pts = Vec::new();
+    for i in 0..10 {
+        let a = -std::f32::consts::FRAC_PI_2 + (i as f32) * std::f32::consts::PI / 5.0;
+        let rad = if i % 2 == 0 { r } else { r * 0.45 };
+        pts.push(Point::new(c.x + rad * a.cos(), c.y + rad * a.sin()));
+    }
+    if filled {
+        p.polygon(&pts, color);
+    } else {
+        for i in 0..10 {
+            p.line(pts[i], pts[(i + 1) % 10], 1.5, color);
+        }
+    }
+}
+fn icon_search(p: &mut Painter, c: Point, r: f32, color: Color) {
+    p.circle_border(Point::new(c.x - 2.0, c.y - 2.0), r * 0.72, 2.0, color);
+    p.line(
+        Point::new(c.x + r * 0.35, c.y + r * 0.35),
+        Point::new(c.x + r, c.y + r),
+        2.2,
+        color,
+    );
+}
+fn icon_download(p: &mut Painter, c: Point, r: f32, color: Color) {
+    p.line(
+        Point::new(c.x, c.y - r),
+        Point::new(c.x, c.y + r * 0.45),
+        2.0,
+        color,
+    );
+    p.line(
+        Point::new(c.x - r * 0.55, c.y - r * 0.1),
+        Point::new(c.x, c.y + r * 0.5),
+        2.0,
+        color,
+    );
+    p.line(
+        Point::new(c.x + r * 0.55, c.y - r * 0.1),
+        Point::new(c.x, c.y + r * 0.5),
+        2.0,
+        color,
+    );
+    p.line(
+        Point::new(c.x - r, c.y + r),
+        Point::new(c.x + r, c.y + r),
+        2.0,
+        color,
+    );
+    p.line(
+        Point::new(c.x - r, c.y + r * 0.55),
+        Point::new(c.x - r, c.y + r),
+        2.0,
+        color,
+    );
+    p.line(
+        Point::new(c.x + r, c.y + r * 0.55),
+        Point::new(c.x + r, c.y + r),
+        2.0,
+        color,
+    );
+}
+fn icon_clock(p: &mut Painter, c: Point, r: f32, color: Color) {
+    p.circle_border(c, r, 1.8, color);
+    p.line(c, Point::new(c.x, c.y - r * 0.62), 1.8, color);
+    p.line(c, Point::new(c.x + r * 0.5, c.y + r * 0.25), 1.8, color);
+}
+fn icon_menu_dots(p: &mut Painter, c: Point, color: Color) {
+    for dy in [-6.0, 0.0, 6.0] {
+        p.circle(Point::new(c.x, c.y + dy), 2.0, color);
+    }
+}
+fn icon_shield(p: &mut Painter, c: Point, r: f32, color: Color) {
+    p.polygon(
+        &[
+            Point::new(c.x, c.y - r),
+            Point::new(c.x + r * 0.85, c.y - r * 0.65),
+            Point::new(c.x + r * 0.85, c.y + r * 0.1),
+            Point::new(c.x, c.y + r),
+            Point::new(c.x - r * 0.85, c.y + r * 0.1),
+            Point::new(c.x - r * 0.85, c.y - r * 0.65),
+        ],
+        color,
+    );
+}
+fn icon_book(p: &mut Painter, c: Point, r: f32, color: Color) {
+    p.border(
+        Rect::new(c.x - r * 0.8, c.y - r, r * 1.6, r * 2.0),
+        2.0,
+        1.8,
+        color,
+    );
+    p.line(
+        Point::new(c.x - r * 0.8, c.y - r * 0.55),
+        Point::new(c.x + r * 0.8, c.y - r * 0.55),
+        1.4,
+        color,
+    );
+}
+fn icon_pin(p: &mut Painter, c: Point, color: Color) {
+    p.circle(Point::new(c.x, c.y - 3.0), 4.5, color);
+    p.line(
+        Point::new(c.x, c.y + 1.0),
+        Point::new(c.x, c.y + 8.0),
+        1.8,
+        color,
+    );
+}
+
+/// The crab mark: ellipse body, two claws, legs, eye stalks.
+/// Drawn geometry only — the same mark at favicon and hero size.
+fn draw_crab(p: &mut Painter, cx: f32, cy: f32, s: f32, body: Color) {
+    // Legs.
+    for side in [-1.0f32, 1.0] {
+        for i in 0..3 {
+            let y = cy + s * (0.05 + i as f32 * 0.22);
+            p.line(
+                Point::new(cx + side * s * 0.75, y),
+                Point::new(cx + side * s * 1.25, y + s * 0.28),
+                (s * 0.11).max(1.2),
+                body,
+            );
+        }
+        // Claw: arm + pincer circle with a notch.
+        p.line(
+            Point::new(cx + side * s * 0.7, cy - s * 0.25),
+            Point::new(cx + side * s * 1.15, cy - s * 0.7),
+            (s * 0.14).max(1.4),
+            body,
+        );
+        p.circle(
+            Point::new(cx + side * s * 1.28, cy - s * 0.82),
+            s * 0.34,
+            body,
+        );
+    }
+    // Body ellipse.
+    let mut pts = Vec::new();
+    for i in 0..28 {
+        let a = (i as f32 / 28.0) * std::f32::consts::TAU;
+        pts.push(Point::new(cx + s * 0.95 * a.cos(), cy + s * 0.62 * a.sin()));
+    }
+    p.polygon(&pts, body);
+    // Eye stalks + eyes.
+    for side in [-1.0f32, 1.0] {
+        p.line(
+            Point::new(cx + side * s * 0.3, cy - s * 0.5),
+            Point::new(cx + side * s * 0.34, cy - s * 0.85),
+            (s * 0.09).max(1.0),
+            body,
+        );
+        p.circle(
+            Point::new(cx + side * s * 0.34, cy - s * 0.92),
+            s * 0.17,
+            Color::WHITE,
+        );
+        p.circle(
+            Point::new(cx + side * s * 0.34, cy - s * 0.92),
+            s * 0.085,
+            NAVY,
+        );
+    }
+}
+
+// ---------- app state ----------
+#[derive(Clone, Debug)]
+enum Action {
+    Tab(usize),
+    CloseTab(usize),
+    NewTab,
+    Back,
+    Forward,
+    Reload,
+    Home,
+    AddressFocus,
+    Star,
+    FindToggle,
+    DownloadsPage,
+    MenuToggle,
+    Theme(ThemeKind),
+    Bookmark(String),
+    Tile(String),
+    MenuItem(&'static str),
+    Toggle(&'static str),
+    Tracking(TrackingProtection),
+    Engine(SearchEngine),
+    ClearOpen,
+    ClearToggle(&'static str),
+    ClearConfirm,
+    ClearCancel,
+    FindNext,
+    FindPrev,
+    FindClose,
+    ReaderOpen,
+    ReaderClose,
+    HistoryOpen(String),
+    HistoryRemove(String),
+    BookmarkRemove(u64),
+    DownloadPauseResume(u64),
+    DownloadCancel(u64),
+    ClearFinishedDownloads,
+    SettingsPage,
+}
+
+struct App {
+    theme: Theme,
+    session: Session,
+    history: History,
+    bookmarks: Bookmarks,
+    downloads: Downloads,
+    privacy: PrivacySettings,
+    stores: DataStores,
+    address: String,
+    address_focused: bool,
+    find_open: bool,
+    find: FindInPage,
+    menu_open: bool,
+    clear_dialog: Option<ClearSelection>,
+    reader_open: bool,
+    hover: Point,
+    status: String,
+    hits: Vec<(Rect, Action)>,
+}
+
+const SAMPLE_ARTICLE: &str = r#"<html><head><title>The Tide Pool Gazette</title>
+<style>body{margin:0}</style></head><body>
+<nav><p>Home Sections Subscribe Sign in</p></nav>
+<script>trackEverything();</script>
+<h1>Crabs Return to the Tide Pools</h1>
+<p>After a quiet winter, the tide pools below the lighthouse are busy again.
+Shore crabs have returned in numbers the harbour warden calls the best in a
+decade, and every rock pool now holds a small, determined tenant.</p>
+<p>Biologists credit the mild spring and the new no-take zone along the
+eastern shore. A crab that keeps its pool, they note, keeps its neighbours
+honest: algae stays cropped, snails stay cautious, and the whole pool runs
+like a well-kept harbour.</p>
+<p>Visitors are asked to look without lifting. A turned rock is a roof
+removed, and the tenants, however small, notice. The warden's advice is
+simple: crouch, wait, and let the pool introduce itself.</p>
+<footer><p>Copyright the Gazette. All rights reserved.</p></footer>
+</body></html>"#;
+
+impl App {
+    fn new(theme: Theme) -> Self {
+        let mut bookmarks = Bookmarks::new();
+        let now = now_secs();
+        bookmarks.add("CrabbyFiles", "https://crabbyfiles.com/", "", now);
+        bookmarks.add(
+            "CrabbyFiles on GitHub",
+            "https://github.com/crabbyfiles/crabbyfiles",
+            "",
+            now,
+        );
+        Self {
+            theme,
+            session: Session::new(),
+            history: History::new(),
+            bookmarks,
+            downloads: Downloads::new(),
+            privacy: PrivacySettings::default(),
+            stores: DataStores::default(),
+            address: String::new(),
+            address_focused: false,
+            find_open: false,
+            find: FindInPage::new(),
+            menu_open: false,
+            clear_dialog: None,
+            reader_open: false,
+            hover: Point::new(-100.0, -100.0),
+            status: "Ready".into(),
+            hits: Vec::new(),
+        }
+    }
+
+    /// Deterministic sample data for screenshot QA only (--render /
+    /// --demo). Never seeded in a normal launch.
+    fn seed_demo(&mut self) {
+        let now = now_secs();
+        for (url, title, visits) in [
+            (
+                "https://crabbyfiles.com/",
+                "CrabbyFiles - a pure Rust file explorer",
+                6,
+            ),
+            (
+                "https://github.com/crabbyfiles/crabbyfiles",
+                "crabbyfiles/crabbyfiles on GitHub",
+                4,
+            ),
+            ("https://www.rust-lang.org/", "Rust Programming Language", 3),
+            (
+                "https://duckduckgo.com/?q=pure+rust+browser+engine",
+                "pure rust browser engine - Search",
+                2,
+            ),
+            ("https://example.com/", "Example Domain", 1),
+        ] {
+            for i in 0..visits {
+                self.history
+                    .record(url, title, now - 3600 * (visits - i) as u64);
+            }
+        }
+        self.bookmarks
+            .add("Rust", "https://www.rust-lang.org/", "Reading", now);
+        self.bookmarks
+            .add("Example", "https://example.com/", "", now);
+        let done = self.downloads.start(
+            "https://crabbyfiles.com/releases/crabbyfiles-0.1.3-linux-x86_64.zip",
+            Some(4_812_544),
+            now - 600,
+        );
+        self.downloads.advance(done, 4_812_544);
+        let paused = self.downloads.start(
+            "https://example.com/files/field-guide.pdf",
+            Some(18_874_368),
+            now - 300,
+        );
+        self.downloads.advance(paused, 7_340_032);
+        self.downloads.pause(paused);
+        self.stores = DataStores {
+            cookie_count: 128,
+            cache_bytes: 46 * 1024 * 1024,
+        };
+        // A second tab so the tab strip reads like a real session.
+        self.session.open_tab(
+            NavEntry::new("https://crabbyfiles.com/", "CrabbyFiles"),
+            false,
+        );
+        self.session.activate(0);
+        self.sync_address();
+    }
+
+    fn current_internal(&self) -> Option<InternalPage> {
+        let url = &self.session.active().current.url;
+        url.strip_prefix("crabby://")
+            .and_then(InternalPage::from_name)
+    }
+
+    fn sync_address(&mut self) {
+        if self.address_focused {
+            return;
+        }
+        let url = &self.session.active().current.url;
+        self.address = if url == InternalPage::Start.url() {
+            String::new()
+        } else {
+            url.clone()
+        };
+    }
+
+    fn navigate_entry(&mut self, entry: NavEntry) {
+        self.history.record(&entry.url, &entry.title, now_secs());
+        self.session.active_mut().navigate(entry);
+        self.reader_open = false;
+        self.menu_open = false;
+        self.sync_address();
+        self.refresh_find();
+    }
+
+    fn navigate_input(&mut self, input: &str) {
+        match parse_address(input, self.privacy.search_engine) {
+            Address::Internal(page) => {
+                self.status = page.title().into();
+                self.navigate_entry(NavEntry::new(page.url(), page.title()));
+            }
+            Address::Web(mut url) => {
+                if self
+                    .privacy
+                    .should_upgrade_to_https(&url.scheme, url.is_local())
+                {
+                    url.scheme = "https".into();
+                    self.status = "Upgraded to HTTPS (HTTPS-only mode)".into();
+                } else {
+                    self.status = format!("{} - web engine not available yet", url.host_label());
+                }
+                let title = url.host_label().to_string();
+                self.navigate_entry(NavEntry::new(url.display(), title));
+            }
+            Address::Search { query, url } => {
+                self.status = format!(
+                    "Search with {} - web engine not available yet",
+                    self.privacy.search_engine.label()
+                );
+                self.navigate_entry(NavEntry::new(url.display(), format!("{query} - Search")));
+            }
+            Address::Invalid { reason, .. } => {
+                self.status = reason;
+                self.session.active_mut().load_state = LoadState::Blocked;
+            }
+        }
+        self.address_focused = false;
+        self.sync_address();
+    }
+
+    fn go(&mut self, delta: isize) {
+        let tab = self.session.active_mut();
+        let moved = if delta < 0 {
+            tab.go_back().map(|e| e.url.clone())
+        } else {
+            tab.go_forward().map(|e| e.url.clone())
+        };
+        if let Some(url) = moved {
+            self.status = url;
+            self.reader_open = false;
+            self.sync_address();
+            self.refresh_find();
+        }
+    }
+
+    /// Text the find bar searches: the internal page's own words.
+    fn page_text(&self) -> String {
+        if self.reader_open {
+            return extract_reader(SAMPLE_ARTICLE).plain_text();
+        }
+        match self.current_internal() {
+            Some(InternalPage::Start) => {
+                "Crabby Browser Search or enter web address Shortcuts CrabbyFiles \
+                 Engine status Tabs history bookmarks downloads find privacy are real. \
+                 Web pages do not render yet: Crabby's own engine is long-term work. \
+                 Privacy Tracking protection No telemetry"
+                    .into()
+            }
+            Some(InternalPage::History) => self
+                .history
+                .entries()
+                .iter()
+                .map(|e| format!("{} {}", e.title, e.url))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Some(InternalPage::Bookmarks) => self
+                .bookmarks
+                .items()
+                .iter()
+                .map(|b| format!("{} {}", b.title, b.url))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Some(InternalPage::Downloads) => self
+                .downloads
+                .items()
+                .iter()
+                .map(|d| format!("{} {}", d.filename, d.state.label()))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Some(InternalPage::Settings) => {
+                "Settings Privacy Tracking protection Cookies Do Not Track HTTPS only Clear data"
+                    .into()
+            }
+            Some(InternalPage::About) => {
+                "About Crabby Browser Pure Rust Own UI engine No web engine yet".into()
+            }
+            None => format!(
+                "{} {} Web engine not available yet Reader",
+                self.session.active().title(),
+                self.session.active().current.url
+            ),
+        }
+    }
+
+    fn refresh_find(&mut self) {
+        if self.find_open && !self.find.query.is_empty() {
+            let query = self.find.query.clone();
+            let text = self.page_text();
+            self.find.search(&text, &query);
+        }
+    }
+
+    fn apply(&mut self, action: Action) {
+        match action {
+            Action::Tab(i) => {
+                self.session.activate(i);
+                self.reader_open = false;
+                self.sync_address();
+                self.refresh_find();
+            }
+            Action::CloseTab(i) => {
+                if let Some(title) = self.session.close_tab(i) {
+                    self.status = format!("Closed {title} - Ctrl+Shift+T restores");
+                }
+                self.sync_address();
+            }
+            Action::NewTab => {
+                self.session.open_start_tab();
+                self.address_focused = true;
+                self.address.clear();
+                self.status = "New tab".into();
+            }
+            Action::Back => self.go(-1),
+            Action::Forward => self.go(1),
+            Action::Reload => {
+                self.session.active_mut().reload();
+                self.status = "Reloaded (internal page; no engine fetch)".into();
+            }
+            Action::Home => self.navigate_input(InternalPage::Start.url()),
+            Action::AddressFocus => {
+                self.address_focused = true;
+                if self.address.is_empty() {
+                    self.address = self.session.active().current.url.clone();
+                    if self.address == InternalPage::Start.url() {
+                        self.address.clear();
+                    }
+                }
+            }
+            Action::Star => {
+                let entry = self.session.active().current.clone();
+                if entry.url.starts_with("crabby://") {
+                    self.status = "Internal pages cannot be bookmarked".into();
+                } else {
+                    let now_bookmarked =
+                        self.bookmarks.toggle(&entry.title, &entry.url, now_secs());
+                    self.status = if now_bookmarked {
+                        "Bookmark added".into()
+                    } else {
+                        "Bookmark removed".into()
+                    };
+                }
+            }
+            Action::FindToggle => {
+                self.find_open = !self.find_open;
+                self.menu_open = false;
+                self.refresh_find();
+            }
+            Action::DownloadsPage => self.navigate_input(InternalPage::Downloads.url()),
+            Action::MenuToggle => self.menu_open = !self.menu_open,
+            Action::Theme(kind) => {
+                self.theme = theme_for(kind);
+                self.status = format!("Theme: {:?}", kind);
+            }
+            Action::Bookmark(url) | Action::Tile(url) | Action::HistoryOpen(url) => {
+                self.navigate_input(&url)
+            }
+            Action::MenuItem(item) => {
+                self.menu_open = false;
+                match item {
+                    "history" => self.navigate_input(InternalPage::History.url()),
+                    "bookmarks" => self.navigate_input(InternalPage::Bookmarks.url()),
+                    "downloads" => self.navigate_input(InternalPage::Downloads.url()),
+                    "settings" => self.navigate_input(InternalPage::Settings.url()),
+                    "about" => self.navigate_input(InternalPage::About.url()),
+                    "find" => {
+                        self.find_open = true;
+                        self.refresh_find();
+                    }
+                    "reader" => self.reader_open = true,
+                    "clear" => self.clear_dialog = Some(ClearSelection::default()),
+                    "restore" => {
+                        if self.session.restore_closed().is_some() {
+                            self.status = "Restored closed tab".into();
+                            self.sync_address();
+                        } else {
+                            self.status = "No closed tabs to restore".into();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Action::Toggle(name) => {
+                match name {
+                    "cookies" => {
+                        self.privacy.block_third_party_cookies =
+                            !self.privacy.block_third_party_cookies
+                    }
+                    "dnt" => self.privacy.do_not_track = !self.privacy.do_not_track,
+                    "https" => self.privacy.https_only = !self.privacy.https_only,
+                    "exit" => self.privacy.clear_on_exit = !self.privacy.clear_on_exit,
+                    _ => {}
+                }
+                self.status = "Privacy setting saved (model; applies when engine lands)".into();
+            }
+            Action::Tracking(level) => {
+                self.privacy.tracking_protection = level;
+                self.status = format!("Tracking protection: {}", level.label());
+            }
+            Action::Engine(engine) => {
+                self.privacy.search_engine = engine;
+                self.status = format!("Search engine: {}", engine.label());
+            }
+            Action::ClearOpen => self.clear_dialog = Some(ClearSelection::default()),
+            Action::ClearToggle(name) => {
+                if let Some(sel) = &mut self.clear_dialog {
+                    match name {
+                        "history" => sel.history = !sel.history,
+                        "downloads" => sel.downloads = !sel.downloads,
+                        "cookies" => sel.cookies = !sel.cookies,
+                        "cache" => sel.cache = !sel.cache,
+                        _ => {}
+                    }
+                }
+            }
+            Action::ClearConfirm => {
+                if let Some(sel) = self.clear_dialog.take() {
+                    let report = apply_clear(
+                        sel,
+                        &mut self.history,
+                        &mut self.downloads,
+                        &mut self.stores,
+                    );
+                    self.status = format!(
+                        "Cleared {} history, {} downloads, {} cookies, {} cache",
+                        report.history_removed,
+                        report.downloads_removed,
+                        report.cookies_removed,
+                        human_bytes(report.cache_bytes_removed)
+                    );
+                    self.refresh_find();
+                }
+            }
+            Action::ClearCancel => self.clear_dialog = None,
+            Action::FindNext => {
+                self.find.next();
+            }
+            Action::FindPrev => {
+                self.find.previous();
+            }
+            Action::FindClose => {
+                self.find_open = false;
+                self.find.clear();
+            }
+            Action::ReaderOpen => self.reader_open = true,
+            Action::ReaderClose => self.reader_open = false,
+            Action::HistoryRemove(url) => {
+                self.history.remove(&url);
+                self.status = "Removed from history".into();
+            }
+            Action::BookmarkRemove(id) => {
+                self.bookmarks.remove(id);
+                self.status = "Bookmark removed".into();
+            }
+            Action::DownloadPauseResume(id) => {
+                if !self.downloads.pause(id) {
+                    self.downloads.resume(id);
+                }
+            }
+            Action::DownloadCancel(id) => {
+                self.downloads.cancel(id);
+            }
+            Action::ClearFinishedDownloads => {
+                let n = self.downloads.clear_finished();
+                self.status = format!("Cleared {n} finished downloads from the list");
+            }
+            Action::SettingsPage => self.navigate_input(InternalPage::Settings.url()),
+        }
+    }
+}
+
+fn theme_for(kind: ThemeKind) -> Theme {
+    let base = match kind {
+        ThemeKind::Light => Theme::light(),
+        ThemeKind::Dark => Theme::dark(),
+        ThemeKind::Glass => Theme::glass(),
+    };
+    base.with_accent(CRAB)
+}
+
+// ---------- drawing ----------
+fn hit(app: &mut App, rect: Rect, action: Action) {
+    app.hits.push((rect, action));
+}
+
+fn content_bg(app: &App) -> Color {
+    match app.theme.kind {
+        ThemeKind::Light => PAPER,
+        ThemeKind::Dark => Color::rgb(0x1a, 0x1d, 0x24),
+        ThemeKind::Glass => Color::rgb(0x16, 0x2c, 0x47),
+    }
+}
+fn card_fill(app: &App) -> Color {
+    match app.theme.kind {
+        ThemeKind::Light => Color::WHITE,
+        ThemeKind::Dark => Color::rgb(0x24, 0x28, 0x31),
+        ThemeKind::Glass => Color::rgb(0x1d, 0x36, 0x58),
+    }
+}
+
+fn card(p: &mut Painter, app: &App, rect: Rect) {
+    p.shadow(
+        rect,
+        12.0,
+        Point::new(0.0, 2.0),
+        10.0,
+        Color::rgba(10, 18, 32, 36),
+    );
+    p.rounded_rect(rect, 12.0, card_fill(app));
+    p.border(rect, 12.0, 1.0, app.theme.border);
+}
+
+fn button(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    rect: Rect,
+    label: &str,
+    primary: bool,
+    action: Action,
+) {
+    let t = app.theme;
+    let hovered = rect.contains(app.hover);
+    let fill = if primary {
+        if hovered {
+            CRAB.lerp(Color::WHITE, 0.12)
+        } else {
+            CRAB
+        }
+    } else if hovered {
+        t.control_hover
+    } else {
+        t.control
+    };
+    p.rounded_rect(rect, 8.0, fill);
+    if !primary {
+        p.border(rect, 8.0, 1.0, t.border);
+    }
+    let color = if primary { Color::WHITE } else { t.text };
+    let label = text.fit(label, 13.5, rect.width() - 16.0);
+    text.draw_center(
+        p,
+        &label,
+        rect.center().x,
+        rect.center().y + 5.0,
+        13.5,
+        color,
+    );
+    hit(app, rect, action);
+}
+
+fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+    app.hits.clear();
+    let t = app.theme;
+    let mut p = Painter::new(fb);
+    p.set_scale(scale);
+    if t.is_glass() {
+        p.rounded_rect_gradient(
+            Rect::new(0.0, 0.0, w, h),
+            0.0,
+            Color::rgb(0x0d, 0x1b, 0x30),
+            Color::rgb(0x24, 0x4a, 0x74),
+        );
+    } else {
+        p.fill_rect(Rect::new(0.0, 0.0, w, h), t.background);
+    }
+    draw_tab_bar(app, text, &mut p, w);
+    draw_toolbar(app, text, &mut p, w);
+    draw_bookmarks_bar(app, text, &mut p, w);
+    // Content.
+    let content = Rect::new(0.0, CHROME_H, w, h - CHROME_H - STATUS_H);
+    p.fill_rect(content, content_bg(app));
+    p.push_clip(content);
+    match app.current_internal() {
+        Some(InternalPage::Start) => draw_start(app, text, &mut p, content),
+        Some(InternalPage::History) => draw_history(app, text, &mut p, content),
+        Some(InternalPage::Bookmarks) => draw_bookmarks_page(app, text, &mut p, content),
+        Some(InternalPage::Downloads) => draw_downloads(app, text, &mut p, content),
+        Some(InternalPage::Settings) => draw_settings(app, text, &mut p, content),
+        Some(InternalPage::About) => draw_about(app, text, &mut p, content),
+        None => draw_external(app, text, &mut p, content),
+    }
+    if app.reader_open {
+        draw_reader(app, text, &mut p, content);
+    }
+    p.pop_clip();
+    if app.find_open {
+        draw_find_bar(app, text, &mut p, w);
+    }
+    if app.menu_open {
+        draw_menu(app, text, &mut p, w);
+    }
+    draw_status(app, text, &mut p, w, h);
+    if app.clear_dialog.is_some() {
+        draw_clear_dialog(app, text, &mut p, w, h);
+    }
+}
+
+fn chrome_panel(app: &App, p: &mut Painter, rect: Rect) {
+    if app.theme.is_glass() {
+        p.glass_panel(rect, 0.0, app.theme.surface, 8.0);
+    } else {
+        p.fill_rect(rect, app.theme.surface);
+    }
+}
+
+fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
+    let t = app.theme;
+    chrome_panel(app, p, Rect::new(0.0, 0.0, w, TAB_BAR_H));
+    // Crab mark at the left of the tab strip.
+    draw_crab(p, 26.0, TAB_BAR_H / 2.0 + 2.0, 11.0, CRAB);
+    let count = app.session.tabs().len();
+    let avail = (w - 300.0).max(240.0);
+    let tab_w = (avail / count.max(1) as f32).clamp(118.0, 228.0);
+    let mut x = 52.0;
+    let active = app.session.active_index();
+    // Clone tab summaries so hits can be registered mutably.
+    let tabs: Vec<(String, bool, bool)> = app
+        .session
+        .tabs()
+        .iter()
+        .map(|tab| {
+            (
+                tab.title().to_string(),
+                tab.pinned,
+                tab.current.url.starts_with("crabby://"),
+            )
+        })
+        .collect();
+    for (i, (title, pinned, internal)) in tabs.iter().enumerate() {
+        let tw = if *pinned { 46.0 } else { tab_w };
+        let rect = Rect::new(x, 7.0, tw, TAB_BAR_H - 7.0);
+        let is_active = i == active;
+        let fill = if is_active {
+            content_bg(app)
+        } else if rect.contains(app.hover) {
+            t.surface_hover
+        } else {
+            t.control
+        };
+        p.rounded_rect(rect, 9.0, fill);
+        if is_active {
+            p.fill_rect(
+                Rect::new(rect.x() + 12.0, rect.y(), rect.width() - 24.0, 3.0),
+                CRAB,
+            );
+        }
+        let cy = rect.center().y + 2.0;
+        if *internal {
+            draw_crab(p, rect.x() + 17.0, cy + 1.0, 7.5, CRAB);
+        } else {
+            icon_globe(p, Point::new(rect.x() + 17.0, cy), 7.5, t.text_muted);
+        }
+        if *pinned {
+            icon_pin(p, Point::new(rect.right() - 13.0, cy), t.text_faint);
+        } else {
+            let label = text.fit(title, 13.0, tw - 62.0);
+            text.draw(
+                p,
+                &label,
+                rect.x() + 30.0,
+                cy + 4.5,
+                13.0,
+                if is_active { t.text } else { t.text_muted },
+            );
+            let close = Rect::new(rect.right() - 28.0, cy - 10.0, 20.0, 20.0);
+            if close.contains(app.hover) {
+                p.rounded_rect(close, 5.0, t.surface_hover);
+            }
+            icon_x(p, close.center(), 4.5, t.text_muted);
+            hit(app, close, Action::CloseTab(i));
+        }
+        hit(app, rect, Action::Tab(i));
+        x += tw + 6.0;
+    }
+    let new_rect = Rect::new(x + 2.0, 9.0, 34.0, 30.0);
+    if new_rect.contains(app.hover) {
+        p.rounded_rect(new_rect, 8.0, t.surface_hover);
+    }
+    icon_plus(p, new_rect.center(), 7.0, t.text);
+    hit(app, new_rect, Action::NewTab);
+    // Window caption hint (familiar Windows layout; the OS draws
+    // the real caption buttons above this strip in a framed window).
+    let label = format!(
+        "Crabby Browser  ·  {} tab{}",
+        count,
+        if count == 1 { "" } else { "s" }
+    );
+    text.draw_right(
+        p,
+        &label,
+        w - 16.0,
+        TAB_BAR_H / 2.0 + 4.5,
+        12.5,
+        t.text_faint,
+    );
+}
+
+fn toolbar_button(
+    app: &mut App,
+    p: &mut Painter,
+    x: f32,
+    enabled: bool,
+    action: Action,
+    draw_icon: impl Fn(&mut Painter, Point, Color),
+) {
+    let t = app.theme;
+    let rect = Rect::new(x, TAB_BAR_H + 8.0, 36.0, 36.0);
+    if enabled && rect.contains(app.hover) {
+        p.rounded_rect(rect, 9.0, t.surface_hover);
+    }
+    let color = if enabled { t.text } else { t.text_faint };
+    draw_icon(p, rect.center(), color);
+    if enabled {
+        hit(app, rect, action);
+    }
+}
+
+fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
+    let t = app.theme;
+    chrome_panel(app, p, Rect::new(0.0, TAB_BAR_H, w, TOOLBAR_H));
+    let (can_back, can_fwd) = {
+        let tab = app.session.active();
+        (tab.can_go_back(), tab.can_go_forward())
+    };
+    toolbar_button(app, p, 10.0, can_back, Action::Back, |p, c, col| {
+        icon_chevron(p, c, 8.0, 1.0, col)
+    });
+    toolbar_button(app, p, 50.0, can_fwd, Action::Forward, |p, c, col| {
+        icon_chevron(p, c, 8.0, -1.0, col)
+    });
+    toolbar_button(app, p, 90.0, true, Action::Reload, |p, c, col| {
+        icon_reload(p, c, 8.0, col)
+    });
+    toolbar_button(app, p, 130.0, true, Action::Home, |p, c, col| {
+        icon_home(p, c, 9.0, col)
+    });
+
+    // Address pill.
+    let addr = Rect::new(176.0, TAB_BAR_H + 8.0, (w - 176.0 - 150.0).max(200.0), 36.0);
+    let addr_fill = if t.is_glass() {
+        Color::rgb(0x10, 0x24, 0x40)
+    } else {
+        t.content
+    };
+    p.rounded_rect(addr, 18.0, addr_fill);
+    p.border(
+        addr,
+        18.0,
+        if app.address_focused { 2.0 } else { 1.0 },
+        if app.address_focused { CRAB } else { t.border },
+    );
+    let cy = addr.center().y;
+    let url = app.session.active().current.url.clone();
+    let secure = url.starts_with("https://");
+    let internal = url.starts_with("crabby://");
+    if internal {
+        draw_crab(p, addr.x() + 20.0, cy + 1.0, 7.5, CRAB);
+    } else if secure {
+        icon_lock(p, Point::new(addr.x() + 20.0, cy), GREEN);
+    } else {
+        icon_globe(p, Point::new(addr.x() + 20.0, cy), 8.0, t.text_muted);
+    }
+    let (shown, color) = if app.address.is_empty() && !app.address_focused {
+        ("Search or enter web address".to_string(), t.text_faint)
+    } else {
+        (app.address.clone(), t.text)
+    };
+    let shown = text.fit(&shown, 14.0, addr.width() - 84.0);
+    text.draw(p, &shown, addr.x() + 38.0, cy + 5.0, 14.0, color);
+    if app.address_focused {
+        let cx = addr.x() + 40.0 + text.width(&shown, 14.0);
+        p.fill_rect(Rect::new(cx, cy - 9.0, 1.6, 18.0), CRAB);
+    }
+    hit(app, addr, Action::AddressFocus);
+    // Star inside the pill's right end.
+    let star_rect = Rect::new(addr.right() - 38.0, cy - 14.0, 28.0, 28.0);
+    let bookmarked = app.bookmarks.contains(&url);
+    icon_star(
+        p,
+        star_rect.center(),
+        9.0,
+        if bookmarked { CRAB } else { t.text_muted },
+        bookmarked,
+    );
+    hit(app, star_rect, Action::Star);
+
+    // Right cluster: find, downloads, menu.
+    let rx = w - 138.0;
+    toolbar_button(app, p, rx, true, Action::FindToggle, |p, c, col| {
+        icon_search(p, c, 9.0, col)
+    });
+    toolbar_button(
+        app,
+        p,
+        rx + 42.0,
+        true,
+        Action::DownloadsPage,
+        |p, c, col| icon_download(p, c, 9.0, col),
+    );
+    if app.downloads.active_count() > 0 {
+        p.circle(Point::new(rx + 42.0 + 28.0, TAB_BAR_H + 14.0), 5.0, CRAB);
+    }
+    toolbar_button(app, p, rx + 84.0, true, Action::MenuToggle, |p, c, col| {
+        icon_menu_dots(p, c, col)
+    });
+}
+
+fn draw_bookmarks_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
+    let t = app.theme;
+    let y = TAB_BAR_H + TOOLBAR_H;
+    chrome_panel(app, p, Rect::new(0.0, y, w, BOOKMARKS_H));
+    p.fill_rect(Rect::new(0.0, y + BOOKMARKS_H - 1.0, w, 1.0), t.border);
+    let items: Vec<(String, String)> = app
+        .bookmarks
+        .items()
+        .iter()
+        .map(|b| (b.title.clone(), b.url.clone()))
+        .collect();
+    let mut x = 12.0;
+    for (title, url) in items {
+        let label = text.fit(&title, 12.5, 150.0);
+        let chip_w = text.width(&label, 12.5) + 34.0;
+        if x + chip_w > w - 300.0 {
+            break;
+        }
+        let rect = Rect::new(x, y + 5.0, chip_w, 24.0);
+        if rect.contains(app.hover) {
+            p.rounded_rect(rect, 7.0, t.surface_hover);
+        }
+        icon_globe(
+            p,
+            Point::new(rect.x() + 13.0, rect.center().y),
+            6.5,
+            t.text_muted,
+        );
+        text.draw(
+            p,
+            &label,
+            rect.x() + 24.0,
+            rect.center().y + 4.5,
+            12.5,
+            t.text,
+        );
+        hit(app, rect, Action::Bookmark(url));
+        x += chip_w + 4.0;
+    }
+    // Theme segmented control, right aligned.
+    let seg_w = 64.0;
+    let seg_x = w - 12.0 - seg_w * 3.0;
+    let track = Rect::new(seg_x, y + 5.0, seg_w * 3.0, 24.0);
+    p.rounded_rect(track, 8.0, t.control);
+    p.border(track, 8.0, 1.0, t.border);
+    for (i, (kind, label)) in [
+        (ThemeKind::Light, "Light"),
+        (ThemeKind::Dark, "Dark"),
+        (ThemeKind::Glass, "Glass"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let rect = Rect::new(seg_x + i as f32 * seg_w, y + 5.0, seg_w, 24.0);
+        if app.theme.kind == *kind {
+            p.rounded_rect(rect.inset(2.0, 2.0, 2.0, 2.0), 6.0, CRAB);
+            text.draw_center(
+                p,
+                label,
+                rect.center().x,
+                rect.center().y + 4.5,
+                12.5,
+                Color::WHITE,
+            );
+        } else {
+            text.draw_center(
+                p,
+                label,
+                rect.center().x,
+                rect.center().y + 4.5,
+                12.5,
+                t.text_muted,
+            );
+        }
+        hit(app, rect, Action::Theme(*kind));
+    }
+}
+
+fn draw_status(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let t = app.theme;
+    let y = h - STATUS_H;
+    chrome_panel(app, p, Rect::new(0.0, y, w, STATUS_H));
+    p.fill_rect(Rect::new(0.0, y, w, 1.0), t.border);
+    let status = text.fit(&app.status, 12.0, (w - 460.0).max(120.0));
+    text.draw(p, &status, 14.0, y + 18.0, 12.0, t.text_muted);
+    let tab = app.session.active();
+    let right = format!(
+        "Zoom {:.0}%  ·  {} history  ·  {} bookmarks  ·  Tracking: {}",
+        tab.zoom * 100.0,
+        app.history.len(),
+        app.bookmarks.len(),
+        app.privacy.tracking_protection.label()
+    );
+    text.draw_right(p, &right, w - 14.0, y + 18.0, 12.0, t.text_faint);
+}
+
+fn column(content: Rect, max_w: f32) -> Rect {
+    let w = (content.width() - 96.0).min(max_w).max(320.0);
+    Rect::new(
+        content.x() + (content.width() - w) / 2.0,
+        content.y(),
+        w,
+        content.height(),
+    )
+}
+
+fn page_title(app: &App, text: &Text, p: &mut Painter, col: Rect, title: &str, sub: &str) -> f32 {
+    let t = app.theme;
+    text.draw(p, title, col.x(), col.y() + 52.0, 28.0, t.text);
+    text.draw(p, sub, col.x(), col.y() + 78.0, 13.5, t.text_muted);
+    col.y() + 98.0
+}
+
+fn draw_start(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
+    let t = app.theme;
+    let col = column(content, 980.0);
+    // Hero band: navy in every theme, paper text, crab mark.
+    let hero = Rect::new(col.x(), content.y() + 28.0, col.width(), 168.0);
+    p.rounded_rect_gradient(hero, 16.0, NAVY2, NAVY);
+    draw_crab(p, hero.x() + 84.0, hero.center().y + 6.0, 42.0, CRAB);
+    text.draw(
+        p,
+        "Crabby Browser",
+        hero.x() + 168.0,
+        hero.y() + 66.0,
+        34.0,
+        Color::WHITE,
+    );
+    text.draw(
+        p,
+        "A familiar browser shell on Crabby's own pure-Rust UI engine.",
+        hero.x() + 170.0,
+        hero.y() + 94.0,
+        14.5,
+        Color::rgb(0xc9, 0xd6, 0xe8),
+    );
+    // Search pill inside the hero (focuses the address bar).
+    let pill = Rect::new(
+        hero.x() + 168.0,
+        hero.y() + 112.0,
+        (hero.width() - 200.0).min(620.0),
+        40.0,
+    );
+    p.rounded_rect(pill, 20.0, Color::WHITE);
+    icon_search(p, Point::new(pill.x() + 24.0, pill.center().y), 9.0, NAVY2);
+    let hint = format!(
+        "Search with {} or enter a web address",
+        app.privacy.search_engine.label()
+    );
+    text.draw(
+        p,
+        &hint,
+        pill.x() + 44.0,
+        pill.center().y + 5.0,
+        14.0,
+        Color::rgb(0x5d, 0x6b, 0x80),
+    );
+    hit(app, pill, Action::AddressFocus);
+
+    // Shortcut tiles: bookmarks first, then top history sites.
+    let mut tiles: Vec<(String, String)> = app
+        .bookmarks
+        .items()
+        .iter()
+        .map(|b| (b.title.clone(), b.url.clone()))
+        .collect();
+    for e in app.history.top_sites(6) {
+        if !tiles.iter().any(|(_, u)| u == &e.url) {
+            tiles.push((e.title.clone(), e.url.clone()));
+        }
+    }
+    tiles.truncate(6);
+    let tiles_y = hero.bottom() + 26.0;
+    text.draw(p, "Shortcuts", col.x(), tiles_y + 4.0, 15.0, t.text);
+    let tile_count = tiles.len().max(1) as f32;
+    let tile_w = (col.width() - (tile_count - 1.0) * 14.0) / tile_count;
+    for (i, (title, url)) in tiles.iter().enumerate() {
+        let rect = Rect::new(
+            col.x() + i as f32 * (tile_w + 14.0),
+            tiles_y + 16.0,
+            tile_w,
+            104.0,
+        );
+        card(p, app, rect);
+        if rect.contains(app.hover) {
+            p.border(rect, 12.0, 2.0, CRAB);
+        }
+        let initial = title
+            .chars()
+            .next()
+            .unwrap_or('?')
+            .to_uppercase()
+            .to_string();
+        p.circle(Point::new(rect.center().x, rect.y() + 36.0), 21.0, NAVY2);
+        text.draw_center(
+            p,
+            &initial,
+            rect.center().x,
+            rect.y() + 43.0,
+            19.0,
+            Color::WHITE,
+        );
+        let label = text.fit(title, 12.5, tile_w - 16.0);
+        text.draw_center(p, &label, rect.center().x, rect.y() + 78.0, 12.5, t.text);
+        let host = parse_absolute(url)
+            .map(|u| u.host_label().to_string())
+            .unwrap_or_default();
+        let host = text.fit(&host, 11.0, tile_w - 16.0);
+        text.draw_center(
+            p,
+            &host,
+            rect.center().x,
+            rect.y() + 94.0,
+            11.0,
+            t.text_faint,
+        );
+        hit(app, rect, Action::Tile(url.clone()));
+    }
+
+    // Two honest-status cards.
+    let cards_y = tiles_y + 140.0;
+    let card_w = (col.width() - 14.0) / 2.0;
+    let left = Rect::new(col.x(), cards_y, card_w, 132.0);
+    card(p, app, left);
+    icon_globe(p, Point::new(left.x() + 26.0, left.y() + 28.0), 10.0, CRAB);
+    text.draw(
+        p,
+        "Engine status",
+        left.x() + 46.0,
+        left.y() + 33.0,
+        15.0,
+        t.text,
+    );
+    let body = "Tabs, history, bookmarks, downloads, find and privacy are real. \
+                Web pages do not render yet: Crabby's own HTML/CSS/JS engine is \
+                the long-term work, and external sites open on an explanatory page \
+                instead of a fake render.";
+    let mut ly = left.y() + 58.0;
+    for line in text.wrap(body, 13.0, card_w - 36.0) {
+        text.draw(p, &line, left.x() + 18.0, ly, 13.0, t.text_muted);
+        ly += 19.0;
+    }
+
+    let right = Rect::new(col.x() + card_w + 14.0, cards_y, card_w, 132.0);
+    card(p, app, right);
+    icon_shield(
+        p,
+        Point::new(right.x() + 26.0, right.y() + 28.0),
+        10.0,
+        GREEN,
+    );
+    text.draw(
+        p,
+        "Privacy",
+        right.x() + 46.0,
+        right.y() + 33.0,
+        15.0,
+        t.text,
+    );
+    let body = format!(
+        "Tracking protection: {}. Third-party cookies {}. HTTPS-only {}. \
+         No telemetry, ever: your history stays on this device.",
+        app.privacy.tracking_protection.label(),
+        if app.privacy.block_third_party_cookies {
+            "blocked"
+        } else {
+            "allowed"
+        },
+        if app.privacy.https_only { "on" } else { "off" },
+    );
+    let mut ry = right.y() + 58.0;
+    for line in text.wrap(&body, 13.0, card_w - 36.0) {
+        text.draw(p, &line, right.x() + 18.0, ry, 13.0, t.text_muted);
+        ry += 19.0;
+    }
+    let btn = Rect::new(right.x() + 18.0, right.bottom() - 44.0, 168.0, 32.0);
+    button(
+        app,
+        text,
+        p,
+        btn,
+        "Privacy settings",
+        false,
+        Action::SettingsPage,
+    );
+}
+
+fn list_row(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    rect: Rect,
+    title: &str,
+    sub: &str,
+    meta: &str,
+) {
+    let t = app.theme;
+    if rect.contains(app.hover) {
+        p.rounded_rect(rect, 10.0, t.surface_hover);
+    }
+    icon_globe(
+        p,
+        Point::new(rect.x() + 24.0, rect.center().y),
+        9.0,
+        t.text_muted,
+    );
+    let title = text.fit(title, 14.0, rect.width() - 260.0);
+    text.draw(
+        p,
+        &title,
+        rect.x() + 44.0,
+        rect.center().y - 2.0,
+        14.0,
+        t.text,
+    );
+    let sub = text.fit(sub, 12.0, rect.width() - 260.0);
+    text.draw(
+        p,
+        &sub,
+        rect.x() + 44.0,
+        rect.center().y + 16.0,
+        12.0,
+        t.text_faint,
+    );
+    text.draw_right(
+        p,
+        meta,
+        rect.right() - 52.0,
+        rect.center().y + 4.5,
+        12.0,
+        t.text_muted,
+    );
+}
+
+fn draw_history(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
+    let t = app.theme;
+    let col = column(content, 920.0);
+    let mut y = page_title(
+        app,
+        text,
+        p,
+        col,
+        "History",
+        "Stored only on this device. Internal pages are not recorded.",
+    );
+    let clear_btn = Rect::new(col.right() - 170.0, content.y() + 30.0, 170.0, 36.0);
+    button(
+        app,
+        text,
+        p,
+        clear_btn,
+        "Clear browsing data",
+        false,
+        Action::ClearOpen,
+    );
+    if app.history.is_empty() {
+        let rect = Rect::new(col.x(), y, col.width(), 120.0);
+        card(p, app, rect);
+        icon_clock(
+            p,
+            Point::new(rect.center().x, rect.y() + 42.0),
+            14.0,
+            t.text_faint,
+        );
+        text.draw_center(
+            p,
+            "No history yet",
+            rect.center().x,
+            rect.y() + 82.0,
+            15.0,
+            t.text,
+        );
+        text.draw_center(
+            p,
+            "Pages you open will appear here.",
+            rect.center().x,
+            rect.y() + 102.0,
+            13.0,
+            t.text_muted,
+        );
+        return;
+    }
+    let rows: Vec<(String, String, u32)> = app
+        .history
+        .entries()
+        .iter()
+        .take(9)
+        .map(|e| (e.title.clone(), e.url.clone(), e.visit_count))
+        .collect();
+    let list = Rect::new(col.x(), y, col.width(), rows.len() as f32 * 56.0 + 12.0);
+    card(p, app, list);
+    y += 6.0;
+    for (title, url, visits) in rows {
+        let rect = Rect::new(col.x() + 6.0, y, col.width() - 12.0, 56.0);
+        let meta = if visits == 1 {
+            "1 visit".to_string()
+        } else {
+            format!("{visits} visits")
+        };
+        list_row(app, text, p, rect, &title, &url, &meta);
+        let remove = Rect::new(rect.right() - 40.0, rect.center().y - 13.0, 26.0, 26.0);
+        icon_x(p, remove.center(), 5.0, t.text_faint);
+        hit(app, remove, Action::HistoryRemove(url.clone()));
+        hit(app, rect, Action::HistoryOpen(url));
+        y += 56.0;
+    }
+}
+
+fn draw_bookmarks_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
+    let t = app.theme;
+    let col = column(content, 920.0);
+    let mut y = page_title(
+        app,
+        text,
+        p,
+        col,
+        "Bookmarks",
+        "Star a page to save it. Import/export uses the standard Netscape HTML format.",
+    );
+    if app.bookmarks.is_empty() {
+        let rect = Rect::new(col.x(), y, col.width(), 120.0);
+        card(p, app, rect);
+        icon_star(
+            p,
+            Point::new(rect.center().x, rect.y() + 42.0),
+            15.0,
+            t.text_faint,
+            false,
+        );
+        text.draw_center(
+            p,
+            "No bookmarks yet",
+            rect.center().x,
+            rect.y() + 82.0,
+            15.0,
+            t.text,
+        );
+        return;
+    }
+    let rows: Vec<(u64, String, String, String)> = app
+        .bookmarks
+        .items()
+        .iter()
+        .take(9)
+        .map(|b| (b.id, b.title.clone(), b.url.clone(), b.folder.clone()))
+        .collect();
+    let list = Rect::new(col.x(), y, col.width(), rows.len() as f32 * 56.0 + 12.0);
+    card(p, app, list);
+    y += 6.0;
+    for (id, title, url, folder) in rows {
+        let rect = Rect::new(col.x() + 6.0, y, col.width() - 12.0, 56.0);
+        let meta = if folder.is_empty() {
+            "Bookmarks bar".to_string()
+        } else {
+            folder
+        };
+        list_row(app, text, p, rect, &title, &url, &meta);
+        let remove = Rect::new(rect.right() - 40.0, rect.center().y - 13.0, 26.0, 26.0);
+        icon_x(p, remove.center(), 5.0, t.text_faint);
+        hit(app, remove, Action::BookmarkRemove(id));
+        hit(app, rect, Action::Bookmark(url));
+        y += 56.0;
+    }
+}
+
+fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
+    let t = app.theme;
+    let col = column(content, 920.0);
+    let mut y = page_title(
+        app,
+        text,
+        p,
+        col,
+        "Downloads",
+        "Download state is tracked here; file transfer arrives with the engine's network stack.",
+    );
+    let clear_btn = Rect::new(col.right() - 190.0, content.y() + 30.0, 190.0, 36.0);
+    button(
+        app,
+        text,
+        p,
+        clear_btn,
+        "Clear finished",
+        false,
+        Action::ClearFinishedDownloads,
+    );
+    if app.downloads.is_empty() {
+        let rect = Rect::new(col.x(), y, col.width(), 120.0);
+        card(p, app, rect);
+        icon_download(
+            p,
+            Point::new(rect.center().x, rect.y() + 42.0),
+            14.0,
+            t.text_faint,
+        );
+        text.draw_center(
+            p,
+            "No downloads yet",
+            rect.center().x,
+            rect.y() + 82.0,
+            15.0,
+            t.text,
+        );
+        return;
+    }
+    let rows: Vec<(u64, String, String, DownloadState, Option<f32>, String)> = app
+        .downloads
+        .items()
+        .iter()
+        .take(7)
+        .map(|d| {
+            (
+                d.id,
+                d.filename.clone(),
+                d.source_url.clone(),
+                d.state,
+                d.progress(),
+                d.size_label(),
+            )
+        })
+        .collect();
+    let list = Rect::new(col.x(), y, col.width(), rows.len() as f32 * 72.0 + 12.0);
+    card(p, app, list);
+    y += 6.0;
+    for (id, filename, source, state, progress, size) in rows {
+        let rect = Rect::new(col.x() + 6.0, y, col.width() - 12.0, 72.0);
+        if rect.contains(app.hover) {
+            p.rounded_rect(rect, 10.0, t.surface_hover);
+        }
+        icon_download(
+            p,
+            Point::new(rect.x() + 24.0, rect.y() + 26.0),
+            10.0,
+            t.text_muted,
+        );
+        let name = text.fit(&filename, 14.0, rect.width() - 340.0);
+        text.draw(p, &name, rect.x() + 44.0, rect.y() + 24.0, 14.0, t.text);
+        let sub = text.fit(&format!("{size}  ·  {source}"), 12.0, rect.width() - 340.0);
+        text.draw(
+            p,
+            &sub,
+            rect.x() + 44.0,
+            rect.y() + 43.0,
+            12.0,
+            t.text_faint,
+        );
+        // Progress bar.
+        let bar = Rect::new(
+            rect.x() + 44.0,
+            rect.y() + 54.0,
+            (rect.width() - 380.0).max(120.0),
+            6.0,
+        );
+        p.rounded_rect(bar, 3.0, t.control_hover);
+        if let Some(frac) = progress {
+            let color = match state {
+                DownloadState::Complete => GREEN,
+                DownloadState::Failed | DownloadState::Cancelled => t.danger,
+                DownloadState::Paused => t.text_faint,
+                _ => CRAB,
+            };
+            p.rounded_rect(
+                Rect::new(bar.x(), bar.y(), (bar.width() * frac).max(6.0), 6.0),
+                3.0,
+                color,
+            );
+        }
+        let state_color = match state {
+            DownloadState::Complete => GREEN,
+            DownloadState::Failed => t.danger,
+            _ => t.text_muted,
+        };
+        text.draw_right(
+            p,
+            state.label(),
+            rect.right() - 176.0,
+            rect.y() + 30.0,
+            13.0,
+            state_color,
+        );
+        if !state.is_finished() {
+            let pause_label = if state == DownloadState::Paused {
+                "Resume"
+            } else {
+                "Pause"
+            };
+            let pause_btn = Rect::new(rect.right() - 160.0, rect.y() + 18.0, 72.0, 32.0);
+            button(
+                app,
+                text,
+                p,
+                pause_btn,
+                pause_label,
+                false,
+                Action::DownloadPauseResume(id),
+            );
+            let cancel_btn = Rect::new(rect.right() - 80.0, rect.y() + 18.0, 68.0, 32.0);
+            button(
+                app,
+                text,
+                p,
+                cancel_btn,
+                "Cancel",
+                false,
+                Action::DownloadCancel(id),
+            );
+        }
+        y += 72.0;
+    }
+}
+
+fn toggle_row(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    rect: Rect,
+    label: &str,
+    sub: &str,
+    on: bool,
+    action: Action,
+) {
+    let t = app.theme;
+    let label = text.fit(label, 14.0, rect.width() - 110.0);
+    text.draw(p, &label, rect.x(), rect.y() + 20.0, 14.0, t.text);
+    let sub = text.fit(sub, 12.0, rect.width() - 110.0);
+    text.draw(p, &sub, rect.x(), rect.y() + 39.0, 12.0, t.text_muted);
+    let track = Rect::new(rect.right() - 52.0, rect.center().y - 12.0, 48.0, 24.0);
+    p.rounded_rect(track, 12.0, if on { CRAB } else { t.control_hover });
+    p.border(track, 12.0, 1.0, t.border);
+    let knob_x = if on {
+        track.right() - 13.0
+    } else {
+        track.x() + 13.0
+    };
+    p.circle(Point::new(knob_x, track.center().y), 9.0, Color::WHITE);
+    hit(app, rect, action);
+}
+
+fn segmented<T: Copy + PartialEq>(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    rect: Rect,
+    options: &[(T, &str)],
+    selected: T,
+    action: impl Fn(T) -> Action,
+) {
+    let t = app.theme;
+    p.rounded_rect(rect, 9.0, t.control);
+    p.border(rect, 9.0, 1.0, t.border);
+    let seg_w = rect.width() / options.len() as f32;
+    for (i, (value, label)) in options.iter().enumerate() {
+        let seg = Rect::new(rect.x() + i as f32 * seg_w, rect.y(), seg_w, rect.height());
+        if *value == selected {
+            p.rounded_rect(seg.inset(2.0, 2.0, 2.0, 2.0), 7.0, CRAB);
+            text.draw_center(
+                p,
+                label,
+                seg.center().x,
+                seg.center().y + 4.5,
+                13.0,
+                Color::WHITE,
+            );
+        } else {
+            text.draw_center(
+                p,
+                label,
+                seg.center().x,
+                seg.center().y + 4.5,
+                13.0,
+                t.text_muted,
+            );
+        }
+        hit(app, seg, action(*value));
+    }
+}
+
+fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
+    let t = app.theme;
+    let col = column(content, 920.0);
+    let mut y = page_title(
+        app,
+        text,
+        p,
+        col,
+        "Settings",
+        "Privacy controls are modeled now and enforced by the engine when it lands. No telemetry.",
+    );
+    // Tracking protection card.
+    let card1 = Rect::new(col.x(), y, col.width(), 118.0);
+    card(p, app, card1);
+    icon_shield(
+        p,
+        Point::new(card1.x() + 28.0, card1.y() + 30.0),
+        11.0,
+        GREEN,
+    );
+    text.draw(
+        p,
+        "Tracking protection",
+        card1.x() + 50.0,
+        card1.y() + 35.0,
+        15.5,
+        t.text,
+    );
+    text.draw(
+        p,
+        app.privacy.tracking_protection.description(),
+        card1.x() + 50.0,
+        card1.y() + 56.0,
+        13.0,
+        t.text_muted,
+    );
+    let seg = Rect::new(card1.right() - 356.0, card1.y() + 66.0, 332.0, 36.0);
+    segmented(
+        app,
+        text,
+        p,
+        seg,
+        &[
+            (TrackingProtection::Off, "Off"),
+            (TrackingProtection::Standard, "Standard"),
+            (TrackingProtection::Strict, "Strict"),
+        ],
+        app.privacy.tracking_protection,
+        Action::Tracking,
+    );
+    y += 134.0;
+
+    // Toggles card.
+    let card2 = Rect::new(col.x(), y, col.width(), 4.0 * 52.0 + 16.0);
+    card(p, app, card2);
+    let rows: [(&str, &str, bool, &'static str); 4] = [
+        (
+            "Block third-party cookies",
+            "Sites cannot set cookies for other sites",
+            app.privacy.block_third_party_cookies,
+            "cookies",
+        ),
+        (
+            "Send Do Not Track",
+            "Ask sites not to track you (sites may ignore it)",
+            app.privacy.do_not_track,
+            "dnt",
+        ),
+        (
+            "HTTPS-only mode",
+            "Upgrade http addresses to https, except localhost",
+            app.privacy.https_only,
+            "https",
+        ),
+        (
+            "Clear data on exit",
+            "History, cookies and cache are cleared when the browser closes",
+            app.privacy.clear_on_exit,
+            "exit",
+        ),
+    ];
+    for (i, (label, sub, on, name)) in rows.iter().enumerate() {
+        let rect = Rect::new(
+            card2.x() + 24.0,
+            card2.y() + 8.0 + i as f32 * 52.0,
+            card2.width() - 48.0,
+            52.0,
+        );
+        toggle_row(app, text, p, rect, label, sub, *on, Action::Toggle(name));
+        if i < 3 {
+            p.fill_rect(
+                Rect::new(card2.x() + 24.0, rect.bottom(), card2.width() - 48.0, 1.0),
+                t.border,
+            );
+        }
+    }
+    y += card2.height() + 16.0;
+
+    // Search engine + clear data row.
+    let card3 = Rect::new(col.x(), y, col.width(), 92.0);
+    card(p, app, card3);
+    text.draw(
+        p,
+        "Search engine",
+        card3.x() + 24.0,
+        card3.y() + 32.0,
+        15.5,
+        t.text,
+    );
+    text.draw(
+        p,
+        "Used when the address bar gets words instead of a site",
+        card3.x() + 24.0,
+        card3.y() + 53.0,
+        13.0,
+        t.text_muted,
+    );
+    let seg = Rect::new(card3.right() - 356.0, card3.y() + 28.0, 332.0, 36.0);
+    segmented(
+        app,
+        text,
+        p,
+        seg,
+        &[
+            (SearchEngine::DuckDuckGo, "DuckDuckGo"),
+            (SearchEngine::Google, "Google"),
+            (SearchEngine::Bing, "Bing"),
+        ],
+        app.privacy.search_engine,
+        Action::Engine,
+    );
+    y += 108.0;
+    let clear_btn = Rect::new(col.x(), y, 220.0, 38.0);
+    button(
+        app,
+        text,
+        p,
+        clear_btn,
+        "Clear browsing data",
+        true,
+        Action::ClearOpen,
+    );
+    let stores = format!(
+        "Modeled stores: {} cookies, {} cache (engine-owned later)",
+        app.stores.cookie_count,
+        human_bytes(app.stores.cache_bytes)
+    );
+    text.draw(p, &stores, col.x() + 238.0, y + 24.0, 12.5, t.text_faint);
+}
+
+fn draw_external(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
+    let t = app.theme;
+    let col = column(content, 760.0);
+    let rect = Rect::new(col.x(), content.y() + 56.0, col.width(), 420.0);
+    card(p, app, rect);
+    let url = app.session.active().current.url.clone();
+    let parsed = parse_absolute(&url);
+    let host = parsed
+        .as_ref()
+        .map(|u| u.host_label().to_string())
+        .unwrap_or_else(|| url.clone());
+    let secure = parsed.as_ref().map(|u| u.is_secure()).unwrap_or(false);
+    p.circle(Point::new(rect.center().x, rect.y() + 74.0), 34.0, NAVY2);
+    icon_globe(
+        p,
+        Point::new(rect.center().x, rect.y() + 74.0),
+        20.0,
+        Color::WHITE,
+    );
+    let title = text.fit(&host, 26.0, rect.width() - 80.0);
+    text.draw_center(p, &title, rect.center().x, rect.y() + 146.0, 26.0, t.text);
+    let shown_url = text.fit(&url, 13.0, rect.width() - 80.0);
+    text.draw_center(
+        p,
+        &shown_url,
+        rect.center().x,
+        rect.y() + 170.0,
+        13.0,
+        t.text_faint,
+    );
+    if secure {
+        icon_lock(
+            p,
+            Point::new(rect.center().x - 62.0, rect.y() + 192.0),
+            GREEN,
+        );
+        text.draw(
+            p,
+            "HTTPS address",
+            rect.center().x - 48.0,
+            rect.y() + 197.0,
+            12.5,
+            t.text_muted,
+        );
+    }
+    let body = "This address is saved in your tab and history, but Crabby Browser \
+                cannot render web pages yet. The shell is real; the HTML/CSS/JS \
+                engine is the long-term work. Nothing was fetched, and no fake \
+                page is shown in its place.";
+    let mut ly = rect.y() + 228.0;
+    for line in text.wrap(body, 14.0, rect.width() - 120.0) {
+        text.draw_center(p, &line, rect.center().x, ly, 14.0, t.text_muted);
+        ly += 21.0;
+    }
+    let btn_y = rect.bottom() - 64.0;
+    let b1 = Rect::new(rect.center().x - 252.0, btn_y, 160.0, 38.0);
+    button(app, text, p, b1, "Add bookmark", false, Action::Star);
+    let b2 = Rect::new(rect.center().x - 80.0, btn_y, 210.0, 38.0);
+    button(
+        app,
+        text,
+        p,
+        b2,
+        "Reader view (sample)",
+        true,
+        Action::ReaderOpen,
+    );
+    let b3 = Rect::new(rect.center().x + 142.0, btn_y, 110.0, 38.0);
+    button(app, text, p, b3, "Go back", false, Action::Back);
+}
+
+fn draw_about(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
+    let t = app.theme;
+    let col = column(content, 760.0);
+    let rect = Rect::new(col.x(), content.y() + 48.0, col.width(), 440.0);
+    card(p, app, rect);
+    draw_crab(p, rect.center().x, rect.y() + 84.0, 44.0, CRAB);
+    text.draw_center(
+        p,
+        "Crabby Browser",
+        rect.center().x,
+        rect.y() + 166.0,
+        28.0,
+        t.text,
+    );
+    text.draw_center(
+        p,
+        "Version 0.1.3  ·  Pure Rust  ·  Own UI engine  ·  No webview",
+        rect.center().x,
+        rect.y() + 192.0,
+        13.5,
+        t.text_muted,
+    );
+    let lines = [
+        "Real today: tabs and session restore, address-bar parsing with search",
+        "fallback, history, bookmarks with HTML import/export, downloads list,",
+        "find-in-page, reader text extraction, privacy settings, three themes.",
+        "",
+        "Not yet: rendering web pages. Crabby's own HTML/CSS/JS engine is",
+        "long-term work; until then external sites open on an honest",
+        "explanatory page instead of a pretend render.",
+    ];
+    let mut ly = rect.y() + 232.0;
+    for line in lines {
+        if !line.is_empty() {
+            text.draw_center(p, line, rect.center().x, ly, 14.0, t.text_muted);
+        }
+        ly += 22.0;
+    }
+}
+
+fn draw_reader(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
+    let t = app.theme;
+    // Opaque overlay card even in Glass (dialog rule).
+    p.fill_rect(content, Color::rgba(8, 14, 26, 120));
+    let col = column(content, 780.0);
+    let rect = Rect::new(
+        col.x(),
+        content.y() + 24.0,
+        col.width(),
+        content.height() - 48.0,
+    );
+    p.shadow(
+        rect,
+        16.0,
+        Point::new(0.0, 4.0),
+        18.0,
+        Color::rgba(5, 10, 20, 90),
+    );
+    p.rounded_rect(rect, 16.0, t.dialog_surface());
+    p.border(rect, 16.0, 1.0, t.border);
+    let doc = extract_reader(SAMPLE_ARTICLE);
+    icon_book(p, Point::new(rect.x() + 34.0, rect.y() + 36.0), 11.0, CRAB);
+    text.draw(
+        p,
+        "Reader view",
+        rect.x() + 54.0,
+        rect.y() + 41.0,
+        15.0,
+        t.text,
+    );
+    let meta = format!(
+        "Sample article  ·  {} words  ·  {} min read  ·  extraction heuristic, not rendering",
+        doc.word_count,
+        doc.reading_minutes()
+    );
+    text.draw(
+        p,
+        &meta,
+        rect.x() + 54.0,
+        rect.y() + 62.0,
+        12.0,
+        t.text_faint,
+    );
+    let close = Rect::new(rect.right() - 48.0, rect.y() + 18.0, 32.0, 32.0);
+    if close.contains(app.hover) {
+        p.rounded_rect(close, 8.0, t.surface_hover);
+    }
+    icon_x(p, close.center(), 6.0, t.text_muted);
+    hit(app, close, Action::ReaderClose);
+
+    let inner = Rect::new(
+        rect.x() + 64.0,
+        rect.y() + 92.0,
+        rect.width() - 128.0,
+        rect.height() - 120.0,
+    );
+    p.push_clip(inner);
+    let mut y = inner.y() + 26.0;
+    for (i, para) in doc.paragraphs.iter().enumerate() {
+        if i == 0 {
+            for line in text.wrap(para, 25.0, inner.width()) {
+                text.draw(p, &line, inner.x(), y, 25.0, t.text);
+                y += 32.0;
+            }
+            y += 10.0;
+        } else {
+            for line in text.wrap(para, 15.5, inner.width()) {
+                text.draw(p, &line, inner.x(), y, 15.5, t.text);
+                y += 24.0;
+            }
+            y += 14.0;
+        }
+    }
+    p.pop_clip();
+}
+
+fn draw_find_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
+    let t = app.theme;
+    let rect = Rect::new(w - 452.0, CHROME_H + 12.0, 436.0, 48.0);
+    p.shadow(
+        rect,
+        12.0,
+        Point::new(0.0, 3.0),
+        14.0,
+        Color::rgba(5, 10, 20, 70),
+    );
+    p.rounded_rect(rect, 12.0, t.dialog_surface());
+    p.border(rect, 12.0, 1.0, t.border);
+    icon_search(
+        p,
+        Point::new(rect.x() + 22.0, rect.center().y),
+        8.0,
+        t.text_muted,
+    );
+    let (shown, color) = if app.find.query.is_empty() {
+        ("Find in page".to_string(), t.text_faint)
+    } else {
+        (app.find.query.clone(), t.text)
+    };
+    let shown = text.fit(&shown, 14.0, 190.0);
+    text.draw(
+        p,
+        &shown,
+        rect.x() + 40.0,
+        rect.center().y + 5.0,
+        14.0,
+        color,
+    );
+    let label = app.find.label();
+    if !label.is_empty() {
+        text.draw(
+            p,
+            &label,
+            rect.x() + 244.0,
+            rect.center().y + 5.0,
+            12.5,
+            t.text_muted,
+        );
+    }
+    let prev = Rect::new(rect.right() - 108.0, rect.center().y - 15.0, 30.0, 30.0);
+    let next = Rect::new(rect.right() - 74.0, rect.center().y - 15.0, 30.0, 30.0);
+    let close = Rect::new(rect.right() - 40.0, rect.center().y - 15.0, 30.0, 30.0);
+    for (r, action) in [
+        (prev, Action::FindPrev),
+        (next, Action::FindNext),
+        (close, Action::FindClose),
+    ] {
+        if r.contains(app.hover) {
+            p.rounded_rect(r, 8.0, t.surface_hover);
+        }
+        hit(app, r, action);
+    }
+    // Up/down chevrons.
+    p.line(
+        Point::new(prev.center().x - 6.0, prev.center().y + 3.0),
+        Point::new(prev.center().x, prev.center().y - 4.0),
+        2.0,
+        t.text,
+    );
+    p.line(
+        Point::new(prev.center().x, prev.center().y - 4.0),
+        Point::new(prev.center().x + 6.0, prev.center().y + 3.0),
+        2.0,
+        t.text,
+    );
+    p.line(
+        Point::new(next.center().x - 6.0, next.center().y - 3.0),
+        Point::new(next.center().x, next.center().y + 4.0),
+        2.0,
+        t.text,
+    );
+    p.line(
+        Point::new(next.center().x, next.center().y + 4.0),
+        Point::new(next.center().x + 6.0, next.center().y - 3.0),
+        2.0,
+        t.text,
+    );
+    icon_x(p, close.center(), 5.0, t.text_muted);
+}
+
+fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
+    let t = app.theme;
+    let items: [(&str, &str, &str); 8] = [
+        ("history", "History", "Ctrl+H"),
+        ("bookmarks", "Bookmarks", "Ctrl+D"),
+        ("downloads", "Downloads", "Ctrl+J"),
+        ("find", "Find in page", "Ctrl+F"),
+        ("reader", "Reader view (sample)", ""),
+        ("restore", "Restore closed tab", "Ctrl+Shift+T"),
+        ("clear", "Clear browsing data", ""),
+        ("settings", "Settings", ""),
+    ];
+    let rect = Rect::new(
+        w - 272.0,
+        TAB_BAR_H + TOOLBAR_H - 4.0,
+        256.0,
+        items.len() as f32 * 38.0 + 16.0,
+    );
+    p.shadow(
+        rect,
+        12.0,
+        Point::new(0.0, 4.0),
+        16.0,
+        Color::rgba(5, 10, 20, 80),
+    );
+    p.rounded_rect(rect, 12.0, t.dialog_surface());
+    p.border(rect, 12.0, 1.0, t.border);
+    for (i, (key, label, shortcut)) in items.iter().enumerate() {
+        let row = Rect::new(
+            rect.x() + 6.0,
+            rect.y() + 8.0 + i as f32 * 38.0,
+            rect.width() - 12.0,
+            38.0,
+        );
+        if row.contains(app.hover) {
+            p.rounded_rect(row, 8.0, t.surface_hover);
+        }
+        let c = Point::new(row.x() + 20.0, row.center().y);
+        match *key {
+            "history" => icon_clock(p, c, 8.0, t.text_muted),
+            "bookmarks" => icon_star(p, c, 8.5, t.text_muted, false),
+            "downloads" => icon_download(p, c, 8.0, t.text_muted),
+            "find" => icon_search(p, c, 8.0, t.text_muted),
+            "reader" => icon_book(p, c, 8.0, t.text_muted),
+            "restore" => icon_reload(p, c, 8.0, t.text_muted),
+            "clear" => icon_shield(p, c, 8.0, t.text_muted),
+            _ => icon_globe(p, c, 8.0, t.text_muted),
+        }
+        text.draw(p, label, row.x() + 40.0, row.center().y + 4.5, 13.5, t.text);
+        if !shortcut.is_empty() {
+            text.draw_right(
+                p,
+                shortcut,
+                row.right() - 12.0,
+                row.center().y + 4.5,
+                11.5,
+                t.text_faint,
+            );
+        }
+        hit(app, row, Action::MenuItem(key));
+    }
+}
+
+fn draw_clear_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let t = app.theme;
+    let sel = app.clear_dialog.unwrap_or_default();
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::rgba(8, 14, 26, 130));
+    let rect = Rect::new((w - 480.0) / 2.0, (h - 400.0) / 2.0, 480.0, 400.0);
+    p.shadow(
+        rect,
+        16.0,
+        Point::new(0.0, 6.0),
+        22.0,
+        Color::rgba(5, 10, 20, 110),
+    );
+    // Opaque dialog surface in every theme, Glass included.
+    p.rounded_rect(rect, 16.0, t.dialog_surface());
+    p.border(rect, 16.0, 1.0, t.border);
+    icon_shield(p, Point::new(rect.x() + 34.0, rect.y() + 38.0), 12.0, CRAB);
+    text.draw(
+        p,
+        "Clear browsing data",
+        rect.x() + 56.0,
+        rect.y() + 44.0,
+        19.0,
+        t.text,
+    );
+    text.draw(
+        p,
+        "Bookmarks are never cleared here.",
+        rect.x() + 56.0,
+        rect.y() + 66.0,
+        13.0,
+        t.text_muted,
+    );
+    let rows: [(&str, String, bool, &'static str); 4] = [
+        (
+            "History",
+            format!("{} entries on this device", app.history.len()),
+            sel.history,
+            "history",
+        ),
+        (
+            "Downloads list",
+            format!("{} entries (files are kept)", app.downloads.len()),
+            sel.downloads,
+            "downloads",
+        ),
+        (
+            "Cookies",
+            format!("{} modeled cookies", app.stores.cookie_count),
+            sel.cookies,
+            "cookies",
+        ),
+        (
+            "Cached files",
+            format!("{} modeled cache", human_bytes(app.stores.cache_bytes)),
+            sel.cache,
+            "cache",
+        ),
+    ];
+    for (i, (label, sub, on, name)) in rows.iter().enumerate() {
+        let row = Rect::new(
+            rect.x() + 28.0,
+            rect.y() + 92.0 + i as f32 * 54.0,
+            rect.width() - 56.0,
+            54.0,
+        );
+        if row.contains(app.hover) {
+            p.rounded_rect(row, 10.0, t.surface_hover);
+        }
+        // Checkbox.
+        let box_rect = Rect::new(row.x() + 4.0, row.center().y - 11.0, 22.0, 22.0);
+        p.rounded_rect(box_rect, 6.0, if *on { CRAB } else { t.control });
+        p.border(box_rect, 6.0, 1.0, t.border);
+        if *on {
+            p.line(
+                Point::new(box_rect.x() + 5.0, box_rect.center().y),
+                Point::new(box_rect.x() + 9.0, box_rect.center().y + 5.0),
+                2.2,
+                Color::WHITE,
+            );
+            p.line(
+                Point::new(box_rect.x() + 9.0, box_rect.center().y + 5.0),
+                Point::new(box_rect.right() - 5.0, box_rect.y() + 5.0),
+                2.2,
+                Color::WHITE,
+            );
+        }
+        text.draw(p, label, row.x() + 42.0, row.center().y - 2.0, 14.5, t.text);
+        text.draw(
+            p,
+            sub,
+            row.x() + 42.0,
+            row.center().y + 16.0,
+            12.0,
+            t.text_muted,
+        );
+        hit(app, row, Action::ClearToggle(name));
+    }
+    let cancel = Rect::new(rect.right() - 252.0, rect.bottom() - 60.0, 112.0, 38.0);
+    button(app, text, p, cancel, "Cancel", false, Action::ClearCancel);
+    let confirm = Rect::new(rect.right() - 128.0, rect.bottom() - 60.0, 112.0, 38.0);
+    button(
+        app,
+        text,
+        p,
+        confirm,
+        "Clear now",
+        true,
+        Action::ClearConfirm,
+    );
+}
+
+// ---------- entry ----------
+struct Args {
+    theme: Option<ThemeKind>,
+    render: Option<String>,
+    page: Option<String>,
+    demo: bool,
+    once: bool,
+    help: bool,
+    url: Option<String>,
+}
+
+const HELP: &str = "Crabby Browser - browser shell on the Crabby UI engine (no web engine yet)\n\
+Usage: crabby-browser [--theme light|dark|glass] [URL]\n\
+       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|downloads|settings|web|about|menu|find|clear|reader]\n\
+       crabby-browser --once\n\
+Keys: Ctrl+T new tab, Ctrl+W close, Ctrl+L address, Ctrl+F find, Ctrl+D bookmark,\n\
+      Ctrl+H history, Ctrl+J downloads, Ctrl+Tab cycle, Ctrl+Shift+T restore,\n\
+      Alt+Left/Right back/forward, Ctrl +/-/0 zoom, F5 reload.\n";
+
+fn parse_theme(s: &str) -> Option<ThemeKind> {
+    match s.to_ascii_lowercase().as_str() {
+        "light" => Some(ThemeKind::Light),
+        "dark" => Some(ThemeKind::Dark),
+        "glass" => Some(ThemeKind::Glass),
+        _ => None,
+    }
+}
+
+fn parse_args() -> Args {
+    let mut args = Args {
+        theme: None,
+        render: None,
+        page: None,
+        demo: false,
+        once: false,
+        help: false,
+        url: None,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--help" | "-h" => args.help = true,
+            "--once" => args.once = true,
+            "--demo" => args.demo = true,
+            "--theme" => args.theme = it.next().and_then(|v| parse_theme(&v)),
+            "--render" => args.render = it.next(),
+            "--page" => args.page = it.next(),
+            other if other.starts_with("--theme=") => {
+                args.theme = parse_theme(&other["--theme=".len()..])
+            }
+            other if other.starts_with("--render=") => {
+                args.render = Some(other["--render=".len()..].to_string())
+            }
+            other if other.starts_with("--page=") => {
+                args.page = Some(other["--page=".len()..].to_string())
+            }
+            other if !other.starts_with('-') => args.url = Some(other.to_string()),
+            _ => {}
+        }
+    }
+    args
+}
+
+fn apply_page(app: &mut App, page: &str) {
+    match page {
+        "history" => app.navigate_input(InternalPage::History.url()),
+        "bookmarks" => app.navigate_input(InternalPage::Bookmarks.url()),
+        "downloads" => app.navigate_input(InternalPage::Downloads.url()),
+        "settings" => app.navigate_input(InternalPage::Settings.url()),
+        "about" => app.navigate_input(InternalPage::About.url()),
+        "web" => app.navigate_input("https://crabbyfiles.com/download"),
+        "menu" => app.menu_open = true,
+        "find" => {
+            app.find_open = true;
+            let text = app.page_text();
+            app.find.search(&text, "crab");
+        }
+        "clear" => {
+            app.navigate_input(InternalPage::Settings.url());
+            app.clear_dialog = Some(ClearSelection::default());
+        }
+        "reader" => app.reader_open = true,
+        _ => {}
+    }
+}
+
+fn render_png(app: &mut App, text: &Text, path: &str) {
+    let (w, h) = (1280u32, 800u32);
+    let mut fb = Framebuffer::new(w, h);
+    draw(app, text, &mut fb, w as f32, h as f32, 1.0);
+    let png = encode_png_argb(fb.pixels(), w, h);
+    std::fs::write(path, png).expect("write screenshot png");
+    println!("rendered {path} ({w}x{h})");
+}
+
+fn main() {
+    let args = parse_args();
+    if args.help {
+        print!("{HELP}");
+        return;
+    }
+    let kind = args
+        .theme
+        .or_else(|| {
+            std::env::var("CRABBY_BROWSER_THEME")
+                .ok()
+                .and_then(|v| parse_theme(&v))
+        })
+        .unwrap_or(ThemeKind::Light);
+    let mut app = App::new(theme_for(kind));
+    let render_path = args
+        .render
+        .clone()
+        .or_else(|| std::env::var("CRABBY_BROWSER_RENDER").ok());
+    if args.demo || render_path.is_some() {
+        app.seed_demo();
+    }
+    if let Some(url) = &args.url {
+        app.navigate_input(url);
+    }
+    if args.once {
+        println!(
+            "Crabby Browser 0.1.3 - {} tab(s), {} history, {} bookmarks, {} downloads; \
+             tracking {}; web engine: not yet (external pages are explanatory)",
+            app.session.tabs().len(),
+            app.history.len(),
+            app.bookmarks.len(),
+            app.downloads.len(),
+            app.privacy.tracking_protection.label()
+        );
+        return;
+    }
+    let text = Text::load();
+    if let Some(path) = render_path {
+        let page = args
+            .page
+            .clone()
+            .or_else(|| std::env::var("CRABBY_BROWSER_PAGE").ok())
+            .unwrap_or_else(|| "start".into());
+        apply_page(&mut app, &page);
+        render_png(&mut app, &text, &path);
+        return;
+    }
+
+    let config = WindowConfig {
+        title: "Crabby Browser".into(),
+        width: 1180,
+        height: 760,
+    };
+    let mut window = match create_window(&config) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("crabby-browser: {e}");
+            std::process::exit(1);
+        }
+    };
+    let (mut w, mut h) = window.size();
+    let mut dirty = true;
+    loop {
+        match window.next_event(Duration::from_millis(200)) {
+            Some(Event::Close) => break,
+            Some(Event::Resize { width, height }) => {
+                w = width;
+                h = height;
+                dirty = true;
+            }
+            Some(Event::MouseMove { x, y, .. }) => {
+                app.hover = Point::new(x as f32, y as f32);
+                dirty = true;
+            }
+            Some(Event::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                ..
+            }) => {
+                let pt = Point::new(x as f32, y as f32);
+                // Topmost hit wins (hits are registered back-to-front).
+                let action = app
+                    .hits
+                    .iter()
+                    .rev()
+                    .find(|(rect, _)| rect.contains(pt))
+                    .map(|(_, a)| a.clone());
+                match action {
+                    Some(action) => {
+                        let was_menu = matches!(action, Action::MenuToggle);
+                        app.apply(action);
+                        if !was_menu && app.menu_open {
+                            // Clicking elsewhere closes the menu.
+                            app.menu_open = false;
+                        }
+                    }
+                    None => {
+                        app.menu_open = false;
+                        if app.address_focused {
+                            app.address_focused = false;
+                            app.sync_address();
+                        }
+                    }
+                }
+                dirty = true;
+            }
+            Some(Event::Text(s)) => {
+                if app.address_focused {
+                    app.address.push_str(&s);
+                } else if app.find_open {
+                    let mut query = app.find.query.clone();
+                    query.push_str(&s);
+                    let text_content = app.page_text();
+                    app.find.search(&text_content, &query);
+                }
+                dirty = true;
+            }
+            Some(Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+            }) => {
+                dirty = true;
+                let primary = modifiers.primary();
+                match key {
+                    Key::Escape => {
+                        if app.clear_dialog.is_some() {
+                            app.clear_dialog = None;
+                        } else if app.menu_open {
+                            app.menu_open = false;
+                        } else if app.reader_open {
+                            app.reader_open = false;
+                        } else if app.find_open {
+                            app.apply(Action::FindClose);
+                        } else if app.address_focused {
+                            app.address_focused = false;
+                            app.sync_address();
+                        }
+                    }
+                    Key::Enter => {
+                        if app.address_focused {
+                            let input = app.address.clone();
+                            app.navigate_input(&input);
+                        } else if app.find_open {
+                            app.find.next();
+                        }
+                    }
+                    Key::Backspace => {
+                        if app.address_focused {
+                            app.address.pop();
+                        } else if app.find_open {
+                            let mut query = app.find.query.clone();
+                            query.pop();
+                            let text_content = app.page_text();
+                            app.find.search(&text_content, &query);
+                        }
+                    }
+                    Key::Tab if primary => {
+                        app.session.cycle(if modifiers.shift { -1 } else { 1 });
+                        app.sync_address();
+                    }
+                    Key::Left if modifiers.alt => app.go(-1),
+                    Key::Right if modifiers.alt => app.go(1),
+                    Key::F(5) => app.apply(Action::Reload),
+                    Key::Char(c) if primary && modifiers.shift && c.eq_ignore_ascii_case(&'t') => {
+                        app.apply(Action::MenuItem("restore"));
+                    }
+                    Key::Char(c) if primary => match c.to_ascii_lowercase() {
+                        't' => app.apply(Action::NewTab),
+                        'w' => {
+                            let idx = app.session.active_index();
+                            app.apply(Action::CloseTab(idx));
+                        }
+                        'l' => app.apply(Action::AddressFocus),
+                        'f' => app.apply(Action::FindToggle),
+                        'd' => app.apply(Action::Star),
+                        'h' => app.navigate_input(InternalPage::History.url()),
+                        'j' => app.navigate_input(InternalPage::Downloads.url()),
+                        'r' => app.apply(Action::Reload),
+                        '=' | '+' => app.session.active_mut().zoom_in(),
+                        '-' => app.session.active_mut().zoom_out(),
+                        '0' => app.session.active_mut().set_zoom(1.0),
+                        '1'..='9' => {
+                            app.session.activate(c as usize - '1' as usize);
+                            app.sync_address();
+                        }
+                        _ => dirty = false,
+                    },
+                    _ => dirty = false,
+                }
+            }
+            _ => {}
+        }
+        if dirty {
+            let scale = window.scale_factor();
+            let (pw, ph) = (
+                ((w as f32 * scale) as u32).max(1),
+                ((h as f32 * scale) as u32).max(1),
+            );
+            let mut fb = Framebuffer::new(pw, ph);
+            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
+            window.present(fb.pixels(), pw, ph);
+            dirty = false;
+        }
+    }
+}

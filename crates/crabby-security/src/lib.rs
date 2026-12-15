@@ -1,0 +1,2384 @@
+//! Crabby Security Center — model, read-only probes, scoring, file
+//! hashing, quarantine, privacy toggles and the semantic agent API
+//! (permissions + tamper-evident audit log).
+//!
+//! Honesty contract (the whole point of this tool):
+//! - This is **not an antivirus**. It never claims a file or a system
+//!   is "clean" or "protected" beyond what a named probe actually
+//!   verified. Every check carries its evidence source.
+//! - Anything that cannot be verified without privileges, a platform
+//!   API we do not call yet, or a scan engine that is not installed
+//!   is reported as [`Status::Unknown`] / [`Status::NotAvailable`],
+//!   never silently upgraded to "protected".
+//! - The only scan verdicts are: a real engine (ClamAV, when found on
+//!   PATH) said so, or "not scanned". A SHA-256 hash identifies a
+//!   file; it does not judge it.
+//! - Probes are read-only. Nothing here changes firewall rules,
+//!   system settings or other apps' permissions. Privacy toggles and
+//!   agent permissions are a model for Crabby apps until a system
+//!   backend is wired up, and they say so.
+//!
+//! Pure Rust, no new dependencies: hashing reuses `foundation`'s
+//! audited SHA-256 (ADR 0002).
+
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+pub fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+/// Short, human-checkable form of a hash: first 12 + last 8 hex chars.
+pub fn short_hash(h: &str) -> String {
+    if h.len() <= 24 {
+        return h.to_string();
+    }
+    format!("{}…{}", &h[..12], &h[h.len() - 8..])
+}
+
+// ------------------------------------------------------------------ status
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Status {
+    /// A named probe verified the protection is in place.
+    Protected,
+    /// Something is missing, stale or only partly configured.
+    Attention,
+    /// A verified bad state (e.g. running as root, autologin on).
+    AtRisk,
+    /// Could not verify (needs privileges / platform API / engine).
+    Unknown,
+    /// The concept does not apply or no backend exists yet.
+    NotAvailable,
+}
+
+impl Status {
+    pub fn label(self) -> &'static str {
+        match self {
+            Status::Protected => "Protected",
+            Status::Attention => "Needs attention",
+            Status::AtRisk => "At risk",
+            Status::Unknown => "Not verified",
+            Status::NotAvailable => "Not available",
+        }
+    }
+    /// Score points earned, or `None` when the check must not count
+    /// for or against the user because we could not verify it.
+    pub fn points(self) -> Option<f32> {
+        match self {
+            Status::Protected => Some(1.0),
+            Status::Attention => Some(0.5),
+            Status::AtRisk => Some(0.0),
+            Status::Unknown | Status::NotAvailable => None,
+        }
+    }
+    /// Sort key for recommendations: worst first.
+    pub fn severity(self) -> u8 {
+        match self {
+            Status::AtRisk => 0,
+            Status::Attention => 1,
+            Status::Unknown => 2,
+            Status::NotAvailable => 3,
+            Status::Protected => 4,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Category {
+    Firewall,
+    Updates,
+    DiskEncryption,
+    Account,
+    AppPermissions,
+    AgentApi,
+    MalwareScan,
+}
+
+impl Category {
+    pub const ALL: [Category; 7] = [
+        Category::Firewall,
+        Category::Updates,
+        Category::DiskEncryption,
+        Category::Account,
+        Category::AppPermissions,
+        Category::AgentApi,
+        Category::MalwareScan,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Category::Firewall => "Firewall",
+            Category::Updates => "System updates",
+            Category::DiskEncryption => "Disk encryption",
+            Category::Account => "Account sign-in",
+            Category::AppPermissions => "App permissions",
+            Category::AgentApi => "Agent API access",
+            Category::MalwareScan => "Malware scanning",
+        }
+    }
+    pub fn id(self) -> &'static str {
+        match self {
+            Category::Firewall => "firewall",
+            Category::Updates => "updates",
+            Category::DiskEncryption => "disk-encryption",
+            Category::Account => "account",
+            Category::AppPermissions => "app-permissions",
+            Category::AgentApi => "agent-api",
+            Category::MalwareScan => "malware-scan",
+        }
+    }
+    /// Relative weight in the overall score.
+    pub fn weight(self) -> f32 {
+        match self {
+            Category::Firewall => 3.0,
+            Category::Updates => 3.0,
+            Category::DiskEncryption => 2.0,
+            Category::Account => 2.0,
+            Category::AppPermissions => 1.5,
+            Category::AgentApi => 1.5,
+            Category::MalwareScan => 2.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Check {
+    pub id: &'static str,
+    pub category: Category,
+    pub title: String,
+    pub status: Status,
+    /// What we found, in plain language.
+    pub detail: String,
+    /// Where the finding came from (file, command, config). Always
+    /// named, so a claim can be checked by hand.
+    pub evidence: String,
+    /// Concrete next step, when there is one.
+    pub recommendation: Option<String>,
+}
+
+impl Check {
+    pub fn new(
+        id: &'static str,
+        category: Category,
+        title: impl Into<String>,
+        status: Status,
+        detail: impl Into<String>,
+        evidence: impl Into<String>,
+        recommendation: Option<String>,
+    ) -> Self {
+        Self {
+            id,
+            category,
+            title: title.into(),
+            status,
+            detail: detail.into(),
+            evidence: evidence.into(),
+            recommendation,
+        }
+    }
+}
+
+// ------------------------------------------------------------------ scoring
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Score {
+    /// 0..=100 over the checks we could actually verify.
+    pub value: u32,
+    pub protected: usize,
+    pub attention: usize,
+    pub at_risk: usize,
+    pub unverified: usize,
+    pub total: usize,
+}
+
+impl Score {
+    pub fn grade(&self) -> &'static str {
+        if self.total == 0 || self.unverified * 2 > self.total {
+            // More than half unverified: a letter grade would be a lie.
+            return "Incomplete";
+        }
+        match self.value {
+            90..=100 => "Strong",
+            75..=89 => "Good",
+            55..=74 => "Fair",
+            35..=54 => "Weak",
+            _ => "At risk",
+        }
+    }
+    pub fn summary(&self) -> String {
+        format!(
+            "{} of {} checks verified protected, {} need attention, {} at risk, {} not verified",
+            self.protected, self.total, self.attention, self.at_risk, self.unverified
+        )
+    }
+}
+
+/// Weighted score. Unknown / not-available checks are excluded from
+/// the denominator (we do not punish or reward what we cannot see),
+/// but they are counted and can force an "Incomplete" grade.
+pub fn score_checks(checks: &[Check]) -> Score {
+    let (mut earned, mut possible) = (0.0f32, 0.0f32);
+    let mut s = Score {
+        value: 0,
+        protected: 0,
+        attention: 0,
+        at_risk: 0,
+        unverified: 0,
+        total: checks.len(),
+    };
+    for c in checks {
+        match c.status {
+            Status::Protected => s.protected += 1,
+            Status::Attention => s.attention += 1,
+            Status::AtRisk => s.at_risk += 1,
+            Status::Unknown | Status::NotAvailable => s.unverified += 1,
+        }
+        if let Some(p) = c.status.points() {
+            earned += p * c.category.weight();
+            possible += c.category.weight();
+        }
+    }
+    s.value = if possible > 0.0 {
+        (earned / possible * 100.0).round() as u32
+    } else {
+        0
+    };
+    s
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Recommendation {
+    pub priority: u8, // 0 = do first
+    pub category: Category,
+    pub title: String,
+    pub action: String,
+}
+
+/// Recommendations are derived only from checks that carry one,
+/// worst-first, deduplicated by action text.
+pub fn recommendations(checks: &[Check]) -> Vec<Recommendation> {
+    let mut out: Vec<Recommendation> = Vec::new();
+    let mut sorted: Vec<&Check> = checks
+        .iter()
+        .filter(|c| c.recommendation.is_some() && c.status != Status::Protected)
+        .collect();
+    sorted.sort_by_key(|c| (c.status.severity(), c.category));
+    for c in sorted {
+        let action = c.recommendation.clone().unwrap();
+        if out.iter().any(|r: &Recommendation| r.action == action) {
+            continue;
+        }
+        out.push(Recommendation {
+            priority: c.status.severity(),
+            category: c.category,
+            title: c.title.clone(),
+            action,
+        });
+    }
+    out
+}
+
+#[derive(Clone, Debug)]
+pub struct ProtectionReport {
+    pub checks: Vec<Check>,
+    pub score: Score,
+    pub generated_unix: u64,
+    pub os: String,
+    pub hostname: String,
+}
+
+impl ProtectionReport {
+    pub fn from_checks(checks: Vec<Check>) -> Self {
+        let score = score_checks(&checks);
+        Self {
+            checks,
+            score,
+            generated_unix: now_unix(),
+            os: std::env::consts::OS.to_string(),
+            hostname: hostname(),
+        }
+    }
+    pub fn category_status(&self, cat: Category) -> Status {
+        // Worst verified status wins; unknown only if nothing verified.
+        let mut worst: Option<Status> = None;
+        for c in self.checks.iter().filter(|c| c.category == cat) {
+            worst = Some(match worst {
+                None => c.status,
+                Some(w) if c.status.severity() < w.severity() => c.status,
+                Some(w) => w,
+            });
+        }
+        worst.unwrap_or(Status::NotAvailable)
+    }
+    pub fn recommendations(&self) -> Vec<Recommendation> {
+        recommendations(&self.checks)
+    }
+}
+
+pub fn hostname() -> String {
+    read_trim("/etc/hostname")
+        .or_else(|| read_trim("/proc/sys/kernel/hostname"))
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .or_else(|| std::env::var("COMPUTERNAME").ok())
+        .unwrap_or_else(|| "this device".into())
+}
+
+// ------------------------------------------------------------------ probes
+//
+// Read-only, unprivileged, best-effort. A probe that cannot verify
+// returns Unknown with the reason — that is a feature, not a failure.
+
+pub fn find_in_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let cand = dir.join(name);
+        if is_executable(&cand) {
+            return Some(cand);
+        }
+        #[cfg(windows)]
+        {
+            let cand = dir.join(format!("{name}.exe"));
+            if is_executable(&cand) {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn is_executable(p: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p)
+            .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        p.is_file()
+    }
+}
+
+fn read_trim(path: &str) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn file_age_days(path: &str) -> Option<u64> {
+    let m = std::fs::metadata(path).ok()?;
+    let t = m.modified().ok()?;
+    SystemTime::now()
+        .duration_since(t)
+        .ok()
+        .map(|d| d.as_secs() / 86_400)
+}
+
+/// Parse `KEY=value` config text (ufw.conf, os-release, ...).
+pub fn parse_kv(text: &str, key: &str) -> Option<String> {
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim() == key {
+                return Some(v.trim().trim_matches('"').to_string());
+            }
+        }
+    }
+    None
+}
+
+fn probe_firewall() -> Check {
+    let cat = Category::Firewall;
+    if std::env::consts::OS != "linux" {
+        return Check::new(
+            "firewall",
+            cat,
+            "Firewall",
+            Status::Unknown,
+            format!(
+                "Firewall state is not probed on {} yet; check the system firewall settings.",
+                std::env::consts::OS
+            ),
+            "no platform probe in this build",
+            Some("Open the system firewall settings and confirm it is on.".into()),
+        );
+    }
+    // ufw records its enable state in a world-readable config file.
+    if let Some(conf) = std::fs::read_to_string("/etc/ufw/ufw.conf").ok() {
+        return match parse_kv(&conf, "ENABLED").as_deref() {
+            Some("yes") => Check::new(
+                "firewall", cat, "Firewall (ufw)", Status::Protected,
+                "ufw is enabled. Individual rules were not inspected (that needs administrator rights).",
+                "/etc/ufw/ufw.conf: ENABLED=yes", None,
+            ),
+            _ => Check::new(
+                "firewall", cat, "Firewall (ufw)", Status::Attention,
+                "ufw is installed but not enabled, so inbound connections are not filtered by it.",
+                "/etc/ufw/ufw.conf: ENABLED is not yes",
+                Some("Enable the firewall: sudo ufw enable (review rules first).".into()),
+            ),
+        };
+    }
+    let tools: Vec<&str> = ["firewall-cmd", "nft", "iptables"]
+        .into_iter()
+        .filter(|t| find_in_path(t).is_some())
+        .collect();
+    if tools.is_empty() {
+        Check::new(
+            "firewall",
+            cat,
+            "Firewall",
+            Status::Attention,
+            "No firewall tool (ufw, firewalld, nftables, iptables) was found on this system.",
+            "PATH lookup for ufw/firewall-cmd/nft/iptables",
+            Some("Install and enable a firewall, e.g. ufw or firewalld.".into()),
+        )
+    } else {
+        Check::new(
+            "firewall", cat, "Firewall", Status::Unknown,
+            format!(
+                "{} installed, but reading the active ruleset needs administrator rights, so filtering is not verified.",
+                tools.join(", ")
+            ),
+            "PATH lookup; ruleset not read (unprivileged probe)",
+            Some("Verify rules with administrator rights, e.g. sudo nft list ruleset.".into()),
+        )
+    }
+}
+
+fn probe_updates() -> Check {
+    let cat = Category::Updates;
+    if std::env::consts::OS != "linux" {
+        return Check::new(
+            "updates",
+            cat,
+            "System updates",
+            Status::Unknown,
+            format!(
+                "Update state is not probed on {} yet.",
+                std::env::consts::OS
+            ),
+            "no platform probe in this build",
+            Some("Check the system update settings and install pending updates.".into()),
+        );
+    }
+    if Path::new("/var/run/reboot-required").exists() {
+        return Check::new(
+            "updates",
+            cat,
+            "System updates",
+            Status::Attention,
+            "An installed update needs a restart to take effect.",
+            "/var/run/reboot-required exists",
+            Some("Restart the device to finish applying updates.".into()),
+        );
+    }
+    let stamp = "/var/lib/apt/periodic/update-success-stamp";
+    if let Some(days) = file_age_days(stamp) {
+        let auto = Path::new("/etc/apt/apt.conf.d/20auto-upgrades").exists();
+        return if days <= 7 {
+            Check::new(
+                "updates", cat, "System updates", Status::Protected,
+                format!(
+                    "Package lists refreshed {days} day(s) ago{}. Pending packages were not counted.",
+                    if auto { "; automatic updates are configured" } else { "" }
+                ),
+                format!("{stamp} age"),
+                None,
+            )
+        } else {
+            Check::new(
+                "updates", cat, "System updates", Status::Attention,
+                format!("Package lists were last refreshed {days} days ago; security fixes may be waiting unseen."),
+                format!("{stamp} age"),
+                Some("Run a system update check now.".into()),
+            )
+        };
+    }
+    let mgrs: Vec<&str> = ["apt-get", "dnf", "pacman", "zypper", "apk"]
+        .into_iter()
+        .filter(|t| find_in_path(t).is_some())
+        .collect();
+    if mgrs.is_empty() {
+        Check::new(
+            "updates",
+            cat,
+            "System updates",
+            Status::Unknown,
+            "No known package manager was found, so update freshness is not verified.",
+            "PATH lookup for apt/dnf/pacman/zypper/apk",
+            Some("Check for system updates in your distribution's updater.".into()),
+        )
+    } else {
+        Check::new(
+            "updates",
+            cat,
+            "System updates",
+            Status::Unknown,
+            format!(
+                "{} is present, but last-update time is not probed for it yet.",
+                mgrs.join(", ")
+            ),
+            "PATH lookup only",
+            Some("Check for system updates in your distribution's updater.".into()),
+        )
+    }
+}
+
+/// True when any device-mapper volume is a LUKS/crypt target.
+pub fn crypt_volumes(sys_block: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(sys_block) {
+        for e in entries.flatten() {
+            let uuid = e.path().join("dm/uuid");
+            if let Ok(u) = std::fs::read_to_string(&uuid) {
+                if u.trim_start().starts_with("CRYPT-") {
+                    let name = read_trim(&e.path().join("dm/name").to_string_lossy())
+                        .unwrap_or_else(|| e.file_name().to_string_lossy().into_owned());
+                    out.push(name);
+                }
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+fn probe_disk_encryption() -> Check {
+    let cat = Category::DiskEncryption;
+    if std::env::consts::OS != "linux" {
+        let tool = if std::env::consts::OS == "windows" {
+            "BitLocker"
+        } else {
+            "FileVault"
+        };
+        return Check::new(
+            "disk-encryption",
+            cat,
+            "Disk encryption",
+            Status::Unknown,
+            format!(
+                "{tool} state is not probed on {} yet.",
+                std::env::consts::OS
+            ),
+            "no platform probe in this build",
+            Some(format!("Confirm {tool} is on in system settings.")),
+        );
+    }
+    let vols = crypt_volumes(Path::new("/sys/block"));
+    if vols.is_empty() {
+        Check::new(
+            "disk-encryption", cat, "Disk encryption", Status::Attention,
+            "No LUKS-encrypted volume was detected. If this disk is removed, its files can be read elsewhere.",
+            "/sys/block/*/dm/uuid: no CRYPT- targets",
+            Some("Enable full-disk encryption (LUKS) — usually chosen at install time; back up first.".into()),
+        )
+    } else {
+        Check::new(
+            "disk-encryption", cat, "Disk encryption", Status::Protected,
+            format!("Encrypted volume(s) present: {}. Whether every data volume is covered was not verified.", vols.join(", ")),
+            "/sys/block/*/dm/uuid: CRYPT- target(s)",
+            None,
+        )
+    }
+}
+
+/// Map a uid to a username via /etc/passwd text. Pure, tested.
+pub fn user_for_uid(passwd: &str, uid: u32) -> Option<String> {
+    for line in passwd.lines() {
+        let mut f = line.split(':');
+        let name = f.next()?;
+        let _passwd = f.next()?;
+        if f.next()?.parse::<u32>().ok() == Some(uid) {
+            return Some(name.to_string());
+        }
+    }
+    None
+}
+
+/// Effective user, from the kernel where possible — `$USER` alone
+/// lies (unset under sudo/containers, stale after `su`).
+pub fn current_user() -> String {
+    if let Some(status) = std::fs::read_to_string("/proc/self/status").ok() {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                // real, effective, saved, fs — effective decides rights.
+                let uid = rest
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|v| v.parse::<u32>().ok());
+                if let Some(uid) = uid {
+                    if uid == 0 {
+                        return "root".into();
+                    }
+                    if let Ok(passwd) = std::fs::read_to_string("/etc/passwd") {
+                        if let Some(name) = user_for_uid(&passwd, uid) {
+                            return name;
+                        }
+                    }
+                    return format!("uid {uid}");
+                }
+            }
+        }
+    }
+    std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "unknown".into())
+}
+
+fn probe_account() -> Check {
+    let cat = Category::Account;
+    let user = current_user();
+    if user == "root" {
+        return Check::new(
+            "account", cat, "Account sign-in", Status::AtRisk,
+            "You are signed in as root. Every app runs with full system rights; one mistake or exploit owns the machine.",
+            "effective uid 0 via /proc/self/status",
+            Some("Use a normal account, not root.".into()),
+        );
+    }
+    // Autologin configs that are world-readable on common distros.
+    let autologin = [
+        ("/etc/gdm3/custom.conf", "AutomaticLoginEnable=true"),
+        ("/etc/gdm/custom.conf", "AutomaticLoginEnable=true"),
+        ("/etc/lightdm/lightdm.conf", "autologin-user="),
+    ]
+    .iter()
+    .any(|(p, needle)| {
+        std::fs::read_to_string(p)
+            .map(|t| {
+                t.lines().any(|l| {
+                    let l = l.trim();
+                    !l.starts_with('#') && l.replace(' ', "").contains(needle)
+                })
+            })
+            .unwrap_or(false)
+    });
+    if autologin {
+        return Check::new(
+            "account", cat, "Account sign-in", Status::AtRisk,
+            format!("Automatic sign-in appears enabled for this device, so anyone with physical access reaches {user}'s session."),
+            "display-manager config (gdm/lightdm autologin)",
+            Some("Turn off automatic sign-in and require a password at boot.".into()),
+        );
+    }
+    Check::new(
+        "account", cat, "Account sign-in", Status::Unknown,
+        format!("Signed in as {user} (not root) and no autologin config was found. Password strength, screen-lock timeout and second factors cannot be verified unprivileged."),
+        "effective uid via /proc/self/status; gdm/lightdm config scan",
+        Some("Confirm a strong password, a short screen-lock timeout, and two-factor where offered.".into()),
+    )
+}
+
+fn count_dir(path: &Path) -> usize {
+    std::fs::read_dir(path).map(|d| d.count()).unwrap_or(0)
+}
+
+fn probe_app_permissions() -> Check {
+    let cat = Category::AppPermissions;
+    if std::env::consts::OS != "linux" {
+        return Check::new(
+            "app-permissions",
+            cat,
+            "App permissions",
+            Status::Unknown,
+            format!(
+                "Per-app permission state is not probed on {} yet.",
+                std::env::consts::OS
+            ),
+            "no platform probe in this build",
+            Some(
+                "Review camera, microphone and location access in system privacy settings.".into(),
+            ),
+        );
+    }
+    let flatpak = find_in_path("flatpak").is_some();
+    let snap = find_in_path("snap").is_some();
+    let home = std::env::var("HOME").unwrap_or_default();
+    let flatpak_apps = count_dir(&Path::new(&home).join(".local/share/flatpak/app"))
+        + count_dir(Path::new("/var/lib/flatpak/app"));
+    if flatpak || snap {
+        let mut runtimes = Vec::new();
+        if flatpak {
+            runtimes.push(format!("Flatpak ({flatpak_apps} app(s) found)"));
+        }
+        if snap {
+            runtimes.push("Snap".into());
+        }
+        Check::new(
+            "app-permissions", cat, "App permissions", Status::Unknown,
+            format!(
+                "Sandboxed app runtimes present: {}. Individual grants (files, camera, microphone) were not enumerated yet, so no app is declared safe here.",
+                runtimes.join(", ")
+            ),
+            "PATH + flatpak app directories",
+            Some("Review per-app grants, e.g. flatpak permission-list / a permissions manager.".into()),
+        )
+    } else {
+        Check::new(
+            "app-permissions", cat, "App permissions", Status::Attention,
+            "No sandboxed app runtime (Flatpak/Snap) found; regular apps run with your full user rights.",
+            "PATH lookup for flatpak/snap",
+            Some("Prefer sandboxed installs; review app grants.".into()),
+        )
+    }
+}
+
+fn probe_agent_api(policy: &AgentPolicy) -> Check {
+    let granted = policy.granted_count();
+    let write_granted = policy
+        .permissions
+        .iter()
+        .filter(|p| p.granted && p.scope.is_write())
+        .count();
+    let (status, detail) = if write_granted > 0 {
+        (
+            Status::Attention,
+            format!(
+                "{write_granted} write scope(s) are granted to agents. Writes still require your confirmation, and every decision is audit-logged."
+            ),
+        )
+    } else if granted > 0 {
+        (
+            Status::Protected,
+            format!("{granted} read-only scope(s) granted to agents; no write access. Every agent decision is audit-logged."),
+        )
+    } else {
+        (
+            Status::Protected,
+            "No agent scopes are granted. Agents cannot read security status or act until you grant a scope.".into(),
+        )
+    };
+    Check::new(
+        "agent-api",
+        Category::AgentApi,
+        "Agent API access",
+        status,
+        detail,
+        "Crabby agent policy (this app's model)",
+        if write_granted > 0 {
+            Some("Review granted agent write scopes in the Agent API tab.".into())
+        } else {
+            None
+        },
+    )
+}
+
+fn probe_malware_scan(engine: &ScanEngine) -> Check {
+    match engine {
+        ScanEngine::ClamAv { path, version } => Check::new(
+            "malware-scan",
+            Category::MalwareScan,
+            "Malware scanning",
+            Status::Unknown,
+            format!(
+                "ClamAV is installed ({version}). Crabby can run it on files you choose, but no scheduled or real-time scanning is verified, and signatures may be stale."
+            ),
+            format!("{} --version", path.display()),
+            Some("Keep ClamAV signatures updated (freshclam) and scan downloads before opening them.".into()),
+        ),
+        ScanEngine::Unavailable => Check::new(
+            "malware-scan",
+            Category::MalwareScan,
+            "Malware scanning",
+            Status::Attention,
+            "No scan engine found (ClamAV not on PATH). Not an antivirus: hash/quarantine only, never \"clean\".",
+            "PATH lookup for clamdscan/clamscan",
+            Some("Install ClamAV or your platform antivirus.".into()),
+        ),
+    }
+}
+
+/// Run every probe. Read-only; safe to call on refresh.
+pub fn probe_all(policy: &AgentPolicy, engine: &ScanEngine) -> ProtectionReport {
+    ProtectionReport::from_checks(vec![
+        probe_firewall(),
+        probe_updates(),
+        probe_disk_encryption(),
+        probe_account(),
+        probe_app_permissions(),
+        probe_agent_api(policy),
+        probe_malware_scan(engine),
+    ])
+}
+
+// ------------------------------------------------------------------ hashing & scanning
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileHash {
+    pub path: PathBuf,
+    pub size: u64,
+    pub sha256: String,
+}
+
+/// Streamed SHA-256 (foundation's audited implementation). A hash
+/// identifies a file exactly; it says nothing about safety.
+pub fn hash_file(path: &Path) -> Result<FileHash, String> {
+    let mut f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut hasher = foundation::crypto::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut size = 0u64;
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("read: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        size += n as u64;
+    }
+    Ok(FileHash {
+        path: path.to_path_buf(),
+        size,
+        sha256: hex(&hasher.finalize()),
+    })
+}
+
+pub fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = n as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{n} B")
+    } else {
+        format!("{v:.1} {}", UNITS[u])
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ScanEngine {
+    ClamAv { path: PathBuf, version: String },
+    Unavailable,
+}
+
+impl ScanEngine {
+    pub fn label(&self) -> String {
+        match self {
+            ScanEngine::ClamAv { version, .. } => format!("ClamAV ({version})"),
+            ScanEngine::Unavailable => "No scan engine installed".into(),
+        }
+    }
+    pub fn is_available(&self) -> bool {
+        matches!(self, ScanEngine::ClamAv { .. })
+    }
+}
+
+/// Detect ClamAV on PATH and read its version. Detection only —
+/// installing or updating it is the user's/package manager's job.
+pub fn detect_scan_engine() -> ScanEngine {
+    for name in ["clamdscan", "clamscan"] {
+        if let Some(path) = find_in_path(name) {
+            let version = std::process::Command::new(&path)
+                .arg("--version")
+                .output()
+                .ok()
+                .and_then(|o| {
+                    let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                    (!s.is_empty()).then_some(s)
+                })
+                .unwrap_or_else(|| "version unknown".into());
+            // "ClamAV 1.3.1/..." -> keep the first line, trimmed.
+            let version = version
+                .lines()
+                .next()
+                .unwrap_or("ClamAV")
+                .trim()
+                .to_string();
+            return ScanEngine::ClamAv { path, version };
+        }
+    }
+    ScanEngine::Unavailable
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum ScanVerdict {
+    /// A real engine scanned it and found nothing. Wording stays
+    /// engine-scoped: "no detection", never "safe".
+    NoDetection {
+        engine: String,
+    },
+    /// A real engine flagged it.
+    Detected {
+        engine: String,
+        signature: String,
+    },
+    /// Nobody scanned it. This is the honest default.
+    NotScanned {
+        reason: String,
+    },
+    Error {
+        message: String,
+    },
+}
+
+impl ScanVerdict {
+    pub fn label(&self) -> String {
+        match self {
+            ScanVerdict::NoDetection { engine } => {
+                format!("No detection by {engine} (not a guarantee of safety)")
+            }
+            ScanVerdict::Detected { engine, signature } => {
+                format!("Detected by {engine}: {signature}")
+            }
+            ScanVerdict::NotScanned { reason } => format!("Not scanned — {reason}"),
+            ScanVerdict::Error { message } => format!("Scan error — {message}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScanResult {
+    pub hash: FileHash,
+    pub verdict: ScanVerdict,
+    pub scanned_unix: u64,
+}
+
+/// Parse one `clamscan --no-summary` output line set. Pure, tested.
+pub fn parse_clamscan_output(stdout: &str, exit_code: Option<i32>) -> ScanVerdict {
+    for line in stdout.lines() {
+        if let Some((_, rest)) = line.rsplit_once(": ") {
+            let rest = rest.trim();
+            if let Some(sig) = rest.strip_suffix(" FOUND") {
+                return ScanVerdict::Detected {
+                    engine: "ClamAV".into(),
+                    signature: sig.trim().to_string(),
+                };
+            }
+            if rest == "OK" {
+                return ScanVerdict::NoDetection {
+                    engine: "ClamAV".into(),
+                };
+            }
+            if rest.ends_with(" ERROR") || rest.contains("Can't open") {
+                return ScanVerdict::Error {
+                    message: rest.to_string(),
+                };
+            }
+        }
+    }
+    match exit_code {
+        Some(0) => ScanVerdict::NoDetection {
+            engine: "ClamAV".into(),
+        },
+        Some(1) => ScanVerdict::Error {
+            message: "ClamAV reported a detection but no signature line was parsed".into(),
+        },
+        _ => ScanVerdict::Error {
+            message: format!("ClamAV exited with code {:?}", exit_code),
+        },
+    }
+}
+
+/// Hash a file and, only if a real engine exists, scan it.
+pub fn scan_file(path: &Path, engine: &ScanEngine) -> Result<ScanResult, String> {
+    let hash = hash_file(path)?;
+    let verdict = match engine {
+        ScanEngine::Unavailable => ScanVerdict::NotScanned {
+            reason: "no scan engine installed (ClamAV not found); hash recorded only".into(),
+        },
+        ScanEngine::ClamAv { path: exe, .. } => {
+            match std::process::Command::new(exe)
+                .args(["--no-summary", "--stdout", "--"])
+                .arg(path)
+                .output()
+            {
+                Ok(o) => {
+                    parse_clamscan_output(&String::from_utf8_lossy(&o.stdout), o.status.code())
+                }
+                Err(e) => ScanVerdict::Error {
+                    message: format!("could not run {}: {e}", exe.display()),
+                },
+            }
+        }
+    };
+    Ok(ScanResult {
+        hash,
+        verdict,
+        scanned_unix: now_unix(),
+    })
+}
+
+// ------------------------------------------------------------------ quarantine
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuarantineState {
+    Held,
+    Restored,
+    Deleted,
+}
+
+impl QuarantineState {
+    pub fn label(self) -> &'static str {
+        match self {
+            QuarantineState::Held => "Held",
+            QuarantineState::Restored => "Restored",
+            QuarantineState::Deleted => "Deleted",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuarantineEntry {
+    pub id: u64,
+    pub original_path: PathBuf,
+    /// Where the bytes live while held (`None` in model-only use).
+    pub stored_path: Option<PathBuf>,
+    pub sha256: String,
+    pub size: u64,
+    pub reason: String,
+    pub quarantined_unix: u64,
+    pub state: QuarantineState,
+}
+
+/// Paths we refuse to quarantine: moving system binaries/libraries
+/// breaks the machine and is never what "quarantine this download"
+/// means. Pure, tested.
+pub fn quarantine_guard(path: &Path) -> Result<(), String> {
+    let s = path.to_string_lossy();
+    for prefix in [
+        "/usr/",
+        "/bin/",
+        "/sbin/",
+        "/lib/",
+        "/lib64/",
+        "/etc/",
+        "/boot/",
+        "/System/",
+        "C:\\Windows\\",
+    ] {
+        if s.starts_with(prefix) {
+            return Err(format!(
+                "refusing to quarantine a system path ({s}); use your package manager / system antivirus"
+            ));
+        }
+    }
+    if path.is_dir() {
+        return Err("refusing to quarantine a directory; pick individual files".into());
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct QuarantineStore {
+    pub entries: Vec<QuarantineEntry>,
+    next_id: u64,
+}
+
+impl QuarantineStore {
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            next_id: 1,
+        }
+    }
+    pub fn held(&self) -> Vec<&QuarantineEntry> {
+        self.entries
+            .iter()
+            .filter(|e| e.state == QuarantineState::Held)
+            .collect()
+    }
+    /// Record a held file (model). Deduplicates a still-held entry
+    /// with the same path+hash instead of stacking copies.
+    pub fn record(
+        &mut self,
+        hash: &FileHash,
+        stored_path: Option<PathBuf>,
+        reason: impl Into<String>,
+    ) -> u64 {
+        if let Some(e) = self.entries.iter().find(|e| {
+            e.state == QuarantineState::Held
+                && e.original_path == hash.path
+                && e.sha256 == hash.sha256
+        }) {
+            return e.id;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.entries.push(QuarantineEntry {
+            id,
+            original_path: hash.path.clone(),
+            stored_path,
+            sha256: hash.sha256.clone(),
+            size: hash.size,
+            reason: reason.into(),
+            quarantined_unix: now_unix(),
+            state: QuarantineState::Held,
+        });
+        id
+    }
+
+    /// Actually move a file into `dir` under its hash name, strip
+    /// execute bits (unix), and record it. Cross-device safe via
+    /// copy+remove fallback. The original is only removed after the
+    /// copy is verified by re-hashing.
+    pub fn quarantine_file(
+        &mut self,
+        path: &Path,
+        dir: &Path,
+        reason: &str,
+    ) -> Result<u64, String> {
+        quarantine_guard(path)?;
+        let hash = hash_file(path)?;
+        std::fs::create_dir_all(dir).map_err(|e| format!("quarantine dir: {e}"))?;
+        let name = format!("{}.quarantined", short_hash(&hash.sha256).replace('…', "-"));
+        let stored = dir.join(name);
+        if std::fs::rename(path, &stored).is_err() {
+            std::fs::copy(path, &stored).map_err(|e| format!("copy to quarantine: {e}"))?;
+            let check = hash_file(&stored)?;
+            if check.sha256 != hash.sha256 {
+                let _ = std::fs::remove_file(&stored);
+                return Err("quarantine copy failed hash verification; original kept".into());
+            }
+            std::fs::remove_file(path).map_err(|e| format!("remove original: {e}"))?;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&stored, std::fs::Permissions::from_mode(0o600));
+        }
+        Ok(self.record(&hash, Some(stored), reason))
+    }
+
+    pub fn restore(&mut self, id: u64) -> Result<(), String> {
+        let e = self
+            .entries
+            .iter_mut()
+            .find(|e| e.id == id)
+            .ok_or_else(|| format!("no quarantine entry {id}"))?;
+        if e.state != QuarantineState::Held {
+            return Err(format!("entry {id} is {}, not held", e.state.label()));
+        }
+        if let Some(stored) = &e.stored_path {
+            if e.original_path.exists() {
+                return Err(format!(
+                    "{} already exists; not overwriting it",
+                    e.original_path.display()
+                ));
+            }
+            if let Some(parent) = e.original_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::rename(stored, &e.original_path).is_err() {
+                std::fs::copy(stored, &e.original_path)
+                    .map_err(|err| format!("restore copy: {err}"))?;
+                std::fs::remove_file(stored).map_err(|err| format!("restore cleanup: {err}"))?;
+            }
+        }
+        e.state = QuarantineState::Restored;
+        Ok(())
+    }
+
+    pub fn delete(&mut self, id: u64) -> Result<(), String> {
+        let e = self
+            .entries
+            .iter_mut()
+            .find(|e| e.id == id)
+            .ok_or_else(|| format!("no quarantine entry {id}"))?;
+        if e.state != QuarantineState::Held {
+            return Err(format!("entry {id} is {}, not held", e.state.label()));
+        }
+        if let Some(stored) = &e.stored_path {
+            if stored.exists() {
+                std::fs::remove_file(stored).map_err(|err| format!("delete: {err}"))?;
+            }
+        }
+        e.state = QuarantineState::Deleted;
+        Ok(())
+    }
+
+    /// Tab-separated, escaped persistence (no serde dependency).
+    pub fn serialize(&self) -> String {
+        let mut out = String::from("# crabby-security quarantine v1\n");
+        for e in &self.entries {
+            out.push_str(&format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                e.id,
+                e.state.label(),
+                e.quarantined_unix,
+                e.size,
+                e.sha256,
+                esc(&e.original_path.to_string_lossy()),
+                esc(&e
+                    .stored_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default()),
+                esc(&e.reason),
+            ));
+        }
+        out
+    }
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut store = Self::new();
+        for (i, line) in text.lines().enumerate() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let f: Vec<&str> = line.split('\t').collect();
+            if f.len() != 8 {
+                return Err(format!("quarantine line {}: expected 8 fields", i + 1));
+            }
+            let id: u64 = f[0]
+                .parse()
+                .map_err(|_| format!("line {}: bad id", i + 1))?;
+            let state = match f[1] {
+                "Held" => QuarantineState::Held,
+                "Restored" => QuarantineState::Restored,
+                "Deleted" => QuarantineState::Deleted,
+                other => return Err(format!("line {}: bad state {other}", i + 1)),
+            };
+            store.next_id = store.next_id.max(id + 1);
+            store.entries.push(QuarantineEntry {
+                id,
+                state,
+                quarantined_unix: f[2].parse().unwrap_or(0),
+                size: f[3].parse().unwrap_or(0),
+                sha256: f[4].to_string(),
+                original_path: PathBuf::from(unesc(f[5])),
+                stored_path: {
+                    let s = unesc(f[6]);
+                    (!s.is_empty()).then(|| PathBuf::from(s))
+                },
+                reason: unesc(f[7]),
+            });
+        }
+        Ok(store)
+    }
+}
+
+fn esc(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('\t', "\\t")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+fn unesc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------ privacy toggles
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToggleSource {
+    /// Enforced by Crabby apps themselves.
+    CrabbyApp,
+    /// Mirrors a system setting; changing it here does not change
+    /// the system until a platform backend exists. Labeled as such.
+    SystemModel,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PrivacyToggle {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub description: &'static str,
+    pub enabled: bool,
+    pub source: ToggleSource,
+    /// Locked toggles encode a product promise (e.g. no telemetry)
+    /// and cannot be flipped from this UI.
+    pub locked: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct PrivacySettings {
+    pub toggles: Vec<PrivacyToggle>,
+}
+
+impl Default for PrivacySettings {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PrivacySettings {
+    pub fn new() -> Self {
+        use ToggleSource::*;
+        let t = |id, label, description, enabled, source, locked| PrivacyToggle {
+            id,
+            label,
+            description,
+            enabled,
+            source,
+            locked,
+        };
+        Self {
+            toggles: vec![
+                t("telemetry", "Usage telemetry",
+                  "Crabby apps send no usage telemetry. This is a product promise, not a setting.",
+                  false, CrabbyApp, true),
+                t("crash-reports", "Crash reports",
+                  "Opt-in only. Nothing is sent unless you turn this on and confirm each report.",
+                  false, CrabbyApp, false),
+                t("update-checks", "Update checks",
+                  "Periodically check for Crabby updates. Sends only the app version.",
+                  true, CrabbyApp, false),
+                t("nearby-discoverable", "Nearby sharing discoverable",
+                  "Let nearby devices see this device for Crabby nearby sharing. Off until you share.",
+                  false, CrabbyApp, false),
+                t("agent-api", "Agent API",
+                  "Allow AI agents to request the scopes granted in the Agent API tab. Off by default.",
+                  false, CrabbyApp, false),
+                t("audit-logging", "Agent audit logging",
+                  "Record every agent permission decision in a tamper-evident log. Always on while the agent API exists.",
+                  true, CrabbyApp, true),
+                t("system-location", "System location services",
+                  "Model of the system setting only — change it in system privacy settings; this toggle does not apply it.",
+                  false, SystemModel, false),
+                t("system-ad-id", "System advertising ID",
+                  "Model of the system setting only — change it in system privacy settings; this toggle does not apply it.",
+                  false, SystemModel, false),
+            ],
+        }
+    }
+    pub fn get(&self, id: &str) -> Option<&PrivacyToggle> {
+        self.toggles.iter().find(|t| t.id == id)
+    }
+    /// Flip a toggle. Locked toggles refuse, with the reason.
+    pub fn set(&mut self, id: &str, enabled: bool) -> Result<bool, String> {
+        let t = self
+            .toggles
+            .iter_mut()
+            .find(|t| t.id == id)
+            .ok_or_else(|| format!("unknown privacy toggle {id}"))?;
+        if t.locked {
+            return Err(format!("\"{}\" is locked: {}", t.label, t.description));
+        }
+        let changed = t.enabled != enabled;
+        t.enabled = enabled;
+        Ok(changed)
+    }
+    pub fn serialize(&self) -> String {
+        let mut out = String::from("# crabby-security privacy v1\n");
+        for t in &self.toggles {
+            out.push_str(&format!("{}={}\n", t.id, if t.enabled { 1 } else { 0 }));
+        }
+        out
+    }
+    /// Apply serialized values onto defaults; unknown ids and
+    /// attempts to flip locked toggles are ignored (defaults win).
+    pub fn apply_serialized(&mut self, text: &str) {
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some((id, v)) = line.split_once('=') {
+                let _ = self.set(id.trim(), v.trim() == "1");
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ agent API
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum AgentScope {
+    ReadStatus,
+    ListChecks,
+    ReadAudit,
+    RunScan,
+    ManageQuarantine,
+    ChangePrivacy,
+    ChangePermissions,
+}
+
+impl AgentScope {
+    pub const ALL: [AgentScope; 7] = [
+        AgentScope::ReadStatus,
+        AgentScope::ListChecks,
+        AgentScope::ReadAudit,
+        AgentScope::RunScan,
+        AgentScope::ManageQuarantine,
+        AgentScope::ChangePrivacy,
+        AgentScope::ChangePermissions,
+    ];
+    pub fn id(self) -> &'static str {
+        match self {
+            AgentScope::ReadStatus => "security.status.read",
+            AgentScope::ListChecks => "security.checks.list",
+            AgentScope::ReadAudit => "security.audit.read",
+            AgentScope::RunScan => "security.scan.run",
+            AgentScope::ManageQuarantine => "security.quarantine.manage",
+            AgentScope::ChangePrivacy => "security.privacy.change",
+            AgentScope::ChangePermissions => "security.permissions.change",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            AgentScope::ReadStatus => "Read protection status",
+            AgentScope::ListChecks => "List security checks",
+            AgentScope::ReadAudit => "Read audit log",
+            AgentScope::RunScan => "Run a file scan",
+            AgentScope::ManageQuarantine => "Manage quarantine",
+            AgentScope::ChangePrivacy => "Change privacy toggles",
+            AgentScope::ChangePermissions => "Change agent permissions",
+        }
+    }
+    pub fn is_write(self) -> bool {
+        matches!(
+            self,
+            AgentScope::RunScan
+                | AgentScope::ManageQuarantine
+                | AgentScope::ChangePrivacy
+                | AgentScope::ChangePermissions
+        )
+    }
+    /// Writes always need a human confirmation, even when granted.
+    /// Changing permissions itself can never be delegated.
+    pub fn requires_confirmation(self) -> bool {
+        self.is_write()
+    }
+    pub fn delegable(self) -> bool {
+        self != AgentScope::ChangePermissions
+    }
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.id() == id)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AgentPermission {
+    pub scope: AgentScope,
+    pub granted: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct AgentPolicy {
+    pub permissions: Vec<AgentPermission>,
+}
+
+impl Default for AgentPolicy {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AgentPolicy {
+    /// Deny-by-default: nothing is granted until the user grants it.
+    pub fn new() -> Self {
+        Self {
+            permissions: AgentScope::ALL
+                .into_iter()
+                .map(|scope| AgentPermission {
+                    scope,
+                    granted: false,
+                })
+                .collect(),
+        }
+    }
+    pub fn is_granted(&self, scope: AgentScope) -> bool {
+        self.permissions
+            .iter()
+            .any(|p| p.scope == scope && p.granted)
+    }
+    pub fn granted_count(&self) -> usize {
+        self.permissions.iter().filter(|p| p.granted).count()
+    }
+    pub fn set_granted(&mut self, scope: AgentScope, granted: bool) -> Result<(), String> {
+        if granted && !scope.delegable() {
+            return Err(
+                "agents can never be granted permission to change agent permissions".into(),
+            );
+        }
+        if let Some(p) = self.permissions.iter_mut().find(|p| p.scope == scope) {
+            p.granted = granted;
+        }
+        Ok(())
+    }
+    /// The single decision point every agent action goes through.
+    /// `agent_api_enabled` is the master privacy toggle.
+    pub fn evaluate(&self, scope: AgentScope, agent_api_enabled: bool) -> Decision {
+        if !agent_api_enabled {
+            return Decision::Deny("agent API is turned off in Privacy".into());
+        }
+        if !scope.delegable() {
+            return Decision::Deny("this scope can never be delegated to an agent".into());
+        }
+        if !self.is_granted(scope) {
+            return Decision::Deny(format!("scope {} is not granted", scope.id()));
+        }
+        if scope.requires_confirmation() {
+            return Decision::NeedsConfirmation(format!(
+                "{} is a write scope; the user must confirm each action",
+                scope.id()
+            ));
+        }
+        Decision::Allow
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Decision {
+    Allow,
+    NeedsConfirmation(String),
+    Deny(String),
+}
+
+impl Decision {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Decision::Allow => "allow",
+            Decision::NeedsConfirmation(_) => "confirm",
+            Decision::Deny(_) => "deny",
+        }
+    }
+    pub fn reason(&self) -> &str {
+        match self {
+            Decision::Allow => "granted read scope",
+            Decision::NeedsConfirmation(r) | Decision::Deny(r) => r,
+        }
+    }
+}
+
+/// One semantic action an agent may request. The catalog is what
+/// `security.actions.list` returns; execution goes through
+/// [`AgentPolicy::evaluate`] and is audit-logged either way.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AgentAction {
+    pub id: &'static str,
+    pub scope: AgentScope,
+    pub description: &'static str,
+}
+
+pub const AGENT_ACTIONS: &[AgentAction] = &[
+    AgentAction { id: "security.status", scope: AgentScope::ReadStatus,
+        description: "Overall score, grade and per-category status" },
+    AgentAction { id: "security.checks.list", scope: AgentScope::ListChecks,
+        description: "Every check with status, detail and evidence source" },
+    AgentAction { id: "security.recommendations.list", scope: AgentScope::ListChecks,
+        description: "Prioritized recommendations derived from checks" },
+    AgentAction { id: "security.audit.list", scope: AgentScope::ReadAudit,
+        description: "Recent audit entries (hash-chained)" },
+    AgentAction { id: "security.scan.file", scope: AgentScope::RunScan,
+        description: "Hash a file and scan it if an engine is installed; verdict is engine-scoped or not-scanned" },
+    AgentAction { id: "security.quarantine.list", scope: AgentScope::ManageQuarantine,
+        description: "List quarantine entries" },
+    AgentAction { id: "security.quarantine.restore", scope: AgentScope::ManageQuarantine,
+        description: "Restore a held file to its original path" },
+    AgentAction { id: "security.quarantine.delete", scope: AgentScope::ManageQuarantine,
+        description: "Permanently delete a held file" },
+    AgentAction { id: "security.privacy.list", scope: AgentScope::ChangePrivacy,
+        description: "List privacy toggles and their state" },
+    AgentAction { id: "security.privacy.set", scope: AgentScope::ChangePrivacy,
+        description: "Flip an unlocked privacy toggle" },
+];
+
+// ------------------------------------------------------------------ audit log
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AuditEntry {
+    pub seq: u64,
+    pub unix: u64,
+    pub actor: String,
+    pub action: String,
+    pub target: String,
+    pub decision: String,
+    pub detail: String,
+    pub prev_hash: String,
+    pub hash: String,
+}
+
+fn audit_hash(
+    seq: u64,
+    unix: u64,
+    actor: &str,
+    action: &str,
+    target: &str,
+    decision: &str,
+    detail: &str,
+    prev: &str,
+) -> String {
+    let canonical = format!("{seq}|{unix}|{actor}|{action}|{target}|{decision}|{detail}|{prev}");
+    hex(&foundation::crypto::sha256(canonical.as_bytes()))
+}
+
+/// Append-only, hash-chained audit log: editing or deleting an old
+/// entry breaks every later hash, which [`AuditLog::verify`] catches.
+#[derive(Clone, Debug, Default)]
+pub struct AuditLog {
+    pub entries: Vec<AuditEntry>,
+}
+
+impl AuditLog {
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+    pub fn append(
+        &mut self,
+        actor: impl Into<String>,
+        action: impl Into<String>,
+        target: impl Into<String>,
+        decision: &Decision,
+        detail: impl Into<String>,
+    ) -> &AuditEntry {
+        let seq = self.entries.len() as u64 + 1;
+        let unix = now_unix();
+        let (actor, action, target, detail) =
+            (actor.into(), action.into(), target.into(), detail.into());
+        let decision = decision.label().to_string();
+        let prev_hash = self
+            .entries
+            .last()
+            .map(|e| e.hash.clone())
+            .unwrap_or_else(|| "genesis".into());
+        let hash = audit_hash(
+            seq, unix, &actor, &action, &target, &decision, &detail, &prev_hash,
+        );
+        self.entries.push(AuditEntry {
+            seq,
+            unix,
+            actor,
+            action,
+            target,
+            decision,
+            detail,
+            prev_hash,
+            hash,
+        });
+        self.entries.last().unwrap()
+    }
+    /// Record a local (human, in-app) action; still chained.
+    pub fn append_local(&mut self, action: &str, target: &str, detail: &str) {
+        self.append("user", action, target, &Decision::Allow, detail);
+    }
+    pub fn verify(&self) -> Result<(), String> {
+        let mut prev = "genesis".to_string();
+        for (i, e) in self.entries.iter().enumerate() {
+            if e.seq != i as u64 + 1 {
+                return Err(format!("audit seq gap at entry {}", i + 1));
+            }
+            if e.prev_hash != prev {
+                return Err(format!("audit chain broken at seq {}", e.seq));
+            }
+            let expect = audit_hash(
+                e.seq,
+                e.unix,
+                &e.actor,
+                &e.action,
+                &e.target,
+                &e.decision,
+                &e.detail,
+                &e.prev_hash,
+            );
+            if expect != e.hash {
+                return Err(format!("audit entry seq {} was modified", e.seq));
+            }
+            prev = e.hash.clone();
+        }
+        Ok(())
+    }
+    pub fn tail(&self, n: usize) -> &[AuditEntry] {
+        let start = self.entries.len().saturating_sub(n);
+        &self.entries[start..]
+    }
+    pub fn serialize(&self) -> String {
+        let mut out = String::from("# crabby-security audit v1\n");
+        for e in &self.entries {
+            out.push_str(&format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                e.seq,
+                e.unix,
+                esc(&e.actor),
+                esc(&e.action),
+                esc(&e.target),
+                e.decision,
+                esc(&e.detail),
+                e.prev_hash,
+                e.hash
+            ));
+        }
+        out
+    }
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut log = Self::new();
+        for (i, line) in text.lines().enumerate() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let f: Vec<&str> = line.split('\t').collect();
+            if f.len() != 9 {
+                return Err(format!("audit line {}: expected 9 fields", i + 1));
+            }
+            log.entries.push(AuditEntry {
+                seq: f[0]
+                    .parse()
+                    .map_err(|_| format!("line {}: bad seq", i + 1))?,
+                unix: f[1].parse().unwrap_or(0),
+                actor: unesc(f[2]),
+                action: unesc(f[3]),
+                target: unesc(f[4]),
+                decision: f[5].to_string(),
+                detail: unesc(f[6]),
+                prev_hash: f[7].to_string(),
+                hash: f[8].to_string(),
+            });
+        }
+        log.verify()?;
+        Ok(log)
+    }
+}
+
+// ------------------------------------------------------------------ semantic API (JSON)
+
+pub fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn js(s: &str) -> String {
+    format!("\"{}\"", json_escape(s))
+}
+
+/// `security.status` payload.
+pub fn api_status(report: &ProtectionReport, policy: &AgentPolicy, engine: &ScanEngine) -> String {
+    let mut cats = String::new();
+    for (i, cat) in Category::ALL.into_iter().enumerate() {
+        if i > 0 {
+            cats.push(',');
+        }
+        cats.push_str(&format!(
+            "{{\"id\":{},\"label\":{},\"status\":{}}}",
+            js(cat.id()),
+            js(cat.label()),
+            js(report.category_status(cat).label())
+        ));
+    }
+    format!(
+        "{{\"tool\":\"crabby-security\",\"antivirus\":false,\"os\":{},\"hostname\":{},\"generated_unix\":{},\"score\":{},\"grade\":{},\"summary\":{},\"categories\":[{}],\"scan_engine\":{},\"agent_scopes_granted\":{}}}",
+        js(&report.os),
+        js(&report.hostname),
+        report.generated_unix,
+        report.score.value,
+        js(report.score.grade()),
+        js(&report.score.summary()),
+        cats,
+        js(&engine.label()),
+        policy.granted_count(),
+    )
+}
+
+/// `security.checks.list` payload.
+pub fn api_list_checks(report: &ProtectionReport) -> String {
+    let items: Vec<String> = report
+        .checks
+        .iter()
+        .map(|c| {
+            format!(
+                "{{\"id\":{},\"category\":{},\"title\":{},\"status\":{},\"detail\":{},\"evidence\":{},\"recommendation\":{}}}",
+                js(c.id),
+                js(c.category.id()),
+                js(&c.title),
+                js(c.status.label()),
+                js(&c.detail),
+                js(&c.evidence),
+                c.recommendation.as_deref().map(js).unwrap_or_else(|| "null".into()),
+            )
+        })
+        .collect();
+    format!("{{\"checks\":[{}]}}", items.join(","))
+}
+
+/// `security.actions.list` payload: catalog + live permission state.
+pub fn api_list_actions(policy: &AgentPolicy, agent_api_enabled: bool) -> String {
+    let items: Vec<String> = AGENT_ACTIONS
+        .iter()
+        .map(|a| {
+            let d = policy.evaluate(a.scope, agent_api_enabled);
+            format!(
+                "{{\"id\":{},\"scope\":{},\"write\":{},\"requires_confirmation\":{},\"decision\":{},\"reason\":{},\"description\":{}}}",
+                js(a.id),
+                js(a.scope.id()),
+                a.scope.is_write(),
+                a.scope.requires_confirmation(),
+                js(d.label()),
+                js(d.reason()),
+                js(a.description),
+            )
+        })
+        .collect();
+    format!(
+        "{{\"agent_api_enabled\":{},\"actions\":[{}]}}",
+        agent_api_enabled,
+        items.join(",")
+    )
+}
+
+/// `security.audit.list` payload (most recent `n`).
+pub fn api_audit_tail(log: &AuditLog, n: usize) -> String {
+    let items: Vec<String> = log
+        .tail(n)
+        .iter()
+        .map(|e| {
+            format!(
+                "{{\"seq\":{},\"unix\":{},\"actor\":{},\"action\":{},\"target\":{},\"decision\":{},\"detail\":{},\"hash\":{}}}",
+                e.seq, e.unix, js(&e.actor), js(&e.action), js(&e.target),
+                js(&e.decision), js(&e.detail), js(&short_hash(&e.hash)),
+            )
+        })
+        .collect();
+    format!(
+        "{{\"entries\":[{}],\"chain_valid\":{}}}",
+        items.join(","),
+        log.verify().is_ok()
+    )
+}
+
+/// Group checks by category for compact display.
+pub fn by_category(checks: &[Check]) -> BTreeMap<Category, Vec<&Check>> {
+    let mut map: BTreeMap<Category, Vec<&Check>> = BTreeMap::new();
+    for c in checks {
+        map.entry(c.category).or_default().push(c);
+    }
+    map
+}
+
+// ------------------------------------------------------------------ CLI args
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemeChoice {
+    Light,
+    Dark,
+    Glass,
+}
+
+pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
+    match s.to_ascii_lowercase().as_str() {
+        "light" => Some(ThemeChoice::Light),
+        "dark" => Some(ThemeChoice::Dark),
+        "glass" => Some(ThemeChoice::Glass),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Args {
+    pub theme: Option<ThemeChoice>,
+    pub render: Option<String>,
+    pub page: Option<String>,
+    pub once: bool,
+    pub json: bool,
+    pub hash: Option<String>,
+    pub scan: Option<String>,
+    pub help: bool,
+}
+
+pub const HELP: &str = "\
+Crabby Security Center — honest protection-status overview.
+This tool is not an antivirus: it reports what it can verify,
+hashes and quarantines files, and runs ClamAV only if installed.
+
+USAGE:
+  crabby-security [--theme light|dark|glass]
+  crabby-security --render out.png [--theme ...] [--page overview|scan|privacy|agent]
+  crabby-security --once            text report, then exit
+  crabby-security --json            semantic API status+checks JSON, then exit
+  crabby-security --hash FILE       SHA-256 of FILE, then exit
+  crabby-security --scan FILE       hash + ClamAV scan if installed, then exit
+Env: CRABBY_SEC_THEME, CRABBY_SEC_RENDER
+";
+
+pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Args, String> {
+    let mut out = Args::default();
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--help" | "-h" => out.help = true,
+            "--once" => out.once = true,
+            "--json" => out.json = true,
+            "--theme" => {
+                let v = it.next().ok_or("--theme needs light|dark|glass")?;
+                out.theme = Some(parse_theme(&v).ok_or_else(|| format!("unknown theme {v}"))?);
+            }
+            "--render" => out.render = Some(it.next().ok_or("--render needs a path")?),
+            "--page" => {
+                let v = it
+                    .next()
+                    .ok_or("--page needs overview|scan|privacy|agent")?;
+                match v.as_str() {
+                    "overview" | "scan" | "privacy" | "agent" => out.page = Some(v),
+                    _ => return Err(format!("unknown page {v}")),
+                }
+            }
+            "--hash" => out.hash = Some(it.next().ok_or("--hash needs a file")?),
+            "--scan" => out.scan = Some(it.next().ok_or("--scan needs a file")?),
+            other => {
+                if let Some(v) = other.strip_prefix("--theme=") {
+                    out.theme = Some(parse_theme(v).ok_or_else(|| format!("unknown theme {v}"))?);
+                } else if let Some(v) = other.strip_prefix("--render=") {
+                    out.render = Some(v.to_string());
+                } else {
+                    return Err(format!("unknown argument {other} (try --help)"));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ------------------------------------------------------------------ PNG (screenshots)
+//
+// Stored-block DEFLATE: larger than a real compressor, but tiny,
+// dependency-free and exactly correct. Screenshots are evidence,
+// not shipped assets; the marketing copies can be recompressed.
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for &x in data {
+        a = (a + x as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    (b << 16) | a
+}
+
+fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc_data = Vec::with_capacity(4 + data.len());
+    crc_data.extend_from_slice(kind);
+    crc_data.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+}
+
+/// Encode an ARGB framebuffer (`0xAARRGGBB`) as an RGB PNG.
+pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    let mut raw = Vec::with_capacity(h * (1 + w * 3));
+    for y in 0..h {
+        raw.push(0); // filter: none
+        for x in 0..w {
+            let px = pixels.get(y * w + x).copied().unwrap_or(0xff00_0000);
+            raw.push(((px >> 16) & 0xff) as u8);
+            raw.push(((px >> 8) & 0xff) as u8);
+            raw.push((px & 0xff) as u8);
+        }
+    }
+    // zlib stream of stored DEFLATE blocks (max 65535 bytes each).
+    let mut zlib = vec![0x78, 0x01];
+    let mut chunks = raw.chunks(65535).peekable();
+    if raw.is_empty() {
+        zlib.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
+    }
+    while let Some(chunk) = chunks.next() {
+        let last = chunks.peek().is_none();
+        zlib.push(if last { 1 } else { 0 });
+        let len = chunk.len() as u16;
+        zlib.extend_from_slice(&len.to_le_bytes());
+        zlib.extend_from_slice(&(!len).to_le_bytes());
+        zlib.extend_from_slice(chunk);
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    png_chunk(&mut png, b"IHDR", &ihdr);
+    png_chunk(&mut png, b"IDAT", &zlib);
+    png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+// ------------------------------------------------------------------ tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check(cat: Category, status: Status) -> Check {
+        Check::new("t", cat, "t", status, "d", "e", None)
+    }
+    fn check_rec(cat: Category, status: Status, rec: &str) -> Check {
+        Check::new("t", cat, "t", status, "d", "e", Some(rec.into()))
+    }
+
+    #[test]
+    fn scoring_weights_and_excludes_unknown() {
+        let checks = vec![
+            check(Category::Firewall, Status::Protected), // 3
+            check(Category::Updates, Status::AtRisk),     // 0 of 3
+            check(Category::Account, Status::Unknown),    // excluded
+        ];
+        let s = score_checks(&checks);
+        assert_eq!(s.value, 50);
+        assert_eq!(
+            (s.protected, s.at_risk, s.unverified, s.total),
+            (1, 1, 1, 3)
+        );
+    }
+
+    #[test]
+    fn scoring_attention_is_half_and_grade_incomplete() {
+        let checks = vec![
+            check(Category::Firewall, Status::Attention),
+            check(Category::Updates, Status::Unknown),
+            check(Category::Account, Status::Unknown),
+        ];
+        let s = score_checks(&checks);
+        assert_eq!(s.value, 50);
+        assert_eq!(s.grade(), "Incomplete"); // 2/3 unverified
+        let strong = score_checks(&[check(Category::Firewall, Status::Protected)]);
+        assert_eq!(strong.grade(), "Strong");
+        assert_eq!(score_checks(&[]).grade(), "Incomplete");
+    }
+
+    #[test]
+    fn recommendations_worst_first_deduped() {
+        let checks = vec![
+            check_rec(Category::Updates, Status::Attention, "update now"),
+            check_rec(Category::Account, Status::AtRisk, "fix account"),
+            check_rec(Category::Firewall, Status::Attention, "update now"),
+            check_rec(Category::Firewall, Status::Protected, "ignored"),
+        ];
+        let recs = recommendations(&checks);
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0].action, "fix account");
+        assert_eq!(recs[1].action, "update now");
+    }
+
+    #[test]
+    fn category_status_is_worst_verified() {
+        let report = ProtectionReport::from_checks(vec![
+            check(Category::Firewall, Status::Protected),
+            check(Category::Firewall, Status::Attention),
+            check(Category::Updates, Status::Unknown),
+        ]);
+        assert_eq!(
+            report.category_status(Category::Firewall),
+            Status::Attention
+        );
+        assert_eq!(report.category_status(Category::Updates), Status::Unknown);
+        assert_eq!(
+            report.category_status(Category::Account),
+            Status::NotAvailable
+        );
+    }
+
+    #[test]
+    fn parse_kv_and_clamscan() {
+        assert_eq!(
+            parse_kv("# c\nENABLED=yes\n", "ENABLED").as_deref(),
+            Some("yes")
+        );
+        assert_eq!(
+            parse_kv("ENABLED = \"no\"\n", "ENABLED").as_deref(),
+            Some("no")
+        );
+        assert_eq!(parse_kv("X=1\n", "ENABLED"), None);
+
+        assert!(matches!(
+            parse_clamscan_output("/tmp/a: OK\n", Some(0)),
+            ScanVerdict::NoDetection { .. }
+        ));
+        match parse_clamscan_output("/tmp/a: Win.Test.EICAR_HDB-1 FOUND\n", Some(1)) {
+            ScanVerdict::Detected { signature, .. } => {
+                assert_eq!(signature, "Win.Test.EICAR_HDB-1")
+            }
+            other => panic!("expected detection, got {other:?}"),
+        }
+        assert!(matches!(
+            parse_clamscan_output("", Some(2)),
+            ScanVerdict::Error { .. }
+        ));
+        // A path containing ": " must not break parsing.
+        assert!(matches!(
+            parse_clamscan_output("/tmp/a: b: OK\n", Some(0)),
+            ScanVerdict::NoDetection { .. }
+        ));
+    }
+
+    #[test]
+    fn hash_known_vector_and_no_engine_means_not_scanned() {
+        let dir = std::env::temp_dir().join(format!("crabby-sec-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("abc.txt");
+        std::fs::write(&f, b"abc").unwrap();
+        let h = hash_file(&f).unwrap();
+        assert_eq!(
+            h.sha256,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(h.size, 3);
+        let r = scan_file(&f, &ScanEngine::Unavailable).unwrap();
+        assert!(matches!(r.verdict, ScanVerdict::NotScanned { .. }));
+        assert!(r.verdict.label().contains("Not scanned"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quarantine_roundtrip_and_guards() {
+        assert!(quarantine_guard(Path::new("/usr/bin/ls")).is_err());
+        assert!(quarantine_guard(Path::new("/etc/passwd")).is_err());
+        assert!(quarantine_guard(Path::new("/home/u/Downloads/x.bin")).is_ok());
+
+        let dir = std::env::temp_dir().join(format!("crabby-sec-q-{}", std::process::id()));
+        let qdir = dir.join("quarantine");
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("suspect.bin");
+        std::fs::write(&f, b"payload").unwrap();
+
+        let mut store = QuarantineStore::new();
+        let id = store.quarantine_file(&f, &qdir, "test").unwrap();
+        assert!(!f.exists(), "original moved");
+        assert_eq!(store.held().len(), 1);
+        // Dedupe: recording same path+hash while held reuses the id.
+        let h = FileHash {
+            path: f.clone(),
+            size: 7,
+            sha256: store.entries[0].sha256.clone(),
+        };
+        assert_eq!(store.record(&h, None, "again"), id);
+        assert_eq!(store.entries.len(), 1);
+
+        // Persistence roundtrip.
+        let parsed = QuarantineStore::parse(&store.serialize()).unwrap();
+        assert_eq!(parsed.entries, store.entries);
+
+        store.restore(id).unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"payload");
+        assert!(store.restore(id).is_err(), "double restore refused");
+
+        let id2 = store.quarantine_file(&f, &qdir, "again").unwrap();
+        store.delete(id2).unwrap();
+        assert_eq!(store.held().len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn privacy_locked_toggles_refuse() {
+        let mut p = PrivacySettings::new();
+        assert_eq!(p.get("telemetry").unwrap().enabled, false);
+        assert!(p.set("telemetry", true).is_err());
+        assert!(p.set("audit-logging", false).is_err());
+        assert_eq!(p.set("crash-reports", true).unwrap(), true);
+        assert_eq!(p.set("crash-reports", true).unwrap(), false);
+        assert!(p.set("nope", true).is_err());
+        // Serialized attempt to flip a locked toggle is ignored.
+        let mut p2 = PrivacySettings::new();
+        p2.apply_serialized("telemetry=1\ncrash-reports=1\nunknown=1\n");
+        assert_eq!(p2.get("telemetry").unwrap().enabled, false);
+        assert_eq!(p2.get("crash-reports").unwrap().enabled, true);
+    }
+
+    #[test]
+    fn agent_policy_deny_by_default_and_confirmation() {
+        let mut policy = AgentPolicy::new();
+        // Master switch off beats everything.
+        assert!(matches!(
+            policy.evaluate(AgentScope::ReadStatus, false),
+            Decision::Deny(_)
+        ));
+        // Not granted.
+        assert!(matches!(
+            policy.evaluate(AgentScope::ReadStatus, true),
+            Decision::Deny(_)
+        ));
+        policy.set_granted(AgentScope::ReadStatus, true).unwrap();
+        assert_eq!(
+            policy.evaluate(AgentScope::ReadStatus, true),
+            Decision::Allow
+        );
+        // Granted write still needs confirmation.
+        policy.set_granted(AgentScope::RunScan, true).unwrap();
+        assert!(matches!(
+            policy.evaluate(AgentScope::RunScan, true),
+            Decision::NeedsConfirmation(_)
+        ));
+        // Permission-changing can never be delegated.
+        assert!(policy
+            .set_granted(AgentScope::ChangePermissions, true)
+            .is_err());
+        assert!(matches!(
+            policy.evaluate(AgentScope::ChangePermissions, true),
+            Decision::Deny(_)
+        ));
+        assert_eq!(
+            AgentScope::from_id("security.scan.run"),
+            Some(AgentScope::RunScan)
+        );
+        assert_eq!(AgentScope::from_id("bogus"), None);
+    }
+
+    #[test]
+    fn audit_chain_detects_tampering() {
+        let mut log = AuditLog::new();
+        log.append("agent-1", "security.status", "-", &Decision::Allow, "ok");
+        log.append(
+            "agent-1",
+            "security.scan.file",
+            "/tmp/x",
+            &Decision::Deny("no".into()),
+            "denied",
+        );
+        log.append_local("privacy.set", "crash-reports", "on");
+        assert!(log.verify().is_ok());
+        assert_eq!(log.tail(2).len(), 2);
+
+        let parsed = AuditLog::parse(&log.serialize()).unwrap();
+        assert_eq!(parsed.entries, log.entries);
+
+        let mut tampered = log.clone();
+        tampered.entries[0].detail = "edited".into();
+        assert!(tampered.verify().is_err());
+        let mut deleted = log.clone();
+        deleted.entries.remove(1);
+        assert!(deleted.verify().is_err());
+        assert!(AuditLog::parse(&tampered.serialize()).is_err());
+    }
+
+    #[test]
+    fn api_json_is_escaped_and_honest() {
+        let report = ProtectionReport::from_checks(vec![Check::new(
+            "firewall",
+            Category::Firewall,
+            "Firewall \"x\"",
+            Status::Unknown,
+            "line\nbreak",
+            "evidence",
+            None,
+        )]);
+        let policy = AgentPolicy::new();
+        let status = api_status(&report, &policy, &ScanEngine::Unavailable);
+        assert!(status.contains("\"antivirus\":false"));
+        assert!(status.contains("\"grade\":\"Incomplete\""));
+        let checks = api_list_checks(&report);
+        assert!(checks.contains("\\\"x\\\""));
+        assert!(checks.contains("line\\nbreak"));
+        let actions = api_list_actions(&policy, false);
+        assert!(actions.contains("\"agent_api_enabled\":false"));
+        assert!(actions.contains("\"decision\":\"deny\""));
+        let audit = api_audit_tail(&AuditLog::new(), 5);
+        assert!(audit.contains("\"chain_valid\":true"));
+    }
+
+    #[test]
+    fn args_parse() {
+        let a = parse_args(
+            ["--theme", "dark", "--render", "x.png", "--page", "agent"].map(String::from),
+        )
+        .unwrap();
+        assert_eq!(a.theme, Some(ThemeChoice::Dark));
+        assert_eq!(a.render.as_deref(), Some("x.png"));
+        assert_eq!(a.page.as_deref(), Some("agent"));
+        assert!(parse_args(["--theme", "neon"].map(String::from)).is_err());
+        assert!(parse_args(["--bogus"].map(String::from)).is_err());
+        assert!(parse_args(["--hash"].map(String::from)).is_err());
+    }
+
+    #[test]
+    fn png_signature_and_ihdr() {
+        let png = encode_png_argb(&[0xffff_0000, 0xff00_ff00, 0xff00_00ff, 0xff12_3456], 2, 2);
+        assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert_eq!(&png[12..16], b"IHDR");
+        assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 2);
+        assert!(png.windows(4).any(|w| w == b"IEND"));
+    }
+
+    #[test]
+    fn crypt_volumes_scan() {
+        let dir = std::env::temp_dir().join(format!("crabby-sec-crypt-{}", std::process::id()));
+        let dm = dir.join("dm-0/dm");
+        std::fs::create_dir_all(&dm).unwrap();
+        std::fs::write(dm.join("uuid"), "CRYPT-LUKS2-abc-root\n").unwrap();
+        std::fs::write(dm.join("name"), "cryptroot\n").unwrap();
+        let plain = dir.join("sda");
+        std::fs::create_dir_all(&plain).unwrap();
+        assert_eq!(crypt_volumes(&dir), vec!["cryptroot".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn user_for_uid_maps_passwd() {
+        let passwd = "root:x:0:0:root:/root:/bin/bash\nhatch:x:1000:1000::/home/hatch:/bin/bash\n";
+        assert_eq!(user_for_uid(passwd, 0).as_deref(), Some("root"));
+        assert_eq!(user_for_uid(passwd, 1000).as_deref(), Some("hatch"));
+        assert_eq!(user_for_uid(passwd, 4242), None);
+    }
+
+    #[test]
+    fn probe_all_shape() {
+        // Whatever this machine is, the report must be complete and
+        // every check must name its evidence.
+        let report = probe_all(&AgentPolicy::new(), &ScanEngine::Unavailable);
+        assert_eq!(report.checks.len(), 7);
+        for c in &report.checks {
+            assert!(!c.evidence.is_empty(), "{} has no evidence", c.id);
+            assert!(!c.detail.is_empty());
+        }
+        // No engine -> malware check can never claim Protected.
+        let scan = report
+            .checks
+            .iter()
+            .find(|c| c.id == "malware-scan")
+            .unwrap();
+        assert_ne!(scan.status, Status::Protected);
+        // Deny-by-default policy -> agent check Protected.
+        let agent = report.checks.iter().find(|c| c.id == "agent-api").unwrap();
+        assert_eq!(agent.status, Status::Protected);
+    }
+}

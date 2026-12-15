@@ -1,0 +1,1990 @@
+//! Crabby Event Viewer core: log sources, parsers, filtering,
+//! export, gated clear, and a semantic agent API with permissions
+//! and an audit log. Pure std, no dependencies; the binary
+//! (`main.rs`) renders this with the Crabby UI engine (own
+//! platform/render/text/theme crates, no frameworks).
+//!
+//! Sources, honestly by platform:
+//! - Linux: systemd journal via `journalctl -o json` when present,
+//!   readable plain-text files under `/var/log`, and the kernel ring
+//!   buffer via `dmesg` (often permission-gated; the error is shown,
+//!   never hidden).
+//! - Windows: Application / System / Security channels are listed as
+//!   unavailable stubs. Reading them needs the Event Log API
+//!   (`EvtQuery`/`EvtRender` via wevtapi) in the platform crate;
+//!   until that lands we say so instead of inventing events.
+//! - macOS: the unified log (`log show`) is a stub for the same
+//!   reason; `/var/log` files that are readable still work.
+//!
+//! Clearing: the viewer can clear its own in-memory view after an
+//! explicit confirmation. It never truncates or deletes operating
+//! system logs; `request_clear_system_logs` is gated and refuses.
+
+use std::path::{Path, PathBuf};
+
+// ---------- levels ----------
+
+/// Severity, ordered least to most severe. Maps to syslog priorities
+/// 7..=0 (debug, info, notice, warning, err, crit, alert, emerg);
+/// notice folds into Info, alert/emerg into Critical.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Level {
+    Debug,
+    Info,
+    Warn,
+    Error,
+    Critical,
+}
+
+impl Level {
+    pub const ALL: [Level; 5] = [
+        Level::Debug,
+        Level::Info,
+        Level::Warn,
+        Level::Error,
+        Level::Critical,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Level::Debug => "Debug",
+            Level::Info => "Info",
+            Level::Warn => "Warning",
+            Level::Error => "Error",
+            Level::Critical => "Critical",
+        }
+    }
+
+    pub fn short(self) -> &'static str {
+        match self {
+            Level::Debug => "DBG",
+            Level::Info => "INFO",
+            Level::Warn => "WARN",
+            Level::Error => "ERROR",
+            Level::Critical => "CRIT",
+        }
+    }
+
+    /// Syslog priority (0 emerg .. 7 debug) to level.
+    pub fn from_syslog_priority(p: u8) -> Level {
+        match p {
+            0..=2 => Level::Critical,
+            3 => Level::Error,
+            4 => Level::Warn,
+            5 | 6 => Level::Info,
+            _ => Level::Debug,
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Level> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "debug" | "dbg" | "trace" => Some(Level::Debug),
+            "info" | "information" | "notice" => Some(Level::Info),
+            "warn" | "warning" => Some(Level::Warn),
+            "error" | "err" => Some(Level::Error),
+            "critical" | "crit" | "fatal" | "alert" | "emerg" => Some(Level::Critical),
+            _ => None,
+        }
+    }
+
+    fn bit(self) -> u8 {
+        1 << (self as u8)
+    }
+}
+
+/// A set of levels shown by a filter (bitmask; all on by default).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LevelSet(pub u8);
+
+impl Default for LevelSet {
+    fn default() -> Self {
+        LevelSet(0b1_1111)
+    }
+}
+
+impl LevelSet {
+    pub fn all() -> Self {
+        Self::default()
+    }
+    pub fn only(level: Level) -> Self {
+        LevelSet(level.bit())
+    }
+    /// This level and everything more severe.
+    pub fn at_least(level: Level) -> Self {
+        let mut m = 0u8;
+        for l in Level::ALL {
+            if l >= level {
+                m |= l.bit();
+            }
+        }
+        LevelSet(m)
+    }
+    pub fn contains(self, level: Level) -> bool {
+        self.0 & level.bit() != 0
+    }
+    pub fn toggle(&mut self, level: Level) {
+        self.0 ^= level.bit();
+    }
+    pub fn is_all(self) -> bool {
+        self.0 == 0b1_1111
+    }
+}
+
+/// Infer a level from message text when the source carries none
+/// (plain log files, dmesg). Conservative: explicit severity words
+/// only, so ordinary chatter stays Info.
+pub fn infer_level(message: &str) -> Level {
+    let m = message.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| m.contains(w));
+    if has(&[
+        "kernel panic",
+        "fatal",
+        "critical",
+        "emergency",
+        "segfault",
+        "out of memory",
+        "oom-kill",
+    ]) {
+        Level::Critical
+    } else if has(&[
+        "error",
+        "failed",
+        "failure",
+        "exception",
+        "traceback",
+        "cannot ",
+        "could not",
+        "no such file",
+        "permission denied",
+    ]) {
+        Level::Error
+    } else if has(&[
+        "warning",
+        "warn:",
+        "deprecated",
+        "timeout",
+        "timed out",
+        "retrying",
+        "not found",
+        "refused",
+    ]) {
+        Level::Warn
+    } else if has(&["debug", "trace:"]) {
+        Level::Debug
+    } else {
+        Level::Info
+    }
+}
+
+// ---------- events & sources ----------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Event {
+    /// Stable within one load (load order); newest has the largest id.
+    pub id: u64,
+    /// Human display timestamp as the source reported it
+    /// (journal times are formatted in UTC; see module docs).
+    pub time: String,
+    /// Sortable key: epoch seconds when known, else a monotonic
+    /// encoding of the naive timestamp, else the load index.
+    pub sort_key: i64,
+    pub level: Level,
+    /// Source id this event came from (see [`Source::id`]).
+    pub source: String,
+    /// Unit / program / provider that emitted it, when known.
+    pub provider: String,
+    pub pid: Option<u32>,
+    pub message: String,
+    /// Original line, kept for the detail pane and honest export.
+    pub raw: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceKind {
+    Journal,
+    LogFile,
+    Dmesg,
+    WindowsEventLog,
+    MacUnifiedLog,
+    Sample,
+}
+
+impl SourceKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            SourceKind::Journal => "systemd journal",
+            SourceKind::LogFile => "log file",
+            SourceKind::Dmesg => "kernel ring buffer",
+            SourceKind::WindowsEventLog => "Windows Event Log",
+            SourceKind::MacUnifiedLog => "macOS unified log",
+            SourceKind::Sample => "sample data",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Source {
+    /// Stable id: "journal", "dmesg", "file:/var/log/syslog",
+    /// "win:System", "mac:unified", "sample".
+    pub id: String,
+    pub label: String,
+    pub kind: SourceKind,
+    /// Path or channel detail shown under the label.
+    pub detail: String,
+    /// False for honest stubs and unreadable files; `note` says why.
+    pub available: bool,
+    pub note: String,
+}
+
+impl Source {
+    fn new(id: &str, label: &str, kind: SourceKind, detail: &str) -> Self {
+        Source {
+            id: id.into(),
+            label: label.into(),
+            kind,
+            detail: detail.into(),
+            available: true,
+            note: String::new(),
+        }
+    }
+}
+
+/// Is `name` on PATH (or an absolute path that exists)?
+fn on_path(name: &str) -> bool {
+    if name.contains('/') {
+        return Path::new(name).exists();
+    }
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|d| d.join(name).exists()))
+        .unwrap_or(false)
+}
+
+/// Discover the log sources this machine actually offers.
+/// Unavailable platform channels are still listed, marked as stubs,
+/// so the UI can explain instead of silently omitting them.
+pub fn discover_sources() -> Vec<Source> {
+    let mut out = Vec::new();
+
+    #[cfg(target_os = "linux")]
+    {
+        if on_path("journalctl") {
+            out.push(Source::new(
+                "journal",
+                "System journal",
+                SourceKind::Journal,
+                "journalctl -o json",
+            ));
+        } else {
+            let mut s = Source::new(
+                "journal",
+                "System journal",
+                SourceKind::Journal,
+                "journalctl -o json",
+            );
+            s.available = false;
+            s.note = "journalctl not found on PATH".into();
+            out.push(s);
+        }
+        if on_path("dmesg") {
+            out.push(Source::new(
+                "dmesg",
+                "Kernel messages",
+                SourceKind::Dmesg,
+                "dmesg (may need permission)",
+            ));
+        }
+    }
+
+    #[cfg(windows)]
+    for channel in ["Application", "System", "Security"] {
+        let mut s = Source::new(
+            &format!("win:{channel}"),
+            &format!("{channel} log"),
+            SourceKind::WindowsEventLog,
+            "Windows Event Log channel",
+        );
+        s.available = false;
+        s.note =
+            "Stub: needs wevtapi EvtQuery in the platform crate; no events are fabricated.".into();
+        out.push(s);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let mut s = Source::new(
+            "mac:unified",
+            "Unified log",
+            SourceKind::MacUnifiedLog,
+            "log show",
+        );
+        s.available = false;
+        s.note = "Stub: needs `log show --style ndjson` wiring; no events are fabricated.".into();
+        out.push(s);
+    }
+
+    out.extend(discover_log_files(Path::new("/var/log")));
+    out
+}
+
+/// Plain-text, readable files directly under `dir` (rotated/compressed
+/// and binary accounting files are skipped, not misparsed).
+pub fn discover_log_files(dir: &Path) -> Vec<Source> {
+    const SKIP_SUFFIX: [&str; 8] = [".gz", ".xz", ".zst", ".bz2", ".1", ".old", ".bak", ".swp"];
+    const SKIP_NAME: [&str; 5] = ["btmp", "wtmp", "lastlog", "faillog", "tallylog"];
+    let mut files: Vec<PathBuf> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let path = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            if SKIP_NAME.contains(&name.as_str())
+                || SKIP_SUFFIX.iter().any(|s| name.ends_with(s))
+                || name.chars().last().is_some_and(|c| c.is_ascii_digit())
+            {
+                continue;
+            }
+            if e.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    files
+        .into_iter()
+        .take(40)
+        .map(|path| {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let mut s = Source::new(
+                &format!("file:{}", path.display()),
+                &name,
+                SourceKind::LogFile,
+                &path.display().to_string(),
+            );
+            if std::fs::File::open(&path).is_err() {
+                s.available = false;
+                s.note = "not readable by this user".into();
+            }
+            s
+        })
+        .collect()
+}
+
+/// Load up to `limit` most recent events from one source, oldest
+/// first. Errors are returned verbatim (permission, missing tool)
+/// so callers can show them instead of an empty list.
+pub fn load_source(source: &Source, limit: usize) -> Result<Vec<Event>, String> {
+    if !source.available {
+        return Err(if source.note.is_empty() {
+            format!("{} is not available on this system", source.label)
+        } else {
+            source.note.clone()
+        });
+    }
+    let limit = limit.clamp(1, 20_000);
+    match source.kind {
+        SourceKind::Journal => load_journal(limit),
+        SourceKind::Dmesg => load_dmesg(limit),
+        SourceKind::LogFile => {
+            let path = source.id.strip_prefix("file:").unwrap_or(&source.detail);
+            load_log_file(Path::new(path), &source.id, limit)
+        }
+        SourceKind::Sample => Ok(sample_events()),
+        SourceKind::WindowsEventLog | SourceKind::MacUnifiedLog => Err(source.note.clone()),
+    }
+}
+
+fn run_capture(program: &str, args: &[&str]) -> Result<String, String> {
+    match std::process::Command::new(program).args(args).output() {
+        Ok(o) if o.status.success() => Ok(String::from_utf8_lossy(&o.stdout).into_owned()),
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            Err(if err.is_empty() {
+                format!("{program} exited with {}", o.status)
+            } else if err.starts_with(program) {
+                err
+            } else {
+                format!("{program}: {err}")
+            })
+        }
+        Err(e) => Err(format!("could not run {program}: {e}")),
+    }
+}
+
+fn load_journal(limit: usize) -> Result<Vec<Event>, String> {
+    let n = limit.to_string();
+    let text = run_capture(
+        "journalctl",
+        &["-o", "json", "-n", &n, "--no-pager", "--quiet"],
+    )?;
+    Ok(parse_journal_json(&text, "journal"))
+}
+
+fn load_dmesg(limit: usize) -> Result<Vec<Event>, String> {
+    // --color=never is supported by util-linux dmesg; if an older
+    // dmesg rejects it, fall back to plain output.
+    let text = run_capture("dmesg", &["--color=never"]).or_else(|_| run_capture("dmesg", &[]))?;
+    let mut events = parse_dmesg(&text, "dmesg");
+    if events.len() > limit {
+        events.drain(..events.len() - limit);
+    }
+    Ok(events)
+}
+
+/// Read the tail of a log file (last ~2 MiB) and parse its lines.
+pub fn load_log_file(path: &Path, source_id: &str, limit: usize) -> Result<Vec<Event>, String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f =
+        std::fs::File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    const TAIL: u64 = 2 * 1024 * 1024;
+    if len > TAIL {
+        let _ = f.seek(SeekFrom::Start(len - TAIL));
+    }
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let text = String::from_utf8_lossy(&buf);
+    // If we seeked into the middle, drop the partial first line.
+    let text: &str = if len > TAIL {
+        text.split_once('\n').map(|(_, rest)| rest).unwrap_or(&text)
+    } else {
+        &text
+    };
+    let mut events = parse_log_text(text, source_id);
+    if events.len() > limit {
+        events.drain(..events.len() - limit);
+    }
+    Ok(events)
+}
+
+// ---------- time formatting (no date crate) ----------
+
+/// Civil date from days since 1970-01-01 (Howard Hinnant's algorithm).
+pub fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11]
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+/// "2026-12-15 21:33:33 UTC" from epoch seconds.
+pub fn format_epoch_utc(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let tod = secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02} UTC",
+        tod / 3600,
+        (tod % 3600) / 60,
+        tod % 60
+    )
+}
+
+fn month_number(name: &str) -> Option<i64> {
+    Some(match name {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    })
+}
+
+fn hms_to_secs(hms: &str) -> Option<i64> {
+    let mut it = hms.split(':');
+    let h: i64 = it.next()?.parse().ok()?;
+    let m: i64 = it.next()?.parse().ok()?;
+    let s: i64 = it.next().unwrap_or("0").parse().unwrap_or(0);
+    if h > 23 || m > 59 || s > 60 {
+        return None;
+    }
+    Some(h * 3600 + m * 60 + s)
+}
+
+// ---------- parsers ----------
+
+/// Minimal JSON field extraction for journald's flat objects.
+/// Handles string escapes (including \uXXXX surrogate pairs),
+/// numbers, and byte-array values (journald encodes non-UTF-8
+/// MESSAGE fields as arrays of byte values).
+fn json_field<'a>(line: &'a str, key: &str) -> Option<JsonValue<'a>> {
+    let needle = format!("\"{key}\"");
+    let mut search = line;
+    loop {
+        let at = search.find(&needle)?;
+        let rest = search[at + needle.len()..].trim_start();
+        if let Some(rest) = rest.strip_prefix(':') {
+            return Some(parse_json_value(rest.trim_start()));
+        }
+        search = &search[at + needle.len()..];
+    }
+}
+
+enum JsonValue<'a> {
+    Str(String),
+    Raw(&'a str),
+}
+
+fn parse_json_value(s: &str) -> JsonValue<'_> {
+    if let Some(rest) = s.strip_prefix('"') {
+        JsonValue::Str(parse_json_string(rest).0)
+    } else if s.starts_with('[') {
+        // Byte array -> lossy string.
+        let end = s.find(']').unwrap_or(s.len());
+        let bytes: Vec<u8> = s[1..end]
+            .split(',')
+            .filter_map(|v| v.trim().parse::<u8>().ok())
+            .collect();
+        JsonValue::Str(String::from_utf8_lossy(&bytes).into_owned())
+    } else {
+        let end = s
+            .find(|c: char| c == ',' || c == '}' || c.is_whitespace())
+            .unwrap_or(s.len());
+        JsonValue::Raw(&s[..end])
+    }
+}
+
+/// Parse the body of a JSON string (after the opening quote).
+/// Returns the decoded string and bytes consumed including the
+/// closing quote.
+fn parse_json_string(s: &str) -> (String, usize) {
+    let mut out = String::new();
+    let mut chars = s.char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '"' => return (out, i + 1),
+            '\\' => match chars.next() {
+                Some((_, '"')) => out.push('"'),
+                Some((_, '\\')) => out.push('\\'),
+                Some((_, '/')) => out.push('/'),
+                Some((_, 'n')) => out.push('\n'),
+                Some((_, 't')) => out.push('\t'),
+                Some((_, 'r')) => out.push('\r'),
+                Some((_, 'b')) => out.push('\u{0008}'),
+                Some((_, 'f')) => out.push('\u{000c}'),
+                Some((_, 'u')) => {
+                    let hex: String = chars.by_ref().take(4).map(|(_, c)| c).collect();
+                    let mut cp = u32::from_str_radix(&hex, 16).unwrap_or(0xfffd);
+                    // Surrogate pair: \uD83D\uDE00
+                    if (0xd800..0xdc00).contains(&cp) {
+                        let rest: String = chars.by_ref().take(6).map(|(_, c)| c).collect();
+                        if let Some(low) = rest
+                            .strip_prefix("\\u")
+                            .and_then(|h| u32::from_str_radix(h, 16).ok())
+                        {
+                            if (0xdc00..0xe000).contains(&low) {
+                                cp = 0x1_0000 + ((cp - 0xd800) << 10) + (low - 0xdc00);
+                            }
+                        }
+                    }
+                    out.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
+                }
+                Some((_, other)) => out.push(other),
+                None => break,
+            },
+            other => out.push(other),
+        }
+    }
+    (out, s.len())
+}
+
+fn json_string(line: &str, key: &str) -> Option<String> {
+    match json_field(line, key) {
+        Some(JsonValue::Str(s)) if !s.is_empty() => Some(s),
+        Some(JsonValue::Raw(r)) if !r.is_empty() && r != "null" => Some(r.to_string()),
+        _ => None,
+    }
+}
+
+/// Parse `journalctl -o json` output (one JSON object per line).
+pub fn parse_journal_json(text: &str, source_id: &str) -> Vec<Event> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || !line.starts_with('{') {
+            continue;
+        }
+        let message = json_string(line, "MESSAGE").unwrap_or_default();
+        let priority: u8 = json_string(line, "PRIORITY")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(6);
+        let micros: i64 = json_string(line, "__REALTIME_TIMESTAMP")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let provider = json_string(line, "_SYSTEMD_UNIT")
+            .or_else(|| json_string(line, "SYSLOG_IDENTIFIER"))
+            .or_else(|| json_string(line, "_COMM"))
+            .unwrap_or_else(|| "system".into());
+        let pid = json_string(line, "_PID")
+            .or_else(|| json_string(line, "SYSLOG_PID"))
+            .and_then(|v| v.parse().ok());
+        let id = out.len() as u64;
+        out.push(Event {
+            id,
+            time: if micros > 0 {
+                format_epoch_utc(micros / 1_000_000)
+            } else {
+                String::new()
+            },
+            sort_key: if micros > 0 {
+                micros / 1_000_000
+            } else {
+                id as i64
+            },
+            level: Level::from_syslog_priority(priority),
+            source: source_id.into(),
+            provider,
+            pid,
+            message,
+            raw: line.to_string(),
+        });
+    }
+    out
+}
+
+/// Parse one syslog-ish line. Recognises:
+/// - classic: `Dec 15 21:33:33 host unit[123]: message`
+/// - ISO:     `2026-12-15T21:33:33.123+00:00 host unit: message`
+/// - anything else: kept whole as an Info/inferred event, never dropped.
+pub fn parse_syslog_line(line: &str, source_id: &str, id: u64) -> Event {
+    let raw = line.to_string();
+    let fallback = |message: &str| Event {
+        id,
+        time: String::new(),
+        sort_key: id as i64,
+        level: infer_level(message),
+        source: source_id.into(),
+        provider: String::new(),
+        pid: None,
+        message: message.trim().to_string(),
+        raw: raw.clone(),
+    };
+
+    // ISO timestamp prefix.
+    if line.len() > 19
+        && line.as_bytes().get(4) == Some(&b'-')
+        && line.as_bytes().get(7) == Some(&b'-')
+        && (line.as_bytes().get(10) == Some(&b'T') || line.as_bytes().get(10) == Some(&b' '))
+    {
+        let date = &line[..10];
+        let time = &line[11..19];
+        if let Some(secs) = hms_to_secs(time) {
+            let rest = line[19..].trim_start_matches(|c: char| {
+                c.is_ascii_digit() || matches!(c, '.' | '+' | '-' | ':' | 'Z' | ' ')
+            });
+            // rest is usually "host unit[pid]: msg"; some writers
+            // omit the host, so retry without the first token.
+            let (provider, pid, message) = match split_provider(rest) {
+                (p, pid, m) if !p.is_empty() => (p, pid, m),
+                _ => match rest.split_once(char::is_whitespace) {
+                    Some((_, after_host)) => split_provider(after_host.trim_start()),
+                    None => split_provider(rest),
+                },
+            };
+            let ymd: i64 = date.replace('-', "").parse().unwrap_or(0);
+            return Event {
+                id,
+                time: format!("{date} {time}"),
+                sort_key: ymd * 86_400 + secs,
+                level: infer_level(&message),
+                source: source_id.into(),
+                provider,
+                pid,
+                message,
+                raw,
+            };
+        }
+    }
+
+    // Classic BSD syslog: "Dec 15 21:33:33 host unit[pid]: msg"
+    // (day may be space-padded: "Dec  5 ...").
+    let mut parts = line.splitn(4, ' ');
+    if let (Some(mon), Some(day), Some(hms)) = (parts.next(), parts.next(), parts.next()) {
+        // Re-split properly to absorb the padded-day double space.
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() >= 5 {
+            if let (Some(month), Ok(day_n), Some(secs)) = (
+                month_number(fields[0]),
+                fields[1].parse::<i64>(),
+                hms_to_secs(fields[2]),
+            ) {
+                // fields[3] is the hostname; the rest is unit + message.
+                // Scan past the first four whitespace-separated fields
+                // (absorbs the space-padded day: "Dec  5 ...").
+                let mut after_host = line;
+                for _ in 0..4 {
+                    after_host = after_host.trim_start();
+                    match after_host.find(char::is_whitespace) {
+                        Some(i) => after_host = &after_host[i..],
+                        None => {
+                            after_host = "";
+                            break;
+                        }
+                    }
+                }
+                let after_host = after_host.trim_start();
+                let (provider, pid, message) = split_provider(after_host);
+                return Event {
+                    id,
+                    time: format!("{} {:>2} {}", fields[0], day_n, fields[2]),
+                    sort_key: ((month * 31 + day_n) * 86_400) + secs,
+                    level: infer_level(&message),
+                    source: source_id.into(),
+                    provider,
+                    pid,
+                    message,
+                    raw,
+                };
+            }
+        }
+        let _ = (mon, day, hms);
+    }
+
+    fallback(line)
+}
+
+/// "unit[123]: message" / "unit: message" / "message" ->
+/// (provider, pid, message).
+fn split_provider(rest: &str) -> (String, Option<u32>, String) {
+    let rest = rest.trim();
+    if let Some(colon) = rest.find(": ") {
+        let head = &rest[..colon];
+        // A provider head is short and has no spaces.
+        if !head.is_empty() && head.len() <= 64 && !head.contains(' ') {
+            let (provider, pid) = match head.split_once('[') {
+                Some((name, pid_part)) => (
+                    name.to_string(),
+                    pid_part.trim_end_matches(']').parse().ok(),
+                ),
+                None => (head.to_string(), None),
+            };
+            return (provider, pid, rest[colon + 2..].trim().to_string());
+        }
+    }
+    (String::new(), None, rest.to_string())
+}
+
+/// Parse a whole plain-text log (syslog lines and anything else).
+pub fn parse_log_text(text: &str, source_id: &str) -> Vec<Event> {
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .enumerate()
+        .map(|(i, l)| parse_syslog_line(l, source_id, i as u64))
+        .collect()
+}
+
+/// Parse `dmesg` output: `[ 123.456789] message` (seconds since
+/// boot) or `dmesg -T` style `[Tue Dec 15 21:33:33 2026] message`.
+pub fn parse_dmesg(text: &str, source_id: &str) -> Vec<Event> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim_end();
+        if line.trim().is_empty() {
+            continue;
+        }
+        let id = out.len() as u64;
+        let (time, sort_key, message) = if let Some(rest) = line.strip_prefix('[') {
+            match rest.split_once(']') {
+                Some((stamp, msg)) => {
+                    let stamp = stamp.trim();
+                    if let Ok(secs) = stamp.parse::<f64>() {
+                        (
+                            format!("+{secs:.1}s since boot"),
+                            secs as i64,
+                            msg.trim().to_string(),
+                        )
+                    } else {
+                        (stamp.to_string(), id as i64, msg.trim().to_string())
+                    }
+                }
+                None => (String::new(), id as i64, line.trim().to_string()),
+            }
+        } else {
+            (String::new(), id as i64, line.trim().to_string())
+        };
+        out.push(Event {
+            id,
+            time,
+            sort_key,
+            level: infer_level(&message),
+            source: source_id.into(),
+            provider: "kernel".into(),
+            pid: None,
+            message,
+            raw: line.to_string(),
+        });
+    }
+    out
+}
+
+// ---------- filter / query ----------
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Filter {
+    /// Case-insensitive substring over message, provider, source.
+    pub query: String,
+    pub levels: LevelSet,
+    /// Restrict to one source id; None means every loaded source.
+    pub source: Option<String>,
+}
+
+impl Filter {
+    pub fn matches(&self, e: &Event) -> bool {
+        if !self.levels.contains(e.level) {
+            return false;
+        }
+        if let Some(src) = &self.source {
+            if &e.source != src {
+                return false;
+            }
+        }
+        let q = self.query.trim().to_ascii_lowercase();
+        q.is_empty()
+            || e.message.to_ascii_lowercase().contains(&q)
+            || e.provider.to_ascii_lowercase().contains(&q)
+            || e.source.to_ascii_lowercase().contains(&q)
+            || e.level.label().to_ascii_lowercase().contains(&q)
+    }
+}
+
+/// Filtered events, newest first (sort_key, then load id).
+pub fn query_events<'a>(events: &'a [Event], filter: &Filter) -> Vec<&'a Event> {
+    let mut out: Vec<&Event> = events.iter().filter(|e| filter.matches(e)).collect();
+    out.sort_by(|a, b| b.sort_key.cmp(&a.sort_key).then(b.id.cmp(&a.id)));
+    out
+}
+
+/// Count per level, in Level::ALL order.
+pub fn level_counts(events: &[Event]) -> [(Level, usize); 5] {
+    let mut counts = [(Level::Debug, 0); 5];
+    for (i, l) in Level::ALL.iter().enumerate() {
+        counts[i] = (*l, events.iter().filter(|e| e.level == *l).count());
+    }
+    counts
+}
+
+// ---------- export ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportFormat {
+    Text,
+    Csv,
+    Json,
+}
+
+impl ExportFormat {
+    pub fn parse(s: &str) -> Option<ExportFormat> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "text" | "txt" | "log" => Some(ExportFormat::Text),
+            "csv" => Some(ExportFormat::Csv),
+            "json" => Some(ExportFormat::Json),
+            _ => None,
+        }
+    }
+    pub fn extension(self) -> &'static str {
+        match self {
+            ExportFormat::Text => "txt",
+            ExportFormat::Csv => "csv",
+            ExportFormat::Json => "json",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            ExportFormat::Text => "Text",
+            ExportFormat::Csv => "CSV",
+            ExportFormat::Json => "JSON",
+        }
+    }
+}
+
+fn csv_escape(s: &str) -> String {
+    if s.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Export events in the given order (callers pass newest-first from
+/// [`query_events`], or oldest-first for a chronological file).
+pub fn export_events(events: &[&Event], format: ExportFormat) -> String {
+    match format {
+        ExportFormat::Text => {
+            events
+                .iter()
+                .map(|e| {
+                    format!(
+                        "{} [{}] {}{}: {}",
+                        if e.time.is_empty() { "-" } else { &e.time },
+                        e.level.label(),
+                        if e.provider.is_empty() {
+                            e.source.as_str()
+                        } else {
+                            e.provider.as_str()
+                        },
+                        e.pid.map(|p| format!("[{p}]")).unwrap_or_default(),
+                        e.message
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                + if events.is_empty() { "" } else { "\n" }
+        }
+        ExportFormat::Csv => {
+            let mut out = String::from("time,level,source,provider,pid,message\n");
+            for e in events {
+                out.push_str(&format!(
+                    "{},{},{},{},{},{}\n",
+                    csv_escape(&e.time),
+                    e.level.label(),
+                    csv_escape(&e.source),
+                    csv_escape(&e.provider),
+                    e.pid.map(|p| p.to_string()).unwrap_or_default(),
+                    csv_escape(&e.message)
+                ));
+            }
+            out
+        }
+        ExportFormat::Json => {
+            let mut out = String::from("[\n");
+            for (i, e) in events.iter().enumerate() {
+                out.push_str(&format!(
+                    "  {{\"time\": \"{}\", \"level\": \"{}\", \"source\": \"{}\", \"provider\": \"{}\", \"pid\": {}, \"message\": \"{}\"}}{}\n",
+                    json_escape(&e.time),
+                    e.level.label(),
+                    json_escape(&e.source),
+                    json_escape(&e.provider),
+                    e.pid.map(|p| p.to_string()).unwrap_or_else(|| "null".into()),
+                    json_escape(&e.message),
+                    if i + 1 == events.len() { "" } else { "," }
+                ));
+            }
+            out.push_str("]\n");
+            out
+        }
+    }
+}
+
+// ---------- clear (gated) ----------
+
+/// Clear the in-memory view. Requires explicit confirmation; this
+/// never touches the operating system's logs.
+pub fn clear_view(events: &mut Vec<Event>, confirmed: bool) -> Result<usize, String> {
+    if !confirmed {
+        return Err("Clearing the view needs explicit confirmation".into());
+    }
+    let n = events.len();
+    events.clear();
+    Ok(n)
+}
+
+/// Clearing/truncating real system logs is gated off: it destroys
+/// audit evidence, usually needs admin rights, and each platform
+/// has its own retention tooling (`journalctl --vacuum-*`, Event
+/// Log channel policy, `log` retention). This always refuses and
+/// explains; it exists so the gate is explicit and tested rather
+/// than an accidental `rm` somewhere.
+pub fn request_clear_system_logs(source: &Source, confirmed: bool) -> Result<(), String> {
+    let _ = confirmed;
+    Err(format!(
+        "Refusing to clear {} ({}): Crabby Event Viewer never truncates system logs. \
+         Use the platform retention tool instead (journalctl --vacuum-time, \
+         Event Viewer channel policy, or log retention settings). \
+         Clearing the in-memory view is available and safe.",
+        source.label,
+        source.kind.label()
+    ))
+}
+
+// ---------- semantic agent API (permissions + audit) ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Permission {
+    /// List sources and query events.
+    ReadLogs,
+    /// Export events to text/CSV/JSON.
+    ExportLogs,
+    /// Clear the in-memory view (never system logs).
+    ClearView,
+    /// Clear system logs. Grantable in name only: the operation
+    /// itself is gated and always refuses (see above).
+    ClearSystemLogs,
+}
+
+impl Permission {
+    pub fn label(self) -> &'static str {
+        match self {
+            Permission::ReadLogs => "read_logs",
+            Permission::ExportLogs => "export_logs",
+            Permission::ClearView => "clear_view",
+            Permission::ClearSystemLogs => "clear_system_logs",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AuditEntry {
+    pub seq: u64,
+    pub action: String,
+    pub detail: String,
+    pub allowed: bool,
+}
+
+/// Semantic API an agent (or the GUI) drives instead of scraping
+/// pixels: `list_sources`, `load`, `query`, `export`, `clear_view`.
+/// Every call is permission-checked and appended to the audit log,
+/// including denials.
+pub struct AgentApi {
+    granted: Vec<Permission>,
+    audit: Vec<AuditEntry>,
+    sources: Vec<Source>,
+    events: Vec<Event>,
+}
+
+impl AgentApi {
+    pub fn new(granted: Vec<Permission>) -> Self {
+        AgentApi {
+            granted,
+            audit: Vec::new(),
+            sources: discover_sources(),
+            events: Vec::new(),
+        }
+    }
+
+    /// For tests and the sample preview: inject sources/events.
+    pub fn with_data(granted: Vec<Permission>, sources: Vec<Source>, events: Vec<Event>) -> Self {
+        AgentApi {
+            granted,
+            audit: Vec::new(),
+            sources,
+            events,
+        }
+    }
+
+    fn record(&mut self, action: &str, detail: String, allowed: bool) {
+        let seq = self.audit.len() as u64 + 1;
+        self.audit.push(AuditEntry {
+            seq,
+            action: action.into(),
+            detail,
+            allowed,
+        });
+    }
+
+    fn require(&mut self, perm: Permission, action: &str) -> Result<(), String> {
+        if self.granted.contains(&perm) {
+            Ok(())
+        } else {
+            let msg = format!("permission {} not granted", perm.label());
+            self.record(action, msg.clone(), false);
+            Err(msg)
+        }
+    }
+
+    pub fn list_sources(&mut self) -> Result<Vec<Source>, String> {
+        self.require(Permission::ReadLogs, "list_sources")?;
+        self.record(
+            "list_sources",
+            format!("{} sources", self.sources.len()),
+            true,
+        );
+        Ok(self.sources.clone())
+    }
+
+    /// Load (or reload) one source into the view; returns count.
+    pub fn load(&mut self, source_id: &str, limit: usize) -> Result<usize, String> {
+        self.require(Permission::ReadLogs, "load")?;
+        let source = self
+            .sources
+            .iter()
+            .find(|s| s.id == source_id)
+            .cloned()
+            .ok_or_else(|| {
+                let msg = format!("unknown source {source_id:?}");
+                self.record("load", msg.clone(), false);
+                msg
+            })?;
+        match load_source(&source, limit) {
+            Ok(events) => {
+                let n = events.len();
+                self.events = events;
+                self.record("load", format!("{source_id}: {n} events"), true);
+                Ok(n)
+            }
+            Err(e) => {
+                self.record("load", format!("{source_id}: {e}"), false);
+                Err(e)
+            }
+        }
+    }
+
+    pub fn query(&mut self, filter: &Filter, limit: usize) -> Result<Vec<Event>, String> {
+        self.require(Permission::ReadLogs, "query")?;
+        let out: Vec<Event> = query_events(&self.events, filter)
+            .into_iter()
+            .take(limit.max(1))
+            .cloned()
+            .collect();
+        self.record(
+            "query",
+            format!(
+                "query={:?} levels={:05b} -> {} events",
+                filter.query,
+                filter.levels.0,
+                out.len()
+            ),
+            true,
+        );
+        Ok(out)
+    }
+
+    pub fn export(&mut self, format: ExportFormat, filter: &Filter) -> Result<String, String> {
+        self.require(Permission::ExportLogs, "export")?;
+        let rows = query_events(&self.events, filter);
+        let n = rows.len();
+        let text = export_events(&rows, format);
+        self.record(
+            "export",
+            format!("{}: {n} events, {} bytes", format.label(), text.len()),
+            true,
+        );
+        Ok(text)
+    }
+
+    pub fn clear_view(&mut self, confirmed: bool) -> Result<usize, String> {
+        self.require(Permission::ClearView, "clear_view")?;
+        match clear_view(&mut self.events, confirmed) {
+            Ok(n) => {
+                self.record("clear_view", format!("cleared {n} events from view"), true);
+                Ok(n)
+            }
+            Err(e) => {
+                self.record("clear_view", e.clone(), false);
+                Err(e)
+            }
+        }
+    }
+
+    /// Always refused by the gate, even with the permission and
+    /// confirmation; the attempt is audited either way.
+    pub fn clear_system_logs(&mut self, source_id: &str, confirmed: bool) -> Result<(), String> {
+        self.require(Permission::ClearSystemLogs, "clear_system_logs")?;
+        let source = self
+            .sources
+            .iter()
+            .find(|s| s.id == source_id)
+            .cloned()
+            .ok_or_else(|| format!("unknown source {source_id:?}"))?;
+        let result = request_clear_system_logs(&source, confirmed);
+        self.record(
+            "clear_system_logs",
+            format!("{source_id}: gated refusal"),
+            false,
+        );
+        result
+    }
+
+    pub fn audit_log(&self) -> &[AuditEntry] {
+        &self.audit
+    }
+
+    pub fn audit_text(&self) -> String {
+        self.audit
+            .iter()
+            .map(|a| {
+                format!(
+                    "#{} {} {} {}",
+                    a.seq,
+                    if a.allowed { "ALLOW" } else { "DENY " },
+                    a.action,
+                    a.detail
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    pub fn events(&self) -> &[Event] {
+        &self.events
+    }
+}
+
+// ---------- sample data (explicit preview only) ----------
+
+pub fn sample_source() -> Source {
+    Source::new(
+        "sample",
+        "Sample data",
+        SourceKind::Sample,
+        "preview only, not this machine",
+    )
+}
+
+/// Clearly-labelled sample events for `--sample` visual QA and
+/// demos. Never mixed with real sources and never the default.
+pub fn sample_events() -> Vec<Event> {
+    // (time, level, provider, pid, message) — newest last in list
+    // order is oldest-first here; the UI sorts newest first.
+    let rows: &[(&str, Level, &str, Option<u32>, &str)] = &[
+        (
+            "2026-12-15 08:02:11",
+            Level::Info,
+            "systemd",
+            Some(1),
+            "Started Daily apt download activities.",
+        ),
+        (
+            "2026-12-15 08:02:14",
+            Level::Info,
+            "NetworkManager",
+            Some(812),
+            "device (wlan0): state change: activated -> deactivating (reason 'user-requested')",
+        ),
+        (
+            "2026-12-15 08:02:19",
+            Level::Info,
+            "NetworkManager",
+            Some(812),
+            "device (eth0): Activation: successful, device activated.",
+        ),
+        (
+            "2026-12-15 08:03:02",
+            Level::Debug,
+            "crabbyfiles",
+            Some(4211),
+            "indexer: scanned 12,408 entries in 38 ms (warm cache)",
+        ),
+        (
+            "2026-12-15 08:04:47",
+            Level::Warn,
+            "kernel",
+            None,
+            "thermal thermal_zone0: temperature above threshold, cpu clock throttled",
+        ),
+        (
+            "2026-12-15 08:05:31",
+            Level::Info,
+            "sshd",
+            Some(1933),
+            "Accepted publickey for user from 192.168.1.24 port 51234 ssh2",
+        ),
+        (
+            "2026-12-15 08:06:08",
+            Level::Warn,
+            "sshd",
+            Some(1934),
+            "Failed password for invalid user admin from 203.0.113.9 port 40211 ssh2",
+        ),
+        (
+            "2026-12-15 08:06:11",
+            Level::Warn,
+            "sshd",
+            Some(1934),
+            "Failed password for invalid user admin from 203.0.113.9 port 40217 ssh2",
+        ),
+        (
+            "2026-12-15 08:06:12",
+            Level::Error,
+            "sshd",
+            Some(1934),
+            "error: maximum authentication attempts exceeded for invalid user admin",
+        ),
+        (
+            "2026-12-15 08:07:40",
+            Level::Info,
+            "systemd",
+            Some(1),
+            "Started CrabbyFiles nearby sharing service.",
+        ),
+        (
+            "2026-12-15 08:09:15",
+            Level::Info,
+            "crabbyfiles",
+            Some(4211),
+            "nearby: discovered 2 devices, pairing verified by PIN",
+        ),
+        (
+            "2026-12-15 08:11:03",
+            Level::Error,
+            "backup.service",
+            Some(2210),
+            "Failed to start Nightly backup: exit code 2, destination unreachable",
+        ),
+        (
+            "2026-12-15 08:11:03",
+            Level::Warn,
+            "backup.service",
+            Some(2210),
+            "backup.service: scheduled restart in 5 min (restart counter 1)",
+        ),
+        (
+            "2026-12-15 08:16:22",
+            Level::Info,
+            "backup.service",
+            Some(2388),
+            "Backup completed: 1,204 files, 812 MiB, checksum verified",
+        ),
+        (
+            "2026-12-15 08:18:54",
+            Level::Info,
+            "kernel",
+            None,
+            "usb 1-2: new high-speed USB device number 7 using xhci_hcd",
+        ),
+        (
+            "2026-12-15 08:19:01",
+            Level::Info,
+            "udisksd",
+            Some(990),
+            "Mounted /dev/sdb1 at /media/user/BACKUP on behalf of uid 1000",
+        ),
+        (
+            "2026-12-15 08:21:37",
+            Level::Warn,
+            "systemd",
+            Some(1),
+            "crabby-terminal.service: Main process exited, code=exited, status=1/FAILURE",
+        ),
+        (
+            "2026-12-15 08:21:38",
+            Level::Info,
+            "systemd",
+            Some(1),
+            "crabby-terminal.service: Scheduled restart job, restart counter is at 1.",
+        ),
+        (
+            "2026-12-15 08:24:10",
+            Level::Critical,
+            "kernel",
+            None,
+            "Out of memory: Killed process 5120 (renderer) total-vm: 4.1 GiB",
+        ),
+        (
+            "2026-12-15 08:24:12",
+            Level::Error,
+            "crabbyfiles",
+            Some(4211),
+            "preview worker exited unexpectedly; restarted without data loss",
+        ),
+        (
+            "2026-12-15 08:25:44",
+            Level::Info,
+            "systemd",
+            Some(1),
+            "Reached target Graphical Interface.",
+        ),
+        (
+            "2026-12-15 08:27:19",
+            Level::Debug,
+            "NetworkManager",
+            Some(812),
+            "dhcp4 (eth0): lease renewed, address 192.168.1.40/24",
+        ),
+        (
+            "2026-12-15 08:29:03",
+            Level::Warn,
+            "smartd",
+            Some(701),
+            "Device: /dev/nvme0, temperature 71 Celsius, above warning threshold",
+        ),
+        (
+            "2026-12-15 08:31:56",
+            Level::Info,
+            "crabby-eventviewer",
+            Some(6001),
+            "Loaded 2,000 events from System journal in 41 ms",
+        ),
+        (
+            "2026-12-15 08:33:20",
+            Level::Info,
+            "systemd",
+            Some(1),
+            "Started Cleanup of Temporary Directories.",
+        ),
+        (
+            "2026-12-15 08:35:02",
+            Level::Error,
+            "cups",
+            Some(1105),
+            "Unable to contact printer \"office\" - the printer is not responding",
+        ),
+        (
+            "2026-12-15 08:36:41",
+            Level::Info,
+            "cups",
+            Some(1105),
+            "Printer \"office\" is now reachable; queued job printed",
+        ),
+        (
+            "2026-12-15 08:38:15",
+            Level::Info,
+            "systemd",
+            Some(1),
+            "Finished Daily man-db regeneration.",
+        ),
+    ];
+    rows.iter()
+        .enumerate()
+        .map(|(i, (time, level, provider, pid, message))| Event {
+            id: i as u64,
+            time: time.to_string(),
+            sort_key: 1_797_320_000 + i as i64 * 97,
+            level: *level,
+            source: "sample".into(),
+            provider: provider.to_string(),
+            pid: *pid,
+            message: message.to_string(),
+            raw: format!("{time} {provider}: {message}"),
+        })
+        .collect()
+}
+
+// ---------- CLI ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemeChoice {
+    Light,
+    Dark,
+    Glass,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Args {
+    pub theme: Option<ThemeChoice>,
+    pub render: Option<String>,
+    pub once: bool,
+    pub help: bool,
+    pub sample: bool,
+    pub list_sources: bool,
+    pub source: Option<String>,
+    pub query: String,
+    pub min_level: Option<Level>,
+    pub export: Option<ExportFormat>,
+    pub out: Option<String>,
+    pub limit: usize,
+}
+
+pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
+    match s.to_ascii_lowercase().as_str() {
+        "light" => Some(ThemeChoice::Light),
+        "dark" => Some(ThemeChoice::Dark),
+        "glass" => Some(ThemeChoice::Glass),
+        _ => None,
+    }
+}
+
+pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String> {
+    let mut a = Args {
+        limit: 2000,
+        ..Default::default()
+    };
+    while let Some(arg) = it.next() {
+        let (key, inline) = match arg.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k.to_string(), Some(v.to_string())),
+            _ => (arg.clone(), None),
+        };
+        let value = |it: &mut I, name: &str| -> Result<String, String> {
+            match inline.clone() {
+                Some(v) => Ok(v),
+                None => it.next().ok_or_else(|| format!("{name} needs a value")),
+            }
+        };
+        match key.as_str() {
+            "--help" | "-h" => a.help = true,
+            "--once" => a.once = true,
+            "--sample" => a.sample = true,
+            "--list-sources" => a.list_sources = true,
+            "--theme" => {
+                let v = value(&mut it, "--theme")?;
+                a.theme = Some(parse_theme(&v).ok_or(format!("unknown theme {v:?}"))?);
+            }
+            "--render" => a.render = Some(value(&mut it, "--render")?),
+            "--source" => a.source = Some(value(&mut it, "--source")?),
+            "--query" => a.query = value(&mut it, "--query")?,
+            "--level" => {
+                let v = value(&mut it, "--level")?;
+                a.min_level = Some(Level::parse(&v).ok_or(format!("unknown level {v:?}"))?);
+            }
+            "--export" => {
+                let v = value(&mut it, "--export")?;
+                a.export =
+                    Some(ExportFormat::parse(&v).ok_or(format!("unknown export format {v:?}"))?);
+            }
+            "--out" => a.out = Some(value(&mut it, "--out")?),
+            "--limit" => {
+                let v = value(&mut it, "--limit")?;
+                a.limit = v
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or(format!("invalid --limit {v:?}"))?;
+            }
+            other => return Err(format!("unknown argument {other:?} (try --help)")),
+        }
+    }
+    Ok(a)
+}
+
+pub const HELP: &str = "\
+Crabby Event Viewer - system logs on the Crabby UI engine
+
+Usage: crabby-eventviewer [--theme light|dark|glass] [--render out.png]
+                          [--once] [--list-sources] [--source <id>]
+                          [--query <text>] [--level <level>]
+                          [--export text|csv|json] [--out <path>]
+                          [--limit <n>] [--sample]
+
+  --theme <name>   Start in Light, Dark or Glass (default: glass;
+                   env CRABBY_EV_THEME works too)
+  --render <path>  Render one frame headlessly to a PNG and exit
+                   (env CRABBY_EV_RENDER works too)
+  --once           Print matching events to stdout and exit
+  --list-sources   List discovered log sources and exit
+  --source <id>    Source id from --list-sources (default: journal
+                   when available, else the first readable source)
+  --query <text>   Only events matching this text
+  --level <level>  Minimum level: debug|info|warning|error|critical
+  --export <fmt>   Export matching events (with --once) as
+                   text, csv or json; --out writes to a file
+  --limit <n>      Most recent events to load (default 2000)
+  --sample         Preview with clearly labelled sample data
+                   (visual QA / demos; never the default)
+  --help           This text
+
+In the window: click a source, toggle levels, type to search,
+Up/Down select, Ctrl+E export, F5 refresh. Clearing only ever
+clears the in-memory view, after confirmation; system logs are
+never truncated.
+";
+
+// ---------- PNG writer (stored zlib blocks, no dependencies) ----------
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for chunk in data.chunks(5552) {
+        for &x in chunk {
+            a += x as u32;
+            b += a;
+        }
+        a %= 65_521;
+        b %= 65_521;
+    }
+    (b << 16) | a
+}
+
+fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc_data = Vec::with_capacity(4 + data.len());
+    crc_data.extend_from_slice(kind);
+    crc_data.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+}
+
+/// Encode an ARGB framebuffer (`0xAARRGGBB`) as an RGB PNG using
+/// stored (uncompressed) zlib blocks. Larger than a compressed
+/// PNG but dependency-free and readable by every decoder; this is
+/// for headless screenshots, not shipped assets.
+pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    let mut raw = Vec::with_capacity(h * (1 + w * 3));
+    for y in 0..h {
+        raw.push(0); // filter: none
+        for x in 0..w {
+            let px = pixels.get(y * w + x).copied().unwrap_or(0xff00_0000);
+            raw.extend_from_slice(&[
+                ((px >> 16) & 0xff) as u8,
+                ((px >> 8) & 0xff) as u8,
+                (px & 0xff) as u8,
+            ]);
+        }
+    }
+    let mut zlib = vec![0x78, 0x01];
+    let mut chunks = raw.chunks(65_535).peekable();
+    while let Some(chunk) = chunks.next() {
+        zlib.push(if chunks.peek().is_none() { 1 } else { 0 });
+        zlib.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+        zlib.extend_from_slice(&(!(chunk.len() as u16)).to_le_bytes());
+        zlib.extend_from_slice(chunk);
+    }
+    if raw.is_empty() {
+        zlib.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    png_chunk(&mut png, b"IHDR", &ihdr);
+    png_chunk(&mut png, b"IDAT", &zlib);
+    png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn levels_from_priority_and_names() {
+        assert_eq!(Level::from_syslog_priority(0), Level::Critical);
+        assert_eq!(Level::from_syslog_priority(3), Level::Error);
+        assert_eq!(Level::from_syslog_priority(4), Level::Warn);
+        assert_eq!(Level::from_syslog_priority(6), Level::Info);
+        assert_eq!(Level::from_syslog_priority(7), Level::Debug);
+        assert_eq!(Level::parse("warning"), Some(Level::Warn));
+        assert_eq!(Level::parse("nope"), None);
+        let s = LevelSet::at_least(Level::Warn);
+        assert!(!s.contains(Level::Info) && s.contains(Level::Critical));
+        let mut t = LevelSet::all();
+        t.toggle(Level::Debug);
+        assert!(!t.contains(Level::Debug) && !t.is_all());
+    }
+
+    #[test]
+    fn infer_level_keywords() {
+        assert_eq!(infer_level("kernel panic - not syncing"), Level::Critical);
+        assert_eq!(infer_level("Failed to start backup.service"), Level::Error);
+        assert_eq!(infer_level("connection timeout, retrying"), Level::Warn);
+        assert_eq!(infer_level("Started Daily Cleanup."), Level::Info);
+        assert_eq!(infer_level("debug: cache warm"), Level::Debug);
+    }
+
+    #[test]
+    fn epoch_formatting() {
+        assert_eq!(format_epoch_utc(0), "1970-01-01 00:00:00 UTC");
+        // 2026-12-15 21:33:33 UTC
+        assert_eq!(format_epoch_utc(1_797_370_413), "2026-12-15 21:33:33 UTC");
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+    }
+
+    #[test]
+    fn journal_json_parse() {
+        let text = concat!(
+            r#"{"__REALTIME_TIMESTAMP":"1797370413000000","PRIORITY":"6","_SYSTEMD_UNIT":"systemd-journald.service","_PID":"1","MESSAGE":"Started Journal Service."}"#,
+            "\n",
+            r#"{"__REALTIME_TIMESTAMP":"1797370414000000","PRIORITY":"3","SYSLOG_IDENTIFIER":"sshd","SYSLOG_PID":"1934","MESSAGE":"error: \"auth\" failed\nsecond line"}"#,
+            "\n",
+            r#"{"PRIORITY":"4","_COMM":"kernel","MESSAGE":[119,97,114,110,105,110,103]}"#,
+            "\nnot json\n",
+        );
+        let events = parse_journal_json(text, "journal");
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].provider, "systemd-journald.service");
+        assert_eq!(events[0].pid, Some(1));
+        assert_eq!(events[0].level, Level::Info);
+        assert_eq!(events[0].time, "2026-12-15 21:33:33 UTC");
+        assert_eq!(events[1].level, Level::Error);
+        assert_eq!(events[1].message, "error: \"auth\" failed\nsecond line");
+        assert_eq!(events[2].level, Level::Warn);
+        assert_eq!(events[2].message, "warning", "byte-array MESSAGE decoded");
+        assert_eq!(events[2].provider, "kernel");
+    }
+
+    #[test]
+    fn syslog_classic_iso_and_fallback() {
+        let e = parse_syslog_line(
+            "Dec 15 21:33:33 myhost sshd[1934]: Accepted publickey for user",
+            "file:/var/log/auth.log",
+            0,
+        );
+        assert_eq!(e.provider, "sshd");
+        assert_eq!(e.pid, Some(1934));
+        assert_eq!(e.message, "Accepted publickey for user");
+        assert_eq!(e.time, "Dec 15 21:33:33");
+
+        let padded = parse_syslog_line(
+            "Dec  5 08:02:11 myhost cron: job finished",
+            "file:/var/log/syslog",
+            1,
+        );
+        assert_eq!(padded.provider, "cron");
+        assert_eq!(padded.message, "job finished");
+
+        let iso = parse_syslog_line(
+            "2026-12-15T21:33:33.123+00:00 myhost systemd[1]: Started Cleanup.",
+            "file:/var/log/syslog",
+            2,
+        );
+        assert_eq!(iso.provider, "systemd");
+        assert_eq!(iso.pid, Some(1));
+        assert_eq!(iso.time, "2026-12-15 21:33:33");
+        assert!(iso.sort_key > e.sort_key || iso.sort_key != e.sort_key);
+
+        let plain = parse_syslog_line("something failed badly", "file:/x", 3);
+        assert_eq!(plain.level, Level::Error);
+        assert_eq!(plain.message, "something failed badly");
+        assert!(plain.provider.is_empty());
+    }
+
+    #[test]
+    fn dmesg_parse() {
+        let events = parse_dmesg(
+            "[    0.000000] Linux version 6.8.0\n[  123.456789] usb 1-2: new device\n[Tue Dec 15 21:33:33 2026] thermal: warning threshold\nplain line\n",
+            "dmesg",
+        );
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0].provider, "kernel");
+        assert_eq!(events[1].time, "+123.5s since boot");
+        assert_eq!(events[2].level, Level::Warn);
+        assert_eq!(events[3].message, "plain line");
+    }
+
+    #[test]
+    fn filter_query_and_counts() {
+        let events = sample_events();
+        let all = query_events(&events, &Filter::default());
+        assert_eq!(all.len(), events.len());
+        assert!(
+            all[0].sort_key >= all[all.len() - 1].sort_key,
+            "newest first"
+        );
+
+        let errors = Filter {
+            levels: LevelSet::at_least(Level::Error),
+            ..Default::default()
+        };
+        let rows = query_events(&events, &errors);
+        assert!(rows.iter().all(|e| e.level >= Level::Error));
+        assert!(rows.len() >= 4);
+
+        let q = Filter {
+            query: "SSHD".into(),
+            ..Default::default()
+        };
+        assert_eq!(query_events(&events, &q).len(), 4);
+
+        let counts = level_counts(&events);
+        assert_eq!(counts.iter().map(|(_, n)| n).sum::<usize>(), events.len());
+        assert!(counts[3].1 >= 3, "sample has errors: {counts:?}");
+    }
+
+    #[test]
+    fn export_formats_escape() {
+        let mut e = sample_events().remove(0);
+        e.message = "a, \"quoted\"\nline".into();
+        let rows = vec![&e];
+        let csv = export_events(&rows, ExportFormat::Csv);
+        assert!(csv.starts_with("time,level,source,provider,pid,message\n"));
+        assert!(csv.contains("\"a, \"\"quoted\"\"\nline\""), "{csv}");
+        let json = export_events(&rows, ExportFormat::Json);
+        assert!(json.contains("\\\"quoted\\\"\\nline"), "{json}");
+        assert!(json.starts_with("[\n") && json.ends_with("]\n"));
+        let text = export_events(&rows, ExportFormat::Text);
+        assert!(text.contains("[Info] systemd[1]:"), "{text}");
+        assert_eq!(export_events(&[], ExportFormat::Text), "");
+        assert_eq!(ExportFormat::parse("JSON"), Some(ExportFormat::Json));
+    }
+
+    #[test]
+    fn clear_is_gated() {
+        let mut events = sample_events();
+        assert!(clear_view(&mut events, false).is_err());
+        assert!(!events.is_empty(), "unconfirmed clear changed nothing");
+        let n = clear_view(&mut events, true).unwrap();
+        assert!(n > 0 && events.is_empty());
+
+        let src = Source::new(
+            "journal",
+            "System journal",
+            SourceKind::Journal,
+            "journalctl",
+        );
+        let err = request_clear_system_logs(&src, true).unwrap_err();
+        assert!(err.contains("never truncates system logs"), "{err}");
+    }
+
+    #[test]
+    fn agent_api_permissions_and_audit() {
+        let mut api = AgentApi::with_data(
+            vec![Permission::ReadLogs],
+            vec![sample_source()],
+            sample_events(),
+        );
+        assert_eq!(api.list_sources().unwrap().len(), 1);
+        let rows = api
+            .query(
+                &Filter {
+                    levels: LevelSet::at_least(Level::Warn),
+                    ..Default::default()
+                },
+                5,
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 5);
+        // No ExportLogs / ClearView permission: denied and audited.
+        assert!(api.export(ExportFormat::Csv, &Filter::default()).is_err());
+        assert!(api.clear_view(true).is_err());
+        assert!(api.clear_system_logs("sample", true).is_err());
+        let audit = api.audit_text();
+        assert!(audit.contains("ALLOW list_sources"), "{audit}");
+        assert!(audit.contains("DENY  export"), "{audit}");
+        assert!(audit.contains("DENY  clear_system_logs"), "{audit}");
+        assert_eq!(api.audit_log().len(), 5);
+
+        // With permissions, export + clear work; system clear still gated.
+        let mut api = AgentApi::with_data(
+            vec![
+                Permission::ReadLogs,
+                Permission::ExportLogs,
+                Permission::ClearView,
+                Permission::ClearSystemLogs,
+            ],
+            vec![sample_source()],
+            sample_events(),
+        );
+        assert!(api
+            .export(ExportFormat::Json, &Filter::default())
+            .unwrap()
+            .contains("\"level\""));
+        assert!(api.clear_system_logs("sample", true).is_err());
+        assert!(
+            api.clear_view(false).is_err(),
+            "confirmation still required"
+        );
+        assert!(api.clear_view(true).unwrap() > 0);
+        assert!(api.events().is_empty());
+        assert!(api.load("nope", 10).is_err());
+    }
+
+    #[test]
+    fn log_file_discovery_skips_rotated_and_binary() {
+        let dir = std::env::temp_dir().join(format!("crabby-ev-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [
+            "syslog",
+            "auth.log",
+            "syslog.1",
+            "syslog.gz",
+            "wtmp",
+            "kern.log.2",
+        ] {
+            std::fs::write(dir.join(name), "Dec 15 21:33:33 host cron: hi\n").unwrap();
+        }
+        let sources = discover_log_files(&dir);
+        let labels: Vec<&str> = sources.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels, vec!["auth.log", "syslog"]);
+        let events = load_source(&sources[1], 10).unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].provider, "cron");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unavailable_source_is_honest() {
+        let mut s = Source::new(
+            "win:System",
+            "System log",
+            SourceKind::WindowsEventLog,
+            "channel",
+        );
+        s.available = false;
+        s.note = "Stub: needs wevtapi".into();
+        assert_eq!(load_source(&s, 10).unwrap_err(), "Stub: needs wevtapi");
+    }
+
+    #[test]
+    fn args_parse() {
+        let a = parse_args(
+            [
+                "--theme=dark",
+                "--once",
+                "--query",
+                "sshd",
+                "--level",
+                "warning",
+                "--export",
+                "csv",
+                "--limit=50",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(a.theme, Some(ThemeChoice::Dark));
+        assert!(a.once);
+        assert_eq!(a.query, "sshd");
+        assert_eq!(a.min_level, Some(Level::Warn));
+        assert_eq!(a.export, Some(ExportFormat::Csv));
+        assert_eq!(a.limit, 50);
+        assert!(parse_args(["--nope"].into_iter().map(String::from)).is_err());
+        assert!(parse_args(["--level", "loud"].into_iter().map(String::from)).is_err());
+        assert!(parse_args(["--limit", "0"].into_iter().map(String::from)).is_err());
+    }
+
+    #[test]
+    fn png_encoder_structure() {
+        let png = encode_png_argb(&[0xffff_0000, 0xff00_ff00, 0xff00_00ff, 0xff12_3456], 2, 2);
+        assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert_eq!(&png[12..16], b"IHDR");
+        assert!(png.windows(4).any(|w| w == b"IDAT"));
+        assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+        assert_eq!(adler32(b"Wikipedia"), 0x11e6_0398);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn live_discovery_smoke() {
+        let sources = discover_sources();
+        assert!(!sources.is_empty());
+        // Whatever is available must either load or explain itself.
+        for s in sources.iter().filter(|s| s.available) {
+            match load_source(s, 5) {
+                Ok(_) => {}
+                Err(e) => assert!(!e.is_empty(), "{} failed silently", s.id),
+            }
+        }
+    }
+}

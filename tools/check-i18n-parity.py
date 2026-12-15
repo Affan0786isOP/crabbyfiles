@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""i18n catalog parity checker for CrabbyFiles.
+
+Catalogs are Rust tables, not data files:
+  crates/app/src/i18n.rs          STRINGS  + PLURALS
+  crates/app/src/i18n_dialogs.rs  *_STRINGS tables
+Each row is `("key", [en, es, fr, de, ru, ja, ar])` (order = LANGUAGES
+in i18n.rs). This script goes beyond the in-tree `catalog_completeness`
+test (non-empty cells, placeholder *sets*, duplicate keys) by checking:
+
+  errors (exit 1)
+    - duplicate keys, rows with != 7 cells, empty cells
+    - placeholder *multiset* mismatch vs English (a dropped second
+      {name} passes a set check but renders wrong), malformed braces
+      (unmatched, `{}`, `{0}`, `{ name }`)
+    - plural forms: every category reachable via
+      foundation::i18n::plural_category must be present per language,
+      no unreachable/duplicate categories, {count} present except in
+      Arabic zero/one/two (where the numeral is spelled by the form)
+    - call sites: literal t()/tf()/tn() keys missing from the catalog,
+      t() on a key that needs placeholders, tf() arg names not exactly
+      matching the English placeholders, tn() on a non-plural key
+  warnings (exit 0; --strict makes them errors)
+    - cell identical to English (possible untranslated string;
+      proper nouns / shortcuts legitimately match)
+    - ru/ja/ar cell with no Cyrillic/kana-kanji/Arabic script at all
+    - catalog key never referenced anywhere else in crates/app/src
+      (string-literal scan, so key tables for dynamic t(key) count)
+    - leading/trailing whitespace or newline-count drift vs English
+
+Usage: python3 tools/check-i18n-parity.py [--strict] [--verbose]
+Run from anywhere; paths resolve relative to this file's repo root.
+"""
+
+import re
+import sys
+from collections import Counter, defaultdict
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+CATALOG_FILES = [
+    ROOT / "crates/app/src/i18n.rs",
+    ROOT / "crates/app/src/i18n_dialogs.rs",
+]
+APP_SRC = ROOT / "crates/app/src"
+LANGS = ["en", "es", "fr", "de", "ru", "ja", "ar"]
+
+# Categories foundation::i18n::plural_category can actually return per
+# shipped language. (CLDR also gives fr a "many" for exact millions;
+# the foundation rule does not implement it, so a fr many form would be
+# dead data -- flagged here as unreachable if added before the rule.)
+REACHABLE = {
+    "en": {"one", "other"},
+    "es": {"one", "many", "other"},
+    "fr": {"one", "other"},
+    "de": {"one", "other"},
+    "ru": {"one", "few", "many", "other"},
+    "ja": {"other"},
+    "ar": {"zero", "one", "two", "few", "many", "other"},
+}
+
+STRING_RE = re.compile(r'"((?:\\.|[^"\\])*)"', re.S)
+KEY_RE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z0-9_]+)+$")
+PLACEHOLDER_RE = re.compile(r"\{([^{}]*)\}")
+# Keys whose braces are literal documentation of the batch-rename
+# placeholder syntax, shown via t() on purpose -- parity across locales
+# still applies, substitution/malformed checks do not.
+LITERAL_PLACEHOLDER_KEYS = {"batch.pattern_ph", "batch.placeholders"}
+
+
+def unescape(s):
+    return (
+        s.replace('\\"', '"')
+        .replace("\\\\", "\\")
+        .replace("\\n", "\n")
+        .replace("\\t", "\t")
+        .replace("\\r", "\r")
+    )
+
+
+def strings_in(text):
+    return [unescape(m.group(1)) for m in STRING_RE.finditer(text)]
+
+
+def parse_catalog_rows(text):
+    """Yield (key, [cells]) for `("key", [ ... ])` rows.
+
+    Bracket-depth scan from the `[` after the key so `]` inside a
+    translated string cannot truncate the row early (strings are
+    skipped as units). PLURALS rows (`("key", &[ &[ (Cat, "...") ] ])`)
+    do not match because `&[` follows the key, not `[`.
+    """
+    for m in re.finditer(r'\(\s*"([a-z][a-z0-9_.]*)"\s*,\s*\[', text):
+        key, i, depth = m.group(1), m.end() - 1, 0
+        start = i
+        while i < len(text):
+            c = text[i]
+            if c == '"':
+                i = STRING_RE.match(text, i).end()
+                continue
+            if c == "[":
+                depth += 1
+            elif c == "]":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        yield key, strings_in(text[start : i + 1])
+
+
+def parse_plurals(text):
+    """Yield (key, [[(category, template), ...] per language]) from PLURALS."""
+    m = re.search(r"const PLURALS.*?\n\];", text, re.S)
+    if not m:
+        return
+    body = m.group(0)
+    # Split into per-key chunks at `("key",` at row indentation.
+    chunks = re.split(r'\n        "([a-z][a-z0-9_.]*)",', body)
+    # chunks: [prelude, key, rest, key, rest, ...]
+    for key, rest in zip(chunks[1::2], chunks[2::2]):
+        per_lang = []
+        # Each language is a `&[ (PluralCategory::X, "..."), ... ]` group;
+        # split on the `&[` that opens a group at 12-space indent.
+        for group in re.split(r"\n            &\[", rest)[1:]:
+            forms = [
+                (cat.lower(), unescape(tpl))
+                for cat, tpl in re.findall(
+                    r'PluralCategory::(\w+),\s*"((?:\\.|[^"\\])*)"', group
+                )
+            ]
+            if forms:
+                per_lang.append(forms)
+        yield key, per_lang
+
+
+def placeholders(template):
+    """(Counter of names, list of malformed-brace problems)."""
+    problems = []
+    stripped = template.replace("{{", "").replace("}}", "")
+    names = PLACEHOLDER_RE.findall(stripped)
+    for name in names:
+        if not re.fullmatch(r"[a-z][a-z0-9_]*", name):
+            problems.append(f"malformed placeholder {{{name}}}")
+    residue = PLACEHOLDER_RE.sub("", stripped)
+    if "{" in residue or "}" in residue:
+        problems.append("unmatched brace")
+    return Counter(names), problems
+
+
+def script_of(lang, cell):
+    """True if cell contains the script expected for ru/ja/ar."""
+    ranges = {
+        "ru": [(0x0400, 0x04FF)],
+        "ja": [(0x3040, 0x30FF), (0x4E00, 0x9FFF), (0xFF66, 0xFF9D)],
+        "ar": [(0x0600, 0x06FF), (0x0750, 0x077F), (0xFB50, 0xFDFF), (0xFE70, 0xFEFF)],
+    }.get(lang)
+    if ranges is None:
+        return True
+    return any(lo <= ord(c) <= hi for c in cell for lo, hi in ranges)
+
+
+def main():
+    strict = "--strict" in sys.argv
+    verbose = "--verbose" in sys.argv
+    errors, warnings = [], []
+
+    rows = {}  # key -> cells
+    for path in CATALOG_FILES:
+        text = path.read_text(encoding="utf-8")
+        for key, cells in parse_catalog_rows(text):
+            if key in rows:
+                errors.append(f"duplicate key {key} ({path.name})")
+            rows[key] = cells
+
+    identical = defaultdict(list)
+    for key, cells in sorted(rows.items()):
+        if len(cells) != len(LANGS):
+            errors.append(f"{key}: {len(cells)} cells, expected {len(LANGS)}")
+            continue
+        en_ph, en_problems = placeholders(cells[0])
+        for p in [] if key in LITERAL_PLACEHOLDER_KEYS else en_problems:
+            errors.append(f"{key} [en]: {p}")
+        for lang, cell in zip(LANGS, cells):
+            if not cell.strip():
+                errors.append(f"{key} [{lang}]: empty cell")
+                continue
+            ph, problems = placeholders(cell)
+            if key in LITERAL_PLACEHOLDER_KEYS:
+                problems = []
+            for p in problems:
+                errors.append(f"{key} [{lang}]: {p}")
+            if ph != en_ph:
+                errors.append(
+                    f"{key} [{lang}]: placeholders {dict(ph)} != en {dict(en_ph)}"
+                )
+            if lang != "en" and cell == cells[0]:
+                identical[lang].append(key)
+            if lang in ("ru", "ja", "ar") and not script_of(lang, cell):
+                warnings.append(f"{key} [{lang}]: no {lang} script: {cell!r}")
+            # ja suffix fragments attach with a fullwidth paren and no
+            # leading space; fr puts a space before ; : ! ? -- both are
+            # correct typography, not drift.
+            ja_attach = lang == "ja" and (cell[:1] in "（【「" or cell.endswith("。"))
+            fr_punct = lang == "fr" and cell[:1].isspace() and cell[1:2] in ";:!?"
+            if not (ja_attach or fr_punct) and (
+                cell[:1].isspace(),
+                cell[-1:].isspace(),
+            ) != (cells[0][:1].isspace(), cells[0][-1:].isspace()):
+                warnings.append(f"{key} [{lang}]: edge-whitespace drift vs en")
+            if cell.count("\n") != cells[0].count("\n"):
+                warnings.append(f"{key} [{lang}]: newline count drift vs en")
+
+    # ---- plurals ----
+    plural_keys = {}
+    text = CATALOG_FILES[0].read_text(encoding="utf-8")
+    for key, per_lang in parse_plurals(text):
+        plural_keys[key] = per_lang
+        if len(per_lang) != len(LANGS):
+            errors.append(f"plural {key}: {len(per_lang)} languages, expected 7")
+            continue
+        for lang, forms in zip(LANGS, per_lang):
+            cats = [c for c, _ in forms]
+            if len(cats) != len(set(cats)):
+                errors.append(f"plural {key} [{lang}]: duplicate categories {cats}")
+            missing = REACHABLE[lang] - set(cats)
+            extra = set(cats) - REACHABLE[lang]
+            if missing:
+                errors.append(
+                    f"plural {key} [{lang}]: missing reachable {sorted(missing)}"
+                )
+            if extra:
+                errors.append(
+                    f"plural {key} [{lang}]: unreachable categories {sorted(extra)}"
+                )
+            for cat, tpl in forms:
+                ph, problems = placeholders(tpl)
+                for p in problems:
+                    errors.append(f"plural {key}.{cat} [{lang}]: {p}")
+                if set(ph) - {"count"}:
+                    errors.append(
+                        f"plural {key}.{cat} [{lang}]: non-count placeholders {dict(ph)}"
+                    )
+                if "count" not in ph and not (lang == "ar" and cat in ("zero", "one", "two")):
+                    errors.append(f"plural {key}.{cat} [{lang}]: missing {{count}}")
+                if not tpl.strip():
+                    errors.append(f"plural {key}.{cat} [{lang}]: empty")
+
+    # ---- call sites + references ----
+    referenced = set()
+    haystack = ""
+    for path in sorted(APP_SRC.glob("*.rs")):
+        src = path.read_text(encoding="utf-8")
+        if path == CATALOG_FILES[0]:
+            src = src[src.index("fn catalog()") :]  # code + tests, not rows
+        elif path in CATALOG_FILES:
+            continue
+        haystack += src
+    for key in rows:
+        if f'"{key}"' in haystack:
+            referenced.add(key)
+    call_re = re.compile(
+        r'\b(?:i18n::)?(t|tf|tn)\(\s*"([a-z][a-z0-9_.]*)"', re.S
+    )
+    for path in sorted(APP_SRC.glob("*.rs")):
+        src = path.read_text(encoding="utf-8")
+        # Call-site checks everywhere except catalog definitions in
+        # i18n_dialogs.rs (no calls there) -- i18n.rs kind/place_label
+        # use bare t("...") and are real call sites.
+        for m in call_re.finditer(src):
+            fn, key = m.group(1), m.group(2)
+            where = f"{path.name}:{src[: m.start()].count(chr(10)) + 1}"
+            referenced.add(key)
+            if fn == "tn":
+                if key not in plural_keys:
+                    errors.append(f"{where}: tn({key!r}) is not a plural key")
+                continue
+            if key not in rows:
+                errors.append(f"{where}: {fn}({key!r}) missing from catalog")
+                continue
+            en_ph, _ = placeholders(rows[key][0])
+            if fn == "t" and en_ph and key not in LITERAL_PLACEHOLDER_KEYS:
+                errors.append(
+                    f"{where}: t({key!r}) needs placeholders {dict(en_ph)} (use tf)"
+                )
+            if fn == "tf":
+                # Arg names are the ("name", ...) tuples in the &[ ... ]
+                # immediately after the key; scan a bounded window and
+                # take tuple-first strings until the closing `])`.
+                # Balanced scan of the &[ ... ] arg list (strings and
+                # char literals skipped as units).
+                i = src.find("&[", m.end(), m.end() + 80)
+                args = Counter()
+                if i != -1:
+                    depth, j = 0, i + 1
+                    while j < len(src):
+                        c = src[j]
+                        if c == '"':
+                            j = STRING_RE.match(src, j).end()
+                            continue
+                        if src.startswith("'\\''", j) or src.startswith('\'"\'', j):
+                            j += 3
+                            continue
+                        if c == "[":
+                            depth += 1
+                        elif c == "]":
+                            depth -= 1
+                            if depth == 0:
+                                break
+                        j += 1
+                    # Only tuples at depth 1 are this call's args; a
+                    # nested tf() in an arg value has its own list.
+                    args = Counter()
+                    depth, j = 0, i + 1
+                    while j < len(src):
+                        c = src[j]
+                        if c == '"':
+                            j = STRING_RE.match(src, j).end()
+                            continue
+                        if c == "[":
+                            depth += 1
+                        elif c == "]":
+                            depth -= 1
+                            if depth == 0:
+                                break
+                        elif c == "(" and depth == 1:
+                            m2 = re.match(
+                                r'\(\s*"([a-z][a-z0-9_]*)"\s*,', src[j:]
+                            )
+                            if m2:
+                                args[m2.group(1)] += 1
+                        j += 1
+                if args != en_ph:
+                    errors.append(
+                        f"{where}: tf({key!r}) args {dict(args)} != placeholders {dict(en_ph)}"
+                    )
+
+    unused = sorted(set(rows) - referenced)
+    for key in unused:
+        warnings.append(f"unused catalog key {key}")
+
+    # ---- report ----
+    print(f"catalog keys: {len(rows)}  plural keys: {len(plural_keys)}")
+    for i, lang in enumerate(LANGS):
+        filled = sum(1 for c in rows.values() if len(c) == 7 and c[i].strip())
+        same = len(identical[lang]) if lang != "en" else 0
+        print(
+            f"  {lang}: {filled}/{len(rows)} cells filled"
+            + (f", {same} identical to en" if lang != "en" else "")
+        )
+    if verbose:
+        for lang in LANGS[1:]:
+            if identical[lang]:
+                print(f"identical-to-en [{lang}]: {', '.join(identical[lang])}")
+        if unused:
+            print(f"unused keys ({len(unused)}): {', '.join(unused)}")
+    for w in warnings:
+        print(f"warning: {w}")
+    for e in errors:
+        print(f"ERROR: {e}")
+    print(
+        f"result: {len(errors)} error(s), {len(warnings)} warning(s)"
+        + (" [strict]" if strict else "")
+    )
+    return 1 if errors or (strict and warnings) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

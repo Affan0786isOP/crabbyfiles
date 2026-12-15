@@ -13,14 +13,16 @@
 //! platform clipboard), PNG screenshot, and a calculator.
 //!
 //! Env hooks for screenshots/tests:
-//!   CRABBY_SHELL_VIEW=launcher|tasks|control|settings|utilities|
+//!   CRABBY_SHELL_VIEW=launcher|tasks|control|utilities|
 //!                     notifications|clipboard|calculator
-//!   CRABBY_SETTINGS_CATEGORY=display|sound|network|personalization|
-//!     accounts|privacy|accessibility
-//!   CRABBY_SETTINGS_FILE=/path/settings.toml (isolated preferences)
 //!   CRABBY_SHELL_RENDER=/path/out.ppm  (headless render, then exit;
 //!                     seeds demo notifications/clipboard for QA)
 //!   CRABBY_SHELL_CONFIG=/path/config   CRABBY_SCREENSHOT_DIR=/path
+//!   CRABBY_SHELL_VIEW=launcher|tasks|control|settings|utilities
+//!   CRABBY_SETTINGS_CATEGORY=display|sound|network|personalization|
+//!     accounts|privacy|accessibility
+//!   CRABBY_SETTINGS_FILE=/path/settings.toml (isolated preferences)
+//!   CRABBY_SHELL_RENDER=/path/out.ppm  (headless render, then exit)
 
 use std::cell::RefCell;
 use std::collections::HashMap;

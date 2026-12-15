@@ -9,6 +9,9 @@ Status key: `[x]` done and verified in the VM · `[~]` implemented but
 partial or awaiting real-hardware/real-service verification · `[ ]` not yet.
 
 Last audited: 2026-12-13 (overnight QA; 478 tests green, ~100.4k lines Rust).
+Status since then: v0.1.3 pre-release (2026-12-14), 620 tests;
+see `docs/TRACKER.md` for live status — this plan is the phase map,
+not the current-state record.
 
 ## Phase 1 — Foundation + Platform
 - [x] foundation crate: geometry, color, config, crypto, TLS 1.3, i18n

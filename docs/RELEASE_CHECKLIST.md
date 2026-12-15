@@ -45,8 +45,9 @@ unless the exception is written next to it.
 - [ ] Developer ID signed + notarized, Gatekeeper checked on a
       clean Mac; until then release notes + `INSTALL-MACOS.md`
       state unsigned/unnotarized and the right-click-Open steps.
-- [ ] Smoke test on a real Mac (still outstanding for v0.1.0:
-      CI-built only, never launched on macOS).
+- [ ] Smoke test on a real Mac (still outstanding as of v0.1.3:
+      CI runs tests + GUI smoke on Apple Silicon, but the app has
+      never launched on a real Mac).
 
 ## Cross-platform
 - [ ] Nearby sharing between a real Windows and Linux machine (PIN match,
@@ -68,7 +69,8 @@ unless the exception is written next to it.
 - [ ] Tag the release commit (`vX.Y.Z`) with clean git history.
 - [ ] Attach binaries/installers + checksums (SHA-256) to the release.
 - [ ] Push to GitHub (public repo: crabbyfiles/crabbyfiles).
-- [ ] CI green on the release commit (fmt, tests, zero-deps, native
+- [ ] CI green on the release commit (fmt, tests, dependency
+      allowlist + `cargo audit`, native
       Linux/Windows/macOS artifacts).
 - [ ] GitHub Release: tag, per-OS artifacts (Windows zip = exe +
       crabby_shell.dll + LICENSE; macOS zip = .app +

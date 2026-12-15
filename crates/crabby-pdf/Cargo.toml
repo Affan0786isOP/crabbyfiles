@@ -1,0 +1,17 @@
+[package]
+name = "crabby-pdf"
+version = "0.1.3"
+edition = "2021"
+license = "MIT"
+description = "Crabby PDF: standalone PDF reader / editor-lite on the Crabby UI engine (own platform/render/text/theme crates, no frameworks, no C)"
+
+[[bin]]
+name = "crabby-pdf"
+path = "src/main.rs"
+
+[dependencies]
+foundation = { path = "../foundation" }
+platform = { path = "../platform" }
+render = { path = "../render" }
+crabby-text = { path = "../text" }
+ui = { path = "../ui" }

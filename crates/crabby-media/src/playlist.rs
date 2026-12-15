@@ -1,0 +1,180 @@
+//! Playlists and recently-played history. Playlists reference track
+//! ids (stable within a `Library`); dangling ids after a library
+//! removal are skipped by consumers, never a panic.
+
+use crate::library::Library;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Playlist {
+    pub name: String,
+    pub track_ids: Vec<u64>,
+}
+
+impl Playlist {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            track_ids: Vec::new(),
+        }
+    }
+
+    /// Append; returns false when already present and `allow_dupes`
+    /// is false.
+    pub fn add(&mut self, id: u64, allow_dupes: bool) -> bool {
+        if !allow_dupes && self.track_ids.contains(&id) {
+            return false;
+        }
+        self.track_ids.push(id);
+        true
+    }
+
+    pub fn remove_at(&mut self, index: usize) -> Option<u64> {
+        if index < self.track_ids.len() {
+            Some(self.track_ids.remove(index))
+        } else {
+            None
+        }
+    }
+
+    pub fn remove_all(&mut self, id: u64) -> usize {
+        let before = self.track_ids.len();
+        self.track_ids.retain(|t| *t != id);
+        before - self.track_ids.len()
+    }
+
+    /// Move an entry; indices are clamped, out-of-range is a no-op.
+    pub fn move_entry(&mut self, from: usize, to: usize) -> bool {
+        if from >= self.track_ids.len() || self.track_ids.is_empty() {
+            return false;
+        }
+        let to = to.min(self.track_ids.len() - 1);
+        let id = self.track_ids.remove(from);
+        self.track_ids.insert(to, id);
+        true
+    }
+
+    pub fn clear(&mut self) {
+        self.track_ids.clear();
+    }
+
+    /// Sum of known durations; unknown-duration tracks count as 0 and
+    /// are reported separately so the UI can say "12 tracks, 48 min
+    /// (+3 unknown)" instead of presenting a wrong total as exact.
+    pub fn total_duration(&self, library: &Library) -> (f64, usize) {
+        let mut total = 0.0;
+        let mut unknown = 0;
+        for id in &self.track_ids {
+            match library.get(*id).and_then(|t| t.duration_secs) {
+                Some(d) => total += d,
+                None => unknown += 1,
+            }
+        }
+        (total, unknown)
+    }
+}
+
+/// Most-recently-played list with play counts. Timestamps are
+/// injected (`now_secs`, Unix seconds) so the model stays testable
+/// and clock-free.
+#[derive(Clone, Debug)]
+pub struct RecentlyPlayed {
+    capacity: usize,
+    /// (track id, last played unix secs, play count), MRU first.
+    entries: Vec<(u64, u64, u32)>,
+}
+
+impl RecentlyPlayed {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            capacity: capacity.max(1),
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn record(&mut self, id: u64, now_secs: u64) {
+        let count = match self.entries.iter().position(|(t, _, _)| *t == id) {
+            Some(pos) => {
+                let (_, _, c) = self.entries.remove(pos);
+                c + 1
+            }
+            None => 1,
+        };
+        self.entries.insert(0, (id, now_secs, count));
+        self.entries.truncate(self.capacity);
+    }
+
+    pub fn ids(&self) -> Vec<u64> {
+        self.entries.iter().map(|(id, _, _)| *id).collect()
+    }
+
+    pub fn play_count(&self, id: u64) -> u32 {
+        self.entries
+            .iter()
+            .find(|(t, _, _)| *t == id)
+            .map(|(_, _, c)| *c)
+            .unwrap_or(0)
+    }
+
+    pub fn last_played(&self, id: u64) -> Option<u64> {
+        self.entries
+            .iter()
+            .find(|(t, _, _)| *t == id)
+            .map(|(_, ts, _)| *ts)
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+impl Default for RecentlyPlayed {
+    fn default() -> Self {
+        Self::new(50)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::track::Track;
+    use std::path::PathBuf;
+
+    #[test]
+    fn playlist_ops_and_duration() {
+        let mut lib = Library::new();
+        let mk = |lib: &mut Library, name: &str, dur: Option<f64>| {
+            let mut t = Track::from_path(0, PathBuf::from(format!("/m/{name}.mp3")), 1).unwrap();
+            t.duration_secs = dur;
+            lib.insert(t)
+        };
+        let a = mk(&mut lib, "a", Some(100.0));
+        let b = mk(&mut lib, "b", None);
+        let c = mk(&mut lib, "c", Some(50.0));
+
+        let mut pl = Playlist::new("Evening");
+        assert!(pl.add(a, false));
+        assert!(!pl.add(a, false));
+        assert!(pl.add(b, false));
+        assert!(pl.add(c, false));
+        assert_eq!(pl.total_duration(&lib), (150.0, 1));
+        assert!(pl.move_entry(2, 0));
+        assert_eq!(pl.track_ids, vec![c, a, b]);
+        assert_eq!(pl.remove_at(1), Some(a));
+        assert_eq!(pl.remove_all(b), 1);
+        assert_eq!(pl.track_ids, vec![c]);
+    }
+
+    #[test]
+    fn recently_played_mru_counts_and_cap() {
+        let mut recent = RecentlyPlayed::new(3);
+        recent.record(1, 100);
+        recent.record(2, 110);
+        recent.record(1, 120);
+        assert_eq!(recent.ids(), vec![1, 2]);
+        assert_eq!(recent.play_count(1), 2);
+        assert_eq!(recent.last_played(1), Some(120));
+        recent.record(3, 130);
+        recent.record(4, 140);
+        assert_eq!(recent.ids(), vec![4, 3, 1]);
+    }
+}

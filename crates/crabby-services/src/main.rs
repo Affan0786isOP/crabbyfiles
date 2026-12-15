@@ -1,0 +1,1391 @@
+//! Crabby Services — standalone service manager on the Crabby UI
+//! engine (own platform/render/text/theme crates, no frameworks, no
+//! new dependencies). Lists systemd services (SysV init fallback;
+//! Windows SCM / launchd parsers ready, bindings stubbed), with
+//! search, state filters, a detail pane and start/stop/restart/
+//! enable/disable behind an opaque confirmation dialog. Privilege
+//! failures are reported honestly; nothing runs through sudo.
+//!
+//!   crabby-services [--theme light|dark|glass]
+//!   crabby-services --render out.png [--confirm-dialog]
+//!   crabby-services --once | --json
+//! Env equivalents: CRABBY_SERVICES_THEME, CRABBY_SERVICES_RENDER.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::time::Duration;
+
+use crabby_services::*;
+use crabby_text::{AlphaBitmap, Font};
+use foundation::{Color, Point, Rect};
+use platform::{create_window, Event, Key, MouseButton, WindowConfig};
+use render::{Framebuffer, Painter};
+use ui::{Theme, ThemeKind};
+
+const BRAND: Color = Color::rgb(0xf0, 0x64, 0x23);
+const GREEN: Color = Color::rgb(0x22, 0xc5, 0x5e);
+const AMBER: Color = Color::rgb(0xf5, 0x9e, 0x0b);
+const BLUE: Color = Color::rgb(0x4c, 0xc2, 0xff);
+const ROW_H: f32 = 42.0;
+const HEADER_H: f32 = 34.0;
+
+// ---------- text (same glyph-cache approach as the explorer/shell) ----------
+struct Text {
+    font: Option<Font>,
+    cache: RefCell<HashMap<(char, u32), (AlphaBitmap, f32)>>,
+}
+impl Text {
+    fn load() -> Self {
+        Self {
+            font: crabby_text::load_ui_font(),
+            cache: RefCell::new(HashMap::new()),
+        }
+    }
+    fn width(&self, s: &str, size: f32) -> f32 {
+        self.font
+            .as_ref()
+            .map(|f| f.measure(s, size))
+            .unwrap_or(s.len() as f32 * size * 0.55)
+    }
+    fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
+        let Some(font) = &self.font else { return };
+        let k = p.scale();
+        let ds = size * k;
+        let mut pen = x;
+        for ch in s.chars() {
+            let key = (ch, (ds * 16.0).round() as u32);
+            let mut cache = self.cache.borrow_mut();
+            if !cache.contains_key(&key) {
+                let gid = font.glyph_id(ch);
+                let adv = font.advance(gid) * size / font.units_per_em() as f32;
+                cache.insert(key, (font.rasterize(gid, ds), adv));
+            }
+            let (bmp, adv) = &cache[&key];
+            let adv = *adv;
+            p.glyph_at(
+                bmp,
+                pen + bmp.left as f32 / k,
+                baseline - bmp.top as f32 / k,
+                color,
+            );
+            drop(cache);
+            pen += adv;
+        }
+    }
+    fn draw_right(
+        &self,
+        p: &mut Painter,
+        s: &str,
+        right: f32,
+        baseline: f32,
+        size: f32,
+        color: Color,
+    ) {
+        self.draw(p, s, right - self.width(s, size), baseline, size, color);
+    }
+    fn draw_center(
+        &self,
+        p: &mut Painter,
+        s: &str,
+        cx: f32,
+        baseline: f32,
+        size: f32,
+        color: Color,
+    ) {
+        self.draw(p, s, cx - self.width(s, size) / 2.0, baseline, size, color);
+    }
+    fn fit(&self, s: &str, size: f32, max: f32) -> String {
+        if self.width(s, size) <= max {
+            return s.into();
+        }
+        let mut out = String::new();
+        for ch in s.chars() {
+            if self.width(&out, size) + self.width("…", size) > max {
+                break;
+            }
+            out.push(ch);
+        }
+        out.push('…');
+        out
+    }
+    fn wrap(&self, s: &str, size: f32, max: f32, max_lines: usize) -> Vec<String> {
+        let mut lines: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        for word in s.split_whitespace() {
+            let trial = if cur.is_empty() {
+                word.to_string()
+            } else {
+                format!("{cur} {word}")
+            };
+            if self.width(&trial, size) <= max || cur.is_empty() {
+                cur = trial;
+            } else {
+                lines.push(cur);
+                cur = word.to_string();
+                if lines.len() == max_lines {
+                    break;
+                }
+            }
+        }
+        if lines.len() < max_lines && !cur.is_empty() {
+            lines.push(cur);
+        }
+        if let Some(last) = lines.last_mut() {
+            *last = self.fit(last, size, max);
+        }
+        lines
+    }
+}
+
+// ---------- app state ----------
+struct App {
+    theme: Theme,
+    services: Vec<Service>,
+    backend: Backend,
+    source_note: String,
+    query: String,
+    filter: StateFilter,
+    selected: Option<String>,
+    detail: Option<ServiceDetail>,
+    scroll: usize,
+    hover: Point,
+    status: String,
+    gate: ConfirmationGate,
+}
+
+impl App {
+    fn new(theme: Theme) -> Self {
+        let mut app = Self {
+            theme,
+            services: Vec::new(),
+            backend: Backend::native(),
+            source_note: String::new(),
+            query: String::new(),
+            filter: StateFilter::All,
+            selected: None,
+            detail: None,
+            scroll: 0,
+            hover: Point::new(-100.0, -100.0),
+            status: String::new(),
+            gate: ConfirmationGate::new(),
+        };
+        app.refresh();
+        if app.selected.is_none() {
+            if let Some(first) = app.visible().first() {
+                let id = first.id.clone();
+                app.select(&id);
+            }
+        }
+        app
+    }
+
+    fn refresh(&mut self) {
+        let d = discover();
+        self.services = d.services;
+        self.backend = d.backend;
+        self.source_note = d.source_note;
+        if let Some(id) = &self.selected {
+            if !self.services.iter().any(|s| &s.id == id) {
+                self.selected = None;
+                self.detail = None;
+                self.gate.cancel();
+            }
+        }
+        let n = self.visible().len();
+        self.scroll = self.scroll.min(n.saturating_sub(1));
+        if let Some(id) = self.selected.clone() {
+            self.detail = service_detail(self.backend, &id).ok();
+        }
+    }
+
+    fn visible(&self) -> Vec<&Service> {
+        filter_services(&self.services, &self.query, self.filter)
+    }
+
+    fn selected_service(&self) -> Option<&Service> {
+        let id = self.selected.as_ref()?;
+        self.services.iter().find(|s| &s.id == id)
+    }
+
+    fn select(&mut self, id: &str) {
+        if self.selected.as_deref() != Some(id) {
+            self.gate.cancel();
+        }
+        self.selected = Some(id.to_string());
+        self.detail = service_detail(self.backend, id).ok();
+    }
+
+    fn move_selection(&mut self, delta: i32, page: usize) {
+        let vis = self.visible();
+        if vis.is_empty() {
+            return;
+        }
+        let cur = self
+            .selected
+            .as_ref()
+            .and_then(|id| vis.iter().position(|s| &s.id == id))
+            .unwrap_or(0) as i32;
+        let next = (cur + delta).clamp(0, vis.len() as i32 - 1) as usize;
+        let id = vis[next].id.clone();
+        self.select(&id);
+        if next < self.scroll {
+            self.scroll = next;
+        } else if next >= self.scroll + page {
+            self.scroll = next + 1 - page;
+        }
+    }
+
+    /// First step of every control action: arm the confirmation
+    /// dialog. Nothing executes here.
+    fn request(&mut self, action: Action) {
+        let Some(svc) = self.selected_service().cloned() else {
+            self.status = "Select a service first".into();
+            return;
+        };
+        match self.gate.request(&svc, action) {
+            Ok(_) => self.status.clear(),
+            Err(e) => self.status = e,
+        }
+    }
+
+    fn confirm(&mut self) {
+        match self.gate.confirm(self.backend) {
+            Ok(msg) => {
+                self.status = msg;
+                self.refresh();
+            }
+            Err(e) => {
+                self.status = e;
+                self.refresh();
+            }
+        }
+    }
+}
+
+// ---------- layout (shared by draw + click) ----------
+struct Layout {
+    theme_btns: [Rect; 3],
+    refresh_btn: Rect,
+    cards: [Rect; 4],
+    search: Rect,
+    chips: [Rect; 6],
+    table: Rect,
+    detail: Rect,
+    action_btns: [Rect; 5],
+    footer: Rect,
+}
+
+fn layout(w: f32, h: f32) -> Layout {
+    let pad = 24.0;
+    let refresh_btn = Rect::new(w - pad - 92.0, 20.0, 92.0, 36.0);
+    let tx = refresh_btn.x() - 12.0 - 64.0 * 3.0;
+    let theme_btns = [
+        Rect::new(tx, 20.0, 64.0, 36.0),
+        Rect::new(tx + 64.0, 20.0, 64.0, 36.0),
+        Rect::new(tx + 128.0, 20.0, 64.0, 36.0),
+    ];
+    let card_y = 76.0;
+    let card_h = 86.0;
+    let card_w = (w - pad * 2.0 - 36.0) / 4.0;
+    let cards = [
+        Rect::new(pad, card_y, card_w, card_h),
+        Rect::new(pad + (card_w + 12.0), card_y, card_w, card_h),
+        Rect::new(pad + (card_w + 12.0) * 2.0, card_y, card_w, card_h),
+        Rect::new(pad + (card_w + 12.0) * 3.0, card_y, card_w, card_h),
+    ];
+    let search = Rect::new(pad, card_y + card_h + 14.0, 320.0, 38.0);
+    let chip_w = 88.0;
+    let mut chips = [Rect::new(0.0, 0.0, 0.0, 0.0); 6];
+    for (i, chip) in chips.iter_mut().enumerate() {
+        *chip = Rect::new(
+            search.right() + 12.0 + i as f32 * (chip_w + 8.0),
+            search.y(),
+            chip_w,
+            38.0,
+        );
+    }
+    let main_y = search.bottom() + 14.0;
+    let footer_h = 54.0;
+    let main_h = h - main_y - footer_h - 14.0;
+    let detail_w = 368.0;
+    let table = Rect::new(pad, main_y, w - pad * 2.0 - detail_w - 16.0, main_h);
+    let detail = Rect::new(table.right() + 16.0, main_y, detail_w, main_h);
+    // Action buttons pinned to the detail pane bottom: 2 + 2 + 1.
+    let bw = (detail_w - 36.0) / 2.0;
+    let bh = 40.0;
+    let by = detail.bottom() - 16.0 - bh * 3.0 - 20.0;
+    let bx = detail.x() + 16.0;
+    let action_btns = [
+        Rect::new(bx, by, bw, bh),
+        Rect::new(bx + bw + 12.0, by, bw, bh),
+        Rect::new(bx, by + bh + 10.0, bw, bh),
+        Rect::new(bx + bw + 12.0, by + bh + 10.0, bw, bh),
+        Rect::new(bx, by + (bh + 10.0) * 2.0, detail_w - 32.0, bh),
+    ];
+    let footer = Rect::new(pad, h - footer_h - 6.0, w - pad * 2.0, footer_h);
+    Layout {
+        theme_btns,
+        refresh_btn,
+        cards,
+        search,
+        chips,
+        table,
+        detail,
+        action_btns,
+        footer,
+    }
+}
+
+fn dialog_layout(w: f32, h: f32) -> (Rect, Rect, Rect) {
+    let dw = 540.0_f32.min(w - 48.0);
+    let dh = 288.0;
+    let panel = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
+    let confirm = Rect::new(
+        panel.right() - 24.0 - 150.0,
+        panel.bottom() - 24.0 - 42.0,
+        150.0,
+        42.0,
+    );
+    let cancel = Rect::new(confirm.x() - 12.0 - 110.0, confirm.y(), 110.0, 42.0);
+    (panel, cancel, confirm)
+}
+
+fn page_size(l: &Layout) -> usize {
+    (((l.table.height() - HEADER_H) / ROW_H).floor() as usize).max(1)
+}
+
+// ---------- drawing ----------
+fn panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
+    let t = &app.theme;
+    if t.is_glass() {
+        p.shadow(
+            r,
+            radius,
+            Point::new(0.0, 6.0),
+            18.0,
+            Color::BLACK.with_alpha(90),
+        );
+        p.glass_panel(r, radius, t.content, 6.0);
+    } else {
+        p.rounded_rect(r, radius, t.content);
+    }
+    p.border(r, radius, 1.0, t.border);
+}
+
+fn state_color(app: &App, state: ServiceState) -> Color {
+    match state {
+        ServiceState::Running => GREEN,
+        ServiceState::Failed => app.theme.danger,
+        ServiceState::Starting | ServiceState::Stopping => AMBER,
+        ServiceState::Exited => BLUE,
+        _ => app.theme.text_faint,
+    }
+}
+
+/// Small vector glyphs for the action buttons (no emoji, no font icons).
+fn action_icon(p: &mut Painter, action: Action, cx: f32, cy: f32, color: Color) {
+    match action {
+        Action::Start => p.polygon(
+            &[
+                Point::new(cx - 4.0, cy - 6.0),
+                Point::new(cx - 4.0, cy + 6.0),
+                Point::new(cx + 6.0, cy),
+            ],
+            color,
+        ),
+        Action::Stop => p.rounded_rect(Rect::new(cx - 5.0, cy - 5.0, 10.0, 10.0), 2.0, color),
+        Action::Restart => {
+            // Circular arrow: arc segments + arrowhead.
+            let mut prev: Option<Point> = None;
+            for i in 0..=10 {
+                let a = -0.6 + i as f32 / 10.0 * 4.6;
+                let pt = Point::new(cx + a.cos() * 6.0, cy + a.sin() * 6.0);
+                if let Some(prev) = prev {
+                    p.line(prev, pt, 2.0, color);
+                }
+                prev = Some(pt);
+            }
+            p.polygon(
+                &[
+                    Point::new(cx + 8.0, cy - 7.0),
+                    Point::new(cx + 2.0, cy - 8.0),
+                    Point::new(cx + 5.0, cy - 2.0),
+                ],
+                color,
+            );
+        }
+        Action::Enable => {
+            p.line(
+                Point::new(cx - 6.0, cy),
+                Point::new(cx - 2.0, cy + 5.0),
+                2.4,
+                color,
+            );
+            p.line(
+                Point::new(cx - 2.0, cy + 5.0),
+                Point::new(cx + 7.0, cy - 6.0),
+                2.4,
+                color,
+            );
+        }
+        Action::Disable => {
+            p.line(
+                Point::new(cx - 5.0, cy - 5.0),
+                Point::new(cx + 5.0, cy + 5.0),
+                2.4,
+                color,
+            );
+            p.line(
+                Point::new(cx + 5.0, cy - 5.0),
+                Point::new(cx - 5.0, cy + 5.0),
+                2.4,
+                color,
+            );
+        }
+    }
+}
+
+fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+    let t = &app.theme;
+    let l = layout(w, h);
+    let mut p = Painter::new(fb);
+    p.set_scale(scale);
+
+    if t.is_glass() {
+        p.rounded_rect_gradient(
+            Rect::new(0.0, 0.0, w, h),
+            0.0,
+            Color::rgb(0x1e, 0x3a, 0x5f),
+            Color::rgb(0x10, 0x1e, 0x33),
+        );
+        p.circle(Point::new(w * 0.88, h * 0.10), 170.0, BRAND.with_alpha(30));
+        p.circle(Point::new(w * 0.06, h * 0.92), 140.0, BLUE.with_alpha(24));
+    } else {
+        p.clear(t.background);
+    }
+
+    // Header.
+    let cy = 38.0;
+    p.circle(Point::new(44.0, cy), 17.0, BRAND);
+    p.circle(Point::new(38.0, cy - 5.0), 3.2, Color::WHITE);
+    p.circle(Point::new(50.0, cy - 5.0), 3.2, Color::WHITE);
+    p.circle(
+        Point::new(38.0, cy - 5.0),
+        1.5,
+        Color::rgb(0x1b, 0x1b, 0x1b),
+    );
+    p.circle(
+        Point::new(50.0, cy - 5.0),
+        1.5,
+        Color::rgb(0x1b, 0x1b, 0x1b),
+    );
+    text.draw(&mut p, "Crabby Services", 72.0, 36.0, 22.0, t.text);
+    let c = counts(&app.services);
+    let privilege = if is_elevated() {
+        "running as root".to_string()
+    } else {
+        "not elevated: control may need administrator approval".to_string()
+    };
+    let sub = format!(
+        "{} services  ·  {}  ·  {}",
+        c.total, app.source_note, privilege
+    );
+    text.draw(
+        &mut p,
+        &text.fit(&sub, 13.0, l.theme_btns[0].x() - 84.0),
+        73.0,
+        58.0,
+        13.0,
+        t.text_muted,
+    );
+
+    // Theme segmented control + Refresh.
+    let seg = Rect::new(l.theme_btns[0].x(), l.theme_btns[0].y(), 64.0 * 3.0, 36.0);
+    p.rounded_rect(seg, 10.0, t.control);
+    p.border(seg, 10.0, 1.0, t.border);
+    for (i, (label, kind)) in [
+        ("Light", ThemeKind::Light),
+        ("Dark", ThemeKind::Dark),
+        ("Glass", ThemeKind::Glass),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let r = l.theme_btns[i];
+        if t.kind == *kind {
+            p.rounded_rect(
+                Rect::new(r.x() + 3.0, r.y() + 3.0, r.width() - 6.0, r.height() - 6.0),
+                8.0,
+                if t.is_glass() { BRAND } else { t.accent },
+            );
+        }
+        let col = if t.kind == *kind {
+            Color::WHITE
+        } else {
+            t.text_muted
+        };
+        text.draw_center(&mut p, label, r.center().x, r.center().y + 5.0, 13.0, col);
+    }
+    let rb = l.refresh_btn;
+    p.rounded_rect(
+        rb,
+        10.0,
+        if rb.contains(app.hover) {
+            t.control_hover
+        } else {
+            t.control
+        },
+    );
+    p.border(rb, 10.0, 1.0, t.border);
+    text.draw_center(
+        &mut p,
+        "Refresh",
+        rb.center().x,
+        rb.center().y + 5.0,
+        13.0,
+        t.text,
+    );
+
+    draw_cards(app, text, &mut p, &l, &c);
+
+    // Search.
+    let s = l.search;
+    p.rounded_rect(s, 10.0, t.control);
+    p.border(s, 10.0, 1.0, t.border);
+    p.circle_border(
+        Point::new(s.x() + 20.0, s.center().y - 2.0),
+        6.0,
+        1.8,
+        t.text_faint,
+    );
+    p.line(
+        Point::new(s.x() + 24.5, s.center().y + 2.5),
+        Point::new(s.x() + 29.0, s.center().y + 7.0),
+        1.8,
+        t.text_faint,
+    );
+    if app.query.is_empty() {
+        text.draw(
+            &mut p,
+            "Search name or description…",
+            s.x() + 38.0,
+            s.center().y + 5.0,
+            14.0,
+            t.text_faint,
+        );
+    } else {
+        text.draw(
+            &mut p,
+            &text.fit(&app.query, 14.0, s.width() - 52.0),
+            s.x() + 38.0,
+            s.center().y + 5.0,
+            14.0,
+            t.text,
+        );
+    }
+
+    // Filter chips.
+    for (i, filter) in StateFilter::ALL.iter().enumerate() {
+        let r = l.chips[i];
+        let on = app.filter == *filter;
+        p.rounded_rect(
+            r,
+            19.0,
+            if on {
+                if t.is_glass() {
+                    BRAND
+                } else {
+                    t.accent
+                }
+            } else if r.contains(app.hover) {
+                t.control_hover
+            } else {
+                t.control
+            },
+        );
+        p.border(r, 19.0, 1.0, if on { Color::TRANSPARENT } else { t.border });
+        text.draw_center(
+            &mut p,
+            filter.label(),
+            r.center().x,
+            r.center().y + 5.0,
+            13.0,
+            if on { Color::WHITE } else { t.text_muted },
+        );
+    }
+
+    let vis = app.visible();
+    draw_table(app, text, &mut p, &l, &vis);
+    draw_detail(app, text, &mut p, &l);
+
+    // Footer status / hint.
+    let hint = if app.status.is_empty() {
+        format!(
+            "{} of {} services shown  ·  type to search  ·  Up/Down select  ·  F5 refresh  ·  actions always ask first",
+            vis.len(),
+            app.services.len()
+        )
+    } else {
+        app.status.clone()
+    };
+    let is_error = !app.status.is_empty()
+        && (app.status.contains("Could not") || app.status.contains("privileges"));
+    text.draw(
+        &mut p,
+        &text.fit(&hint, 13.0, l.footer.width()),
+        l.footer.x(),
+        l.footer.y() + 26.0,
+        13.0,
+        if is_error { t.danger } else { t.text_faint },
+    );
+
+    if let Some(pending) = &app.gate.pending {
+        draw_confirm_dialog(app, text, &mut p, w, h, pending);
+    }
+}
+
+fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout, c: &Counts) {
+    let t = &app.theme;
+    let cards = [
+        (
+            "RUNNING",
+            c.running,
+            GREEN,
+            format!("of {} services", c.total),
+        ),
+        (
+            "STOPPED",
+            c.stopped,
+            t.text_faint,
+            "inactive or exited".to_string(),
+        ),
+        (
+            "FAILED",
+            c.failed,
+            t.danger,
+            if c.failed == 0 {
+                "none failed".into()
+            } else {
+                "needs attention".into()
+            },
+        ),
+        (
+            "ENABLED AT BOOT",
+            c.enabled,
+            BLUE,
+            "start automatically".to_string(),
+        ),
+    ];
+    for (i, (label, value, color, sub)) in cards.iter().enumerate() {
+        let r = l.cards[i];
+        panel(app, p, r, t.radius_lg);
+        p.circle(Point::new(r.x() + 22.0, r.y() + 22.0), 5.0, *color);
+        text.draw(p, label, r.x() + 36.0, r.y() + 27.0, 12.0, t.text_muted);
+        text.draw(
+            p,
+            &value.to_string(),
+            r.x() + 16.0,
+            r.y() + 62.0,
+            30.0,
+            t.text,
+        );
+        let num_w = text.width(&value.to_string(), 30.0);
+        text.draw(
+            p,
+            sub,
+            r.x() + 24.0 + num_w,
+            r.y() + 62.0,
+            12.0,
+            t.text_muted,
+        );
+    }
+}
+
+fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Service]) {
+    let t = &app.theme;
+    panel(app, p, l.table, t.radius_lg);
+    let pill_w = 96.0;
+    let pill_x = l.table.right() - 16.0 - 84.0 - pill_w;
+    let startup_r = l.table.right() - 16.0;
+    let name_x = l.table.x() + 16.0;
+    let name_w = pill_x - name_x - 16.0;
+
+    let hy = l.table.y() + HEADER_H / 2.0 + 5.0;
+    text.draw(p, "Service", name_x, hy, 13.0, t.text_muted);
+    text.draw(p, "Status", pill_x + 4.0, hy, 13.0, t.text_muted);
+    text.draw_right(p, "Startup", startup_r, hy, 13.0, t.text_muted);
+    p.line(
+        Point::new(l.table.x() + 12.0, l.table.y() + HEADER_H),
+        Point::new(l.table.right() - 12.0, l.table.y() + HEADER_H),
+        1.0,
+        t.border,
+    );
+
+    if vis.is_empty() {
+        let msg = if app.services.is_empty() {
+            text.fit(&app.source_note, 14.0, l.table.width() - 48.0)
+        } else {
+            "No services match your search and filter.".to_string()
+        };
+        text.draw_center(
+            p,
+            &msg,
+            l.table.center().x,
+            l.table.y() + HEADER_H + 48.0,
+            14.0,
+            t.text_muted,
+        );
+        return;
+    }
+
+    let page = page_size(l);
+    let rows_y = l.table.y() + HEADER_H;
+    p.push_clip(Rect::new(
+        l.table.x() + 1.0,
+        rows_y,
+        l.table.width() - 2.0,
+        l.table.height() - HEADER_H - 4.0,
+    ));
+    for (i, svc) in vis.iter().skip(app.scroll).take(page).enumerate() {
+        let idx = app.scroll + i;
+        let r = Rect::new(
+            l.table.x() + 6.0,
+            rows_y + 4.0 + i as f32 * ROW_H,
+            l.table.width() - 12.0,
+            ROW_H - 2.0,
+        );
+        let selected = app.selected.as_deref() == Some(svc.id.as_str());
+        if selected {
+            p.rounded_rect(r, 8.0, t.surface_selected);
+            p.rounded_rect(
+                Rect::new(r.x(), r.y() + 6.0, 3.0, r.height() - 12.0),
+                1.5,
+                BRAND,
+            );
+        } else if r.contains(app.hover) {
+            p.rounded_rect(r, 8.0, t.surface_hover);
+        } else if idx % 2 == 1 && !t.is_glass() {
+            p.rounded_rect(r, 8.0, t.surface_hover.with_alpha(90));
+        }
+
+        let color = state_color(app, svc.state);
+        p.circle(Point::new(name_x + 4.0, r.y() + 15.0), 4.0, color);
+        text.draw(
+            p,
+            &text.fit(&svc.name, 14.0, name_w - 18.0),
+            name_x + 16.0,
+            r.y() + 20.0,
+            14.0,
+            t.text,
+        );
+        if !svc.description.is_empty() {
+            text.draw(
+                p,
+                &text.fit(&svc.description, 12.0, name_w - 18.0),
+                name_x + 16.0,
+                r.y() + 36.0,
+                12.0,
+                t.text_faint,
+            );
+        }
+
+        // Status pill.
+        let pill = Rect::new(pill_x, r.center().y - 12.0, pill_w, 24.0);
+        p.rounded_rect(
+            pill,
+            12.0,
+            color.with_alpha(if t.is_dark() { 52 } else { 36 }),
+        );
+        p.circle(Point::new(pill.x() + 14.0, pill.center().y), 3.5, color);
+        text.draw(
+            p,
+            svc.state.label(),
+            pill.x() + 24.0,
+            pill.center().y + 5.0,
+            13.0,
+            t.text,
+        );
+
+        text.draw_right(
+            p,
+            svc.startup.label(),
+            startup_r,
+            r.center().y + 5.0,
+            13.0,
+            if svc.startup.is_enabled() {
+                t.text
+            } else {
+                t.text_muted
+            },
+        );
+    }
+    p.pop_clip();
+
+    if vis.len() > page {
+        let track = Rect::new(
+            l.table.right() - 8.0,
+            rows_y + 6.0,
+            4.0,
+            l.table.height() - HEADER_H - 12.0,
+        );
+        p.rounded_rect(track, 2.0, t.border.with_alpha(90));
+        let thumb_h = (track.height() * page as f32 / vis.len() as f32).max(28.0);
+        let max_scroll = vis.len() - page;
+        let frac = app.scroll.min(max_scroll) as f32 / max_scroll as f32;
+        p.rounded_rect(
+            Rect::new(
+                track.x(),
+                track.y() + (track.height() - thumb_h) * frac,
+                4.0,
+                thumb_h,
+            ),
+            2.0,
+            t.text_faint,
+        );
+    }
+}
+
+fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+    let t = &app.theme;
+    panel(app, p, l.detail, t.radius_lg);
+    let x = l.detail.x() + 16.0;
+    let inner_w = l.detail.width() - 32.0;
+
+    let Some(svc) = app.selected_service() else {
+        text.draw(
+            p,
+            "No service selected",
+            x,
+            l.detail.y() + 36.0,
+            16.0,
+            t.text,
+        );
+        text.draw(
+            p,
+            "Select a service to see its details and controls.",
+            x,
+            l.detail.y() + 60.0,
+            13.0,
+            t.text_muted,
+        );
+        return;
+    };
+
+    let color = state_color(app, svc.state);
+    p.circle(Point::new(x + 5.0, l.detail.y() + 27.0), 5.0, color);
+    text.draw(
+        p,
+        &text.fit(&svc.name, 19.0, inner_w - 20.0),
+        x + 18.0,
+        l.detail.y() + 34.0,
+        19.0,
+        t.text,
+    );
+    text.draw(
+        p,
+        &text.fit(&svc.id, 12.0, inner_w),
+        x,
+        l.detail.y() + 54.0,
+        12.0,
+        t.text_faint,
+    );
+    let mut y = l.detail.y() + 78.0;
+    if !svc.description.is_empty() {
+        for line in text.wrap(&svc.description, 13.0, inner_w, 2) {
+            text.draw(p, &line, x, y, 13.0, t.text_muted);
+            y += 18.0;
+        }
+        y += 4.0;
+    }
+    p.line(
+        Point::new(x, y),
+        Point::new(l.detail.right() - 16.0, y),
+        1.0,
+        t.border,
+    );
+    y += 24.0;
+
+    let d = app.detail.as_ref();
+    let mut fields: Vec<(&str, String)> = vec![
+        (
+            "Status",
+            format!(
+                "{} ({}/{})",
+                svc.state.label(),
+                svc.active_state,
+                svc.sub_state
+            ),
+        ),
+        ("Startup", svc.startup.label().to_string()),
+        (
+            "Load state",
+            if svc.load_state.is_empty() {
+                "—".into()
+            } else {
+                svc.load_state.clone()
+            },
+        ),
+        ("Source", svc.backend.label().to_string()),
+    ];
+    if let Some(d) = d {
+        if let Some(pid) = d.main_pid {
+            fields.push(("Main PID", pid.to_string()));
+        }
+        if let Some(mem) = d.memory_current {
+            fields.push(("Memory", human_bytes(mem)));
+        }
+        if let Some(tasks) = d.tasks_current {
+            fields.push(("Tasks", tasks.to_string()));
+        }
+        if let Some(n) = d.n_restarts {
+            if n > 0 {
+                fields.push(("Restarts", n.to_string()));
+            }
+        }
+        if !d.active_since.is_empty() && svc.state.is_running() {
+            fields.push(("Active since", d.active_since.clone()));
+        }
+        if !d.exec_start.is_empty() {
+            fields.push(("Exec", d.exec_start.clone()));
+        }
+        if !d.fragment_path.is_empty() {
+            fields.push(("Unit file", d.fragment_path.clone()));
+        }
+    }
+    let btn_top = l.action_btns[0].y();
+    for (label, value) in &fields {
+        if y > btn_top - 30.0 {
+            break;
+        }
+        text.draw(p, label, x, y, 13.0, t.text_muted);
+        let value = text.fit(value, 13.0, inner_w - 108.0);
+        text.draw_right(p, &value, l.detail.right() - 16.0, y, 13.0, t.text);
+        y += 21.0;
+    }
+
+    // Action buttons, disabled with reason when unavailable.
+    for (i, action) in Action::ALL.iter().enumerate() {
+        let r = l.action_btns[i];
+        let available = action.availability(svc).is_ok();
+        let destructive = matches!(action, Action::Stop | Action::Disable);
+        let fill = if !available {
+            if t.is_glass() {
+                Color::WHITE.with_alpha(16)
+            } else {
+                t.control.with_alpha(110)
+            }
+        } else if destructive {
+            Color::rgb(0xdc, 0x26, 0x26)
+        } else if r.contains(app.hover) {
+            t.control_hover
+        } else {
+            t.control
+        };
+        p.rounded_rect(r, 10.0, fill);
+        if !(destructive && available) {
+            p.border(
+                r,
+                10.0,
+                1.0,
+                t.border.with_alpha(if available { 255 } else { 110 }),
+            );
+        }
+        let fg = if destructive && available {
+            Color::WHITE
+        } else if available {
+            t.text
+        } else {
+            t.text_faint
+        };
+        let label_w = text.width(action.label(), 14.0);
+        let start_x = r.center().x - (label_w + 24.0) / 2.0;
+        action_icon(p, *action, start_x + 7.0, r.center().y, fg);
+        text.draw(
+            p,
+            action.label(),
+            start_x + 24.0,
+            r.center().y + 5.0,
+            14.0,
+            fg,
+        );
+    }
+}
+
+/// Opaque confirmation dialog: even in Glass the panel is fully
+/// opaque (`dialog_surface`) so the table never bleeds through.
+fn draw_confirm_dialog(
+    app: &App,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pending: &PendingAction,
+) {
+    let t = &app.theme;
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(150));
+    let (panel_r, cancel, confirm) = dialog_layout(w, h);
+    p.shadow(
+        panel_r,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(140),
+    );
+    p.rounded_rect(panel_r, 16.0, t.dialog_surface());
+    p.border(panel_r, 16.0, 1.0, t.border.with_alpha(255));
+
+    let x = panel_r.x() + 24.0;
+    let inner_w = panel_r.width() - 48.0;
+    // Warning triangle (vector).
+    let cx = x + 14.0;
+    let cy = panel_r.y() + 38.0;
+    p.polygon(
+        &[
+            Point::new(cx, cy - 14.0),
+            Point::new(cx - 15.0, cy + 12.0),
+            Point::new(cx + 15.0, cy + 12.0),
+        ],
+        AMBER,
+    );
+    p.line(
+        Point::new(cx, cy - 4.0),
+        Point::new(cx, cy + 4.0),
+        2.6,
+        Color::rgb(0x1b, 0x1b, 0x1b),
+    );
+    p.circle(Point::new(cx, cy + 8.0), 1.6, Color::rgb(0x1b, 0x1b, 0x1b));
+
+    let title = format!("{} {}?", pending.action.label(), pending.service_id);
+    text.draw(
+        p,
+        &text.fit(&title, 19.0, inner_w - 44.0),
+        x + 42.0,
+        panel_r.y() + 46.0,
+        19.0,
+        t.text,
+    );
+
+    let mut y = panel_r.y() + 82.0;
+    for line in text.wrap(&pending.consequence, 14.0, inner_w, 3) {
+        text.draw(p, &line, x, y, 14.0, t.text_muted);
+        y += 20.0;
+    }
+    y += 8.0;
+    // Exact command, in an opaque inset.
+    let cmd_r = Rect::new(x, y, inner_w, 38.0);
+    p.rounded_rect(cmd_r, 8.0, t.dialog_card());
+    p.border(cmd_r, 8.0, 1.0, t.border.with_alpha(255));
+    text.draw(
+        p,
+        &text.fit(&pending.command, 13.0, inner_w - 24.0),
+        x + 12.0,
+        cmd_r.center().y + 5.0,
+        13.0,
+        t.text,
+    );
+    y = cmd_r.bottom() + 28.0;
+    text.draw(
+        p,
+        &text.fit(&pending.undo_note, 13.0, inner_w),
+        x,
+        y,
+        13.0,
+        t.text_faint,
+    );
+    if !is_elevated() {
+        text.draw(
+            p,
+            "Administrator approval may be required; failures are reported, never retried with sudo.",
+            x,
+            y + 20.0,
+            12.0,
+            t.text_faint,
+        );
+    }
+
+    p.rounded_rect(
+        cancel,
+        10.0,
+        if cancel.contains(app.hover) {
+            t.control_hover.with_alpha(255)
+        } else {
+            t.dialog_card()
+        },
+    );
+    p.border(cancel, 10.0, 1.0, t.border.with_alpha(255));
+    text.draw_center(
+        p,
+        "Cancel",
+        cancel.center().x,
+        cancel.center().y + 5.0,
+        14.0,
+        t.text,
+    );
+
+    let destructive = matches!(
+        pending.action,
+        Action::Stop | Action::Disable | Action::Restart
+    );
+    p.rounded_rect(
+        confirm,
+        10.0,
+        if destructive {
+            Color::rgb(0xdc, 0x26, 0x26)
+        } else if t.is_glass() {
+            BRAND
+        } else {
+            t.accent
+        },
+    );
+    text.draw_center(
+        p,
+        &format!("{} service", pending.action.label()),
+        confirm.center().x,
+        confirm.center().y + 5.0,
+        14.0,
+        Color::WHITE,
+    );
+}
+
+// ---------- input ----------
+fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
+    let pt = Point::new(x, y);
+    if app.gate.pending.is_some() {
+        let (_, cancel, confirm) = dialog_layout(w, h);
+        if confirm.contains(pt) {
+            app.confirm();
+        } else if cancel.contains(pt) {
+            app.gate.cancel();
+            app.status = "Cancelled; no change was made".into();
+        }
+        return;
+    }
+    let l = layout(w, h);
+    for (i, kind) in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass]
+        .iter()
+        .enumerate()
+    {
+        if l.theme_btns[i].contains(pt) {
+            app.theme = match kind {
+                ThemeKind::Light => Theme::light(),
+                ThemeKind::Dark => Theme::dark(),
+                ThemeKind::Glass => Theme::glass(),
+            };
+            return;
+        }
+    }
+    if l.refresh_btn.contains(pt) {
+        app.refresh();
+        app.status = "Refreshed".into();
+        return;
+    }
+    for (i, filter) in StateFilter::ALL.iter().enumerate() {
+        if l.chips[i].contains(pt) {
+            app.filter = *filter;
+            app.scroll = 0;
+            return;
+        }
+    }
+    for (i, action) in Action::ALL.iter().enumerate() {
+        if l.action_btns[i].contains(pt) {
+            app.request(*action);
+            return;
+        }
+    }
+    if l.table.contains(pt) && y > l.table.y() + HEADER_H {
+        let idx = app.scroll
+            + ((y - l.table.y() - HEADER_H - 4.0) / ROW_H)
+                .floor()
+                .max(0.0) as usize;
+        let vis = app.visible();
+        if let Some(svc) = vis.get(idx) {
+            let id = svc.id.clone();
+            app.select(&id);
+        }
+    }
+}
+
+fn theme_from(choice: ThemeChoice) -> Theme {
+    match choice {
+        ThemeChoice::Light => Theme::light(),
+        ThemeChoice::Dark => Theme::dark(),
+        ThemeChoice::Glass => Theme::glass(),
+    }
+}
+
+fn print_once(json: bool) {
+    let d = discover();
+    if json {
+        println!("{}", services_json(&d.services));
+        return;
+    }
+    let c = counts(&d.services);
+    println!(
+        "Crabby Services — {} · {} services · {} running · {} stopped · {} failed · {} enabled",
+        d.source_note, c.total, c.running, c.stopped, c.failed, c.enabled
+    );
+    println!(
+        "{:<36} {:<10} {:<10} {}",
+        "SERVICE", "STATUS", "STARTUP", "DESCRIPTION"
+    );
+    for s in d.services.iter().take(40) {
+        println!(
+            "{:<36.36} {:<10} {:<10} {:.60}",
+            s.id,
+            s.state.label(),
+            s.startup.label(),
+            s.description
+        );
+    }
+    if d.services.len() > 40 {
+        println!("… {} services total", d.services.len());
+    }
+}
+
+fn render_png(app: &mut App, text: &Text, path: &str, confirm_dialog: bool) {
+    if confirm_dialog {
+        // Arm (never execute) a Stop on the first running service so
+        // the opaque dialog is part of visual QA.
+        if let Some(svc) = app.services.iter().find(|s| s.state.is_running()).cloned() {
+            app.select(&svc.id);
+            app.request(Action::Stop);
+        }
+    }
+    let (w, h) = (1180u32, 760u32);
+    let mut fb = Framebuffer::new(w, h);
+    draw(app, text, &mut fb, w as f32, h as f32, 1.0);
+    let png = encode_png_argb(fb.pixels(), w, h);
+    std::fs::write(path, png).expect("write screenshot png");
+    println!("rendered {path} ({w}x{h})");
+}
+
+fn main() {
+    let args = match parse_args(std::env::args().skip(1)) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("crabby-services: {e}");
+            std::process::exit(2);
+        }
+    };
+    if args.help {
+        print!("{HELP}");
+        return;
+    }
+    if args.json {
+        print_once(true);
+        return;
+    }
+    if args.once {
+        print_once(false);
+        return;
+    }
+    let choice = args
+        .theme
+        .or_else(|| {
+            std::env::var("CRABBY_SERVICES_THEME")
+                .ok()
+                .and_then(|v| parse_theme(&v))
+        })
+        .unwrap_or(ThemeChoice::Glass);
+    let mut app = App::new(theme_from(choice));
+    let text = Text::load();
+
+    if let Some(path) = args
+        .render
+        .clone()
+        .or_else(|| std::env::var("CRABBY_SERVICES_RENDER").ok())
+    {
+        render_png(&mut app, &text, &path, args.confirm_dialog);
+        return;
+    }
+
+    let config = WindowConfig {
+        title: "Crabby Services".into(),
+        width: 1100,
+        height: 720,
+    };
+    let mut window = match create_window(&config) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("crabby-services: {e}");
+            std::process::exit(1);
+        }
+    };
+    let (mut w, mut h) = window.size();
+    loop {
+        let mut dirty = true;
+        match window.next_event(Duration::from_millis(200)) {
+            Some(Event::Close) => break,
+            Some(Event::Resize { width, height }) => {
+                w = width;
+                h = height;
+            }
+            Some(Event::MouseMove { x, y, .. }) => app.hover = Point::new(x as f32, y as f32),
+            Some(Event::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                ..
+            }) => click(&mut app, x as f32, y as f32, w as f32, h as f32),
+            Some(Event::Wheel { delta_y, .. }) => {
+                if app.gate.pending.is_none() {
+                    let page = page_size(&layout(w as f32, h as f32));
+                    let n = app.visible().len();
+                    let max_scroll = n.saturating_sub(page);
+                    let step = (delta_y * 3.0).round() as i32;
+                    app.scroll = (app.scroll as i32 + step).clamp(0, max_scroll as i32) as usize;
+                }
+            }
+            Some(Event::Text(s)) => {
+                if app.gate.pending.is_none() {
+                    app.query.push_str(&s);
+                    app.scroll = 0;
+                }
+            }
+            Some(Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+            }) => {
+                let page = page_size(&layout(w as f32, h as f32));
+                if app.gate.pending.is_some() {
+                    match key {
+                        Key::Enter => app.confirm(),
+                        Key::Escape => {
+                            app.gate.cancel();
+                            app.status = "Cancelled; no change was made".into();
+                        }
+                        _ => dirty = false,
+                    }
+                } else {
+                    match key {
+                        Key::Escape => {
+                            app.query.clear();
+                            app.filter = StateFilter::All;
+                            app.scroll = 0;
+                        }
+                        Key::Backspace => {
+                            app.query.pop();
+                            app.scroll = 0;
+                        }
+                        Key::Down => app.move_selection(1, page),
+                        Key::Up => app.move_selection(-1, page),
+                        Key::PageDown => app.move_selection(page as i32, page),
+                        Key::PageUp => app.move_selection(-(page as i32), page),
+                        Key::F(5) => app.refresh(),
+                        Key::Char('r') if modifiers.primary() => app.refresh(),
+                        _ => dirty = false,
+                    }
+                }
+            }
+            _ => {}
+        }
+        if dirty {
+            let scale = window.scale_factor();
+            let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
+            let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
+            draw(&app, &text, &mut fb, w as f32, h as f32, scale);
+            window.present(fb.pixels(), pw, ph);
+        }
+    }
+}

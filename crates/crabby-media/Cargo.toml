@@ -1,0 +1,22 @@
+[package]
+name = "crabby-media"
+version = "0.1.3"
+edition = "2021"
+license = "MIT"
+description = "Crabby Media: music/video player and library for the Crabby suite, on the Crabby UI engine (pure Rust, no C/frameworks/webview)"
+
+# P1 scope: library scan + metadata + playlist/queue + playback state
+# machine + subtitle model. Audio/video *output* is an honest stub
+# (see src/player.rs StubOutput) — no decoder or audio device is wired
+# yet, and the UI labels that plainly instead of faking playback.
+#
+# Dependencies are path-only into the existing Crabby crates, which are
+# themselves pure Rust (ADR 0002). No new external crates.
+[dependencies]
+foundation = { path = "../foundation" }
+platform = { path = "../platform" }
+render = { path = "../render" }
+crabby-text = { path = "../text" }
+ui = { path = "../ui" }
+# Read-only reuse of the explorer's ID3v2 / FLAC-Vorbis preview parsers.
+crabby-core = { path = "../core" }

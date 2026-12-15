@@ -1,0 +1,17 @@
+[package]
+name = "crabby-browser"
+version = "0.1.3"
+edition = "2021"
+license = "MIT"
+description = "Crabby Browser: tabbed browser shell on the Crabby UI engine (own web engine is long-term; P1 ships tabs, address bar, history, bookmarks, downloads, find, reader extraction and privacy models)"
+
+[[bin]]
+name = "crabby-browser"
+path = "src/main.rs"
+
+[dependencies]
+foundation = { path = "../foundation" }
+platform = { path = "../platform" }
+render = { path = "../render" }
+crabby-text = { path = "../text" }
+ui = { path = "../ui" }

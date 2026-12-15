@@ -1,0 +1,17 @@
+[package]
+name = "crabby-services"
+version = "0.1.3"
+edition = "2021"
+license = "MIT"
+description = "Crabby Services: standalone service manager (systemd / SysV init, Windows SCM and launchd stubs) on the Crabby UI engine"
+
+[[bin]]
+name = "crabby-services"
+path = "src/main.rs"
+
+[dependencies]
+foundation = { path = "../foundation" }
+platform = { path = "../platform" }
+render = { path = "../render" }
+crabby-text = { path = "../text" }
+ui = { path = "../ui" }
