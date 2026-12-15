@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Crabby Task Manager
+GenericName=Task Manager
+Comment=Processes, CPU and memory at a glance
+Exec=crabby-task-manager
+Icon=crabby-task-manager
+Terminal=false
+Categories=System;
+Keywords=crabby;processes;cpu;memory;performance;kill;monitor;tasks;
+StartupNotify=true

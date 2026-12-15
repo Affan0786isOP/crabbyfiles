@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Crabby Notes
+GenericName=Notes
+Comment=Notebooks, tags and markdown notes
+Exec=crabby-notes
+Icon=crabby-notes
+Terminal=false
+Categories=Office;
+Keywords=crabby;markdown;notebook;memo;writing;tags;journal;
+StartupNotify=true

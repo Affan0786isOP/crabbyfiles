@@ -150,3 +150,51 @@ The Inno Setup installer (`packaging/windows/crabbyfiles.iss`)
 still offers its own opt-in folder context-menu task; the
 in-app Settings → System toggles cover the same ground and more,
 and either can be undone independently.
+
+## Crabby suite registration in the Shell launcher
+
+Every first-party app/tool is registered exactly once in
+`crates/crabby-shell/src/suite.rs` (`SUITE_APPS`): name, taskbar
+short label, description, launch command, vector icon, tile
+colour, category (Productivity, Internet, Media, Utilities,
+System, Security), search keywords and pinned-by-default flag.
+26 entries: Files, Terminal, Task Manager, Text Editor, Image
+Viewer, Browser, Mail, Calendar, Notes, Media Player, PDF
+Viewer, Archive Manager, Backup, Store, Calculator, Clock,
+Paint, Clipboard, Settings, Device Manager, Disk Management,
+Event Viewer, Services, Firewall, Security Center and Recovery.
+
+Where the registry surfaces:
+
+- **Start launcher** — category chips (All / the six categories /
+  Installed) over an icon grid. Typing searches suite apps and
+  discovered `.desktop` apps together, ranked (name prefix >
+  keyword > category/description, suite boost), so `zip` finds
+  Archive Manager and `systemd` finds Services. Packaged suite
+  `.desktop` files are de-duplicated against the registry by
+  program name, so nothing appears twice.
+- **Taskbar** — pinned defaults are Files, Browser, Terminal,
+  Editor, Tasks, Settings, each with its registry icon tile.
+  User-customised `pinned=` config is honoured; the exact
+  pre-suite placeholder set (xterm/firefox) migrates to the new
+  defaults on load.
+- **Suite view** — one card per category listing its apps;
+  clicking a card opens the launcher filtered to that category.
+  Built-in shell tools (Notifications, Clipboard, Calculator,
+  Screenshot, All Apps) sit below the cards.
+- **Packaging** — `packaging/linux/suite/*.desktop` (25 files;
+  CrabbyFiles keeps its canonical entry with MimeType/actions)
+  are generated from the registry by `suite::desktop_entry` and
+  a unit test fails if they drift. Settings has no binary of its
+  own, so its entry runs `crabby-shell --view=control`.
+  `crabby-shell --list-suite` dumps the registry as TSV for
+  installers/QA.
+
+Launch resolution prefers a sibling binary next to the running
+shell executable (build tree / portable bundle) and falls back
+to `PATH`. If Task Manager, Calculator or Clipboard are not
+installed yet, the launcher opens the built-in shell view
+instead of failing. Icons are vector glyphs drawn by the shell
+(no emoji, no icon font); the `Icon=` names in the desktop
+entries still need a shipped icon theme before other desktops
+show them — until then they fall back to a generic icon there.

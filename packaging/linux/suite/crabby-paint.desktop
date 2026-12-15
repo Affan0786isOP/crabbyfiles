@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Crabby Paint
+GenericName=Paint
+Comment=Brush, shapes and fill on a raster canvas
+Exec=crabby-paint
+Icon=crabby-paint
+Terminal=false
+Categories=AudioVideo;Graphics;
+Keywords=crabby;draw;drawing;art;brush;canvas;sketch;image;edit;
+StartupNotify=true

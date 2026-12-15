@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Crabby Text Editor
+GenericName=Text Editor
+Comment=Tabbed editor with syntax highlighting
+Exec=crabby-text-editor
+Icon=crabby-text-editor
+Terminal=false
+Categories=Office;
+Keywords=crabby;text;code;edit;notepad;writing;syntax;
+StartupNotify=true

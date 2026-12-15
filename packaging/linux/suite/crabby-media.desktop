@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Crabby Media Player
+GenericName=Media Player
+Comment=Music and video library and player
+Exec=crabby-media
+Icon=crabby-media
+Terminal=false
+Categories=AudioVideo;Graphics;
+Keywords=crabby;music;video;audio;player;songs;movies;playlist;
+StartupNotify=true

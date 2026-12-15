@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Crabby PDF Viewer
+GenericName=PDF Viewer
+Comment=Read, search and annotate PDF documents
+Exec=crabby-pdf
+Icon=crabby-pdf
+Terminal=false
+Categories=Office;
+Keywords=crabby;pdf;document;reader;annotations;forms;print;
+StartupNotify=true

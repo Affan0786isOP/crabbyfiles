@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Crabby Settings
+GenericName=Settings
+Comment=Display, sound, network and privacy
+Exec=crabby-shell --view=control
+Icon=crabby-settings
+Terminal=false
+Categories=System;
+Keywords=crabby;settings;preferences;control;panel;display;sound;network;privacy;personalization;
+StartupNotify=true

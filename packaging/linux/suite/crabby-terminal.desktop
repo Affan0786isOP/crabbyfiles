@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Crabby Terminal
+GenericName=Terminal
+Comment=Tabbed terminal for shell sessions
+Exec=crabby-terminal
+Icon=crabby-terminal
+Terminal=false
+Categories=Utility;
+Keywords=crabby;shell;console;command;line;bash;powershell;prompt;
+StartupNotify=true

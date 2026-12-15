@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Crabby Security Center
+GenericName=Security Center
+Comment=Protection status, quarantine and privacy
+Exec=crabby-security
+Icon=crabby-security
+Terminal=false
+Categories=System;Security;
+Keywords=crabby;security;protection;quarantine;hash;privacy;permissions;audit;
+StartupNotify=true

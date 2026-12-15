@@ -20,6 +20,13 @@ pub mod settings_search;
 pub mod settings_storage;
 pub mod settings_system_update;
 pub mod settings_time_language;
+pub mod suite;
+
+pub use suite::{
+    desktop_entry, exe_dir, launcher_apps, merge_launcher_apps, pinned_defaults, program_name,
+    resolve_launch_program, suite_app_by_exec, suite_app_by_id, suite_listing, AppSource,
+    LauncherApp, LauncherFilter, SuiteApp, SuiteCategory, SuiteIcon, SUITE_APPS,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DesktopApp {
@@ -521,16 +528,7 @@ impl Default for ShellConfig {
             start_label: "Start".into(),
             accent: "#f06423".into(),
             crab: CrabStyle::default(),
-            pinned: [
-                ("Files", "crabbyfiles"),
-                ("Terminal", "xterm"),
-                ("Browser", "firefox"),
-                ("Tasks", "@tasks"),
-                ("Settings", "@control"),
-            ]
-            .iter()
-            .map(|(a, b)| (a.to_string(), b.to_string()))
-            .collect(),
+            pinned: pinned_defaults(),
             bar_height: 56,
             show_clock: true,
             notifications_enabled: true,
@@ -604,7 +602,24 @@ impl ShellConfig {
                         })
                         .take(10)
                         .collect();
-                    if !items.is_empty() {
+                    // Migrate the pre-suite default pins (xterm /
+                    // firefox placeholders) to the suite defaults;
+                    // any user-customised set is kept as-is.
+                    const LEGACY: [(&str, &str); 5] = [
+                        ("Files", "crabbyfiles"),
+                        ("Terminal", "xterm"),
+                        ("Browser", "firefox"),
+                        ("Tasks", "@tasks"),
+                        ("Settings", "@control"),
+                    ];
+                    let is_legacy = items.len() == LEGACY.len()
+                        && items
+                            .iter()
+                            .zip(LEGACY)
+                            .all(|((l, e), (ll, le))| l == ll && e == le);
+                    if is_legacy {
+                        c.pinned = pinned_defaults();
+                    } else if !items.is_empty() {
                         c.pinned = items;
                     }
                 }
@@ -1136,6 +1151,16 @@ mod basics_tests {
         assert_eq!(c.pinned.len(), 2);
         assert_eq!(ShellConfig::parse(&c.to_text()), c);
         assert_eq!(ShellConfig::parse("accent=notacolor").accent, "#f06423");
+        // Default pins are the suite defaults; the exact pre-suite
+        // placeholder set migrates, custom pins survive.
+        assert_eq!(ShellConfig::default().pinned, pinned_defaults());
+        let legacy = ShellConfig::parse(
+            "pinned=Files:crabbyfiles;Terminal:xterm;Browser:firefox;Tasks:@tasks;Settings:@control\n",
+        );
+        assert_eq!(legacy.pinned, pinned_defaults());
+        let custom = ShellConfig::parse("pinned=Files:crabbyfiles;Terminal:xterm\n");
+        assert_eq!(custom.pinned.len(), 2);
+        assert_eq!(custom.pinned[1].1, "xterm");
     }
 
     #[test]

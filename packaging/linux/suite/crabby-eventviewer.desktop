@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Crabby Event Viewer
+GenericName=Event Viewer
+Comment=System journal and log viewer
+Exec=crabby-eventviewer
+Icon=crabby-eventviewer
+Terminal=false
+Categories=System;
+Keywords=crabby;events;logs;journal;kernel;viewer;errors;audit;
+StartupNotify=true

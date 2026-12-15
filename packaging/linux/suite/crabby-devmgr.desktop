@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Crabby Device Manager
+GenericName=Device Manager
+Comment=Hardware and connected devices
+Exec=crabby-devmgr
+Icon=crabby-devmgr
+Terminal=false
+Categories=System;
+Keywords=crabby;devices;hardware;drivers;usb;pci;manager;
+StartupNotify=true

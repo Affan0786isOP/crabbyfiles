@@ -12,13 +12,25 @@
 //! generated SVG, notification center, clipboard history (real
 //! platform clipboard), PNG screenshot, and a calculator.
 //!
+//! Suite registration: every Crabby app/tool is registered once in
+//! `crabby_shell::suite::SUITE_APPS` and surfaces here in the Start
+//! launcher (category chips + search), the taskbar pinned defaults
+//! and the Suite category view, merged with discovered `.desktop`
+//! apps (suite entries de-duplicate their packaged desktop files).
+//! Launch resolves sibling binaries next to the shell executable
+//! first, then `PATH`; Task Manager / Calculator / Clipboard fall
+//! back to the built-in shell views when not installed yet.
+//!
+//! CLI: `crabby-shell [--view=<view>] [--list-suite]`
 //! Env hooks for screenshots/tests:
-//!   CRABBY_SHELL_VIEW=launcher|tasks|control|utilities|
+//!   CRABBY_SHELL_VIEW=launcher|tasks|control|settings|utilities|suite|
 //!                     notifications|clipboard|calculator
+//!   CRABBY_SHELL_THEME=light|dark|glass   (QA override)
+//!   CRABBY_SHELL_QUERY=<text>             (launcher search seed)
+//!   CRABBY_SHELL_CATEGORY=<category|installed> (launcher chip seed)
 //!   CRABBY_SHELL_RENDER=/path/out.ppm  (headless render, then exit;
 //!                     seeds demo notifications/clipboard for QA)
 //!   CRABBY_SHELL_CONFIG=/path/config   CRABBY_SCREENSHOT_DIR=/path
-//!   CRABBY_SHELL_VIEW=launcher|tasks|control|settings|utilities
 //!   CRABBY_SETTINGS_CATEGORY=display|sound|network|power|storage|
 //!     bluetooth|printers|default-apps|startup|personalization|
 //!     gaming|users|time|update|privacy|accessibility
@@ -126,9 +138,11 @@ enum View {
 struct Shell {
     theme: Theme,
     view: View,
-    apps: Vec<DesktopApp>,
+    apps: Vec<LauncherApp>,
     query: String,
+    filter: LauncherFilter,
     selected: usize,
+    page: usize,
     procs: Vec<ProcInfo>,
     prev_ticks: HashMap<u32, u64>,
     cpu_pct: HashMap<u32, f32>,
@@ -160,21 +174,14 @@ struct PendingConfirm {
     reset_category: Option<Category>,
 }
 
-const UTILITIES: &[(&str, &str, &str)] = &[
-    ("File Manager", "CrabbyFiles", "crabbyfiles"),
-    ("Terminal", "xterm", "xterm"),
-    ("Web Browser", "Firefox", "firefox"),
-    ("Task Manager", "Processes, CPU, memory", "@tasks"),
-    (
-        "Settings",
-        "Power, storage, apps, privacy and more",
-        "@control",
-    ),
-    ("App Launcher", "All installed apps", "@launcher"),
-    ("Notifications", "Alerts and history", "@notifications"),
-    ("Clipboard", "Copied text history", "@clipboard"),
-    ("Calculator", "Quick arithmetic", "@calculator"),
-    ("Screenshot", "Save PNG to Pictures", "@screenshot"),
+/// Built-in shell tools shown under the Suite category cards.
+/// (Suite apps themselves come from the registry, not this list.)
+const SHELL_TOOLS: &[(&str, &str)] = &[
+    ("Notifications", "@notifications"),
+    ("Clipboard", "@clipboard"),
+    ("Calculator", "@calculator"),
+    ("Screenshot", "@screenshot"),
+    ("All Apps", "@launcher"),
 ];
 
 impl Shell {
@@ -182,7 +189,17 @@ impl Shell {
         let config = load_config();
         let clipboard = ClipboardHistory::new(config.clipboard_history_max);
         let settings = Settings::load();
-        let theme = theme_for(&settings.theme);
+        let theme = match std::env::var("CRABBY_SHELL_THEME").as_deref() {
+            Ok(name @ ("light" | "dark" | "glass")) => theme_for(name),
+            _ => theme_for(&settings.theme),
+        };
+        let filter = match std::env::var("CRABBY_SHELL_CATEGORY").as_deref() {
+            Ok("installed") => LauncherFilter::Installed,
+            Ok(name) => SuiteCategory::from_name(name)
+                .map(LauncherFilter::Category)
+                .unwrap_or(LauncherFilter::All),
+            _ => LauncherFilter::All,
+        };
         let category = std::env::var("CRABBY_SETTINGS_CATEGORY")
             .ok()
             .and_then(|v| Category::from_name(&v))
@@ -201,9 +218,11 @@ impl Shell {
             snapshot: settings::snapshot(),
             pending_confirm: None,
             view,
-            apps: discover_apps(),
-            query: String::new(),
+            apps: merge_launcher_apps(&discover_apps()),
+            query: std::env::var("CRABBY_SHELL_QUERY").unwrap_or_default(),
+            filter,
             selected: 0,
+            page: 0,
             procs: Vec::new(),
             prev_ticks: HashMap::new(),
             cpu_pct: HashMap::new(),
@@ -265,7 +284,15 @@ impl Shell {
                 .push("Crabby Shell", title, body, urgency, now);
         }
     }
+    fn launch_app(&mut self, app: &LauncherApp) {
+        let (name, exec, fallback) = (app.name.clone(), app.exec.clone(), app.fallback);
+        self.launch_inner(&name, &exec, fallback);
+    }
     fn launch(&mut self, name: &str, exec: &str) {
+        let fallback = suite_app_by_exec(exec).and_then(|a| a.fallback);
+        self.launch_inner(name, exec, fallback);
+    }
+    fn launch_inner(&mut self, name: &str, exec: &str, fallback: Option<&str>) {
         match exec {
             "@tasks" => {
                 self.view = View::Tasks;
@@ -291,7 +318,8 @@ impl Shell {
                 if argv.is_empty() {
                     return;
                 }
-                match Command::new(&argv[0]).args(&argv[1..]).spawn() {
+                let program = resolve_launch_program(&argv[0], exe_dir().as_deref());
+                match Command::new(&program).args(&argv[1..]).spawn() {
                     Ok(_) => {
                         if !self.launched.iter().any(|n| n == name) {
                             self.launched.push(name.into());
@@ -301,9 +329,20 @@ impl Shell {
                         self.view = View::Desktop;
                     }
                     Err(e) => {
-                        self.status = format!("Could not launch {name}: {e}");
-                        let msg = self.status.clone();
-                        self.notify("Launch failed", &msg, Urgency::Normal);
+                        // Standalone suite binary not installed yet:
+                        // open the built-in shell view instead of
+                        // dead-ending (Task Manager, Calculator,
+                        // Clipboard).
+                        if let Some(fb) = fallback {
+                            self.status =
+                                format!("{name} is not installed yet; opened the built-in view");
+                            let fb = fb.to_string();
+                            self.launch_inner(name, &fb, None);
+                        } else {
+                            self.status = format!("Could not launch {name}: {e}");
+                            let msg = self.status.clone();
+                            self.notify("Launch failed", &msg, Urgency::Normal);
+                        }
                     }
                 }
             }
@@ -624,9 +663,9 @@ fn start_rect(h: f32, bh: f32) -> Rect {
 }
 fn pinned_rect(i: usize, h: f32, bh: f32) -> Rect {
     Rect::new(
-        138.0 + i as f32 * 92.0,
+        138.0 + i as f32 * 112.0,
         h - bh + (bh - 40.0) / 2.0,
-        84.0,
+        104.0,
         40.0,
     )
 }
@@ -737,8 +776,414 @@ fn now_clock(shell: &Shell) -> (String, String) {
     )
 }
 
+// ---------- suite icons ----------
+// Vector glyphs drawn with painter primitives on a coloured tile:
+// no emoji, no icon font, no image assets. `r` is the glyph radius,
+// `fg` the stroke colour (white on tiles), `bg` the tile colour
+// used for cut-outs.
+fn icon_arc(p: &mut Painter, c: Point, r: f32, a0: f32, a1: f32, w: f32, fg: Color) {
+    let steps = 20;
+    let mut prev = Point::new(c.x + r * a0.cos(), c.y + r * a0.sin());
+    for i in 1..=steps {
+        let a = a0 + (a1 - a0) * i as f32 / steps as f32;
+        let pt = Point::new(c.x + r * a.cos(), c.y + r * a.sin());
+        p.line(prev, pt, w, fg);
+        prev = pt;
+    }
+}
+fn icon_ellipse(p: &mut Painter, c: Point, rx: f32, ry: f32, w: f32, fg: Color) {
+    let steps = 24;
+    let mut prev = Point::new(c.x + rx, c.y);
+    for i in 1..=steps {
+        let a = i as f32 / steps as f32 * std::f32::consts::TAU;
+        let pt = Point::new(c.x + rx * a.cos(), c.y + ry * a.sin());
+        p.line(prev, pt, w, fg);
+        prev = pt;
+    }
+}
+
+fn draw_suite_icon(p: &mut Painter, icon: SuiteIcon, c: Point, r: f32, fg: Color, bg: Color) {
+    let u = r / 14.0;
+    let w = (r * 0.13).max(1.5);
+    let pt = |x: f32, y: f32| Point::new(c.x + x * u, c.y + y * u);
+    let line =
+        |p: &mut Painter, x1: f32, y1: f32, x2: f32, y2: f32| p.line(pt(x1, y1), pt(x2, y2), w, fg);
+    let rect = |p: &mut Painter, x: f32, y: f32, rw: f32, rh: f32| {
+        p.border(
+            Rect::new(c.x + x * u, c.y + y * u, rw * u, rh * u),
+            2.5 * u,
+            w,
+            fg,
+        )
+    };
+    match icon {
+        SuiteIcon::Files => {
+            p.polygon(
+                &[
+                    pt(-12.0, -7.0),
+                    pt(-4.0, -7.0),
+                    pt(-1.5, -3.5),
+                    pt(12.0, -3.5),
+                    pt(12.0, 9.0),
+                    pt(-12.0, 9.0),
+                ],
+                fg,
+            );
+            p.line(pt(-12.0, -1.0), pt(12.0, -1.0), w * 0.7, bg);
+        }
+        SuiteIcon::Terminal => {
+            rect(p, -12.0, -9.0, 24.0, 18.0);
+            line(p, -7.0, -4.0, -2.5, 0.0);
+            line(p, -2.5, 0.0, -7.0, 4.0);
+            line(p, 1.0, 5.0, 7.0, 5.0);
+        }
+        SuiteIcon::Tasks => {
+            icon_arc(
+                p,
+                pt(0.0, 3.0),
+                11.0 * u,
+                std::f32::consts::PI,
+                std::f32::consts::TAU,
+                w,
+                fg,
+            );
+            line(p, -11.0, 3.0, 11.0, 3.0);
+            line(p, 0.0, 3.0, 6.0, -4.0);
+            p.circle(pt(0.0, 3.0), 2.2 * u, fg);
+            line(p, -7.0, 8.5, 7.0, 8.5);
+        }
+        SuiteIcon::Editor => {
+            rect(p, -8.0, -11.0, 16.0, 22.0);
+            for (i, len) in [9.0, 9.0, 6.0].iter().enumerate() {
+                let y = -5.0 + i as f32 * 5.0;
+                line(p, -4.5, y, -4.5 + len, y);
+            }
+        }
+        SuiteIcon::ImageViewer => {
+            rect(p, -12.0, -9.0, 24.0, 18.0);
+            p.circle(pt(6.0, -4.0), 2.6 * u, fg);
+            p.polygon(
+                &[
+                    pt(-12.0, 9.0),
+                    pt(-3.0, -1.0),
+                    pt(3.0, 5.0),
+                    pt(7.0, 1.0),
+                    pt(12.0, 9.0),
+                ],
+                fg,
+            );
+        }
+        SuiteIcon::Browser => {
+            p.circle_border(c, 11.0 * u, w, fg);
+            icon_ellipse(p, c, 5.0 * u, 11.0 * u, w * 0.8, fg);
+            line(p, -11.0, 0.0, 11.0, 0.0);
+        }
+        SuiteIcon::Mail => {
+            rect(p, -12.0, -8.0, 24.0, 16.0);
+            line(p, -12.0, -7.0, 0.0, 2.0);
+            line(p, 12.0, -7.0, 0.0, 2.0);
+        }
+        SuiteIcon::Calendar => {
+            rect(p, -11.0, -9.0, 22.0, 19.0);
+            line(p, -11.0, -3.5, 11.0, -3.5);
+            line(p, -6.0, -12.0, -6.0, -6.0);
+            line(p, 6.0, -12.0, 6.0, -6.0);
+            for x in [-6.0, 0.0, 6.0] {
+                for y in [1.5, 6.5] {
+                    p.circle(pt(x, y), 1.5 * u, fg);
+                }
+            }
+        }
+        SuiteIcon::Notes => {
+            rect(p, -8.0, -11.0, 16.0, 22.0);
+            line(p, 3.0, -11.0, 3.0, -6.0);
+            line(p, 3.0, -6.0, 8.0, -6.0);
+            line(p, -4.5, 0.0, 4.5, 0.0);
+            line(p, -4.5, 5.0, 1.5, 5.0);
+        }
+        SuiteIcon::Media => {
+            p.circle_border(c, 11.5 * u, w, fg);
+            p.polygon(&[pt(-3.5, -6.0), pt(-3.5, 6.0), pt(7.0, 0.0)], fg);
+        }
+        SuiteIcon::Pdf => {
+            rect(p, -8.0, -11.0, 16.0, 22.0);
+            line(p, 2.0, -11.0, 2.0, -5.0);
+            line(p, 2.0, -5.0, 8.0, -5.0);
+            p.rounded_rect(
+                Rect::new(c.x - 8.0 * u, c.y + 2.0 * u, 16.0 * u, 4.5 * u),
+                1.0,
+                fg,
+            );
+            line(p, -4.5, -2.0, 0.5, -2.0);
+        }
+        SuiteIcon::Archive => {
+            rect(p, -11.0, -6.0, 22.0, 15.0);
+            line(p, -12.0, -6.0, 12.0, -6.0);
+            line(p, -12.0, -10.0, 12.0, -10.0);
+            line(p, -12.0, -10.0, -12.0, -6.0);
+            line(p, 12.0, -10.0, 12.0, -6.0);
+            for y in [-2.0, 2.0, 6.0] {
+                p.circle(pt(0.0, y), 1.4 * u, fg);
+            }
+        }
+        SuiteIcon::Backup => {
+            icon_arc(p, c, 9.5 * u, -0.4, std::f32::consts::TAU - 1.1, w, fg);
+            p.polygon(&[pt(3.0, -13.0), pt(11.0, -10.5), pt(5.5, -4.5)], fg);
+            p.circle(c, 2.4 * u, fg);
+        }
+        SuiteIcon::Store => {
+            line(p, -9.0, -4.0, 9.0, -4.0);
+            line(p, -9.0, -4.0, -7.5, 11.0);
+            line(p, 9.0, -4.0, 7.5, 11.0);
+            line(p, -7.5, 11.0, 7.5, 11.0);
+            icon_arc(
+                p,
+                pt(0.0, -4.0),
+                5.0 * u,
+                std::f32::consts::PI,
+                std::f32::consts::TAU,
+                w,
+                fg,
+            );
+            p.circle(pt(0.0, 3.5), 2.0 * u, fg);
+        }
+        SuiteIcon::Calculator => {
+            rect(p, -8.0, -11.0, 16.0, 22.0);
+            line(p, -4.5, -6.0, 4.5, -6.0);
+            for x in [-4.0, 0.0, 4.0] {
+                for y in [-1.0, 3.5, 8.0] {
+                    p.circle(pt(x, y), 1.4 * u, fg);
+                }
+            }
+        }
+        SuiteIcon::Clock => {
+            p.circle_border(c, 11.5 * u, w, fg);
+            line(p, 0.0, 0.0, 0.0, -7.0);
+            line(p, 0.0, 0.0, 5.0, 2.5);
+            p.circle(c, 1.8 * u, fg);
+        }
+        SuiteIcon::Paint => {
+            p.circle_border(pt(-1.0, 0.0), 10.0 * u, w, fg);
+            for (x, y) in [(-6.0, -4.0), (-1.0, -6.5), (3.5, -3.5), (-6.5, 2.0)] {
+                p.circle(pt(x, y), 1.9 * u, fg);
+            }
+            line(p, 6.0, 6.0, 12.0, 12.0);
+            p.circle(pt(5.0, 5.0), 2.4 * u, fg);
+        }
+        SuiteIcon::Clipboard => {
+            rect(p, -8.5, -9.0, 17.0, 20.0);
+            p.rounded_rect(
+                Rect::new(c.x - 4.5 * u, c.y - 12.5 * u, 9.0 * u, 5.0 * u),
+                2.0 * u,
+                fg,
+            );
+            line(p, -4.5, 0.0, -1.5, 3.0);
+            line(p, -1.5, 3.0, 4.5, -3.5);
+            line(p, -4.5, 7.5, 4.5, 7.5);
+        }
+        SuiteIcon::Settings => {
+            for i in 0..8 {
+                let a = i as f32 / 8.0 * std::f32::consts::TAU;
+                p.line(
+                    Point::new(c.x + 7.5 * u * a.cos(), c.y + 7.5 * u * a.sin()),
+                    Point::new(c.x + 11.5 * u * a.cos(), c.y + 11.5 * u * a.sin()),
+                    w * 1.5,
+                    fg,
+                );
+            }
+            p.circle_border(c, 7.5 * u, w, fg);
+            p.circle(c, 3.0 * u, fg);
+        }
+        SuiteIcon::Devices => {
+            rect(p, -7.0, -7.0, 14.0, 14.0);
+            rect(p, -3.0, -3.0, 6.0, 6.0);
+            for t in [-5.0, 0.0, 5.0] {
+                line(p, t, -11.5, t, -7.0);
+                line(p, t, 7.0, t, 11.5);
+                line(p, -11.5, t, -7.0, t);
+                line(p, 7.0, t, 11.5, t);
+            }
+        }
+        SuiteIcon::Disk => {
+            for y in [-6.0, 0.0, 6.0] {
+                icon_ellipse(p, pt(0.0, y), 11.0 * u, 4.2 * u, w, fg);
+            }
+            line(p, -11.0, -6.0, -11.0, 6.0);
+            line(p, 11.0, -6.0, 11.0, 6.0);
+            p.circle(pt(6.5, 6.0), 1.5 * u, fg);
+        }
+        SuiteIcon::Events => {
+            rect(p, -9.0, -11.0, 18.0, 22.0);
+            for (i, y) in [-6.0, -1.0, 4.0].iter().enumerate() {
+                p.circle(pt(-5.0, *y), 1.5 * u, fg);
+                line(p, -1.5, *y, if i == 1 { 3.0 } else { 5.5 }, *y);
+            }
+            line(p, -5.0, 8.5, 5.5, 8.5);
+        }
+        SuiteIcon::Services => {
+            for (y, x) in [(-7.0, 3.0), (0.0, -4.0), (7.0, 5.0)] {
+                line(p, -11.0, y, 11.0, y);
+                p.circle(pt(x, y), 3.2 * u, bg);
+                p.circle_border(pt(x, y), 3.2 * u, w, fg);
+            }
+        }
+        SuiteIcon::Firewall => {
+            rect(p, -12.0, -9.0, 24.0, 18.0);
+            line(p, -12.0, -3.0, 12.0, -3.0);
+            line(p, -12.0, 3.0, 12.0, 3.0);
+            for x in [-4.0, 4.0] {
+                line(p, x, -9.0, x, -3.0);
+                line(p, x, 3.0, x, 9.0);
+            }
+            line(p, 0.0, -3.0, 0.0, 3.0);
+            line(p, -8.0, -3.0, -8.0, 3.0);
+            line(p, 8.0, -3.0, 8.0, 3.0);
+        }
+        SuiteIcon::Security => {
+            let shield = [
+                pt(0.0, -12.0),
+                pt(9.0, -8.5),
+                pt(9.0, 1.0),
+                pt(0.0, 12.0),
+                pt(-9.0, 1.0),
+                pt(-9.0, -8.5),
+            ];
+            p.polygon(&shield, fg.with_alpha(70));
+            for i in 0..shield.len() {
+                p.line(shield[i], shield[(i + 1) % shield.len()], w, fg);
+            }
+            line(p, -4.5, 0.0, -1.0, 3.5);
+            line(p, -1.0, 3.5, 5.0, -4.0);
+        }
+        SuiteIcon::Recovery => {
+            p.circle_border(c, 11.0 * u, w * 1.6, fg);
+            p.circle_border(c, 5.0 * u, w, fg);
+            for a in [0.6f32, 2.2, 3.8, 5.4] {
+                p.line(
+                    Point::new(c.x + 5.0 * u * a.cos(), c.y + 5.0 * u * a.sin()),
+                    Point::new(c.x + 11.0 * u * a.cos(), c.y + 11.0 * u * a.sin()),
+                    w,
+                    fg,
+                );
+            }
+        }
+        SuiteIcon::Generic => {
+            p.circle_border(c, 10.5 * u, w, fg);
+            p.circle(c, 2.2 * u, fg);
+        }
+    }
+}
+
+/// Coloured rounded tile + glyph (or initial letter for
+/// third-party apps), centred at `c` with side `size`.
+fn draw_app_tile(
+    p: &mut Painter,
+    text: &Text,
+    icon: SuiteIcon,
+    tile_rgb: u32,
+    name: &str,
+    c: Point,
+    size: f32,
+) {
+    let tile = Rect::new(c.x - size / 2.0, c.y - size / 2.0, size, size);
+    let bg = Color::rgb(
+        (tile_rgb >> 16) as u8,
+        (tile_rgb >> 8) as u8,
+        tile_rgb as u8,
+    );
+    p.rounded_rect(tile, size * 0.26, bg);
+    p.border(tile, size * 0.26, 1.0, Color::WHITE.with_alpha(46));
+    if icon == SuiteIcon::Generic {
+        let initial = name
+            .chars()
+            .next()
+            .unwrap_or('?')
+            .to_uppercase()
+            .to_string();
+        let fs = size * 0.46;
+        text.draw(
+            p,
+            &initial,
+            c.x - text.width(&initial, fs) / 2.0,
+            c.y + fs * 0.36,
+            fs,
+            Color::WHITE,
+        );
+    } else {
+        draw_suite_icon(p, icon, c, size * 0.36, Color::WHITE, bg);
+    }
+}
+
+// ---------- theme palette ----------
+// The panel is a dialog surface: opaque in every theme, including
+// Glass (translucency is for the taskbar chrome only), so text
+// never fights the wallpaper behind it.
+struct Pal {
+    panel: Color,
+    card: Color,
+    card_hover: Color,
+    selected: Color,
+    text: Color,
+    muted: Color,
+    faint: Color,
+    border: Color,
+    bar: Color,
+    bar_text: Color,
+    bar_muted: Color,
+    bar_card: Color,
+    bar_card_hover: Color,
+}
+fn palette(theme: &Theme) -> Pal {
+    match theme.kind {
+        ThemeKind::Light => Pal {
+            panel: theme.dialog_surface(),
+            card: Color::WHITE,
+            card_hover: Color::rgb(0xee, 0xf2, 0xf7),
+            selected: Color::rgb(0xdb, 0xea, 0xfe),
+            text: theme.text,
+            muted: theme.text_muted,
+            faint: theme.text_faint,
+            border: theme.border,
+            bar: Color::rgb(0xf7, 0xf7, 0xf7).with_alpha(244),
+            bar_text: theme.text,
+            bar_muted: theme.text_muted,
+            bar_card: Color::BLACK.with_alpha(16),
+            bar_card_hover: Color::BLACK.with_alpha(30),
+        },
+        ThemeKind::Dark => Pal {
+            panel: theme.dialog_surface(),
+            card: Color::rgb(0x36, 0x36, 0x36),
+            card_hover: Color::rgb(0x41, 0x41, 0x41),
+            selected: Color::rgb(0x1e, 0x3a, 0x5f),
+            text: theme.text,
+            muted: theme.text_muted,
+            faint: theme.text_faint,
+            border: theme.border,
+            bar: Color::rgb(0x1c, 0x1c, 0x1c).with_alpha(246),
+            bar_text: theme.text,
+            bar_muted: theme.text_muted,
+            bar_card: Color::WHITE.with_alpha(22),
+            bar_card_hover: Color::WHITE.with_alpha(40),
+        },
+        ThemeKind::Glass => Pal {
+            panel: theme.dialog_surface(),
+            card: theme.dialog_card(),
+            card_hover: Color::rgb(0x2a, 0x4a, 0x75),
+            selected: Color::rgb(0x2f, 0x5d, 0x8a),
+            text: theme.text,
+            muted: theme.text_muted,
+            faint: theme.text_faint,
+            border: Color::WHITE.with_alpha(64),
+            bar: Color::rgb(0x12, 0x22, 0x38).with_alpha(218),
+            bar_text: Color::WHITE,
+            bar_muted: Color::WHITE.with_alpha(190),
+            bar_card: Color::WHITE.with_alpha(28),
+            bar_card_hover: Color::WHITE.with_alpha(50),
+        },
+    }
+}
+
 fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
-    let t = &shell.theme;
     let mut p = Painter::new(fb);
     p.set_scale(scale);
     // Desktop: deep-sea gradient + brand mark + clock widget.
@@ -790,15 +1235,21 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         draw_confirm(shell, text, &mut p, w, h);
     }
 
-    // Taskbar.
+    // Taskbar: theme-aware chrome (glass only in Glass theme;
+    // Light/Dark bars are near-opaque for contrast).
+    let pal = palette(&shell.theme);
     let bh = bar_h(shell);
     let bar = Rect::new(0.0, h - bh, w, bh);
-    p.glass_panel(bar, 0.0, Color::rgb(0x12, 0x22, 0x38).with_alpha(215), 6.0);
+    if shell.theme.is_glass() {
+        p.glass_panel(bar, 0.0, pal.bar, 6.0);
+    } else {
+        p.fill_rect(bar, pal.bar);
+    }
     p.line(
         Point::new(0.0, h - bh),
         Point::new(w, h - bh),
         1.0,
-        Color::WHITE.with_alpha(50),
+        pal.border,
     );
     let sr = start_rect(h, bh);
     let active = shell.view == View::Launcher;
@@ -808,7 +1259,7 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         if active {
             accent(shell)
         } else {
-            Color::WHITE.with_alpha(36)
+            pal.bar_card_hover
         },
     );
     draw_crab(
@@ -821,26 +1272,50 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     text.draw(
         &mut p,
         &shell.config.start_label.clone(),
-        sr.x() + 46.0,
+        sr.x() + 50.0,
         sr.center().y + 6.0,
         16.0,
-        Color::WHITE,
+        if active { Color::WHITE } else { pal.bar_text },
     );
-    for (i, (name, _)) in shell.config.pinned.iter().enumerate() {
+    for (i, (name, exec)) in shell.config.pinned.iter().enumerate() {
         let r = pinned_rect(i, h, bh);
         if r.right() > tray_rect(0, w, h, bh).x() - 8.0 {
             break;
         }
-        let running = shell.launched.iter().any(|n| n == name);
+        let running = shell.launched.iter().any(|n| n == name)
+            || suite_app_by_exec(exec).is_some_and(|a| shell.launched.iter().any(|n| n == a.name));
         let hov = r.contains(shell.hover);
-        p.rounded_rect(r, 10.0, Color::WHITE.with_alpha(if hov { 52 } else { 26 }));
+        p.rounded_rect(
+            r,
+            10.0,
+            if hov {
+                pal.bar_card_hover
+            } else {
+                pal.bar_card
+            },
+        );
+        // Suite pins get their registry icon tile; custom pins an
+        // initial-letter tile.
+        let (icon, tile) = suite_app_by_exec(exec)
+            .map(|a| (a.icon, a.tile_rgb))
+            .unwrap_or((SuiteIcon::Generic, 0x64748b));
+        draw_app_tile(
+            &mut p,
+            text,
+            icon,
+            tile,
+            name,
+            Point::new(r.x() + 21.0, r.center().y),
+            28.0,
+        );
+        let label = text.fit(name, 13.5, r.width() - 46.0);
         text.draw(
             &mut p,
-            name,
-            r.center().x - text.width(name, 14.0) / 2.0,
+            &label,
+            r.x() + 41.0,
             r.center().y + 5.0,
-            14.0,
-            Color::WHITE,
+            13.5,
+            pal.bar_text,
         );
         if running {
             p.rounded_rect(
@@ -863,9 +1338,9 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             if on {
                 accent(shell)
             } else if r.contains(shell.hover) {
-                Color::WHITE.with_alpha(52)
+                pal.bar_card_hover
             } else {
-                Color::WHITE.with_alpha(26)
+                pal.bar_card
             },
         );
         text.draw(
@@ -874,7 +1349,7 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             r.center().x - text.width(label, 11.0) / 2.0,
             r.center().y + 4.0,
             11.0,
-            Color::WHITE,
+            if on { Color::WHITE } else { pal.bar_text },
         );
         if i == 0 && shell.notifications.unread() > 0 {
             let badge = Rect::new(r.right() - 18.0, r.y() + 2.0, 16.0, 16.0);
@@ -899,7 +1374,7 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             w - cw - 20.0,
             h - bh + bh / 2.0 - 4.0,
             17.0,
-            Color::WHITE,
+            pal.bar_text,
         );
         let dw = text.width(&date, 12.0);
         text.draw(
@@ -908,10 +1383,9 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             w - dw - 20.0,
             h - bh + bh / 2.0 + 15.0,
             12.0,
-            Color::WHITE.with_alpha(180),
+            pal.bar_muted,
         );
     }
-    let _ = t;
 }
 
 fn panel_title(view: View) -> &'static str {
@@ -919,7 +1393,7 @@ fn panel_title(view: View) -> &'static str {
         View::Launcher => "Apps",
         View::Tasks => "Task Manager",
         View::Control => "Settings",
-        View::Utilities => "Utilities",
+        View::Utilities => "Crabby Suite",
         View::Notifications => "Notifications",
         View::Clipboard => "Clipboard",
         View::Calculator => "Calculator",
@@ -958,7 +1432,76 @@ fn calc_buttons(body: Rect) -> Vec<(&'static str, Rect)> {
     out
 }
 
+// ---------- launcher / suite layout (shared by draw + click) ----------
+fn launcher_cols(body: Rect) -> usize {
+    if body.width() >= 720.0 {
+        6
+    } else if body.width() >= 540.0 {
+        5
+    } else {
+        4
+    }
+}
+fn launcher_rows(body: Rect) -> usize {
+    // Search (42) + chips (32) + gaps + footer reserve.
+    (((body.height() - 124.0) / 78.0).floor() as i32).clamp(1, 6) as usize
+}
+fn launcher_per_page(body: Rect) -> usize {
+    launcher_cols(body) * launcher_rows(body)
+}
+fn launcher_cell(body: Rect, i: usize) -> Rect {
+    let cols = launcher_cols(body);
+    let cw = body.width() / cols as f32;
+    Rect::new(
+        body.x() + (i % cols) as f32 * cw + 4.0,
+        body.y() + 94.0 + (i / cols) as f32 * 78.0,
+        cw - 8.0,
+        72.0,
+    )
+}
+fn chip_rects(body: Rect) -> Vec<Rect> {
+    const WIDTHS: [f32; 8] = [52.0, 118.0, 86.0, 70.0, 88.0, 76.0, 84.0, 92.0];
+    let total: f32 = WIDTHS.iter().sum::<f32>() + 7.0 * 8.0;
+    let scale = (body.width() / total).min(1.0);
+    let mut x = body.x();
+    WIDTHS
+        .iter()
+        .map(|w| {
+            let r = Rect::new(x, body.y() + 50.0, w * scale, 32.0);
+            x += w * scale + 8.0 * scale;
+            r
+        })
+        .collect()
+}
+fn page_btn_rects(panel: Rect) -> (Rect, Rect) {
+    (
+        Rect::new(panel.right() - 196.0, panel.bottom() - 40.0, 84.0, 30.0),
+        Rect::new(panel.right() - 104.0, panel.bottom() - 40.0, 84.0, 30.0),
+    )
+}
+fn suite_card_rect(body: Rect, i: usize) -> Rect {
+    let cw = (body.width() - 16.0) / 3.0;
+    let ch = ((body.height() - 76.0) / 2.0).min(206.0);
+    Rect::new(
+        body.x() + (i % 3) as f32 * (cw + 8.0),
+        body.y() + (i / 3) as f32 * (ch + 8.0),
+        cw,
+        ch,
+    )
+}
+fn shell_tool_rect(body: Rect, i: usize) -> Rect {
+    let card_bottom = suite_card_rect(body, 3).bottom();
+    let tw = (body.width() - 32.0) / SHELL_TOOLS.len() as f32;
+    Rect::new(
+        body.x() + i as f32 * (tw + 8.0),
+        card_bottom + 14.0,
+        tw,
+        40.0,
+    )
+}
+
 fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let pal = palette(&shell.theme);
     let r = panel_rect(w, h, bar_h(shell));
     let t = &shell.theme;
     let fg = t.text;
@@ -969,27 +1512,24 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
         24.0,
         Color::BLACK.with_alpha(120),
     );
-    // Opaque panel in every theme (glass keeps its blur/rim, but the
-    // fill is solid enough that text never fights the wallpaper).
-    match t.kind {
-        ThemeKind::Glass => p.glass_panel(r, 16.0, t.content.with_alpha(242), 8.0),
-        _ => p.rounded_rect(r, 16.0, t.surface.with_alpha(255)),
-    }
-    p.border(r, 16.0, 1.0, t.border.with_alpha(255));
+    // Opaque dialog surface in every theme, Glass included: the
+    // panel never lets the wallpaper bleed through its text.
+    p.rounded_rect(r, 16.0, pal.panel);
+    p.border(r, 16.0, 1.0, pal.border);
     text.draw(
         p,
         panel_title(shell.view),
         r.x() + 24.0,
         r.y() + 42.0,
         24.0,
-        fg,
+        pal.text,
     );
     // View tabs.
     for (i, (label, _)) in [
         ("Apps", View::Launcher),
         ("Tasks", View::Tasks),
         ("Settings", View::Control),
-        ("Utilities", View::Utilities),
+        ("Suite", View::Utilities),
     ]
     .iter()
     .enumerate()
@@ -1002,22 +1542,14 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
         );
         let on = panel_title(shell.view)
             == panel_title([View::Launcher, View::Tasks, View::Control, View::Utilities][i]);
-        p.rounded_rect(
-            tr,
-            9.0,
-            if on {
-                Color::rgb(0xf0, 0x64, 0x23)
-            } else {
-                fg.with_alpha(30)
-            },
-        );
+        p.rounded_rect(tr, 9.0, if on { accent(shell) } else { pal.card });
         text.draw(
             p,
             label,
             tr.center().x - text.width(label, 14.0) / 2.0,
             tr.center().y + 5.0,
             14.0,
-            if on { Color::WHITE } else { fg },
+            if on { Color::WHITE } else { pal.muted },
         );
     }
     let body = Rect::new(
@@ -1029,9 +1561,10 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
     match shell.view {
         View::Launcher => {
             let search = Rect::new(body.x(), body.y(), body.width(), 42.0);
-            p.rounded_rect(search, 10.0, fg.with_alpha(28));
+            p.rounded_rect(search, 10.0, pal.card);
+            p.border(search, 10.0, 1.0, pal.border);
             let q = if shell.query.is_empty() {
-                "Search apps…"
+                "Search Crabby apps and installed apps..."
             } else {
                 &shell.query
             };
@@ -1042,65 +1575,167 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 search.center().y + 6.0,
                 16.0,
                 if shell.query.is_empty() {
-                    fg.with_alpha(140)
+                    pal.faint
                 } else {
-                    fg
+                    pal.text
                 },
             );
-            let apps = filter_apps(&shell.apps, &shell.query);
-            let cols = 4usize;
-            let cw = body.width() / cols as f32;
-            for (i, app) in apps.iter().take(cols * 6).enumerate() {
-                let cell = Rect::new(
-                    body.x() + (i % cols) as f32 * cw + 4.0,
-                    body.y() + 58.0 + (i / cols) as f32 * 76.0,
-                    cw - 8.0,
-                    68.0,
+            // Category chips (hidden meaning while searching: search
+            // always spans suite + installed).
+            for (i, chip) in LauncherFilter::CHIPS.iter().enumerate() {
+                let cr = chip_rects(body)[i];
+                let on = shell.query.is_empty() && *chip == shell.filter;
+                p.rounded_rect(
+                    cr,
+                    16.0,
+                    if on {
+                        accent(shell)
+                    } else if cr.contains(shell.hover) {
+                        pal.card_hover
+                    } else {
+                        pal.card
+                    },
                 );
-                let sel = i == shell.selected;
+                if !on {
+                    p.border(cr, 16.0, 1.0, pal.border);
+                }
+                let label = text.fit(chip.label(), 13.0, cr.width() - 10.0);
+                text.draw(
+                    p,
+                    &label,
+                    cr.center().x - text.width(&label, 13.0) / 2.0,
+                    cr.center().y + 4.5,
+                    13.0,
+                    if on { Color::WHITE } else { pal.muted },
+                );
+            }
+            let apps = launcher_apps(&shell.apps, shell.filter, &shell.query);
+            let per_page = launcher_per_page(body);
+            let pages = apps.len().div_ceil(per_page).max(1);
+            let page = shell.page.min(pages - 1);
+            for (i, app) in apps.iter().skip(page * per_page).take(per_page).enumerate() {
+                let cell = launcher_cell(body, i);
+                let sel = page * per_page + i == shell.selected;
                 p.rounded_rect(
                     cell,
                     12.0,
-                    fg.with_alpha(if sel {
-                        64
+                    if sel {
+                        pal.selected
                     } else if cell.contains(shell.hover) {
-                        42
+                        pal.card_hover
                     } else {
-                        18
-                    }),
+                        pal.card
+                    },
                 );
-                p.circle(
-                    Point::new(cell.center().x, cell.y() + 24.0),
-                    14.0,
-                    Color::rgb(0xf0, 0x64, 0x23).with_alpha(210),
+                if sel {
+                    p.border(cell, 12.0, 1.5, accent(shell));
+                }
+                draw_app_tile(
+                    p,
+                    text,
+                    app.icon,
+                    app.tile_rgb,
+                    &app.name,
+                    Point::new(cell.center().x, cell.y() + 23.0),
+                    36.0,
                 );
-                let label = text.fit(&app.name, 13.0, cell.width() - 12.0);
+                let label = text.fit(&app.name, 13.0, cell.width() - 8.0);
                 text.draw(
                     p,
                     &label,
                     cell.center().x - text.width(&label, 13.0) / 2.0,
-                    cell.y() + 56.0,
+                    cell.y() + 53.0,
                     13.0,
-                    fg,
+                    pal.text,
+                );
+                let cat = text.fit(&app.category_label, 11.0, cell.width() - 8.0);
+                text.draw(
+                    p,
+                    &cat,
+                    cell.center().x - text.width(&cat, 11.0) / 2.0,
+                    cell.y() + 67.0,
+                    11.0,
+                    pal.faint,
                 );
             }
             if apps.is_empty() {
+                let msg = if !shell.query.is_empty() {
+                    "No apps match your search. Try a name or keyword like zip, email or systemd."
+                } else if shell.filter == LauncherFilter::Installed {
+                    "No third-party apps found in the usual .desktop locations."
+                } else {
+                    "No apps in this category yet."
+                };
                 text.draw(
                     p,
-                    "No apps found. Install .desktop apps or clear search.",
+                    &text.fit(msg, 15.0, body.width()),
                     body.x(),
-                    body.y() + 96.0,
+                    body.y() + 140.0,
                     15.0,
-                    fg.with_alpha(180),
+                    pal.muted,
                 );
+            }
+            let footer = if !shell.query.is_empty() {
+                format!(
+                    "{} result{} · Enter launches the highlighted app · Esc closes",
+                    apps.len(),
+                    if apps.len() == 1 { "" } else { "s" }
+                )
             } else {
+                match shell.filter {
+                    LauncherFilter::All => format!(
+                        "{} Crabby apps · type to search installed apps too · Tab switches category",
+                        apps.len()
+                    ),
+                    LauncherFilter::Installed => {
+                        format!("{} installed apps · Enter launches · Esc closes", apps.len())
+                    }
+                    LauncherFilter::Category(c) => {
+                        format!("{} {} apps · Enter launches · Esc closes", apps.len(), c.label())
+                    }
+                }
+            };
+            text.draw(
+                p,
+                &text.fit(&footer, 12.0, body.width() - 210.0),
+                body.x(),
+                r.bottom() - 18.0,
+                12.0,
+                pal.faint,
+            );
+            if pages > 1 {
+                let (prev, next) = page_btn_rects(r);
+                for (btn, label, enabled) in [
+                    (prev, "Previous", page > 0),
+                    (next, "Next", page + 1 < pages),
+                ] {
+                    p.rounded_rect(
+                        btn,
+                        9.0,
+                        if enabled && btn.contains(shell.hover) {
+                            pal.card_hover
+                        } else {
+                            pal.card
+                        },
+                    );
+                    p.border(btn, 9.0, 1.0, pal.border);
+                    text.draw(
+                        p,
+                        label,
+                        btn.center().x - text.width(label, 13.0) / 2.0,
+                        btn.center().y + 4.5,
+                        13.0,
+                        if enabled { pal.text } else { pal.faint },
+                    );
+                }
+                let ind = format!("Page {} of {}", page + 1, pages);
                 text.draw(
                     p,
-                    &format!("{} apps · Enter launches · Esc closes", apps.len()),
-                    body.x(),
-                    r.bottom() - 14.0,
+                    &ind,
+                    prev.x() - text.width(&ind, 12.0) - 14.0,
+                    r.bottom() - 18.0,
                     12.0,
-                    fg.with_alpha(150),
+                    pal.faint,
                 );
             }
         }
@@ -1120,7 +1755,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 body.x(),
                 body.y() + 18.0,
                 15.0,
-                fg.with_alpha(220),
+                pal.muted,
             );
             // Memory bar.
             let frac = if info.mem_total_kb > 0 {
@@ -1131,12 +1766,12 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
             p.rounded_rect(
                 Rect::new(body.x(), body.y() + 28.0, body.width(), 8.0),
                 4.0,
-                fg.with_alpha(36),
+                pal.card_hover,
             );
             p.rounded_rect(
                 Rect::new(body.x(), body.y() + 28.0, body.width() * frac, 8.0),
                 4.0,
-                Color::rgb(0xf0, 0x64, 0x23),
+                accent(shell),
             );
             text.draw(
                 p,
@@ -1144,7 +1779,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 body.x() + 8.0,
                 body.y() + 62.0,
                 13.0,
-                fg.with_alpha(160),
+                pal.faint,
             );
             text.draw(
                 p,
@@ -1152,7 +1787,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 body.right() - 300.0,
                 body.y() + 62.0,
                 13.0,
-                fg.with_alpha(160),
+                pal.faint,
             );
             text.draw(
                 p,
@@ -1160,7 +1795,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 body.right() - 220.0,
                 body.y() + 62.0,
                 13.0,
-                fg.with_alpha(160),
+                pal.faint,
             );
             text.draw(
                 p,
@@ -1168,7 +1803,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 body.right() - 120.0,
                 body.y() + 62.0,
                 13.0,
-                fg.with_alpha(160),
+                pal.faint,
             );
             for (i, pr) in shell.procs.iter().take(14).enumerate() {
                 let row = Rect::new(
@@ -1178,9 +1813,9 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     28.0,
                 );
                 if shell.proc_selected == Some(pr.pid) {
-                    p.rounded_rect(row, 7.0, Color::rgb(0xf0, 0x64, 0x23).with_alpha(90));
+                    p.rounded_rect(row, 7.0, pal.selected);
                 } else if row.contains(shell.hover) {
-                    p.rounded_rect(row, 7.0, fg.with_alpha(28));
+                    p.rounded_rect(row, 7.0, pal.card_hover);
                 }
                 text.draw(
                     p,
@@ -1188,7 +1823,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     row.x() + 8.0,
                     row.center().y + 5.0,
                     14.0,
-                    fg,
+                    pal.text,
                 );
                 text.draw(
                     p,
@@ -1196,7 +1831,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     body.right() - 300.0,
                     row.center().y + 5.0,
                     14.0,
-                    fg.with_alpha(200),
+                    pal.muted,
                 );
                 text.draw(
                     p,
@@ -1204,7 +1839,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     body.right() - 220.0,
                     row.center().y + 5.0,
                     14.0,
-                    fg.with_alpha(200),
+                    pal.muted,
                 );
                 text.draw(
                     p,
@@ -1212,7 +1847,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     body.right() - 120.0,
                     row.center().y + 5.0,
                     14.0,
-                    fg.with_alpha(200),
+                    pal.muted,
                 );
             }
             let kr = Rect::new(body.right() - 150.0, r.bottom() - 52.0, 150.0, 36.0);
@@ -1239,49 +1874,108 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 body.x(),
                 r.bottom() - 28.0,
                 12.0,
-                fg.with_alpha(150),
+                pal.faint,
             );
         }
         View::Control => draw_settings(shell, text, p, body, r),
         View::Utilities => {
-            for (i, (name, desc, _)) in UTILITIES.iter().enumerate() {
-                let cell = Rect::new(
-                    body.x() + (i % 3) as f32 * (body.width() / 3.0) + 4.0,
-                    body.y() + (i / 3) as f32 * 112.0,
-                    body.width() / 3.0 - 8.0,
-                    104.0,
-                );
+            // Suite overview: one card per registry category with
+            // its apps; clicking a card opens the launcher filtered
+            // to that category. Built-in shell tools sit below.
+            for (i, cat) in SuiteCategory::ALL.iter().enumerate() {
+                let card = suite_card_rect(body, i);
+                let apps: Vec<&SuiteApp> =
+                    SUITE_APPS.iter().filter(|a| a.category == *cat).collect();
                 p.rounded_rect(
-                    cell,
+                    card,
                     14.0,
-                    fg.with_alpha(if cell.contains(shell.hover) { 48 } else { 22 }),
+                    if card.contains(shell.hover) {
+                        pal.card_hover
+                    } else {
+                        pal.card
+                    },
                 );
-                p.circle(
-                    Point::new(cell.x() + 34.0, cell.y() + 36.0),
-                    16.0,
-                    Color::rgb(0xf0, 0x64, 0x23).with_alpha(215),
-                );
-                text.draw(p, name, cell.x() + 20.0, cell.y() + 76.0, 16.0, fg);
+                p.border(card, 14.0, 1.0, pal.border);
                 text.draw(
                     p,
-                    &text.fit(desc, 13.0, cell.width() - 32.0),
-                    cell.x() + 20.0,
-                    cell.y() + 96.0,
+                    cat.label(),
+                    card.x() + 16.0,
+                    card.y() + 28.0,
+                    17.0,
+                    pal.text,
+                );
+                let count = format!("{} apps", apps.len());
+                text.draw(
+                    p,
+                    &count,
+                    card.right() - 16.0 - text.width(&count, 12.0),
+                    card.y() + 27.0,
+                    12.0,
+                    pal.faint,
+                );
+                // Two-column app list with mini icon tiles.
+                let col_w = (card.width() - 20.0) / 2.0;
+                for (j, app) in apps.iter().enumerate() {
+                    let x = card.x() + 10.0 + (j % 2) as f32 * col_w;
+                    let y = card.y() + 58.0 + (j / 2) as f32 * 30.0;
+                    if y + 10.0 > card.bottom() - 4.0 {
+                        break;
+                    }
+                    draw_app_tile(
+                        p,
+                        text,
+                        app.icon,
+                        app.tile_rgb,
+                        app.name,
+                        Point::new(x + 11.0, y),
+                        22.0,
+                    );
+                    // Long names fall back to the short label
+                    // rather than truncating mid-word.
+                    let shown = if text.width(app.name, 11.5) > col_w - 30.0 {
+                        app.short_name
+                    } else {
+                        app.name
+                    };
+                    let label = text.fit(shown, 11.5, col_w - 30.0);
+                    text.draw(p, &label, x + 27.0, y + 4.0, 11.5, pal.muted);
+                }
+            }
+            for (i, (name, _)) in SHELL_TOOLS.iter().enumerate() {
+                let tr = shell_tool_rect(body, i);
+                p.rounded_rect(
+                    tr,
+                    10.0,
+                    if tr.contains(shell.hover) {
+                        pal.card_hover
+                    } else {
+                        pal.card
+                    },
+                );
+                p.border(tr, 10.0, 1.0, pal.border);
+                let label = text.fit(name, 13.0, tr.width() - 12.0);
+                text.draw(
+                    p,
+                    &label,
+                    tr.center().x - text.width(&label, 13.0) / 2.0,
+                    tr.center().y + 4.5,
                     13.0,
-                    fg.with_alpha(170),
+                    pal.text,
                 );
             }
+            let hint = "Click a category to browse its apps in the launcher";
+            text.draw(p, hint, body.x(), r.bottom() - 14.0, 12.0, pal.faint);
         }
         View::Notifications => {
             let cb = clear_btn_rect(body);
-            p.rounded_rect(cb, 9.0, fg.with_alpha(34));
+            p.rounded_rect(cb, 9.0, pal.card);
             text.draw(
                 p,
                 "Clear all",
                 cb.center().x - text.width("Clear all", 14.0) / 2.0,
                 cb.center().y + 5.0,
                 14.0,
-                fg,
+                pal.text,
             );
             text.draw(
                 p,
@@ -1293,7 +1987,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 body.x(),
                 body.y() + 24.0,
                 15.0,
-                fg.with_alpha(200),
+                pal.muted,
             );
             if shell.notifications.items().is_empty() {
                 text.draw(
@@ -1302,7 +1996,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     body.x(),
                     body.y() + 80.0,
                     15.0,
-                    fg.with_alpha(170),
+                    pal.faint,
                 );
             }
             for (i, n) in shell.notifications.items().iter().take(6).enumerate() {
@@ -1312,7 +2006,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     body.width(),
                     66.0,
                 );
-                p.rounded_rect(row, 12.0, fg.with_alpha(if n.read { 16 } else { 34 }));
+                p.rounded_rect(row, 12.0, if n.read { pal.card } else { pal.card_hover });
                 if !n.read {
                     p.circle(
                         Point::new(row.x() + 18.0, row.y() + 20.0),
@@ -1326,7 +2020,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     row.x() + 34.0,
                     row.y() + 26.0,
                     16.0,
-                    fg,
+                    pal.text,
                 );
                 let sub = if n.body.is_empty() {
                     n.app.clone()
@@ -1339,20 +2033,20 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     row.x() + 34.0,
                     row.y() + 50.0,
                     13.0,
-                    fg.with_alpha(170),
+                    pal.faint,
                 );
             }
         }
         View::Clipboard => {
             let cb = clear_btn_rect(body);
-            p.rounded_rect(cb, 9.0, fg.with_alpha(34));
+            p.rounded_rect(cb, 9.0, pal.card);
             text.draw(
                 p,
                 "Clear",
                 cb.center().x - text.width("Clear", 14.0) / 2.0,
                 cb.center().y + 5.0,
                 14.0,
-                fg,
+                pal.text,
             );
             text.draw(
                 p,
@@ -1360,7 +2054,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 body.x(),
                 body.y() + 24.0,
                 15.0,
-                fg.with_alpha(200),
+                pal.muted,
             );
             if shell.clipboard.entries().is_empty() {
                 text.draw(
@@ -1369,7 +2063,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     body.x(),
                     body.y() + 80.0,
                     15.0,
-                    fg.with_alpha(170),
+                    pal.faint,
                 );
             }
             for (i, e) in shell.clipboard.entries().iter().take(8).enumerate() {
@@ -1382,7 +2076,11 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 p.rounded_rect(
                     row,
                     10.0,
-                    fg.with_alpha(if row.contains(shell.hover) { 42 } else { 20 }),
+                    if row.contains(shell.hover) {
+                        pal.card_hover
+                    } else {
+                        pal.card
+                    },
                 );
                 let one_line = e.replace(['\n', '\r', '\t'], " ");
                 text.draw(
@@ -1391,14 +2089,15 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     row.x() + 16.0,
                     row.center().y + 5.0,
                     14.0,
-                    fg,
+                    pal.text,
                 );
             }
         }
         View::Calculator => {
             let gw = body.width().min(440.0);
             let disp = Rect::new(body.x(), body.y(), gw, 92.0);
-            p.rounded_rect(disp, 14.0, Color::BLACK.with_alpha(90));
+            p.rounded_rect(disp, 14.0, pal.card);
+            p.border(disp, 14.0, 1.0, pal.border);
             let shown = if shell.calc.display.is_empty() {
                 "0"
             } else {
@@ -1411,7 +2110,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 disp.right() - 16.0 - text.width(&fitted, 34.0),
                 disp.y() + 46.0,
                 34.0,
-                fg,
+                pal.text,
             );
             if let Some(err) = &shell.calc.error {
                 text.draw(
@@ -1420,7 +2119,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     disp.x() + 16.0,
                     disp.y() + 76.0,
                     14.0,
-                    Color::rgb(0xff, 0x8a, 0x80),
+                    shell.theme.danger,
                 );
             }
             for (label, r) in calc_buttons(body) {
@@ -1431,9 +2130,13 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     if label == "=" {
                         accent(shell)
                     } else if r.contains(shell.hover) {
-                        fg.with_alpha(52)
+                        pal.card_hover
                     } else {
-                        fg.with_alpha(if is_op { 38 } else { 22 })
+                        if is_op {
+                            pal.card_hover
+                        } else {
+                            pal.card
+                        }
                     },
                 );
                 text.draw(
@@ -1442,7 +2145,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     r.center().x - text.width(label, 18.0) / 2.0,
                     r.center().y + 6.0,
                     18.0,
-                    if label == "=" { Color::WHITE } else { fg },
+                    if label == "=" { Color::WHITE } else { pal.text },
                 );
             }
             text.draw(
@@ -1451,7 +2154,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 body.x() + gw + 28.0,
                 body.y() + 40.0,
                 14.0,
-                fg.with_alpha(170),
+                pal.faint,
             );
         }
         View::Desktop => {}
@@ -1536,6 +2239,7 @@ impl SettingsLayout {
 }
 
 fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel: Rect) {
+    let pal = palette(&shell.theme);
     let s = &shell.settings;
     let fg = shell.theme.text;
     let accent = accent_color(s);
@@ -1552,9 +2256,9 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
             if on {
                 accent
             } else if r.contains(shell.hover) {
-                fg.with_alpha(44)
+                pal.card_hover
             } else {
-                fg.with_alpha(18)
+                pal.card
             },
         );
         let compact = r.height() < 38.0;
@@ -1584,17 +2288,23 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
             r.x() + 42.0,
             r.center().y + label_size * 0.36,
             label_size,
-            if on { Color::WHITE } else { fg },
+            if on { Color::WHITE } else { pal.text },
         );
     }
     // Detail rows.
     for (i, row) in rows.iter().enumerate() {
         let r = lay.rows[i];
-        let card_alpha = if s.high_contrast { 72 } else { 24 };
-        p.rounded_rect(r, 12.0, fg.with_alpha(card_alpha));
-        if s.high_contrast {
-            p.border(r, 12.0, 1.0, fg.with_alpha(120));
-        }
+        p.rounded_rect(r, 12.0, pal.card);
+        p.border(
+            r,
+            12.0,
+            1.0,
+            if s.high_contrast {
+                pal.muted
+            } else {
+                pal.border
+            },
+        );
         let control_w = match &row.kind {
             RowKind::Toggle { .. } => 84.0,
             RowKind::Choice { options, .. } => {
@@ -1613,7 +2323,7 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
             r.x() + 16.0,
             r.y() + r.height() * 0.44,
             label_size,
-            fg,
+            pal.text,
         );
         let desc = text.fit(&row.desc, desc_size, r.width() - control_w - 28.0);
         text.draw(
@@ -1622,7 +2332,7 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
             r.x() + 16.0,
             r.y() + r.height() * 0.80,
             desc_size,
-            fg.with_alpha(if s.high_contrast { 235 } else { 165 }),
+            if s.high_contrast { pal.text } else { pal.muted },
         );
         match &row.kind {
             RowKind::Info(value) => {
@@ -1633,7 +2343,7 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                     r.right() - 16.0 - text.width(&v, 14.0 * ts),
                     r.center().y + 5.0,
                     14.0 * ts,
-                    fg.with_alpha(225),
+                    pal.muted,
                 );
             }
             RowKind::Toggle { on, locked } => {
@@ -1644,7 +2354,11 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                     if *on {
                         accent
                     } else {
-                        fg.with_alpha(if *locked { 36 } else { 64 })
+                        if *locked {
+                            pal.card
+                        } else {
+                            pal.card_hover
+                        }
                     },
                 );
                 let kx = if *on {
@@ -1661,7 +2375,7 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                         tr.x() - 34.0,
                         tr.center().y + 5.0,
                         13.0,
-                        fg.with_alpha(180),
+                        pal.muted,
                     );
                 }
             }
@@ -1673,7 +2387,7 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                         if j == *selected {
                             accent
                         } else {
-                            fg.with_alpha(34)
+                            pal.card_hover
                         },
                     );
                     let display = options[j]
@@ -1689,21 +2403,21 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                         seg.center().x - text.width(&label, font) / 2.0,
                         seg.center().y + font * 0.36,
                         font,
-                        if j == *selected { Color::WHITE } else { fg },
+                        if j == *selected { Color::WHITE } else { pal.text },
                     );
                 }
             }
             RowKind::Stepper { label, frac } => {
                 let (minus, plus) = lay.stepper_buttons(r);
                 for (btn, glyph) in [(minus, "-"), (plus, "+")] {
-                    p.rounded_rect(btn, 9.0, fg.with_alpha(40));
+                    p.rounded_rect(btn, 9.0, pal.card_hover);
                     text.draw(
                         p,
                         glyph,
                         btn.center().x - text.width(glyph, 16.0) / 2.0,
                         btn.center().y + 6.0,
                         16.0,
-                        fg,
+                        pal.text,
                     );
                 }
                 let bar = Rect::new(
@@ -1712,7 +2426,7 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                     plus.x() - minus.right() - 24.0,
                     8.0,
                 );
-                p.rounded_rect(bar, 4.0, fg.with_alpha(40));
+                p.rounded_rect(bar, 4.0, pal.card_hover);
                 p.rounded_rect(
                     Rect::new(bar.x(), bar.y(), bar.width() * frac.clamp(0.0, 1.0), 8.0),
                     4.0,
@@ -1756,7 +2470,7 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
             (panel.bottom() - 36.0 - (last.bottom() + 14.0)).clamp(0.0, 118.0),
         );
         if card.height() >= 64.0 {
-            p.rounded_rect(card, 12.0, fg.with_alpha(16));
+            p.rounded_rect(card, 12.0, pal.card);
             p.circle(
                 Point::new(card.x() + 36.0, card.y() + 36.0),
                 20.0,
@@ -1784,7 +2498,7 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                 card.x() + 68.0,
                 card.y() + 32.0,
                 17.0,
-                fg,
+                pal.text,
             );
             let summary = format!(
                 "Crabby Shell · {} processors · {} memory available of {}",
@@ -1798,7 +2512,7 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                 card.x() + 68.0,
                 card.y() + 54.0,
                 13.0,
-                fg.with_alpha(175),
+                pal.muted,
             );
             if card.height() >= 100.0 {
                 text.draw(
@@ -1807,7 +2521,7 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                     card.x() + 68.0,
                     card.y() + 80.0,
                     12.5,
-                    fg.with_alpha(150),
+                    pal.faint,
                 );
             }
         }
@@ -1823,7 +2537,7 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
         lay.detail_x,
         panel.bottom() - 14.0,
         12.5,
-        fg.with_alpha(175),
+        pal.muted,
     );
 }
 
@@ -2023,23 +2737,40 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
     );
     match shell.view {
         View::Launcher => {
-            let apps: Vec<DesktopApp> = filter_apps(&shell.apps, &shell.query)
+            for (i, chip) in LauncherFilter::CHIPS.iter().enumerate() {
+                if chip_rects(body)[i].contains(pt) {
+                    shell.filter = *chip;
+                    shell.query.clear();
+                    shell.selected = 0;
+                    shell.page = 0;
+                    return;
+                }
+            }
+            let apps: Vec<LauncherApp> = launcher_apps(&shell.apps, shell.filter, &shell.query)
                 .into_iter()
                 .cloned()
                 .collect();
-            let cols = 4usize;
-            let cw = body.width() / cols as f32;
-            for (i, app) in apps.iter().take(cols * 6).enumerate() {
-                let cell = Rect::new(
-                    body.x() + (i % cols) as f32 * cw + 4.0,
-                    body.y() + 58.0 + (i / cols) as f32 * 76.0,
-                    cw - 8.0,
-                    68.0,
-                );
-                if cell.contains(pt) {
-                    shell.selected = i;
-                    let (n, e) = (app.name.clone(), app.exec.clone());
-                    shell.launch(&n, &e);
+            let per_page = launcher_per_page(body);
+            let pages = apps.len().div_ceil(per_page).max(1);
+            let page = shell.page.min(pages - 1);
+            if pages > 1 {
+                let (prev, next) = page_btn_rects(r);
+                if prev.contains(pt) && page > 0 {
+                    shell.page = page - 1;
+                    shell.selected = shell.page * per_page;
+                    return;
+                }
+                if next.contains(pt) && page + 1 < pages {
+                    shell.page = page + 1;
+                    shell.selected = shell.page * per_page;
+                    return;
+                }
+            }
+            for (i, app) in apps.iter().skip(page * per_page).take(per_page).enumerate() {
+                if launcher_cell(body, i).contains(pt) {
+                    shell.selected = page * per_page + i;
+                    let app = app.clone();
+                    shell.launch_app(&app);
                     return;
                 }
             }
@@ -2118,14 +2849,18 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
             }
         }
         View::Utilities => {
-            for (i, (name, _, exec)) in UTILITIES.iter().enumerate() {
-                let cell = Rect::new(
-                    body.x() + (i % 3) as f32 * (body.width() / 3.0) + 4.0,
-                    body.y() + (i / 3) as f32 * 112.0,
-                    body.width() / 3.0 - 8.0,
-                    104.0,
-                );
-                if cell.contains(pt) {
+            for (i, cat) in SuiteCategory::ALL.iter().enumerate() {
+                if suite_card_rect(body, i).contains(pt) {
+                    shell.filter = LauncherFilter::Category(*cat);
+                    shell.query.clear();
+                    shell.selected = 0;
+                    shell.page = 0;
+                    shell.view = View::Launcher;
+                    return;
+                }
+            }
+            for (i, (name, exec)) in SHELL_TOOLS.iter().enumerate() {
+                if shell_tool_rect(body, i).contains(pt) {
                     shell.launch(name, exec);
                     return;
                 }
@@ -2307,21 +3042,56 @@ fn settings_cli(args: &[String]) -> i32 {
     }
 }
 
+
+fn view_from_name(name: &str) -> Option<View> {
+    Some(match name {
+        "launcher" | "apps" => View::Launcher,
+        "tasks" => View::Tasks,
+        "control" | "settings" => View::Control,
+        "utilities" | "suite" => View::Utilities,
+        "notifications" => View::Notifications,
+        "clipboard" => View::Clipboard,
+        "calculator" => View::Calculator,
+        "desktop" => View::Desktop,
+        _ => return None,
+    })
+}
+
 fn main() {
+    // Semantic settings CLI: crabby-shell settings list|get|set|reset
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.first().map(|a| a.as_str()) == Some("settings") {
         std::process::exit(settings_cli(&argv[1..]));
     }
-    let view = match std::env::var("CRABBY_SHELL_VIEW").as_deref() {
-        Ok("launcher") => View::Launcher,
-        Ok("tasks") => View::Tasks,
-        Ok("control") | Ok("settings") => View::Control,
-        Ok("utilities") => View::Utilities,
-        Ok("notifications") => View::Notifications,
-        Ok("clipboard") => View::Clipboard,
-        Ok("calculator") => View::Calculator,
-        _ => View::Desktop,
-    };
+    // CLI: --view=<view> (desktop entries use it for Settings),
+    // --list-suite (registry dump for installers/QA), --help.
+    let mut arg_view: Option<View> = None;
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--list-suite" => {
+                print!("{}", suite_listing());
+                return;
+            }
+            "--help" | "-h" => {
+                println!(
+                    "Crabby Shell\nUsage: crabby-shell [--view=launcher|tasks|settings|suite|notifications|clipboard|calculator] [--list-suite]"
+                );
+                return;
+            }
+            _ => {
+                if let Some(name) = arg.strip_prefix("--view=") {
+                    arg_view = view_from_name(name);
+                }
+            }
+        }
+    }
+    let view = arg_view
+        .or_else(|| {
+            std::env::var("CRABBY_SHELL_VIEW")
+                .ok()
+                .and_then(|v| view_from_name(&v))
+        })
+        .unwrap_or(View::Desktop);
     let mut shell = Shell::new(view);
     let text = Text::load();
 
@@ -2401,6 +3171,7 @@ fn main() {
                 if shell.view == View::Launcher {
                     shell.query.push_str(&s);
                     shell.selected = 0;
+                    shell.page = 0;
                 } else if shell.view == View::Calculator {
                     for ch in s.chars() {
                         shell.calc.press(&ch.to_string());
@@ -2440,26 +3211,58 @@ fn main() {
                 Key::Backspace if shell.view == View::Launcher => {
                     shell.query.pop();
                     shell.selected = 0;
+                    shell.page = 0;
+                }
+                Key::Tab if shell.view == View::Launcher => {
+                    let i = LauncherFilter::CHIPS
+                        .iter()
+                        .position(|c| *c == shell.filter)
+                        .unwrap_or(0);
+                    shell.filter = LauncherFilter::CHIPS[(i + 1) % LauncherFilter::CHIPS.len()];
+                    shell.query.clear();
+                    shell.selected = 0;
+                    shell.page = 0;
                 }
                 Key::Backspace if shell.view == View::Calculator => shell.calc.press("⌫"),
                 Key::Enter if shell.view == View::Calculator => shell.calc.press("="),
                 Key::Enter if shell.view == View::Launcher => {
-                    let apps: Vec<DesktopApp> = filter_apps(&shell.apps, &shell.query)
-                        .into_iter()
-                        .cloned()
-                        .collect();
-                    if let Some(app) = apps.get(shell.selected) {
-                        let (n, e) = (app.name.clone(), app.exec.clone());
-                        shell.launch(&n, &e);
+                    let apps: Vec<LauncherApp> =
+                        launcher_apps(&shell.apps, shell.filter, &shell.query)
+                            .into_iter()
+                            .cloned()
+                            .collect();
+                    if let Some(app) = apps.get(shell.selected).or_else(|| apps.first()) {
+                        let app = app.clone();
+                        shell.launch_app(&app);
                     }
                 }
-                Key::Down if shell.view == View::Launcher => shell.selected += 4,
-                Key::Right if shell.view == View::Launcher => shell.selected += 1,
-                Key::Left if shell.view == View::Launcher => {
-                    shell.selected = shell.selected.saturating_sub(1)
-                }
-                Key::Up if shell.view == View::Launcher => {
-                    shell.selected = shell.selected.saturating_sub(4)
+                Key::Down | Key::Right | Key::Left | Key::Up | Key::PageDown | Key::PageUp
+                    if shell.view == View::Launcher =>
+                {
+                    let body = {
+                        let r = panel_rect(w as f32, h as f32, bar_h(&shell));
+                        Rect::new(
+                            r.x() + 24.0,
+                            r.y() + 64.0,
+                            r.width() - 48.0,
+                            r.height() - 88.0,
+                        )
+                    };
+                    let (cols, per_page) = (launcher_cols(body), launcher_per_page(body));
+                    let count = launcher_apps(&shell.apps, shell.filter, &shell.query).len();
+                    if count > 0 {
+                        let delta: i32 = match key {
+                            Key::Down => cols as i32,
+                            Key::Up => -(cols as i32),
+                            Key::Right => 1,
+                            Key::Left => -1,
+                            Key::PageDown => per_page as i32,
+                            _ => -(per_page as i32),
+                        };
+                        shell.selected =
+                            (shell.selected as i32 + delta).clamp(0, count as i32 - 1) as usize;
+                        shell.page = shell.selected / per_page;
+                    }
                 }
                 _ => dirty = false,
             },
@@ -2521,6 +3324,49 @@ fn main() {
 #[cfg(test)]
 mod layout_tests {
     use super::*;
+
+    #[test]
+    fn launcher_grid_chips_and_suite_cards_fit() {
+        for (bw, bh) in [(812.0, 532.0), (560.0, 420.0), (472.0, 340.0)] {
+            let body = Rect::new(24.0, 64.0, bw, bh);
+            // Whole suite fits one page at the default panel size.
+            if bw >= 800.0 {
+                assert!(launcher_per_page(body) >= SUITE_APPS.len());
+            }
+            for i in 0..launcher_per_page(body) {
+                let cell = launcher_cell(body, i);
+                assert!(cell.x() >= body.x() && cell.right() <= body.right() + 0.1);
+                assert!(cell.bottom() <= body.bottom() + 0.1, "cell {i} overflows");
+            }
+            let chips = chip_rects(body);
+            assert_eq!(chips.len(), LauncherFilter::CHIPS.len());
+            for w in chips.windows(2) {
+                assert!(w[0].right() <= w[1].x() + 0.1, "chips overlap");
+            }
+            assert!(chips.last().unwrap().right() <= body.right() + 0.1);
+            for i in 0..SuiteCategory::ALL.len() {
+                let card = suite_card_rect(body, i);
+                assert!(card.right() <= body.right() + 0.1);
+                assert!(card.bottom() <= body.bottom() + 0.1);
+            }
+            for i in 0..SHELL_TOOLS.len() {
+                let tr = shell_tool_rect(body, i);
+                assert!(tr.right() <= body.right() + 0.1);
+                assert!(tr.y() >= suite_card_rect(body, 3).bottom());
+            }
+        }
+        // Default pins fit the taskbar at 1280 wide before the tray.
+        let pins = pinned_defaults();
+        let last = pinned_rect(pins.len() - 1, 800.0, 56.0);
+        assert!(last.right() <= tray_rect(0, 1280.0, 800.0, 56.0).x() - 8.0);
+    }
+
+    #[test]
+    fn view_names_roundtrip_for_desktop_entries() {
+        assert_eq!(view_from_name("control"), Some(View::Control));
+        assert_eq!(view_from_name("suite"), Some(View::Utilities));
+        assert_eq!(view_from_name("nope"), None);
+    }
 
     #[test]
     fn settings_layout_never_overlaps() {
