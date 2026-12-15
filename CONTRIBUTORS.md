@@ -6,10 +6,12 @@ docs, and ecosystem feedback. Roles are stated honestly: claiming
 an issue, testing, or giving feedback is credited as exactly that,
 not as merged code.
 
-The avatar grid in the [README](README.md#contributors) is
-generated from GitHub commit history
-([contrib.rocks](https://contrib.rocks)) and updates automatically
-when a contributor's first PR is merged. People whose help is not
+The avatar row in the [README](README.md#contributors) uses
+GitHub profile avatars directly and is updated when a
+contributor's first PR is merged (the previous contrib.rocks grid
+lagged GitHub's contributor list by days). The full, always-current
+list is GitHub's own
+[contributors graph](https://github.com/crabbyfiles/crabbyfiles/graphs/contributors). People whose help is not
 a commit — testers, reporters, reviewers — are credited here.
 
 ## Core
@@ -23,7 +25,7 @@ a commit — testers, reporters, reviewers — are credited here.
 
 | Who | Contribution | Status |
 | --- | --- | --- |
-| [Rutonzu](https://github.com/Rutonzu) | Claimed [issue #6](https://github.com/crabbyfiles/crabbyfiles/issues/6) and opened [PR #8](https://github.com/crabbyfiles/crabbyfiles/pull/8) — verified the keyboard shortcuts table in the user guide against the key handlers (`Ctrl+Shift+V`, `F6` vs `Tab`, `Esc`). First community contributor to claim an issue and open a PR. | PR open, not merged yet |
+| [Rutonzu](https://github.com/Rutonzu) | Verified the keyboard shortcuts table in the user guide against the key handlers (`Ctrl+Shift+V`, `F6` vs `Tab`, `Esc`) for [issue #6](https://github.com/crabbyfiles/crabbyfiles/issues/6). First community contributor — claimed the issue and landed the first external PR. | **Merged** in [PR #8](https://github.com/crabbyfiles/crabbyfiles/pull/8) (2026-12-15) |
 | [u/zelenin](https://www.reddit.com/user/zelenin) | First real-user bug report: Arch Linux blank-text screenshot ([issue #1](https://github.com/crabbyfiles/crabbyfiles/issues/1)), then confirmed the v0.1.3 fix on Arch. Credited in the changelog. | Tester / reporter |
 
 ## Ecosystem feedback and collaboration
@@ -41,10 +43,9 @@ improved it.
 
 ## How credit works
 
-- **Merged PRs:** your GitHub avatar appears in the README
-  contributor grid automatically (it is generated from commit
-  history), and you are named in `CHANGELOG.md` and the release
-  notes for that release.
+- **Merged PRs:** your GitHub avatar is added to the README
+  contributor row, and you are named in `CHANGELOG.md` and the
+  release notes for that release.
 - **Testing and bug reports:** credited in this file and in the
   changelog entry for the fix, with a link to the issue. A useful
   report from real hardware we do not own — Mac, Wayland, Arch,
