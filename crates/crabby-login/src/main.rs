@@ -1,0 +1,1538 @@
+//! Crabby Login — greeter / login-screen preview on the Crabby
+//! UI engine (own platform/render/text/theme crates, no
+//! frameworks, no new dependencies, no emojis: icons are drawn
+//! vector shapes).
+//!
+//!   crabby-login [--theme light|dark|glass] [--demo] [--real]
+//!                [--state greeter|password|pin|lockout|power|signed-in]
+//!                [--offset-min N] [--now UNIX]
+//!   crabby-login --render out.png   (headless screenshot, demo)
+//! Env equivalents: CRABBY_LOGIN_THEME / CRABBY_LOGIN_RENDER.
+//!
+//! SECURITY: **Preview only: does not log you in.** This is a
+//! normal window. Without `--demo` the authenticator is the
+//! unavailable-backend stub and sign-in always fails closed; with
+//! `--demo` a labelled demo stub accepts any entry so the flow
+//! (including lockout, via "Simulate reject") can be previewed.
+//! Typed characters are discarded at the input boundary; only
+//! entry length is tracked. Power actions are planned and
+//! confirmed, never executed. Users/sessions come from a real
+//! read-only `/etc/passwd` + XDG session-directory readout unless
+//! `--demo` (or an empty readout) selects the labelled sample
+//! data. See docs/LOGIN_SCREEN.md.
+
+mod chrome;
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use chrome::{Btn, Hits, Pal, Text, CRAB, STATUS_H, TITLE_H};
+use crabby_login::discover::{discover_sessions, discover_users};
+use crabby_login::encode_png_argb;
+use crabby_login::model::{
+    sample_sessions, sample_users, AccessibilitySettings, CredentialKind, DemoAuthenticator,
+    GreeterController, GreeterPhase, LocalePicker, PowerAction, PowerMenu, PowerPhase,
+    SubmitResult, UnavailableAuthenticator,
+};
+use crabby_login::time::{
+    civil_from_unix, discover_offset_min, format_countdown, format_date_long, format_time,
+    OffsetSource,
+};
+use foundation::{Color, Point, Rect};
+use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
+use render::{Framebuffer, Painter};
+use ui::ThemeKind;
+
+const DEMO_NOW_UNIX: i64 = 1_797_372_330; // Tue 2026-12-15 17:05:30 at UTC-5
+
+struct TimeSource {
+    base_unix: i64,
+    start: Instant,
+    frozen: bool,
+}
+
+impl TimeSource {
+    fn real() -> Self {
+        Self {
+            base_unix: crabby_login::now_unix(),
+            start: Instant::now(),
+            frozen: false,
+        }
+    }
+    fn frozen(unix_secs: i64) -> Self {
+        Self {
+            base_unix: unix_secs,
+            start: Instant::now(),
+            frozen: true,
+        }
+    }
+    fn now_unix(&self) -> i64 {
+        if self.frozen {
+            self.base_unix
+        } else {
+            self.base_unix + self.start.elapsed().as_secs() as i64
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SeedState {
+    Greeter,
+    Password,
+    Pin,
+    Lockout,
+    Power,
+    SignedIn,
+}
+
+struct App {
+    kind: ThemeKind,
+    hover: Point,
+    hits: Hits,
+    status: String,
+    demo: bool,
+    time: TimeSource,
+    offset_min: i32,
+    offset_source: OffsetSource,
+    hour12: bool,
+    controller: GreeterController,
+    locale: LocalePicker,
+    a11y: AccessibilitySettings,
+    power: PowerMenu,
+    reject_demo: bool,
+}
+
+impl App {
+    fn new(
+        kind: ThemeKind,
+        demo: bool,
+        real: bool,
+        offset_min: i32,
+        offset_source: OffsetSource,
+        frozen_now: Option<i64>,
+        seed: SeedState,
+    ) -> Self {
+        let time = match frozen_now {
+            Some(t) => TimeSource::frozen(t),
+            None if demo => TimeSource::frozen(DEMO_NOW_UNIX),
+            None => TimeSource::real(),
+        };
+        let now = time.now_unix();
+        // Real readout unless demo; empty readout falls back to
+        // labelled sample data, and the source line says so.
+        let (users, users_source, sessions, sessions_source) = if demo && !real {
+            (
+                sample_users(),
+                "Sample users (demo)".to_string(),
+                sample_sessions(),
+                "Sample sessions (demo)".to_string(),
+            )
+        } else {
+            let (mut users, ulabel) = discover_users();
+            let users_source = if users.is_empty() {
+                users = sample_users();
+                format!("{ulabel} - sample users shown")
+            } else {
+                ulabel
+            };
+            let (mut sessions, slabel) = discover_sessions();
+            let sessions_source = if sessions.is_empty() {
+                sessions = sample_sessions();
+                format!("{slabel} - sample sessions shown")
+            } else {
+                slabel
+            };
+            (users, users_source, sessions, sessions_source)
+        };
+        let locale = std::env::var("LANG")
+            .map(|l| LocalePicker::from_lang(&l))
+            .unwrap_or_default();
+        let mut app = Self {
+            kind,
+            hover: Point::new(-10.0, -10.0),
+            hits: Hits::default(),
+            status: if demo {
+                "Preview only: does not log you in. Demo stub accepts any entry.".into()
+            } else {
+                "Preview only: does not log you in. No auth backend wired; sign-in fails closed."
+                    .into()
+            },
+            demo,
+            time,
+            offset_min,
+            offset_source,
+            hour12: true,
+            controller: GreeterController::new(users, sessions, users_source, sessions_source),
+            locale,
+            a11y: AccessibilitySettings::default(),
+            power: PowerMenu {
+                phase: PowerPhase::Idle,
+                other_sessions: 1,
+            },
+            reject_demo: false,
+        };
+        app.seed(seed, now);
+        app
+    }
+
+    fn seed(&mut self, seed: SeedState, now: i64) {
+        match seed {
+            SeedState::Greeter => {}
+            SeedState::Password => {
+                for c in "password".chars() {
+                    self.controller.entry.push(c);
+                }
+                self.controller.announcement =
+                    "Password entered. Press Sign in, or Backspace to correct.".into();
+            }
+            SeedState::Pin => {
+                self.controller.entry.set_kind(CredentialKind::Pin);
+                for c in "1234".chars() {
+                    self.controller.entry.push(c);
+                }
+                self.controller.announcement =
+                    "PIN entered. Press Sign in, or Backspace to correct.".into();
+            }
+            SeedState::Lockout => {
+                self.reject_demo = true;
+                let mut auth = DemoAuthenticator { reject_all: true };
+                for i in 0..4 {
+                    for c in "password".chars() {
+                        self.controller.entry.push(c);
+                    }
+                    self.controller.submit(&mut auth, now - 4 + i);
+                }
+                self.status =
+                    "Demo lockout preview: entry is throttled after repeated failures.".into();
+            }
+            SeedState::Power => {
+                self.power.request(PowerAction::ShutDown);
+                self.status =
+                    "Power actions are planned and confirmed, never executed here.".into();
+            }
+            SeedState::SignedIn => {
+                for c in "password".chars() {
+                    self.controller.entry.push(c);
+                }
+                let mut auth = DemoAuthenticator { reject_all: false };
+                self.controller.submit(&mut auth, now);
+            }
+        }
+    }
+
+    fn click(&mut self, pt: Point) {
+        if let Some(id) = self.hits.hit(pt).map(str::to_string) {
+            self.activate(&id);
+        }
+    }
+
+    fn submit(&mut self) {
+        let now = self.time.now_unix();
+        let result = if self.demo {
+            let mut auth = DemoAuthenticator {
+                reject_all: self.reject_demo,
+            };
+            self.controller.submit(&mut auth, now)
+        } else {
+            let mut auth = UnavailableAuthenticator;
+            self.controller.submit(&mut auth, now)
+        };
+        self.status = match result {
+            SubmitResult::AcceptedDemo => {
+                "Preview only: does not log you in. Demo stub accepted the entry.".into()
+            }
+            SubmitResult::Rejected {
+                failures,
+                lockout_secs,
+            } => {
+                if lockout_secs > 0 {
+                    format!(
+                        "Incorrect entry ({failures} failures). Locked out for {}.",
+                        format_countdown(lockout_secs)
+                    )
+                } else {
+                    format!("Incorrect entry ({failures} failures). Try again.")
+                }
+            }
+            SubmitResult::BackendUnavailable => {
+                "Preview only: does not log you in. No authentication backend is wired (stub)."
+                    .into()
+            }
+            SubmitResult::LockedOut { remaining_secs } => {
+                format!(
+                    "Too many attempts. Try again in {}.",
+                    format_countdown(remaining_secs)
+                )
+            }
+            SubmitResult::EntryTooShort => format!(
+                "Enter at least {} characters first.",
+                self.controller.entry.kind.min_len()
+            ),
+            SubmitResult::NoUserSelected => "No user selected.".into(),
+        };
+    }
+
+    fn activate(&mut self, id: &str) {
+        if let Some(name) = id.strip_prefix("theme:") {
+            if let Some(k) = chrome::theme_from_str(name) {
+                self.kind = k;
+                self.status = format!("{} theme", chrome::theme_name(k));
+            }
+            return;
+        }
+        if let Some(d) = id.strip_prefix("pin:") {
+            match d {
+                "back" => {
+                    self.controller.entry.backspace();
+                }
+                "clear" => self.controller.entry.clear(),
+                _ => {
+                    if let Some(c) = d.chars().next() {
+                        self.controller.entry.push(c);
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(n) = id.strip_prefix("user:") {
+            if let Ok(i) = n.parse::<usize>() {
+                if self.controller.select_user(i) {
+                    self.status = format!(
+                        "Selected {}. Entry cleared; lockout counters are per user.",
+                        self.controller
+                            .current_user()
+                            .map(|u| u.display_name.as_str())
+                            .unwrap_or("")
+                    );
+                }
+            }
+            return;
+        }
+        if let Some(n) = id.strip_prefix("session:") {
+            if let Ok(i) = n.parse::<usize>() {
+                if self.controller.select_session(i) {
+                    let s = self.controller.current_session();
+                    self.status = format!(
+                        "Session: {} ({}){}",
+                        s.map(|s| s.name.as_str()).unwrap_or(""),
+                        s.map(|s| s.kind.label()).unwrap_or(""),
+                        if s.map(|s| s.is_sample()).unwrap_or(false) {
+                            " - sample, not a real desktop file"
+                        } else {
+                            ""
+                        }
+                    );
+                }
+            }
+            return;
+        }
+        if let Some(a) = id.strip_prefix("power:") {
+            let action = match a {
+                "sleep" => Some(PowerAction::Sleep),
+                "restart" => Some(PowerAction::Restart),
+                "shutdown" => Some(PowerAction::ShutDown),
+                _ => None,
+            };
+            if let Some(action) = action {
+                self.power.request(action);
+                self.status = format!(
+                    "{}: confirmation required. Nothing will be executed.",
+                    action.label()
+                );
+            }
+            return;
+        }
+        match id {
+            "signin" => self.submit(),
+            "signout" => {
+                self.controller.sign_out_demo();
+                self.status = "Back at the greeter preview. No session was started.".into();
+            }
+            "kind-toggle" => {
+                let next = self.controller.entry.kind.other();
+                self.controller.entry.set_kind(next);
+                self.controller.announcement = format!("{} entry. Type to enter.", next.label());
+            }
+            "hour12" => self.hour12 = !self.hour12,
+            "reject-toggle" => {
+                self.reject_demo = !self.reject_demo;
+                self.status = if self.reject_demo {
+                    "Demo stub will reject entries, to preview lockout.".into()
+                } else {
+                    "Demo stub will accept any entry. It verifies nothing.".into()
+                };
+            }
+            "locale-prev" => {
+                self.locale.cycle_locale(false);
+                self.status = format!(
+                    "Language model: {} ({}). Not applied to the OS in this preview.",
+                    self.locale.locale().name,
+                    self.locale.locale().code
+                );
+            }
+            "locale-next" => {
+                self.locale.cycle_locale(true);
+                self.status = format!(
+                    "Language model: {} ({}). Not applied to the OS in this preview.",
+                    self.locale.locale().name,
+                    self.locale.locale().code
+                );
+            }
+            "kb-prev" => {
+                self.locale.cycle_keyboard(false);
+                self.status = format!(
+                    "Keyboard model: {} ({}). Layout is not applied in this preview.",
+                    self.locale.keyboard().name,
+                    self.locale.keyboard().code
+                );
+            }
+            "kb-next" => {
+                self.locale.cycle_keyboard(true);
+                self.status = format!(
+                    "Keyboard model: {} ({}). Layout is not applied in this preview.",
+                    self.locale.keyboard().name,
+                    self.locale.keyboard().code
+                );
+            }
+            "a11y-large" => self.a11y.large_text = !self.a11y.large_text,
+            "a11y-contrast" => self.a11y.high_contrast = !self.a11y.high_contrast,
+            "a11y-motion" => self.a11y.reduce_motion = !self.a11y.reduce_motion,
+            "a11y-announce" => self.a11y.announcements = !self.a11y.announcements,
+            "a11y-reader" => {
+                self.a11y.screen_reader = !self.a11y.screen_reader;
+                self.status =
+                    "Screen reader toggle is a model only; no reader is started here.".into();
+            }
+            "a11y-osk" => {
+                self.a11y.on_screen_keyboard = !self.a11y.on_screen_keyboard;
+                self.status = "On-screen keyboard toggle is a model only in this preview.".into();
+            }
+            "a11y-magnifier" => {
+                self.a11y.magnifier = !self.a11y.magnifier;
+                self.status = "Magnifier toggle is a model only in this preview.".into();
+            }
+            "power-cancel" => {
+                self.power.cancel();
+                self.status = "Power action cancelled. Nothing was executed.".into();
+            }
+            "power-confirm" => {
+                if let Some(plan) = self.power.confirm() {
+                    self.status = format!("Planned, not executed: {plan}");
+                }
+            }
+            "power-ok" => {
+                self.power.cancel();
+                self.status = "Preview only: no power action was executed.".into();
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---------- drawing ----------
+
+fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+    let mut pal = chrome::palette(app.kind);
+    if app.a11y.high_contrast {
+        pal.muted = pal.ink;
+        pal.faint = pal.muted;
+        pal.border = pal.ink.with_alpha(160);
+    }
+    let glass = app.kind == ThemeKind::Glass;
+    app.hits.clear();
+    let mut p = Painter::new(fb);
+    p.set_scale(scale);
+    chrome::draw_background(&mut p, w, h, app.kind, &pal);
+    chrome::draw_titlebar(
+        text,
+        &mut p,
+        w,
+        "Crabby Login",
+        "Greeter preview - preview only: does not log you in",
+        app.kind,
+        &pal,
+        &mut app.hits,
+    );
+    let cy = TITLE_H + 12.0;
+    let ch = h - STATUS_H - cy - 12.0;
+    let left_w = 520.0f32.min(w * 0.42);
+    draw_greeter_panel(app, text, &mut p, 16.0, cy, left_w, ch, &pal, glass);
+    let rx = 16.0 + left_w + 16.0;
+    let rw = w - rx - 16.0;
+    draw_side_cards(app, text, &mut p, rx, cy, rw, ch, &pal, glass);
+    if app.controller.phase == GreeterPhase::SignedInDemo {
+        draw_signed_in_dialog(app, text, &mut p, w, h);
+    }
+    if app.power.phase != PowerPhase::Idle {
+        draw_power_dialog(app, text, &mut p, w, h);
+    }
+    chrome::draw_statusbar(
+        text,
+        &mut p,
+        w,
+        h,
+        &app.status.clone(),
+        "Preview only: does not log you in",
+        app.kind,
+        &pal,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_greeter_panel(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    let card = Rect::new(x, y, w, h);
+    chrome::card(p, card, pal, glass);
+    let ts = app.a11y.text_scale();
+    let cx = x + w / 2.0;
+    let chip_label = if app.demo {
+        "DEMO AUTH STUB"
+    } else {
+        "PREVIEW ONLY"
+    };
+    let cw = text.width(chip_label, 11.0) + 18.0;
+    let chip = Rect::new(x + 14.0, y + 12.0, cw, 22.0);
+    p.rounded_rect(chip, 11.0, CRAB.with_alpha(36));
+    p.border(chip, 11.0, 1.0, CRAB.with_alpha(150));
+    text.draw_center(
+        p,
+        chip_label,
+        chip.x() + cw / 2.0,
+        y + 27.0,
+        11.0,
+        CRAB,
+        true,
+    );
+    let toggle = Rect::new(x + w - 14.0 - 84.0, y + 10.0, 84.0, 26.0);
+    chrome::button(
+        text,
+        p,
+        toggle,
+        if app.hour12 { "12-hour" } else { "24-hour" },
+        Btn::Normal,
+        pal,
+        toggle.contains(app.hover),
+        12.0,
+    );
+    app.hits.push(toggle, "hour12");
+
+    let now = app.time.now_unix();
+    let local = civil_from_unix(now, app.offset_min);
+    text.draw_center(
+        p,
+        &format_time(&local, app.hour12, false),
+        cx,
+        y + 82.0,
+        54.0 * ts,
+        pal.ink,
+        true,
+    );
+    text.draw_center(
+        p,
+        &format_date_long(&local),
+        cx,
+        y + 108.0,
+        15.5 * ts,
+        pal.muted,
+        false,
+    );
+    text.draw_center(
+        p,
+        &format!("Local time ({})", app.offset_source.label()),
+        cx,
+        y + 126.0,
+        11.5,
+        pal.faint,
+        false,
+    );
+
+    if let Some(user) = app.controller.current_user().cloned() {
+        let center = Point::new(cx, y + 166.0);
+        p.circle(center, 28.0, chrome::hex(0x10243e));
+        p.circle_border(center, 28.0, 2.0, CRAB);
+        text.draw_center(p, &user.initials(), cx, y + 174.0, 19.0, Color::WHITE, true);
+        text.draw_center(
+            p,
+            &user.display_name,
+            cx,
+            y + 218.0,
+            21.0 * ts,
+            pal.ink,
+            true,
+        );
+        let sub = format!(
+            "{}{} - {}",
+            user.username,
+            if user.sample { " (sample)" } else { "" },
+            user.hint
+        );
+        text.draw_center(
+            p,
+            &text.fit(&sub, 12.5, w - 40.0),
+            cx,
+            y + 238.0,
+            12.5,
+            pal.muted,
+            false,
+        );
+    }
+
+    // Credential field: opaque in every theme.
+    let field = Rect::new(cx - 180.0, y + 252.0, 360.0, 48.0);
+    p.rounded_rect(field, 10.0, pal.paper);
+    p.border(field, 10.0, 1.6, CRAB);
+    let lx = field.x() + 26.0;
+    let ly = field.y() + 24.0;
+    p.circle_border(Point::new(lx, ly - 5.0), 7.0, 2.4, pal.muted);
+    p.rounded_rect(Rect::new(lx - 9.0, ly - 5.0, 18.0, 15.0), 3.0, pal.muted);
+    p.circle(Point::new(lx, ly + 2.0), 2.6, pal.paper);
+    let entry = &app.controller.entry;
+    if entry.is_empty() {
+        text.draw_center(
+            p,
+            &format!("Enter {}", entry.kind.label().to_lowercase()),
+            cx + 14.0,
+            field.y() + 31.0,
+            16.0,
+            pal.faint,
+            false,
+        );
+    } else {
+        let dots = entry.len().min(24);
+        let spacing = 18.0;
+        let start = cx + 14.0 - (dots as f32 - 1.0) * spacing / 2.0;
+        for i in 0..dots {
+            p.circle(
+                Point::new(start + i as f32 * spacing, field.y() + 24.0),
+                5.5,
+                pal.ink,
+            );
+        }
+    }
+
+    let kind_btn = Rect::new(cx - 180.0, y + 310.0, 170.0, 32.0);
+    chrome::button(
+        text,
+        p,
+        kind_btn,
+        &format!("Use {} instead", entry.kind.other().label()),
+        Btn::Normal,
+        pal,
+        kind_btn.contains(app.hover),
+        13.0,
+    );
+    app.hits.push(kind_btn, "kind-toggle");
+    if app.demo {
+        let r = Rect::new(cx, y + 310.0, 180.0, 32.0);
+        chrome::button(
+            text,
+            p,
+            r,
+            if app.reject_demo {
+                "Simulate reject: On"
+            } else {
+                "Simulate reject: Off"
+            },
+            if app.reject_demo {
+                Btn::Selected
+            } else {
+                Btn::Normal
+            },
+            pal,
+            r.contains(app.hover),
+            13.0,
+        );
+        app.hits.push(r, "reject-toggle");
+    } else {
+        text.draw(
+            p,
+            "Auth backend: none (stub)",
+            cx + 12.0,
+            y + 331.0,
+            12.5,
+            pal.faint,
+        );
+    }
+
+    if app.a11y.announcements {
+        let msg = text.fit(&app.controller.announcement, 13.0 * ts, w - 48.0);
+        text.draw_center(p, &msg, cx, y + 364.0, 13.0 * ts, pal.muted, false);
+    }
+
+    let pad_y = y + 378.0;
+    if entry.kind == CredentialKind::Pin {
+        let labels = [
+            "1", "2", "3", "4", "5", "6", "7", "8", "9", "Clear", "0", "Back",
+        ];
+        let (bw, bh, gap) = (104.0, 40.0, 7.0);
+        let start_x = cx - (bw * 3.0 + gap * 2.0) / 2.0;
+        for (i, label) in labels.iter().enumerate() {
+            let r = Rect::new(
+                start_x + (i % 3) as f32 * (bw + gap),
+                pad_y + (i / 3) as f32 * (bh + gap),
+                bw,
+                bh,
+            );
+            let style = if *label == "Clear" || *label == "Back" {
+                Btn::Op
+            } else {
+                Btn::Normal
+            };
+            chrome::button(text, p, r, label, style, pal, r.contains(app.hover), 17.0);
+            let id = match *label {
+                "Clear" => "pin:clear".to_string(),
+                "Back" => "pin:back".to_string(),
+                d => format!("pin:{d}"),
+            };
+            app.hits.push(r, id);
+        }
+    } else {
+        let panel = Rect::new(cx - 164.0, pad_y, 328.0, 181.0);
+        p.rounded_rect(panel, 10.0, pal.chip);
+        p.border(panel, 10.0, 1.0, pal.border);
+        let session_name = app
+            .controller
+            .current_session()
+            .map(|s| format!("{} ({})", s.name, s.kind.label()))
+            .unwrap_or_else(|| "none".into());
+        let lines = [
+            "Type your password on the keyboard.".to_string(),
+            "Characters are masked and, in this".into(),
+            "preview, discarded immediately:".into(),
+            "only the entry length is tracked.".into(),
+            String::new(),
+            format!("Session: {session_name}"),
+            "Backspace corrects, Enter signs in,".into(),
+            "Escape clears, Tab switches user.".into(),
+        ];
+        for (i, line) in lines.iter().enumerate() {
+            text.draw_center(
+                p,
+                &text.fit(line, 13.5, 308.0),
+                cx,
+                pad_y + 32.0 + i as f32 * 20.0,
+                13.5,
+                pal.muted,
+                false,
+            );
+        }
+    }
+
+    let remaining = app.controller.current_lockout().remaining_secs(now);
+    let signin = Rect::new(cx - 164.0, y + h - 104.0, 328.0, 46.0);
+    if remaining > 0 {
+        p.rounded_rect(signin, 9.0, pal.chip);
+        p.border(signin, 9.0, 1.2, pal.border);
+        text.draw_center(
+            p,
+            &format!("Try again in {}", format_countdown(remaining)),
+            cx,
+            signin.y() + 29.0,
+            15.0,
+            pal.muted,
+            true,
+        );
+    } else {
+        chrome::button(
+            text,
+            p,
+            signin,
+            "Sign in",
+            Btn::Accent,
+            pal,
+            signin.contains(app.hover),
+            16.0,
+        );
+        app.hits.push(signin, "signin");
+    }
+    text.draw_center(
+        p,
+        &text.fit(&app.controller.users_source, 11.5, w - 32.0),
+        cx,
+        y + h - 40.0,
+        11.5,
+        pal.faint,
+        false,
+    );
+    text.draw_center(
+        p,
+        "Typed characters are never stored in this preview.",
+        cx,
+        y + h - 18.0,
+        11.5,
+        pal.faint,
+        false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_side_cards(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    // Users.
+    let users_h = 196.0;
+    chrome::card(p, Rect::new(x, y, w, users_h), pal, glass);
+    chrome::heading(text, p, "Users", x + 16.0, y + 28.0, pal);
+    text.draw_right(
+        p,
+        &text.fit(&app.controller.users_source, 11.5, w - 140.0),
+        x + w - 16.0,
+        y + 28.0,
+        11.5,
+        pal.faint,
+        false,
+    );
+    let mut ry = y + 42.0;
+    for (i, u) in app.controller.users.iter().take(3).enumerate() {
+        let row = Rect::new(x + 12.0, ry, w - 24.0, 44.0);
+        let selected = i == app.controller.selected_user;
+        p.rounded_rect(row, 9.0, if selected { pal.card_sel } else { pal.chip });
+        p.border(
+            row,
+            9.0,
+            if selected { 1.6 } else { 1.0 },
+            if selected { CRAB } else { pal.border },
+        );
+        p.circle(
+            Point::new(row.x() + 26.0, ry + 22.0),
+            15.0,
+            chrome::hex(0x10243e),
+        );
+        text.draw_center(
+            p,
+            &u.initials(),
+            row.x() + 26.0,
+            ry + 27.0,
+            11.0,
+            Color::WHITE,
+            true,
+        );
+        text.draw_bold(p, &u.display_name, row.x() + 52.0, ry + 20.0, 14.5, pal.ink);
+        text.draw(
+            p,
+            &format!(
+                "{}{} - {}",
+                u.username,
+                if u.sample { " (sample)" } else { "" },
+                u.hint
+            ),
+            row.x() + 52.0,
+            ry + 37.0,
+            12.0,
+            pal.muted,
+        );
+        if selected {
+            text.draw_right(
+                p,
+                "Selected",
+                row.x() + row.width() - 14.0,
+                ry + 27.0,
+                12.0,
+                CRAB,
+                true,
+            );
+        }
+        app.hits.push(row, format!("user:{i}"));
+        ry += 50.0;
+    }
+    if app.controller.users.len() > 3 {
+        text.draw(
+            p,
+            &format!(
+                "+ {} more user(s) (Tab cycles)",
+                app.controller.users.len() - 3
+            ),
+            x + 16.0,
+            y + users_h - 8.0,
+            11.5,
+            pal.faint,
+        );
+    }
+
+    // Sessions.
+    let sy = y + users_h + 12.0;
+    let sessions_h = 164.0;
+    chrome::card(p, Rect::new(x, sy, w, sessions_h), pal, glass);
+    chrome::heading(text, p, "Desktop session", x + 16.0, sy + 28.0, pal);
+    text.draw_right(
+        p,
+        &text.fit(&app.controller.sessions_source, 11.5, w - 220.0),
+        x + w - 16.0,
+        sy + 28.0,
+        11.5,
+        pal.faint,
+        false,
+    );
+    let mut ry = sy + 42.0;
+    for (i, s) in app.controller.sessions.iter().take(3).enumerate() {
+        let row = Rect::new(x + 12.0, ry, w - 24.0, 36.0);
+        let selected = i == app.controller.selected_session;
+        p.rounded_rect(row, 8.0, if selected { pal.card_sel } else { pal.chip });
+        p.border(
+            row,
+            8.0,
+            if selected { 1.6 } else { 1.0 },
+            if selected { CRAB } else { pal.border },
+        );
+        // Monitor glyph: screen + stand.
+        let mx = row.x() + 16.0;
+        p.border(
+            Rect::new(mx, ry + 8.0, 26.0, 17.0),
+            3.0,
+            1.8,
+            if selected { CRAB } else { pal.muted },
+        );
+        p.line(
+            Point::new(mx + 13.0, ry + 25.0),
+            Point::new(mx + 13.0, ry + 30.0),
+            2.0,
+            pal.muted,
+        );
+        text.draw_bold(p, &s.name, row.x() + 54.0, ry + 23.0, 14.0, pal.ink);
+        let right = if s.is_sample() {
+            format!("{} - sample", s.kind.label())
+        } else {
+            format!("{} - {}", s.kind.label(), s.id)
+        };
+        text.draw_right(
+            p,
+            &right,
+            row.x() + row.width() - 14.0,
+            ry + 23.0,
+            12.0,
+            pal.muted,
+            false,
+        );
+        app.hits.push(row, format!("session:{i}"));
+        ry += 40.0;
+    }
+
+    // Language/keyboard + accessibility + power.
+    let by = sy + sessions_h + 12.0;
+    let bh = y + h - by;
+    chrome::card(p, Rect::new(x, by, w, bh), pal, glass);
+    let col_w = (w - 48.0) / 2.0;
+    chrome::heading(text, p, "Language and keyboard", x + 16.0, by + 28.0, pal);
+    // Globe glyph.
+    let g = Point::new(
+        x + 16.0 + text.width("Language and keyboard", 13.5) + 30.0,
+        by + 22.0,
+    );
+    p.circle_border(g, 8.0, 1.6, pal.muted);
+    p.line(
+        Point::new(g.x - 8.0, g.y),
+        Point::new(g.x + 8.0, g.y),
+        1.2,
+        pal.muted,
+    );
+    p.line(
+        Point::new(g.x, g.y - 8.0),
+        Point::new(g.x, g.y + 8.0),
+        1.2,
+        pal.muted,
+    );
+
+    let stepper = |app: &mut App,
+                   p: &mut Painter,
+                   label: &str,
+                   value: String,
+                   row_y: f32,
+                   prev: &str,
+                   next: &str| {
+        text.draw(p, label, x + 16.0, row_y + 21.0, 13.0, pal.muted);
+        let minus = Rect::new(x + 16.0 + col_w - 150.0, row_y, 34.0, 30.0);
+        let plus = Rect::new(x + 16.0 + col_w - 34.0, row_y, 34.0, 30.0);
+        chrome::button(
+            text,
+            p,
+            minus,
+            "-",
+            Btn::Normal,
+            pal,
+            minus.contains(app.hover),
+            15.0,
+        );
+        chrome::button(
+            text,
+            p,
+            plus,
+            "+",
+            Btn::Normal,
+            pal,
+            plus.contains(app.hover),
+            15.0,
+        );
+        app.hits.push(minus, prev);
+        app.hits.push(plus, next);
+        text.draw_center(
+            p,
+            &text.fit(&value, 12.5, 76.0),
+            x + 16.0 + col_w - 75.0,
+            row_y + 20.0,
+            12.5,
+            pal.ink,
+            true,
+        );
+    };
+    stepper(
+        app,
+        p,
+        "Language",
+        app.locale.locale().name.to_string(),
+        by + 44.0,
+        "locale-prev",
+        "locale-next",
+    );
+    stepper(
+        app,
+        p,
+        "Keyboard",
+        app.locale.keyboard().name.to_string(),
+        by + 84.0,
+        "kb-prev",
+        "kb-next",
+    );
+    let notes = [
+        format!("Locale: {}", app.locale.locale().code),
+        format!("Layout: {}", app.locale.keyboard().code),
+        "Model only: not applied to the".into(),
+        "OS or compositor in this preview.".into(),
+    ];
+    for (i, line) in notes.iter().enumerate() {
+        text.draw(
+            p,
+            line,
+            x + 16.0,
+            by + 140.0 + i as f32 * 19.0,
+            12.0,
+            pal.faint,
+        );
+    }
+
+    // Accessibility column.
+    let ax = x + 32.0 + col_w;
+    chrome::heading(text, p, "Accessibility", ax, by + 28.0, pal);
+    let toggles: [(&str, bool, &str); 7] = [
+        ("Large text", app.a11y.large_text, "a11y-large"),
+        ("High contrast", app.a11y.high_contrast, "a11y-contrast"),
+        ("Reduce motion", app.a11y.reduce_motion, "a11y-motion"),
+        ("Announcements", app.a11y.announcements, "a11y-announce"),
+        ("Screen reader", app.a11y.screen_reader, "a11y-reader"),
+        ("On-screen kbd", app.a11y.on_screen_keyboard, "a11y-osk"),
+        ("Magnifier", app.a11y.magnifier, "a11y-magnifier"),
+    ];
+    let bw = (col_w - 8.0) / 2.0;
+    for (i, (label, on, id)) in toggles.iter().enumerate() {
+        let r = Rect::new(
+            ax + (i % 2) as f32 * (bw + 8.0),
+            by + 44.0 + (i / 2) as f32 * 40.0,
+            bw,
+            32.0,
+        );
+        chrome::button(
+            text,
+            p,
+            r,
+            label,
+            if *on { Btn::Selected } else { Btn::Normal },
+            pal,
+            r.contains(app.hover),
+            12.0,
+        );
+        app.hits.push(r, *id);
+    }
+    text.draw(
+        p,
+        "Reader / keyboard / magnifier are model toggles.",
+        ax,
+        by + 44.0 + 4.0 * 40.0 + 14.0,
+        11.5,
+        pal.faint,
+    );
+
+    // Power row.
+    let py = by + bh - 78.0;
+    p.fill_rect(Rect::new(x + 16.0, py - 12.0, w - 32.0, 1.0), pal.border);
+    // Power glyph: ring + stem.
+    let pc = Point::new(x + 26.0, py + 20.0);
+    p.circle_border(pc, 10.0, 2.2, pal.danger);
+    p.line(
+        Point::new(pc.x, pc.y - 14.0),
+        Point::new(pc.x, pc.y - 2.0),
+        2.6,
+        pal.danger,
+    );
+    text.draw_bold(p, "Power", x + 46.0, py + 25.0, 13.5, pal.ink);
+    text.draw(
+        p,
+        "Plan + confirm, never executed here",
+        x + 46.0,
+        py + 43.0,
+        11.5,
+        pal.faint,
+    );
+    let mut bx = x + w - 16.0 - 118.0 * 3.0 - 16.0;
+    for (label, id) in [
+        ("Sleep", "power:sleep"),
+        ("Restart", "power:restart"),
+        ("Shut down", "power:shutdown"),
+    ] {
+        let r = Rect::new(bx, py, 118.0, 42.0);
+        chrome::button(
+            text,
+            p,
+            r,
+            label,
+            Btn::Danger,
+            pal,
+            r.contains(app.hover),
+            13.5,
+        );
+        app.hits.push(r, id);
+        bx += 126.0;
+    }
+}
+
+/// Opaque dialog (suite rule: dialogs never use glass).
+fn opaque_dialog(p: &mut Painter, w: f32, h: f32, dw: f32, dh: f32) -> Rect {
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(90));
+    let r = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
+    p.shadow(
+        r,
+        14.0,
+        Point::new(0.0, 6.0),
+        16.0,
+        Color::BLACK.with_alpha(80),
+    );
+    p.rounded_rect(r, 14.0, chrome::hex(0x10243e));
+    p.border(r, 14.0, 1.6, CRAB);
+    r
+}
+
+fn dialog_button(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    r: Rect,
+    label: &str,
+    accent: bool,
+    id: &str,
+) {
+    if accent {
+        p.rounded_rect(r, 9.0, CRAB);
+        text.draw_center(
+            p,
+            label,
+            r.x() + r.width() / 2.0,
+            r.y() + 27.0,
+            14.5,
+            Color::WHITE,
+            true,
+        );
+    } else {
+        p.rounded_rect(r, 9.0, Color::WHITE.with_alpha(22));
+        p.border(r, 9.0, 1.0, Color::WHITE.with_alpha(60));
+        text.draw_center(
+            p,
+            label,
+            r.x() + r.width() / 2.0,
+            r.y() + 27.0,
+            14.5,
+            Color::WHITE,
+            false,
+        );
+    }
+    app.hits.push(r, id);
+}
+
+fn draw_signed_in_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let dw = 560.0f32.min(w - 48.0);
+    let r = opaque_dialog(p, w, h, dw, 300.0);
+    chrome::crab_mark(p, Point::new(r.x() + 52.0, r.y() + 58.0), 22.0, CRAB);
+    text.draw_bold(
+        p,
+        "Preview only: does not log you in",
+        r.x() + 96.0,
+        r.y() + 52.0,
+        19.0,
+        Color::WHITE,
+    );
+    let user = app
+        .controller
+        .current_user()
+        .map(|u| u.display_name.clone())
+        .unwrap_or_default();
+    let session = app
+        .controller
+        .current_session()
+        .map(|s| format!("{} ({})", s.name, s.kind.label()))
+        .unwrap_or_default();
+    let lines = [
+        "The demo stub accepted the entry without verifying".to_string(),
+        "anything. No credential was checked, nothing was".into(),
+        "stored, and no session was started.".into(),
+        String::new(),
+        format!("Would sign in: {user}"),
+        format!("Would start: {session}"),
+        "Real login needs greetd/PAM, Winlogon or".into(),
+        "loginwindow. See docs/LOGIN_SCREEN.md.".into(),
+    ];
+    for (i, line) in lines.iter().enumerate() {
+        text.draw(
+            p,
+            &text.fit(line, 13.5, dw - 120.0),
+            r.x() + 96.0,
+            r.y() + 82.0 + i as f32 * 20.0,
+            13.5,
+            Color::WHITE.with_alpha(205),
+        );
+    }
+    let btn = Rect::new(r.x() + dw - 16.0 - 170.0, r.y() + 300.0 - 58.0, 170.0, 42.0);
+    dialog_button(app, text, p, btn, "Back to greeter", true, "signout");
+}
+
+fn draw_power_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let dw = 560.0f32.min(w - 48.0);
+    let r = opaque_dialog(p, w, h, dw, 344.0);
+    let (action, confirming) = match app.power.phase {
+        PowerPhase::Confirming(a) => (a, true),
+        PowerPhase::PlannedNotExecuted(a) => (a, false),
+        PowerPhase::Idle => return,
+    };
+    // Power glyph in a ring.
+    let pc = Point::new(r.x() + 52.0, r.y() + 54.0);
+    p.circle_border(pc, 17.0, 3.0, CRAB);
+    p.line(
+        Point::new(pc.x, pc.y - 23.0),
+        Point::new(pc.x, pc.y - 4.0),
+        4.0,
+        CRAB,
+    );
+    let title = if confirming {
+        format!("{} this computer?", action.label())
+    } else {
+        format!("{} planned - not executed", action.label())
+    };
+    text.draw_bold(p, &title, r.x() + 96.0, r.y() + 52.0, 19.0, Color::WHITE);
+    let mut lines: Vec<String> = Vec::new();
+    if confirming {
+        lines.push("This preview will only record the plan.".into());
+        lines.push("It cannot sleep, restart or shut down".into());
+        lines.push("anything - there is no execution path.".into());
+        if let Some(warning) = app.power.warning() {
+            lines.push(String::new());
+            for l in text.wrap(&warning, 13.5, dw - 120.0, 3) {
+                lines.push(l);
+            }
+        }
+        lines.push(String::new());
+        lines.push("Production plan:".into());
+        for l in text.wrap(action.plan(), 12.5, dw - 120.0, 3) {
+            lines.push(l);
+        }
+    } else {
+        lines.push("Confirmed in the model, deliberately not".into());
+        lines.push("executed. A real greeter would now hand".into());
+        lines.push("off to logind / Winlogon / loginwindow.".into());
+        lines.push(String::new());
+        for l in text.wrap(action.plan(), 12.5, dw - 120.0, 3) {
+            lines.push(l);
+        }
+    }
+    for (i, line) in lines.iter().take(11).enumerate() {
+        text.draw(
+            p,
+            line,
+            r.x() + 96.0,
+            r.y() + 82.0 + i as f32 * 20.0,
+            13.5,
+            Color::WHITE.with_alpha(205),
+        );
+    }
+    let by = r.y() + 344.0 - 58.0;
+    if confirming {
+        let cancel = Rect::new(r.x() + dw - 16.0 - 150.0 - 12.0 - 170.0, by, 150.0, 42.0);
+        dialog_button(app, text, p, cancel, "Cancel", false, "power-cancel");
+        let confirm = Rect::new(r.x() + dw - 16.0 - 170.0, by, 170.0, 42.0);
+        dialog_button(
+            app,
+            text,
+            p,
+            confirm,
+            action.confirm_label(),
+            true,
+            "power-confirm",
+        );
+    } else {
+        let ok = Rect::new(r.x() + dw - 16.0 - 150.0, by, 150.0, 42.0);
+        dialog_button(app, text, p, ok, "OK", true, "power-ok");
+    }
+}
+
+// ---------- args + main ----------
+
+struct Args {
+    theme: Option<ThemeKind>,
+    render: Option<String>,
+    demo: bool,
+    real: bool,
+    help: bool,
+    state: SeedState,
+    offset_min: Option<i32>,
+    now: Option<i64>,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut a = Args {
+        theme: None,
+        render: None,
+        demo: false,
+        real: false,
+        help: false,
+        state: SeedState::Greeter,
+        offset_min: None,
+        now: None,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        let (key, inline) = match arg.split_once('=') {
+            Some((k, v)) => (k.to_string(), Some(v.to_string())),
+            None => (arg.clone(), None),
+        };
+        let value =
+            |it: &mut std::iter::Skip<std::env::Args>, name: &str| -> Result<String, String> {
+                inline
+                    .clone()
+                    .or_else(|| it.next())
+                    .ok_or_else(|| format!("{name} needs a value"))
+            };
+        match key.as_str() {
+            "--help" | "-h" => a.help = true,
+            "--demo" => a.demo = true,
+            "--real" => a.real = true,
+            "--theme" => {
+                let v = value(&mut it, "--theme")?;
+                a.theme = Some(
+                    chrome::theme_from_str(&v)
+                        .ok_or_else(|| format!("unknown theme {v:?} (light|dark|glass)"))?,
+                );
+            }
+            "--render" => a.render = Some(value(&mut it, "--render")?),
+            "--state" => {
+                let v = value(&mut it, "--state")?;
+                a.state = match v.to_ascii_lowercase().as_str() {
+                    "greeter" => SeedState::Greeter,
+                    "password" => SeedState::Password,
+                    "pin" => SeedState::Pin,
+                    "lockout" => SeedState::Lockout,
+                    "power" => SeedState::Power,
+                    "signed-in" => SeedState::SignedIn,
+                    _ => return Err(format!("unknown state {v:?}")),
+                };
+                a.demo = true;
+            }
+            "--offset-min" => {
+                let v = value(&mut it, "--offset-min")?;
+                a.offset_min = Some(
+                    v.parse()
+                        .map_err(|_| format!("--offset-min needs minutes, got {v:?}"))?,
+                );
+            }
+            "--now" => {
+                let v = value(&mut it, "--now")?;
+                a.now = Some(
+                    v.parse()
+                        .map_err(|_| format!("--now needs Unix seconds, got {v:?}"))?,
+                );
+            }
+            other => return Err(format!("unknown argument {other:?} (try --help)")),
+        }
+    }
+    Ok(a)
+}
+
+const HELP: &str = "\
+Crabby Login - greeter preview (preview only: does not log you in)
+
+Usage: crabby-login [--theme light|dark|glass] [--demo] [--real]
+                    [--state greeter|password|pin|lockout|power|signed-in]
+                    [--offset-min N] [--now UNIX]
+                    [--render out.png]
+
+  --theme <name>   Start in Light, Dark or Glass (default: light;
+                   env CRABBY_LOGIN_THEME works too)
+  --demo           Frozen clock, sample users/sessions and the
+                   labelled demo auth stub (accepts any entry,
+                   verifies nothing; Simulate reject previews
+                   lockout)
+  --real           Force the real /etc/passwd + XDG session
+                   readout even with --demo/--render
+  --state <name>   Seed a preview state (implies --demo)
+  --offset-min <n> Local UTC offset in minutes (default: env
+                   CRABBY_TZ_OFFSET_SECS, else system date, else UTC)
+  --now <unix>     Freeze the clock at this Unix time (QA)
+  --render <path>  Render one frame headlessly to a PNG and exit
+                   (demo state; env CRABBY_LOGIN_RENDER too)
+  --help           This text
+
+Security: preview only - this window does not log you in, start
+a session, verify any credential, or execute power actions.
+Typed characters are discarded; only entry length is tracked.
+Without --demo, sign-in always fails closed (no auth backend).
+See docs/LOGIN_SCREEN.md for the real platform paths.
+";
+
+fn main() {
+    platform::enable_dpi_awareness();
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("crabby-login: {e}");
+            std::process::exit(2);
+        }
+    };
+    if args.help {
+        print!("{HELP}");
+        return;
+    }
+    let kind = args
+        .theme
+        .or_else(|| {
+            std::env::var("CRABBY_LOGIN_THEME")
+                .ok()
+                .and_then(|v| chrome::theme_from_str(&v))
+        })
+        .unwrap_or(ThemeKind::Light);
+    let render = args
+        .render
+        .clone()
+        .or_else(|| std::env::var("CRABBY_LOGIN_RENDER").ok());
+    let demo = args.demo || render.is_some();
+    let (offset_min, offset_source) = match args.offset_min {
+        Some(n) => (n, OffsetSource::Explicit),
+        None if demo => (-300, OffsetSource::Explicit),
+        None => discover_offset_min(),
+    };
+    let mut app = App::new(
+        kind,
+        demo,
+        args.real,
+        offset_min,
+        offset_source,
+        args.now,
+        args.state,
+    );
+    let text = Text::load();
+
+    if let Some(path) = render {
+        let (w, h) = (1280u32, 820u32);
+        let mut fb = Framebuffer::new(w, h);
+        draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
+        let png = encode_png_argb(fb.pixels(), w, h);
+        if let Some(parent) = PathBuf::from(&path).parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        std::fs::write(&path, png).expect("write screenshot png");
+        println!("rendered {path} ({w}x{h})");
+        return;
+    }
+
+    let config = WindowConfig {
+        title: "Crabby Login (preview - does not log you in)".into(),
+        width: 1280,
+        height: 820,
+    };
+    let mut window = match create_window(&config) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("crabby-login: {e}");
+            std::process::exit(1);
+        }
+    };
+    let (mut w, mut h) = window.size();
+    loop {
+        match window.next_event(Duration::from_millis(250)) {
+            Some(Event::Close) => break,
+            Some(Event::Resize { width, height }) => {
+                w = width;
+                h = height;
+            }
+            Some(Event::MouseMove { x, y, .. }) => {
+                app.hover = Point::new(x as f32, y as f32);
+            }
+            Some(Event::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                ..
+            }) => {
+                app.click(Point::new(x as f32, y as f32));
+            }
+            Some(Event::Text(s)) => {
+                // Validated for class, counted for masked dots,
+                // discarded. Never stored.
+                if app.controller.phase == GreeterPhase::Greeter
+                    && app.power.phase == PowerPhase::Idle
+                {
+                    for c in s.chars() {
+                        app.controller.entry.push(c);
+                    }
+                }
+            }
+            Some(Event::Key {
+                key, pressed: true, ..
+            }) => match key {
+                PKey::Backspace => {
+                    app.controller.entry.backspace();
+                }
+                PKey::Enter => {
+                    if app.power.phase == PowerPhase::Idle
+                        && app.controller.phase == GreeterPhase::Greeter
+                    {
+                        app.submit();
+                    }
+                }
+                PKey::Escape => {
+                    if app.power.phase != PowerPhase::Idle {
+                        app.activate("power-cancel");
+                    } else if app.controller.phase == GreeterPhase::SignedInDemo {
+                        app.activate("signout");
+                    } else {
+                        app.controller.entry.clear();
+                    }
+                }
+                PKey::Tab => {
+                    let next =
+                        (app.controller.selected_user + 1) % app.controller.users.len().max(1);
+                    app.activate(&format!("user:{next}"));
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        let scale = window.scale_factor();
+        let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
+        let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
+        draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
+        window.present(fb.pixels(), pw, ph);
+    }
+}

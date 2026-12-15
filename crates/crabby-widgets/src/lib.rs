@@ -1,0 +1,57 @@
+//! Crabby Widgets core: the widget board model (clock,
+//! calendar, weather, system, notes/to-do, media, battery,
+//! network), grid packing, JSON persistence, real Linux
+//! `/proc` + `/sys` readouts, honest stub providers for
+//! weather and media, and a semantic agent API with
+//! deny-by-default permissions, confirmation and audit.
+//!
+//! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
+//! is a widget board window on the shared Crabby UI engine.
+//!
+//! Honest limits: weather and media have no provider/session
+//! backend connected yet and say so in-product rather than
+//! showing invented data; system/battery/network readouts are
+//! real on Linux and labelled unavailable elsewhere; times
+//! use a fixed UTC offset (no timezone database / DST); the
+//! agent API is a library facade, not a network endpoint.
+
+pub mod agent;
+pub mod media;
+pub mod model;
+pub mod persist;
+pub mod png;
+pub mod system;
+pub mod time;
+pub mod weather;
+
+pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, ConfigPatch};
+pub use media::{
+    format_track_time, MediaProvider, MediaSession, MediaState, PlaybackState, StubMediaProvider,
+};
+pub use model::{
+    Board, Placement, TodoItem, WidgetConfig, WidgetInstance, WidgetKind, WidgetSize,
+    BOARD_COLUMNS, MAX_WIDGETS,
+};
+pub use persist::{deserialize_board, load_board, save_board, serialize_board};
+pub use png::{encode_png_argb, encode_png_rgba};
+pub use system::{
+    cpu_busy_percent, format_bytes, parse_battery, parse_cpu_count, parse_cpu_times, parse_loadavg,
+    parse_meminfo, parse_net_dev, parse_uptime, primary_interface, read_snapshot, BatteryInfo,
+    CpuTimes, MemoryInfo, NetInterface, SystemSnapshot,
+};
+pub use time::{
+    civil_from_unix, days_in_month, discover_offset_min, first_weekday_of_month, format_date_long,
+    format_date_short, format_duration_secs, format_month_year, format_offset, format_time,
+    unix_from_civil, Civil, OffsetSource,
+};
+pub use weather::{
+    format_temp, StubWeatherProvider, WeatherProvider, WeatherReading, WeatherState,
+};
+
+/// Wall-clock Unix seconds.
+pub fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}

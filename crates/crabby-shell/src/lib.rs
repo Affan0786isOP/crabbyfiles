@@ -24,6 +24,10 @@ pub mod settings_search;
 pub mod settings_storage;
 pub mod settings_system_update;
 pub mod settings_time_language;
+pub mod settings_control_applets;
+pub mod settings_personalization;
+pub mod settings_power;
+pub mod settings_sound;
 pub mod suite;
 
 pub use suite::{
