@@ -667,7 +667,7 @@ impl App {
                 exec_rect.left() + (exec_w - tw) / 2.0,
                 fy + 23.0,
                 13.5,
-                Color::rgb(255, 255, 255),
+                t.danger_text,
             );
         } else {
             draw_button(

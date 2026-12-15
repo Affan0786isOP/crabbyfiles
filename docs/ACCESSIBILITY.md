@@ -16,6 +16,21 @@ should be read as "accessibility is done."
   bounds. Keyboard focus traversal (Tab/Shift+Tab) with a visible ring
   covers the same controls. `CRABBY_A11Y_DUMP=1` prints the tree with
   its AT-SPI payloads.
+- **WCAG AA text contrast** (`crates/ui/src/theme.rs`, enforced by
+  `all_themes_meet_wcag_aa_text_contrast`): text/muted/faint/danger
+  tokens clear 4.5:1 on every effective (composited) surface in
+  Light, Dark, and Glass, including hover and selected rows.
+  `with_accent` shades user accents until they clear AA as text and
+  weakens the selection tint until row text clears AA on it, so
+  custom accents cannot reintroduce illegible rows. Disabled
+  controls remain dimmer (WCAG-exempt).
+- **Roving tabindex** for the file list: one Tab stop for the whole
+  list, arrow keys (plus Home/End/PageUp/PageDown) move within it,
+  and the focus ring / AT focus follows arrow-key selection.
+- **Tree coverage** includes the context menu (items, highlight,
+  checked/disabled, shortcuts), command palette (query + matches),
+  confirm-delete dialog (title, restore note, both buttons), and
+  the selection count in the status bar.
 - **Tree types** (`crates/ui/src/accessibility.rs`): roles, names,
   values, states (focused/selected/checked/expanded/disabled/
   read-only), bounds, builder, focusable queries. Pure data, no

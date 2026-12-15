@@ -864,6 +864,7 @@ impl App {
             .clamp(0, self.tab_ref().visible.len().saturating_sub(1) as isize)
             as usize;
         self.select_click(next, Modifiers::NONE);
+        self.sync_kb_focus_row(next);
     }
 
     // ---- terminal pane ---------------------------------------------------

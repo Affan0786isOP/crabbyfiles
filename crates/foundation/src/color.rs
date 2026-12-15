@@ -138,6 +138,29 @@ impl Color {
     pub fn luminance(self) -> f32 {
         (0.2126 * self.r as f32 + 0.7152 * self.g as f32 + 0.0722 * self.b as f32) / 255.0
     }
+
+    /// WCAG 2.x relative luminance (linearized sRGB), `0.0..=1.0`.
+    /// Alpha is ignored: composite translucent colors over their
+    /// backdrop with `blend_over` before measuring.
+    pub fn relative_luminance(self) -> f32 {
+        fn linear(c: u8) -> f32 {
+            let c = c as f32 / 255.0;
+            if c <= 0.03928 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        0.2126 * linear(self.r) + 0.7152 * linear(self.g) + 0.0722 * linear(self.b)
+    }
+
+    /// WCAG 2.x contrast ratio against `other`, `1.0..=21.0`.
+    /// AA for normal text requires >= 4.5.
+    pub fn contrast_ratio(self, other: Color) -> f32 {
+        let (a, b) = (self.relative_luminance(), other.relative_luminance());
+        let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
+        (hi + 0.05) / (lo + 0.05)
+    }
 }
 
 impl Default for Color {
@@ -224,6 +247,19 @@ mod tests {
         assert_eq!(Color::WHITE.scale_alpha(0.5).a, 128);
         assert_eq!(Color::WHITE.scale_alpha(2.0).a, 255);
         assert_eq!(Color::WHITE.with_alpha(10).a, 10);
+    }
+
+    #[test]
+    fn wcag_contrast_ratio() {
+        assert!((Color::BLACK.contrast_ratio(Color::WHITE) - 21.0).abs() < 0.01);
+        assert!((Color::WHITE.contrast_ratio(Color::WHITE) - 1.0).abs() < 0.001);
+        // #767676 on white is the canonical lightest AA-passing gray (4.54:1).
+        let gray = Color::rgb(0x76, 0x76, 0x76);
+        assert!((gray.contrast_ratio(Color::WHITE) - 4.54).abs() < 0.02);
+        assert_eq!(
+            gray.contrast_ratio(Color::WHITE),
+            Color::WHITE.contrast_ratio(gray)
+        );
     }
 
     #[test]

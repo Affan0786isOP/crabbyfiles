@@ -32,6 +32,8 @@ pub struct Theme {
     pub accent: Color,
     pub accent_text: Color,
     pub danger: Color,
+    /// Text drawn on a `danger` fill (confirm-delete buttons).
+    pub danger_text: Color,
     pub spacing_xs: f32,
     pub spacing_sm: f32,
     pub spacing_md: f32,
@@ -60,11 +62,12 @@ impl Theme {
             surface_selected: hex(0xdbeafe),
             border: hex(0xe2e2e2),
             text: hex(0x1b1b1b),
-            text_muted: hex(0x5d5d5d),
-            text_faint: hex(0x8a8a8a),
+            text_muted: hex(0x545454),
+            text_faint: hex(0x666666),
             accent: hex(0x0067c0),
             accent_text: hex(0xffffff),
-            danger: hex(0xdc2626),
+            danger: hex(0xb91c1c),
+            danger_text: hex(0xffffff),
             ..Self::metrics(ThemeKind::Light)
         }
     }
@@ -82,10 +85,11 @@ impl Theme {
             border: hex(0x3d3d3d),
             text: hex(0xffffff),
             text_muted: hex(0xc8c8c8),
-            text_faint: hex(0x9a9a9a),
+            text_faint: hex(0xa8a8a8),
             accent: hex(0x4cc2ff),
             accent_text: hex(0x003354),
-            danger: hex(0xf87171),
+            danger: hex(0xfca5a5),
+            danger_text: hex(0x450a0a),
             ..Self::metrics(ThemeKind::Dark)
         }
     }
@@ -101,6 +105,14 @@ impl Theme {
         t.surface_hover = Color::WHITE.with_alpha(34);
         t.surface_selected = Color::rgb(0xf0, 0x64, 0x23).with_alpha(90);
         t.border = Color::WHITE.with_alpha(64);
+        // Glass surfaces composite lighter than Dark's (translucent
+        // hover/selection over the gradient), so secondary text and
+        // danger step one notch brighter than Dark to stay >= 4.5:1
+        // on the effective (composited) surfaces; see contrast tests.
+        t.text_muted = hex(0xd4d4d4);
+        t.text_faint = hex(0xbdbdbd);
+        t.accent = hex(0x7dd3fc);
+        t.danger = hex(0xfda4af);
         t.radius_sm = 8.0;
         t.radius_md = 12.0;
         t.radius_lg = 16.0;
@@ -127,6 +139,7 @@ impl Theme {
             accent: Color::TRANSPARENT,
             accent_text: Color::TRANSPARENT,
             danger: Color::TRANSPARENT,
+            danger_text: Color::TRANSPARENT,
             spacing_xs: 4.0,
             spacing_sm: 8.0,
             spacing_md: 12.0,
@@ -154,14 +167,63 @@ impl Theme {
         if self.is_dark() && accent.luminance() < 0.45 {
             accent = accent.lerp(Color::WHITE, 0.38);
         }
+        // Accent doubles as small text (links, active labels), so
+        // shade it toward black (light) / white (dark) until it
+        // clears WCAG AA on the resting surfaces. Hue is kept;
+        // already-passing accents (the default blue) are untouched.
+        let resting = [
+            self.background,
+            self.surface.blend_over(self.background),
+            self.content.blend_over(self.background),
+            self.surface_hover
+                .blend_over(self.content.blend_over(self.background)),
+            self.control_hover.blend_over(self.background),
+        ];
+        for _ in 0..24 {
+            if resting.iter().all(|bg| accent.contrast_ratio(*bg) >= 4.5) {
+                break;
+            }
+            accent = accent.lerp(
+                if self.is_dark() {
+                    Color::WHITE
+                } else {
+                    Color::BLACK
+                },
+                0.08,
+            );
+        }
         self.accent = accent;
-        let tint_alpha = if self.is_dark() { 72 } else { 44 };
-        self.surface_selected = accent.with_alpha(tint_alpha).blend_over(self.surface);
-        self.accent_text = if accent.luminance() > 0.62 {
-            hex(0x1a2233)
-        } else {
-            Color::WHITE
-        };
+        // Strongest selection tint that keeps every text token at
+        // WCAG AA (>= 4.5:1) on the tinted surface. A fixed alpha
+        // failed this for the default accent (faint text on a
+        // selected row measured 2.6-3.2:1); saturated user accents
+        // get a paler tint instead of illegible rows. The tint is
+        // measured composited over the theme background, which is
+        // the effective color for translucent (Glass) surfaces.
+        let mut tint_alpha: u8 = if self.is_dark() { 72 } else { 44 };
+        loop {
+            let sel = accent.with_alpha(tint_alpha).blend_over(self.surface);
+            // Rows sit on content, menus on surface: a translucent
+            // tint must pass over both backdrops.
+            let backdrops = [
+                sel.blend_over(self.background),
+                sel.blend_over(self.content.blend_over(self.background)),
+            ];
+            let ok = [self.text, self.text_muted, self.text_faint]
+                .iter()
+                .all(|fg| backdrops.iter().all(|eff| fg.contrast_ratio(*eff) >= 4.5));
+            if ok || tint_alpha <= 12 {
+                self.surface_selected = sel;
+                break;
+            }
+            tint_alpha -= 4;
+        }
+        self.accent_text =
+            if Color::WHITE.contrast_ratio(accent) >= hex(0x1a2233).contrast_ratio(accent) {
+                Color::WHITE
+            } else {
+                hex(0x1a2233)
+            };
         self
     }
 
@@ -205,7 +267,8 @@ mod tests {
         let t = Theme::light()
             .with_accent(rose)
             .with_metrics(30.0, 13.0, 0.8);
-        assert_eq!(t.accent, rose);
+        // Rose is shaded darker until it clears AA as text on light surfaces.
+        assert!(t.accent.r < rose.r && t.accent.contrast_ratio(t.background) >= 4.5);
         assert_ne!(t.surface_selected, Theme::light().surface_selected);
         // Selection tint leans toward the accent (red channel dominant).
         assert!(t.surface_selected.r > t.surface_selected.b);
@@ -215,5 +278,100 @@ mod tests {
         assert_eq!(t.row_height, 30.0);
         assert_eq!(t.font_size, 13.0);
         assert!(t.spacing_md < Theme::light().spacing_md);
+    }
+    /// Effective (composited) surface colors text can sit on.
+    /// Translucent Glass surfaces are measured over both the theme
+    /// background and the content pane, whichever is worse.
+    fn effective_surfaces(t: &Theme) -> Vec<(&'static str, Color)> {
+        let content = t.content.blend_over(t.background);
+        let over = |c: Color| {
+            let a = c.blend_over(t.background);
+            let b = c.blend_over(content);
+            // Worst case = closer in luminance to mid-gray text is
+            // not well-defined; return both via caller instead.
+            (a, b)
+        };
+        let mut out = vec![
+            ("background", t.background),
+            ("surface", t.surface.blend_over(t.background)),
+            ("content", content),
+            ("control", t.control.blend_over(t.background)),
+            ("control_hover", t.control_hover.blend_over(t.background)),
+        ];
+        for (name, c) in [
+            ("surface_hover", t.surface_hover),
+            ("surface_selected", t.surface_selected),
+        ] {
+            let (a, b) = over(c);
+            out.push((name, a));
+            out.push((name, b));
+        }
+        out
+    }
+
+    #[test]
+    fn all_themes_meet_wcag_aa_text_contrast() {
+        // Default accent is what the app applies on top of each
+        // base theme (settings::theme), so test both forms, plus
+        // saturated user accents whose selection tint must adapt.
+        let accents = [
+            Color::rgb(0x00, 0x67, 0xc0),
+            Color::rgb(0xe1, 0x1d, 0x48),
+            Color::rgb(0x16, 0xa3, 0x4a),
+            Color::rgb(0x7c, 0x3a, 0xed),
+            Color::rgb(0xf5, 0x9e, 0x0b),
+        ];
+        let mut themes = vec![Theme::light(), Theme::dark(), Theme::glass()];
+        for base in [Theme::light(), Theme::dark(), Theme::glass()] {
+            for a in accents {
+                themes.push(base.with_accent(a));
+            }
+        }
+        for t in &themes {
+            for (bg_name, bg) in effective_surfaces(t) {
+                for (fg_name, fg) in [
+                    ("text", t.text),
+                    ("text_muted", t.text_muted),
+                    ("text_faint", t.text_faint),
+                    ("danger", t.danger),
+                ] {
+                    let ratio = fg.contrast_ratio(bg);
+                    assert!(
+                        ratio >= 4.5,
+                        "{:?} {fg_name} on {bg_name} ({}) = {ratio:.2}:1 < 4.5",
+                        t.kind,
+                        bg.to_hex()
+                    );
+                }
+                // Accent is also used for small text (links, checked
+                // menu icons are non-text, but hold the AA line on
+                // the resting surfaces; on the accent-tinted
+                // selection it only needs the 3:1 non-text ratio).
+                let ratio = t.accent.contrast_ratio(bg);
+                let floor = if bg_name == "surface_selected" {
+                    3.0
+                } else {
+                    4.5
+                };
+                assert!(
+                    ratio >= floor,
+                    "{:?} accent on {bg_name} ({}) = {ratio:.2}:1 < {floor}",
+                    t.kind,
+                    bg.to_hex()
+                );
+            }
+            assert!(
+                t.accent_text.contrast_ratio(t.accent) >= 4.5,
+                "{:?} accent_text on accent = {:.2}:1",
+                t.kind,
+                t.accent_text.contrast_ratio(t.accent)
+            );
+            assert!(
+                t.danger_text.contrast_ratio(t.danger) >= 4.5,
+                "{:?} danger_text on danger = {:.2}:1",
+                t.kind,
+                t.danger_text.contrast_ratio(t.danger)
+            );
+        }
     }
 }
