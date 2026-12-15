@@ -253,7 +253,7 @@ impl App {
                 32.0,
                 Color::from_argb_u32(0x5500_0000),
             );
-            p.rounded_rect(r, 16.0, t.surface);
+            p.rounded_rect(r, 16.0, t.dialog_surface());
             p.border(r, 16.0, 1.0, t.border);
             text.draw(
                 p,
@@ -309,7 +309,7 @@ impl App {
                 32.0,
                 Color::from_argb_u32(0x5500_0000),
             );
-            p.rounded_rect(r, 16.0, t.surface);
+            p.rounded_rect(r, 16.0, t.dialog_surface());
             p.border(r, 16.0, 1.0, t.border);
             let version = self.update.staged_version.clone().unwrap_or_default();
             text.draw(
