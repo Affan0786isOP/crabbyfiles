@@ -91,3 +91,12 @@ in the exe's own resources is still TODO.
 Inno Setup supports silent install: `crabbyfiles-<version>-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`
 Per-user by default (no admin). Optional tasks: `/TASKS="desktopicon,folderassoc"`.
 This is the switch winget/Scoop/Chocolatey manifests should use once a signed installer is published in a release.
+
+## CI build + test
+CI (test-windows job) compiles this script with ISCC, silent-installs
+to a temp dir with /TASKS=folderassoc, verifies exe/DLL/uninstaller,
+all three context-menu keys and the Start Menu shortcut, then
+silent-uninstalls and verifies exe + context menu are gone. The
+installer is uploaded as the `crabbyfiles-windows-installer`
+artifact. User docs: docs/WINDOWS_INSTALLER.md. Draft winget
+manifests: packaging/windows/winget/ (fill real SHA256 at release).
