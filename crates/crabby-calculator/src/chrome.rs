@@ -589,6 +589,7 @@ pub fn chip(text: &Text, p: &mut Painter, label: &str, x: f32, y: f32, pal: &Pal
 }
 
 /// A tab strip; hit ids are `tab:<index>`. Returns strip height used.
+#[allow(dead_code)]
 pub fn tab_strip(
     text: &Text,
     p: &mut Painter,
