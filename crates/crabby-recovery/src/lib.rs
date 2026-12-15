@@ -1,0 +1,2518 @@
+//! Crabby Recovery — model, honest detection, gated actions and the
+//! semantic agent API. Pure Rust, zero external dependencies; the GUI
+//! binary draws on the Crabby UI engine (foundation/platform/render/
+//! text/ui path crates).
+//!
+//! Safety posture (P0/P1): this tool *reads* what it can verify and
+//! *plans* what it cannot safely do. It never escalates privileges,
+//! never runs Timeshift/snapper/btrfs/VSS/tmutil commands, and every
+//! destructive path (restore, reset, recovery-drive write) is
+//! disabled by construction — the model says so, the GUI shows so,
+//! and the agent API denies it and writes an audit entry. Creating a
+//! restore point is gated (label + available provider + admin
+//! acknowledgement + typed phrase for agents) and, even then, stops
+//! at a reviewed plan: execution needs a privileged helper that does
+//! not exist yet, so claiming otherwise would be dishonest.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+// ------------------------------------------------------------------
+// Core model
+// ------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlatformKind {
+    Linux,
+    Windows,
+    MacOs,
+    Other,
+}
+
+impl PlatformKind {
+    pub fn current() -> Self {
+        if cfg!(target_os = "linux") {
+            PlatformKind::Linux
+        } else if cfg!(windows) {
+            PlatformKind::Windows
+        } else if cfg!(target_os = "macos") {
+            PlatformKind::MacOs
+        } else {
+            PlatformKind::Other
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            PlatformKind::Linux => "Linux",
+            PlatformKind::Windows => "Windows",
+            PlatformKind::MacOs => "macOS",
+            PlatformKind::Other => "Unknown OS",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderKind {
+    Timeshift,
+    Snapper,
+    Btrfs,
+    WindowsRestore,
+    TimeMachine,
+}
+
+impl ProviderKind {
+    pub fn id(self) -> &'static str {
+        match self {
+            ProviderKind::Timeshift => "timeshift",
+            ProviderKind::Snapper => "snapper",
+            ProviderKind::Btrfs => "btrfs",
+            ProviderKind::WindowsRestore => "windows-restore",
+            ProviderKind::TimeMachine => "time-machine",
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            ProviderKind::Timeshift => "Timeshift",
+            ProviderKind::Snapper => "Snapper (Btrfs)",
+            ProviderKind::Btrfs => "Btrfs subvolumes",
+            ProviderKind::WindowsRestore => "Windows System Restore",
+            ProviderKind::TimeMachine => "Time Machine",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProviderStatus {
+    Available,
+    NotConfigured,
+    NotInstalled,
+    Stub,
+    PermissionDenied,
+    UnsupportedPlatform,
+}
+
+impl ProviderStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            ProviderStatus::Available => "Available",
+            ProviderStatus::NotConfigured => "Not configured",
+            ProviderStatus::NotInstalled => "Not detected",
+            ProviderStatus::Stub => "Stub",
+            ProviderStatus::PermissionDenied => "No access",
+            ProviderStatus::UnsupportedPlatform => "Unsupported",
+        }
+    }
+    pub fn is_usable(self) -> bool {
+        matches!(self, ProviderStatus::Available)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Provider {
+    pub kind: ProviderKind,
+    pub status: ProviderStatus,
+    pub detail: String,
+    pub executable: Option<String>,
+    pub store_path: Option<String>,
+}
+
+impl Provider {
+    pub fn id(&self) -> &'static str {
+        self.kind.id()
+    }
+    pub fn name(&self) -> &'static str {
+        self.kind.name()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotKind {
+    Manual,
+    Scheduled,
+    PreUpdate,
+    System,
+    Unknown,
+}
+
+impl SnapshotKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            SnapshotKind::Manual => "Manual",
+            SnapshotKind::Scheduled => "Scheduled",
+            SnapshotKind::PreUpdate => "Pre-update",
+            SnapshotKind::System => "System",
+            SnapshotKind::Unknown => "Snapshot",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RestorePoint {
+    pub id: String,
+    pub provider_id: String,
+    pub label: String,
+    pub created_unix: Option<i64>,
+    pub created_label: String,
+    pub kind: SnapshotKind,
+    pub size_bytes: Option<u64>,
+    pub description: String,
+    pub verified: bool,
+    pub tags: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackupState {
+    Healthy,
+    Stale,
+    NeverRun,
+    NotConfigured,
+    Unknown,
+}
+
+impl BackupState {
+    pub fn label(self) -> &'static str {
+        match self {
+            BackupState::Healthy => "Up to date",
+            BackupState::Stale => "Stale",
+            BackupState::NeverRun => "No backups yet",
+            BackupState::NotConfigured => "Not configured",
+            BackupState::Unknown => "Unknown",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BackupStatus {
+    pub provider_id: String,
+    pub state: BackupState,
+    pub last_backup_unix: Option<i64>,
+    pub destination: Option<String>,
+    pub detail: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Availability {
+    InfoOnly,
+    NeedsReboot,
+    DisabledDangerous,
+    Unsupported,
+}
+
+impl Availability {
+    pub fn label(self) -> &'static str {
+        match self {
+            Availability::InfoOnly => "Info only",
+            Availability::NeedsReboot => "Needs reboot",
+            Availability::DisabledDangerous => "Disabled",
+            Availability::Unsupported => "Unsupported",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BootOption {
+    pub id: String,
+    pub title: String,
+    pub detail: String,
+    pub availability: Availability,
+    pub reference: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DangerLevel {
+    Moderate,
+    High,
+    Critical,
+}
+
+impl DangerLevel {
+    pub fn label(self) -> &'static str {
+        match self {
+            DangerLevel::Moderate => "Moderate risk",
+            DangerLevel::High => "High risk",
+            DangerLevel::Critical => "Critical risk",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResetOption {
+    pub id: String,
+    pub title: String,
+    pub detail: String,
+    pub danger: DangerLevel,
+    pub keeps_files: bool,
+    pub enabled: bool,
+    pub gate_reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecoveryState {
+    pub platform: PlatformKind,
+    pub providers: Vec<Provider>,
+    pub points: Vec<RestorePoint>,
+    pub backups: Vec<BackupStatus>,
+    pub boot_options: Vec<BootOption>,
+    pub reset_options: Vec<ResetOption>,
+    pub scanned_unix: i64,
+    pub sample_data: bool,
+    pub notes: Vec<String>,
+}
+
+impl RecoveryState {
+    pub fn provider(&self, id: &str) -> Option<&Provider> {
+        self.providers.iter().find(|p| p.id() == id)
+    }
+    pub fn point(&self, id: &str) -> Option<&RestorePoint> {
+        self.points.iter().find(|p| p.id == id)
+    }
+    pub fn usable_providers(&self) -> usize {
+        self.providers
+            .iter()
+            .filter(|p| p.status.is_usable())
+            .count()
+    }
+    pub fn latest_point(&self) -> Option<&RestorePoint> {
+        self.points
+            .iter()
+            .filter(|p| p.created_unix.is_some())
+            .max_by_key(|p| p.created_unix.unwrap())
+            .or_else(|| self.points.first())
+    }
+    pub fn points_for(&self, provider_id: &str) -> usize {
+        self.points
+            .iter()
+            .filter(|p| p.provider_id == provider_id)
+            .count()
+    }
+
+    pub fn readiness(&self, now_unix: i64) -> (u32, Vec<String>) {
+        let mut score = 0u32;
+        let mut reasons = Vec::new();
+        if self.usable_providers() > 0 {
+            score += 30;
+            reasons.push(format!("{} provider(s) available", self.usable_providers()));
+        } else {
+            reasons.push("No usable snapshot provider detected".into());
+        }
+        if !self.points.is_empty() {
+            score += 30;
+            reasons.push(format!("{} restore point(s) found", self.points.len()));
+            if let Some(latest) = self.latest_point().and_then(|p| p.created_unix) {
+                let age_days = (now_unix - latest).max(0) / 86_400;
+                if age_days <= 7 {
+                    score += 25;
+                    reasons.push(format!("Latest point is {age_days} day(s) old"));
+                } else if age_days <= 30 {
+                    score += 12;
+                    reasons.push(format!("Latest point is {age_days} days old"));
+                } else {
+                    reasons.push(format!("Latest point is {age_days} days old (stale)"));
+                }
+            }
+        } else {
+            reasons.push("No restore points found".into());
+        }
+        if self.backups.iter().any(|b| b.state == BackupState::Healthy) {
+            score += 15;
+            reasons.push("A backup is up to date".into());
+        } else {
+            reasons.push("No up-to-date backup confirmed".into());
+        }
+        (score.min(100), reasons)
+    }
+
+    pub fn readiness_label(score: u32) -> &'static str {
+        match score {
+            85..=100 => "Well covered",
+            55..=84 => "Partially covered",
+            25..=54 => "Thin coverage",
+            _ => "Not protected",
+        }
+    }
+}
+
+// ------------------------------------------------------------------
+// Platform catalogues: boot + reset options (info / disabled only)
+// ------------------------------------------------------------------
+
+pub fn boot_options(platform: PlatformKind) -> Vec<BootOption> {
+    let opt = |id: &str, title: &str, detail: &str, a: Availability, r: Option<&str>| BootOption {
+        id: id.into(),
+        title: title.into(),
+        detail: detail.into(),
+        availability: a,
+        reference: r.map(str::to_string),
+    };
+    match platform {
+        PlatformKind::Linux => vec![
+            opt("boot-menu", "Boot menu / previous kernel",
+                "Hold Shift (BIOS) or tap Esc (UEFI) during boot to pick an older kernel or a snapshot entry if your bootloader offers one.",
+                Availability::NeedsReboot, None),
+            opt("recovery-mode", "Recovery mode (single-user)",
+                "The GRUB \"Advanced options\" recovery entry boots to a root maintenance shell for fsck, password and network repair.",
+                Availability::NeedsReboot, None),
+            opt("uefi-firmware", "UEFI firmware settings",
+                "Reboot into firmware setup to change boot order or Secure Boot. Crabby Recovery never writes firmware variables.",
+                Availability::NeedsReboot, Some("systemctl reboot --firmware-setup")),
+            opt("live-usb", "Live USB rescue",
+                "Boot a Linux live image to repair the bootloader, chroot into the install, or restore a Timeshift/Snapper snapshot offline.",
+                Availability::InfoOnly, None),
+            opt("memory-test", "Memory diagnostic",
+                "Memtest86+ from the boot menu checks RAM when crashes look like hardware faults rather than software.",
+                Availability::NeedsReboot, None),
+        ],
+        PlatformKind::Windows => vec![
+            opt("startup-repair", "Startup Repair",
+                "Windows Recovery Environment (WinRE) repairs boot configuration automatically. Reach it via Settings > Recovery > Advanced startup.",
+                Availability::NeedsReboot, Some("shutdown /r /o /t 0")),
+            opt("safe-mode", "Safe Mode",
+                "WinRE > Troubleshoot > Advanced options > Startup Settings boots with minimal drivers for driver/rollback work.",
+                Availability::NeedsReboot, None),
+            opt("uefi-firmware", "UEFI firmware settings",
+                "WinRE > Troubleshoot > Advanced options > UEFI Firmware Settings.",
+                Availability::NeedsReboot, None),
+            opt("system-restore-winre", "System Restore from WinRE",
+                "Restore points can be applied from WinRE even when Windows will not start. Enumeration here is a stub; WinRE is authoritative.",
+                Availability::NeedsReboot, None),
+        ],
+        PlatformKind::MacOs => vec![
+            opt("macos-recovery", "macOS Recovery",
+                "Hold Command-R (Intel) or press-and-hold power (Apple silicon) for Disk Utility, reinstall and Time Machine restore.",
+                Availability::NeedsReboot, None),
+            opt("safe-mode", "Safe Mode",
+                "Hold Shift at startup (Intel) or via startup options (Apple silicon) to load only essential extensions.",
+                Availability::NeedsReboot, None),
+            opt("time-machine-restore", "Restore from Time Machine",
+                "Available from macOS Recovery or Migration Assistant. Enumeration here is a stub; the backup disk is authoritative.",
+                Availability::NeedsReboot, None),
+        ],
+        PlatformKind::Other => vec![opt(
+            "unknown",
+            "No boot options catalogued",
+            "This OS is not covered yet; use its vendor recovery environment.",
+            Availability::Unsupported,
+            None,
+        )],
+    }
+}
+
+pub fn reset_options(platform: PlatformKind) -> Vec<ResetOption> {
+    let reason = "Disabled in Crabby Recovery: destructive reset is not implemented and will not run from here. Use the OS vendor flow after a verified backup.";
+    let opt = |id: &str, title: &str, detail: &str, d: DangerLevel, keeps: bool| ResetOption {
+        id: id.into(),
+        title: title.into(),
+        detail: detail.into(),
+        danger: d,
+        keeps_files: keeps,
+        enabled: false,
+        gate_reason: reason.into(),
+    };
+    match platform {
+        PlatformKind::Windows => vec![
+            opt("reset-keep-files", "Reset this PC (keep my files)",
+                "Reinstalls Windows, keeps personal files, removes apps and settings. Vendor flow: Settings > Recovery > Reset this PC.",
+                DangerLevel::High, true),
+            opt("reset-remove-everything", "Reset this PC (remove everything)",
+                "Reinstalls Windows and removes files, apps and settings; optional drive cleaning makes recovery impractical.",
+                DangerLevel::Critical, false),
+            opt("cloud-download", "Cloud download reinstall",
+                "Downloads a fresh Windows image instead of using local files; needs network and several GB.",
+                DangerLevel::High, true),
+        ],
+        PlatformKind::MacOs => vec![
+            opt("erase-all-content", "Erase All Content and Settings",
+                "Returns the Mac to factory state while keeping the OS. Vendor flow: System Settings > General > Transfer or Reset.",
+                DangerLevel::Critical, false),
+            opt("reinstall-macos", "Reinstall macOS (keep data)",
+                "Reinstalls the OS from macOS Recovery; normally preserves user data, but a verified Time Machine backup comes first.",
+                DangerLevel::High, true),
+        ],
+        PlatformKind::Linux => vec![
+            opt("restore-snapshot", "Roll back to a snapshot",
+                "Timeshift/Snapper rollback replaces system files with the snapshot state. Personal files depend on provider settings; verify before any rollback.",
+                DangerLevel::High, true),
+            opt("reinstall-keep-home", "Reinstall, keep /home",
+                "Reinstall the distribution without formatting the home partition. Partition choices are destructive if misread.",
+                DangerLevel::Critical, true),
+            opt("clean-install", "Clean install (erase disk)",
+                "Erases the target disk and installs fresh. Everything not backed up elsewhere is lost.",
+                DangerLevel::Critical, false),
+        ],
+        PlatformKind::Other => vec![opt(
+            "reset-unknown",
+            "Factory reset",
+            "Not catalogued for this OS; use the vendor recovery flow.",
+            DangerLevel::Critical,
+            false,
+        )],
+    }
+}
+
+// ------------------------------------------------------------------
+// Honest detection
+// ------------------------------------------------------------------
+
+pub fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let cand = dir.join(name);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    for cand in [
+        format!("/usr/bin/{name}"),
+        format!("/usr/sbin/{name}"),
+        format!("/bin/{name}"),
+    ] {
+        let p = PathBuf::from(&cand);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+pub fn root_fstype_from_mounts(mounts: &str) -> Option<String> {
+    for line in mounts.lines() {
+        let mut f = line.split_whitespace();
+        let _dev = f.next()?;
+        let mount = f.next()?;
+        let fstype = f.next()?;
+        if mount == "/" {
+            return Some(fstype.to_string());
+        }
+    }
+    None
+}
+
+pub fn json_string_field(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let start = json.find(&needle)? + needle.len();
+    let rest = json[start..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                other => out.push(other),
+            },
+            _ => out.push(c),
+        }
+    }
+    None
+}
+
+pub fn xml_field(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    let text = xml[start..end].trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_string())
+    }
+}
+
+pub fn unix_from_ymd_hms(y: i64, mo: u32, d: u32, h: u32, mi: u32, s: u32) -> Option<i64> {
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || s > 60 {
+        return None;
+    }
+    let y_adj = if mo <= 2 { y - 1 } else { y };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = y_adj - era * 400;
+    let mp = ((mo + 9) % 12) as i64;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + h as i64 * 3600 + mi as i64 * 60 + s as i64)
+}
+
+pub fn parse_timeshift_dir_name(name: &str) -> Option<i64> {
+    let (date, time) = name.split_once('_')?;
+    let d: Vec<&str> = date.split('-').collect();
+    let t: Vec<&str> = time.split('-').collect();
+    if d.len() != 3 || t.len() != 3 {
+        return None;
+    }
+    unix_from_ymd_hms(
+        d[0].parse().ok()?,
+        d[1].parse().ok()?,
+        d[2].parse().ok()?,
+        t[0].parse().ok()?,
+        t[1].parse().ok()?,
+        t[2].parse().ok()?,
+    )
+}
+
+pub fn parse_snapper_date(s: &str) -> Option<i64> {
+    let (date, time) = s.trim().split_once(' ')?;
+    let d: Vec<&str> = date.split('-').collect();
+    let t: Vec<&str> = time.split(':').collect();
+    if d.len() != 3 || t.len() != 3 {
+        return None;
+    }
+    unix_from_ymd_hms(
+        d[0].parse().ok()?,
+        d[1].parse().ok()?,
+        d[2].parse().ok()?,
+        t[0].parse().ok()?,
+        t[1].parse().ok()?,
+        t[2].parse().ok()?,
+    )
+}
+
+fn list_subdirs(path: &Path) -> Result<Vec<PathBuf>, std::io::Error> {
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+            out.push(entry.path());
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+fn detect_timeshift(points: &mut Vec<RestorePoint>) -> Provider {
+    let exe = find_in_path("timeshift");
+    let stores = [
+        "/timeshift/snapshots",
+        "/run/timeshift/backup/timeshift/snapshots",
+    ];
+    let mut store_found: Option<PathBuf> = None;
+    let mut denied = false;
+    for store in stores {
+        let p = Path::new(store);
+        if !p.is_dir() {
+            continue;
+        }
+        match list_subdirs(p) {
+            Ok(dirs) => {
+                store_found = Some(p.to_path_buf());
+                for dir in dirs {
+                    let name = dir
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string();
+                    let Some(created) = parse_timeshift_dir_name(&name) else {
+                        continue;
+                    };
+                    let info = std::fs::read_to_string(dir.join("info.json")).unwrap_or_default();
+                    let comment = json_string_field(&info, "comments").unwrap_or_default();
+                    let tags_raw = json_string_field(&info, "tags").unwrap_or_default();
+                    let tags: Vec<String> =
+                        tags_raw.split_whitespace().map(str::to_string).collect();
+                    let kind = if tags.iter().any(|t| t == "ondemand") {
+                        SnapshotKind::Manual
+                    } else if tags.is_empty() {
+                        SnapshotKind::Unknown
+                    } else {
+                        SnapshotKind::Scheduled
+                    };
+                    points.push(RestorePoint {
+                        id: format!("timeshift:{name}"),
+                        provider_id: "timeshift".into(),
+                        label: if comment.is_empty() {
+                            format!("Timeshift {name}")
+                        } else {
+                            comment.clone()
+                        },
+                        created_unix: Some(created),
+                        created_label: name.replace('_', " "),
+                        kind,
+                        size_bytes: None,
+                        description: "Read from the Timeshift snapshot store on disk. Size is not computed (would need a privileged scan).".into(),
+                        verified: true,
+                        tags,
+                    });
+                }
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => denied = true,
+            Err(_) => {}
+        }
+    }
+    let config = Path::new("/etc/timeshift/timeshift.json").is_file();
+    let (status, detail) = if let Some(store) = &store_found {
+        (
+            ProviderStatus::Available,
+            format!("Snapshot store readable at {}.", store.display()),
+        )
+    } else if denied {
+        (
+            ProviderStatus::PermissionDenied,
+            "Snapshot store exists but is not readable without admin rights; no points are claimed.".into(),
+        )
+    } else if exe.is_some() || config {
+        (
+            ProviderStatus::NotConfigured,
+            "Timeshift is installed but no readable snapshot store was found (not set up yet, or stored on an unmounted device).".into(),
+        )
+    } else {
+        (
+            ProviderStatus::NotInstalled,
+            "No timeshift binary, config or snapshot store found.".into(),
+        )
+    };
+    Provider {
+        kind: ProviderKind::Timeshift,
+        status,
+        detail,
+        executable: exe.map(|p| p.display().to_string()),
+        store_path: store_found.map(|p| p.display().to_string()),
+    }
+}
+
+fn detect_snapper(points: &mut Vec<RestorePoint>) -> Provider {
+    let exe = find_in_path("snapper");
+    let config_names: Vec<String> = std::fs::read_dir("/etc/snapper/configs")
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+    let store = Path::new("/.snapshots");
+    let mut denied = false;
+    let mut readable = false;
+    if store.is_dir() {
+        match list_subdirs(store) {
+            Ok(dirs) => {
+                readable = true;
+                for dir in dirs {
+                    let num = dir
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .to_string();
+                    if num.parse::<u64>().is_err() {
+                        continue;
+                    }
+                    let info = std::fs::read_to_string(dir.join("info.xml")).unwrap_or_default();
+                    let date_label = xml_field(&info, "date").unwrap_or_default();
+                    let desc = xml_field(&info, "description").unwrap_or_default();
+                    let typ = xml_field(&info, "type").unwrap_or_default();
+                    let kind = match typ.as_str() {
+                        "single" => SnapshotKind::Manual,
+                        "pre" | "post" => SnapshotKind::PreUpdate,
+                        _ => SnapshotKind::Unknown,
+                    };
+                    points.push(RestorePoint {
+                        id: format!("snapper:{num}"),
+                        provider_id: "snapper".into(),
+                        label: if desc.is_empty() {
+                            format!("Snapper #{num}")
+                        } else {
+                            desc.clone()
+                        },
+                        created_unix: parse_snapper_date(&date_label),
+                        created_label: if date_label.is_empty() {
+                            format!("snapshot {num}")
+                        } else {
+                            date_label
+                        },
+                        kind,
+                        size_bytes: None,
+                        description: "Read from /.snapshots info.xml. Size is not computed (needs a privileged btrfs scan).".into(),
+                        verified: true,
+                        tags: if typ.is_empty() { Vec::new() } else { vec![typ] },
+                    });
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => denied = true,
+            Err(_) => {}
+        }
+    }
+    let (status, detail) = if readable {
+        (
+            ProviderStatus::Available,
+            format!(
+                "/.snapshots is readable{}.",
+                if config_names.is_empty() {
+                    String::new()
+                } else {
+                    format!("; config(s): {}", config_names.join(", "))
+                }
+            ),
+        )
+    } else if denied {
+        (
+            ProviderStatus::PermissionDenied,
+            "/.snapshots exists but is not readable without admin rights; no points are claimed."
+                .into(),
+        )
+    } else if exe.is_some() || !config_names.is_empty() {
+        (
+            ProviderStatus::NotConfigured,
+            "Snapper is installed but no readable /.snapshots store was found.".into(),
+        )
+    } else {
+        (
+            ProviderStatus::NotInstalled,
+            "No snapper binary, config or /.snapshots store found.".into(),
+        )
+    };
+    Provider {
+        kind: ProviderKind::Snapper,
+        status,
+        detail,
+        executable: exe.map(|p| p.display().to_string()),
+        store_path: if readable {
+            Some("/.snapshots".into())
+        } else {
+            None
+        },
+    }
+}
+
+fn detect_btrfs() -> Provider {
+    let exe = find_in_path("btrfs");
+    let fstype = std::fs::read_to_string("/proc/mounts")
+        .ok()
+        .and_then(|m| root_fstype_from_mounts(&m));
+    let (status, detail) = match (fstype.as_deref(), exe.is_some()) {
+        (Some("btrfs"), true) => (
+            ProviderStatus::NotConfigured,
+            "Root filesystem is Btrfs and btrfs tools are present. Subvolume listing needs admin rights, so no snapshots are claimed here; Snapper/Timeshift entries above are the readable view.".into(),
+        ),
+        (Some("btrfs"), false) => (
+            ProviderStatus::NotConfigured,
+            "Root filesystem is Btrfs but btrfs tools were not found in PATH.".into(),
+        ),
+        (Some(other), _) => (
+            ProviderStatus::NotInstalled,
+            format!("Root filesystem is {other}, not Btrfs; subvolume snapshots do not apply."),
+        ),
+        (None, _) => (
+            ProviderStatus::NotInstalled,
+            "Could not read /proc/mounts to determine the root filesystem.".into(),
+        ),
+    };
+    Provider {
+        kind: ProviderKind::Btrfs,
+        status,
+        detail,
+        executable: exe.map(|p| p.display().to_string()),
+        store_path: None,
+    }
+}
+
+pub fn stub_providers(platform: PlatformKind) -> Vec<Provider> {
+    match platform {
+        PlatformKind::Windows => vec![Provider {
+            kind: ProviderKind::WindowsRestore,
+            status: ProviderStatus::Stub,
+            detail: "Stub: restore-point enumeration via WMI/VSS is not implemented in this build. Windows Settings > System > Recovery and WinRE are authoritative; no points are claimed here.".into(),
+            executable: None,
+            store_path: None,
+        }],
+        PlatformKind::MacOs => vec![Provider {
+            kind: ProviderKind::TimeMachine,
+            status: ProviderStatus::Stub,
+            detail: "Stub: Time Machine enumeration via tmutil is not implemented in this build. System Settings > General > Time Machine is authoritative; no backups are claimed here.".into(),
+            executable: None,
+            store_path: None,
+        }],
+        _ => Vec::new(),
+    }
+}
+
+fn derive_backups(providers: &[Provider], points: &[RestorePoint], now: i64) -> Vec<BackupStatus> {
+    providers
+        .iter()
+        .map(|p| {
+            let last = points
+                .iter()
+                .filter(|pt| pt.provider_id == p.id())
+                .filter_map(|pt| pt.created_unix)
+                .max();
+            let (state, detail) = match p.status {
+                ProviderStatus::Available => match last {
+                    Some(t) if now - t <= 7 * 86_400 => (
+                        BackupState::Healthy,
+                        format!("Latest {} point is within 7 days.", p.name()),
+                    ),
+                    Some(_) => (
+                        BackupState::Stale,
+                        format!("Latest {} point is older than 7 days.", p.name()),
+                    ),
+                    None => (
+                        BackupState::NeverRun,
+                        format!("{} is available but no points exist yet.", p.name()),
+                    ),
+                },
+                ProviderStatus::Stub => (
+                    BackupState::Unknown,
+                    format!("{} status cannot be read in this build (stub).", p.name()),
+                ),
+                ProviderStatus::PermissionDenied => (
+                    BackupState::Unknown,
+                    format!("{} store is not readable without admin rights.", p.name()),
+                ),
+                ProviderStatus::NotConfigured => (
+                    BackupState::NotConfigured,
+                    format!("{} is present but not set up.", p.name()),
+                ),
+                _ => (
+                    BackupState::NotConfigured,
+                    format!("{} was not detected on this machine.", p.name()),
+                ),
+            };
+            BackupStatus {
+                provider_id: p.id().into(),
+                state,
+                last_backup_unix: last,
+                destination: p.store_path.clone(),
+                detail,
+            }
+        })
+        .collect()
+}
+
+pub fn scan_system() -> RecoveryState {
+    let platform = PlatformKind::current();
+    let now = now_unix();
+    let mut points = Vec::new();
+    let providers = match platform {
+        PlatformKind::Linux => vec![
+            detect_timeshift(&mut points),
+            detect_snapper(&mut points),
+            detect_btrfs(),
+        ],
+        PlatformKind::Windows | PlatformKind::MacOs => stub_providers(platform),
+        PlatformKind::Other => Vec::new(),
+    };
+    points.sort_by_key(|p| std::cmp::Reverse(p.created_unix.unwrap_or(i64::MIN)));
+    let backups = derive_backups(&providers, &points, now);
+    let mut notes = vec![
+        "Read-only scan: no snapshot commands were run and no privileges were requested.".into(),
+    ];
+    if platform != PlatformKind::Linux {
+        notes.push(format!(
+            "{} enumeration is a stub in this build; nothing is invented.",
+            platform.label()
+        ));
+    }
+    RecoveryState {
+        platform,
+        providers,
+        points,
+        backups,
+        boot_options: boot_options(platform),
+        reset_options: reset_options(platform),
+        scanned_unix: now,
+        sample_data: false,
+        notes,
+    }
+}
+
+pub fn sample_state(now: i64) -> RecoveryState {
+    let day = 86_400i64;
+    let providers = vec![
+        Provider {
+            kind: ProviderKind::Timeshift,
+            status: ProviderStatus::Available,
+            detail: "Sample data: snapshot store readable at /timeshift/snapshots.".into(),
+            executable: Some("/usr/bin/timeshift".into()),
+            store_path: Some("/timeshift/snapshots".into()),
+        },
+        Provider {
+            kind: ProviderKind::Snapper,
+            status: ProviderStatus::NotInstalled,
+            detail: "Sample data: no snapper binary, config or /.snapshots store found.".into(),
+            executable: None,
+            store_path: None,
+        },
+        Provider {
+            kind: ProviderKind::Btrfs,
+            status: ProviderStatus::NotInstalled,
+            detail: "Sample data: root filesystem is ext4, not Btrfs.".into(),
+            executable: None,
+            store_path: None,
+        },
+    ];
+    let mk =
+        |id: &str, label: &str, age_days: i64, kind: SnapshotKind, size: u64, tags: &[&str]| {
+            let created = now - age_days * day - 3600;
+            RestorePoint {
+                id: format!("timeshift:sample-{id}"),
+                provider_id: "timeshift".into(),
+                label: label.into(),
+                created_unix: Some(created),
+                created_label: format_unix_utc(created),
+                kind,
+                size_bytes: Some(size),
+                description: "Sample restore point for layout QA. Not read from this machine."
+                    .into(),
+                verified: false,
+                tags: tags.iter().map(|s| s.to_string()).collect(),
+            }
+        };
+    let points = vec![
+        mk(
+            "1",
+            "Before kernel 6.12 update",
+            1,
+            SnapshotKind::PreUpdate,
+            2_415_919_104,
+            &["ondemand"],
+        ),
+        mk(
+            "2",
+            "Weekly scheduled snapshot",
+            3,
+            SnapshotKind::Scheduled,
+            2_308_456_448,
+            &["weekly"],
+        ),
+        mk(
+            "3",
+            "Before GPU driver change",
+            6,
+            SnapshotKind::Manual,
+            2_201_993_216,
+            &["ondemand"],
+        ),
+        mk(
+            "4",
+            "Weekly scheduled snapshot",
+            10,
+            SnapshotKind::Scheduled,
+            2_147_483_648,
+            &["weekly"],
+        ),
+        mk(
+            "5",
+            "Monthly baseline",
+            24,
+            SnapshotKind::Scheduled,
+            2_040_109_056,
+            &["monthly"],
+        ),
+    ];
+    let backups = derive_backups(&providers, &points, now);
+    RecoveryState {
+        platform: PlatformKind::Linux,
+        providers,
+        points,
+        backups,
+        boot_options: boot_options(PlatformKind::Linux),
+        reset_options: reset_options(PlatformKind::Linux),
+        scanned_unix: now,
+        sample_data: true,
+        notes: vec!["Sample data (--demo): not read from this machine.".into()],
+    }
+}
+
+// ------------------------------------------------------------------
+// Formatting helpers
+// ------------------------------------------------------------------
+
+pub fn format_unix_utc(unix: i64) -> String {
+    let days = unix.div_euclid(86_400);
+    let secs = unix.rem_euclid(86_400);
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02} UTC",
+        secs / 3600,
+        (secs % 3600) / 60
+    )
+}
+
+pub fn format_age(now: i64, then: i64) -> String {
+    let diff = (now - then).max(0);
+    match diff {
+        0..=3599 => format!("{} min ago", (diff / 60).max(1)),
+        3600..=86_399 => format!("{} h ago", diff / 3600),
+        _ => {
+            let d = diff / 86_400;
+            if d == 1 {
+                "1 day ago".into()
+            } else {
+                format!("{d} days ago")
+            }
+        }
+    }
+}
+
+pub fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut v = bytes as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{v:.1} {}", UNITS[u])
+    }
+}
+
+// ------------------------------------------------------------------
+// Gated actions: plans only, destructive paths disabled
+// ------------------------------------------------------------------
+
+pub const CREATE_PHRASE: &str = "CREATE RESTORE POINT";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GateCheck {
+    pub name: String,
+    pub passed: bool,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CreatePlan {
+    pub provider_id: String,
+    pub label: String,
+    pub command_preview: String,
+    pub checks: Vec<GateCheck>,
+    pub executable: bool,
+    pub blocked_reason: String,
+}
+
+impl CreatePlan {
+    pub fn gates_passed(&self) -> bool {
+        self.checks.iter().all(|c| c.passed)
+    }
+}
+
+pub fn validate_label(label: &str) -> Result<String, String> {
+    let label = label.trim();
+    if label.is_empty() {
+        return Err("Label must not be empty.".into());
+    }
+    if label.chars().count() > 80 {
+        return Err("Label must be 80 characters or fewer.".into());
+    }
+    if label.chars().any(|c| c.is_control()) {
+        return Err("Label must not contain control characters.".into());
+    }
+    Ok(label.to_string())
+}
+
+pub fn plan_create_point(
+    state: &RecoveryState,
+    provider_id: &str,
+    label: &str,
+    admin_acknowledged: bool,
+    typed_phrase: Option<&str>,
+) -> CreatePlan {
+    let mut checks = Vec::new();
+    let label_ok = validate_label(label);
+    checks.push(GateCheck {
+        name: "Label".into(),
+        passed: label_ok.is_ok(),
+        detail: match &label_ok {
+            Ok(l) => format!("\"{l}\""),
+            Err(e) => e.clone(),
+        },
+    });
+    let provider = state.provider(provider_id);
+    let provider_ok = provider.map(|p| p.status.is_usable()).unwrap_or(false);
+    checks.push(GateCheck {
+        name: "Provider available".into(),
+        passed: provider_ok,
+        detail: match provider {
+            Some(p) => format!("{}: {}", p.name(), p.status.label()),
+            None => format!("Unknown provider \"{provider_id}\""),
+        },
+    });
+    checks.push(GateCheck {
+        name: "Admin acknowledgement".into(),
+        passed: admin_acknowledged,
+        detail: if admin_acknowledged {
+            "Caller acknowledged admin rights are required.".into()
+        } else {
+            "Not acknowledged: creating a point needs admin rights.".into()
+        },
+    });
+    if let Some(phrase) = typed_phrase {
+        checks.push(GateCheck {
+            name: "Typed confirmation".into(),
+            passed: phrase == CREATE_PHRASE,
+            detail: if phrase == CREATE_PHRASE {
+                "Phrase matches.".into()
+            } else {
+                format!("Type \"{CREATE_PHRASE}\" exactly.")
+            },
+        });
+    }
+    checks.push(GateCheck {
+        name: "Not sample data".into(),
+        passed: !state.sample_data,
+        detail: if state.sample_data {
+            "Sample data (--demo) can never create a real point.".into()
+        } else {
+            "Live scan.".into()
+        },
+    });
+    let label = label_ok.unwrap_or_else(|_| label.trim().to_string());
+    let command_preview = match provider_id {
+        "timeshift" => format!("timeshift --create --comments \"{label}\" --tags O"),
+        "snapper" => format!("snapper -c root create --description \"{label}\""),
+        "windows-restore" => format!("Checkpoint-Computer -Description \"{label}\""),
+        "time-machine" => "tmutil snapshot".to_string(),
+        _ => "(no command: provider not supported)".to_string(),
+    };
+    let all_passed = checks.iter().all(|c| c.passed);
+    CreatePlan {
+        provider_id: provider_id.into(),
+        label,
+        command_preview,
+        checks,
+        executable: false,
+        blocked_reason: if all_passed {
+            "All gates passed, but execution is disabled in this build: no privileged helper exists yet, so Crabby Recovery will not claim to have created a point. Run the previewed command in an admin terminal, or use the provider's own UI.".into()
+        } else {
+            "One or more gates failed; see checks.".into()
+        },
+    }
+}
+
+pub fn gate_restore(state: &RecoveryState, point_id: &str) -> Result<(), String> {
+    if state.point(point_id).is_none() {
+        return Err(format!("Unknown restore point \"{point_id}\"."));
+    }
+    Err("Restore is disabled in Crabby Recovery: rolling back replaces system files and needs a privileged, reboot-aware helper that does not exist yet. Use the provider's own restore flow (Timeshift/Snapper/WinRE/macOS Recovery).".into())
+}
+
+pub fn gate_reset(state: &RecoveryState, reset_id: &str) -> Result<(), String> {
+    match state.reset_options.iter().find(|r| r.id == reset_id) {
+        None => Err(format!("Unknown reset option \"{reset_id}\".")),
+        Some(r) if !r.enabled => Err(r.gate_reason.clone()),
+        Some(_) => Err("Reset is disabled.".into()),
+    }
+}
+
+// ------------------------------------------------------------------
+// Recovery-drive creator model (plan + validation, no writes)
+// ------------------------------------------------------------------
+
+pub const RECOVERY_DRIVE_MIN_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DriveCandidate {
+    pub label: String,
+    pub size_bytes: u64,
+    pub removable: bool,
+    pub is_system_disk: bool,
+    pub filesystem: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RecoveryDrivePlan {
+    pub candidate_label: String,
+    pub required_bytes: u64,
+    pub target_filesystem: String,
+    pub steps: Vec<String>,
+    pub blockers: Vec<String>,
+    pub ready: bool,
+    pub writable: bool,
+    pub blocked_reason: String,
+}
+
+pub fn plan_recovery_drive(candidate: &DriveCandidate) -> RecoveryDrivePlan {
+    let mut blockers = Vec::new();
+    if candidate.is_system_disk {
+        blockers.push(
+            "Target is the system disk. A recovery drive must be separate removable media.".into(),
+        );
+    }
+    if !candidate.removable {
+        blockers.push("Target is not removable media.".into());
+    }
+    if candidate.size_bytes < RECOVERY_DRIVE_MIN_BYTES {
+        blockers.push(format!(
+            "Target is {} but at least {} is required.",
+            format_bytes(candidate.size_bytes),
+            format_bytes(RECOVERY_DRIVE_MIN_BYTES)
+        ));
+    }
+    if candidate.label.trim().is_empty() {
+        blockers
+            .push("Target has no label; refusing to plan against an unidentified device.".into());
+    }
+    RecoveryDrivePlan {
+        candidate_label: candidate.label.clone(),
+        required_bytes: RECOVERY_DRIVE_MIN_BYTES,
+        target_filesystem: "FAT32 (UEFI-bootable)".into(),
+        steps: vec![
+            "Verify the target device identity and that its contents are disposable.".into(),
+            "Partition as GPT with a FAT32 EFI system partition.".into(),
+            "Copy the recovery environment and bootloader; mark the partition bootable.".into(),
+            "Verify checksums, then test-boot the drive before relying on it.".into(),
+        ],
+        ready: blockers.is_empty(),
+        blockers,
+        writable: false,
+        blocked_reason: "Writing a recovery drive is disabled in this build: raw device writes need a privileged helper with device-identity checks that does not exist yet. This plan is for review only.".into(),
+    }
+}
+
+// ------------------------------------------------------------------
+// Semantic agent API: list / get / actions, permissions, audit
+// ------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Permission {
+    Read,
+    Plan,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Actor {
+    Human,
+    Agent,
+    System,
+}
+
+impl Actor {
+    pub fn label(self) -> &'static str {
+        match self {
+            Actor::Human => "human",
+            Actor::Agent => "agent",
+            Actor::System => "system",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AuditEntry {
+    pub seq: u64,
+    pub unix: i64,
+    pub actor: Actor,
+    pub action: String,
+    pub target: String,
+    pub outcome: String,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AuditLog {
+    entries: Vec<AuditEntry>,
+}
+
+impl AuditLog {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn entries(&self) -> &[AuditEntry] {
+        &self.entries
+    }
+    pub fn record(
+        &mut self,
+        actor: Actor,
+        action: &str,
+        target: &str,
+        outcome: &str,
+        detail: &str,
+    ) -> &AuditEntry {
+        let seq = self.entries.len() as u64 + 1;
+        self.entries.push(AuditEntry {
+            seq,
+            unix: now_unix(),
+            actor,
+            action: action.into(),
+            target: target.into(),
+            outcome: outcome.into(),
+            detail: detail.into(),
+        });
+        self.entries.last().unwrap()
+    }
+    pub fn to_json_lines(&self) -> String {
+        self.entries
+            .iter()
+            .map(|e| {
+                Json::obj(vec![
+                    ("seq", Json::num(e.seq as i64)),
+                    ("unix", Json::num(e.unix)),
+                    ("actor", Json::str(e.actor.label())),
+                    ("action", Json::str(&e.action)),
+                    ("target", Json::str(&e.target)),
+                    ("outcome", Json::str(&e.outcome)),
+                    ("detail", Json::str(&e.detail)),
+                ])
+                .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Json {
+    Null,
+    Bool(bool),
+    Num(i64),
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(Vec<(String, Json)>),
+}
+
+impl Json {
+    pub fn str(s: &str) -> Json {
+        Json::Str(s.to_string())
+    }
+    pub fn num(n: i64) -> Json {
+        Json::Num(n)
+    }
+    pub fn obj(fields: Vec<(&str, Json)>) -> Json {
+        Json::Obj(
+            fields
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+        )
+    }
+    pub fn to_string(&self) -> String {
+        match self {
+            Json::Null => "null".into(),
+            Json::Bool(b) => b.to_string(),
+            Json::Num(n) => n.to_string(),
+            Json::Str(s) => format!("\"{}\"", escape_json(s)),
+            Json::Arr(items) => format!(
+                "[{}]",
+                items
+                    .iter()
+                    .map(|i| i.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+            Json::Obj(fields) => format!(
+                "{{{}}}",
+                fields
+                    .iter()
+                    .map(|(k, v)| format!("\"{}\":{}", escape_json(k), v.to_string()))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ),
+        }
+    }
+}
+
+pub fn escape_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentRequest {
+    pub action: String,
+    pub target: String,
+    pub label: String,
+    pub admin_acknowledged: bool,
+    pub typed_phrase: Option<String>,
+}
+
+impl AgentRequest {
+    pub fn new(action: &str) -> Self {
+        Self {
+            action: action.into(),
+            target: String::new(),
+            label: String::new(),
+            admin_acknowledged: false,
+            typed_phrase: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AgentResponse {
+    pub ok: bool,
+    pub code: String,
+    pub message: String,
+    pub data: Json,
+}
+
+fn provider_json(p: &Provider) -> Json {
+    Json::obj(vec![
+        ("id", Json::str(&format!("provider:{}", p.id()))),
+        ("name", Json::str(p.name())),
+        ("status", Json::str(p.status.label())),
+        ("usable", Json::Bool(p.status.is_usable())),
+        ("detail", Json::str(&p.detail)),
+        (
+            "executable",
+            p.executable.as_deref().map(Json::str).unwrap_or(Json::Null),
+        ),
+        (
+            "store_path",
+            p.store_path.as_deref().map(Json::str).unwrap_or(Json::Null),
+        ),
+    ])
+}
+
+fn point_json(p: &RestorePoint) -> Json {
+    Json::obj(vec![
+        ("id", Json::str(&p.id)),
+        ("provider_id", Json::str(&p.provider_id)),
+        ("label", Json::str(&p.label)),
+        (
+            "created_unix",
+            p.created_unix.map(Json::num).unwrap_or(Json::Null),
+        ),
+        ("created_label", Json::str(&p.created_label)),
+        ("kind", Json::str(p.kind.label())),
+        (
+            "size_bytes",
+            p.size_bytes
+                .map(|n| Json::num(n as i64))
+                .unwrap_or(Json::Null),
+        ),
+        ("verified", Json::Bool(p.verified)),
+        (
+            "tags",
+            Json::Arr(p.tags.iter().map(|t| Json::str(t)).collect()),
+        ),
+    ])
+}
+
+fn summary_json(state: &RecoveryState) -> Json {
+    let (score, reasons) = state.readiness(now_unix());
+    Json::obj(vec![
+        ("platform", Json::str(state.platform.label())),
+        ("sample_data", Json::Bool(state.sample_data)),
+        ("readiness_score", Json::num(score as i64)),
+        (
+            "readiness_label",
+            Json::str(RecoveryState::readiness_label(score)),
+        ),
+        (
+            "readiness_reasons",
+            Json::Arr(reasons.iter().map(|r| Json::str(r)).collect()),
+        ),
+        (
+            "providers",
+            Json::Arr(state.providers.iter().map(provider_json).collect()),
+        ),
+        ("restore_points", Json::num(state.points.len() as i64)),
+        (
+            "backups",
+            Json::Arr(
+                state
+                    .backups
+                    .iter()
+                    .map(|b| {
+                        Json::obj(vec![
+                            ("id", Json::str(&format!("backup:{}", b.provider_id))),
+                            ("state", Json::str(b.state.label())),
+                            ("detail", Json::str(&b.detail)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+        ("destructive_actions_enabled", Json::Bool(false)),
+    ])
+}
+
+pub fn agent_dispatch(
+    state: &RecoveryState,
+    actor: Actor,
+    permissions: &BTreeSet<Permission>,
+    req: &AgentRequest,
+    audit: &mut AuditLog,
+) -> AgentResponse {
+    let respond = |audit: &mut AuditLog, ok: bool, code: &str, message: String, data: Json| {
+        audit.record(actor, &req.action, &req.target, code, &message);
+        AgentResponse {
+            ok,
+            code: code.into(),
+            message,
+            data,
+        }
+    };
+    let need = |perm: Permission| permissions.contains(&perm);
+
+    match req.action.as_str() {
+        "recovery.summary" | "recovery.list" => {
+            if !need(Permission::Read) {
+                return respond(
+                    audit,
+                    false,
+                    "permission_denied",
+                    "recovery.list/summary requires the Read permission.".into(),
+                    Json::Null,
+                );
+            }
+            if req.action == "recovery.summary" {
+                respond(audit, true, "ok", "Recovery summary.".into(), summary_json(state))
+            } else {
+                let data = Json::obj(vec![
+                    (
+                        "providers",
+                        Json::Arr(state.providers.iter().map(provider_json).collect()),
+                    ),
+                    (
+                        "points",
+                        Json::Arr(state.points.iter().map(point_json).collect()),
+                    ),
+                    (
+                        "boot_options",
+                        Json::Arr(
+                            state
+                                .boot_options
+                                .iter()
+                                .map(|b| {
+                                    Json::obj(vec![
+                                        ("id", Json::str(&format!("boot:{}", b.id))),
+                                        ("title", Json::str(&b.title)),
+                                        ("availability", Json::str(b.availability.label())),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                    (
+                        "reset_options",
+                        Json::Arr(
+                            state
+                                .reset_options
+                                .iter()
+                                .map(|r| {
+                                    Json::obj(vec![
+                                        ("id", Json::str(&format!("reset:{}", r.id))),
+                                        ("title", Json::str(&r.title)),
+                                        ("danger", Json::str(r.danger.label())),
+                                        ("enabled", Json::Bool(r.enabled)),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ),
+                ]);
+                respond(audit, true, "ok", "Recovery inventory.".into(), data)
+            }
+        }
+        "recovery.get" => {
+            if !need(Permission::Read) {
+                return respond(
+                    audit,
+                    false,
+                    "permission_denied",
+                    "recovery.get requires the Read permission.".into(),
+                    Json::Null,
+                );
+            }
+            let target = req.target.as_str();
+            let found: Option<Json> = if let Some(id) = target.strip_prefix("provider:") {
+                state.provider(id).map(provider_json)
+            } else if let Some(id) = target.strip_prefix("boot:") {
+                state.boot_options.iter().find(|b| b.id == id).map(|b| {
+                    Json::obj(vec![
+                        ("id", Json::str(&format!("boot:{}", b.id))),
+                        ("title", Json::str(&b.title)),
+                        ("detail", Json::str(&b.detail)),
+                        ("availability", Json::str(b.availability.label())),
+                        (
+                            "reference",
+                            b.reference.as_deref().map(Json::str).unwrap_or(Json::Null),
+                        ),
+                    ])
+                })
+            } else if let Some(id) = target.strip_prefix("reset:") {
+                state.reset_options.iter().find(|r| r.id == id).map(|r| {
+                    Json::obj(vec![
+                        ("id", Json::str(&format!("reset:{}", r.id))),
+                        ("title", Json::str(&r.title)),
+                        ("detail", Json::str(&r.detail)),
+                        ("danger", Json::str(r.danger.label())),
+                        ("keeps_files", Json::Bool(r.keeps_files)),
+                        ("enabled", Json::Bool(r.enabled)),
+                        ("gate_reason", Json::str(&r.gate_reason)),
+                    ])
+                })
+            } else if let Some(id) = target.strip_prefix("backup:") {
+                state.backups.iter().find(|b| b.provider_id == id).map(|b| {
+                    Json::obj(vec![
+                        ("id", Json::str(&format!("backup:{}", b.provider_id))),
+                        ("state", Json::str(b.state.label())),
+                        (
+                            "last_backup_unix",
+                            b.last_backup_unix.map(Json::num).unwrap_or(Json::Null),
+                        ),
+                        (
+                            "destination",
+                            b.destination.as_deref().map(Json::str).unwrap_or(Json::Null),
+                        ),
+                        ("detail", Json::str(&b.detail)),
+                    ])
+                })
+            } else {
+                state.point(target).map(point_json)
+            };
+            match found {
+                Some(data) => respond(audit, true, "ok", format!("Found {target}."), data),
+                None => respond(
+                    audit,
+                    false,
+                    "not_found",
+                    format!("No recovery object with id \"{target}\"."),
+                    Json::Null,
+                ),
+            }
+        }
+        "recovery.plan_create" => {
+            if !need(Permission::Plan) {
+                return respond(
+                    audit,
+                    false,
+                    "permission_denied",
+                    "recovery.plan_create requires the Plan permission.".into(),
+                    Json::Null,
+                );
+            }
+            let provider_id = req.target.strip_prefix("provider:").unwrap_or(&req.target);
+            let plan = plan_create_point(
+                state,
+                provider_id,
+                &req.label,
+                req.admin_acknowledged,
+                req.typed_phrase.as_deref(),
+            );
+            let data = Json::obj(vec![
+                ("provider_id", Json::str(&plan.provider_id)),
+                ("label", Json::str(&plan.label)),
+                ("command_preview", Json::str(&plan.command_preview)),
+                ("gates_passed", Json::Bool(plan.gates_passed())),
+                ("executable", Json::Bool(plan.executable)),
+                ("blocked_reason", Json::str(&plan.blocked_reason)),
+                (
+                    "checks",
+                    Json::Arr(
+                        plan.checks
+                            .iter()
+                            .map(|c| {
+                                Json::obj(vec![
+                                    ("name", Json::str(&c.name)),
+                                    ("passed", Json::Bool(c.passed)),
+                                    ("detail", Json::str(&c.detail)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+            ]);
+            let ok = plan.gates_passed();
+            respond(
+                audit,
+                ok,
+                if ok { "planned_not_executed" } else { "gate_failed" },
+                plan.blocked_reason.clone(),
+                data,
+            )
+        }
+        "recovery.plan_drive" => {
+            if !need(Permission::Plan) {
+                return respond(
+                    audit,
+                    false,
+                    "permission_denied",
+                    "recovery.plan_drive requires the Plan permission.".into(),
+                    Json::Null,
+                );
+            }
+            let candidate = DriveCandidate {
+                label: req.label.clone(),
+                size_bytes: 0,
+                removable: false,
+                is_system_disk: false,
+                filesystem: String::new(),
+            };
+            let plan = plan_recovery_drive(&candidate);
+            let data = Json::obj(vec![
+                ("ready", Json::Bool(plan.ready)),
+                ("writable", Json::Bool(plan.writable)),
+                ("required_bytes", Json::num(plan.required_bytes as i64)),
+                ("target_filesystem", Json::str(&plan.target_filesystem)),
+                (
+                    "blockers",
+                    Json::Arr(plan.blockers.iter().map(|b| Json::str(b)).collect()),
+                ),
+                (
+                    "steps",
+                    Json::Arr(plan.steps.iter().map(|s| Json::str(s)).collect()),
+                ),
+                ("blocked_reason", Json::str(&plan.blocked_reason)),
+            ]);
+            respond(
+                audit,
+                false,
+                "planned_not_executed",
+                plan.blocked_reason.clone(),
+                data,
+            )
+        }
+        "recovery.execute_create" => respond(
+            audit,
+            false,
+            "disabled",
+            "Executing restore-point creation is disabled: no privileged helper exists yet. Use recovery.plan_create and run the previewed command in an admin terminal.".into(),
+            Json::Null,
+        ),
+        "recovery.restore" => {
+            let msg = gate_restore(state, &req.target).unwrap_err();
+            respond(audit, false, "disabled", msg, Json::Null)
+        }
+        "recovery.reset" => {
+            let id = req.target.strip_prefix("reset:").unwrap_or(&req.target);
+            let msg = gate_reset(state, id).unwrap_err();
+            respond(audit, false, "disabled", msg, Json::Null)
+        }
+        "recovery.write_drive" => respond(
+            audit,
+            false,
+            "disabled",
+            "Writing a recovery drive is disabled: raw device writes need a privileged helper that does not exist yet.".into(),
+            Json::Null,
+        ),
+        other => respond(
+            audit,
+            false,
+            "unknown_action",
+            format!("Unknown action \"{other}\". Known: recovery.summary, recovery.list, recovery.get, recovery.plan_create, recovery.plan_drive, recovery.execute_create, recovery.restore, recovery.reset, recovery.write_drive."),
+            Json::Null,
+        ),
+    }
+}
+
+// ------------------------------------------------------------------
+// CLI args
+// ------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemeChoice {
+    Light,
+    Dark,
+    Glass,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    Points,
+    Backup,
+    Startup,
+    Reset,
+    Drive,
+}
+
+impl Section {
+    pub fn label(self) -> &'static str {
+        match self {
+            Section::Points => "Restore points",
+            Section::Backup => "Backup status",
+            Section::Startup => "Startup repair",
+            Section::Reset => "System reset",
+            Section::Drive => "Recovery drive",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Section> {
+        match s.to_ascii_lowercase().as_str() {
+            "points" | "restore" => Some(Section::Points),
+            "backup" => Some(Section::Backup),
+            "startup" | "boot" => Some(Section::Startup),
+            "reset" => Some(Section::Reset),
+            "drive" => Some(Section::Drive),
+            _ => None,
+        }
+    }
+    pub const ALL: [Section; 5] = [
+        Section::Points,
+        Section::Backup,
+        Section::Startup,
+        Section::Reset,
+        Section::Drive,
+    ];
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Args {
+    pub theme: Option<ThemeChoice>,
+    pub render: Option<String>,
+    pub section: Option<Section>,
+    pub dialog: Option<String>,
+    pub once: bool,
+    pub json: bool,
+    pub demo: bool,
+    pub help: bool,
+}
+
+pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
+    match s.to_ascii_lowercase().as_str() {
+        "light" => Some(ThemeChoice::Light),
+        "dark" => Some(ThemeChoice::Dark),
+        "glass" => Some(ThemeChoice::Glass),
+        _ => None,
+    }
+}
+
+fn parse_dialog(v: &str) -> Result<String, String> {
+    if matches!(v, "create" | "drive" | "reset") {
+        Ok(v.to_string())
+    } else {
+        Err(format!("unknown dialog {v:?} (create|drive|reset)"))
+    }
+}
+
+pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String> {
+    let mut a = Args::default();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--help" | "-h" => a.help = true,
+            "--once" => a.once = true,
+            "--json" => a.json = true,
+            "--demo" => a.demo = true,
+            "--theme" => {
+                let v = it.next().ok_or("--theme needs light|dark|glass")?;
+                a.theme = Some(parse_theme(&v).ok_or(format!("unknown theme {v:?}"))?);
+            }
+            "--render" => a.render = Some(it.next().ok_or("--render needs a .png path")?),
+            "--section" => {
+                let v = it
+                    .next()
+                    .ok_or("--section needs points|backup|startup|reset|drive")?;
+                a.section = Some(Section::parse(&v).ok_or(format!("unknown section {v:?}"))?);
+            }
+            "--dialog" => {
+                let v = it.next().ok_or("--dialog needs create|drive|reset")?;
+                a.dialog = Some(parse_dialog(&v)?);
+            }
+            other if other.starts_with("--theme=") => {
+                let v = &other["--theme=".len()..];
+                a.theme = Some(parse_theme(v).ok_or(format!("unknown theme {v:?}"))?);
+            }
+            other if other.starts_with("--render=") => {
+                a.render = Some(other["--render=".len()..].to_string());
+            }
+            other if other.starts_with("--section=") => {
+                let v = &other["--section=".len()..];
+                a.section = Some(Section::parse(v).ok_or(format!("unknown section {v:?}"))?);
+            }
+            other if other.starts_with("--dialog=") => {
+                a.dialog = Some(parse_dialog(&other["--dialog=".len()..])?);
+            }
+            other => return Err(format!("unknown argument {other:?} (try --help)")),
+        }
+    }
+    Ok(a)
+}
+
+pub const HELP: &str = "\
+Crabby Recovery — restore points, backup status and gated recovery options
+
+Usage: crabby-recovery [--theme light|dark|glass] [--section points|backup|startup|reset|drive]
+                       [--render out.png] [--dialog create|drive|reset] [--once] [--json] [--demo]
+
+  --theme <name>    Start in Light, Dark or Glass (default: glass;
+                    env CRABBY_RECOVERY_THEME works too)
+  --section <name>  Open on a section (default: points)
+  --render <path>   Render one frame headlessly to a PNG and exit
+                    (env CRABBY_RECOVERY_RENDER works too)
+  --dialog <name>   Open a dialog at start (create|drive|reset; for QA)
+  --once            Print a one-shot recovery report to stdout and exit
+  --json            Print the agent-API summary as JSON and exit
+  --demo            Use clearly-labelled sample data (layout QA only)
+  --help            This text
+
+Safety: scanning is read-only. Restore, reset and recovery-drive
+writes are disabled in this build; creating a restore point stops
+at a gated, reviewed plan. Nothing here escalates privileges.
+";
+
+// ------------------------------------------------------------------
+// PNG writer (fixed-Huffman DEFLATE, no dependencies)
+// ------------------------------------------------------------------
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for chunk in data.chunks(5552) {
+        for &x in chunk {
+            a += x as u32;
+            b += a;
+        }
+        a %= 65_521;
+        b %= 65_521;
+    }
+    (b << 16) | a
+}
+
+fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc_data = Vec::with_capacity(4 + data.len());
+    crc_data.extend_from_slice(kind);
+    crc_data.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+}
+
+struct BitWriter {
+    out: Vec<u8>,
+    acc: u32,
+    nbits: u32,
+}
+
+impl BitWriter {
+    fn new() -> Self {
+        Self {
+            out: Vec::new(),
+            acc: 0,
+            nbits: 0,
+        }
+    }
+    fn bits(&mut self, value: u32, n: u32) {
+        self.acc |= value << self.nbits;
+        self.nbits += n;
+        while self.nbits >= 8 {
+            self.out.push((self.acc & 0xff) as u8);
+            self.acc >>= 8;
+            self.nbits -= 8;
+        }
+    }
+    fn code(&mut self, code: u32, n: u32) {
+        let mut rev = 0u32;
+        for i in 0..n {
+            if code & (1 << (n - 1 - i)) != 0 {
+                rev |= 1 << i;
+            }
+        }
+        self.bits(rev, n);
+    }
+    fn finish(mut self) -> Vec<u8> {
+        if self.nbits > 0 {
+            self.out.push((self.acc & 0xff) as u8);
+        }
+        self.out
+    }
+}
+
+const LENGTH_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+];
+const LENGTH_EXTRA: [u32; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const DIST_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const DIST_EXTRA: [u32; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+];
+
+fn deflate_fixed(data: &[u8]) -> Vec<u8> {
+    let mut w = BitWriter::new();
+    w.bits(1, 1);
+    w.bits(0b01, 2);
+    let lit = |w: &mut BitWriter, sym: u16| match sym {
+        0..=143 => w.code(0x30 + sym as u32, 8),
+        144..=255 => w.code(0x190 + (sym as u32 - 144), 9),
+        256..=279 => w.code(sym as u32 - 256, 7),
+        _ => w.code(0xc0 + (sym as u32 - 280), 8),
+    };
+    let mut table = vec![usize::MAX; 1 << 15];
+    let hash = |i: usize| -> usize {
+        let v = (data[i] as usize) << 16 | (data[i + 1] as usize) << 8 | data[i + 2] as usize;
+        (v.wrapping_mul(0x9e37_79b1) >> 17) & ((1 << 15) - 1)
+    };
+    let mut i = 0usize;
+    while i < data.len() {
+        let mut best_len = 0usize;
+        let mut best_dist = 0usize;
+        if i + 3 <= data.len() {
+            let h = hash(i);
+            let cand = table[h];
+            table[h] = i;
+            if cand != usize::MAX && cand < i && i - cand <= 32_768 {
+                let max_len = (data.len() - i).min(258);
+                let mut len = 0;
+                while len < max_len && data[cand + len] == data[i + len] {
+                    len += 1;
+                }
+                if len >= 3 {
+                    best_len = len;
+                    best_dist = i - cand;
+                }
+            }
+        }
+        if best_len >= 3 {
+            let li = (0..29)
+                .rev()
+                .find(|&k| LENGTH_BASE[k] as usize <= best_len)
+                .unwrap();
+            lit(&mut w, 257 + li as u16);
+            if LENGTH_EXTRA[li] > 0 {
+                w.bits(
+                    (best_len - LENGTH_BASE[li] as usize) as u32,
+                    LENGTH_EXTRA[li],
+                );
+            }
+            let di = (0..30)
+                .rev()
+                .find(|&k| DIST_BASE[k] as usize <= best_dist)
+                .unwrap();
+            w.code(di as u32, 5);
+            if DIST_EXTRA[di] > 0 {
+                w.bits((best_dist - DIST_BASE[di] as usize) as u32, DIST_EXTRA[di]);
+            }
+            let end = i + best_len;
+            let mut j = i + 1;
+            while j + 3 <= data.len() && j < end {
+                table[hash(j)] = j;
+                j += 4;
+            }
+            i = end;
+        } else {
+            lit(&mut w, data[i] as u16);
+            i += 1;
+        }
+    }
+    lit(&mut w, 256);
+    w.finish()
+}
+
+pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    let stride = w * 3;
+    let mut raw = Vec::with_capacity(h * (1 + stride));
+    let mut prev = vec![0u8; stride];
+    for y in 0..h {
+        let mut row = vec![0u8; stride];
+        for x in 0..w {
+            let px = pixels.get(y * w + x).copied().unwrap_or(0xff00_0000);
+            row[x * 3] = ((px >> 16) & 0xff) as u8;
+            row[x * 3 + 1] = ((px >> 8) & 0xff) as u8;
+            row[x * 3 + 2] = (px & 0xff) as u8;
+        }
+        let cost = |f: &[u8]| {
+            f.iter()
+                .map(|b| (*b as i8).unsigned_abs() as u32)
+                .sum::<u32>()
+        };
+        let sub: Vec<u8> = (0..stride)
+            .map(|i| row[i].wrapping_sub(if i >= 3 { row[i - 3] } else { 0 }))
+            .collect();
+        let up: Vec<u8> = (0..stride).map(|i| row[i].wrapping_sub(prev[i])).collect();
+        let (kind, data) = [(0u8, &row), (1, &sub), (2, &up)]
+            .into_iter()
+            .min_by_key(|(_, f)| cost(f))
+            .unwrap();
+        raw.push(kind);
+        raw.extend_from_slice(data);
+        prev = row;
+    }
+    let mut zlib = vec![0x78, 0x9c];
+    zlib.extend_from_slice(&deflate_fixed(&raw));
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+    let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    png_chunk(&mut png, b"IHDR", &ihdr);
+    png_chunk(&mut png, b"IDAT", &zlib);
+    png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+// ------------------------------------------------------------------
+// Tests
+// ------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn perms(list: &[Permission]) -> BTreeSet<Permission> {
+        list.iter().copied().collect()
+    }
+
+    #[test]
+    fn timestamp_parsers_and_formatting() {
+        let t = parse_timeshift_dir_name("2026-12-14_09-30-00").unwrap();
+        assert_eq!(format_unix_utc(t), "2026-12-14 09:30 UTC");
+        assert_eq!(parse_snapper_date("2026-12-14 09:30:00"), Some(t));
+        assert_eq!(parse_timeshift_dir_name("not-a-snapshot"), None);
+        assert_eq!(parse_timeshift_dir_name("2026-13-14_09-30-00"), None);
+        assert_eq!(parse_snapper_date("2026-12-14"), None);
+        assert_eq!(format_unix_utc(0), "1970-01-01 00:00 UTC");
+        assert_eq!(format_age(t + 3600, t), "1 h ago");
+        assert_eq!(format_age(t + 2 * 86_400, t), "2 days ago");
+        assert_eq!(format_bytes(2_415_919_104), "2.2 GiB");
+    }
+
+    #[test]
+    fn flat_format_extractors() {
+        let info = r#"{"created" : "1765704600", "comments" : "Before \"big\" update", "tags" : "ondemand"}"#;
+        assert_eq!(
+            json_string_field(info, "comments").as_deref(),
+            Some("Before \"big\" update")
+        );
+        assert_eq!(json_string_field(info, "tags").as_deref(), Some("ondemand"));
+        assert_eq!(json_string_field(info, "missing"), None);
+        assert_eq!(json_string_field("garbage", "tags"), None);
+        let xml = "<snapshot><type>pre</type><date>2026-12-14 09:30:00</date><description>dnf update</description></snapshot>";
+        assert_eq!(xml_field(xml, "type").as_deref(), Some("pre"));
+        assert_eq!(xml_field(xml, "description").as_deref(), Some("dnf update"));
+        assert_eq!(xml_field(xml, "nope"), None);
+        let mounts = "proc /proc proc rw 0 0\n/dev/sda2 / btrfs rw,subvol=/@ 0 0\n";
+        assert_eq!(root_fstype_from_mounts(mounts).as_deref(), Some("btrfs"));
+        assert_eq!(root_fstype_from_mounts("proc /proc proc rw 0 0\n"), None);
+    }
+
+    #[test]
+    fn catalogues_are_disabled_and_platform_specific() {
+        for platform in [
+            PlatformKind::Linux,
+            PlatformKind::Windows,
+            PlatformKind::MacOs,
+        ] {
+            let resets = reset_options(platform);
+            assert!(!resets.is_empty());
+            assert!(
+                resets.iter().all(|r| !r.enabled),
+                "reset must stay disabled"
+            );
+            assert!(resets.iter().all(|r| !r.gate_reason.is_empty()));
+            let boots = boot_options(platform);
+            assert!(!boots.is_empty());
+            assert!(boots
+                .iter()
+                .all(|b| b.availability != Availability::DisabledDangerous));
+        }
+        assert!(reset_options(PlatformKind::Windows)
+            .iter()
+            .any(|r| r.danger == DangerLevel::Critical && !r.keeps_files));
+    }
+
+    #[test]
+    fn stub_providers_claim_nothing() {
+        for platform in [PlatformKind::Windows, PlatformKind::MacOs] {
+            let providers = stub_providers(platform);
+            assert_eq!(providers.len(), 1);
+            assert_eq!(providers[0].status, ProviderStatus::Stub);
+            assert!(!providers[0].status.is_usable());
+        }
+        assert!(stub_providers(PlatformKind::Linux).is_empty());
+    }
+
+    #[test]
+    fn readiness_scores_only_verifiable_facts() {
+        let now = 1_800_000_000;
+        let empty = RecoveryState {
+            platform: PlatformKind::Linux,
+            providers: stub_providers(PlatformKind::Windows),
+            points: Vec::new(),
+            backups: Vec::new(),
+            boot_options: Vec::new(),
+            reset_options: Vec::new(),
+            scanned_unix: now,
+            sample_data: false,
+            notes: Vec::new(),
+        };
+        let (score, reasons) = empty.readiness(now);
+        assert_eq!(score, 0);
+        assert_eq!(RecoveryState::readiness_label(score), "Not protected");
+        assert!(reasons.len() >= 3);
+
+        let demo = sample_state(now);
+        let (score, _) = demo.readiness(now);
+        assert_eq!(score, 100);
+        assert_eq!(demo.points.len(), 5);
+        assert!(demo.sample_data);
+        assert!(demo.points.iter().all(|p| !p.verified));
+    }
+
+    #[test]
+    fn create_plan_gates() {
+        let now = 1_800_000_000;
+        let mut state = sample_state(now);
+        let plan = plan_create_point(
+            &state,
+            "timeshift",
+            "Manual point",
+            true,
+            Some(CREATE_PHRASE),
+        );
+        assert!(!plan.gates_passed());
+        assert!(!plan.executable);
+
+        state.sample_data = false;
+        let plan = plan_create_point(
+            &state,
+            "timeshift",
+            "Manual point",
+            true,
+            Some(CREATE_PHRASE),
+        );
+        assert!(plan.gates_passed(), "{:?}", plan.checks);
+        assert!(!plan.executable);
+        assert!(plan.command_preview.contains("timeshift --create"));
+        assert!(plan.blocked_reason.contains("execution is disabled"));
+
+        assert!(
+            !plan_create_point(&state, "timeshift", "  ", true, Some(CREATE_PHRASE)).gates_passed()
+        );
+        assert!(
+            !plan_create_point(&state, "snapper", "x", true, Some(CREATE_PHRASE)).gates_passed()
+        );
+        assert!(
+            !plan_create_point(&state, "timeshift", "x", false, Some(CREATE_PHRASE)).gates_passed()
+        );
+        assert!(
+            !plan_create_point(&state, "timeshift", "x", true, Some("create please"))
+                .gates_passed()
+        );
+        assert!(validate_label(&"x".repeat(81)).is_err());
+    }
+
+    #[test]
+    fn destructive_gates_always_deny() {
+        let state = sample_state(1_800_000_000);
+        let point_id = state.points[0].id.clone();
+        assert!(gate_restore(&state, &point_id)
+            .unwrap_err()
+            .contains("disabled"));
+        assert!(gate_restore(&state, "timeshift:nope").is_err());
+        for r in &state.reset_options {
+            assert!(gate_reset(&state, &r.id).is_err());
+        }
+        assert!(gate_reset(&state, "nope").is_err());
+    }
+
+    #[test]
+    fn recovery_drive_model_validation() {
+        let good = DriveCandidate {
+            label: "USB 32GB".into(),
+            size_bytes: 32 * 1024 * 1024 * 1024,
+            removable: true,
+            is_system_disk: false,
+            filesystem: "exFAT".into(),
+        };
+        let plan = plan_recovery_drive(&good);
+        assert!(plan.ready);
+        assert!(!plan.writable);
+        assert!(plan.blockers.is_empty());
+
+        let bad = DriveCandidate {
+            label: String::new(),
+            size_bytes: 1024,
+            removable: false,
+            is_system_disk: true,
+            filesystem: String::new(),
+        };
+        let plan = plan_recovery_drive(&bad);
+        assert!(!plan.ready);
+        assert_eq!(plan.blockers.len(), 4);
+    }
+
+    #[test]
+    fn agent_api_permissions_audit_and_denials() {
+        let mut state = sample_state(1_800_000_000);
+        state.sample_data = false;
+        let mut audit = AuditLog::new();
+        let read = perms(&[Permission::Read]);
+        let read_plan = perms(&[Permission::Read, Permission::Plan]);
+        let none = perms(&[]);
+
+        let r = agent_dispatch(
+            &state,
+            Actor::Agent,
+            &none,
+            &AgentRequest::new("recovery.list"),
+            &mut audit,
+        );
+        assert!(!r.ok && r.code == "permission_denied");
+
+        let r = agent_dispatch(
+            &state,
+            Actor::Agent,
+            &read,
+            &AgentRequest::new("recovery.list"),
+            &mut audit,
+        );
+        assert!(r.ok);
+        assert!(r.data.to_string().contains("provider:timeshift"));
+        let mut get = AgentRequest::new("recovery.get");
+        get.target = state.points[0].id.clone();
+        let r = agent_dispatch(&state, Actor::Agent, &read, &get, &mut audit);
+        assert!(r.ok && r.data.to_string().contains("Before kernel"));
+        let mut get = AgentRequest::new("recovery.get");
+        get.target = "reset:clean-install".into();
+        let r = agent_dispatch(&state, Actor::Agent, &read, &get, &mut audit);
+        assert!(r.ok && r.data.to_string().contains("\"enabled\":false"));
+        let mut get = AgentRequest::new("recovery.get");
+        get.target = "provider:nope".into();
+        let r = agent_dispatch(&state, Actor::Agent, &read, &get, &mut audit);
+        assert!(!r.ok && r.code == "not_found");
+
+        let mut plan = AgentRequest::new("recovery.plan_create");
+        plan.target = "provider:timeshift".into();
+        plan.label = "Agent point".into();
+        plan.admin_acknowledged = true;
+        plan.typed_phrase = Some(CREATE_PHRASE.into());
+        let r = agent_dispatch(&state, Actor::Agent, &read, &plan, &mut audit);
+        assert!(!r.ok && r.code == "permission_denied");
+        let r = agent_dispatch(&state, Actor::Agent, &read_plan, &plan, &mut audit);
+        assert!(r.ok && r.code == "planned_not_executed");
+        assert!(r.data.to_string().contains("\"executable\":false"));
+
+        for action in [
+            "recovery.execute_create",
+            "recovery.restore",
+            "recovery.reset",
+            "recovery.write_drive",
+        ] {
+            let mut req = AgentRequest::new(action);
+            req.target = state.points[0].id.clone();
+            if action == "recovery.reset" {
+                req.target = "reset:clean-install".into();
+            }
+            let r = agent_dispatch(&state, Actor::Agent, &read_plan, &req, &mut audit);
+            assert!(!r.ok && r.code == "disabled", "{action}: {}", r.message);
+        }
+
+        let r = agent_dispatch(
+            &state,
+            Actor::Agent,
+            &read,
+            &AgentRequest::new("recovery.explode"),
+            &mut audit,
+        );
+        assert!(!r.ok && r.code == "unknown_action");
+
+        assert_eq!(audit.entries().len(), 12);
+        assert_eq!(audit.entries()[0].seq, 1);
+        let jsonl = audit.to_json_lines();
+        assert_eq!(jsonl.lines().count(), 12);
+        assert!(jsonl.contains("\"outcome\":\"disabled\""));
+    }
+
+    #[test]
+    fn json_escaping() {
+        let j = Json::obj(vec![("k\"y", Json::str("a\"b\\c\nd\u{1}"))]);
+        assert_eq!(j.to_string(), "{\"k\\\"y\":\"a\\\"b\\\\c\\nd\\u0001\"}");
+    }
+
+    #[test]
+    fn args_parsing() {
+        let a = parse_args(
+            [
+                "--theme",
+                "dark",
+                "--section=reset",
+                "--demo",
+                "--dialog",
+                "create",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .unwrap();
+        assert_eq!(a.theme, Some(ThemeChoice::Dark));
+        assert_eq!(a.section, Some(Section::Reset));
+        assert!(a.demo);
+        assert_eq!(a.dialog.as_deref(), Some("create"));
+        assert!(parse_args(["--nope"].into_iter().map(String::from)).is_err());
+        assert!(parse_args(["--theme", "neon"].into_iter().map(String::from)).is_err());
+        assert!(parse_args(["--dialog", "explode"].into_iter().map(String::from)).is_err());
+    }
+
+    #[test]
+    fn png_encoder_structure_and_compression() {
+        let png = encode_png_argb(&[0xffff_0000, 0xff00_ff00, 0xff00_00ff, 0xff12_3456], 2, 2);
+        assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert_eq!(&png[12..16], b"IHDR");
+        assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+        assert_eq!(adler32(b"Wikipedia"), 0x11e6_0398);
+        let mut px = vec![0xff16_2c47u32; 400 * 300];
+        for (i, p) in px.iter_mut().enumerate() {
+            if i % 400 < 8 || (i / 400) % 30 == 0 {
+                *p = 0xfff0_6423;
+            }
+        }
+        let big = encode_png_argb(&px, 400, 300);
+        assert!(big.len() < 20_000, "flat png was {} bytes", big.len());
+        let decoded = render::decode_image(&big).expect("decode own png");
+        assert_eq!((decoded.width, decoded.height), (400, 300));
+        assert_eq!(decoded.pixels, px);
+    }
+
+    #[test]
+    fn live_scan_is_honest_on_this_machine() {
+        let state = scan_system();
+        for point in &state.points {
+            let provider = state
+                .provider(&point.provider_id)
+                .expect("point provider exists");
+            assert!(
+                provider.status.is_usable(),
+                "point claimed for unusable provider"
+            );
+            assert!(point.verified);
+        }
+        assert!(state.reset_options.iter().all(|r| !r.enabled));
+        assert!(!state.sample_data);
+        assert_eq!(state.backups.len(), state.providers.len());
+    }
+}

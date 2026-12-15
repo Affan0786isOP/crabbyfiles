@@ -23,7 +23,7 @@ a commit — testers, reporters, reviewers — are credited here.
 
 | Who | Contribution | Status |
 | --- | --- | --- |
-| [Rutonzu](https://github.com/Rutonzu) | Claimed [issue #6](https://github.com/crabbyfiles/crabbyfiles/issues/6) — verify the keyboard shortcuts table in the user guide against the app. First community contributor to claim an issue. | In progress, not merged yet |
+| [Rutonzu](https://github.com/Rutonzu) | Claimed [issue #6](https://github.com/crabbyfiles/crabbyfiles/issues/6) and merged [PR #8](https://github.com/crabbyfiles/crabbyfiles/pull/8) — verified the keyboard shortcuts table in the user guide against the key handlers (`Ctrl+Shift+V`, `F6` vs `Tab`, `Esc`). First community contributor to claim an issue and merge a PR. | Merged (PR #8) |
 | [u/zelenin](https://www.reddit.com/user/zelenin) | First real-user bug report: Arch Linux blank-text screenshot ([issue #1](https://github.com/crabbyfiles/crabbyfiles/issues/1)), then confirmed the v0.1.3 fix on Arch. Credited in the changelog. | Tester / reporter |
 
 ## Ecosystem feedback and collaboration

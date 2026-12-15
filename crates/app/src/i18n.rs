@@ -1602,6 +1602,7 @@ const PLURALS: &[(&str, &[&[(PluralCategory, &str)]])] = &[
             ],
             &[
                 (PluralCategory::One, "{count} elemento"),
+                (PluralCategory::Many, "{count} de elementos"),
                 (PluralCategory::Other, "{count} elementos"),
             ],
             &[
@@ -1638,6 +1639,7 @@ const PLURALS: &[(&str, &[&[(PluralCategory, &str)]])] = &[
             ],
             &[
                 (PluralCategory::One, "{count} seleccionado"),
+                (PluralCategory::Many, "{count} de seleccionados"),
                 (PluralCategory::Other, "{count} seleccionados"),
             ],
             &[

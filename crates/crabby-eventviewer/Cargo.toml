@@ -1,0 +1,20 @@
+[package]
+name = "crabby-eventviewer"
+version = "0.1.3"
+edition = "2021"
+license = "MIT"
+description = "Crabby Event Viewer: standalone system log viewer (journal, /var/log, kernel) on the Crabby UI engine"
+
+[[bin]]
+name = "crabby-eventviewer"
+path = "src/main.rs"
+
+# No external crates. The library is pure std; the binary only uses
+# the in-tree Crabby UI engine crates (own platform/render/text/ui),
+# same as crabby-shell / crabby-task-manager / crabby-terminal.
+[dependencies]
+foundation = { path = "../foundation" }
+platform = { path = "../platform" }
+render = { path = "../render" }
+crabby-text = { path = "../text" }
+ui = { path = "../ui" }

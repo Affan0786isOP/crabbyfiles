@@ -1,0 +1,18 @@
+[package]
+name = "crabby-archive"
+version = "0.1.3"
+edition = "2021"
+license = "MIT"
+description = "Crabby Archive: standalone archive manager on the Crabby engine (ZIP/TAR/gzip/xz/bzip2/zstd/7z/RAR5 via crabby-core)"
+
+[[bin]]
+name = "crabby-archive"
+path = "src/main.rs"
+
+[dependencies]
+crabby-core = { path = "../core" }
+foundation = { path = "../foundation" }
+platform = { path = "../platform" }
+render = { path = "../render" }
+crabby-text = { path = "../text" }
+ui = { path = "../ui" }

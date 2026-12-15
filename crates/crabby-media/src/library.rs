@@ -1,0 +1,410 @@
+//! Library: recursive folder scan, in-memory catalog, search/filter,
+//! and album/artist grouping. Scanning is synchronous in P1 (callers
+//! can run it on a worker thread); it never follows symlinked
+//! directories, caps depth, and reports per-entry errors as counts
+//! instead of failing the whole scan.
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use crate::subtitles::discover_sidecars;
+use crate::track::{classify_path, MediaKind, Track};
+
+#[derive(Clone, Debug)]
+pub struct ScanOptions {
+    pub max_depth: usize,
+    /// Read ID3/FLAC tags + durations (slower, richer). Off = filename
+    /// metadata only.
+    pub probe_tags: bool,
+    pub attach_subtitles: bool,
+    pub include_hidden: bool,
+}
+
+impl Default for ScanOptions {
+    fn default() -> Self {
+        Self {
+            max_depth: 12,
+            probe_tags: true,
+            attach_subtitles: true,
+            include_hidden: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ScanReport {
+    pub audio: usize,
+    pub video: usize,
+    pub skipped_non_media: usize,
+    pub errors: usize,
+    pub duplicates: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Library {
+    tracks: Vec<Track>,
+    next_id: u64,
+}
+
+impl Library {
+    pub fn new() -> Self {
+        Self {
+            tracks: Vec::new(),
+            next_id: 1,
+        }
+    }
+
+    pub fn tracks(&self) -> &[Track] {
+        &self.tracks
+    }
+
+    pub fn len(&self) -> usize {
+        self.tracks.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tracks.is_empty()
+    }
+
+    pub fn get(&self, id: u64) -> Option<&Track> {
+        self.tracks.iter().find(|t| t.id == id)
+    }
+
+    pub fn count_kind(&self, kind: MediaKind) -> usize {
+        self.tracks.iter().filter(|t| t.kind == kind).count()
+    }
+
+    /// Insert a fully-built track, assigning a fresh stable id.
+    /// Returns the id. Duplicate paths are the caller's choice here;
+    /// `scan` dedupes.
+    pub fn insert(&mut self, mut track: Track) -> u64 {
+        track.id = self.next_id;
+        self.next_id += 1;
+        let id = track.id;
+        self.tracks.push(track);
+        id
+    }
+
+    pub fn remove(&mut self, id: u64) -> bool {
+        let before = self.tracks.len();
+        self.tracks.retain(|t| t.id != id);
+        self.tracks.len() != before
+    }
+
+    /// Scan folders (recursively) into the library. Existing tracks
+    /// are kept; paths already present are counted as duplicates.
+    pub fn scan(&mut self, roots: &[PathBuf], options: &ScanOptions) -> ScanReport {
+        let mut report = ScanReport::default();
+        let mut seen: HashSet<PathBuf> = self.tracks.iter().map(|t| t.path.clone()).collect();
+        let mut found: Vec<PathBuf> = Vec::new();
+        for root in roots {
+            collect_media(root, 0, options, &mut found, &mut report);
+        }
+        // Deterministic catalog order regardless of filesystem order.
+        found.sort();
+        for path in found {
+            if !seen.insert(path.clone()) {
+                report.duplicates += 1;
+                continue;
+            }
+            let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            let track = if options.probe_tags {
+                Track::probe(0, path, size)
+            } else {
+                Track::from_path(0, path, size)
+            };
+            let Some(mut track) = track else {
+                report.errors += 1;
+                continue;
+            };
+            if options.attach_subtitles && track.kind == MediaKind::Video {
+                track.subtitles = discover_sidecars(&track.path);
+            }
+            match track.kind {
+                MediaKind::Audio => report.audio += 1,
+                MediaKind::Video => report.video += 1,
+            }
+            self.insert(track);
+        }
+        report
+    }
+
+    /// Albums grouped by (album, artist), sorted; unknown-album
+    /// tracks group under their artist. Returns (album, artist, ids).
+    pub fn albums(&self) -> Vec<(String, String, Vec<u64>)> {
+        let mut map: BTreeMap<(String, String), Vec<u64>> = BTreeMap::new();
+        for t in &self.tracks {
+            map.entry((
+                t.display_album().to_string(),
+                t.display_artist().to_string(),
+            ))
+            .or_default()
+            .push(t.id);
+        }
+        map.into_iter()
+            .map(|((album, artist), ids)| (album, artist, ids))
+            .collect()
+    }
+
+    /// Artists with track counts, sorted by name.
+    pub fn artists(&self) -> Vec<(String, usize)> {
+        let mut map: BTreeMap<String, usize> = BTreeMap::new();
+        for t in &self.tracks {
+            *map.entry(t.display_artist().to_string()).or_default() += 1;
+        }
+        map.into_iter().collect()
+    }
+
+    pub fn search<'a>(&'a self, query: &Query) -> Vec<&'a Track> {
+        let mut out: Vec<&Track> = self.tracks.iter().filter(|t| query.matches(t)).collect();
+        query.sort.apply(&mut out);
+        out
+    }
+}
+
+fn collect_media(
+    dir: &Path,
+    depth: usize,
+    options: &ScanOptions,
+    found: &mut Vec<PathBuf>,
+    report: &mut ScanReport,
+) {
+    if depth > options.max_depth {
+        return;
+    }
+    // A root may be a single media file.
+    if depth == 0 && dir.is_file() {
+        if classify_path(dir).is_some() {
+            found.push(dir.to_path_buf());
+        } else {
+            report.skipped_non_media += 1;
+        }
+        return;
+    }
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(_) => {
+            report.errors += 1;
+            return;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => {
+                report.errors += 1;
+                continue;
+            }
+        };
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !options.include_hidden && name.starts_with('.') {
+            continue;
+        }
+        let file_type = match entry.file_type() {
+            Ok(t) => t,
+            Err(_) => {
+                report.errors += 1;
+                continue;
+            }
+        };
+        if file_type.is_dir() {
+            // Symlinked dirs report is_dir()==false for file_type of
+            // the link itself, so loops through links cannot occur.
+            collect_media(&path, depth + 1, options, found, report);
+        } else if file_type.is_file() {
+            if classify_path(&path).is_some() {
+                found.push(path);
+            } else {
+                report.skipped_non_media += 1;
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SortOrder {
+    #[default]
+    Title,
+    Artist,
+    Album,
+    Duration,
+    /// Most recently added (highest id) first.
+    RecentlyAdded,
+}
+
+impl SortOrder {
+    fn apply(self, tracks: &mut [&Track]) {
+        let ci = |s: &str| s.to_ascii_lowercase();
+        match self {
+            SortOrder::Title => tracks.sort_by(|a, b| {
+                ci(&a.title)
+                    .cmp(&ci(&b.title))
+                    .then(ci(&a.artist).cmp(&ci(&b.artist)))
+            }),
+            SortOrder::Artist => tracks.sort_by(|a, b| {
+                ci(a.display_artist())
+                    .cmp(&ci(b.display_artist()))
+                    .then(ci(&a.album).cmp(&ci(&b.album)))
+                    .then(a.track_no.cmp(&b.track_no))
+                    .then(ci(&a.title).cmp(&ci(&b.title)))
+            }),
+            SortOrder::Album => tracks.sort_by(|a, b| {
+                ci(a.display_album())
+                    .cmp(&ci(b.display_album()))
+                    .then(a.track_no.cmp(&b.track_no))
+                    .then(ci(&a.title).cmp(&ci(&b.title)))
+            }),
+            SortOrder::Duration => tracks.sort_by(|a, b| {
+                // Unknown durations sort last.
+                let key = |t: &Track| t.duration_secs.unwrap_or(f64::INFINITY);
+                key(a)
+                    .partial_cmp(&key(b))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            }),
+            SortOrder::RecentlyAdded => tracks.sort_by(|a, b| b.id.cmp(&a.id)),
+        }
+    }
+}
+
+/// Search/filter: free-text tokens (all must match, case-insensitive,
+/// across title/artist/album/genre/path) plus exact facets.
+#[derive(Clone, Debug, Default)]
+pub struct Query {
+    pub text: String,
+    pub kind: Option<MediaKind>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub sort: SortOrder,
+}
+
+impl Query {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn matches(&self, track: &Track) -> bool {
+        if let Some(kind) = self.kind {
+            if track.kind != kind {
+                return false;
+            }
+        }
+        if let Some(artist) = &self.artist {
+            if !track.display_artist().eq_ignore_ascii_case(artist) {
+                return false;
+            }
+        }
+        if let Some(album) = &self.album {
+            if !track.display_album().eq_ignore_ascii_case(album) {
+                return false;
+            }
+        }
+        let haystack = format!(
+            "{} {} {} {} {}",
+            track.title,
+            track.artist,
+            track.album,
+            track.genre,
+            track.path.display()
+        )
+        .to_ascii_lowercase();
+        self.text
+            .split_whitespace()
+            .all(|token| haystack.contains(&token.to_ascii_lowercase()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-media-test-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn scan_finds_media_attaches_subtitles_and_dedupes() {
+        let dir = temp_dir("scan");
+        fs::create_dir_all(dir.join("album")).unwrap();
+        fs::write(dir.join("album/01 - Miles Davis - So What.mp3"), b"x").unwrap();
+        fs::write(dir.join("album/cover.jpg"), b"x").unwrap();
+        fs::write(dir.join("movie.mp4"), b"x").unwrap();
+        fs::write(
+            dir.join("movie.en.srt"),
+            b"1\n00:00:01,000 --> 00:00:02,000\nHi\n",
+        )
+        .unwrap();
+        fs::write(dir.join(".hidden.mp3"), b"x").unwrap();
+
+        let mut lib = Library::new();
+        let report = lib.scan(&[dir.clone()], &ScanOptions::default());
+        assert_eq!(report.audio, 1);
+        assert_eq!(report.video, 1);
+        assert_eq!(lib.len(), 2);
+        let movie = lib
+            .tracks()
+            .iter()
+            .find(|t| t.kind == MediaKind::Video)
+            .unwrap();
+        assert_eq!(movie.subtitles.len(), 1);
+        assert_eq!(movie.subtitles[0].language, "en");
+
+        // Rescan: everything is a duplicate, nothing double-added.
+        let report = lib.scan(&[dir.clone()], &ScanOptions::default());
+        assert_eq!(report.duplicates, 2);
+        assert_eq!(lib.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_tokens_facets_and_sort() {
+        let mut lib = Library::new();
+        let mk = |lib: &mut Library, title: &str, artist: &str, album: &str, dur: f64| {
+            let mut t = Track::from_path(0, PathBuf::from(format!("/m/{title}.mp3")), 1).unwrap();
+            t.title = title.into();
+            t.artist = artist.into();
+            t.album = album.into();
+            t.duration_secs = Some(dur);
+            lib.insert(t);
+        };
+        mk(&mut lib, "So What", "Miles Davis", "Kind of Blue", 545.0);
+        mk(
+            &mut lib,
+            "Blue in Green",
+            "Miles Davis",
+            "Kind of Blue",
+            327.0,
+        );
+        mk(
+            &mut lib,
+            "Feeling Good",
+            "Nina Simone",
+            "I Put a Spell on You",
+            177.0,
+        );
+
+        let hits = lib.search(&Query::text("miles blue"));
+        assert_eq!(hits.len(), 2);
+        let hits = lib.search(&Query {
+            artist: Some("nina simone".into()),
+            ..Query::default()
+        });
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "Feeling Good");
+        let hits = lib.search(&Query {
+            sort: SortOrder::Duration,
+            ..Query::default()
+        });
+        assert_eq!(hits[0].title, "Feeling Good");
+        assert_eq!(lib.artists().len(), 2);
+        assert_eq!(lib.albums().len(), 2);
+    }
+}

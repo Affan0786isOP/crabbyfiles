@@ -65,11 +65,14 @@ change affects apps that open folders via `xdg-open`/GIO; a
 desktop environment with its own hard-coded file manager may
 still prefer its own in some places.
 
-## Windows (implemented, **not yet runtime-tested**)
+## Windows (implemented; app verified on real hardware, handlers pending)
 
-The Windows code type-checks for `x86_64-pc-windows-gnu` and the
-registry plan is unit-tested, but it has never run on a real
-Windows machine (the dev VM has none). Treat it as beta until
+The app itself runs on real Windows 11 hardware (views, preview,
+Quick Look, context menus, GPU compositing verified), and CI
+proves double-click open, single-instance forwarding, window
+title, and a flat ~33 MB working set. The thumbnail/preview COM
+handlers below are implemented and unit-tested off Windows but
+have not yet run inside real Explorer; treat those as beta until
 verified on Windows 10/11 hardware.
 
 All registration is per-user (`HKCU`), never `HKLM`:
@@ -120,7 +123,8 @@ All registration is per-user (`HKCU`), never `HKLM`:
   still be turned off) and Explorer ignores the registration.
   Registration can also be done directly, per-user, with
   `regsvr32 crabby_shell.dll` / `regsvr32 /u crabby_shell.dll`.
-  Caveats: this has still never run on real Windows — IIDs
+  Caveats: the handlers have still never run inside real
+  Explorer on Windows — IIDs
   should be verified against the SDK headers
   (`thumbcache.h`, `shobjidl_core.h`) on a Windows box, and
   because release builds use `panic=abort`, a decoder panic on

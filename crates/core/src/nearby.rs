@@ -622,6 +622,12 @@ pub struct TransferControl {
     files_done: AtomicUsize,
     files_total: AtomicUsize,
     current_file: Mutex<String>,
+    /// Held by the sender for the duration of one chunk send.
+    /// `pause()` acquires it after flipping state, so when pause
+    /// returns no chunk is in flight and progress is truly frozen
+    /// (previously a chunk encrypted/sent during pause could land
+    /// after the caller sampled progress).
+    chunk_gate: Mutex<()>,
 }
 impl Default for TransferControl {
     fn default() -> Self {
@@ -637,12 +643,15 @@ impl TransferControl {
             files_done: AtomicUsize::new(0),
             files_total: AtomicUsize::new(0),
             current_file: Mutex::new(String::new()),
+            chunk_gate: Mutex::new(()),
         }
     }
     pub fn pause(&self) {
         let _ = self
             .state
             .compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst);
+        // Wait out any in-flight chunk so progress is frozen on return.
+        let _gate = self.chunk_gate.lock().unwrap();
     }
     pub fn resume(&self) {
         let _ = self
@@ -687,6 +696,22 @@ impl TransferControl {
     pub(crate) fn finish(&self, ok: bool) {
         if self.state() != TransferState::Cancelled {
             self.state.store(if ok { 3 } else { 4 }, Ordering::SeqCst);
+        }
+    }
+    /// Acquire the per-chunk send permit, blocking while paused.
+    /// The returned guard must be held across the chunk send and
+    /// the progress update, then dropped before the next chunk.
+    pub(crate) fn begin_chunk(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
+        loop {
+            let gate = self.chunk_gate.lock().unwrap();
+            match self.state() {
+                TransferState::Paused => {
+                    drop(gate);
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                TransferState::Cancelled => return Err(NearbyError::Cancelled),
+                _ => return Ok(gate),
+            }
         }
     }
     /// Block while paused; error if cancelled. Called between chunks.
@@ -1646,9 +1671,10 @@ fn send_files_inner(
         let mut offset = 0u64;
         let mut buf = vec![0u8; CHUNK_SIZE];
         loop {
-            if let Some(c) = control {
-                c.wait_if_paused()?;
-            }
+            let _permit = match control {
+                Some(c) => Some(c.begin_chunk()?),
+                None => None,
+            };
             let n = file.read(&mut buf)?;
             if n == 0 {
                 break;

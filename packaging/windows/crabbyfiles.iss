@@ -10,7 +10,7 @@
 ; See installer-notes.md before shipping.
 
 #define AppName "CrabbyFiles"
-#define AppVersion "0.1.2"
+#define AppVersion "0.1.3"
 #define AppPublisher "Roshan Kumar Singh"
 #define AppExeName "crabbyfiles.exe"
 #define ShellDllName "crabby_shell.dll"
@@ -40,8 +40,11 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 ; Per-user install by default; no admin rights needed.
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
+PrivilegesRequiredOverridesAllowed=dialog commandline
 UninstallDisplayIcon={app}\{#AppExeName}
+UninstallDisplayName={#AppName} {#AppVersion}
+CloseApplications=yes
+RestartApplications=no
 SetupIconFile={#RepoRoot}\assets\icons\crabbyfiles.ico
 ; NOTE: installer is unsigned until Authenticode signing exists;
 ; SmartScreen will warn. Never imply otherwise in release notes.
@@ -63,6 +66,7 @@ Source: "{#RepoRoot}\target\release\{#ShellDllName}"; DestDir: "{app}"; Flags: i
 Source: "{#RepoRoot}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoRoot}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RepoRoot}\docs\USER_GUIDE.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "{#RepoRoot}\docs\SHELL_INTEGRATION.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"
@@ -77,6 +81,15 @@ Root: HKCU; Subkey: "Software\Classes\Directory\shell\CrabbyFiles"; \
 Root: HKCU; Subkey: "Software\Classes\Directory\shell\CrabbyFiles\command"; \
   ValueType: string; ValueName: ""; ValueData: """{app}\{#AppExeName}"" ""%1"""; \
   Flags: uninsdeletekey; Tasks: folderassoc
+
+[UninstallRun]
+; Remove shell registration the app may have written opt-in
+; (default folder handler, context menus, thumbnail COM CLSID)
+; so uninstall does not leave registry entries pointing at a
+; deleted exe/DLL. Headless CLI; per-user (HKCU) like the
+; registration itself. skipifdoesntexist: never block uninstall.
+Filename: "{app}\{#AppExeName}"; Parameters: "--unregister-shell"; \
+  Flags: runhidden skipifdoesntexist; RunOnceId: "UnregisterShell"
 
 [Run]
 Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#AppName}}"; \

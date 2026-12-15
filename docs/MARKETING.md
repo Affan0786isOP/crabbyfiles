@@ -101,11 +101,12 @@ stronger needs a fresh measurement first.
   in our VM benchmark (0.31 s vs 1.27 s).
 - Nearby sharing between Windows/Linux/Mac with PIN/QR pairing and
   end-to-end encryption (real-LAN test still pending — say so).
-- Pre-release 0.1.2; 620 tests green at last full run (update the count
+- Pre-release 0.1.3; 620 tests green at last full run (update the count
   when citing); builds unsigned, so SmartScreen/Gatekeeper will warn.
 - Windows runs on real hardware (views, preview, Quick Look, context
-  menus, GPU compositing verified); macOS backend compiles for Apple
-  Silicon + Intel but has not yet run on a real Mac; Wayland verified
+  menus, GPU compositing verified); macOS runs in CI on Apple
+  Silicon (tests + GUI smoke) but has not yet run on a real Mac;
+  Wayland verified
   against a mock compositor, not yet a real one.
 
 Not approved: "faster than Explorer" as a blanket claim, any

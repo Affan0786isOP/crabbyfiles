@@ -1,0 +1,1919 @@
+//! Crabby PDF — standalone PDF reader / editor-lite on the
+//! Crabby UI engine (own platform/render/text/theme crates, no
+//! frameworks, no C, no webview). Page rendering reuses
+//! `render::PdfDocument` through the `crabby_pdf` library.
+//!
+//! Usage: crabby-pdf [file.pdf] [--theme light|dark|glass]
+//! No file opens the generated sample document. Drag and drop
+//! a PDF onto the window to open it.
+//! Keys: PageUp/PageDown/arrows navigate, Ctrl+F search,
+//! Ctrl+plus/minus/0 zoom, Ctrl+P print setup, Ctrl+S save
+//! annotations sidecar, R rotate view, Esc close dialog/search.
+//! QA hooks: CRABBY_PDF_RENDER=/path/out.ppm renders headless
+//! and exits; CRABBY_PDF_DEMO=1 seeds a highlight + note and
+//! opens search; CRABBY_PDF_THEME=light|dark|glass.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crabby_pdf::annotations::{sidecar_path, AnnotationKind};
+use crabby_pdf::print::{ColorMode, Duplex, PageRange, PaperSize};
+use crabby_pdf::recent::default_recent_path;
+use crabby_pdf::{
+    AnnotationStore, Document, HighlightColor, PageRect, PrintSettings, RecentFiles, SearchOptions,
+    SearchSession, ViewState, ZoomMode,
+};
+use crabby_text::{AlphaBitmap, Font};
+use foundation::{Color, Point, Rect};
+use platform::{create_window, Event, Key, MouseButton, WindowConfig};
+use render::{Framebuffer, Image, Painter};
+use ui::{Theme, ThemeKind};
+
+// Brand: navy / crab orange / paper.
+const NAVY: Color = Color::rgb(0x12, 0x22, 0x38);
+const NAVY_DEEP: Color = Color::rgb(0x0b, 0x17, 0x28);
+const CRAB: Color = Color::rgb(0xf0, 0x64, 0x23);
+const PAPER: Color = Color::rgb(0xf7, 0xf3, 0xea);
+
+const TOOLBAR_H: f32 = 54.0;
+const STATUS_H: f32 = 28.0;
+const SIDEBAR_W: f32 = 254.0;
+
+// ---------- text (same pattern as crabby-terminal) ----------
+struct Text {
+    font: Option<Font>,
+    cache: RefCell<HashMap<(char, u32), AlphaBitmap>>,
+}
+impl Text {
+    fn load() -> Self {
+        Text {
+            font: crabby_text::load_ui_font(),
+            cache: RefCell::new(HashMap::new()),
+        }
+    }
+    fn width(&self, s: &str, size: f32) -> f32 {
+        self.font
+            .as_ref()
+            .map(|f| f.measure(s, size))
+            .unwrap_or(s.len() as f32 * size * 0.55)
+    }
+    fn fit(&self, s: &str, size: f32, max: f32) -> String {
+        if self.width(s, size) <= max {
+            return s.into();
+        }
+        let mut out = String::new();
+        for ch in s.chars() {
+            if self.width(&out, size) + self.width("...", size) > max {
+                break;
+            }
+            out.push(ch);
+        }
+        out.push_str("...");
+        out
+    }
+    fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
+        let Some(font) = &self.font else { return };
+        let k = p.scale();
+        let mut pen = x;
+        for ch in s.chars() {
+            let adv = font.advance(font.glyph_id(ch)) * size / font.units_per_em() as f32;
+            let ds = size * k;
+            let key = (ch, (ds * 16.0).round() as u32);
+            let mut cache = self.cache.borrow_mut();
+            if !cache.contains_key(&key) {
+                cache.insert(key, font.rasterize(font.glyph_id(ch), ds));
+            }
+            let bmp = &cache[&key];
+            p.glyph_at(
+                bmp,
+                pen + bmp.left as f32 / k,
+                baseline - bmp.top as f32 / k,
+                color,
+            );
+            drop(cache);
+            pen += adv;
+        }
+    }
+    fn draw_centered(&self, p: &mut Painter, s: &str, rect: Rect, size: f32, color: Color) {
+        let w = self.width(s, size);
+        self.draw(
+            p,
+            s,
+            rect.x() + (rect.width() - w) / 2.0,
+            rect.center().y + size * 0.36,
+            size,
+            color,
+        );
+    }
+}
+
+// ---------- app state ----------
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SidebarTab {
+    Outline,
+    Pages,
+    Notes,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tool {
+    Select,
+    Highlight,
+    Note,
+}
+
+#[derive(Clone, PartialEq)]
+enum Dialog {
+    None,
+    Print,
+    Note(u64),
+    OpenRecent,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Open,
+    Prev,
+    Next,
+    ZoomOut,
+    ZoomIn,
+    FitPage,
+    FitWidth,
+    Search,
+    HighlightTool,
+    NoteTool,
+    Save,
+    Print,
+    ThemeCycle,
+}
+
+struct App {
+    theme: Theme,
+    doc: Document,
+    view: ViewState,
+    annotations: AnnotationStore,
+    annotations_dirty: bool,
+    recent: RecentFiles,
+    search: SearchSession,
+    search_open: bool,
+    search_query: String,
+    tab: SidebarTab,
+    tool: Tool,
+    dialog: Dialog,
+    print: PrintSettings,
+    print_range_text: String,
+    note_draft: String,
+    hover: Point,
+    status: String,
+    sidebar_scroll: f32,
+    drag_start: Option<Point>,
+    drag_now: Option<Point>,
+    page_cache: Option<(usize, i32, u16, Image)>,
+    thumbs: Vec<Option<Image>>,
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+impl App {
+    fn new(theme: Theme, doc: Document) -> App {
+        let page_count = doc.page_count();
+        App {
+            theme,
+            view: ViewState::new(page_count),
+            thumbs: (0..page_count).map(|_| None).collect(),
+            doc,
+            annotations: AnnotationStore::new(),
+            annotations_dirty: false,
+            recent: RecentFiles::load(&default_recent_path()),
+            search: SearchSession::default(),
+            search_open: false,
+            search_query: String::new(),
+            tab: SidebarTab::Outline,
+            tool: Tool::Select,
+            dialog: Dialog::None,
+            print: PrintSettings::default(),
+            print_range_text: String::new(),
+            note_draft: String::new(),
+            hover: Point::new(-100.0, -100.0),
+            status: String::new(),
+            sidebar_scroll: 0.0,
+            drag_start: None,
+            drag_now: None,
+            page_cache: None,
+        }
+    }
+
+    fn open_document(&mut self, doc: Document) {
+        let page_count = doc.page_count();
+        let mut start_page = 0;
+        self.annotations = AnnotationStore::new();
+        if let Some(path) = &doc.path {
+            match AnnotationStore::load(&sidecar_path(path)) {
+                Ok(mut store) => {
+                    let dropped = store.prune_beyond(page_count);
+                    if dropped > 0 {
+                        self.status = format!("Dropped {dropped} annotation(s) past the last page");
+                    }
+                    self.annotations = store;
+                }
+                Err(e) => self.status = format!("Annotations sidecar unreadable: {e}"),
+            }
+            if let Some(entry) = self.recent.entries.iter().find(|e| &e.path == path) {
+                start_page = entry.last_page.min(page_count.saturating_sub(1));
+            }
+            self.recent
+                .record(path.clone(), doc.title.clone(), start_page, now_unix());
+            let _ = self.recent.save(&default_recent_path());
+        }
+        self.doc = doc;
+        self.view = ViewState::new(page_count);
+        self.view.goto(start_page);
+        self.thumbs = (0..page_count).map(|_| None).collect();
+        self.page_cache = None;
+        self.search.clear();
+        self.search_query.clear();
+        self.annotations_dirty = false;
+        self.sidebar_scroll = 0.0;
+        if self.status.is_empty() {
+            self.status = self.doc.summary();
+        }
+    }
+
+    fn open_path(&mut self, path: PathBuf) {
+        match Document::open_path(&path) {
+            Ok(doc) => {
+                self.status.clear();
+                self.open_document(doc);
+            }
+            Err(e) => self.status = format!("{}: {e}", path.display()),
+        }
+    }
+
+    fn goto_page(&mut self, page: usize) {
+        if self.view.goto(page) {
+            if let Some(path) = self.doc.path.clone() {
+                self.recent.set_last_page(&path, self.view.page);
+                let _ = self.recent.save(&default_recent_path());
+            }
+        }
+    }
+
+    fn save_annotations(&mut self) {
+        match &self.doc.path {
+            Some(path) => {
+                let sidecar = sidecar_path(path);
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                match self.annotations.save(&sidecar, &name) {
+                    Ok(()) => {
+                        self.annotations_dirty = false;
+                        self.status = format!(
+                            "Saved {} annotation(s) to {}",
+                            self.annotations.items.len(),
+                            sidecar
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        );
+                    }
+                    Err(e) => self.status = format!("Could not save annotations: {e}"),
+                }
+            }
+            None => self.status =
+                "Sample document: annotations stay in memory. Open a PDF file to save a sidecar."
+                    .into(),
+        }
+    }
+
+    fn run_search(&mut self) {
+        let texts: Vec<String> = self.doc.page_texts().to_vec();
+        self.search
+            .run(&texts, &self.search_query, SearchOptions::default());
+        if let Some(hit) = self.search.current_hit() {
+            let page = hit.page;
+            self.goto_page(page);
+        }
+    }
+
+    fn search_step(&mut self, forward: bool) {
+        let hit = if forward {
+            self.search.next()
+        } else {
+            self.search.prev()
+        };
+        if let Some(hit) = hit {
+            let page = hit.page;
+            self.goto_page(page);
+        }
+    }
+
+    fn cycle_theme(&mut self) {
+        self.theme = match self.theme.kind {
+            ThemeKind::Light => Theme::dark(),
+            ThemeKind::Dark => Theme::glass(),
+            ThemeKind::Glass => Theme::light(),
+        };
+    }
+
+    fn theme_label(&self) -> &'static str {
+        match self.theme.kind {
+            ThemeKind::Light => "Light",
+            ThemeKind::Dark => "Dark",
+            ThemeKind::Glass => "Glass",
+        }
+    }
+
+    fn seed_demo(&mut self) {
+        // Screenshot QA: a real highlight + note through the
+        // same model the tools use, search open on "crabby".
+        self.annotations.add_highlight(
+            0,
+            vec![PageRect::new(56.0, 258.0, 500.0, 64.0)],
+            HighlightColor::Yellow,
+            Some("Highlighted passage".into()),
+            now_unix(),
+        );
+        self.annotations.add_note(
+            0,
+            (540.0, 150.0),
+            "Remember to check print setup".into(),
+            now_unix(),
+        );
+        self.annotations_dirty = false;
+        self.search_open = true;
+        self.search_query = "crabby".into();
+        self.run_search();
+        self.goto_page(0);
+        self.status = self.doc.summary();
+    }
+}
+
+// ---------- layout ----------
+fn toolbar_buttons(w: f32, app: &App) -> Vec<(Rect, Action, String, bool, bool)> {
+    // (rect, action, label, enabled, active)
+    let mut out = Vec::new();
+    let y = 11.0;
+    let h = 32.0;
+    let mut x = 196.0;
+    macro_rules! push {
+        ($width:expr, $action:expr, $label:expr, $enabled:expr, $active:expr $(,)?) => {{
+            out.push((
+                Rect::new(x, y, $width, h),
+                $action,
+                $label.into(),
+                $enabled,
+                $active,
+            ));
+            x += $width + 6.0;
+        }};
+    }
+    push!(62.0, Action::Open, "Open", true, false);
+    push!(34.0, Action::Prev, "<", app.view.can_prev(), false,);
+    push!(34.0, Action::Next, ">", app.view.can_next(), false,);
+    // Page label occupies the next slot (drawn, not a button).
+    x += 92.0;
+    push!(34.0, Action::ZoomOut, "-", true, false);
+    x += 58.0; // zoom % label
+    push!(34.0, Action::ZoomIn, "+", true, false);
+    push!(
+        74.0,
+        Action::FitPage,
+        "Fit page",
+        true,
+        app.view.zoom == ZoomMode::FitPage,
+    );
+    push!(
+        78.0,
+        Action::FitWidth,
+        "Fit width",
+        true,
+        app.view.zoom == ZoomMode::FitWidth,
+    );
+    push!(66.0, Action::Search, "Search", true, app.search_open,);
+    push!(
+        84.0,
+        Action::HighlightTool,
+        "Highlight",
+        true,
+        app.tool == Tool::Highlight,
+    );
+    push!(56.0, Action::NoteTool, "Note", true, app.tool == Tool::Note,);
+    push!(56.0, Action::Save, "Save", app.annotations_dirty, false,);
+    push!(58.0, Action::Print, "Print", true, false);
+    let _ = x;
+    // Theme button pinned right.
+    out.push((
+        Rect::new(w - 92.0, y, 80.0, h),
+        Action::ThemeCycle,
+        app.theme_label().into(),
+        true,
+        false,
+    ));
+    out
+}
+
+fn page_label_rect() -> Rect {
+    Rect::new(
+        196.0 + 62.0 + 6.0 + 34.0 + 6.0 + 34.0 + 6.0,
+        11.0,
+        86.0,
+        32.0,
+    )
+}
+fn zoom_label_rect() -> Rect {
+    // After Open/Prev/Next/page/ZoomOut.
+    Rect::new(
+        page_label_rect().right() + 6.0 + 34.0 + 6.0,
+        11.0,
+        52.0,
+        32.0,
+    )
+}
+
+fn sidebar_tabs() -> [(Rect, SidebarTab, &'static str); 3] {
+    let y = TOOLBAR_H + 10.0;
+    let w = (SIDEBAR_W - 24.0) / 3.0;
+    [
+        (Rect::new(12.0, y, w, 30.0), SidebarTab::Outline, "Outline"),
+        (Rect::new(12.0 + w, y, w, 30.0), SidebarTab::Pages, "Pages"),
+        (
+            Rect::new(12.0 + w * 2.0, y, w, 30.0),
+            SidebarTab::Notes,
+            "Notes",
+        ),
+    ]
+}
+
+fn canvas_rect(w: f32, h: f32) -> Rect {
+    Rect::new(
+        SIDEBAR_W,
+        TOOLBAR_H,
+        (w - SIDEBAR_W).max(50.0),
+        (h - TOOLBAR_H - STATUS_H).max(50.0),
+    )
+}
+
+/// Display rect + scale for the current page.
+fn page_display(app: &App, w: f32, h: f32) -> (Rect, f32, (f32, f32)) {
+    let canvas = canvas_rect(w, h);
+    let (pw, ph) = app.doc.page_size(app.view.page).unwrap_or((612.0, 792.0));
+    let scale = app
+        .view
+        .effective_scale(canvas.width(), canvas.height(), pw, ph, 56.0);
+    let (rw, rh) = app.view.rotated_size(pw, ph);
+    let disp_w = rw * scale;
+    let disp_h = rh * scale;
+    let x = canvas.x() + ((canvas.width() - disp_w) / 2.0).max(14.0) - app.view.scroll_x;
+    let y = canvas.y() + ((canvas.height() - disp_h) / 2.0).max(14.0) - app.view.scroll_y;
+    (Rect::new(x, y, disp_w, disp_h), scale, (pw, ph))
+}
+
+/// Page-points rect -> rotated display-points rect.
+fn rotate_rect(r: PageRect, pw: f32, ph: f32, rotation: u16) -> PageRect {
+    match rotation % 360 {
+        90 => PageRect::new(ph - (r.y + r.h), r.x, r.h, r.w),
+        180 => PageRect::new(pw - (r.x + r.w), ph - (r.y + r.h), r.w, r.h),
+        270 => PageRect::new(r.y, pw - (r.x + r.w), r.h, r.w),
+        _ => r,
+    }
+}
+
+/// Rotated display point (points) -> page point.
+fn unrotate_point(x: f32, y: f32, pw: f32, ph: f32, rotation: u16) -> (f32, f32) {
+    match rotation % 360 {
+        90 => (y, ph - x),
+        180 => (pw - x, ph - y),
+        270 => (pw - y, x),
+        _ => (x, y),
+    }
+}
+
+fn rotate_image(img: &Image, rotation: u16) -> Image {
+    match rotation % 360 {
+        0 => Image::new(img.width, img.height, img.pixels.clone()),
+        180 => {
+            let mut px = img.pixels.clone();
+            px.reverse();
+            Image::new(img.width, img.height, px)
+        }
+        90 | 270 => {
+            let (w, h) = (img.width as usize, img.height as usize);
+            let mut px = vec![0u32; w * h];
+            for y in 0..h {
+                for x in 0..w {
+                    let (dx, dy) = if rotation % 360 == 90 {
+                        (h - 1 - y, x)
+                    } else {
+                        (y, w - 1 - x)
+                    };
+                    px[dy * h + dx] = img.pixels[y * w + x];
+                }
+            }
+            Image::new(img.height, img.width, px)
+        }
+        _ => Image::new(img.width, img.height, img.pixels.clone()),
+    }
+}
+
+// ---------- drawing ----------
+fn button(
+    p: &mut Painter,
+    text: &Text,
+    theme: &Theme,
+    rect: Rect,
+    label: &str,
+    enabled: bool,
+    active: bool,
+    hover: Point,
+) {
+    let hov = rect.contains(hover) && enabled;
+    let bg = if active {
+        CRAB
+    } else if hov {
+        theme.control_hover
+    } else {
+        theme.control
+    };
+    p.rounded_rect(rect, 7.0, bg);
+    if !active {
+        p.border(rect, 7.0, 1.0, theme.border);
+    }
+    let color = if active {
+        Color::WHITE
+    } else if enabled {
+        theme.text
+    } else {
+        theme.text_faint
+    };
+    text.draw_centered(p, label, rect, 13.0, color);
+}
+
+fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+    let theme = app.theme.clone();
+    let t = &theme;
+    let mut p = Painter::new(fb);
+    p.set_scale(scale);
+    let dark_chrome = t.is_dark();
+    // Chrome background: paper in light, navy in dark/glass.
+    let chrome_bg = match t.kind {
+        ThemeKind::Light => PAPER,
+        ThemeKind::Dark => NAVY_DEEP,
+        ThemeKind::Glass => NAVY,
+    };
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), chrome_bg);
+    if t.is_glass() {
+        p.glass_panel(Rect::new(0.0, 0.0, w, TOOLBAR_H), 0.0, t.surface, 18.0);
+        p.glass_panel(
+            Rect::new(0.0, TOOLBAR_H, SIDEBAR_W, h - TOOLBAR_H),
+            0.0,
+            t.content,
+            18.0,
+        );
+    } else {
+        p.fill_rect(Rect::new(0.0, 0.0, w, TOOLBAR_H), t.surface);
+        p.fill_rect(
+            Rect::new(0.0, TOOLBAR_H, SIDEBAR_W, h - TOOLBAR_H),
+            t.surface,
+        );
+    }
+    p.fill_rect(Rect::new(0.0, TOOLBAR_H - 1.0, w, 1.0), t.border);
+    p.fill_rect(
+        Rect::new(SIDEBAR_W - 1.0, TOOLBAR_H, 1.0, h - TOOLBAR_H),
+        t.border,
+    );
+
+    // Brand mark: navy rounded square, crab-orange dot pair.
+    let mark = Rect::new(14.0, 11.0, 32.0, 32.0);
+    p.rounded_rect(mark, 8.0, NAVY);
+    p.circle(
+        Point::new(mark.x() + 11.0, mark.center().y - 2.0),
+        5.0,
+        CRAB,
+    );
+    p.circle(
+        Point::new(mark.x() + 21.0, mark.center().y - 2.0),
+        5.0,
+        CRAB,
+    );
+    p.rounded_rect(
+        Rect::new(mark.x() + 9.0, mark.center().y + 5.0, 14.0, 4.0),
+        2.0,
+        PAPER,
+    );
+    text.draw(&mut p, "Crabby PDF", 54.0, 30.0, 16.0, t.text);
+    let subtitle = text.fit(&app.doc.title, 11.5, 132.0);
+    text.draw(&mut p, &subtitle, 54.0, 46.0, 11.5, t.text_muted);
+
+    for (rect, _action, label, enabled, active) in toolbar_buttons(w, app) {
+        button(&mut p, text, t, rect, &label, enabled, active, app.hover);
+    }
+    text.draw_centered(
+        &mut p,
+        &app.view.page_label(),
+        page_label_rect(),
+        13.0,
+        t.text,
+    );
+    let canvas = canvas_rect(w, h);
+    let (pw0, ph0) = app.doc.page_size(app.view.page).unwrap_or((612.0, 792.0));
+    let eff = app
+        .view
+        .effective_scale(canvas.width(), canvas.height(), pw0, ph0, 56.0);
+    text.draw_centered(
+        &mut p,
+        &format!("{}%", (eff * 100.0).round() as i32),
+        zoom_label_rect(),
+        13.0,
+        t.text,
+    );
+
+    draw_sidebar(app, text, &mut p, h);
+    draw_page(app, text, &mut p, w, h, dark_chrome);
+    if app.search_open {
+        draw_search_bar(app, text, &mut p, w);
+    }
+
+    // Status bar.
+    let status_rect = Rect::new(0.0, h - STATUS_H, w, STATUS_H);
+    p.fill_rect(status_rect, t.surface);
+    p.fill_rect(Rect::new(0.0, h - STATUS_H, w, 1.0), t.border);
+    let left = if app.status.is_empty() {
+        app.doc.summary()
+    } else {
+        app.status.clone()
+    };
+    let left = text.fit(&left, 12.0, (w - 460.0).max(80.0));
+    text.draw(&mut p, &left, 12.0, h - 9.0, 12.0, t.text_muted);
+    let right = format!(
+        "{} - {} annotation(s){} - {}",
+        app.view.zoom.label(),
+        app.annotations.items.len(),
+        if app.annotations_dirty {
+            " (unsaved)"
+        } else {
+            ""
+        },
+        app.theme_label()
+    );
+    let rw = text.width(&right, 12.0);
+    text.draw(&mut p, &right, w - rw - 14.0, h - 9.0, 12.0, t.text_faint);
+
+    match &app.dialog {
+        Dialog::Print => draw_print_dialog(app, text, &mut p, w, h),
+        Dialog::Note(id) => draw_note_dialog(app, text, &mut p, w, h, *id),
+        Dialog::OpenRecent => draw_recent_dialog(app, text, &mut p, w, h),
+        Dialog::None => {}
+    }
+}
+
+fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
+    let t = app.theme.clone();
+    for (rect, tab, label) in sidebar_tabs() {
+        let active = app.tab == tab;
+        if active {
+            p.rounded_rect(rect, 7.0, t.surface_selected);
+        } else if rect.contains(app.hover) {
+            p.rounded_rect(rect, 7.0, t.surface_hover);
+        }
+        text.draw_centered(
+            p,
+            label,
+            rect,
+            13.0,
+            if active { t.text } else { t.text_muted },
+        );
+        if active {
+            p.fill_rect(
+                Rect::new(
+                    rect.x() + 10.0,
+                    rect.bottom() - 3.0,
+                    rect.width() - 20.0,
+                    3.0,
+                ),
+                CRAB,
+            );
+        }
+    }
+    let top = TOOLBAR_H + 50.0;
+    let bottom = h - STATUS_H - 8.0;
+    p.push_clip(Rect::new(0.0, top, SIDEBAR_W, bottom - top));
+    match app.tab {
+        SidebarTab::Outline => {
+            let mut flat = Vec::new();
+            crabby_pdf::OutlineItem::flatten(app.doc.outline(), &mut flat);
+            if flat.is_empty() {
+                let msg = if app.doc.scan_complete() {
+                    "This document has no outline."
+                } else {
+                    "Outline is stored in compressed objects; rendering still works, bookmarks unavailable in P1."
+                };
+                wrap_text(
+                    text,
+                    p,
+                    msg,
+                    16.0,
+                    top + 18.0,
+                    SIDEBAR_W - 32.0,
+                    12.5,
+                    t.text_muted,
+                );
+            }
+            let mut y = top + 4.0 - app.sidebar_scroll;
+            for item in flat {
+                let rect = Rect::new(8.0, y, SIDEBAR_W - 16.0, 32.0);
+                let current = item.page == Some(app.view.page);
+                if current {
+                    p.rounded_rect(rect, 6.0, t.surface_selected);
+                } else if rect.contains(app.hover) {
+                    p.rounded_rect(rect, 6.0, t.surface_hover);
+                }
+                let indent = 12.0 + item.depth as f32 * 16.0;
+                let label = text.fit(&item.title, 13.0, SIDEBAR_W - indent - 52.0);
+                text.draw(
+                    p,
+                    &label,
+                    rect.x() + indent,
+                    rect.center().y + 5.0,
+                    13.0,
+                    t.text,
+                );
+                if let Some(page) = item.page {
+                    let num = format!("{}", page + 1);
+                    let nw = text.width(&num, 12.0);
+                    text.draw(
+                        p,
+                        &num,
+                        rect.right() - nw - 10.0,
+                        rect.center().y + 5.0,
+                        12.0,
+                        t.text_faint,
+                    );
+                }
+                y += 34.0;
+            }
+        }
+        SidebarTab::Pages => {
+            let mut y = top + 6.0 - app.sidebar_scroll;
+            for page in 0..app.doc.page_count() {
+                if y > bottom {
+                    break;
+                }
+                if y + 168.0 > top {
+                    if app.thumbs[page].is_none() {
+                        app.thumbs[page] = app.doc.render_page_fit(page, 150, 194).ok();
+                    }
+                    let card = Rect::new(52.0, y, 150.0, 168.0);
+                    let current = page == app.view.page;
+                    p.rounded_rect(
+                        card,
+                        8.0,
+                        if current {
+                            t.surface_selected
+                        } else {
+                            t.control
+                        },
+                    );
+                    if current {
+                        p.border(card, 8.0, 2.0, CRAB);
+                    }
+                    if let Some(thumb) = &app.thumbs[page] {
+                        p.image_scaled(thumb, card.x() + 14.0, card.y() + 8.0, 122.0, 132.0);
+                    }
+                    text.draw_centered(
+                        p,
+                        &format!("Page {}", page + 1),
+                        Rect::new(card.x(), card.bottom() - 26.0, card.width(), 20.0),
+                        12.0,
+                        t.text_muted,
+                    );
+                }
+                y += 178.0;
+            }
+        }
+        SidebarTab::Notes => {
+            let items = app.annotations.sorted();
+            if items.is_empty() {
+                wrap_text(
+                    text,
+                    p,
+                    "No annotations yet. Pick Highlight and drag over the page, or Note and click a spot.",
+                    16.0,
+                    top + 18.0,
+                    SIDEBAR_W - 32.0,
+                    12.5,
+                    t.text_muted,
+                );
+            }
+            let mut y = top + 4.0 - app.sidebar_scroll;
+            for item in items {
+                let rect = Rect::new(8.0, y, SIDEBAR_W - 16.0, 44.0);
+                if rect.contains(app.hover) {
+                    p.rounded_rect(rect, 6.0, t.surface_hover);
+                }
+                let (dot, kind_label) = match &item.kind {
+                    AnnotationKind::Highlight { color, .. } => {
+                        let (r, g, b) = color.rgb();
+                        (Color::rgb(r, g, b), "Highlight")
+                    }
+                    AnnotationKind::Note { .. } => (CRAB, "Note"),
+                };
+                p.circle(Point::new(rect.x() + 14.0, rect.y() + 16.0), 6.0, dot);
+                let label = text.fit(&item.label(), 13.0, SIDEBAR_W - 48.0);
+                text.draw(p, &label, rect.x() + 28.0, rect.y() + 20.0, 13.0, t.text);
+                text.draw(
+                    p,
+                    &format!("{kind_label} - page {}", item.page + 1),
+                    rect.x() + 28.0,
+                    rect.y() + 38.0,
+                    11.5,
+                    t.text_faint,
+                );
+                y += 48.0;
+            }
+        }
+    }
+    p.pop_clip();
+}
+
+fn wrap_text(
+    text: &Text,
+    p: &mut Painter,
+    s: &str,
+    x: f32,
+    mut baseline: f32,
+    max_w: f32,
+    size: f32,
+    color: Color,
+) {
+    let mut line = String::new();
+    for word in s.split_whitespace() {
+        let candidate = if line.is_empty() {
+            word.to_string()
+        } else {
+            format!("{line} {word}")
+        };
+        if text.width(&candidate, size) > max_w && !line.is_empty() {
+            text.draw(p, &line, x, baseline, size, color);
+            baseline += size + 5.0;
+            line = word.to_string();
+        } else {
+            line = candidate;
+        }
+    }
+    if !line.is_empty() {
+        text.draw(p, &line, x, baseline, size, color);
+    }
+}
+
+fn draw_page(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, _dark: bool) {
+    let t = app.theme.clone();
+    let canvas = canvas_rect(w, h);
+    // Canvas backdrop: deep navy in dark/glass, warm gray-paper in light.
+    let backdrop = match t.kind {
+        ThemeKind::Light => Color::rgb(0xe8, 0xe2, 0xd4),
+        ThemeKind::Dark => Color::rgb(0x16, 0x24, 0x38),
+        ThemeKind::Glass => Color::rgb(0x0e, 0x1c, 0x30),
+    };
+    p.fill_rect(canvas, backdrop);
+    let (disp, scale, (pw, ph)) = page_display(app, w, h);
+
+    // Render (cached) at a bit above display scale for crispness.
+    let render_scale = (scale * 1.5).clamp(0.2, 4.0);
+    let key = (render_scale * 100.0) as i32;
+    let need = match &app.page_cache {
+        Some((page, k, rot, _)) => *page != app.view.page || *k != key || *rot != app.view.rotation,
+        None => true,
+    };
+    if need {
+        if let Ok(img) = app.doc.render_page(app.view.page, render_scale) {
+            let img = rotate_image(&img, app.view.rotation);
+            app.page_cache = Some((app.view.page, key, app.view.rotation, img));
+        }
+    }
+    p.shadow(
+        disp,
+        4.0,
+        Point::new(0.0, 6.0),
+        18.0,
+        Color::rgba(0, 0, 0, 90),
+    );
+    p.fill_rect(disp, Color::WHITE);
+    if let Some((_, _, _, img)) = &app.page_cache {
+        p.image_scaled(img, disp.x(), disp.y(), disp.width(), disp.height());
+    }
+    p.border(disp, 2.0, 1.0, Color::rgba(0x12, 0x22, 0x38, 70));
+
+    // Annotation overlays for this page.
+    for ann in app.annotations.for_page(app.view.page) {
+        match &ann.kind {
+            AnnotationKind::Highlight { rects, color } => {
+                let (r, g, b) = color.rgb();
+                for rect in rects {
+                    let rr = rotate_rect(*rect, pw, ph, app.view.rotation);
+                    let screen = Rect::new(
+                        disp.x() + rr.x * scale,
+                        disp.y() + rr.y * scale,
+                        rr.w * scale,
+                        rr.h * scale,
+                    );
+                    p.fill_rect(screen, Color::rgba(r, g, b, 110));
+                    p.border(screen, 2.0, 1.0, Color::rgba(r, g, b, 200));
+                }
+            }
+            AnnotationKind::Note { at, .. } => {
+                let rr = rotate_rect(
+                    PageRect::new(at.0, at.1, 0.0, 0.0),
+                    pw,
+                    ph,
+                    app.view.rotation,
+                );
+                let cx = disp.x() + rr.x * scale;
+                let cy = disp.y() + rr.y * scale;
+                p.circle(Point::new(cx, cy), 10.0, CRAB);
+                p.circle_border(Point::new(cx, cy), 10.0, 2.0, Color::WHITE);
+                text.draw_centered(
+                    p,
+                    "!",
+                    Rect::new(cx - 10.0, cy - 10.0, 20.0, 20.0),
+                    13.0,
+                    Color::WHITE,
+                );
+            }
+        }
+    }
+
+    // In-progress highlight drag.
+    if let (Some(a), Some(b)) = (app.drag_start, app.drag_now) {
+        let rect = Rect::new(
+            a.x.min(b.x),
+            a.y.min(b.y),
+            (a.x - b.x).abs(),
+            (a.y - b.y).abs(),
+        );
+        p.fill_rect(rect, Color::rgba(0xfa, 0xd9, 0x4d, 90));
+        p.border(rect, 2.0, 1.0, CRAB);
+    }
+
+    if app.tool != Tool::Select && app.dialog == Dialog::None {
+        let hint = match app.tool {
+            Tool::Highlight => "Drag over the page to highlight",
+            Tool::Note => "Click a spot on the page to add a note",
+            Tool::Select => "",
+        };
+        let hw = text.width(hint, 12.5) + 24.0;
+        let rect = Rect::new(
+            canvas.x() + (canvas.width() - hw) / 2.0,
+            canvas.bottom() - 40.0,
+            hw,
+            28.0,
+        );
+        p.rounded_rect(rect, 14.0, NAVY.with_alpha(225));
+        text.draw_centered(p, hint, rect, 12.5, PAPER);
+    }
+}
+
+fn search_bar_rect(w: f32) -> Rect {
+    Rect::new(w - 452.0, TOOLBAR_H + 12.0, 436.0, 44.0)
+}
+
+fn draw_search_bar(app: &App, text: &Text, p: &mut Painter, w: f32) {
+    let t = &app.theme;
+    let rect = search_bar_rect(w);
+    p.shadow(
+        rect,
+        10.0,
+        Point::new(0.0, 4.0),
+        14.0,
+        Color::rgba(0, 0, 0, 70),
+    );
+    // Opaque even in Glass: search text must stay readable.
+    p.rounded_rect(rect, 10.0, t.dialog_surface());
+    p.border(rect, 10.0, 1.0, t.border);
+    let field = Rect::new(rect.x() + 10.0, rect.y() + 7.0, 210.0, 30.0);
+    p.rounded_rect(field, 6.0, t.control);
+    p.border(field, 6.0, 1.0, CRAB);
+    let shown = if app.search_query.is_empty() {
+        "Search document".to_string()
+    } else {
+        format!("{}|", app.search_query)
+    };
+    let color = if app.search_query.is_empty() {
+        t.text_faint
+    } else {
+        t.text
+    };
+    text.draw(
+        p,
+        &text.fit(&shown, 13.0, field.width() - 16.0),
+        field.x() + 8.0,
+        field.center().y + 5.0,
+        13.0,
+        color,
+    );
+    let status = app.search.status_label();
+    text.draw(
+        p,
+        &status,
+        field.right() + 10.0,
+        rect.center().y + 5.0,
+        12.5,
+        t.text_muted,
+    );
+    for (i, label) in ["<", ">", "x"].iter().enumerate() {
+        let b = Rect::new(
+            rect.right() - 112.0 + i as f32 * 36.0,
+            rect.y() + 7.0,
+            30.0,
+            30.0,
+        );
+        button(p, text, t, b, label, true, false, app.hover);
+    }
+}
+
+// ---------- dialogs (always opaque) ----------
+fn dialog_frame(
+    app: &App,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    dw: f32,
+    dh: f32,
+    title: &str,
+) -> Rect {
+    let t = &app.theme;
+    p.fill_rect(
+        Rect::new(0.0, 0.0, w, h),
+        Color::rgba(0x08, 0x12, 0x20, 120),
+    );
+    let rect = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
+    p.shadow(
+        rect,
+        14.0,
+        Point::new(0.0, 8.0),
+        24.0,
+        Color::rgba(0, 0, 0, 110),
+    );
+    p.rounded_rect(rect, 14.0, t.dialog_surface());
+    p.border(rect, 14.0, 1.0, t.border);
+    p.fill_rect(Rect::new(rect.x(), rect.y(), rect.width(), 4.0), CRAB);
+    text.draw(p, title, rect.x() + 22.0, rect.y() + 38.0, 17.0, t.text);
+    rect
+}
+
+fn print_dialog_rect(w: f32, h: f32) -> Rect {
+    Rect::new((w - 480.0) / 2.0, (h - 430.0) / 2.0, 480.0, 430.0)
+}
+
+fn draw_print_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let t = app.theme.clone();
+    let rect = dialog_frame(app, text, p, w, h, 480.0, 430.0, "Print");
+    let x = rect.x() + 22.0;
+    let mut y = rect.y() + 66.0;
+    let row = |p: &mut Painter, label: &str, value: &str, y: f32| {
+        text.draw(p, label, x, y + 20.0, 13.0, t.text_muted);
+        let b = Rect::new(rect.right() - 222.0, y, 200.0, 32.0);
+        button(p, text, &t, b, value, true, false, app.hover);
+    };
+    row(p, "Paper", app.print.paper.label(), y);
+    y += 44.0;
+    row(
+        p,
+        "Orientation",
+        match app.print.orientation {
+            crabby_pdf::print::Orientation::Portrait => "Portrait",
+            crabby_pdf::print::Orientation::Landscape => "Landscape",
+            crabby_pdf::print::Orientation::Auto => "Auto",
+        },
+        y,
+    );
+    y += 44.0;
+    text.draw(p, "Copies", x, y + 20.0, 13.0, t.text_muted);
+    let minus = Rect::new(rect.right() - 222.0, y, 36.0, 32.0);
+    let plus = Rect::new(rect.right() - 58.0, y, 36.0, 32.0);
+    button(p, text, &t, minus, "-", true, false, app.hover);
+    text.draw_centered(
+        p,
+        &format!("{}", app.print.copies),
+        Rect::new(minus.right(), y, plus.x() - minus.right(), 32.0),
+        14.0,
+        t.text,
+    );
+    button(p, text, &t, plus, "+", true, false, app.hover);
+    y += 44.0;
+    let range_label = match &app.print.range {
+        PageRange::All => "All pages".to_string(),
+        PageRange::Current(pg) => format!("Current page ({})", pg + 1),
+        PageRange::Custom(s) => {
+            if s.is_empty() {
+                "Custom: type 1-3,5".into()
+            } else {
+                format!("Custom: {s}|")
+            }
+        }
+    };
+    row(p, "Pages", &range_label, y);
+    y += 44.0;
+    row(
+        p,
+        "Scale",
+        match app.print.scale {
+            crabby_pdf::print::PrintScale::FitToPage => "Fit to page",
+            crabby_pdf::print::PrintScale::ActualSize => "Actual size",
+            crabby_pdf::print::PrintScale::Custom(_) => "Custom",
+        },
+        y,
+    );
+    y += 44.0;
+    row(
+        p,
+        "Color",
+        match app.print.color {
+            ColorMode::Color => "Color",
+            ColorMode::Grayscale => "Grayscale",
+        },
+        y,
+    );
+    y += 44.0;
+    row(
+        p,
+        "Sides",
+        match app.print.duplex {
+            Duplex::OneSided => "One sided",
+            Duplex::LongEdge => "Two sided, long edge",
+            Duplex::ShortEdge => "Two sided, short edge",
+        },
+        y,
+    );
+    y += 52.0;
+    let summary = app.print.summary(app.doc.page_count());
+    text.draw(p, &summary, x, y, 13.0, t.text);
+    let note = "P1 prepares print setup; OS spooler output lands in a later platform slice.";
+    wrap_text(
+        text,
+        p,
+        note,
+        x,
+        y + 22.0,
+        rect.width() - 44.0,
+        11.5,
+        t.text_faint,
+    );
+    let cancel = Rect::new(rect.right() - 222.0, rect.bottom() - 52.0, 96.0, 36.0);
+    let print = Rect::new(rect.right() - 118.0, rect.bottom() - 52.0, 96.0, 36.0);
+    button(p, text, &t, cancel, "Cancel", true, false, app.hover);
+    p.rounded_rect(print, 7.0, CRAB);
+    text.draw_centered(p, "Print", print, 13.5, Color::WHITE);
+}
+
+fn draw_note_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, _id: u64) {
+    let t = app.theme.clone();
+    let rect = dialog_frame(app, text, p, w, h, 440.0, 240.0, "Note");
+    let field = Rect::new(rect.x() + 22.0, rect.y() + 58.0, rect.width() - 44.0, 96.0);
+    p.rounded_rect(field, 8.0, t.control);
+    p.border(field, 8.0, 1.0, CRAB);
+    let shown = format!("{}|", app.note_draft);
+    wrap_text(
+        text,
+        p,
+        &shown,
+        field.x() + 12.0,
+        field.y() + 26.0,
+        field.width() - 24.0,
+        14.0,
+        t.text,
+    );
+    let delete = Rect::new(rect.x() + 22.0, rect.bottom() - 52.0, 96.0, 36.0);
+    let cancel = Rect::new(rect.right() - 222.0, rect.bottom() - 52.0, 96.0, 36.0);
+    let save = Rect::new(rect.right() - 118.0, rect.bottom() - 52.0, 96.0, 36.0);
+    button(p, text, &t, delete, "Delete", true, false, app.hover);
+    button(p, text, &t, cancel, "Cancel", true, false, app.hover);
+    p.rounded_rect(save, 7.0, CRAB);
+    text.draw_centered(p, "Save note", save, 13.5, Color::WHITE);
+}
+
+fn draw_recent_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let t = app.theme.clone();
+    let rect = dialog_frame(app, text, p, w, h, 520.0, 420.0, "Open");
+    let x = rect.x() + 22.0;
+    text.draw(
+        p,
+        "Recent files (or drag a PDF onto the window, or pass a path on the command line)",
+        x,
+        rect.y() + 62.0,
+        12.0,
+        t.text_muted,
+    );
+    let mut y = rect.y() + 78.0;
+    // Sample row first.
+    let sample = Rect::new(x, y, rect.width() - 44.0, 40.0);
+    if sample.contains(app.hover) {
+        p.rounded_rect(sample, 7.0, t.surface_hover);
+    }
+    text.draw(p, "Crabby PDF Sample", x + 12.0, y + 18.0, 13.5, t.text);
+    text.draw(
+        p,
+        "Generated sample document",
+        x + 12.0,
+        y + 34.0,
+        11.5,
+        t.text_faint,
+    );
+    y += 46.0;
+    if app.recent.entries.is_empty() {
+        text.draw(
+            p,
+            "No recent files yet.",
+            x + 12.0,
+            y + 18.0,
+            13.0,
+            t.text_muted,
+        );
+    }
+    for entry in &app.recent.entries {
+        if y > rect.bottom() - 90.0 {
+            break;
+        }
+        let row = Rect::new(x, y, rect.width() - 44.0, 40.0);
+        if row.contains(app.hover) {
+            p.rounded_rect(row, 7.0, t.surface_hover);
+        }
+        let name = text.fit(&entry.display_name(), 13.5, row.width() - 110.0);
+        text.draw(p, &name, x + 12.0, y + 18.0, 13.5, t.text);
+        let path = text.fit(&entry.path.display().to_string(), 11.5, row.width() - 110.0);
+        text.draw(p, &path, x + 12.0, y + 34.0, 11.5, t.text_faint);
+        text.draw(
+            p,
+            &format!("page {}", entry.last_page + 1),
+            row.right() - 62.0,
+            y + 24.0,
+            12.0,
+            t.text_muted,
+        );
+        y += 46.0;
+    }
+    let close = Rect::new(rect.right() - 118.0, rect.bottom() - 52.0, 96.0, 36.0);
+    button(p, text, &t, close, "Close", true, false, app.hover);
+}
+
+// ---------- interaction ----------
+fn handle_action(app: &mut App, action: Action, w: f32, h: f32) {
+    let canvas = canvas_rect(w, h);
+    let (pw, ph) = app.doc.page_size(app.view.page).unwrap_or((612.0, 792.0));
+    let eff = app
+        .view
+        .effective_scale(canvas.width(), canvas.height(), pw, ph, 56.0);
+    match action {
+        Action::Open => app.dialog = Dialog::OpenRecent,
+        Action::Prev => {
+            let page = app.view.page.saturating_sub(1);
+            app.goto_page(page);
+        }
+        Action::Next => {
+            let page = app.view.page + 1;
+            app.goto_page(page);
+        }
+        Action::ZoomOut => app.view.zoom_out(eff),
+        Action::ZoomIn => app.view.zoom_in(eff),
+        Action::FitPage => {
+            app.view.zoom = ZoomMode::FitPage;
+            app.view.scroll_x = 0.0;
+            app.view.scroll_y = 0.0;
+        }
+        Action::FitWidth => app.view.zoom = ZoomMode::FitWidth,
+        Action::Search => {
+            app.search_open = !app.search_open;
+            if app.search_open {
+                app.run_search();
+            }
+        }
+        Action::HighlightTool => {
+            app.tool = if app.tool == Tool::Highlight {
+                Tool::Select
+            } else {
+                Tool::Highlight
+            }
+        }
+        Action::NoteTool => {
+            app.tool = if app.tool == Tool::Note {
+                Tool::Select
+            } else {
+                Tool::Note
+            }
+        }
+        Action::Save => app.save_annotations(),
+        Action::Print => app.dialog = Dialog::Print,
+        Action::ThemeCycle => app.cycle_theme(),
+    }
+}
+
+fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
+    let pt = Point::new(x, y);
+    match app.dialog.clone() {
+        Dialog::Print => {
+            print_dialog_click(app, pt, w, h);
+            return;
+        }
+        Dialog::Note(id) => {
+            let rect = Rect::new((w - 440.0) / 2.0, (h - 240.0) / 2.0, 440.0, 240.0);
+            let delete = Rect::new(rect.x() + 22.0, rect.bottom() - 52.0, 96.0, 36.0);
+            let cancel = Rect::new(rect.right() - 222.0, rect.bottom() - 52.0, 96.0, 36.0);
+            let save = Rect::new(rect.right() - 118.0, rect.bottom() - 52.0, 96.0, 36.0);
+            if save.contains(pt) {
+                let draft = app.note_draft.clone();
+                app.annotations.update_note_text(id, draft);
+                app.annotations_dirty = true;
+                app.dialog = Dialog::None;
+                app.status = "Note saved (Ctrl+S writes the sidecar)".into();
+            } else if delete.contains(pt) {
+                app.annotations.remove(id);
+                app.annotations_dirty = true;
+                app.dialog = Dialog::None;
+            } else if cancel.contains(pt) {
+                app.dialog = Dialog::None;
+            }
+            return;
+        }
+        Dialog::OpenRecent => {
+            let rect = Rect::new((w - 520.0) / 2.0, (h - 420.0) / 2.0, 520.0, 420.0);
+            let close = Rect::new(rect.right() - 118.0, rect.bottom() - 52.0, 96.0, 36.0);
+            if close.contains(pt) {
+                app.dialog = Dialog::None;
+                return;
+            }
+            let mut ry = rect.y() + 78.0;
+            let sample = Rect::new(rect.x() + 22.0, ry, rect.width() - 44.0, 40.0);
+            if sample.contains(pt) {
+                app.dialog = Dialog::None;
+                app.status.clear();
+                app.open_document(Document::sample());
+                return;
+            }
+            ry += 46.0;
+            let paths: Vec<PathBuf> = app.recent.entries.iter().map(|e| e.path.clone()).collect();
+            for path in paths {
+                let row = Rect::new(rect.x() + 22.0, ry, rect.width() - 44.0, 40.0);
+                if row.contains(pt) {
+                    app.dialog = Dialog::None;
+                    app.open_path(path);
+                    return;
+                }
+                ry += 46.0;
+            }
+            return;
+        }
+        Dialog::None => {}
+    }
+
+    for (rect, action, _, enabled, _) in toolbar_buttons(w, app) {
+        if enabled && rect.contains(pt) {
+            handle_action(app, action, w, h);
+            return;
+        }
+    }
+    for (rect, tab, _) in sidebar_tabs() {
+        if rect.contains(pt) {
+            app.tab = tab;
+            app.sidebar_scroll = 0.0;
+            return;
+        }
+    }
+    if app.search_open {
+        let rect = search_bar_rect(w);
+        for i in 0..3 {
+            let b = Rect::new(
+                rect.right() - 112.0 + i as f32 * 36.0,
+                rect.y() + 7.0,
+                30.0,
+                30.0,
+            );
+            if b.contains(pt) {
+                match i {
+                    0 => app.search_step(false),
+                    1 => app.search_step(true),
+                    _ => app.search_open = false,
+                }
+                return;
+            }
+        }
+        if rect.contains(pt) {
+            return;
+        }
+    }
+    // Sidebar rows.
+    if x < SIDEBAR_W && y > TOOLBAR_H + 44.0 {
+        sidebar_click(app, pt, h);
+        return;
+    }
+    // Page canvas.
+    let (disp, scale, (pw, ph)) = page_display(app, w, h);
+    if disp.contains(pt) {
+        let rx = (x - disp.x()) / scale;
+        let ry = (y - disp.y()) / scale;
+        let (px, py) = unrotate_point(rx, ry, pw, ph, app.view.rotation);
+        match app.tool {
+            Tool::Note => {
+                let id = app.annotations.add_note(
+                    app.view.page,
+                    (px.clamp(0.0, pw), py.clamp(0.0, ph)),
+                    String::new(),
+                    now_unix(),
+                );
+                app.annotations_dirty = true;
+                app.note_draft.clear();
+                app.dialog = Dialog::Note(id);
+                app.tool = Tool::Select;
+            }
+            Tool::Highlight => {
+                app.drag_start = Some(pt);
+                app.drag_now = Some(pt);
+            }
+            Tool::Select => {
+                // Clicking a note pin opens it.
+                let mut open_id = None;
+                for ann in app.annotations.for_page(app.view.page) {
+                    if let AnnotationKind::Note { at, .. } = &ann.kind {
+                        if (at.0 - px).abs() < 14.0 / scale.max(0.2)
+                            && (at.1 - py).abs() < 14.0 / scale.max(0.2)
+                        {
+                            open_id = Some((
+                                ann.id,
+                                match &ann.kind {
+                                    AnnotationKind::Note { text, .. } => text.clone(),
+                                    _ => String::new(),
+                                },
+                            ));
+                        }
+                    }
+                }
+                if let Some((id, text)) = open_id {
+                    app.note_draft = text;
+                    app.dialog = Dialog::Note(id);
+                }
+            }
+        }
+    }
+}
+
+fn sidebar_click(app: &mut App, pt: Point, h: f32) {
+    let top = TOOLBAR_H + 50.0;
+    let _ = h;
+    match app.tab {
+        SidebarTab::Outline => {
+            let mut flat = Vec::new();
+            crabby_pdf::OutlineItem::flatten(app.doc.outline(), &mut flat);
+            let pages: Vec<Option<usize>> = flat.iter().map(|i| i.page).collect();
+            let mut y = top + 4.0 - app.sidebar_scroll;
+            for page in pages {
+                let rect = Rect::new(8.0, y, SIDEBAR_W - 16.0, 32.0);
+                if rect.contains(pt) {
+                    if let Some(page) = page {
+                        app.goto_page(page);
+                    }
+                    return;
+                }
+                y += 34.0;
+            }
+        }
+        SidebarTab::Pages => {
+            let mut y = top + 6.0 - app.sidebar_scroll;
+            for page in 0..app.doc.page_count() {
+                let card = Rect::new(52.0, y, 150.0, 168.0);
+                if card.contains(pt) {
+                    app.goto_page(page);
+                    return;
+                }
+                y += 178.0;
+            }
+        }
+        SidebarTab::Notes => {
+            let items: Vec<(u64, usize)> = app
+                .annotations
+                .sorted()
+                .iter()
+                .map(|a| (a.id, a.page))
+                .collect();
+            let mut y = top + 4.0 - app.sidebar_scroll;
+            for (_id, page) in items {
+                let rect = Rect::new(8.0, y, SIDEBAR_W - 16.0, 44.0);
+                if rect.contains(pt) {
+                    app.goto_page(page);
+                    return;
+                }
+                y += 48.0;
+            }
+        }
+    }
+}
+
+fn print_dialog_click(app: &mut App, pt: Point, w: f32, h: f32) {
+    let rect = print_dialog_rect(w, h);
+    let value_x = rect.right() - 222.0;
+    let rows_y = rect.y() + 66.0;
+    let row_rect = |i: usize| Rect::new(value_x, rows_y + i as f32 * 44.0, 200.0, 32.0);
+    if row_rect(0).contains(pt) {
+        let all = PaperSize::all();
+        let idx = all.iter().position(|p| *p == app.print.paper).unwrap_or(0);
+        app.print.paper = all[(idx + 1) % all.len()];
+    } else if row_rect(1).contains(pt) {
+        use crabby_pdf::print::Orientation::*;
+        app.print.orientation = match app.print.orientation {
+            Auto => Portrait,
+            Portrait => Landscape,
+            Landscape => Auto,
+        };
+    } else if Rect::new(value_x, rows_y + 88.0, 36.0, 32.0).contains(pt) {
+        app.print.set_copies(app.print.copies.saturating_sub(1));
+    } else if Rect::new(rect.right() - 58.0, rows_y + 88.0, 36.0, 32.0).contains(pt) {
+        app.print.set_copies(app.print.copies + 1);
+    } else if row_rect(3).contains(pt) {
+        app.print.range = match &app.print.range {
+            PageRange::All => PageRange::Current(app.view.page),
+            PageRange::Current(_) => PageRange::Custom(app.print_range_text.clone()),
+            PageRange::Custom(_) => PageRange::All,
+        };
+    } else if row_rect(4).contains(pt) {
+        use crabby_pdf::print::PrintScale::*;
+        app.print.scale = match app.print.scale {
+            FitToPage => ActualSize,
+            ActualSize => Custom(1.0),
+            Custom(_) => FitToPage,
+        };
+    } else if row_rect(5).contains(pt) {
+        app.print.color = match app.print.color {
+            ColorMode::Color => ColorMode::Grayscale,
+            ColorMode::Grayscale => ColorMode::Color,
+        };
+    } else if row_rect(6).contains(pt) {
+        app.print.duplex = match app.print.duplex {
+            Duplex::OneSided => Duplex::LongEdge,
+            Duplex::LongEdge => Duplex::ShortEdge,
+            Duplex::ShortEdge => Duplex::OneSided,
+        };
+    } else if Rect::new(rect.right() - 222.0, rect.bottom() - 52.0, 96.0, 36.0).contains(pt) {
+        app.dialog = Dialog::None;
+    } else if Rect::new(rect.right() - 118.0, rect.bottom() - 52.0, 96.0, 36.0).contains(pt) {
+        match app.print.pages_to_print(app.doc.page_count()) {
+            Ok(pages) => {
+                app.status = format!(
+                    "Print setup ready: {} ({} page(s) queued in model; OS spooler lands in a later slice)",
+                    app.print.summary(app.doc.page_count()),
+                    pages.len()
+                );
+                app.dialog = Dialog::None;
+            }
+            Err(e) => app.status = e,
+        }
+    }
+}
+
+fn mouse_up(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
+    if let Some(start) = app.drag_start.take() {
+        app.drag_now = None;
+        let (disp, scale, (pw, ph)) = page_display(app, w, h);
+        let to_page = |pt: Point| {
+            let rx = (pt.x - disp.x()) / scale;
+            let ry = (pt.y - disp.y()) / scale;
+            unrotate_point(rx, ry, pw, ph, app.view.rotation)
+        };
+        let (x1, y1) = to_page(start);
+        let (x2, y2) = to_page(Point::new(x, y));
+        let rect = PageRect::from_corners(
+            x1.clamp(0.0, pw),
+            y1.clamp(0.0, ph),
+            x2.clamp(0.0, pw),
+            y2.clamp(0.0, ph),
+        );
+        if rect.w > 4.0 && rect.h > 4.0 {
+            app.annotations.add_highlight(
+                app.view.page,
+                vec![rect],
+                HighlightColor::Yellow,
+                None,
+                now_unix(),
+            );
+            app.annotations_dirty = true;
+            app.status = "Highlight added (Ctrl+S writes the sidecar)".into();
+        }
+    }
+}
+
+// ---------- main ----------
+fn parse_args() -> (Option<PathBuf>, Theme) {
+    let mut file = None;
+    let mut theme = match std::env::var("CRABBY_PDF_THEME").as_deref() {
+        Ok("dark") => Theme::dark(),
+        Ok("glass") => Theme::glass(),
+        _ => Theme::light(),
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--help" | "-h" => {
+                println!(
+                    "Crabby PDF - reader and editor-lite on the Crabby engine\n\
+                     Usage: crabby-pdf [file.pdf] [--theme light|dark|glass]"
+                );
+                std::process::exit(0);
+            }
+            "--theme" => match args.next().as_deref() {
+                Some("dark") => theme = Theme::dark(),
+                Some("glass") => theme = Theme::glass(),
+                _ => theme = Theme::light(),
+            },
+            other if !other.starts_with('-') => file = Some(PathBuf::from(other)),
+            _ => {}
+        }
+    }
+    (file, theme)
+}
+
+fn main() {
+    let (file, theme) = parse_args();
+    let text = Text::load();
+    let mut app = App::new(theme, Document::sample());
+    match file {
+        Some(path) => app.open_path(path),
+        None => {
+            app.status = format!("{} - sample document", app.doc.summary());
+        }
+    }
+    if std::env::var_os("CRABBY_PDF_DEMO").is_some() {
+        app.seed_demo();
+    }
+    if let Ok(page) = std::env::var("CRABBY_PDF_PAGE") {
+        if let Ok(n) = page.parse::<usize>() {
+            app.goto_page(n.saturating_sub(1));
+        }
+    }
+
+    if let Ok(path) = std::env::var("CRABBY_PDF_RENDER") {
+        let (w, h) = (1280u32, 800u32);
+        let mut fb = Framebuffer::new(w, h);
+        draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
+        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+        for px in fb.pixels() {
+            ppm.extend_from_slice(&[
+                ((px >> 16) & 0xff) as u8,
+                ((px >> 8) & 0xff) as u8,
+                (px & 0xff) as u8,
+            ]);
+        }
+        std::fs::write(&path, ppm).expect("write render");
+        println!("rendered {path}");
+        return;
+    }
+
+    let config = WindowConfig {
+        title: "Crabby PDF".into(),
+        width: 1280,
+        height: 800,
+    };
+    let mut window = match create_window(&config) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("crabby-pdf: {e}");
+            std::process::exit(1);
+        }
+    };
+    let (mut w, mut h) = window.size();
+    let mut dirty = true;
+    loop {
+        match window.next_event(Duration::from_millis(50)) {
+            Some(Event::Close) => break,
+            Some(Event::Resize { width, height }) => {
+                w = width;
+                h = height;
+                dirty = true;
+            }
+            Some(Event::MouseMove { x, y, .. }) => {
+                app.hover = Point::new(x as f32, y as f32);
+                if app.drag_start.is_some() {
+                    app.drag_now = Some(app.hover);
+                }
+                dirty = true;
+            }
+            Some(Event::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                ..
+            }) => {
+                click(&mut app, x as f32, y as f32, w as f32, h as f32);
+                dirty = true;
+            }
+            Some(Event::MouseUp {
+                x,
+                y,
+                button: MouseButton::Left,
+                ..
+            }) => {
+                mouse_up(&mut app, x as f32, y as f32, w as f32, h as f32);
+                dirty = true;
+            }
+            Some(Event::Wheel {
+                x,
+                delta_y,
+                modifiers,
+                ..
+            }) => {
+                if (x as f32) < SIDEBAR_W {
+                    app.sidebar_scroll = (app.sidebar_scroll + delta_y * 36.0).max(0.0);
+                } else if modifiers.ctrl {
+                    let canvas = canvas_rect(w as f32, h as f32);
+                    let (pw, ph) = app.doc.page_size(app.view.page).unwrap_or((612.0, 792.0));
+                    let eff =
+                        app.view
+                            .effective_scale(canvas.width(), canvas.height(), pw, ph, 56.0);
+                    if delta_y > 0.0 {
+                        app.view.zoom_out(eff);
+                    } else if delta_y < 0.0 {
+                        app.view.zoom_in(eff);
+                    }
+                } else {
+                    let (disp, _, _) = page_display(&app, w as f32, h as f32);
+                    let canvas = canvas_rect(w as f32, h as f32);
+                    app.view.scroll_y += delta_y * 48.0;
+                    app.view.clamp_scroll(
+                        canvas.width(),
+                        canvas.height(),
+                        disp.width() + 28.0,
+                        disp.height() + 28.0,
+                    );
+                }
+                dirty = true;
+            }
+            Some(Event::DropFiles { paths, .. }) => {
+                if let Some(path) = paths
+                    .iter()
+                    .find(|p| {
+                        p.extension()
+                            .map(|e| e.eq_ignore_ascii_case("pdf"))
+                            .unwrap_or(false)
+                    })
+                    .or_else(|| paths.first())
+                {
+                    app.open_path(path.clone());
+                }
+                dirty = true;
+            }
+            Some(Event::Text(s)) => {
+                match &app.dialog {
+                    Dialog::Note(_) => app.note_draft.push_str(&s),
+                    Dialog::Print => {
+                        if matches!(app.print.range, PageRange::Custom(_)) {
+                            for ch in s.chars() {
+                                if ch.is_ascii_digit() || ch == '-' || ch == ',' || ch == ' ' {
+                                    app.print_range_text.push(ch);
+                                }
+                            }
+                            app.print.range = PageRange::Custom(app.print_range_text.clone());
+                        }
+                    }
+                    Dialog::None if app.search_open => {
+                        app.search_query.push_str(&s);
+                        app.run_search();
+                    }
+                    _ => {}
+                }
+                dirty = true;
+            }
+            Some(Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+            }) => {
+                handle_key(
+                    &mut app,
+                    key,
+                    modifiers.ctrl,
+                    modifiers.shift,
+                    w as f32,
+                    h as f32,
+                );
+                dirty = true;
+            }
+            _ => {}
+        }
+        if dirty {
+            let scale = window.scale_factor();
+            let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
+            let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
+            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
+            window.present(fb.pixels(), pw, ph);
+            dirty = false;
+        }
+    }
+}
+
+fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, w: f32, h: f32) {
+    // Dialog text editing first.
+    match &app.dialog {
+        Dialog::Note(id) => {
+            let id = *id;
+            match key {
+                Key::Escape => app.dialog = Dialog::None,
+                Key::Enter => {
+                    let draft = app.note_draft.clone();
+                    app.annotations.update_note_text(id, draft);
+                    app.annotations_dirty = true;
+                    app.dialog = Dialog::None;
+                }
+                Key::Backspace => {
+                    app.note_draft.pop();
+                }
+                _ => {}
+            }
+            return;
+        }
+        Dialog::Print => {
+            match key {
+                Key::Escape => app.dialog = Dialog::None,
+                Key::Backspace => {
+                    app.print_range_text.pop();
+                    if matches!(app.print.range, PageRange::Custom(_)) {
+                        app.print.range = PageRange::Custom(app.print_range_text.clone());
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        Dialog::OpenRecent => {
+            if key == Key::Escape {
+                app.dialog = Dialog::None;
+            }
+            return;
+        }
+        Dialog::None => {}
+    }
+
+    if ctrl {
+        match key {
+            Key::Char(c) if c.eq_ignore_ascii_case(&'f') => {
+                app.search_open = true;
+                app.run_search();
+            }
+            Key::Char(c) if c.eq_ignore_ascii_case(&'p') => app.dialog = Dialog::Print,
+            Key::Char(c) if c.eq_ignore_ascii_case(&'s') => app.save_annotations(),
+            Key::Char('+') | Key::Char('=') => handle_action(app, Action::ZoomIn, w, h),
+            Key::Char('-') => handle_action(app, Action::ZoomOut, w, h),
+            Key::Char('0') => app.view.zoom = ZoomMode::ActualSize,
+            _ => {}
+        }
+        return;
+    }
+
+    if app.search_open {
+        match key {
+            Key::Escape => {
+                app.search_open = false;
+                return;
+            }
+            Key::Enter => {
+                app.search_step(!shift);
+                return;
+            }
+            Key::Backspace => {
+                app.search_query.pop();
+                app.run_search();
+                return;
+            }
+            _ => {}
+        }
+    }
+
+    match key {
+        Key::PageDown | Key::Down | Key::Right | Key::Space => {
+            let page = app.view.page + 1;
+            app.goto_page(page);
+        }
+        Key::PageUp | Key::Up | Key::Left => {
+            let page = app.view.page.saturating_sub(1);
+            app.goto_page(page);
+        }
+        Key::Home => app.goto_page(0),
+        Key::End => {
+            let last = app.doc.page_count().saturating_sub(1);
+            app.goto_page(last);
+        }
+        Key::Char(c) if c.eq_ignore_ascii_case(&'r') => {
+            app.view.rotate_clockwise();
+            app.page_cache = None;
+        }
+        Key::Escape => {
+            app.tool = Tool::Select;
+            app.search_open = false;
+        }
+        _ => {}
+    }
+}

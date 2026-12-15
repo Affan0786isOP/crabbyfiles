@@ -440,7 +440,7 @@ fn served_interfaces(target: &Target) -> Vec<&'static str> {
             IFACE_APPLICATION,
             IFACE_CACHE,
         ],
-        Target::Node { .. } => vec![IFACE_ACCESSIBLE, IFACE_COMPONENT],
+        Target::Node { node, .. } => atspi::served_interfaces_for(node),
     }
 }
 
@@ -777,7 +777,7 @@ impl Ctx<'_> {
             ),
             Value::String(node.name.clone()),
             atspi::get_role_reply(node),
-            Value::String(String::new()),
+            atspi::get_description_reply(node),
             atspi::get_state_reply(node),
         ]));
         for (i, child) in node.children.iter().enumerate() {
@@ -788,9 +788,13 @@ impl Ctx<'_> {
     fn property(&self, target: &Target, interface: &str, name: &str) -> Option<Value> {
         match (interface, name) {
             (IFACE_ACCESSIBLE, "Name") => Some(Value::String(self.name_of(target))),
-            (IFACE_ACCESSIBLE, "Description") | (IFACE_ACCESSIBLE, "HelpText") => {
-                Some(Value::String(String::new()))
-            }
+            // Description carries the node's value (kind/size, path,
+            // field contents); HelpText has no source yet.
+            (IFACE_ACCESSIBLE, "Description") => Some(match target {
+                Target::Root => Value::String(String::new()),
+                Target::Node { node, .. } => atspi::get_description_reply(node),
+            }),
+            (IFACE_ACCESSIBLE, "HelpText") => Some(Value::String(String::new())),
             (IFACE_ACCESSIBLE, "Parent") => Some(self.parent_ref(target)),
             (IFACE_ACCESSIBLE, "ChildCount") => Some(Value::Int32(self.child_count(target))),
             (IFACE_ACCESSIBLE, "Locale") => Some(Value::String(locale())),
@@ -1125,6 +1129,45 @@ mod tests {
             Reply::Error(name, _) => assert_eq!(name, ERR_INVALID_ARGS),
             _ => panic!("expected InvalidArgs"),
         }
+    }
+
+    #[test]
+    fn description_property_carries_node_value() {
+        let mut b = A11yTreeBuilder::new();
+        let item = b
+            .node(Role::ListItem, "file.txt", Rect::new(0.0, 0.0, 100.0, 30.0))
+            .value("Text, 12 B");
+        let item_id = item.id;
+        let tree = b
+            .node(
+                Role::Window,
+                "CrabbyFiles",
+                Rect::new(0.0, 0.0, 800.0, 600.0),
+            )
+            .children(vec![item]);
+        let desc = values(call(
+            &tree,
+            &atspi::object_path(item_id),
+            IFACE_PROPERTIES,
+            "Get",
+            &[
+                Value::String(IFACE_ACCESSIBLE.into()),
+                Value::String("Description".into()),
+            ],
+        ));
+        assert_eq!(
+            desc,
+            vec![atspi::property_reply(Value::String("Text, 12 B".into()))]
+        );
+        // Cache item description field carries it too.
+        let items = values(call(&tree, ROOT_OBJECT_PATH, IFACE_CACHE, "GetItems", &[]));
+        let Value::Array { items, .. } = &items[0] else {
+            panic!("array")
+        };
+        let Value::Struct(fields) = &items[2] else {
+            panic!("struct")
+        };
+        assert_eq!(fields[8], Value::String("Text, 12 B".into()));
     }
 
     #[test]

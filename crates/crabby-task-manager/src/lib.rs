@@ -1,0 +1,1140 @@
+//! Crabby Task Manager core: system + process sampling, CPU% deltas,
+//! sorting/filtering, guarded kill, history, and a tiny PNG writer for
+//! headless screenshots. Pure std (no new dependencies); the binary
+//! (`main.rs`) renders this with the Crabby UI engine (own
+//! platform/render/text/theme crates, no frameworks).
+//!
+//! Linux reads `/proc` directly. Other platforms compile with an empty
+//! sampler for now (honest placeholder, see `sample_system`); kill uses
+//! `taskkill` on Windows and `kill(1)` elsewhere.
+
+use std::collections::HashMap;
+
+/// Clock ticks per second (`USER_HZ`). 100 on Linux x86_64/arm64, which
+/// is what `/proc/<pid>/stat` utime/stime are reported in.
+pub const CLK_TCK: f64 = 100.0;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ProcInfo {
+    pub pid: u32,
+    pub ppid: u32,
+    pub name: String,
+    /// Full command line (space-joined argv); `[name]` for kernel threads.
+    pub cmdline: String,
+    pub user: String,
+    pub uid: u32,
+    /// Single-letter state from stat field 3 (R, S, D, Z, T, ...).
+    pub state: char,
+    /// utime+stime in clock ticks (for CPU% deltas and total CPU time).
+    pub ticks: u64,
+    pub rss_kb: u64,
+    pub vsize_kb: u64,
+    pub swap_kb: u64,
+    pub threads: u32,
+}
+
+impl ProcInfo {
+    pub fn state_label(&self) -> &'static str {
+        match self.state {
+            'R' => "Running",
+            'S' => "Sleeping",
+            'D' => "Disk sleep",
+            'Z' => "Zombie",
+            'T' | 't' => "Stopped",
+            'I' => "Idle",
+            'X' | 'x' => "Dead",
+            _ => "Unknown",
+        }
+    }
+    pub fn cpu_time_secs(&self) -> f64 {
+        self.ticks as f64 / CLK_TCK
+    }
+}
+
+/// A process row with its sampled CPU percentage attached.
+/// 100% == one fully busy core (so multi-threaded work can exceed it).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProcRow {
+    pub proc: ProcInfo,
+    pub cpu_pct: f32,
+}
+
+/// Parse `/proc/<pid>/stat`. `comm` may contain spaces and parens, so
+/// fields are taken relative to the *last* `)`.
+/// Field numbers (proc_pid_stat(5)): ppid=4, utime=14, stime=15,
+/// num_threads=20, vsize=23. After `)`, index = field - 3.
+pub fn parse_stat(stat: &str) -> Option<ProcInfo> {
+    let open = stat.find('(')?;
+    let close = stat.rfind(')')?;
+    if close <= open {
+        return None;
+    }
+    let pid: u32 = stat[..open].trim().parse().ok()?;
+    let name = stat[open + 1..close].to_string();
+    let rest: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+    let get = |field: usize| rest.get(field - 3).copied();
+    let num = |field: usize| get(field).and_then(|v| v.parse::<u64>().ok());
+    Some(ProcInfo {
+        pid,
+        ppid: num(4)? as u32,
+        name,
+        cmdline: String::new(),
+        user: String::new(),
+        uid: 0,
+        state: get(3)?.chars().next()?,
+        ticks: num(14)? + num(15)?,
+        rss_kb: 0,
+        vsize_kb: num(23).unwrap_or(0) / 1024,
+        swap_kb: 0,
+        threads: num(20).unwrap_or(1) as u32,
+    })
+}
+
+/// Fold `/proc/<pid>/status` fields (VmRSS, VmSwap, Uid, Threads) in.
+pub fn apply_status(p: &mut ProcInfo, status: &str) {
+    for line in status.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let first = v.split_whitespace().next().unwrap_or("");
+        match k {
+            "VmRSS" => p.rss_kb = first.parse().unwrap_or(0),
+            "VmSwap" => p.swap_kb = first.parse().unwrap_or(0),
+            "Uid" => p.uid = first.parse().unwrap_or(0),
+            "Threads" => {
+                if let Ok(n) = first.parse() {
+                    p.threads = n;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// `/proc/<pid>/cmdline` is NUL-separated argv; empty means kernel thread.
+pub fn parse_cmdline(raw: &[u8], name: &str) -> String {
+    let parts: Vec<String> = raw
+        .split(|b| *b == 0)
+        .filter(|s| !s.is_empty())
+        .map(|s| String::from_utf8_lossy(s).into_owned())
+        .collect();
+    if parts.is_empty() {
+        format!("[{name}]")
+    } else {
+        parts.join(" ")
+    }
+}
+
+/// uid -> username from `/etc/passwd` contents.
+pub fn parse_passwd(text: &str) -> HashMap<u32, String> {
+    let mut map = HashMap::new();
+    for line in text.lines() {
+        let mut f = line.split(':');
+        if let (Some(name), Some(_), Some(uid)) = (f.next(), f.next(), f.next()) {
+            if let Ok(uid) = uid.parse() {
+                map.entry(uid).or_insert_with(|| name.to_string());
+            }
+        }
+    }
+    map
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CpuTimes {
+    pub total: u64,
+    pub idle: u64, // idle + iowait
+}
+
+impl CpuTimes {
+    /// Busy percentage between two samples; 0 when no time elapsed.
+    pub fn busy_pct(prev: CpuTimes, cur: CpuTimes) -> f32 {
+        let dt = cur.total.saturating_sub(prev.total);
+        if dt == 0 {
+            return 0.0;
+        }
+        let di = cur.idle.saturating_sub(prev.idle).min(dt);
+        ((dt - di) as f64 / dt as f64 * 100.0) as f32
+    }
+}
+
+/// Parse `/proc/stat`: aggregate `cpu` line plus per-core `cpuN` lines.
+/// Fields: user nice system idle iowait irq softirq steal guest guest_nice.
+/// guest is already inside user, so total sums the first 8 only.
+pub fn parse_proc_stat(text: &str) -> (CpuTimes, Vec<CpuTimes>) {
+    let mut total = CpuTimes::default();
+    let mut cores = Vec::new();
+    for line in text.lines() {
+        let mut it = line.split_whitespace();
+        let Some(label) = it.next() else { continue };
+        if !label.starts_with("cpu") {
+            continue;
+        }
+        let vals: Vec<u64> = it.filter_map(|v| v.parse().ok()).collect();
+        if vals.len() < 5 {
+            continue;
+        }
+        let t = CpuTimes {
+            total: vals.iter().take(8).sum(),
+            idle: vals[3] + vals[4],
+        };
+        if label == "cpu" {
+            total = t;
+        } else if label[3..].chars().all(|c| c.is_ascii_digit()) {
+            cores.push(t);
+        }
+    }
+    (total, cores)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemInfo {
+    pub total_kb: u64,
+    pub avail_kb: u64,
+    pub free_kb: u64,
+    pub cached_kb: u64,
+    pub swap_total_kb: u64,
+    pub swap_free_kb: u64,
+}
+
+impl MemInfo {
+    pub fn used_kb(&self) -> u64 {
+        self.total_kb.saturating_sub(self.avail_kb)
+    }
+    pub fn used_pct(&self) -> f32 {
+        pct(self.used_kb(), self.total_kb)
+    }
+    pub fn swap_used_kb(&self) -> u64 {
+        self.swap_total_kb.saturating_sub(self.swap_free_kb)
+    }
+    pub fn swap_used_pct(&self) -> f32 {
+        pct(self.swap_used_kb(), self.swap_total_kb)
+    }
+}
+
+fn pct(part: u64, whole: u64) -> f32 {
+    if whole == 0 {
+        0.0
+    } else {
+        (part as f64 / whole as f64 * 100.0) as f32
+    }
+}
+
+pub fn parse_meminfo(text: &str) -> MemInfo {
+    let get = |k: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(k))
+            .and_then(|v| v.split_whitespace().next())
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    };
+    MemInfo {
+        total_kb: get("MemTotal:"),
+        avail_kb: get("MemAvailable:"),
+        free_kb: get("MemFree:"),
+        cached_kb: get("Cached:"),
+        swap_total_kb: get("SwapTotal:"),
+        swap_free_kb: get("SwapFree:"),
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SystemSnapshot {
+    pub cpu: CpuTimes,
+    pub cores: Vec<CpuTimes>,
+    pub mem: MemInfo,
+    pub load: (f32, f32, f32),
+    pub uptime_secs: u64,
+    pub procs: Vec<ProcInfo>,
+}
+
+impl SystemSnapshot {
+    pub fn thread_count(&self) -> u64 {
+        self.procs.iter().map(|p| p.threads as u64).sum()
+    }
+    pub fn running_count(&self) -> usize {
+        self.procs.iter().filter(|p| p.state == 'R').count()
+    }
+}
+
+/// Read the live system. Linux: `/proc`. Elsewhere: empty snapshot
+/// (the UI says so rather than inventing numbers).
+pub fn sample_system() -> SystemSnapshot {
+    #[cfg(target_os = "linux")]
+    {
+        sample_linux()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        SystemSnapshot::default()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sample_linux() -> SystemSnapshot {
+    let (cpu, cores) = std::fs::read_to_string("/proc/stat")
+        .map(|s| parse_proc_stat(&s))
+        .unwrap_or_default();
+    let mem = std::fs::read_to_string("/proc/meminfo")
+        .map(|s| parse_meminfo(&s))
+        .unwrap_or_default();
+    let load = std::fs::read_to_string("/proc/loadavg")
+        .map(|s| parse_loadavg(&s))
+        .unwrap_or_default();
+    let uptime_secs = std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+        .unwrap_or(0.0) as u64;
+    let users = std::fs::read_to_string("/etc/passwd")
+        .map(|s| parse_passwd(&s))
+        .unwrap_or_default();
+
+    let mut procs = Vec::new();
+    if let Ok(rd) = std::fs::read_dir("/proc") {
+        for e in rd.flatten() {
+            let name = e.file_name();
+            let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            let base = format!("/proc/{pid}");
+            let Ok(stat) = std::fs::read_to_string(format!("{base}/stat")) else {
+                continue; // exited mid-scan
+            };
+            let Some(mut p) = parse_stat(&stat) else {
+                continue;
+            };
+            if let Ok(status) = std::fs::read_to_string(format!("{base}/status")) {
+                apply_status(&mut p, &status);
+            }
+            let raw = std::fs::read(format!("{base}/cmdline")).unwrap_or_default();
+            p.cmdline = parse_cmdline(&raw, &p.name);
+            p.user = users
+                .get(&p.uid)
+                .cloned()
+                .unwrap_or_else(|| p.uid.to_string());
+            procs.push(p);
+        }
+    }
+    SystemSnapshot {
+        cpu,
+        cores,
+        mem,
+        load,
+        uptime_secs,
+        procs,
+    }
+}
+
+pub fn parse_loadavg(text: &str) -> (f32, f32, f32) {
+    let mut it = text.split_whitespace().map(|v| v.parse().unwrap_or(0.0));
+    (
+        it.next().unwrap_or(0.0),
+        it.next().unwrap_or(0.0),
+        it.next().unwrap_or(0.0),
+    )
+}
+
+pub fn hostname() -> String {
+    std::env::var("HOSTNAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::fs::read_to_string("/etc/hostname")
+                .map(|s| s.trim().to_string())
+                .ok()
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "this computer".into())
+}
+
+// ---------- tracking: deltas + history ----------
+
+pub const HISTORY_LEN: usize = 60;
+
+/// Keeps the previous sample so CPU% is a real delta, plus a rolling
+/// history of total CPU% / memory% for the graphs.
+#[derive(Default)]
+pub struct Tracker {
+    prev_ticks: HashMap<u32, u64>,
+    prev_cpu: Option<CpuTimes>,
+    prev_cores: Vec<CpuTimes>,
+    pub cpu_pct: f32,
+    pub core_pct: Vec<f32>,
+    pub cpu_history: Vec<f32>,
+    pub mem_history: Vec<f32>,
+}
+
+impl Tracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Fold a fresh snapshot in; returns rows with per-process CPU%.
+    /// `dt_secs` is wall time since the previous snapshot.
+    pub fn update(&mut self, snap: &SystemSnapshot, dt_secs: f32) -> Vec<ProcRow> {
+        if let Some(prev) = self.prev_cpu {
+            self.cpu_pct = CpuTimes::busy_pct(prev, snap.cpu);
+        }
+        self.prev_cpu = Some(snap.cpu);
+        self.core_pct = snap
+            .cores
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                self.prev_cores
+                    .get(i)
+                    .map(|p| CpuTimes::busy_pct(*p, *c))
+                    .unwrap_or(0.0)
+            })
+            .collect();
+        self.prev_cores = snap.cores.clone();
+
+        push_history(&mut self.cpu_history, self.cpu_pct);
+        push_history(&mut self.mem_history, snap.mem.used_pct());
+
+        let dt = dt_secs.max(0.05) as f64;
+        let rows: Vec<ProcRow> = snap
+            .procs
+            .iter()
+            .map(|p| {
+                let cpu_pct = self
+                    .prev_ticks
+                    .get(&p.pid)
+                    .map(|prev| {
+                        (p.ticks.saturating_sub(*prev) as f64 / CLK_TCK / dt * 100.0) as f32
+                    })
+                    .unwrap_or(0.0);
+                ProcRow {
+                    proc: p.clone(),
+                    cpu_pct,
+                }
+            })
+            .collect();
+        self.prev_ticks = snap.procs.iter().map(|p| (p.pid, p.ticks)).collect();
+        rows
+    }
+}
+
+fn push_history(h: &mut Vec<f32>, v: f32) {
+    h.push(v.clamp(0.0, 100.0));
+    if h.len() > HISTORY_LEN {
+        h.remove(0);
+    }
+}
+
+// ---------- sort / filter ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SortKey {
+    Cpu,
+    Memory,
+    Name,
+    Pid,
+    Threads,
+    CpuTime,
+}
+
+impl SortKey {
+    pub fn label(self) -> &'static str {
+        match self {
+            SortKey::Cpu => "CPU %",
+            SortKey::Memory => "Memory",
+            SortKey::Name => "Name",
+            SortKey::Pid => "PID",
+            SortKey::Threads => "Threads",
+            SortKey::CpuTime => "CPU time",
+        }
+    }
+}
+
+/// Sort in place; `descending` is the natural direction for numeric
+/// keys (biggest first) and reversed-alphabetical for Name.
+pub fn sort_rows(rows: &mut [ProcRow], key: SortKey, descending: bool) {
+    rows.sort_by(|a, b| {
+        let ord = match key {
+            SortKey::Cpu => a
+                .cpu_pct
+                .partial_cmp(&b.cpu_pct)
+                .unwrap_or(std::cmp::Ordering::Equal),
+            SortKey::Memory => a.proc.rss_kb.cmp(&b.proc.rss_kb),
+            SortKey::Name => a.proc.name.to_lowercase().cmp(&b.proc.name.to_lowercase()),
+            SortKey::Pid => a.proc.pid.cmp(&b.proc.pid),
+            SortKey::Threads => a.proc.threads.cmp(&b.proc.threads),
+            SortKey::CpuTime => a.proc.ticks.cmp(&b.proc.ticks),
+        };
+        // Stable, deterministic tie-break so rows don't jitter on refresh.
+        let ord = ord.then_with(|| a.proc.pid.cmp(&b.proc.pid));
+        if descending {
+            ord.reverse()
+        } else {
+            ord
+        }
+    });
+}
+
+pub fn filter_rows<'a>(rows: &'a [ProcRow], query: &str) -> Vec<&'a ProcRow> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return rows.iter().collect();
+    }
+    rows.iter()
+        .filter(|r| {
+            r.proc.name.to_lowercase().contains(&q)
+                || r.proc.cmdline.to_lowercase().contains(&q)
+                || r.proc.user.to_lowercase().contains(&q)
+                || r.proc.pid.to_string() == q
+        })
+        .collect()
+}
+
+// ---------- kill ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KillSignal {
+    Term,
+    Kill,
+}
+
+impl KillSignal {
+    pub fn label(self) -> &'static str {
+        match self {
+            KillSignal::Term => "SIGTERM",
+            KillSignal::Kill => "SIGKILL",
+        }
+    }
+}
+
+/// Refuse pid 0/1 and ourselves; everything else is the user's call
+/// (the OS still enforces ownership/permissions).
+pub fn kill_guard(pid: u32, self_pid: u32) -> Result<(), String> {
+    if pid <= 1 {
+        return Err(format!("Refusing to end pid {pid} (system process)"));
+    }
+    if pid == self_pid {
+        return Err("Refusing to end Crabby Task Manager itself".into());
+    }
+    Ok(())
+}
+
+pub fn kill_process(pid: u32, signal: KillSignal) -> Result<String, String> {
+    kill_guard(pid, std::process::id())?;
+    #[cfg(windows)]
+    let out = {
+        let mut cmd = std::process::Command::new("taskkill");
+        cmd.args(["/PID", &pid.to_string()]);
+        if signal == KillSignal::Kill {
+            cmd.arg("/F");
+        }
+        cmd.output()
+    };
+    #[cfg(not(windows))]
+    let out = std::process::Command::new("kill")
+        .arg(match signal {
+            KillSignal::Term => "-TERM",
+            KillSignal::Kill => "-KILL",
+        })
+        .arg(pid.to_string())
+        .output();
+    match out {
+        Ok(o) if o.status.success() => Ok(format!("Sent {} to pid {pid}", signal.label())),
+        Ok(o) => {
+            let err = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            Err(if err.is_empty() {
+                format!("Ending pid {pid} failed (permission?)")
+            } else {
+                format!("Ending pid {pid} failed: {err}")
+            })
+        }
+        Err(e) => Err(format!("Could not run kill for pid {pid}: {e}")),
+    }
+}
+
+// ---------- formatting ----------
+
+pub fn human_kb(kb: u64) -> String {
+    if kb >= 1_048_576 {
+        format!("{:.1} GiB", kb as f64 / 1_048_576.0)
+    } else if kb >= 1024 {
+        format!("{:.0} MiB", kb as f64 / 1024.0)
+    } else if kb > 0 {
+        format!("{kb} KiB")
+    } else {
+        "0".into()
+    }
+}
+
+pub fn human_duration(secs: u64) -> String {
+    let (d, h, m) = (secs / 86_400, (secs % 86_400) / 3600, (secs % 3600) / 60);
+    if d > 0 {
+        format!("{d}d {h}h")
+    } else if h > 0 {
+        format!("{h}h {m}m")
+    } else {
+        format!("{m}m")
+    }
+}
+
+/// Total CPU time as m:ss (h:mm:ss past an hour).
+pub fn human_cpu_time(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, (s % 3600) / 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
+// ---------- CLI ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemeChoice {
+    Light,
+    Dark,
+    Glass,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Args {
+    pub theme: Option<ThemeChoice>,
+    pub render: Option<String>,
+    pub once: bool,
+    pub help: bool,
+}
+
+pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args, String> {
+    let mut a = Args::default();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--help" | "-h" => a.help = true,
+            "--once" => a.once = true,
+            "--theme" => {
+                let v = it.next().ok_or("--theme needs light|dark|glass")?;
+                a.theme = Some(parse_theme(&v).ok_or(format!("unknown theme {v:?}"))?);
+            }
+            "--render" => {
+                a.render = Some(it.next().ok_or("--render needs a .png path")?);
+            }
+            other if other.starts_with("--theme=") => {
+                let v = &other["--theme=".len()..];
+                a.theme = Some(parse_theme(v).ok_or(format!("unknown theme {v:?}"))?);
+            }
+            other if other.starts_with("--render=") => {
+                a.render = Some(other["--render=".len()..].to_string());
+            }
+            other => return Err(format!("unknown argument {other:?} (try --help)")),
+        }
+    }
+    Ok(a)
+}
+
+pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
+    match s.to_ascii_lowercase().as_str() {
+        "light" => Some(ThemeChoice::Light),
+        "dark" => Some(ThemeChoice::Dark),
+        "glass" => Some(ThemeChoice::Glass),
+        _ => None,
+    }
+}
+
+pub const HELP: &str = "\
+Crabby Task Manager — CPU, memory and processes on the Crabby UI engine
+
+Usage: crabby-task-manager [--theme light|dark|glass] [--render out.png] [--once]
+
+  --theme <name>   Start in Light, Dark or Glass (default: glass;
+                   env CRABBY_TM_THEME works too)
+  --render <path>  Render one frame headlessly to a PNG and exit
+                   (env CRABBY_TM_RENDER works too)
+  --once           Print a one-shot process table to stdout and exit
+  --help           This text
+
+In the window: type to search, click a column to sort, Up/Down to
+select, Delete ends the selected task (asks first), F5 refreshes.
+CPU % is per-core: 100% is one fully busy core.
+";
+
+// ---------- PNG writer (stored zlib blocks, no dependencies) ----------
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for chunk in data.chunks(5552) {
+        for &x in chunk {
+            a += x as u32;
+            b += a;
+        }
+        a %= 65_521;
+        b %= 65_521;
+    }
+    (b << 16) | a
+}
+
+fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc_data = Vec::with_capacity(4 + data.len());
+    crc_data.extend_from_slice(kind);
+    crc_data.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+}
+
+/// Encode an ARGB framebuffer (`0xAARRGGBB` pixels) as an RGB PNG.
+/// Per-row filter choice (None/Sub/Up by signed-byte cost) + a small
+/// fixed-Huffman DEFLATE compressor: screenshot-sized output with
+/// zero dependencies, readable by every PNG decoder.
+pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    let stride = w * 3;
+    let mut raw = Vec::with_capacity(h * (1 + stride));
+    let mut prev = vec![0u8; stride];
+    for y in 0..h {
+        let mut row = vec![0u8; stride];
+        for x in 0..w {
+            let px = pixels.get(y * w + x).copied().unwrap_or(0xff00_0000);
+            row[x * 3] = ((px >> 16) & 0xff) as u8;
+            row[x * 3 + 1] = ((px >> 8) & 0xff) as u8;
+            row[x * 3 + 2] = (px & 0xff) as u8;
+        }
+        // Candidate filters; cost = sum of |signed byte| (standard heuristic).
+        let cost = |f: &[u8]| {
+            f.iter()
+                .map(|b| (*b as i8).unsigned_abs() as u32)
+                .sum::<u32>()
+        };
+        let sub: Vec<u8> = (0..stride)
+            .map(|i| row[i].wrapping_sub(if i >= 3 { row[i - 3] } else { 0 }))
+            .collect();
+        let up: Vec<u8> = (0..stride).map(|i| row[i].wrapping_sub(prev[i])).collect();
+        let (kind, data) = [(0u8, &row), (1, &sub), (2, &up)]
+            .into_iter()
+            .min_by_key(|(_, f)| cost(f))
+            .unwrap();
+        raw.push(kind);
+        raw.extend_from_slice(data);
+        prev = row;
+    }
+    let mut zlib = vec![0x78, 0x9c];
+    zlib.extend_from_slice(&deflate_fixed(&raw));
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB
+    png_chunk(&mut png, b"IHDR", &ihdr);
+    png_chunk(&mut png, b"IDAT", &zlib);
+    png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+// Fixed-Huffman DEFLATE (RFC 1951 §3.2.6) with greedy LZ77 over a
+// hash-chain of 3-byte sequences. One block; window 32 KiB.
+struct BitWriter {
+    out: Vec<u8>,
+    acc: u32,
+    nbits: u32,
+}
+impl BitWriter {
+    fn bits(&mut self, value: u32, n: u32) {
+        self.acc |= value << self.nbits;
+        self.nbits += n;
+        while self.nbits >= 8 {
+            self.out.push((self.acc & 0xff) as u8);
+            self.acc >>= 8;
+            self.nbits -= 8;
+        }
+    }
+    /// Huffman codes are written most-significant-bit first.
+    fn code(&mut self, code: u32, n: u32) {
+        self.bits(code.reverse_bits() >> (32 - n), n);
+    }
+    fn finish(mut self) -> Vec<u8> {
+        if self.nbits > 0 {
+            self.out.push((self.acc & 0xff) as u8);
+        }
+        self.out
+    }
+}
+
+fn lit_code(sym: u16) -> (u32, u32) {
+    match sym {
+        0..=143 => (0x30 + sym as u32, 8),
+        144..=255 => (0x190 + (sym as u32 - 144), 9),
+        256..=279 => (sym as u32 - 256, 7),
+        _ => (0xc0 + (sym as u32 - 280), 8),
+    }
+}
+
+const LEN_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+];
+const LEN_EXTRA: [u32; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const DIST_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const DIST_EXTRA: [u32; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+];
+
+fn deflate_fixed(data: &[u8]) -> Vec<u8> {
+    let mut bw = BitWriter {
+        out: Vec::with_capacity(data.len() / 4 + 16),
+        acc: 0,
+        nbits: 0,
+    };
+    bw.bits(1, 1); // BFINAL
+    bw.bits(0b01, 2); // BTYPE = fixed Huffman
+
+    const HASH_BITS: u32 = 15;
+    let hash = |i: usize| -> usize {
+        let v = (data[i] as u32) << 16 | (data[i + 1] as u32) << 8 | data[i + 2] as u32;
+        ((v.wrapping_mul(0x9e37_79b1)) >> (32 - HASH_BITS)) as usize
+    };
+    let mut head = vec![usize::MAX; 1 << HASH_BITS];
+    let mut prev = vec![usize::MAX; data.len()];
+
+    let mut i = 0;
+    while i < data.len() {
+        let mut best_len = 0usize;
+        let mut best_dist = 0usize;
+        if i + 3 <= data.len() {
+            let mut cand = head[hash(i)];
+            let mut tries = 0;
+            while cand != usize::MAX && i - cand <= 32_768 && tries < 8 {
+                let max = (data.len() - i).min(258);
+                let mut len = 0;
+                while len < max && data[cand + len] == data[i + len] {
+                    len += 1;
+                }
+                if len >= 3 && len > best_len {
+                    best_len = len;
+                    best_dist = i - cand;
+                    if len >= max {
+                        break;
+                    }
+                }
+                cand = prev[cand];
+                tries += 1;
+            }
+        }
+        if best_len >= 3 {
+            // Length symbol.
+            let li = (0..29)
+                .rev()
+                .find(|&k| best_len >= LEN_BASE[k] as usize)
+                .unwrap();
+            let (code, n) = lit_code(257 + li as u16);
+            bw.code(code, n);
+            if LEN_EXTRA[li] > 0 {
+                bw.bits((best_len - LEN_BASE[li] as usize) as u32, LEN_EXTRA[li]);
+            }
+            let di = (0..30)
+                .rev()
+                .find(|&k| best_dist >= DIST_BASE[k] as usize)
+                .unwrap();
+            bw.code(di as u32, 5);
+            if DIST_EXTRA[di] > 0 {
+                bw.bits((best_dist - DIST_BASE[di] as usize) as u32, DIST_EXTRA[di]);
+            }
+            // Index every position we skip so later matches stay good.
+            for j in i..(i + best_len).min(data.len().saturating_sub(2)) {
+                let hh = hash(j);
+                prev[j] = head[hh];
+                head[hh] = j;
+            }
+            i += best_len;
+        } else {
+            let (code, n) = lit_code(data[i] as u16);
+            bw.code(code, n);
+            if i + 3 <= data.len() {
+                let hh = hash(i);
+                prev[i] = head[hh];
+                head[hh] = i;
+            }
+            i += 1;
+        }
+    }
+    let (code, n) = lit_code(256);
+    bw.code(code, n);
+    bw.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(pid: u32, name: &str, cpu: f32, rss: u64) -> ProcRow {
+        ProcRow {
+            proc: ProcInfo {
+                pid,
+                name: name.into(),
+                rss_kb: rss,
+                ..Default::default()
+            },
+            cpu_pct: cpu,
+        }
+    }
+
+    #[test]
+    fn stat_parse_spaces_parens_and_fields() {
+        // pid (comm) state ppid pgrp session tty tpgid flags minflt
+        // cminflt majflt cmajflt utime stime cutime cstime priority
+        // nice num_threads itrealvalue starttime vsize rss
+        let stat = "4242 (my (odd) proc) R 100 4242 4242 0 -1 4194304 \
+                    10 0 0 0 150 50 0 0 20 0 7 0 9999 104857600 2500";
+        let mut p = parse_stat(stat).unwrap();
+        assert_eq!(p.pid, 4242);
+        assert_eq!(p.ppid, 100);
+        assert_eq!(p.name, "my (odd) proc");
+        assert_eq!(p.state, 'R');
+        assert_eq!(p.ticks, 200);
+        assert_eq!(p.threads, 7);
+        assert_eq!(p.vsize_kb, 102_400);
+        apply_status(
+            &mut p,
+            "Name:\tx\nUid:\t1000\t1000\t1000\t1000\nVmRSS:\t 20480 kB\nVmSwap:\t 512 kB\nThreads:\t9\n",
+        );
+        assert_eq!(
+            (p.uid, p.rss_kb, p.swap_kb, p.threads),
+            (1000, 20_480, 512, 9)
+        );
+        assert_eq!(p.state_label(), "Running");
+        assert_eq!(human_cpu_time(p.cpu_time_secs()), "0:02");
+        assert!(parse_stat("garbage").is_none());
+    }
+
+    #[test]
+    fn cmdline_and_passwd() {
+        assert_eq!(
+            parse_cmdline(b"firefox\0--new-window\0", "firefox"),
+            "firefox --new-window"
+        );
+        assert_eq!(parse_cmdline(b"", "kthreadd"), "[kthreadd]");
+        let users = parse_passwd(
+            "root:x:0:0:root:/root:/bin/bash\nroshan:x:1000:1000::/home/roshan:/bin/sh\nbad line\n",
+        );
+        assert_eq!(users.get(&1000).map(String::as_str), Some("roshan"));
+        assert_eq!(users.get(&0).map(String::as_str), Some("root"));
+    }
+
+    #[test]
+    fn proc_stat_and_busy_pct() {
+        let (total, cores) = parse_proc_stat(
+            "cpu  100 0 100 800 0 0 0 0 50 0\ncpu0 60 0 40 400 0 0 0 0 0 0\ncpu1 40 0 60 400 0 0 0 0 0 0\nintr 123\n",
+        );
+        assert_eq!(
+            total,
+            CpuTimes {
+                total: 1000,
+                idle: 800
+            }
+        );
+        assert_eq!(cores.len(), 2);
+        // +200 total ticks, +100 idle => 50% busy.
+        let cur = CpuTimes {
+            total: 1200,
+            idle: 900,
+        };
+        assert_eq!(CpuTimes::busy_pct(total, cur), 50.0);
+        assert_eq!(CpuTimes::busy_pct(total, total), 0.0);
+    }
+
+    #[test]
+    fn meminfo_math() {
+        let m = parse_meminfo(
+            "MemTotal: 8000000 kB\nMemFree: 100000 kB\nMemAvailable: 6000000 kB\nCached: 500000 kB\nSwapTotal: 2000000 kB\nSwapFree: 1500000 kB\n",
+        );
+        assert_eq!(m.used_kb(), 2_000_000);
+        assert_eq!(m.used_pct(), 25.0);
+        assert_eq!(m.swap_used_kb(), 500_000);
+        assert_eq!(m.swap_used_pct(), 25.0);
+        assert_eq!(MemInfo::default().used_pct(), 0.0);
+    }
+
+    #[test]
+    fn tracker_cpu_deltas_and_history_cap() {
+        let mut snap = SystemSnapshot {
+            cpu: CpuTimes {
+                total: 1000,
+                idle: 800,
+            },
+            cores: vec![CpuTimes {
+                total: 500,
+                idle: 400,
+            }],
+            mem: MemInfo {
+                total_kb: 1000,
+                avail_kb: 500,
+                ..Default::default()
+            },
+            procs: vec![ProcInfo {
+                pid: 7,
+                name: "busy".into(),
+                ticks: 100,
+                threads: 2,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut t = Tracker::new();
+        let rows = t.update(&snap, 1.0);
+        assert_eq!(rows[0].cpu_pct, 0.0, "first sample has no delta");
+        // 1s later: process burned 50 ticks = 0.5s CPU => 50% of a core;
+        // system +200 total / +100 idle => 50% busy.
+        snap.cpu = CpuTimes {
+            total: 1200,
+            idle: 900,
+        };
+        snap.cores = vec![CpuTimes {
+            total: 600,
+            idle: 450,
+        }];
+        snap.procs[0].ticks = 150;
+        let rows = t.update(&snap, 1.0);
+        assert_eq!(rows[0].cpu_pct, 50.0);
+        assert_eq!(t.cpu_pct, 50.0);
+        assert_eq!(t.core_pct, vec![50.0]);
+        for _ in 0..100 {
+            t.update(&snap, 1.0);
+        }
+        assert_eq!(t.cpu_history.len(), HISTORY_LEN);
+        assert_eq!(snap.thread_count(), 2);
+    }
+
+    #[test]
+    fn sort_and_filter() {
+        let mut rows = vec![
+            row(3, "beta", 5.0, 100),
+            row(1, "Alpha", 50.0, 10),
+            row(2, "gamma", 50.0, 999),
+        ];
+        sort_rows(&mut rows, SortKey::Cpu, true);
+        assert_eq!(
+            rows.iter().map(|r| r.proc.pid).collect::<Vec<_>>(),
+            vec![2, 1, 3]
+        );
+        sort_rows(&mut rows, SortKey::Name, false);
+        assert_eq!(rows[0].proc.name, "Alpha");
+        sort_rows(&mut rows, SortKey::Memory, true);
+        assert_eq!(rows[0].proc.pid, 2);
+        rows[0].proc.cmdline = "/usr/bin/gamma --serve".into();
+        rows[0].proc.user = "roshan".into();
+        assert_eq!(filter_rows(&rows, "SERVE").len(), 1);
+        assert_eq!(filter_rows(&rows, "roshan").len(), 1);
+        assert_eq!(filter_rows(&rows, "2").len(), 1);
+        assert_eq!(filter_rows(&rows, "").len(), 3);
+        assert_eq!(filter_rows(&rows, "zzz").len(), 0);
+    }
+
+    #[test]
+    fn kill_guard_refuses_system_and_self() {
+        assert!(kill_guard(0, 99).is_err());
+        assert!(kill_guard(1, 99).is_err());
+        assert!(kill_guard(99, 99).is_err());
+        assert!(kill_guard(4242, 99).is_ok());
+        // End-to-end: SIGTERM a real `sleep` child and reap it.
+        #[cfg(unix)]
+        {
+            let mut child = std::process::Command::new("sleep")
+                .arg("30")
+                .spawn()
+                .expect("spawn sleep");
+            let pid = child.id();
+            let msg = kill_process(pid, KillSignal::Term).expect("kill sleep");
+            assert!(msg.contains("SIGTERM"));
+            let status = child.wait().expect("wait");
+            assert!(!status.success());
+        }
+    }
+
+    #[test]
+    fn formatting_and_args() {
+        assert_eq!(human_kb(0), "0");
+        assert_eq!(human_kb(512), "512 KiB");
+        assert_eq!(human_kb(2048), "2 MiB");
+        assert_eq!(human_kb(1_572_864), "1.5 GiB");
+        assert_eq!(human_duration(90_061), "1d 1h");
+        assert_eq!(human_duration(3661), "1h 1m");
+        assert_eq!(human_cpu_time(3725.0), "1:02:05");
+        assert_eq!(parse_loadavg("1.50 0.50 0.25 2/100 42"), (1.5, 0.5, 0.25));
+
+        let a = parse_args(["--theme", "dark", "--once"].into_iter().map(String::from)).unwrap();
+        assert_eq!(a.theme, Some(ThemeChoice::Dark));
+        assert!(a.once);
+        let a = parse_args(["--render=/tmp/x.png"].into_iter().map(String::from)).unwrap();
+        assert_eq!(a.render.as_deref(), Some("/tmp/x.png"));
+        assert!(parse_args(["--nope"].into_iter().map(String::from)).is_err());
+        assert!(parse_args(["--theme", "neon"].into_iter().map(String::from)).is_err());
+    }
+
+    #[test]
+    fn png_encoder_structure() {
+        let png = encode_png_argb(&[0xffff_0000, 0xff00_ff00, 0xff00_00ff, 0xff12_3456], 2, 2);
+        assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert_eq!(&png[12..16], b"IHDR");
+        assert!(png.windows(4).any(|w| w == b"IDAT"));
+        assert_eq!(&png[png.len() - 8..png.len() - 4], b"IEND");
+        // Known CRC32/Adler32 vectors.
+        assert_eq!(crc32(b"123456789"), 0xcbf4_3926);
+        assert_eq!(adler32(b"Wikipedia"), 0x11e6_0398);
+        // Flat screenshot-like image compresses hard and round-trips
+        // through the engine's own PNG decoder pixel-for-pixel.
+        let mut px = vec![0xff16_2c47u32; 400 * 300];
+        for (i, p) in px.iter_mut().enumerate() {
+            if i % 400 < 8 || (i / 400) % 30 == 0 {
+                *p = 0xfff0_6423;
+            }
+        }
+        let big = encode_png_argb(&px, 400, 300);
+        assert_eq!(&big[big.len() - 8..big.len() - 4], b"IEND");
+        assert!(big.len() < 20_000, "flat png was {} bytes", big.len());
+        let decoded = render::decode_image(&big).expect("decode own png");
+        assert_eq!((decoded.width, decoded.height), (400, 300));
+        assert_eq!(decoded.pixels, px);
+        // Noisy image (poorly compressible) also round-trips.
+        let mut seed = 0x1234_5678u32;
+        let noise: Vec<u32> = (0..128 * 96)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                0xff00_0000 | (seed >> 8)
+            })
+            .collect();
+        let png = encode_png_argb(&noise, 128, 96);
+        assert_eq!(render::decode_image(&png).unwrap().pixels, noise);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn live_sample_smoke() {
+        let snap = sample_system();
+        assert!(snap.mem.total_kb > 0);
+        assert!(!snap.cores.is_empty());
+        assert!(snap.procs.iter().any(|p| p.pid == std::process::id()));
+        let me = snap
+            .procs
+            .iter()
+            .find(|p| p.pid == std::process::id())
+            .unwrap();
+        assert!(me.rss_kb > 0 && me.threads >= 1 && !me.cmdline.is_empty());
+    }
+}

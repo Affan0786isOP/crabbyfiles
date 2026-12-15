@@ -562,18 +562,29 @@ impl<'a> Painter<'a> {
         let cy1 = (region.bottom().ceil() as i32).min((self.clip.bottom() - 0.5).ceil() as i32);
         let center = rect.center();
         for y in cy0..cy1 {
+            let py = y as f32 + 0.5;
+            // Top sheen depends only on the row; hoist it out of the
+            // per-pixel loop (it was a division per pixel).
+            let sheen = (1.0 - (py - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0) * 0.10;
             for x in cx0..cx1 {
-                let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
+                let px = x as f32 + 0.5;
                 let d = rounded_rect_sdf(px, py, rect, r);
                 let coverage = (0.5 - d).clamp(0.0, 1.0);
                 if coverage <= 0.0 {
                     continue;
                 }
-                // Refraction: bend sample toward centre within 12px of rim.
-                let bend = ((1.0 + d / 12.0).clamp(0.0, 1.0)).powi(2) * 5.0;
-                let (dx, dy) = (center.x - px, center.y - py);
-                let len = (dx * dx + dy * dy).sqrt().max(1.0);
-                let (bx, by) = (px + dx / len * bend, py + dy / len * bend);
+                // Refraction: bend sample toward centre within 12px of
+                // rim. Deep interior (d <= -12) has bend exactly 0, so
+                // skip the sqrt/direction math there -- most panel
+                // pixels are interior, and output is bit-identical.
+                let (bx, by) = if d <= -12.0 {
+                    (px, py)
+                } else {
+                    let bend = ((1.0 + d / 12.0).clamp(0.0, 1.0)).powi(2) * 5.0;
+                    let (dx, dy) = (center.x - px, center.y - py);
+                    let len = (dx * dx + dy * dy).sqrt().max(1.0);
+                    (px + dx / len * bend, py + dy / len * bend)
+                };
                 // 3x3 box blur taps.
                 let (mut rr, mut gg, mut bb, mut n) = (0f32, 0f32, 0f32, 0f32);
                 for oy in [-1.0, 0.0, 1.0] {
@@ -587,12 +598,13 @@ impl<'a> Painter<'a> {
                 }
                 let backdrop = Color::rgb((rr / n) as u8, (gg / n) as u8, (bb / n) as u8);
                 let mut out = tint.blend_over(backdrop);
-                // Top sheen + specular rim.
-                let sheen =
-                    (1.0 - (py - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0) * 0.10;
                 out = out.lerp(Color::WHITE, sheen);
-                let rim = (1.0 - (d.abs() / 1.6)).clamp(0.0, 1.0);
-                out = Color::WHITE.with_alpha((rim * 110.0) as u8).blend_over(out);
+                // Specular rim only exists within 1.6px of the edge;
+                // elsewhere its alpha is 0 and blending is identity.
+                if d.abs() < 1.6 {
+                    let rim = (1.0 - (d.abs() / 1.6)).clamp(0.0, 1.0);
+                    out = Color::WHITE.with_alpha((rim * 110.0) as u8).blend_over(out);
+                }
                 self.fb()
                     .set_pixel(x, y, out.with_alpha((coverage * 255.0) as u8));
             }
@@ -1144,6 +1156,27 @@ mod tests {
         }
         scene.finish();
         assert!(scene.stats().quads >= 2);
+    }
+
+    #[test]
+    fn glass_interior_pixel_is_exact() {
+        // Golden pixel pinning the interior fast paths (no refraction
+        // sqrt, no rim blend, row-hoisted sheen): output must stay
+        // bit-identical to the unoptimized formula. Uniform white
+        // backdrop, tint rgba(30,58,95,90) blends to (176,185,199),
+        // row sheen at y=40 lerps toward white to (180,188,202).
+        let mut fb = Framebuffer::new(120, 80);
+        fb.fill(Color::WHITE);
+        {
+            let mut p = Painter::new(&mut fb);
+            p.glass_panel(
+                Rect::new(20.0, 10.0, 80.0, 60.0),
+                12.0,
+                Color::rgb(30, 58, 95).with_alpha(90),
+                16.0,
+            );
+        }
+        assert_eq!(fb.get_pixel(60, 40), Color::rgb(180, 188, 202));
     }
 
     #[test]

@@ -1,0 +1,604 @@
+//! Civil date/time primitives (proleptic Gregorian calendar) and the
+//! timezone model.
+//!
+//! Timezone honesty: Crabby Calendar does not ship an IANA tz database
+//! yet, so there is no DST-aware named-zone conversion. A [`TimeZone`]
+//! is one of UTC, a fixed UTC offset, floating (wall-clock) time, or a
+//! named zone imported from ICS whose `TZID` is preserved verbatim but
+//! whose offset is *unresolved* (labelled as such everywhere it is
+//! shown, and treated as wall time for display). Nothing here silently
+//! pretends a named zone was converted correctly.
+
+use std::fmt;
+
+/// Day of week. Monday-first ordering matches the calendar grids.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Weekday {
+    Mon,
+    Tue,
+    Wed,
+    Thu,
+    Fri,
+    Sat,
+    Sun,
+}
+
+impl Weekday {
+    pub const ALL: [Weekday; 7] = [
+        Weekday::Mon,
+        Weekday::Tue,
+        Weekday::Wed,
+        Weekday::Thu,
+        Weekday::Fri,
+        Weekday::Sat,
+        Weekday::Sun,
+    ];
+
+    /// 0 = Monday .. 6 = Sunday.
+    pub fn index(self) -> i64 {
+        self as i64
+    }
+
+    pub fn from_index(i: i64) -> Weekday {
+        Weekday::ALL[i.rem_euclid(7) as usize]
+    }
+
+    pub fn short(self) -> &'static str {
+        match self {
+            Weekday::Mon => "Mon",
+            Weekday::Tue => "Tue",
+            Weekday::Wed => "Wed",
+            Weekday::Thu => "Thu",
+            Weekday::Fri => "Fri",
+            Weekday::Sat => "Sat",
+            Weekday::Sun => "Sun",
+        }
+    }
+
+    pub fn long(self) -> &'static str {
+        match self {
+            Weekday::Mon => "Monday",
+            Weekday::Tue => "Tuesday",
+            Weekday::Wed => "Wednesday",
+            Weekday::Thu => "Thursday",
+            Weekday::Fri => "Friday",
+            Weekday::Sat => "Saturday",
+            Weekday::Sun => "Sunday",
+        }
+    }
+
+    /// Two-letter ICS code (`MO`, `TU`, ...).
+    pub fn ics_code(self) -> &'static str {
+        match self {
+            Weekday::Mon => "MO",
+            Weekday::Tue => "TU",
+            Weekday::Wed => "WE",
+            Weekday::Thu => "TH",
+            Weekday::Fri => "FR",
+            Weekday::Sat => "SA",
+            Weekday::Sun => "SU",
+        }
+    }
+
+    pub fn from_ics_code(s: &str) -> Option<Weekday> {
+        Some(match s {
+            "MO" => Weekday::Mon,
+            "TU" => Weekday::Tue,
+            "WE" => Weekday::Wed,
+            "TH" => Weekday::Thu,
+            "FR" => Weekday::Fri,
+            "SA" => Weekday::Sat,
+            "SU" => Weekday::Sun,
+            _ => return None,
+        })
+    }
+}
+
+pub fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+pub fn days_in_month(year: i32, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+pub const MONTH_NAMES: [&str; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+/// A civil (wall-calendar) date. Validated on construction via
+/// [`Date::new`]; fields are public for pattern convenience but
+/// `new`/`from_days` are the safe constructors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Date {
+    pub year: i32,
+    pub month: u32, // 1..=12
+    pub day: u32,   // 1..=days_in_month
+}
+
+impl Date {
+    pub fn new(year: i32, month: u32, day: u32) -> Option<Date> {
+        if !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month) {
+            return None;
+        }
+        Some(Date { year, month, day })
+    }
+
+    /// Days since 1970-01-01 (Howard Hinnant's days_from_civil).
+    pub fn to_days(self) -> i64 {
+        let y = if self.month <= 2 {
+            self.year as i64 - 1
+        } else {
+            self.year as i64
+        };
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = y - era * 400; // [0, 399]
+        let mp = if self.month > 2 {
+            self.month as i64 - 3
+        } else {
+            self.month as i64 + 9
+        }; // Mar=0 .. Feb=11
+        let doy = (153 * mp + 2) / 5 + self.day as i64 - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        era * 146_097 + doe - 719_468
+    }
+
+    pub fn from_days(days: i64) -> Date {
+        let z = days + 719_468;
+        let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+        let doe = z - era * 146_097; // [0, 146096]
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153; // Mar=0 .. Feb=11
+        let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+        let year = if month <= 2 { y + 1 } else { y } as i32;
+        Date { year, month, day }
+    }
+
+    pub fn weekday(self) -> Weekday {
+        // 1970-01-01 was a Thursday (index 3 with Mon=0).
+        Weekday::from_index(self.to_days() + 3)
+    }
+
+    pub fn add_days(self, n: i64) -> Date {
+        Date::from_days(self.to_days() + n)
+    }
+
+    /// Shift by whole months, clamping the day to the target month
+    /// (Jan 31 + 1 month = Feb 28). Recurrence expansion does NOT use
+    /// this; it skips invalid days per RFC 5545.
+    pub fn add_months_clamped(self, n: i64) -> Date {
+        let total = self.year as i64 * 12 + (self.month as i64 - 1) + n;
+        let year = total.div_euclid(12) as i32;
+        let month = (total.rem_euclid(12) + 1) as u32;
+        let day = self.day.min(days_in_month(year, month));
+        Date { year, month, day }
+    }
+
+    pub fn first_of_month(self) -> Date {
+        Date { day: 1, ..self }
+    }
+
+    /// Monday of the week containing this date (or `week_start`'s day).
+    pub fn start_of_week(self, week_start: Weekday) -> Date {
+        let delta = (self.weekday().index() - week_start.index()).rem_euclid(7);
+        self.add_days(-delta)
+    }
+
+    pub fn month_name(self) -> &'static str {
+        MONTH_NAMES[(self.month - 1) as usize]
+    }
+
+    /// `2026-12-15`
+    pub fn iso(self) -> String {
+        format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
+    }
+
+    /// `Tue 15 Dec 2026`
+    pub fn pretty(self) -> String {
+        format!(
+            "{} {} {} {}",
+            self.weekday().short(),
+            self.day,
+            &self.month_name()[..3],
+            self.year
+        )
+    }
+}
+
+impl fmt::Display for Date {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.iso())
+    }
+}
+
+/// Wall-clock time of day.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct TimeOfDay {
+    pub hour: u32,   // 0..=23
+    pub minute: u32, // 0..=59
+    pub second: u32, // 0..=59
+}
+
+impl TimeOfDay {
+    pub const MIDNIGHT: TimeOfDay = TimeOfDay {
+        hour: 0,
+        minute: 0,
+        second: 0,
+    };
+
+    pub fn new(hour: u32, minute: u32, second: u32) -> Option<TimeOfDay> {
+        if hour > 23 || minute > 59 || second > 59 {
+            return None;
+        }
+        Some(TimeOfDay {
+            hour,
+            minute,
+            second,
+        })
+    }
+
+    pub fn hm(hour: u32, minute: u32) -> TimeOfDay {
+        TimeOfDay {
+            hour: hour.min(23),
+            minute: minute.min(59),
+            second: 0,
+        }
+    }
+
+    pub fn minutes_since_midnight(self) -> i64 {
+        self.hour as i64 * 60 + self.minute as i64
+    }
+
+    pub fn seconds_since_midnight(self) -> i64 {
+        self.minutes_since_midnight() * 60 + self.second as i64
+    }
+
+    /// `09:30` (24-hour; the UI formats 12-hour where it shows times).
+    pub fn hhmm(self) -> String {
+        format!("{:02}:{:02}", self.hour, self.minute)
+    }
+
+    /// `9:30 AM`
+    pub fn pretty12(self) -> String {
+        let (h, suffix) = match self.hour {
+            0 => (12, "AM"),
+            1..=11 => (self.hour, "AM"),
+            12 => (12, "PM"),
+            h => (h - 12, "PM"),
+        };
+        format!("{}:{:02} {}", h, self.minute, suffix)
+    }
+}
+
+/// A naive wall-clock date-time (no zone attached; the zone lives on
+/// the event). Ordering is wall-clock ordering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DateTime {
+    pub date: Date,
+    pub time: TimeOfDay,
+}
+
+impl DateTime {
+    pub fn new(date: Date, time: TimeOfDay) -> DateTime {
+        DateTime { date, time }
+    }
+
+    pub fn at(date: Date, hour: u32, minute: u32) -> DateTime {
+        DateTime::new(date, TimeOfDay::hm(hour, minute))
+    }
+
+    pub fn midnight(date: Date) -> DateTime {
+        DateTime::new(date, TimeOfDay::MIDNIGHT)
+    }
+
+    /// Seconds since the Unix epoch treating the wall time as UTC.
+    pub fn epoch_seconds_as_utc(self) -> i64 {
+        self.date.to_days() * 86_400 + self.time.seconds_since_midnight()
+    }
+
+    pub fn from_epoch_seconds_utc(secs: i64) -> DateTime {
+        let days = secs.div_euclid(86_400);
+        let rem = secs.rem_euclid(86_400);
+        DateTime {
+            date: Date::from_days(days),
+            time: TimeOfDay {
+                hour: (rem / 3600) as u32,
+                minute: ((rem % 3600) / 60) as u32,
+                second: (rem % 60) as u32,
+            },
+        }
+    }
+
+    pub fn add_seconds(self, n: i64) -> DateTime {
+        DateTime::from_epoch_seconds_utc(self.epoch_seconds_as_utc() + n)
+    }
+
+    pub fn add_minutes(self, n: i64) -> DateTime {
+        self.add_seconds(n * 60)
+    }
+
+    pub fn add_days(self, n: i64) -> DateTime {
+        DateTime {
+            date: self.date.add_days(n),
+            time: self.time,
+        }
+    }
+
+    /// `other - self` in seconds.
+    pub fn seconds_until(self, other: DateTime) -> i64 {
+        other.epoch_seconds_as_utc() - self.epoch_seconds_as_utc()
+    }
+
+    /// `2026-12-15 09:30`
+    pub fn iso(self) -> String {
+        format!("{} {}", self.date.iso(), self.time.hhmm())
+    }
+}
+
+impl fmt::Display for DateTime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.iso())
+    }
+}
+
+/// How a [`TimeZone`]'s offset was obtained. `NamedUnresolved` is the
+/// honest state for an imported IANA name: preserved, not converted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TzKind {
+    Utc,
+    FixedOffset,
+    Floating,
+    NamedUnresolved,
+}
+
+/// A timezone as Crabby Calendar can currently represent it: UTC, a
+/// fixed offset, floating wall time, or a preserved-but-unresolved
+/// named zone (no tz database / DST rules yet).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TimeZone {
+    /// `UTC`, `UTC+05:30`, `Floating`, or an IANA-style name.
+    pub id: String,
+    /// Minutes east of UTC. Meaningless (0) for Floating and
+    /// NamedUnresolved; see [`TimeZone::offset_is_known`].
+    pub offset_minutes: i32,
+    pub kind: TzKind,
+}
+
+impl TimeZone {
+    pub fn utc() -> TimeZone {
+        TimeZone {
+            id: "UTC".into(),
+            offset_minutes: 0,
+            kind: TzKind::Utc,
+        }
+    }
+
+    pub fn floating() -> TimeZone {
+        TimeZone {
+            id: "Floating".into(),
+            offset_minutes: 0,
+            kind: TzKind::Floating,
+        }
+    }
+
+    pub fn fixed(offset_minutes: i32) -> TimeZone {
+        TimeZone {
+            id: format_offset_id(offset_minutes),
+            offset_minutes,
+            kind: TzKind::FixedOffset,
+        }
+    }
+
+    /// A named zone (e.g. from an ICS `TZID=America/New_York`) whose
+    /// offset we cannot resolve without a tz database. The name is
+    /// kept so export round-trips; times display as wall time.
+    pub fn named_unresolved(id: impl Into<String>) -> TimeZone {
+        let id = id.into();
+        // `UTC+05:30` / `UTC-04:00` style ids ARE resolvable.
+        if let Some(off) = parse_offset_id(&id) {
+            return TimeZone::fixed(off);
+        }
+        if id == "UTC" || id == "Etc/UTC" || id == "GMT" {
+            return TimeZone::utc();
+        }
+        TimeZone {
+            id,
+            offset_minutes: 0,
+            kind: TzKind::NamedUnresolved,
+        }
+    }
+
+    pub fn offset_is_known(&self) -> bool {
+        matches!(self.kind, TzKind::Utc | TzKind::FixedOffset)
+    }
+
+    /// Human label, honest about unresolved zones.
+    pub fn label(&self) -> String {
+        match self.kind {
+            TzKind::Utc => "UTC".into(),
+            TzKind::FixedOffset => format!("{} (fixed offset)", self.id),
+            TzKind::Floating => "Floating (local wall time)".into(),
+            TzKind::NamedUnresolved => {
+                format!("{} (offset unresolved, no tz database yet)", self.id)
+            }
+        }
+    }
+
+    /// Wall time in this zone -> UTC instant, when the offset is
+    /// known. `None` for floating / unresolved zones.
+    pub fn wall_to_utc(&self, wall: DateTime) -> Option<DateTime> {
+        self.offset_is_known()
+            .then(|| wall.add_minutes(-(self.offset_minutes as i64)))
+    }
+
+    /// UTC instant -> wall time in this zone, when known.
+    pub fn utc_to_wall(&self, utc: DateTime) -> Option<DateTime> {
+        self.offset_is_known()
+            .then(|| utc.add_minutes(self.offset_minutes as i64))
+    }
+
+    /// Convert a wall time from this zone to `other`'s wall time.
+    /// Only possible when both offsets are known.
+    pub fn convert_wall(&self, wall: DateTime, other: &TimeZone) -> Option<DateTime> {
+        other.utc_to_wall(self.wall_to_utc(wall)?)
+    }
+}
+
+impl Default for TimeZone {
+    fn default() -> Self {
+        TimeZone::floating()
+    }
+}
+
+/// `UTC+05:30` / `UTC-04:00` / `UTC+00:00`
+pub fn format_offset_id(offset_minutes: i32) -> String {
+    let sign = if offset_minutes < 0 { '-' } else { '+' };
+    let abs = offset_minutes.unsigned_abs();
+    format!("UTC{}{:02}:{:02}", sign, abs / 60, abs % 60)
+}
+
+/// Parse `UTC+05:30`, `UTC-0400`, `+05:30` into offset minutes.
+pub fn parse_offset_id(s: &str) -> Option<i32> {
+    let rest = s
+        .strip_prefix("UTC")
+        .or_else(|| s.strip_prefix("GMT"))
+        .unwrap_or(s);
+    let (sign, digits) = match rest.strip_prefix('+') {
+        Some(d) => (1, d),
+        None => (-1, rest.strip_prefix('-')?),
+    };
+    let (h, m) = match digits.split_once(':') {
+        Some((h, m)) => (h.parse::<i32>().ok()?, m.parse::<i32>().ok()?),
+        None => {
+            if digits.len() != 4 {
+                return None;
+            }
+            (
+                digits[..2].parse::<i32>().ok()?,
+                digits[2..].parse::<i32>().ok()?,
+            )
+        }
+    };
+    if h > 14 || m > 59 {
+        return None;
+    }
+    Some(sign * (h * 60 + m))
+}
+
+/// Today's date in UTC from the system clock. (Local-zone "today"
+/// needs the OS zone, which the platform layer does not expose yet;
+/// the GUI accepts an explicit focus date and labels demo data.)
+pub fn today_utc() -> Date {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    DateTime::from_epoch_seconds_utc(secs).date
+}
+
+pub fn now_utc() -> DateTime {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    DateTime::from_epoch_seconds_utc(secs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn civil_round_trip_and_weekday() {
+        // 2026-12-15 is a Tuesday.
+        let d = Date::new(2026, 12, 15).unwrap();
+        assert_eq!(d.weekday(), Weekday::Tue);
+        assert_eq!(Date::from_days(d.to_days()), d);
+        assert_eq!(Date::new(1970, 1, 1).unwrap().to_days(), 0);
+        assert_eq!(Date::new(1970, 1, 1).unwrap().weekday(), Weekday::Thu);
+        for days in [-100_000, -1, 0, 1, 20_000, 100_000] {
+            assert_eq!(Date::from_days(days).to_days(), days);
+        }
+    }
+
+    #[test]
+    fn leap_and_month_lengths() {
+        assert!(Date::new(2024, 2, 29).is_some());
+        assert!(Date::new(2026, 2, 29).is_none());
+        assert!(Date::new(1900, 2, 29).is_none());
+        assert!(Date::new(2000, 2, 29).is_some());
+        assert_eq!(days_in_month(2026, 12), 31);
+        assert_eq!(
+            Date::new(2026, 1, 31).unwrap().add_months_clamped(1).iso(),
+            "2026-02-28"
+        );
+        assert_eq!(
+            Date::new(2026, 12, 31).unwrap().add_days(1).iso(),
+            "2027-01-01"
+        );
+    }
+
+    #[test]
+    fn datetime_arithmetic() {
+        let a = DateTime::at(Date::new(2026, 12, 15).unwrap(), 23, 30);
+        assert_eq!(a.add_minutes(45).iso(), "2026-12-16 00:15");
+        assert_eq!(a.seconds_until(a.add_minutes(90)), 5400);
+        assert_eq!(
+            DateTime::from_epoch_seconds_utc(0).iso(),
+            "1970-01-01 00:00"
+        );
+        assert_eq!(TimeOfDay::hm(13, 5).pretty12(), "1:05 PM");
+        assert_eq!(TimeOfDay::hm(0, 5).pretty12(), "12:05 AM");
+    }
+
+    #[test]
+    fn timezone_fixed_and_unresolved() {
+        let ist = TimeZone::fixed(330);
+        assert_eq!(ist.id, "UTC+05:30");
+        let wall = DateTime::at(Date::new(2026, 12, 15).unwrap(), 9, 0);
+        assert_eq!(ist.wall_to_utc(wall).unwrap().iso(), "2026-12-15 03:30");
+        let est = TimeZone::fixed(-300);
+        assert_eq!(
+            ist.convert_wall(wall, &est).unwrap().iso(),
+            "2026-12-14 22:30"
+        );
+        let ny = TimeZone::named_unresolved("America/New_York");
+        assert!(!ny.offset_is_known());
+        assert!(ny.wall_to_utc(wall).is_none());
+        assert!(ny.label().contains("unresolved"));
+        assert_eq!(TimeZone::named_unresolved("UTC-04:00").offset_minutes, -240);
+        assert_eq!(parse_offset_id("+05:30"), Some(330));
+    }
+
+    #[test]
+    fn week_start() {
+        let tue = Date::new(2026, 12, 15).unwrap();
+        assert_eq!(tue.start_of_week(Weekday::Mon).iso(), "2026-12-14");
+        assert_eq!(tue.start_of_week(Weekday::Sun).iso(), "2026-12-13");
+    }
+}

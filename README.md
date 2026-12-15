@@ -1,4 +1,4 @@
-# CrabbyFiles 🦀
+# CrabbyFiles
 
 [![CI](https://github.com/crabbyfiles/crabbyfiles/actions/workflows/ci.yml/badge.svg)](https://github.com/crabbyfiles/crabbyfiles/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/github/license/crabbyfiles/crabbyfiles)](LICENSE)
@@ -42,7 +42,7 @@ self-contained executable, no telemetry, no ads, no account.
 
 ## Status — read this before downloading
 
-Pre-release **0.1.2**. **620 tests green**, ~120k lines of Rust
+Pre-release **0.1.3**. **620 tests green**, ~120k lines of Rust
 across 8 workspace crates plus 7 direct audited pure-Rust crypto
 crates (42 with transitive deps, all pinned and CI-allowlisted),
 developed spec-first
@@ -90,9 +90,12 @@ freeze. Measured numbers and methodology: `docs/PERFORMANCE.md`.
   fallback; own PNG/JPEG/GIF/WebP/PDF decoders
 - Own text engine: font parsing, fallback, variable fonts, shaping,
   bidi, Arabic/Indic, IME composition, fractional HiDPI scaling
-- Light/dark/system theming, accents, density, animation,
+- Light/dark/system/glass theming (glass chrome; Settings, dialogs,
+  and menus use opaque panels so text stays readable), accents, density, animation,
   AT-SPI accessibility, 7 languages + RTL mirroring
-- Embedded terminal (Unix + Windows ConPTY), drag shelf, Git badges,
+- Embedded terminal (Unix shell; Windows ConPTY, PowerShell by
+  default — `pwsh`, then Windows PowerShell, then cmd — so `ls`
+  works), drag shelf, Git badges,
   paste-clipboard-as-file, sandboxed WASM plugins, signed-update
   mechanism, crash recovery
 
@@ -167,7 +170,8 @@ in nixpkgs); Arch/AUR recipe `packaging/aur/PKGBUILD` (ready to
 submit, not yet on the AUR — build it locally with `makepkg -si`
 from that directory); Linux per-user installer
 `packaging/linux/install.sh`; Windows Inno Setup
-`packaging/windows/crabbyfiles.iss` (see
+`packaging/windows/crabbyfiles.iss` (per-user, unsigned; silent
+install via `/VERYSILENT` for winget-style deployment — see
 `packaging/windows/installer-notes.md`); macOS `.app` via
 `packaging/macos/make-app.sh` (unsigned). Details and the AUR
 submission/update procedure: [`docs/PACKAGING.md`](docs/PACKAGING.md).
@@ -188,6 +192,8 @@ submission/update procedure: [`docs/PACKAGING.md`](docs/PACKAGING.md).
 - `docs/LAUNCH_PLAN.md` — positioning and pre-launch blockers
 - `docs/COMMUNITY.md` — platform directory and support channels
 - `docs/MARKETING.md` — brand voice, cadence, and approved claims
+- `CONTRIBUTORS.md` — contributor, tester, and collaborator credit
+- `docs/GOOD_FIRST_ISSUES.md` — contributor ladder and starter issues
 - `CHANGELOG.md` — history
 
 ## How CrabbyFiles is built — AI disclosure
@@ -224,8 +230,9 @@ Commit history is only part of the story. Testers, bug reporters,
 translators, and ecosystem collaborators are credited by name and
 role in [`CONTRIBUTORS.md`](CONTRIBUTORS.md) — including our first
 real-user tester, who found and verified the fix for the Arch
-Linux blank-text bug, and the first community contributor to claim
-an issue. Merged contributors are also named in `CHANGELOG.md` and
+Linux blank-text bug, and Rutonzu, our first community
+contributor, whose keyboard-shortcuts verification
+(issue #6) merged as PR #8. Merged contributors are also named in `CHANGELOG.md` and
 release notes.
 
 Want your avatar here? Claim a

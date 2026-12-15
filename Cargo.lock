@@ -108,10 +108,177 @@ dependencies = [
 ]
 
 [[package]]
+name = "crabby-archive"
+version = "0.1.3"
+dependencies = [
+ "crabby-core",
+ "crabby-text",
+ "foundation",
+ "platform",
+ "render",
+ "ui",
+]
+
+[[package]]
+name = "crabby-backup"
+version = "0.1.3"
+dependencies = [
+ "crabby-text",
+ "foundation",
+ "platform",
+ "render",
+ "ui",
+]
+
+[[package]]
+name = "crabby-browser"
+version = "0.1.3"
+dependencies = [
+ "crabby-text",
+ "foundation",
+ "platform",
+ "render",
+ "ui",
+]
+
+[[package]]
+name = "crabby-calendar"
+version = "0.1.3"
+dependencies = [
+ "crabby-text",
+ "foundation",
+ "platform",
+ "render",
+ "ui",
+]
+
+[[package]]
 name = "crabby-core"
 version = "0.1.3"
 dependencies = [
  "foundation",
+]
+
+[[package]]
+name = "crabby-devmgr"
+version = "0.1.3"
+dependencies = [
+ "crabby-text",
+ "foundation",
+ "platform",
+ "render",
+ "ui",
+]
+
+[[package]]
+name = "crabby-diskmgr"
+version = "0.1.3"
+dependencies = [
+ "crabby-text",
+ "foundation",
+ "platform",
+ "render",
+ "ui",
+]
+
+[[package]]
+name = "crabby-eventviewer"
+version = "0.1.3"
+dependencies = [
+ "crabby-text",
+ "foundation",
+ "platform",
+ "render",
+ "ui",
+]
+
+[[package]]
+name = "crabby-firewall"
+version = "0.1.3"
+dependencies = [
+ "crabby-text",
+ "foundation",
+ "platform",
+ "render",
+ "ui",
+]
+
+[[package]]
+name = "crabby-mail"
+version = "0.1.3"
+dependencies = [
+ "crabby-text",
+ "foundation",
+ "platform",
+ "render",
+ "ui",
+]
+
+[[package]]
+name = "crabby-media"
+version = "0.1.3"
+dependencies = [
+ "crabby-core",
+ "crabby-text",
+ "foundation",
+ "platform",
+ "render",
+ "ui",
+]
+
+[[package]]
+name = "crabby-notes"
+version = "0.1.3"
+dependencies = [
+ "crabby-text",
+ "foundation",
+ "platform",
+ "render",
+ "ui",
+]
+
+[[package]]
+name = "crabby-pdf"
+version = "0.1.3"
+dependencies = [
+ "crabby-text",
+ "foundation",
+ "platform",
+ "render",
+ "ui",
+]
+
+[[package]]
+name = "crabby-recovery"
+version = "0.1.3"
+dependencies = [
+ "crabby-text",
+ "foundation",
+ "platform",
+ "render",
+ "ui",
+]
+
+[[package]]
+name = "crabby-security"
+version = "0.1.3"
+dependencies = [
+ "crabby-text",
+ "foundation",
+ "platform",
+ "render",
+ "ui",
+]
+
+[[package]]
+name = "crabby-services"
+version = "0.1.3"
+dependencies = [
+ "crabby-text",
+ "foundation",
+ "platform",
+ "render",
+ "ui",
 ]
 
 [[package]]
@@ -131,6 +298,39 @@ version = "0.1.3"
 dependencies = [
  "platform",
  "render",
+]
+
+[[package]]
+name = "crabby-store"
+version = "0.1.3"
+dependencies = [
+ "crabby-text",
+ "foundation",
+ "platform",
+ "render",
+ "ui",
+]
+
+[[package]]
+name = "crabby-task-manager"
+version = "0.1.3"
+dependencies = [
+ "crabby-text",
+ "foundation",
+ "platform",
+ "render",
+ "ui",
+]
+
+[[package]]
+name = "crabby-terminal"
+version = "0.1.3"
+dependencies = [
+ "crabby-text",
+ "foundation",
+ "platform",
+ "render",
+ "ui",
 ]
 
 [[package]]

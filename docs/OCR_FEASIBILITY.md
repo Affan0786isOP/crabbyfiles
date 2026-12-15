@@ -2,8 +2,10 @@
 
 Status: research only, 2026-12-14. No OCR code exists yet; this document
 decides how (and whether) to build it under CrabbyFiles' constraints:
-entirely our own Rust, std-only, **no dependencies above the OS** — no
-third-party crates, no bundled native libraries, identical look and
+pure Rust on our own UI engine with audited pure-Rust crypto
+(ADR 0002) — no C, no frameworks, no bundled native libraries,
+and no new third-party crates without that ADR's justification,
+allowlist, and audit bar; identical look and
 behavior on Windows, Linux, and macOS, low resource use.
 
 ## Why OCR at all

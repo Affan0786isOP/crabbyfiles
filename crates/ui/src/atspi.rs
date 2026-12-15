@@ -66,6 +66,7 @@ pub enum AtspiRole {
     RadioButton = 44,
     ScrollBar = 48,
     StatusBar = 54,
+    ToggleButton = 62,
     ToolBar = 63,
     Tree = 65,
     Entry = 79,
@@ -101,6 +102,7 @@ impl AtspiRole {
             AtspiRole::RadioButton => "radio button",
             AtspiRole::ScrollBar => "scroll bar",
             AtspiRole::StatusBar => "status bar",
+            AtspiRole::ToggleButton => "toggle button",
             AtspiRole::ToolBar => "tool bar",
             AtspiRole::Tree => "tree",
             AtspiRole::Entry => "entry",
@@ -117,6 +119,7 @@ impl AtspiRole {
             // application object above it is added by the bus bridge.
             Role::Window => AtspiRole::Frame,
             Role::Button => AtspiRole::PushButton,
+            Role::ToggleButton => AtspiRole::ToggleButton,
             Role::CheckBox => AtspiRole::CheckBox,
             Role::RadioButton => AtspiRole::RadioButton,
             Role::TextField => AtspiRole::Entry,
@@ -155,6 +158,7 @@ pub enum AtspiState {
     Focusable = 11,
     Focused = 12,
     Modal = 16,
+    MultiSelectable = 18,
     Selectable = 22,
     Selected = 23,
     Sensitive = 24,
@@ -176,6 +180,7 @@ fn role_is_focusable(role: Role) -> bool {
     matches!(
         role,
         Role::Button
+            | Role::ToggleButton
             | Role::CheckBox
             | Role::RadioButton
             | Role::TextField
@@ -195,8 +200,9 @@ fn role_is_focusable(role: Role) -> bool {
 /// - `read_only` is expressed by the *absence* of `Editable` on a text
 ///   field (there is no long-standing read-only state in the classic
 ///   `AtspiStateType` numbering we target).
-/// - `Checked` is only emitted for checkable roles; a checked push button
-///   would be a toggle button, which our `Role` does not distinguish yet.
+/// - `Checked` is only emitted for checkable roles (check box, radio
+///   button, toggle button); callers must not park unrelated flags
+///   (e.g. a pinned tab) in `checked`.
 pub fn states_for(node: &A11yNode) -> Vec<AtspiState> {
     let s = &node.state;
     let mut states = Vec::new();
@@ -217,7 +223,10 @@ pub fn states_for(node: &A11yNode) -> Vec<AtspiState> {
             states.push(AtspiState::Active);
         }
     }
-    if matches!(node.role, Role::CheckBox | Role::RadioButton) {
+    if matches!(
+        node.role,
+        Role::CheckBox | Role::RadioButton | Role::ToggleButton
+    ) {
         states.push(AtspiState::Checkable);
         if s.checked {
             states.push(AtspiState::Checked);
@@ -228,9 +237,24 @@ pub fn states_for(node: &A11yNode) -> Vec<AtspiState> {
         Role::ListItem | Role::TreeItem | Role::Tab | Role::MenuItem
     ) {
         states.push(AtspiState::Selectable);
-        if s.selected {
-            states.push(AtspiState::Selected);
-        }
+    }
+    // Selected also applies to the active sort header (a push button):
+    // without this its `selected` flag was silently dropped on the wire.
+    if s.selected
+        && matches!(
+            node.role,
+            Role::ListItem
+                | Role::TreeItem
+                | Role::Tab
+                | Role::MenuItem
+                | Role::Button
+                | Role::ToggleButton
+        )
+    {
+        states.push(AtspiState::Selected);
+    }
+    if s.multi_selectable {
+        states.push(AtspiState::MultiSelectable);
     }
     if matches!(node.role, Role::TreeItem | Role::Menu) && !node.children.is_empty() {
         states.push(AtspiState::Expandable);
@@ -351,12 +375,15 @@ pub fn get_attributes_reply(node: &A11yNode) -> Value {
     )
 }
 
-/// Interfaces a node implements, for `GetInterfaces() -> as`. Every node
-/// is `Accessible` + `Component`; the rest follow the role.
+/// Interfaces a node *would* implement once the corresponding handlers
+/// exist, by role. This is the planned mapping only: the runtime server
+/// must not advertise these until they answer (see
+/// [`served_interfaces_for`], which is what `GetInterfaces` returns).
 pub fn interfaces_for(node: &A11yNode) -> Vec<&'static str> {
     let mut ifaces = vec![IFACE_ACCESSIBLE, IFACE_COMPONENT];
     match node.role {
         Role::Button
+        | Role::ToggleButton
         | Role::CheckBox
         | Role::RadioButton
         | Role::Link
@@ -377,7 +404,22 @@ pub fn interfaces_for(node: &A11yNode) -> Vec<&'static str> {
     ifaces
 }
 
-/// `GetInterfaces() -> as`
+/// Interfaces the runtime server actually answers for a node today.
+/// No silent advertising: Action/Text/EditableText/Value/Selection stay
+/// unclaimed until their handlers are wired to the app.
+pub fn served_interfaces_for(_node: &A11yNode) -> Vec<&'static str> {
+    vec![IFACE_ACCESSIBLE, IFACE_COMPONENT]
+}
+
+/// `Description` property value (`s`): the node's value (file kind/size,
+/// place path, field contents, status detail). Without this the value
+/// built into the tree never reached the wire at all.
+pub fn get_description_reply(node: &A11yNode) -> Value {
+    Value::String(node.value.clone().unwrap_or_default())
+}
+
+/// `GetInterfaces() -> as` (planned mapping; the server overrides with
+/// [`served_interfaces_for`]).
 pub fn get_interfaces_reply(node: &A11yNode) -> Value {
     Value::array(
         "s",
@@ -461,6 +503,7 @@ mod tests {
         for role in [
             Role::Window,
             Role::Button,
+            Role::ToggleButton,
             Role::CheckBox,
             Role::RadioButton,
             Role::TextField,
@@ -607,6 +650,75 @@ mod tests {
         assert!(interfaces_for(list).contains(&IFACE_SELECTION));
         let item = &list.children[0];
         assert!(interfaces_for(item).contains(&IFACE_ACTION));
+    }
+
+    #[test]
+    fn toggle_multi_selected_and_description() {
+        // Toggle button: role 62, checkable + checked + focusable.
+        let toggle = A11yNode::new(
+            1,
+            Role::ToggleButton,
+            "Preview",
+            Rect::new(0.0, 0.0, 40.0, 30.0),
+        )
+        .state(A11yState {
+            checked: true,
+            ..Default::default()
+        });
+        assert_eq!(AtspiRole::from_role(Role::ToggleButton).value(), 62);
+        assert_eq!(
+            AtspiRole::from_role(Role::ToggleButton).name(),
+            "toggle button"
+        );
+        let states = states_for(&toggle);
+        for expected in [
+            AtspiState::Checkable,
+            AtspiState::Checked,
+            AtspiState::Focusable,
+        ] {
+            assert!(states.contains(&expected), "missing {expected:?}");
+        }
+        assert!(toggle.is_focusable());
+        assert!(interfaces_for(&toggle).contains(&IFACE_ACTION));
+        // ...but Action is not served yet, so it must not be advertised.
+        assert_eq!(
+            served_interfaces_for(&toggle),
+            vec![IFACE_ACCESSIBLE, IFACE_COMPONENT]
+        );
+
+        // Active sort header: selected push button keeps Selected.
+        let sort = A11yNode::new(
+            2,
+            Role::Button,
+            "Sort by Name",
+            Rect::new(0.0, 0.0, 80.0, 30.0),
+        )
+        .state(A11yState {
+            selected: true,
+            ..Default::default()
+        });
+        assert!(states_for(&sort).contains(&AtspiState::Selected));
+
+        // Multi-selectable file list; single-select list stays clean.
+        let list = A11yNode::new(3, Role::List, "Files", Rect::new(0.0, 0.0, 400.0, 300.0)).state(
+            A11yState {
+                multi_selectable: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(AtspiState::MultiSelectable.value(), 18);
+        assert!(states_for(&list).contains(&AtspiState::MultiSelectable));
+        let single = A11yNode::new(4, Role::List, "Places", Rect::new(0.0, 0.0, 200.0, 300.0));
+        assert!(!states_for(&single).contains(&AtspiState::MultiSelectable));
+
+        // Value reaches the wire as Description; absent value is empty.
+        let item = A11yNode::new(5, Role::ListItem, "a.txt", Rect::new(0.0, 0.0, 100.0, 30.0))
+            .value("Text, 12 B");
+        assert_eq!(
+            get_description_reply(&item),
+            Value::String("Text, 12 B".into())
+        );
+        assert_eq!(get_description_reply(&single), Value::String(String::new()));
     }
 
     #[test]

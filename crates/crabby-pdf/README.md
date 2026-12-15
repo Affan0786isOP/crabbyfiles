@@ -1,0 +1,78 @@
+# Crabby PDF
+
+PDF reader / editor-lite for the Crabby suite, on the CrabbyFiles
+engine: own platform/render/text/ui crates, pure Rust, no C, no
+frameworks, no webview. Page rendering reuses `render::PdfDocument`
+read-only (xref streams, object streams, filters, fonts).
+
+Standalone crate for now (own `[workspace]` table, own lockfile) so
+parallel P1 suite work never touches the shipped workspace.
+Integration: add `crates/crabby-pdf` to the workspace members and
+drop the `[workspace]` table from this crate's `Cargo.toml`.
+
+## Run
+
+```sh
+cargo run -- [file.pdf] [--theme light|dark|glass]
+```
+
+No file opens a generated 3-page sample document (real PDF bytes
+through the same open/render/search path). Drag and drop a PDF onto
+the window to open it; **Open** lists recent files with last-read
+page.
+
+Keys: PageUp/PageDown/arrows navigate, Ctrl+F search, Ctrl+plus /
+minus / 0 zoom, Ctrl+P print setup, Ctrl+S save annotations,
+R rotate view, Esc close dialog/search.
+
+QA hooks: `CRABBY_PDF_RENDER=/path/out.ppm` renders headless and
+exits, `CRABBY_PDF_DEMO=1` seeds a highlight + note and opens
+search, `CRABBY_PDF_THEME=light|dark|glass`, `CRABBY_PDF_PAGE=n`.
+
+## What works (P1)
+
+- Open model: file / bytes / sample, Info title+author, page count,
+  sizes, thumbnails, summary; encrypted/corrupt errors surfaced.
+- Navigation: prev/next/first/last, typed page numbers, outline
+  jumps, thumbnail sidebar, recent files reopen at last page.
+- Zoom: fit page, fit width, actual size, Acrobat-style ladder,
+  Ctrl+wheel, scroll clamping, view rotation (image + annotation
+  rects rotate together).
+- Outline/bookmarks sidebar with page numbers and depth indent.
+- Text search: find all, next/prev with wrap, case/whole-word
+  options in the model, snippets, status count.
+- Annotations: highlight by dragging, sticky notes with editor
+  dialog, sidebar list, page+rect in PDF points, persisted to a
+  human-readable sidecar (`report.pdf.crabby.json`) next to the PDF.
+- Print setup model: paper, orientation, copies, page ranges
+  (`1-3,5`, reversed ranges), fit/actual scale, color, duplex,
+  sheet-count summary, validation errors.
+- Light / Dark / Glass themes (navy/crab/paper brand), opaque
+  dialogs in every theme.
+
+## Honest limits
+
+- Outline/metadata/text scanning reads uncompressed indirect
+  objects. PDFs hiding catalog/outline/page objects in object
+  streams still render fully, but may show no outline and no
+  searchable text (the UI says so instead of faking it).
+- Text extraction does not apply ToUnicode CMaps, so CID-keyed
+  fonts can extract as gibberish; standard WinAnsi text is clean.
+  Search hits jump to the page; on-page match rectangles need
+  glyph positions the render crate does not expose yet.
+- Annotations live in the sidecar; the PDF itself is not rewritten
+  yet (model is shaped for baking real `/Annots` later).
+- Print is a validated setup model; OS spooler output (GDI/CUPS/
+  macOS) is a later platform slice.
+- No form filling, signatures, or text editing in P1.
+
+## Layout
+
+- `src/document.rs` — open model over `render::PdfDocument`
+- `src/scan.rs` — outline/metadata/text scan (scope above)
+- `src/view.rs` — navigation, zoom/fit, rotation
+- `src/search.rs`, `src/annotations.rs`, `src/recent.rs`,
+  `src/print.rs` — feature models, all unit-tested
+- `src/sample.rs` — generated sample PDF
+- `src/json.rs` — own minimal JSON for sidecars (no new deps)
+- `src/main.rs` — GUI on platform/render/text/ui

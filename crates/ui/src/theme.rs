@@ -106,6 +106,23 @@ impl Theme {
         t.radius_lg = 16.0;
         t
     }
+    /// Opaque surface for modal dialogs/overlays. Glass chrome is
+    /// translucent by design, but dialog content must never let the
+    /// file list behind it bleed through and hurt readability.
+    pub fn dialog_surface(&self) -> Color {
+        if self.is_glass() {
+            Color::rgb(0x1a, 0x32, 0x52)
+        } else {
+            self.surface.with_alpha(255)
+        }
+    }
+    pub fn dialog_card(&self) -> Color {
+        if self.is_glass() {
+            Color::rgb(0x21, 0x3d, 0x63)
+        } else {
+            self.surface.with_alpha(255)
+        }
+    }
     pub fn is_glass(&self) -> bool {
         self.kind == ThemeKind::Glass
     }
@@ -197,6 +214,7 @@ mod tests {
         let g = Theme::glass();
         assert!(g.is_glass() && g.is_dark());
         assert!(g.surface.a < 255 && g.border.a < 255);
+        assert_eq!(g.dialog_surface().a, 255);
         assert!(g.radius_lg > Theme::dark().radius_lg);
     }
     #[test]

@@ -148,7 +148,7 @@ into the forum's post guidelines / default template:
 🆘 Before you post — copy this template:
 
 **OS + version:** (e.g. Windows 11 24H2 / Ubuntu 24.04 / macOS 15)
-**CrabbyFiles version:** (Settings → About, e.g. 0.1.0)
+**CrabbyFiles version:** (Settings → About, e.g. 0.1.3)
 **What I was trying to do:**
 **What happened instead:**
 **What I already tried:**
@@ -168,7 +168,7 @@ copy-pasteable into an issue:
 🐛 Bug report — copy this template:
 
 **OS + version:** (e.g. Windows 11 24H2 / Ubuntu 24.04 / macOS 15)
-**CrabbyFiles version:** (Settings → About, e.g. 0.1.0)
+**CrabbyFiles version:** (Settings → About, e.g. 0.1.3)
 **Steps to reproduce:**
 1.
 2.

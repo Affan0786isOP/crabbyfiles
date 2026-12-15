@@ -1,0 +1,79 @@
+//! Crabby Notes core: note model, notebooks/tags/pin/archive/trash,
+//! a markdown-subset parser producing structured blocks, checklist
+//! state, attachment metadata, full-text search, local persistence
+//! and markdown import/export.
+//!
+//! Pure Rust, no new dependencies. The GUI binary (`main.rs`) is a
+//! three-pane notes window on the shared Crabby UI engine
+//! (foundation/platform/render/text/ui path crates).
+
+pub mod markdown;
+pub mod model;
+pub mod persist;
+pub mod png;
+pub mod search;
+
+pub use markdown::{parse_inline, parse_markdown, Block, Span};
+pub use model::{demo_store, Attachment, Id, Note, Notebook, Store, View};
+pub use persist::{
+    deserialize_store, export_all_markdown, export_note_markdown, import_into, import_markdown_dir,
+    load_store, parse_imported_markdown, save_store, serialize_store, slugify, ImportedNote,
+    StoreError,
+};
+pub use png::encode_png_argb;
+pub use search::{Hit, SearchIndex};
+
+/// Wall-clock Unix seconds for the GUI (core APIs take `now`).
+pub fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Short relative date label for note cards: `Today`, `Yesterday`,
+/// `3d ago`, or `2026-12-15` for older notes. `now`/`then` are
+/// Unix seconds; day boundaries use UTC (display nicety only).
+pub fn relative_date(now: i64, then: i64) -> String {
+    let days = (now.div_euclid(86_400)) - (then.div_euclid(86_400));
+    match days {
+        i64::MIN..=-1 => civil_date(then),
+        0 => "Today".into(),
+        1 => "Yesterday".into(),
+        2..=30 => format!("{days}d ago"),
+        _ => civil_date(then),
+    }
+}
+
+/// `YYYY-MM-DD` (UTC) from Unix seconds, via the civil-from-days
+/// algorithm (Howard Hinnant), no date crate needed.
+pub fn civil_date(unix: i64) -> String {
+    let z = unix.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates() {
+        // 2026-12-15 12:00 UTC
+        let t = 1_767_744_000 + 4_320_000; // sanity via civil_date below
+        assert_eq!(civil_date(0), "1970-01-01");
+        assert_eq!(civil_date(1_700_000_000), "2023-11-14");
+        assert_eq!(relative_date(t, t), "Today");
+        assert_eq!(relative_date(t, t - 86_400), "Yesterday");
+        assert_eq!(relative_date(t, t - 3 * 86_400), "3d ago");
+        assert_eq!(relative_date(t, 0), "1970-01-01");
+    }
+}

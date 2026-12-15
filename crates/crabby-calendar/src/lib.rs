@@ -1,0 +1,28 @@
+//! Crabby Calendar core: event model, recurrence expansion,
+//! month/week/day/agenda view models, reminders, multiple coloured
+//! calendars, search, and ICS import/export.
+//!
+//! Pure std (no new dependencies); the binary (`main.rs`) renders
+//! this with the Crabby UI engine (own platform/render/text/theme
+//! crates, no frameworks, no webview).
+//!
+//! Timezone model is deliberately honest: UTC, fixed offsets, and
+//! floating wall time are exact; named IANA zones imported from ICS
+//! are preserved but labelled offset-unresolved until a tz database
+//! lands (see [`datetime::TimeZone`]).
+
+pub mod datetime;
+pub mod demo;
+pub mod ics;
+pub mod model;
+pub mod png;
+pub mod views;
+
+pub use datetime::{Date, DateTime, TimeOfDay, TimeZone, TzKind, Weekday};
+pub use ics::{parse_ics, write_ics, IcsError, IcsImport};
+pub use model::{
+    Calendar, CalendarStore, Event, EventStatus, Frequency, Occurrence, RecurrenceRule, Reminder,
+    ReminderAction, ReminderDue, WeekdayRule,
+};
+pub use png::encode_png_argb;
+pub use views::{agenda_view, day_view, month_view, week_view, ViewKind};

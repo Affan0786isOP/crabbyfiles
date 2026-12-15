@@ -2,11 +2,24 @@
 
 All notable changes to CrabbyFiles. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow the crate
-version (currently 0.1.2, pre-release).
+version (currently 0.1.3, pre-release).
 
 ## [Unreleased]
 
+### Performance
+- **Glass panel interior fast paths**: deep-interior pixels skip the
+  refraction direction/sqrt math, the specular-rim blend is skipped
+  away from the edge, and the top sheen is computed once per row.
+  Output is bit-identical (golden-pixel test); combined with the
+  region-sized downsampled backdrop snapshot and reused scratch
+  buffer, glass chrome allocates nothing in steady state.
+
 ### Fixed
+- **Glass dialogs/menus/Settings are opaque**: in the glass theme,
+  Settings, dialogs, menus, Quick Look, and other overlay panels
+  now paint solid fills instead of translucent tints, so the file
+  list no longer shows through their text. Glass chrome (tabs,
+  toolbar, sidebar) is unchanged; light/dark are pixel-identical.
 - **Arch Linux blank UI text + window-title mojibake** (issue #1,
   reported by u/zelenin on Reddit — thank you): font discovery no
   longer trusts fixed Debian paths
@@ -23,6 +36,9 @@ version (currently 0.1.2, pre-release).
   `CRABBY_FONT_DIRS` overrides the search dirs.
 
 ### Added
+- **First community contribution merged**: Rutonzu verified the
+  user guide's keyboard shortcuts table against the key handlers
+  (issue #6, PR #8) — thank you, and welcome.
 - **rustls TLS prototype, quarantined** (ADR 0002 migration step 2,
   `docs/RUSTLS_PROTOTYPE.md`): `crates/tls-rustls/` wires rustls
   0.23.48 (`default-features = false`, `custom-provider`, so no
@@ -38,9 +54,20 @@ version (currently 0.1.2, pre-release).
   not use in production, and the blockers to a default switch are
   listed in the prototype doc.
 
-## [0.1.2] - 2026-12-14
+### Changed
+- **Windows terminal defaults to PowerShell**: the embedded
+  ConPTY terminal now runs PowerShell 7 (`pwsh.exe`) when present,
+  then Windows PowerShell (`powershell.exe`), then `%COMSPEC%`/cmd
+  — so Unix-style aliases like `ls` work out of the box instead of
+  landing in cmd.exe. Not yet verified on real Windows hardware.
+- **Windows installer**: Inno Setup script bumped to 0.1.3;
+  silent install (`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`,
+  per-user, no admin) documented for winget-style deployment.
+  Builds remain unsigned.
+
+## [0.1.3] - 2026-12-14
 - **AUR packaging (ROADMAP Phase 3, step 1)** — source `PKGBUILD` +
-  `.SRCINFO` in `packaging/aur/` for `crabbyfiles` 0.1.2-1: builds
+  `.SRCINFO` in `packaging/aur/` for `crabbyfiles` 0.1.3-1: builds
   the tagged GitHub release with `cargo build --release --locked`
   (fetch in `prepare()`, offline build/check), depends only on
   `libx11` + `hicolor-icon-theme` (Vulkan/fonts are optdepends),

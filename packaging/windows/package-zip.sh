@@ -21,7 +21,7 @@ dist_dir="$repo_root/dist"
 
 version="${VERSION:-$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
     "$repo_root/crates/app/Cargo.toml" | head -n 1)}"
-version="${version:-0.1.0}"
+[ -n "$version" ] || { echo "could not parse version from crates/app/Cargo.toml; set VERSION" >&2; exit 1; }
 
 if [ "${SKIP_BUILD:-0}" != "1" ]; then
     (cd "$repo_root" && cargo build --release --target "$target" \

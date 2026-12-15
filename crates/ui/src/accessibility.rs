@@ -7,6 +7,9 @@ use foundation::Rect;
 pub enum Role {
     Window,
     Button,
+    /// Toolbar-style on/off button without a separate check indicator
+    /// (AT-SPI toggle button / UIA Toggle pattern), unlike CheckBox.
+    ToggleButton,
     CheckBox,
     RadioButton,
     TextField,
@@ -37,6 +40,9 @@ pub struct A11yState {
     pub expanded: bool,
     pub disabled: bool,
     pub read_only: bool,
+    /// Container allows several children selected at once (file list),
+    /// as opposed to single-select lists/tab lists.
+    pub multi_selectable: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -99,6 +105,7 @@ impl A11yNode {
             && matches!(
                 self.role,
                 Role::Button
+                    | Role::ToggleButton
                     | Role::CheckBox
                     | Role::RadioButton
                     | Role::TextField

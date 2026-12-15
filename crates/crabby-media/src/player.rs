@@ -1,0 +1,617 @@
+//! Playback state machine, queue, shuffle/repeat, and the audio
+//! output seam.
+//!
+//! HONEST STUB: P1 has no decoder and no audio/video device output.
+//! [`StubOutput`] accepts the same commands a real backend will, but
+//! produces silence and says so in its label; the UI shows that label
+//! next to the transport. The state machine itself is real: position
+//! advances with `tick`, end-of-track, seek, shuffle order, repeat
+//! modes, and history-based previous all behave as they will with a
+//! real backend, so wiring one later is an output swap, not a rewrite.
+
+use crate::library::Library;
+use crate::playlist::RecentlyPlayed;
+use crate::subtitles::SubtitleSelection;
+use crate::track::Track;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlaybackState {
+    #[default]
+    Stopped,
+    Playing,
+    Paused,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RepeatMode {
+    #[default]
+    Off,
+    All,
+    One,
+}
+
+impl RepeatMode {
+    pub fn cycle(self) -> Self {
+        match self {
+            RepeatMode::Off => RepeatMode::All,
+            RepeatMode::All => RepeatMode::One,
+            RepeatMode::One => RepeatMode::Off,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            RepeatMode::Off => "Repeat off",
+            RepeatMode::All => "Repeat all",
+            RepeatMode::One => "Repeat one",
+        }
+    }
+}
+
+/// Commands a real decoder/output backend will implement.
+pub trait AudioOutput {
+    /// Human label shown in the UI; a stub must say it is a stub.
+    fn label(&self) -> &str;
+    fn is_real(&self) -> bool;
+    fn start(&mut self, track: &Track);
+    fn pause(&mut self);
+    fn resume(&mut self);
+    fn stop(&mut self);
+    fn seek(&mut self, position_secs: f64);
+    fn set_volume(&mut self, volume: f32);
+}
+
+/// P1 output: records commands, produces no sound. Never presented
+/// as real playback anywhere in the UI.
+#[derive(Clone, Debug, Default)]
+pub struct StubOutput {
+    pub started: Vec<u64>,
+    pub seeks: Vec<f64>,
+    pub volume: f32,
+    pub playing: bool,
+}
+
+impl AudioOutput for StubOutput {
+    fn label(&self) -> &str {
+        "Stub output - no audio device wired yet (P1)"
+    }
+    fn is_real(&self) -> bool {
+        false
+    }
+    fn start(&mut self, track: &Track) {
+        self.started.push(track.id);
+        self.playing = true;
+    }
+    fn pause(&mut self) {
+        self.playing = false;
+    }
+    fn resume(&mut self) {
+        self.playing = true;
+    }
+    fn stop(&mut self) {
+        self.playing = false;
+    }
+    fn seek(&mut self, position_secs: f64) {
+        self.seeks.push(position_secs);
+    }
+    fn set_volume(&mut self, volume: f32) {
+        self.volume = volume;
+    }
+}
+
+/// Deterministic xorshift64* — shuffle must be reproducible in tests
+/// and must not need a rand dependency (ADR 0002). Seed it from the
+/// clock in the app, fixed in tests.
+#[derive(Clone, Debug)]
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new(seed: u64) -> Self {
+        Self(if seed == 0 {
+            0x9E37_79B9_7F4A_7C15
+        } else {
+            seed
+        })
+    }
+    pub fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+    pub fn below(&mut self, n: usize) -> usize {
+        if n == 0 {
+            0
+        } else {
+            (self.next_u64() % n as u64) as usize
+        }
+    }
+    pub fn shuffle<T>(&mut self, items: &mut [T]) {
+        for i in (1..items.len()).rev() {
+            let j = self.below(i + 1);
+            items.swap(i, j);
+        }
+    }
+}
+
+/// Queue + transport. The queue holds track ids in *play order*;
+/// `order` maps play position -> queue index so toggling shuffle
+/// never loses the original queue or the current track.
+#[derive(Clone, Debug)]
+pub struct Player {
+    pub state: PlaybackState,
+    pub queue: Vec<u64>,
+    order: Vec<usize>,
+    /// Index into `order` (play position), if anything is loaded.
+    cursor: Option<usize>,
+    pub position_secs: f64,
+    pub shuffle: bool,
+    pub repeat: RepeatMode,
+    pub volume: f32,
+    pub muted: bool,
+    /// Played track ids, oldest first; powers shuffle-aware previous.
+    history: Vec<u64>,
+    pub subtitles: SubtitleSelection,
+    pub output: StubOutput,
+    rng: Rng,
+}
+
+impl Default for Player {
+    fn default() -> Self {
+        Self::new(0xC0FF_EE15_600D_F00D)
+    }
+}
+
+impl Player {
+    pub fn new(shuffle_seed: u64) -> Self {
+        Self {
+            state: PlaybackState::Stopped,
+            queue: Vec::new(),
+            order: Vec::new(),
+            cursor: None,
+            position_secs: 0.0,
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            volume: 0.8,
+            muted: false,
+            history: Vec::new(),
+            subtitles: SubtitleSelection::off(),
+            output: StubOutput::default(),
+            rng: Rng::new(shuffle_seed),
+        }
+    }
+
+    pub fn current_id(&self) -> Option<u64> {
+        self.cursor
+            .and_then(|c| self.order.get(c))
+            .and_then(|qi| self.queue.get(*qi))
+            .copied()
+    }
+
+    pub fn current<'a>(&self, library: &'a Library) -> Option<&'a Track> {
+        self.current_id().and_then(|id| library.get(id))
+    }
+
+    /// Upcoming ids in play order (after the cursor), for "Up next".
+    pub fn up_next(&self, limit: usize) -> Vec<u64> {
+        let Some(cursor) = self.cursor else {
+            return Vec::new();
+        };
+        self.order
+            .iter()
+            .skip(cursor + 1)
+            .take(limit)
+            .filter_map(|qi| self.queue.get(*qi).copied())
+            .collect()
+    }
+
+    /// Replace the queue and start at `start_index` (queue index).
+    /// Unknown ids are kept in the queue but skipped when reached.
+    pub fn play_queue(
+        &mut self,
+        library: &Library,
+        ids: Vec<u64>,
+        start_index: usize,
+        recent: &mut RecentlyPlayed,
+        now_secs: u64,
+    ) {
+        self.queue = ids;
+        self.rebuild_order(start_index);
+        self.cursor = if self.order.is_empty() { None } else { Some(0) };
+        self.history.clear();
+        self.start_current(library, recent, now_secs);
+    }
+
+    /// Append to the queue ("Play next" inserts after current).
+    pub fn enqueue(&mut self, id: u64, play_next: bool) {
+        self.queue.push(id);
+        let qi = self.queue.len() - 1;
+        if play_next {
+            if let Some(cursor) = self.cursor {
+                self.order.insert((cursor + 1).min(self.order.len()), qi);
+                return;
+            }
+        }
+        self.order.push(qi);
+    }
+
+    pub fn clear_queue(&mut self) {
+        self.stop();
+        self.queue.clear();
+        self.order.clear();
+        self.cursor = None;
+        self.history.clear();
+    }
+
+    fn rebuild_order(&mut self, start_queue_index: usize) {
+        self.order = (0..self.queue.len()).collect();
+        if self.shuffle && self.order.len() > 1 {
+            // Current track stays first; the rest shuffles behind it.
+            let start = start_queue_index.min(self.queue.len() - 1);
+            self.order.retain(|qi| *qi != start);
+            self.rng.shuffle(&mut self.order);
+            self.order.insert(0, start);
+        } else if start_queue_index > 0 && start_queue_index < self.queue.len() {
+            self.order.rotate_left(start_queue_index);
+        }
+    }
+
+    pub fn set_shuffle(&mut self, on: bool) {
+        if self.shuffle == on {
+            return;
+        }
+        self.shuffle = on;
+        let current_qi = self
+            .cursor
+            .and_then(|c| self.order.get(c).copied())
+            .unwrap_or(0);
+        // Rebuild around the current track, keeping it at the cursor.
+        let cursor = self.cursor.unwrap_or(0);
+        let played: Vec<usize> = self.order.iter().take(cursor).copied().collect();
+        let mut rest: Vec<usize> = (0..self.queue.len())
+            .filter(|qi| *qi != current_qi && !played.contains(qi))
+            .collect();
+        if on {
+            self.rng.shuffle(&mut rest);
+        }
+        self.order = played;
+        if !self.queue.is_empty() {
+            self.order.push(current_qi);
+        }
+        self.order.extend(rest);
+        self.cursor = if self.queue.is_empty() {
+            None
+        } else {
+            Some(cursor.min(self.order.len() - 1))
+        };
+    }
+
+    fn start_current(
+        &mut self,
+        library: &Library,
+        recent: &mut RecentlyPlayed,
+        now_secs: u64,
+    ) -> bool {
+        // Skip ids that no longer resolve in the library.
+        while let Some(id) = self.current_id() {
+            if let Some(track) = library.get(id) {
+                self.position_secs = 0.0;
+                self.state = PlaybackState::Playing;
+                self.output.start(track);
+                self.subtitles = SubtitleSelection::auto(&track.subtitles, "en");
+                if self.history.last() != Some(&id) {
+                    self.history.push(id);
+                }
+                recent.record(id, now_secs);
+                return true;
+            }
+            // Unresolvable: advance or stop.
+            match self.cursor {
+                Some(c) if c + 1 < self.order.len() => self.cursor = Some(c + 1),
+                _ => break,
+            }
+        }
+        self.state = PlaybackState::Stopped;
+        self.position_secs = 0.0;
+        self.output.stop();
+        false
+    }
+
+    pub fn pause(&mut self) {
+        if self.state == PlaybackState::Playing {
+            self.state = PlaybackState::Paused;
+            self.output.pause();
+        }
+    }
+
+    pub fn resume(&mut self) {
+        if self.state == PlaybackState::Paused {
+            self.state = PlaybackState::Playing;
+            self.output.resume();
+        }
+    }
+
+    pub fn toggle(&mut self, library: &Library, recent: &mut RecentlyPlayed, now_secs: u64) {
+        match self.state {
+            PlaybackState::Playing => self.pause(),
+            PlaybackState::Paused => self.resume(),
+            PlaybackState::Stopped => {
+                if self.cursor.is_some() {
+                    self.start_current(library, recent, now_secs);
+                }
+            }
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.state = PlaybackState::Stopped;
+        self.position_secs = 0.0;
+        self.output.stop();
+    }
+
+    /// Seek within the current track, clamped to [0, duration].
+    /// Unknown duration: clamp at 0 only. Seeking to the exact end
+    /// while playing triggers end-of-track on the next tick.
+    pub fn seek(&mut self, library: &Library, position_secs: f64) {
+        let duration = self
+            .current(library)
+            .and_then(|t| t.duration_secs)
+            .unwrap_or(f64::INFINITY);
+        self.position_secs = position_secs.clamp(0.0, duration);
+        self.output.seek(self.position_secs);
+    }
+
+    pub fn seek_by(&mut self, library: &Library, delta_secs: f64) {
+        self.seek(library, self.position_secs + delta_secs);
+    }
+
+    pub fn next(&mut self, library: &Library, recent: &mut RecentlyPlayed, now_secs: u64) -> bool {
+        let Some(cursor) = self.cursor else {
+            return false;
+        };
+        if cursor + 1 < self.order.len() {
+            self.cursor = Some(cursor + 1);
+            return self.start_current(library, recent, now_secs);
+        }
+        if self.repeat == RepeatMode::All && !self.order.is_empty() {
+            self.cursor = Some(0);
+            return self.start_current(library, recent, now_secs);
+        }
+        self.stop();
+        false
+    }
+
+    /// Previous: restart the track if >3s in (standard player
+    /// behavior), else step back through actual play history.
+    pub fn previous(
+        &mut self,
+        library: &Library,
+        recent: &mut RecentlyPlayed,
+        now_secs: u64,
+    ) -> bool {
+        if self.position_secs > 3.0 {
+            self.seek(library, 0.0);
+            if self.state == PlaybackState::Stopped {
+                self.state = PlaybackState::Paused;
+            }
+            return true;
+        }
+        // History's last entry is the current track; step to the one
+        // before it and reposition the cursor to match.
+        if self.history.len() >= 2 {
+            self.history.pop();
+            let target = *self.history.last().unwrap();
+            if let Some(pos) = self
+                .order
+                .iter()
+                .position(|qi| self.queue.get(*qi) == Some(&target))
+            {
+                self.cursor = Some(pos);
+                // start_current re-pushes history only if different;
+                // pop again so it records cleanly.
+                self.history.pop();
+                return self.start_current(library, recent, now_secs);
+            }
+        }
+        self.seek(library, 0.0);
+        true
+    }
+
+    /// Advance the clock. Only `Playing` moves; reaching the end of
+    /// a known-duration track applies repeat/next/stop rules.
+    /// Returns true when the current track changed or playback ended.
+    pub fn tick(
+        &mut self,
+        library: &Library,
+        dt_secs: f64,
+        recent: &mut RecentlyPlayed,
+        now_secs: u64,
+    ) -> bool {
+        if self.state != PlaybackState::Playing || dt_secs <= 0.0 {
+            return false;
+        }
+        self.position_secs += dt_secs;
+        let Some(duration) = self.current(library).and_then(|t| t.duration_secs) else {
+            return false; // unknown duration: plays until user acts
+        };
+        if self.position_secs < duration {
+            return false;
+        }
+        match self.repeat {
+            RepeatMode::One => {
+                self.position_secs = 0.0;
+                if let Some(track) = self.current(library) {
+                    let track = track.clone();
+                    self.output.start(&track);
+                    recent.record(track.id, now_secs);
+                }
+                true
+            }
+            _ => {
+                let overflow = self.position_secs - duration;
+                let advanced = self.next(library, recent, now_secs);
+                if advanced && self.state == PlaybackState::Playing {
+                    // Carry the overshoot into the next track.
+                    self.position_secs = overflow.min(
+                        self.current(library)
+                            .and_then(|t| t.duration_secs)
+                            .unwrap_or(overflow),
+                    );
+                }
+                true
+            }
+        }
+    }
+
+    pub fn set_volume(&mut self, volume: f32) {
+        self.volume = volume.clamp(0.0, 1.0);
+        if self.volume > 0.0 {
+            self.muted = false;
+        }
+        self.output
+            .set_volume(if self.muted { 0.0 } else { self.volume });
+    }
+
+    pub fn toggle_mute(&mut self) {
+        self.muted = !self.muted;
+        self.output
+            .set_volume(if self.muted { 0.0 } else { self.volume });
+    }
+
+    /// 0.0..=1.0 progress, `None` when duration is unknown.
+    pub fn progress(&self, library: &Library) -> Option<f32> {
+        let duration = self.current(library)?.duration_secs?;
+        if duration <= 0.0 {
+            return None;
+        }
+        Some((self.position_secs / duration).clamp(0.0, 1.0) as f32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn library_with(durations: &[f64]) -> (Library, Vec<u64>) {
+        let mut lib = Library::new();
+        let mut ids = Vec::new();
+        for (i, d) in durations.iter().enumerate() {
+            let mut t = Track::from_path(0, PathBuf::from(format!("/m/track{i}.mp3")), 1).unwrap();
+            t.duration_secs = Some(*d);
+            ids.push(lib.insert(t));
+        }
+        (lib, ids)
+    }
+
+    #[test]
+    fn play_pause_seek_tick_and_end_of_queue() {
+        let (lib, ids) = library_with(&[10.0, 20.0]);
+        let mut recent = RecentlyPlayed::default();
+        let mut p = Player::new(42);
+        p.play_queue(&lib, ids.clone(), 0, &mut recent, 1000);
+        assert_eq!(p.state, PlaybackState::Playing);
+        assert_eq!(p.current_id(), Some(ids[0]));
+        assert!(!p.output.is_real()); // stub must stay honest
+
+        p.tick(&lib, 4.0, &mut recent, 1004);
+        assert_eq!(p.position_secs, 4.0);
+        p.pause();
+        p.tick(&lib, 4.0, &mut recent, 1008);
+        assert_eq!(p.position_secs, 4.0); // paused: no advance
+        p.resume();
+        p.seek(&lib, 999.0);
+        assert_eq!(p.position_secs, 10.0); // clamped to duration
+        p.seek_by(&lib, -30.0);
+        assert_eq!(p.position_secs, 0.0);
+
+        // Run past the end: advances to track 2 with overshoot.
+        p.seek(&lib, 9.0);
+        assert!(p.tick(&lib, 2.5, &mut recent, 1010));
+        assert_eq!(p.current_id(), Some(ids[1]));
+        assert_eq!(p.position_secs, 1.5);
+
+        // End of queue with repeat off: stops.
+        p.seek(&lib, 19.0);
+        assert!(p.tick(&lib, 2.0, &mut recent, 1012));
+        assert_eq!(p.state, PlaybackState::Stopped);
+        assert_eq!(recent.play_count(ids[0]), 1);
+    }
+
+    #[test]
+    fn repeat_one_and_all() {
+        let (lib, ids) = library_with(&[5.0, 5.0]);
+        let mut recent = RecentlyPlayed::default();
+        let mut p = Player::new(7);
+        p.repeat = RepeatMode::One;
+        p.play_queue(&lib, ids.clone(), 0, &mut recent, 0);
+        p.tick(&lib, 6.0, &mut recent, 6);
+        assert_eq!(p.current_id(), Some(ids[0]));
+        assert_eq!(p.position_secs, 0.0);
+
+        p.repeat = RepeatMode::All;
+        p.next(&lib, &mut recent, 10);
+        assert_eq!(p.current_id(), Some(ids[1]));
+        p.next(&lib, &mut recent, 11); // wraps
+        assert_eq!(p.current_id(), Some(ids[0]));
+    }
+
+    #[test]
+    fn shuffle_keeps_current_first_and_covers_queue() {
+        let (lib, ids) = library_with(&[60.0; 8]);
+        let mut recent = RecentlyPlayed::default();
+        let mut p = Player::new(1234);
+        p.shuffle = true;
+        p.play_queue(&lib, ids.clone(), 3, &mut recent, 0);
+        assert_eq!(p.current_id(), Some(ids[3]));
+        let mut seen = vec![ids[3]];
+        seen.extend(p.up_next(20));
+        seen.sort_unstable();
+        let mut all = ids.clone();
+        all.sort_unstable();
+        assert_eq!(seen, all); // permutation, no loss/dupe
+
+        // Deterministic for a fixed seed.
+        let mut p2 = Player::new(1234);
+        p2.shuffle = true;
+        p2.play_queue(&lib, ids.clone(), 3, &mut recent, 0);
+        assert_eq!(p.up_next(20), p2.up_next(20));
+    }
+
+    #[test]
+    fn previous_restarts_then_walks_history() {
+        let (lib, ids) = library_with(&[60.0, 60.0, 60.0]);
+        let mut recent = RecentlyPlayed::default();
+        let mut p = Player::new(9);
+        p.play_queue(&lib, ids.clone(), 0, &mut recent, 0);
+        p.next(&lib, &mut recent, 1);
+        p.next(&lib, &mut recent, 2);
+        assert_eq!(p.current_id(), Some(ids[2]));
+        p.seek(&lib, 30.0);
+        p.previous(&lib, &mut recent, 3); // >3s: restart
+        assert_eq!(p.current_id(), Some(ids[2]));
+        assert_eq!(p.position_secs, 0.0);
+        p.previous(&lib, &mut recent, 4); // history back
+        assert_eq!(p.current_id(), Some(ids[1]));
+    }
+
+    #[test]
+    fn volume_mute_and_unknown_duration() {
+        let mut lib = Library::new();
+        let t = Track::from_path(0, PathBuf::from("/m/live.mp3"), 1).unwrap();
+        let id = lib.insert(t);
+        let mut recent = RecentlyPlayed::default();
+        let mut p = Player::new(1);
+        p.play_queue(&lib, vec![id], 0, &mut recent, 0);
+        p.tick(&lib, 3600.0, &mut recent, 3600);
+        assert_eq!(p.state, PlaybackState::Playing); // never auto-ends
+        assert_eq!(p.progress(&lib), None);
+        p.set_volume(2.0);
+        assert_eq!(p.volume, 1.0);
+        p.toggle_mute();
+        assert_eq!(p.output.volume, 0.0);
+        p.toggle_mute();
+        assert_eq!(p.output.volume, 1.0);
+    }
+}

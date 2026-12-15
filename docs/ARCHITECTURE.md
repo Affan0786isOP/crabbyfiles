@@ -66,8 +66,9 @@ Details: `docs/PERFORMANCE.md`.
 
 ## Current status (honest)
 
-Workspace: ~100.4k lines of Rust, **478 tests green** (1 ignored) as of
-2026-12-13 overnight QA. Windows target type-checks clean (all targets).
+Workspace: ~120k lines of Rust, **620 tests green** as of the
+v0.1.3 pre-release (2026-12-14). Windows runs on real hardware;
+macOS runs in CI on Apple Silicon. Live detail: `docs/TRACKER.md`.
 
 | Area | Status |
 |---|---|
@@ -77,15 +78,15 @@ Workspace: ~100.4k lines of Rust, **478 tests green** (1 ignored) as of
 | Archives (ZIP/TAR/gzip/xz/bzip2/zstd/7z/RAR5-stored) | Browse/compress/extract in app; RAR compressed entries unsupported |
 | Nearby sharing (mDNS, PIN/QR, Noise-encrypted, trusted devices) | Localhost E2E + unit tested; real two-device/LAN test pending (UDP blocked in VM) |
 | Network (SMB2/3, WebDAV, FTP, SFTP/SSH, HTTP/S), TLS 1.3 + X.509 chains | Implemented; SFTP verified vs real OpenSSH sshd, SMB signing (CMAC/GMAC/HMAC, 3.1.1 preauth) + SMB3 encryption (CCM/GCM) mock E2E + MS vectors, HTTPS openssl E2E; SMB Kerberos/AES-256, NFS pending |
-| Windows Win32 backend + shell integration | Type-checks; **never runtime-verified on Windows**; thumbnail + preview COM DLL (`crabby_shell.dll`) ships with installer/zip; preview handler implemented (IPreviewHandler/IInitializeWithStream/File/IObjectWithSite/IOleWindow/Visuals), unit-tested off Windows; embedded terminal uses ConPTY on Windows (dynamically loaded, 10 1809+), also never runtime-verified |
+| Windows Win32 backend + shell integration | Runs on real Windows 11 hardware (views, preview, Quick Look, context menus, GPU compositing verified; double-click/single-instance/title/flat ~33 MB working set proven in Windows CI; large-profile indexer RAM retest pending); thumbnail + preview COM DLL (`crabby_shell.dll`) ships with installer/zip; preview handler implemented (IPreviewHandler/IInitializeWithStream/File/IObjectWithSite/IOleWindow/Visuals), not yet verified on real Windows; embedded terminal uses ConPTY (dynamically loaded, 10 1809+) with PowerShell by default (`pwsh` → Windows PowerShell → cmd), also not yet real-hardware verified |
 | Wayland client (shm, input, data-device) | Mock-compositor verified; real compositor untested; no fractional scaling/IME |
 | Text shaping/bidi/fallback/variable fonts | Implemented; Indic/Arabic typographic completeness + IME pending |
-| GPU (Vulkan SDF/glyph) | Offscreen pipeline matches CPU painter on lavapipe; no presentation/Direct3D yet |
+| GPU (Vulkan) | Vulkan quad compositing of the full UI; GPU compositing verified on real Windows (Iris Xe); CPU painter is the always-works fallback; no Direct3D backend yet |
 | Accessibility | AT-SPI runtime server; Orca verification + Windows UIA pending |
 | i18n/RTL, WASM plugins | 7 languages main chrome + RTL mirroring; sandboxed plugin runtime live-verified |
 | Updates/crash/session | Signed-update mechanism (no server yet), crash log, session restore |
 | Android companion | Kotlin skeleton, source only, never compiled |
-| macOS | Not supported (see `packaging/macos-notes.md`) |
+| macOS | Cocoa backend runs in CI on Apple Silicon (full tests + GUI smoke); unsigned `.app` via `packaging/macos/make-app.sh`; real-Mac Retina/Gatekeeper/Finder checks pending |
 | Code signing, store packaging, license | Undecided / pending |
 
 Live status: `docs/TRACKER.md`. Plan: `docs/PLAN.md`.

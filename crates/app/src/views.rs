@@ -555,7 +555,7 @@ impl App {
             main.width() - 56.0,
             main.height() - 36.0,
         );
-        p.rounded_rect(card, 14.0, t.surface);
+        p.rounded_rect(card, 14.0, t.dialog_surface());
         p.border(card, 14.0, 1.0, t.border);
         // Large image (cached, decoded on a worker thread), else
         // preview lines / big icon while it loads.

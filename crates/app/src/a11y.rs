@@ -334,12 +334,15 @@ impl App {
         for (id, r, _close) in tab_rects(self, w) {
             let t = self.tabs.tabs().iter().find(|t| t.id == id);
             let name = t.map(|t| t.title.clone()).unwrap_or_default();
-            tab_children.push(b.node(Role::Tab, name, r).state(A11yState {
+            let mut node = b.node(Role::Tab, name, r).state(A11yState {
                 selected: self.tabs.active_id() == Some(id),
                 focused: self.focused(FocusTarget::Tab(id)),
-                checked: t.map(|t| t.pinned).unwrap_or(false),
                 ..Default::default()
-            }));
+            });
+            if t.map(|t| t.pinned).unwrap_or(false) {
+                node = node.value(i18n::t("mig.already_pinned"));
+            }
+            tab_children.push(node);
         }
         tab_children.push(
             b.node(Role::Button, i18n::t("a11y.new_tab"), new_tab_rect(self, w))
@@ -389,6 +392,15 @@ impl App {
             }),
         );
         for (id, r) in Self::top_buttons(w) {
+            // Toggle buttons for on/off panes, radio buttons for the
+            // mutually exclusive view modes, plain button for Settings
+            // (it opens a dialog; it is not a checked state). These
+            // were all announced as check boxes before.
+            let role = match id {
+                "settings" => Role::Button,
+                "view-list" | "view-grid" | "view-columns" | "view-gallery" => Role::RadioButton,
+                _ => Role::ToggleButton,
+            };
             let (name, checked) = match id {
                 "theme" => (i18n::t("a11y.dark_theme"), self.theme.is_dark()),
                 "preview" => (i18n::t("a11y.preview_pane"), self.preview_open),
@@ -400,8 +412,8 @@ impl App {
                 "view-columns" => (i18n::t("menu.column_view"), self.view == ViewMode::Columns),
                 _ => (i18n::t("menu.gallery_view"), self.view == ViewMode::Gallery),
             };
-            toolbar_children.push(b.node(Role::CheckBox, name, r).state(A11yState {
-                checked,
+            toolbar_children.push(b.node(role, name, r).state(A11yState {
+                checked: role != Role::Button && checked,
                 focused: self.focused(FocusTarget::TopButton(id)),
                 ..Default::default()
             }));
@@ -606,6 +618,10 @@ impl App {
                     content_h,
                 ),
             )
+            .state(A11yState {
+                multi_selectable: true,
+                ..Default::default()
+            })
             .children(row_children);
 
         let status = b
@@ -811,7 +827,7 @@ pub(crate) fn format_a11y_dump(root: &A11yNode) -> String {
             .map(|s| format!("{:?}", s))
             .collect();
         let extents = atspi::get_extents_reply(node);
-        let interfaces = atspi::interfaces_for(node).join(",");
+        let interfaces = atspi::served_interfaces_for(node).join(",");
         out.push_str(&format!(
             "{indent}#{} {:?} atspi-role={:?} ({:?}) name={:?}",
             node.id,
@@ -869,6 +885,8 @@ mod tests {
         assert!(dump.contains("Selected"), "{dump}");
         assert!(dump.contains("Focused"), "{dump}");
         assert!(dump.contains("org.a11y.atspi.Accessible"), "{dump}");
-        assert!(dump.contains("org.a11y.atspi.Action"), "{dump}");
+        // No silent advertising: Action is planned, not served, so the
+        // dump (like GetInterfaces) must not claim it.
+        assert!(!dump.contains("org.a11y.atspi.Action"), "{dump}");
     }
 }

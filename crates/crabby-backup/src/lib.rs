@@ -1,0 +1,1971 @@
+//! Crabby Backup core: local snapshot backup jobs.
+//!
+//! A job copies one or more source folders/files into a destination
+//! folder as immutable, timestamped snapshots:
+//!
+//! ```text
+//! <destination>/<job-id>/snapshots/<snapshot-id>/manifest.txt
+//! <destination>/<job-id>/snapshots/<snapshot-id>/files/<rel-path>...
+//! <destination>/<job-id>/history.log
+//! ```
+//!
+//! Every file in a snapshot is recorded in the manifest with its size,
+//! modification time and SHA-256 (foundation's audited pure-Rust
+//! `crypto::Sha256`, ADR 0002). A run first scans and hashes the
+//! sources, diffs them against the previous snapshot
+//! (added / changed / deleted / unchanged), then copies only the
+//! added+changed files; unchanged files are hard-linked from the
+//! previous snapshot when the filesystem allows it (falling back to a
+//! copy, which is then reported as copied, never hidden). The new
+//! snapshot is built in a `.partial-` directory and renamed into
+//! place, so an interrupted run never leaves a half snapshot that
+//! looks complete.
+//!
+//! Safety rules, by design:
+//! - Nothing outside `destination/<job-id>/` is ever written by a
+//!   backup, and restore never deletes anything.
+//! - A destination inside a source (or a source inside the
+//!   destination) is rejected, so a job cannot back itself up.
+//! - Symlinks in sources are skipped and counted, never followed.
+//! - Retention pruning only removes snapshot directories that live
+//!   directly under this job's `snapshots/` folder and contain a
+//!   parseable manifest; it is never run implicitly by a backup.
+//! - Restore is plan-first: [`plan_restore`] classifies every file
+//!   against the target (copy / overwrite / skip / keep-both / fail)
+//!   before [`execute_restore`] touches anything.
+//!
+//! Scheduling here is a model ([`Schedule::next_after`]), not a
+//! daemon: nothing runs in the background yet. That integration
+//! (OS scheduler / Crabby Shell service) is deliberately out of P1.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs;
+use std::io::{self, Read, Write};
+use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use foundation::crypto::Sha256;
+
+pub const MANIFEST_VERSION: u32 = 1;
+pub const MANIFEST_NAME: &str = "manifest.txt";
+pub const HISTORY_NAME: &str = "history.log";
+
+// ---------------------------------------------------------------- errors
+
+#[derive(Debug)]
+pub enum BackupError {
+    Io(io::Error),
+    Invalid(String),
+    NotFound(String),
+}
+
+impl fmt::Display for BackupError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BackupError::Io(e) => write!(f, "{e}"),
+            BackupError::Invalid(m) => write!(f, "invalid: {m}"),
+            BackupError::NotFound(m) => write!(f, "not found: {m}"),
+        }
+    }
+}
+impl std::error::Error for BackupError {}
+impl From<io::Error> for BackupError {
+    fn from(e: io::Error) -> Self {
+        BackupError::Io(e)
+    }
+}
+pub type Result<T> = std::result::Result<T, BackupError>;
+
+fn invalid<T>(msg: impl Into<String>) -> Result<T> {
+    Err(BackupError::Invalid(msg.into()))
+}
+
+// ---------------------------------------------------------------- schedule
+
+/// When a job should run. Times are UTC in the model (the UI labels
+/// them as such); converting a user's local wall-clock choice to UTC
+/// is the caller's job until the platform layer exposes timezones.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Schedule {
+    Manual,
+    Hourly,
+    Daily {
+        hour: u8,
+        minute: u8,
+    },
+    /// `weekday`: 0 = Sunday .. 6 = Saturday.
+    Weekly {
+        weekday: u8,
+        hour: u8,
+        minute: u8,
+    },
+}
+
+impl Schedule {
+    pub fn validate(&self) -> Result<()> {
+        let hm = |h: u8, m: u8| -> Result<()> {
+            if h > 23 || m > 59 {
+                return invalid(format!("time {h:02}:{m:02} is not a clock time"));
+            }
+            Ok(())
+        };
+        match *self {
+            Schedule::Manual | Schedule::Hourly => Ok(()),
+            Schedule::Daily { hour, minute } => hm(hour, minute),
+            Schedule::Weekly {
+                weekday,
+                hour,
+                minute,
+            } => {
+                if weekday > 6 {
+                    return invalid("weekday must be 0 (Sun) .. 6 (Sat)");
+                }
+                hm(hour, minute)
+            }
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match *self {
+            Schedule::Manual => "Manual only".into(),
+            Schedule::Hourly => "Every hour".into(),
+            Schedule::Daily { hour, minute } => format!("Daily at {hour:02}:{minute:02} UTC"),
+            Schedule::Weekly {
+                weekday,
+                hour,
+                minute,
+            } => format!(
+                "Weekly on {} at {hour:02}:{minute:02} UTC",
+                WEEKDAYS[(weekday % 7) as usize]
+            ),
+        }
+    }
+
+    /// Next run strictly after `now_unix` (UTC), or `None` for manual.
+    pub fn next_after(&self, now_unix: u64) -> Option<u64> {
+        const DAY: u64 = 86_400;
+        match *self {
+            Schedule::Manual => None,
+            Schedule::Hourly => Some((now_unix / 3600 + 1) * 3600),
+            Schedule::Daily { hour, minute } => {
+                let day_start = now_unix - now_unix % DAY;
+                let at = day_start + hour as u64 * 3600 + minute as u64 * 60;
+                Some(if at > now_unix { at } else { at + DAY })
+            }
+            Schedule::Weekly {
+                weekday,
+                hour,
+                minute,
+            } => {
+                // 1970-01-01 was a Thursday (weekday 4 with Sun = 0).
+                let today = ((now_unix / DAY + 4) % 7) as u8;
+                let mut delta = (weekday + 7 - today) % 7;
+                let day_start = now_unix - now_unix % DAY;
+                let mut at =
+                    day_start + delta as u64 * DAY + hour as u64 * 3600 + minute as u64 * 60;
+                if at <= now_unix {
+                    delta += 7;
+                    at += 7 * DAY;
+                    let _ = delta;
+                }
+                Some(at)
+            }
+        }
+    }
+}
+
+pub const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+// ---------------------------------------------------------------- retention
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Retention {
+    /// Always keep at least this many newest snapshots (>= 1).
+    pub keep_last: usize,
+    /// Also keep snapshots younger than this many days, if set.
+    pub keep_days: Option<u64>,
+}
+
+impl Default for Retention {
+    fn default() -> Self {
+        Self {
+            keep_last: 7,
+            keep_days: Some(30),
+        }
+    }
+}
+
+impl Retention {
+    pub fn label(&self) -> String {
+        match self.keep_days {
+            Some(d) => format!("Keep last {} / {} days", self.keep_last, d),
+            None => format!("Keep last {}", self.keep_last),
+        }
+    }
+
+    /// Snapshot ids (oldest-first input) that may be pruned at `now`.
+    /// Pure: decides, deletes nothing. The newest snapshot is never
+    /// pruned, whatever the numbers say.
+    pub fn prune_candidates(&self, snapshots: &[(String, u64)], now_unix: u64) -> Vec<String> {
+        let keep_last = self.keep_last.max(1);
+        let n = snapshots.len();
+        let mut out = Vec::new();
+        for (i, (id, created)) in snapshots.iter().enumerate() {
+            let among_newest = n - i <= keep_last;
+            let young = self
+                .keep_days
+                .map(|d| now_unix.saturating_sub(*created) <= d * 86_400)
+                .unwrap_or(false);
+            if !among_newest && !young {
+                out.push(id.clone());
+            }
+        }
+        out
+    }
+}
+
+// ---------------------------------------------------------------- job model
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BackupJob {
+    /// Stable slug used as the folder name under the destination.
+    pub id: String,
+    pub name: String,
+    pub sources: Vec<PathBuf>,
+    pub destination: PathBuf,
+    pub schedule: Schedule,
+    pub retention: Retention,
+    pub enabled: bool,
+    /// File-name patterns to skip: exact names or `*.ext` suffixes.
+    pub excludes: Vec<String>,
+}
+
+impl BackupJob {
+    pub fn new(name: impl Into<String>, sources: Vec<PathBuf>, destination: PathBuf) -> Self {
+        let name = name.into();
+        Self {
+            id: slugify(&name),
+            name,
+            sources,
+            destination,
+            schedule: Schedule::Daily { hour: 2, minute: 0 },
+            retention: Retention::default(),
+            enabled: true,
+            excludes: vec!["*.tmp".into(), ".DS_Store".into()],
+        }
+    }
+
+    pub fn job_dir(&self) -> PathBuf {
+        self.destination.join(&self.id)
+    }
+    pub fn snapshots_dir(&self) -> PathBuf {
+        self.job_dir().join("snapshots")
+    }
+
+    /// Shape checks that do not touch the filesystem, plus the
+    /// source/destination containment rule. Source existence is
+    /// checked at scan time so a job can be edited while a drive is
+    /// unplugged.
+    pub fn validate(&self) -> Result<()> {
+        if self.name.trim().is_empty() {
+            return invalid("job name is empty");
+        }
+        if self.id.is_empty() || self.id != slugify(&self.id) {
+            return invalid(format!("job id {:?} is not a safe slug", self.id));
+        }
+        if self.sources.is_empty() {
+            return invalid("job has no sources");
+        }
+        if self.destination.as_os_str().is_empty() {
+            return invalid("job has no destination");
+        }
+        self.schedule.validate()?;
+        if self.retention.keep_last == 0 {
+            return invalid("retention must keep at least 1 snapshot");
+        }
+        let dest = absolute_lexical(&self.destination);
+        for src in &self.sources {
+            let src_abs = absolute_lexical(src);
+            if dest.starts_with(&src_abs) {
+                return invalid(format!(
+                    "destination {} is inside source {}",
+                    dest.display(),
+                    src_abs.display()
+                ));
+            }
+            if src_abs.starts_with(&dest) {
+                return invalid(format!(
+                    "source {} is inside destination {}",
+                    src_abs.display(),
+                    dest.display()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn excluded(&self, file_name: &str) -> bool {
+        self.excludes.iter().any(|pat| {
+            if let Some(suffix) = pat.strip_prefix('*') {
+                file_name.ends_with(suffix)
+            } else {
+                file_name == pat
+            }
+        })
+    }
+}
+
+pub fn slugify(name: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = true; // also trims leading dashes
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    out
+}
+
+/// Absolute path without touching the filesystem (no symlink
+/// resolution): joins the cwd if needed and folds `.` / `..`
+/// lexically. Good enough for the containment guard; the scan itself
+/// never follows symlinks.
+fn absolute_lexical(p: &Path) -> PathBuf {
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(p)
+    };
+    let mut out = PathBuf::new();
+    for c in joined.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- manifest
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileEntry {
+    /// POSIX-style path inside the snapshot, e.g.
+    /// `0-documents/reports/q1.pdf`. The `N-` prefix is the source
+    /// index, so two sources with the same folder name cannot clash.
+    pub rel_path: String,
+    pub size: u64,
+    pub modified_unix: u64,
+    pub sha256_hex: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnapshotManifest {
+    pub version: u32,
+    pub snapshot_id: String,
+    pub job_id: String,
+    pub job_name: String,
+    pub created_unix: u64,
+    pub parent_id: Option<String>,
+    /// Display labels of the sources, in job order.
+    pub sources: Vec<String>,
+    pub files: Vec<FileEntry>,
+}
+
+impl SnapshotManifest {
+    pub fn total_bytes(&self) -> u64 {
+        self.files.iter().map(|f| f.size).sum()
+    }
+    pub fn get(&self, rel_path: &str) -> Option<&FileEntry> {
+        self.files.iter().find(|f| f.rel_path == rel_path)
+    }
+
+    /// Tab-separated text with percent-escaping: readable in any
+    /// editor, diffable, and no serialization dependency.
+    pub fn to_text(&self) -> String {
+        let mut s = String::new();
+        s.push_str(&format!("crabby-backup-manifest\t{}\n", self.version));
+        s.push_str(&format!("snapshot\t{}\n", escape(&self.snapshot_id)));
+        s.push_str(&format!(
+            "job\t{}\t{}\n",
+            escape(&self.job_id),
+            escape(&self.job_name)
+        ));
+        s.push_str(&format!("created\t{}\n", self.created_unix));
+        s.push_str(&format!(
+            "parent\t{}\n",
+            escape(self.parent_id.as_deref().unwrap_or("-"))
+        ));
+        for src in &self.sources {
+            s.push_str(&format!("source\t{}\n", escape(src)));
+        }
+        for f in &self.files {
+            s.push_str(&format!(
+                "file\t{}\t{}\t{}\t{}\n",
+                escape(&f.rel_path),
+                f.size,
+                f.modified_unix,
+                f.sha256_hex
+            ));
+        }
+        s
+    }
+
+    pub fn from_text(text: &str) -> Result<Self> {
+        let mut m = SnapshotManifest {
+            version: 0,
+            snapshot_id: String::new(),
+            job_id: String::new(),
+            job_name: String::new(),
+            created_unix: 0,
+            parent_id: None,
+            sources: Vec::new(),
+            files: Vec::new(),
+        };
+        for (lineno, line) in text.lines().enumerate() {
+            if line.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = line.split('\t').collect();
+            let bad =
+                |what: &str| BackupError::Invalid(format!("manifest line {}: {what}", lineno + 1));
+            match parts[0] {
+                "crabby-backup-manifest" => {
+                    m.version = parts
+                        .get(1)
+                        .and_then(|v| v.parse().ok())
+                        .ok_or_else(|| bad("bad version"))?;
+                    if m.version != MANIFEST_VERSION {
+                        return Err(bad(&format!("unsupported version {}", m.version)));
+                    }
+                }
+                "snapshot" => {
+                    m.snapshot_id = unescape(parts.get(1).ok_or_else(|| bad("snapshot"))?)
+                }
+                "job" => {
+                    m.job_id = unescape(parts.get(1).ok_or_else(|| bad("job id"))?);
+                    m.job_name = unescape(parts.get(2).copied().unwrap_or(""));
+                }
+                "created" => {
+                    m.created_unix = parts
+                        .get(1)
+                        .and_then(|v| v.parse().ok())
+                        .ok_or_else(|| bad("bad created"))?
+                }
+                "parent" => {
+                    let v = unescape(parts.get(1).copied().unwrap_or("-"));
+                    m.parent_id = if v == "-" { None } else { Some(v) };
+                }
+                "source" => m
+                    .sources
+                    .push(unescape(parts.get(1).ok_or_else(|| bad("source"))?)),
+                "file" => {
+                    if parts.len() != 5 {
+                        return Err(bad("file needs rel, size, mtime, sha256"));
+                    }
+                    let rel_path = unescape(parts[1]);
+                    check_rel_path(&rel_path)?;
+                    m.files.push(FileEntry {
+                        rel_path,
+                        size: parts[2].parse().map_err(|_| bad("bad size"))?,
+                        modified_unix: parts[3].parse().map_err(|_| bad("bad mtime"))?,
+                        sha256_hex: parts[4].to_string(),
+                    });
+                }
+                other => return Err(bad(&format!("unknown record {other:?}"))),
+            }
+        }
+        if m.version == 0 || m.snapshot_id.is_empty() {
+            return invalid("manifest is missing its header");
+        }
+        m.files.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+        Ok(m)
+    }
+}
+
+/// A snapshot-relative path must stay inside the snapshot: no
+/// absolute paths, no `..`, no backslashes, no empty components.
+pub fn check_rel_path(rel: &str) -> Result<()> {
+    if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') {
+        return invalid(format!("unsafe relative path {rel:?}"));
+    }
+    if rel
+        .split('/')
+        .any(|c| c.is_empty() || c == "." || c == "..")
+    {
+        return invalid(format!("unsafe relative path {rel:?}"));
+    }
+    Ok(())
+}
+
+fn escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '\t' => out.push_str("%09"),
+            '\n' => out.push_str("%0A"),
+            '\r' => out.push_str("%0D"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn unescape(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+// ---------------------------------------------------------------- hashing / scan
+
+pub fn hash_file(path: &Path) -> Result<(u64, String)> {
+    let mut file = fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut size = 0u64;
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        size += n as u64;
+    }
+    Ok((size, hex(&hasher.finalize())))
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScanResult {
+    /// (entry, absolute source path), sorted by rel_path.
+    pub files: Vec<(FileEntry, PathBuf)>,
+    pub skipped_symlinks: usize,
+    pub skipped_excluded: usize,
+}
+
+fn modified_unix(md: &fs::Metadata) -> u64 {
+    md.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Walk every source, hashing each regular file. Directories are
+/// traversed in sorted order so scans (and manifests) are stable.
+pub fn scan_sources(job: &BackupJob) -> Result<ScanResult> {
+    job.validate()?;
+    let mut scan = ScanResult::default();
+    for (index, source) in job.sources.iter().enumerate() {
+        let md = fs::symlink_metadata(source)
+            .map_err(|e| BackupError::NotFound(format!("source {}: {e}", source.display())))?;
+        let base = source
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "root".into());
+        let prefix = format!("{index}-{base}");
+        if md.file_type().is_symlink() {
+            scan.skipped_symlinks += 1;
+        } else if md.is_file() {
+            if job.excluded(&base) {
+                scan.skipped_excluded += 1;
+            } else {
+                push_file(&mut scan, prefix, source.clone())?;
+            }
+        } else if md.is_dir() {
+            walk_dir(job, source, &prefix, &mut scan)?;
+        }
+    }
+    scan.files.sort_by(|a, b| a.0.rel_path.cmp(&b.0.rel_path));
+    Ok(scan)
+}
+
+fn walk_dir(job: &BackupJob, dir: &Path, prefix: &str, scan: &mut ScanResult) -> Result<()> {
+    let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            scan.skipped_symlinks += 1;
+        } else if ft.is_dir() {
+            walk_dir(job, &path, &format!("{prefix}/{name}"), scan)?;
+        } else if ft.is_file() {
+            if job.excluded(&name) {
+                scan.skipped_excluded += 1;
+            } else {
+                push_file(scan, format!("{prefix}/{name}"), path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn push_file(scan: &mut ScanResult, rel_path: String, path: PathBuf) -> Result<()> {
+    check_rel_path(&rel_path)?;
+    let md = fs::metadata(&path)?;
+    let (size, sha256_hex) = hash_file(&path)?;
+    scan.files.push((
+        FileEntry {
+            rel_path,
+            size,
+            modified_unix: modified_unix(&md),
+            sha256_hex,
+        },
+        path,
+    ));
+    Ok(())
+}
+
+// ---------------------------------------------------------------- diff
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Diff {
+    pub added: Vec<String>,
+    pub changed: Vec<String>,
+    pub deleted: Vec<String>,
+    pub unchanged: Vec<String>,
+}
+
+impl Diff {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.changed.is_empty() && self.deleted.is_empty()
+    }
+    pub fn summary(&self) -> String {
+        format!(
+            "{} added, {} changed, {} deleted, {} unchanged",
+            self.added.len(),
+            self.changed.len(),
+            self.deleted.len(),
+            self.unchanged.len()
+        )
+    }
+}
+
+/// Incremental diff of a fresh scan against the previous manifest
+/// (`None` = first run, everything is "added"). Content identity is
+/// the SHA-256; a touched-but-identical file is unchanged.
+pub fn diff_against(previous: Option<&SnapshotManifest>, current: &[FileEntry]) -> Diff {
+    let prev: BTreeMap<&str, &FileEntry> = previous
+        .map(|m| m.files.iter().map(|f| (f.rel_path.as_str(), f)).collect())
+        .unwrap_or_default();
+    let mut diff = Diff::default();
+    let mut seen: Vec<&str> = Vec::new();
+    for f in current {
+        seen.push(&f.rel_path);
+        match prev.get(f.rel_path.as_str()) {
+            None => diff.added.push(f.rel_path.clone()),
+            Some(old) if old.sha256_hex != f.sha256_hex || old.size != f.size => {
+                diff.changed.push(f.rel_path.clone())
+            }
+            Some(_) => diff.unchanged.push(f.rel_path.clone()),
+        }
+    }
+    for rel in prev.keys() {
+        if !seen.contains(rel) {
+            diff.deleted.push((*rel).to_string());
+        }
+    }
+    diff
+}
+
+// ---------------------------------------------------------------- history
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryEvent {
+    BackupCompleted,
+    BackupFailed,
+    Verified,
+    Restored,
+    Pruned,
+}
+
+impl HistoryEvent {
+    pub fn label(&self) -> &'static str {
+        match self {
+            HistoryEvent::BackupCompleted => "Backup completed",
+            HistoryEvent::BackupFailed => "Backup failed",
+            HistoryEvent::Verified => "Verified",
+            HistoryEvent::Restored => "Restored",
+            HistoryEvent::Pruned => "Pruned",
+        }
+    }
+    fn code(&self) -> &'static str {
+        match self {
+            HistoryEvent::BackupCompleted => "backup",
+            HistoryEvent::BackupFailed => "failed",
+            HistoryEvent::Verified => "verified",
+            HistoryEvent::Restored => "restored",
+            HistoryEvent::Pruned => "pruned",
+        }
+    }
+    fn from_code(s: &str) -> Option<Self> {
+        Some(match s {
+            "backup" => HistoryEvent::BackupCompleted,
+            "failed" => HistoryEvent::BackupFailed,
+            "verified" => HistoryEvent::Verified,
+            "restored" => HistoryEvent::Restored,
+            "pruned" => HistoryEvent::Pruned,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryEntry {
+    pub unix: u64,
+    pub job_id: String,
+    pub event: HistoryEvent,
+    pub snapshot_id: String,
+    pub files: usize,
+    pub bytes: u64,
+    pub message: String,
+}
+
+impl HistoryEntry {
+    fn to_line(&self) -> String {
+        format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            self.unix,
+            escape(&self.job_id),
+            self.event.code(),
+            escape(&self.snapshot_id),
+            self.files,
+            self.bytes,
+            escape(&self.message)
+        )
+    }
+    fn from_line(line: &str) -> Option<Self> {
+        let p: Vec<&str> = line.split('\t').collect();
+        if p.len() != 7 {
+            return None;
+        }
+        Some(Self {
+            unix: p[0].parse().ok()?,
+            job_id: unescape(p[1]),
+            event: HistoryEvent::from_code(p[2])?,
+            snapshot_id: unescape(p[3]),
+            files: p[4].parse().ok()?,
+            bytes: p[5].parse().ok()?,
+            message: unescape(p[6]),
+        })
+    }
+}
+
+pub fn append_history(job_dir: &Path, entry: &HistoryEntry) -> Result<()> {
+    fs::create_dir_all(job_dir)?;
+    let mut f = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(job_dir.join(HISTORY_NAME))?;
+    f.write_all(entry.to_line().as_bytes())?;
+    Ok(())
+}
+
+/// Oldest first. Malformed lines are skipped, never fatal: a history
+/// log must not be able to brick the app.
+pub fn load_history(job_dir: &Path) -> Vec<HistoryEntry> {
+    let Ok(text) = fs::read_to_string(job_dir.join(HISTORY_NAME)) else {
+        return Vec::new();
+    };
+    text.lines().filter_map(HistoryEntry::from_line).collect()
+}
+
+// ---------------------------------------------------------------- snapshots on disk
+
+#[derive(Clone, Debug)]
+pub struct SnapshotInfo {
+    pub id: String,
+    pub dir: PathBuf,
+    pub manifest: SnapshotManifest,
+}
+
+/// All complete snapshots for a job, oldest first. `.partial-`
+/// directories and folders without a parseable manifest are ignored.
+pub fn list_snapshots(job: &BackupJob) -> Vec<SnapshotInfo> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir(job.snapshots_dir()) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let dir = entry.path();
+        if let Ok(text) = fs::read_to_string(dir.join(MANIFEST_NAME)) {
+            if let Ok(manifest) = SnapshotManifest::from_text(&text) {
+                out.push(SnapshotInfo {
+                    id: manifest.snapshot_id.clone(),
+                    dir,
+                    manifest,
+                });
+            }
+        }
+    }
+    out.sort_by_key(|s| (s.manifest.created_unix, s.id.clone()));
+    out
+}
+
+pub fn snapshot_id_for(created_unix: u64) -> String {
+    // Sortable, human-readable, UTC: 20261215-143000
+    let (y, mo, d, h, mi, s) = civil_from_unix(created_unix);
+    format!("{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}")
+}
+
+#[derive(Clone, Debug)]
+pub struct RunReport {
+    pub snapshot_id: String,
+    pub snapshot_dir: PathBuf,
+    pub manifest: SnapshotManifest,
+    pub diff: Diff,
+    /// Files actually copied (added + changed, plus any unchanged
+    /// file whose hard-link failed and had to be copied).
+    pub copied_files: usize,
+    pub copied_bytes: u64,
+    pub hardlinked_files: usize,
+    pub skipped_symlinks: usize,
+    pub skipped_excluded: usize,
+}
+
+/// Run one backup now. Creates a new snapshot even if nothing
+/// changed (the manifest is the record that the sources were checked
+/// and matched), hard-linking every unchanged file.
+pub fn run_backup(job: &BackupJob, now_unix: u64) -> Result<RunReport> {
+    job.validate()?;
+    if !job.enabled {
+        return invalid(format!("job {:?} is disabled", job.name));
+    }
+    let scan = scan_sources(job)?;
+    let previous = list_snapshots(job).into_iter().last();
+    let current: Vec<FileEntry> = scan.files.iter().map(|(f, _)| f.clone()).collect();
+    let diff = diff_against(previous.as_ref().map(|p| &p.manifest), &current);
+
+    // Unique snapshot id even for two runs in the same second.
+    let base_id = snapshot_id_for(now_unix);
+    let snapshots_dir = job.snapshots_dir();
+    fs::create_dir_all(&snapshots_dir)?;
+    let mut snapshot_id = base_id.clone();
+    let mut n = 2;
+    while snapshots_dir.join(&snapshot_id).exists() {
+        snapshot_id = format!("{base_id}-{n}");
+        n += 1;
+    }
+    let partial = snapshots_dir.join(format!(".partial-{snapshot_id}"));
+    if partial.exists() {
+        return invalid(format!(
+            "leftover partial snapshot {} - remove it to retry",
+            partial.display()
+        ));
+    }
+    let files_root = partial.join("files");
+    fs::create_dir_all(&files_root)?;
+
+    let unchanged: Vec<&str> = diff.unchanged.iter().map(|s| s.as_str()).collect();
+    let (mut copied_files, mut copied_bytes, mut hardlinked_files) = (0usize, 0u64, 0usize);
+    let build = |copied_files: &mut usize,
+                 copied_bytes: &mut u64,
+                 hardlinked_files: &mut usize|
+     -> Result<()> {
+        for (entry, src) in &scan.files {
+            let dest = files_root.join(&entry.rel_path);
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let linked = if unchanged.contains(&entry.rel_path.as_str()) {
+                previous
+                    .as_ref()
+                    .map(|p| {
+                        fs::hard_link(p.dir.join("files").join(&entry.rel_path), &dest).is_ok()
+                    })
+                    .unwrap_or(false)
+            } else {
+                false
+            };
+            if linked {
+                *hardlinked_files += 1;
+            } else {
+                fs::copy(src, &dest)?;
+                *copied_files += 1;
+                *copied_bytes += entry.size;
+            }
+        }
+        Ok(())
+    };
+    if let Err(e) = build(&mut copied_files, &mut copied_bytes, &mut hardlinked_files) {
+        // Best-effort cleanup of the partial we just created.
+        let _ = fs::remove_dir_all(&partial);
+        let _ = append_history(
+            &job.job_dir(),
+            &HistoryEntry {
+                unix: now_unix,
+                job_id: job.id.clone(),
+                event: HistoryEvent::BackupFailed,
+                snapshot_id: snapshot_id.clone(),
+                files: 0,
+                bytes: 0,
+                message: e.to_string(),
+            },
+        );
+        return Err(e);
+    }
+
+    let manifest = SnapshotManifest {
+        version: MANIFEST_VERSION,
+        snapshot_id: snapshot_id.clone(),
+        job_id: job.id.clone(),
+        job_name: job.name.clone(),
+        created_unix: now_unix,
+        parent_id: previous.as_ref().map(|p| p.id.clone()),
+        sources: job
+            .sources
+            .iter()
+            .map(|s| s.display().to_string())
+            .collect(),
+        files: current,
+    };
+    fs::write(partial.join(MANIFEST_NAME), manifest.to_text())?;
+    let snapshot_dir = snapshots_dir.join(&snapshot_id);
+    fs::rename(&partial, &snapshot_dir)?;
+
+    append_history(
+        &job.job_dir(),
+        &HistoryEntry {
+            unix: now_unix,
+            job_id: job.id.clone(),
+            event: HistoryEvent::BackupCompleted,
+            snapshot_id: snapshot_id.clone(),
+            files: manifest.files.len(),
+            bytes: manifest.total_bytes(),
+            message: diff.summary(),
+        },
+    )?;
+
+    Ok(RunReport {
+        snapshot_id,
+        snapshot_dir,
+        manifest,
+        diff,
+        copied_files,
+        copied_bytes,
+        hardlinked_files,
+        skipped_symlinks: scan.skipped_symlinks,
+        skipped_excluded: scan.skipped_excluded,
+    })
+}
+
+// ---------------------------------------------------------------- verify
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct VerifyReport {
+    pub snapshot_id: String,
+    pub checked: usize,
+    pub ok: usize,
+    pub missing: Vec<String>,
+    pub corrupt: Vec<String>,
+}
+
+impl VerifyReport {
+    pub fn is_healthy(&self) -> bool {
+        self.missing.is_empty() && self.corrupt.is_empty()
+    }
+    pub fn summary(&self) -> String {
+        if self.is_healthy() {
+            format!("{} files verified OK", self.ok)
+        } else {
+            format!(
+                "{} ok, {} missing, {} corrupt",
+                self.ok,
+                self.missing.len(),
+                self.corrupt.len()
+            )
+        }
+    }
+}
+
+/// Re-hash every file in a snapshot and compare with its manifest.
+pub fn verify_snapshot(snapshot_dir: &Path) -> Result<VerifyReport> {
+    let text = fs::read_to_string(snapshot_dir.join(MANIFEST_NAME)).map_err(|e| {
+        BackupError::NotFound(format!("manifest in {}: {e}", snapshot_dir.display()))
+    })?;
+    let manifest = SnapshotManifest::from_text(&text)?;
+    let mut report = VerifyReport {
+        snapshot_id: manifest.snapshot_id.clone(),
+        ..Default::default()
+    };
+    for f in &manifest.files {
+        report.checked += 1;
+        let path = snapshot_dir.join("files").join(&f.rel_path);
+        match hash_file(&path) {
+            Ok((size, hash)) if size == f.size && hash == f.sha256_hex => report.ok += 1,
+            Ok(_) => report.corrupt.push(f.rel_path.clone()),
+            Err(BackupError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
+                report.missing.push(f.rel_path.clone())
+            }
+            Err(_) => report.corrupt.push(f.rel_path.clone()),
+        }
+    }
+    Ok(report)
+}
+
+// ---------------------------------------------------------------- restore
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConflictPolicy {
+    /// Replace existing target files.
+    Overwrite,
+    /// Leave existing target files alone.
+    SkipExisting,
+    /// Write beside the existing file as `name.restored`, then
+    /// `name.restored-2`, ...
+    KeepBoth,
+    /// Refuse the whole restore if anything would be overwritten.
+    FailOnConflict,
+}
+
+impl ConflictPolicy {
+    pub fn label(&self) -> &'static str {
+        match self {
+            ConflictPolicy::Overwrite => "Overwrite existing",
+            ConflictPolicy::SkipExisting => "Skip existing",
+            ConflictPolicy::KeepBoth => "Keep both (rename)",
+            ConflictPolicy::FailOnConflict => "Fail on conflict",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RestoreActionKind {
+    Copy,
+    Overwrite,
+    Skip,
+    Rename,
+    Fail,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoreAction {
+    pub rel_path: String,
+    pub source: PathBuf,
+    pub destination: PathBuf,
+    pub kind: RestoreActionKind,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct RestorePlan {
+    pub snapshot_id: String,
+    pub target_root: PathBuf,
+    pub policy: ConflictPolicy,
+    pub actions: Vec<RestoreAction>,
+}
+
+impl RestorePlan {
+    pub fn conflicts(&self) -> usize {
+        self.actions
+            .iter()
+            .filter(|a| a.kind != RestoreActionKind::Copy)
+            .count()
+    }
+    pub fn writable_bytes(&self) -> u64 {
+        self.actions
+            .iter()
+            .filter(|a| {
+                matches!(
+                    a.kind,
+                    RestoreActionKind::Copy
+                        | RestoreActionKind::Overwrite
+                        | RestoreActionKind::Rename
+                )
+            })
+            .map(|a| a.size)
+            .sum()
+    }
+    pub fn summary(&self) -> String {
+        let count = |k: RestoreActionKind| self.actions.iter().filter(|a| a.kind == k).count();
+        format!(
+            "{} to copy, {} to overwrite, {} renamed, {} skipped, {} conflicts",
+            count(RestoreActionKind::Copy),
+            count(RestoreActionKind::Overwrite),
+            count(RestoreActionKind::Rename),
+            count(RestoreActionKind::Skip),
+            count(RestoreActionKind::Fail)
+        )
+    }
+}
+
+/// Classify every snapshot file against `target_root` without
+/// writing anything. An existing target file with identical content
+/// (same hash) is a `Skip` under every policy - there is nothing to
+/// restore.
+pub fn plan_restore(
+    snapshot_dir: &Path,
+    target_root: &Path,
+    policy: ConflictPolicy,
+) -> Result<RestorePlan> {
+    let text = fs::read_to_string(snapshot_dir.join(MANIFEST_NAME)).map_err(|e| {
+        BackupError::NotFound(format!("manifest in {}: {e}", snapshot_dir.display()))
+    })?;
+    let manifest = SnapshotManifest::from_text(&text)?;
+    let mut actions = Vec::new();
+    for f in &manifest.files {
+        check_rel_path(&f.rel_path)?;
+        let source = snapshot_dir.join("files").join(&f.rel_path);
+        let mut destination = target_root.join(&f.rel_path);
+        let kind = if !destination.exists() {
+            RestoreActionKind::Copy
+        } else if hash_file(&destination)
+            .map(|(size, hash)| size == f.size && hash == f.sha256_hex)
+            .unwrap_or(false)
+        {
+            RestoreActionKind::Skip
+        } else {
+            match policy {
+                ConflictPolicy::Overwrite => RestoreActionKind::Overwrite,
+                ConflictPolicy::SkipExisting => RestoreActionKind::Skip,
+                ConflictPolicy::FailOnConflict => RestoreActionKind::Fail,
+                ConflictPolicy::KeepBoth => {
+                    destination = keep_both_name(&destination);
+                    RestoreActionKind::Rename
+                }
+            }
+        };
+        actions.push(RestoreAction {
+            rel_path: f.rel_path.clone(),
+            source,
+            destination,
+            kind,
+            size: f.size,
+        });
+    }
+    Ok(RestorePlan {
+        snapshot_id: manifest.snapshot_id,
+        target_root: target_root.to_path_buf(),
+        policy,
+        actions,
+    })
+}
+
+fn keep_both_name(path: &Path) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let first = parent.join(format!("{name}.restored"));
+    if !first.exists() {
+        return first;
+    }
+    for n in 2.. {
+        let cand = parent.join(format!("{name}.restored-{n}"));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    unreachable!()
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RestoreReport {
+    pub copied: usize,
+    pub overwritten: usize,
+    pub renamed: usize,
+    pub skipped: usize,
+    pub bytes: u64,
+}
+
+/// Execute a plan. Refuses (writing nothing) if the plan contains a
+/// `Fail` action. Never deletes; overwriting is a plain file copy.
+pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
+    if plan
+        .actions
+        .iter()
+        .any(|a| a.kind == RestoreActionKind::Fail)
+    {
+        return invalid(format!(
+            "restore refused: {} file(s) would conflict under {:?}",
+            plan.actions
+                .iter()
+                .filter(|a| a.kind == RestoreActionKind::Fail)
+                .count(),
+            plan.policy
+        ));
+    }
+    let mut report = RestoreReport::default();
+    for a in &plan.actions {
+        match a.kind {
+            RestoreActionKind::Skip => report.skipped += 1,
+            RestoreActionKind::Fail => unreachable!("checked above"),
+            kind => {
+                if let Some(parent) = a.destination.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::copy(&a.source, &a.destination)?;
+                report.bytes += a.size;
+                match kind {
+                    RestoreActionKind::Copy => report.copied += 1,
+                    RestoreActionKind::Overwrite => report.overwritten += 1,
+                    RestoreActionKind::Rename => report.renamed += 1,
+                    _ => unreachable!(),
+                }
+            }
+        }
+    }
+    Ok(report)
+}
+
+// ---------------------------------------------------------------- retention apply
+
+/// Remove prune candidates for a job. Only directories directly
+/// under this job's `snapshots/` folder with a parseable manifest
+/// are ever removed, and the newest snapshot is always kept.
+/// Returns the removed snapshot ids.
+pub fn apply_retention(job: &BackupJob, now_unix: u64) -> Result<Vec<String>> {
+    let snapshots = list_snapshots(job);
+    let pairs: Vec<(String, u64)> = snapshots
+        .iter()
+        .map(|s| (s.id.clone(), s.manifest.created_unix))
+        .collect();
+    let candidates = job.retention.prune_candidates(&pairs, now_unix);
+    let mut removed = Vec::new();
+    for snap in &snapshots {
+        if !candidates.contains(&snap.id) {
+            continue;
+        }
+        // Paranoia: the dir must be a direct child of snapshots_dir.
+        if snap.dir.parent() != Some(job.snapshots_dir().as_path()) {
+            continue;
+        }
+        fs::remove_dir_all(&snap.dir)?;
+        removed.push(snap.id.clone());
+    }
+    if !removed.is_empty() {
+        append_history(
+            &job.job_dir(),
+            &HistoryEntry {
+                unix: now_unix,
+                job_id: job.id.clone(),
+                event: HistoryEvent::Pruned,
+                snapshot_id: removed.join(","),
+                files: removed.len(),
+                bytes: 0,
+                message: format!("retention: {}", job.retention.label()),
+            },
+        )?;
+    }
+    Ok(removed)
+}
+
+// ---------------------------------------------------------------- formatting / demo
+
+pub fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = bytes as f64;
+    let mut unit = 0;
+    while v >= 1024.0 && unit < UNITS.len() - 1 {
+        v /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{v:.1} {}", UNITS[unit])
+    }
+}
+
+/// (year, month, day, hour, minute, second) in UTC. Howard Hinnant's
+/// civil-from-days algorithm; no date dependency.
+pub fn civil_from_unix(unix: u64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = (unix / 86_400) as i64;
+    let secs = unix % 86_400;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (
+        if m <= 2 { y + 1 } else { y },
+        m,
+        d,
+        (secs / 3600) as u32,
+        ((secs % 3600) / 60) as u32,
+        (secs % 60) as u32,
+    )
+}
+
+pub fn format_unix(unix: u64) -> String {
+    let (y, mo, d, h, mi, _) = civil_from_unix(unix);
+    format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02} UTC")
+}
+
+pub fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Sample jobs/history for the GUI and screenshots. Clearly demo
+/// data: the paths are illustrative and nothing here is read from or
+/// written to disk until the user runs the demo backup, which works
+/// in a temp folder (see `main.rs`).
+pub struct DemoJob {
+    pub job: BackupJob,
+    pub last_snapshot: &'static str,
+    pub last_run: &'static str,
+    pub files: usize,
+    pub size_bytes: u64,
+    pub status: &'static str,
+    pub diff: Diff,
+}
+
+pub fn demo_jobs() -> Vec<DemoJob> {
+    let mut documents = BackupJob::new(
+        "Documents",
+        vec![
+            PathBuf::from("~/Documents"),
+            PathBuf::from("~/Desktop/notes"),
+        ],
+        PathBuf::from("/media/backup-drive/crabby"),
+    );
+    documents.schedule = Schedule::Daily { hour: 2, minute: 0 };
+    let mut photos = BackupJob::new(
+        "Photos",
+        vec![PathBuf::from("~/Pictures")],
+        PathBuf::from("/media/backup-drive/crabby"),
+    );
+    photos.schedule = Schedule::Weekly {
+        weekday: 0,
+        hour: 3,
+        minute: 30,
+    };
+    photos.retention = Retention {
+        keep_last: 12,
+        keep_days: Some(90),
+    };
+    let mut projects = BackupJob::new(
+        "Projects",
+        vec![PathBuf::from("~/workspace")],
+        PathBuf::from("~/backups/crabby"),
+    );
+    projects.schedule = Schedule::Hourly;
+    projects.excludes = vec!["*.tmp".into(), "target".into()];
+    vec![
+        DemoJob {
+            job: documents,
+            last_snapshot: "20261215-020000",
+            last_run: "Today 02:00 UTC",
+            files: 1_284,
+            size_bytes: 842 * 1024 * 1024,
+            status: "Verified OK",
+            diff: Diff {
+                added: vec!["a".into(); 12],
+                changed: vec!["c".into(); 5],
+                deleted: vec!["d".into(); 2],
+                unchanged: vec!["u".into(); 1_265],
+            },
+        },
+        DemoJob {
+            job: photos,
+            last_snapshot: "20261213-033000",
+            last_run: "Sun 03:30 UTC",
+            files: 8_431,
+            size_bytes: 24 * 1024 * 1024 * 1024,
+            status: "Verified OK",
+            diff: Diff {
+                added: vec!["a".into(); 96],
+                changed: vec!["c".into(); 3],
+                deleted: vec![],
+                unchanged: vec!["u".into(); 8_332],
+            },
+        },
+        DemoJob {
+            job: projects,
+            last_snapshot: "20261215-160000",
+            last_run: "16:00 UTC",
+            files: 3_902,
+            size_bytes: 1_150 * 1024 * 1024,
+            status: "Due soon",
+            diff: Diff {
+                added: vec!["a".into(); 41],
+                changed: vec!["c".into(); 118],
+                deleted: vec!["d".into(); 9],
+                unchanged: vec!["u".into(); 3_734],
+            },
+        },
+    ]
+}
+
+pub fn demo_history() -> Vec<(&'static str, &'static str, &'static str)> {
+    vec![
+        (
+            "2026-12-15 16:00",
+            "Projects",
+            "Backup completed - 41 added, 118 changed",
+        ),
+        (
+            "2026-12-15 02:00",
+            "Documents",
+            "Backup completed - 12 added, 5 changed, 2 deleted",
+        ),
+        ("2026-12-15 02:01", "Documents", "Verified - 1,284 files OK"),
+        (
+            "2026-12-13 03:30",
+            "Photos",
+            "Backup completed - 96 added, 3 changed",
+        ),
+        (
+            "2026-12-12 02:00",
+            "Documents",
+            "Pruned 1 snapshot (keep last 7 / 30 days)",
+        ),
+        (
+            "2026-12-11 02:00",
+            "Documents",
+            "Backup completed - 8 added, 21 changed, 0 deleted",
+        ),
+    ]
+}
+
+// ---------------------------------------------------------------- CLI + PNG
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThemeChoice {
+    Light,
+    Dark,
+    Glass,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Args {
+    pub theme: Option<ThemeChoice>,
+    pub render: Option<String>,
+    pub once: bool,
+    pub help: bool,
+}
+
+pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
+    match s.to_ascii_lowercase().as_str() {
+        "light" => Some(ThemeChoice::Light),
+        "dark" => Some(ThemeChoice::Dark),
+        "glass" => Some(ThemeChoice::Glass),
+        _ => None,
+    }
+}
+
+pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
+    let mut a = Args::default();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--help" | "-h" => a.help = true,
+            "--once" => a.once = true,
+            "--theme" => {
+                let v = it
+                    .next()
+                    .ok_or_else(|| BackupError::Invalid("--theme needs light|dark|glass".into()))?;
+                a.theme = Some(
+                    parse_theme(&v)
+                        .ok_or_else(|| BackupError::Invalid(format!("unknown theme {v:?}")))?,
+                );
+            }
+            "--render" => {
+                a.render =
+                    Some(it.next().ok_or_else(|| {
+                        BackupError::Invalid("--render needs a .png path".into())
+                    })?);
+            }
+            other if other.starts_with("--theme=") => {
+                let v = &other["--theme=".len()..];
+                a.theme = Some(
+                    parse_theme(v)
+                        .ok_or_else(|| BackupError::Invalid(format!("unknown theme {v:?}")))?,
+                );
+            }
+            other if other.starts_with("--render=") => {
+                a.render = Some(other["--render=".len()..].to_string());
+            }
+            other => {
+                return invalid(format!("unknown argument {other:?} (try --help)"));
+            }
+        }
+    }
+    Ok(a)
+}
+
+pub const HELP: &str = "\
+Crabby Backup - local snapshot backup on the Crabby UI engine
+
+Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
+
+  --theme <name>   Start in Light, Dark or Glass (default: light;
+                   env CRABBY_BACKUP_THEME works too)
+  --render <path>  Render one frame headlessly to a PNG and exit
+                   (env CRABBY_BACKUP_RENDER works too)
+  --once           Print the demo job list to stdout and exit
+  --help           This text
+
+The window shows clearly-labeled demo jobs. 'Run demo backup'
+performs a real incremental backup of sample files in your temp
+folder, so the copy/verify/restore-plan paths are exercised for
+real without touching your documents.
+";
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for chunk in data.chunks(5552) {
+        for &x in chunk {
+            a += x as u32;
+            b += a;
+        }
+        a %= 65_521;
+        b %= 65_521;
+    }
+    (b << 16) | a
+}
+
+fn png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(kind);
+    out.extend_from_slice(data);
+    let mut crc_data = Vec::with_capacity(4 + data.len());
+    crc_data.extend_from_slice(kind);
+    crc_data.extend_from_slice(data);
+    out.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+}
+
+/// Encode an ARGB framebuffer (`0xAARRGGBB`) as an RGB PNG using
+/// stored (uncompressed) zlib blocks. Larger than a compressed PNG,
+/// but dependency-free and readable by every decoder; screenshot
+/// size is not a concern for a QA artifact.
+pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    let mut raw = Vec::with_capacity(h * (1 + w * 3));
+    for y in 0..h {
+        raw.push(0); // filter: none
+        for x in 0..w {
+            let px = pixels.get(y * w + x).copied().unwrap_or(0xff00_0000);
+            raw.push(((px >> 16) & 0xff) as u8);
+            raw.push(((px >> 8) & 0xff) as u8);
+            raw.push((px & 0xff) as u8);
+        }
+    }
+    let mut zlib = vec![0x78, 0x01];
+    for (i, chunk) in raw.chunks(65_535).enumerate() {
+        let last = (i + 1) * 65_535 >= raw.len();
+        zlib.push(if last { 1 } else { 0 });
+        zlib.extend_from_slice(&(chunk.len() as u16).to_le_bytes());
+        zlib.extend_from_slice(&(!(chunk.len() as u16)).to_le_bytes());
+        zlib.extend_from_slice(chunk);
+    }
+    if raw.is_empty() {
+        zlib.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
+    }
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    png_chunk(&mut png, b"IHDR", &ihdr);
+    png_chunk(&mut png, b"IDAT", &zlib);
+    png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+// ---------------------------------------------------------------- tests
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let n = SEQ.fetch_add(1, Ordering::SeqCst);
+            let dir = std::env::temp_dir().join(format!(
+                "crabby-backup-test-{}-{tag}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write(path: &Path, contents: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    fn fixture() -> (TempDir, BackupJob) {
+        let tmp = TempDir::new("fixture");
+        let src = tmp.path().join("documents");
+        write(&src.join("a.txt"), "alpha");
+        write(&src.join("sub/b.txt"), "bravo bravo");
+        write(&src.join("sub/c.tmp"), "excluded");
+        let job = BackupJob::new("Documents", vec![src], tmp.path().join("backups"));
+        (tmp, job)
+    }
+
+    #[test]
+    fn slug_and_validation() {
+        assert_eq!(slugify("My Documents!"), "my-documents");
+        assert_eq!(slugify("  --Photos-- "), "photos");
+        let (_tmp, mut job) = fixture();
+        assert!(job.validate().is_ok());
+        job.destination = job.sources[0].join("inside");
+        assert!(job.validate().is_err(), "destination inside source");
+        job.destination = PathBuf::from("/tmp/x");
+        job.sources = vec![PathBuf::from("/tmp/x/inner")];
+        assert!(job.validate().is_err(), "source inside destination");
+        job.sources = vec![];
+        assert!(job.validate().is_err());
+    }
+
+    #[test]
+    fn schedule_next_after() {
+        // 2026-12-15 16:34:00 UTC
+        let now = 1_767_000_000; // sanity-checked below via civil
+        let (y, mo, d, ..) = civil_from_unix(now);
+        assert_eq!((y, mo, d), (2025, 12, 29));
+        assert_eq!(Schedule::Manual.next_after(now), None);
+        let hourly = Schedule::Hourly.next_after(now).unwrap();
+        assert!(hourly > now && hourly % 3600 == 0 && hourly - now <= 3600);
+        let daily = Schedule::Daily { hour: 2, minute: 0 };
+        let next = daily.next_after(now).unwrap();
+        assert!(next > now && next - now < 86_400);
+        assert_eq!(civil_from_unix(next).3, 2);
+        let weekly = Schedule::Weekly {
+            weekday: 0,
+            hour: 3,
+            minute: 30,
+        };
+        let next = weekly.next_after(now).unwrap();
+        assert!(next > now && next - now <= 7 * 86_400);
+        // next must be a Sunday: days since epoch, Thu offset 4.
+        assert_eq!((next / 86_400 + 4) % 7, 0);
+        assert!(Schedule::Daily {
+            hour: 24,
+            minute: 0
+        }
+        .validate()
+        .is_err());
+        assert!(Schedule::Weekly {
+            weekday: 7,
+            hour: 0,
+            minute: 0
+        }
+        .validate()
+        .is_err());
+    }
+
+    #[test]
+    fn manifest_round_trip_and_safety() {
+        let m = SnapshotManifest {
+            version: 1,
+            snapshot_id: "20261215-020000".into(),
+            job_id: "documents".into(),
+            job_name: "My\tDocuments %100".into(),
+            created_unix: 1_765_000_000,
+            parent_id: Some("20261214-020000".into()),
+            sources: vec!["/home/x/Documents".into()],
+            files: vec![FileEntry {
+                rel_path: "0-documents/a b.txt".into(),
+                size: 5,
+                modified_unix: 42,
+                sha256_hex: "ab".repeat(32),
+            }],
+        };
+        let parsed = SnapshotManifest::from_text(&m.to_text()).unwrap();
+        assert_eq!(parsed, m);
+        assert!(check_rel_path("../escape").is_err());
+        assert!(check_rel_path("/abs").is_err());
+        assert!(check_rel_path("a//b").is_err());
+        assert!(check_rel_path("a/b.txt").is_ok());
+        let evil = m.to_text().replace("0-documents/a b.txt", "../escape");
+        assert!(SnapshotManifest::from_text(&evil).is_err());
+    }
+
+    #[test]
+    fn first_backup_copies_everything_and_verifies() {
+        let (_tmp, job) = fixture();
+        let report = run_backup(&job, 1_765_000_000).unwrap();
+        assert_eq!(report.diff.added.len(), 2, "{}", report.diff.summary());
+        assert_eq!(report.copied_files, 2);
+        assert_eq!(report.hardlinked_files, 0);
+        assert_eq!(report.skipped_excluded, 1, "*.tmp excluded");
+        assert_eq!(report.manifest.files.len(), 2);
+        assert!(report
+            .manifest
+            .files
+            .iter()
+            .all(|f| f.sha256_hex.len() == 64));
+        let verify = verify_snapshot(&report.snapshot_dir).unwrap();
+        assert!(verify.is_healthy(), "{}", verify.summary());
+        assert_eq!(verify.ok, 2);
+        let history = load_history(&job.job_dir());
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].event, HistoryEvent::BackupCompleted);
+    }
+
+    #[test]
+    fn incremental_second_run_copies_only_changed() {
+        let (_tmp, job) = fixture();
+        let src = job.sources[0].clone();
+        let first = run_backup(&job, 1_765_000_000).unwrap();
+        // Change one, add one, delete one, leave none untouched except via a.txt.
+        write(&src.join("sub/b.txt"), "bravo changed");
+        write(&src.join("d.txt"), "delta");
+        // a.txt stays identical.
+        let second = run_backup(&job, 1_765_086_400).unwrap();
+        assert_eq!(second.diff.added, vec!["0-documents/d.txt".to_string()]);
+        assert_eq!(
+            second.diff.changed,
+            vec!["0-documents/sub/b.txt".to_string()]
+        );
+        assert_eq!(second.diff.unchanged, vec!["0-documents/a.txt".to_string()]);
+        assert!(second.diff.deleted.is_empty());
+        assert_eq!(second.copied_files, 2, "only added+changed copied");
+        assert_eq!(second.hardlinked_files, 1, "unchanged hard-linked");
+        assert_eq!(
+            second.manifest.parent_id.as_deref(),
+            Some(first.snapshot_id.as_str())
+        );
+        assert!(verify_snapshot(&second.snapshot_dir).unwrap().is_healthy());
+
+        // Third run: delete d.txt, change nothing else.
+        fs::remove_file(src.join("d.txt")).unwrap();
+        let third = run_backup(&job, 1_765_172_800).unwrap();
+        assert_eq!(third.diff.deleted, vec!["0-documents/d.txt".to_string()]);
+        assert_eq!(third.copied_files, 0, "deletion copies nothing");
+        assert_eq!(third.manifest.files.len(), 2);
+        assert!(!third.snapshot_dir.join("files/0-documents/d.txt").exists());
+        // The older snapshot still has it: snapshots are immutable.
+        assert!(second.snapshot_dir.join("files/0-documents/d.txt").exists());
+        assert_eq!(list_snapshots(&job).len(), 3);
+        assert_eq!(load_history(&job.job_dir()).len(), 3);
+    }
+
+    #[test]
+    fn verify_detects_corruption_and_missing() {
+        let (_tmp, job) = fixture();
+        let report = run_backup(&job, 1_765_000_000).unwrap();
+        let victim = report.snapshot_dir.join("files/0-documents/a.txt");
+        // Break the hard-link story: replace contents in place.
+        fs::write(&victim, "tampered!").unwrap();
+        fs::remove_file(report.snapshot_dir.join("files/0-documents/sub/b.txt")).unwrap();
+        let verify = verify_snapshot(&report.snapshot_dir).unwrap();
+        assert!(!verify.is_healthy());
+        assert_eq!(verify.corrupt, vec!["0-documents/a.txt".to_string()]);
+        assert_eq!(verify.missing, vec!["0-documents/sub/b.txt".to_string()]);
+    }
+
+    #[test]
+    fn restore_plan_policies_and_execute() {
+        let (tmp, job) = fixture();
+        let report = run_backup(&job, 1_765_000_000).unwrap();
+        let target = tmp.path().join("restore-here");
+        // Pre-existing: identical a.txt, different b.txt.
+        write(&target.join("0-documents/a.txt"), "alpha");
+        write(&target.join("0-documents/sub/b.txt"), "local edits");
+
+        let plan = plan_restore(&report.snapshot_dir, &target, ConflictPolicy::KeepBoth).unwrap();
+        let kind_of = |rel: &str| {
+            plan.actions
+                .iter()
+                .find(|a| a.rel_path == rel)
+                .unwrap()
+                .kind
+        };
+        assert_eq!(
+            kind_of("0-documents/a.txt"),
+            RestoreActionKind::Skip,
+            "identical"
+        );
+        assert_eq!(kind_of("0-documents/sub/b.txt"), RestoreActionKind::Rename);
+        let done = execute_restore(&plan).unwrap();
+        assert_eq!((done.renamed, done.skipped), (1, 1));
+        assert_eq!(
+            fs::read_to_string(target.join("0-documents/sub/b.txt")).unwrap(),
+            "local edits",
+            "original untouched under KeepBoth"
+        );
+        assert_eq!(
+            fs::read_to_string(target.join("0-documents/sub/b.txt.restored")).unwrap(),
+            "bravo bravo"
+        );
+
+        let fail_plan = plan_restore(
+            &report.snapshot_dir,
+            &target,
+            ConflictPolicy::FailOnConflict,
+        )
+        .unwrap();
+        assert!(execute_restore(&fail_plan).is_err(), "fail policy refuses");
+
+        let over_plan =
+            plan_restore(&report.snapshot_dir, &target, ConflictPolicy::Overwrite).unwrap();
+        let done = execute_restore(&over_plan).unwrap();
+        assert_eq!(done.overwritten, 1);
+        assert_eq!(
+            fs::read_to_string(target.join("0-documents/sub/b.txt")).unwrap(),
+            "bravo bravo"
+        );
+
+        // Fresh target: everything is a plain copy.
+        let fresh = tmp.path().join("fresh");
+        let plan =
+            plan_restore(&report.snapshot_dir, &fresh, ConflictPolicy::SkipExisting).unwrap();
+        assert!(plan
+            .actions
+            .iter()
+            .all(|a| a.kind == RestoreActionKind::Copy));
+        assert_eq!(execute_restore(&plan).unwrap().copied, 2);
+    }
+
+    #[test]
+    fn retention_prunes_old_but_never_newest() {
+        let (_tmp, mut job) = fixture();
+        job.retention = Retention {
+            keep_last: 2,
+            keep_days: None,
+        };
+        for i in 0..4u64 {
+            run_backup(&job, 1_765_000_000 + i * 86_400).unwrap();
+        }
+        assert_eq!(list_snapshots(&job).len(), 4);
+        let removed = apply_retention(&job, 1_765_000_000 + 10 * 86_400).unwrap();
+        assert_eq!(removed.len(), 2);
+        let left = list_snapshots(&job);
+        assert_eq!(left.len(), 2);
+        assert_eq!(left[1].manifest.created_unix, 1_765_000_000 + 3 * 86_400);
+        assert!(load_history(&job.job_dir())
+            .iter()
+            .any(|h| h.event == HistoryEvent::Pruned));
+        // Pure decision check: keep_days protects young snapshots.
+        let r = Retention {
+            keep_last: 1,
+            keep_days: Some(30),
+        };
+        let snaps = vec![("a".to_string(), 100), ("b".to_string(), 200)];
+        assert!(r.prune_candidates(&snaps, 200).is_empty());
+        assert_eq!(
+            r.prune_candidates(&snaps, 200 + 31 * 86_400),
+            vec!["a".to_string()]
+        );
+    }
+
+    #[test]
+    fn disabled_and_missing_source_fail_cleanly() {
+        let (_tmp, mut job) = fixture();
+        job.enabled = false;
+        assert!(run_backup(&job, 1).is_err());
+        job.enabled = true;
+        job.sources = vec![PathBuf::from("/nonexistent-crabby-backup-source")];
+        assert!(matches!(run_backup(&job, 1), Err(BackupError::NotFound(_))));
+    }
+
+    #[test]
+    fn diff_and_formatting_helpers() {
+        let entry = |rel: &str, hash: &str| FileEntry {
+            rel_path: rel.into(),
+            size: 1,
+            modified_unix: 0,
+            sha256_hex: hash.into(),
+        };
+        let prev = SnapshotManifest {
+            version: 1,
+            snapshot_id: "s1".into(),
+            job_id: "j".into(),
+            job_name: "J".into(),
+            created_unix: 0,
+            parent_id: None,
+            sources: vec![],
+            files: vec![entry("a", "1"), entry("b", "2"), entry("c", "3")],
+        };
+        let cur = vec![entry("a", "1"), entry("b", "changed"), entry("d", "4")];
+        let d = diff_against(Some(&prev), &cur);
+        assert_eq!(d.added, vec!["d"]);
+        assert_eq!(d.changed, vec!["b"]);
+        assert_eq!(d.deleted, vec!["c"]);
+        assert_eq!(d.unchanged, vec!["a"]);
+        assert_eq!(human_bytes(512), "512 B");
+        assert_eq!(human_bytes(2048), "2.0 KB");
+        assert_eq!(format_unix(0), "1970-01-01 00:00 UTC");
+        assert_eq!(snapshot_id_for(0), "19700101-000000");
+    }
+
+    #[test]
+    fn args_and_png() {
+        let a = parse_args(["--theme", "dark", "--once"].into_iter().map(String::from)).unwrap();
+        assert_eq!(a.theme, Some(ThemeChoice::Dark));
+        assert!(a.once);
+        assert!(parse_args(["--nope"].into_iter().map(String::from)).is_err());
+        let png = encode_png_argb(&[0xffff_0000, 0xff00_ff00], 2, 1);
+        assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert!(png.windows(4).any(|w| w == b"IDAT"));
+        assert!(png.windows(4).any(|w| w == b"IEND"));
+    }
+}

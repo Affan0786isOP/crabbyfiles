@@ -59,14 +59,15 @@ Dependency policy v2:
   existing zero-external-dependency CI check stays. The commit that
   adds the first dependency replaces it with an allowlist check
   (named crates + versions) plus `cargo-audit`, in the same commit.
+  (Done 2026-12-14 with migration step 1.)
 
 ## Consequences
 
 - Story changes from "zero dependencies" to **"pure Rust, own UI
   engine, audited pure-Rust crypto — no C, no frameworks."** Docs,
-  README, website, and posts must be updated as migration lands;
-  until then, "zero dependencies" remains literally true and stated
-  as current state, with this ADR as the direction.
+  README, website, and posts must be updated as migration lands.
+  (Migration step 1 landed 2026-12-14: "zero dependencies" is
+  retired everywhere and must not be revived.)
 - Binary grows modestly (rustls-class TLS ≈ 1–2 MiB); budgets in
   `docs/PERFORMANCE.md` are re-measured, not assumed.
 - Supply-chain risk becomes real but bounded: few, pinned, audited,

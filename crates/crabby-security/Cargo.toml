@@ -1,0 +1,17 @@
+[package]
+name = "crabby-security"
+version = "0.1.3"
+edition = "2021"
+license = "MIT"
+description = "Crabby Security Center: honest protection-status overview, file hash/quarantine model, privacy toggles and agent-API permissions/audit on the Crabby UI engine. Not an antivirus."
+
+[[bin]]
+name = "crabby-security"
+path = "src/main.rs"
+
+[dependencies]
+foundation = { path = "../foundation" }
+platform = { path = "../platform" }
+render = { path = "../render" }
+crabby-text = { path = "../text" }
+ui = { path = "../ui" }

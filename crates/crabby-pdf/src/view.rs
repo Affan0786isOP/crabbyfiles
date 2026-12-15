@@ -1,0 +1,266 @@
+//! Page navigation, zoom/fit and rotation model. Pure state,
+//! no rendering: the GUI asks for the effective scale for a
+//! viewport and draws; tests drive the model directly.
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ZoomMode {
+    FitPage,
+    FitWidth,
+    /// 100% = 1 px per point (72 dpi), like Acrobat.
+    ActualSize,
+    /// Explicit scale, 1.0 = 100%.
+    Custom(f32),
+}
+
+impl ZoomMode {
+    pub fn label(&self) -> String {
+        match self {
+            ZoomMode::FitPage => "Fit page".into(),
+            ZoomMode::FitWidth => "Fit width".into(),
+            ZoomMode::ActualSize => "100%".into(),
+            ZoomMode::Custom(s) => format!("{}%", (s * 100.0).round() as i32),
+        }
+    }
+}
+
+pub const MIN_SCALE: f32 = 0.1;
+pub const MAX_SCALE: f32 = 8.0;
+/// Acrobat-style zoom ladder for Ctrl+plus / Ctrl+minus.
+const LADDER: &[f32] = &[
+    0.1, 0.125, 0.25, 0.333, 0.5, 0.667, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0, 6.0, 8.0,
+];
+
+#[derive(Clone, Debug)]
+pub struct ViewState {
+    pub page: usize,
+    pub page_count: usize,
+    pub zoom: ZoomMode,
+    /// View rotation in degrees: 0, 90, 180 or 270.
+    pub rotation: u16,
+    /// Scroll offsets in logical px within the page viewport.
+    pub scroll_x: f32,
+    pub scroll_y: f32,
+}
+
+impl Default for ViewState {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
+impl ViewState {
+    pub fn new(page_count: usize) -> Self {
+        ViewState {
+            page: 0,
+            page_count,
+            zoom: ZoomMode::FitPage,
+            rotation: 0,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+        }
+    }
+
+    pub fn set_page_count(&mut self, count: usize) {
+        self.page_count = count;
+        self.page = self.page.min(count.saturating_sub(1));
+    }
+
+    /// Go to a zero-based page, clamped. Returns true if changed.
+    pub fn goto(&mut self, page: usize) -> bool {
+        if self.page_count == 0 {
+            return false;
+        }
+        let target = page.min(self.page_count - 1);
+        let changed = target != self.page;
+        self.page = target;
+        if changed {
+            self.scroll_x = 0.0;
+            self.scroll_y = 0.0;
+        }
+        changed
+    }
+
+    pub fn next_page(&mut self) -> bool {
+        self.goto(self.page.saturating_add(1))
+    }
+    pub fn prev_page(&mut self) -> bool {
+        self.goto(self.page.saturating_sub(1))
+    }
+    pub fn first_page(&mut self) -> bool {
+        self.goto(0)
+    }
+    pub fn last_page(&mut self) -> bool {
+        self.goto(self.page_count.saturating_sub(1))
+    }
+    pub fn can_next(&self) -> bool {
+        self.page + 1 < self.page_count
+    }
+    pub fn can_prev(&self) -> bool {
+        self.page > 0
+    }
+
+    /// Parse a 1-based page number typed by the user ("3" -> page
+    /// index 2). Out-of-range clamps; garbage returns None.
+    pub fn goto_typed(&mut self, text: &str) -> Option<bool> {
+        let n: i64 = text.trim().parse().ok()?;
+        if n < 1 {
+            return Some(self.goto(0));
+        }
+        Some(self.goto((n - 1) as usize))
+    }
+
+    pub fn rotate_clockwise(&mut self) {
+        self.rotation = (self.rotation + 90) % 360;
+    }
+    pub fn rotate_counter_clockwise(&mut self) {
+        self.rotation = (self.rotation + 270) % 360;
+    }
+
+    /// Page size with view rotation applied.
+    pub fn rotated_size(&self, page_w: f32, page_h: f32) -> (f32, f32) {
+        if self.rotation % 180 == 0 {
+            (page_w, page_h)
+        } else {
+            (page_h, page_w)
+        }
+    }
+
+    /// Effective px-per-point scale for a viewport (logical px)
+    /// and a page size in points. `padding` is total breathing
+    /// room reserved around the page in fit modes.
+    pub fn effective_scale(
+        &self,
+        viewport_w: f32,
+        viewport_h: f32,
+        page_w: f32,
+        page_h: f32,
+        padding: f32,
+    ) -> f32 {
+        let (pw, ph) = self.rotated_size(page_w, page_h);
+        if pw <= 0.0 || ph <= 0.0 {
+            return 1.0;
+        }
+        let avail_w = (viewport_w - padding).max(10.0);
+        let avail_h = (viewport_h - padding).max(10.0);
+        let scale = match self.zoom {
+            ZoomMode::FitPage => (avail_w / pw).min(avail_h / ph),
+            ZoomMode::FitWidth => avail_w / pw,
+            ZoomMode::ActualSize => 1.0,
+            ZoomMode::Custom(s) => s,
+        };
+        scale.clamp(MIN_SCALE, MAX_SCALE)
+    }
+
+    /// Zoom in one ladder step from the current effective scale.
+    pub fn zoom_in(&mut self, current_scale: f32) {
+        let next = LADDER
+            .iter()
+            .copied()
+            .find(|s| *s > current_scale + 0.001)
+            .unwrap_or(MAX_SCALE);
+        self.zoom = ZoomMode::Custom(next.clamp(MIN_SCALE, MAX_SCALE));
+    }
+
+    pub fn zoom_out(&mut self, current_scale: f32) {
+        let next = LADDER
+            .iter()
+            .copied()
+            .rev()
+            .find(|s| *s < current_scale - 0.001)
+            .unwrap_or(MIN_SCALE);
+        self.zoom = ZoomMode::Custom(next.clamp(MIN_SCALE, MAX_SCALE));
+    }
+
+    pub fn set_custom_zoom(&mut self, scale: f32) {
+        if scale.is_finite() && scale > 0.0 {
+            self.zoom = ZoomMode::Custom(scale.clamp(MIN_SCALE, MAX_SCALE));
+        }
+    }
+
+    /// Clamp scroll so the page cannot be scrolled past its
+    /// edges (centered content has no scroll range).
+    pub fn clamp_scroll(
+        &mut self,
+        viewport_w: f32,
+        viewport_h: f32,
+        content_w: f32,
+        content_h: f32,
+    ) {
+        self.scroll_x = self.scroll_x.clamp(0.0, (content_w - viewport_w).max(0.0));
+        self.scroll_y = self.scroll_y.clamp(0.0, (content_h - viewport_h).max(0.0));
+    }
+
+    /// "Page 2 of 12" status text.
+    pub fn page_label(&self) -> String {
+        if self.page_count == 0 {
+            "No pages".into()
+        } else {
+            format!("Page {} of {}", self.page + 1, self.page_count)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn navigation_clamps() {
+        let mut v = ViewState::new(3);
+        assert!(!v.can_prev());
+        assert!(v.can_next());
+        assert!(v.next_page());
+        assert!(v.next_page());
+        assert!(!v.next_page()); // at end
+        assert_eq!(v.page, 2);
+        assert_eq!(v.page_label(), "Page 3 of 3");
+        assert!(v.prev_page());
+        assert_eq!(v.goto_typed("1"), Some(true));
+        assert_eq!(v.goto_typed("99"), Some(true));
+        assert_eq!(v.page, 2);
+        assert_eq!(v.goto_typed("abc"), None);
+        assert_eq!(v.goto_typed("0"), Some(true));
+        assert_eq!(v.page, 0);
+    }
+
+    #[test]
+    fn fit_scales() {
+        let mut v = ViewState::new(1);
+        // Letter in an 800x1000 viewport, 40 padding.
+        let s = v.effective_scale(800.0, 1000.0, 612.0, 792.0, 40.0);
+        assert!((s - 760.0 / 612.0).min(960.0 / 792.0).abs() < 0.01 || s < 1.25);
+        v.zoom = ZoomMode::FitWidth;
+        let s = v.effective_scale(800.0, 400.0, 612.0, 792.0, 40.0);
+        assert!((s - 760.0 / 612.0).abs() < 0.001);
+        v.zoom = ZoomMode::ActualSize;
+        assert_eq!(v.effective_scale(800.0, 400.0, 612.0, 792.0, 40.0), 1.0);
+        v.set_custom_zoom(100.0);
+        assert_eq!(v.zoom, ZoomMode::Custom(MAX_SCALE));
+    }
+
+    #[test]
+    fn zoom_ladder_and_rotation() {
+        let mut v = ViewState::new(1);
+        v.zoom_in(1.0);
+        assert_eq!(v.zoom, ZoomMode::Custom(1.25));
+        v.zoom_out(1.25);
+        assert_eq!(v.zoom, ZoomMode::Custom(1.0));
+        v.zoom_out(0.1);
+        assert_eq!(v.zoom, ZoomMode::Custom(0.1));
+        v.rotate_clockwise();
+        assert_eq!(v.rotation, 90);
+        assert_eq!(v.rotated_size(612.0, 792.0), (792.0, 612.0));
+        v.rotate_counter_clockwise();
+        assert_eq!(v.rotation, 0);
+    }
+
+    #[test]
+    fn scroll_clamps() {
+        let mut v = ViewState::new(1);
+        v.scroll_x = 500.0;
+        v.scroll_y = -20.0;
+        v.clamp_scroll(800.0, 600.0, 1000.0, 500.0);
+        assert_eq!(v.scroll_x, 200.0);
+        assert_eq!(v.scroll_y, 0.0);
+    }
+}

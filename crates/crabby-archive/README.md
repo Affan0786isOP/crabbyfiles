@@ -1,0 +1,58 @@
+# Crabby Archive
+
+Standalone archive manager for the Crabby suite, on the Crabby UI
+engine (own platform/render/text/theme crates, no frameworks, no
+new dependencies). Container/codec work is reused read-only from
+`crabby-core` by path dependency.
+
+![Crabby Archive, light](../../../crabbyfiles-marketing/p1-archive/crabby-archive-light.png)
+
+## What works (P1)
+
+- Open/list: ZIP, TAR, TAR.GZ, gzip/xz/bzip2/zstd (single-file or
+  tar-wrapping), 7z (copy/LZMA/LZMA2/deflate/bzip2/delta), RAR5
+  stored entries (compressed RAR entries list only). Contents
+  table with size, packed size, ratio, method, protection state.
+- Extract all / extract selected, with preflight path-slip
+  protection: `..`, absolute paths, drive letters, and link entries
+  abort the whole extraction before anything is written.
+- Integrity test: fully decodes every entry (CRC checks inside
+  core) and reports OK / FAILED / password-protected per archive.
+- Create ZIP / TAR / TAR.GZ from a drag-and-drop queue (folders
+  walk recursively, symlinks skipped with a warning), with format
+  and compression-level selection. Store really stores; Fast /
+  Normal / Maximum currently map onto core's single deflate encoder
+  (documented in `src/lib.rs`, not faked).
+- Password-protected entries are detected (ZIP central-directory
+  flag bit 0 / AES method, RAR5 encryption record; 7z AES surfaces
+  as an honest open error) and flagged in the table. Decryption is
+  **not** supported yet; encrypted entries are refused for extract
+  and skipped-with-note in tests. No password prompt is faked.
+- Light / Dark / Glass themes, Windows-familiar toolbar + table +
+  sidebar layout, drop an archive to open it, drop files to queue.
+
+## Use
+
+```sh
+cargo run --manifest-path crates/crabby-archive/Cargo.toml -- [--theme light|dark|glass] [ARCHIVE]
+```
+
+Keys: `E` extract all, `T` test. With no archive argument a
+clearly labeled sample archive is shown.
+
+## Honest caveats
+
+- This crate is deliberately **not** yet a member of the
+  CrabbyFiles workspace (its `Cargo.toml` carries an empty
+  `[workspace]` table) so parallel suite work does not touch the
+  shared manifest. Integration step: add it to workspace members
+  and drop that table.
+- 7z/RAR writing, archive passwords (encrypt or decrypt), split
+  archives, and streaming create/extract for very large files are
+  not implemented. Entries are held in memory.
+- Verified: unit tests (ZIP/TAR/TAR.GZ round-trips, path-slip
+  rejection with nothing written, encrypted-flag detection,
+  corruption detection, drop-queue behavior) and headless
+  screenshot QA (`CRABBY_ARCHIVE_DEMO=1
+  CRABBY_ARCHIVE_RENDER=out.ppm`, light + dark). Not yet run on
+  real Windows or a real Mac.

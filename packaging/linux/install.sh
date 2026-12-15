@@ -70,6 +70,9 @@ fi
 
 install -Dm755 "$BINARY" "$BIN_DIR/crabbyfiles"
 install -Dm644 "$SCRIPT_DIR/crabbyfiles.desktop" "$APP_DIR/crabbyfiles.desktop"
+# Per-user prefix may not be on the GUI session PATH; point Exec
+# (main entry + new-window action) at the installed binary.
+sed -i "s|^Exec=crabbyfiles|Exec=$BIN_DIR/crabbyfiles|" "$APP_DIR/crabbyfiles.desktop"
 install -Dm644 "$REPO_ROOT/assets/icon.svg" "$ICON_BASE/scalable/apps/crabbyfiles.svg"
 for size in $SIZES; do
     icon="$REPO_ROOT/assets/icons/crabbyfiles-${size}.png"

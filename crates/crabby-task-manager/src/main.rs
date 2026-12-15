@@ -1,0 +1,1336 @@
+//! Crabby Task Manager — standalone app on the Crabby UI engine
+//! (own platform/render/text/theme crates, no frameworks, no new
+//! dependencies). Live CPU (total + per-core + history graph), memory
+//! and swap, and a sortable/searchable process table with guarded
+//! End task (SIGTERM) / Force kill (SIGKILL).
+//!
+//!   crabby-task-manager [--theme light|dark|glass]
+//!   crabby-task-manager --render out.png   (headless screenshot)
+//!   crabby-task-manager --once             (text table, then exit)
+//! Env equivalents: CRABBY_TM_THEME, CRABBY_TM_RENDER.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use crabby_task_manager::*;
+use crabby_text::{AlphaBitmap, Font};
+use foundation::{Color, Point, Rect};
+use platform::{create_window, Event, Key, MouseButton, WindowConfig};
+use render::{Framebuffer, Painter};
+use ui::{Theme, ThemeKind};
+
+const BRAND: Color = Color::rgb(0xf0, 0x64, 0x23);
+const ROW_H: f32 = 30.0;
+const HEADER_H: f32 = 34.0;
+
+// ---------- text (same glyph-cache approach as the explorer/shell) ----------
+struct Text {
+    font: Option<Font>,
+    cache: RefCell<HashMap<(char, u32), (AlphaBitmap, f32)>>,
+}
+impl Text {
+    fn load() -> Self {
+        Self {
+            font: crabby_text::load_ui_font(),
+            cache: RefCell::new(HashMap::new()),
+        }
+    }
+    fn width(&self, s: &str, size: f32) -> f32 {
+        self.font
+            .as_ref()
+            .map(|f| f.measure(s, size))
+            .unwrap_or(s.len() as f32 * size * 0.55)
+    }
+    fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
+        let Some(font) = &self.font else { return };
+        let k = p.scale();
+        let ds = size * k;
+        let mut pen = x;
+        for ch in s.chars() {
+            let key = (ch, (ds * 16.0).round() as u32);
+            let mut cache = self.cache.borrow_mut();
+            if !cache.contains_key(&key) {
+                let gid = font.glyph_id(ch);
+                let adv = font.advance(gid) * size / font.units_per_em() as f32;
+                cache.insert(key, (font.rasterize(gid, ds), adv));
+            }
+            let (bmp, adv) = &cache[&key];
+            let adv = *adv;
+            p.glyph_at(
+                bmp,
+                pen + bmp.left as f32 / k,
+                baseline - bmp.top as f32 / k,
+                color,
+            );
+            drop(cache);
+            pen += adv;
+        }
+    }
+    fn draw_right(
+        &self,
+        p: &mut Painter,
+        s: &str,
+        right: f32,
+        baseline: f32,
+        size: f32,
+        color: Color,
+    ) {
+        self.draw(p, s, right - self.width(s, size), baseline, size, color);
+    }
+    fn draw_center(
+        &self,
+        p: &mut Painter,
+        s: &str,
+        cx: f32,
+        baseline: f32,
+        size: f32,
+        color: Color,
+    ) {
+        self.draw(p, s, cx - self.width(s, size) / 2.0, baseline, size, color);
+    }
+    fn fit(&self, s: &str, size: f32, max: f32) -> String {
+        if self.width(s, size) <= max {
+            return s.into();
+        }
+        let mut out = String::new();
+        for ch in s.chars() {
+            if self.width(&out, size) + self.width("…", size) > max {
+                break;
+            }
+            out.push(ch);
+        }
+        out.push('…');
+        out
+    }
+}
+
+// ---------- app state ----------
+struct App {
+    theme: Theme,
+    snap: SystemSnapshot,
+    tracker: Tracker,
+    rows: Vec<ProcRow>, // sorted, unfiltered
+    sort: SortKey,
+    descending: bool,
+    query: String,
+    selected: Option<u32>,
+    scroll: usize, // first visible row index (in filtered list)
+    hover: Point,
+    status: String,
+    confirm: Option<(u32, KillSignal)>,
+    last_refresh: Instant,
+}
+
+impl App {
+    fn new(theme: Theme) -> Self {
+        let mut app = Self {
+            theme,
+            snap: SystemSnapshot::default(),
+            tracker: Tracker::new(),
+            rows: Vec::new(),
+            sort: SortKey::Cpu,
+            descending: true,
+            query: String::new(),
+            selected: None,
+            scroll: 0,
+            hover: Point::new(-100.0, -100.0),
+            status: String::new(),
+            confirm: None,
+            last_refresh: Instant::now(),
+        };
+        app.refresh(1.0);
+        app
+    }
+
+    fn refresh(&mut self, dt_secs: f32) {
+        self.snap = sample_system();
+        self.rows = self.tracker.update(&self.snap, dt_secs);
+        sort_rows(&mut self.rows, self.sort, self.descending);
+        self.last_refresh = Instant::now();
+        // Keep selection if the process still exists.
+        if let Some(pid) = self.selected {
+            if !self.rows.iter().any(|r| r.proc.pid == pid) {
+                self.selected = None;
+                self.confirm = None;
+            }
+        }
+        let n = filter_rows(&self.rows, &self.query).len();
+        self.scroll = self.scroll.min(n.saturating_sub(1));
+    }
+
+    fn visible(&self) -> Vec<&ProcRow> {
+        filter_rows(&self.rows, &self.query)
+    }
+
+    fn selected_row(&self) -> Option<&ProcRow> {
+        let pid = self.selected?;
+        self.rows.iter().find(|r| r.proc.pid == pid)
+    }
+
+    fn select(&mut self, pid: u32) {
+        if self.selected != Some(pid) {
+            self.confirm = None;
+        }
+        self.selected = Some(pid);
+    }
+
+    fn move_selection(&mut self, delta: i32, page: usize) {
+        let vis = self.visible();
+        if vis.is_empty() {
+            return;
+        }
+        let cur = self
+            .selected
+            .and_then(|pid| vis.iter().position(|r| r.proc.pid == pid))
+            .unwrap_or(0) as i32;
+        let next = (cur + delta).clamp(0, vis.len() as i32 - 1) as usize;
+        let pid = vis[next].proc.pid;
+        self.select(pid);
+        if next < self.scroll {
+            self.scroll = next;
+        } else if next >= self.scroll + page {
+            self.scroll = next + 1 - page;
+        }
+    }
+
+    /// Two-step kill: first call arms confirmation, second executes.
+    fn request_kill(&mut self, signal: KillSignal) {
+        let Some(pid) = self.selected else {
+            self.status = "Select a process first".into();
+            return;
+        };
+        if let Err(e) = kill_guard(pid, std::process::id()) {
+            self.status = e;
+            self.confirm = None;
+            return;
+        }
+        if self.confirm == Some((pid, signal)) {
+            self.confirm = None;
+            self.status = match kill_process(pid, signal) {
+                Ok(m) => m,
+                Err(e) => e,
+            };
+            // Give the process a moment, then show the result honestly.
+            std::thread::sleep(Duration::from_millis(150));
+            self.refresh(1.0);
+        } else {
+            self.confirm = Some((pid, signal));
+            let name = self
+                .selected_row()
+                .map(|r| r.proc.name.clone())
+                .unwrap_or_default();
+            self.status = format!(
+                "End {name} (pid {pid}) with {}? Click again to confirm.",
+                signal.label()
+            );
+        }
+    }
+
+    fn set_sort(&mut self, key: SortKey) {
+        if self.sort == key {
+            self.descending = !self.descending;
+        } else {
+            self.sort = key;
+            self.descending = key != SortKey::Name;
+        }
+        sort_rows(&mut self.rows, self.sort, self.descending);
+        self.scroll = 0;
+    }
+}
+
+// ---------- layout (shared by draw + click) ----------
+struct Layout {
+    theme_btns: [Rect; 3],
+    refresh_btn: Rect,
+    cards: [Rect; 4],
+    search: Rect,
+    table: Rect,
+    header: Rect,
+    rows_area: Rect,
+    end_btn: Rect,
+    force_btn: Rect,
+    footer: Rect,
+}
+
+fn layout(w: f32, h: f32) -> Layout {
+    let pad = 24.0;
+    let theme_w = 64.0 * 3.0;
+    let refresh_btn = Rect::new(w - pad - 92.0, 20.0, 92.0, 36.0);
+    let tx = refresh_btn.x() - 12.0 - theme_w;
+    let theme_btns = [
+        Rect::new(tx, 20.0, 64.0, 36.0),
+        Rect::new(tx + 64.0, 20.0, 64.0, 36.0),
+        Rect::new(tx + 128.0, 20.0, 64.0, 36.0),
+    ];
+    let card_y = 84.0;
+    let card_h = 118.0;
+    let card_w = (w - pad * 2.0 - 36.0) / 4.0;
+    let cards = [
+        Rect::new(pad, card_y, card_w, card_h),
+        Rect::new(pad + (card_w + 12.0), card_y, card_w, card_h),
+        Rect::new(pad + (card_w + 12.0) * 2.0, card_y, card_w, card_h),
+        Rect::new(pad + (card_w + 12.0) * 3.0, card_y, card_w, card_h),
+    ];
+    let search = Rect::new(pad, card_y + card_h + 16.0, 360.0, 38.0);
+    let footer_h = 84.0;
+    let table_y = search.bottom() + 14.0;
+    let table = Rect::new(pad, table_y, w - pad * 2.0, h - table_y - footer_h - 16.0);
+    let header = Rect::new(table.x(), table.y(), table.width(), HEADER_H);
+    let rows_area = Rect::new(
+        table.x(),
+        table.y() + HEADER_H,
+        table.width(),
+        table.height() - HEADER_H,
+    );
+    let footer = Rect::new(pad, h - footer_h - 8.0, w - pad * 2.0, footer_h);
+    let force_btn = Rect::new(footer.right() - 118.0, footer.bottom() - 42.0, 118.0, 38.0);
+    let end_btn = Rect::new(
+        force_btn.x() - 12.0 - 150.0,
+        footer.bottom() - 42.0,
+        150.0,
+        38.0,
+    );
+    Layout {
+        theme_btns,
+        refresh_btn,
+        cards,
+        search,
+        table,
+        header,
+        rows_area,
+        end_btn,
+        force_btn,
+        footer,
+    }
+}
+
+/// Column right-edges (Name is left-aligned and flexible).
+struct Cols {
+    name_x: f32,
+    name_w: f32,
+    pid_r: f32,
+    user_x: f32,
+    state_x: f32,
+    cpu_r: f32,
+    mem_r: f32,
+    threads_r: f32,
+    time_r: f32,
+    // header click zones
+    zones: [(SortKey, Rect); 6],
+}
+
+fn columns(table: Rect, header_y: f32) -> Cols {
+    let right = table.right() - 16.0;
+    let time_r = right;
+    let threads_r = time_r - 86.0;
+    let mem_r = threads_r - 82.0;
+    let cpu_r = mem_r - 104.0;
+    let state_x = cpu_r - 118.0;
+    let user_x = state_x - 104.0;
+    let pid_r = user_x - 16.0;
+    let name_x = table.x() + 16.0;
+    let name_w = (pid_r - 76.0 - name_x).max(80.0);
+    let zone = |x: f32, w: f32| Rect::new(x, header_y, w, HEADER_H);
+    Cols {
+        name_x,
+        name_w,
+        pid_r,
+        user_x,
+        state_x,
+        cpu_r,
+        mem_r,
+        threads_r,
+        time_r,
+        zones: [
+            (SortKey::Name, zone(name_x - 8.0, name_w + 8.0)),
+            (SortKey::Pid, zone(pid_r - 64.0, 72.0)),
+            (SortKey::Cpu, zone(cpu_r - 68.0, 76.0)),
+            (SortKey::Memory, zone(mem_r - 84.0, 92.0)),
+            (SortKey::Threads, zone(threads_r - 66.0, 74.0)),
+            (SortKey::CpuTime, zone(time_r - 78.0, 86.0)),
+        ],
+    }
+}
+
+fn visible_count(l: &Layout) -> usize {
+    ((l.rows_area.height() / ROW_H).floor() as usize).max(1)
+}
+
+// ---------- drawing ----------
+fn panel(app: &App, p: &mut Painter, r: Rect, radius: f32) {
+    let t = &app.theme;
+    if t.is_glass() {
+        p.shadow(
+            r,
+            radius,
+            Point::new(0.0, 6.0),
+            18.0,
+            Color::BLACK.with_alpha(90),
+        );
+        p.glass_panel(r, radius, t.content, 6.0);
+    } else {
+        p.rounded_rect(r, radius, t.content);
+    }
+    p.border(r, radius, 1.0, t.border);
+}
+
+fn sparkline(p: &mut Painter, r: Rect, history: &[f32], color: Color, grid: Color) {
+    for i in 1..=3 {
+        let y = r.y() + r.height() * i as f32 / 4.0;
+        p.line(Point::new(r.x(), y), Point::new(r.right(), y), 1.0, grid);
+    }
+    if history.len() < 2 {
+        return;
+    }
+    let n = history.len();
+    let pt = |i: usize| {
+        Point::new(
+            r.x() + r.width() * i as f32 / (n - 1).max(1) as f32,
+            r.bottom() - (history[i].clamp(0.0, 100.0) / 100.0) * r.height(),
+        )
+    };
+    // Area fill under the line (vertical strokes, cheap and smooth).
+    for i in 0..history.len() {
+        let top = pt(i);
+        p.line(
+            Point::new(top.x, r.bottom()),
+            top,
+            (r.width() / n.max(1) as f32).max(1.0),
+            color.with_alpha(36),
+        );
+    }
+    for i in 1..history.len() {
+        p.line(pt(i - 1), pt(i), 2.0, color);
+    }
+    let last = pt(history.len() - 1);
+    p.circle(last, 3.0, color);
+}
+
+fn meter(p: &mut Painter, r: Rect, pct: f32, fill: Color, track: Color) {
+    p.rounded_rect(r, r.height() / 2.0, track);
+    let w =
+        (r.width() * (pct.clamp(0.0, 100.0) / 100.0)).max(if pct > 0.0 { r.height() } else { 0.0 });
+    if w > 0.0 {
+        p.rounded_rect(
+            Rect::new(r.x(), r.y(), w.min(r.width()), r.height()),
+            r.height() / 2.0,
+            fill,
+        );
+    }
+}
+
+fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+    let t = &app.theme;
+    let l = layout(w, h);
+    let mut p = Painter::new(fb);
+    p.set_scale(scale);
+
+    // Background.
+    if t.is_glass() {
+        p.rounded_rect_gradient(
+            Rect::new(0.0, 0.0, w, h),
+            0.0,
+            Color::rgb(0x1e, 0x3a, 0x5f),
+            Color::rgb(0x10, 0x1e, 0x33),
+        );
+        p.circle(Point::new(w * 0.88, h * 0.10), 170.0, BRAND.with_alpha(30));
+        p.circle(
+            Point::new(w * 0.06, h * 0.92),
+            140.0,
+            Color::rgb(0x4c, 0xc2, 0xff).with_alpha(24),
+        );
+    } else {
+        p.clear(t.background);
+    }
+
+    // Header: crab mark + title + subtitle.
+    let cy = 38.0;
+    p.circle(Point::new(44.0, cy), 17.0, BRAND);
+    p.circle(Point::new(38.0, cy - 5.0), 3.2, Color::WHITE);
+    p.circle(Point::new(50.0, cy - 5.0), 3.2, Color::WHITE);
+    p.circle(
+        Point::new(38.0, cy - 5.0),
+        1.5,
+        Color::rgb(0x1b, 0x1b, 0x1b),
+    );
+    p.circle(
+        Point::new(50.0, cy - 5.0),
+        1.5,
+        Color::rgb(0x1b, 0x1b, 0x1b),
+    );
+    text.draw(&mut p, "Crabby Task Manager", 72.0, 36.0, 22.0, t.text);
+    let sub = format!(
+        "{}  ·  {} processes  ·  {} threads  ·  up {}",
+        hostname(),
+        app.snap.procs.len(),
+        app.snap.thread_count(),
+        human_duration(app.snap.uptime_secs)
+    );
+    text.draw(&mut p, &sub, 73.0, 58.0, 13.0, t.text_muted);
+
+    // Theme segmented control + Refresh.
+    let seg = Rect::new(l.theme_btns[0].x(), l.theme_btns[0].y(), 64.0 * 3.0, 36.0);
+    p.rounded_rect(seg, 10.0, t.control);
+    p.border(seg, 10.0, 1.0, t.border);
+    for (i, (label, kind)) in [
+        ("Light", ThemeKind::Light),
+        ("Dark", ThemeKind::Dark),
+        ("Glass", ThemeKind::Glass),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let r = l.theme_btns[i];
+        if t.kind == *kind {
+            p.rounded_rect(
+                Rect::new(r.x() + 3.0, r.y() + 3.0, r.width() - 6.0, r.height() - 6.0),
+                8.0,
+                if t.is_glass() { BRAND } else { t.accent },
+            );
+        }
+        let col = if t.kind == *kind {
+            Color::WHITE
+        } else {
+            t.text_muted
+        };
+        text.draw_center(&mut p, label, r.center().x, r.center().y + 5.0, 13.0, col);
+    }
+    let rb = l.refresh_btn;
+    p.rounded_rect(
+        rb,
+        10.0,
+        if rb.contains(app.hover) {
+            t.control_hover
+        } else {
+            t.control
+        },
+    );
+    p.border(rb, 10.0, 1.0, t.border);
+    text.draw_center(
+        &mut p,
+        "Refresh",
+        rb.center().x,
+        rb.center().y + 5.0,
+        13.0,
+        t.text,
+    );
+
+    draw_cards(app, text, &mut p, &l);
+
+    // Search + result count.
+    let s = l.search;
+    p.rounded_rect(s, 10.0, t.control);
+    p.border(s, 10.0, 1.0, t.border);
+    p.circle_border(
+        Point::new(s.x() + 20.0, s.center().y - 2.0),
+        6.0,
+        1.8,
+        t.text_faint,
+    );
+    p.line(
+        Point::new(s.x() + 24.5, s.center().y + 2.5),
+        Point::new(s.x() + 29.0, s.center().y + 7.0),
+        1.8,
+        t.text_faint,
+    );
+    if app.query.is_empty() {
+        text.draw(
+            &mut p,
+            "Search name, command, user or pid…",
+            s.x() + 38.0,
+            s.center().y + 5.0,
+            14.0,
+            t.text_faint,
+        );
+    } else {
+        text.draw(
+            &mut p,
+            &text.fit(&app.query, 14.0, s.width() - 52.0),
+            s.x() + 38.0,
+            s.center().y + 5.0,
+            14.0,
+            t.text,
+        );
+    }
+    let vis = app.visible();
+    let count_label = if app.query.is_empty() {
+        format!("{} processes · sorted by {}", vis.len(), app.sort.label())
+    } else {
+        format!("{} of {} processes match", vis.len(), app.rows.len())
+    };
+    text.draw_right(
+        &mut p,
+        &count_label,
+        l.table.right(),
+        s.center().y + 5.0,
+        13.0,
+        t.text_muted,
+    );
+
+    draw_table(app, text, &mut p, &l, &vis);
+    draw_footer(app, text, &mut p, &l);
+}
+
+fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+    let t = &app.theme;
+    let mem = &app.snap.mem;
+    let accent = if t.is_glass() { BRAND } else { t.accent };
+    let blue = Color::rgb(0x4c, 0xc2, 0xff);
+
+    // CPU card.
+    let r = l.cards[0];
+    panel(app, p, r, t.radius_lg);
+    text.draw(p, "CPU", r.x() + 16.0, r.y() + 26.0, 12.0, t.text_muted);
+    text.draw(
+        p,
+        &format!("{:.0}%", app.tracker.cpu_pct),
+        r.x() + 16.0,
+        r.y() + 62.0,
+        30.0,
+        t.text,
+    );
+    text.draw(
+        p,
+        &format!(
+            "{} cores · load {:.2}",
+            app.snap.cores.len(),
+            app.snap.load.0
+        ),
+        r.x() + 16.0,
+        r.y() + 84.0,
+        12.0,
+        t.text_muted,
+    );
+    let spark = Rect::new(
+        r.x() + r.width() * 0.46,
+        r.y() + 18.0,
+        r.width() * 0.46,
+        58.0,
+    );
+    sparkline(
+        p,
+        spark,
+        &app.tracker.cpu_history,
+        accent,
+        t.border.with_alpha(90),
+    );
+    // Per-core bars along the bottom.
+    let cores = &app.tracker.core_pct;
+    if !cores.is_empty() {
+        let bw = (r.width() - 32.0) / cores.len() as f32;
+        for (i, pct) in cores.iter().enumerate() {
+            let bx = r.x() + 16.0 + i as f32 * bw;
+            let track = Rect::new(bx + 1.0, r.bottom() - 22.0, (bw - 2.0).max(2.0), 8.0);
+            meter(p, track, *pct, blue, t.control_hover);
+        }
+    }
+
+    // Memory card.
+    let r = l.cards[1];
+    panel(app, p, r, t.radius_lg);
+    text.draw(p, "MEMORY", r.x() + 16.0, r.y() + 26.0, 12.0, t.text_muted);
+    text.draw(
+        p,
+        &format!("{:.0}%", mem.used_pct()),
+        r.x() + 16.0,
+        r.y() + 62.0,
+        30.0,
+        t.text,
+    );
+    text.draw(
+        p,
+        &format!("{} of {}", human_kb(mem.used_kb()), human_kb(mem.total_kb)),
+        r.x() + 16.0,
+        r.y() + 84.0,
+        12.0,
+        t.text_muted,
+    );
+    let spark = Rect::new(
+        r.x() + r.width() * 0.46,
+        r.y() + 18.0,
+        r.width() * 0.46,
+        58.0,
+    );
+    sparkline(
+        p,
+        spark,
+        &app.tracker.mem_history,
+        blue,
+        t.border.with_alpha(90),
+    );
+    meter(
+        p,
+        Rect::new(r.x() + 16.0, r.bottom() - 22.0, r.width() - 32.0, 8.0),
+        mem.used_pct(),
+        blue,
+        t.control_hover,
+    );
+
+    // Swap card.
+    let r = l.cards[2];
+    panel(app, p, r, t.radius_lg);
+    text.draw(p, "SWAP", r.x() + 16.0, r.y() + 26.0, 12.0, t.text_muted);
+    if mem.swap_total_kb > 0 {
+        text.draw(
+            p,
+            &format!("{:.0}%", mem.swap_used_pct()),
+            r.x() + 16.0,
+            r.y() + 62.0,
+            30.0,
+            t.text,
+        );
+        text.draw(
+            p,
+            &format!(
+                "{} of {} · cache {}",
+                human_kb(mem.swap_used_kb()),
+                human_kb(mem.swap_total_kb),
+                human_kb(mem.cached_kb)
+            ),
+            r.x() + 16.0,
+            r.y() + 84.0,
+            12.0,
+            t.text_muted,
+        );
+        meter(
+            p,
+            Rect::new(r.x() + 16.0, r.bottom() - 22.0, r.width() - 32.0, 8.0),
+            mem.swap_used_pct(),
+            Color::rgb(0xa7, 0x8b, 0xfa),
+            t.control_hover,
+        );
+    } else {
+        text.draw(p, "None", r.x() + 16.0, r.y() + 62.0, 30.0, t.text);
+        text.draw(
+            p,
+            "no swap configured",
+            r.x() + 16.0,
+            r.y() + 84.0,
+            12.0,
+            t.text_muted,
+        );
+    }
+
+    // System card.
+    let r = l.cards[3];
+    panel(app, p, r, t.radius_lg);
+    text.draw(p, "SYSTEM", r.x() + 16.0, r.y() + 26.0, 12.0, t.text_muted);
+    let rows = [
+        (
+            "Load",
+            format!(
+                "{:.2}  {:.2}  {:.2}",
+                app.snap.load.0, app.snap.load.1, app.snap.load.2
+            ),
+        ),
+        ("Uptime", human_duration(app.snap.uptime_secs)),
+        (
+            "Processes",
+            format!(
+                "{} ({} running)",
+                app.snap.procs.len(),
+                app.snap.running_count()
+            ),
+        ),
+        ("Threads", app.snap.thread_count().to_string()),
+    ];
+    for (i, (k, v)) in rows.iter().enumerate() {
+        let y = r.y() + 50.0 + i as f32 * 19.0;
+        text.draw(p, k, r.x() + 16.0, y, 13.0, t.text_muted);
+        text.draw_right(p, v, r.right() - 16.0, y, 13.0, t.text);
+    }
+}
+
+fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&ProcRow]) {
+    let t = &app.theme;
+    panel(app, p, l.table, t.radius_lg);
+    let cols = columns(l.table, l.header.y());
+
+    // Header.
+    let hy = l.header.center().y + 5.0;
+    let hdr =
+        |p: &mut Painter, label: &str, key: SortKey, draw: &dyn Fn(&mut Painter, &str, Color)| {
+            let on = app.sort == key;
+            draw(p, label, if on { t.text } else { t.text_muted });
+        };
+    hdr(p, "Name", SortKey::Name, &|p, s, c| {
+        text.draw(p, s, cols.name_x, hy, 13.0, c)
+    });
+    hdr(p, "PID", SortKey::Pid, &|p, s, c| {
+        text.draw_right(p, s, cols.pid_r, hy, 13.0, c)
+    });
+    text.draw(p, "User", cols.user_x, hy, 13.0, t.text_muted);
+    text.draw(p, "State", cols.state_x, hy, 13.0, t.text_muted);
+    hdr(p, "CPU %", SortKey::Cpu, &|p, s, c| {
+        text.draw_right(p, s, cols.cpu_r, hy, 13.0, c)
+    });
+    hdr(p, "Memory", SortKey::Memory, &|p, s, c| {
+        text.draw_right(p, s, cols.mem_r, hy, 13.0, c)
+    });
+    hdr(p, "Threads", SortKey::Threads, &|p, s, c| {
+        text.draw_right(p, s, cols.threads_r, hy, 13.0, c)
+    });
+    hdr(p, "CPU time", SortKey::CpuTime, &|p, s, c| {
+        text.draw_right(p, s, cols.time_r, hy, 13.0, c)
+    });
+    // Sort direction triangle next to the active column label.
+    {
+        let (label, right_edge) = match app.sort {
+            SortKey::Name => ("Name", cols.name_x + text.width("Name", 13.0) + 14.0),
+            SortKey::Pid => ("PID", cols.pid_r + 12.0),
+            SortKey::Cpu => ("CPU %", cols.cpu_r + 12.0),
+            SortKey::Memory => ("Memory", cols.mem_r + 12.0),
+            SortKey::Threads => ("Threads", cols.threads_r + 12.0),
+            SortKey::CpuTime => ("CPU time", cols.time_r + 12.0),
+        };
+        let _ = label;
+        let cx = right_edge - 4.0;
+        let cy = l.header.center().y;
+        let tri = if app.descending {
+            [
+                Point::new(cx - 4.0, cy - 3.0),
+                Point::new(cx + 4.0, cy - 3.0),
+                Point::new(cx, cy + 3.5),
+            ]
+        } else {
+            [
+                Point::new(cx - 4.0, cy + 3.0),
+                Point::new(cx + 4.0, cy + 3.0),
+                Point::new(cx, cy - 3.5),
+            ]
+        };
+        p.polygon(&tri, BRAND);
+    }
+    p.line(
+        Point::new(l.table.x() + 12.0, l.header.bottom()),
+        Point::new(l.table.right() - 12.0, l.header.bottom()),
+        1.0,
+        t.border,
+    );
+
+    if vis.is_empty() {
+        let msg = if app.rows.is_empty() {
+            "No process data on this platform yet (Linux /proc sampler; Windows/macOS planned)."
+        } else {
+            "No processes match your search."
+        };
+        text.draw_center(
+            p,
+            msg,
+            l.table.center().x,
+            l.rows_area.y() + 48.0,
+            14.0,
+            t.text_muted,
+        );
+        return;
+    }
+
+    let page = visible_count(l);
+    let max_rss = vis.iter().map(|r| r.proc.rss_kb).max().unwrap_or(1).max(1);
+    // Clip rows to the table body so a partial last row never spills.
+    p.push_clip(Rect::new(
+        l.rows_area.x() + 1.0,
+        l.rows_area.y(),
+        l.rows_area.width() - 2.0,
+        l.rows_area.height() - 4.0,
+    ));
+    for (i, row) in vis.iter().skip(app.scroll).take(page).enumerate() {
+        let idx = app.scroll + i;
+        let r = Rect::new(
+            l.table.x() + 6.0,
+            l.rows_area.y() + 4.0 + i as f32 * ROW_H,
+            l.table.width() - 12.0,
+            ROW_H - 2.0,
+        );
+        let selected = app.selected == Some(row.proc.pid);
+        if selected {
+            p.rounded_rect(r, 7.0, t.surface_selected);
+            p.rounded_rect(
+                Rect::new(r.x(), r.y() + 5.0, 3.0, r.height() - 10.0),
+                1.5,
+                BRAND,
+            );
+        } else if r.contains(app.hover) {
+            p.rounded_rect(r, 7.0, t.surface_hover);
+        } else if idx % 2 == 1 && !t.is_glass() {
+            p.rounded_rect(r, 7.0, t.surface_hover.with_alpha(90));
+        }
+        // Heat tints behind CPU / memory numbers.
+        let cpu_heat = (row.cpu_pct / 100.0).clamp(0.0, 1.0);
+        if cpu_heat > 0.02 {
+            p.rounded_rect(
+                Rect::new(cols.cpu_r - 62.0, r.y() + 3.0, 68.0, r.height() - 6.0),
+                6.0,
+                BRAND.with_alpha((cpu_heat * 64.0) as u8),
+            );
+        }
+        let mem_heat = row.proc.rss_kb as f32 / max_rss as f32;
+        if mem_heat > 0.05 {
+            p.rounded_rect(
+                Rect::new(cols.mem_r - 78.0, r.y() + 3.0, 84.0, r.height() - 6.0),
+                6.0,
+                Color::rgb(0x4c, 0xc2, 0xff).with_alpha((mem_heat * 48.0) as u8),
+            );
+        }
+
+        let base = r.center().y + 5.0;
+        // State dot + name.
+        let dot = match row.proc.state {
+            'R' => Color::rgb(0x22, 0xc5, 0x5e),
+            'D' => Color::rgb(0xf5, 0x9e, 0x0b),
+            'Z' => t.danger,
+            'T' | 't' => Color::rgb(0xa7, 0x8b, 0xfa),
+            _ => t.text_faint,
+        };
+        p.circle(Point::new(cols.name_x + 4.0, r.center().y), 4.0, dot);
+        let name = text.fit(&row.proc.name, 14.0, cols.name_w - 18.0);
+        text.draw(p, &name, cols.name_x + 16.0, base, 14.0, t.text);
+        let cmd_x = cols.name_x + 16.0 + text.width(&name, 14.0) + 12.0;
+        let cmd_max = cols.name_x + cols.name_w - cmd_x;
+        if cmd_max > 60.0 && row.proc.cmdline != row.proc.name {
+            text.draw(
+                p,
+                &text.fit(&row.proc.cmdline, 12.0, cmd_max),
+                cmd_x,
+                base,
+                12.0,
+                t.text_faint,
+            );
+        }
+        text.draw_right(
+            p,
+            &row.proc.pid.to_string(),
+            cols.pid_r,
+            base,
+            13.0,
+            t.text_muted,
+        );
+        text.draw(
+            p,
+            &text.fit(&row.proc.user, 13.0, 92.0),
+            cols.user_x,
+            base,
+            13.0,
+            t.text_muted,
+        );
+        text.draw(
+            p,
+            row.proc.state_label(),
+            cols.state_x,
+            base,
+            13.0,
+            t.text_muted,
+        );
+        text.draw_right(
+            p,
+            &format!("{:.1}", row.cpu_pct),
+            cols.cpu_r,
+            base,
+            13.0,
+            t.text,
+        );
+        text.draw_right(
+            p,
+            &human_kb(row.proc.rss_kb),
+            cols.mem_r,
+            base,
+            13.0,
+            t.text,
+        );
+        text.draw_right(
+            p,
+            &row.proc.threads.to_string(),
+            cols.threads_r,
+            base,
+            13.0,
+            t.text_muted,
+        );
+        text.draw_right(
+            p,
+            &human_cpu_time(row.proc.cpu_time_secs()),
+            cols.time_r,
+            base,
+            13.0,
+            t.text_muted,
+        );
+    }
+    p.pop_clip();
+
+    // Scrollbar.
+    if vis.len() > page {
+        let track = Rect::new(
+            l.table.right() - 8.0,
+            l.rows_area.y() + 6.0,
+            4.0,
+            l.rows_area.height() - 12.0,
+        );
+        p.rounded_rect(track, 2.0, t.border.with_alpha(90));
+        let thumb_h = (track.height() * page as f32 / vis.len() as f32).max(28.0);
+        let max_scroll = vis.len() - page;
+        let frac = app.scroll.min(max_scroll) as f32 / max_scroll as f32;
+        p.rounded_rect(
+            Rect::new(
+                track.x(),
+                track.y() + (track.height() - thumb_h) * frac,
+                4.0,
+                thumb_h,
+            ),
+            2.0,
+            t.text_faint,
+        );
+    }
+}
+
+fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
+    let t = &app.theme;
+    let f = l.footer;
+    // Selected process detail line.
+    let detail = match app.selected_row() {
+        Some(r) => format!(
+            "{}  ·  pid {}  ·  {}  ·  {} threads  ·  {} RSS{}  ·  {}",
+            r.proc.name,
+            r.proc.pid,
+            r.proc.state_label(),
+            r.proc.threads,
+            human_kb(r.proc.rss_kb),
+            if r.proc.swap_kb > 0 {
+                format!("  ·  {} swap", human_kb(r.proc.swap_kb))
+            } else {
+                String::new()
+            },
+            r.proc.cmdline
+        ),
+        None => "Select a process to see its command line. CPU % is per-core: 100% is one fully busy core.".into(),
+    };
+    text.draw(
+        p,
+        &text.fit(&detail, 13.0, f.width()),
+        f.x(),
+        f.y() + 18.0,
+        13.0,
+        t.text_muted,
+    );
+    // Status / hint line (left of the buttons).
+    let hint = if app.status.is_empty() {
+        "Type to search · click a column to sort · Up/Down select · Delete ends task · F5 refresh · updates every second".to_string()
+    } else {
+        app.status.clone()
+    };
+    text.draw(
+        p,
+        &text.fit(&hint, 13.0, l.end_btn.x() - f.x() - 16.0),
+        f.x(),
+        f.bottom() - 18.0,
+        13.0,
+        if app.confirm.is_some() {
+            t.danger
+        } else {
+            t.text_faint
+        },
+    );
+
+    let has_sel = app.selected.is_some();
+    let end_armed = matches!(app.confirm, Some((_, KillSignal::Term)));
+    let force_armed = matches!(app.confirm, Some((_, KillSignal::Kill)));
+    // End task (filled danger).
+    let eb = l.end_btn;
+    p.rounded_rect(
+        eb,
+        10.0,
+        Color::rgb(0xdc, 0x26, 0x26).with_alpha(if has_sel { 255 } else { 90 }),
+    );
+    text.draw_center(
+        p,
+        if end_armed {
+            "Confirm end task?"
+        } else {
+            "End task"
+        },
+        eb.center().x,
+        eb.center().y + 5.0,
+        14.0,
+        Color::WHITE,
+    );
+    // Force kill (outlined danger).
+    let fb2 = l.force_btn;
+    p.rounded_rect(
+        fb2,
+        10.0,
+        if fb2.contains(app.hover) && has_sel {
+            t.danger.with_alpha(36)
+        } else {
+            t.control
+        },
+    );
+    p.border(
+        fb2,
+        10.0,
+        1.0,
+        t.danger.with_alpha(if has_sel { 255 } else { 90 }),
+    );
+    text.draw_center(
+        p,
+        if force_armed {
+            "Confirm force?"
+        } else {
+            "Force kill"
+        },
+        fb2.center().x,
+        fb2.center().y + 5.0,
+        14.0,
+        t.danger.with_alpha(if has_sel { 255 } else { 120 }),
+    );
+}
+
+// ---------- input ----------
+fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
+    let pt = Point::new(x, y);
+    let l = layout(w, h);
+    for (i, kind) in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass]
+        .iter()
+        .enumerate()
+    {
+        if l.theme_btns[i].contains(pt) {
+            app.theme = match kind {
+                ThemeKind::Light => Theme::light(),
+                ThemeKind::Dark => Theme::dark(),
+                ThemeKind::Glass => Theme::glass(),
+            };
+            return;
+        }
+    }
+    if l.refresh_btn.contains(pt) {
+        app.refresh(1.0);
+        app.status = "Refreshed".into();
+        return;
+    }
+    if l.end_btn.contains(pt) {
+        app.request_kill(KillSignal::Term);
+        return;
+    }
+    if l.force_btn.contains(pt) {
+        app.request_kill(KillSignal::Kill);
+        return;
+    }
+    let cols = columns(l.table, l.header.y());
+    for (key, zone) in cols.zones {
+        if zone.contains(pt) {
+            app.set_sort(key);
+            return;
+        }
+    }
+    if l.rows_area.contains(pt) {
+        let idx = app.scroll + ((y - l.rows_area.y() - 4.0) / ROW_H).floor().max(0.0) as usize;
+        let vis = app.visible();
+        if let Some(row) = vis.get(idx) {
+            let pid = row.proc.pid;
+            app.select(pid);
+        }
+    }
+}
+
+fn theme_from(choice: ThemeChoice) -> Theme {
+    match choice {
+        ThemeChoice::Light => Theme::light(),
+        ThemeChoice::Dark => Theme::dark(),
+        ThemeChoice::Glass => Theme::glass(),
+    }
+}
+
+fn print_once() {
+    let mut tracker = Tracker::new();
+    let snap = sample_system();
+    let _ = tracker.update(&snap, 1.0);
+    std::thread::sleep(Duration::from_millis(400));
+    let snap = sample_system();
+    let mut rows = tracker.update(&snap, 0.4);
+    sort_rows(&mut rows, SortKey::Cpu, true);
+    println!(
+        "Crabby Task Manager — {} · CPU {:.0}% ({} cores) · memory {} of {} ({:.0}%) · swap {} of {} · load {:.2} {:.2} {:.2} · up {}",
+        hostname(),
+        tracker.cpu_pct,
+        snap.cores.len(),
+        human_kb(snap.mem.used_kb()),
+        human_kb(snap.mem.total_kb),
+        snap.mem.used_pct(),
+        human_kb(snap.mem.swap_used_kb()),
+        human_kb(snap.mem.swap_total_kb),
+        snap.load.0,
+        snap.load.1,
+        snap.load.2,
+        human_duration(snap.uptime_secs),
+    );
+    println!(
+        "{:<24} {:>7} {:<12} {:<10} {:>6} {:>10} {:>7} {:>9}",
+        "NAME", "PID", "USER", "STATE", "CPU %", "MEMORY", "THREADS", "CPU TIME"
+    );
+    for r in rows.iter().take(25) {
+        println!(
+            "{:<24.24} {:>7} {:<12.12} {:<10} {:>6.1} {:>10} {:>7} {:>9}",
+            r.proc.name,
+            r.proc.pid,
+            r.proc.user,
+            r.proc.state_label(),
+            r.cpu_pct,
+            human_kb(r.proc.rss_kb),
+            r.proc.threads,
+            human_cpu_time(r.proc.cpu_time_secs()),
+        );
+    }
+    println!("… {} processes total (CPU % is per-core)", rows.len());
+}
+
+fn render_png(app: &mut App, text: &Text, path: &str) {
+    // Build a short real history so graphs/CPU% are honest, not flat.
+    for _ in 0..14 {
+        std::thread::sleep(Duration::from_millis(80));
+        app.refresh(0.08);
+    }
+    if app.selected.is_none() {
+        if let Some(top) = app.visible().first() {
+            app.selected = Some(top.proc.pid);
+        }
+    }
+    let (w, h) = (1180u32, 760u32);
+    let mut fb = Framebuffer::new(w, h);
+    draw(app, text, &mut fb, w as f32, h as f32, 1.0);
+    let png = encode_png_argb(fb.pixels(), w, h);
+    std::fs::write(path, png).expect("write screenshot png");
+    println!("rendered {path} ({w}x{h})");
+}
+
+fn main() {
+    let args = match parse_args(std::env::args().skip(1)) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("crabby-task-manager: {e}");
+            std::process::exit(2);
+        }
+    };
+    if args.help {
+        print!("{HELP}");
+        return;
+    }
+    if args.once {
+        print_once();
+        return;
+    }
+    let choice = args
+        .theme
+        .or_else(|| {
+            std::env::var("CRABBY_TM_THEME")
+                .ok()
+                .and_then(|v| parse_theme(&v))
+        })
+        .unwrap_or(ThemeChoice::Glass);
+    let mut app = App::new(theme_from(choice));
+    let text = Text::load();
+
+    if let Some(path) = args
+        .render
+        .clone()
+        .or_else(|| std::env::var("CRABBY_TM_RENDER").ok())
+    {
+        render_png(&mut app, &text, &path);
+        return;
+    }
+
+    let config = WindowConfig {
+        title: "Crabby Task Manager".into(),
+        width: 1100,
+        height: 720,
+    };
+    let mut window = match create_window(&config) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("crabby-task-manager: {e}");
+            std::process::exit(1);
+        }
+    };
+    let (mut w, mut h) = window.size();
+    loop {
+        let mut dirty = true;
+        match window.next_event(Duration::from_millis(200)) {
+            Some(Event::Close) => break,
+            Some(Event::Resize { width, height }) => {
+                w = width;
+                h = height;
+            }
+            Some(Event::MouseMove { x, y, .. }) => app.hover = Point::new(x as f32, y as f32),
+            Some(Event::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                ..
+            }) => click(&mut app, x as f32, y as f32, w as f32, h as f32),
+            Some(Event::Wheel { delta_y, .. }) => {
+                let page = visible_count(&layout(w as f32, h as f32));
+                let n = app.visible().len();
+                let max_scroll = n.saturating_sub(page);
+                let step = (delta_y * 3.0).round() as i32;
+                app.scroll = (app.scroll as i32 + step).clamp(0, max_scroll as i32) as usize;
+            }
+            Some(Event::Text(s)) => {
+                app.query.push_str(&s);
+                app.scroll = 0;
+            }
+            Some(Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+            }) => {
+                let page = visible_count(&layout(w as f32, h as f32));
+                match key {
+                    Key::Escape => {
+                        if app.confirm.is_some() {
+                            app.confirm = None;
+                            app.status.clear();
+                        } else {
+                            app.query.clear();
+                            app.scroll = 0;
+                        }
+                    }
+                    Key::Backspace => {
+                        app.query.pop();
+                        app.scroll = 0;
+                    }
+                    Key::Down => app.move_selection(1, page),
+                    Key::Up => app.move_selection(-1, page),
+                    Key::PageDown => app.move_selection(page as i32, page),
+                    Key::PageUp => app.move_selection(-(page as i32), page),
+                    Key::Home => {
+                        app.scroll = 0;
+                        if let Some(first) = app.visible().first() {
+                            let pid = first.proc.pid;
+                            app.select(pid);
+                        }
+                    }
+                    Key::End => {
+                        let n = app.visible().len();
+                        if n > 0 {
+                            app.move_selection(n as i32, page);
+                        }
+                    }
+                    Key::Delete => app.request_kill(KillSignal::Term),
+                    Key::F(5) => app.refresh(1.0),
+                    Key::Char('r') if modifiers.primary() => app.refresh(1.0),
+                    _ => dirty = false,
+                }
+            }
+            _ => {}
+        }
+        if app.last_refresh.elapsed() >= Duration::from_secs(1) {
+            let dt = app.last_refresh.elapsed().as_secs_f32();
+            app.refresh(dt);
+            dirty = true;
+        }
+        if dirty {
+            let scale = window.scale_factor();
+            let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
+            let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
+            draw(&app, &text, &mut fb, w as f32, h as f32, scale);
+            window.present(fb.pixels(), pw, ph);
+        }
+    }
+}

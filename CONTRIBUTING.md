@@ -34,7 +34,9 @@ cargo check --workspace --target aarch64-apple-darwin
 ```
 
 - UI work must be verified with screenshots + simulated interaction
-  (Xvfb in CI-like environments) and checked in light + dark themes.
+  (Xvfb in CI-like environments) and checked in light, dark, and
+  glass themes (glass overlay panels — Settings, dialogs, menus —
+  must stay opaque and readable).
 - Performance-sensitive changes: measure against the budgets in
   `docs/PERFORMANCE.md` (≤30 MiB idle, ≤300 ms cold start, 100k-file
   folders without UI freeze) and report numbers in the PR.
