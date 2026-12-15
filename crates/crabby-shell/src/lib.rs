@@ -468,7 +468,7 @@ impl Default for ShellConfig {
                 ("Terminal", "xterm"),
                 ("Browser", "firefox"),
                 ("Tasks", "@tasks"),
-                ("Control", "@control"),
+                ("Settings", "@control"),
             ]
             .iter()
             .map(|(a, b)| (a.to_string(), b.to_string()))
