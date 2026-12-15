@@ -40,8 +40,8 @@ frameworks, no webview, no new dependencies).
 | Platform | Enumeration | Actions |
 | --- | --- | --- |
 | Linux | Real: `/sys` PCI, USB, net, block, input, DRM, sound, power, thermal, DMI + `/proc/cpuinfo` and ALSA cards | Real sysfs writes: PCI `enable`/`remove`, USB `authorized`/`remove`, PCI `rescan`. OS errors (e.g. permission denied when not root) are surfaced verbatim. |
-| Windows | Not implemented yet — returns no devices, never fakes any. Planned: SetupAPI / CfgMgr32. | Not implemented, reported as such. |
-| macOS | Not implemented yet — returns no devices. Planned: IOKit. | Not implemented, reported as such. |
+| Windows | SetupAPI/CfgMgr32 FFI (present devices, class, manufacturer, hardware IDs, problem codes) | Enable/disable/remove via `SetupDiCallClassInstaller`, rescan via `CM_Reenumerate_DevNode`. Cross-checked, **unverified on hardware** |
+| macOS | `system_profiler` parsing (hardware/display/USB/network/storage/audio/power/Bluetooth/camera/Thunderbolt) | Not implemented (no IOKit mutation), reported as such |
 
 Notes:
 

@@ -13,14 +13,23 @@
 //!   Enable/disable/uninstall/rescan write the documented sysfs control
 //!   files (`enable`, `authorized`, `remove`, `rescan`) and surface the
 //!   OS error verbatim (e.g. permission denied when not root).
-//! - Windows / macOS: enumeration and actions are honest stubs returning
-//!   no devices and a not-implemented error. Planned backends are
-//!   SetupAPI/CfgMgr32 (Windows) and IOKit (macOS); neither is faked.
+//! - Windows: real enumeration via SetupAPI/CfgMgr32 FFI, with
+//!   enable/disable/remove (`SetupDiCallClassInstaller`) and rescan
+//!   (`CM_Reenumerate_DevNode`); see `winmac`.
+//! - macOS: real enumeration via `system_profiler` parsing; actions
+//!   are not implemented (no IOKit mutation) and say so.
+//!   Both are cross-checked for windows-gnu / macos-arm64 and
+//!   parser-tested, but not yet run on real hardware.
 //! - "Update driver" is not implemented on any platform yet (there is no
 //!   driver-store integration); it reports that instead of pretending.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+
+mod winmac;
+use std::path::Path;
+#[cfg(target_os = "linux")]
+use std::path::PathBuf;
+pub use winmac::{parse_system_profiler, status_from_devnode, windows_class_to_category};
 
 // ---------- categories & status ----------
 
@@ -507,14 +516,26 @@ pub fn enumerate_from(sys: &Path, proc_: &Path) -> Vec<Device> {
     out
 }
 
-/// Enumerate the host. Linux reads real `/sys` + `/proc`; other
-/// platforms return an empty list (see [`platform_note`]).
+/// Enumerate the host. Linux reads real `/sys` + `/proc`; Windows
+/// uses SetupAPI; macOS parses `system_profiler`.
 pub fn enumerate_devices() -> Vec<Device> {
     #[cfg(target_os = "linux")]
     {
         enumerate_from(Path::new("/sys"), Path::new("/proc"))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        let mut devices = winmac::enumerate_windows();
+        sort_devices(&mut devices);
+        devices
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut devices = winmac::enumerate_macos();
+        sort_devices(&mut devices);
+        devices
+    }
+    #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
         Vec::new()
     }
@@ -527,11 +548,11 @@ pub fn platform_note() -> &'static str {
     }
     #[cfg(windows)]
     {
-        "Windows enumeration is not implemented yet (SetupAPI/CfgMgr32 backend planned); no devices are faked."
+        "Windows: devices enumerated live via SetupAPI/CfgMgr32 (unverified on hardware)."
     }
     #[cfg(target_os = "macos")]
     {
-        "macOS enumeration is not implemented yet (IOKit backend planned); no devices are faked."
+        "macOS: devices enumerated via system_profiler (unverified on hardware); actions are not implemented."
     }
     #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
     {
@@ -1198,7 +1219,18 @@ impl ActionExecutor for SystemExecutor {
         {
             linux_execute(device, action)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            winmac::execute_windows(device, action)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = device;
+            Err(ActionError::NotImplemented(
+                "device actions are not implemented on macOS (enumeration via system_profiler is read-only; no IOKit mutation)".into(),
+            ))
+        }
+        #[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
         {
             let _ = device;
             Err(ActionError::NotImplemented(platform_note().into()))

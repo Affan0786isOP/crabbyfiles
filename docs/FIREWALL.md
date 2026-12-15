@@ -81,13 +81,13 @@ Env: `CRABBY_FW_THEME`, `CRABBY_FW_RENDER`, `CRABBY_FW_DEMO`,
 | ufw (Linux) | `status numbered` parser | port rules + comment tag | by number | yes |
 | nftables (Linux) | `nft -a list ruleset` parser (chains, policies, sets, handles, comments) | `inet filter` input/output/forward | by handle | n/a (policies) |
 | iptables (Linux) | `iptables -S` parser | `-A` with comment | `-D` same spec | n/a (policies) |
-| Windows Defender | **stub** (netsh record parser ready + tested) | `netsh advfirewall` plan ready (port + app, profile mapping) | plan ready | plan ready |
-| macOS pf | **stub** (`pfctl -sr` parser ready + tested) | refused with explanation (needs anchor file + root reload) | refused | `pfctl -e/-d` plan ready |
+| Windows Defender | `netsh advfirewall show allprofiles` + `show rule name=all` | `netsh advfirewall` plan (port + app, profile mapping) | plan | plan |
+| macOS | `socketfilterfw --getglobalstate/--listapps` + `pfctl -s info/-sr` | app rules via `socketfilterfw`; pf port rules refused (anchor file + root reload) | app rules via `socketfilterfw --remove`; pf rules refused | `socketfilterfw --setglobalstate` plan |
 
-Windows/macOS status is reported as *unknown* with the stub reason in
-the UI — the parsers and command plans exist and are unit-tested, but
-no state is claimed until the backends are wired and verified on real
-Windows/Mac hardware.
+Windows/macOS backends are implemented and parser-tested and
+cross-checked for windows-gnu/macos-arm64, but **not yet verified on
+real Windows/Mac hardware** (see WINMAC_BACKENDS.md). Tool failures
+surface as warnings with partial/unavailable snapshots.
 
 ## Semantic agent API
 

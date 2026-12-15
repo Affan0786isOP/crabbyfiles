@@ -1,0 +1,834 @@
+//! Windows + macOS security probes.
+//!
+//! Read-only, like the Linux probes: each check names its evidence
+//! (the exact tool + field) and returns [`Status::Unknown`] when the
+//! tool cannot answer (no admin rights, tool missing, unparseable
+//! output) instead of upgrading silence to "protected".
+//!
+//! - Windows: firewall via `netsh advfirewall show allprofiles`,
+//!   malware via Defender `Get-MpComputerStatus` (PowerShell),
+//!   disk encryption via `manage-bde -status` (BitLocker, needs
+//!   elevation), updates via `Get-HotFix` recency.
+//! - macOS: firewall via `socketfilterfw --getglobalstate`,
+//!   FileVault via `fdesetup status`, SIP via `csrutil status`,
+//!   Gatekeeper via `spctl --status`, updates via
+//!   `softwareupdate --history` + automatic-check preference.
+//!
+//! Parsers are pure and fixture-tested on Linux; execution is
+//! cross-checked for `x86_64-pc-windows-gnu` / `aarch64-apple-darwin`
+//! but **not yet run on real Windows/macOS hardware**.
+
+use crate::{Category, Check, Status};
+
+// ---------- pure parsers -> checks ----------
+
+fn kv_fields(text: &str) -> Vec<(String, String)> {
+    // "Key : Value" (PowerShell Format-List) and "Key: Value".
+    text.lines()
+        .filter_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            let k = k.trim();
+            if k.is_empty() || k.len() > 64 {
+                return None;
+            }
+            Some((k.to_string(), v.trim().to_string()))
+        })
+        .collect()
+}
+
+fn field<'a>(fields: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    fields
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.as_str())
+}
+
+fn truthy(v: Option<&str>) -> Option<bool> {
+    match v?.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" | "1" => Some(true),
+        "false" | "no" | "off" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// `netsh advfirewall show allprofiles` -> firewall check.
+pub fn check_from_netsh_profiles(text: &str) -> Check {
+    let mut states: Vec<(String, Option<bool>)> = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let lower = line.to_ascii_lowercase();
+        if lower.ends_with("profile settings:") {
+            states.push((line.trim_end_matches(':').to_string(), None));
+        } else if let Some(rest) = line.strip_prefix("State") {
+            if let Some(cur) = states.last_mut() {
+                let v = rest.trim();
+                cur.1 = if v.eq_ignore_ascii_case("ON") {
+                    Some(true)
+                } else if v.eq_ignore_ascii_case("OFF") {
+                    Some(false)
+                } else {
+                    None
+                };
+            }
+        }
+    }
+    let known: Vec<bool> = states.iter().filter_map(|(_, s)| *s).collect();
+    if known.is_empty() {
+        return Check::new(
+            "firewall",
+            Category::Firewall,
+            "Firewall (Windows Defender)",
+            Status::Unknown,
+            "netsh answered but no profile state could be read (localized output is not parsed yet).",
+            "netsh advfirewall show allprofiles",
+            Some("Confirm the firewall is on in Windows Security > Firewall & network protection.".into()),
+        );
+    }
+    let summary = states
+        .iter()
+        .map(|(name, s)| {
+            format!(
+                "{} {}",
+                name,
+                match s {
+                    Some(true) => "ON",
+                    Some(false) => "OFF",
+                    None => "unknown",
+                }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    if known.iter().all(|on| *on) {
+        Check::new(
+            "firewall",
+            Category::Firewall,
+            "Firewall (Windows Defender)",
+            Status::Protected,
+            format!(
+                "All firewall profiles are on ({summary}). Individual rules were not inspected."
+            ),
+            "netsh advfirewall show allprofiles: State ON for every profile",
+            None,
+        )
+    } else if known.iter().any(|on| *on) {
+        Check::new(
+            "firewall",
+            Category::Firewall,
+            "Firewall (Windows Defender)",
+            Status::Attention,
+            format!("Some firewall profiles are off ({summary}); traffic on those networks is not filtered."),
+            "netsh advfirewall show allprofiles",
+            Some("Turn on every profile in Windows Security > Firewall & network protection.".into()),
+        )
+    } else {
+        Check::new(
+            "firewall",
+            Category::Firewall,
+            "Firewall (Windows Defender)",
+            Status::AtRisk,
+            format!("The firewall is off on every profile ({summary})."),
+            "netsh advfirewall show allprofiles: State OFF",
+            Some("Turn the firewall on now in Windows Security.".into()),
+        )
+    }
+}
+
+/// PowerShell `Get-MpComputerStatus | Format-List ...` -> malware check.
+/// This reports Defender's own state; it never claims "clean".
+pub fn check_from_defender_status(text: &str) -> Check {
+    let fields = kv_fields(text);
+    let av = truthy(field(&fields, "AntivirusEnabled"));
+    let rt = truthy(field(&fields, "RealTimeProtectionEnabled"));
+    let service = truthy(field(&fields, "AMServiceEnabled"));
+    let sig_age = field(&fields, "AntivirusSignatureAge").and_then(|v| v.parse::<u64>().ok());
+    let sig_updated = field(&fields, "AntivirusSignatureLastUpdated").unwrap_or("");
+    if av.is_none() && rt.is_none() && service.is_none() {
+        return Check::new(
+            "malware-scan",
+            Category::MalwareScan,
+            "Malware protection (Microsoft Defender)",
+            Status::Unknown,
+            "Defender status could not be read (Get-MpComputerStatus returned no recognised fields; another antivirus may be registered instead).",
+            "powershell Get-MpComputerStatus",
+            Some("Check Windows Security > Virus & threat protection.".into()),
+        );
+    }
+    let evidence = format!(
+        "Get-MpComputerStatus: AntivirusEnabled={:?} RealTimeProtectionEnabled={:?} signatures {}",
+        av,
+        rt,
+        if sig_updated.is_empty() {
+            "unknown".into()
+        } else {
+            format!("updated {sig_updated}")
+        }
+    );
+    if av == Some(true) && rt == Some(true) {
+        if sig_age.map(|d| d > 7).unwrap_or(false) {
+            Check::new(
+                "malware-scan",
+                Category::MalwareScan,
+                "Malware protection (Microsoft Defender)",
+                Status::Attention,
+                format!(
+                    "Defender antivirus and real-time protection are on, but signatures are {} day(s) old.",
+                    sig_age.unwrap_or(0)
+                ),
+                evidence,
+                Some("Update Defender signatures in Windows Security.".into()),
+            )
+        } else {
+            Check::new(
+                "malware-scan",
+                Category::MalwareScan,
+                "Malware protection (Microsoft Defender)",
+                Status::Protected,
+                "Defender antivirus and real-time protection report on. That is Defender's own status, not a guarantee the system is clean.",
+                evidence,
+                None,
+            )
+        }
+    } else {
+        Check::new(
+            "malware-scan",
+            Category::MalwareScan,
+            "Malware protection (Microsoft Defender)",
+            Status::AtRisk,
+            "Defender antivirus or real-time protection reports OFF.",
+            evidence,
+            Some(
+                "Turn on real-time protection in Windows Security > Virus & threat protection."
+                    .into(),
+            ),
+        )
+    }
+}
+
+/// `manage-bde -status` (all volumes or one) -> disk-encryption check.
+pub fn check_from_bitlocker_status(text: &str) -> Check {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("fully encrypted") && lower.contains("protection on") {
+        Check::new(
+            "disk-encryption",
+            Category::DiskEncryption,
+            "Disk encryption (BitLocker)",
+            Status::Protected,
+            "BitLocker reports the volume fully encrypted with protection on. Recovery-key backup was not verified.",
+            "manage-bde -status: Conversion Status Fully Encrypted, Protection Status Protection On",
+            None,
+        )
+    } else if lower.contains("fully decrypted") || lower.contains("protection off") {
+        Check::new(
+            "disk-encryption",
+            Category::DiskEncryption,
+            "Disk encryption (BitLocker)",
+            Status::Attention,
+            "BitLocker protection is off or the volume is decrypted; a removed disk can be read elsewhere.",
+            "manage-bde -status",
+            Some("Turn on BitLocker for the system drive and back up the recovery key.".into()),
+        )
+    } else if lower.contains("encryption in progress") || lower.contains("used space only") {
+        Check::new(
+            "disk-encryption",
+            Category::DiskEncryption,
+            "Disk encryption (BitLocker)",
+            Status::Attention,
+            "BitLocker encryption is partial or still in progress.",
+            "manage-bde -status",
+            Some("Let encryption finish, then confirm protection is on.".into()),
+        )
+    } else {
+        Check::new(
+            "disk-encryption",
+            Category::DiskEncryption,
+            "Disk encryption (BitLocker)",
+            Status::Unknown,
+            "BitLocker state could not be read (manage-bde usually needs administrator rights).",
+            "manage-bde -status",
+            Some(
+                "Run as administrator or check Settings > Privacy & security > Device encryption."
+                    .into(),
+            ),
+        )
+    }
+}
+
+/// Latest `InstalledOn` date from `Get-HotFix` JSON-ish output.
+/// Accepts ISO dates anywhere in the text (ConvertTo-Json emits
+/// "\/Date(...)\/" on old PowerShell and ISO strings on new).
+pub fn latest_hotfix_epoch(text: &str) -> Option<i64> {
+    let mut best: Option<i64> = None;
+    let bytes = text.as_bytes();
+    for i in 0..bytes.len().saturating_sub(10) {
+        let slice = &text[i..i + 10];
+        let b = slice.as_bytes();
+        if b[4] == b'-' && b[7] == b'-' && b[..4].iter().all(|c| c.is_ascii_digit()) {
+            if let (Ok(y), Ok(m), Ok(d)) = (
+                slice[..4].parse::<i64>(),
+                slice[5..7].parse::<u32>(),
+                slice[8..10].parse::<u32>(),
+            ) {
+                if (1..=12).contains(&m) && (1..=31).contains(&d) {
+                    let epoch = days_from_civil(y, m, d) * 86_400;
+                    best = Some(best.map_or(epoch, |cur| cur.max(epoch)));
+                }
+            }
+        }
+    }
+    best
+}
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + d as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+pub fn check_from_hotfix(text: &str, now_unix: u64) -> Check {
+    match latest_hotfix_epoch(text) {
+        Some(epoch) => {
+            let days = ((now_unix as i64 - epoch).max(0)) / 86_400;
+            if days <= 45 {
+                Check::new(
+                    "updates",
+                    Category::Updates,
+                    "System updates (Windows Update)",
+                    Status::Protected,
+                    format!("Most recent installed hotfix is {days} day(s) old. Pending updates were not counted."),
+                    "powershell Get-HotFix: latest InstalledOn",
+                    None,
+                )
+            } else {
+                Check::new(
+                    "updates",
+                    Category::Updates,
+                    "System updates (Windows Update)",
+                    Status::Attention,
+                    format!("Most recent installed hotfix is {days} days old; security fixes may be waiting."),
+                    "powershell Get-HotFix: latest InstalledOn",
+                    Some("Run Windows Update now.".into()),
+                )
+            }
+        }
+        None => Check::new(
+            "updates",
+            Category::Updates,
+            "System updates (Windows Update)",
+            Status::Unknown,
+            "Installed-update history could not be read, so update freshness is not verified.",
+            "powershell Get-HotFix",
+            Some("Check Settings > Windows Update.".into()),
+        ),
+    }
+}
+
+/// `socketfilterfw --getglobalstate` -> firewall check.
+pub fn check_from_socketfilterfw(text: &str) -> Check {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("state = 1")
+        || lower.contains("state = 2")
+        || lower.contains("firewall is enabled")
+    {
+        Check::new(
+            "firewall",
+            Category::Firewall,
+            "Firewall (macOS Application Firewall)",
+            Status::Protected,
+            if lower.contains("state = 2") {
+                "Application Firewall is on and blocking all incoming connections. pf rules were not inspected here."
+            } else {
+                "Application Firewall is on. Per-app rules and pf were not inspected here."
+            },
+            "socketfilterfw --getglobalstate",
+            None,
+        )
+    } else if lower.contains("state = 0") || lower.contains("firewall is disabled") {
+        Check::new(
+            "firewall",
+            Category::Firewall,
+            "Firewall (macOS Application Firewall)",
+            Status::Attention,
+            "Application Firewall is off; incoming connections are not filtered by it (pf may still filter, unverified here).",
+            "socketfilterfw --getglobalstate: State = 0",
+            Some("Turn it on in System Settings > Network > Firewall.".into()),
+        )
+    } else {
+        Check::new(
+            "firewall",
+            Category::Firewall,
+            "Firewall (macOS Application Firewall)",
+            Status::Unknown,
+            "Application Firewall state could not be read.",
+            "socketfilterfw --getglobalstate",
+            Some("Check System Settings > Network > Firewall.".into()),
+        )
+    }
+}
+
+/// `fdesetup status` -> disk-encryption check.
+pub fn check_from_fdesetup(text: &str) -> Check {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("filevault is on") {
+        Check::new(
+            "disk-encryption",
+            Category::DiskEncryption,
+            "Disk encryption (FileVault)",
+            Status::Protected,
+            "FileVault is on. Recovery-key escrow was not verified.",
+            "fdesetup status: FileVault is On",
+            None,
+        )
+    } else if lower.contains("filevault is off") {
+        Check::new(
+            "disk-encryption",
+            Category::DiskEncryption,
+            "Disk encryption (FileVault)",
+            Status::Attention,
+            "FileVault is off; a removed disk can be read elsewhere.",
+            "fdesetup status: FileVault is Off",
+            Some("Turn on FileVault in System Settings > Privacy & Security.".into()),
+        )
+    } else {
+        Check::new(
+            "disk-encryption",
+            Category::DiskEncryption,
+            "Disk encryption (FileVault)",
+            Status::Unknown,
+            "FileVault state could not be read.",
+            "fdesetup status",
+            Some("Check System Settings > Privacy & Security > FileVault.".into()),
+        )
+    }
+}
+
+/// `csrutil status` -> SIP check (Account category: system integrity).
+pub fn check_from_csrutil(text: &str) -> Check {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("system integrity protection status: enabled") {
+        Check::new(
+            "sip",
+            Category::Account,
+            "System Integrity Protection (SIP)",
+            Status::Protected,
+            "SIP is enabled; system files and protected locations cannot be modified by ordinary processes.",
+            "csrutil status: enabled",
+            None,
+        )
+    } else if lower.contains("disabled") {
+        Check::new(
+            "sip",
+            Category::Account,
+            "System Integrity Protection (SIP)",
+            Status::AtRisk,
+            "SIP is disabled, so malware or a mistaken command can modify protected system locations.",
+            "csrutil status: disabled",
+            Some("Re-enable SIP from macOS Recovery (csrutil enable) unless you deliberately turned it off.".into()),
+        )
+    } else {
+        Check::new(
+            "sip",
+            Category::Account,
+            "System Integrity Protection (SIP)",
+            Status::Unknown,
+            "SIP state could not be read.",
+            "csrutil status",
+            None,
+        )
+    }
+}
+
+/// `spctl --status` -> Gatekeeper check (AppPermissions category).
+pub fn check_from_spctl(text: &str) -> Check {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("assessments enabled") {
+        Check::new(
+            "gatekeeper",
+            Category::AppPermissions,
+            "Gatekeeper",
+            Status::Protected,
+            "Gatekeeper assessments are enabled; downloaded apps are checked for signing/notarization. Individual app grants were not enumerated.",
+            "spctl --status: assessments enabled",
+            None,
+        )
+    } else if lower.contains("assessments disabled") {
+        Check::new(
+            "gatekeeper",
+            Category::AppPermissions,
+            "Gatekeeper",
+            Status::AtRisk,
+            "Gatekeeper assessments are disabled; unsigned downloaded apps run without the signing check.",
+            "spctl --status: assessments disabled",
+            Some("Re-enable Gatekeeper in System Settings > Privacy & Security.".into()),
+        )
+    } else {
+        Check::new(
+            "gatekeeper",
+            Category::AppPermissions,
+            "Gatekeeper",
+            Status::Unknown,
+            "Gatekeeper state could not be read.",
+            "spctl --status",
+            None,
+        )
+    }
+}
+
+/// `softwareupdate --history` table -> updates check. Dates are the
+/// trailing MM/DD/YYYY column. Automatic-check preference is reported
+/// separately by the caller when known.
+pub fn check_from_softwareupdate_history(text: &str, now_unix: u64) -> Check {
+    let mut latest: Option<i64> = None;
+    for token in text.split_whitespace() {
+        let parts: Vec<&str> = token.split('/').collect();
+        if parts.len() == 3 {
+            if let (Ok(m), Ok(d), Ok(y)) = (
+                parts[0].parse::<u32>(),
+                parts[1].parse::<u32>(),
+                parts[2].parse::<i64>(),
+            ) {
+                if (1..=12).contains(&m) && (1..=31).contains(&d) && y > 2000 {
+                    let epoch = days_from_civil(y, m, d) * 86_400;
+                    latest = Some(latest.map_or(epoch, |cur| cur.max(epoch)));
+                }
+            }
+        }
+    }
+    match latest {
+        Some(epoch) => {
+            let days = ((now_unix as i64 - epoch).max(0)) / 86_400;
+            if days <= 45 {
+                Check::new(
+                    "updates",
+                    Category::Updates,
+                    "System updates (macOS)",
+                    Status::Protected,
+                    format!("Most recent installed update is {days} day(s) old. Pending updates were not checked (that needs a network query)."),
+                    "softwareupdate --history: latest install date",
+                    None,
+                )
+            } else {
+                Check::new(
+                    "updates",
+                    Category::Updates,
+                    "System updates (macOS)",
+                    Status::Attention,
+                    format!("Most recent installed update is {days} days old; security fixes may be waiting."),
+                    "softwareupdate --history: latest install date",
+                    Some("Check System Settings > General > Software Update.".into()),
+                )
+            }
+        }
+        None => Check::new(
+            "updates",
+            Category::Updates,
+            "System updates (macOS)",
+            Status::Unknown,
+            "Update history could not be read, so update freshness is not verified.",
+            "softwareupdate --history",
+            Some("Check System Settings > General > Software Update.".into()),
+        ),
+    }
+}
+
+// ---------- execution ----------
+
+#[cfg(any(windows, target_os = "macos"))]
+fn run_capture(prog: &str, args: &[&str]) -> Result<String, String> {
+    let out = std::process::Command::new(prog)
+        .args(args)
+        .output()
+        .map_err(|e| format!("could not run {prog}: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    if out.status.success() || !stdout.trim().is_empty() {
+        // Several tools (manage-bde without elevation, spctl) print
+        // their answer and still exit non-zero; the parsers decide.
+        Ok(stdout)
+    } else {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if stderr.is_empty() {
+            format!("{prog} exited with {}", out.status)
+        } else {
+            stderr
+        })
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn unknown(id: &'static str, cat: Category, title: &str, why: String, evidence: &str) -> Check {
+    Check::new(
+        id,
+        cat,
+        title.to_string(),
+        Status::Unknown,
+        format!("Could not verify: {why}"),
+        evidence.to_string(),
+        None,
+    )
+}
+
+#[cfg(windows)]
+pub(crate) fn probe_firewall_windows() -> Check {
+    match run_capture("netsh", &["advfirewall", "show", "allprofiles"]) {
+        Ok(text) => check_from_netsh_profiles(&text),
+        Err(e) => unknown(
+            "firewall",
+            Category::Firewall,
+            "Firewall (Windows Defender)",
+            e,
+            "netsh advfirewall show allprofiles",
+        ),
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn probe_updates_windows() -> Check {
+    match run_capture(
+        "powershell",
+        &[
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-HotFix | Select-Object HotFixID,InstalledOn | ConvertTo-Json",
+        ],
+    ) {
+        Ok(text) => check_from_hotfix(&text, crate::now_unix()),
+        Err(e) => unknown(
+            "updates",
+            Category::Updates,
+            "System updates (Windows Update)",
+            e,
+            "powershell Get-HotFix",
+        ),
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn probe_encryption_windows() -> Check {
+    match run_capture("manage-bde", &["-status"]) {
+        Ok(text) => check_from_bitlocker_status(&text),
+        Err(e) => unknown(
+            "disk-encryption",
+            Category::DiskEncryption,
+            "Disk encryption (BitLocker)",
+            e,
+            "manage-bde -status",
+        ),
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn probe_malware_windows() -> Check {
+    match run_capture(
+        "powershell",
+        &[
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Get-MpComputerStatus | Format-List AMServiceEnabled,AntivirusEnabled,RealTimeProtectionEnabled,AntivirusSignatureAge,AntivirusSignatureLastUpdated,QuickScanAge",
+        ],
+    ) {
+        Ok(text) => check_from_defender_status(&text),
+        Err(e) => unknown("malware-scan", Category::MalwareScan, "Malware protection (Microsoft Defender)", e, "powershell Get-MpComputerStatus"),
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn probe_firewall_macos() -> Check {
+    match run_capture(
+        "/usr/libexec/ApplicationFirewall/socketfilterfw",
+        &["--getglobalstate"],
+    ) {
+        Ok(text) => check_from_socketfilterfw(&text),
+        Err(e) => unknown(
+            "firewall",
+            Category::Firewall,
+            "Firewall (macOS Application Firewall)",
+            e,
+            "socketfilterfw --getglobalstate",
+        ),
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn probe_updates_macos() -> Check {
+    match run_capture("softwareupdate", &["--history"]) {
+        Ok(text) => check_from_softwareupdate_history(&text, crate::now_unix()),
+        Err(e) => unknown(
+            "updates",
+            Category::Updates,
+            "System updates (macOS)",
+            e,
+            "softwareupdate --history",
+        ),
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn probe_encryption_macos() -> Check {
+    match run_capture("fdesetup", &["status"]) {
+        Ok(text) => check_from_fdesetup(&text),
+        Err(e) => unknown(
+            "disk-encryption",
+            Category::DiskEncryption,
+            "Disk encryption (FileVault)",
+            e,
+            "fdesetup status",
+        ),
+    }
+}
+
+/// Extra macOS checks with no Linux/Windows analogue in this model.
+#[cfg(target_os = "macos")]
+pub(crate) fn extra_checks_macos() -> Vec<Check> {
+    let mut out = Vec::new();
+    match run_capture("csrutil", &["status"]) {
+        Ok(text) => out.push(check_from_csrutil(&text)),
+        Err(e) => out.push(unknown(
+            "sip",
+            Category::Account,
+            "System Integrity Protection (SIP)",
+            e,
+            "csrutil status",
+        )),
+    }
+    match run_capture("spctl", &["--status"]) {
+        Ok(text) => out.push(check_from_spctl(&text)),
+        Err(e) => out.push(unknown(
+            "gatekeeper",
+            Category::AppPermissions,
+            "Gatekeeper",
+            e,
+            "spctl --status",
+        )),
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn netsh_firewall_fixture() {
+        let on = "Private Profile Settings:\nState                                 ON\n\nPublic Profile Settings:\nState                                 ON\n";
+        assert_eq!(check_from_netsh_profiles(on).status, Status::Protected);
+        let mixed = on.replace(
+            "Public Profile Settings:\nState                                 ON",
+            "Public Profile Settings:\nState                                 OFF",
+        );
+        assert_eq!(check_from_netsh_profiles(&mixed).status, Status::Attention);
+        let off = on.replace("ON", "OFF");
+        assert_eq!(check_from_netsh_profiles(&off).status, Status::AtRisk);
+        assert_eq!(check_from_netsh_profiles("garbage").status, Status::Unknown);
+    }
+
+    #[test]
+    fn defender_fixture() {
+        let good = "\
+AMServiceEnabled              : True
+AntivirusEnabled              : True
+RealTimeProtectionEnabled     : True
+AntivirusSignatureAge         : 1
+AntivirusSignatureLastUpdated : 12/14/2026 8:00:00 AM
+";
+        assert_eq!(check_from_defender_status(good).status, Status::Protected);
+        let stale = good.replace(": 1\n", ": 21\n");
+        assert_eq!(check_from_defender_status(&stale).status, Status::Attention);
+        let off = good.replace(
+            "RealTimeProtectionEnabled     : True",
+            "RealTimeProtectionEnabled     : False",
+        );
+        assert_eq!(check_from_defender_status(&off).status, Status::AtRisk);
+        assert_eq!(check_from_defender_status("").status, Status::Unknown);
+    }
+
+    #[test]
+    fn bitlocker_fixture() {
+        let on = "Volume C: [Windows]\n    Conversion Status:    Fully Encrypted\n    Percentage Encrypted: 100.0%\n    Protection Status:    Protection On\n";
+        assert_eq!(check_from_bitlocker_status(on).status, Status::Protected);
+        let off =
+            "    Conversion Status:    Fully Decrypted\n    Protection Status:    Protection Off\n";
+        assert_eq!(check_from_bitlocker_status(off).status, Status::Attention);
+        assert_eq!(
+            check_from_bitlocker_status(
+                "ERROR: An attempt to access a required resource was denied."
+            )
+            .status,
+            Status::Unknown
+        );
+    }
+
+    #[test]
+    fn hotfix_recency_fixture() {
+        let now = (days_from_civil(2026, 12, 15) * 86_400) as u64;
+        let recent = r#"[{"HotFixID":"KB1","InstalledOn":"2026-12-01T00:00:00"}]"#;
+        assert_eq!(check_from_hotfix(recent, now).status, Status::Protected);
+        let old = r#"[{"HotFixID":"KB1","InstalledOn":"2026-08-01T00:00:00"}]"#;
+        assert_eq!(check_from_hotfix(old, now).status, Status::Attention);
+        assert_eq!(check_from_hotfix("[]", now).status, Status::Unknown);
+    }
+
+    #[test]
+    fn macos_checks_fixture() {
+        assert_eq!(
+            check_from_socketfilterfw("Firewall is enabled. (State = 1)").status,
+            Status::Protected
+        );
+        assert_eq!(
+            check_from_socketfilterfw("Firewall is disabled. (State = 0)").status,
+            Status::Attention
+        );
+        assert_eq!(
+            check_from_fdesetup("FileVault is On.").status,
+            Status::Protected
+        );
+        assert_eq!(
+            check_from_fdesetup("FileVault is Off.").status,
+            Status::Attention
+        );
+        assert_eq!(
+            check_from_csrutil("System Integrity Protection status: enabled.").status,
+            Status::Protected
+        );
+        assert_eq!(
+            check_from_csrutil("System Integrity Protection status: disabled.").status,
+            Status::AtRisk
+        );
+        assert_eq!(
+            check_from_spctl("assessments enabled").status,
+            Status::Protected
+        );
+        assert_eq!(
+            check_from_spctl("assessments disabled").status,
+            Status::AtRisk
+        );
+
+        let now = (days_from_civil(2026, 12, 15) * 86_400) as u64;
+        let history = "\
+Display Name                                       Version    Date
+------------                                       -------    ----
+macOS Sonoma 14.7.1                                14.7.1     12/01/2026
+XProtectPlistConfigData                            1.0        11/20/2026
+";
+        assert_eq!(
+            check_from_softwareupdate_history(history, now).status,
+            Status::Protected
+        );
+        let stale = history
+            .replace("12/01/2026", "01/01/2026")
+            .replace("11/20/2026", "01/02/2026");
+        assert_eq!(
+            check_from_softwareupdate_history(&stale, now).status,
+            Status::Attention
+        );
+        assert_eq!(
+            check_from_softwareupdate_history("", now).status,
+            Status::Unknown
+        );
+    }
+}

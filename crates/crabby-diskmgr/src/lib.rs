@@ -9,9 +9,10 @@
 //! statvfs wrapper, so that one call goes through a direct FFI
 //! declaration of the libc symbol (the same approach the platform
 //! crate uses for OS APIs; no `libc` crate, nothing compiled).
-//! Windows/macOS compile with an honest empty snapshot for now
-//! (see `sample_disks`); their native enumerators are future work
-//! behind this same API.
+//! Windows enumerates drive-letter volumes via kernel32 FFI and
+//! macOS parses `diskutil list/info` (see `winmac`); both are
+//! cross-checked and parser-tested but not yet run on real hardware,
+//! and the Windows view is volumes, not a physical partition layout.
 //!
 //! Safety model: destructive actions (format, create/delete/resize
 //! partition) are described, risk-labelled and confirmation-gated,
@@ -23,6 +24,12 @@
 //! polkit, not this process, decides whether the user may do it.
 
 use std::collections::HashMap;
+
+mod winmac;
+pub use winmac::{
+    parse_diskutil_info, parse_diskutil_list, parse_diskutil_size, snapshot_from_diskutil,
+    snapshot_from_windows_volumes, windows_drive_kind, DiskutilInfo, WindowsVolume,
+};
 
 // ---------- model ----------
 
@@ -387,12 +394,39 @@ pub fn is_system_mount(path: &str) -> bool {
         "/run",
     ];
     SYSTEM.contains(&path)
+        || is_windows_system_mount(path)
+        || path == "/System/Volumes/Data"
         || path.starts_with("/boot/")
         || path.starts_with("/usr/")
         || path.starts_with("/etc/")
         || path.starts_with("/sys/")
         || path.starts_with("/proc/")
         || path.starts_with("/dev/")
+}
+
+/// `C:\` (or whichever drive holds %SystemRoot%) must never be
+/// offered for unmount/format. Pure string check so it is testable
+/// on every OS; the env lookup only applies on Windows builds.
+pub fn is_windows_system_mount(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    let is_drive_root = bytes.len() == 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    if !is_drive_root {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(root) = std::env::var("SystemRoot") {
+            return root
+                .get(..2)
+                .map(|drive| drive.eq_ignore_ascii_case(&path[..2]))
+                .unwrap_or(false);
+        }
+    }
+    // Off Windows (tests, previews) treat C: as the system drive.
+    path[..1].eq_ignore_ascii_case("C")
 }
 
 pub fn is_pseudo_fs(fs: &str) -> bool {
@@ -536,10 +570,9 @@ pub fn clean_sysfs_string(text: &str) -> Option<String> {
 // ---------- sampling ----------
 
 /// Read the live system. Linux: `/proc` + `/sys/block` + statvfs.
-/// Elsewhere: empty snapshot with an honest note (the UI shows it
-/// rather than inventing disks). Windows will use
-/// `GetLogicalDrives`/`DeviceIoControl` and macOS DiskArbitration
-/// behind this same API; neither is implemented yet.
+/// Windows: drive-letter volumes via kernel32 FFI. macOS:
+/// `diskutil list/info`. Elsewhere: empty snapshot with an honest
+/// note rather than invented disks.
 pub fn sample_disks() -> DiskSnapshot {
     #[cfg(target_os = "linux")]
     {
@@ -547,23 +580,11 @@ pub fn sample_disks() -> DiskSnapshot {
     }
     #[cfg(target_os = "windows")]
     {
-        DiskSnapshot {
-            note: "Windows disk enumeration is not implemented yet \
-                   (planned: GetLogicalDrives + IOCTL_DISK_GET_DRIVE_LAYOUT). \
-                   No disks are shown rather than guessed."
-                .into(),
-            ..Default::default()
-        }
+        winmac::sample_windows()
     }
     #[cfg(target_os = "macos")]
     {
-        DiskSnapshot {
-            note: "macOS disk enumeration is not implemented yet \
-                   (planned: DiskArbitration / diskutil plist parsing). \
-                   No disks are shown rather than guessed."
-                .into(),
-            ..Default::default()
-        }
+        winmac::sample_macos()
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {

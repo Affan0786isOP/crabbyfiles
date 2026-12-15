@@ -26,6 +26,13 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod winmac;
+pub use winmac::{
+    check_from_bitlocker_status, check_from_csrutil, check_from_defender_status,
+    check_from_fdesetup, check_from_hotfix, check_from_netsh_profiles, check_from_socketfilterfw,
+    check_from_softwareupdate_history, check_from_spctl, latest_hotfix_epoch,
+};
+
 pub fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -405,8 +412,17 @@ pub fn parse_kv(text: &str, key: &str) -> Option<String> {
     None
 }
 
+#[allow(unreachable_code, unused_variables)]
 fn probe_firewall() -> Check {
     let cat = Category::Firewall;
+    #[cfg(windows)]
+    {
+        return winmac::probe_firewall_windows();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return winmac::probe_firewall_macos();
+    }
     if std::env::consts::OS != "linux" {
         return Check::new(
             "firewall",
@@ -464,8 +480,17 @@ fn probe_firewall() -> Check {
     }
 }
 
+#[allow(unreachable_code, unused_variables)]
 fn probe_updates() -> Check {
     let cat = Category::Updates;
+    #[cfg(windows)]
+    {
+        return winmac::probe_updates_windows();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return winmac::probe_updates_macos();
+    }
     if std::env::consts::OS != "linux" {
         return Check::new(
             "updates",
@@ -562,8 +587,17 @@ pub fn crypt_volumes(sys_block: &Path) -> Vec<String> {
     out
 }
 
+#[allow(unreachable_code, unused_variables)]
 fn probe_disk_encryption() -> Check {
     let cat = Category::DiskEncryption;
+    #[cfg(windows)]
+    {
+        return winmac::probe_encryption_windows();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return winmac::probe_encryption_macos();
+    }
     if std::env::consts::OS != "linux" {
         let tool = if std::env::consts::OS == "windows" {
             "BitLocker"
@@ -782,6 +816,7 @@ fn probe_agent_api(policy: &AgentPolicy) -> Check {
     )
 }
 
+#[cfg(not(windows))]
 fn probe_malware_scan(engine: &ScanEngine) -> Check {
     match engine {
         ScanEngine::ClamAv { path, version } => Check::new(
@@ -808,16 +843,46 @@ fn probe_malware_scan(engine: &ScanEngine) -> Check {
 }
 
 /// Run every probe. Read-only; safe to call on refresh.
+/// Windows reports Defender state instead of the ClamAV check (the
+/// file-scan engine is still ClamAV when installed); macOS adds SIP
+/// and Gatekeeper checks and reports XProtect as unverified rather
+/// than claiming a scan engine it did not probe.
 pub fn probe_all(policy: &AgentPolicy, engine: &ScanEngine) -> ProtectionReport {
-    ProtectionReport::from_checks(vec![
+    let mut checks = vec![
         probe_firewall(),
         probe_updates(),
         probe_disk_encryption(),
         probe_account(),
         probe_app_permissions(),
         probe_agent_api(policy),
-        probe_malware_scan(engine),
-    ])
+    ];
+    #[cfg(windows)]
+    {
+        let _ = engine;
+        checks.push(winmac::probe_malware_windows());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        checks.extend(winmac::extra_checks_macos());
+        if engine.is_available() {
+            checks.push(probe_malware_scan(engine));
+        } else {
+            checks.push(Check::new(
+                "malware-scan",
+                Category::MalwareScan,
+                "Malware protection (XProtect)",
+                Status::Unknown,
+                "macOS ships XProtect, but its state is not probed in this build, so no protection is claimed here. Crabby file scanning needs ClamAV.",
+                "no XProtect probe in this build",
+                Some("Keep macOS updated so XProtect definitions stay current.".into()),
+            ));
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        checks.push(probe_malware_scan(engine));
+    }
+    ProtectionReport::from_checks(checks)
 }
 
 // ------------------------------------------------------------------ hashing & scanning

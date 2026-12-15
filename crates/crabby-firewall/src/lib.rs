@@ -1,8 +1,10 @@
 //! Crabby Firewall core: firewall status + rule model, parsers for the
-//! real Linux backends (ufw / nftables / iptables), honest stubs for
-//! Windows Defender Firewall and macOS pf, gated rule create/delete
-//! planning, search, and a semantic agent API (list / get / actions
-//! with permissions and an audit log).
+//! real Linux backends (ufw / nftables / iptables), Windows Defender
+//! Firewall via `netsh advfirewall` and macOS Application Firewall /
+//! pf via `socketfilterfw` + `pfctl` (see `winmac`; cross-checked and
+//! parser-tested, not yet run on real Windows/macOS hardware), gated
+//! rule create/delete planning, search, and a semantic agent API
+//! (list / get / actions with permissions and an audit log).
 //!
 //! Safety model, in one paragraph: reading is always allowed and never
 //! fabricates state — if a backend binary is missing or the kernel
@@ -17,7 +19,13 @@
 //! No external dependencies; everything here is std + in-tree crates.
 
 use std::collections::BTreeSet;
+
+mod winmac;
 use std::process::Command;
+pub use winmac::{
+    parse_netsh_profiles, parse_netsh_rules, parse_pfctl_info, parse_socketfilterfw_apps,
+    parse_socketfilterfw_state, snapshot_from_macos, snapshot_from_netsh, NetshProfile,
+};
 
 // ---------------------------------------------------------------- model
 
@@ -26,9 +34,9 @@ pub enum Backend {
     Ufw,
     Nftables,
     Iptables,
-    /// Windows Defender Firewall (netsh advfirewall). Stub on non-Windows.
+    /// Windows Defender Firewall (netsh advfirewall).
     WindowsDefender,
-    /// macOS pf (pfctl). Stub on non-macOS.
+    /// macOS Application Firewall + pf (socketfilterfw / pfctl).
     MacPf,
     None,
 }
@@ -826,8 +834,7 @@ pub fn parse_iptables_s(text: &str) -> Snapshot {
     snap
 }
 
-/// Parse `pfctl -sr` lines (macOS). Used by the pf stub so the format is
-/// already understood when the backend is wired up for real:
+/// Parse `pfctl -sr` lines (macOS):
 ///   pass in proto tcp from any to any port 22
 ///   block drop in proto udp from 10.0.0.0/8 to any port 53
 pub fn parse_pf_rules(text: &str) -> Snapshot {
@@ -882,8 +889,8 @@ pub fn parse_pf_rules(text: &str) -> Snapshot {
     snap
 }
 
-/// Parse one `netsh advfirewall firewall show rule name=all verbose`
-/// record block (Windows). Stub-side parser, ready for the real backend.
+/// Parse one `netsh advfirewall firewall show rule name=all`
+/// record block (Windows).
 pub fn parse_netsh_rule(text: &str) -> Option<Rule> {
     let get = |key: &str| -> Option<String> {
         text.lines().find_map(|l| {
@@ -955,7 +962,7 @@ pub fn parse_netsh_rule(text: &str) -> Option<Rule> {
 // ---------------------------------------------------------------- probing
 
 pub fn is_privileged() -> bool {
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     {
         // Effective uid from /proc (Linux) — no libc dependency needed.
         if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
@@ -970,7 +977,15 @@ pub fn is_privileged() -> bool {
         }
         std::env::var("USER").map(|u| u == "root").unwrap_or(false)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        winmac::is_privileged_windows()
+    }
+    #[cfg(all(unix, target_os = "macos"))]
+    {
+        winmac::is_privileged_macos()
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         false
     }
@@ -994,6 +1009,7 @@ fn which(prog: &str) -> Option<std::path::PathBuf> {
     None
 }
 
+#[cfg(target_os = "linux")]
 fn run_capture(prog: &str, args: &[&str]) -> Result<String, String> {
     let out = Command::new(prog)
         .args(args)
@@ -1017,14 +1033,15 @@ fn run_capture(prog: &str, args: &[&str]) -> Result<String, String> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn first_line(s: &str) -> &str {
     s.lines().next().unwrap_or("").trim()
 }
 
 /// Probe the machine. Linux: try ufw, then nftables, then iptables —
 /// first backend that actually answers wins; failures are reported as
-/// warnings, never papered over with invented rules. Windows/macOS
-/// return honest stubs (backend named, state unknown, nothing faked).
+/// warnings, never papered over with invented rules. Windows reads
+/// `netsh advfirewall`; macOS reads `socketfilterfw` + `pfctl`.
 pub fn detect_snapshot() -> Snapshot {
     #[cfg(target_os = "linux")]
     {
@@ -1032,17 +1049,11 @@ pub fn detect_snapshot() -> Snapshot {
     }
     #[cfg(target_os = "windows")]
     {
-        stub_snapshot(
-            Backend::WindowsDefender,
-            "Windows Defender Firewall backend is a stub in this build: status and rules are not read yet (netsh advfirewall parser is ready). Nothing is shown rather than guessing.",
-        )
+        winmac::detect_windows()
     }
     #[cfg(target_os = "macos")]
     {
-        stub_snapshot(
-            Backend::MacPf,
-            "macOS pf backend is a stub in this build: status and rules are not read yet (pfctl parser is ready). Nothing is shown rather than guessing.",
-        )
+        winmac::detect_macos()
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
@@ -1050,7 +1061,7 @@ pub fn detect_snapshot() -> Snapshot {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 fn stub_snapshot(backend: Backend, detail: &str) -> Snapshot {
     Snapshot {
         status: FirewallStatus {
@@ -1443,10 +1454,25 @@ pub fn plan_create(rule: &Rule, backend: Backend) -> Result<PlannedCommand, Stri
             }
             Ok(mk("netsh", args))
         }
-        Backend::MacPf => Err(
-            "macOS pf backend is a stub: creating rules needs a pf anchor file plus pfctl reload as root, which is not wired up yet. No command was planned."
-                .into(),
-        ),
+        Backend::MacPf => match &rule.app {
+            // Application Firewall rules are per-app; socketfilterfw
+            // is the supported CLI for them.
+            Some(app) => {
+                let verb = if rule.action == Action::Allow {
+                    "--unblockapp"
+                } else {
+                    "--blockapp"
+                };
+                Ok(mk(
+                    "/usr/libexec/ApplicationFirewall/socketfilterfw",
+                    vec![verb.into(), app.clone()],
+                ))
+            }
+            None => Err(
+                "macOS port rules need a pf anchor file plus pfctl reload as root, which is not wired up yet. App rules are supported via socketfilterfw. No command was planned."
+                    .into(),
+            ),
+        },
         Backend::None => Err("No firewall backend detected; cannot plan a rule".into()),
     }
 }
@@ -1518,7 +1544,15 @@ pub fn plan_delete(rule: &Rule) -> Result<PlannedCommand, String> {
                 format!("name={}", rule.name),
             ],
         )),
-        Backend::MacPf => Err("macOS pf backend is a stub; deletion is not wired up yet".into()),
+        Backend::MacPf => match &rule.app {
+            Some(app) => Ok(mk(
+                "/usr/libexec/ApplicationFirewall/socketfilterfw",
+                vec!["--remove".into(), app.clone()],
+            )),
+            None => Err(
+                "pf port rules are managed by the system pf.conf/anchors; deletion from here is not wired up yet".into(),
+            ),
+        },
         Backend::None => Err("Rule has no backend; nothing to delete".into()),
     }
 }
@@ -1565,8 +1599,11 @@ pub fn plan_set_enabled(backend: Backend, enabled: bool) -> Result<PlannedComman
             ],
         )),
         Backend::MacPf => Ok(mk(
-            "pfctl",
-            vec![if enabled { "-e".into() } else { "-d".into() }],
+            "/usr/libexec/ApplicationFirewall/socketfilterfw",
+            vec![
+                "--setglobalstate".into(),
+                if enabled { "on".into() } else { "off".into() },
+            ],
         )),
         Backend::Nftables | Backend::Iptables => Err(format!(
             "{} has no single on/off switch; rules and chain policies are the state",

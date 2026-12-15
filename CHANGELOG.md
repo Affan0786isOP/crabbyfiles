@@ -7,6 +7,16 @@ version (currently 0.1.3, pre-release).
 ## [Unreleased]
 
 ### Added
+- **Windows/macOS system-tool backends** (Services, Firewall, Device
+  Manager, Disk Management, Event Viewer, Security Center, Recovery):
+  real enumeration/control via pure-Rust FFI declarations (SCM
+  advapi32, SetupAPI/CfgMgr32, wevtapi, kernel32 volumes) and the
+  platforms' own tools (`launchctl`, `netsh`, `socketfilterfw`/`pfctl`,
+  `system_profiler`, `diskutil`, `log show`, `tmutil`, `vssadmin`),
+  replacing the honest stubs. Cross-checked for windows-gnu and
+  macos-arm64 and fixture-tested on Linux; **not yet run on real
+  Windows/macOS hardware** — see `docs/WINMAC_BACKENDS.md` for the
+  per-tool matrix and known gaps.
 - **Crabby Shell P0 basics**: customizable taskbar/Start via
   `~/.config/crabby-shell/config` (start label, accent, crab colors,
   pinned apps, bar height, clock), Start crab drawn from the brand

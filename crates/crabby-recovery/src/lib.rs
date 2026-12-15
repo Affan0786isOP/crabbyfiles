@@ -18,6 +18,13 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod winmac;
+pub use winmac::{
+    parse_reagentc_info, parse_tmutil_destinationinfo, parse_tmutil_listbackups,
+    parse_tmutil_status, parse_vss_creation_time, parse_vssadmin_shadows, ReagentcInfo,
+    TmDestination, TmStatus,
+};
+
 // ------------------------------------------------------------------
 // Core model
 // ------------------------------------------------------------------
@@ -374,7 +381,7 @@ pub fn boot_options(platform: PlatformKind) -> Vec<BootOption> {
                 "WinRE > Troubleshoot > Advanced options > UEFI Firmware Settings.",
                 Availability::NeedsReboot, None),
             opt("system-restore-winre", "System Restore from WinRE",
-                "Restore points can be applied from WinRE even when Windows will not start. Enumeration here is a stub; WinRE is authoritative.",
+                "Restore points can be applied from WinRE even when Windows will not start. Enumeration here reads vssadmin shadow copies; WinRE is authoritative for applying.",
                 Availability::NeedsReboot, None),
         ],
         PlatformKind::MacOs => vec![
@@ -385,7 +392,7 @@ pub fn boot_options(platform: PlatformKind) -> Vec<BootOption> {
                 "Hold Shift at startup (Intel) or via startup options (Apple silicon) to load only essential extensions.",
                 Availability::NeedsReboot, None),
             opt("time-machine-restore", "Restore from Time Machine",
-                "Available from macOS Recovery or Migration Assistant. Enumeration here is a stub; the backup disk is authoritative.",
+                "Available from macOS Recovery or Migration Assistant. Enumeration here reads tmutil; the backup disk is authoritative.",
                 Availability::NeedsReboot, None),
         ],
         PlatformKind::Other => vec![opt(
@@ -821,14 +828,14 @@ pub fn stub_providers(platform: PlatformKind) -> Vec<Provider> {
         PlatformKind::Windows => vec![Provider {
             kind: ProviderKind::WindowsRestore,
             status: ProviderStatus::Stub,
-            detail: "Stub: restore-point enumeration via WMI/VSS is not implemented in this build. Windows Settings > System > Recovery and WinRE are authoritative; no points are claimed here.".into(),
+            detail: "Not scanned on this platform: on Windows, restore points are enumerated via vssadmin (needs elevation). No points are claimed here.".into(),
             executable: None,
             store_path: None,
         }],
         PlatformKind::MacOs => vec![Provider {
             kind: ProviderKind::TimeMachine,
             status: ProviderStatus::Stub,
-            detail: "Stub: Time Machine enumeration via tmutil is not implemented in this build. System Settings > General > Time Machine is authoritative; no backups are claimed here.".into(),
+            detail: "Not scanned on this platform: on macOS, backups are enumerated via tmutil. No backups are claimed here.".into(),
             executable: None,
             store_path: None,
         }],
@@ -862,7 +869,7 @@ fn derive_backups(providers: &[Provider], points: &[RestorePoint], now: i64) -> 
                 },
                 ProviderStatus::Stub => (
                     BackupState::Unknown,
-                    format!("{} status cannot be read in this build (stub).", p.name()),
+                    format!("{} was not scanned on this platform.", p.name()),
                 ),
                 ProviderStatus::PermissionDenied => (
                     BackupState::Unknown,
@@ -898,7 +905,14 @@ pub fn scan_system() -> RecoveryState {
             detect_snapper(&mut points),
             detect_btrfs(),
         ],
-        PlatformKind::Windows | PlatformKind::MacOs => stub_providers(platform),
+        #[cfg(windows)]
+        PlatformKind::Windows => vec![winmac::detect_windows_restore(&mut points)],
+        #[cfg(target_os = "macos")]
+        PlatformKind::MacOs => vec![winmac::detect_time_machine(&mut points)],
+        #[cfg(not(windows))]
+        PlatformKind::Windows => stub_providers(platform),
+        #[cfg(not(target_os = "macos"))]
+        PlatformKind::MacOs => stub_providers(platform),
         PlatformKind::Other => Vec::new(),
     };
     points.sort_by_key(|p| std::cmp::Reverse(p.created_unix.unwrap_or(i64::MIN)));
@@ -906,11 +920,14 @@ pub fn scan_system() -> RecoveryState {
     let mut notes = vec![
         "Read-only scan: no snapshot commands were run and no privileges were requested.".into(),
     ];
-    if platform != PlatformKind::Linux {
-        notes.push(format!(
-            "{} enumeration is a stub in this build; nothing is invented.",
-            platform.label()
-        ));
+    match platform {
+        PlatformKind::Windows => notes.push(
+            "Windows enumeration reads vssadmin/reagentc (unverified on hardware); applying a restore point stays in WinRE.".into(),
+        ),
+        PlatformKind::MacOs => notes.push(
+            "macOS enumeration reads tmutil (unverified on hardware); restoring stays in macOS Recovery / Migration Assistant.".into(),
+        ),
+        _ => {}
     }
     RecoveryState {
         platform,
