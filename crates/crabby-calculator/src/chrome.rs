@@ -1,0 +1,635 @@
+//! Shared window chrome for Crabby suite apps: glyph-cached text,
+//! the navy / crab-orange / paper palette in Light, Dark and Glass,
+//! a drawn crab mark (vector shapes, never an emoji or image),
+//! title bar with theme switcher, status bar, buttons and a
+//! click-hit registry. Each suite crate carries its own copy of
+//! this module until the coordinator extracts a shared suite-ui
+//! crate; keep copies in sync when editing.
+//!
+//! Glass rule (suite-wide): only chrome is translucent. Content
+//! surfaces that carry reading material (paper, canvas, display)
+//! stay opaque in every theme.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use crabby_text::{AlphaBitmap, Font};
+use foundation::{Color, Point, Rect};
+use render::Painter;
+use ui::ThemeKind;
+
+pub const CRAB: Color = Color::rgb(0xf0, 0x64, 0x23);
+#[allow(dead_code)]
+pub const NAVY: Color = Color::rgb(0x10, 0x24, 0x3e);
+pub const TITLE_H: f32 = 54.0;
+pub const STATUS_H: f32 = 30.0;
+
+pub fn hex(v: u32) -> Color {
+    Color::from_argb_u32(0xff00_0000 | v)
+}
+
+pub fn theme_from_str(s: &str) -> Option<ThemeKind> {
+    match s.to_ascii_lowercase().as_str() {
+        "light" => Some(ThemeKind::Light),
+        "dark" => Some(ThemeKind::Dark),
+        "glass" => Some(ThemeKind::Glass),
+        _ => None,
+    }
+}
+
+pub fn theme_name(kind: ThemeKind) -> &'static str {
+    match kind {
+        ThemeKind::Light => "Light",
+        ThemeKind::Dark => "Dark",
+        ThemeKind::Glass => "Glass",
+    }
+}
+
+// ---------- text (glyph cache, same approach as explorer/shell) ----------
+pub struct Text {
+    font: Option<Font>,
+    cache: RefCell<HashMap<(char, u32), (AlphaBitmap, f32)>>,
+}
+
+impl Text {
+    pub fn load() -> Self {
+        Self {
+            font: crabby_text::load_ui_font(),
+            cache: RefCell::new(HashMap::new()),
+        }
+    }
+    #[allow(dead_code)]
+    pub fn has_font(&self) -> bool {
+        self.font.is_some()
+    }
+    pub fn width(&self, s: &str, size: f32) -> f32 {
+        self.font
+            .as_ref()
+            .map(|f| f.measure(s, size))
+            .unwrap_or(s.len() as f32 * size * 0.55)
+    }
+    pub fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
+        self.draw_styled(p, s, x, baseline, size, color, false);
+    }
+    pub fn draw_bold(
+        &self,
+        p: &mut Painter,
+        s: &str,
+        x: f32,
+        baseline: f32,
+        size: f32,
+        color: Color,
+    ) {
+        self.draw_styled(p, s, x, baseline, size, color, true);
+    }
+    /// Draw right-aligned ending at `right`.
+    pub fn draw_right(
+        &self,
+        p: &mut Painter,
+        s: &str,
+        right: f32,
+        baseline: f32,
+        size: f32,
+        color: Color,
+        bold: bool,
+    ) {
+        let w = self.width(s, size);
+        self.draw_styled(p, s, right - w, baseline, size, color, bold);
+    }
+    /// Draw centered on `cx`.
+    pub fn draw_center(
+        &self,
+        p: &mut Painter,
+        s: &str,
+        cx: f32,
+        baseline: f32,
+        size: f32,
+        color: Color,
+        bold: bool,
+    ) {
+        let w = self.width(s, size);
+        self.draw_styled(p, s, cx - w / 2.0, baseline, size, color, bold);
+    }
+    fn draw_styled(
+        &self,
+        p: &mut Painter,
+        s: &str,
+        x: f32,
+        baseline: f32,
+        size: f32,
+        color: Color,
+        bold: bool,
+    ) {
+        let Some(font) = &self.font else { return };
+        let k = p.scale();
+        let ds = size * k;
+        let mut pen = x;
+        for ch in s.chars() {
+            if ch == '\n' {
+                continue;
+            }
+            let key = (ch, (ds * 16.0).round() as u32);
+            let mut cache = self.cache.borrow_mut();
+            if !cache.contains_key(&key) {
+                let gid = font.glyph_id(ch);
+                let adv = font.advance(gid) * size / font.units_per_em() as f32;
+                cache.insert(key, (font.rasterize(gid, ds), adv));
+            }
+            let (bmp, adv) = &cache[&key];
+            let adv = *adv;
+            p.glyph_at(
+                bmp,
+                pen + bmp.left as f32 / k,
+                baseline - bmp.top as f32 / k,
+                color,
+            );
+            if bold {
+                p.glyph_at(
+                    bmp,
+                    pen + bmp.left as f32 / k + 0.7,
+                    baseline - bmp.top as f32 / k,
+                    color,
+                );
+            }
+            drop(cache);
+            pen += adv;
+        }
+    }
+    /// Truncate with an ellipsis to fit `max` logical pixels.
+    pub fn fit(&self, s: &str, size: f32, max: f32) -> String {
+        if max <= 0.0 {
+            return String::new();
+        }
+        if self.width(s, size) <= max {
+            return s.into();
+        }
+        let mut out = String::new();
+        for ch in s.chars() {
+            if self.width(&out, size) + self.width("…", size) > max {
+                break;
+            }
+            out.push(ch);
+        }
+        out.push('…');
+        out
+    }
+    /// Word-wrap plain text to at most `max_lines` lines.
+    pub fn wrap(&self, s: &str, size: f32, max_w: f32, max_lines: usize) -> Vec<String> {
+        let mut lines: Vec<String> = Vec::new();
+        for para in s.split('\n') {
+            let mut cur = String::new();
+            for word in para.split_whitespace() {
+                let trial = if cur.is_empty() {
+                    word.to_string()
+                } else {
+                    format!("{cur} {word}")
+                };
+                if self.width(&trial, size) <= max_w || cur.is_empty() {
+                    cur = trial;
+                } else {
+                    lines.push(std::mem::take(&mut cur));
+                    cur = word.to_string();
+                    if lines.len() >= max_lines {
+                        break;
+                    }
+                }
+            }
+            if lines.len() < max_lines {
+                lines.push(cur);
+            }
+            if lines.len() >= max_lines {
+                break;
+            }
+        }
+        lines.truncate(max_lines);
+        if lines.len() == max_lines {
+            if let Some(last) = lines.last_mut() {
+                *last = self.fit(last, size, max_w);
+            }
+        }
+        lines
+    }
+}
+
+// ---------- palette ----------
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+pub struct Pal {
+    pub chrome: Color,
+    pub sidebar: Color,
+    pub bg: Color,
+    pub card: Color,
+    pub card_sel: Color,
+    pub paper: Color,
+    pub ink: Color,
+    pub muted: Color,
+    pub faint: Color,
+    pub border: Color,
+    pub chip: Color,
+    pub field: Color,
+    pub key: Color,
+    pub key_op: Color,
+    pub on_chrome: Color,
+    pub on_chrome_muted: Color,
+    pub good: Color,
+    pub warn: Color,
+    pub danger: Color,
+}
+
+pub fn palette(kind: ThemeKind) -> Pal {
+    match kind {
+        ThemeKind::Light => Pal {
+            chrome: hex(0x10243e),
+            sidebar: hex(0x142c4c),
+            bg: hex(0xf3eee3),
+            card: hex(0xffffff),
+            card_sel: hex(0xffe9dc),
+            paper: hex(0xfffdf6),
+            ink: hex(0x1c2b3a),
+            muted: hex(0x5d6b7a),
+            faint: hex(0x8a97a5),
+            border: hex(0xe0d8c6),
+            chip: hex(0xf1e8d8),
+            field: hex(0xffffff),
+            key: hex(0xffffff),
+            key_op: hex(0xf1e8d8),
+            on_chrome: hex(0xf2f6fb),
+            on_chrome_muted: Color::WHITE.with_alpha(170),
+            good: hex(0x1f7a4d),
+            warn: hex(0xb26a00),
+            danger: hex(0xc0392b),
+        },
+        ThemeKind::Dark => Pal {
+            chrome: hex(0x0b1828),
+            sidebar: hex(0x0f2138),
+            bg: hex(0x13253c),
+            card: hex(0x1a3049),
+            card_sel: hex(0x274263),
+            paper: hex(0x12263f),
+            ink: hex(0xe9eff7),
+            muted: hex(0xa9b8c9),
+            faint: hex(0x7d90a6),
+            border: hex(0x27405e),
+            chip: hex(0x1e3550),
+            field: hex(0x0f2138),
+            key: hex(0x1e3550),
+            key_op: hex(0x162c47),
+            on_chrome: hex(0xf2f6fb),
+            on_chrome_muted: Color::WHITE.with_alpha(170),
+            good: hex(0x4cc38a),
+            warn: hex(0xe8a33d),
+            danger: hex(0xe5736a),
+        },
+        ThemeKind::Glass => Pal {
+            chrome: Color::rgb(0x16, 0x30, 0x4f).with_alpha(150),
+            sidebar: Color::rgb(0x14, 0x2c, 0x4c).with_alpha(140),
+            bg: Color::rgb(0x1a, 0x34, 0x56).with_alpha(120),
+            card: Color::WHITE.with_alpha(26),
+            card_sel: CRAB.with_alpha(78),
+            paper: hex(0x162c47), // opaque: content never bleeds through
+            ink: hex(0xf2f6fb),
+            muted: hex(0xc3d2e2),
+            faint: hex(0x93a9bf),
+            border: Color::WHITE.with_alpha(55),
+            chip: Color::WHITE.with_alpha(32),
+            field: Color::WHITE.with_alpha(30),
+            key: Color::WHITE.with_alpha(34),
+            key_op: Color::WHITE.with_alpha(18),
+            on_chrome: hex(0xf2f6fb),
+            on_chrome_muted: Color::WHITE.with_alpha(185),
+            good: hex(0x5fd39b),
+            warn: hex(0xf0b35e),
+            danger: hex(0xff8a7a),
+        },
+    }
+}
+
+// ---------- hit registry ----------
+#[derive(Default)]
+pub struct Hits {
+    items: Vec<(Rect, String)>,
+}
+
+impl Hits {
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+    pub fn push(&mut self, rect: Rect, id: impl Into<String>) {
+        self.items.push((rect, id.into()));
+    }
+    /// Topmost (last pushed) hit wins.
+    pub fn hit(&self, pt: Point) -> Option<&str> {
+        self.items
+            .iter()
+            .rev()
+            .find(|(r, _)| r.contains(pt))
+            .map(|(_, id)| id.as_str())
+    }
+}
+
+// ---------- drawing helpers ----------
+pub fn draw_background(p: &mut Painter, w: f32, h: f32, kind: ThemeKind, pal: &Pal) {
+    if kind == ThemeKind::Glass {
+        p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, hex(0x1d3d63), hex(0x0a1626));
+        p.circle(Point::new(w - 140.0, 60.0), 190.0, CRAB.with_alpha(52));
+        p.circle(
+            Point::new(120.0, h - 40.0),
+            220.0,
+            Color::rgb(0x1f, 0x9d, 0x6b).with_alpha(44),
+        );
+        p.circle(
+            Point::new(w * 0.55, h + 60.0),
+            260.0,
+            Color::rgb(0x2e, 0x6f, 0xb8).with_alpha(40),
+        );
+    } else {
+        p.fill_rect(Rect::new(0.0, 0.0, w, h), pal.bg);
+    }
+}
+
+pub fn panel(p: &mut Painter, r: Rect, fill: Color, glass: bool) {
+    if glass {
+        p.glass_panel(r, 0.0, fill, 7.0);
+    } else {
+        p.fill_rect(r, fill);
+    }
+}
+
+pub fn card(p: &mut Painter, r: Rect, pal: &Pal, glass: bool) {
+    if glass {
+        p.glass_panel(r, 10.0, pal.card, 7.0);
+        p.border(r, 10.0, 1.0, pal.border);
+    } else {
+        p.shadow(r, 10.0, Point::new(0.0, 2.0), 6.0, Color::BLACK.with_alpha(18));
+        p.rounded_rect(r, 10.0, pal.card);
+        p.border(r, 10.0, 1.0, pal.border);
+    }
+}
+
+/// The drawn crab mark: body, claws, legs, eye stalks. `s` is the
+/// half-width of the mark.
+pub fn crab_mark(p: &mut Painter, c: Point, s: f32, color: Color) {
+    let (x, y) = (c.x, c.y);
+    // Legs.
+    for i in 0..3 {
+        let dy = -s * 0.1 + i as f32 * s * 0.34;
+        p.line(
+            Point::new(x - s * 0.62, y + dy),
+            Point::new(x - s * 1.05, y + dy + s * 0.42),
+            s * 0.13,
+            color,
+        );
+        p.line(
+            Point::new(x + s * 0.62, y + dy),
+            Point::new(x + s * 1.05, y + dy + s * 0.42),
+            s * 0.13,
+            color,
+        );
+    }
+    // Claw arms + claws.
+    p.line(
+        Point::new(x - s * 0.55, y - s * 0.3),
+        Point::new(x - s * 0.95, y - s * 0.72),
+        s * 0.16,
+        color,
+    );
+    p.line(
+        Point::new(x + s * 0.55, y - s * 0.3),
+        Point::new(x + s * 0.95, y - s * 0.72),
+        s * 0.16,
+        color,
+    );
+    p.circle(Point::new(x - s * 1.0, y - s * 0.82), s * 0.34, color);
+    p.circle(Point::new(x + s * 1.0, y - s * 0.82), s * 0.34, color);
+    // Body (wide rounded rect reads as a shell at small sizes).
+    p.rounded_rect(
+        Rect::new(x - s * 0.78, y - s * 0.52, s * 1.56, s * 1.04),
+        s * 0.5,
+        color,
+    );
+    // Eye stalks + eyes.
+    p.line(
+        Point::new(x - s * 0.28, y - s * 0.5),
+        Point::new(x - s * 0.34, y - s * 0.86),
+        s * 0.11,
+        color,
+    );
+    p.line(
+        Point::new(x + s * 0.28, y - s * 0.5),
+        Point::new(x + s * 0.34, y - s * 0.86),
+        s * 0.11,
+        color,
+    );
+    p.circle(Point::new(x - s * 0.36, y - s * 0.92), s * 0.16, color);
+    p.circle(Point::new(x + s * 0.36, y - s * 0.92), s * 0.16, color);
+}
+
+/// Title bar: crab mark, app title + subtitle, theme switcher on
+/// the right (hit ids `theme:light|dark|glass`).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_titlebar(
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    title: &str,
+    subtitle: &str,
+    kind: ThemeKind,
+    pal: &Pal,
+    hits: &mut Hits,
+) {
+    let glass = kind == ThemeKind::Glass;
+    panel(p, Rect::new(0.0, 0.0, w, TITLE_H), pal.chrome, glass);
+    p.fill_rect(Rect::new(0.0, TITLE_H - 2.0, w, 2.0), CRAB);
+    crab_mark(p, Point::new(30.0, TITLE_H / 2.0 + 2.0), 13.0, CRAB);
+    text.draw_bold(p, title, 58.0, 26.0, 17.0, pal.on_chrome);
+    text.draw(p, subtitle, 58.0, 44.0, 11.5, pal.on_chrome_muted);
+    // Theme switcher.
+    let labels = [
+        ("Light", ThemeKind::Light),
+        ("Dark", ThemeKind::Dark),
+        ("Glass", ThemeKind::Glass),
+    ];
+    let bw = 62.0;
+    let mut x = w - 14.0 - bw * 3.0 - 8.0;
+    for (label, k) in labels {
+        let r = Rect::new(x, 13.0, bw, 28.0);
+        let active = k == kind;
+        if active {
+            p.rounded_rect(r, 7.0, CRAB);
+        } else {
+            p.rounded_rect(r, 7.0, Color::WHITE.with_alpha(22));
+            p.border(r, 7.0, 1.0, Color::WHITE.with_alpha(45));
+        }
+        text.draw_center(
+            p,
+            label,
+            x + bw / 2.0,
+            31.5,
+            12.5,
+            if active {
+                Color::WHITE
+            } else {
+                pal.on_chrome_muted
+            },
+            active,
+        );
+        hits.push(r, format!("theme:{}", label.to_ascii_lowercase()));
+        x += bw + 4.0;
+    }
+}
+
+/// Status bar: opaque navy in every theme.
+pub fn draw_statusbar(
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    left: &str,
+    right: &str,
+    kind: ThemeKind,
+    pal: &Pal,
+) {
+    let bg = if kind == ThemeKind::Glass {
+        hex(0x10243e)
+    } else {
+        pal.chrome
+    };
+    p.fill_rect(Rect::new(0.0, h - STATUS_H, w, STATUS_H), bg);
+    let right_w = text.width(right, 12.0);
+    let left_fit = text.fit(left, 12.0, (w - right_w - 44.0).max(60.0));
+    text.draw(
+        p,
+        &left_fit,
+        14.0,
+        h - 10.0,
+        12.0,
+        Color::WHITE.with_alpha(220),
+    );
+    text.draw_right(
+        p,
+        right,
+        w - 14.0,
+        h - 10.0,
+        12.0,
+        Color::WHITE.with_alpha(165),
+        false,
+    );
+}
+
+#[derive(Clone, Copy, PartialEq)]
+#[allow(dead_code)]
+pub enum Btn {
+    Normal,
+    /// Operator/function key: tinted fill, muted ink.
+    Op,
+    Accent,
+    Ghost,
+    Danger,
+    Selected,
+    Disabled,
+}
+
+/// A rounded button; returns nothing, caller registers the hit.
+pub fn button(
+    text: &Text,
+    p: &mut Painter,
+    r: Rect,
+    label: &str,
+    style: Btn,
+    pal: &Pal,
+    hover: bool,
+    size: f32,
+) {
+    let (fill, ink, bold) = match style {
+        Btn::Normal => (
+            if hover { pal.card_sel } else { pal.key },
+            pal.ink,
+            false,
+        ),
+        Btn::Op => (
+            if hover { pal.card_sel } else { pal.key_op },
+            pal.ink,
+            false,
+        ),
+        Btn::Accent => (CRAB, Color::WHITE, true),
+        Btn::Ghost => (Color::TRANSPARENT, pal.muted, false),
+        Btn::Danger => (pal.danger.with_alpha(28), pal.danger, false),
+        Btn::Selected => (pal.card_sel, pal.ink, true),
+        Btn::Disabled => (pal.key.with_alpha(120), pal.faint, false),
+    };
+    if style != Btn::Ghost {
+        p.rounded_rect(r, 8.0, fill);
+        if matches!(style, Btn::Normal | Btn::Selected | Btn::Op) {
+            p.border(r, 8.0, 1.0, pal.border);
+        }
+        if style == Btn::Selected {
+            p.border(r, 8.0, 1.6, CRAB);
+        }
+    } else if hover {
+        p.rounded_rect(r, 8.0, pal.chip);
+    }
+    let label = text.fit(label, size, r.width() - 10.0);
+    text.draw_center(
+        p,
+        &label,
+        r.x() + r.width() / 2.0,
+        r.y() + r.height() / 2.0 + size * 0.36,
+        size,
+        ink,
+        bold,
+    );
+}
+
+#[allow(dead_code)]
+pub fn chip(text: &Text, p: &mut Painter, label: &str, x: f32, y: f32, pal: &Pal) -> f32 {
+    let w = text.width(label, 11.5) + 18.0;
+    p.rounded_rect(Rect::new(x, y, w, 22.0), 11.0, pal.chip);
+    text.draw(p, label, x + 9.0, y + 15.5, 11.5, pal.muted);
+    w
+}
+
+/// A tab strip; hit ids are `tab:<index>`. Returns strip height used.
+#[allow(dead_code)]
+pub fn tab_strip(
+    text: &Text,
+    p: &mut Painter,
+    x: f32,
+    y: f32,
+    tabs: &[&str],
+    active: usize,
+    pal: &Pal,
+    hover: Point,
+    hits: &mut Hits,
+) -> f32 {
+    let mut cx = x;
+    for (i, label) in tabs.iter().enumerate() {
+        let w = text.width(label, 13.5) + 30.0;
+        let r = Rect::new(cx, y, w, 34.0);
+        let is_active = i == active;
+        if is_active {
+            p.rounded_rect(r, 9.0, pal.card);
+            p.border(r, 9.0, 1.0, pal.border);
+            p.fill_rect(Rect::new(cx + 10.0, y + 31.0, w - 20.0, 3.0), CRAB);
+        } else if r.contains(hover) {
+            p.rounded_rect(r, 9.0, pal.chip);
+        }
+        text.draw_center(
+            p,
+            label,
+            cx + w / 2.0,
+            y + 22.0,
+            13.5,
+            if is_active { pal.ink } else { pal.muted },
+            is_active,
+        );
+        hits.push(r, format!("tab:{i}"));
+        cx += w + 6.0;
+    }
+    34.0
+}
+
+/// Section heading inside a card.
+pub fn heading(text: &Text, p: &mut Painter, label: &str, x: f32, y: f32, pal: &Pal) {
+    p.fill_rect(Rect::new(x, y - 11.0, 4.0, 15.0), CRAB);
+    text.draw_bold(p, label, x + 12.0, y, 13.5, pal.ink);
+}
