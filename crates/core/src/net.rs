@@ -295,6 +295,11 @@ pub struct HttpClient {
     pub timeout: Duration,
     pub user_agent: String,
     pub max_redirects: usize,
+    /// When false, redirect responses are returned to the caller
+    /// unfollowed. Update/store fetchers use this to validate each
+    /// redirect hop (e.g. refuse an https -> http downgrade)
+    /// *before* requesting it.
+    pub follow_redirects: bool,
     /// Trust roots for `https://`; `None` loads the system bundle
     /// (cached per process). Set this to pin a private CA.
     pub tls_roots: Option<RootStore>,
@@ -306,6 +311,7 @@ impl Default for HttpClient {
             timeout: Duration::from_secs(30),
             user_agent: "CrabbyFiles/0.1".to_string(),
             max_redirects: 10,
+            follow_redirects: true,
             tls_roots: None,
         }
     }
@@ -402,7 +408,7 @@ impl HttpClient {
         for _ in 0..=self.max_redirects {
             let response = self.request_once(&method, &current, headers, body.as_deref())?;
             let redirect = matches!(response.status, 301 | 302 | 303 | 307 | 308);
-            if !redirect {
+            if !redirect || !self.follow_redirects {
                 return Ok(response);
             }
             let Some(location) = response.header("Location") else {
@@ -1173,6 +1179,24 @@ mod tests {
         assert_eq!(response.text(), "hello world");
         assert_eq!(response.url.path, "/new");
         assert_eq!(captured.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn http_no_follow_redirects_returns_redirect_unfetched() {
+        let (base, captured) = mock_http(|_| {
+            b"HTTP/1.1 302 Found\r\nLocation: http://example.invalid/evil\r\nContent-Length: 0\r\n\r\n"
+                .to_vec()
+        });
+        let mut client = HttpClient::default();
+        client.follow_redirects = false;
+        let response = client.get(&format!("{base}/old")).unwrap();
+        assert_eq!(response.status, 302);
+        assert_eq!(
+            response.header("Location"),
+            Some("http://example.invalid/evil")
+        );
+        // The redirect target was never requested.
+        assert_eq!(captured.lock().unwrap().len(), 1);
     }
 
     #[test]
