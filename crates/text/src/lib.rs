@@ -41,7 +41,10 @@ pub use bidi::{
     bidi_class, bidi_levels, contains_rtl, reorder_visual, visual_order, BaseDirection, BidiClass,
 };
 pub use complex::{arabic_forms, indic_reorder, ArabicForm, JoiningType};
-pub use fallback::{system_font_dirs, FallbackRun, FontDatabase, FontFace};
+pub use fallback::{
+    discover_font_in_dirs, embedded_fallback_font, fontconfig_dirs_from_conf, load_mono_font,
+    load_ui_font, system_font_dirs, FallbackRun, FontDatabase, FontFace, FontKind,
+};
 pub use linebreak::{break_lines, hyphenation_points};
 pub use shaping::{ShapedGlyph, Shaper};
 pub use variable::{NamedInstance, VariableInfo, VariationAxis};

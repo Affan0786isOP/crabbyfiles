@@ -30,21 +30,10 @@ struct Text {
 }
 impl Text {
     fn load() -> Self {
-        let mut font = None;
-        for p in [
-            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        ] {
-            if let Ok(b) = std::fs::read(p) {
-                if let Ok(f) = Font::load(b) {
-                    font = Some(f);
-                    break;
-                }
-            }
-        }
+        // Same discovery as the explorer (Arch layouts included),
+        // embedded subset as last resort — never blank text.
         Self {
-            font,
+            font: crabby_text::load_ui_font(),
             cache: RefCell::new(HashMap::new()),
         }
     }

@@ -361,6 +361,15 @@ pub fn system_font_dirs() -> Vec<PathBuf> {
         if let Ok(xdg) = std::env::var("XDG_DATA_DIRS") {
             dirs.extend(xdg_font_dirs(&xdg));
         }
+        if let Ok(data_home) = std::env::var("XDG_DATA_HOME") {
+            if data_home.starts_with('/') {
+                dirs.push(PathBuf::from(data_home).join("fonts"));
+            }
+        }
+        // fontconfig's own directory list (/etc/fonts/fonts.conf +
+        // conf.d): distros and users can point it anywhere (Arch
+        // users commonly add ~/.local/share/fonts or extra trees).
+        dirs.extend(fontconfig_font_dirs());
         if let Ok(home) = std::env::var("HOME") {
             dirs.push(PathBuf::from(&home).join(".nix-profile/share/fonts"));
             dirs.push(PathBuf::from(&home).join(".fonts"));
@@ -380,6 +389,361 @@ pub fn xdg_font_dirs(value: &str) -> Vec<PathBuf> {
         .filter(|entry| entry.starts_with('/'))
         .map(|entry| PathBuf::from(entry).join("fonts"))
         .collect()
+}
+
+/// Extract `<dir>` entries from fontconfig XML. Handles the common
+/// shapes: absolute paths, `~/...`, `$HOME/...`, and
+/// `<dir prefix="xdg">fonts</dir>` (= `$XDG_DATA_HOME/fonts`).
+pub fn fontconfig_dirs_from_conf(
+    xml: &str,
+    home: Option<&str>,
+    xdg_data_home: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut rest = xml;
+    while let Some(start) = rest.find("<dir") {
+        rest = &rest[start + 4..];
+        let Some(tag_end) = rest.find('>') else { break };
+        let attrs = &rest[..tag_end];
+        rest = &rest[tag_end + 1..];
+        let Some(end) = rest.find("</dir>") else {
+            break;
+        };
+        let raw = rest[..end].trim();
+        rest = &rest[end + 6..];
+        if raw.is_empty() {
+            continue;
+        }
+        let path = if attrs.contains("prefix=\"xdg\"") || attrs.contains("prefix='xdg'") {
+            let base = xdg_data_home
+                .map(PathBuf::from)
+                .or_else(|| home.map(|h| PathBuf::from(h).join(".local/share")));
+            base.map(|b| b.join(raw))
+        } else if let Some(stripped) = raw.strip_prefix("~/") {
+            home.map(|h| PathBuf::from(h).join(stripped))
+        } else if let Some(stripped) = raw.strip_prefix("$HOME/") {
+            home.map(|h| PathBuf::from(h).join(stripped))
+        } else if raw.starts_with('/') {
+            Some(PathBuf::from(raw))
+        } else {
+            None
+        };
+        if let Some(path) = path {
+            if !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    }
+    out
+}
+
+/// Font directories named by the system fontconfig configuration.
+fn fontconfig_font_dirs() -> Vec<PathBuf> {
+    let home = std::env::var("HOME").ok();
+    let xdg = std::env::var("XDG_DATA_HOME").ok();
+    let mut out = Vec::new();
+    let mut conf_files = vec![PathBuf::from("/etc/fonts/fonts.conf")];
+    if let Ok(entries) = std::fs::read_dir("/etc/fonts/conf.d") {
+        let mut extra: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "conf"))
+            .collect();
+        extra.sort();
+        conf_files.extend(extra);
+    }
+    for file in conf_files {
+        if let Ok(xml) = std::fs::read_to_string(&file) {
+            for dir in fontconfig_dirs_from_conf(&xml, home.as_deref(), xdg.as_deref()) {
+                if !out.contains(&dir) {
+                    out.push(dir);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Which face discovery should prefer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FontKind {
+    Ui,
+    Mono,
+}
+
+/// Embedded last-resort UI font (subset, SIL OFL; see
+/// `assets/LICENSE.txt`). Guarantees text is never blank just
+/// because a distro keeps fonts somewhere unexpected — the Arch
+/// report that motivated this had a full desktop of fonts, none at
+/// the Debian paths we used to hardcode.
+pub fn embedded_fallback_font() -> Option<Font> {
+    Font::load(include_bytes!("../assets/crabby-fallback-sans.ttf").to_vec()).ok()
+}
+
+fn normalized_stem(path: &Path) -> String {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+/// Filename score for discovery; higher is better. Distro layouts
+/// differ wildly (Debian `truetype/noto/`, Arch `noto/`, `TTF/`,
+/// `adobe-source-sans/`, `cantarell/`...), so discovery scans
+/// recursively and ranks by name instead of trusting fixed paths.
+fn font_candidate_score(path: &Path, kind: FontKind) -> i32 {
+    let name = normalized_stem(path);
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+    let mut score = match ext.as_str() {
+        "ttf" => 30,
+        "otf" => 25,
+        "ttc" | "otc" => 10,
+        _ => return i32::MIN,
+    };
+    let preferred: &[&str] = match kind {
+        FontKind::Ui => &[
+            "notosans",
+            "liberationsans",
+            "segoeui",
+            "sfns",
+            "dejavu",
+            "cantarell",
+            "sourcesans",
+            "inter",
+            "roboto",
+            "opensans",
+            "firasans",
+            "ubuntu",
+            "lato",
+            "helvetica",
+            "arial",
+            "notosanscjk",
+            "droidsans",
+        ],
+        FontKind::Mono => &[
+            "dejavusansmono",
+            "notosansmono",
+            "jetbrainsmono",
+            "firacode",
+            "hack",
+            "inconsolata",
+            "sourcecodepro",
+            "ubuntumono",
+            "liberationmono",
+            "courier",
+            "menlo",
+            "consola",
+            "sfnsmono",
+        ],
+    };
+    for (i, family) in preferred.iter().enumerate() {
+        if name.contains(family) {
+            score += 1000 - (i as i32) * 20;
+            break;
+        }
+    }
+    if name.contains("regular") || name.ends_with("sans") || name.ends_with("mono") {
+        score += 80;
+    }
+    if name.contains("sans") && kind == FontKind::Ui {
+        score += 40;
+    }
+    if (name.contains("mono") || name.contains("code")) && kind == FontKind::Mono {
+        score += 60;
+    }
+    for bad in [
+        "italic",
+        "oblique",
+        "bold",
+        "black",
+        "heavy",
+        "thin",
+        "extralight",
+        "ultralight",
+        "light",
+        "condensed",
+        "narrow",
+        "emoji",
+        "symbol",
+        "dingbat",
+        "math",
+        "music",
+        "braille",
+        "display",
+        "poster",
+    ] {
+        if name.contains(bad) {
+            score -= 150;
+        }
+    }
+    if kind == FontKind::Ui {
+        if name.contains("serif") && !name.contains("sansserif") {
+            score -= 200;
+        }
+        if name.contains("mono") || name.contains("code") {
+            score -= 120;
+        }
+    }
+    score
+}
+
+fn font_covers_ascii(font: &Font) -> bool {
+    ('A'..='Z')
+        .chain('a'..='z')
+        .chain('0'..='9')
+        .all(|c| font.glyph_id(c) != 0)
+        && font
+            .rasterize(font.glyph_id('A'), 16.0)
+            .data
+            .iter()
+            .any(|&a| a > 0)
+}
+
+/// Recursively discover a loadable font under `dirs`, best filename
+/// score first, verifying real ASCII coverage + rasterization.
+/// Bounded: depth 8, 20k files considered, 64 load attempts.
+pub fn discover_font_in_dirs(dirs: &[PathBuf], kind: FontKind) -> Option<Font> {
+    let mut candidates: Vec<(i32, PathBuf)> = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = dirs.iter().map(|d| (d.clone(), 0usize)).collect();
+    let mut seen_files = 0usize;
+    while let Some((dir, depth)) = stack.pop() {
+        if depth > 8 || seen_files > 20_000 {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            // file_type avoids following symlink loops into parents.
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_dir() {
+                stack.push((path, depth + 1));
+            } else if file_type.is_file() {
+                seen_files += 1;
+                let score = font_candidate_score(&path, kind);
+                if score > i32::MIN {
+                    candidates.push((score, path));
+                }
+            }
+        }
+    }
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    candidates.dedup_by(|a, b| a.1 == b.1);
+    for (_, path) in candidates.into_iter().take(64) {
+        let Ok(bytes) = std::fs::read(&path) else {
+            continue;
+        };
+        for font in Font::load_faces(bytes) {
+            if font_covers_ascii(&font) {
+                return Some(font);
+            }
+        }
+    }
+    None
+}
+
+/// Directories discovery searches: `CRABBY_FONT_DIRS`
+/// (colon-separated) overrides everything when set — a user escape
+/// hatch and the hook tests use to simulate another distro layout.
+fn discovery_dirs() -> Vec<PathBuf> {
+    if let Ok(value) = std::env::var("CRABBY_FONT_DIRS") {
+        if !value.trim().is_empty() {
+            return value
+                .split(':')
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .collect();
+        }
+    }
+    system_font_dirs()
+}
+
+/// Best system UI font, or the embedded fallback. Never `None` in
+/// practice: blank UI text is the failure this exists to prevent.
+pub fn load_ui_font() -> Option<Font> {
+    discover_font_in_dirs(&discovery_dirs(), FontKind::Ui).or_else(embedded_fallback_font)
+}
+
+/// Best system monospace font (embedded UI font if none exists).
+pub fn load_mono_font() -> Option<Font> {
+    discover_font_in_dirs(&discovery_dirs(), FontKind::Mono).or_else(embedded_fallback_font)
+}
+
+impl FontDatabase {
+    /// Add script-coverage fonts found anywhere under the system
+    /// font dirs, matched by filename (Arabic/CJK/Devanagari/...).
+    /// Curated fixed paths miss Arch-style layouts
+    /// (`/usr/share/fonts/noto-cjk/...`); a full scan of a Noto
+    /// install would probe ~1800 files, so this filters by name
+    /// first and caps additions.
+    pub fn add_system_script_fonts(&mut self) -> usize {
+        const WANTED: &[&str] = &[
+            "arabic",
+            "cjk",
+            "devanagari",
+            "hebrew",
+            "thai",
+            "jp",
+            "kr",
+            "sc",
+            "tc",
+            "notosans",
+            "dejavu",
+            "droidsans",
+            "emoji",
+        ];
+        let mut added = 0;
+        let mut stack: Vec<(PathBuf, usize)> =
+            discovery_dirs().into_iter().map(|d| (d, 0usize)).collect();
+        let mut seen = 0usize;
+        while let Some((dir, depth)) = stack.pop() {
+            if depth > 8 || seen > 20_000 || added >= 64 {
+                continue;
+            }
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if file_type.is_dir() {
+                    stack.push((path, depth + 1));
+                } else if file_type.is_file() {
+                    seen += 1;
+                    let name = normalized_stem(&path);
+                    let ext_ok = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map_or(false, |e| {
+                            ["ttf", "otf", "ttc", "otc"]
+                                .iter()
+                                .any(|x| e.eq_ignore_ascii_case(x))
+                        });
+                    // Regular faces only: weights/italics add
+                    // nothing for coverage.
+                    let style_ok = !["italic", "oblique", "bold", "thin", "light", "condensed"]
+                        .iter()
+                        .any(|bad| name.contains(bad));
+                    if ext_ok && style_ok && WANTED.iter().any(|w| name.contains(w)) {
+                        added += self.add_file(&path);
+                    }
+                }
+            }
+        }
+        added
+    }
 }
 
 #[cfg(test)]
@@ -519,5 +883,83 @@ mod tests {
             ]
         );
         assert!(xdg_font_dirs("").is_empty());
+    }
+
+    fn arch_fixture() -> Option<(PathBuf, Vec<u8>)> {
+        // Any real TTF bytes; filenames/layout are what discovery sees.
+        let bytes = std::fs::read("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf")
+            .or_else(|_| std::fs::read("/usr/share/fonts/TTF/DejaVuSans.ttf"))
+            .ok()?;
+        let root = std::env::temp_dir().join(format!("crabby-arch-fonts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // Arch layout: family subdirs, no truetype/ level.
+        for rel in [
+            "noto/NotoSans-Regular.ttf",
+            "noto/NotoSans-Bold.ttf",
+            "noto/NotoColorEmoji.ttf",
+            "TTF/DejaVuSans.ttf",
+            "cantarell/Cantarell-Regular.otf",
+            "adobe-source-sans/SourceSans3-Regular.otf",
+            "liberation/LiberationSerif-Regular.ttf",
+        ] {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, &bytes).unwrap();
+        }
+        Some((root, bytes))
+    }
+
+    #[test]
+    fn discovers_fonts_in_arch_layout() {
+        let Some((root, _)) = arch_fixture() else {
+            return;
+        };
+        let font = discover_font_in_dirs(&[root.clone()], FontKind::Ui)
+            .expect("Arch-layout font discovered");
+        assert!(font_covers_ascii(&font));
+        // Only an .otf family present (typical minimal Arch GNOME).
+        let only_otf = root.join("cantarell");
+        assert!(discover_font_in_dirs(&[only_otf], FontKind::Ui).is_some());
+        // Unknown family name still beats blank text.
+        let unknown = root.join("unknown");
+        std::fs::create_dir_all(&unknown).unwrap();
+        std::fs::copy(
+            root.join("TTF/DejaVuSans.ttf"),
+            unknown.join("SomeRandomFont-Regular.ttf"),
+        )
+        .unwrap();
+        assert!(discover_font_in_dirs(&[unknown], FontKind::Ui).is_some());
+        // Empty dir: no discovery, but embedded fallback renders.
+        let empty = root.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(discover_font_in_dirs(&[empty], FontKind::Ui).is_none());
+        let embedded = embedded_fallback_font().expect("embedded font loads");
+        assert!(font_covers_ascii(&embedded));
+        assert_eq!(
+            embedded.family_name().as_deref(),
+            Some("Crabby Fallback Sans")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fontconfig_dirs_parse_common_shapes() {
+        let xml = r#"<fontconfig>
+          <dir>/usr/share/fonts</dir>
+          <dir prefix="xdg">fonts</dir>
+          <dir>~/.fonts</dir>
+          <dir>$HOME/extra-fonts</dir>
+          <dir>relative/ignored</dir>
+        </fontconfig>"#;
+        let dirs = fontconfig_dirs_from_conf(xml, Some("/home/zelenin"), None);
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/usr/share/fonts"),
+                PathBuf::from("/home/zelenin/.local/share/fonts"),
+                PathBuf::from("/home/zelenin/.fonts"),
+                PathBuf::from("/home/zelenin/extra-fonts"),
+            ]
+        );
     }
 }

@@ -176,85 +176,11 @@ const CELL_W: f32 = 118.0;
 const CLIP_MARKER: &str = "crabbyfiles-clipboard-v1";
 
 fn load_font() -> Option<Font> {
-    // Prefer the platform UI font (Segoe UI on Windows, Noto Sans
-    // on Linux): DejaVu's wide letterforms read as "default Linux"
-    // and were a big part of the beginner look.
-    for path in [
-        "C:\\Windows\\Fonts\\segoeui.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "C:\\Windows\\Fonts\\arial.ttf",
-        // macOS: SFNS is the system UI font (variable TTF);
-        // Helvetica/Arial are the classic fallbacks. Without
-        // these the macOS build rendered icons with blank text
-        // (caught by macOS CI smoke screenshot).
-        "/System/Library/Fonts/SFNS.ttf",
-        "/System/Library/Fonts/Helvetica.ttc",
-        "/System/Library/Fonts/Supplemental/Arial.ttf",
-        "/Library/Fonts/Arial.ttf",
-    ] {
-        if let Ok(bytes) = std::fs::read(path) {
-            if let Ok(font) = Font::load(bytes) {
-                return Some(font);
-            }
-        }
-    }
-    // No fixed path hit (NixOS/Nix profiles, XDG font dirs): search
-    // the system font directories by file name, same preference order.
-    find_system_font(&[
-        "NotoSans-Regular.ttf",
-        "LiberationSans-Regular.ttf",
-        "DejaVuSans.ttf",
-    ])
-}
-
-/// Bounded recursive search of `system_font_dirs()` for the first
-/// loadable file matching one of `names` (preference order wins over
-/// directory order). Only runs when the fixed candidate paths miss,
-/// e.g. on NixOS where fonts live under the system/user profile.
-fn find_system_font(names: &[&str]) -> Option<Font> {
-    fn collect(
-        dir: &std::path::Path,
-        depth: usize,
-        names: &[&str],
-        out: &mut Vec<std::path::PathBuf>,
-    ) {
-        if depth == 0 {
-            return;
-        }
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                collect(&path, depth - 1, names, out);
-            } else if path
-                .file_name()
-                .is_some_and(|name| names.iter().any(|want| name == *want))
-            {
-                out.push(path);
-            }
-        }
-    }
-    let mut found = Vec::new();
-    for dir in crabby_text::system_font_dirs() {
-        collect(&dir, 4, names, &mut found);
-    }
-    for name in names {
-        for path in found
-            .iter()
-            .filter(|path| path.file_name().is_some_and(|file_name| file_name == *name))
-        {
-            if let Ok(bytes) = std::fs::read(path) {
-                if let Ok(font) = Font::load(bytes) {
-                    return Some(font);
-                }
-            }
-        }
-    }
-    None
+    // Recursive scored discovery over the system font dirs
+    // (fontconfig + XDG included), embedded subset as last resort.
+    // Fixed Debian paths rendered blank text on Arch, whose layout
+    // is /usr/share/fonts/{noto,TTF,cantarell,...} (issue #1).
+    crabby_text::load_ui_font()
 }
 
 struct TextRenderer {
@@ -275,22 +201,7 @@ struct TextRenderer {
 }
 
 fn load_mono_font() -> Option<Font> {
-    for path in [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSansMono-Regular.ttf",
-        "C:\\Windows\\Fonts\\consola.ttf",
-        "C:\\Windows\\Fonts\\cour.ttf",
-        "/System/Library/Fonts/SFNSMono.ttf",
-        "/System/Library/Fonts/Menlo.ttc",
-        "/System/Library/Fonts/Supplemental/Courier New.ttf",
-    ] {
-        if let Ok(bytes) = std::fs::read(path) {
-            if let Ok(font) = Font::load(bytes) {
-                return Some(font);
-            }
-        }
-    }
-    find_system_font(&["DejaVuSansMono.ttf", "NotoSansMono-Regular.ttf"])
+    crabby_text::load_mono_font()
 }
 
 impl TextRenderer {
@@ -356,6 +267,10 @@ impl TextRenderer {
             ] {
                 db.add_file(std::path::Path::new(path));
             }
+            // Curated paths are Debian-shaped; also pick up
+            // script fonts by name anywhere in the system dirs
+            // (Arch: noto-cjk/, noto/ subdirs).
+            db.add_system_script_fonts();
             db.set_preferences(&[
                 "Noto Sans Arabic",
                 "Noto Sans",
