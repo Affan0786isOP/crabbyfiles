@@ -86,3 +86,8 @@ in the exe's own resources is still TODO.
       (the `.iss` has not been compiled with ISCC in the Linux VM;
       first compile happens on Windows/CI).
 - [ ] Consider MSIX / Microsoft Store packaging as an alternative channel.
+
+## Silent install (winget-ready)
+Inno Setup supports silent install: `crabbyfiles-<version>-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART`
+Per-user by default (no admin). Optional tasks: `/TASKS="desktopicon,folderassoc"`.
+This is the switch winget/Scoop/Chocolatey manifests should use once a signed installer is published in a release.
