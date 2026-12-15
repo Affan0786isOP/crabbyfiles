@@ -18,9 +18,11 @@
 //! Honest current state: **no update server and no release signing
 //! key exist yet**, so [`UPDATE_PUBLIC_KEY`] is `None` and the app
 //! reports "no update server configured" instead of pretending.
-//! Developers can point the app at their own manifest with
-//! `CRABBY_UPDATE_URL` + `CRABBY_UPDATE_PUBKEY` (hex) or the Settings
-//! fields; see `docs/UPDATES.md` for the manifest format and the
+//! Developers can point a *debug* build at their own manifest with
+//! `CRABBY_UPDATE_URL` + `CRABBY_UPDATE_PUBKEY` (hex); in release
+//! builds those environment overrides are inert and a pinned key
+//! always wins (enforced in the app's update config resolution).
+//! See `docs/UPDATES.md` for the manifest format and the
 //! release-signing procedure.
 //!
 //! Staging: the verified artifact is written to
@@ -50,8 +52,8 @@ use std::path::{Path, PathBuf};
 pub const UPDATE_PUBLIC_KEY: Option<[u8; 32]> = None;
 
 /// Default manifest location once a release server exists. Empty for
-/// the same reason as [`UPDATE_PUBLIC_KEY`]; the Settings field /
-/// `CRABBY_UPDATE_URL` override it.
+/// the same reason as [`UPDATE_PUBLIC_KEY`]; the Settings field can
+/// override it, and `CRABBY_UPDATE_URL` can in debug builds only.
 pub const UPDATE_MANIFEST_URL: &str = "";
 
 /// Refuse absurd downloads: the whole binary is ~1.5 MB today.

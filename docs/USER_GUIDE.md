@@ -163,7 +163,11 @@ nothing else to install.
   confirm the matching PIN on both ends, and transfer files over your
   local network at full speed, end-to-end encrypted. Works Windows↔Linux.
   While receiving, the dialog shows a **pairing QR code** (name, key
-  fingerprint, PIN, address) the sender can scan instead of typing.
+  fingerprint, address, and an expiring pairing token — not the PIN)
+  the sender can scan instead of typing. The PIN and token rotate
+  every 10 minutes and pairing locks for 5 minutes after 5 failed
+  attempts; treat the QR like a credential until it rotates and do
+  not share screenshots of it.
   Accepting a transfer **trusts that device's key** (trust on first use):
   trusted devices are badged in the list, can be allowed to **auto-accept**
   in Settings → Nearby, and if a known name ever presents a *different*
@@ -298,8 +302,10 @@ what it declares and you grant). Install by copying a plugin folder
 `%APPDATA%\CrabbyFiles\plugins\`; portable mode:
 `crabbyfiles-data/plugins/`), then run **Reload Plugins** from
 the command palette. Plugin commands appear in the palette as
-"<Plugin Name>: <Command>". A `grants.toml` in the plugins folder
-can restrict each plugin's permissions. Full ABI and an example
+"<Plugin Name>: <Command>". Plugins get **no permissions until you
+allow them** in the first-run consent prompt; the decision is saved
+in `grants.toml` in the plugins folder, which can also restrict
+each plugin to a subset of what it requests. Full ABI and an example
 plugin: `docs/PLUGINS.md` and `examples/hello-plugin/`.
 
 ## Updates, crashes, and privacy

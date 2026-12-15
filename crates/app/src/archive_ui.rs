@@ -17,8 +17,9 @@
 
 use crate::*;
 use crabby_core::archive::{
-    detect_format, extract_archive, list_archive, read_archive_entry, safe_join, ArchiveEntry,
-    ArchiveFormat, ZipWriter,
+    create_contained_dir, detect_format, extract_archive, list_archive, prepare_dest,
+    read_archive_entry, write_contained_file, ArchiveEntry, ArchiveFormat, ExtractionBudget,
+    ZipWriter,
 };
 use crabby_core::tar::{gzip, TarWriter};
 
@@ -321,13 +322,18 @@ pub(crate) fn extract_selected(
     selected: &HashSet<String>,
     dest: &Path,
 ) -> Result<Vec<PathBuf>, String> {
-    std::fs::create_dir_all(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
+    let dest = prepare_dest(dest).map_err(|e| e.to_string())?;
     let prefix = if dir.is_empty() {
         String::new()
     } else {
         format!("{dir}/")
     };
-    let mut written = Vec::new();
+    // Collect the selected entries and run the bomb budget over
+    // them before writing anything. (Per-entry compressed sizes are
+    // not in the listing; core read_archive_entry enforces
+    // ratio/caps for ZIP, and the total here bounds the rest.)
+    let mut chosen: Vec<(usize, &ArchiveEntry, String)> = Vec::new();
+    let mut budget = ExtractionBudget::default();
     for (index, entry) in entries.iter().enumerate() {
         let Some(norm) = normalize_entry_name(&entry.name) else {
             continue;
@@ -342,21 +348,27 @@ pub(crate) fn extract_selected(
         if is_symlink_mode(entry.mode) {
             continue;
         }
-        let path = safe_join(dest, rest).map_err(|e| e.to_string())?;
+        budget
+            .check_entry(if entry.is_dir { 0 } else { entry.size }, None)
+            .map_err(|e| e.to_string())?;
+        chosen.push((index, entry, rest.to_string()));
+    }
+    let mut written = Vec::new();
+    for (index, entry, rest) in chosen {
         if entry.is_dir {
-            std::fs::create_dir_all(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+            create_contained_dir(&dest, &rest).map_err(|e| e.to_string())?;
         } else {
-            if let Some(parent) = path.parent() {
-                std::fs::create_dir_all(parent)
-                    .map_err(|e| format!("{}: {e}", parent.display()))?;
-            }
             // Non-regular entries (tar devices/fifos) error here and
             // are skipped rather than aborting the whole extract.
             let Ok(bytes) = read_archive_entry(data, index) else {
                 continue;
             };
-            std::fs::write(&path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-            written.push(path);
+            if bytes.len() as u64 != entry.size {
+                // Declared size lied; the budget was charged the
+                // declared size, so refuse rather than write more.
+                return Err(format!("archive entry size mismatch: {}", entry.name));
+            }
+            written.push(write_contained_file(&dest, &rest, &bytes).map_err(|e| e.to_string())?);
         }
     }
     Ok(written)
@@ -373,11 +385,14 @@ pub(crate) fn extract_all(
     if entries.len() == 1 && !entries[0].is_dir {
         let name = normalize_entry_name(&entries[0].name)
             .ok_or_else(|| crate::i18n::t("archive.unsafe_entry"))?;
-        std::fs::create_dir_all(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
-        let path = safe_join(dest, &name).map_err(|e| e.to_string())?;
+        ExtractionBudget::default()
+            .check_single(entries[0].size, None)
+            .map_err(|e| e.to_string())?;
+        let dest = prepare_dest(dest).map_err(|e| e.to_string())?;
         let bytes = read_archive_entry(data, 0).map_err(|e| e.to_string())?;
-        std::fs::write(&path, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-        return Ok(vec![path]);
+        return Ok(vec![
+            write_contained_file(&dest, &name, &bytes).map_err(|e| e.to_string())?
+        ]);
     }
     extract_archive(data, dest).map_err(|e| e.to_string())
 }

@@ -1,5 +1,22 @@
 //! ZIP archive support implemented from the ZIP/DEFLATE specifications.
 //! Std only: own CRC-32, own inflate (RFC 1951) and own deflate compressor.
+//!
+//! Extraction hardening (2026-12-15 audit): entry names are rejected
+//! when they would escape the destination lexically *or* through a
+//! pre-existing symlink/junction inside it, Windows alternate-data
+//! streams / reserved device names / trailing dot-or-space components
+//! are refused on every platform, and every extractor enforces
+//! [`ExtractionLimits`] (entry count, total uncompressed bytes, and
+//! compression ratio) against declared sizes *before* inflating or
+//! writing. Residual: a local attacker who can swap a directory for a
+//! symlink *during* extraction (TOCTOU) is narrowed by component-wise
+//! creation, re-checks, and `O_NOFOLLOW` file opens on Unix, but only
+//! `openat2(RESOLVE_BENEATH)`-class APIs close it fully; extraction
+//! into a directory another principal can write to remains unwise.
+//! Single-file xz/bzip2/zstd wrappers (and the 7z bzip2 coder) are
+//! decoded into memory before the budget check on the result, so
+//! their peak RAM is bounded by the decoder, not the budget; ZIP
+//! and gzip inflate enforce caps during decoding.
 
 use std::fmt;
 use std::fs;
@@ -12,7 +29,14 @@ pub enum ArchiveError {
     Invalid(&'static str),
     Unsupported(&'static str),
     UnsafePath(String),
-    CrcMismatch { expected: u32, actual: u32 },
+    /// Decompression-bomb budget exceeded (entry count, total
+    /// uncompressed size, or compression ratio). Message is
+    /// user-facing: it names the limit that tripped.
+    LimitExceeded(String),
+    CrcMismatch {
+        expected: u32,
+        actual: u32,
+    },
 }
 impl fmt::Display for ArchiveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -21,6 +45,7 @@ impl fmt::Display for ArchiveError {
             Self::Invalid(m) => write!(f, "invalid archive: {m}"),
             Self::Unsupported(m) => write!(f, "unsupported: {m}"),
             Self::UnsafePath(p) => write!(f, "unsafe path in archive: {p}"),
+            Self::LimitExceeded(m) => write!(f, "archive extraction limit exceeded: {m}"),
             Self::CrcMismatch { expected, actual } => {
                 write!(f, "crc mismatch: expected {expected:08x}, got {actual:08x}")
             }
@@ -186,11 +211,19 @@ fn inflate_block(
     lit: &Huffman,
     dist: &Huffman,
     out: &mut Vec<u8>,
+    max_output: u64,
 ) -> Result<()> {
     loop {
         let sym = lit.decode(br)?;
         match sym {
-            0..=255 => out.push(sym as u8),
+            0..=255 => {
+                if out.len() as u64 >= max_output {
+                    return Err(ArchiveError::LimitExceeded(format!(
+                        "decompressed data exceeds {max_output} bytes"
+                    )));
+                }
+                out.push(sym as u8)
+            }
             256 => return Ok(()),
             257..=285 => {
                 let i = (sym - 257) as usize;
@@ -206,6 +239,11 @@ fn inflate_block(
                 if d > out.len() {
                     return Err(ArchiveError::Invalid("distance too far back"));
                 }
+                if out.len() as u64 + len as u64 > max_output {
+                    return Err(ArchiveError::LimitExceeded(format!(
+                        "decompressed data exceeds {max_output} bytes"
+                    )));
+                }
                 let start = out.len() - d;
                 for k in 0..len {
                     let b = out[start + k];
@@ -218,13 +256,24 @@ fn inflate_block(
 }
 
 pub fn inflate(data: &[u8]) -> Result<Vec<u8>> {
-    Ok(inflate_consumed(data)?.0)
+    inflate_capped(data, ExtractionLimits::default().max_total_bytes)
+}
+
+/// [`inflate`] with a hard output cap, enforced *during* decoding so
+/// a lying header cannot inflate unboundedly in memory first.
+pub fn inflate_capped(data: &[u8], max_output: u64) -> Result<Vec<u8>> {
+    Ok(inflate_consumed_capped(data, max_output)?.0)
 }
 
 /// Like [`inflate`], also returning how many input bytes the DEFLATE
 /// stream occupied (rounded up to a byte boundary). Needed by containers
 /// with a trailer after the stream, e.g. gzip members.
 pub fn inflate_consumed(data: &[u8]) -> Result<(Vec<u8>, usize)> {
+    inflate_consumed_capped(data, ExtractionLimits::default().max_total_bytes)
+}
+
+/// [`inflate_consumed`] with a hard output cap (see [`inflate_capped`]).
+pub fn inflate_consumed_capped(data: &[u8], max_output: u64) -> Result<(Vec<u8>, usize)> {
     let mut br = BitReader::new(data);
     let mut out = Vec::new();
     loop {
@@ -242,6 +291,11 @@ pub fn inflate_consumed(data: &[u8]) -> Result<(Vec<u8>, usize)> {
                     return Err(ArchiveError::Invalid("stored block length check"));
                 }
                 br.pos += 4;
+                if out.len() as u64 + len as u64 > max_output {
+                    return Err(ArchiveError::LimitExceeded(format!(
+                        "decompressed data exceeds {max_output} bytes"
+                    )));
+                }
                 if br.pos + len > data.len() {
                     return Err(ArchiveError::Invalid("stored block truncated"));
                 }
@@ -254,7 +308,7 @@ pub fn inflate_consumed(data: &[u8]) -> Result<(Vec<u8>, usize)> {
                 lit_lengths[256..280].fill(7);
                 let lit = Huffman::new(&lit_lengths)?;
                 let dist = Huffman::new(&[5u8; 30])?;
-                inflate_block(&mut br, &lit, &dist, &mut out)?;
+                inflate_block(&mut br, &lit, &dist, &mut out, max_output)?;
             }
             2 => {
                 let hlit = br.bits(5)? as usize + 257;
@@ -314,7 +368,7 @@ pub fn inflate_consumed(data: &[u8]) -> Result<(Vec<u8>, usize)> {
                 }
                 let lit = Huffman::new(&lengths[..hlit])?;
                 let dist = Huffman::new(&lengths[hlit..])?;
-                inflate_block(&mut br, &lit, &dist, &mut out)?;
+                inflate_block(&mut br, &lit, &dist, &mut out, max_output)?;
             }
             _ => return Err(ArchiveError::Invalid("reserved deflate block type")),
         }
@@ -555,6 +609,11 @@ pub fn list_zip(data: &[u8]) -> Result<Vec<ZipEntry>> {
 }
 
 pub fn read_zip_entry(data: &[u8], entry: &ZipEntry) -> Result<Vec<u8>> {
+    // Declared sizes are budget-checked before inflating, and inflate
+    // is capped at the declared size so a lying header cannot expand
+    // past it in memory.
+    ExtractionBudget::default()
+        .check_single(entry.uncompressed_size, Some(entry.compressed_size))?;
     let pos = entry.local_header_offset as usize;
     if data.get(pos..pos + 4) != Some(b"PK\x03\x04") {
         return Err(ArchiveError::Invalid("bad local header signature"));
@@ -568,7 +627,7 @@ pub fn read_zip_entry(data: &[u8], entry: &ZipEntry) -> Result<Vec<u8>> {
         .ok_or(ArchiveError::Invalid("truncated entry data"))?;
     let out = match entry.method {
         0 => payload.to_vec(),
-        8 => inflate(payload)?,
+        8 => inflate_capped(payload, entry.uncompressed_size)?,
         _ => return Err(ArchiveError::Unsupported("compression method")),
     };
     if out.len() as u64 != entry.uncompressed_size {
@@ -584,7 +643,191 @@ pub fn read_zip_entry(data: &[u8], entry: &ZipEntry) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// Decompression-bomb budgets enforced by every extractor before any
+/// bytes are inflated or written (declared sizes are checked first;
+/// inflate additionally enforces its cap while decoding).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExtractionLimits {
+    /// Maximum entries (files + directories) in one extraction.
+    pub max_entries: usize,
+    /// Maximum total uncompressed bytes across all file entries.
+    pub max_total_bytes: u64,
+    /// Maximum uncompressed:compressed ratio for a single entry (or a
+    /// whole single-file wrapper). Entries at or below
+    /// `ratio_allowance_bytes` are exempt: tiny files legitimately
+    /// compress at extreme ratios.
+    pub max_ratio: u64,
+    pub ratio_allowance_bytes: u64,
+}
+
+impl Default for ExtractionLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: 100_000,
+            max_total_bytes: 10 * 1024 * 1024 * 1024,
+            max_ratio: 100,
+            ratio_allowance_bytes: 16 * 1024 * 1024,
+        }
+    }
+}
+
+/// Running tally against [`ExtractionLimits`]. Extractors feed every
+/// entry (declared sizes) through [`ExtractionBudget::check_entry`]
+/// in a pre-pass, so a bomb is refused before anything is written.
+#[derive(Clone, Debug)]
+pub struct ExtractionBudget {
+    limits: ExtractionLimits,
+    entries: usize,
+    total_bytes: u64,
+}
+
+impl Default for ExtractionBudget {
+    fn default() -> Self {
+        Self::new(ExtractionLimits::default())
+    }
+}
+
+impl ExtractionBudget {
+    pub fn new(limits: ExtractionLimits) -> Self {
+        Self {
+            limits,
+            entries: 0,
+            total_bytes: 0,
+        }
+    }
+
+    pub fn limits(&self) -> ExtractionLimits {
+        self.limits
+    }
+
+    pub fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    fn check_ratio(&self, uncompressed: u64, compressed: Option<u64>) -> Result<()> {
+        let Some(compressed) = compressed else {
+            return Ok(());
+        };
+        if uncompressed <= self.limits.ratio_allowance_bytes {
+            return Ok(());
+        }
+        // compressed == 0 with a large declared size is a bomb by
+        // construction; saturating_mul keeps the comparison total.
+        if uncompressed > compressed.saturating_mul(self.limits.max_ratio) {
+            return Err(ArchiveError::LimitExceeded(format!(
+                "compression ratio exceeds {}:1 ({uncompressed} bytes from {compressed} compressed bytes); refusing possible decompression bomb",
+                self.limits.max_ratio
+            )));
+        }
+        Ok(())
+    }
+
+    /// Account one entry. `compressed` is the stored size when the
+    /// format records one per entry (ZIP, RAR, TAR sparse payload);
+    /// pass `None` when it does not (7z solid folders) and use
+    /// [`ExtractionBudget::check_archive_ratio`] for the whole file.
+    pub fn check_entry(&mut self, uncompressed: u64, compressed: Option<u64>) -> Result<()> {
+        self.entries += 1;
+        if self.entries > self.limits.max_entries {
+            return Err(ArchiveError::LimitExceeded(format!(
+                "more than {} entries; refusing possible decompression bomb",
+                self.limits.max_entries
+            )));
+        }
+        self.check_ratio(uncompressed, compressed)?;
+        self.total_bytes = self.total_bytes.checked_add(uncompressed).ok_or_else(|| {
+            ArchiveError::LimitExceeded("total uncompressed size overflow".to_string())
+        })?;
+        if self.total_bytes > self.limits.max_total_bytes {
+            return Err(ArchiveError::LimitExceeded(format!(
+                "total uncompressed size exceeds {} bytes; refusing possible decompression bomb",
+                self.limits.max_total_bytes
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whole-archive ratio check for formats without per-entry
+    /// compressed sizes and for single-file wrappers.
+    pub fn check_archive_ratio(&self, uncompressed: u64, compressed: u64) -> Result<()> {
+        self.check_ratio(uncompressed, Some(compressed))
+    }
+
+    /// Check one declared size against the total cap without
+    /// accounting it (single-entry reads into memory).
+    pub fn check_single(&self, uncompressed: u64, compressed: Option<u64>) -> Result<()> {
+        if uncompressed > self.limits.max_total_bytes {
+            return Err(ArchiveError::LimitExceeded(format!(
+                "entry size {uncompressed} exceeds {} byte limit",
+                self.limits.max_total_bytes
+            )));
+        }
+        self.check_ratio(uncompressed, compressed)
+    }
+}
+
 /// Reject absolute paths, drive letters, `..`, and empty names (zip-slip).
+/// Windows reserved device names (with or without an extension).
+fn is_windows_reserved(component: &str) -> bool {
+    let stem = component
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches([' ', '.'])
+        .to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+            | "COM\u{00b9}"
+            | "COM\u{00b2}"
+            | "COM\u{00b3}"
+            | "LPT\u{00b9}"
+            | "LPT\u{00b2}"
+            | "LPT\u{00b3}"
+    )
+}
+
+/// One path component must be safe on Windows too, even when
+/// extracting on Unix (the tree may later be copied to NTFS):
+/// no `:` (alternate data streams / drive-relative paths), no
+/// `<>"|?*` or control characters, no trailing dot/space (Win32
+/// strips them, so `evil.txt.` and `evil.txt` collide), and no
+/// reserved device names.
+fn validate_component(part: &str, entry_name: &str) -> Result<()> {
+    if part.is_empty()
+        || part.ends_with('.')
+        || part.ends_with(' ')
+        || part
+            .chars()
+            .any(|c| matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*') || (c as u32) < 0x20)
+        || is_windows_reserved(part)
+    {
+        return Err(ArchiveError::UnsafePath(entry_name.to_string()));
+    }
+    Ok(())
+}
+
 pub fn safe_join(dest: &Path, entry_name: &str) -> Result<PathBuf> {
     let normalized = entry_name.replace('\\', "/");
     if normalized.starts_with('/') || normalized.is_empty() {
@@ -597,7 +840,13 @@ pub fn safe_join(dest: &Path, entry_name: &str) -> Result<PathBuf> {
     let mut out = dest.to_path_buf();
     for comp in Path::new(&normalized).components() {
         match comp {
-            Component::Normal(part) => out.push(part),
+            Component::Normal(part) => {
+                let part = part
+                    .to_str()
+                    .ok_or_else(|| ArchiveError::UnsafePath(entry_name.to_string()))?;
+                validate_component(part, entry_name)?;
+                out.push(part)
+            }
             Component::CurDir => {}
             _ => return Err(ArchiveError::UnsafePath(entry_name.to_string())),
         }
@@ -608,25 +857,164 @@ pub fn safe_join(dest: &Path, entry_name: &str) -> Result<PathBuf> {
     Ok(out)
 }
 
-pub fn extract_zip(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
+// ---------- symlink-aware contained extraction ----------
+
+fn is_link_or_reparse(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        // FILE_ATTRIBUTE_REPARSE_POINT: junctions and other reparse
+        // points redirect like symlinks.
+        if meta.file_attributes() & 0x400 != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Create `dest` if needed and return its canonical path. If the
+/// user deliberately chose a symlinked destination, the canonical
+/// target is the containment root; links *inside* it are refused.
+pub fn prepare_dest(dest: &Path) -> Result<PathBuf> {
     fs::create_dir_all(dest)?;
-    let mut written = Vec::new();
-    for entry in list_zip(data)? {
-        // Reject symlinks (unix file type in external attributes).
+    Ok(fs::canonicalize(dest)?)
+}
+
+/// [`safe_join`] plus a check of every already-existing component:
+/// a pre-existing symlink/junction anywhere in the chain (including
+/// the final component) is refused instead of followed. `dest` must
+/// come from [`prepare_dest`].
+pub fn contained_join(dest: &Path, entry_name: &str) -> Result<PathBuf> {
+    let path = safe_join(dest, entry_name)?;
+    let mut cur = dest.to_path_buf();
+    if let Ok(rel) = path.strip_prefix(dest) {
+        for comp in rel.components() {
+            cur.push(comp);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) => {
+                    if is_link_or_reparse(&meta) {
+                        return Err(ArchiveError::UnsafePath(entry_name.to_string()));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(e) => return Err(ArchiveError::Io(e)),
+            }
+        }
+    }
+    Ok(path)
+}
+
+/// Create the directory for `entry_name` component by component
+/// (never `create_dir_all` through a link), verifying each existing
+/// or newly created component is a real directory inside `dest`.
+pub fn create_contained_dir(dest: &Path, entry_name: &str) -> Result<PathBuf> {
+    let path = contained_join(dest, entry_name)?;
+    let rel = path
+        .strip_prefix(dest)
+        .map_err(|_| ArchiveError::UnsafePath(entry_name.to_string()))?
+        .to_path_buf();
+    let mut cur = dest.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if is_link_or_reparse(&meta) || !meta.is_dir() {
+                    return Err(ArchiveError::UnsafePath(entry_name.to_string()));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&cur)?;
+                let meta = fs::symlink_metadata(&cur)?;
+                if is_link_or_reparse(&meta) || !meta.is_dir() {
+                    return Err(ArchiveError::UnsafePath(entry_name.to_string()));
+                }
+            }
+            Err(e) => return Err(ArchiveError::Io(e)),
+        }
+    }
+    // Belt and braces: the resolved directory stays under dest.
+    if !fs::canonicalize(&path)?.starts_with(dest) {
+        return Err(ArchiveError::UnsafePath(entry_name.to_string()));
+    }
+    Ok(path)
+}
+
+/// Open (create/truncate) the file for `entry_name`, creating parent
+/// directories contained-ly. An existing symlink/junction at the
+/// final path is refused; on Unix the open itself uses `O_NOFOLLOW`
+/// so a swap between check and open fails instead of escaping.
+pub fn open_contained_file(dest: &Path, entry_name: &str) -> Result<(PathBuf, fs::File)> {
+    let path = contained_join(dest, entry_name)?;
+    if let Some(parent_rel) = path
+        .strip_prefix(dest)
+        .ok()
+        .and_then(|rel| rel.parent())
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        let parent_name = parent_rel.to_string_lossy().replace('\\', "/");
+        create_contained_dir(dest, &parent_name)?;
+    }
+    // Re-check the final component after parent creation.
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if is_link_or_reparse(&meta) || meta.is_dir() {
+            return Err(ArchiveError::UnsafePath(entry_name.to_string()));
+        }
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // O_NOFOLLOW (Linux 0x20000, macOS 0x100): std exposes no
+        // constant; use the platform values.
+        #[cfg(target_os = "macos")]
+        opts.custom_flags(0x0100);
+        #[cfg(not(target_os = "macos"))]
+        opts.custom_flags(0x2_0000);
+    }
+    let file = opts.open(&path)?;
+    Ok((path, file))
+}
+
+/// Write `bytes` to the contained file for `entry_name`.
+pub fn write_contained_file(dest: &Path, entry_name: &str, bytes: &[u8]) -> Result<PathBuf> {
+    use std::io::Write as _;
+    let (path, mut file) = open_contained_file(dest, entry_name)?;
+    file.write_all(bytes)?;
+    Ok(path)
+}
+
+pub fn extract_zip(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
+    let entries = list_zip(data)?;
+    // Pre-pass: symlink entries, unsafe names, and the bomb budget
+    // are all refused before anything is written.
+    let mut budget = ExtractionBudget::default();
+    for entry in &entries {
         let unix_mode = entry.external_attrs >> 16;
         if unix_mode & 0o170000 == 0o120000 {
             return Err(ArchiveError::UnsafePath(entry.name.clone()));
         }
-        let path = safe_join(dest, &entry.name)?;
+        safe_join(dest, &entry.name)?;
+        budget.check_entry(
+            if entry.is_dir {
+                0
+            } else {
+                entry.uncompressed_size
+            },
+            Some(entry.compressed_size),
+        )?;
+    }
+    let dest = prepare_dest(dest)?;
+    let mut written = Vec::new();
+    for entry in &entries {
         if entry.is_dir {
-            fs::create_dir_all(&path)?;
+            create_contained_dir(&dest, &entry.name)?;
         } else {
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let bytes = read_zip_entry(data, &entry)?;
-            fs::write(&path, bytes)?;
-            written.push(path);
+            let bytes = read_zip_entry(data, entry)?;
+            written.push(write_contained_file(&dest, &entry.name, &bytes)?);
         }
     }
     Ok(written)
@@ -797,9 +1185,24 @@ fn unwrap_single_file(
     format: ArchiveFormat,
     data: &[u8],
 ) -> Result<(Vec<u8>, Option<String>, Option<i64>)> {
+    let (inner, name, mtime) = unwrap_single_file_inner(format, data)?;
+    // Single-file wrappers carry no declared size we can trust for
+    // every codec; the decompressed result is budget-checked here
+    // (gzip additionally caps during inflate). xz/bzip2/zstd decode
+    // into memory before this check — see module docs residual.
+    let budget = ExtractionBudget::default();
+    budget.check_single(inner.len() as u64, None)?;
+    budget.check_archive_ratio(inner.len() as u64, data.len() as u64)?;
+    Ok((inner, name, mtime))
+}
+
+fn unwrap_single_file_inner(
+    format: ArchiveFormat,
+    data: &[u8],
+) -> Result<(Vec<u8>, Option<String>, Option<i64>)> {
     match format {
         ArchiveFormat::Gzip => Ok((
-            crate::tar::gunzip(data)?,
+            crate::tar::gunzip_capped(data, ExtractionLimits::default().max_total_bytes)?,
             crate::tar::gzip_filename(data),
             crate::tar::gzip_mtime(data)
                 .filter(|&m| m != 0)
@@ -956,14 +1359,9 @@ pub fn extract_archive(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
             if crate::tar::looks_like_tar(&inner) {
                 crate::tar::extract_tar(&inner, dest)
             } else {
-                fs::create_dir_all(dest)?;
                 let name = name.unwrap_or_else(|| "data".to_string());
-                let path = safe_join(dest, &name)?;
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                fs::write(&path, &inner)?;
-                Ok(vec![path])
+                let dest = prepare_dest(dest)?;
+                Ok(vec![write_contained_file(&dest, &name, &inner)?])
             }
         }
         Some(ArchiveFormat::SevenZip) => crate::sevenzip::extract_7z(data, dest),
@@ -1197,6 +1595,132 @@ mod tests {
         assert_eq!(detect_format(b"random bytes, not an archive"), None);
         assert!(list_archive(b"random bytes, not an archive").is_err());
         assert!(read_archive_entry(&zip, 99).is_err());
+    }
+
+    #[test]
+    fn windows_names_rejected_on_all_platforms() {
+        let dest = Path::new("/tmp/x");
+        for bad in [
+            "file.txt:stream", // NTFS alternate data stream
+            "dir/CON",
+            "nul.txt",
+            "COM1",
+            "lpt9.log",
+            "trailingdot.",
+            "trailingspace ",
+            "dir /file.txt",
+            "a<b.txt",
+            "a|b.txt",
+            "a?b.txt",
+            "a*b.txt",
+            "a\"b.txt",
+        ] {
+            assert!(safe_join(dest, bad).is_err(), "{bad} must be rejected");
+        }
+        for good in ["console.txt", "com10.txt", "a.b/c-d_e.txt", "auxiliary"] {
+            assert!(safe_join(dest, good).is_ok(), "{good} must be allowed");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preexisting_symlink_escape_rejected() {
+        let dir = tempdir("symlink-escape");
+        let outside = tempdir("symlink-outside");
+        std::os::unix::fs::symlink(&outside, dir.join("link")).unwrap();
+        std::os::unix::fs::symlink(outside.join("target.txt"), dir.join("file-link")).unwrap();
+
+        // Entry through a symlinked directory.
+        let mut w = ZipWriter::new();
+        w.add_file("link/evil.txt", b"pwned", false);
+        assert!(matches!(
+            extract_zip(&w.finish(), &dir),
+            Err(ArchiveError::UnsafePath(_))
+        ));
+        assert!(!outside.join("evil.txt").exists());
+
+        // Entry landing exactly on a symlinked file.
+        let mut w = ZipWriter::new();
+        w.add_file("file-link", b"pwned", false);
+        assert!(matches!(
+            extract_zip(&w.finish(), &dir),
+            Err(ArchiveError::UnsafePath(_))
+        ));
+        assert!(!outside.join("target.txt").exists());
+
+        // A normal entry beside the links still extracts.
+        let mut w = ZipWriter::new();
+        w.add_file("ok.txt", b"fine", false);
+        let written = extract_zip(&w.finish(), &dir).unwrap();
+        assert_eq!(fs::read(&written[0]).unwrap(), b"fine");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn extraction_budget_caps() {
+        let limits = ExtractionLimits {
+            max_entries: 3,
+            max_total_bytes: 1000,
+            max_ratio: 10,
+            ratio_allowance_bytes: 100,
+        };
+        // Entry count.
+        let mut b = ExtractionBudget::new(limits);
+        for _ in 0..3 {
+            b.check_entry(1, Some(1)).unwrap();
+        }
+        assert!(matches!(
+            b.check_entry(1, Some(1)),
+            Err(ArchiveError::LimitExceeded(_))
+        ));
+        // Total bytes.
+        let mut b = ExtractionBudget::new(limits);
+        b.check_entry(600, Some(600)).unwrap();
+        assert!(matches!(
+            b.check_entry(401, Some(401)),
+            Err(ArchiveError::LimitExceeded(_))
+        ));
+        // Ratio above the allowance; small entries exempt.
+        let mut b = ExtractionBudget::new(limits);
+        b.check_entry(100, Some(1)).unwrap();
+        assert!(matches!(
+            b.check_entry(101, Some(10)),
+            Err(ArchiveError::LimitExceeded(_))
+        ));
+        // Zero compressed size with a large declared size.
+        let mut b = ExtractionBudget::new(limits);
+        assert!(b.check_entry(101, Some(0)).is_err());
+        // Whole-archive ratio (7z / wrappers).
+        let b = ExtractionBudget::new(limits);
+        assert!(b.check_archive_ratio(10_000, 10).is_err());
+        assert!(b.check_archive_ratio(1_000, 200).is_ok());
+    }
+
+    #[test]
+    fn zip_bomb_declared_sizes_rejected_before_inflate() {
+        // Forged central-directory sizes: 20 MiB from 100 bytes.
+        let entry = ZipEntry {
+            name: "bomb.bin".into(),
+            method: 8,
+            compressed_size: 100,
+            uncompressed_size: 20 * 1024 * 1024,
+            crc32: 0,
+            is_dir: false,
+            local_header_offset: 0,
+            external_attrs: 0,
+        };
+        assert!(matches!(
+            read_zip_entry(b"not a real zip payload", &entry),
+            Err(ArchiveError::LimitExceeded(_))
+        ));
+        // Inflate itself stops at the cap even if the header lied low.
+        let compressed = deflate(&vec![7u8; 100_000]);
+        assert!(matches!(
+            inflate_capped(&compressed, 1000),
+            Err(ArchiveError::LimitExceeded(_))
+        ));
+        assert_eq!(inflate_capped(&compressed, 100_000).unwrap().len(), 100_000);
     }
 
     #[test]

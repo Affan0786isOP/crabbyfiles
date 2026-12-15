@@ -33,7 +33,10 @@ pub use plugin::{
     ActionContext, Capability, CommandRegistry, PermissionSet, PluginAction, PluginCommand,
     PluginError, PluginHost, PluginManifest, PluginOutcome, PluginRuntime,
 };
-pub use plugin_wasm::{discover_plugins, PluginLoadReport, PluginRun, WasmPlugin};
+pub use plugin_wasm::{
+    discover_plugins, save_plugin_grant, PendingPluginConsent, PluginLoadReport, PluginRun,
+    WasmPlugin,
+};
 pub use tabs::{Tab, TabBar};
 pub use theme::{Theme, ThemeKind};
 pub use widgets::{Button, ButtonState, Label, Node, TextField, Widget};

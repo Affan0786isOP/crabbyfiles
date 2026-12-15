@@ -55,9 +55,13 @@ no-dependencies-above-the-OS rule):
   `xxxx-xxxx-xxxx-xxxx` hex. Desktop persists the secret (0600
   file); Android should use AndroidKeyStore (see TODOs).
 - Known limit (shared with desktop): a 6-digit PIN is low-entropy;
-  stretching slows offline guessing against a captured handshake,
-  short-lived PIN + accept prompt are the mitigations. A PAKE
-  would be needed to eliminate it.
+  stretching slows offline guessing against a captured handshake.
+  Desktop mitigations an Android peer should mirror: PIN/token
+  expiry (10 min) with rotation, lockout after 5 failed handshakes
+  (5 min, then rotation), accept prompt, and a QR that carries a
+  high-entropy expiring `ct1_` pairing token instead of the PIN
+  (payload `tok=`; legacy `pin=` payloads still parse). A PAKE
+  would be needed to eliminate offline PIN guessing entirely.
 
 ## Building (once an SDK is available)
 

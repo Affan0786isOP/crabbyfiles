@@ -3136,6 +3136,8 @@ impl App {
         self.draw_compare(p, text, w, h);
         self.draw_organize(p, text, w, h);
         self.draw_update_dialog(p, text, w, h);
+        self.draw_plugin_consent(p, text, w, h);
+        self.draw_crash_prompt(p, text, w, h);
         self.draw_speed_test(p, text, w, h);
     }
 
@@ -3161,6 +3163,12 @@ impl App {
         mods: Modifiers,
         window: &mut dyn Window,
     ) -> Option<bool> {
+        if self.crash_prompt_key(key) {
+            return Some(false);
+        }
+        if self.plugin_consent_key(key) {
+            return Some(false);
+        }
         if self.update_dialog_key(key) {
             return Some(false);
         }
@@ -3397,7 +3405,11 @@ impl App {
         None
     }
     pub(crate) fn overlay_text(&mut self, s: &str) -> bool {
-        if self.update.dialog.is_some() || self.update.restart_prompt {
+        if self.crash_prompt.is_some()
+            || self.update.dialog.is_some()
+            || self.update.restart_prompt
+            || !self.plugin_consent.is_empty()
+        {
             return true;
         }
         if self.speed.is_some() {
@@ -3477,6 +3489,12 @@ impl App {
         h: f32,
         window: &mut dyn Window,
     ) -> bool {
+        if self.crash_prompt_click(x, y, w, h) {
+            return true;
+        }
+        if self.plugin_consent_click(x, y, w, h) {
+            return true;
+        }
         if self.update_dialog_click(x, y, w, h) {
             return true;
         }

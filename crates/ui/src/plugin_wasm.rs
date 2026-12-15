@@ -17,10 +17,13 @@
 //! - `current_dir_len() -> i32`, `current_dir(ptr, cap) -> i32`.
 //! - `read_dir(ptr, len) -> i32` (entry count) requires `fs.read`;
 //!   then `dir_entry_len(i) -> i32`, `dir_entry(i, ptr, cap) -> i32`
-//!   (names, folders suffixed with `/`). Relative paths resolve
-//!   against the current folder.
+//!   (names, folders suffixed with `/`). Paths are scoped: the
+//!   canonical target must be the current folder, inside it, or a
+//!   selected path / inside a selected folder. Absolute paths
+//!   elsewhere (and symlinks escaping the scope) return `-1`.
 //! - `set_clipboard(ptr, len) -> i32` requires `clipboard.write`.
-//! - `open_path(ptr, len) -> i32` requires `shell.open`.
+//! - `open_path(ptr, len) -> i32` requires `shell.open`, scoped the
+//!   same way as `read_dir`; the path must exist.
 //! - `refresh() -> i32` — ask the app to reload the listing.
 //!
 //! Capability checks run at call time against the user grant (which
@@ -35,17 +38,27 @@
 //! string arguments.
 //!
 //! Discovery: `<config>/plugins/<name>/plugin.toml` (+ entry wasm),
-//! or flat `<config>/plugins/<name>.toml`. Installing a plugin is the
-//! consent step: by default it is granted the permissions its
-//! manifest requests. A `grants.toml` in the plugins directory
-//! overrides that per plugin:
+//! or flat `<config>/plugins/<name>.toml`.
+//!
+//! Consent model (deny by default): a plugin is granted **nothing**
+//! until the user approves its requested capabilities. Approval (or
+//! an explicit denial) is persisted in `grants.toml` in the plugins
+//! directory:
 //!
 //! ```toml
 //! [grants]
 //! copy-path-plus = ["clipboard.write"]
 //! ```
 //!
-//! With a grants file present, unlisted plugins get no capabilities.
+//! [`discover_plugins`] reports plugins with no `grants.toml` entry
+//! in [`PluginLoadReport::pending_consent`] and loads them with no
+//! capabilities and without running `init`; the app shows a consent
+//! prompt listing the requested capabilities, then persists the
+//! decision with [`save_plugin_grant`] and applies it via
+//! [`WasmPlugin::apply_grant`] (which runs the deferred `init`).
+//! A plugin dropped into the folder by another program therefore
+//! runs nothing privileged at next startup. An entry with an empty
+//! list is a recorded denial and is not re-prompted.
 
 use crate::plugin::{
     Capability, PermissionSet, PluginAction, PluginError, PluginManifest, PluginOutcome,
@@ -82,6 +95,46 @@ impl HostState {
     }
 }
 
+/// Resolve a plugin-supplied path inside its allowed scope: the
+/// current folder (and below) plus the user's selection (a selected
+/// file itself, or below a selected folder). Canonicalization means
+/// `..` and symlinks cannot escape. `Err(STATUS_DENIED)` for an
+/// existing path outside the scope, `Err(STATUS_NOT_FOUND)` for a
+/// path that does not exist.
+fn scoped_path(state: &HostState, requested: &str) -> std::result::Result<PathBuf, i32> {
+    if requested.is_empty() {
+        return Err(STATUS_INVALID);
+    }
+    let candidate = if Path::new(requested).is_absolute() {
+        PathBuf::from(requested)
+    } else {
+        if state.current_dir.is_empty() {
+            return Err(STATUS_DENIED);
+        }
+        PathBuf::from(&state.current_dir).join(requested)
+    };
+    let canonical = std::fs::canonicalize(&candidate).map_err(|_| STATUS_NOT_FOUND)?;
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if !state.current_dir.is_empty() {
+        if let Ok(root) = std::fs::canonicalize(&state.current_dir) {
+            roots.push(root);
+        }
+    }
+    for selected in &state.selection {
+        if let Ok(root) = std::fs::canonicalize(selected) {
+            roots.push(root);
+        }
+    }
+    if roots
+        .iter()
+        .any(|root| canonical == *root || canonical.starts_with(root))
+    {
+        Ok(canonical)
+    } else {
+        Err(STATUS_DENIED)
+    }
+}
+
 /// Result of running one plugin command.
 #[derive(Clone, Debug, Default)]
 pub struct PluginRun {
@@ -97,6 +150,9 @@ pub struct WasmPlugin {
     instance: Instance,
     state: Rc<RefCell<HostState>>,
     source_dir: PathBuf,
+    /// `init` has not run yet because consent is still pending; it
+    /// runs on the first [`WasmPlugin::apply_grant`].
+    init_pending: bool,
 }
 
 fn i32s(n: usize) -> FuncType {
@@ -260,10 +316,9 @@ fn host_imports(state: &Rc<RefCell<HostState>>) -> Vec<Import> {
                 let Some(path) = read_arg(caller, args, 0) else {
                     return Ok(vec![Value::I32(STATUS_INVALID)]);
                 };
-                let full = if Path::new(&path).is_absolute() {
-                    PathBuf::from(&path)
-                } else {
-                    PathBuf::from(&s.current_dir).join(&path)
+                let full = match scoped_path(&s, &path) {
+                    Ok(full) => full,
+                    Err(status) => return Ok(vec![Value::I32(status)]),
                 };
                 match std::fs::read_dir(&full) {
                     Ok(entries) => {
@@ -355,7 +410,13 @@ fn host_imports(state: &Rc<RefCell<HostState>>) -> Vec<Import> {
                 let Some(path) = read_arg(caller, args, 0) else {
                     return Ok(vec![Value::I32(STATUS_INVALID)]);
                 };
-                s.actions.push(PluginAction::OpenPath { path });
+                let scoped = match scoped_path(&s, &path) {
+                    Ok(scoped) => scoped,
+                    Err(status) => return Ok(vec![Value::I32(status)]),
+                };
+                s.actions.push(PluginAction::OpenPath {
+                    path: scoped.display().to_string(),
+                });
                 Ok(vec![Value::I32(STATUS_OK)])
             }),
         );
@@ -384,6 +445,16 @@ impl WasmPlugin {
         granted: PermissionSet,
         source_dir: PathBuf,
     ) -> PluginResult<WasmPlugin> {
+        Self::load_inner(manifest, wasm_bytes, granted, source_dir, true)
+    }
+
+    fn load_inner(
+        manifest: PluginManifest,
+        wasm_bytes: &[u8],
+        granted: PermissionSet,
+        source_dir: PathBuf,
+        run_init: bool,
+    ) -> PluginResult<WasmPlugin> {
         let runtime = PluginRuntime::new(manifest, granted);
         let state = Rc::new(RefCell::new(HostState {
             granted: runtime.granted().clone(),
@@ -393,7 +464,8 @@ impl WasmPlugin {
             Rc::new(Module::parse(wasm_bytes).map_err(|e| PluginError::Host(e.to_string()))?);
         let mut instance = Instance::instantiate(module, host_imports(&state), Limits::default())
             .map_err(|e| PluginError::Host(e.to_string()))?;
-        if instance.module().exported_func_type("init").is_some() {
+        let has_init = instance.module().exported_func_type("init").is_some();
+        if run_init && has_init {
             instance
                 .call_export("init", &[])
                 .map_err(|e| PluginError::Host(format!("init failed: {e}")))?;
@@ -403,7 +475,28 @@ impl WasmPlugin {
             instance,
             state,
             source_dir,
+            init_pending: has_init && !run_init,
         })
+    }
+
+    /// Apply a user-approved grant (intersected with the manifest's
+    /// requests) and run the deferred `init` export, if any. This is
+    /// the consent-prompt approval path; call
+    /// [`save_plugin_grant`] first so the decision persists.
+    pub fn apply_grant(&mut self, granted: PermissionSet) -> PluginResult<()> {
+        self.runtime.set_granted(granted);
+        self.state.borrow_mut().granted = self.runtime.granted().clone();
+        if self.init_pending {
+            self.init_pending = false;
+            self.instance
+                .call_export("init", &[])
+                .map_err(|e| PluginError::Host(format!("init failed: {e}")))?;
+        }
+        Ok(())
+    }
+
+    pub fn init_pending(&self) -> bool {
+        self.init_pending
     }
 
     pub fn manifest(&self) -> &PluginManifest {
@@ -497,11 +590,54 @@ impl WasmPlugin {
     }
 }
 
+/// A discovered plugin whose requested capabilities have no
+/// recorded user decision yet. It is loaded with no capabilities
+/// (and `init` deferred) until the app prompts and persists a
+/// decision via [`save_plugin_grant`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingPluginConsent {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub requested: PermissionSet,
+    pub source_dir: PathBuf,
+}
+
 /// Outcome of scanning a plugins directory.
 #[derive(Default)]
 pub struct PluginLoadReport {
     pub plugins: Vec<WasmPlugin>,
     pub errors: Vec<String>,
+    pub pending_consent: Vec<PendingPluginConsent>,
+}
+
+/// Persist a consent decision for `plugin_id` in
+/// `<dir>/grants.toml`, preserving other plugins' entries. An empty
+/// `granted` records an explicit denial (not re-prompted). Note the
+/// file is rewritten, so hand-written comments in it are lost.
+pub fn save_plugin_grant(
+    dir: &Path,
+    plugin_id: &str,
+    granted: &PermissionSet,
+) -> std::io::Result<()> {
+    let mut grants = load_grants(dir).unwrap_or_default();
+    grants.insert(plugin_id.to_string(), granted.clone());
+    let mut ids: Vec<&String> = grants.keys().collect();
+    ids.sort();
+    let mut text = String::from(
+        "# CrabbyFiles plugin capability grants (user consent decisions).\n[grants]\n",
+    );
+    for id in ids {
+        let caps: Vec<String> = grants[id]
+            .iter()
+            .map(|cap| format!("\"{}\"", cap.as_str()))
+            .collect();
+        // Plugin ids are [a-z0-9._-]; quote the key so dotted ids
+        // stay a single key instead of a nested table.
+        text.push_str(&format!("\"{id}\" = [{}]\n", caps.join(", ")));
+    }
+    std::fs::create_dir_all(dir)?;
+    std::fs::write(dir.join("grants.toml"), text)
 }
 
 fn load_grants(dir: &Path) -> Option<std::collections::HashMap<String, PermissionSet>> {
@@ -527,7 +663,7 @@ fn load_grants(dir: &Path) -> Option<std::collections::HashMap<String, Permissio
 fn load_one(
     manifest_path: &Path,
     grants: &Option<std::collections::HashMap<String, PermissionSet>>,
-) -> PluginResult<WasmPlugin> {
+) -> PluginResult<(WasmPlugin, Option<PendingPluginConsent>)> {
     let text = std::fs::read_to_string(manifest_path)
         .map_err(|e| PluginError::Host(format!("{}: {e}", manifest_path.display())))?;
     let manifest = PluginManifest::parse(&text)?;
@@ -564,11 +700,27 @@ fn load_one(
     }
     let bytes = std::fs::read(&wasm_path)
         .map_err(|e| PluginError::Host(format!("{}: {e}", wasm_path.display())))?;
-    let granted = match grants {
-        Some(grants) => grants.get(&manifest.id).cloned().unwrap_or_default(),
-        None => manifest.permissions.clone(),
+    // Deny by default: only a recorded grants.toml entry grants
+    // anything. No entry + requested capabilities = pending consent,
+    // loaded inert (no caps, init deferred).
+    let recorded = grants
+        .as_ref()
+        .and_then(|grants| grants.get(&manifest.id).cloned());
+    let pending = if recorded.is_none() && !manifest.permissions.is_empty() {
+        Some(PendingPluginConsent {
+            id: manifest.id.clone(),
+            name: manifest.name.clone(),
+            version: manifest.version.clone(),
+            requested: manifest.permissions.clone(),
+            source_dir: dir.clone(),
+        })
+    } else {
+        None
     };
-    WasmPlugin::load(manifest, &bytes, granted, dir)
+    let run_init = pending.is_none();
+    let granted = recorded.unwrap_or_default();
+    let plugin = WasmPlugin::load_inner(manifest, &bytes, granted, dir, run_init)?;
+    Ok((plugin, pending))
 }
 
 /// Scan a plugins directory: `<dir>/<name>/plugin.toml` subfolders
@@ -598,7 +750,7 @@ pub fn discover_plugins(dir: &Path) -> PluginLoadReport {
     let mut seen: Vec<String> = Vec::new();
     for manifest_path in manifests {
         match load_one(&manifest_path, &grants) {
-            Ok(plugin) => {
+            Ok((plugin, pending)) => {
                 let id = plugin.manifest().id.clone();
                 if seen.contains(&id) {
                     report
@@ -607,6 +759,9 @@ pub fn discover_plugins(dir: &Path) -> PluginLoadReport {
                 } else {
                     seen.push(id);
                     report.plugins.push(plugin);
+                    if let Some(pending) = pending {
+                        report.pending_consent.push(pending);
+                    }
                 }
             }
             Err(e) => report
@@ -864,13 +1019,18 @@ title = "Crash"
         std::fs::create_dir_all(&broken).unwrap();
         std::fs::write(broken.join("plugin.toml"), "not a manifest").unwrap();
 
-        // No grants file: requested permissions granted.
+        // No grants file: deny by default, consent pending.
         let report = discover_plugins(&root);
         assert_eq!(report.plugins.len(), 1);
         assert_eq!(report.errors.len(), 1);
-        assert!(report.plugins[0].granted().allows(Capability::FsRead));
+        assert!(!report.plugins[0].granted().allows(Capability::FsRead));
+        assert_eq!(report.pending_consent.len(), 1);
+        assert_eq!(report.pending_consent[0].id, "test-plugin");
+        assert!(report.pending_consent[0]
+            .requested
+            .allows(Capability::FsRead));
 
-        // Grants file restricts to ui.notify only.
+        // Grants file restricts to ui.notify only; no longer pending.
         std::fs::write(
             root.join("grants.toml"),
             "[grants]\ntest-plugin = [\"ui.notify\"]\n",
@@ -878,6 +1038,8 @@ title = "Crash"
         .unwrap();
         let mut report = discover_plugins(&root);
         assert_eq!(report.plugins.len(), 1);
+        assert!(report.pending_consent.is_empty());
+        assert!(report.plugins[0].granted().allows(Capability::UiNotify));
         assert!(!report.plugins[0].granted().allows(Capability::FsRead));
         let err = report.plugins[0].invoke("peek", vec![], "/tmp");
         assert!(matches!(err, Err(PluginError::PermissionDenied { .. })));
@@ -885,6 +1047,97 @@ title = "Crash"
         // Missing directory: empty, no errors.
         let report = discover_plugins(&root.join("nope"));
         assert!(report.plugins.is_empty() && report.errors.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn consent_decision_persists_and_applies() {
+        let root =
+            std::env::temp_dir().join(format!("crabby-plugin-consent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let plugin_dir = root.join("test-plugin");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(plugin_dir.join("plugin.toml"), MANIFEST).unwrap();
+        std::fs::write(plugin_dir.join("plugin.wasm"), test_plugin_wasm()).unwrap();
+
+        // Pending: peek is denied before consent.
+        let mut report = discover_plugins(&root);
+        assert_eq!(report.pending_consent.len(), 1);
+        assert!(report.plugins[0].invoke("peek", vec![], "/tmp").is_err());
+
+        // Approve exactly what was requested; decision persists.
+        let requested = report.pending_consent[0].requested.clone();
+        save_plugin_grant(&root, "test-plugin", &requested).unwrap();
+        report.plugins[0].apply_grant(requested).unwrap();
+        let dir = std::env::temp_dir();
+        report.plugins[0]
+            .invoke("peek", vec![], &dir.display().to_string())
+            .unwrap();
+
+        // Reload: grant honored, nothing pending.
+        let report = discover_plugins(&root);
+        assert!(report.pending_consent.is_empty());
+        assert!(report.plugins[0].granted().allows(Capability::FsRead));
+
+        // Recorded denial: empty grant, not re-prompted.
+        save_plugin_grant(&root, "test-plugin", &PermissionSet::new()).unwrap();
+        let report = discover_plugins(&root);
+        assert!(report.pending_consent.is_empty());
+        assert!(report.plugins[0].granted().is_empty());
+
+        // Dotted plugin ids round-trip through grants.toml quoting.
+        save_plugin_grant(
+            &root,
+            "my.plugin",
+            &PermissionSet::from_caps([Capability::UiNotify]),
+        )
+        .unwrap();
+        let grants = load_grants(&root).unwrap();
+        assert!(grants["my.plugin"].allows(Capability::UiNotify));
+        assert!(grants.contains_key("test-plugin"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fs_paths_scoped_to_current_dir_and_selection() {
+        let root = std::env::temp_dir().join(format!("crabby-plugin-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let current = root.join("current");
+        let sub = current.join("sub");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"s").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, current.join("escape")).unwrap();
+
+        let state = HostState {
+            current_dir: current.display().to_string(),
+            ..HostState::default()
+        };
+        assert!(scoped_path(&state, ".").is_ok());
+        assert!(scoped_path(&state, "sub").is_ok());
+        assert_eq!(scoped_path(&state, ".."), Err(STATUS_DENIED));
+        assert_eq!(
+            scoped_path(&state, &outside.display().to_string()),
+            Err(STATUS_DENIED)
+        );
+        assert_eq!(scoped_path(&state, "/etc"), Err(STATUS_DENIED));
+        #[cfg(unix)]
+        assert_eq!(scoped_path(&state, "escape"), Err(STATUS_DENIED));
+        assert_eq!(scoped_path(&state, "nope"), Err(STATUS_NOT_FOUND));
+
+        // A user-selected path outside the current folder is in scope.
+        let state = HostState {
+            current_dir: current.display().to_string(),
+            selection: vec![outside.join("secret.txt").display().to_string()],
+            ..HostState::default()
+        };
+        assert!(scoped_path(&state, &outside.join("secret.txt").display().to_string()).is_ok());
+        assert_eq!(
+            scoped_path(&state, &outside.display().to_string()),
+            Err(STATUS_DENIED)
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

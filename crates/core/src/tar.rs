@@ -15,7 +15,9 @@
 //! split exists and a pax extended header otherwise (also for sizes or
 //! mtimes that do not fit the octal fields).
 //!
-//! Extraction is zip-slip safe via [`crate::archive::safe_join`]. Only
+//! Extraction is zip-slip safe via [`crate::archive::contained_join`]
+//! (pre-existing symlinks inside the destination are refused, not
+//! followed) and bounded by [`crate::archive::ExtractionLimits`]. Only
 //! regular files and directories are created; symlinks, hardlinks,
 //! devices, and fifos are skipped rather than created (a deliberate
 //! safety choice, mirroring ZIP extraction rejecting symlinks). File
@@ -30,11 +32,15 @@ use std::fs;
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use crate::archive::{crc32, deflate, inflate_consumed, safe_join, ArchiveError, Result};
+use crate::archive::{
+    crc32, create_contained_dir, deflate, inflate_consumed_capped, open_contained_file,
+    prepare_dest, safe_join, ArchiveError, ExtractionBudget, ExtractionLimits, Result,
+};
 
 const BLOCK: usize = 512;
 /// Cap for reconstructing a sparse file in memory via `read_tar_entry`.
-/// Extraction to disk seeks instead and is not capped.
+/// Extraction to disk seeks instead and is bounded by
+/// [`ExtractionLimits`] (total bytes / entry count / sparse ratio).
 const MAX_IN_MEMORY: u64 = 1 << 31;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -578,20 +584,33 @@ pub fn read_tar_entry(data: &[u8], entry: &TarEntry) -> Result<Vec<u8>> {
 /// hardlinks, devices, and fifos are skipped (see module docs).
 /// Returns the paths of files written.
 pub fn extract_tar(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
-    fs::create_dir_all(dest)?;
-    let mut written = Vec::new();
-    for entry in list_tar(data)? {
+    let entries = list_tar(data)?;
+    // Pre-pass: unsafe names and the bomb budget (sparse entries are
+    // ratio-checked against their stored chunk bytes, so a tiny
+    // sparse map cannot `set_len` gigabytes) before writing anything.
+    let mut budget = ExtractionBudget::default();
+    for entry in &entries {
         match entry.kind {
             TarKind::Dir => {
-                let path = safe_join(dest, &entry.name)?;
-                fs::create_dir_all(&path)?;
+                safe_join(dest, &entry.name)?;
+                budget.check_entry(0, Some(0))?;
             }
             TarKind::File => {
-                let path = safe_join(dest, &entry.name)?;
-                if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent)?;
-                }
-                let mut file = fs::File::create(&path)?;
+                safe_join(dest, &entry.name)?;
+                budget.check_entry(entry.size, Some(entry.stored_size))?;
+            }
+            _ => {}
+        }
+    }
+    let dest = prepare_dest(dest)?;
+    let mut written = Vec::new();
+    for entry in &entries {
+        match entry.kind {
+            TarKind::Dir => {
+                create_contained_dir(&dest, &entry.name)?;
+            }
+            TarKind::File => {
+                let (path, mut file) = open_contained_file(&dest, &entry.name)?;
                 match &entry.sparse {
                     None => {
                         let end = entry
@@ -966,12 +985,19 @@ pub fn gzip_mtime(data: &[u8]) -> Option<u32> {
 }
 
 pub fn gunzip(data: &[u8]) -> Result<Vec<u8>> {
+    gunzip_capped(data, ExtractionLimits::default().max_total_bytes)
+}
+
+/// [`gunzip`] with a hard cap on total decompressed bytes across all
+/// members, enforced during inflate.
+pub fn gunzip_capped(data: &[u8], max_output: u64) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut pos = 0;
     loop {
         let header = parse_gzip_header(&data[pos..])?;
         let body_start = pos + header.header_len;
-        let (chunk, consumed) = inflate_consumed(&data[body_start..])?;
+        let remaining = max_output.saturating_sub(out.len() as u64);
+        let (chunk, consumed) = inflate_consumed_capped(&data[body_start..], remaining)?;
         let trailer = body_start + consumed;
         let trailer_bytes = data
             .get(trailer..trailer + 8)
