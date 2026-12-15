@@ -1152,7 +1152,7 @@ impl App {
             24.0,
             Color::from_argb_u32(0x3800_0000),
         );
-        p.rounded_rect(r, 8.0, t.surface);
+        p.rounded_rect(r, 8.0, t.overlay());
         p.border(r, 8.0, 1.0, t.border);
 
         // Header: icon + name + subtitle

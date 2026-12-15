@@ -272,7 +272,7 @@ impl App {
             28.0,
             Color::from_argb_u32(0x5500_0000),
         );
-        p.rounded_rect(r, 14.0, t.surface);
+        p.rounded_rect(r, 14.0, t.overlay());
         p.border(r, 14.0, 1.0, t.border);
 
         // Header: gauge glyph + title + honest subtitle.

@@ -110,6 +110,36 @@ impl Theme {
         self.kind == ThemeKind::Glass
     }
 
+    /// Opaque fill for floating panels: dialogs, menus, popovers,
+    /// the command palette — anything painted over the file list.
+    /// Glass `surface` is translucent (alpha 150) so chrome can
+    /// frost over the backdrop gradient, but a modal panel must
+    /// never let the content behind it show through: file names
+    /// bleeding through Settings/menu text is unreadable. So glass
+    /// overlays get a solid deep-sea fill (controls/cards inside
+    /// stay translucent tints over it, keeping the glass feel),
+    /// while light/dark keep their already-opaque `surface`.
+    pub fn overlay(&self) -> Color {
+        if self.is_glass() {
+            hex(0x1c3550)
+        } else {
+            self.surface
+        }
+    }
+
+    /// Opaque page fill behind Settings cards. Settings paints its
+    /// page with `surface_hover`, which in glass is a near-invisible
+    /// white tint (alpha 34) meant for hover states — as a panel
+    /// fill it left the whole content pane transparent. Light/dark
+    /// keep `surface_hover` unchanged.
+    pub fn overlay_page(&self) -> Color {
+        if self.is_glass() {
+            hex(0x162c47)
+        } else {
+            self.surface_hover
+        }
+    }
+
     fn metrics(kind: ThemeKind) -> Self {
         Self {
             kind,
@@ -198,6 +228,27 @@ mod tests {
         assert!(g.is_glass() && g.is_dark());
         assert!(g.surface.a < 255 && g.border.a < 255);
         assert!(g.radius_lg > Theme::dark().radius_lg);
+    }
+
+    #[test]
+    fn overlay_panels_are_opaque_in_every_theme() {
+        // Regression: glass Settings/dialogs/menus painted their
+        // panel with translucent `surface`/`surface_hover`, so the
+        // file list showed through the text. Floating panels must
+        // be solid in all themes; light/dark are unchanged.
+        for t in [Theme::light(), Theme::dark(), Theme::glass()] {
+            assert!(t.overlay().is_opaque(), "{:?} overlay", t.kind);
+            assert!(t.overlay_page().is_opaque(), "{:?} overlay_page", t.kind);
+        }
+        assert_eq!(Theme::light().overlay(), Theme::light().surface);
+        assert_eq!(Theme::dark().overlay(), Theme::dark().surface);
+        assert_eq!(Theme::light().overlay_page(), Theme::light().surface_hover);
+        assert_eq!(Theme::dark().overlay_page(), Theme::dark().surface_hover);
+        // Glass page sits between the sidebar background and the
+        // dialog overlay so sidebar/page/cards stay distinguishable.
+        let g = Theme::glass();
+        assert!(g.background.luminance() < g.overlay_page().luminance());
+        assert!(g.overlay_page().luminance() < g.overlay().luminance());
     }
     #[test]
     fn accent_recolors_selection_and_metrics_apply() {

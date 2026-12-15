@@ -567,7 +567,7 @@ impl ContextMenu {
         let b = self.bounds();
         let shadow = Color::from_argb_u32(0x3300_0000);
         painter.shadow(b, theme.radius_md, Point::new(0.0, 6.0), 20.0, shadow);
-        painter.rounded_rect(b, theme.radius_md, theme.surface);
+        painter.rounded_rect(b, theme.radius_md, theme.overlay());
         painter.border(b, theme.radius_md, 1.0, theme.border);
         let size = theme.font_size;
         let fade = self.highlight_fade.value();

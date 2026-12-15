@@ -513,7 +513,7 @@ impl App {
             32.0,
             Color::from_argb_u32(0x6600_0000),
         );
-        p.rounded_rect(r, 16.0, t.surface);
+        p.rounded_rect(r, 16.0, t.overlay());
         p.border(r, 16.0, 1.0, t.border);
         let cache = self.preview_cache.borrow();
         let Some(prev) = cache.as_ref() else {
@@ -1252,7 +1252,7 @@ impl App {
             28.0,
             Color::from_argb_u32(0x5500_0000),
         );
-        p.rounded_rect(r, 14.0, t.surface);
+        p.rounded_rect(r, 14.0, t.overlay());
         p.border(r, 14.0, 1.0, t.border);
         self.draw_field(
             p,
@@ -1334,7 +1334,7 @@ impl App {
             28.0,
             Color::from_argb_u32(0x5500_0000),
         );
-        p.rounded_rect(r, 14.0, t.surface);
+        p.rounded_rect(r, 14.0, t.overlay());
         p.border(r, 14.0, 1.0, t.border);
         text.draw(
             p,
@@ -1444,7 +1444,7 @@ impl App {
         let Some(groups) = &self.dup_view else { return };
         let t = &self.theme;
         let r = self.content_overlay_rect(w, h);
-        p.fill_rect(r, t.surface);
+        p.fill_rect(r, t.overlay());
         text.draw(
             p,
             &i18n::t("dup.title"),
@@ -1528,7 +1528,7 @@ impl App {
         let Some(items) = &self.treemap else { return };
         let t = &self.theme;
         let r = self.content_overlay_rect(w, h);
-        p.fill_rect(r, t.surface);
+        p.fill_rect(r, t.overlay());
         let total: u64 = items.iter().map(|i| i.1).sum();
         text.draw(
             p,
@@ -1885,7 +1885,7 @@ impl App {
             28.0,
             Color::from_argb_u32(0x5500_0000),
         );
-        p.rounded_rect(r, 14.0, t.surface);
+        p.rounded_rect(r, 14.0, t.overlay());
         p.border(r, 14.0, 1.0, t.border);
         text.draw(
             p,
@@ -2313,7 +2313,7 @@ impl App {
             28.0,
             Color::from_argb_u32(0x5500_0000),
         );
-        p.rounded_rect(r, 14.0, t.surface);
+        p.rounded_rect(r, 14.0, t.overlay());
         p.border(r, 14.0, 1.0, t.border);
         text.draw(
             p,
@@ -2888,7 +2888,7 @@ impl App {
             32.0,
             Color::from_argb_u32(0x5500_0000),
         );
-        p.rounded_rect(r, 16.0, t.surface);
+        p.rounded_rect(r, 16.0, t.overlay());
         p.border(r, 16.0, 1.0, t.border);
         let heading = global
             .title

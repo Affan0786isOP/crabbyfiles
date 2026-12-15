@@ -296,7 +296,7 @@ impl App {
             32.0,
             Color::from_argb_u32(0x5500_0000),
         );
-        p.rounded_rect(r, 16.0, t.surface);
+        p.rounded_rect(r, 16.0, t.overlay());
         p.border(r, 16.0, 1.0, t.border);
         text.draw(
             p,
