@@ -1,0 +1,15 @@
+#!/bin/sh
+# Boot-menu branding, low-risk style: rewrite menu titles in the
+# generated bootloader configs only. No custom bootloader templates
+# (config/bootloaders would replace live-build's whole theme in some
+# versions and could break booting); the splash image ships via
+# includes.binary/isolinux/splash.png. Every step is guarded: if a
+# file or string is absent this hook is a no-op, never a build failure.
+set -u
+for f in isolinux/*.cfg boot/grub/grub.cfg grub/grub.cfg; do
+  [ -f "$f" ] || continue
+  # "Debian GNU/Linux" -> honest Crabby branding; keep "live" wording.
+  sed -i 's/Debian GNU\/Linux/Crabby Linux (prototype, based on Debian)/g' "$f" 2>/dev/null || true
+  sed -i 's/menu title.*/menu title Crabby Linux (prototype, based on Debian)/' "$f" 2>/dev/null || true
+done
+exit 0

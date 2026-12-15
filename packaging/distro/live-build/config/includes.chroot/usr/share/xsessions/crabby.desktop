@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Crabby
+Comment=Crabby Shell session (Openbox window manager underneath, prototype)
+Exec=openbox-session
+TryExec=openbox-session
+Icon=crabbyfiles
+DesktopNames=Crabby

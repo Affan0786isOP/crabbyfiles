@@ -1,4 +1,10 @@
 #!/bin/sh
 # Crabby session: Crabby Shell is the desktop (taskbar/launcher/tasks/
 # control). Openbox is only the window manager underneath for now.
-crabby-shell &
+# Guard against double-start if the session is restarted in place.
+if ! pgrep -x crabby-shell >/dev/null 2>&1; then
+  crabby-shell &
+fi
+# One-time welcome/setup wizard (idempotent; see crabby-first-boot).
+# Delayed slightly so the shell/taskbar is up before the window opens.
+(sleep 2; crabby-first-boot) &
