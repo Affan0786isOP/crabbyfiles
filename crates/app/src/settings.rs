@@ -1570,7 +1570,7 @@ impl App {
     /// border, 8px radius (WinUI Settings card).
     fn draw_card(&self, p: &mut Painter, rect: Rect) {
         let t = &self.theme;
-        p.rounded_rect(rect, 8.0, t.surface);
+        p.rounded_rect(rect, 8.0, t.dialog_card());
         p.border(rect, 8.0, 1.0, t.border);
     }
     /// Label + optional muted note in the card's label column, vertically
@@ -1687,7 +1687,7 @@ impl App {
             32.0,
             Color::from_argb_u32(0x4000_0000),
         );
-        p.rounded_rect(r, 8.0, t.surface_hover);
+        p.rounded_rect(r, 8.0, t.dialog_surface());
         // Sidebar: rounded on the dialog's leading edge only (left in
         // LTR, right in RTL) — square off the divider side so the fill
         // does not eat the dialog corners.
@@ -2521,7 +2521,7 @@ impl App {
             32.0,
             Color::from_argb_u32(0x4000_0000),
         );
-        p.rounded_rect(r, 8.0, t.surface);
+        p.rounded_rect(r, 8.0, t.dialog_surface());
         p.border(r, 8.0, 1.0, t.border);
         let title = if paths.len() == 1 {
             i18n::tf(
