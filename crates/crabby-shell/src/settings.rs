@@ -185,6 +185,7 @@ pub struct Settings {
     pub large_cursor: bool,
     pub sticky_keys: bool,
     pub screen_reader: bool,
+    pub do_not_disturb: bool,
 }
 
 impl Default for Settings {
@@ -247,6 +248,7 @@ impl Default for Settings {
             large_cursor: false,
             sticky_keys: false,
             screen_reader: false,
+            do_not_disturb: false,
         }
     }
 }
@@ -454,6 +456,7 @@ impl Settings {
             large_cursor: b("accessibility.large_cursor", d.large_cursor),
             sticky_keys: b("accessibility.sticky_keys", d.sticky_keys),
             screen_reader: b("accessibility.screen_reader", d.screen_reader),
+            do_not_disturb: b("notifications.do_not_disturb", d.do_not_disturb),
         }
     }
 
@@ -560,6 +563,10 @@ impl Settings {
         set(
             "accessibility.screen_reader",
             ConfigValue::Bool(self.screen_reader),
+        );
+        set(
+            "notifications.do_not_disturb",
+            ConfigValue::Bool(self.do_not_disturb),
         );
         c
     }
@@ -2638,6 +2645,10 @@ pub enum Effect {
     Volume,
     Brightness,
     PowerPlan,
+    DoNotDisturb,
+    Wifi,
+    Bluetooth,
+    Airplane,
 }
 
 fn on_off(b: bool) -> &'static str {
@@ -2752,6 +2763,87 @@ pub fn apply(s: &mut Settings, id: &str, action: Action) -> (Effect, String) {
                 } else {
                     format!("Volume {}%", s.volume_pct)
                 },
+            )
+        }
+        ("sound.system_sounds", Action::Toggle) => {
+            s.system_sounds = !s.system_sounds;
+            (
+                Effect::None,
+                format!("System sounds {} (stored)", on_off(s.system_sounds)),
+            )
+        }
+        ("network.wifi", Action::Toggle) => {
+            s.wifi = !s.wifi;
+            (Effect::None, format!("Wi-Fi {} (stored)", on_off(s.wifi)))
+        }
+        ("network.airplane", Action::Toggle) => {
+            s.airplane_mode = !s.airplane_mode;
+            if s.airplane_mode {
+                s.wifi = false;
+            }
+            (
+                Effect::None,
+                format!("Airplane mode {} (stored)", on_off(s.airplane_mode)),
+            )
+        }
+        ("personalization.theme", Action::Choice(i)) => {
+            if let Some(v) = THEMES.get(i) {
+                s.theme = v.to_string();
+            }
+            (Effect::Theme, format!("Theme: {}", title_case(&s.theme)))
+        }
+        ("personalization.accent", Action::Choice(i)) => {
+            if let Some(v) = ACCENTS.get(i) {
+                s.accent = v.to_string();
+            }
+            (Effect::None, format!("Accent: {}", title_case(&s.accent)))
+        }
+        ("personalization.wallpaper", Action::Choice(i)) => {
+            if let Some(v) = WALLPAPERS.get(i) {
+                s.wallpaper = v.to_string();
+            }
+            (
+                Effect::None,
+                format!("Wallpaper: {}", title_case(&s.wallpaper)),
+            )
+        }
+        ("notifications.dnd", Action::Toggle) => {
+            s.do_not_disturb = !s.do_not_disturb;
+            (
+                Effect::DoNotDisturb,
+                format!("Do not disturb {}", on_off(s.do_not_disturb)),
+            )
+        }
+        ("network.bluetooth", Action::Toggle) => {
+            s.bluetooth_enabled = !s.bluetooth_enabled;
+            (
+                Effect::Bluetooth,
+                format!("Bluetooth {}", on_off(s.bluetooth_enabled)),
+            )
+        }
+        ("network.wifi_radio", Action::Toggle) => {
+            s.wifi = !s.wifi;
+            if s.wifi {
+                s.airplane_mode = false;
+            }
+            (Effect::Wifi, format!("Wi-Fi {}", on_off(s.wifi)))
+        }
+        ("network.airplane_radio", Action::Toggle) => {
+            s.airplane_mode = !s.airplane_mode;
+            if s.airplane_mode {
+                s.wifi = false;
+                s.bluetooth_enabled = false;
+            }
+            (
+                Effect::Airplane,
+                format!("Airplane mode {}", on_off(s.airplane_mode)),
+            )
+        }
+        ("accounts.auto_login", Action::Toggle) => {
+            s.auto_login = !s.auto_login;
+            (
+                Effect::None,
+                format!("Automatic login {} (stored)", on_off(s.auto_login)),
             )
         }
         ("privacy.telemetry", _) => (Effect::None, "Telemetry is always off in Crabby".into()),

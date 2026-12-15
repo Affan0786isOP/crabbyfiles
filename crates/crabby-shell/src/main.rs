@@ -3,9 +3,13 @@
 //! UI engine (own platform/render/text/theme crates, no frameworks).
 //!
 //! Linux-first: apps from `.desktop` files, processes from `/proc`.
-//! Honest placeholders: running-window list needs a WM protocol
-//! (taskbar shows pinned + launched-this-session), sound control is
-//! not wired to PipeWire/ALSA yet.
+//! Shell services (docs/SHELL_SERVICES.md): a real
+//! org.freedesktop.Notifications D-Bus server, portal/X11
+//! screenshots, persistent clipboard + notification history,
+//! Alt-Tab/workspaces model, and Quick Settings wired to
+//! nmcli/rfkill/wpctl/backlight where present. Honest limits:
+//! the window list is launched-this-session until a WM feeds
+//! EWMH client lists in; the shell is not the window manager.
 //!
 //! P0 basics: customizable taskbar/Start (config file, see
 //! `ShellConfig`), crab mark drawn from the same geometry as the
@@ -50,6 +54,10 @@ use std::collections::HashMap;
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crabby_shell::capture::{capture_to_file, CaptureMode, CaptureOutcome};
+use crabby_shell::quick;
+use crabby_shell::services::{ServiceCommand, ServiceEvent};
+use crabby_shell::workspaces::{AltTabSession, WorkspaceManager};
 use crabby_shell::settings::{
     self, Action, AgentApi, AgentPermissions, Category, Confirmation, Effect, RowKind, Settings,
     Snapshot,
@@ -133,6 +141,7 @@ enum View {
     Notifications,
     Clipboard,
     Calculator,
+    Quick,
 }
 
 struct Shell {
@@ -154,7 +163,14 @@ struct Shell {
     calc: Calculator,
     pending_clipboard_set: Option<String>,
     want_clipboard_read: bool,
-    pending_screenshot: bool,
+    pending_screenshot: Option<CaptureMode>,
+    workspaces: WorkspaceManager,
+    alt_tab: Option<AltTabSession>,
+    service_events: Option<std::sync::mpsc::Receiver<ServiceEvent>>,
+    service_cmds: Option<std::sync::mpsc::Sender<ServiceCommand>>,
+    toast: Option<(u64, Instant)>,
+    capture_rx: Option<std::sync::mpsc::Receiver<Result<CaptureOutcome, String>>>,
+    next_window_id: u64,
     settings: Settings,
     category: Category,
     snapshot: Snapshot,
@@ -187,7 +203,8 @@ const SHELL_TOOLS: &[(&str, &str)] = &[
 impl Shell {
     fn new(view: View) -> Self {
         let config = load_config();
-        let clipboard = ClipboardHistory::new(config.clipboard_history_max);
+        let clipboard =
+            ClipboardHistory::load_from(&clipboard_history_path(), config.clipboard_history_max);
         let settings = Settings::load();
         let theme = match std::env::var("CRABBY_SHELL_THEME").as_deref() {
             Ok(name @ ("light" | "dark" | "glass")) => theme_for(name),
@@ -206,12 +223,19 @@ impl Shell {
             .unwrap_or(Category::Display);
         let mut s = Self {
             config,
-            notifications: NotificationCenter::default(),
+            notifications: NotificationCenter::load_from(&notifications_path(), 50),
             clipboard,
             calc: Calculator::default(),
             pending_clipboard_set: None,
             want_clipboard_read: false,
-            pending_screenshot: false,
+            pending_screenshot: None,
+            workspaces: WorkspaceManager::default(),
+            alt_tab: None,
+            service_events: None,
+            service_cmds: None,
+            toast: None,
+            capture_rx: None,
+            next_window_id: 1000,
             theme,
             settings,
             category,
@@ -274,14 +298,37 @@ impl Shell {
         self.procs = procs;
         self.last_refresh = now;
     }
+    fn persist_notifications(&self) {
+        let _ = self.notifications.save_to(&notifications_path());
+    }
+    fn persist_clipboard(&self) {
+        let _ = self.clipboard.save_to(&clipboard_history_path());
+    }
+    fn service_send(&self, cmd: ServiceCommand) {
+        if let Some(tx) = &self.service_cmds {
+            let _ = tx.send(cmd);
+        }
+    }
     fn notify(&mut self, title: &str, body: &str, urgency: Urgency) {
         if self.config.notifications_enabled {
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
-            self.notifications
+            let suppressed = self.settings.do_not_disturb && urgency != Urgency::Critical;
+            let id = self
+                .notifications
                 .push("Crabby Shell", title, body, urgency, now);
+            if suppressed {
+                if let Some(n) = self.notifications.items().iter().find(|n| n.id == id) {
+                    let mut n = n.clone();
+                    n.read = true;
+                    self.notifications.upsert(n);
+                }
+            } else {
+                self.toast = Some((id, Instant::now()));
+            }
+            self.persist_notifications();
         }
     }
     fn launch_app(&mut self, app: &LauncherApp) {
@@ -309,8 +356,13 @@ impl Shell {
                 self.want_clipboard_read = true;
             }
             "@calculator" => self.view = View::Calculator,
+            "@quick" => self.view = View::Quick,
             "@screenshot" => {
-                self.pending_screenshot = true;
+                self.pending_screenshot = Some(CaptureMode::FullScreen);
+                self.view = View::Desktop;
+            }
+            "@screenshot-window" => {
+                self.pending_screenshot = Some(CaptureMode::ActiveWindow);
                 self.view = View::Desktop;
             }
             _ => {
@@ -324,6 +376,10 @@ impl Shell {
                         if !self.launched.iter().any(|n| n == name) {
                             self.launched.push(name.into());
                         }
+                        let wid = self.next_window_id;
+                        self.next_window_id += 1;
+                        let ws = self.workspaces.current;
+                        self.workspaces.add_window(wid, name, &argv[0], Some(ws));
                         self.status = format!("Launched {name}");
                         self.notify(&format!("Launched {name}"), "", Urgency::Low);
                         self.view = View::Desktop;
@@ -574,6 +630,37 @@ impl Shell {
                         }
                         self.snapshot = settings::snapshot();
                     }
+                    Effect::DoNotDisturb => {
+                        self.service_send(ServiceCommand::SetDoNotDisturb(
+                            self.settings.do_not_disturb,
+                        ));
+                        status.push_str(" (notification server updated)");
+                    }
+                    Effect::Wifi => {
+                        status.push_str(if run_plan(&quick::wifi_commands(self.settings.wifi)) {
+                            " (applied via nmcli)"
+                        } else {
+                            " (stored; nmcli unavailable)"
+                        });
+                    }
+                    Effect::Bluetooth => {
+                        status.push_str(
+                            if run_plan(&quick::bluetooth_commands(self.settings.bluetooth_enabled)) {
+                                " (applied)"
+                            } else {
+                                " (stored; nmcli/rfkill unavailable)"
+                            },
+                        );
+                    }
+                    Effect::Airplane => {
+                        status.push_str(
+                            if run_plan(&quick::airplane_commands(self.settings.airplane_mode)) {
+                                " (applied)"
+                            } else {
+                                " (stored; nmcli/rfkill unavailable)"
+                            },
+                        );
+                    }
                     Effect::None => {}
                 }
                 if id == "bluetooth.enabled" {
@@ -622,6 +709,16 @@ impl Shell {
     }
 }
 
+/// Try argv plans in order until one exits successfully.
+fn run_plan(plans: &[Vec<String>]) -> bool {
+    plans.iter().any(|argv| {
+        !argv.is_empty()
+            && run_ok(
+                &argv[0],
+                &argv[1..].iter().map(String::as_str).collect::<Vec<_>>(),
+            )
+    })
+}
 fn run_ok(cmd: &str, args: &[&str]) -> bool {
     Command::new(cmd)
         .args(args)
@@ -681,6 +778,29 @@ fn tray_rect(i: usize, w: f32, h: f32, bh: f32) -> Rect {
 }
 fn accent(shell: &Shell) -> Color {
     Color::from_hex(&shell.config.accent).unwrap_or(Color::rgb(0xf0, 0x64, 0x23))
+}
+/// Theme foreground: dark text on Light, white on Dark/Glass.
+/// All panel/taskbar text and translucent chips go through these
+/// so the three themes are real, not a label.
+fn fg(shell: &Shell) -> Color {
+    shell.theme.text
+}
+fn fg_a(shell: &Shell, alpha: u8) -> Color {
+    shell.theme.text.with_alpha(alpha)
+}
+fn panel_bg(shell: &Shell) -> Color {
+    match shell.theme.kind {
+        ThemeKind::Light => Color::rgb(0xf2, 0xf4, 0xf8).with_alpha(242),
+        ThemeKind::Dark => Color::rgb(0x1b, 0x1e, 0x24).with_alpha(242),
+        ThemeKind::Glass => Color::rgb(0x16, 0x2c, 0x47).with_alpha(222),
+    }
+}
+fn bar_bg(shell: &Shell) -> Color {
+    match shell.theme.kind {
+        ThemeKind::Light => Color::rgb(0xe8, 0xec, 0xf2).with_alpha(235),
+        ThemeKind::Dark => Color::rgb(0x14, 0x16, 0x1b).with_alpha(235),
+        ThemeKind::Glass => Color::rgb(0x12, 0x22, 0x38).with_alpha(215),
+    }
 }
 /// Draw the crab mark with painter primitives, mirroring
 /// `crab_svg` geometry/colors (customizable via config).
@@ -1325,6 +1445,38 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             );
         }
     }
+    // Workspace chips (click to switch; dot = urgent window).
+    for i in 0..shell.workspaces.count {
+        let r = workspace_chip_rect(i, w, h, bh, shell.workspaces.count);
+        let on = i == shell.workspaces.current;
+        p.rounded_rect(
+            r,
+            9.0,
+            if on {
+                accent(shell)
+            } else if r.contains(shell.hover) {
+                fg_a(shell, 52)
+            } else {
+                fg_a(shell, 26)
+            },
+        );
+        let label = (i + 1).to_string();
+        text.draw(
+            &mut p,
+            &label,
+            r.center().x - text.width(&label, 13.0) / 2.0,
+            r.center().y + 5.0,
+            13.0,
+            if on { Color::WHITE } else { fg(shell) },
+        );
+        if shell.workspaces.urgent_count(i) > 0 {
+            p.circle(
+                Point::new(r.right() - 6.0, r.y() + 6.0),
+                4.0,
+                Color::rgb(0xdc, 0x26, 0x26),
+            );
+        }
+    }
     // Tray: notifications (unread badge), clipboard, calculator, screenshot.
     for (i, label) in ["Alerts", "Clip", "Calc", "Shot"].iter().enumerate() {
         let r = tray_rect(i, w, h, bh);
@@ -1361,7 +1513,7 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 badge.center().x - text.width(&n, 10.0) / 2.0,
                 badge.center().y + 3.5,
                 10.0,
-                Color::WHITE,
+                fg(shell),
             );
         }
     }
@@ -1397,6 +1549,7 @@ fn panel_title(view: View) -> &'static str {
         View::Notifications => "Notifications",
         View::Clipboard => "Clipboard",
         View::Calculator => "Calculator",
+        View::Quick => "Quick Settings",
         View::Desktop => "",
     }
 }
@@ -1498,6 +1651,208 @@ fn shell_tool_rect(body: Rect, i: usize) -> Rect {
         tw,
         40.0,
     )
+}
+fn workspace_chip_rect(i: usize, w: f32, h: f32, bh: f32, count: usize) -> Rect {
+    let total = count as f32 * 38.0;
+    Rect::new(
+        tray_rect(0, w, h, bh).x() - total - 14.0 + i as f32 * 38.0,
+        h - bh + (bh - 34.0) / 2.0,
+        32.0,
+        34.0,
+    )
+}
+fn toast_rect(w: f32) -> Rect {
+    Rect::new(w - 396.0, 16.0, 380.0, 120.0)
+}
+fn toast_action_rects(r: Rect, n: usize) -> Vec<Rect> {
+    (0..n.min(3))
+        .map(|i| {
+            Rect::new(
+                r.x() + 16.0 + i as f32 * 118.0,
+                r.bottom() - 40.0,
+                110.0,
+                30.0,
+            )
+        })
+        .collect()
+}
+/// Notification toast (top-right) for the newest alert; action
+/// buttons invoke the sender's actions over D-Bus.
+fn draw_toast(shell: &Shell, text: &Text, p: &mut Painter, w: f32) {
+    if shell.view == View::Notifications {
+        return; // the panel itself is the notification surface
+    }
+    let Some((id, since)) = shell.toast else {
+        return;
+    };
+    if since.elapsed() > Duration::from_secs(8) {
+        return;
+    }
+    let Some(n) = shell.notifications.get(id) else {
+        return;
+    };
+    let r = toast_rect(w);
+    p.shadow(
+        r,
+        14.0,
+        Point::new(0.0, 8.0),
+        20.0,
+        Color::BLACK.with_alpha(110),
+    );
+    p.glass_panel(r, 14.0, panel_bg(shell), 8.0);
+    p.border(r, 14.0, 1.0, fg_a(shell, 56));
+    if n.urgency == Urgency::Critical {
+        p.rounded_rect(
+            Rect::new(r.x(), r.y() + 12.0, 4.0, r.height() - 24.0),
+            2.0,
+            Color::rgb(0xdc, 0x26, 0x26),
+        );
+    }
+    text.draw(
+        p,
+        &text.fit(&n.app, 12.0, r.width() - 32.0),
+        r.x() + 16.0,
+        r.y() + 22.0,
+        12.0,
+        fg_a(shell, 170),
+    );
+    text.draw(
+        p,
+        &text.fit(&n.title, 16.0, r.width() - 32.0),
+        r.x() + 16.0,
+        r.y() + 44.0,
+        16.0,
+        fg(shell),
+    );
+    if !n.body.is_empty() {
+        text.draw(
+            p,
+            &text.fit(&n.body, 13.0, r.width() - 32.0),
+            r.x() + 16.0,
+            r.y() + 64.0,
+            13.0,
+            fg_a(shell, 190),
+        );
+    }
+    for (i, (action_id, label)) in n.actions.iter().take(3).enumerate() {
+        let br = toast_action_rects(r, n.actions.len())[i];
+        let primary = action_id == "default";
+        p.rounded_rect(
+            br,
+            8.0,
+            if primary {
+                accent(shell)
+            } else {
+                fg_a(shell, 34)
+            },
+        );
+        let label = text.fit(label, 13.0, br.width() - 12.0);
+        text.draw(
+            p,
+            &label,
+            br.center().x - text.width(&label, 13.0) / 2.0,
+            br.center().y + 5.0,
+            13.0,
+            if primary { Color::WHITE } else { fg(shell) },
+        );
+    }
+}
+fn alt_tab_rect(w: f32, h: f32, count: usize) -> Rect {
+    let pw = (w - 80.0).clamp(320.0, 760.0);
+    let ph = 64.0 + count.min(8) as f32 * 52.0;
+    Rect::new((w - pw) / 2.0, (h - ph) / 2.0, pw, ph)
+}
+fn draw_alt_tab(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let Some(session) = &shell.alt_tab else {
+        return;
+    };
+    let r = alt_tab_rect(w, h, session.order.len());
+    p.shadow(
+        r,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    p.glass_panel(r, 16.0, panel_bg(shell), 8.0);
+    p.border(r, 16.0, 1.0, fg_a(shell, 56));
+    text.draw(
+        p,
+        "Switch window",
+        r.x() + 24.0,
+        r.y() + 36.0,
+        18.0,
+        fg(shell),
+    );
+    text.draw(
+        p,
+        "Alt+Tab cycles · Enter switches · Esc cancels",
+        r.right() - 24.0 - text.width("Alt+Tab cycles · Enter switches · Esc cancels", 12.0),
+        r.y() + 36.0,
+        12.0,
+        fg_a(shell, 170),
+    );
+    for (i, id) in session.order.iter().take(8).enumerate() {
+        let Some(win) = shell.workspaces.get(*id) else {
+            continue;
+        };
+        let row = Rect::new(
+            r.x() + 16.0,
+            r.y() + 52.0 + i as f32 * 52.0,
+            r.width() - 32.0,
+            44.0,
+        );
+        let selected = i == session.index;
+        p.rounded_rect(
+            row,
+            10.0,
+            if selected {
+                accent(shell)
+            } else {
+                fg_a(shell, 20)
+            },
+        );
+        let fg_row = if selected { Color::WHITE } else { fg(shell) };
+        text.draw(
+            p,
+            &text.fit(&win.title, 15.0, row.width() - 220.0),
+            row.x() + 16.0,
+            row.center().y + 5.0,
+            15.0,
+            fg_row,
+        );
+        let meta = format!(
+            "{} · workspace {}",
+            win.app,
+            win.workspace
+                .map(|ws| (ws + 1).to_string())
+                .unwrap_or_else(|| "all".into())
+        );
+        text.draw(
+            p,
+            &meta,
+            row.right() - 16.0 - text.width(&meta, 12.0),
+            row.center().y + 4.0,
+            12.0,
+            if selected {
+                Color::WHITE.with_alpha(210)
+            } else {
+                fg_a(shell, 170)
+            },
+        );
+    }
+}
+fn quick_tile_rect(body: Rect, i: usize) -> Rect {
+    let cw = body.width() / 3.0;
+    Rect::new(
+        body.x() + (i % 3) as f32 * cw + 5.0,
+        body.y() + (i / 3) as f32 * 104.0,
+        cw - 10.0,
+        94.0,
+    )
+}
+fn notif_action_rect(row: Rect) -> Rect {
+    Rect::new(row.right() - 132.0, row.center().y - 16.0, 116.0, 32.0)
 }
 
 fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
@@ -1866,7 +2221,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 kr.center().x - text.width("End task", 14.0) / 2.0,
                 kr.center().y + 5.0,
                 14.0,
-                Color::WHITE,
+                fg,
             );
             text.draw(
                 p,
@@ -2022,6 +2377,24 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     16.0,
                     pal.text,
                 );
+                if let Some((_, label)) = n
+                    .actions
+                    .iter()
+                    .find(|(id, _)| id != "default")
+                    .or_else(|| n.actions.first())
+                {
+                    let br = notif_action_rect(row);
+                    p.rounded_rect(br, 8.0, accent(shell));
+                    let label = text.fit(label, 13.0, br.width() - 12.0);
+                    text.draw(
+                        p,
+                        &label,
+                        br.center().x - text.width(&label, 13.0) / 2.0,
+                        br.center().y + 5.0,
+                        13.0,
+                        Color::WHITE,
+                    );
+                }
                 let sub = if n.body.is_empty() {
                     n.app.clone()
                 } else {
@@ -2154,7 +2527,118 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 body.x() + gw + 28.0,
                 body.y() + 40.0,
                 14.0,
-                pal.faint,
+                fg_a(shell, 170),
+            );
+        }
+        View::Quick => {
+            let interfaces_up = shell
+                .snapshot
+                .interfaces
+                .iter()
+                .filter(|(_, st)| st == "up")
+                .count();
+            for (i, tile) in quick::tiles(&shell.settings, interfaces_up)
+                .iter()
+                .enumerate()
+            {
+                let cell = quick_tile_rect(body, i);
+                p.rounded_rect(
+                    cell,
+                    14.0,
+                    if tile.on {
+                        accent(shell)
+                    } else if cell.contains(shell.hover) {
+                        fg_a(shell, 44)
+                    } else {
+                        fg_a(shell, 20)
+                    },
+                );
+                let fg_tile = if tile.on { Color::WHITE } else { fg };
+                text.draw(
+                    p,
+                    tile.label,
+                    cell.x() + 16.0,
+                    cell.y() + 34.0,
+                    16.0,
+                    fg_tile,
+                );
+                text.draw(
+                    p,
+                    &text.fit(&tile.detail, 13.0, cell.width() - 32.0),
+                    cell.x() + 16.0,
+                    cell.y() + 58.0,
+                    13.0,
+                    if tile.on {
+                        Color::WHITE.with_alpha(215)
+                    } else {
+                        fg_a(shell, 175)
+                    },
+                );
+                text.draw(
+                    p,
+                    if tile.on { "On" } else { "Off" },
+                    cell.x() + 16.0,
+                    cell.y() + 80.0,
+                    12.0,
+                    if tile.on {
+                        Color::WHITE.with_alpha(215)
+                    } else {
+                        fg_a(shell, 150)
+                    },
+                );
+            }
+            // Volume + brightness steppers.
+            for (row_i, (label, pct)) in [
+                ("Volume", shell.settings.volume_pct),
+                ("Brightness", shell.settings.brightness_pct),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let y = body.y() + 232.0 + row_i as f32 * 64.0;
+                text.draw(p, label, body.x() + 4.0, y + 24.0, 15.0, fg);
+                let minus = Rect::new(body.x() + 150.0, y, 44.0, 40.0);
+                let plus = Rect::new(body.right() - 48.0, y, 44.0, 40.0);
+                for (btn, glyph) in [(minus, "-"), (plus, "+")] {
+                    p.rounded_rect(btn, 9.0, fg_a(shell, 34));
+                    text.draw(
+                        p,
+                        glyph,
+                        btn.center().x - text.width(glyph, 18.0) / 2.0,
+                        btn.center().y + 6.0,
+                        18.0,
+                        fg,
+                    );
+                }
+                let bar = Rect::new(
+                    minus.right() + 16.0,
+                    y + 16.0,
+                    plus.x() - minus.right() - 32.0,
+                    8.0,
+                );
+                p.rounded_rect(bar, 4.0, fg_a(shell, 36));
+                p.rounded_rect(
+                    Rect::new(bar.x(), bar.y(), bar.width() * (*pct as f32 / 100.0), 8.0),
+                    4.0,
+                    accent(shell),
+                );
+                let pct_label = format!("{pct}%");
+                text.draw(
+                    p,
+                    &pct_label,
+                    bar.center().x - text.width(&pct_label, 13.0) / 2.0,
+                    y + 12.0,
+                    13.0,
+                    fg_a(shell, 200),
+                );
+            }
+            text.draw(
+                p,
+                "Tiles apply via nmcli/rfkill/wpctl/backlight when available; otherwise the preference is stored and labelled.",
+                body.x() + 4.0,
+                body.y() + 384.0,
+                12.5,
+                fg_a(shell, 165),
             );
         }
         View::Desktop => {}
@@ -2266,7 +2750,7 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
             Point::new(r.x() + 22.0, r.center().y),
             if compact { 10.0 } else { 13.0 },
             if on {
-                Color::WHITE.with_alpha(60)
+                fg_a(shell, 60)
             } else {
                 accent.with_alpha(200)
             },
@@ -2490,7 +2974,7 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                 card.x() + 36.0 - text.width(&initial, 18.0) / 2.0,
                 card.y() + 42.0,
                 18.0,
-                Color::WHITE,
+                fg,
             );
             text.draw(
                 p,
@@ -2663,11 +3147,102 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
         return;
     }
     let bh = bar_h(shell);
+    // Toast: action buttons invoke, body click = default action
+    // (or dismiss when the sender offered none).
+    if let Some((id, since)) = shell.toast {
+        if since.elapsed() <= Duration::from_secs(8) && toast_rect(w).contains(pt) {
+            let actions = shell
+                .notifications
+                .get(id)
+                .map(|n| n.actions.clone())
+                .unwrap_or_default();
+            let mut invoked = None;
+            for (i, (action_id, _)) in actions.iter().take(3).enumerate() {
+                if toast_action_rects(toast_rect(w), actions.len())[i].contains(pt) {
+                    invoked = Some(action_id.clone());
+                }
+            }
+            if invoked.is_none() {
+                invoked = actions
+                    .iter()
+                    .find(|(a, _)| a == "default")
+                    .map(|(a, _)| a.clone());
+            }
+            shell.toast = None;
+            match invoked {
+                Some(action) => {
+                    shell.service_send(ServiceCommand::InvokeAction {
+                        id: id as u32,
+                        action,
+                    });
+                    // Local mirror: server Closed event also lands,
+                    // but resident notifications stay.
+                    if !shell.notifications.get(id).is_some_and(|n| n.resident) {
+                        shell.notifications.dismiss(id);
+                        shell.persist_notifications();
+                    }
+                    shell.status = "Notification action sent".into();
+                }
+                None => {
+                    shell.service_send(ServiceCommand::Dismiss { id: id as u32 });
+                    shell.notifications.dismiss(id);
+                    shell.persist_notifications();
+                }
+            }
+            return;
+        }
+    }
+    // Alt-Tab overlay rows commit on click.
+    if let Some(session) = shell.alt_tab.clone() {
+        let r = alt_tab_rect(w, h, session.order.len());
+        if r.contains(pt) {
+            for (i, id) in session.order.iter().take(8).enumerate() {
+                let row = Rect::new(
+                    r.x() + 16.0,
+                    r.y() + 52.0 + i as f32 * 52.0,
+                    r.width() - 32.0,
+                    44.0,
+                );
+                if row.contains(pt) {
+                    shell.workspaces.focus(*id);
+                    shell.alt_tab = None;
+                    shell.status = format!(
+                        "Workspace {} · {}",
+                        shell.workspaces.current + 1,
+                        shell
+                            .workspaces
+                            .get(*id)
+                            .map(|win| win.title.clone())
+                            .unwrap_or_default()
+                    );
+                    return;
+                }
+            }
+            return;
+        }
+        shell.alt_tab = None;
+        return;
+    }
+    for i in 0..shell.workspaces.count {
+        if workspace_chip_rect(i, w, h, bh, shell.workspaces.count).contains(pt) {
+            shell.workspaces.switch_workspace(i);
+            shell.status = format!("Workspace {}", i + 1);
+            return;
+        }
+    }
     if start_rect(h, bh).contains(pt) {
         shell.view = if shell.view == View::Launcher {
             View::Desktop
         } else {
             View::Launcher
+        };
+        return;
+    }
+    if x >= w - 142.0 && y >= h - bh {
+        shell.view = if shell.view == View::Quick {
+            View::Desktop
+        } else {
+            View::Quick
         };
         return;
     }
@@ -2868,17 +3443,22 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
         }
         View::Notifications => {
             if clear_btn_rect(body).contains(pt) {
+                for n in shell.notifications.items() {
+                    shell.service_send(ServiceCommand::Dismiss { id: n.id as u32 });
+                }
                 shell.notifications.clear();
+                shell.toast = None;
+                shell.persist_notifications();
                 return;
             }
-            let ids: Vec<u64> = shell
+            let items: Vec<Notification> = shell
                 .notifications
                 .items()
                 .iter()
                 .take(6)
-                .map(|n| n.id)
+                .cloned()
                 .collect();
-            for (i, id) in ids.iter().enumerate() {
+            for (i, n) in items.iter().enumerate() {
                 let row = Rect::new(
                     body.x(),
                     body.y() + 48.0 + i as f32 * 74.0,
@@ -2886,8 +3466,71 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                     66.0,
                 );
                 if row.contains(pt) {
-                    shell.notifications.dismiss(*id);
-                    shell.status = "Notification dismissed".into();
+                    // Action chip first, then default action, else dismiss.
+                    let chip_action = n
+                        .actions
+                        .iter()
+                        .find(|(id, _)| id != "default")
+                        .or_else(|| n.actions.first());
+                    if notif_action_rect(row).contains(pt) {
+                        if let Some((action, _)) = chip_action {
+                            shell.service_send(ServiceCommand::InvokeAction {
+                                id: n.id as u32,
+                                action: action.clone(),
+                            });
+                            if !n.resident {
+                                shell.notifications.dismiss(n.id);
+                            }
+                            shell.persist_notifications();
+                            shell.status = "Notification action sent".into();
+                            return;
+                        }
+                    }
+                    if let Some((action, _)) = n.actions.iter().find(|(id, _)| id == "default") {
+                        shell.service_send(ServiceCommand::InvokeAction {
+                            id: n.id as u32,
+                            action: action.clone(),
+                        });
+                        if !n.resident {
+                            shell.notifications.dismiss(n.id);
+                        }
+                        shell.status = "Notification opened".into();
+                    } else {
+                        shell.service_send(ServiceCommand::Dismiss { id: n.id as u32 });
+                        shell.notifications.dismiss(n.id);
+                        shell.status = "Notification dismissed".into();
+                    }
+                    shell.persist_notifications();
+                    return;
+                }
+            }
+        }
+        View::Quick => {
+            let interfaces_up = shell
+                .snapshot
+                .interfaces
+                .iter()
+                .filter(|(_, st)| st == "up")
+                .count();
+            for (i, tile) in quick::tiles(&shell.settings, interfaces_up)
+                .iter()
+                .enumerate()
+            {
+                if quick_tile_rect(body, i).contains(pt) {
+                    shell.settings_action(tile.apply_id, Action::Toggle, None);
+                    return;
+                }
+            }
+            for (row_i, id) in ["sound.volume", "display.brightness"].iter().enumerate() {
+                let y = body.y() + 232.0 + row_i as f32 * 64.0;
+                let minus = Rect::new(body.x() + 150.0, y, 44.0, 40.0);
+                let plus = Rect::new(body.right() - 48.0, y, 44.0, 40.0);
+                if minus.contains(pt) {
+                    shell.settings_action(id, Action::Step(-1), None);
+                    return;
+                }
+                if plus.contains(pt) {
+                    shell.settings_action(id, Action::Step(1), None);
                     return;
                 }
             }
@@ -2895,6 +3538,8 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
         View::Clipboard => {
             if clear_btn_rect(body).contains(pt) {
                 shell.clipboard.clear();
+                shell.persist_clipboard();
+                shell.status = "Clipboard history cleared".into();
                 return;
             }
             let entries: Vec<String> = shell.clipboard.entries().iter().take(8).cloned().collect();
@@ -3043,6 +3688,87 @@ fn settings_cli(args: &[String]) -> i32 {
 }
 
 
+#[cfg(unix)]
+fn start_notification_server(shell: &mut Shell) {
+    use crabby_shell::services::{spawn_notification_server, NotificationService};
+    let (events_tx, events_rx) = std::sync::mpsc::channel();
+    let (cmds_tx, cmds_rx) = std::sync::mpsc::channel();
+    let mut service = NotificationService::new(shell.notifications.clone());
+    service.do_not_disturb = shell.settings.do_not_disturb;
+    let replace = std::env::var("CRABBY_NOTIFICATIONS_REPLACE").as_deref() == Ok("1");
+    spawn_notification_server(service, events_tx, cmds_rx, replace);
+    shell.service_events = Some(events_rx);
+    shell.service_cmds = Some(cmds_tx);
+}
+#[cfg(not(unix))]
+fn start_notification_server(_shell: &mut Shell) {}
+
+/// Headless notification server: same D-Bus service, events
+/// printed, history persisted. For distro sessions without the
+/// shell window, and for integration tests.
+fn serve_notifications_headless() {
+    #[cfg(unix)]
+    {
+        use crabby_shell::services::{spawn_notification_server, NotificationService};
+        let center = NotificationCenter::load_from(&notifications_path(), 50);
+        let settings = Settings::load();
+        let (events_tx, events_rx) = std::sync::mpsc::channel();
+        let (_cmds_tx, cmds_rx) = std::sync::mpsc::channel();
+        let mut service = NotificationService::new(center.clone());
+        service.do_not_disturb = settings.do_not_disturb;
+        let replace = std::env::var("CRABBY_NOTIFICATIONS_REPLACE").as_deref() == Ok("1");
+        spawn_notification_server(service, events_tx, cmds_rx, replace);
+        let mut mirror = center;
+        for event in events_rx {
+            match event {
+                ServiceEvent::Posted {
+                    notification,
+                    suppressed,
+                } => {
+                    println!(
+                        "notification {} from {}: {}{}",
+                        notification.id,
+                        notification.app,
+                        notification.title,
+                        if suppressed { " (suppressed)" } else { "" }
+                    );
+                    mirror.upsert(notification);
+                    let _ = mirror.save_to(&notifications_path());
+                }
+                ServiceEvent::Closed { id, reason } => {
+                    println!("notification {id} closed (reason {reason})");
+                    mirror.dismiss(u64::from(id));
+                    let _ = mirror.save_to(&notifications_path());
+                }
+                ServiceEvent::Status(status) => {
+                    println!("{status}");
+                    if status.contains("another server owns") || status.contains("no session bus") {
+                        std::process::exit(2);
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        eprintln!("notification server is Unix only");
+        std::process::exit(1);
+    }
+}
+
+fn print_help() {
+    println!(
+        "crabby-shell — Crabby Shell (taskbar, launcher, services)\n\
+         Usage:\n  crabby-shell                     run the shell\n\
+         \x20 crabby-shell --screenshot [full|window]\n\
+         \x20 crabby-shell --serve-notifications   headless notification server\n\
+         Env: CRABBY_SHELL_VIEW, CRABBY_SHELL_THEME=light|dark|glass,\n\
+         \x20    CRABBY_NOTIFICATIONS_SERVER=0, CRABBY_NOTIFICATIONS_REPLACE=1,\n\
+         \x20    CRABBY_SCREENSHOT_BACKEND=portal|x11|auto, CRABBY_SCREENSHOT_DIR"
+    );
+}
+
+
 fn view_from_name(name: &str) -> Option<View> {
     Some(match name {
         "launcher" | "apps" => View::Launcher,
@@ -3052,30 +3778,53 @@ fn view_from_name(name: &str) -> Option<View> {
         "notifications" => View::Notifications,
         "clipboard" => View::Clipboard,
         "calculator" => View::Calculator,
+        "quick" => View::Quick,
         "desktop" => View::Desktop,
         _ => return None,
     })
 }
 
+
 fn main() {
-    // Semantic settings CLI: crabby-shell settings list|get|set|reset
-    let argv: Vec<String> = std::env::args().skip(1).collect();
-    if argv.first().map(|a| a.as_str()) == Some("settings") {
-        std::process::exit(settings_cli(&argv[1..]));
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print_help();
+        return;
     }
-    // CLI: --view=<view> (desktop entries use it for Settings),
-    // --list-suite (registry dump for installers/QA), --help.
+    if args.first().map(String::as_str) == Some("--screenshot") {
+        let mode = match args.get(1).map(String::as_str) {
+            Some("window") => CaptureMode::ActiveWindow,
+            _ => CaptureMode::FullScreen,
+        };
+        match capture_to_file(mode, &screenshot_dir(), unix_now(), tz_offset()) {
+            Ok(out) => {
+                println!(
+                    "screenshot saved: {} ({}x{}, {:?})",
+                    out.path.display(),
+                    out.width,
+                    out.height,
+                    out.backend
+                );
+            }
+            Err(e) => {
+                eprintln!("screenshot failed: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.first().map(String::as_str) == Some("--serve-notifications") {
+        serve_notifications_headless();
+        return;
+    }
+    if args.first().map(String::as_str) == Some("settings") {
+        std::process::exit(settings_cli(&args[1..]));
+    }
     let mut arg_view: Option<View> = None;
-    for arg in std::env::args().skip(1) {
+    for arg in &args {
         match arg.as_str() {
             "--list-suite" => {
                 print!("{}", suite_listing());
-                return;
-            }
-            "--help" | "-h" => {
-                println!(
-                    "Crabby Shell\nUsage: crabby-shell [--view=launcher|tasks|settings|suite|notifications|clipboard|calculator] [--list-suite]"
-                );
                 return;
             }
             _ => {
@@ -3118,6 +3867,33 @@ fn main() {
         for k in ["1", "2", "8", "+", "6", "4", "*", "2"] {
             shell.calc.press(k);
         }
+        // QA seed: workspaces + Alt-Tab + toast with actions.
+        shell
+            .workspaces
+            .add_window(1, "Files - Documents", "crabbyfiles", Some(0));
+        shell.workspaces.add_window(2, "Terminal", "xterm", Some(0));
+        shell
+            .workspaces
+            .add_window(3, "Browser - CrabbyFiles", "firefox", Some(1));
+        shell.workspaces.focus(1);
+        shell.workspaces.set_urgent(3);
+        if std::env::var("CRABBY_SHELL_VIEW").as_deref() == Ok("alttab") {
+            shell.alt_tab = AltTabSession::begin(&shell.workspaces, false);
+        }
+        let mut toast = Notification::new(
+            900,
+            "CrabbyFiles",
+            "Copy complete",
+            "12 files copied to Documents",
+            Urgency::Normal,
+            now,
+        );
+        toast.actions = vec![
+            ("default".into(), "Open folder".into()),
+            ("undo".into(), "Undo".into()),
+        ];
+        shell.notifications.upsert(toast);
+        shell.toast = Some((900, Instant::now()));
     }
     if let Ok(path) = std::env::var("CRABBY_SHELL_RENDER") {
         let (w, h) = (1280u32, 800u32);
@@ -3134,6 +3910,12 @@ fn main() {
         std::fs::write(&path, ppm).expect("write render");
         println!("rendered {path}");
         return;
+    }
+
+    // Notification server thread (real org.freedesktop.Notifications
+    // unless another daemon owns the name or it is disabled).
+    if std::env::var("CRABBY_NOTIFICATIONS_SERVER").as_deref() != Ok("0") {
+        start_notification_server(&mut shell);
     }
 
     let config = WindowConfig {
@@ -3165,7 +3947,9 @@ fn main() {
                 ..
             }) => click(&mut shell, x as f32, y as f32, w as f32, h as f32),
             Some(Event::PasteText(s)) => {
-                shell.clipboard.push(&s);
+                if shell.clipboard.push(&s) {
+                    shell.persist_clipboard();
+                }
             }
             Some(Event::Text(s)) => {
                 if shell.view == View::Launcher {
@@ -3179,8 +3963,48 @@ fn main() {
                 }
             }
             Some(Event::Key {
-                key, pressed: true, ..
+                key,
+                pressed: true,
+                modifiers,
             }) => match key {
+                // Alt-Tab / Super-Tab switcher.
+                Key::Tab if modifiers.alt || modifiers.meta => match &mut shell.alt_tab {
+                    Some(session) => session.cycle(modifiers.shift),
+                    None => {
+                        shell.alt_tab = AltTabSession::begin(&shell.workspaces, modifiers.shift);
+                        if shell.alt_tab.is_none() {
+                            shell.status = "No windows yet. Launch an app first.".into();
+                        }
+                    }
+                },
+                Key::Enter if shell.alt_tab.is_some() => {
+                    if let Some(session) = shell.alt_tab.take() {
+                        if let Some(id) = session.commit(&mut shell.workspaces) {
+                            shell.status = format!(
+                                "Workspace {} · {}",
+                                shell.workspaces.current + 1,
+                                shell
+                                    .workspaces
+                                    .get(id)
+                                    .map(|win| win.title.clone())
+                                    .unwrap_or_default()
+                            );
+                        }
+                    }
+                }
+                Key::Escape if shell.alt_tab.is_some() => shell.alt_tab = None,
+                Key::Left if modifiers.ctrl && modifiers.alt => {
+                    shell.workspaces.switch_relative(-1);
+                    shell.status = format!("Workspace {}", shell.workspaces.current + 1);
+                }
+                Key::Right if modifiers.ctrl && modifiers.alt => {
+                    shell.workspaces.switch_relative(1);
+                    shell.status = format!("Workspace {}", shell.workspaces.current + 1);
+                }
+                Key::Char(c @ '1'..='9') if modifiers.ctrl && modifiers.alt => {
+                    shell.workspaces.switch_workspace((c as u8 - b'1') as usize);
+                    shell.status = format!("Workspace {}", shell.workspaces.current + 1);
+                }
                 Key::Escape => shell.view = View::Desktop,
                 Key::Down if shell.view == View::Control => {
                     shell.category = shell.category.shifted(1);
@@ -3268,6 +4092,95 @@ fn main() {
             },
             _ => {}
         }
+        // Drain notification-server events into the UI mirror.
+        if let Some(rx) = &shell.service_events {
+            while let Ok(event) = rx.try_recv() {
+                match event {
+                    ServiceEvent::Posted {
+                        notification,
+                        suppressed,
+                    } => {
+                        let id = notification.id;
+                        shell.notifications.upsert(notification);
+                        if !suppressed {
+                            shell.toast = Some((id, Instant::now()));
+                        }
+                        shell.persist_notifications();
+                        dirty = true;
+                    }
+                    ServiceEvent::Closed { id, .. } => {
+                        shell.notifications.dismiss(u64::from(id));
+                        if shell.toast.is_some_and(|(tid, _)| tid == u64::from(id)) {
+                            shell.toast = None;
+                        }
+                        shell.persist_notifications();
+                        dirty = true;
+                    }
+                    ServiceEvent::Status(status) => {
+                        shell.status = status;
+                        dirty = true;
+                    }
+                }
+            }
+        }
+        // Screenshot result from the capture thread.
+        if let Some(rx) = &shell.capture_rx {
+            if let Ok(result) = rx.try_recv() {
+                shell.capture_rx = None;
+                match result {
+                    Ok(out) => {
+                        shell.status = format!(
+                            "Screenshot saved: {} ({}x{}, {:?})",
+                            out.path.display(),
+                            out.width,
+                            out.height,
+                            out.backend
+                        );
+                        let msg = shell.status.clone();
+                        shell.notify("Screenshot saved", &msg, Urgency::Low);
+                    }
+                    Err(e) => {
+                        // Honest fallback: save our own framebuffer
+                        // and label it, never pretend it is the
+                        // whole desktop.
+                        let scale = window.scale_factor();
+                        let (pw, ph) = (
+                            ((w as f32 * scale) as u32).max(1),
+                            ((h as f32 * scale) as u32).max(1),
+                        );
+                        let mut fb = Framebuffer::new(pw, ph);
+                        draw(&shell, &text, &mut fb, w as f32, h as f32, scale);
+                        match save_screenshot_png(
+                            &screenshot_dir(),
+                            pw,
+                            ph,
+                            fb.pixels(),
+                            unix_now(),
+                            tz_offset(),
+                        ) {
+                            Ok(path) => {
+                                shell.status = format!(
+                                    "Screen capture unavailable ({e}); saved shell window instead: {}",
+                                    path.display()
+                                );
+                                let msg = shell.status.clone();
+                                shell.notify(
+                                    "Screenshot saved (shell only)",
+                                    &msg,
+                                    Urgency::Normal,
+                                );
+                            }
+                            Err(e2) => {
+                                shell.status = format!("Screenshot failed: {e}; fallback: {e2}");
+                                let msg = shell.status.clone();
+                                shell.notify("Screenshot failed", &msg, Urgency::Normal);
+                            }
+                        }
+                    }
+                }
+                dirty = true;
+            }
+        }
         // Pending platform actions queued by click/key handling.
         if shell.want_clipboard_read {
             shell.want_clipboard_read = false;
@@ -3276,35 +4189,21 @@ fn main() {
         if let Some(text_to_copy) = shell.pending_clipboard_set.take() {
             window.set_clipboard_text(text_to_copy);
         }
-        if shell.pending_screenshot {
-            shell.pending_screenshot = false;
-            // Capture the desktop (no open panel) at device pixels.
-            let scale = window.scale_factor();
-            let (pw, ph) = (
-                ((w as f32 * scale) as u32).max(1),
-                ((h as f32 * scale) as u32).max(1),
-            );
-            let mut fb = Framebuffer::new(pw, ph);
-            draw(&shell, &text, &mut fb, w as f32, h as f32, scale);
-            match save_screenshot_png(
-                &screenshot_dir(),
-                pw,
-                ph,
-                fb.pixels(),
-                unix_now(),
-                tz_offset(),
-            ) {
-                Ok(path) => {
-                    shell.status = format!("Screenshot saved: {}", path.display());
-                    let msg = shell.status.clone();
-                    shell.notify("Screenshot saved", &msg, Urgency::Low);
-                }
-                Err(e) => {
-                    shell.status = format!("Screenshot failed: {e}");
-                    let msg = shell.status.clone();
-                    shell.notify("Screenshot failed", &msg, Urgency::Normal);
-                }
-            }
+        if let Some(mode) = shell.pending_screenshot.take() {
+            // Real capture on a thread (portal may show a picker);
+            // the panel is already closed so we are not in the shot
+            // more than the taskbar itself.
+            let (tx, rx) = std::sync::mpsc::channel();
+            shell.capture_rx = Some(rx);
+            shell.status = "Capturing screenshot...".into();
+            std::thread::spawn(move || {
+                let _ = tx.send(capture_to_file(
+                    mode,
+                    &screenshot_dir(),
+                    unix_now(),
+                    tz_offset(),
+                ));
+            });
             dirty = true;
         }
         if shell.view == View::Tasks && shell.last_refresh.elapsed() > Duration::from_secs(2) {
