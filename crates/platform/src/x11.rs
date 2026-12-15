@@ -62,6 +62,8 @@ const PROP_MODE_REPLACE: c_int = 0;
 const XA_PRIMARY: Atom = 1;
 const XA_ATOM: Atom = 4;
 const XA_STRING: Atom = 31;
+const XA_WM_NAME: Atom = 39;
+const XA_WM_ICON_NAME: Atom = 37;
 const CURRENT_TIME: c_ulong = 0;
 const GRAB_SUCCESS: c_int = 0;
 const GRAB_MODE_ASYNC: c_int = 1;
@@ -290,7 +292,6 @@ extern "C" {
     fn XMapWindow(dpy: *mut Display, w: XID) -> c_int;
     fn XRaiseWindow(dpy: *mut Display, w: XID) -> c_int;
     fn XSetInputFocus(dpy: *mut Display, focus: XID, revert_to: c_int, time: c_ulong) -> c_int;
-    fn XStoreName(dpy: *mut Display, w: XID, name: *const c_char) -> c_int;
     fn XInternAtom(dpy: *mut Display, name: *const c_char, only_if_exists: c_int) -> Atom;
     fn XSetWMProtocols(dpy: *mut Display, w: XID, protocols: *mut Atom, count: c_int) -> c_int;
     fn XCreateGC(dpy: *mut Display, drawable: XID, mask: c_ulong, values: *mut c_void) -> GC;
@@ -632,6 +633,22 @@ pub(crate) fn key_from_keysym(sym: c_ulong) -> Key {
             _ => Key::Unknown(sym as u32),
         },
     }
+}
+
+/// Latin-1 encoding of a window title for legacy WM_NAME:
+/// characters Latin-1 cannot represent become '-' (dashes) or '?'.
+fn latin1_title(title: &str) -> Vec<u8> {
+    title
+        .chars()
+        .map(|c| match c {
+            '\u{2014}' | '\u{2013}' | '\u{2212}' => b'-',
+            '\u{2018}' | '\u{2019}' => b'\'',
+            '\u{201C}' | '\u{201D}' => b'"',
+            '\u{2026}' => b'.',
+            c if (c as u32) < 0x100 && c != '\0' => c as u8,
+            _ => b'?',
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy, Default)]
@@ -2431,11 +2448,40 @@ impl Window for X11Window {
     }
 
     fn set_title(&mut self, title: &str) {
-        if let Ok(c) = CString::new(title) {
-            unsafe {
-                XStoreName(self.display, self.window, c.as_ptr());
-                XFlush(self.display);
+        // EWMH _NET_WM_NAME is UTF8_STRING; legacy WM_NAME is
+        // Latin-1 (STRING). XStoreName alone stored our UTF-8
+        // bytes as Latin-1, so "zelenin \u{2014} CrabbyFiles"
+        // showed as mojibake on Arch (issue #1). Set both, with a
+        // transliterated Latin-1 fallback for old WMs.
+        let clean: String = title.chars().filter(|c| *c != '\0').collect();
+        let latin1 = latin1_title(&clean);
+        unsafe {
+            for (property, ty, bytes) in [
+                (
+                    self.atom("_NET_WM_NAME"),
+                    self.atoms.utf8_string,
+                    clean.as_bytes(),
+                ),
+                (XA_WM_NAME, XA_STRING, latin1.as_slice()),
+                (
+                    self.atom("_NET_WM_ICON_NAME"),
+                    self.atoms.utf8_string,
+                    clean.as_bytes(),
+                ),
+                (XA_WM_ICON_NAME, XA_STRING, latin1.as_slice()),
+            ] {
+                XChangeProperty(
+                    self.display,
+                    self.window,
+                    property,
+                    ty,
+                    8,
+                    PROP_MODE_REPLACE,
+                    bytes.as_ptr(),
+                    bytes.len() as c_int,
+                );
             }
+            XFlush(self.display);
         }
     }
 
@@ -2632,6 +2678,56 @@ mod tests {
         assert_eq!(key_from_keysym(b'a' as c_ulong), Key::Char('a'));
         assert_eq!(key_from_keysym(0xffbe), Key::F(1));
         assert_eq!(key_from_keysym(0xff51), Key::Left);
+    }
+
+    #[test]
+    fn latin1_title_transliterates_dashes() {
+        assert_eq!(
+            latin1_title("zelenin \u{2014} CrabbyFiles"),
+            b"zelenin - CrabbyFiles".to_vec()
+        );
+        assert_eq!(
+            latin1_title("caf\u{e9} \u{65e5}"),
+            vec![b'c', b'a', b'f', 0xe9, b' ', b'?']
+        );
+    }
+
+    #[test]
+    fn xvfb_title_is_utf8_net_wm_name() {
+        let Some(_xvfb) = start_xvfb(191) else { return };
+        let mut win = small_window("zelenin \u{2014} CrabbyFiles");
+        win.set_title("zelenin \u{2014} CrabbyFiles");
+        let read_prop = |property: Atom| -> (Atom, Vec<u8>) {
+            unsafe {
+                let (mut ty, mut format, mut nitems, mut after) =
+                    (0 as Atom, 0 as c_int, 0 as c_ulong, 0 as c_ulong);
+                let mut data: *mut u8 = ptr::null_mut();
+                let status = XGetWindowProperty(
+                    win.display,
+                    win.window,
+                    property,
+                    0,
+                    1024,
+                    0,
+                    0, // AnyPropertyType
+                    &mut ty,
+                    &mut format,
+                    &mut nitems,
+                    &mut after,
+                    &mut data,
+                );
+                assert_eq!(status, 0);
+                let bytes = std::slice::from_raw_parts(data, nitems as usize).to_vec();
+                XFree(data as *mut c_void);
+                (ty, bytes)
+            }
+        };
+        let (ty, bytes) = read_prop(win.atom("_NET_WM_NAME"));
+        assert_eq!(ty, win.atoms.utf8_string);
+        assert_eq!(bytes, "zelenin \u{2014} CrabbyFiles".as_bytes());
+        let (ty, bytes) = read_prop(XA_WM_NAME);
+        assert_eq!(ty, XA_STRING);
+        assert_eq!(bytes, b"zelenin - CrabbyFiles".to_vec());
     }
 
     #[test]
