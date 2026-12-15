@@ -1,0 +1,26 @@
+[package]
+name = "crabby-clipboard"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Crabby Clipboard: clipboard history with search, pins, kind detection and sensitive-entry masking on the Crabby UI engine"
+
+[[bin]]
+name = "crabby-clipboard"
+path = "src/main.rs"
+
+# NOTE(coordinator): built in isolation, NOT yet a member of the root
+# workspace. The empty [workspace] table keeps
+# `cargo test --manifest-path crates/crabby-clipboard/Cargo.toml`
+# working standalone. Integration: add "crates/crabby-clipboard" to
+# the root members, delete this table and this crate's Cargo.lock.
+# Path dependencies are pure-Rust engine crates only (ADR 0002);
+# no new external dependencies.
+[workspace]
+
+[dependencies]
+foundation = { path = "../foundation" }
+platform = { path = "../platform" }
+render = { path = "../render" }
+crabby-text = { path = "../text" }
+ui = { path = "../ui" }
