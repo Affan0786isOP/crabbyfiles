@@ -1,0 +1,98 @@
+//! Crabby Image Viewer — standalone photo viewer on the Crabby UI
+//! engine (own platform/render/text/theme crates, pure Rust, no
+//! frameworks, no webview).
+//!
+//! The library half is window-free and fully unit-tested:
+//! - [`gallery`]: sibling-image discovery, natural sort, navigation.
+//! - [`view`]: zoom/pan/rotate transform + bilinear blitter.
+//! - [`exif`]: camera/lens/exposure/GPS from JPEG/PNG/WebP/TIFF.
+//!
+//! The binary (`src/main.rs`) is the chrome: toolbar, filmstrip,
+//! grid gallery, EXIF panel, slideshow, drag-and-drop, paste.
+
+pub mod exif;
+pub mod gallery;
+pub mod view;
+
+pub use exif::{format_name, human_bytes, parse_exif_fields};
+pub use gallery::{is_image_path, scan_gallery, Gallery};
+pub use view::{blit_fit, blit_transformed, fit_scale, Rotation, ViewTransform};
+
+use render::Image;
+
+/// Deterministic synthetic "photo" for `--demo` and screenshot QA:
+/// gradient sky, sun, layered hills and a crab-orange accent, varied
+/// by seed so a demo gallery looks like distinct shots. Also used by
+/// tests that need a non-trivial image without fixture files.
+pub fn synthetic_photo(seed: u32, width: u32, height: u32) -> Image {
+    let palettes: [((u8, u8, u8), (u8, u8, u8), (u8, u8, u8)); 6] = [
+        ((0x2b, 0x5e, 0xa7), (0xf2, 0xa6, 0x5a), (0x1e, 0x3a, 0x5f)), // dusk coast
+        ((0x7e, 0xc8, 0xe3), (0xff, 0xf3, 0xb0), (0x2d, 0x6a, 0x4f)), // alpine noon
+        ((0x3a, 0x2e, 0x5c), (0xf0, 0x64, 0x23), (0x16, 0x2c, 0x47)), // crab sunset
+        ((0x0f, 0x4c, 0x5c), (0x9a, 0xe6, 0xb8), (0x08, 0x2f, 0x3a)), // lagoon
+        ((0xc9, 0x7b, 0x4a), (0xff, 0xd9, 0xa0), (0x5c, 0x33, 0x17)), // desert
+        ((0x48, 0x5a, 0x8a), (0xe8, 0xec, 0xf5), (0x24, 0x2e, 0x4a)), // overcast peak
+    ];
+    let (sky, glow, hill) = palettes[(seed as usize) % palettes.len()];
+    let sun_x = width as f32 * (0.22 + 0.11 * (seed % 5) as f32);
+    let sun_y = height as f32 * (0.24 + 0.05 * (seed % 3) as f32);
+    let sun_r = height as f32 * 0.11;
+    let phase = seed as f32 * 1.7;
+    let mut pixels = Vec::with_capacity((width * height) as usize);
+    for y in 0..height {
+        let t = y as f32 / height.max(1) as f32;
+        for x in 0..width {
+            let fx = x as f32 / width.max(1) as f32;
+            // Sky gradient toward the glow colour near the horizon.
+            let mut r = sky.0 as f32 + (glow.0 as f32 - sky.0 as f32) * t * t;
+            let mut g = sky.1 as f32 + (glow.1 as f32 - sky.1 as f32) * t * t;
+            let mut b = sky.2 as f32 + (glow.2 as f32 - sky.2 as f32) * t * t;
+            // Sun disc + halo.
+            let d = ((x as f32 - sun_x).powi(2) + (y as f32 - sun_y).powi(2)).sqrt();
+            if d < sun_r {
+                r = 255.0;
+                g = 244.0;
+                b = 214.0;
+            } else if d < sun_r * 2.6 {
+                let halo = 1.0 - (d - sun_r) / (sun_r * 1.6);
+                r += (255.0 - r) * halo * 0.35;
+                g += (230.0 - g) * halo * 0.35;
+                b += (180.0 - b) * halo * 0.35;
+            }
+            // Two sine hill layers.
+            let ridge1 = 0.62 + 0.07 * (fx * 6.0 + phase).sin() + 0.03 * (fx * 13.0).cos();
+            let ridge2 = 0.78 + 0.05 * (fx * 4.0 - phase).cos();
+            if t > ridge2 {
+                r = hill.0 as f32 * 0.72;
+                g = hill.1 as f32 * 0.72;
+                b = hill.2 as f32 * 0.72;
+            } else if t > ridge1 {
+                r = hill.0 as f32;
+                g = hill.1 as f32;
+                b = hill.2 as f32;
+            }
+            pixels.push(
+                0xff00_0000
+                    | ((r.clamp(0.0, 255.0) as u32) << 16)
+                    | ((g.clamp(0.0, 255.0) as u32) << 8)
+                    | (b.clamp(0.0, 255.0) as u32),
+            );
+        }
+    }
+    Image::new(width, height, pixels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn synthetic_photo_is_deterministic_and_varied() {
+        let a = synthetic_photo(2, 64, 48);
+        let b = synthetic_photo(2, 64, 48);
+        let c = synthetic_photo(3, 64, 48);
+        assert_eq!(a.pixels, b.pixels);
+        assert_ne!(a.pixels, c.pixels);
+        assert_eq!(a.pixels.len(), 64 * 48);
+    }
+}
