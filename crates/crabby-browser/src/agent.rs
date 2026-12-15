@@ -462,6 +462,9 @@ impl AgentApi {
             Address::Search { query, url } => {
                 Ok(NavEntry::new(url.display(), format!("{query} - Search")))
             }
+            // Agents may not open data: URLs (arbitrary embedded
+            // documents would also leak into audit details).
+            Address::Data { .. } => Err("data: URLs are not agent-openable".into()),
             Address::Invalid { reason, .. } => Err(reason),
         }
     }

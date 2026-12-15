@@ -15,13 +15,14 @@
 //! Sending: queueing a draft to the Outbox needs the separate
 //! `can_send` permission and always requires explicit
 //! confirmation, even when the host disabled confirmation for
-//! ordinary control actions. SMTP is not implemented, so a
-//! queued draft is labelled queued, never sent, and
-//! `send_message` always refuses with that reason. There is
+//! ordinary control actions. The IMAP/SMTP protocol layer exists
+//! (`protocol` module) but this facade holds no account
+//! credentials or transport, so a queued draft is labelled
+//! queued, never sent, and `send_message` always refuses. There is
 //! deliberately no permanent-delete verb (trash only, like the
 //! file agent API), no move into Sent/Outbox (that would fake
 //! a sent state), no rules mutation (rules can auto-trash
-//! mail), and no account/sync verbs (no IMAP, no credentials).
+//! mail), and no account/sync verbs (no credentials in this facade).
 //! Library facade only, not a network service or MCP endpoint;
 //! see README.
 
@@ -373,7 +374,7 @@ impl AgentApi {
             "allowed".to_string()
         };
         let send_reason = if p.can_send {
-            "allowed only with explicit confirmation (always required); queues to Outbox, SMTP not implemented".to_string()
+            "allowed only with explicit confirmation (always required); queues to Outbox; facade has no SMTP transport/credentials".to_string()
         } else {
             "permission denied: sending needs its own grant".to_string()
         };
@@ -450,7 +451,7 @@ impl AgentApi {
             ),
             info(
                 "queue_draft",
-                "Queue a draft to the Outbox (queued, not sent: no SMTP yet)",
+                "Queue a draft to the Outbox (queued, not sent by this facade)",
                 p.can_send,
                 true,
                 send_reason,
@@ -460,7 +461,7 @@ impl AgentApi {
                 "Send mail over SMTP",
                 false,
                 false,
-                "not implemented: SMTP sending does not exist yet; queue_draft is the honest path"
+                "unavailable via agent facade: no SMTP transport/credentials here; queue_draft is the honest path"
                     .into(),
             ),
             info(
@@ -475,7 +476,7 @@ impl AgentApi {
                 "Sync an account over IMAP",
                 false,
                 false,
-                "not implemented: IMAP sync does not exist yet".into(),
+                "unavailable via agent facade: no IMAP transport/credentials here".into(),
             ),
         ]
     }
@@ -727,8 +728,8 @@ impl AgentApi {
     }
 
     /// Queue a draft to the Outbox. Needs `can_send` and always
-    /// explicit confirmation. The result is queued, never sent:
-    /// SMTP is not implemented.
+    /// explicit confirmation. The result is queued, never sent
+    /// by this facade (no transport/credentials).
     pub fn queue_draft(
         &mut self,
         draft_id: &str,
@@ -808,7 +809,8 @@ impl AgentApi {
         }
     }
 
-    /// SMTP send. Always refuses until sending exists, whatever
+    /// SMTP send. Always refuses in this facade (no transport
+    /// or credentials), whatever
     /// the permissions, and the attempt is audited so an agent
     /// cannot quietly believe mail went out.
     pub fn send_message(
@@ -820,12 +822,12 @@ impl AgentApi {
         self.log(
             now,
             "send_message",
-            format!("refused send of {draft_id}: SMTP not implemented"),
+            format!("refused send of {draft_id}: no SMTP transport in agent facade"),
             false,
             "no state changed; nothing was sent",
         );
         Err(
-            "SMTP sending is not implemented yet in Crabby Mail; queue_draft queues to the Outbox instead"
+            "agent facade has no SMTP transport/credentials; queue_draft queues to the Outbox instead"
                 .into(),
         )
     }
@@ -982,7 +984,7 @@ mod tests {
         // the host disabled it for ordinary control.
         assert!(api.queue_draft(&draft, false, now).is_err());
         let entry = api.queue_draft(&draft, true, now).unwrap();
-        assert!(entry.state.label().contains("not implemented"));
+        assert!(entry.state.label().contains("will send when connected"));
         let outbox = api
             .store
             .system_folder(&account, FolderKind::Outbox)
