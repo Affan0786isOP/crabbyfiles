@@ -1,6 +1,6 @@
 [package]
 name = "crabby-clock"
-version = "0.1.0"
+version = "0.1.3"
 edition = "2021"
 license = "MIT"
 description = "Crabby Clock: world clock, stopwatch, countdown timers and alarms on the Crabby UI engine"
@@ -9,14 +9,6 @@ description = "Crabby Clock: world clock, stopwatch, countdown timers and alarms
 name = "crabby-clock"
 path = "src/main.rs"
 
-# NOTE(coordinator): built in isolation, NOT yet a member of the root
-# workspace. The empty [workspace] table keeps
-# `cargo test --manifest-path crates/crabby-clock/Cargo.toml`
-# working standalone. Integration: add "crates/crabby-clock" to the
-# root members, delete this table and this crate's Cargo.lock.
-# Path dependencies are pure-Rust engine crates only (ADR 0002);
-# no new external dependencies.
-[workspace]
 
 [dependencies]
 foundation = { path = "../foundation" }
