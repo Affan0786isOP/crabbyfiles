@@ -20,13 +20,14 @@ impl NavEntry {
     }
 }
 
-/// Honest load state: external pages cannot render yet, so they
-/// land in `NoEngine` instead of pretending to load.
+/// Load state: external pages start in `NoEngine` (not fetched
+/// yet); the shell moves them to `Ready` after the engine slice
+/// renders them, or `Blocked` when loading fails.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoadState {
     /// Internal page rendered by the shell.
     Ready,
-    /// External URL recorded; no web engine to render it yet.
+    /// External URL recorded; engine has not loaded it yet.
     NoEngine,
     /// Address was refused (see message on the tab).
     Blocked,

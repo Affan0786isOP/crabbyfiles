@@ -2,16 +2,19 @@
 //! engine (own platform/render/text/theme crates, no frameworks,
 //! no webview, no emojis: every icon is drawn vector geometry).
 //!
-//! P1 scope, honestly: tabs, address bar with search fallback,
+//! Scope, honestly: tabs, address bar with search fallback,
 //! back/forward, history, bookmarks, downloads list, find-in-page,
-//! reader-mode text extraction (sample article), privacy settings
-//! and clear-data, Light/Dark/Glass themes. There is NO web engine
-//! yet — external URLs land on an explanatory page instead of
-//! pretending to render. Own HTML/CSS/JS engine is long-term work.
+//! reader mode, privacy settings and clear-data, Light/Dark/Glass
+//! themes -- plus a minimal pure-Rust web engine slice: file://,
+//! data:text/html|plain, http:// and https:// (foundation TLS)
+//! fetch, own HTML DOM, basic CSS box/inline layout, clickable
+//! links, reader fallback. No JavaScript, external resources,
+//! flex/grid, or form submission yet; limits are labeled in-page.
 //!
 //!   crabby-browser [--theme light|dark|glass] [URL]
 //!   crabby-browser --render out.png [--page start|history|
-//!       bookmarks|downloads|settings|web|about|menu|find|clear|reader]
+//!       bookmarks|downloads|settings|web|engine|about|menu|find|clear|reader]
+//!       (--page web/engine renders the bundled fixture offline)
 //!   crabby-browser --once   (text summary, then exit)
 //! Env equivalents: CRABBY_BROWSER_THEME / _RENDER / _PAGE.
 //! Keys: Ctrl+T/W/L/F/D/H/J, Ctrl+Tab, Ctrl+1..9, Ctrl+Shift+T
@@ -448,6 +451,7 @@ enum Action {
     DownloadCancel(u64),
     ClearFinishedDownloads,
     SettingsPage,
+    Link(String),
 }
 
 struct App {
@@ -465,10 +469,26 @@ struct App {
     menu_open: bool,
     clear_dialog: Option<ClearSelection>,
     reader_open: bool,
+    /// Engine-loaded page for the active tab, if any.
+    page: Option<LoadedPage>,
+    page_error: Option<String>,
+    page_scroll: f32,
     hover: Point,
     status: String,
     hits: Vec<(Rect, Action)>,
 }
+
+struct LoadedPage {
+    url: String,
+    doc: Document,
+    truncated: bool,
+}
+
+/// Bundled fixture rendered offline for screenshot QA (--page
+/// web/engine) and labeled as a demo in the page banner. Real
+/// navigation fetches the typed URL; this never pretends to be it.
+const DEMO_PAGE_HTML: &str = include_str!("../tests/fixtures/article.html");
+const DEMO_PAGE_URL: &str = "https://example.com/news/tide.html";
 
 const SAMPLE_ARTICLE: &str = r#"<html><head><title>The Tide Pool Gazette</title>
 <style>body{margin:0}</style></head><body>
@@ -514,6 +534,9 @@ impl App {
             menu_open: false,
             clear_dialog: None,
             reader_open: false,
+            page: None,
+            page_error: None,
+            page_scroll: 0.0,
             hover: Point::new(-100.0, -100.0),
             status: "Ready".into(),
             hits: Vec::new(),
@@ -591,45 +614,128 @@ impl App {
         let url = &self.session.active().current.url;
         self.address = if url == InternalPage::Start.url() {
             String::new()
+        } else if url.starts_with("data:") && url.len() > 90 {
+            format!("{}...", &url[..87])
         } else {
             url.clone()
         };
     }
 
     fn navigate_entry(&mut self, entry: NavEntry) {
-        self.history.record(&entry.url, &entry.title, now_secs());
+        if !entry.url.starts_with("data:") {
+            self.history.record(&entry.url, &entry.title, now_secs());
+        }
         self.session.active_mut().navigate(entry);
         self.reader_open = false;
+        self.page_scroll = 0.0;
         self.menu_open = false;
         self.sync_address();
         self.refresh_find();
     }
 
+    /// Fetch + parse one URL through the engine slice. Sets
+    /// self.page / self.page_error and returns (final_url, title).
+    /// Synchronous: the UI blocks during fetch (labeled limit).
+    fn load_url(&mut self, url: &str, fallback_title: &str) -> (String, String) {
+        self.page = None;
+        self.page_error = None;
+        self.page_scroll = 0.0;
+        match fetch(url) {
+            Ok(fetched) => {
+                let doc = if fetched.is_html {
+                    parse_html(&fetched.body, &fetched.final_url)
+                } else {
+                    Document::from_plain_text(&fetched.body, &fetched.final_url)
+                };
+                let title = if doc.title.is_empty() {
+                    fallback_title.to_string()
+                } else {
+                    doc.title.clone()
+                };
+                self.status = if fetched.truncated {
+                    format!(
+                        "Loaded {} (truncated at 2 MiB engine limit)",
+                        fetched.final_url
+                    )
+                } else {
+                    format!("Loaded {}", fetched.final_url)
+                };
+                let final_url = fetched.final_url.clone();
+                self.page = Some(LoadedPage {
+                    url: fetched.final_url,
+                    doc,
+                    truncated: fetched.truncated,
+                });
+                (final_url, title)
+            }
+            Err(e) => {
+                self.page_error = Some(e.to_string());
+                self.status = e.to_string();
+                (url.to_string(), fallback_title.to_string())
+            }
+        }
+    }
+
+    /// Offline fixture for screenshot QA, labeled in the banner.
+    fn load_demo_page(&mut self) {
+        self.page_error = None;
+        self.page_scroll = 0.0;
+        let doc = parse_html(DEMO_PAGE_HTML, DEMO_PAGE_URL);
+        let title = doc.title.clone();
+        self.page = Some(LoadedPage {
+            url: DEMO_PAGE_URL.to_string(),
+            doc,
+            truncated: false,
+        });
+        self.navigate_entry(NavEntry::new(DEMO_PAGE_URL, title));
+        self.session.active_mut().load_state = LoadState::Ready;
+        self.status = "Demo fixture rendered by the engine slice (offline)".into();
+        self.sync_address();
+    }
+
+    fn finish_load(&mut self) {
+        self.session.active_mut().load_state = if self.page.is_some() {
+            LoadState::Ready
+        } else {
+            LoadState::Blocked
+        };
+    }
+
     fn navigate_input(&mut self, input: &str) {
         match parse_address(input, self.privacy.search_engine) {
             Address::Internal(page) => {
+                self.page = None;
+                self.page_error = None;
                 self.status = page.title().into();
                 self.navigate_entry(NavEntry::new(page.url(), page.title()));
             }
             Address::Web(mut url) => {
+                let mut note = String::new();
                 if self
                     .privacy
                     .should_upgrade_to_https(&url.scheme, url.is_local())
                 {
                     url.scheme = "https".into();
-                    self.status = "Upgraded to HTTPS (HTTPS-only mode)".into();
-                } else {
-                    self.status = format!("{} - web engine not available yet", url.host_label());
+                    note = "Upgraded to HTTPS (HTTPS-only mode). ".into();
                 }
-                let title = url.host_label().to_string();
-                self.navigate_entry(NavEntry::new(url.display(), title));
+                let fallback = url.host_label().to_string();
+                let (final_url, title) = self.load_url(&url.display(), &fallback);
+                self.navigate_entry(NavEntry::new(final_url, title));
+                self.finish_load();
+                if !note.is_empty() && self.page.is_some() {
+                    self.status = format!("{note}{}", self.status);
+                }
+            }
+            Address::Data { url } => {
+                let (final_url, title) = self.load_url(&url, "Data page");
+                self.navigate_entry(NavEntry::new(final_url, title));
+                self.finish_load();
             }
             Address::Search { query, url } => {
-                self.status = format!(
-                    "Search with {} - web engine not available yet",
-                    self.privacy.search_engine.label()
-                );
-                self.navigate_entry(NavEntry::new(url.display(), format!("{query} - Search")));
+                let fallback = format!("{query} - Search");
+                let (final_url, title) = self.load_url(&url.display(), &fallback);
+                self.navigate_entry(NavEntry::new(final_url, title));
+                self.finish_load();
             }
             Address::Invalid { reason, .. } => {
                 self.status = reason;
@@ -640,6 +746,27 @@ impl App {
         self.sync_address();
     }
 
+    /// Link click from a rendered page. Script/data links and
+    /// other non-navigable schemes are refused, never run.
+    fn navigate_link(&mut self, url: &str) {
+        if is_blocked_link(url) {
+            self.status = "Blocked link: script and data links are not followed".into();
+            return;
+        }
+        if url.starts_with("crabby://") {
+            self.navigate_input(url);
+            return;
+        }
+        // Fragment-only navigation stays on the loaded page.
+        let current = self.session.active().current.url.clone();
+        let strip_frag = |u: &str| u.split('#').next().unwrap_or(u).to_string();
+        if strip_frag(url) == strip_frag(&current) && url.contains('#') {
+            self.status = format!("Fragment {} (anchor scrolling not yet)", url);
+            return;
+        }
+        self.navigate_input(url);
+    }
+
     fn go(&mut self, delta: isize) {
         let tab = self.session.active_mut();
         let moved = if delta < 0 {
@@ -648,23 +775,41 @@ impl App {
             tab.go_forward().map(|e| e.url.clone())
         };
         if let Some(url) = moved {
-            self.status = url;
             self.reader_open = false;
+            self.page_scroll = 0.0;
+            if url.starts_with("crabby://") {
+                self.page = None;
+                self.page_error = None;
+                self.status = url;
+            } else {
+                // No page cache yet: back/forward refetches.
+                let fallback = self.session.active().title().to_string();
+                let (_final, _title) = self.load_url(&url, &fallback);
+                self.finish_load();
+            }
             self.sync_address();
             self.refresh_find();
         }
     }
 
     /// Text the find bar searches: the internal page's own words.
+    fn page_for_current(&self) -> Option<&LoadedPage> {
+        let url = &self.session.active().current.url;
+        self.page.as_ref().filter(|page| &page.url == url)
+    }
+
     fn page_text(&self) -> String {
         if self.reader_open {
-            return extract_reader(SAMPLE_ARTICLE).plain_text();
+            return self.reader_text();
+        }
+        if let Some(page) = self.page_for_current() {
+            return page.doc.plain_text();
         }
         match self.current_internal() {
             Some(InternalPage::Start) => {
                 "Crabby Browser Search or enter web address Shortcuts CrabbyFiles \
                  Engine status Tabs history bookmarks downloads find privacy are real. \
-                 Web pages do not render yet: Crabby's own engine is long-term work. \
+                 Simple pages render with the minimal engine slice: no JavaScript yet. \
                  Privacy Tracking protection No telemetry"
                     .into()
             }
@@ -694,13 +839,26 @@ impl App {
                     .into()
             }
             Some(InternalPage::About) => {
-                "About Crabby Browser Pure Rust Own UI engine No web engine yet".into()
+                "About Crabby Browser Pure Rust Own UI engine Minimal HTML CSS engine slice".into()
             }
             None => format!(
-                "{} {} Web engine not available yet Reader",
+                "{} {} Page not loaded Reader",
                 self.session.active().title(),
                 self.session.active().current.url
             ),
+        }
+    }
+
+    fn reader_text(&self) -> String {
+        if let Some(page) = self.page_for_current() {
+            let mut text = page.doc.title.clone();
+            for para in page.doc.reader_paragraphs() {
+                text.push_str("\n\n");
+                text.push_str(&para);
+            }
+            text
+        } else {
+            extract_reader(SAMPLE_ARTICLE).plain_text()
         }
     }
 
@@ -736,8 +894,17 @@ impl App {
             Action::Forward => self.go(1),
             Action::Reload => {
                 self.session.active_mut().reload();
-                self.status = "Reloaded (internal page; no engine fetch)".into();
+                let url = self.session.active().current.url.clone();
+                if url.starts_with("crabby://") {
+                    self.status = "Reloaded internal page".into();
+                } else {
+                    let fallback = self.session.active().title().to_string();
+                    let (_f, _t) = self.load_url(&url, &fallback);
+                    self.finish_load();
+                    self.refresh_find();
+                }
             }
+            Action::Link(url) => self.navigate_link(&url),
             Action::Home => self.navigate_input(InternalPage::Start.url()),
             Action::AddressFocus => {
                 self.address_focused = true;
@@ -750,8 +917,8 @@ impl App {
             }
             Action::Star => {
                 let entry = self.session.active().current.clone();
-                if entry.url.starts_with("crabby://") {
-                    self.status = "Internal pages cannot be bookmarked".into();
+                if entry.url.starts_with("crabby://") || entry.url.starts_with("data:") {
+                    self.status = "Internal and data pages cannot be bookmarked".into();
                 } else {
                     let now_bookmarked =
                         self.bookmarks.toggle(&entry.title, &entry.url, now_secs());
@@ -1461,9 +1628,9 @@ fn draw_start(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         t.text,
     );
     let body = "Tabs, history, bookmarks, downloads, find and privacy are real. \
-                Web pages do not render yet: Crabby's own HTML/CSS/JS engine is \
-                the long-term work, and external sites open on an explanatory page \
-                instead of a fake render.";
+                Simple pages now render with Crabby's minimal pure-Rust HTML/CSS \
+                engine slice (file, data, http, https; clickable links). \
+                No JavaScript or external resources yet -- limits are labeled.";
     let mut ly = left.y() + 58.0;
     for line in text.wrap(body, 13.0, card_w - 36.0) {
         text.draw(p, &line, left.x() + 18.0, ly, 13.0, t.text_muted);
@@ -2054,7 +2221,16 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     text.draw(p, &stores, col.x() + 238.0, y + 24.0, 12.5, t.text_faint);
 }
 
+fn css_color(c: CssColor) -> Color {
+    Color::rgba(c.r, c.g, c.b, c.a)
+}
+
+/// Rendered web page (engine slice) or the honest error card.
 fn draw_external(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
+    if app.page_for_current().is_some() {
+        draw_page(app, text, p, content);
+        return;
+    }
     let t = app.theme;
     let col = column(content, 760.0);
     let rect = Rect::new(col.x(), content.y() + 56.0, col.width(), 420.0);
@@ -2064,7 +2240,7 @@ fn draw_external(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     let host = parsed
         .as_ref()
         .map(|u| u.host_label().to_string())
-        .unwrap_or_else(|| url.clone());
+        .unwrap_or_else(|| "Data page".to_string());
     let secure = parsed.as_ref().map(|u| u.is_secure()).unwrap_or(false);
     p.circle(Point::new(rect.center().x, rect.y() + 74.0), 34.0, NAVY2);
     icon_globe(
@@ -2099,30 +2275,177 @@ fn draw_external(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
             t.text_muted,
         );
     }
-    let body = "This address is saved in your tab and history, but Crabby Browser \
-                cannot render web pages yet. The shell is real; the HTML/CSS/JS \
-                engine is the long-term work. Nothing was fetched, and no fake \
-                page is shown in its place.";
+    let body = match &app.page_error {
+        Some(error) => format!(
+            "This page could not be loaded by the minimal engine slice. {error}. \
+             The address is saved in your tab and history; no fake page is shown."
+        ),
+        None => "This page is not loaded in the engine yet (restored session or \
+                 tab switch; there is no page cache). Press Reload to fetch and \
+                 render it with the minimal HTML/CSS engine slice."
+            .to_string(),
+    };
     let mut ly = rect.y() + 228.0;
-    for line in text.wrap(body, 14.0, rect.width() - 120.0) {
+    for line in text.wrap(&body, 14.0, rect.width() - 120.0) {
         text.draw_center(p, &line, rect.center().x, ly, 14.0, t.text_muted);
         ly += 21.0;
     }
     let btn_y = rect.bottom() - 64.0;
     let b1 = Rect::new(rect.center().x - 252.0, btn_y, 160.0, 38.0);
     button(app, text, p, b1, "Add bookmark", false, Action::Star);
-    let b2 = Rect::new(rect.center().x - 80.0, btn_y, 210.0, 38.0);
+    let b2 = Rect::new(rect.center().x - 80.0, btn_y, 150.0, 38.0);
+    button(app, text, p, b2, "Reload page", true, Action::Reload);
+    let b3 = Rect::new(rect.center().x + 82.0, btn_y, 110.0, 38.0);
+    button(app, text, p, b3, "Go back", false, Action::Back);
+}
+
+fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
+    let t = app.theme;
+    // Opaque limits banner in every theme (dialog rule for Glass).
+    let banner_h = 36.0;
+    let banner = Rect::new(content.x(), content.y(), content.width(), banner_h);
+    p.fill_rect(banner, t.dialog_surface());
+    p.fill_rect(
+        Rect::new(banner.x(), banner.bottom() - 1.0, banner.width(), 1.0),
+        t.border,
+    );
+    icon_globe(
+        p,
+        Point::new(banner.x() + 20.0, banner.center().y),
+        8.0,
+        CRAB,
+    );
+    let (notes, truncated) = {
+        let page = app.page_for_current().unwrap();
+        (page.doc.notes.clone(), page.truncated)
+    };
+    let mut label = "Engine slice: HTML/CSS only, no JavaScript or external resources".to_string();
+    if truncated {
+        label.push_str("  ·  page truncated at 2 MiB");
+    } else if let Some(first) = notes.first() {
+        label.push_str("  ·  ");
+        label.push_str(first);
+    }
+    let label = text.fit(&label, 12.5, banner.width() - 190.0);
+    text.draw(
+        p,
+        &label,
+        banner.x() + 36.0,
+        banner.center().y + 4.5,
+        12.5,
+        t.text_muted,
+    );
+    let reader_btn = Rect::new(banner.right() - 132.0, banner.y() + 5.0, 120.0, 26.0);
     button(
         app,
         text,
         p,
-        b2,
-        "Reader view (sample)",
-        true,
+        reader_btn,
+        "Reader view",
+        false,
         Action::ReaderOpen,
     );
-    let b3 = Rect::new(rect.center().x + 142.0, btn_y, 110.0, 38.0);
-    button(app, text, p, b3, "Go back", false, Action::Back);
+
+    let canvas = Rect::new(
+        content.x(),
+        content.y() + banner_h,
+        content.width(),
+        content.height() - banner_h,
+    );
+    let zoom = app.session.active().zoom;
+    let layout = {
+        let page = app.page_for_current().unwrap();
+        layout_document(&page.doc, canvas.width(), zoom, &|s, size, bold| {
+            text.width(s, size) * if bold { 1.03 } else { 1.0 }
+        })
+    };
+    let bg = layout.background.map(css_color).unwrap_or(Color::WHITE);
+    p.fill_rect(canvas, bg);
+    let max_scroll = (layout.height - canvas.height()).max(0.0);
+    app.page_scroll = app.page_scroll.clamp(0.0, max_scroll);
+    let scroll = app.page_scroll;
+    let ox = canvas.x();
+    let oy = canvas.y() - scroll;
+    p.push_clip(canvas);
+    for item in &layout.items {
+        match item {
+            Paint::Fill { x, y, w, h, color } => {
+                if *y + *h < scroll || *y > scroll + canvas.height() {
+                    continue;
+                }
+                p.fill_rect(Rect::new(ox + x, oy + y, *w, *h), css_color(*color));
+            }
+            Paint::Text {
+                x,
+                y,
+                text: run,
+                size,
+                color,
+                bold,
+                underline,
+                ..
+            } => {
+                if *y < scroll - 40.0 || *y > scroll + canvas.height() + 40.0 {
+                    continue;
+                }
+                let c = css_color(*color);
+                text.draw(p, run, ox + x, oy + y, *size, c);
+                if *bold {
+                    // Single-weight UI font: fake bold with a
+                    // half-pixel second strike.
+                    text.draw(p, run, ox + x + 0.7, oy + y, *size, c);
+                }
+                if *underline {
+                    let w = text.width(run, *size);
+                    p.line(
+                        Point::new(ox + x, oy + y + 2.5),
+                        Point::new(ox + x + w, oy + y + 2.5),
+                        1.0,
+                        c,
+                    );
+                }
+            }
+        }
+    }
+    // Link hits + hover URL tooltip (opaque).
+    let mut hover_url: Option<String> = None;
+    for link in &layout.links {
+        let rect = Rect::new(ox + link.x, oy + link.y, link.w, link.h);
+        if rect.bottom() < canvas.y() || rect.y() > canvas.bottom() {
+            continue;
+        }
+        if rect.contains(app.hover) {
+            hover_url = Some(link.url.clone());
+        }
+        hit(app, rect, Action::Link(link.url.clone()));
+    }
+    if let Some(url) = hover_url {
+        let label = text.fit(&url, 12.0, canvas.width() - 40.0);
+        let w = text.width(&label, 12.0) + 24.0;
+        let tip = Rect::new(canvas.x() + 10.0, canvas.bottom() - 38.0, w, 28.0);
+        p.rounded_rect(tip, 8.0, t.dialog_surface());
+        p.border(tip, 8.0, 1.0, t.border);
+        text.draw(
+            p,
+            &label,
+            tip.x() + 12.0,
+            tip.center().y + 4.5,
+            12.0,
+            t.text,
+        );
+    }
+    // Scrollbar thumb.
+    if max_scroll > 0.0 {
+        let track_h = canvas.height() - 8.0;
+        let thumb_h = (track_h * canvas.height() / layout.height).clamp(36.0, track_h);
+        let thumb_y = canvas.y() + 4.0 + (track_h - thumb_h) * (scroll / max_scroll);
+        p.rounded_rect(
+            Rect::new(canvas.right() - 10.0, thumb_y, 6.0, thumb_h),
+            3.0,
+            Color::rgba(90, 100, 115, 170),
+        );
+    }
+    p.pop_clip();
 }
 
 fn draw_about(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
@@ -2150,11 +2473,12 @@ fn draw_about(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     let lines = [
         "Real today: tabs and session restore, address-bar parsing with search",
         "fallback, history, bookmarks with HTML import/export, downloads list,",
-        "find-in-page, reader text extraction, privacy settings, three themes.",
+        "find-in-page, reader mode, privacy settings, three themes -- and a",
+        "minimal pure-Rust HTML/CSS engine slice: file, data, http and https",
+        "pages render with clickable links; limits are labeled in-page.",
         "",
-        "Not yet: rendering web pages. Crabby's own HTML/CSS/JS engine is",
-        "long-term work; until then external sites open on an honest",
-        "explanatory page instead of a pretend render.",
+        "Not yet: JavaScript, external stylesheets/images/fonts, flex/grid",
+        "layout, form submission, cookies or a page cache.",
     ];
     let mut ly = rect.y() + 232.0;
     for line in lines {
@@ -2185,7 +2509,23 @@ fn draw_reader(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     );
     p.rounded_rect(rect, 16.0, t.dialog_surface());
     p.border(rect, 16.0, 1.0, t.border);
-    let doc = extract_reader(SAMPLE_ARTICLE);
+    // Reader fallback: from the loaded page when there is one,
+    // otherwise the labeled sample article.
+    let (title, paragraphs, source_label) = match app.page_for_current() {
+        Some(page) => (
+            page.doc.title.clone(),
+            page.doc.reader_paragraphs(),
+            "From loaded page",
+        ),
+        None => {
+            let doc = extract_reader(SAMPLE_ARTICLE);
+            (doc.title.clone(), doc.paragraphs.clone(), "Sample article")
+        }
+    };
+    let word_count: usize = paragraphs
+        .iter()
+        .map(|p| p.split_whitespace().count())
+        .sum();
     icon_book(p, Point::new(rect.x() + 34.0, rect.y() + 36.0), 11.0, CRAB);
     text.draw(
         p,
@@ -2196,9 +2536,10 @@ fn draw_reader(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         t.text,
     );
     let meta = format!(
-        "Sample article  ·  {} words  ·  {} min read  ·  extraction heuristic, not rendering",
-        doc.word_count,
-        doc.reading_minutes()
+        "{}  ·  {} words  ·  {} min read  ·  extraction, not full layout",
+        source_label,
+        word_count,
+        (word_count / 200).max(1)
     );
     text.draw(
         p,
@@ -2223,20 +2564,25 @@ fn draw_reader(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     );
     p.push_clip(inner);
     let mut y = inner.y() + 26.0;
-    for (i, para) in doc.paragraphs.iter().enumerate() {
-        if i == 0 {
-            for line in text.wrap(para, 25.0, inner.width()) {
-                text.draw(p, &line, inner.x(), y, 25.0, t.text);
-                y += 32.0;
-            }
-            y += 10.0;
-        } else {
-            for line in text.wrap(para, 15.5, inner.width()) {
-                text.draw(p, &line, inner.x(), y, 15.5, t.text);
-                y += 24.0;
-            }
-            y += 14.0;
+    let heading = if title.is_empty() {
+        "Reader view"
+    } else {
+        &title
+    };
+    for line in text.wrap(heading, 25.0, inner.width()) {
+        text.draw(p, &line, inner.x(), y, 25.0, t.text);
+        y += 32.0;
+    }
+    y += 10.0;
+    for para in paragraphs.iter() {
+        if para == &title {
+            continue;
         }
+        for line in text.wrap(para, 15.5, inner.width()) {
+            text.draw(p, &line, inner.x(), y, 15.5, t.text);
+            y += 24.0;
+        }
+        y += 14.0;
     }
     p.pop_clip();
 }
@@ -2332,7 +2678,7 @@ fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         ("bookmarks", "Bookmarks", "Ctrl+D"),
         ("downloads", "Downloads", "Ctrl+J"),
         ("find", "Find in page", "Ctrl+F"),
-        ("reader", "Reader view (sample)", ""),
+        ("reader", "Reader view", ""),
         ("restore", "Restore closed tab", "Ctrl+Shift+T"),
         ("clear", "Clear browsing data", ""),
         ("settings", "Settings", ""),
@@ -2510,9 +2856,9 @@ struct Args {
     url: Option<String>,
 }
 
-const HELP: &str = "Crabby Browser - browser shell on the Crabby UI engine (no web engine yet)\n\
+const HELP: &str = "Crabby Browser - browser on the Crabby UI engine (minimal HTML/CSS engine slice, no JavaScript yet)\n\
 Usage: crabby-browser [--theme light|dark|glass] [URL]\n\
-       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|downloads|settings|web|about|menu|find|clear|reader]\n\
+       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|downloads|settings|web|engine|about|menu|find|clear|reader]\n\
        crabby-browser --once\n\
 Keys: Ctrl+T new tab, Ctrl+W close, Ctrl+L address, Ctrl+F find, Ctrl+D bookmark,\n\
       Ctrl+H history, Ctrl+J downloads, Ctrl+Tab cycle, Ctrl+Shift+T restore,\n\
@@ -2569,7 +2915,7 @@ fn apply_page(app: &mut App, page: &str) {
         "downloads" => app.navigate_input(InternalPage::Downloads.url()),
         "settings" => app.navigate_input(InternalPage::Settings.url()),
         "about" => app.navigate_input(InternalPage::About.url()),
-        "web" => app.navigate_input("https://crabbyfiles.com/download"),
+        "web" | "engine" => app.load_demo_page(),
         "menu" => app.menu_open = true,
         "find" => {
             app.find_open = true;
@@ -2580,7 +2926,10 @@ fn apply_page(app: &mut App, page: &str) {
             app.navigate_input(InternalPage::Settings.url());
             app.clear_dialog = Some(ClearSelection::default());
         }
-        "reader" => app.reader_open = true,
+        "reader" => {
+            app.load_demo_page();
+            app.reader_open = true;
+        }
         _ => {}
     }
 }
@@ -2622,12 +2971,16 @@ fn main() {
     if args.once {
         println!(
             "Crabby Browser 0.1.3 - {} tab(s), {} history, {} bookmarks, {} downloads; \
-             tracking {}; web engine: not yet (external pages are explanatory)",
+             tracking {}; engine: minimal HTML/CSS slice (file/data/http/https, no JavaScript); \
+             current: {} [{}] status: {}",
             app.session.tabs().len(),
             app.history.len(),
             app.bookmarks.len(),
             app.downloads.len(),
-            app.privacy.tracking_protection.label()
+            app.privacy.tracking_protection.label(),
+            app.session.active().title(),
+            app.session.active().current.url,
+            app.status
         );
         return;
     }
@@ -2668,6 +3021,12 @@ fn main() {
             Some(Event::MouseMove { x, y, .. }) => {
                 app.hover = Point::new(x as f32, y as f32);
                 dirty = true;
+            }
+            Some(Event::Wheel { delta_y, .. }) => {
+                if app.page_for_current().is_some() && !app.reader_open {
+                    app.page_scroll = (app.page_scroll + delta_y * 48.0).max(0.0);
+                    dirty = true;
+                }
             }
             Some(Event::MouseDown {
                 x,
@@ -2752,6 +3111,14 @@ fn main() {
                             let text_content = app.page_text();
                             app.find.search(&text_content, &query);
                         }
+                    }
+                    Key::PageDown => app.page_scroll += 520.0,
+                    Key::PageUp => app.page_scroll = (app.page_scroll - 520.0).max(0.0),
+                    Key::Home if !app.address_focused => app.page_scroll = 0.0,
+                    Key::End if !app.address_focused => app.page_scroll = f32::MAX / 4.0,
+                    Key::Down if !app.address_focused && !app.find_open => app.page_scroll += 56.0,
+                    Key::Up if !app.address_focused && !app.find_open => {
+                        app.page_scroll = (app.page_scroll - 56.0).max(0.0)
                     }
                     Key::Tab if primary => {
                         app.session.cycle(if modifiers.shift { -1 } else { 1 });

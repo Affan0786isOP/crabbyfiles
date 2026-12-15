@@ -3,7 +3,7 @@ name = "crabby-browser"
 version = "0.1.3"
 edition = "2021"
 license = "MIT"
-description = "Crabby Browser: tabbed browser shell on the Crabby UI engine (own web engine is long-term; P1 ships tabs, address bar, history, bookmarks, downloads, find, reader extraction and privacy models)"
+description = "Crabby Browser: tabbed browser on the Crabby UI engine with a minimal pure-Rust HTML/CSS engine slice (file/data/http/https fetch, DOM, basic CSS layout, links, reader fallback; no JavaScript yet)"
 
 [[bin]]
 name = "crabby-browser"

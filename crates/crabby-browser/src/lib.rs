@@ -1,23 +1,32 @@
-//! Crabby Browser core (P1): the browser shell's logic, with no
-//! rendering or network dependencies so it unit-tests anywhere.
+//! Crabby Browser core: shell logic plus the minimal pure-Rust
+//! web engine slice in [`engine`].
 //!
 //! What is real here: tab/session navigation state, address-bar
 //! parsing and normalization, history, bookmarks (including
 //! Netscape HTML import/export), downloads list state machine,
-//! find-in-page, reader-mode text extraction from supplied HTML,
-//! privacy settings and clear-data, address suggestions.
+//! find-in-page, reader-mode extraction, privacy settings and
+//! clear-data, address suggestions -- and now fetching plus
+//! rendering simple pages: `file://`, `data:text/html|plain`,
+//! `http://`, and `https://` over the foundation TLS 1.3 client,
+//! with an own HTML tokenizer/DOM, basic CSS cascade and box /
+//! inline-flow layout, and hit-testable links.
 //!
-//! What is honestly NOT here yet: a web engine. External URLs are
-//! recorded and shown on an explanatory page; nothing fetches or
-//! renders web pages. Building Crabby's own engine (HTML/CSS/JS)
-//! is the long-term work this shell is shaped for — see README.md.
+//! Honest limits (labeled in the UI): no JavaScript, no external
+//! stylesheets/scripts/images/fonts, no flex/grid/positioning,
+//! no form submission, no cookies/cache, synchronous fetch.
+//! See README.md and `engine` module docs.
 
+pub mod engine;
 pub mod library;
 pub mod png;
 pub mod session;
 pub mod tools;
 pub mod url;
 
+pub use engine::{
+    approx_measure, decode_entities, fetch, is_blocked_link, layout_document, parse_css,
+    parse_html, resolve_url, CssColor, Document, FetchError, Fetched, Layout, LinkHit, Paint,
+};
 pub use library::{
     filename_from_url, human_bytes, sanitize_filename, Bookmark, Bookmarks, Download,
     DownloadState, Downloads, History, HistoryEntry,
