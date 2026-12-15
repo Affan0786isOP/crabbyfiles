@@ -1,0 +1,207 @@
+//! Shell profiles: PowerShell and bash on every OS.
+//!
+//! Resolution is pure (platform + an `exists` probe are injected) so
+//! the Windows candidate order is unit-tested on Linux CI and vice
+//! versa. A profile that is not installed resolves to `None`; the UI
+//! shows that honestly instead of silently substituting another
+//! shell (the embedded CrabbyFiles pane keeps its own fallback).
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ProfileKind {
+    PowerShell,
+    Bash,
+}
+
+impl ProfileKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            ProfileKind::PowerShell => "PowerShell",
+            ProfileKind::Bash => "bash",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "powershell" | "pwsh" | "ps" => Some(ProfileKind::PowerShell),
+            "bash" | "sh" => Some(ProfileKind::Bash),
+            _ => None,
+        }
+    }
+    /// Native-first default: PowerShell on Windows, bash elsewhere.
+    pub fn default_for(os: Os) -> Self {
+        match os {
+            Os::Windows => ProfileKind::PowerShell,
+            Os::Unix => ProfileKind::Bash,
+        }
+    }
+    pub fn all() -> [ProfileKind; 2] {
+        [ProfileKind::PowerShell, ProfileKind::Bash]
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Os {
+    Windows,
+    Unix,
+}
+
+impl Os {
+    pub fn current() -> Self {
+        if cfg!(windows) {
+            Os::Windows
+        } else {
+            Os::Unix
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ResolvedProfile {
+    pub kind: ProfileKind,
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+impl ResolvedProfile {
+    pub fn display(&self) -> String {
+        if self.args.is_empty() {
+            self.program.clone()
+        } else {
+            format!("{} {}", self.program, self.args.join(" "))
+        }
+    }
+}
+
+/// Ordered `(program, args)` candidates for a profile on an OS.
+/// PowerShell 7 (`pwsh`) beats Windows PowerShell; Git Bash beats
+/// the WSL `bash.exe`/`wsl.exe` launchers so a bash tab is a real
+/// local bash when one is installed.
+pub fn candidates(kind: ProfileKind, os: Os) -> Vec<(&'static str, &'static [&'static str])> {
+    match (kind, os) {
+        (ProfileKind::PowerShell, Os::Windows) => vec![
+            ("pwsh.exe", &["-NoLogo"][..]),
+            ("powershell.exe", &["-NoLogo"][..]),
+        ],
+        (ProfileKind::PowerShell, Os::Unix) => {
+            vec![("pwsh", &["-NoLogo"][..]), ("powershell", &["-NoLogo"][..])]
+        }
+        (ProfileKind::Bash, Os::Windows) => vec![
+            (r"C:\Program Files\Git\bin\bash.exe", &["--login", "-i"][..]),
+            (
+                r"C:\Program Files (x86)\Git\bin\bash.exe",
+                &["--login", "-i"][..],
+            ),
+            ("bash.exe", &["-i"][..]),
+            ("wsl.exe", &[][..]),
+        ],
+        (ProfileKind::Bash, Os::Unix) => vec![
+            ("/bin/bash", &["-i"][..]),
+            ("/usr/bin/bash", &["-i"][..]),
+            ("bash", &["-i"][..]),
+        ],
+    }
+}
+
+pub fn resolve(
+    kind: ProfileKind,
+    os: Os,
+    exists: impl Fn(&str) -> bool,
+) -> Option<ResolvedProfile> {
+    candidates(kind, os)
+        .into_iter()
+        .find(|(program, _)| exists(program))
+        .map(|(program, args)| ResolvedProfile {
+            kind,
+            program: program.to_string(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+        })
+}
+
+/// Real probe: absolute paths must be files; bare names are searched
+/// on `PATH` (with `.exe` already in the candidate on Windows).
+pub fn program_exists(program: &str) -> bool {
+    let path = std::path::Path::new(program);
+    if path.is_absolute() || program.contains(['/', '\\']) {
+        return path.is_file();
+    }
+    std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).any(|d| d.join(program).is_file()))
+        .unwrap_or(false)
+}
+
+pub fn resolve_current(kind: ProfileKind) -> Option<ResolvedProfile> {
+    resolve(kind, Os::current(), program_exists)
+}
+
+/// Windows `CreateProcessW` command line: quote program/args that
+/// contain spaces, NUL-terminated. Pure; tested on every OS.
+pub fn command_line_wide(program: &str, args: &[String]) -> Vec<u16> {
+    fn quoted(s: &str) -> String {
+        if s.contains([' ', '\t']) && !(s.starts_with('"') && s.ends_with('"')) {
+            format!("\"{s}\"")
+        } else {
+            s.to_string()
+        }
+    }
+    let mut line = quoted(program);
+    for arg in args {
+        line.push(' ');
+        line.push_str(&quoted(arg));
+    }
+    line.encode_utf16().chain([0]).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_powershell_prefers_pwsh() {
+        let r = resolve(ProfileKind::PowerShell, Os::Windows, |_| true).unwrap();
+        assert_eq!(r.program, "pwsh.exe");
+        let r = resolve(ProfileKind::PowerShell, Os::Windows, |n| {
+            n == "powershell.exe"
+        })
+        .unwrap();
+        assert_eq!(r.program, "powershell.exe");
+        assert!(resolve(ProfileKind::PowerShell, Os::Windows, |_| false).is_none());
+    }
+
+    #[test]
+    fn windows_bash_prefers_git_bash_over_wsl() {
+        let r = resolve(ProfileKind::Bash, Os::Windows, |_| true).unwrap();
+        assert!(r.program.contains("Git"), "{}", r.program);
+        let r = resolve(ProfileKind::Bash, Os::Windows, |n| n == "wsl.exe").unwrap();
+        assert_eq!(r.program, "wsl.exe");
+    }
+
+    #[test]
+    fn unix_profiles_and_defaults() {
+        assert_eq!(
+            ProfileKind::default_for(Os::Windows),
+            ProfileKind::PowerShell
+        );
+        assert_eq!(ProfileKind::default_for(Os::Unix), ProfileKind::Bash);
+        let r = resolve(ProfileKind::Bash, Os::Unix, |n| n == "/bin/bash").unwrap();
+        assert_eq!(r.args, vec!["-i"]);
+        let r = resolve(ProfileKind::PowerShell, Os::Unix, |n| n == "pwsh").unwrap();
+        assert_eq!(r.program, "pwsh");
+        assert!(resolve(ProfileKind::PowerShell, Os::Unix, |_| false).is_none());
+    }
+
+    #[test]
+    fn parse_and_command_line() {
+        assert_eq!(
+            ProfileKind::parse("PowerShell"),
+            Some(ProfileKind::PowerShell)
+        );
+        assert_eq!(ProfileKind::parse("bash"), Some(ProfileKind::Bash));
+        assert_eq!(ProfileKind::parse("zsh"), None);
+        let wide = command_line_wide(
+            r"C:\Program Files\Git\bin\bash.exe",
+            &["--login".into(), "-i".into()],
+        );
+        let text = String::from_utf16(&wide[..wide.len() - 1]).unwrap();
+        assert_eq!(text, r#""C:\Program Files\Git\bin\bash.exe" --login -i"#);
+        assert_eq!(*wide.last().unwrap(), 0);
+    }
+}

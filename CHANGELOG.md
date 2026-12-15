@@ -27,6 +27,33 @@ version (currently 0.1.3, pre-release).
   rest are honestly labelled stored preferences. Telemetry locked
   off. Screenshot: `docs/screenshot-crabby-settings.png`.
 
+- **Crabby Task Manager** (`crates/crabby-task-manager`): standalone
+  CPU/memory/process manager on the own UI engine. Linux sampler reads
+  `/proc` directly (per-core bars, 60-sample history, stable sorting,
+  search, guarded End task/Force kill with confirm); Windows/macOS
+  compile with an honestly-labelled empty sampler for now. Light/Dark/
+  Glass, `--once` text table, headless `--render` PNG. Screenshots:
+  `docs/screenshot-task-manager-glass.png` (light/dark alongside).
+- **Crabby Terminal** (`crates/crabby-terminal`): standalone tabbed
+  terminal on the own UI engine, PowerShell and bash profiles on every
+  OS (a missing profile opens an explanatory tab, never a silent
+  substitute), real PTY per tab (forkpty / ConPTY), ANSI/VT with
+  scrollback and OSC titles. Screenshot:
+  `docs/screenshot-crabby-terminal.png`.
+- **Agent semantic API** (`crates/core/src/agent.rs`,
+  `docs/AGENT_API.md`): safe typed file operations for agents with
+  capability roots (deny by default), no permanent-delete or overwrite
+  verbs, dry-run plans, append-only audit log, and undo/redo.
+- **Crabby Text Editor** (`crates/crabby-text-editor`,
+  `docs/TEXT_EDITOR.md`): standalone tabbed editor on the own engine
+  with syntax highlighting, find/replace, undo/redo, light/dark.
+  Screenshot: `docs/screenshot-text-editor.png`.
+- **Crabby Image Viewer** (`crates/crabby-image-viewer`,
+  `docs/CRABBY_IMAGE_VIEWER.md`): standalone viewer with folder
+  gallery, cursor-anchored zoom, rotate, animated GIF, EXIF panel,
+  slideshow. Screenshots: `docs/screenshot-crabby-image-viewer.png`
+  (gallery/EXIF alongside).
+
 ### Community
 - **First external contribution merged**: thank you
   [@Rutonzu](https://github.com/Rutonzu), who claimed

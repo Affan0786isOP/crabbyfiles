@@ -1,0 +1,54 @@
+# Crabby Terminal
+
+Standalone tabbed terminal on the Crabby UI engine (own
+platform/render/text/theme crates, no frameworks, no new
+dependencies). Phase 3 of the Crabby suite roadmap, built isolated
+from CrabbyFiles so it can ship as its own utility.
+
+![Crabby Terminal](../../docs/screenshot-crabby-terminal.png)
+
+## Profiles
+
+Every tab is **PowerShell** or **bash**, on every OS:
+
+| Profile | Windows | Linux/macOS |
+|---|---|---|
+| PowerShell | `pwsh.exe` → `powershell.exe` | `pwsh` → `powershell` |
+| bash | Git Bash → `bash.exe` → `wsl.exe` | `/bin/bash` → `/usr/bin/bash` → `bash` |
+
+Default tab: PowerShell on Windows, bash elsewhere. A profile that
+is not installed opens a tab explaining that (hollow status dot) —
+it never silently substitutes another shell.
+
+## Use
+
+```sh
+cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
+```
+
+- `+ PowerShell` / `+ bash` buttons, `+` for the default profile
+- Ctrl+Shift+T new tab · Ctrl+Shift+W close tab · Ctrl+Tab /
+  Ctrl+Shift+Tab cycle · Alt+1..9 jump · click tab / × to switch/close
+- Shift+PageUp/Down and mouse wheel scroll scrollback (2,000 lines)
+- Real PTY per tab: `forkpty` on Linux/macOS, ConPTY on Windows
+  (10 1809+; older Windows reports honestly). Background tabs keep
+  draining output. ANSI/VT: SGR 256/RGB, cursor/erase, scroll
+  regions, alternate screen, OSC title (tab label follows it).
+
+## Architecture / honest caveats
+
+- The VT grid/parser is the CrabbyFiles embedded-terminal model,
+  included by path (`src/lib.rs`) so there is one implementation
+  while this crate stays isolated from the app crate. Follow-up:
+  extract it to `crates/terminal-core` shared by both.
+- The PTY layer (`src/session.rs`) is profile-aware (program+args),
+  adapted from the embedded pane's fixed-shell spawn.
+- Verified: unit tests (profiles incl. Windows candidate order,
+  tab close/cycle semantics, missing-profile tab), a real bash PTY
+  round-trip test, `x86_64-pc-windows-gnu` check, headless
+  screenshot QA (`CRABBY_TERMINAL_DEMO=1
+  CRABBY_TERMINAL_RENDER=out.ppm`). Not yet run on real Windows or
+  a real Mac; PowerShell tab verified only in its not-installed
+  state on this Linux VM (no `pwsh` here).
+- Not yet: text selection/copy-paste, split panes, find, settings,
+  packaging/installer entry.

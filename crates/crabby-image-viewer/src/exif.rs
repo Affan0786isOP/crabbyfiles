@@ -223,14 +223,20 @@ impl<'a> Tiff<'a> {
         Some(out)
     }
     fn rational(&self, entry: usize, ty: u16, count: u32) -> Option<f64> {
-        if let Some(v) = self.rationals(entry, ty, count).and_then(|r| r.into_iter().next()) {
+        if let Some(v) = self
+            .rationals(entry, ty, count)
+            .and_then(|r| r.into_iter().next())
+        {
             return Some(v);
         }
         // Some writers (PIL) store rationals as a SHORT/LONG pair
         // instead of type 5; accept that shape too.
         if count == 2 && (ty == 3 || ty == 4) {
             let bytes = self.value_bytes(entry, ty, count)?;
-            let sub = Tiff { data: bytes, le: self.le };
+            let sub = Tiff {
+                data: bytes,
+                le: self.le,
+            };
             let (n, d) = if ty == 3 {
                 (sub.u16(0)? as f64, sub.u16(2)? as f64)
             } else {

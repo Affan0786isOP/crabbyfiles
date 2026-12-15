@@ -1,0 +1,67 @@
+# Crabby Task Manager
+
+Standalone CPU, memory and process manager for the Crabby suite
+(Phase 2), built on the same own UI engine as CrabbyFiles — own
+platform/render/text/theme crates, pure Rust, no frameworks and no new
+dependencies. It does not depend on the file-explorer app crate.
+
+![Glass theme](../../docs/screenshot-task-manager-glass.png)
+
+| Light | Dark |
+|---|---|
+| ![Light](../../docs/screenshot-task-manager-light.png) | ![Dark](../../docs/screenshot-task-manager-dark.png) |
+
+## What it shows
+
+- **CPU** — total busy % with a 60-sample history graph, per-core bars,
+  load average.
+- **Memory / swap** — used vs total (MemAvailable-based), history
+  graph, cache size.
+- **System** — load (1/5/15), uptime, process and thread counts.
+- **Processes** — name + command line, PID, user, state, CPU %
+  (per-core: 100% is one fully busy core), RSS memory, thread count
+  and total CPU time. CPU/memory cells get a heat tint. Updates every
+  second; sorting is stable so rows don't jitter.
+
+## What it does
+
+- Type anywhere to search by name, command line, user or PID.
+- Click a column header to sort (Name, PID, CPU %, Memory, Threads,
+  CPU time); click again to reverse.
+- Up/Down/PageUp/PageDown/Home/End to select, mouse wheel to scroll.
+- **End task** sends SIGTERM, **Force kill** sends SIGKILL. Both ask
+  for a confirming second click first, refuse PID 0/1 and the task
+  manager itself, and report permission failures honestly.
+  (Delete key = End task, F5 / Ctrl+R = refresh, Esc clears.)
+
+## Run
+
+```sh
+cargo run -p crabby-task-manager                  # window (Glass)
+cargo run -p crabby-task-manager -- --theme dark  # light | dark | glass
+cargo run -p crabby-task-manager -- --once        # text table, then exit
+cargo run -p crabby-task-manager -- --render out.png  # headless screenshot
+```
+
+`CRABBY_TM_THEME` / `CRABBY_TM_RENDER` env equivalents work too.
+Headless renders sample the live system for ~1s first, so CPU % and
+the graphs are real. The PNG writer (row filters + fixed-Huffman
+DEFLATE) is in the crate — no image dependencies.
+
+## Platform status
+
+- **Linux**: full sampler reading `/proc` directly (stat, status,
+  cmdline, meminfo, loadavg, uptime; usernames from `/etc/passwd`).
+- **Windows**: compiles; kill goes through `taskkill` (`/F` for force).
+  The process/system sampler is not wired yet — the window says so
+  instead of inventing numbers.
+- **macOS**: compiles with the same honest empty sampler for now.
+
+## Layout
+
+- `src/lib.rs` — pure-std core: `/proc` parsers, CPU% delta tracker
+  with history, sort/filter, guarded kill, formatting, CLI parsing,
+  PNG encoder. Unit-tested, including a real SIGTERM of a child
+  process and PNG round-trips through the engine's own decoder.
+- `src/main.rs` — the window: Light/Dark/Glass themes from the `ui`
+  crate, KPI cards, process table, input.
