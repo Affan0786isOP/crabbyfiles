@@ -5,10 +5,12 @@ edition = "2021"
 license = "MIT"
 description = "Crabby Media: music/video player and library for the Crabby suite, on the Crabby UI engine (pure Rust, no C/frameworks/webview)"
 
-# P1 scope: library scan + metadata + playlist/queue + playback state
-# machine + subtitle model. Audio/video *output* is an honest stub
-# (see src/player.rs StubOutput) — no decoder or audio device is wired
-# yet, and the UI labels that plainly instead of faking playback.
+# Scope: library scan + metadata + playlist/queue + playback state
+# machine + subtitle model + pure-Rust audio decoding (WAV/PCM and
+# FLAC decode; MP3 frame-indexed only) with ALSA-direct / player-pipe
+# / decode-only output (src/decoder.rs, src/flac.rs, src/mp3.rs,
+# src/output.rs). Video has no codec yet and the demo catalog uses a
+# labeled stub; the UI always names the active output path.
 #
 # Dependencies are path-only into the existing Crabby crates, which are
 # themselves pure Rust (ADR 0002). No new external crates.
