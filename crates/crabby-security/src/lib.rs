@@ -2447,7 +2447,9 @@ mod tests {
             Decision::Allow
         );
         // Granted write still cannot proceed without confirmation.
-        policy.set_granted(AgentScope::ManageQuarantine, true).unwrap();
+        policy
+            .set_granted(AgentScope::ManageQuarantine, true)
+            .unwrap();
         assert!(matches!(
             policy.authorize(
                 "security.quarantine.delete",

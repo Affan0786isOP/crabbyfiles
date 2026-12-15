@@ -4430,7 +4430,7 @@ mod tests {
         }
         assert!(!is_sensitive("personalization.theme"));
         assert!(!is_sensitive("privacy.telemetry")); // locked, not sensitive-toggleable
-        // Unknown ids are an explicit no-op, never a silent mutation.
+                                                     // Unknown ids are an explicit no-op, never a silent mutation.
         let mut s = Settings::default();
         let before = s.clone();
         let (_, status) = apply(&mut s, "privacy.explode", Action::Toggle);

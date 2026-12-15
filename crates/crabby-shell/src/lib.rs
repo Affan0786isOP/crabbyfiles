@@ -4,14 +4,15 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod agent;
 pub mod capture;
 pub mod quick;
 pub mod services;
-pub mod agent;
 pub mod settings;
 pub mod settings_accessibility;
 pub mod settings_accounts;
 pub mod settings_apps;
+pub mod settings_control_applets;
 pub mod settings_devices;
 pub mod settings_display;
 pub mod settings_gaming;
@@ -19,15 +20,14 @@ pub mod settings_input;
 pub mod settings_multitasking;
 pub mod settings_network;
 pub mod settings_notifications;
+pub mod settings_personalization;
+pub mod settings_power;
 pub mod settings_privacy_security;
 pub mod settings_search;
+pub mod settings_sound;
 pub mod settings_storage;
 pub mod settings_system_update;
 pub mod settings_time_language;
-pub mod settings_control_applets;
-pub mod settings_personalization;
-pub mod settings_power;
-pub mod settings_sound;
 pub mod suite;
 
 pub use suite::{
@@ -814,14 +814,18 @@ impl NotificationCenter {
         }
         let id = self.next_id;
         self.next_id += 1;
-        self.items.insert(
-            0,
-            {
-                let mut n = Notification::new(id, &clean(app, 64), &clean(title, 200), &clean(body, 1000), urgency, now_unix);
-                n.actions = kept;
-                n
-            },
-        );
+        self.items.insert(0, {
+            let mut n = Notification::new(
+                id,
+                &clean(app, 64),
+                &clean(title, 200),
+                &clean(body, 1000),
+                urgency,
+                now_unix,
+            );
+            n.actions = kept;
+            n
+        });
         // Cap: drop oldest read first, then oldest overall (never the new one).
         while self.items.len() > self.max.max(1) {
             let idx = self

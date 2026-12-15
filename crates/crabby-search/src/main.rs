@@ -125,7 +125,9 @@ impl App {
     }
 
     fn results(&self) -> Vec<ScoredItem> {
-        self.api.engine.search(&self.query, self.filter, 60, self.now())
+        self.api
+            .engine
+            .search(&self.query, self.filter, 60, self.now())
     }
 
     fn persist(&mut self) {
@@ -147,8 +149,7 @@ impl App {
         let destructive = scored.item.action.is_destructive();
         if destructive && self.pending_confirm.as_deref() != Some(id.as_str()) {
             self.pending_confirm = Some(id);
-            self.status =
-                "Destructive action: press Enter again to confirm, Esc to cancel.".into();
+            self.status = "Destructive action: press Enter again to confirm, Esc to cancel.".into();
             return;
         }
         self.pending_confirm = None;
@@ -291,16 +292,38 @@ fn category_icon(p: &mut Painter, cat: Category, c: Point, color: Color) {
         }
         Category::Calculator => {
             p.border(Rect::new(x - 7.0, y - 9.0, 14.0, 18.0), 2.0, 2.0, color);
-            p.line(Point::new(x - 4.0, y - 5.0), Point::new(x + 4.0, y - 5.0), 2.0, color);
-            for (dx, dy) in [(-4.0, 0.0), (0.0, 0.0), (4.0, 0.0), (-4.0, 5.0), (0.0, 5.0), (4.0, 5.0)] {
+            p.line(
+                Point::new(x - 4.0, y - 5.0),
+                Point::new(x + 4.0, y - 5.0),
+                2.0,
+                color,
+            );
+            for (dx, dy) in [
+                (-4.0, 0.0),
+                (0.0, 0.0),
+                (4.0, 0.0),
+                (-4.0, 5.0),
+                (0.0, 5.0),
+                (4.0, 5.0),
+            ] {
                 p.circle(Point::new(x + dx, y + dy), 1.3, color);
             }
         }
         Category::Clipboard => {
             p.border(Rect::new(x - 7.0, y - 8.0, 14.0, 17.0), 2.0, 2.0, color);
             p.rounded_rect(Rect::new(x - 3.5, y - 11.0, 7.0, 5.0), 1.5, color);
-            p.line(Point::new(x - 4.0, y - 1.0), Point::new(x + 4.0, y - 1.0), 1.8, color);
-            p.line(Point::new(x - 4.0, y + 4.0), Point::new(x + 2.0, y + 4.0), 1.8, color);
+            p.line(
+                Point::new(x - 4.0, y - 1.0),
+                Point::new(x + 4.0, y - 1.0),
+                1.8,
+                color,
+            );
+            p.line(
+                Point::new(x - 4.0, y + 4.0),
+                Point::new(x + 2.0, y + 4.0),
+                1.8,
+                color,
+            );
         }
     }
 }
@@ -353,7 +376,13 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     if glass {
         p.glass_panel(field, 14.0, pal.field, 7.0);
     } else {
-        p.shadow(field, 14.0, Point::new(0.0, 3.0), 8.0, Color::BLACK.with_alpha(22));
+        p.shadow(
+            field,
+            14.0,
+            Point::new(0.0, 3.0),
+            8.0,
+            Color::BLACK.with_alpha(22),
+        );
         p.rounded_rect(field, 14.0, pal.field);
     }
     p.border(field, 14.0, 1.8, CRAB);
@@ -364,7 +393,11 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     } else {
         &app.query
     };
-    let badge = if app.demo { "DEMO DATA" } else { "LIVE FILE SCAN" };
+    let badge = if app.demo {
+        "DEMO DATA"
+    } else {
+        "LIVE FILE SCAN"
+    };
     let badge_w = text.width(badge, 11.0) + 20.0;
     text.draw(
         &mut p,
@@ -382,7 +415,15 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     let badge_r = Rect::new(x + width - badge_w - 14.0, y + 19.0, badge_w, 24.0);
     p.rounded_rect(badge_r, 12.0, CRAB.with_alpha(64));
     p.border(badge_r, 12.0, 1.0, CRAB.with_alpha(140));
-    text.draw_center(&mut p, badge, badge_r.x() + badge_w / 2.0, y + 35.0, 11.0, CRAB, true);
+    text.draw_center(
+        &mut p,
+        badge,
+        badge_r.x() + badge_w / 2.0,
+        y + 35.0,
+        11.0,
+        CRAB,
+        true,
+    );
     y += 74.0;
 
     // Provider strip: honest source labels, always visible.
@@ -445,7 +486,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
     let list_w = (width * 0.545).min(660.0);
     let main_h = h - STATUS_H - y - 16.0;
-    draw_list(app, text, &mut p, &results, x, y, list_w, main_h, &pal, glass);
+    draw_list(
+        app, text, &mut p, &results, x, y, list_w, main_h, &pal, glass,
+    );
     draw_preview(
         app,
         text,
@@ -494,7 +537,11 @@ fn draw_list(
     chrome::heading(text, p, heading, x + 2.0, y + 16.0, pal);
     text.draw_right(
         p,
-        &format!("{} result{}", results.len(), if results.len()==1 {""} else {"s"}),
+        &format!(
+            "{} result{}",
+            results.len(),
+            if results.len() == 1 { "" } else { "s" }
+        ),
         x + w,
         y + 16.0,
         12.0,
@@ -511,7 +558,14 @@ fn draw_list(
             6,
         );
         for (i, line) in lines.iter().enumerate() {
-            text.draw(p, line, x + 22.0, y + 62.0 + i as f32 * 21.0, 14.0, pal.muted);
+            text.draw(
+                p,
+                line,
+                x + 22.0,
+                y + 62.0 + i as f32 * 21.0,
+                14.0,
+                pal.muted,
+            );
         }
         return;
     }
@@ -524,7 +578,12 @@ fn draw_list(
     }
     let now = app.now();
     let mut cy = y + 28.0;
-    for (i, scored) in results.iter().enumerate().skip(app.scroll).take(visible_rows) {
+    for (i, scored) in results
+        .iter()
+        .enumerate()
+        .skip(app.scroll)
+        .take(visible_rows)
+    {
         let item = &scored.item;
         let r = Rect::new(x, cy, w, row_h - 8.0);
         let selected = i == app.selected;
@@ -539,14 +598,39 @@ fn draw_list(
         }
         // Quick-select number for the first nine rows.
         if i < 9 {
-            text.draw_center(p, &format!("{}", i + 1), x + 18.0, cy + 32.0, 12.0, pal.faint, false);
+            text.draw_center(
+                p,
+                &format!("{}", i + 1),
+                x + 18.0,
+                cy + 32.0,
+                12.0,
+                pal.faint,
+                false,
+            );
         }
         let disc = Point::new(x + 52.0, cy + 26.0);
-        p.circle(disc, 17.0, if selected { CRAB.with_alpha(40) } else { pal.chip });
+        p.circle(
+            disc,
+            17.0,
+            if selected {
+                CRAB.with_alpha(40)
+            } else {
+                pal.chip
+            },
+        );
         category_icon(p, item.category, disc, CRAB);
         // Title with matched-letter highlighting.
         let title = text.fit(&item.title, 15.5, w - 300.0);
-        draw_highlighted(text, p, &title, &scored.matched, x + 82.0, cy + 24.0, 15.5, pal);
+        draw_highlighted(
+            text,
+            p,
+            &title,
+            &scored.matched,
+            x + 82.0,
+            cy + 24.0,
+            15.5,
+            pal,
+        );
         let mut subtitle = item.subtitle.clone();
         if scored.uses > 0 {
             subtitle = format!(
@@ -565,18 +649,41 @@ fn draw_list(
         );
         // Right: category + honest status; verb on selection.
         let right_x = x + w - 16.0;
-        text.draw_right(p, item.category.singular(), right_x, cy + 21.0, 12.0, pal.muted, true);
+        text.draw_right(
+            p,
+            item.category.singular(),
+            right_x,
+            cy + 21.0,
+            12.0,
+            pal.muted,
+            true,
+        );
         let status = item.status.label();
         let sw = text.width(status, 11.0);
-        p.circle(Point::new(right_x - sw - 9.0, cy + 36.0), 3.5, status_color(item.status, pal));
-        text.draw_right(p, status, right_x, cy + 40.0, 11.0, status_color(item.status, pal), false);
+        p.circle(
+            Point::new(right_x - sw - 9.0, cy + 36.0),
+            3.5,
+            status_color(item.status, pal),
+        );
+        text.draw_right(
+            p,
+            status,
+            right_x,
+            cy + 40.0,
+            11.0,
+            status_color(item.status, pal),
+            false,
+        );
         app.hits.push(r, format!("row:{i}"));
         cy += row_h;
     }
     if results.len() > app.scroll + visible_rows {
         text.draw_center(
             p,
-            &format!("{} more below - keep pressing Down", results.len() - app.scroll - visible_rows),
+            &format!(
+                "{} more below - keep pressing Down",
+                results.len() - app.scroll - visible_rows
+            ),
             x + w / 2.0,
             y + h - 4.0,
             11.5,
@@ -630,14 +737,27 @@ fn draw_preview(
     let panel = Rect::new(x, y, w, h);
     // Preview paper stays opaque in Glass.
     if glass {
-        p.shadow(panel, 12.0, Point::new(0.0, 3.0), 9.0, Color::BLACK.with_alpha(60));
+        p.shadow(
+            panel,
+            12.0,
+            Point::new(0.0, 3.0),
+            9.0,
+            Color::BLACK.with_alpha(60),
+        );
         p.rounded_rect(panel, 12.0, pal.paper);
         p.border(panel, 12.0, 1.0, pal.border);
     } else {
         chrome::card(p, panel, pal, glass);
     }
     let Some(scored) = scored else {
-        text.draw(p, "Select a result to preview it.", x + 22.0, y + 42.0, 14.0, pal.muted);
+        text.draw(
+            p,
+            "Select a result to preview it.",
+            x + 22.0,
+            y + 42.0,
+            14.0,
+            pal.muted,
+        );
         return;
     };
     let item = &scored.item;
@@ -659,11 +779,29 @@ fn draw_preview(
     chip_x += chrome::chip(text, p, item.category.label(), chip_x, y + 84.0, pal) + 8.0;
     let status = item.status.label();
     let sw = text.width(status, 11.5) + 18.0;
-    p.rounded_rect(Rect::new(chip_x, y + 84.0, sw, 22.0), 11.0, status_color(item.status, pal).with_alpha(30));
-    text.draw(p, status, chip_x + 9.0, y + 99.5, 11.5, status_color(item.status, pal));
+    p.rounded_rect(
+        Rect::new(chip_x, y + 84.0, sw, 22.0),
+        11.0,
+        status_color(item.status, pal).with_alpha(30),
+    );
+    text.draw(
+        p,
+        status,
+        chip_x + 9.0,
+        y + 99.5,
+        11.5,
+        status_color(item.status, pal),
+    );
     chip_x += sw + 8.0;
     if scored.uses > 0 {
-        chrome::chip(text, p, &format!("Used {}x", scored.uses), chip_x, y + 84.0, pal);
+        chrome::chip(
+            text,
+            p,
+            &format!("Used {}x", scored.uses),
+            chip_x,
+            y + 84.0,
+            pal,
+        );
     }
 
     // Body.
@@ -718,7 +856,10 @@ fn draw_preview(
 
     // Metadata.
     let meta_y = y + h - 188.0;
-    p.fill_rect(Rect::new(x + 22.0, meta_y - 16.0, w - 44.0, 1.0), pal.border);
+    p.fill_rect(
+        Rect::new(x + 22.0, meta_y - 16.0, w - 44.0, 1.0),
+        pal.border,
+    );
     for (i, (label, value)) in item.preview.meta.iter().take(5).enumerate() {
         let ry = meta_y + i as f32 * 23.0;
         text.draw(p, label, x + 22.0, ry, 12.5, pal.faint);
@@ -743,7 +884,11 @@ fn draw_preview(
     } else {
         format!("{} - not wired yet  (Enter explains)", item.action.verb())
     };
-    let bw = if app.can_undo { w - 44.0 - 118.0 } else { w - 44.0 };
+    let bw = if app.can_undo {
+        w - 44.0 - 118.0
+    } else {
+        w - 44.0
+    };
     let button_r = Rect::new(x + 22.0, by, bw, 42.0);
     chrome::button(
         text,
@@ -758,7 +903,16 @@ fn draw_preview(
     app.hits.push(button_r, "execute");
     if app.can_undo {
         let undo_r = Rect::new(x + 22.0 + bw + 10.0, by, 108.0, 42.0);
-        chrome::button(text, p, undo_r, "Undo", Btn::Normal, pal, undo_r.contains(app.hover), 14.0);
+        chrome::button(
+            text,
+            p,
+            undo_r,
+            "Undo",
+            Btn::Normal,
+            pal,
+            undo_r.contains(app.hover),
+            14.0,
+        );
         app.hits.push(undo_r, "undo");
     }
 }
@@ -793,9 +947,13 @@ fn parse_args() -> Result<Args, String> {
             Some((k, v)) => (k.to_string(), Some(v.to_string())),
             None => (arg.clone(), None),
         };
-        let value = |it: &mut std::iter::Skip<std::env::Args>, name: &str| -> Result<String, String> {
-            inline.clone().or_else(|| it.next()).ok_or_else(|| format!("{name} needs a value"))
-        };
+        let value =
+            |it: &mut std::iter::Skip<std::env::Args>, name: &str| -> Result<String, String> {
+                inline
+                    .clone()
+                    .or_else(|| it.next())
+                    .ok_or_else(|| format!("{name} needs a value"))
+            };
         match key.as_str() {
             "--help" | "-h" => a.help = true,
             "--demo" => a.demo = true,
@@ -884,7 +1042,14 @@ fn main() {
         args.query.clone()
     };
     let store = if demo { None } else { args.store.clone() };
-    let mut app = App::new(kind, demo, args.scan_root.clone(), store, query, args.select);
+    let mut app = App::new(
+        kind,
+        demo,
+        args.scan_root.clone(),
+        store,
+        query,
+        args.select,
+    );
     let text = Text::load();
 
     if let Some(path) = render {

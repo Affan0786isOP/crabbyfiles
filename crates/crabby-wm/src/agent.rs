@@ -226,32 +226,127 @@ impl AgentApi {
             reason: reason.to_string(),
         };
         vec![
-            mk("list_windows", "List windows with workspace/monitor/state", read, false,
-               if read { "allowed" } else { "denied by default: needs can_read" }),
-            mk("list_workspaces", "List workspaces and layouts", read, false,
-               if read { "allowed" } else { "denied by default: needs can_read" }),
-            mk("list_monitors", "List monitors and work areas", read, false,
-               if read { "allowed" } else { "denied by default: needs can_read" }),
-            mk("focus", "Focus a window (restores if minimized)", control, false,
-               if control { "allowed" } else { "denied by default: needs can_control" }),
-            mk("switch_workspace", "Show a workspace on a monitor", control, false,
-               if control { "allowed" } else { "denied by default: needs can_control" }),
-            mk("move_to_workspace", "Move a window to a workspace", control, false,
-               if control { "allowed" } else { "denied by default: needs can_control" }),
-            mk("move_to_monitor", "Move a window to a monitor", control, false,
-               if control { "allowed" } else { "denied by default: needs can_control" }),
-            mk("tile", "Set a workspace layout (BSP/grid/master-stack/floating)", control, false,
-               if control { "allowed" } else { "denied by default: needs can_control" }),
-            mk("snap", "Snap a window to a zone", control, false,
-               if control { "allowed" } else { "denied by default: needs can_control" }),
-            mk("set_state", "Minimize/maximize/fullscreen/restore", control, false,
-               if control { "allowed" } else { "denied by default: needs can_control" }),
-            mk("close", "Close a window (polite request; no kill exists)", close, true,
-               if close {
-                   "allowed only with explicit per-call confirmation"
-               } else {
-                   "denied by default: needs can_close plus confirmation"
-               }),
+            mk(
+                "list_windows",
+                "List windows with workspace/monitor/state",
+                read,
+                false,
+                if read {
+                    "allowed"
+                } else {
+                    "denied by default: needs can_read"
+                },
+            ),
+            mk(
+                "list_workspaces",
+                "List workspaces and layouts",
+                read,
+                false,
+                if read {
+                    "allowed"
+                } else {
+                    "denied by default: needs can_read"
+                },
+            ),
+            mk(
+                "list_monitors",
+                "List monitors and work areas",
+                read,
+                false,
+                if read {
+                    "allowed"
+                } else {
+                    "denied by default: needs can_read"
+                },
+            ),
+            mk(
+                "focus",
+                "Focus a window (restores if minimized)",
+                control,
+                false,
+                if control {
+                    "allowed"
+                } else {
+                    "denied by default: needs can_control"
+                },
+            ),
+            mk(
+                "switch_workspace",
+                "Show a workspace on a monitor",
+                control,
+                false,
+                if control {
+                    "allowed"
+                } else {
+                    "denied by default: needs can_control"
+                },
+            ),
+            mk(
+                "move_to_workspace",
+                "Move a window to a workspace",
+                control,
+                false,
+                if control {
+                    "allowed"
+                } else {
+                    "denied by default: needs can_control"
+                },
+            ),
+            mk(
+                "move_to_monitor",
+                "Move a window to a monitor",
+                control,
+                false,
+                if control {
+                    "allowed"
+                } else {
+                    "denied by default: needs can_control"
+                },
+            ),
+            mk(
+                "tile",
+                "Set a workspace layout (BSP/grid/master-stack/floating)",
+                control,
+                false,
+                if control {
+                    "allowed"
+                } else {
+                    "denied by default: needs can_control"
+                },
+            ),
+            mk(
+                "snap",
+                "Snap a window to a zone",
+                control,
+                false,
+                if control {
+                    "allowed"
+                } else {
+                    "denied by default: needs can_control"
+                },
+            ),
+            mk(
+                "set_state",
+                "Minimize/maximize/fullscreen/restore",
+                control,
+                false,
+                if control {
+                    "allowed"
+                } else {
+                    "denied by default: needs can_control"
+                },
+            ),
+            mk(
+                "close",
+                "Close a window (polite request; no kill exists)",
+                close,
+                true,
+                if close {
+                    "allowed only with explicit per-call confirmation"
+                } else {
+                    "denied by default: needs can_close plus confirmation"
+                },
+            ),
         ]
     }
 
@@ -259,47 +354,106 @@ impl AgentApi {
     pub fn focus(&mut self, id: u64, now: i64) -> Result<(), String> {
         self.require_control(now, "focus", &format!("window {id}"))?;
         if self.wm.focus(id) {
-            self.log(now, "focus", format!("focused window {id}"), true, "focus another window");
+            self.log(
+                now,
+                "focus",
+                format!("focused window {id}"),
+                true,
+                "focus another window",
+            );
             Ok(())
         } else {
-            self.log(now, "focus", format!("no window {id}"), false, "no state changed");
+            self.log(
+                now,
+                "focus",
+                format!("no window {id}"),
+                false,
+                "no state changed",
+            );
             Err(format!("no window {id}"))
         }
     }
 
-    pub fn switch_workspace(&mut self, monitor: u64, workspace: u64, now: i64) -> Result<(), String> {
-        self.require_control(now, "switch_workspace", &format!("monitor {monitor} -> workspace {workspace}"))?;
+    pub fn switch_workspace(
+        &mut self,
+        monitor: u64,
+        workspace: u64,
+        now: i64,
+    ) -> Result<(), String> {
+        self.require_control(
+            now,
+            "switch_workspace",
+            &format!("monitor {monitor} -> workspace {workspace}"),
+        )?;
         match self.wm.switch_workspace(monitor, workspace) {
             Ok(()) => {
-                self.log(now, "switch_workspace", format!("monitor {monitor} shows workspace {workspace}"), true, "switch back");
+                self.log(
+                    now,
+                    "switch_workspace",
+                    format!("monitor {monitor} shows workspace {workspace}"),
+                    true,
+                    "switch back",
+                );
                 Ok(())
             }
             Err(e) => {
-                self.log(now, "switch_workspace", e.clone(), false, "no state changed");
+                self.log(
+                    now,
+                    "switch_workspace",
+                    e.clone(),
+                    false,
+                    "no state changed",
+                );
                 Err(e)
             }
         }
     }
 
     pub fn move_to_workspace(&mut self, id: u64, workspace: u64, now: i64) -> Result<(), String> {
-        self.require_control(now, "move_to_workspace", &format!("window {id} -> workspace {workspace}"))?;
+        self.require_control(
+            now,
+            "move_to_workspace",
+            &format!("window {id} -> workspace {workspace}"),
+        )?;
         match self.wm.move_window_to_workspace(id, workspace) {
             Ok(()) => {
-                self.log(now, "move_to_workspace", format!("window {id} moved to workspace {workspace}"), true, "move it back");
+                self.log(
+                    now,
+                    "move_to_workspace",
+                    format!("window {id} moved to workspace {workspace}"),
+                    true,
+                    "move it back",
+                );
                 Ok(())
             }
             Err(e) => {
-                self.log(now, "move_to_workspace", e.clone(), false, "no state changed");
+                self.log(
+                    now,
+                    "move_to_workspace",
+                    e.clone(),
+                    false,
+                    "no state changed",
+                );
                 Err(e)
             }
         }
     }
 
     pub fn move_to_monitor(&mut self, id: u64, monitor: u64, now: i64) -> Result<(), String> {
-        self.require_control(now, "move_to_monitor", &format!("window {id} -> monitor {monitor}"))?;
+        self.require_control(
+            now,
+            "move_to_monitor",
+            &format!("window {id} -> monitor {monitor}"),
+        )?;
         match self.wm.move_window_to_monitor(id, monitor) {
             Ok(()) => {
-                self.log(now, "move_to_monitor", format!("window {id} moved to monitor {monitor}"), true, "move it back");
+                self.log(
+                    now,
+                    "move_to_monitor",
+                    format!("window {id} moved to monitor {monitor}"),
+                    true,
+                    "move it back",
+                );
                 Ok(())
             }
             Err(e) => {
@@ -310,10 +464,20 @@ impl AgentApi {
     }
 
     pub fn tile(&mut self, workspace: u64, layout: LayoutKind, now: i64) -> Result<(), String> {
-        self.require_control(now, "tile", &format!("workspace {workspace} layout {}", layout.label()))?;
+        self.require_control(
+            now,
+            "tile",
+            &format!("workspace {workspace} layout {}", layout.label()),
+        )?;
         match self.wm.set_layout(workspace, layout) {
             Ok(()) => {
-                self.log(now, "tile", format!("workspace {workspace} layout {}", layout.label()), true, "set the previous layout");
+                self.log(
+                    now,
+                    "tile",
+                    format!("workspace {workspace} layout {}", layout.label()),
+                    true,
+                    "set the previous layout",
+                );
                 Ok(())
             }
             Err(e) => {
@@ -327,7 +491,13 @@ impl AgentApi {
         self.require_control(now, "snap", &format!("window {id} -> {}", zone.label()))?;
         match self.wm.snap(id, zone) {
             Ok(()) => {
-                self.log(now, "snap", format!("window {id} snapped {}", zone.label()), true, "restore the window");
+                self.log(
+                    now,
+                    "snap",
+                    format!("window {id} snapped {}", zone.label()),
+                    true,
+                    "restore the window",
+                );
                 Ok(())
             }
             Err(e) => {
@@ -338,10 +508,20 @@ impl AgentApi {
     }
 
     pub fn set_state(&mut self, id: u64, state: WindowState, now: i64) -> Result<(), String> {
-        self.require_control(now, "set_state", &format!("window {id} -> {}", state.label()))?;
+        self.require_control(
+            now,
+            "set_state",
+            &format!("window {id} -> {}", state.label()),
+        )?;
         match self.wm.set_state(id, state) {
             Ok(()) => {
-                self.log(now, "set_state", format!("window {id} {}", state.label()), true, "restore the window");
+                self.log(
+                    now,
+                    "set_state",
+                    format!("window {id} {}", state.label()),
+                    true,
+                    "restore the window",
+                );
                 Ok(())
             }
             Err(e) => {
@@ -356,12 +536,26 @@ impl AgentApi {
     /// exists in this API.
     pub fn close(&mut self, id: u64, confirmed: bool, now: i64) -> Result<(), String> {
         if !self.permissions.can_close {
-            self.log(now, "close", format!("window {id}: no close permission"), false, "no state changed");
+            self.log(
+                now,
+                "close",
+                format!("window {id}: no close permission"),
+                false,
+                "no state changed",
+            );
             return Err("permission denied: agent may not close windows (deny by default)".into());
         }
         if !confirmed {
-            self.log(now, "close", format!("window {id}: confirmation not given"), false, "no state changed");
-            return Err("confirmation required: closing a window needs explicit confirmation".into());
+            self.log(
+                now,
+                "close",
+                format!("window {id}: confirmation not given"),
+                false,
+                "no state changed",
+            );
+            return Err(
+                "confirmation required: closing a window needs explicit confirmation".into(),
+            );
         }
         match self.wm.close_window(id) {
             Ok(gone) => {
@@ -439,7 +633,11 @@ mod tests {
         assert_eq!(api.wm.workspace(ws).unwrap().layout, LayoutKind::Grid);
         // No kill action is advertised.
         assert!(!api.actions().iter().any(|a| a.name.contains("kill")));
-        let close_info = api.actions().into_iter().find(|a| a.name == "close").unwrap();
+        let close_info = api
+            .actions()
+            .into_iter()
+            .find(|a| a.name == "close")
+            .unwrap();
         assert!(close_info.requires_confirmation);
     }
 }

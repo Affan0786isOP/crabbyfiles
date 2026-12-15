@@ -29,8 +29,8 @@
 //! or a real folder when given paths. `--probe <file>` decodes a
 //! file headlessly and prints codec/format/duration/peak stats.
 
-pub mod decoder;
 pub mod agent;
+pub mod decoder;
 pub mod demo;
 pub mod flac;
 pub mod library;
@@ -41,8 +41,8 @@ pub mod playlist;
 pub mod subtitles;
 pub mod track;
 
-pub use decoder::{open_decoder, probe_audio, waveform_peaks, AudioFormat, AudioInfo, Decoder};
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry};
+pub use decoder::{open_decoder, probe_audio, waveform_peaks, AudioFormat, AudioInfo, Decoder};
 pub use library::{Library, Query, ScanOptions, ScanReport, SortOrder};
 pub use output::{Engine, EngineOutput, NullSink, PcmSink, PipeSink};
 pub use player::{AudioOutput, OutputBackend, PlaybackState, Player, RepeatMode, StubOutput};

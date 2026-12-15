@@ -20,12 +20,12 @@ mod chrome;
 use std::time::Duration;
 
 use chrome::{Btn, Hits, Pal, Text, CRAB, STATUS_H, TITLE_H};
+use crabby_wm::encode_png_argb;
 use crabby_wm::model::{
     demo_wm, AltTabSession, Direction, FocusPolicy, Geo, LayoutKind, Placement, SnapLayout,
     SnapZone, Window, WindowState, Wm,
 };
 use crabby_wm::probe::{probe_host, SessionProbe};
-use crabby_wm::encode_png_argb;
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
@@ -149,8 +149,7 @@ impl App {
                     if let Some(wid) = self.confirm_close.take() {
                         match self.wm.close_window(wid) {
                             Ok(gone) => {
-                                self.status =
-                                    format!("Closed {:?} after confirmation.", gone.title)
+                                self.status = format!("Closed {:?} after confirmation.", gone.title)
                             }
                             Err(e) => self.status = e,
                         }
@@ -222,10 +221,14 @@ impl App {
         }
         let focused = self.wm.focused;
         match id {
-            "snap:left" => self.with_focused(|wm, wid| wm.snap(wid, SnapZone::LeftHalf), "Snapped left half."),
-            "snap:right" => {
-                self.with_focused(|wm, wid| wm.snap(wid, SnapZone::RightHalf), "Snapped right half.")
-            }
+            "snap:left" => self.with_focused(
+                |wm, wid| wm.snap(wid, SnapZone::LeftHalf),
+                "Snapped left half.",
+            ),
+            "snap:right" => self.with_focused(
+                |wm, wid| wm.snap(wid, SnapZone::RightHalf),
+                "Snapped right half.",
+            ),
             "snap:quad" => {
                 let ws = self.active_workspace();
                 match self.wm.apply_snap_layout(ws, SnapLayout::Quad) {
@@ -249,9 +252,10 @@ impl App {
                     };
                 }
             }
-            "act:min" => {
-                self.with_focused(|wm, wid| wm.set_state(wid, WindowState::Minimized), "Minimized. Focus moved to the previous window.")
-            }
+            "act:min" => self.with_focused(
+                |wm, wid| wm.set_state(wid, WindowState::Minimized),
+                "Minimized. Focus moved to the previous window.",
+            ),
             "act:max" => self.with_focused(|wm, wid| wm.toggle_maximize(wid), "Maximize toggled."),
             "act:full" => {
                 if let Some(wid) = focused {
@@ -276,7 +280,10 @@ impl App {
             "act:alttab" => self.begin_alt_tab(),
             "act:policy" => {
                 let all = FocusPolicy::ALL;
-                let idx = all.iter().position(|p| *p == self.wm.focus_policy).unwrap_or(0);
+                let idx = all
+                    .iter()
+                    .position(|p| *p == self.wm.focus_policy)
+                    .unwrap_or(0);
                 self.wm.focus_policy = all[(idx + 1) % all.len()];
                 self.status = format!("Focus policy: {}.", self.wm.focus_policy.label());
             }
@@ -292,11 +299,7 @@ impl App {
         }
     }
 
-    fn with_focused(
-        &mut self,
-        f: impl FnOnce(&mut Wm, u64) -> Result<(), String>,
-        ok_msg: &str,
-    ) {
+    fn with_focused(&mut self, f: impl FnOnce(&mut Wm, u64) -> Result<(), String>, ok_msg: &str) {
         match self.wm.focused {
             Some(wid) => match f(&mut self.wm, wid) {
                 Ok(()) => self.status = ok_msg.to_string(),
@@ -377,7 +380,9 @@ fn app_color(app: &str) -> Color {
     const COLORS: [u32; 8] = [
         0xf06423, 0x2e6fb8, 0x1f9d6b, 0x8e5bb5, 0xc9a227, 0x2a9db8, 0xb84a6b, 0x5b7a3a,
     ];
-    let hash = app.bytes().fold(0usize, |a, b| a.wrapping_mul(31) + b as usize);
+    let hash = app
+        .bytes()
+        .fold(0usize, |a, b| a.wrapping_mul(31) + b as usize);
     chrome::hex(COLORS[hash % COLORS.len()])
 }
 
@@ -412,7 +417,13 @@ fn draw_mini_window(
 ) {
     let focused = app.wm.focused == Some(win.id);
     // Body: opaque paper in every theme (content surface).
-    p.shadow(r, 9.0, Point::new(0.0, 3.0), 8.0, Color::BLACK.with_alpha(40));
+    p.shadow(
+        r,
+        9.0,
+        Point::new(0.0, 3.0),
+        8.0,
+        Color::BLACK.with_alpha(40),
+    );
     p.rounded_rect(r, 9.0, pal.paper);
     let bar_h = if r.height() > 90.0 { 27.0 } else { 21.0 };
     let bar = Rect::new(r.x(), r.y(), r.width(), bar_h);
@@ -424,7 +435,10 @@ fn draw_mini_window(
         pal.chip
     };
     p.rounded_rect(bar, 9.0, bar_color);
-    p.fill_rect(Rect::new(r.x(), r.y() + bar_h - 9.0, r.width(), 9.0), bar_color);
+    p.fill_rect(
+        Rect::new(r.x(), r.y() + bar_h - 9.0, r.width(), 9.0),
+        bar_color,
+    );
     // App tile + title.
     let tile = 15.0;
     let tx = r.x() + 8.0;
@@ -439,14 +453,33 @@ fn draw_mini_window(
         .and_then(|w| w.chars().next())
         .map(|c| c.to_string())
         .unwrap_or(initial);
-    text.draw_center(p, &initial, tx + tile / 2.0, ty + 12.0, 10.5, Color::WHITE, true);
+    text.draw_center(
+        p,
+        &initial,
+        tx + tile / 2.0,
+        ty + 12.0,
+        10.5,
+        Color::WHITE,
+        true,
+    );
     let title_color = if focused || glass {
         Color::WHITE
     } else {
         pal.ink
     };
-    let title = text.fit(&win.title, 11.5, (r.width() - if interactive { 96.0 } else { 42.0 }).max(10.0));
-    text.draw(p, &title, tx + tile + 7.0, r.y() + bar_h / 2.0 + 4.0, 11.5, title_color);
+    let title = text.fit(
+        &win.title,
+        11.5,
+        (r.width() - if interactive { 96.0 } else { 42.0 }).max(10.0),
+    );
+    text.draw(
+        p,
+        &title,
+        tx + tile + 7.0,
+        r.y() + bar_h / 2.0 + 4.0,
+        11.5,
+        title_color,
+    );
     // Window controls: drawn shapes (min / max / close).
     if interactive && r.width() > 130.0 {
         let cy = r.y() + bar_h / 2.0;
@@ -457,12 +490,27 @@ fn draw_mini_window(
             pal.muted
         };
         // close X
-        p.line(Point::new(cx - 4.0, cy - 4.0), Point::new(cx + 4.0, cy + 4.0), 1.6, glyph);
-        p.line(Point::new(cx - 4.0, cy + 4.0), Point::new(cx + 4.0, cy - 4.0), 1.6, glyph);
+        p.line(
+            Point::new(cx - 4.0, cy - 4.0),
+            Point::new(cx + 4.0, cy + 4.0),
+            1.6,
+            glyph,
+        );
+        p.line(
+            Point::new(cx - 4.0, cy + 4.0),
+            Point::new(cx + 4.0, cy - 4.0),
+            1.6,
+            glyph,
+        );
         cx -= 24.0;
         p.border(Rect::new(cx - 4.5, cy - 4.5, 9.0, 9.0), 1.5, 1.5, glyph);
         cx -= 24.0;
-        p.line(Point::new(cx - 5.0, cy + 3.0), Point::new(cx + 5.0, cy + 3.0), 1.8, glyph);
+        p.line(
+            Point::new(cx - 5.0, cy + 3.0),
+            Point::new(cx + 5.0, cy + 3.0),
+            1.8,
+            glyph,
+        );
     }
     // Mock content lines.
     if r.height() > bar_h + 34.0 {
@@ -485,8 +533,20 @@ fn draw_mini_window(
         let gs = 54.0;
         let gx = r.x() + (r.width() - gs) / 2.0;
         let gy = r.y() + bar_h + (r.height() - bar_h - gs) / 2.0;
-        p.rounded_rect(Rect::new(gx, gy, gs, gs), 13.0, app_color(&win.app).with_alpha(46));
-        text.draw_center(p, &initial, gx + gs / 2.0, gy + 37.0, 27.0, app_color(&win.app).with_alpha(150), true);
+        p.rounded_rect(
+            Rect::new(gx, gy, gs, gs),
+            13.0,
+            app_color(&win.app).with_alpha(46),
+        );
+        text.draw_center(
+            p,
+            &initial,
+            gx + gs / 2.0,
+            gy + 37.0,
+            27.0,
+            app_color(&win.app).with_alpha(150),
+            true,
+        );
     }
     // Placement chip for floating/snapped.
     if win.placement != Placement::Tiled && r.height() > 64.0 {
@@ -494,7 +554,14 @@ fn draw_mini_window(
         let w = text.width(&label, 10.5) + 16.0;
         let chip = Rect::new(r.x() + 10.0, r.y() + r.height() - 26.0, w, 18.0);
         p.rounded_rect(chip, 9.0, CRAB.with_alpha(235));
-        text.draw(p, &label, chip.x() + 8.0, chip.y() + 13.0, 10.5, Color::WHITE);
+        text.draw(
+            p,
+            &label,
+            chip.x() + 8.0,
+            chip.y() + 13.0,
+            10.5,
+            Color::WHITE,
+        );
     }
     p.border(
         r,
@@ -543,9 +610,22 @@ fn draw_canvas(
     );
     let model = "MODEL";
     let mw = text.width(model, 10.5) + 16.0;
-    let chip = Rect::new(outer.x() + outer.width() - mw - 12.0, outer.y() + 7.0, mw, 19.0);
+    let chip = Rect::new(
+        outer.x() + outer.width() - mw - 12.0,
+        outer.y() + 7.0,
+        mw,
+        19.0,
+    );
     p.rounded_rect(chip, 9.5, CRAB);
-    text.draw_center(p, model, chip.x() + mw / 2.0, chip.y() + 13.5, 10.5, Color::WHITE, true);
+    text.draw_center(
+        p,
+        model,
+        chip.x() + mw / 2.0,
+        chip.y() + 13.5,
+        10.5,
+        Color::WHITE,
+        true,
+    );
     let inner = Rect::new(
         outer.x() + 10.0,
         outer.y() + 32.0,
@@ -586,7 +666,15 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32, pal: &Pal, 
     text.draw_bold(p, "WORKSPACES", x, y + 12.0, 11.5, muted);
     let new_r = Rect::new(x + w - 64.0, y - 4.0, 64.0, 24.0);
     p.rounded_rect(new_r, 7.0, Color::WHITE.with_alpha(24));
-    text.draw_center(p, "+ New", new_r.x() + 32.0, new_r.y() + 16.5, 11.5, on, false);
+    text.draw_center(
+        p,
+        "+ New",
+        new_r.x() + 32.0,
+        new_r.y() + 16.5,
+        11.5,
+        on,
+        false,
+    );
     app.hits.push(new_r, "act:newws");
     y += 26.0;
     let active = app.active_workspace();
@@ -610,9 +698,24 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32, pal: &Pal, 
             "{} · {} window(s){}",
             ws.layout.label(),
             app.wm.windows_on(ws.id).len(),
-            if shown_elsewhere { " · on display 2" } else { "" }
+            if shown_elsewhere {
+                " · on display 2"
+            } else {
+                ""
+            }
         );
-        text.draw(p, &sub, x + 12.0, y + 35.0, 11.0, if is_active { Color::WHITE.with_alpha(220) } else { muted });
+        text.draw(
+            p,
+            &sub,
+            x + 12.0,
+            y + 35.0,
+            11.0,
+            if is_active {
+                Color::WHITE.with_alpha(220)
+            } else {
+                muted
+            },
+        );
         app.hits.push(row, format!("ws:{}", ws.id));
         y += 48.0;
     }
@@ -634,7 +737,11 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32, pal: &Pal, 
         p.rounded_rect(
             r,
             8.0,
-            if sel { CRAB } else { Color::WHITE.with_alpha(20) },
+            if sel {
+                CRAB
+            } else {
+                Color::WHITE.with_alpha(20)
+            },
         );
         if !sel {
             p.border(r, 8.0, 1.0, Color::WHITE.with_alpha(40));
@@ -654,12 +761,23 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32, pal: &Pal, 
 
     text.draw_bold(p, "VIEW", x, y + 12.0, 11.5, muted);
     y += 22.0;
-    for (i, view) in [View::Tiling, View::Overview, View::AltTab].iter().enumerate() {
+    for (i, view) in [View::Tiling, View::Overview, View::AltTab]
+        .iter()
+        .enumerate()
+    {
         let bw = (w - 16.0) / 3.0;
         let bx = x + i as f32 * (bw + 8.0);
         let r = Rect::new(bx, y, bw, 34.0);
         let sel = *view == app.view;
-        p.rounded_rect(r, 8.0, if sel { CRAB } else { Color::WHITE.with_alpha(20) });
+        p.rounded_rect(
+            r,
+            8.0,
+            if sel {
+                CRAB
+            } else {
+                Color::WHITE.with_alpha(20)
+            },
+        );
         if !sel {
             p.border(r, 8.0, 1.0, Color::WHITE.with_alpha(40));
         }
@@ -672,7 +790,13 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32, pal: &Pal, 
             if sel { Color::WHITE } else { on },
             sel,
         );
-        app.hits.push(r, format!("view:{}", view.label().to_ascii_lowercase().replace('-', "")));
+        app.hits.push(
+            r,
+            format!(
+                "view:{}",
+                view.label().to_ascii_lowercase().replace('-', "")
+            ),
+        );
     }
     y += 48.0;
 
@@ -711,7 +835,10 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32, pal: &Pal, 
     }
     ly += 8.0;
     if ly < y + card_h - 70.0 {
-        p.fill_rect(Rect::new(x + 12.0, ly, w - 24.0, 1.0), Color::WHITE.with_alpha(36));
+        p.fill_rect(
+            Rect::new(x + 12.0, ly, w - 24.0, 1.0),
+            Color::WHITE.with_alpha(36),
+        );
         ly += 18.0;
         text.draw_bold(p, "DISPLAYS (MODEL)", x + 12.0, ly, 11.0, muted);
         ly += 17.0;
@@ -739,7 +866,11 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32, pal: &Pal, 
             ly += 16.0;
         }
         ly += 6.0;
-        for hint in ["Super+1..9  workspace", "Super+H/J/K/L  focus", "Super+Q  close (asks)"] {
+        for hint in [
+            "Super+1..9  workspace",
+            "Super+H/J/K/L  focus",
+            "Super+Q  close (asks)",
+        ] {
             if ly > y + card_h - 12.0 {
                 break;
             }
@@ -857,7 +988,13 @@ fn draw_alt_tab(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal
     let py = TITLE_H + ((h - TITLE_H - STATUS_H) - panel_h) / 2.0;
     let panel = Rect::new(px, py, panel_w, panel_h);
     // Opaque switcher panel in every theme.
-    p.shadow(panel, 16.0, Point::new(0.0, 8.0), 18.0, Color::BLACK.with_alpha(90));
+    p.shadow(
+        panel,
+        16.0,
+        Point::new(0.0, 8.0),
+        18.0,
+        Color::BLACK.with_alpha(90),
+    );
     p.rounded_rect(panel, 16.0, chrome::hex(0x10243e));
     p.border(panel, 16.0, 1.0, Color::WHITE.with_alpha(60));
     text.draw_bold(p, "Switch window", px + 18.0, py + 30.0, 15.0, Color::WHITE);
@@ -900,10 +1037,30 @@ fn draw_alt_tab(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal
             .and_then(|s| s.chars().next())
             .map(|c| c.to_string())
             .unwrap_or_else(|| "C".into());
-        text.draw_center(p, &initial, tx + tile_w / 2.0, ty + 45.0, 22.0, Color::WHITE, true);
+        text.draw_center(
+            p,
+            &initial,
+            tx + tile_w / 2.0,
+            ty + 45.0,
+            22.0,
+            Color::WHITE,
+            true,
+        );
         let app_name = text.fit(&win.app, 11.5, tile_w - 14.0);
-        text.draw_center(p, &app_name, tx + tile_w / 2.0, ty + 80.0, 11.5, Color::WHITE, selected);
-        for (li, line) in text.wrap(&win.title, 10.5, tile_w - 16.0, 2).iter().enumerate() {
+        text.draw_center(
+            p,
+            &app_name,
+            tx + tile_w / 2.0,
+            ty + 80.0,
+            11.5,
+            Color::WHITE,
+            selected,
+        );
+        for (li, line) in text
+            .wrap(&win.title, 10.5, tile_w - 16.0, 2)
+            .iter()
+            .enumerate()
+        {
             text.draw_center(
                 p,
                 line,
@@ -963,7 +1120,13 @@ fn draw_confirm(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal
     let dy = (h - dh) / 2.0;
     let dialog = Rect::new(dx, dy, dw, dh);
     // Opaque dialog in every theme, Glass included.
-    p.shadow(dialog, 14.0, Point::new(0.0, 8.0), 18.0, Color::BLACK.with_alpha(100));
+    p.shadow(
+        dialog,
+        14.0,
+        Point::new(0.0, 8.0),
+        18.0,
+        Color::BLACK.with_alpha(100),
+    );
     p.rounded_rect(dialog, 14.0, pal.paper);
     p.border(dialog, 14.0, 1.0, pal.border);
     p.fill_rect(Rect::new(dx + 16.0, dy, dw - 32.0, 4.0), CRAB);
@@ -978,10 +1141,33 @@ fn draw_confirm(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal
         text.draw(p, &line, dx + 24.0, ly, 13.0, pal.muted);
         ly += 19.0;
     }
-    let cancel = Rect::new(dx + dw - 24.0 - 118.0 - 10.0 - 118.0, dy + dh - 62.0, 118.0, 40.0);
+    let cancel = Rect::new(
+        dx + dw - 24.0 - 118.0 - 10.0 - 118.0,
+        dy + dh - 62.0,
+        118.0,
+        40.0,
+    );
     let confirm = Rect::new(dx + dw - 24.0 - 118.0, dy + dh - 62.0, 118.0, 40.0);
-    chrome::button(text, p, cancel, "Cancel", Btn::Normal, pal, cancel.contains(app.hover), 13.5);
-    chrome::button(text, p, confirm, "Close window", Btn::Accent, pal, confirm.contains(app.hover), 13.5);
+    chrome::button(
+        text,
+        p,
+        cancel,
+        "Cancel",
+        Btn::Normal,
+        pal,
+        cancel.contains(app.hover),
+        13.5,
+    );
+    chrome::button(
+        text,
+        p,
+        confirm,
+        "Close window",
+        Btn::Accent,
+        pal,
+        confirm.contains(app.hover),
+        13.5,
+    );
     app.hits.push(cancel, "dialog:cancel");
     app.hits.push(confirm, "dialog:confirm");
 }
@@ -1012,7 +1198,15 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     match app.view {
         View::Tiling | View::AltTab => {
             let canvas = Rect::new(main_x, main_y, main_w, main_h - 118.0);
-            draw_canvas(app, text, &mut p, canvas, &pal, glass, app.view == View::Tiling);
+            draw_canvas(
+                app,
+                text,
+                &mut p,
+                canvas,
+                &pal,
+                glass,
+                app.view == View::Tiling,
+            );
             // Minimized strip.
             let minimized: Vec<Window> = app
                 .wm
@@ -1032,7 +1226,14 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                     pal.muted,
                 );
             } else {
-                text.draw_bold(&mut p, "Minimized:", main_x, strip_y + 18.0, 12.0, pal.muted);
+                text.draw_bold(
+                    &mut p,
+                    "Minimized:",
+                    main_x,
+                    strip_y + 18.0,
+                    12.0,
+                    pal.muted,
+                );
                 let mut cx = main_x + 96.0;
                 for win in &minimized {
                     let label = text.fit(&win.title, 12.0, 220.0);
@@ -1045,7 +1246,15 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                     cx += cw + 8.0;
                 }
             }
-            draw_controls(app, text, &mut p, main_x, main_y + main_h - 66.0, main_w, &pal);
+            draw_controls(
+                app,
+                text,
+                &mut p,
+                main_x,
+                main_y + main_h - 66.0,
+                main_w,
+                &pal,
+            );
             text.draw(
                 &mut p,
                 "Arrows move focus · 1-9 switch workspace · Tab opens Alt-Tab · Q asks before closing",
@@ -1076,7 +1285,16 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         app.wm.workspaces.len(),
         app.wm.monitors.len()
     );
-    chrome::draw_statusbar(text, &mut p, w, h, &app.status.clone(), &right, app.kind, &pal);
+    chrome::draw_statusbar(
+        text,
+        &mut p,
+        w,
+        h,
+        &app.status.clone(),
+        &right,
+        app.kind,
+        &pal,
+    );
 }
 
 // ---------- args + main ----------
@@ -1103,12 +1321,13 @@ fn parse_args() -> Result<Args, String> {
             Some((k, v)) => (k.to_string(), Some(v.to_string())),
             None => (arg.clone(), None),
         };
-        let value = |it: &mut std::iter::Skip<std::env::Args>, name: &str| -> Result<String, String> {
-            inline
-                .clone()
-                .or_else(|| it.next())
-                .ok_or_else(|| format!("{name} needs a value"))
-        };
+        let value =
+            |it: &mut std::iter::Skip<std::env::Args>, name: &str| -> Result<String, String> {
+                inline
+                    .clone()
+                    .or_else(|| it.next())
+                    .ok_or_else(|| format!("{name} needs a value"))
+            };
         match key.as_str() {
             "--help" | "-h" => a.help = true,
             "--theme" => {
@@ -1124,10 +1343,9 @@ fn parse_args() -> Result<Args, String> {
                     a.dialog = true;
                     a.view = Some(View::Tiling);
                 } else {
-                    a.view = Some(
-                        View::from_str(&v)
-                            .ok_or_else(|| format!("unknown view {v:?} (tiling|overview|alttab|dialog)"))?,
-                    );
+                    a.view = Some(View::from_str(&v).ok_or_else(|| {
+                        format!("unknown view {v:?} (tiling|overview|alttab|dialog)")
+                    })?);
                 }
             }
             "--render" => a.render = Some(value(&mut it, "--render")?),

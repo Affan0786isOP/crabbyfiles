@@ -77,12 +77,7 @@ impl Geo {
         let left_w = ((self.w as i64 * ratio_milli.min(1000) as i64) / 1000) as i32;
         let left = Geo::new(self.x, self.y, (left_w - gap / 2).max(1), self.h);
         let right_x = self.x + left_w + (gap - gap / 2);
-        let right = Geo::new(
-            right_x,
-            self.y,
-            (self.right() - right_x).max(1),
-            self.h,
-        );
+        let right = Geo::new(right_x, self.y, (self.right() - right_x).max(1), self.h);
         (left, right)
     }
     pub fn split_horizontal(&self, ratio_milli: u32, gap: i32) -> (Geo, Geo) {
@@ -210,7 +205,11 @@ fn grid(area: Geo, n: usize, gap: i32) -> Vec<Geo> {
     for i in 0..n {
         let (col, row) = (i % cols, i / cols);
         // Last row with fewer items stretches its cells evenly.
-        let in_row = if row == rows - 1 { n - row * cols } else { cols };
+        let in_row = if row == rows - 1 {
+            n - row * cols
+        } else {
+            cols
+        };
         let cell_w = (area.w - gap * (in_row as i32 - 1)) / in_row as i32;
         let cell_h = (area.h - gap * (rows as i32 - 1)) / rows as i32;
         let x = area.x + col as i32 * (cell_w + gap);
@@ -436,7 +435,10 @@ impl SnapLayout {
         }
     }
     pub fn rects(self, area: Geo, gap: i32) -> Vec<Geo> {
-        self.zones().iter().map(|z| snap_rect(*z, area, gap)).collect()
+        self.zones()
+            .iter()
+            .map(|z| snap_rect(*z, area, gap))
+            .collect()
     }
 }
 
@@ -857,7 +859,10 @@ impl Wm {
             return Err(format!("no monitor {monitor}"));
         };
         let id = self.alloc_id();
-        let layout = self.workspace(workspace).map(|w| w.layout).unwrap_or(LayoutKind::Floating);
+        let layout = self
+            .workspace(workspace)
+            .map(|w| w.layout)
+            .unwrap_or(LayoutKind::Floating);
         let floating_count = self
             .windows
             .iter()
@@ -1163,7 +1168,10 @@ impl Wm {
     }
 
     pub fn toggle_maximize(&mut self, id: u64) -> Result<(), String> {
-        let cur = self.window(id).ok_or_else(|| format!("no window {id}"))?.state;
+        let cur = self
+            .window(id)
+            .ok_or_else(|| format!("no window {id}"))?
+            .state;
         self.set_state(
             id,
             if cur == WindowState::Maximized {
@@ -1192,11 +1200,7 @@ impl Wm {
         let insert_at = self
             .z_order
             .iter()
-            .rposition(|x| {
-                !self
-                    .window(*x)
-                    .is_some_and(|w| w.always_on_top)
-            })
+            .rposition(|x| !self.window(*x).is_some_and(|w| w.always_on_top))
             .map(|i| i + 1)
             .unwrap_or(0);
         let on_top = self.window(id).is_some_and(|w| w.always_on_top);
@@ -1210,14 +1214,10 @@ impl Wm {
 
     /// Topmost visible window at a point, if any.
     pub fn window_at(&self, px: i32, py: i32) -> Option<u64> {
-        self.z_order
-            .iter()
-            .rev()
-            .copied()
-            .find(|id| {
-                self.window(*id)
-                    .is_some_and(|w| self.is_visible(w) && w.rect.contains(px, py))
-            })
+        self.z_order.iter().rev().copied().find(|id| {
+            self.window(*id)
+                .is_some_and(|w| self.is_visible(w) && w.rect.contains(px, py))
+        })
     }
 
     /// Pointer moved. Behaviour depends on the focus policy;
@@ -1358,24 +1358,68 @@ pub fn demo_wm() -> Wm {
     wm.set_layout(ws3, LayoutKind::Grid).ok();
     wm.set_layout(ws4, LayoutKind::Floating).ok();
 
-    let editor = wm.add_window("main.rs — Crabby Text Editor", "Crabby Text Editor", ws1, primary).unwrap();
-    let _term = wm.add_window("cargo test — Crabby Terminal", "Crabby Terminal", ws1, primary).unwrap();
-    let _files = wm.add_window("Documents — CrabbyFiles", "CrabbyFiles", ws1, primary).unwrap();
-    let notes = wm.add_window("Release notes — Crabby Notes", "Crabby Notes", ws1, primary).unwrap();
+    let editor = wm
+        .add_window(
+            "main.rs — Crabby Text Editor",
+            "Crabby Text Editor",
+            ws1,
+            primary,
+        )
+        .unwrap();
+    let _term = wm
+        .add_window(
+            "cargo test — Crabby Terminal",
+            "Crabby Terminal",
+            ws1,
+            primary,
+        )
+        .unwrap();
+    let _files = wm
+        .add_window("Documents — CrabbyFiles", "CrabbyFiles", ws1, primary)
+        .unwrap();
+    let notes = wm
+        .add_window("Release notes — Crabby Notes", "Crabby Notes", ws1, primary)
+        .unwrap();
     wm.set_floating(notes, true).ok();
     if let Some(w) = wm.window_mut(notes) {
         w.rect = Geo::new(1180, 560, 620, 400);
         w.always_on_top = true;
     }
-    let _browser = wm.add_window("crabbyfiles.com — Crabby Browser", "Crabby Browser", ws2, second).unwrap();
-    let _mail = wm.add_window("Inbox — Crabby Mail", "Crabby Mail", ws2, second).unwrap();
-    let _chat = wm.add_window("Discord — #dev-log", "Discord", ws3, primary).unwrap();
-    let _music = wm.add_window("Playlist — Crabby Media", "Crabby Media", ws3, primary).unwrap();
-    let _paint = wm.add_window("poster.png — Crabby Paint", "Crabby Paint", ws3, primary).unwrap();
-    let _cal = wm.add_window("December — Crabby Calendar", "Crabby Calendar", ws3, primary).unwrap();
-    let video = wm.add_window("Demo reel — Crabby Media", "Crabby Media", ws4, primary).unwrap();
+    let _browser = wm
+        .add_window(
+            "crabbyfiles.com — Crabby Browser",
+            "Crabby Browser",
+            ws2,
+            second,
+        )
+        .unwrap();
+    let _mail = wm
+        .add_window("Inbox — Crabby Mail", "Crabby Mail", ws2, second)
+        .unwrap();
+    let _chat = wm
+        .add_window("Discord — #dev-log", "Discord", ws3, primary)
+        .unwrap();
+    let _music = wm
+        .add_window("Playlist — Crabby Media", "Crabby Media", ws3, primary)
+        .unwrap();
+    let _paint = wm
+        .add_window("poster.png — Crabby Paint", "Crabby Paint", ws3, primary)
+        .unwrap();
+    let _cal = wm
+        .add_window(
+            "December — Crabby Calendar",
+            "Crabby Calendar",
+            ws3,
+            primary,
+        )
+        .unwrap();
+    let video = wm
+        .add_window("Demo reel — Crabby Media", "Crabby Media", ws4, primary)
+        .unwrap();
     wm.snap(video, SnapZone::RightHalf).ok();
-    let calc = wm.add_window("Crabby Calculator", "Crabby Calculator", ws1, primary).unwrap();
+    let calc = wm
+        .add_window("Crabby Calculator", "Crabby Calculator", ws1, primary)
+        .unwrap();
     wm.set_state(calc, WindowState::Minimized).ok();
     wm.focus(editor);
     wm
@@ -1467,12 +1511,18 @@ mod tests {
         let id = wm.add_window("A", "App", ws, mon).unwrap();
         let normal_rect = wm.window(id).unwrap().rect;
         wm.set_state(id, WindowState::Maximized).unwrap();
-        assert_eq!(wm.window(id).unwrap().rect, wm.primary_monitor().unwrap().work_area);
+        assert_eq!(
+            wm.window(id).unwrap().rect,
+            wm.primary_monitor().unwrap().work_area
+        );
         wm.toggle_maximize(id).unwrap();
         assert_eq!(wm.window(id).unwrap().state, WindowState::Normal);
         assert_eq!(wm.window(id).unwrap().rect, normal_rect);
         wm.set_state(id, WindowState::Fullscreen).unwrap();
-        assert_eq!(wm.window(id).unwrap().rect, wm.primary_monitor().unwrap().rect);
+        assert_eq!(
+            wm.window(id).unwrap().rect,
+            wm.primary_monitor().unwrap().rect
+        );
         assert!(wm.set_state(id, WindowState::Minimized).is_err());
         wm.set_state(id, WindowState::Normal).unwrap();
         wm.set_state(id, WindowState::Minimized).unwrap();
@@ -1585,7 +1635,7 @@ mod tests {
         assert_eq!(wm.windows.len(), count);
         assert!(wm.windows.iter().all(|w| w.monitor == primary));
         assert!(wm.remove_monitor(primary).is_err()); // last monitor
-        // Remap is proportional and clamped.
+                                                      // Remap is proportional and clamped.
         let r = remap_rect(
             Geo::new(960, 520, 960, 520),
             Geo::new(0, 0, 1920, 1040),

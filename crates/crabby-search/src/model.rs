@@ -402,8 +402,7 @@ impl History {
                 continue;
             }
             let mut parts = line.split('\t');
-            if let (Some(id), Some(uses), Some(last)) = (parts.next(), parts.next(), parts.next())
-            {
+            if let (Some(id), Some(uses), Some(last)) = (parts.next(), parts.next(), parts.next()) {
                 if let (Ok(uses), Ok(last)) = (uses.parse(), last.parse()) {
                     h.entries.insert(
                         id.to_string(),
@@ -555,7 +554,12 @@ impl Engine {
         scored.sort_by(|a, b| {
             b.score
                 .cmp(&a.score)
-                .then(a.item.title.to_lowercase().cmp(&b.item.title.to_lowercase()))
+                .then(
+                    a.item
+                        .title
+                        .to_lowercase()
+                        .cmp(&b.item.title.to_lowercase()),
+                )
                 .then(a.item.id.cmp(&b.item.id))
         });
         scored.truncate(limit);

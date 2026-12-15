@@ -22,11 +22,11 @@ use std::collections::BTreeSet;
 
 mod winmac;
 use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
 pub use winmac::{
     parse_netsh_profiles, parse_netsh_rules, parse_pfctl_info, parse_socketfilterfw_apps,
     parse_socketfilterfw_state, snapshot_from_macos, snapshot_from_netsh, NetshProfile,
 };
-use std::time::{SystemTime, UNIX_EPOCH};
 
 // ---------------------------------------------------------------- model
 
@@ -2492,7 +2492,11 @@ table inet filter {
 
         let plan = plan_create(&rule, Backend::Nftables).unwrap();
         assert_eq!(plan.program, "nft");
-        assert!(plan.args().last().unwrap().contains("tcp dport 8080 accept"));
+        assert!(plan
+            .args()
+            .last()
+            .unwrap()
+            .contains("tcp dport 8080 accept"));
 
         let plan = plan_create(&rule, Backend::Iptables).unwrap();
         assert!(plan

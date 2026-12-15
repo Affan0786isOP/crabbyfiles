@@ -47,7 +47,10 @@ fn preview(heading: &str, body: &[&str], meta: &[(&str, String)]) -> Preview {
     Preview {
         heading: heading.to_string(),
         body: body.iter().map(|s| s.to_string()).collect(),
-        meta: meta.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
+        meta: meta
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.clone()))
+            .collect(),
     }
 }
 
@@ -56,33 +59,126 @@ fn preview(heading: &str, body: &[&str], meta: &[(&str, String)]) -> Preview {
 pub struct AppsProvider;
 
 const APPS: &[(&str, &str, &str, &[&str])] = &[
-    ("files", "CrabbyFiles", "File explorer", &["explorer", "folders", "finder"]),
-    ("terminal", "Crabby Terminal", "Shell and command line", &["shell", "console", "cli", "prompt"]),
-    ("text-editor", "Crabby Text Editor", "Plain-text editing", &["notepad", "edit", "write"]),
-    ("calculator", "Crabby Calculator", "Standard, scientific, converter", &["math", "calc", "convert"]),
-    ("clipboard", "Crabby Clipboard", "Clipboard history with masking", &["copy", "paste", "history"]),
+    (
+        "files",
+        "CrabbyFiles",
+        "File explorer",
+        &["explorer", "folders", "finder"],
+    ),
+    (
+        "terminal",
+        "Crabby Terminal",
+        "Shell and command line",
+        &["shell", "console", "cli", "prompt"],
+    ),
+    (
+        "text-editor",
+        "Crabby Text Editor",
+        "Plain-text editing",
+        &["notepad", "edit", "write"],
+    ),
+    (
+        "calculator",
+        "Crabby Calculator",
+        "Standard, scientific, converter",
+        &["math", "calc", "convert"],
+    ),
+    (
+        "clipboard",
+        "Crabby Clipboard",
+        "Clipboard history with masking",
+        &["copy", "paste", "history"],
+    ),
     ("notes", "Crabby Notes", "Quick notes", &["memo", "jot"]),
-    ("calendar", "Crabby Calendar", "Events and reminders", &["schedule", "agenda"]),
-    ("clock", "Crabby Clock", "World clock, timers, alarms", &["timer", "alarm", "stopwatch"]),
-    ("paint", "Crabby Paint", "Draw and annotate", &["draw", "image", "sketch"]),
-    ("image-viewer", "Crabby Image Viewer", "Photos and pictures", &["photo", "picture", "gallery"]),
-    ("media", "Crabby Media", "Music and video player", &["music", "video", "player"]),
-    ("browser", "Crabby Browser", "Web browser", &["web", "internet"]),
+    (
+        "calendar",
+        "Crabby Calendar",
+        "Events and reminders",
+        &["schedule", "agenda"],
+    ),
+    (
+        "clock",
+        "Crabby Clock",
+        "World clock, timers, alarms",
+        &["timer", "alarm", "stopwatch"],
+    ),
+    (
+        "paint",
+        "Crabby Paint",
+        "Draw and annotate",
+        &["draw", "image", "sketch"],
+    ),
+    (
+        "image-viewer",
+        "Crabby Image Viewer",
+        "Photos and pictures",
+        &["photo", "picture", "gallery"],
+    ),
+    (
+        "media",
+        "Crabby Media",
+        "Music and video player",
+        &["music", "video", "player"],
+    ),
+    (
+        "browser",
+        "Crabby Browser",
+        "Web browser",
+        &["web", "internet"],
+    ),
     ("mail", "Crabby Mail", "Email", &["email", "inbox"]),
     ("pdf", "Crabby PDF", "PDF reader", &["document", "reader"]),
-    ("archive", "Crabby Archive", "Zip and archive manager", &["zip", "compress", "extract"]),
-    ("backup", "Crabby Backup", "Backups and restore points", &["restore", "snapshot"]),
-    ("task-manager", "Crabby Task Manager", "Processes and performance", &["processes", "cpu", "memory"]),
-    ("store", "Crabby Store", "Apps and updates", &["install", "download", "updates"]),
-    ("security", "Crabby Security", "Protection centre", &["antivirus", "firewall", "privacy"]),
-    ("shell", "Crabby Shell", "Launcher, taskbar and desktop", &["desktop", "launcher", "taskbar"]),
+    (
+        "archive",
+        "Crabby Archive",
+        "Zip and archive manager",
+        &["zip", "compress", "extract"],
+    ),
+    (
+        "backup",
+        "Crabby Backup",
+        "Backups and restore points",
+        &["restore", "snapshot"],
+    ),
+    (
+        "task-manager",
+        "Crabby Task Manager",
+        "Processes and performance",
+        &["processes", "cpu", "memory"],
+    ),
+    (
+        "store",
+        "Crabby Store",
+        "Apps and updates",
+        &["install", "download", "updates"],
+    ),
+    (
+        "security",
+        "Crabby Security",
+        "Protection centre",
+        &["antivirus", "firewall", "privacy"],
+    ),
+    (
+        "shell",
+        "Crabby Shell",
+        "Launcher, taskbar and desktop",
+        &["desktop", "launcher", "taskbar"],
+    ),
 ];
 
 impl Provider for AppsProvider {
-    fn id(&self) -> &'static str { "apps" }
-    fn label(&self) -> &'static str { "Apps" }
-    fn category(&self) -> Category { Category::App }
-    fn status(&self) -> SourceStatus { SourceStatus::Catalog }
+    fn id(&self) -> &'static str {
+        "apps"
+    }
+    fn label(&self) -> &'static str {
+        "Apps"
+    }
+    fn category(&self) -> Category {
+        Category::App
+    }
+    fn status(&self) -> SourceStatus {
+        SourceStatus::Catalog
+    }
     fn note(&self) -> String {
         "Crabby suite catalog; OS installed-apps scan and launching need shell integration".into()
     }
@@ -114,26 +210,99 @@ impl Provider for AppsProvider {
 pub struct SettingsProvider;
 
 const SETTINGS: &[(&str, &str, &str, &[&str])] = &[
-    ("appearance", "Appearance", "Theme: Light, Dark or Glass", &["theme", "dark mode", "glass", "colour", "color"]),
-    ("wallpaper", "Wallpaper", "Desktop background", &["background", "desktop picture"]),
-    ("display", "Display", "Resolution, scaling, night light", &["monitor", "screen", "brightness"]),
-    ("network", "Network and Wi-Fi", "Connections and VPN", &["wifi", "internet", "ethernet", "vpn"]),
-    ("bluetooth", "Bluetooth and Devices", "Paired devices", &["pair", "headphones", "keyboard", "mouse"]),
-    ("sound", "Sound", "Output, input and volume", &["audio", "speakers", "microphone", "volume"]),
-    ("notifications", "Notifications", "Alerts and do not disturb", &["alerts", "dnd", "focus"]),
-    ("privacy", "Privacy and Security", "Permissions, camera, microphone", &["permissions", "camera", "location"]),
-    ("accounts", "Accounts", "Users and sign-in", &["user", "login", "password"]),
-    ("accessibility", "Accessibility", "Text size, contrast, keyboard", &["a11y", "magnifier", "contrast"]),
-    ("keyboard", "Keyboard and Shortcuts", "Layouts and hotkeys", &["hotkey", "shortcut", "layout"]),
-    ("search", "Search Indexing", "What Crabby Search indexes", &["index", "spotlight", "overlay"]),
-    ("about", "About This Device", "Version and hardware", &["version", "system info"]),
+    (
+        "appearance",
+        "Appearance",
+        "Theme: Light, Dark or Glass",
+        &["theme", "dark mode", "glass", "colour", "color"],
+    ),
+    (
+        "wallpaper",
+        "Wallpaper",
+        "Desktop background",
+        &["background", "desktop picture"],
+    ),
+    (
+        "display",
+        "Display",
+        "Resolution, scaling, night light",
+        &["monitor", "screen", "brightness"],
+    ),
+    (
+        "network",
+        "Network and Wi-Fi",
+        "Connections and VPN",
+        &["wifi", "internet", "ethernet", "vpn"],
+    ),
+    (
+        "bluetooth",
+        "Bluetooth and Devices",
+        "Paired devices",
+        &["pair", "headphones", "keyboard", "mouse"],
+    ),
+    (
+        "sound",
+        "Sound",
+        "Output, input and volume",
+        &["audio", "speakers", "microphone", "volume"],
+    ),
+    (
+        "notifications",
+        "Notifications",
+        "Alerts and do not disturb",
+        &["alerts", "dnd", "focus"],
+    ),
+    (
+        "privacy",
+        "Privacy and Security",
+        "Permissions, camera, microphone",
+        &["permissions", "camera", "location"],
+    ),
+    (
+        "accounts",
+        "Accounts",
+        "Users and sign-in",
+        &["user", "login", "password"],
+    ),
+    (
+        "accessibility",
+        "Accessibility",
+        "Text size, contrast, keyboard",
+        &["a11y", "magnifier", "contrast"],
+    ),
+    (
+        "keyboard",
+        "Keyboard and Shortcuts",
+        "Layouts and hotkeys",
+        &["hotkey", "shortcut", "layout"],
+    ),
+    (
+        "search",
+        "Search Indexing",
+        "What Crabby Search indexes",
+        &["index", "spotlight", "overlay"],
+    ),
+    (
+        "about",
+        "About This Device",
+        "Version and hardware",
+        &["version", "system info"],
+    ),
 ];
 
 impl Provider for SettingsProvider {
-    fn id(&self) -> &'static str { "settings" }
-    fn label(&self) -> &'static str { "Settings" }
-    fn category(&self) -> Category { Category::Setting }
-    fn status(&self) -> SourceStatus { SourceStatus::Catalog }
+    fn id(&self) -> &'static str {
+        "settings"
+    }
+    fn label(&self) -> &'static str {
+        "Settings"
+    }
+    fn category(&self) -> Category {
+        Category::Setting
+    }
+    fn status(&self) -> SourceStatus {
+        SourceStatus::Catalog
+    }
     fn note(&self) -> String {
         "Settings catalog; opening pages needs the shell settings app".into()
     }
@@ -166,25 +335,105 @@ pub struct ActionsProvider;
 
 const ACTIONS: &[(&str, &str, &str, &[&str], bool)] = &[
     // (id, title, subtitle, keywords, wired-inside-overlay)
-    ("theme-light", "Switch to Light theme", "Action · applies immediately", &["appearance", "bright"], true),
-    ("theme-dark", "Switch to Dark theme", "Action · applies immediately", &["appearance", "night"], true),
-    ("theme-glass", "Switch to Glass theme", "Action · applies immediately", &["appearance", "translucent"], true),
-    ("clear-recents", "Clear search recents", "Action · undoable", &["history", "frequents", "reset"], true),
-    ("lock-screen", "Lock screen", "Action · needs shell integration", &["lock", "sign out"], false),
-    ("sleep", "Sleep", "Action · needs shell integration", &["suspend", "power"], false),
-    ("restart", "Restart", "Action · needs shell integration", &["reboot", "power"], false),
-    ("shut-down", "Shut down", "Action · needs shell integration", &["power off"], false),
-    ("empty-trash", "Empty trash", "Action · needs shell integration", &["recycle bin", "delete"], false),
-    ("screenshot", "Take a screenshot", "Action · needs shell integration", &["capture", "snip"], false),
-    ("new-folder", "New folder in CrabbyFiles", "Action · needs shell integration", &["create", "directory"], false),
-    ("open-terminal-here", "Open terminal in home folder", "Action · needs shell integration", &["shell", "console"], false),
+    (
+        "theme-light",
+        "Switch to Light theme",
+        "Action · applies immediately",
+        &["appearance", "bright"],
+        true,
+    ),
+    (
+        "theme-dark",
+        "Switch to Dark theme",
+        "Action · applies immediately",
+        &["appearance", "night"],
+        true,
+    ),
+    (
+        "theme-glass",
+        "Switch to Glass theme",
+        "Action · applies immediately",
+        &["appearance", "translucent"],
+        true,
+    ),
+    (
+        "clear-recents",
+        "Clear search recents",
+        "Action · undoable",
+        &["history", "frequents", "reset"],
+        true,
+    ),
+    (
+        "lock-screen",
+        "Lock screen",
+        "Action · needs shell integration",
+        &["lock", "sign out"],
+        false,
+    ),
+    (
+        "sleep",
+        "Sleep",
+        "Action · needs shell integration",
+        &["suspend", "power"],
+        false,
+    ),
+    (
+        "restart",
+        "Restart",
+        "Action · needs shell integration",
+        &["reboot", "power"],
+        false,
+    ),
+    (
+        "shut-down",
+        "Shut down",
+        "Action · needs shell integration",
+        &["power off"],
+        false,
+    ),
+    (
+        "empty-trash",
+        "Empty trash",
+        "Action · needs shell integration",
+        &["recycle bin", "delete"],
+        false,
+    ),
+    (
+        "screenshot",
+        "Take a screenshot",
+        "Action · needs shell integration",
+        &["capture", "snip"],
+        false,
+    ),
+    (
+        "new-folder",
+        "New folder in CrabbyFiles",
+        "Action · needs shell integration",
+        &["create", "directory"],
+        false,
+    ),
+    (
+        "open-terminal-here",
+        "Open terminal in home folder",
+        "Action · needs shell integration",
+        &["shell", "console"],
+        false,
+    ),
 ];
 
 impl Provider for ActionsProvider {
-    fn id(&self) -> &'static str { "actions" }
-    fn label(&self) -> &'static str { "Actions" }
-    fn category(&self) -> Category { Category::Action }
-    fn status(&self) -> SourceStatus { SourceStatus::Catalog }
+    fn id(&self) -> &'static str {
+        "actions"
+    }
+    fn label(&self) -> &'static str {
+        "Actions"
+    }
+    fn category(&self) -> Category {
+        Category::Action
+    }
+    fn status(&self) -> SourceStatus {
+        SourceStatus::Catalog
+    }
     fn note(&self) -> String {
         "Theme and clear-recents work now; system actions need shell integration".into()
     }
@@ -224,11 +473,21 @@ impl Provider for ActionsProvider {
 pub struct CalculatorProvider;
 
 impl Provider for CalculatorProvider {
-    fn id(&self) -> &'static str { "calculator" }
-    fn label(&self) -> &'static str { "Calculator" }
-    fn category(&self) -> Category { Category::Calculator }
-    fn status(&self) -> SourceStatus { SourceStatus::Live }
-    fn note(&self) -> String { "Real evaluator; Enter copies the result".into() }
+    fn id(&self) -> &'static str {
+        "calculator"
+    }
+    fn label(&self) -> &'static str {
+        "Calculator"
+    }
+    fn category(&self) -> Category {
+        Category::Calculator
+    }
+    fn status(&self) -> SourceStatus {
+        SourceStatus::Live
+    }
+    fn note(&self) -> String {
+        "Real evaluator; Enter copies the result".into()
+    }
     fn items(&self, query: &str) -> Vec<SearchItem> {
         if !calc::looks_like_math(query) {
             return Vec::new();
@@ -298,10 +557,18 @@ impl ClipboardProvider {
 }
 
 impl Provider for ClipboardProvider {
-    fn id(&self) -> &'static str { "clipboard" }
-    fn label(&self) -> &'static str { "Clipboard" }
-    fn category(&self) -> Category { Category::Clipboard }
-    fn status(&self) -> SourceStatus { self.status }
+    fn id(&self) -> &'static str {
+        "clipboard"
+    }
+    fn label(&self) -> &'static str {
+        "Clipboard"
+    }
+    fn category(&self) -> Category {
+        Category::Clipboard
+    }
+    fn status(&self) -> SourceStatus {
+        self.status
+    }
     fn note(&self) -> String {
         match self.status {
             SourceStatus::Demo => "Demo entries; not your real clipboard".into(),
@@ -328,7 +595,10 @@ impl Provider for ClipboardProvider {
                     ItemAction::CopyText(text.clone()),
                     preview(
                         "Clipboard entry",
-                        &[text.as_str(), "Enter copies this entry back to the clipboard."],
+                        &[
+                            text.as_str(),
+                            "Enter copies this entry back to the clipboard.",
+                        ],
                         &[
                             ("Category", "Clipboard".into()),
                             ("Source", self.status.label().into()),
@@ -348,7 +618,15 @@ impl Provider for ClipboardProvider {
 /// masking works without a cross-crate dependency).
 pub fn looks_sensitive(text: &str) -> bool {
     let t = text.trim();
-    const PREFIXES: &[&str] = &["ghp_", "gho_", "github_pat_", "sk-", "AKIA", "xoxb-", "-----BEGIN"];
+    const PREFIXES: &[&str] = &[
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "sk-",
+        "AKIA",
+        "xoxb-",
+        "-----BEGIN",
+    ];
     if PREFIXES.iter().any(|p| t.starts_with(p)) {
         return true;
     }
@@ -461,8 +739,13 @@ fn walk(dir: &Path, depth: usize, max_depth: usize, max_entries: usize, out: &mu
         if out.len() >= max_entries {
             return;
         }
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        if name.starts_with('.') || matches!(name.as_str(), "target" | "node_modules" | "__pycache__") {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if name.starts_with('.')
+            || matches!(name.as_str(), "target" | "node_modules" | "__pycache__")
+        {
             continue;
         }
         let Ok(meta) = std::fs::metadata(&path) else {
@@ -487,10 +770,18 @@ fn walk(dir: &Path, depth: usize, max_depth: usize, max_entries: usize, out: &mu
 }
 
 impl Provider for FilesProvider {
-    fn id(&self) -> &'static str { "files" }
-    fn label(&self) -> &'static str { "Files" }
-    fn category(&self) -> Category { Category::File }
-    fn status(&self) -> SourceStatus { self.status }
+    fn id(&self) -> &'static str {
+        "files"
+    }
+    fn label(&self) -> &'static str {
+        "Files"
+    }
+    fn category(&self) -> Category {
+        Category::File
+    }
+    fn status(&self) -> SourceStatus {
+        self.status
+    }
     fn note(&self) -> String {
         match self.status {
             SourceStatus::Live => format!(

@@ -35,9 +35,11 @@ pub fn looks_like_math(query: &str) -> bool {
         return evaluate(q).is_some();
     }
     let has_op = q.chars().any(|c| "+-*/^%()".contains(c));
-    let has_fn = ["sqrt", "abs", "round", "floor", "ceil", "ln", "log10", "sin", "cos", "tan"]
-        .iter()
-        .any(|f| q.to_ascii_lowercase().contains(f));
+    let has_fn = [
+        "sqrt", "abs", "round", "floor", "ceil", "ln", "log10", "sin", "cos", "tan",
+    ]
+    .iter()
+    .any(|f| q.to_ascii_lowercase().contains(f));
     (has_op || has_fn) && evaluate(q).is_some()
 }
 
@@ -179,8 +181,7 @@ impl Parser {
             }
             c if c.is_ascii_alphabetic() => {
                 let start = self.pos;
-                while self.pos < self.chars.len()
-                    && (self.chars[self.pos].is_ascii_alphanumeric())
+                while self.pos < self.chars.len() && (self.chars[self.pos].is_ascii_alphanumeric())
                 {
                     self.pos += 1;
                 }

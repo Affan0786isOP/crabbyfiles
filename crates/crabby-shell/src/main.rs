@@ -63,11 +63,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crabby_shell::capture::{capture_to_file, CaptureMode, CaptureOutcome};
 use crabby_shell::quick;
 use crabby_shell::services::{ServiceCommand, ServiceEvent};
-use crabby_shell::workspaces::{AltTabSession, WorkspaceManager};
 use crabby_shell::settings::{
     self, Action, AgentApi, AgentPermissions, Category, Confirmation, Effect, RowKind, Settings,
     Snapshot,
 };
+use crabby_shell::workspaces::{AltTabSession, WorkspaceManager};
 use crabby_shell::*;
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -651,7 +651,8 @@ impl Shell {
                     }
                     Effect::Bluetooth => {
                         status.push_str(
-                            if run_plan(&quick::bluetooth_commands(self.settings.bluetooth_enabled)) {
+                            if run_plan(&quick::bluetooth_commands(self.settings.bluetooth_enabled))
+                            {
                                 " (applied)"
                             } else {
                                 " (stored; nmcli/rfkill unavailable)"
@@ -2900,7 +2901,11 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                         seg.center().x - text.width(&label, font) / 2.0,
                         seg.center().y + font * 0.36,
                         font,
-                        if j == *selected { Color::WHITE } else { pal.text },
+                        if j == *selected {
+                            Color::WHITE
+                        } else {
+                            pal.text
+                        },
                     );
                 }
             }
@@ -3700,7 +3705,6 @@ fn settings_cli(args: &[String]) -> i32 {
     }
 }
 
-
 #[cfg(unix)]
 fn start_notification_server(shell: &mut Shell) {
     use crabby_shell::services::{spawn_notification_server, NotificationService};
@@ -3781,7 +3785,6 @@ fn print_help() {
     );
 }
 
-
 fn view_from_name(name: &str) -> Option<View> {
     Some(match name {
         "launcher" | "apps" => View::Launcher,
@@ -3796,7 +3799,6 @@ fn view_from_name(name: &str) -> Option<View> {
         _ => return None,
     })
 }
-
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();

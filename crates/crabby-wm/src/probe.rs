@@ -114,7 +114,9 @@ impl SessionProbe {
 }
 
 /// Classify from environment pairs (pure, testable).
-pub fn classify(env: &dyn Fn(&str) -> Option<String>) -> (SessionKind, Option<String>, Option<String>) {
+pub fn classify(
+    env: &dyn Fn(&str) -> Option<String>,
+) -> (SessionKind, Option<String>, Option<String>) {
     let display = env("DISPLAY").filter(|s| !s.is_empty());
     let wayland = env("WAYLAND_DISPLAY").filter(|s| !s.is_empty());
     let session = env("XDG_SESSION_TYPE").unwrap_or_default();
@@ -135,9 +137,25 @@ pub fn parse_mode(s: &str) -> Option<(u32, u32)> {
 }
 
 const COMPOSITORS: &[&str] = &[
-    "sway", "Hyprland", "labwc", "wayfire", "river", "kwin_wayland", "kwin_x11", "mutter",
-    "gnome-shell", "openbox", "i3", "bspwm", "awesome", "dwm", "xfwm4", "marco", "cinnamon",
-    "weston", "crabby-shell",
+    "sway",
+    "Hyprland",
+    "labwc",
+    "wayfire",
+    "river",
+    "kwin_wayland",
+    "kwin_x11",
+    "mutter",
+    "gnome-shell",
+    "openbox",
+    "i3",
+    "bspwm",
+    "awesome",
+    "dwm",
+    "xfwm4",
+    "marco",
+    "cinnamon",
+    "weston",
+    "crabby-shell",
 ];
 
 pub fn known_compositor(comm: &str) -> Option<&'static str> {
@@ -224,10 +242,7 @@ mod tests {
 
     #[test]
     fn classify_sessions() {
-        assert_eq!(
-            classify(&env(&[("DISPLAY", ":0")])).0,
-            SessionKind::X11
-        );
+        assert_eq!(classify(&env(&[("DISPLAY", ":0")])).0, SessionKind::X11);
         assert_eq!(
             classify(&env(&[("WAYLAND_DISPLAY", "wayland-1"), ("DISPLAY", ":0")])).0,
             SessionKind::Wayland,

@@ -174,7 +174,8 @@ impl AgentApi {
         vec![
             ActionInfo {
                 name: "query",
-                description: "Ranked search across providers (clipboard withheld without permission)",
+                description:
+                    "Ranked search across providers (clipboard withheld without permission)",
                 allowed: self.permissions.can_query,
                 requires_confirmation: false,
                 reason: if self.permissions.can_query {
@@ -207,26 +208,45 @@ impl AgentApi {
     /// Execute a result by id. Records history (frecency) for
     /// every successful execute, including catalog items the
     /// user/agent intended to open.
-    pub fn execute(
-        &mut self,
-        id: &str,
-        confirmed: bool,
-        now: i64,
-    ) -> Result<Execution, String> {
+    pub fn execute(&mut self, id: &str, confirmed: bool, now: i64) -> Result<Execution, String> {
         if !self.permissions.can_execute {
-            self.log(now, "execute", format!("{id}: refused, query-only"), false, "no state changed");
+            self.log(
+                now,
+                "execute",
+                format!("{id}: refused, query-only"),
+                false,
+                "no state changed",
+            );
             return Err("permission denied: agent is query-only".into());
         }
         let Some(item) = self.engine.find(id) else {
-            self.log(now, "execute", format!("no result {id}"), false, "no state changed");
+            self.log(
+                now,
+                "execute",
+                format!("no result {id}"),
+                false,
+                "no state changed",
+            );
             return Err(format!("no search result with id {id}"));
         };
         if item.category == Category::Clipboard && !self.permissions.can_read_clipboard {
-            self.log(now, "execute", format!("{id}: clipboard permission refused"), false, "no state changed");
+            self.log(
+                now,
+                "execute",
+                format!("{id}: clipboard permission refused"),
+                false,
+                "no state changed",
+            );
             return Err("permission denied: clipboard results need can_read_clipboard".into());
         }
         if item.action.is_destructive() && self.permissions.require_confirmation && !confirmed {
-            self.log(now, "execute", format!("{id}: confirmation required"), false, "no state changed");
+            self.log(
+                now,
+                "execute",
+                format!("{id}: confirmation required"),
+                false,
+                "no state changed",
+            );
             return Err("confirmation required for this destructive action".into());
         }
 
@@ -242,7 +262,10 @@ impl AgentApi {
             ItemAction::CopyText(text) => {
                 execution.wired = true;
                 execution.copy_text = Some(text.clone());
-                execution.message = format!("Copied {} result to the clipboard.", item.category.singular().to_lowercase());
+                execution.message = format!(
+                    "Copied {} result to the clipboard.",
+                    item.category.singular().to_lowercase()
+                );
             }
             ItemAction::RunAction(action) => match action.as_str() {
                 "theme-light" | "theme-dark" | "theme-glass" => {
@@ -257,7 +280,8 @@ impl AgentApi {
                     self.undo_stack.push(Undo::RestoreHistory(snapshot));
                     execution.wired = true;
                     execution.undoable = true;
-                    execution.message = format!("Cleared {removed} search recents. Undo restores them.");
+                    execution.message =
+                        format!("Cleared {removed} search recents. Undo restores them.");
                 }
                 other => {
                     execution.message = format!(
@@ -308,18 +332,36 @@ impl AgentApi {
 
     pub fn undo(&mut self, now: i64) -> Result<String, String> {
         if !self.permissions.can_execute {
-            self.log(now, "undo", "refused: query-only".into(), false, "no state changed");
+            self.log(
+                now,
+                "undo",
+                "refused: query-only".into(),
+                false,
+                "no state changed",
+            );
             return Err("permission denied: agent is query-only".into());
         }
         match self.undo_stack.pop() {
             Some(Undo::RestoreHistory(history)) => {
                 let n = history.entries.len();
                 self.engine.history = history;
-                self.log(now, "undo", format!("restored {n} recents"), true, "redo by clearing again");
+                self.log(
+                    now,
+                    "undo",
+                    format!("restored {n} recents"),
+                    true,
+                    "redo by clearing again",
+                );
                 Ok(format!("Restored {n} search recents."))
             }
             None => {
-                self.log(now, "undo", "nothing to undo".into(), false, "no state changed");
+                self.log(
+                    now,
+                    "undo",
+                    "nothing to undo".into(),
+                    false,
+                    "no state changed",
+                );
                 Err("nothing to undo".into())
             }
         }

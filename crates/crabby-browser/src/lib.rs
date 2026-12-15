@@ -18,8 +18,8 @@
 //! semantic agent facade (permissions, confirmation, audit;
 //! history behind its own grant).
 
-pub mod engine;
 pub mod agent;
+pub mod engine;
 pub mod library;
 pub use crabby_suite_ui::png;
 pub mod session;

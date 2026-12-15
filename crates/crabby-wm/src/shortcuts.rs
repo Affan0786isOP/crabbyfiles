@@ -27,20 +27,34 @@ impl Chord {
         }
     }
     pub fn alt(key: &str) -> Chord {
-        Chord { alt: true, ..Chord::new(key) }
+        Chord {
+            alt: true,
+            ..Chord::new(key)
+        }
     }
     pub fn sup(key: &str) -> Chord {
-        Chord { sup: true, ..Chord::new(key) }
+        Chord {
+            sup: true,
+            ..Chord::new(key)
+        }
     }
     pub fn sup_shift(key: &str) -> Chord {
-        Chord { sup: true, shift: true, ..Chord::new(key) }
+        Chord {
+            sup: true,
+            shift: true,
+            ..Chord::new(key)
+        }
     }
 
     /// Parse "Super+Shift+1", "Alt+Tab", "Ctrl+Alt+T".
     /// "Win"/"Meta"/"Cmd" are accepted aliases for Super.
     pub fn parse(s: &str) -> Result<Chord, String> {
         let mut chord = Chord::new("");
-        let parts: Vec<&str> = s.split('+').map(|p| p.trim()).filter(|p| !p.is_empty()).collect();
+        let parts: Vec<&str> = s
+            .split('+')
+            .map(|p| p.trim())
+            .filter(|p| !p.is_empty())
+            .collect();
         if parts.is_empty() {
             return Err("empty chord".into());
         }
@@ -182,7 +196,10 @@ impl ShortcutRegistry {
     }
 
     pub fn lookup(&self, chord: &Chord) -> Option<&WmAction> {
-        self.entries.iter().find(|(c, _)| c == chord).map(|(_, a)| a)
+        self.entries
+            .iter()
+            .find(|(c, _)| c == chord)
+            .map(|(_, a)| a)
     }
 
     pub fn entries(&self) -> &[(Chord, WmAction)] {
@@ -192,11 +209,16 @@ impl ShortcutRegistry {
     pub fn defaults() -> ShortcutRegistry {
         let mut r = ShortcutRegistry::new();
         let mut add = |chord: Chord, action: WmAction| {
-            r.register(chord, action).expect("default keymap has no conflicts");
+            r.register(chord, action)
+                .expect("default keymap has no conflicts");
         };
         add(Chord::alt("Tab"), WmAction::AltTabNext);
         add(
-            Chord { alt: true, shift: true, ..Chord::new("Tab") },
+            Chord {
+                alt: true,
+                shift: true,
+                ..Chord::new("Tab")
+            },
             WmAction::AltTabPrev,
         );
         for i in 0..9 {
@@ -223,19 +245,35 @@ impl ShortcutRegistry {
         add(Chord::sup("Tab"), WmAction::WorkspaceOverview);
         add(Chord::sup("N"), WmAction::NewWorkspace);
         add(
-            Chord { sup: true, ctrl: true, ..Chord::new("1") },
+            Chord {
+                sup: true,
+                ctrl: true,
+                ..Chord::new("1")
+            },
             WmAction::SetLayout(LayoutKind::Bsp),
         );
         add(
-            Chord { sup: true, ctrl: true, ..Chord::new("2") },
+            Chord {
+                sup: true,
+                ctrl: true,
+                ..Chord::new("2")
+            },
             WmAction::SetLayout(LayoutKind::Grid),
         );
         add(
-            Chord { sup: true, ctrl: true, ..Chord::new("3") },
+            Chord {
+                sup: true,
+                ctrl: true,
+                ..Chord::new("3")
+            },
             WmAction::SetLayout(LayoutKind::MasterStack),
         );
         add(
-            Chord { sup: true, ctrl: true, ..Chord::new("4") },
+            Chord {
+                sup: true,
+                ctrl: true,
+                ..Chord::new("4")
+            },
             WmAction::SetLayout(LayoutKind::Floating),
         );
         r
@@ -248,7 +286,13 @@ mod tests {
 
     #[test]
     fn chord_parse_format_roundtrip() {
-        for s in ["Alt+Tab", "Super+Shift+1", "Ctrl+Alt+T", "Super+Space", "Super+H"] {
+        for s in [
+            "Alt+Tab",
+            "Super+Shift+1",
+            "Ctrl+Alt+T",
+            "Super+Space",
+            "Super+H",
+        ] {
             assert_eq!(Chord::parse(s).unwrap().format(), s);
         }
         assert_eq!(Chord::parse("win+left").unwrap(), Chord::sup("Left"));
@@ -270,7 +314,9 @@ mod tests {
             Some(&WmAction::MoveWindowToWorkspace(2))
         );
         // Duplicate registration is refused and names the holder.
-        let err = r.register(Chord::alt("Tab"), WmAction::Minimize).unwrap_err();
+        let err = r
+            .register(Chord::alt("Tab"), WmAction::Minimize)
+            .unwrap_err();
         assert!(err.contains("Alt+Tab"), "{err}");
         // Rebind replaces; unregister removes.
         r.rebind(Chord::alt("Tab"), WmAction::WorkspaceOverview);

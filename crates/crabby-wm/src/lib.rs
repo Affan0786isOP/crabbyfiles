@@ -21,7 +21,9 @@ pub mod png;
 pub mod probe;
 pub mod shortcuts;
 
-pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, MonitorView, WindowView, WorkspaceView};
+pub use agent::{
+    ActionInfo, AgentApi, AgentPermissions, AuditEntry, MonitorView, WindowView, WorkspaceView,
+};
 pub use model::{
     cascade_rect, demo_wm, layout_rects, remap_rect, snap_rect, snap_zone_at, AltTabSession,
     Direction, FocusPolicy, Geo, LayoutConfig, LayoutKind, Monitor, Placement, SnapLayout,
