@@ -6,7 +6,7 @@ It is a single self-contained program: pure Rust on our own UI
 engine, with audited pure-Rust cryptography — no C, no frameworks,
 nothing else to install.
 
-> Status: pre-release (0.1.2). The Linux build is the reference; the Windows
+> Status: pre-release (0.1.3). The Linux build is the reference; the Windows
 > backend compiles but is still being verified on real hardware. See
 > `docs/ARCHITECTURE.md` for an honest status table.
 
