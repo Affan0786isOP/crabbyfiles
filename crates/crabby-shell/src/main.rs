@@ -19,23 +19,35 @@
 //!                     seeds demo notifications/clipboard for QA)
 //!   CRABBY_SHELL_CONFIG=/path/config   CRABBY_SCREENSHOT_DIR=/path
 //!   CRABBY_SHELL_VIEW=launcher|tasks|control|settings|utilities
-//!   CRABBY_SETTINGS_CATEGORY=display|sound|network|personalization|
-//!     accounts|privacy|accessibility
+//!   CRABBY_SETTINGS_CATEGORY=display|sound|network|power|storage|
+//!     bluetooth|printers|default-apps|startup|personalization|
+//!     gaming|users|time|update|privacy|accessibility
 //!   CRABBY_SETTINGS_FILE=/path/settings.toml (isolated preferences)
+//!   CRABBY_SETTINGS_CONFIRM=<row-id>  (seed the confirmation dialog
+//!                     for screenshot QA, e.g. storage.empty_trash)
 //!   CRABBY_SHELL_RENDER=/path/out.ppm  (headless render, then exit)
+//!
+//! Semantic agent CLI (same row ids as the UI; writes need
+//! Privacy > Agent access, consequential ones need --confirm):
+//!   crabby-shell settings list [category] | get <id> |
+//!     set <id> <value> [--confirm] |
+//!     reset [id|category:Name] [--confirm] | --json
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crabby_shell::settings::{self, Action, Category, Effect, RowKind, Settings, Snapshot};
+use crabby_shell::settings::{
+    self, Action, AgentApi, AgentPermissions, Category, Confirmation, Effect, RowKind, Settings,
+    Snapshot,
+};
 use crabby_shell::*;
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
-use ui::Theme;
+use ui::{Theme, ThemeKind};
 
 // ---------- text ----------
 struct Text {
@@ -132,9 +144,20 @@ struct Shell {
     settings: Settings,
     category: Category,
     snapshot: Snapshot,
+    pending_confirm: Option<PendingConfirm>,
     status: String,
     last_refresh: Instant,
     hover: Point,
+}
+
+/// A consequential Settings action waiting on the opaque
+/// confirmation dialog. Nothing executes until Confirm is clicked.
+struct PendingConfirm {
+    id: String,
+    action: Action,
+    choice_value: Option<String>,
+    confirmation: Confirmation,
+    reset_category: Option<Category>,
 }
 
 const UTILITIES: &[(&str, &str, &str)] = &[
@@ -142,7 +165,11 @@ const UTILITIES: &[(&str, &str, &str)] = &[
     ("Terminal", "xterm", "xterm"),
     ("Web Browser", "Firefox", "firefox"),
     ("Task Manager", "Processes, CPU, memory", "@tasks"),
-    ("Settings", "Display, sound, network, privacy", "@control"),
+    (
+        "Settings",
+        "Power, storage, apps, privacy and more",
+        "@control",
+    ),
     ("App Launcher", "All installed apps", "@launcher"),
     ("Notifications", "Alerts and history", "@notifications"),
     ("Clipboard", "Copied text history", "@clipboard"),
@@ -172,6 +199,7 @@ impl Shell {
             settings,
             category,
             snapshot: settings::snapshot(),
+            pending_confirm: None,
             view,
             apps: discover_apps(),
             query: String::new(),
@@ -186,6 +214,29 @@ impl Shell {
             hover: Point::new(-100.0, -100.0),
         };
         s.refresh_procs();
+        // Screenshot QA: seed the confirmation dialog for one row.
+        if let Ok(id) = std::env::var("CRABBY_SETTINGS_CONFIRM") {
+            let rows = settings::rows(s.category, &s.settings, &s.snapshot);
+            if let Some(row) = rows.iter().find(|r| r.id == id) {
+                let action = match &row.kind {
+                    RowKind::Toggle { .. } => Action::Toggle,
+                    RowKind::Choice { .. } => Action::Choice(0),
+                    RowKind::Stepper { .. } => Action::Step(1),
+                    RowKind::Button { .. } | RowKind::Info(_) => Action::Press,
+                };
+                if let Some(confirmation) =
+                    settings::confirmation_for(&row.id, action, &s.settings, &s.snapshot)
+                {
+                    s.pending_confirm = Some(PendingConfirm {
+                        id: row.id.clone(),
+                        action,
+                        choice_value: None,
+                        confirmation,
+                        reset_category: None,
+                    });
+                }
+            }
+        }
         s
     }
     fn refresh_procs(&mut self) {
@@ -304,33 +355,231 @@ fn wallpaper_colors(s: &Settings) -> (Color, Color) {
 }
 
 impl Shell {
-    /// Persist + apply one Settings interaction, honestly reporting
-    /// whether a real backend took it or it is only stored.
-    fn settings_action(&mut self, id: &str, action: Action) {
-        let (effect, mut status) = settings::apply(&mut self.settings, id, action);
-        match effect {
-            Effect::Theme => self.theme = theme_for(&self.settings.theme),
-            Effect::Volume => {
-                if apply_volume(&self.settings) {
-                    status.push_str(" (applied)");
-                } else {
-                    status.push_str(" (stored; no wpctl/pactl backend)");
-                }
+    /// Entry point for a Settings interaction: consequential writes
+    /// park in the confirmation dialog; everything else executes now.
+    fn settings_action(&mut self, id: &str, action: Action, choice_value: Option<String>) {
+        if let Some(confirmation) =
+            settings::confirmation_for(id, action, &self.settings, &self.snapshot)
+        {
+            self.pending_confirm = Some(PendingConfirm {
+                id: id.to_string(),
+                action,
+                choice_value,
+                confirmation,
+                reset_category: None,
+            });
+            return;
+        }
+        self.execute_settings_action(id, action, choice_value);
+    }
+
+    fn confirm_pending(&mut self) {
+        let Some(pending) = self.pending_confirm.take() else {
+            return;
+        };
+        if let Some(cat) = pending.reset_category {
+            let n = settings::reset_category(&mut self.settings, cat);
+            self.theme = theme_for(&self.settings.theme);
+            self.status = format!("Reset {n} {} setting(s) to defaults", cat.label());
+            if let Err(e) = self.settings.save() {
+                self.status = format!("Could not save settings: {e}");
             }
-            Effect::Brightness => {
-                if apply_brightness(self.settings.brightness_pct) {
-                    status.push_str(" (applied)");
+            return;
+        }
+        self.execute_settings_action(&pending.id, pending.action, pending.choice_value);
+    }
+
+    /// Persist + apply one confirmed (or non-consequential) Settings
+    /// interaction, honestly reporting whether a real backend took
+    /// it or it is only stored.
+    fn execute_settings_action(&mut self, id: &str, action: Action, choice_value: Option<String>) {
+        let mut status: String;
+        match (id, action) {
+            ("storage.empty_trash", Action::Press) => {
+                status = match settings::empty_trash() {
+                    Ok((items, bytes)) => format!(
+                        "Trash emptied: {items} item(s), {} freed",
+                        settings::human_bytes(bytes)
+                    ),
+                    Err(e) => format!("Could not empty trash: {e}"),
+                };
+                self.snapshot = settings::snapshot();
+            }
+            ("storage.clear_thumbnails", Action::Press) => {
+                status = match settings::clear_thumbnail_cache() {
+                    Ok((items, bytes)) => format!(
+                        "Thumbnail cache cleared: {items} file(s), {} freed",
+                        settings::human_bytes(bytes)
+                    ),
+                    Err(e) => format!("Could not clear thumbnail cache: {e}"),
+                };
+                self.snapshot = settings::snapshot();
+            }
+            ("printers.test_page", Action::Press) => {
+                status = match settings::test_page_path() {
+                    Some(page) => {
+                        let printer = if !self.settings.default_printer.is_empty() {
+                            Some(self.settings.default_printer.clone())
+                        } else {
+                            self.snapshot.system_default_printer.clone()
+                        };
+                        let mut args: Vec<String> = Vec::new();
+                        if let Some(pr) = &printer {
+                            args.push("-d".into());
+                            args.push(pr.clone());
+                        }
+                        args.push(page.to_string_lossy().into_owned());
+                        let ok = Command::new("lp")
+                            .args(&args)
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status()
+                            .map(|st| st.success())
+                            .unwrap_or(false);
+                        if ok {
+                            "Test page sent to printer".into()
+                        } else {
+                            "Could not print test page (lp unavailable or no printer)".into()
+                        }
+                    }
+                    None => "No CUPS test page found on this system".into(),
+                };
+            }
+            ("default_apps.reset", Action::Press) => {
+                status = match settings::reset_default_apps() {
+                    Ok(()) => {
+                        self.settings.default_browser.clear();
+                        self.settings.default_mail.clear();
+                        self.settings.default_files.clear();
+                        "Default apps reset (mimeapps.list entries removed)".into()
+                    }
+                    Err(e) => format!("Could not reset default apps: {e}"),
+                };
+                self.snapshot = settings::snapshot();
+            }
+            ("privacy.reset_all", Action::Press) => {
+                settings::reset_all(&mut self.settings);
+                self.theme = theme_for(&self.settings.theme);
+                status = "All settings reset to defaults".into();
+            }
+            ("startup.open_folder", Action::Press) => {
+                let dir = settings::autostart_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                status = match Command::new("crabbyfiles").arg(&dir).spawn() {
+                    Ok(_) => format!("Opened {}", dir.display()),
+                    Err(e) => format!("Could not open {}: {e}", dir.display()),
+                };
+            }
+            ("update.check", Action::Press) => {
+                self.snapshot = settings::snapshot();
+                status = match &self.snapshot.package_sync {
+                    Some(sync) => format!("Local check only: {sync}. No network check performed."),
+                    None => {
+                        "Local check only: no package metadata found. No network check performed."
+                            .into()
+                    }
+                };
+            }
+            _ if id.starts_with("startup.entry:") => {
+                let file = id.trim_start_matches("startup.entry:").to_string();
+                let entry = self
+                    .snapshot
+                    .autostart
+                    .iter()
+                    .find(|e| e.file == file)
+                    .cloned();
+                status = match entry {
+                    Some(entry) => match settings::set_startup_enabled(&file, !entry.enabled) {
+                        Ok(()) => format!(
+                            "{} {} at login",
+                            entry.name,
+                            if entry.enabled { "disabled" } else { "enabled" }
+                        ),
+                        Err(e) => format!("Could not update {file}: {e}"),
+                    },
+                    None => format!("Startup entry {file} no longer exists"),
+                };
+                self.snapshot = settings::snapshot();
+            }
+            _ if settings::is_dynamic_choice(id) => {
+                let value = choice_value.unwrap_or_default();
+                status = settings::apply_choice_value(&mut self.settings, id, &value);
+                status.push_str(&self.dynamic_backend_status(id, &value));
+                self.snapshot = settings::snapshot();
+            }
+            _ => {
+                let (effect, applied_status) = settings::apply(&mut self.settings, id, action);
+                status = applied_status;
+                match effect {
+                    Effect::Theme => self.theme = theme_for(&self.settings.theme),
+                    Effect::Volume => {
+                        if apply_volume(&self.settings) {
+                            status.push_str(" (applied)");
+                        } else {
+                            status.push_str(" (stored; no wpctl/pactl backend)");
+                        }
+                    }
+                    Effect::Brightness => {
+                        if apply_brightness(self.settings.brightness_pct) {
+                            status.push_str(" (applied)");
+                            self.snapshot = settings::snapshot();
+                        } else {
+                            status.push_str(" (stored; backlight not writable)");
+                        }
+                    }
+                    Effect::PowerPlan => {
+                        if settings::apply_power_plan(&self.settings.power_plan) {
+                            status.push_str(" (governor applied)");
+                        } else {
+                            status.push_str(" (stored; governor needs admin)");
+                        }
+                        self.snapshot = settings::snapshot();
+                    }
+                    Effect::None => {}
+                }
+                if id == "bluetooth.enabled" {
+                    let args = settings::rfkill_bluetooth_args(self.settings.bluetooth_enabled);
+                    if run_ok(args[0], &args[1..]) {
+                        status.push_str(" (applied via rfkill)");
+                    } else {
+                        status.push_str(" (stored; rfkill unavailable)");
+                    }
                     self.snapshot = settings::snapshot();
-                } else {
-                    status.push_str(" (stored; backlight not writable)");
                 }
             }
-            Effect::None => {}
         }
         if let Err(e) = self.settings.save() {
             status = format!("Could not save settings: {e}");
         }
         self.status = status;
+    }
+
+    /// System write behind a confirmed dynamic choice.
+    fn dynamic_backend_status(&self, id: &str, value: &str) -> String {
+        match id {
+            "printers.default" => {
+                let args = settings::lpoptions_default_args(value);
+                if run_ok(args[0], &args[1..]) {
+                    " (applied via lpoptions)".into()
+                } else {
+                    " (stored; lpoptions unavailable)".into()
+                }
+            }
+            "default_apps.browser" | "default_apps.mail" | "default_apps.files" => {
+                let mime = self
+                    .snapshot
+                    .default_apps
+                    .iter()
+                    .find(|r| format!("default_apps.{}", r.role) == id)
+                    .map(|r| r.mime)
+                    .unwrap_or("");
+                match settings::set_default_app(mime, value) {
+                    Ok(()) => " (written to mimeapps.list)".into(),
+                    Err(e) => format!(" (stored; mimeapps write failed: {e})"),
+                }
+            }
+            _ => String::new(),
+        }
     }
 }
 
@@ -475,9 +724,17 @@ fn tz_offset_uncached() -> i64 {
                 .unwrap_or(0)
         })
 }
-fn now_clock() -> (String, String) {
+fn now_clock(shell: &Shell) -> (String, String) {
     let (secs, off) = (unix_now(), tz_offset());
-    (format_clock(secs, off), format_date(secs, off))
+    let clock = if shell.settings.time_format == "12h" {
+        format_clock_12h(secs, off)
+    } else {
+        format_clock(secs, off)
+    };
+    (
+        clock,
+        format_date_style(secs, off, &shell.settings.date_format),
+    )
 }
 
 fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
@@ -497,7 +754,7 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         110.0,
         Color::rgb(0x4c, 0xc2, 0xff).with_alpha(28),
     );
-    let (clock, date) = now_clock();
+    let (clock, date) = now_clock(shell);
     text.draw(&mut p, &clock, 36.0, 92.0, 54.0, Color::WHITE);
     text.draw(
         &mut p,
@@ -528,6 +785,9 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
 
     if shell.view != View::Desktop {
         draw_panel(shell, text, &mut p, w, h);
+    }
+    if shell.pending_confirm.is_some() {
+        draw_confirm(shell, text, &mut p, w, h);
     }
 
     // Taskbar.
@@ -631,7 +891,7 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         }
     }
     // Clock + date right.
-    if shell.config.show_clock {
+    if shell.config.show_clock && shell.settings.show_taskbar_clock {
         let cw = text.width(&clock, 17.0);
         text.draw(
             &mut p,
@@ -700,6 +960,8 @@ fn calc_buttons(body: Rect) -> Vec<(&'static str, Rect)> {
 
 fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let r = panel_rect(w, h, bar_h(shell));
+    let t = &shell.theme;
+    let fg = t.text;
     p.shadow(
         r,
         16.0,
@@ -707,15 +969,20 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
         24.0,
         Color::BLACK.with_alpha(120),
     );
-    p.glass_panel(r, 16.0, Color::rgb(0x16, 0x2c, 0x47).with_alpha(238), 8.0);
-    p.border(r, 16.0, 1.0, Color::WHITE.with_alpha(56));
+    // Opaque panel in every theme (glass keeps its blur/rim, but the
+    // fill is solid enough that text never fights the wallpaper).
+    match t.kind {
+        ThemeKind::Glass => p.glass_panel(r, 16.0, t.content.with_alpha(242), 8.0),
+        _ => p.rounded_rect(r, 16.0, t.surface.with_alpha(255)),
+    }
+    p.border(r, 16.0, 1.0, t.border.with_alpha(255));
     text.draw(
         p,
         panel_title(shell.view),
         r.x() + 24.0,
         r.y() + 42.0,
         24.0,
-        Color::WHITE,
+        fg,
     );
     // View tabs.
     for (i, (label, _)) in [
@@ -741,7 +1008,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
             if on {
                 Color::rgb(0xf0, 0x64, 0x23)
             } else {
-                Color::WHITE.with_alpha(30)
+                fg.with_alpha(30)
             },
         );
         text.draw(
@@ -750,7 +1017,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
             tr.center().x - text.width(label, 14.0) / 2.0,
             tr.center().y + 5.0,
             14.0,
-            Color::WHITE,
+            if on { Color::WHITE } else { fg },
         );
     }
     let body = Rect::new(
@@ -762,7 +1029,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
     match shell.view {
         View::Launcher => {
             let search = Rect::new(body.x(), body.y(), body.width(), 42.0);
-            p.rounded_rect(search, 10.0, Color::WHITE.with_alpha(28));
+            p.rounded_rect(search, 10.0, fg.with_alpha(28));
             let q = if shell.query.is_empty() {
                 "Search apps…"
             } else {
@@ -775,9 +1042,9 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 search.center().y + 6.0,
                 16.0,
                 if shell.query.is_empty() {
-                    Color::WHITE.with_alpha(140)
+                    fg.with_alpha(140)
                 } else {
-                    Color::WHITE
+                    fg
                 },
             );
             let apps = filter_apps(&shell.apps, &shell.query);
@@ -794,7 +1061,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 p.rounded_rect(
                     cell,
                     12.0,
-                    Color::WHITE.with_alpha(if sel {
+                    fg.with_alpha(if sel {
                         64
                     } else if cell.contains(shell.hover) {
                         42
@@ -814,7 +1081,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     cell.center().x - text.width(&label, 13.0) / 2.0,
                     cell.y() + 56.0,
                     13.0,
-                    Color::WHITE,
+                    fg,
                 );
             }
             if apps.is_empty() {
@@ -824,7 +1091,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     body.x(),
                     body.y() + 96.0,
                     15.0,
-                    Color::WHITE.with_alpha(180),
+                    fg.with_alpha(180),
                 );
             } else {
                 text.draw(
@@ -833,7 +1100,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     body.x(),
                     r.bottom() - 14.0,
                     12.0,
-                    Color::WHITE.with_alpha(150),
+                    fg.with_alpha(150),
                 );
             }
         }
@@ -853,7 +1120,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 body.x(),
                 body.y() + 18.0,
                 15.0,
-                Color::WHITE.with_alpha(220),
+                fg.with_alpha(220),
             );
             // Memory bar.
             let frac = if info.mem_total_kb > 0 {
@@ -864,7 +1131,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
             p.rounded_rect(
                 Rect::new(body.x(), body.y() + 28.0, body.width(), 8.0),
                 4.0,
-                Color::WHITE.with_alpha(36),
+                fg.with_alpha(36),
             );
             p.rounded_rect(
                 Rect::new(body.x(), body.y() + 28.0, body.width() * frac, 8.0),
@@ -877,7 +1144,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 body.x() + 8.0,
                 body.y() + 62.0,
                 13.0,
-                Color::WHITE.with_alpha(160),
+                fg.with_alpha(160),
             );
             text.draw(
                 p,
@@ -885,7 +1152,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 body.right() - 300.0,
                 body.y() + 62.0,
                 13.0,
-                Color::WHITE.with_alpha(160),
+                fg.with_alpha(160),
             );
             text.draw(
                 p,
@@ -893,7 +1160,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 body.right() - 220.0,
                 body.y() + 62.0,
                 13.0,
-                Color::WHITE.with_alpha(160),
+                fg.with_alpha(160),
             );
             text.draw(
                 p,
@@ -901,7 +1168,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 body.right() - 120.0,
                 body.y() + 62.0,
                 13.0,
-                Color::WHITE.with_alpha(160),
+                fg.with_alpha(160),
             );
             for (i, pr) in shell.procs.iter().take(14).enumerate() {
                 let row = Rect::new(
@@ -913,7 +1180,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 if shell.proc_selected == Some(pr.pid) {
                     p.rounded_rect(row, 7.0, Color::rgb(0xf0, 0x64, 0x23).with_alpha(90));
                 } else if row.contains(shell.hover) {
-                    p.rounded_rect(row, 7.0, Color::WHITE.with_alpha(28));
+                    p.rounded_rect(row, 7.0, fg.with_alpha(28));
                 }
                 text.draw(
                     p,
@@ -921,7 +1188,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     row.x() + 8.0,
                     row.center().y + 5.0,
                     14.0,
-                    Color::WHITE,
+                    fg,
                 );
                 text.draw(
                     p,
@@ -929,7 +1196,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     body.right() - 300.0,
                     row.center().y + 5.0,
                     14.0,
-                    Color::WHITE.with_alpha(200),
+                    fg.with_alpha(200),
                 );
                 text.draw(
                     p,
@@ -937,7 +1204,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     body.right() - 220.0,
                     row.center().y + 5.0,
                     14.0,
-                    Color::WHITE.with_alpha(200),
+                    fg.with_alpha(200),
                 );
                 text.draw(
                     p,
@@ -945,7 +1212,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     body.right() - 120.0,
                     row.center().y + 5.0,
                     14.0,
-                    Color::WHITE.with_alpha(200),
+                    fg.with_alpha(200),
                 );
             }
             let kr = Rect::new(body.right() - 150.0, r.bottom() - 52.0, 150.0, 36.0);
@@ -972,7 +1239,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 body.x(),
                 r.bottom() - 28.0,
                 12.0,
-                Color::WHITE.with_alpha(150),
+                fg.with_alpha(150),
             );
         }
         View::Control => draw_settings(shell, text, p, body, r),
@@ -987,41 +1254,34 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 p.rounded_rect(
                     cell,
                     14.0,
-                    Color::WHITE.with_alpha(if cell.contains(shell.hover) { 48 } else { 22 }),
+                    fg.with_alpha(if cell.contains(shell.hover) { 48 } else { 22 }),
                 );
                 p.circle(
                     Point::new(cell.x() + 34.0, cell.y() + 36.0),
                     16.0,
                     Color::rgb(0xf0, 0x64, 0x23).with_alpha(215),
                 );
-                text.draw(
-                    p,
-                    name,
-                    cell.x() + 20.0,
-                    cell.y() + 76.0,
-                    16.0,
-                    Color::WHITE,
-                );
+                text.draw(p, name, cell.x() + 20.0, cell.y() + 76.0, 16.0, fg);
                 text.draw(
                     p,
                     &text.fit(desc, 13.0, cell.width() - 32.0),
                     cell.x() + 20.0,
                     cell.y() + 96.0,
                     13.0,
-                    Color::WHITE.with_alpha(170),
+                    fg.with_alpha(170),
                 );
             }
         }
         View::Notifications => {
             let cb = clear_btn_rect(body);
-            p.rounded_rect(cb, 9.0, Color::WHITE.with_alpha(34));
+            p.rounded_rect(cb, 9.0, fg.with_alpha(34));
             text.draw(
                 p,
                 "Clear all",
                 cb.center().x - text.width("Clear all", 14.0) / 2.0,
                 cb.center().y + 5.0,
                 14.0,
-                Color::WHITE,
+                fg,
             );
             text.draw(
                 p,
@@ -1033,7 +1293,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 body.x(),
                 body.y() + 24.0,
                 15.0,
-                Color::WHITE.with_alpha(200),
+                fg.with_alpha(200),
             );
             if shell.notifications.items().is_empty() {
                 text.draw(
@@ -1042,7 +1302,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     body.x(),
                     body.y() + 80.0,
                     15.0,
-                    Color::WHITE.with_alpha(170),
+                    fg.with_alpha(170),
                 );
             }
             for (i, n) in shell.notifications.items().iter().take(6).enumerate() {
@@ -1052,11 +1312,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     body.width(),
                     66.0,
                 );
-                p.rounded_rect(
-                    row,
-                    12.0,
-                    Color::WHITE.with_alpha(if n.read { 16 } else { 34 }),
-                );
+                p.rounded_rect(row, 12.0, fg.with_alpha(if n.read { 16 } else { 34 }));
                 if !n.read {
                     p.circle(
                         Point::new(row.x() + 18.0, row.y() + 20.0),
@@ -1070,7 +1326,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     row.x() + 34.0,
                     row.y() + 26.0,
                     16.0,
-                    Color::WHITE,
+                    fg,
                 );
                 let sub = if n.body.is_empty() {
                     n.app.clone()
@@ -1083,20 +1339,20 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     row.x() + 34.0,
                     row.y() + 50.0,
                     13.0,
-                    Color::WHITE.with_alpha(170),
+                    fg.with_alpha(170),
                 );
             }
         }
         View::Clipboard => {
             let cb = clear_btn_rect(body);
-            p.rounded_rect(cb, 9.0, Color::WHITE.with_alpha(34));
+            p.rounded_rect(cb, 9.0, fg.with_alpha(34));
             text.draw(
                 p,
                 "Clear",
                 cb.center().x - text.width("Clear", 14.0) / 2.0,
                 cb.center().y + 5.0,
                 14.0,
-                Color::WHITE,
+                fg,
             );
             text.draw(
                 p,
@@ -1104,7 +1360,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 body.x(),
                 body.y() + 24.0,
                 15.0,
-                Color::WHITE.with_alpha(200),
+                fg.with_alpha(200),
             );
             if shell.clipboard.entries().is_empty() {
                 text.draw(
@@ -1113,7 +1369,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     body.x(),
                     body.y() + 80.0,
                     15.0,
-                    Color::WHITE.with_alpha(170),
+                    fg.with_alpha(170),
                 );
             }
             for (i, e) in shell.clipboard.entries().iter().take(8).enumerate() {
@@ -1126,7 +1382,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 p.rounded_rect(
                     row,
                     10.0,
-                    Color::WHITE.with_alpha(if row.contains(shell.hover) { 42 } else { 20 }),
+                    fg.with_alpha(if row.contains(shell.hover) { 42 } else { 20 }),
                 );
                 let one_line = e.replace(['\n', '\r', '\t'], " ");
                 text.draw(
@@ -1135,7 +1391,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     row.x() + 16.0,
                     row.center().y + 5.0,
                     14.0,
-                    Color::WHITE,
+                    fg,
                 );
             }
         }
@@ -1155,7 +1411,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 disp.right() - 16.0 - text.width(&fitted, 34.0),
                 disp.y() + 46.0,
                 34.0,
-                Color::WHITE,
+                fg,
             );
             if let Some(err) = &shell.calc.error {
                 text.draw(
@@ -1175,9 +1431,9 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     if label == "=" {
                         accent(shell)
                     } else if r.contains(shell.hover) {
-                        Color::WHITE.with_alpha(52)
+                        fg.with_alpha(52)
                     } else {
-                        Color::WHITE.with_alpha(if is_op { 38 } else { 22 })
+                        fg.with_alpha(if is_op { 38 } else { 22 })
                     },
                 );
                 text.draw(
@@ -1186,7 +1442,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     r.center().x - text.width(label, 18.0) / 2.0,
                     r.center().y + 6.0,
                     18.0,
-                    Color::WHITE,
+                    if label == "=" { Color::WHITE } else { fg },
                 );
             }
             text.draw(
@@ -1195,7 +1451,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 body.x() + gw + 28.0,
                 body.y() + 40.0,
                 14.0,
-                Color::WHITE.with_alpha(170),
+                fg.with_alpha(170),
             );
         }
         View::Desktop => {}
@@ -1210,12 +1466,22 @@ struct SettingsLayout {
 }
 impl SettingsLayout {
     fn new(body: Rect, row_count: usize) -> Self {
+        // Sixteen categories share the body height; rows shrink on
+        // short windows instead of scrolling out of sight.
+        let side_h = (body.height() / Category::ALL.len() as f32 - 4.0).clamp(24.0, 46.0);
         let sidebar = (0..Category::ALL.len())
-            .map(|i| Rect::new(body.x(), body.y() + i as f32 * 54.0, 188.0, 46.0))
+            .map(|i| {
+                Rect::new(
+                    body.x(),
+                    body.y() + i as f32 * (side_h + 4.0),
+                    196.0,
+                    side_h,
+                )
+            })
             .collect();
-        let detail_x = body.x() + 206.0;
+        let detail_x = body.x() + 214.0;
         let avail = (body.height() - 30.0).max(120.0);
-        let row_h = (avail / row_count.max(1) as f32 - 8.0).clamp(40.0, 62.0);
+        let row_h = (avail / row_count.max(1) as f32 - 8.0).clamp(36.0, 62.0);
         let rows = (0..row_count)
             .map(|i| {
                 Rect::new(
@@ -1235,8 +1501,17 @@ impl SettingsLayout {
     fn toggle_rect(&self, row: Rect) -> Rect {
         Rect::new(row.right() - 68.0, row.center().y - 14.0, 52.0, 28.0)
     }
+    fn choice_total(row: Rect, n: usize) -> f32 {
+        match n {
+            0 | 1 => 180.0,
+            2 => 260.0,
+            3 => (row.width() * 0.52).clamp(240.0, 320.0),
+            4 => (row.width() * 0.58).clamp(280.0, 360.0),
+            _ => (row.width() * 0.68).clamp(360.0, 440.0),
+        }
+    }
     fn choice_segments(&self, row: Rect, n: usize) -> Vec<Rect> {
-        let total = (row.width() * 0.52).clamp(180.0, 320.0);
+        let total = Self::choice_total(row, n);
         let w = total / n.max(1) as f32;
         (0..n)
             .map(|i| {
@@ -1249,6 +1524,9 @@ impl SettingsLayout {
             })
             .collect()
     }
+    fn button_rect(&self, row: Rect) -> Rect {
+        Rect::new(row.right() - 166.0, row.center().y - 17.0, 150.0, 34.0)
+    }
     fn stepper_buttons(&self, row: Rect) -> (Rect, Rect) {
         (
             Rect::new(row.right() - 252.0, row.center().y - 16.0, 36.0, 32.0),
@@ -1259,6 +1537,7 @@ impl SettingsLayout {
 
 fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel: Rect) {
     let s = &shell.settings;
+    let fg = shell.theme.text;
     let accent = accent_color(s);
     let ts = (s.text_scale_pct as f32 / 100.0).clamp(1.0, 1.3);
     let rows = settings::rows(shell.category, s, &shell.snapshot);
@@ -1273,14 +1552,15 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
             if on {
                 accent
             } else if r.contains(shell.hover) {
-                Color::WHITE.with_alpha(44)
+                fg.with_alpha(44)
             } else {
-                Color::WHITE.with_alpha(18)
+                fg.with_alpha(18)
             },
         );
+        let compact = r.height() < 38.0;
         p.circle(
-            Point::new(r.x() + 24.0, r.center().y),
-            13.0,
+            Point::new(r.x() + 22.0, r.center().y),
+            if compact { 10.0 } else { 13.0 },
             if on {
                 Color::WHITE.with_alpha(60)
             } else {
@@ -1288,54 +1568,61 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
             },
         );
         let initial = &cat.label()[..1];
+        let initial_size = if compact { 11.0 } else { 14.0 };
         text.draw(
             p,
             initial,
-            r.x() + 24.0 - text.width(initial, 14.0) / 2.0,
-            r.center().y + 5.0,
-            14.0,
+            r.x() + 22.0 - text.width(initial, initial_size) / 2.0,
+            r.center().y + initial_size * 0.36,
+            initial_size,
             Color::WHITE,
         );
+        let label_size = if compact { 13.0 } else { 14.5 };
         text.draw(
             p,
             cat.label(),
-            r.x() + 46.0,
-            r.center().y + 5.0,
-            14.5,
-            Color::WHITE,
+            r.x() + 42.0,
+            r.center().y + label_size * 0.36,
+            label_size,
+            if on { Color::WHITE } else { fg },
         );
     }
     // Detail rows.
     for (i, row) in rows.iter().enumerate() {
         let r = lay.rows[i];
         let card_alpha = if s.high_contrast { 72 } else { 24 };
-        p.rounded_rect(r, 12.0, Color::WHITE.with_alpha(card_alpha));
+        p.rounded_rect(r, 12.0, fg.with_alpha(card_alpha));
         if s.high_contrast {
-            p.border(r, 12.0, 1.0, Color::WHITE.with_alpha(120));
+            p.border(r, 12.0, 1.0, fg.with_alpha(120));
         }
         let control_w = match &row.kind {
             RowKind::Toggle { .. } => 84.0,
-            RowKind::Choice { .. } => (r.width() * 0.52).clamp(180.0, 320.0) + 24.0,
+            RowKind::Choice { options, .. } => {
+                SettingsLayout::choice_total(r, options.len()) + 24.0
+            }
             RowKind::Stepper { .. } => 268.0,
+            RowKind::Button { .. } => 182.0,
             RowKind::Info(_) => r.width() * 0.46,
         };
-        let label = text.fit(&row.label, 15.0 * ts, r.width() - control_w - 28.0);
+        let label_size = (15.0 * ts).min(r.height() * 0.36);
+        let desc_size = (12.0 * ts).min(r.height() * 0.30);
+        let label = text.fit(&row.label, label_size, r.width() - control_w - 28.0);
         text.draw(
             p,
             &label,
             r.x() + 16.0,
-            r.y() + 25.0 * ts,
-            15.0 * ts,
-            Color::WHITE,
+            r.y() + r.height() * 0.44,
+            label_size,
+            fg,
         );
-        let desc = text.fit(&row.desc, 12.0 * ts, r.width() - control_w - 28.0);
+        let desc = text.fit(&row.desc, desc_size, r.width() - control_w - 28.0);
         text.draw(
             p,
             &desc,
             r.x() + 16.0,
-            r.y() + 45.0 * ts,
-            12.0 * ts,
-            Color::WHITE.with_alpha(if s.high_contrast { 235 } else { 165 }),
+            r.y() + r.height() * 0.80,
+            desc_size,
+            fg.with_alpha(if s.high_contrast { 235 } else { 165 }),
         );
         match &row.kind {
             RowKind::Info(value) => {
@@ -1346,7 +1633,7 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                     r.right() - 16.0 - text.width(&v, 14.0 * ts),
                     r.center().y + 5.0,
                     14.0 * ts,
-                    Color::WHITE.with_alpha(225),
+                    fg.with_alpha(225),
                 );
             }
             RowKind::Toggle { on, locked } => {
@@ -1357,7 +1644,7 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                     if *on {
                         accent
                     } else {
-                        Color::WHITE.with_alpha(if *locked { 36 } else { 64 })
+                        fg.with_alpha(if *locked { 36 } else { 64 })
                     },
                 );
                 let kx = if *on {
@@ -1365,6 +1652,7 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                 } else {
                     tr.x() + 15.0
                 };
+                p.circle(Point::new(kx, tr.center().y), 11.5, fg.with_alpha(90));
                 p.circle(Point::new(kx, tr.center().y), 11.0, Color::WHITE);
                 if *locked {
                     text.draw(
@@ -1373,7 +1661,7 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                         tr.x() - 34.0,
                         tr.center().y + 5.0,
                         13.0,
-                        Color::WHITE.with_alpha(180),
+                        fg.with_alpha(180),
                     );
                 }
             }
@@ -1385,31 +1673,37 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                         if j == *selected {
                             accent
                         } else {
-                            Color::WHITE.with_alpha(34)
+                            fg.with_alpha(34)
                         },
                     );
-                    let label = text.fit(&options[j], 13.0, seg.width() - 8.0);
+                    let display = options[j]
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(&options[j])
+                        .replace('_', " ");
+                    let font = if options.len() >= 5 { 11.5 } else { 12.5 };
+                    let label = text.fit(&display, font, seg.width() - 8.0);
                     text.draw(
                         p,
                         &label,
-                        seg.center().x - text.width(&label, 13.0) / 2.0,
-                        seg.center().y + 5.0,
-                        13.0,
-                        Color::WHITE,
+                        seg.center().x - text.width(&label, font) / 2.0,
+                        seg.center().y + font * 0.36,
+                        font,
+                        if j == *selected { Color::WHITE } else { fg },
                     );
                 }
             }
             RowKind::Stepper { label, frac } => {
                 let (minus, plus) = lay.stepper_buttons(r);
                 for (btn, glyph) in [(minus, "-"), (plus, "+")] {
-                    p.rounded_rect(btn, 9.0, Color::WHITE.with_alpha(40));
+                    p.rounded_rect(btn, 9.0, fg.with_alpha(40));
                     text.draw(
                         p,
                         glyph,
                         btn.center().x - text.width(glyph, 16.0) / 2.0,
                         btn.center().y + 6.0,
                         16.0,
-                        Color::WHITE,
+                        fg,
                     );
                 }
                 let bar = Rect::new(
@@ -1418,7 +1712,7 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                     plus.x() - minus.right() - 24.0,
                     8.0,
                 );
-                p.rounded_rect(bar, 4.0, Color::WHITE.with_alpha(40));
+                p.rounded_rect(bar, 4.0, fg.with_alpha(40));
                 p.rounded_rect(
                     Rect::new(bar.x(), bar.y(), bar.width() * frac.clamp(0.0, 1.0), 8.0),
                     4.0,
@@ -1430,7 +1724,25 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                     bar.center().x - text.width(label, 13.0) / 2.0,
                     bar.y() - 8.0,
                     13.0,
-                    Color::WHITE,
+                    fg,
+                );
+            }
+            RowKind::Button { label, danger } => {
+                let br = lay.button_rect(r);
+                let (fill, text_color) = if *danger {
+                    (shell.theme.danger.with_alpha(255), shell.theme.danger_text)
+                } else {
+                    (accent, Color::WHITE)
+                };
+                p.rounded_rect(br, 9.0, fill);
+                let label = text.fit(label, 13.0, br.width() - 16.0);
+                text.draw(
+                    p,
+                    &label,
+                    br.center().x - text.width(&label, 13.0) / 2.0,
+                    br.center().y + 4.5,
+                    13.0,
+                    text_color,
                 );
             }
         }
@@ -1444,7 +1756,7 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
             (panel.bottom() - 36.0 - (last.bottom() + 14.0)).clamp(0.0, 118.0),
         );
         if card.height() >= 64.0 {
-            p.rounded_rect(card, 12.0, Color::WHITE.with_alpha(16));
+            p.rounded_rect(card, 12.0, fg.with_alpha(16));
             p.circle(
                 Point::new(card.x() + 36.0, card.y() + 36.0),
                 20.0,
@@ -1472,7 +1784,7 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                 card.x() + 68.0,
                 card.y() + 32.0,
                 17.0,
-                Color::WHITE,
+                fg,
             );
             let summary = format!(
                 "Crabby Shell · {} processors · {} memory available of {}",
@@ -1486,7 +1798,7 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                 card.x() + 68.0,
                 card.y() + 54.0,
                 13.0,
-                Color::WHITE.with_alpha(175),
+                fg.with_alpha(175),
             );
             if card.height() >= 100.0 {
                 text.draw(
@@ -1495,13 +1807,13 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                     card.x() + 68.0,
                     card.y() + 80.0,
                     12.5,
-                    Color::WHITE.with_alpha(150),
+                    fg.with_alpha(150),
                 );
             }
         }
     }
     let hint = if shell.status.is_empty() {
-        "Up/Down or 1-7 switches category · preferences save locally".to_string()
+        "Up/Down switches category · R resets category · preferences save locally".to_string()
     } else {
         shell.status.clone()
     };
@@ -1511,12 +1823,131 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
         lay.detail_x,
         panel.bottom() - 14.0,
         12.5,
-        Color::WHITE.with_alpha(175),
+        fg.with_alpha(175),
+    );
+}
+
+// ---------- confirmation dialog (opaque in every theme) ----------
+fn confirm_rect(w: f32, h: f32) -> Rect {
+    let dw = (w * 0.44).clamp(380.0, 520.0);
+    let dh = 248.0;
+    Rect::new((w - dw) / 2.0, (h - dh) / 2.0 - 20.0, dw, dh)
+}
+fn confirm_buttons(w: f32, h: f32) -> (Rect, Rect) {
+    let r = confirm_rect(w, h);
+    (
+        Rect::new(r.right() - 268.0, r.bottom() - 64.0, 120.0, 42.0),
+        Rect::new(r.right() - 136.0, r.bottom() - 64.0, 120.0, 42.0),
+    )
+}
+fn wrap_text(text: &Text, s: &str, size: f32, max_w: f32) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in s.split_whitespace() {
+        let candidate = if line.is_empty() {
+            word.to_string()
+        } else {
+            format!("{line} {word}")
+        };
+        if text.width(&candidate, size) > max_w && !line.is_empty() {
+            lines.push(line);
+            line = word.to_string();
+        } else {
+            line = candidate;
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
+}
+fn draw_confirm(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let Some(pending) = &shell.pending_confirm else {
+        return;
+    };
+    let t = &shell.theme;
+    // Dim backdrop, then a fully opaque dialog surface.
+    p.rounded_rect(Rect::new(0.0, 0.0, w, h), 0.0, Color::BLACK.with_alpha(120));
+    let r = confirm_rect(w, h);
+    p.shadow(
+        r,
+        16.0,
+        Point::new(0.0, 12.0),
+        28.0,
+        Color::BLACK.with_alpha(140),
+    );
+    p.rounded_rect(r, 16.0, t.content.with_alpha(255));
+    p.border(r, 16.0, 1.0, t.border.with_alpha(255));
+    text.draw(
+        p,
+        &pending.confirmation.title,
+        r.x() + 28.0,
+        r.y() + 46.0,
+        20.0,
+        t.text,
+    );
+    for (i, line) in wrap_text(text, &pending.confirmation.body, 14.5, r.width() - 56.0)
+        .iter()
+        .take(5)
+        .enumerate()
+    {
+        text.draw(
+            p,
+            line,
+            r.x() + 28.0,
+            r.y() + 82.0 + i as f32 * 22.0,
+            14.5,
+            t.text_muted,
+        );
+    }
+    let (cancel, confirm) = confirm_buttons(w, h);
+    let cancel_fill = match t.kind {
+        ThemeKind::Glass => Color::rgb(0x24, 0x44, 0x6b),
+        _ => t.control.with_alpha(255),
+    };
+    p.rounded_rect(cancel, 10.0, cancel_fill);
+    p.border(cancel, 10.0, 1.0, t.border.with_alpha(255));
+    text.draw(
+        p,
+        "Cancel",
+        cancel.center().x - text.width("Cancel", 14.5) / 2.0,
+        cancel.center().y + 5.0,
+        14.5,
+        t.text,
+    );
+    let (fill, text_color) = if pending.confirmation.danger {
+        (t.danger.with_alpha(255), t.danger_text)
+    } else {
+        (accent_color(&shell.settings), Color::WHITE)
+    };
+    p.rounded_rect(confirm, 10.0, fill);
+    let label = text.fit(
+        &pending.confirmation.confirm_label,
+        14.5,
+        confirm.width() - 16.0,
+    );
+    text.draw(
+        p,
+        &label,
+        confirm.center().x - text.width(&label, 14.5) / 2.0,
+        confirm.center().y + 5.0,
+        14.5,
+        text_color,
     );
 }
 
 fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
+    if shell.pending_confirm.is_some() {
+        let (cancel, confirm) = confirm_buttons(w, h);
+        if confirm.contains(pt) {
+            shell.confirm_pending();
+        } else if cancel.contains(pt) {
+            shell.pending_confirm = None;
+            shell.status = "Cancelled".into();
+        }
+        return;
+    }
     let bh = bar_h(shell);
     if start_rect(h, bh).contains(pt) {
         shell.view = if shell.view == View::Launcher {
@@ -1652,13 +2083,18 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                         if *locked {
                             shell.status = "Telemetry is always off in Crabby".into();
                         } else {
-                            shell.settings_action(row.id, Action::Toggle);
+                            shell.settings_action(&row.id, Action::Toggle, None);
                         }
                     }
                     RowKind::Choice { options, .. } => {
                         for (j, seg) in lay.choice_segments(rr, options.len()).iter().enumerate() {
                             if seg.contains(pt) {
-                                shell.settings_action(row.id, Action::Choice(j));
+                                let value = if settings::is_dynamic_choice(&row.id) {
+                                    Some(options[j].clone())
+                                } else {
+                                    None
+                                };
+                                shell.settings_action(&row.id, Action::Choice(j), value);
                                 break;
                             }
                         }
@@ -1666,9 +2102,14 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                     RowKind::Stepper { .. } => {
                         let (minus, plus) = lay.stepper_buttons(rr);
                         if minus.contains(pt) {
-                            shell.settings_action(row.id, Action::Step(-1));
+                            shell.settings_action(&row.id, Action::Step(-1), None);
                         } else if plus.contains(pt) {
-                            shell.settings_action(row.id, Action::Step(1));
+                            shell.settings_action(&row.id, Action::Step(1), None);
+                        }
+                    }
+                    RowKind::Button { .. } => {
+                        if lay.button_rect(rr).contains(pt) {
+                            shell.settings_action(&row.id, Action::Press, None);
                         }
                     }
                     RowKind::Info(_) => {}
@@ -1749,7 +2190,128 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
     }
 }
 
+/// Semantic agent CLI: `crabby-shell settings list|get|set|reset|--json`.
+/// Writes go through AgentApi, so Privacy > Agent access and
+/// per-action confirmation apply exactly as for any other agent.
+fn settings_cli(args: &[String]) -> i32 {
+    let confirmed = args.iter().any(|a| a == "--confirm");
+    let args: Vec<&str> = args
+        .iter()
+        .map(|a| a.as_str())
+        .filter(|a| *a != "--confirm")
+        .collect();
+    let mut api = AgentApi::new(
+        Settings::load(),
+        settings::snapshot(),
+        AgentPermissions {
+            can_read: true,
+            can_write: true,
+            require_confirmation: true,
+        },
+    );
+    let print_desc = |d: &settings::SettingDescriptor| {
+        println!(
+            "{}\t{}\t{}\t{}{}",
+            d.id,
+            d.kind,
+            d.value,
+            if d.writable { "" } else { "\t(read-only)" },
+            if d.requires_confirmation {
+                "\t(confirmation required)"
+            } else {
+                ""
+            }
+        );
+    };
+    match args.first().copied() {
+        Some("--json") | Some("json") => {
+            println!("{}", api.to_json());
+            0
+        }
+        Some("list") => match api.list(args.get(1).copied()) {
+            Ok(items) => {
+                for d in &items {
+                    print_desc(d);
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        },
+        Some("get") => match args.get(1) {
+            Some(id) => match api.get(id) {
+                Ok(d) => {
+                    print_desc(&d);
+                    println!("{}\t{}", d.category, d.description);
+                    if !d.options.is_empty() {
+                        println!("options:\t{}", d.options.join(", "));
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            },
+            None => {
+                eprintln!("usage: crabby-shell settings get <id>");
+                2
+            }
+        },
+        Some("set") => match (args.get(1), args.get(2)) {
+            (Some(id), Some(value)) => match api.set(id, value, confirmed) {
+                Ok((_, status)) => match api.settings.save() {
+                    Ok(()) => {
+                        println!("{status}");
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("could not save settings: {e}");
+                        1
+                    }
+                },
+                Err(e) => {
+                    eprintln!("{e}");
+                    1
+                }
+            },
+            _ => {
+                eprintln!("usage: crabby-shell settings set <id> <value> [--confirm]");
+                2
+            }
+        },
+        Some("reset") => match api.reset(args.get(1).copied(), confirmed) {
+            Ok(status) => match api.settings.save() {
+                Ok(()) => {
+                    println!("{status}");
+                    0
+                }
+                Err(e) => {
+                    eprintln!("could not save settings: {e}");
+                    1
+                }
+            },
+            Err(e) => {
+                eprintln!("{e}");
+                1
+            }
+        },
+        _ => {
+            eprintln!(
+                "usage: crabby-shell settings list [category] | get <id> | set <id> <value> [--confirm] | reset [id|category:Name] [--confirm] | --json"
+            );
+            2
+        }
+    }
+}
+
 fn main() {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if argv.first().map(|a| a.as_str()) == Some("settings") {
+        std::process::exit(settings_cli(&argv[1..]));
+    }
     let view = match std::env::var("CRABBY_SHELL_VIEW").as_deref() {
         Ok("launcher") => View::Launcher,
         Ok("tasks") => View::Tasks,
@@ -1857,9 +2419,23 @@ fn main() {
                     shell.category = shell.category.shifted(-1);
                     shell.snapshot = settings::snapshot();
                 }
-                Key::Char(c @ '1'..='7') if shell.view == View::Control => {
-                    shell.category = Category::ALL[(c as u8 - b'1') as usize];
-                    shell.snapshot = settings::snapshot();
+                Key::Char('r' | 'R') if shell.view == View::Control => {
+                    let cat = shell.category;
+                    shell.pending_confirm = Some(PendingConfirm {
+                        id: format!("category:{}", cat.label()),
+                        action: Action::Press,
+                        choice_value: None,
+                        confirmation: Confirmation {
+                            title: format!("Reset {} settings?", cat.label()),
+                            body: format!(
+                                "Stored {} preferences return to their defaults. System state is not changed.",
+                                cat.label()
+                            ),
+                            confirm_label: "Reset".into(),
+                            danger: false,
+                        },
+                        reset_category: Some(cat),
+                    });
                 }
                 Key::Backspace if shell.view == View::Launcher => {
                     shell.query.pop();
@@ -1949,9 +2525,13 @@ mod layout_tests {
     #[test]
     fn settings_layout_never_overlaps() {
         let body = Rect::new(24.0, 64.0, 812.0, 532.0);
-        for n in 4..=5 {
+        for n in 4..=8 {
             let lay = SettingsLayout::new(body, n);
-            assert_eq!(lay.sidebar.len(), 7);
+            assert_eq!(lay.sidebar.len(), 16);
+            for w in lay.sidebar.windows(2) {
+                assert!(w[0].bottom() <= w[1].y(), "sidebar rows overlap");
+            }
+            assert!(lay.sidebar.last().unwrap().bottom() <= body.bottom() + 0.1);
             for w in lay.rows.windows(2) {
                 assert!(w[0].bottom() <= w[1].y(), "rows overlap");
             }
@@ -1964,6 +2544,8 @@ mod layout_tests {
                 assert!(minus.right() < plus.x() && plus.right() <= row.right());
                 let tr = lay.toggle_rect(*row);
                 assert!(tr.right() <= row.right());
+                let br = lay.button_rect(*row);
+                assert!(br.x() >= row.x() && br.right() <= row.right());
             }
         }
     }

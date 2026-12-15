@@ -7,6 +7,21 @@ version (currently 0.1.3, pre-release).
 ## [Unreleased]
 
 ### Added
+- **Crabby Settings depth** (shell): the Control Center grows from
+  seven categories to sixteen (adding Power, Storage, Bluetooth,
+  Printers, Default Apps, Startup, Gaming, Time & Language and
+  Update; Accounts becomes Users with account type/groups/lock
+  settings, Privacy gains activity history, nearby discoverable and
+  an Agent access gate). Real Linux readouts (battery/governor,
+  statvfs usage, trash/cache sizes, rfkill, CUPS, mimeapps.list,
+  autostart, GPU/controllers, timezone/locale, package freshness),
+  honest Windows/macOS stubs, and confirmation-gated user-scoped
+  writes (empty trash, clear thumbnail cache, radio toggle, default
+  printer/apps, startup toggles, power plan, reset per
+  setting/category/all). The panel and confirmation dialog are
+  opaque and theme-aware in Light/Dark/Glass. Semantic agent
+  get/set/reset over the UI row ids via `crabby-shell settings
+  list|get|set|reset|--json`, gated by Privacy > Agent access.
 - **Crabby Shell P0 basics**: customizable taskbar/Start via
   `~/.config/crabby-shell/config` (start label, accent, crab colors,
   pinned apps, bar height, clock), Start crab drawn from the brand
