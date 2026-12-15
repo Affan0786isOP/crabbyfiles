@@ -543,7 +543,8 @@ pub(crate) fn devices_from_packet(packet: &DnsPacket, from: SocketAddr) -> Vec<D
 
 // ---- receiver -------------------------------------------------------------
 // The encrypted handshake (core `responder_handshake`) runs first: a wrong
-// PIN or a plaintext v1 peer fails it before any file metadata arrives.
+// PIN (PAKE key confirmation) or a v1/v2 peer fails it before any
+// file metadata arrives.
 // Only then does the accept prompt appear, exactly as before.
 
 fn receiver_loop(

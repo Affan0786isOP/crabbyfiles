@@ -23,3 +23,17 @@ x25519-dalek = { version = "=3.0.0", default-features = false, features = [
     "zeroize",
 ] }
 ed25519-dalek = { version = "=3.0.0", default-features = false, features = ["fast", "zeroize"] }
+# Direct dep for the ristretto255 group used by the nearby-sharing
+# SPAKE2-style PAKE (crates/core/src/nearby.rs). This crate was
+# already in the tree at exactly this version as the group-arithmetic
+# backend of x25519-dalek/ed25519-dalek above, so promoting it to a
+# direct dependency adds no new package to Cargo.lock or the CI
+# allowlist; the features named here are the ones already enabled
+# transitively (alloc via ed25519-dalek, precomputed-tables and
+# zeroize via both). No `digest`/`rand_core`/`group` features: the
+# PAKE hashes with sha2 above and samples scalars from the OS RNG.
+curve25519-dalek = { version = "=5.1.0", default-features = false, features = [
+    "alloc",
+    "precomputed-tables",
+    "zeroize",
+] }
