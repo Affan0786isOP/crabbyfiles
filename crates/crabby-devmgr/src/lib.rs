@@ -2000,6 +2000,10 @@ mod tests {
         assert!(png.windows(4).any(|w| w == b"IEND"));
     }
 
+    // Linux sysfs fixture: PCI addresses contain ':' which is not a
+    // valid Windows filename, and the enumeration under test is the
+    // Linux backend, so this fixture only runs on Unix.
+    #[cfg(unix)]
     #[test]
     fn enumerate_from_fixture() {
         let root =
