@@ -1,6 +1,6 @@
 [package]
 name = "foundation"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 description = "Geometry, color, and core types for CrabbyFiles. Pure Rust; audited pure-Rust crypto crates behind internal APIs (ADR 0002), no C, no frameworks."
 license = "MIT"
