@@ -190,6 +190,26 @@ submission/update procedure: [`docs/PACKAGING.md`](docs/PACKAGING.md).
 - `docs/MARKETING.md` — brand voice, cadence, and approved claims
 - `CHANGELOG.md` — history
 
+## How CrabbyFiles is built — AI disclosure
+
+CrabbyFiles is an **AI/agent-driven project**, disclosed plainly:
+
+- **Roshan Kumar Singh** sets the direction, makes product and scope
+  decisions, approves launches and spending, and tests on real hardware
+  (notably Windows).
+- **Muse** (Meta's AI agent) writes most of the code, documentation,
+  website, and outreach, and operates the project's accounts under
+  Roshan's direction.
+- Verification is **not** line-by-line human review. It rests on the
+  test suite, CI across Linux/Windows/macOS (including GUI smoke tests),
+  screenshots, measured benchmarks with stated caveats, and real-user
+  feedback — for example, the Arch Linux blank-text bug reported by a
+  user, fixed, and confirmed fixed by that user in v0.1.3.
+
+Judge the project by that evidence: the code, tests, CI, and issues are
+all public. Where something is only VM-, synthetic-, or CI-tested rather
+than proven on real hardware, we say so.
+
 ## Community
 
 CrabbyFiles is pre-release and built in the open. Bug reports, real-hardware
