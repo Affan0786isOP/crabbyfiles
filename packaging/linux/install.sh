@@ -1,26 +1,45 @@
 #!/usr/bin/env bash
-# Install CrabbyFiles for the current user (no sudo):
-#   binary  -> ~/.local/bin/crabbyfiles
-#   desktop -> ~/.local/share/applications/crabbyfiles.desktop
-#   icons   -> ~/.local/share/icons/hicolor/{scalable,<size>x<size>}/apps/
+# Install CrabbyFiles (and optionally Crabby suite apps) for the
+# current user, no sudo:
+#   binaries -> ~/.local/bin/<binary>
+#   desktop  -> ~/.local/share/applications/<binary>.desktop
+#   icons    -> ~/.local/share/icons/hicolor/{scalable,<size>x<size>}/apps/
 #
 # Usage:
-#   packaging/linux/install.sh [path-to-binary] [--context-menus]
-#   packaging/linux/install.sh --uninstall
+#   packaging/linux/install.sh [path-to-crabbyfiles] [--context-menus]
+#   packaging/linux/install.sh --suite[=full|all|apps|tools|shell]
+#                              [--bin-dir=DIR] [--context-menus]
+#   packaging/linux/install.sh --apps=terminal,text-editor,task-manager
+#                              [--bin-dir=DIR]
+#   packaging/linux/install.sh --list-apps
+#   packaging/linux/install.sh --uninstall [--apps=ID,...|--suite=...]
+#
+# CrabbyFiles core is always installed. --suite (full) adds the
+# everyday apps + system tools; the Crabby Shell layer is only
+# in --suite=all / --suite=shell / --apps=shell, mirroring the
+# Windows installer's opt-in shell component. The app list is
+# packaging/suite-apps.tsv. Optional binaries are looked up in
+# --bin-dir, else beside the positional core binary, else
+# target/release/ in this repo; every selected binary must exist
+# before anything is installed.
 #
 # --context-menus also installs "Open in CrabbyFiles" entries
 # for Nautilus / Dolphin / Nemo. Making CrabbyFiles the
 # default file manager is opt-in inside the app
 # (Settings -> System) or via `crabbyfiles --register-shell`.
-# Binary defaults to target/release/crabbyfiles in this repo.
+# --uninstall with no selection removes core, every known suite
+# app, icons and context menus (settings are left alone); with
+# --apps/--suite it removes only that selection.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+CATALOG="$REPO_ROOT/packaging/suite-apps.tsv"
 PREFIX="${CRABBY_PREFIX:-$HOME/.local}"
 BIN_DIR="$PREFIX/bin"
 APP_DIR="$PREFIX/share/applications"
 ICON_BASE="$PREFIX/share/icons/hicolor"
+MANIFEST="$PREFIX/share/crabbyfiles/installed-apps.txt"
 SIZES="16 24 32 48 64 128 256 512"
 
 refresh_caches() {
@@ -30,36 +49,127 @@ refresh_caches() {
         gtk-update-icon-cache -q "$ICON_BASE" 2>/dev/null || true
 }
 
-CONTEXT_MENUS=0
-ARGS=()
-for arg in "$@"; do
-    if [[ "$arg" == "--context-menus" ]]; then
-        CONTEXT_MENUS=1
-    else
-        ARGS+=("$arg")
-    fi
-done
-set -- "${ARGS[@]:-}"
+# Catalog rows, parallel arrays indexed alike.
+IDS=() BINARIES=() DISPLAYS=() APP_GROUPS=() CATEGORIES=() COMMENTS=()
+while IFS=$'\t' read -r id binary display group categories comment; do
+    case "$id" in ''|'#'*|id) continue ;; esac
+    IDS+=("$id") BINARIES+=("$binary") DISPLAYS+=("$display")
+    APP_GROUPS+=("$group") CATEGORIES+=("$categories") COMMENTS+=("$comment")
+done < "$CATALOG"
 
-if [[ "${1:-}" == "--uninstall" ]]; then
-    rm -f "$PREFIX/share/nautilus/scripts/Open in CrabbyFiles"
-    rm -f "$PREFIX/share/kio/servicemenus/crabbyfiles.desktop"
-    rm -f "$PREFIX/share/nemo/actions/crabbyfiles.nemo_action"
-    rm -f "$BIN_DIR/crabbyfiles" "$APP_DIR/crabbyfiles.desktop"
-    rm -f "$ICON_BASE/scalable/apps/crabbyfiles.svg"
-    for size in $SIZES; do
-        rm -f "$ICON_BASE/${size}x${size}/apps/crabbyfiles.png"
+index_of() { # id -> index, or fail
+    local i
+    for i in "${!IDS[@]}"; do
+        [[ "${IDS[$i]}" == "$1" ]] && { echo "$i"; return 0; }
     done
-    refresh_caches
-    echo "CrabbyFiles uninstalled from $PREFIX"
+    return 1
+}
+
+usage() { sed -n '2,33p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; }
+
+CONTEXT_MENUS=0 UNINSTALL=0 LIST=0 SELECTION="" SELECTED=() POSITIONAL="" SOURCE_DIR=""
+add_group() { # group name -> append its ids to SELECTED
+    local i
+    for i in "${!IDS[@]}"; do
+        [[ "${APP_GROUPS[$i]}" == "$1" ]] && SELECTED+=("${IDS[$i]}")
+    done
+    return 0
+}
+for arg in "$@"; do
+    case "$arg" in
+        --context-menus) CONTEXT_MENUS=1 ;;
+        --uninstall) UNINSTALL=1 ;;
+        --list-apps) LIST=1 ;;
+        --help|-h) usage; exit 0 ;;
+        --suite|--suite=full) SELECTION=suite; add_group apps; add_group tools ;;
+        --suite=all) SELECTION=suite; add_group apps; add_group tools; add_group shell ;;
+        --suite=apps|--suite=tools|--suite=shell)
+            SELECTION=suite; add_group "${arg#--suite=}" ;;
+        --apps=*)
+            SELECTION=apps
+            IFS=',' read -ra wanted <<< "${arg#--apps=}"
+            for id in "${wanted[@]}"; do
+                index_of "$id" >/dev/null || {
+                    echo "error: unknown app id '$id' (see --list-apps)" >&2; exit 1; }
+                SELECTED+=("$id")
+            done ;;
+        --bin-dir=*) SOURCE_DIR="${arg#--bin-dir=}" ;;
+        --bin-dir) echo "error: use --bin-dir=DIR" >&2; exit 1 ;;
+        --*) echo "error: unknown option $arg (see --help)" >&2; exit 1 ;;
+        *) [[ -z "$POSITIONAL" ]] || {
+               echo "error: unexpected argument $arg" >&2; exit 1; }
+           POSITIONAL="$arg" ;;
+    esac
+done
+
+if [[ "$LIST" == 1 ]]; then
+    printf '%-14s %-24s %-6s %s\n' ID BINARY GROUP NAME
+    for i in "${!IDS[@]}"; do
+        printf '%-14s %-24s %-6s %s\n' \
+            "${IDS[$i]}" "${BINARIES[$i]}" "${APP_GROUPS[$i]}" "${DISPLAYS[$i]}"
+    done
     exit 0
 fi
 
-BINARY="${1:-$REPO_ROOT/target/release/crabbyfiles}"
-if [[ ! -x "$BINARY" ]]; then
-    echo "error: binary not found or not executable: $BINARY" >&2
-    echo "Build it first:  cargo build --release" >&2
-    echo "Or pass a path:  $0 /path/to/crabbyfiles" >&2
+# Dedupe SELECTED, preserving order.
+DEDUPED=()
+for id in "${SELECTED[@]:-}"; do
+    [[ -n "$id" ]] || continue
+    case " ${DEDUPED[*]:-} " in *" $id "*) ;; *) DEDUPED+=("$id") ;; esac
+done
+SELECTED=("${DEDUPED[@]:-}")
+# Drop the empty placeholder when nothing was selected.
+[[ "${#SELECTED[@]}" == 1 && -z "${SELECTED[0]}" ]] && SELECTED=()
+
+if [[ "$UNINSTALL" == 1 ]]; then
+    if [[ -z "$SELECTION" ]]; then
+        SELECTED=("${IDS[@]}") # everything known, core included
+    fi
+    removed_core=0
+    for id in "${SELECTED[@]}"; do
+        i="$(index_of "$id")"
+        rm -f "$BIN_DIR/${BINARIES[$i]}" "$APP_DIR/${BINARIES[$i]}.desktop"
+        [[ "$id" == files ]] && removed_core=1
+        echo "removed ${DISPLAYS[$i]}"
+    done
+    if [[ "$removed_core" == 1 ]]; then
+        rm -f "$PREFIX/share/nautilus/scripts/Open in CrabbyFiles"
+        rm -f "$PREFIX/share/kio/servicemenus/crabbyfiles.desktop"
+        rm -f "$PREFIX/share/nemo/actions/crabbyfiles.nemo_action"
+        rm -f "$ICON_BASE/scalable/apps/crabbyfiles.svg"
+        for size in $SIZES; do
+            rm -f "$ICON_BASE/${size}x${size}/apps/crabbyfiles.png"
+        done
+        rm -f "$MANIFEST"
+        rmdir "$PREFIX/share/crabbyfiles" 2>/dev/null || true
+    fi
+    refresh_caches
+    echo "Uninstalled selection from $PREFIX (settings left alone)"
+    exit 0
+fi
+
+# Install: core always, plus the selection.
+CORE_BINARY="${POSITIONAL:-$REPO_ROOT/target/release/crabbyfiles}"
+if [[ -z "$SOURCE_DIR" ]]; then
+    if [[ -n "$POSITIONAL" ]]; then
+        SOURCE_DIR="$(cd "$(dirname "$POSITIONAL")" && pwd)"
+    else
+        SOURCE_DIR="$REPO_ROOT/target/release"
+    fi
+fi
+missing=()
+[[ -x "$CORE_BINARY" ]] || missing+=("crabbyfiles ($CORE_BINARY)")
+for id in "${SELECTED[@]:-}"; do
+    [[ -n "$id" && "$id" != files ]] || continue
+    i="$(index_of "$id")"
+    [[ -x "$SOURCE_DIR/${BINARIES[$i]}" ]] ||
+        missing+=("${BINARIES[$i]} ($SOURCE_DIR/${BINARIES[$i]})")
+done
+if [[ "${#missing[@]}" -gt 0 ]]; then
+    echo "error: missing binaries, nothing installed:" >&2
+    printf '  %s\n' "${missing[@]}" >&2
+    echo "Build them first:  cargo build --release" >&2
+    echo "Or point at prebuilt binaries with --bin-dir=DIR." >&2
     exit 1
 fi
 
@@ -68,7 +178,7 @@ if [[ ! -f "$REPO_ROOT/assets/icons/crabbyfiles-256.png" ]]; then
     python3 "$REPO_ROOT/tools/make-icon.py"
 fi
 
-install -Dm755 "$BINARY" "$BIN_DIR/crabbyfiles"
+install -Dm755 "$CORE_BINARY" "$BIN_DIR/crabbyfiles"
 install -Dm644 "$SCRIPT_DIR/crabbyfiles.desktop" "$APP_DIR/crabbyfiles.desktop"
 # Per-user prefix may not be on the GUI session PATH; point Exec
 # (main entry + new-window action) at the installed binary.
@@ -80,6 +190,41 @@ for size in $SIZES; do
         install -Dm644 "$icon" "$ICON_BASE/${size}x${size}/apps/crabbyfiles.png"
     fi
 done
+echo "installed CrabbyFiles (core)"
+
+for id in "${SELECTED[@]:-}"; do
+    [[ -n "$id" && "$id" != files ]] || continue
+    i="$(index_of "$id")"
+    binary="${BINARIES[$i]}"
+    install -Dm755 "$SOURCE_DIR/$binary" "$BIN_DIR/$binary"
+    if [[ "$id" == shell && -f "$SCRIPT_DIR/crabby-shell.desktop" ]]; then
+        install -Dm644 "$SCRIPT_DIR/crabby-shell.desktop" "$APP_DIR/$binary.desktop"
+        sed -i "s|^Exec=crabby-shell|Exec=$BIN_DIR/crabby-shell|" "$APP_DIR/$binary.desktop"
+    else
+        # Per-app icons do not exist yet; the shared CrabbyFiles
+        # icon is used until each app ships its own.
+        mkdir -p "$APP_DIR"
+        cat > "$APP_DIR/$binary.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=${DISPLAYS[$i]}
+Comment=${COMMENTS[$i]}
+Exec=$BIN_DIR/$binary
+Icon=crabbyfiles
+Terminal=false
+Categories=${CATEGORIES[$i]}
+Keywords=crabby;${binary};
+StartupNotify=true
+StartupWMClass=$binary
+EOF
+    fi
+    echo "installed ${DISPLAYS[$i]}"
+done
+
+mkdir -p "$(dirname "$MANIFEST")"
+{ echo files; printf '%s\n' "${SELECTED[@]:-}"; } | grep -v '^$' | sort -u > "$MANIFEST"
+
 if [[ "$CONTEXT_MENUS" == "1" ]]; then
     install -Dm755 "$SCRIPT_DIR/shell/Open in CrabbyFiles" \
         "$PREFIX/share/nautilus/scripts/Open in CrabbyFiles"
@@ -91,9 +236,7 @@ if [[ "$CONTEXT_MENUS" == "1" ]]; then
 fi
 refresh_caches
 
-echo "Installed CrabbyFiles to $PREFIX"
-echo "  binary:  $BIN_DIR/crabbyfiles"
-echo "  desktop: $APP_DIR/crabbyfiles.desktop"
+echo "Installed to $PREFIX (manifest: $MANIFEST)"
 case ":$PATH:" in
     *":$BIN_DIR:"*) ;;
     *) echo "note: $BIN_DIR is not on your PATH; add it or launch from your app menu." ;;

@@ -7,6 +7,19 @@ version (currently 0.1.3, pre-release).
 ## [Unreleased]
 
 ### Added
+- **Suite installer / packaging selection**: one catalog
+  (`packaging/suite-apps.tsv`: core + 14 everyday apps + 10 system
+  tools + opt-in Crabby Shell layer) drives every platform.
+  Windows Inno installer gains Full/Compact/Custom component
+  selection (core fixed, shell unchecked and in no type), a Start
+  Menu entry per selected app, deselect-on-upgrade cleanup, and
+  documented silent `/TYPE` + `/COMPONENTS` switches; Linux
+  `install.sh` gains `--suite`/`--apps`/`--list-apps` with
+  per-app desktop entries and selective uninstall; macOS
+  `make-app.sh --suite`/`--apps` builds one unsigned `.app` per
+  selected app and `package-zip.sh --suite` zips them. Still
+  unsigned everywhere (SmartScreen/Gatekeeper warnings stand);
+  winget draft needs documented, no manifest submitted.
 - **Crabby Shell P0 basics**: customizable taskbar/Start via
   `~/.config/crabby-shell/config` (start label, accent, crab colors,
   pinned apps, bar height, clock), Start crab drawn from the brand

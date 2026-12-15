@@ -10,8 +10,12 @@ up as an installer.
 ## Blockers, in order
 
 1. Compile `../crabbyfiles.iss` with ISCC on Windows/CI (never
-   compiled yet) and smoke-test install/upgrade/uninstall,
-   including the silent switches in `../installer-notes.md`.
+   compiled yet; it now also needs every suite exe present, see
+   the build list in its header) and smoke-test
+   install/upgrade/uninstall, including Full/Compact/Custom
+   component selection, deselect-on-upgrade cleanup, and the
+   silent `/TYPE` + `/COMPONENTS` switches in
+   `../installer-notes.md`.
 2. Publish `crabbyfiles-<version>-setup.exe` on the GitHub
    release with its line in `SHA256SUMS.txt`. That URL + hash
    are the manifest's `InstallerUrl` / `InstallerSha256`.
@@ -56,3 +60,43 @@ up as an installer.
 Per release after the first: publish the new setup.exe, then
 `wingetcreate update RoshanKumarSingh.CrabbyFiles -v <version>
 -u <installer-url>` and submit the PR.
+
+## Suite installer: draft update needs
+
+The installer is now a suite installer (CrabbyFiles core fixed +
+selectable suite apps/tools, Crabby Shell opt-in only; catalog in
+`../../suite-apps.tsv`). No manifest values change identity:
+same `PackageIdentifier`, `AppId`/product code, per-user scope
+and output filename, so a future manifest still describes an
+in-place upgrade of the same package. What a draft manifest
+must get right once a real `setup.exe` exists — do not fill any
+of this in with invented values before then:
+
+- `InstallerUrl` / `InstallerSha256`: only from the published
+  GitHub release asset and its `SHA256SUMS.txt` line. There is
+  still no published `setup.exe`, so there is still no URL or
+  hash to write down; any draft carrying one is fabricated.
+- Default silent behavior is now the **Full** type (core + suite
+  apps + tools, shell excluded). Decide before submitting
+  whether the winget package should keep that default or pin
+  core-only via `InstallerSwitches.Custom: /TYPE=compact`, and
+  say which in the locale description either way — winget users
+  must not silently receive 24 extra apps they did not expect,
+  nor silently miss suite apps the description promised.
+  (Documenting the `/COMPONENTS="core,apps,apps\terminal,..."`
+  form for `winget install --custom` is the middle path.)
+- Locale `Description` / `ShortDescription` must describe the
+  suite selection honestly (core always; apps/tools selectable;
+  shell layer opt-in, not a shell replacement) and must not
+  claim zero-dependency (see above) or signing (still unsigned;
+  SmartScreen warning stands until Roshan approves signing
+  spend).
+- `AppsAndFeaturesEntries`: still the single CrabbyFiles entry
+  (one uninstaller for the whole selection); confirm
+  `ProductCode` and `DisplayVersion` from a real Full and a
+  real Compact install, since both must upgrade/uninstall
+  cleanly under winget.
+- Per release: re-run the Full/Compact/Custom silent smoke
+  tests before `wingetcreate update`, because a component-list
+  change (new suite app in `suite-apps.tsv`) changes what a
+  silent winget upgrade installs.
