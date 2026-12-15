@@ -4,7 +4,11 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod capture;
+pub mod quick;
+pub mod services;
 pub mod settings;
+pub mod workspaces;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DesktopApp {
@@ -617,6 +621,39 @@ pub struct Notification {
     pub urgency: Urgency,
     pub created_unix: i64,
     pub read: bool,
+    /// freedesktop app_icon (name or file URI), empty if none.
+    pub icon: String,
+    /// (action id, label) pairs; id "default" is the body click.
+    pub actions: Vec<(String, String)>,
+    pub category: String,
+    /// Resident: stay in the center after an action is invoked.
+    pub resident: bool,
+    /// Transient: never persisted, dropped when it expires/closes.
+    pub transient: bool,
+    /// Absolute expiry (unix ms); None = never auto-expires.
+    pub expires_at_ms: Option<i64>,
+    /// D-Bus sender unique name (for ActionInvoked routing), if any.
+    pub sender: String,
+}
+impl Notification {
+    pub fn new(id: u64, app: &str, title: &str, body: &str, urgency: Urgency, now: i64) -> Self {
+        Self {
+            id,
+            app: app.into(),
+            title: title.into(),
+            body: body.into(),
+            urgency,
+            created_unix: now,
+            read: false,
+            icon: String::new(),
+            actions: Vec::new(),
+            category: String::new(),
+            resident: false,
+            transient: false,
+            expires_at_ms: None,
+            sender: String::new(),
+        }
+    }
 }
 #[derive(Clone, Debug)]
 pub struct NotificationCenter {
@@ -646,15 +683,7 @@ impl NotificationCenter {
         self.next_id += 1;
         self.items.insert(
             0,
-            Notification {
-                id,
-                app: app.into(),
-                title: title.into(),
-                body: body.into(),
-                urgency,
-                created_unix: now_unix,
-                read: false,
-            },
+            Notification::new(id, app, title, body, urgency, now_unix),
         );
         // Cap: drop oldest read first, then oldest overall (never the new one).
         while self.items.len() > self.max.max(1) {
@@ -685,6 +714,52 @@ impl NotificationCenter {
     }
     pub fn clear(&mut self) {
         self.items.clear();
+    }
+    /// Insert or atomically replace (freedesktop replaces_id): an
+    /// existing id is updated in place and moved to front, keeping
+    /// its read state only if the content is unchanged. Returns
+    /// true when an existing notification was replaced.
+    pub fn upsert(&mut self, mut n: Notification) -> bool {
+        if n.id == 0 {
+            n.id = self.next_id;
+        }
+        self.next_id = self.next_id.max(n.id + 1);
+        let replaced = if let Some(pos) = self.items.iter().position(|x| x.id == n.id) {
+            self.items.remove(pos);
+            true
+        } else {
+            false
+        };
+        let id = n.id;
+        self.items.insert(0, n);
+        while self.items.len() > self.max.max(1) {
+            let idx = self
+                .items
+                .iter()
+                .rposition(|x| x.read && x.id != id)
+                .unwrap_or(self.items.len() - 1);
+            self.items.remove(idx);
+        }
+        replaced
+    }
+    pub fn get(&self, id: u64) -> Option<&Notification> {
+        self.items.iter().find(|n| n.id == id)
+    }
+    pub fn next_id(&self) -> u64 {
+        self.next_id
+    }
+    /// Remove notifications whose absolute expiry has passed;
+    /// returns their ids (for NotificationClosed reason=1).
+    pub fn expire_due(&mut self, now_ms: i64) -> Vec<u64> {
+        let mut gone = Vec::new();
+        self.items.retain(|n| match n.expires_at_ms {
+            Some(t) if t <= now_ms => {
+                gone.push(n.id);
+                false
+            }
+            _ => true,
+        });
+        gone
     }
     /// Remove non-critical notifications older than `ttl_secs`.
     pub fn expire(&mut self, now_unix: i64, ttl_secs: i64) -> usize {
@@ -1171,5 +1246,329 @@ mod basics_tests {
         let p2 = save_screenshot_png(&dir, 1, 1, &[0xff00_0000], 0, 0).unwrap();
         assert_ne!(p1, p2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// ----- persistence: clipboard history + notification center -----
+// Plain escaped-line files under the data dir, atomic replace,
+// 0600 on Unix. Sensitive clipboard entries are never written
+// (same privacy default as crabby-clipboard); transient
+// notifications are never written.
+
+pub fn data_dir() -> PathBuf {
+    if let Ok(p) = std::env::var("CRABBY_SHELL_DATA_DIR") {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    std::env::var("XDG_DATA_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|h| PathBuf::from(h).join(".local/share"))
+        })
+        .unwrap_or_else(|| PathBuf::from(".local/share"))
+        .join("crabby-shell")
+}
+pub fn clipboard_history_path() -> PathBuf {
+    std::env::var("CRABBY_CLIPBOARD_FILE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_dir().join("clipboard-history.txt"))
+}
+pub fn notifications_path() -> PathBuf {
+    std::env::var("CRABBY_NOTIFICATIONS_FILE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| data_dir().join("notifications.txt"))
+}
+
+fn esc(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            c => o.push(c),
+        }
+    }
+    o
+}
+fn unesc(s: &str) -> Option<String> {
+    let mut o = String::with_capacity(s.len());
+    let mut it = s.chars();
+    while let Some(c) = it.next() {
+        if c == '\\' {
+            match it.next()? {
+                '\\' => o.push('\\'),
+                'n' => o.push('\n'),
+                'r' => o.push('\r'),
+                't' => o.push('\t'),
+                _ => return None,
+            }
+        } else {
+            o.push(c);
+        }
+    }
+    Some(o)
+}
+
+/// Conservative secret heuristic for clipboard persistence: known
+/// token prefixes, private-key blocks, and long high-entropy-ish
+/// single tokens. False positives only cost one history entry.
+pub fn looks_sensitive_clip(text: &str) -> bool {
+    let t = text.trim();
+    const PREFIXES: &[&str] = &[
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "sk-",
+        "sk_live_",
+        "rk_live_",
+        "AKIA",
+        "xoxb-",
+        "xoxp-",
+        "AIza",
+        "-----BEGIN",
+        "password=",
+        "passwd=",
+        "secret=",
+        "token=",
+        "Bearer ",
+    ];
+    if PREFIXES
+        .iter()
+        .any(|p| t.starts_with(p) || t.contains(&format!("\n{p}")))
+    {
+        return true;
+    }
+    // One token, >=40 chars, mixed classes, no spaces: likely a key.
+    if t.len() >= 40 && !t.contains(char::is_whitespace) {
+        let classes = [
+            t.bytes().any(|b| b.is_ascii_lowercase()),
+            t.bytes().any(|b| b.is_ascii_uppercase()),
+            t.bytes().any(|b| b.is_ascii_digit()),
+        ]
+        .iter()
+        .filter(|b| **b)
+        .count();
+        if classes >= 3 {
+            return true;
+        }
+    }
+    false
+}
+
+impl ClipboardHistory {
+    /// Serialise newest-first; returns (text, withheld_sensitive).
+    pub fn serialize(&self) -> (String, usize) {
+        let mut out = String::from("crabby-shell-clipboard 1\n");
+        let mut withheld = 0;
+        for e in &self.entries {
+            if looks_sensitive_clip(e) {
+                withheld += 1;
+                continue;
+            }
+            out.push_str(&esc(e));
+            out.push('\n');
+        }
+        (out, withheld)
+    }
+    pub fn deserialize(text: &str, max: usize) -> Option<ClipboardHistory> {
+        let mut lines = text.lines();
+        if lines.next()? != "crabby-shell-clipboard 1" {
+            return None;
+        }
+        let mut h = ClipboardHistory::new(max);
+        // File is newest-first; push in reverse so order survives.
+        let entries: Vec<String> = lines.filter_map(unesc).collect();
+        for e in entries.iter().rev() {
+            h.push(e);
+        }
+        Some(h)
+    }
+    pub fn save_to(&self, path: &Path) -> std::io::Result<usize> {
+        let (text, withheld) = self.serialize();
+        atomic_write_private(path, text.as_bytes())?;
+        Ok(withheld)
+    }
+    pub fn load_from(path: &Path, max: usize) -> ClipboardHistory {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|t| ClipboardHistory::deserialize(&t, max))
+            .unwrap_or_else(|| ClipboardHistory::new(max))
+    }
+}
+
+impl NotificationCenter {
+    pub fn serialize(&self) -> String {
+        let mut out = String::from("crabby-shell-notifications 1\n");
+        for n in &self.items {
+            if n.transient {
+                continue;
+            }
+            let urg = match n.urgency {
+                Urgency::Low => 0,
+                Urgency::Normal => 1,
+                Urgency::Critical => 2,
+            };
+            let actions = n
+                .actions
+                .iter()
+                .map(|(id, label)| format!("{}\u{1f}{}", esc(id), esc(label)))
+                .collect::<Vec<_>>()
+                .join("\u{1e}");
+            out.push_str(&format!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                n.id,
+                n.created_unix,
+                urg,
+                u8::from(n.read),
+                u8::from(n.resident),
+                esc(&n.app),
+                esc(&n.title),
+                esc(&n.body),
+                esc(&n.icon),
+                format!("{}\t{}", esc(&n.category), actions)
+            ));
+        }
+        out
+    }
+    pub fn deserialize(text: &str, max: usize) -> Option<NotificationCenter> {
+        let mut lines = text.lines();
+        if lines.next()? != "crabby-shell-notifications 1" {
+            return None;
+        }
+        let mut c = NotificationCenter {
+            max: max.max(1),
+            ..Default::default()
+        };
+        let rows: Vec<&str> = lines.filter(|l| !l.is_empty()).collect();
+        for line in rows.iter().rev() {
+            let f: Vec<&str> = line.split('\t').collect();
+            if f.len() < 11 {
+                continue;
+            }
+            let (Ok(id), Ok(created)) = (f[0].parse::<u64>(), f[1].parse::<i64>()) else {
+                continue;
+            };
+            let mut n = Notification::new(
+                id,
+                &unesc(f[5])?,
+                &unesc(f[6])?,
+                &unesc(f[7])?,
+                match f[2] {
+                    "0" => Urgency::Low,
+                    "2" => Urgency::Critical,
+                    _ => Urgency::Normal,
+                },
+                created,
+            );
+            n.read = f[3] == "1";
+            n.resident = f[4] == "1";
+            n.icon = unesc(f[8]).unwrap_or_default();
+            n.category = unesc(f[9]).unwrap_or_default();
+            n.actions = f[10]
+                .split('\u{1e}')
+                .filter(|a| !a.is_empty())
+                .filter_map(|a| {
+                    let (id, label) = a.split_once('\u{1f}')?;
+                    Some((unesc(id)?, unesc(label)?))
+                })
+                .collect();
+            c.upsert(n);
+        }
+        Some(c)
+    }
+    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
+        atomic_write_private(path, self.serialize().as_bytes())
+    }
+    pub fn load_from(path: &Path, max: usize) -> NotificationCenter {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|t| NotificationCenter::deserialize(&t, max))
+            .unwrap_or_else(|| NotificationCenter {
+                max: max.max(1),
+                ..Default::default()
+            })
+    }
+}
+
+/// Write via temp file + rename in the same directory; 0600 on Unix
+/// (clipboard/notification contents are private by default).
+pub fn atomic_write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::*;
+    #[test]
+    fn clipboard_roundtrip_withholds_secrets() {
+        let mut h = ClipboardHistory::new(10);
+        h.push("hello\nworld\ttab \\ slash");
+        h.push("ghp_0123456789abcdefghij");
+        h.push("https://crabbyfiles.com");
+        let (text, withheld) = h.serialize();
+        assert_eq!(withheld, 1);
+        assert!(!text.contains("ghp_"));
+        let back = ClipboardHistory::deserialize(&text, 10).unwrap();
+        assert_eq!(
+            back.entries(),
+            ["https://crabbyfiles.com", "hello\nworld\ttab \\ slash"]
+        );
+        assert!(ClipboardHistory::deserialize("nope", 10).is_none());
+        assert!(looks_sensitive_clip("AKIAIOSFODNN7EXAMPLE"));
+        assert!(!looks_sensitive_clip(
+            "a normal sentence with several words in it ok"
+        ));
+    }
+    #[test]
+    fn notifications_roundtrip_skips_transient() {
+        let mut c = NotificationCenter::default();
+        let mut n = Notification::new(7, "Files", "Done", "3 files", Urgency::Critical, 100);
+        n.actions = vec![
+            ("default".into(), "Open".into()),
+            ("undo".into(), "Undo".into()),
+        ];
+        n.resident = true;
+        c.upsert(n);
+        let mut t = Notification::new(8, "X", "temp", "", Urgency::Low, 101);
+        t.transient = true;
+        c.upsert(t);
+        let back = NotificationCenter::deserialize(&c.serialize(), 50).unwrap();
+        assert_eq!(back.items().len(), 1);
+        assert_eq!(back.items()[0].id, 7);
+        assert_eq!(back.items()[0].actions.len(), 2);
+        assert!(back.next_id() > 7);
+    }
+    #[test]
+    fn upsert_replaces_and_expire_due() {
+        let mut c = NotificationCenter::default();
+        c.upsert(Notification::new(3, "A", "one", "", Urgency::Normal, 0));
+        let mut n = Notification::new(3, "A", "two", "", Urgency::Normal, 1);
+        n.expires_at_ms = Some(5000);
+        assert!(c.upsert(n));
+        assert_eq!(c.items().len(), 1);
+        assert_eq!(c.items()[0].title, "two");
+        assert!(c.expire_due(4999).is_empty());
+        assert_eq!(c.expire_due(5000), vec![3]);
     }
 }

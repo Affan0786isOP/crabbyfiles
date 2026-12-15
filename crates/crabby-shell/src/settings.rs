@@ -86,6 +86,8 @@ pub struct Settings {
     pub high_contrast: bool,
     pub reduce_motion: bool,
     pub large_cursor: bool,
+    pub do_not_disturb: bool,
+    pub bluetooth: bool,
 }
 
 impl Default for Settings {
@@ -110,6 +112,8 @@ impl Default for Settings {
             high_contrast: false,
             reduce_motion: false,
             large_cursor: false,
+            do_not_disturb: false,
+            bluetooth: true,
         }
     }
 }
@@ -181,6 +185,10 @@ impl Settings {
             large_cursor: cfg
                 .get_bool("accessibility.large_cursor")
                 .unwrap_or(d.large_cursor),
+            do_not_disturb: cfg
+                .get_bool("notifications.do_not_disturb")
+                .unwrap_or(d.do_not_disturb),
+            bluetooth: cfg.get_bool("network.bluetooth").unwrap_or(d.bluetooth),
         }
     }
 
@@ -239,6 +247,11 @@ impl Settings {
             "accessibility.large_cursor",
             ConfigValue::Bool(self.large_cursor),
         );
+        set(
+            "notifications.do_not_disturb",
+            ConfigValue::Bool(self.do_not_disturb),
+        );
+        set("network.bluetooth", ConfigValue::Bool(self.bluetooth));
         c
     }
 
@@ -820,6 +833,10 @@ pub enum Effect {
     Theme,
     Volume,
     Brightness,
+    DoNotDisturb,
+    Wifi,
+    Bluetooth,
+    Airplane,
 }
 
 /// Apply one interaction. Returns the effect + a status line.
@@ -908,6 +925,38 @@ pub fn apply(s: &mut Settings, id: &str, action: Action) -> (Effect, String) {
             (
                 Effect::None,
                 format!("Wallpaper: {}", title_case(&s.wallpaper)),
+            )
+        }
+        ("notifications.dnd", Action::Toggle) => {
+            s.do_not_disturb = !s.do_not_disturb;
+            (
+                Effect::DoNotDisturb,
+                format!("Do not disturb {}", on_off(s.do_not_disturb)),
+            )
+        }
+        ("network.bluetooth", Action::Toggle) => {
+            s.bluetooth = !s.bluetooth;
+            (
+                Effect::Bluetooth,
+                format!("Bluetooth {}", on_off(s.bluetooth)),
+            )
+        }
+        ("network.wifi_radio", Action::Toggle) => {
+            s.wifi = !s.wifi;
+            if s.wifi {
+                s.airplane_mode = false;
+            }
+            (Effect::Wifi, format!("Wi-Fi {}", on_off(s.wifi)))
+        }
+        ("network.airplane_radio", Action::Toggle) => {
+            s.airplane_mode = !s.airplane_mode;
+            if s.airplane_mode {
+                s.wifi = false;
+                s.bluetooth = false;
+            }
+            (
+                Effect::Airplane,
+                format!("Airplane mode {}", on_off(s.airplane_mode)),
             )
         }
         ("accounts.auto_login", Action::Toggle) => {
