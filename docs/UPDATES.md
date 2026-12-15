@@ -11,17 +11,22 @@ pinned key (`UPDATE_PUBLIC_KEY` in `crates/core/src/update.rs`) is
 pretending to check. The mechanism below is complete and tested;
 it activates when a key + URL are configured.
 
-Developers can run their own signed manifest today:
+Developers can run their own signed manifest today in a **debug
+build**:
 
 ```sh
 CRABBY_UPDATE_URL=https://example.com/crabbyfiles/manifest.json \
 CRABBY_UPDATE_PUBKEY=<64 hex chars> \
-crabbyfiles
+crabbyfiles   # debug build only
 ```
 
-or set the manifest URL in Settings → About (the key still has to
-come from the binary or `CRABBY_UPDATE_PUBKEY` — a URL alone is
-never trusted).
+In **release builds both environment overrides are inert** — a
+pinned key that an env var can replace is not pinned, so a
+launcher, shortcut, or parent process cannot repoint update trust
+to its own key/server. A pinned key also always wins over an env
+key in debug builds. The manifest URL in Settings → About stays
+honored (it is user-typed configuration), but a URL alone is never
+trusted without the pinned key.
 
 ## Trust model
 

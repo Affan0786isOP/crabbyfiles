@@ -7,9 +7,9 @@
 
 use crabby_core::nearby::{
     decode_header, decode_packet, encode_announcement, encode_discovery_query, generate_pin,
-    receive_files, responder_handshake, DeviceIdentity, DnsPacket, LocalIdentity, PairingInfo,
-    RecordData, TransferControl, TransferHeader, TrustAssessment, TrustStore, FRAME_HEADER,
-    FRAME_REJECT,
+    receive_files, responder_handshake_guarded, DeviceIdentity, DnsPacket, LocalIdentity,
+    PairingInfo, PinGuard, RecordData, TransferControl, TransferHeader, TrustAssessment,
+    TrustStore, FRAME_HEADER, FRAME_REJECT,
 };
 use std::collections::HashMap;
 #[cfg(test)]
@@ -78,6 +78,9 @@ pub(crate) struct NearbyNet {
 
 pub(crate) struct ReceiverState {
     pub pin: String,
+    /// QR pairing token (rotates with the PIN; the QR carries this,
+    /// not the PIN).
+    pub token: String,
     pub port: u16,
     stop: Arc<AtomicBool>,
     events: Receiver<ReceiverEvent>,
@@ -86,6 +89,12 @@ pub(crate) struct ReceiverState {
 pub(crate) enum ReceiverEvent {
     Incoming(IncomingPrompt),
     Finished(String),
+    /// PIN/token rotated (expiry or elapsed lockout): refresh the
+    /// displayed PIN and QR.
+    PinRotated {
+        pin: String,
+        token: String,
+    },
 }
 
 pub(crate) struct IncomingPrompt {
@@ -244,12 +253,24 @@ impl NearbyNet {
         });
         changed |= self.devices.len() != before;
 
+        // Collect first: PinRotated mutates self.receiver.
+        let mut events = Vec::new();
         if let Some(receiver) = &self.receiver {
             while let Ok(event) = receiver.events.try_recv() {
-                changed = true;
-                match event {
-                    ReceiverEvent::Incoming(prompt) => self.incoming = Some(prompt),
-                    ReceiverEvent::Finished(msg) => on_finished(msg),
+                events.push(event);
+            }
+        }
+        for event in events {
+            changed = true;
+            match event {
+                ReceiverEvent::Incoming(prompt) => self.incoming = Some(prompt),
+                ReceiverEvent::Finished(msg) => on_finished(msg),
+                ReceiverEvent::PinRotated { pin, token } => {
+                    if let Some(receiver) = &mut self.receiver {
+                        receiver.pin = pin.clone();
+                        receiver.token = token;
+                    }
+                    on_finished(crate::i18n::tf("nearby.pin_rotated", &[("pin", &pin)]));
                 }
             }
         }
@@ -269,7 +290,7 @@ impl NearbyNet {
     }
 
     /// Pairing-QR contents while receiving: name, key fingerprint,
-    /// receiver PIN and LAN address.
+    /// expiring pairing token (not the PIN) and LAN address.
     pub fn pairing_info(&self) -> Option<PairingInfo> {
         let receiver = self.receiver.as_ref()?;
         let addr = local_ipv4().map(|ip| format!("{ip}:{}", receiver.port));
@@ -277,6 +298,7 @@ impl NearbyNet {
             name: self.identity.device.name.clone(),
             fingerprint: self.identity.fingerprint(),
             pin: receiver.pin.clone(),
+            token: Some(receiver.token.clone()),
             addr,
         })
     }
@@ -307,7 +329,11 @@ impl NearbyNet {
         let stop = Arc::new(AtomicBool::new(false));
         let (tx, rx) = channel::<ReceiverEvent>();
         let thread_stop = stop.clone();
-        let thread_pin = pin.clone();
+        // Core PIN lifecycle: 10-minute expiry, 5-failure lockout,
+        // rotation afterwards (see crabby_core::nearby::PinGuard).
+        let guard = Arc::new(Mutex::new(PinGuard::new(pin.clone())));
+        let token = guard.lock().unwrap().token().to_string();
+        let thread_guard = guard.clone();
         let thread_identity = self.identity.clone();
         let thread_trust = self.trust.clone();
         let thread_receiving = self.receiving.clone();
@@ -316,7 +342,7 @@ impl NearbyNet {
             receiver_loop(
                 listener,
                 thread_identity,
-                thread_pin,
+                thread_guard,
                 thread_stop,
                 tx,
                 thread_trust,
@@ -334,6 +360,7 @@ impl NearbyNet {
         }
         self.receiver = Some(ReceiverState {
             pin: pin.clone(),
+            token,
             port,
             stop,
             events: rx,
@@ -522,7 +549,7 @@ pub(crate) fn devices_from_packet(packet: &DnsPacket, from: SocketAddr) -> Vec<D
 fn receiver_loop(
     listener: TcpListener,
     identity: LocalIdentity,
-    pin: String,
+    guard: Arc<Mutex<PinGuard>>,
     stop: Arc<AtomicBool>,
     tx: Sender<ReceiverEvent>,
     trust: Arc<Mutex<TrustStore>>,
@@ -530,12 +557,24 @@ fn receiver_loop(
     receive_dest: Arc<Mutex<Option<PathBuf>>>,
 ) {
     while !stop.load(Ordering::Relaxed) {
+        // Rotate an expired PIN / elapsed lockout even while idle,
+        // so the displayed PIN and QR never show a dead credential.
+        {
+            let mut guard = guard.lock().unwrap();
+            if guard.needs_rotation(Instant::now()) {
+                guard.rotate(Instant::now());
+                let _ = tx.send(ReceiverEvent::PinRotated {
+                    pin: guard.pin().to_string(),
+                    token: guard.token().to_string(),
+                });
+            }
+        }
         match listener.accept() {
             Ok((stream, _peer)) => {
                 let msg = handle_incoming(
                     stream,
                     &identity,
-                    &pin,
+                    &guard,
                     &tx,
                     &trust,
                     &receiving,
@@ -566,14 +605,14 @@ fn receiver_loop(
 fn handle_incoming(
     stream: TcpStream,
     identity: &LocalIdentity,
-    pin: &str,
+    guard: &Arc<Mutex<PinGuard>>,
     tx: &Sender<ReceiverEvent>,
     trust: &Arc<Mutex<TrustStore>>,
     receiving: &Arc<Mutex<Option<ActiveTransfer>>>,
     receive_dest: &Arc<Mutex<Option<PathBuf>>>,
 ) -> String {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
-    let mut channel = match responder_handshake(stream, identity, pin) {
+    let mut channel = match responder_handshake_guarded(stream, identity, guard) {
         Ok(channel) => channel,
         Err(e) => {
             return crate::i18n::tf("nearby.rejected_handshake", &[("error", &e.to_string())])
@@ -706,7 +745,7 @@ mod tests {
             receiver_loop(
                 listener,
                 receiver_id,
-                "123456".to_string(),
+                Arc::new(Mutex::new(PinGuard::new("123456".to_string()))),
                 thread_stop,
                 tx,
                 Arc::new(Mutex::new(TrustStore::in_memory())),
@@ -721,6 +760,7 @@ mod tests {
         let prompt = match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
             ReceiverEvent::Incoming(p) => p,
             ReceiverEvent::Finished(m) => panic!("finished early: {m}"),
+            ReceiverEvent::PinRotated { .. } => panic!("unexpected pin rotation"),
         };
         assert_eq!(prompt.sender_name, "Sender");
         assert!(prompt.pin_ok);
@@ -732,6 +772,7 @@ mod tests {
         match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
             ReceiverEvent::Finished(m) => assert!(m.contains("received 1 file"), "{m}"),
             ReceiverEvent::Incoming(_) => panic!("unexpected second prompt"),
+            ReceiverEvent::PinRotated { .. } => panic!("unexpected pin rotation"),
         }
         assert_eq!(
             fs::read(dest.join("hello.txt")).unwrap(),
@@ -768,7 +809,7 @@ mod tests {
             receiver_loop(
                 listener,
                 receiver_id,
-                "123456".to_string(),
+                Arc::new(Mutex::new(PinGuard::new("123456".to_string()))),
                 thread_stop,
                 tx,
                 Arc::new(Mutex::new(store)),
@@ -783,6 +824,7 @@ mod tests {
                 assert!(m.contains("auto-accepted"), "{m}");
             }
             ReceiverEvent::Incoming(_) => panic!("auto-accept should skip the prompt"),
+            ReceiverEvent::PinRotated { .. } => panic!("unexpected pin rotation"),
         }
         assert_eq!(
             fs::read(dir.join("inbox/auto.txt")).unwrap(),

@@ -758,6 +758,9 @@ struct App {
     update: update_ui::UpdateUi,
     plugins: Vec<ui::WasmPlugin>,
     plugin_errors: Vec<String>,
+    /// Plugins awaiting a first-run capability consent decision
+    /// (deny-by-default; see ui::plugin_wasm).
+    plugin_consent: Vec<ui::PendingPluginConsent>,
     crash_prompt: Option<crash::CrashPrompt>,
     wizard: Option<WizardDlg>,
     compare: Option<CompareDlg>,
@@ -887,6 +890,7 @@ impl App {
             update: update_ui::UpdateUi::new(),
             plugins: Vec::new(),
             plugin_errors: Vec::new(),
+            plugin_consent: Vec::new(),
             crash_prompt: None,
             wizard: None,
             compare: None,
@@ -899,7 +903,10 @@ impl App {
         };
         app.reload();
         let plugin_status = app.reload_plugins();
-        if !app.plugins.is_empty() || !app.plugin_errors.is_empty() {
+        if !app.plugins.is_empty()
+            || !app.plugin_errors.is_empty()
+            || !app.plugin_consent.is_empty()
+        {
             app.tab().status = plugin_status;
         }
         app.start_indexing();

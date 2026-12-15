@@ -25,10 +25,14 @@
 //! items (deletion markers) are skipped.
 
 use std::collections::HashSet;
+#[cfg(any(unix, test))]
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::archive::{crc32, inflate, safe_join, ArchiveError, Result};
+use crate::archive::{
+    crc32, create_contained_dir, inflate_capped, prepare_dest, safe_join, write_contained_file,
+    ArchiveError, ExtractionBudget, Result,
+};
 use crate::lzma::{decode_lzma, decode_lzma2, LzmaProps};
 
 const SIGNATURE: [u8; 6] = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C];
@@ -431,6 +435,10 @@ fn coder_name(id: &[u8]) -> &'static str {
 }
 
 fn apply_coder(coder: &Coder, input: &[u8], expected_size: u64) -> Result<Vec<u8>> {
+    // Declared folder output is budget-checked before any coder runs
+    // (bzip2/LZMA decoders are then bounded by their own expected-size
+    // checks or, for bzip2, by this cap on the retained result).
+    ExtractionBudget::default().check_single(expected_size, None)?;
     let out = match coder.id.as_slice() {
         [0x00] => input.to_vec(), // Copy
         [0x03, 0x01, 0x01] => {
@@ -447,7 +455,7 @@ fn apply_coder(coder: &Coder, input: &[u8], expected_size: u64) -> Result<Vec<u8
             }
             out
         }
-        [0x04, 0x01, 0x08] => inflate(input)?, // Deflate
+        [0x04, 0x01, 0x08] => inflate_capped(input, expected_size)?, // Deflate
         // BZip2; the packed stream is a complete bzip2 stream (the
         // coder properties carry the block-size level, which the
         // stream header already states).
@@ -835,6 +843,7 @@ pub fn list_7z(data: &[u8]) -> Result<Vec<SevenZipEntry>> {
 }
 
 fn read_entry_from(parsed: &Parsed, data: &[u8], entry: &SevenZipEntry) -> Result<Vec<u8>> {
+    ExtractionBudget::default().check_single(entry.size, None)?;
     if entry.is_dir || entry.is_anti {
         return Err(ArchiveError::Invalid("7z entry is not a regular file"));
     }
@@ -880,7 +889,19 @@ pub fn read_7z_entry(data: &[u8], entry: &SevenZipEntry) -> Result<Vec<u8>> {
 /// Returns the paths of files written.
 pub fn extract_7z(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
     let parsed = parse_archive(data)?;
-    fs::create_dir_all(dest)?;
+    // Pre-pass: unsafe names + bomb budget before decoding/writing.
+    // Solid folders have no per-entry compressed size, so the ratio
+    // check is whole-archive.
+    let mut budget = ExtractionBudget::default();
+    for entry in &parsed.entries {
+        if entry.is_anti {
+            continue;
+        }
+        safe_join(dest, &entry.name)?;
+        budget.check_entry(if entry.is_dir { 0 } else { entry.size }, None)?;
+    }
+    budget.check_archive_ratio(budget.total_bytes(), data.len() as u64)?;
+    let dest = prepare_dest(dest)?;
     let mut written = Vec::new();
     // Decode each folder once, on first use.
     let mut folder_cache: Vec<Option<Vec<u8>>> = match &parsed.streams {
@@ -891,13 +912,9 @@ pub fn extract_7z(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
         if entry.is_anti {
             continue;
         }
-        let path = safe_join(dest, &entry.name)?;
         if entry.is_dir {
-            fs::create_dir_all(&path)?;
+            create_contained_dir(&dest, &entry.name)?;
             continue;
-        }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
         }
         let bytes = if entry.has_stream {
             let info = parsed.streams.as_ref().unwrap();
@@ -923,7 +940,7 @@ pub fn extract_7z(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
                 return Err(ArchiveError::CrcMismatch { expected, actual });
             }
         }
-        fs::write(&path, &bytes)?;
+        let path = write_contained_file(&dest, &entry.name, &bytes)?;
         #[cfg(unix)]
         if let Some(attrib) = entry.attrib {
             use std::os::unix::fs::PermissionsExt;

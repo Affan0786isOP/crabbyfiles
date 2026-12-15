@@ -18,8 +18,16 @@
 //!
 //! Honest limit: a 6-digit PIN is low-entropy. Stretching slows offline
 //! guessing against a captured handshake, but a PAKE would be needed to
-//! eliminate it; the short-lived PIN plus the receiver accept prompt are
-//! the practical mitigations.
+//! eliminate it — that remains an open gap (no audited pure-Rust PAKE
+//! is adopted yet). Online guessing is bounded in core by
+//! [`PinGuard`]: the PIN expires after [`PIN_TTL_SECS`], and
+//! [`PIN_MAX_ATTEMPTS`] failed handshakes lock pairing for
+//! [`PIN_LOCKOUT_SECS`], after which the PIN rotates. The receiver
+//! accept prompt remains the final gate. The pairing QR no longer
+//! carries the PIN: it carries a high-entropy, expiring pairing
+//! token (see [`PairingInfo`]), so a QR photo is only useful until
+//! the token rotates — but until then it *is* a credential and must
+//! be treated like one.
 //!
 //! Trusted devices (TOFU): after a user accepts a transfer, the sender's
 //! static key is pinned in a persisted [`TrustStore`]. Later transfers from
@@ -28,7 +36,8 @@
 //! [`TrustAssessment::KeyMismatch`] and must be warned about loudly —
 //! either the peer reinstalled or someone is impersonating it. A pairing
 //! QR code ([`pairing_payload`], rendered with `crate::qr`) carries the
-//! rendezvous data (name, fingerprint, address, PIN) for first contact.
+//! rendezvous data (name, fingerprint, address, pairing token) for
+//! first contact.
 //!
 //! Transfers report progress and support in-session pause/resume/cancel
 //! via [`TransferControl`]: pausing stops chunk flow (the peer sees TCP
@@ -49,7 +58,7 @@ use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const SERVICE_TYPE: &str = "_crabby-share._tcp.local";
 /// Wire protocol version, the first byte of every frame. v1 was plaintext
@@ -511,15 +520,29 @@ impl TrustStore {
 
 // ---------- Pairing payload (QR) ----------
 
-/// Rendezvous data carried by the pairing QR code. The PIN inside is the
-/// short-lived receiver PIN; the fingerprint lets the sender verify the
-/// handshake peer is the device whose code was scanned.
+/// Rendezvous data carried by the pairing QR code. The fingerprint
+/// lets the sender verify the handshake peer is the device whose
+/// code was scanned. New payloads carry `token` (a high-entropy,
+/// expiring pairing token from [`PinGuard`]) instead of the PIN;
+/// `pin` is only populated when parsing legacy payloads that still
+/// embed the 6-digit PIN. Either way the QR is a credential until
+/// the guard rotates — do not share screenshots of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairingInfo {
     pub name: String,
     pub fingerprint: String,
+    /// Legacy PIN payloads only; empty in token payloads.
     pub pin: String,
+    /// High-entropy pairing token (`ct1_…`); preferred over `pin`.
+    pub token: Option<String>,
     pub addr: Option<String>,
+}
+
+impl PairingInfo {
+    /// The secret the sender feeds to the handshake PSK.
+    pub fn secret(&self) -> &str {
+        self.token.as_deref().unwrap_or(&self.pin)
+    }
 }
 
 fn percent_encode(s: &str) -> String {
@@ -539,11 +562,17 @@ fn percent_decode(s: &str) -> String {
 }
 
 pub fn pairing_payload(info: &PairingInfo) -> String {
+    // Token payloads deliberately omit the PIN. Legacy PIN payloads
+    // are still emitted when no token is set (old receivers), and
+    // still parsed below.
+    let secret = match &info.token {
+        Some(token) => format!("tok={}", percent_encode(token)),
+        None => format!("pin={}", percent_encode(&info.pin)),
+    };
     let mut out = format!(
-        "crabby-share://pair?v={PROTOCOL_VERSION}&name={}&fp={}&pin={}",
+        "crabby-share://pair?v={PROTOCOL_VERSION}&name={}&fp={}&{secret}",
         percent_encode(&info.name),
         percent_encode(&info.fingerprint),
-        percent_encode(&info.pin),
     );
     if let Some(addr) = &info.addr {
         out.push_str(&format!("&addr={}", percent_encode(addr)));
@@ -560,6 +589,7 @@ pub fn parse_pairing_payload(text: &str) -> Option<PairingInfo> {
         name: String::new(),
         fingerprint: String::new(),
         pin: String::new(),
+        token: None,
         addr: None,
     };
     for pair in query.split('&') {
@@ -568,11 +598,14 @@ pub fn parse_pairing_payload(text: &str) -> Option<PairingInfo> {
             "name" => info.name = percent_decode(value),
             "fp" => info.fingerprint = percent_decode(value),
             "pin" => info.pin = percent_decode(value),
+            "tok" => info.token = Some(percent_decode(value)),
             "addr" => info.addr = Some(percent_decode(value)),
             _ => {}
         }
     }
-    if info.pin.is_empty() || info.fingerprint.is_empty() {
+    if (info.pin.is_empty() && info.token.as_deref().unwrap_or("").is_empty())
+        || info.fingerprint.is_empty()
+    {
         return None;
     }
     Some(info)
@@ -733,19 +766,166 @@ pub fn verify_pin(expected: &str, presented: &str) -> bool {
     diff == 0
 }
 
-/// Stretch the 6-digit PIN into the 32-byte PSK mixed into the handshake.
-/// Iterated SHA-256 makes offline guessing against a captured handshake
-/// expensive (a PAKE would be needed to eliminate it entirely).
-fn pin_psk(pin: &str) -> [u8; 32] {
+/// Stretch the pairing secret into the 32-byte PSK mixed into the
+/// handshake. A 6-digit PIN gets iterated SHA-256 (offline guessing
+/// against a captured handshake stays possible; only a PAKE would
+/// eliminate it). A `ct1_` pairing token is already high-entropy, so
+/// a single domain-separated hash suffices.
+fn pin_psk(secret: &str) -> [u8; 32] {
+    if let Some(token) = secret.strip_prefix("ct1_") {
+        return sha256_once(
+            &[b"crabby-nearby-token-psk-v2:".as_slice(), token.as_bytes()].concat(),
+        );
+    }
     let mut state =
-        sha256_once(&[b"crabby-nearby-pin-psk-v2:".as_slice(), pin.as_bytes()].concat());
+        sha256_once(&[b"crabby-nearby-pin-psk-v2:".as_slice(), secret.as_bytes()].concat());
     for _ in 0..50_000 {
         let mut h = Sha256::new();
         h.update(&state);
-        h.update(pin.as_bytes());
+        h.update(secret.as_bytes());
         state = h.finalize();
     }
     state
+}
+
+/// Seconds a receiver PIN/token pair stays valid before rotation.
+pub const PIN_TTL_SECS: u64 = 600;
+/// Failed handshakes tolerated before pairing locks out.
+pub const PIN_MAX_ATTEMPTS: u32 = 5;
+/// Seconds pairing stays locked after too many failures; the PIN
+/// and token rotate when the lockout ends.
+pub const PIN_LOCKOUT_SECS: u64 = 300;
+
+/// Generate a high-entropy pairing token for the QR code
+/// (`ct1_` + 128 bits hex). Unlike the PIN it is not guessable
+/// online or offline; it expires and rotates with the guard.
+pub fn generate_pairing_token() -> String {
+    let mut b = [0u8; 16];
+    random_bytes(&mut b).expect("OS randomness unavailable");
+    let mut out = String::from("ct1_");
+    for byte in b {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// Receiver-side PIN lifecycle: expiry, failed-attempt lockout, and
+/// rotation, enforced in core (not just UI). The app owns one guard
+/// per receiver session, hands it to
+/// [`responder_handshake_guarded`], and rotates it when
+/// [`PinGuard::needs_rotation`] reports expiry or an elapsed
+/// lockout, refreshing the displayed PIN/QR. Tradeoff: the lockout
+/// is global, so an attacker on the LAN can deny pairing for the
+/// lockout window — bounded, and rotation afterwards invalidates
+/// whatever they were guessing.
+pub struct PinGuard {
+    pin: String,
+    token: String,
+    created: Instant,
+    failures: u32,
+    locked_until: Option<Instant>,
+    ttl: Duration,
+    max_attempts: u32,
+    lockout: Duration,
+}
+
+impl PinGuard {
+    pub fn new(pin: String) -> Self {
+        Self::with_limits(
+            pin,
+            Duration::from_secs(PIN_TTL_SECS),
+            PIN_MAX_ATTEMPTS,
+            Duration::from_secs(PIN_LOCKOUT_SECS),
+        )
+    }
+
+    pub fn with_limits(pin: String, ttl: Duration, max_attempts: u32, lockout: Duration) -> Self {
+        Self::at(pin, Instant::now(), ttl, max_attempts, lockout)
+    }
+
+    pub fn at(
+        pin: String,
+        now: Instant,
+        ttl: Duration,
+        max_attempts: u32,
+        lockout: Duration,
+    ) -> Self {
+        Self {
+            pin,
+            token: generate_pairing_token(),
+            created: now,
+            failures: 0,
+            locked_until: None,
+            ttl,
+            max_attempts: max_attempts.max(1),
+            lockout,
+        }
+    }
+
+    pub fn pin(&self) -> &str {
+        &self.pin
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    pub fn failures(&self) -> u32 {
+        self.failures
+    }
+
+    pub fn is_expired(&self, now: Instant) -> bool {
+        now.duration_since(self.created) >= self.ttl
+    }
+
+    pub fn is_locked(&self, now: Instant) -> bool {
+        self.locked_until.is_some_and(|until| now < until)
+    }
+
+    /// True when the app should rotate to a fresh PIN/token: TTL
+    /// elapsed, or a lockout has just ended.
+    pub fn needs_rotation(&self, now: Instant) -> bool {
+        self.is_expired(now) || self.locked_until.is_some_and(|until| now >= until)
+    }
+
+    /// Gate one handshake attempt. Callers must still record the
+    /// outcome with [`PinGuard::record_failure`] /
+    /// [`PinGuard::record_success`].
+    pub fn authorize(&self, now: Instant) -> Result<()> {
+        if self.is_locked(now) {
+            return Err(NearbyError::Handshake(
+                "pairing locked after too many failed PIN attempts",
+            ));
+        }
+        if self.is_expired(now) {
+            return Err(NearbyError::Handshake("pairing PIN expired"));
+        }
+        Ok(())
+    }
+
+    /// Record a failed handshake; returns true if this failure
+    /// triggered the lockout.
+    pub fn record_failure(&mut self, now: Instant) -> bool {
+        self.failures = self.failures.saturating_add(1);
+        if self.failures >= self.max_attempts && !self.is_locked(now) {
+            self.locked_until = Some(now + self.lockout);
+            return true;
+        }
+        false
+    }
+
+    pub fn record_success(&mut self) {
+        self.failures = 0;
+    }
+
+    /// Fresh PIN + token, failure count and lockout cleared.
+    pub fn rotate(&mut self, now: Instant) {
+        self.pin = generate_pin();
+        self.token = generate_pairing_token();
+        self.created = now;
+        self.failures = 0;
+        self.locked_until = None;
+    }
 }
 
 // ---------- mDNS / DNS-SD packets ----------
@@ -1232,6 +1412,7 @@ fn noise_hkdf(chaining_key: &[u8; 32], ikm: &[u8], outputs: usize) -> Vec<[u8; 3
 }
 
 /// Noise symmetric state: chaining key, transcript hash, cipher key+nonce.
+#[derive(Clone)]
 struct SymmetricState {
     ck: [u8; 32],
     h: [u8; 32],
@@ -1481,11 +1662,23 @@ pub fn initiator_handshake(
 /// Responder (receiver) side of the handshake. A wrong PIN fails here,
 /// while decrypting the first message, before any metadata is exchanged.
 pub fn responder_handshake(
-    mut stream: TcpStream,
+    stream: TcpStream,
     local: &LocalIdentity,
     pin: &str,
 ) -> Result<SecureChannel> {
-    match responder_handshake_inner(&mut stream, local, pin) {
+    responder_handshake_with_secrets(stream, local, &[pin])
+}
+
+/// Like [`responder_handshake`], accepting any of `secrets` (the
+/// manual PIN and/or the QR pairing token). The first message is
+/// trial-decrypted against each; exactly the matching secret's
+/// state continues the handshake.
+pub fn responder_handshake_with_secrets(
+    mut stream: TcpStream,
+    local: &LocalIdentity,
+    secrets: &[&str],
+) -> Result<SecureChannel> {
+    match responder_handshake_inner(&mut stream, local, secrets) {
         Ok(channel) => Ok(channel),
         Err(err) => {
             // Best-effort plaintext reject so the sender learns it was
@@ -1497,22 +1690,68 @@ pub fn responder_handshake(
     }
 }
 
+/// Responder handshake gated by a [`PinGuard`]: expired or locked-out
+/// pairing is refused before the handshake, and the outcome feeds
+/// the guard's failure count. This is the receiver path the app
+/// uses; bare [`responder_handshake`] remains for tests/tools.
+pub fn responder_handshake_guarded(
+    mut stream: TcpStream,
+    local: &LocalIdentity,
+    guard: &Mutex<PinGuard>,
+) -> Result<SecureChannel> {
+    let secrets: Vec<String> = {
+        let guard = guard.lock().unwrap();
+        if let Err(err) = guard.authorize(Instant::now()) {
+            let _ = write_raw_frame(&mut stream, FRAME_REJECT, &[]);
+            return Err(err);
+        }
+        vec![guard.pin().to_string(), guard.token().to_string()]
+    };
+    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    match responder_handshake_with_secrets(stream, local, &secret_refs) {
+        Ok(channel) => {
+            guard.lock().unwrap().record_success();
+            Ok(channel)
+        }
+        Err(err) => {
+            guard.lock().unwrap().record_failure(Instant::now());
+            Err(err)
+        }
+    }
+}
+
 fn responder_handshake_inner(
     stream: &mut TcpStream,
     local: &LocalIdentity,
-    pin: &str,
+    secrets: &[&str],
 ) -> Result<SecureChannel> {
-    let mut state = SymmetricState::initialize(&pin_psk(pin));
-
     // <- psk, e
     let (kind, msg1) = read_raw_frame(stream)?;
     if kind != FRAME_HANDSHAKE_1 || msg1.len() != 32 + 16 {
         return Err(NearbyError::Handshake("unexpected handshake message"));
     }
     let re_public: [u8; 32] = msg1[..32].try_into().unwrap();
-    state.mix_hash(&re_public);
-    state.mix_key(&re_public);
-    state.decrypt_and_hash(&msg1[32..])?; // verifies the PIN
+    // Trial-decrypt msg1 under each candidate secret (PIN, QR token).
+    let mut state = None;
+    let mut last_err = None;
+    for secret in secrets {
+        let mut candidate = SymmetricState::initialize(&pin_psk(secret));
+        candidate.mix_hash(&re_public);
+        candidate.mix_key(&re_public);
+        match candidate.decrypt_and_hash(&msg1[32..]) {
+            Ok(_) => {
+                state = Some(candidate);
+                break;
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    let mut state = match state {
+        Some(state) => state,
+        None => {
+            return Err(last_err.unwrap_or(NearbyError::Handshake("no pairing secret")));
+        }
+    };
 
     // -> e, ee, s, es
     let (e_secret, e_public) = ephemeral()?;
@@ -2224,6 +2463,7 @@ mod tests {
             name: "Roshan's PC & Laptop".into(),
             fingerprint: "3f9a-c41d-77e0-1b2c".into(),
             pin: "123456".into(),
+            token: None,
             addr: Some("192.168.1.42:48123".into()),
         };
         let payload = pairing_payload(&info);
@@ -2234,6 +2474,116 @@ mod tests {
         assert!(qr.version() <= 8, "version {}", qr.version());
         assert_eq!(parse_pairing_payload("https://example.com"), None);
         assert_eq!(parse_pairing_payload("crabby-share://pair?name=x"), None);
+
+        // Token payloads carry no PIN.
+        let token = generate_pairing_token();
+        assert!(token.starts_with("ct1_") && token.len() == 36);
+        let info = PairingInfo {
+            name: "Receiver".into(),
+            fingerprint: "3f9a-c41d-77e0-1b2c".into(),
+            pin: "123456".into(),
+            token: Some(token.clone()),
+            addr: None,
+        };
+        let payload = pairing_payload(&info);
+        assert!(!payload.contains("pin="), "{payload}");
+        assert!(!payload.contains("123456"), "{payload}");
+        let parsed = parse_pairing_payload(&payload).unwrap();
+        assert_eq!(parsed.token.as_deref(), Some(token.as_str()));
+        assert_eq!(parsed.secret(), token);
+        // Token and PIN derive different PSKs; token PSK is stable.
+        assert_ne!(pin_psk(&token), pin_psk("123456"));
+        assert_eq!(pin_psk(&token), pin_psk(&token));
+    }
+
+    #[test]
+    fn pin_guard_expiry_lockout_rotation() {
+        let t0 = Instant::now();
+        let mut guard = PinGuard::at(
+            "123456".into(),
+            t0,
+            Duration::from_secs(600),
+            5,
+            Duration::from_secs(300),
+        );
+        assert!(guard.authorize(t0).is_ok());
+        assert_eq!(guard.pin(), "123456");
+        let first_token = guard.token().to_string();
+
+        // Four failures: still open. Fifth: lockout.
+        for _ in 0..4 {
+            assert!(!guard.record_failure(t0));
+            assert!(guard.authorize(t0).is_ok());
+        }
+        assert!(guard.record_failure(t0));
+        assert!(guard.is_locked(t0));
+        assert!(guard.authorize(t0).is_err());
+        // Success does not clear an active lockout.
+        guard.record_success();
+        assert!(guard.authorize(t0).is_err());
+
+        // After lockout: rotation due; rotating clears everything
+        // and changes both secrets.
+        let t1 = t0 + Duration::from_secs(301);
+        assert!(guard.needs_rotation(t1));
+        guard.rotate(t1);
+        assert!(guard.authorize(t1).is_ok());
+        assert_eq!(guard.failures(), 0);
+        assert_ne!(guard.token(), first_token);
+
+        // Expiry: authorize fails and rotation is due.
+        let t2 = t1 + Duration::from_secs(600);
+        assert!(guard.is_expired(t2));
+        assert!(guard.authorize(t2).is_err());
+        assert!(guard.needs_rotation(t2));
+    }
+
+    #[test]
+    fn guarded_handshake_accepts_pin_or_token_and_locks_out() {
+        // Token path: sender uses the QR token as the secret.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let receiver_id = LocalIdentity::generate("Receiver").unwrap();
+        let guard = Arc::new(Mutex::new(PinGuard::new("123456".into())));
+        let token = guard.lock().unwrap().token().to_string();
+        let thread_guard = guard.clone();
+        let responder = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            responder_handshake_guarded(stream, &receiver_id, &thread_guard)
+                .map(|c| c.remote_identity().name.clone())
+        });
+        let sender_id = LocalIdentity::generate("Sender").unwrap();
+        let stream = TcpStream::connect(addr).unwrap();
+        let channel = initiator_handshake(stream, &sender_id, &token).unwrap();
+        assert_eq!(channel.remote_identity().name, "Receiver");
+        assert_eq!(responder.join().unwrap().unwrap(), "Sender");
+        assert_eq!(guard.lock().unwrap().failures(), 0);
+
+        // Wrong PINs feed the lockout; once locked even the correct
+        // PIN is refused until rotation.
+        let guard = Arc::new(Mutex::new(PinGuard::with_limits(
+            "123456".into(),
+            Duration::from_secs(600),
+            2,
+            Duration::from_secs(300),
+        )));
+        for attempt in 0..3 {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let receiver_id = LocalIdentity::generate("Receiver").unwrap();
+            let thread_guard = guard.clone();
+            let responder = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                responder_handshake_guarded(stream, &receiver_id, &thread_guard).map(|_| ())
+            });
+            let sender_id = LocalIdentity::generate("Sender").unwrap();
+            let stream = TcpStream::connect(addr).unwrap();
+            // Attempts 0-1: wrong PIN. Attempt 2: correct PIN but locked.
+            let secret = if attempt < 2 { "999999" } else { "123456" };
+            assert!(initiator_handshake(stream, &sender_id, secret).is_err());
+            assert!(responder.join().unwrap().is_err());
+        }
+        assert!(guard.lock().unwrap().is_locked(Instant::now()));
     }
 
     #[test]

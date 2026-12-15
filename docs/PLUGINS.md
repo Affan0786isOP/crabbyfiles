@@ -21,15 +21,25 @@ Plugins load at startup; run **Reload Plugins** from the command
 palette (Ctrl+Shift+P) after installing one. Plugin commands appear
 in the palette as `<Plugin Name>: <Command Title>`.
 
-Installing a plugin is the consent step: by default it is granted
-the permissions its manifest requests. To restrict grants, put a
-`grants.toml` in the plugins directory; with that file present,
-unlisted plugins get no capabilities:
+Plugins are **deny-by-default**: installing one grants nothing. On
+first load (startup or Reload Plugins) CrabbyFiles shows a consent
+prompt listing exactly the capabilities the manifest requests;
+until you allow it the plugin has no capabilities and its `init`
+does not run. Your decision is persisted in `grants.toml` in the
+plugins directory (an empty list records a denial and is not
+re-prompted). You can also edit that file by hand to restrict a
+plugin to a subset of what it requests:
 
 ```toml
 [grants]
 hello-plugin = ["ui.notify"]
 ```
+
+`fs.read` and `shell.open` are additionally path-scoped: the
+canonical target must be the current folder, inside it, or a path
+you selected for the command (or inside a selected folder).
+Absolute paths elsewhere, and symlinks escaping that scope, are
+denied.
 
 ## Manifest
 
