@@ -8,11 +8,24 @@
 //! are refused on every platform, and every extractor enforces
 //! [`ExtractionLimits`] (entry count, total uncompressed bytes, and
 //! compression ratio) against declared sizes *before* inflating or
-//! writing. Residual: a local attacker who can swap a directory for a
-//! symlink *during* extraction (TOCTOU) is narrowed by component-wise
-//! creation, re-checks, and `O_NOFOLLOW` file opens on Unix, but only
-//! `openat2(RESOLVE_BENEATH)`-class APIs close it fully; extraction
-//! into a directory another principal can write to remains unwise.
+//! writing. On Linux and macOS extraction is fd-relative: the destination
+//! is walked component by component from `/` with
+//! `openat(O_DIRECTORY|O_NOFOLLOW)`, directories are created with
+//! `mkdirat` and immediately pinned by fd, and the final file is
+//! opened with `openat(O_NOFOLLOW)` relative to its pinned parent,
+//! then `fstat`-checked (regular file, single link — a pre-existing
+//! hardlink to outside the destination is refused) before
+//! truncation. A symlink swapped in at any point, including the
+//! destination itself after [`prepare_dest`], therefore fails the
+//! open instead of redirecting the write; the check-then-open
+//! TOCTOU window is closed on those platforms. Residuals: on
+//! Windows and other Unixes the path-based checks remain
+//! check-then-open (a swap during extraction can still redirect;
+//! closing that needs handle-relative `NtCreateFile` on Windows),
+//! and an attacker who can *rename* destination ancestors can
+//! substitute a different real directory at the same path —
+//! extraction into a directory another principal can write to
+//! remains unwise.
 //! Single-file xz/bzip2/zstd wrappers (and the 7z bzip2 coder) are
 //! decoded into memory before the budget check on the result, so
 //! their peak RAM is bounded by the decoder, not the budget; ZIP
@@ -907,11 +920,32 @@ pub fn contained_join(dest: &Path, entry_name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Relative components of `entry_name` under `dest`, lexically
+/// validated by [`safe_join`].
+fn contained_components(dest: &Path, entry_name: &str) -> Result<Vec<std::ffi::OsString>> {
+    let path = safe_join(dest, entry_name)?;
+    let rel = path
+        .strip_prefix(dest)
+        .map_err(|_| ArchiveError::UnsafePath(entry_name.to_string()))?;
+    Ok(rel
+        .components()
+        .map(|comp| comp.as_os_str().to_os_string())
+        .collect())
+}
+
 /// Create the directory for `entry_name` component by component
 /// (never `create_dir_all` through a link), verifying each existing
 /// or newly created component is a real directory inside `dest`.
+/// On Linux/macOS the walk is fd-relative (see module docs), so a
+/// component swapped for a symlink at any point fails the open.
 pub fn create_contained_dir(dest: &Path, entry_name: &str) -> Result<PathBuf> {
     let path = contained_join(dest, entry_name)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if dest.is_absolute() {
+        let components = contained_components(dest, entry_name)?;
+        contained_fd::create_dir(dest, &components, entry_name)?;
+        return Ok(path);
+    }
     let rel = path
         .strip_prefix(dest)
         .map_err(|_| ArchiveError::UnsafePath(entry_name.to_string()))?
@@ -944,10 +978,20 @@ pub fn create_contained_dir(dest: &Path, entry_name: &str) -> Result<PathBuf> {
 
 /// Open (create/truncate) the file for `entry_name`, creating parent
 /// directories contained-ly. An existing symlink/junction at the
-/// final path is refused; on Unix the open itself uses `O_NOFOLLOW`
-/// so a swap between check and open fails instead of escaping.
+/// final path is refused, as are non-regular files (FIFO/device)
+/// and multiply-linked files (a hardlink would let the archive
+/// truncate a file outside the destination). On Linux/macOS the
+/// whole walk is fd-relative and the opened inode is checked
+/// before truncation, closing the check-then-open race; elsewhere
+/// the checks are path-based with the residual in the module docs.
 pub fn open_contained_file(dest: &Path, entry_name: &str) -> Result<(PathBuf, fs::File)> {
     let path = contained_join(dest, entry_name)?;
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if dest.is_absolute() {
+        let components = contained_components(dest, entry_name)?;
+        let file = contained_fd::create_file(dest, &components, entry_name)?;
+        return Ok((path, file));
+    }
     if let Some(parent_rel) = path
         .strip_prefix(dest)
         .ok()
@@ -964,19 +1008,211 @@ pub fn open_contained_file(dest: &Path, entry_name: &str) -> Result<(PathBuf, fs
         }
     }
     let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    // No truncate yet: the opened inode is verified first, so a
+    // hardlink/FIFO/device at the final path is refused without
+    // modifying (or blocking on) it.
+    opts.write(true).create(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // O_NOFOLLOW (Linux 0x20000, macOS 0x100): std exposes no
-        // constant; use the platform values.
+        // O_NOFOLLOW | O_NONBLOCK (std exposes no constants; use
+        // the platform values). O_NONBLOCK keeps a FIFO at the
+        // final path from blocking the open; it is harmless on
+        // regular files.
         #[cfg(target_os = "macos")]
-        opts.custom_flags(0x0100);
+        opts.custom_flags(0x0100 | 0x0004);
         #[cfg(not(target_os = "macos"))]
-        opts.custom_flags(0x2_0000);
+        opts.custom_flags(0x2_0000 | 0x0800);
     }
-    let file = opts.open(&path)?;
+    let file = match opts.open(&path) {
+        Ok(file) => file,
+        // ENXIO: FIFO/device at the final path (see contained_fd).
+        #[cfg(unix)]
+        Err(err) if err.raw_os_error() == Some(6) => {
+            return Err(ArchiveError::UnsafePath(entry_name.to_string()));
+        }
+        Err(err) => return Err(ArchiveError::Io(err)),
+    };
+    verify_contained_file(&file, entry_name)?;
+    file.set_len(0)?;
     Ok((path, file))
+}
+
+/// Verify an opened extraction target is a regular file with a
+/// single link. Runs on the open fd (`fstat`), so the inode
+/// checked is the inode later truncated/written.
+fn verify_contained_file(file: &fs::File, entry_name: &str) -> Result<()> {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(ArchiveError::UnsafePath(entry_name.to_string()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() > 1 {
+            return Err(ArchiveError::UnsafePath(entry_name.to_string()));
+        }
+    }
+    Ok(())
+}
+
+/// Fd-relative contained extraction for Linux/macOS: every
+/// component from `/` down to the final file is opened relative
+/// to a pinned parent fd with `O_NOFOLLOW`, so no path component
+/// can be swapped for a symlink between check and use — there is
+/// no separate check. `openat`/`mkdirat` are libc (OS API)
+/// declarations, the same pattern the platform crate uses; no
+/// new dependency.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod contained_fd {
+    use super::{verify_contained_file, ArchiveError, Result};
+    use std::ffi::{CString, OsString};
+    use std::fs::File;
+    use std::io;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    use std::path::{Component, Path};
+
+    // Flag values differ between Linux and macOS; std exposes no
+    // constants for these.
+    #[cfg(target_os = "linux")]
+    mod flags {
+        pub const O_WRONLY: i32 = 1;
+        pub const O_CREAT: i32 = 0x40;
+        pub const O_NONBLOCK: i32 = 0x800;
+        pub const O_DIRECTORY: i32 = 0x1_0000;
+        pub const O_NOFOLLOW: i32 = 0x2_0000;
+        pub const O_CLOEXEC: i32 = 0x8_0000;
+        /// Linux-only: fd usable for `*at` operations without
+        /// needing read permission on the directory.
+        pub const O_PATH: i32 = 0x20_0000;
+    }
+    #[cfg(target_os = "macos")]
+    mod flags {
+        pub const O_RDONLY: i32 = 0;
+        pub const O_WRONLY: i32 = 1;
+        pub const O_CREAT: i32 = 0x200;
+        pub const O_NONBLOCK: i32 = 0x4;
+        pub const O_DIRECTORY: i32 = 0x10_0000;
+        pub const O_NOFOLLOW: i32 = 0x100;
+        pub const O_CLOEXEC: i32 = 0x100_0000;
+        /// No O_PATH on macOS; directories are opened read-only
+        /// (extraction destinations are readable in practice).
+        pub const O_PATH: i32 = O_RDONLY;
+    }
+    use flags::*;
+
+    extern "C" {
+        fn openat(dirfd: i32, pathname: *const std::ffi::c_char, flags: i32, ...) -> i32;
+        fn mkdirat(dirfd: i32, pathname: *const std::ffi::c_char, mode: u32) -> i32;
+    }
+
+    fn c_name(name: &std::ffi::OsStr, entry_name: &str) -> Result<CString> {
+        CString::new(name.as_bytes()).map_err(|_| ArchiveError::UnsafePath(entry_name.to_string()))
+    }
+
+    /// Map an openat/mkdirat failure: symlink/non-directory
+    /// components are unsafe paths, everything else is IO.
+    fn map_err(entry_name: &str) -> ArchiveError {
+        let err = io::Error::last_os_error();
+        // ELOOP (40 Linux / 62 macOS): O_NOFOLLOW met a symlink.
+        // ENOTDIR (20 both): a component is not a directory.
+        #[cfg(target_os = "linux")]
+        const ELOOP: i32 = 40;
+        #[cfg(target_os = "macos")]
+        const ELOOP: i32 = 62;
+        match err.raw_os_error() {
+            // ENXIO (6 both): O_WRONLY|O_NONBLOCK on a FIFO with
+            // no reader (or an absent device) — a non-regular
+            // final path, refused like the fstat check below.
+            Some(ELOOP) | Some(20) | Some(6) => ArchiveError::UnsafePath(entry_name.to_string()),
+            _ => ArchiveError::Io(err),
+        }
+    }
+
+    fn open_child_dir(parent: &File, name: &std::ffi::OsStr, entry_name: &str) -> Result<File> {
+        let cname = c_name(name, entry_name)?;
+        let fd = unsafe {
+            openat(
+                parent.as_raw_fd(),
+                cname.as_ptr(),
+                O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(map_err(entry_name));
+        }
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+
+    /// Pin `dest` (canonical, absolute) by walking from `/` with
+    /// O_NOFOLLOW at every component — including `dest` itself,
+    /// so a destination swapped for a symlink after
+    /// `prepare_dest` fails here instead of redirecting writes.
+    fn open_dest(dest: &Path, entry_name: &str) -> Result<File> {
+        let mut cur = File::open("/")?;
+        for comp in dest.components() {
+            match comp {
+                Component::RootDir => {}
+                Component::Normal(name) => {
+                    cur = open_child_dir(&cur, name, entry_name)?;
+                }
+                _ => return Err(ArchiveError::UnsafePath(entry_name.to_string())),
+            }
+        }
+        Ok(cur)
+    }
+
+    /// Walk/create `components` as directories under `dest`,
+    /// returning the pinned fd of the deepest one.
+    fn walk_dirs(dest: &Path, components: &[OsString], entry_name: &str) -> Result<File> {
+        let mut cur = open_dest(dest, entry_name)?;
+        for name in components {
+            let cname = c_name(name, entry_name)?;
+            let rc = unsafe { mkdirat(cur.as_raw_fd(), cname.as_ptr(), 0o777) };
+            if rc != 0 {
+                let err = io::Error::last_os_error();
+                // EEXIST (17 both): already there; the open below
+                // verifies it is a real directory, not a link.
+                if err.raw_os_error() != Some(17) {
+                    return Err(map_err(entry_name));
+                }
+            }
+            cur = open_child_dir(&cur, name, entry_name)?;
+        }
+        Ok(cur)
+    }
+
+    pub fn create_dir(dest: &Path, components: &[OsString], entry_name: &str) -> Result<()> {
+        walk_dirs(dest, components, entry_name)?;
+        Ok(())
+    }
+
+    pub fn create_file(dest: &Path, components: &[OsString], entry_name: &str) -> Result<File> {
+        let (file_name, parent_components) = components
+            .split_last()
+            .ok_or_else(|| ArchiveError::UnsafePath(entry_name.to_string()))?;
+        let parent = walk_dirs(dest, parent_components, entry_name)?;
+        let cname = c_name(file_name, entry_name)?;
+        // O_NONBLOCK: a FIFO at the final path must not block the
+        // open; verify_contained_file then refuses it. Harmless
+        // on regular files.
+        let fd = unsafe {
+            openat(
+                parent.as_raw_fd(),
+                cname.as_ptr(),
+                O_WRONLY | O_CREAT | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
+                0o666u32,
+            )
+        };
+        if fd < 0 {
+            return Err(map_err(entry_name));
+        }
+        let file = unsafe { File::from_raw_fd(fd) };
+        verify_contained_file(&file, entry_name)?;
+        file.set_len(0)?;
+        Ok(file)
+    }
 }
 
 /// Write `bytes` to the contained file for `entry_name`.
@@ -1655,6 +1891,83 @@ mod tests {
         assert_eq!(fs::read(&written[0]).unwrap(), b"fine");
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardlink_escape_rejected_and_outside_untouched() {
+        let dir = tempdir("hardlink-escape");
+        let outside = tempdir("hardlink-outside");
+        let victim = outside.join("victim.txt");
+        fs::write(&victim, b"original").unwrap();
+        fs::hard_link(&victim, dir.join("evil.txt")).unwrap();
+        let dest = prepare_dest(&dir).unwrap();
+        // Entry landing on the hardlink: refused, victim intact.
+        assert!(matches!(
+            write_contained_file(&dest, "evil.txt", b"pwned"),
+            Err(ArchiveError::UnsafePath(_))
+        ));
+        assert_eq!(fs::read(&victim).unwrap(), b"original");
+        // Overwriting a normal single-link file still works.
+        write_contained_file(&dest, "ok.txt", b"one").unwrap();
+        write_contained_file(&dest, "ok.txt", b"two").unwrap();
+        assert_eq!(fs::read(dir.join("ok.txt")).unwrap(), b"two");
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn destination_swapped_for_symlink_after_prepare_rejected() {
+        // The TOCTOU case path-based checks cannot see: dest was
+        // canonical and real at prepare_dest time, then swapped
+        // for a symlink to outside. The fd-relative walk from /
+        // must refuse instead of writing through the link.
+        let base = tempdir("dest-swap");
+        let outside = tempdir("dest-swap-outside");
+        let dest_dir = base.join("dest");
+        fs::create_dir_all(&dest_dir).unwrap();
+        let dest = prepare_dest(&dest_dir).unwrap();
+        // Swap: rename the real dest away, link its path outside.
+        fs::rename(&dest_dir, base.join("dest-real")).unwrap();
+        std::os::unix::fs::symlink(&outside, &dest_dir).unwrap();
+        assert!(matches!(
+            write_contained_file(&dest, "evil.txt", b"pwned"),
+            Err(ArchiveError::UnsafePath(_))
+        ));
+        assert!(!outside.join("evil.txt").exists());
+        // Same for a swapped intermediate directory.
+        let dest2_dir = base.join("dest2");
+        fs::create_dir_all(dest2_dir.join("sub")).unwrap();
+        let dest2 = prepare_dest(&dest2_dir).unwrap();
+        fs::rename(dest2_dir.join("sub"), dest2_dir.join("sub-real")).unwrap();
+        std::os::unix::fs::symlink(&outside, dest2_dir.join("sub")).unwrap();
+        assert!(matches!(
+            write_contained_file(&dest2, "sub/evil.txt", b"pwned"),
+            Err(ArchiveError::UnsafePath(_))
+        ));
+        assert!(!outside.join("evil.txt").exists());
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fifo_at_final_path_rejected_without_blocking() {
+        let dir = tempdir("fifo-escape");
+        let fifo = dir.join("pipe");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let dest = prepare_dest(&dir).unwrap();
+        // Would hang forever if the open blocked on the FIFO.
+        assert!(matches!(
+            write_contained_file(&dest, "pipe", b"pwned"),
+            Err(ArchiveError::UnsafePath(_))
+        ));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

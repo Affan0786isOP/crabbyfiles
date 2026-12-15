@@ -6,6 +6,10 @@
 //! - ChaCha20-Poly1305 AEAD (RFC 8439): RustCrypto `chacha20poly1305`
 //!   (NCC Group audited)
 //! - X25519 (RFC 7748): `x25519-dalek`
+//! - ristretto255 group operations (RFC 9496): `curve25519-dalek`
+//!   (already the backend of the two dalek crates above; promoted to
+//!   a direct dependency for the nearby-sharing PAKE, adding no new
+//!   package to the tree)
 //!
 //! The public names and signatures here are unchanged from our own
 //! implementation, so callers (TLS, nearby sharing, SFTP, SMB) did
@@ -228,6 +232,97 @@ pub fn chacha20_poly1305_decrypt(
         .ok()
 }
 
+// ------------------------------------------------------- ristretto255
+//
+// Prime-order group (RFC 9496) over Curve25519, via
+// `curve25519-dalek`. This is the group for the nearby-sharing
+// SPAKE2-style PAKE in `crabby-core::nearby`; the protocol
+// composition there is our own code (see its module docs), the
+// group arithmetic here is dalek's. The wrapper is deliberately
+// narrow: scalars enter only as 64-byte wide inputs reduced mod
+// the group order inside this module, so no scalar type (and no
+// scalar arithmetic) leaks into callers.
+
+/// A ristretto255 group element. Canonical 32-byte encoding via
+/// [`RistrettoPoint::compress`]; [`RistrettoPoint::decompress`]
+/// rejects non-canonical encodings, which is the group-membership
+/// check the PAKE relies on for peer shares.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RistrettoPoint(curve25519_dalek::RistrettoPoint);
+
+impl std::fmt::Debug for RistrettoPoint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Canonical encoding only; never internal coordinates.
+        write!(f, "RistrettoPoint(")?;
+        for byte in self.compress() {
+            write!(f, "{byte:02x}")?;
+        }
+        write!(f, ")")
+    }
+}
+
+impl RistrettoPoint {
+    /// The standard ristretto255 basepoint (generator).
+    pub fn basepoint() -> Self {
+        Self(curve25519_dalek::constants::RISTRETTO_BASEPOINT_POINT)
+    }
+
+    /// The identity element (compresses to 32 zero bytes).
+    pub fn identity() -> Self {
+        use curve25519_dalek::traits::Identity as _;
+        Self(curve25519_dalek::RistrettoPoint::identity())
+    }
+
+    /// Map 64 uniform bytes to a group element (RFC 9496 §4.3.4
+    /// element derivation: the Elligator map applied to each half,
+    /// summed). If the input is a hash output, the result's discrete
+    /// log relative to any other point is unknown — the property
+    /// the PAKE's nothing-up-my-sleeve points rely on.
+    pub fn from_uniform_bytes(bytes: &[u8; 64]) -> Self {
+        Self(curve25519_dalek::RistrettoPoint::from_uniform_bytes(bytes))
+    }
+
+    /// Decode a canonical encoding; `None` for any non-canonical
+    /// or invalid encoding.
+    pub fn decompress(bytes: &[u8; 32]) -> Option<Self> {
+        curve25519_dalek::ristretto::CompressedRistretto(*bytes)
+            .decompress()
+            .map(Self)
+    }
+
+    /// Canonical 32-byte encoding.
+    pub fn compress(&self) -> [u8; 32] {
+        self.0.compress().to_bytes()
+    }
+
+    pub fn is_identity(&self) -> bool {
+        use curve25519_dalek::traits::IsIdentity as _;
+        self.0.is_identity()
+    }
+
+    /// Scalar multiplication by the scalar obtained by reducing
+    /// `wide` modulo the group order. A zero reduction yields the
+    /// identity; callers handling secrets must check for that
+    /// (the PAKE aborts on an identity shared element).
+    pub fn mul_scalar_wide(&self, wide: &[u8; 64]) -> Self {
+        let mut scalar = curve25519_dalek::scalar::Scalar::from_bytes_mod_order_wide(wide);
+        let out = Self(&self.0 * &scalar);
+        // Best-effort wipe of our scalar copy (dalek's own scratch
+        // handling is internal); black_box keeps the store live.
+        scalar = curve25519_dalek::scalar::Scalar::ZERO;
+        std::hint::black_box(&scalar);
+        out
+    }
+
+    pub fn add(&self, other: &Self) -> Self {
+        Self(&self.0 + &other.0)
+    }
+
+    pub fn sub(&self, other: &Self) -> Self {
+        Self(&self.0 - &other.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,6 +433,68 @@ mod tests {
         assert!(chacha20_poly1305_decrypt(&key, &nonce, &bad, &aad).is_none());
         assert!(chacha20_poly1305_decrypt(&key, &nonce, &sealed, b"wrong aad").is_none());
         assert!(chacha20_poly1305_decrypt(&key, &nonce, &[0u8; 15], &aad).is_none());
+    }
+
+    #[test]
+    fn ristretto255_group() {
+        // Known encodings: identity is all-zero; the basepoint
+        // encoding is the RFC 9496 ristretto255 basepoint.
+        assert_eq!(RistrettoPoint::identity().compress(), [0u8; 32]);
+        assert!(RistrettoPoint::identity().is_identity());
+        assert_eq!(
+            hex(&RistrettoPoint::basepoint().compress()),
+            "e2f2ae0a6abc4e71a884a961c500515f58e30b6aa582dd8db6a65945e08d2d76"
+        );
+        assert!(!RistrettoPoint::basepoint().is_identity());
+        // Round-trip and non-canonical rejection: 0xff.. is >= p,
+        // and an encoding with the sign bit pattern of a negative
+        // element must not decode either.
+        let point = RistrettoPoint::from_uniform_bytes(&sample(64, 7).try_into().unwrap());
+        assert_eq!(
+            RistrettoPoint::decompress(&point.compress()).unwrap(),
+            point
+        );
+        assert!(RistrettoPoint::decompress(&[0xffu8; 32]).is_none());
+        let mut negated = point.compress();
+        negated[31] |= 0x80;
+        // Either it is non-canonical (rejected) or it is a different
+        // point; it must never silently alias the original.
+        if let Some(decoded) = RistrettoPoint::decompress(&negated) {
+            assert_ne!(decoded, point);
+        }
+        // Group law: (a + b) * G == a*G + b*G via wide scalars, and
+        // subtraction inverts addition. Wide inputs here are small
+        // integers in the low bytes, so reduction is exact.
+        let wide = |n: u64| {
+            let mut b = [0u8; 64];
+            b[..8].copy_from_slice(&n.to_le_bytes());
+            b
+        };
+        let g = RistrettoPoint::basepoint();
+        assert_eq!(
+            g.mul_scalar_wide(&wide(5))
+                .add(&g.mul_scalar_wide(&wide(7))),
+            g.mul_scalar_wide(&wide(12))
+        );
+        assert_eq!(
+            g.mul_scalar_wide(&wide(12))
+                .sub(&g.mul_scalar_wide(&wide(7))),
+            g.mul_scalar_wide(&wide(5))
+        );
+        assert!(g.mul_scalar_wide(&wide(0)).is_identity());
+        // Diffie-Hellman symmetry on hash-derived points (the PAKE
+        // shape): x*(y*P) == y*(x*P), and distinct inputs give
+        // distinct points.
+        let p = RistrettoPoint::from_uniform_bytes(&sha512(b"crabby test point"));
+        let q = RistrettoPoint::from_uniform_bytes(&sha512(b"crabby other point"));
+        assert_ne!(p, q);
+        let x: [u8; 64] = sample(64, 11).try_into().unwrap();
+        let y: [u8; 64] = sample(64, 13).try_into().unwrap();
+        assert_eq!(
+            p.mul_scalar_wide(&y).mul_scalar_wide(&x),
+            p.mul_scalar_wide(&x).mul_scalar_wide(&y)
+        );
+        assert!(!p.mul_scalar_wide(&x).is_identity());
     }
 
     /// Dual-run: crate-backed API vs our reference implementation

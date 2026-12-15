@@ -26,6 +26,7 @@ so there is no build that silently prefers hand-rolled crypto:
 | ChaCha20-Poly1305 | `chacha20poly1305 =0.11.0` | feature `alloc` only (no `getrandom`) |
 | X25519 | `x25519-dalek =3.0.0` | `static_secrets,precomputed-tables,zeroize` |
 | Ed25519 sign/verify | `ed25519-dalek =3.0.0` | `fast,zeroize`; verification uses `verify_strict` |
+| ristretto255 group (nearby PAKE) | `curve25519-dalek =5.1.0` | Direct dep added for the SPAKE2-style PAKE; already in the tree at this version as the x25519/ed25519 backend, so no new package (lockfile diff is one line under `foundation`). Features `alloc,precomputed-tables,zeroize` — the set already enabled transitively; no `digest`/`rand_core`/`group` |
 
 - Our own implementations are kept, clearly labeled
   reference/fallback only: `foundation::crypto::reference`,
@@ -38,7 +39,7 @@ so there is no build that silently prefers hand-rolled crypto:
   signature equality + rejection cases). The duplicate hand-rolled
   SHA-256 in `crabby-core` was removed; it delegates to
   `foundation::crypto` now.
-- Full tree: 7 direct + 35 transitive = 42 external crates, all
+- Full tree: 8 direct + 34 transitive = 42 external crates, all
   exact-pinned in `Cargo.lock`, all named at exact versions in the
   CI allowlist (`.github/workflows/ci.yml`), with `cargo audit
   --deny warnings` in the same job — replacing the old

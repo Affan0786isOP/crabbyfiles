@@ -6,6 +6,27 @@ version (currently 0.1.3, pre-release).
 
 ## [Unreleased]
 
+### Security
+- **Nearby sharing protocol v3: PAKE pairing.** The 6-digit PIN
+  (and QR token) now run through a SPAKE2-style PAKE over
+  ristretto255 (`curve25519-dalek`, already in the tree as the
+  x25519/ed25519 backend — no new package) before the Noise
+  XXpsk0 handshake, whose PSK is the PAKE output. A captured
+  handshake no longer gives an offline PIN-guessing test; each
+  online guess is one connection, bounded by the existing
+  PIN expiry/lockout. v1/v2 peers are rejected (no downgrade).
+  The protocol composition is our own and unaudited; see
+  `crates/core/src/nearby.rs` module docs for the honest limits.
+  The Android companion still speaks v2 and cannot pair until
+  its PAKE port lands.
+- **Archive extraction TOCTOU closed on Linux/macOS**:
+  fd-relative `openat`/`mkdirat` walk from `/` with
+  `O_NOFOLLOW` at every component (destination included),
+  opened-inode verification (regular file, single link) before
+  truncation, hardlink/FIFO final paths refused. Windows and
+  other Unixes keep path-based checks (residual documented in
+  `crates/core/src/archive.rs`).
+
 ### Added
 - **Crabby Shell P0 basics**: customizable taskbar/Start via
   `~/.config/crabby-shell/config` (start label, accent, crab colors,
