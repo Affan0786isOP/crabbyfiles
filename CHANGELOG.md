@@ -38,6 +38,15 @@ version (currently 0.1.3, pre-release).
   macos-arm64 and fixture-tested on Linux; **not yet run on real
   Windows/macOS hardware** — see `docs/WINMAC_BACKENDS.md` for the
   per-tool matrix and known gaps.
+- **Semantic action bus + MCP/IPC** (`crates/crabby-agent`,
+  docs/AGENT_BUS.md): one deny-by-default registry unifying the
+  files/calculator/clock/clipboard/paint semantic actions (35
+  actions incl. `bus.actions`/`bus.audit`/`bus.undo`) with grants,
+  confirmation prompts, dry-run plans, audit, and undo ids;
+  exposed as an MCP stdio server (`crabby-agent-mcp`, tools/call
+  with stable denial codes) and an authenticated Unix-socket IPC
+  (0600 socket + token file, no network listener), plus a
+  `crabby-agent` CLI client/demo. Pure Rust, no new dependencies.
 - **Crabby Shell P0 basics**: customizable taskbar/Start via
   `~/.config/crabby-shell/config` (start label, accent, crab colors,
   pinned apps, bar height, clock), Start crab drawn from the brand

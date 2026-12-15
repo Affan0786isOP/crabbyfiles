@@ -40,6 +40,7 @@ members = [
     "crates/crabby-notifications",
     "crates/crabby-quicksettings",
     "crates/crabby-search",
+    "crates/crabby-agent",
 ]
 # crates/tls-rustls is the quarantined rustls prototype (ADR 0002
 # step 2, docs/RUSTLS_PROTOTYPE.md). It is excluded from this

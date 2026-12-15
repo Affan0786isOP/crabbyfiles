@@ -1,0 +1,21 @@
+[package]
+name = "crabby-agent"
+version = "0.1.3"
+edition = "2021"
+license = "MIT"
+description = "Crabby suite semantic action bus: unified registry, MCP (stdio JSON-RPC) adapter, and permission-gated local IPC. Pure Rust, no external dependencies."
+
+[[bin]]
+name = "crabby-agent-mcp"
+path = "src/bin/crabby-agent-mcp.rs"
+
+[[bin]]
+name = "crabby-agent"
+path = "src/bin/crabby-agent.rs"
+
+[dependencies]
+crabby-core = { path = "../core" }
+crabby-calculator = { path = "../crabby-calculator" }
+crabby-clock = { path = "../crabby-clock" }
+crabby-clipboard = { path = "../crabby-clipboard" }
+crabby-paint = { path = "../crabby-paint" }

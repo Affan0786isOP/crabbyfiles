@@ -9,6 +9,11 @@ with a runnable demo in `crates/core/examples/agent_api.rs`:
 cargo run -p crabby-core --example agent_api
 ```
 
+For the unified suite-wide registry with MCP (stdio) and local
+IPC transports, see [AGENT_BUS.md](AGENT_BUS.md)
+(`crates/crabby-agent`); this document covers the file-action
+policy layer underneath it.
+
 ## Why a semantic API
 
 Giving an agent a shell or raw paths means trusting it with everything

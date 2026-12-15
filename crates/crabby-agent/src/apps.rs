@@ -1,0 +1,1341 @@
+//! Adapters plugging each suite app's semantic facade into the
+//! bus. Descriptors are derived from the apps' own `actions()`
+//! where they exist, so the registry cannot drift from what the
+//! app actually enforces; schemas and mutation flags are added
+//! here, once.
+//!
+//! Adapter permission stance: the bus gate (grants +
+//! confirmation) is the deciding layer, so facades are built
+//! with control allowed and confirmation required, and the
+//! bus-resolved `confirmed` flag is passed through — both
+//! layers audit the same decision. The exceptions are
+//! capability restrictions the bus cannot express: clipboard
+//! sensitive reads stay off unless the host enables them, and
+//! paint export is confined to a host-chosen root (or denied).
+
+use std::path::PathBuf;
+
+use crabby_core::{
+    Access, Agent, AgentConflict, AgentEntry, AgentError, AgentPolicy, AgentRequest, AgentResponse,
+};
+
+use crate::bus::{
+    arg_f64, arg_str, arg_u64, classify, opt_bool, opt_str, opt_u64, schema, ActionDescriptor,
+    BusError, CallOutcome, SemanticApp, UndoToken,
+};
+use crate::json::Json;
+
+fn desc(
+    app: &str,
+    name: &str,
+    description: &str,
+    mutates: bool,
+    requires_confirmation: bool,
+    input_schema: Json,
+) -> ActionDescriptor {
+    ActionDescriptor {
+        id: format!("{app}.{name}"),
+        app: app.to_string(),
+        name: name.to_string(),
+        description: description.to_string(),
+        mutates,
+        requires_confirmation,
+        input_schema,
+    }
+}
+
+// ---------------------------------------------------------------- files
+
+/// CrabbyFiles file actions over `crabby_core::agent`. The
+/// core policy (granted roots, trash/content grants, caps) is
+/// enforced inside the core agent on every call; bus grants
+/// decide which verbs a caller may even attempt.
+pub struct FilesApp {
+    agent: Agent,
+}
+
+impl FilesApp {
+    pub fn new(actor: &str, policy: AgentPolicy, trash_dir: PathBuf) -> Result<FilesApp, BusError> {
+        let agent = Agent::new(actor, policy, trash_dir).map_err(|e| classify(e.to_string()))?;
+        Ok(FilesApp { agent })
+    }
+
+    fn request(&self, action: &str, args: &Json) -> Result<AgentRequest, BusError> {
+        let path =
+            |key: &str| -> Result<PathBuf, BusError> { Ok(PathBuf::from(arg_str(args, key)?)) };
+        let conflict = match opt_str(args, "conflict").unwrap_or("fail") {
+            "fail" => AgentConflict::Fail,
+            "skip" => AgentConflict::Skip,
+            "rename" => AgentConflict::Rename,
+            other => {
+                return Err(BusError::InvalidInput {
+                    reason: format!("unknown conflict policy {other:?} (fail|skip|rename)"),
+                })
+            }
+        };
+        Ok(match action {
+            "list" => AgentRequest::List {
+                path: path("path")?,
+                include_hidden: opt_bool(args, "include_hidden", false),
+                limit: opt_u64(args, "limit").map(|n| n as usize),
+            },
+            "stat" => AgentRequest::Stat {
+                path: path("path")?,
+            },
+            "search" => AgentRequest::Search {
+                root: path("root")?,
+                query: arg_str(args, "query")?.to_string(),
+                include_hidden: opt_bool(args, "include_hidden", false),
+                limit: opt_u64(args, "limit").map(|n| n as usize),
+            },
+            "read_text" => AgentRequest::ReadText {
+                path: path("path")?,
+                max_bytes: opt_u64(args, "max_bytes").map(|n| n as usize),
+            },
+            "copy" => AgentRequest::Copy {
+                src: path("src")?,
+                dest: path("dest")?,
+                conflict,
+            },
+            "move" => AgentRequest::Move {
+                src: path("src")?,
+                dest: path("dest")?,
+                conflict,
+            },
+            "rename" => AgentRequest::Rename {
+                path: path("path")?,
+                new_name: arg_str(args, "new_name")?.to_string(),
+            },
+            "create_dir" => AgentRequest::CreateDir {
+                path: path("path")?,
+            },
+            "trash" => AgentRequest::Trash {
+                path: path("path")?,
+            },
+            other => {
+                return Err(BusError::UnknownAction {
+                    id: format!("files.{other}"),
+                })
+            }
+        })
+    }
+}
+
+fn entry_json(e: &AgentEntry) -> Json {
+    Json::obj(vec![
+        ("name", Json::s(&e.name)),
+        ("path", Json::s(e.path.to_string_lossy())),
+        ("is_dir", Json::Bool(e.is_dir)),
+        ("is_symlink", Json::Bool(e.is_symlink)),
+        ("is_hidden", Json::Bool(e.is_hidden)),
+        ("size", Json::Num(e.size as f64)),
+        ("modified_unix", Json::Num(e.modified_unix as f64)),
+        ("kind", Json::s(e.kind)),
+        ("extension", Json::s(&e.extension)),
+    ])
+}
+
+fn response_json(r: &AgentResponse) -> Json {
+    let opt_path = |p: &Option<PathBuf>| match p {
+        Some(p) => Json::s(p.to_string_lossy()),
+        None => Json::Null,
+    };
+    match r {
+        AgentResponse::Listing {
+            path,
+            entries,
+            truncated,
+        } => Json::obj(vec![
+            ("path", Json::s(path.to_string_lossy())),
+            (
+                "entries",
+                Json::Arr(entries.iter().map(entry_json).collect()),
+            ),
+            ("truncated", Json::Bool(*truncated)),
+        ]),
+        AgentResponse::Entry(e) => Json::obj(vec![("entry", entry_json(e))]),
+        AgentResponse::SearchResults {
+            root,
+            entries,
+            visited,
+            truncated,
+        } => Json::obj(vec![
+            ("root", Json::s(root.to_string_lossy())),
+            (
+                "entries",
+                Json::Arr(entries.iter().map(entry_json).collect()),
+            ),
+            ("visited", Json::Num(*visited as f64)),
+            ("truncated", Json::Bool(*truncated)),
+        ]),
+        AgentResponse::Text {
+            path,
+            text,
+            truncated,
+        } => Json::obj(vec![
+            ("path", Json::s(path.to_string_lossy())),
+            ("text", Json::s(text)),
+            ("truncated", Json::Bool(*truncated)),
+        ]),
+        AgentResponse::Copied { src, dest } => Json::obj(vec![
+            ("src", Json::s(src.to_string_lossy())),
+            ("dest", opt_path(dest)),
+        ]),
+        AgentResponse::Moved { src, dest } => Json::obj(vec![
+            ("src", Json::s(src.to_string_lossy())),
+            ("dest", opt_path(dest)),
+        ]),
+        AgentResponse::Renamed { from, to } => Json::obj(vec![
+            ("from", Json::s(from.to_string_lossy())),
+            ("to", Json::s(to.to_string_lossy())),
+        ]),
+        AgentResponse::CreatedDir { path } => {
+            Json::obj(vec![("path", Json::s(path.to_string_lossy()))])
+        }
+        AgentResponse::Trashed { original, trashed } => Json::obj(vec![
+            ("original", Json::s(original.to_string_lossy())),
+            ("trashed", Json::s(trashed.to_string_lossy())),
+        ]),
+        AgentResponse::Undone { description } | AgentResponse::Redone { description } => {
+            Json::obj(vec![("description", Json::s(description))])
+        }
+    }
+}
+
+fn agent_error(e: AgentError) -> BusError {
+    match e {
+        AgentError::OutsideRoot { .. } | AgentError::PermissionDenied { .. } => {
+            BusError::PermissionDenied {
+                reason: e.to_string(),
+            }
+        }
+        AgentError::NotFound { .. } => BusError::NotFound {
+            reason: e.to_string(),
+        },
+        AgentError::Conflict { .. } => BusError::Conflict {
+            reason: e.to_string(),
+        },
+        AgentError::InvalidInput { .. } | AgentError::LimitExceeded { .. } => {
+            BusError::InvalidInput {
+                reason: e.to_string(),
+            }
+        }
+        other => BusError::Failed {
+            reason: other.to_string(),
+        },
+    }
+}
+
+impl SemanticApp for FilesApp {
+    fn app_id(&self) -> &'static str {
+        "files"
+    }
+
+    fn descriptors(&self) -> Vec<ActionDescriptor> {
+        let p = |extra: &[(&str, &str, bool)]| schema(extra);
+        vec![
+            desc(
+                "files",
+                "list",
+                "List a directory inside a granted root",
+                false,
+                false,
+                p(&[
+                    ("path", "string", true),
+                    ("include_hidden", "boolean", false),
+                    ("limit", "integer", false),
+                ]),
+            ),
+            desc(
+                "files",
+                "stat",
+                "Metadata for one path inside a granted root",
+                false,
+                false,
+                p(&[("path", "string", true)]),
+            ),
+            desc(
+                "files",
+                "search",
+                "Recursive name search (ext:pdf, size:>1mb, !draft); content: needs its own grant",
+                false,
+                false,
+                p(&[
+                    ("root", "string", true),
+                    ("query", "string", true),
+                    ("include_hidden", "boolean", false),
+                    ("limit", "integer", false),
+                ]),
+            ),
+            desc(
+                "files",
+                "read_text",
+                "Read a text file, capped by policy",
+                false,
+                false,
+                p(&[("path", "string", true), ("max_bytes", "integer", false)]),
+            ),
+            desc(
+                "files",
+                "copy",
+                "Copy a file/folder; never overwrites (conflict: fail|skip|rename)",
+                true,
+                true,
+                p(&[
+                    ("src", "string", true),
+                    ("dest", "string", true),
+                    ("conflict", "string", false),
+                ]),
+            ),
+            desc(
+                "files",
+                "move",
+                "Move a file/folder; never overwrites",
+                true,
+                true,
+                p(&[
+                    ("src", "string", true),
+                    ("dest", "string", true),
+                    ("conflict", "string", false),
+                ]),
+            ),
+            desc(
+                "files",
+                "rename",
+                "Rename in place (bare new name)",
+                true,
+                true,
+                p(&[("path", "string", true), ("new_name", "string", true)]),
+            ),
+            desc(
+                "files",
+                "create_dir",
+                "Create one directory (parent must exist)",
+                true,
+                true,
+                p(&[("path", "string", true)]),
+            ),
+            desc(
+                "files",
+                "trash",
+                "Move to agent trash (needs trash grant; undoable, never permanent delete)",
+                true,
+                true,
+                p(&[("path", "string", true)]),
+            ),
+        ]
+    }
+
+    fn plan(&mut self, action: &str, args: &Json) -> Result<String, BusError> {
+        let request = self.request(action, args)?;
+        let plan = self.agent.plan(&request).map_err(agent_error)?;
+        Ok(plan.description)
+    }
+
+    fn call(
+        &mut self,
+        action: &str,
+        args: &Json,
+        _confirmed: bool,
+        _now_unix: i64,
+    ) -> Result<CallOutcome, BusError> {
+        let request = self.request(action, args)?;
+        let mutates = request.is_mutation();
+        let response = self.agent.execute(request).map_err(agent_error)?;
+        let result = response_json(&response);
+        if !mutates {
+            return Ok(CallOutcome::read(result));
+        }
+        // Undo token pins the core agent's top-of-stack record;
+        // undo refuses if a later files mutation is on top, so
+        // an undo_id can never revert the wrong operation.
+        let undo = self.agent.peek_undo().map(|description| UndoToken {
+            description: description.clone(),
+            payload: Json::obj(vec![("expected", Json::s(description))]),
+        });
+        let note = if undo.is_none() {
+            Some("nothing mutated (skipped); no undo recorded".into())
+        } else {
+            None
+        };
+        Ok(CallOutcome::mutated(result, undo, note))
+    }
+
+    fn undo(&mut self, token: &UndoToken, _now_unix: i64) -> Result<Json, BusError> {
+        let expected = token.payload.get("expected").and_then(Json::as_str);
+        if self.agent.peek_undo().as_deref() != expected {
+            return Err(BusError::Conflict {
+                reason: "a later files mutation is on top of the undo stack; undo it first".into(),
+            });
+        }
+        let response = self
+            .agent
+            .execute(AgentRequest::Undo)
+            .map_err(agent_error)?;
+        Ok(response_json(&response))
+    }
+}
+
+// ------------------------------------------------------------ calculator
+
+pub struct CalculatorApp {
+    api: crabby_calculator::AgentApi,
+}
+
+impl CalculatorApp {
+    pub fn new(calc: crabby_calculator::Calculator) -> CalculatorApp {
+        CalculatorApp {
+            api: crabby_calculator::AgentApi::new(
+                calc,
+                crabby_calculator::AgentPermissions {
+                    can_read: true,
+                    can_control: true,
+                    require_confirmation: true,
+                },
+            ),
+        }
+    }
+}
+
+impl SemanticApp for CalculatorApp {
+    fn app_id(&self) -> &'static str {
+        "calculator"
+    }
+    fn descriptors(&self) -> Vec<ActionDescriptor> {
+        vec![
+            desc(
+                "calculator",
+                "evaluate",
+                "Evaluate an expression (angle_mode: deg|rad)",
+                false,
+                false,
+                schema(&[
+                    ("expression", "string", true),
+                    ("angle_mode", "string", false),
+                ]),
+            ),
+            desc(
+                "calculator",
+                "convert",
+                "Convert between units in a category",
+                false,
+                false,
+                schema(&[
+                    ("category", "string", true),
+                    ("value", "number", true),
+                    ("from", "string", true),
+                    ("to", "string", true),
+                ]),
+            ),
+            desc(
+                "calculator",
+                "history",
+                "Calculation history tape",
+                false,
+                false,
+                schema(&[]),
+            ),
+            desc(
+                "calculator",
+                "memory",
+                "Memory register value",
+                false,
+                false,
+                schema(&[]),
+            ),
+            desc(
+                "calculator",
+                "clear_history",
+                "Clear the history tape (not undoable)",
+                true,
+                true,
+                schema(&[]),
+            ),
+            desc(
+                "calculator",
+                "set_memory",
+                "Set or clear (value: null) the memory register",
+                true,
+                true,
+                schema(&[("value", "number", false)]),
+            ),
+        ]
+    }
+    fn call(
+        &mut self,
+        action: &str,
+        args: &Json,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<CallOutcome, BusError> {
+        match action {
+            "evaluate" => {
+                let mode = match opt_str(args, "angle_mode").unwrap_or("deg") {
+                    "deg" => crabby_calculator::AngleMode::Deg,
+                    "rad" => crabby_calculator::AngleMode::Rad,
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!("angle_mode must be deg|rad, got {other:?}"),
+                        })
+                    }
+                };
+                let v = self
+                    .api
+                    .evaluate(arg_str(args, "expression")?, mode, now)
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![("value", Json::Num(v))])))
+            }
+            "convert" => {
+                let v = self
+                    .api
+                    .convert(
+                        arg_str(args, "category")?,
+                        arg_f64(args, "value")?,
+                        arg_str(args, "from")?,
+                        arg_str(args, "to")?,
+                        now,
+                    )
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![("value", Json::Num(v))])))
+            }
+            "history" => {
+                let entries: Vec<Json> = self
+                    .api
+                    .history()
+                    .map_err(classify)?
+                    .iter()
+                    .map(|h| {
+                        Json::obj(vec![
+                            ("expression", Json::s(&h.expression)),
+                            ("result", Json::Num(h.result)),
+                        ])
+                    })
+                    .collect();
+                Ok(CallOutcome::read(Json::obj(vec![(
+                    "entries",
+                    Json::Arr(entries),
+                )])))
+            }
+            "memory" => {
+                let v = self.api.memory().map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![(
+                    "value",
+                    v.map(Json::Num).unwrap_or(Json::Null),
+                )])))
+            }
+            "clear_history" => {
+                let n = self.api.clear_history(confirmed, now).map_err(classify)?;
+                Ok(CallOutcome::mutated(
+                    Json::obj(vec![("cleared", Json::Num(n as f64))]),
+                    None,
+                    Some("history cannot be restored".into()),
+                ))
+            }
+            "set_memory" => {
+                let before = self.api.memory().map_err(classify)?;
+                let value = match args.get("value") {
+                    Some(Json::Num(n)) => Some(*n),
+                    Some(Json::Null) | None => None,
+                    _ => {
+                        return Err(BusError::InvalidInput {
+                            reason: "value must be a number or null".into(),
+                        })
+                    }
+                };
+                self.api
+                    .set_memory(value, confirmed, now)
+                    .map_err(classify)?;
+                Ok(CallOutcome::mutated(
+                    Json::obj(vec![("value", value.map(Json::Num).unwrap_or(Json::Null))]),
+                    Some(UndoToken {
+                        description: format!("Restore memory to {before:?}"),
+                        payload: Json::obj(vec![(
+                            "value",
+                            before.map(Json::Num).unwrap_or(Json::Null),
+                        )]),
+                    }),
+                    None,
+                ))
+            }
+            other => Err(BusError::UnknownAction {
+                id: format!("calculator.{other}"),
+            }),
+        }
+    }
+    fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
+        let value = token.payload.get("value").and_then(Json::as_f64);
+        self.api.set_memory(value, true, now).map_err(classify)?;
+        Ok(Json::obj(vec![(
+            "value",
+            value.map(Json::Num).unwrap_or(Json::Null),
+        )]))
+    }
+}
+
+// ----------------------------------------------------------------- clock
+
+pub struct ClockApp {
+    api: crabby_clock::AgentApi,
+}
+
+impl ClockApp {
+    pub fn new(
+        alarms: Vec<crabby_clock::Alarm>,
+        timers: Vec<crabby_clock::CountdownTimer>,
+        offset_min: i32,
+    ) -> ClockApp {
+        ClockApp {
+            api: crabby_clock::AgentApi::new(
+                alarms,
+                timers,
+                offset_min,
+                crabby_clock::AgentPermissions {
+                    can_read: true,
+                    can_control: true,
+                    require_confirmation: true,
+                },
+            ),
+        }
+    }
+}
+
+fn alarm_json(a: &crabby_clock::Alarm) -> Json {
+    Json::obj(vec![
+        ("id", Json::Num(a.id as f64)),
+        ("label", Json::s(&a.label)),
+        ("hour", Json::Num(a.hour as f64)),
+        ("minute", Json::Num(a.minute as f64)),
+        (
+            "days",
+            Json::Arr(a.days.iter().map(|d| Json::Bool(*d)).collect()),
+        ),
+        ("enabled", Json::Bool(a.enabled)),
+    ])
+}
+
+impl SemanticApp for ClockApp {
+    fn app_id(&self) -> &'static str {
+        "clock"
+    }
+    fn descriptors(&self) -> Vec<ActionDescriptor> {
+        vec![
+            desc(
+                "clock",
+                "list_alarms",
+                "List alarms with schedule and enabled state",
+                false,
+                false,
+                schema(&[]),
+            ),
+            desc(
+                "clock",
+                "list_timers",
+                "List countdown timers",
+                false,
+                false,
+                schema(&[]),
+            ),
+            desc(
+                "clock",
+                "next_alarm",
+                "Next alarm trigger (unix seconds)",
+                false,
+                false,
+                schema(&[]),
+            ),
+            desc(
+                "clock",
+                "add_alarm",
+                "Create an alarm (label, hour, minute, days[7] Sun..Sat)",
+                true,
+                true,
+                schema(&[
+                    ("label", "string", true),
+                    ("hour", "integer", true),
+                    ("minute", "integer", true),
+                    ("days", "array", false),
+                ]),
+            ),
+            desc(
+                "clock",
+                "set_alarm_enabled",
+                "Enable or disable an alarm by id",
+                true,
+                true,
+                schema(&[("id", "integer", true), ("enabled", "boolean", true)]),
+            ),
+            desc(
+                "clock",
+                "delete_alarm",
+                "Delete an alarm by id",
+                true,
+                true,
+                schema(&[("id", "integer", true)]),
+            ),
+            desc(
+                "clock",
+                "add_timer",
+                "Create a countdown timer (label, duration_ms)",
+                true,
+                true,
+                schema(&[("label", "string", true), ("duration_ms", "integer", true)]),
+            ),
+        ]
+    }
+    fn call(
+        &mut self,
+        action: &str,
+        args: &Json,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<CallOutcome, BusError> {
+        match action {
+            "list_alarms" => {
+                let alarms: Vec<Json> = self
+                    .api
+                    .list_alarms()
+                    .map_err(classify)?
+                    .iter()
+                    .map(alarm_json)
+                    .collect();
+                Ok(CallOutcome::read(Json::obj(vec![(
+                    "alarms",
+                    Json::Arr(alarms),
+                )])))
+            }
+            "list_timers" => {
+                let timers: Vec<Json> = self
+                    .api
+                    .list_timers()
+                    .map_err(classify)?
+                    .iter()
+                    .map(|t| {
+                        Json::obj(vec![
+                            ("id", Json::Num(t.id as f64)),
+                            ("label", Json::s(&t.label)),
+                            ("duration_ms", Json::Num(t.duration_ms as f64)),
+                        ])
+                    })
+                    .collect();
+                Ok(CallOutcome::read(Json::obj(vec![(
+                    "timers",
+                    Json::Arr(timers),
+                )])))
+            }
+            "next_alarm" => {
+                let next = self.api.next_alarm(now).map_err(classify)?;
+                Ok(CallOutcome::read(match next {
+                    Some((id, at)) => Json::obj(vec![
+                        ("id", Json::Num(id as f64)),
+                        ("at_unix", Json::Num(at as f64)),
+                    ]),
+                    None => Json::obj(vec![("id", Json::Null), ("at_unix", Json::Null)]),
+                }))
+            }
+            "add_alarm" => {
+                let mut days = [false; 7];
+                if let Some(arr) = args.get("days").and_then(Json::as_arr) {
+                    if arr.len() != 7 {
+                        return Err(BusError::InvalidInput {
+                            reason: "days must have 7 entries (Sun..Sat)".into(),
+                        });
+                    }
+                    for (i, d) in arr.iter().enumerate() {
+                        days[i] = d.as_bool().unwrap_or(false);
+                    }
+                }
+                let id = self
+                    .api
+                    .add_alarm(
+                        arg_str(args, "label")?,
+                        arg_u64(args, "hour")? as u32,
+                        arg_u64(args, "minute")? as u32,
+                        days,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                Ok(CallOutcome::mutated(
+                    Json::obj(vec![("id", Json::Num(id as f64))]),
+                    Some(UndoToken {
+                        description: format!("Delete alarm {id}"),
+                        payload: Json::obj(vec![
+                            ("op", Json::s("delete_alarm")),
+                            ("id", Json::Num(id as f64)),
+                        ]),
+                    }),
+                    None,
+                ))
+            }
+            "set_alarm_enabled" => {
+                let id = arg_u64(args, "id")?;
+                let enabled = args.get("enabled").and_then(Json::as_bool).ok_or_else(|| {
+                    BusError::InvalidInput {
+                        reason: "missing boolean argument \"enabled\"".into(),
+                    }
+                })?;
+                let before = self
+                    .api
+                    .alarms
+                    .iter()
+                    .find(|a| a.id == id)
+                    .map(|a| a.enabled);
+                self.api
+                    .set_alarm_enabled(id, enabled, confirmed, now)
+                    .map_err(classify)?;
+                Ok(CallOutcome::mutated(
+                    Json::obj(vec![
+                        ("id", Json::Num(id as f64)),
+                        ("enabled", Json::Bool(enabled)),
+                    ]),
+                    before.map(|b| UndoToken {
+                        description: format!("Set alarm {id} enabled={b}"),
+                        payload: Json::obj(vec![
+                            ("op", Json::s("set_alarm_enabled")),
+                            ("id", Json::Num(id as f64)),
+                            ("enabled", Json::Bool(b)),
+                        ]),
+                    }),
+                    None,
+                ))
+            }
+            "delete_alarm" => {
+                let id = arg_u64(args, "id")?;
+                let snapshot = self.api.alarms.iter().find(|a| a.id == id).map(alarm_json);
+                self.api
+                    .delete_alarm(id, confirmed, now)
+                    .map_err(classify)?;
+                Ok(CallOutcome::mutated(
+                    Json::obj(vec![("deleted", Json::Num(id as f64))]),
+                    snapshot.map(|snap| UndoToken {
+                        description: format!("Recreate alarm {id} (new id)"),
+                        payload: Json::obj(vec![
+                            ("op", Json::s("recreate_alarm")),
+                            ("alarm", snap),
+                        ]),
+                    }),
+                    None,
+                ))
+            }
+            "add_timer" => {
+                let id = self
+                    .api
+                    .add_timer(
+                        arg_str(args, "label")?,
+                        arg_u64(args, "duration_ms")? as i64,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(classify)?;
+                Ok(CallOutcome::mutated(
+                    Json::obj(vec![("id", Json::Num(id as f64))]),
+                    None,
+                    Some("timers are session state; no undo".into()),
+                ))
+            }
+            other => Err(BusError::UnknownAction {
+                id: format!("clock.{other}"),
+            }),
+        }
+    }
+    fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
+        match token.payload.get("op").and_then(Json::as_str) {
+            Some("delete_alarm") => {
+                let id = arg_u64(&token.payload, "id")?;
+                self.api.delete_alarm(id, true, now).map_err(classify)?;
+                Ok(Json::obj(vec![("deleted", Json::Num(id as f64))]))
+            }
+            Some("set_alarm_enabled") => {
+                let id = arg_u64(&token.payload, "id")?;
+                let enabled = opt_bool(&token.payload, "enabled", true);
+                self.api
+                    .set_alarm_enabled(id, enabled, true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![
+                    ("id", Json::Num(id as f64)),
+                    ("enabled", Json::Bool(enabled)),
+                ]))
+            }
+            Some("recreate_alarm") => {
+                let snap = token.payload.get("alarm").cloned().unwrap_or(Json::Null);
+                let mut days = [false; 7];
+                if let Some(arr) = snap.get("days").and_then(Json::as_arr) {
+                    for (i, d) in arr.iter().take(7).enumerate() {
+                        days[i] = d.as_bool().unwrap_or(false);
+                    }
+                }
+                let id = self
+                    .api
+                    .add_alarm(
+                        snap.get("label").and_then(Json::as_str).unwrap_or("Alarm"),
+                        snap.get("hour").and_then(Json::as_u64).unwrap_or(0) as u32,
+                        snap.get("minute").and_then(Json::as_u64).unwrap_or(0) as u32,
+                        days,
+                        true,
+                        now,
+                    )
+                    .map_err(classify)?;
+                if !opt_bool(&snap, "enabled", true) {
+                    self.api
+                        .set_alarm_enabled(id, false, true, now)
+                        .map_err(classify)?;
+                }
+                Ok(Json::obj(vec![("id", Json::Num(id as f64))]))
+            }
+            _ => Err(BusError::Failed {
+                reason: "unknown clock undo token".into(),
+            }),
+        }
+    }
+}
+
+// ------------------------------------------------------------- clipboard
+
+pub struct ClipboardApp {
+    api: crabby_clipboard::AgentApi,
+}
+
+impl ClipboardApp {
+    /// Sensitive reads are off unless `can_read_sensitive` is
+    /// explicitly enabled by the host.
+    pub fn new(history: crabby_clipboard::History, can_read_sensitive: bool) -> ClipboardApp {
+        ClipboardApp {
+            api: crabby_clipboard::AgentApi::new(
+                history,
+                crabby_clipboard::AgentPermissions {
+                    can_read: true,
+                    can_read_sensitive,
+                    can_control: true,
+                    require_confirmation: true,
+                },
+            ),
+        }
+    }
+}
+
+fn entry_view_json(v: &crabby_clipboard::EntryView) -> Json {
+    Json::obj(vec![
+        ("id", Json::Num(v.id as f64)),
+        ("kind", Json::s(&v.kind)),
+        ("pinned", Json::Bool(v.pinned)),
+        ("sensitive", Json::Bool(v.sensitive)),
+        ("created_unix", Json::Num(v.created_unix as f64)),
+        ("text", Json::s(&v.text)),
+    ])
+}
+
+impl SemanticApp for ClipboardApp {
+    fn app_id(&self) -> &'static str {
+        "clipboard"
+    }
+    fn descriptors(&self) -> Vec<ActionDescriptor> {
+        vec![
+            desc(
+                "clipboard",
+                "list",
+                "List/search history (sensitive entries masked)",
+                false,
+                false,
+                schema(&[("query", "string", false)]),
+            ),
+            desc(
+                "clipboard",
+                "get",
+                "Read one entry; sensitive needs the host's sensitive grant",
+                false,
+                false,
+                schema(&[("id", "integer", true)]),
+            ),
+            desc(
+                "clipboard",
+                "add",
+                "Add an entry to history",
+                true,
+                false,
+                schema(&[("text", "string", true)]),
+            ),
+            desc(
+                "clipboard",
+                "delete",
+                "Delete an entry by id",
+                true,
+                true,
+                schema(&[("id", "integer", true)]),
+            ),
+            desc(
+                "clipboard",
+                "clear_unpinned",
+                "Clear all unpinned entries",
+                true,
+                true,
+                schema(&[]),
+            ),
+        ]
+    }
+    fn call(
+        &mut self,
+        action: &str,
+        args: &Json,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<CallOutcome, BusError> {
+        match action {
+            "list" => {
+                let views = self
+                    .api
+                    .list(opt_str(args, "query").unwrap_or(""))
+                    .map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![(
+                    "entries",
+                    Json::Arr(views.iter().map(entry_view_json).collect()),
+                )])))
+            }
+            "get" => {
+                let view = self.api.get(arg_u64(args, "id")?, now).map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![(
+                    "entry",
+                    entry_view_json(&view),
+                )])))
+            }
+            "add" => {
+                let id = self
+                    .api
+                    .add(arg_str(args, "text")?, now)
+                    .map_err(classify)?;
+                Ok(CallOutcome::mutated(
+                    Json::obj(vec![("id", Json::Num(id as f64))]),
+                    Some(UndoToken {
+                        description: format!("Delete clipboard entry {id}"),
+                        payload: Json::obj(vec![
+                            ("op", Json::s("delete")),
+                            ("id", Json::Num(id as f64)),
+                        ]),
+                    }),
+                    None,
+                ))
+            }
+            "delete" => {
+                let id = arg_u64(args, "id")?;
+                // Capture for undo — but never retain sensitive
+                // text in an undo token.
+                let captured = self
+                    .api
+                    .history
+                    .get(id)
+                    .filter(|e| !e.sensitive)
+                    .map(|e| e.text.clone());
+                let sensitive = self.api.history.get(id).is_some_and(|e| e.sensitive);
+                self.api.delete(id, confirmed, now).map_err(classify)?;
+                Ok(CallOutcome::mutated(
+                    Json::obj(vec![("deleted", Json::Num(id as f64))]),
+                    captured.map(|text| UndoToken {
+                        description: format!("Restore clipboard entry {id} (new id)"),
+                        payload: Json::obj(vec![
+                            ("op", Json::s("restore")),
+                            ("texts", Json::Arr(vec![Json::s(text)])),
+                        ]),
+                    }),
+                    sensitive.then(|| "sensitive entry deleted; not retained for undo".to_string()),
+                ))
+            }
+            "clear_unpinned" => {
+                let captured: Vec<Json> = self
+                    .api
+                    .history
+                    .entries
+                    .iter()
+                    .filter(|e| !e.pinned && !e.sensitive)
+                    .map(|e| Json::s(&e.text))
+                    .collect();
+                let skipped_sensitive = self
+                    .api
+                    .history
+                    .entries
+                    .iter()
+                    .any(|e| !e.pinned && e.sensitive);
+                let removed = self.api.clear_unpinned(confirmed, now).map_err(classify)?;
+                Ok(CallOutcome::mutated(
+                    Json::obj(vec![("removed", Json::Num(removed as f64))]),
+                    (!captured.is_empty()).then(|| UndoToken {
+                        description: format!(
+                            "Restore {} clipboard entries (new ids)",
+                            captured.len()
+                        ),
+                        payload: Json::obj(vec![
+                            ("op", Json::s("restore")),
+                            ("texts", Json::Arr(captured)),
+                        ]),
+                    }),
+                    skipped_sensitive
+                        .then(|| "sensitive entries were not retained for undo".to_string()),
+                ))
+            }
+            other => Err(BusError::UnknownAction {
+                id: format!("clipboard.{other}"),
+            }),
+        }
+    }
+    fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
+        match token.payload.get("op").and_then(Json::as_str) {
+            Some("delete") => {
+                let id = arg_u64(&token.payload, "id")?;
+                self.api.delete(id, true, now).map_err(classify)?;
+                Ok(Json::obj(vec![("deleted", Json::Num(id as f64))]))
+            }
+            Some("restore") => {
+                let mut ids = Vec::new();
+                if let Some(texts) = token.payload.get("texts").and_then(Json::as_arr) {
+                    for text in texts {
+                        if let Some(text) = text.as_str() {
+                            ids.push(Json::Num(self.api.add(text, now).map_err(classify)? as f64));
+                        }
+                    }
+                }
+                Ok(Json::obj(vec![("restored_ids", Json::Arr(ids))]))
+            }
+            _ => Err(BusError::Failed {
+                reason: "unknown clipboard undo token".into(),
+            }),
+        }
+    }
+}
+
+// ----------------------------------------------------------------- paint
+
+pub struct PaintApp {
+    api: crabby_paint::AgentApi,
+    /// Export confinement: `None` denies export entirely.
+    export_root: Option<PathBuf>,
+}
+
+impl PaintApp {
+    pub fn new(canvas: crabby_paint::Canvas, export_root: Option<PathBuf>) -> PaintApp {
+        PaintApp {
+            api: crabby_paint::AgentApi::new(
+                canvas,
+                crabby_paint::AgentPermissions {
+                    can_read: true,
+                    can_control: true,
+                    require_confirmation: true,
+                },
+            ),
+            export_root,
+        }
+    }
+}
+
+impl SemanticApp for PaintApp {
+    fn app_id(&self) -> &'static str {
+        "paint"
+    }
+    fn descriptors(&self) -> Vec<ActionDescriptor> {
+        vec![
+            desc(
+                "paint",
+                "info",
+                "Canvas size and undo state",
+                false,
+                false,
+                schema(&[]),
+            ),
+            desc(
+                "paint",
+                "pick",
+                "Read one pixel colour (ARGB integer)",
+                false,
+                false,
+                schema(&[("x", "integer", true), ("y", "integer", true)]),
+            ),
+            desc(
+                "paint",
+                "export",
+                "Export PNG/BMP inside the host-granted export root; never overwrites",
+                true,
+                true,
+                schema(&[("path", "string", true)]),
+            ),
+            desc(
+                "paint",
+                "clear",
+                "Clear the canvas to a colour (ARGB integer, undoable)",
+                true,
+                true,
+                schema(&[("color", "integer", true)]),
+            ),
+            desc(
+                "paint",
+                "apply_filter",
+                "invert|grayscale|blur|flip-horizontal|flip-vertical|rotate-90 (undoable)",
+                true,
+                true,
+                schema(&[("name", "string", true)]),
+            ),
+        ]
+    }
+    fn call(
+        &mut self,
+        action: &str,
+        args: &Json,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<CallOutcome, BusError> {
+        match action {
+            "info" => {
+                let info = self.api.info().map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![
+                    ("width", Json::Num(info.width as f64)),
+                    ("height", Json::Num(info.height as f64)),
+                    ("undo_depth", Json::Num(info.undo_depth as f64)),
+                    ("can_undo", Json::Bool(info.can_undo)),
+                    ("can_redo", Json::Bool(info.can_redo)),
+                ])))
+            }
+            "pick" => {
+                let x =
+                    args.get("x")
+                        .and_then(Json::as_i64)
+                        .ok_or_else(|| BusError::InvalidInput {
+                            reason: "missing integer argument \"x\"".into(),
+                        })? as i32;
+                let y =
+                    args.get("y")
+                        .and_then(Json::as_i64)
+                        .ok_or_else(|| BusError::InvalidInput {
+                            reason: "missing integer argument \"y\"".into(),
+                        })? as i32;
+                let color = self.api.pick(x, y).map_err(classify)?;
+                Ok(CallOutcome::read(Json::obj(vec![(
+                    "color",
+                    Json::Num(color as f64),
+                )])))
+            }
+            "export" => {
+                let Some(root) = &self.export_root else {
+                    return Err(BusError::PermissionDenied {
+                        reason: "paint export is not granted (no export root configured)".into(),
+                    });
+                };
+                let dest = PathBuf::from(arg_str(args, "path")?);
+                let parent = dest
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .map(|p| p.to_path_buf())
+                    .unwrap_or_else(|| PathBuf::from("."));
+                let canonical_root = std::fs::canonicalize(root).map_err(|e| BusError::Failed {
+                    reason: format!("export root: {e}"),
+                })?;
+                let canonical_parent =
+                    std::fs::canonicalize(&parent).map_err(|_| BusError::NotFound {
+                        reason: format!("export parent {}", parent.display()),
+                    })?;
+                if !canonical_parent.starts_with(&canonical_root) {
+                    return Err(BusError::PermissionDenied {
+                        reason: format!(
+                            "export path {} is outside the granted export root",
+                            dest.display()
+                        ),
+                    });
+                }
+                let resolved = canonical_parent.join(dest.file_name().ok_or_else(|| {
+                    BusError::InvalidInput {
+                        reason: "export path has no file name".into(),
+                    }
+                })?);
+                if resolved.exists() {
+                    return Err(BusError::Conflict {
+                        reason: format!(
+                            "{} already exists; export never overwrites",
+                            resolved.display()
+                        ),
+                    });
+                }
+                let bytes = self
+                    .api
+                    .export(&resolved, confirmed, now)
+                    .map_err(classify)?;
+                Ok(CallOutcome::mutated(
+                    Json::obj(vec![
+                        ("path", Json::s(resolved.to_string_lossy())),
+                        ("bytes", Json::Num(bytes as f64)),
+                    ]),
+                    None,
+                    Some(
+                        "exported file is left in place; delete it via files.trash to undo".into(),
+                    ),
+                ))
+            }
+            "clear" => {
+                let color = arg_u64(args, "color")? as u32;
+                self.api.clear(color, confirmed, now).map_err(classify)?;
+                Ok(CallOutcome::mutated(
+                    Json::obj(vec![("color", Json::Num(color as f64))]),
+                    Some(UndoToken {
+                        description: "Restore canvas before clear".into(),
+                        payload: Json::obj(vec![("op", Json::s("canvas_undo"))]),
+                    }),
+                    None,
+                ))
+            }
+            "apply_filter" => {
+                let name = arg_str(args, "name")?.to_string();
+                self.api
+                    .apply_filter(&name, confirmed, now)
+                    .map_err(classify)?;
+                Ok(CallOutcome::mutated(
+                    Json::obj(vec![("filter", Json::s(&name))]),
+                    Some(UndoToken {
+                        description: format!("Restore canvas before {name}"),
+                        payload: Json::obj(vec![("op", Json::s("canvas_undo"))]),
+                    }),
+                    None,
+                ))
+            }
+            other => Err(BusError::UnknownAction {
+                id: format!("paint.{other}"),
+            }),
+        }
+    }
+    fn undo(&mut self, token: &UndoToken, _now: i64) -> Result<Json, BusError> {
+        if token.payload.get("op").and_then(Json::as_str) == Some("canvas_undo")
+            && self.api.history.undo(&mut self.api.canvas)
+        {
+            return Ok(Json::obj(vec![("canvas_restored", Json::Bool(true))]));
+        }
+        Err(BusError::Failed {
+            reason: "canvas undo unavailable".into(),
+        })
+    }
+}
+
+/// Convenience: register every suite app with demo/empty state
+/// plus files bound to `policy`. Hosts that own real app state
+/// should register adapters directly instead.
+pub fn register_suite(
+    registry: &mut crate::bus::Registry,
+    actor: &str,
+    policy: AgentPolicy,
+    trash_dir: PathBuf,
+    export_root: Option<PathBuf>,
+    now_unix: i64,
+) -> Result<(), BusError> {
+    registry.register(Box::new(FilesApp::new(actor, policy, trash_dir)?));
+    registry.register(Box::new(CalculatorApp::new(
+        crabby_calculator::Calculator::new(),
+    )));
+    registry.register(Box::new(ClockApp::new(Vec::new(), Vec::new(), 0)));
+    registry.register(Box::new(ClipboardApp::new(
+        crabby_clipboard::History::new(200),
+        false,
+    )));
+    registry.register(Box::new(PaintApp::new(
+        crabby_paint::Canvas::new(800, 600, 0xFFFF_FFFF),
+        export_root,
+    )));
+    let _ = now_unix;
+    Ok(())
+}
+
+/// Read-only files policy helper for hosts/tests.
+pub fn read_only_policy(root: PathBuf) -> AgentPolicy {
+    AgentPolicy::default().grant(root, Access::ReadOnly)
+}
