@@ -974,7 +974,7 @@ impl App {
             18.0,
             Color::from_argb_u32(0x3300_0000),
         );
-        p.fill_rect(r, t.surface);
+        p.fill_rect(r, t.dialog_surface());
         p.fill_rect(Rect::new(r.left(), r.top(), r.width(), 1.0), t.border);
         let title = i18n::tf(
             "org.shelf_title",
