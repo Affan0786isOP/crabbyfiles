@@ -1,6 +1,7 @@
 //! Crabby Calendar core: event model, recurrence expansion,
 //! month/week/day/agenda view models, reminders, multiple coloured
-//! calendars, search, and ICS import/export.
+//! calendars, search, ICS import/export, and a semantic agent
+//! facade (`agent`: permissions, confirmation, audit).
 //!
 //! Pure std (no new dependencies); the binary (`main.rs`) renders
 //! this with the Crabby UI engine (own platform/render/text/theme
@@ -11,6 +12,7 @@
 //! are preserved but labelled offset-unresolved until a tz database
 //! lands (see [`datetime::TimeZone`]).
 
+pub mod agent;
 pub mod datetime;
 pub mod demo;
 pub mod ics;
@@ -18,6 +20,10 @@ pub mod model;
 pub use crabby_suite_ui::png;
 pub mod views;
 
+pub use agent::{
+    ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
+    EventSummary,
+};
 pub use datetime::{Date, DateTime, TimeOfDay, TimeZone, TzKind, Weekday};
 pub use ics::{parse_ics, write_ics, IcsError, IcsImport};
 pub use model::{

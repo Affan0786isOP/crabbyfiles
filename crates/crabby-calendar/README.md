@@ -36,6 +36,9 @@ header) anchored to `--date` (default today, UTC).
   VALARM relative triggers, 75-octet folding. Unsupported RRULE
   parts (BYSETPOS, BYYEARDAY, ...) import the event without
   recurrence plus a warning instead of failing.
+- `agent` — semantic facade: occurrence/summary reads, audited
+  details reads, create/update/delete behind permissions +
+  confirmation.
 - `demo` — labelled sample data; `png` — headless screenshot writer.
 
 ## Not yet (honest stubs)
@@ -47,10 +50,17 @@ header) anchored to `--date` (default today, UTC).
   create/delete-series, week start fixed to Monday in the GUI
   (the view models accept any start day).
 
-## Coordinator merge note
+## Agent API
 
-Built in isolation: this crate is **not** in the root workspace yet.
-Its `Cargo.toml` carries an empty `[workspace]` table so it builds
-standalone. To merge: add `"crates/crabby-calendar"` to the root
-workspace members, delete that table and this crate's `Cargo.lock`
-and `target/`.
+`src/agent.rs` is a semantic facade for agents/automation,
+following the suite pattern: explicit permissions, confirmation
+for control actions, and an audit entry for every control attempt
+and sensitive read. Descriptions and attendee addresses need
+their own `can_read_details` grant (default off; withheld from
+summaries/search and audited when read, including ICS export).
+Deleting an event series always requires explicit confirmation
+(there is no trash; the audit entry records enough to recreate
+it). Create never overwrites an existing series; there is no ICS
+import or invitation verb. Library facade only, not a network
+service or MCP endpoint, until a suite agent bus with caller
+authentication exists.

@@ -13,7 +13,9 @@
 //!   normalized-subject fallback for reply chains),
 //! - search / filter, compose drafts with autosave state,
 //! - rules / filters (conditions -> move, mark read, flag, label),
-//! - a local JSON store on disk under an app-data-dir abstraction.
+//! - a local JSON store on disk under an app-data-dir abstraction,
+//! - a semantic agent facade (`agent`: permissions, confirmation,
+//!   audit; bodies and queue-to-Outbox behind their own grants).
 //!
 //! Network: IMAP (login, folders, header/body fetch, search,
 //! flags) and SMTP submission (EHLO/STARTTLS/AUTH/MAIL/RCPT/DATA)
@@ -28,6 +30,13 @@ pub use protocol::{
     drain_queue, send_message, send_queued, sync_account, ConnectionState, DrainReport, ImapClient,
     ImapSearch, MailError, MailResult, OutgoingMessage, QueueState, QueuedMessage, RemoteFolder,
     RemoteMessage, Secret, SelectInfo, SmtpClient, SmtpReceipt, SyncReport, Transport,
+};
+
+pub mod agent;
+
+pub use agent::{
+    ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
+    FolderView, MessageSummary, MessageView,
 };
 
 use std::collections::HashMap;

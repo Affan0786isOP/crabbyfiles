@@ -1,18 +1,24 @@
 //! Crabby Notes core: note model, notebooks/tags/pin/archive/trash,
 //! a markdown-subset parser producing structured blocks, checklist
-//! state, attachment metadata, full-text search, local persistence
-//! and markdown import/export.
+//! state, attachment metadata, full-text search, local persistence,
+//! markdown import/export, and a semantic agent facade (`agent`:
+//! permissions, confirmation, audit; bodies behind their own grant).
 //!
 //! Pure Rust, no new dependencies. The GUI binary (`main.rs`) is a
 //! three-pane notes window on the shared Crabby UI engine
 //! (foundation/platform/render/text/ui path crates).
 
+pub mod agent;
 pub mod markdown;
 pub mod model;
 pub mod persist;
 pub use crabby_suite_ui::png;
 pub mod search;
 
+pub use agent::{
+    ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
+    NoteSummary, SearchHit as AgentSearchHit,
+};
 pub use markdown::{parse_inline, parse_markdown, Block, Span};
 pub use model::{demo_store, Attachment, Id, Note, Notebook, Store, View};
 pub use persist::{

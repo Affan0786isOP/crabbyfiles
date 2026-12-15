@@ -102,3 +102,19 @@ interop test.
   full transcoding is future work.
 - Date labels in the core are UTC; local-timezone rendering is a
   platform-layer follow-up.
+
+## Agent API
+
+`src/agent.rs` is a semantic facade for agents/automation,
+following the suite pattern: explicit permissions, confirmation
+for control actions, and an audit entry for every control attempt
+and sensitive read. Message bodies need their own `can_read_body`
+grant (default off; snippets withheld and bodies unsearched
+without it, reads always audited). Queueing a draft needs the
+separate `can_send` grant and always explicit confirmation, and
+still only queues to the Outbox labelled not-sent; `send_message`
+always refuses until SMTP exists. There is no permanent-delete
+verb (trash only), no move into Sent/Outbox (that would fake a
+sent state), and no rules/account/sync verbs. Library facade
+only, not a network service or MCP endpoint, until a suite agent
+bus with caller authentication exists.

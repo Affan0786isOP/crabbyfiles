@@ -14,15 +14,22 @@
 //! Honest limits (labeled in the UI): no JavaScript, no external
 //! stylesheets/scripts/images/fonts, no flex/grid/positioning,
 //! no form submission, no cookies/cache, synchronous fetch.
-//! See README.md and `engine` module docs.
+//! See README.md and `engine` module docs. `agent` adds the
+//! semantic agent facade (permissions, confirmation, audit;
+//! history behind its own grant).
 
 pub mod engine;
+pub mod agent;
 pub mod library;
 pub use crabby_suite_ui::png;
 pub mod session;
 pub mod tools;
 pub mod url;
 
+pub use agent::{
+    ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
+    TabView,
+};
 pub use engine::{
     approx_measure, decode_entities, fetch, is_blocked_link, layout_document, parse_css,
     parse_html, resolve_url, CssColor, Document, FetchError, Fetched, Layout, LinkHit, Paint,

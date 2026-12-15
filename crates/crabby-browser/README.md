@@ -82,12 +82,27 @@ wheel / PageUp / PageDown / Home / End scroll the page.
 ## Layout
 
 - `src/engine.rs` -- fetch, HTML DOM, CSS, layout, links, reader.
+- `src/agent.rs` -- semantic agent facade (see Agent API below).
 - `src/url.rs` -- address parsing/normalization, internal pages.
 - `src/session.rs` -- tabs and session restore format.
 - `src/library.rs` -- history, bookmarks, downloads.
 - `src/tools.rs` -- find-in-page, reader extraction, privacy,
   clear-data, suggestions.
-- `src/png.rs` -- zero-dependency PNG encoder for `--render`.
+- PNG encoding for `--render` comes from `crabby-suite-ui`.
 - `src/main.rs` -- GUI shell on the engine crates.
 - `tests/fixtures/` -- HTML fixtures used by engine tests and
   the offline screenshot demo page.
+
+## Agent API
+
+`src/agent.rs` is a semantic facade for agents/automation,
+following the suite pattern: explicit permissions, confirmation
+for control actions, and an audit entry for every control attempt
+and sensitive read. Browsing history needs its own
+`can_read_history` grant (default off, always audited); erasing
+history or browsing data always requires explicit confirmation;
+privacy settings are read-only (never agent-writable). Opening a tab goes through the same minimal engine
+as the GUI (simple pages only; see honest limits above), and
+there is no start-download verb. Library facade only, not a network service
+or MCP endpoint, the suite agent bus (`crabby-agent`) is the
+transport layer.
