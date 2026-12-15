@@ -110,3 +110,30 @@ cannot tamper with its own trail):
    of retrying.
 4. Keep the audit file and trash outside granted roots, and review the
    audit log the way you would review shell history.
+
+## Suite app facades
+
+The same pattern — explicit permissions, confirmation for control
+actions, an audit entry for every control attempt and sensitive
+read — is implemented as a library facade (`src/agent.rs`,
+`AgentApi` with an `actions()` catalog) in the suite apps:
+Calculator, Clipboard, Clock, Paint, and (Batch D) Browser, Mail,
+Calendar and Notes. Sensitive surfaces get their own default-off
+grant and audited reads: clipboard sensitive entries, browser
+history, mail/note bodies, calendar descriptions/attendees.
+Destructive or outward acts always require explicit confirmation
+even when the host disabled it for ordinary control: erasing
+browsing data, deleting a calendar series (no trash), queueing
+mail to the Outbox. Permanent deletion is not an agent verb
+anywhere (trash only), permission-changing settings are never
+delegable, and verbs whose machinery does not exist yet (browser
+downloads, SMTP send, IMAP sync, calendar invitations) are listed
+in `actions()` as unavailable with the reason instead of faking
+success.
+
+There is **no MCP server and no network/IPC transport** for any of
+these APIs yet. They are in-process library facades; a future
+suite agent bus (or MCP bridge) must authenticate the caller and
+map each tool 1:1 onto an `actions()` entry with the same
+permission, confirmation and audit gates — the transport must not
+become a way around them.

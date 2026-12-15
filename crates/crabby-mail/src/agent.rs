@@ -1,0 +1,1027 @@
+//! Semantic agent API: a UI-free facade over the local mailbox
+//! for agents and automation, following the suite pattern
+//! (crabby-clock / crabby-clipboard): explicit permissions,
+//! confirmation for state-changing control actions, and an
+//! audit entry for every control attempt and every sensitive
+//! read, allowed or refused.
+//!
+//! Privacy: message bodies are the sensitive surface. Listing
+//! and metadata search need only `can_read`, but snippets are
+//! withheld and body text is not searched or returned unless
+//! the caller holds the separate `can_read_body` permission;
+//! reading a body is always audited. Audit details carry ids
+//! and subjects, never body text.
+//!
+//! Sending: queueing a draft to the Outbox needs the separate
+//! `can_send` permission and always requires explicit
+//! confirmation, even when the host disabled confirmation for
+//! ordinary control actions. SMTP is not implemented, so a
+//! queued draft is labelled queued, never sent, and
+//! `send_message` always refuses with that reason. There is
+//! deliberately no permanent-delete verb (trash only, like the
+//! file agent API), no move into Sent/Outbox (that would fake
+//! a sent state), no rules mutation (rules can auto-trash
+//! mail), and no account/sync verbs (no IMAP, no credentials).
+//! Library facade only, not a network service or MCP endpoint;
+//! see README.
+
+use crate::{
+    Address, Attachment, ComposeDraft, FolderKind, MailStore, Message, OutboxEntry, SearchQuery,
+};
+
+/// Cap on rows returned by one read, so a single call cannot
+/// dump an entire folder.
+pub const MAX_RESULTS: usize = 200;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AgentPermissions {
+    /// Accounts, folders, message metadata, metadata search.
+    pub can_read: bool,
+    /// Message bodies and snippets. Separate from `can_read`
+    /// on purpose; every body read is audited.
+    pub can_read_body: bool,
+    /// Mark read/flag, move, trash, create drafts.
+    pub can_control: bool,
+    /// Queue a draft to the Outbox. Separate from `can_control`
+    /// on purpose; queueing always needs confirmation.
+    pub can_send: bool,
+    pub require_confirmation: bool,
+}
+
+impl Default for AgentPermissions {
+    fn default() -> Self {
+        Self {
+            can_read: true,
+            can_read_body: false,
+            can_control: false,
+            can_send: false,
+            require_confirmation: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AuditEntry {
+    pub at_unix: i64,
+    pub action: String,
+    pub detail: String,
+    pub ok: bool,
+    pub undo_note: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActionInfo {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub allowed: bool,
+    pub requires_confirmation: bool,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FolderView {
+    pub id: String,
+    pub account_id: String,
+    pub name: String,
+    pub kind: &'static str,
+    pub unread_count: usize,
+    pub message_count: usize,
+}
+
+/// Message metadata. `snippet` is empty unless the caller may
+/// read bodies: a snippet is body text and is gated like one.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MessageSummary {
+    pub id: String,
+    pub folder_id: String,
+    pub from: String,
+    pub to: Vec<String>,
+    pub subject: String,
+    pub date_unix: i64,
+    pub unread: bool,
+    pub flagged: bool,
+    pub has_attachment: bool,
+    pub labels: Vec<String>,
+    pub snippet: String,
+}
+
+/// Full message for a body-permitted read. `body_html` is
+/// deliberately omitted: agents get plain text, never remote
+/// HTML to render or follow.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MessageView {
+    pub id: String,
+    pub folder_id: String,
+    pub from: Address,
+    pub to: Vec<Address>,
+    pub cc: Vec<Address>,
+    pub subject: String,
+    pub date_unix: i64,
+    pub body_text: String,
+    pub unread: bool,
+    pub flagged: bool,
+    pub attachments: Vec<Attachment>,
+    pub labels: Vec<String>,
+}
+
+pub struct AgentApi {
+    pub store: MailStore,
+    /// Drafts queued through this API, in queue order. Their
+    /// messages also sit in the account Outbox folder, labelled
+    /// queued; nothing here has been sent.
+    pub outbox: Vec<OutboxEntry>,
+    pub permissions: AgentPermissions,
+    next_draft: u64,
+    audit: Vec<AuditEntry>,
+}
+
+impl AgentApi {
+    pub fn new(store: MailStore, permissions: AgentPermissions) -> Self {
+        Self {
+            store,
+            outbox: Vec::new(),
+            permissions,
+            next_draft: 1,
+            audit: Vec::new(),
+        }
+    }
+
+    fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
+        self.audit.push(AuditEntry {
+            at_unix: now,
+            action: action.to_string(),
+            detail,
+            ok,
+            undo_note: undo.to_string(),
+        });
+    }
+
+    fn read_gate(&self) -> Result<(), String> {
+        if self.permissions.can_read {
+            Ok(())
+        } else {
+            Err("permission denied: agent may not read mail".into())
+        }
+    }
+
+    fn summary(&self, m: &Message) -> MessageSummary {
+        MessageSummary {
+            id: m.id.clone(),
+            folder_id: m.folder_id.clone(),
+            from: m.from.full(),
+            to: m.to.iter().map(|a| a.full()).collect(),
+            subject: m.subject_display().to_string(),
+            date_unix: m.date_unix,
+            unread: m.is_unread(),
+            flagged: m.flags.flagged,
+            has_attachment: m.has_attachment(),
+            labels: m.labels.clone(),
+            snippet: if self.permissions.can_read_body {
+                m.snippet(120)
+            } else {
+                String::new()
+            },
+        }
+    }
+
+    pub fn list_folders(&self) -> Result<Vec<FolderView>, String> {
+        self.read_gate()?;
+        Ok(self
+            .store
+            .folders
+            .iter()
+            .map(|f| FolderView {
+                id: f.id.clone(),
+                account_id: f.account_id.clone(),
+                name: f.name.clone(),
+                kind: f.kind.as_str(),
+                unread_count: self.store.unread_count(&f.id),
+                message_count: self
+                    .store
+                    .messages
+                    .iter()
+                    .filter(|m| m.folder_id == f.id)
+                    .count(),
+            })
+            .collect())
+    }
+
+    pub fn list_messages(&self, folder_id: &str) -> Result<Vec<MessageSummary>, String> {
+        self.read_gate()?;
+        if self.store.folder(folder_id).is_none() {
+            return Err(format!("no folder with id {folder_id}"));
+        }
+        Ok(self
+            .store
+            .folder_messages(folder_id)
+            .into_iter()
+            .take(MAX_RESULTS)
+            .map(|m| self.summary(m))
+            .collect())
+    }
+
+    /// Search messages. Without `can_read_body` only metadata
+    /// (subject, participants, labels) is matched, so search
+    /// cannot be used as an oracle for body contents; with it,
+    /// bodies are searched too and the search is audited.
+    pub fn search_messages(
+        &mut self,
+        text: &str,
+        folder_id: Option<&str>,
+        unread_only: bool,
+        now: i64,
+    ) -> Result<Vec<MessageSummary>, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "search_messages",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read mail".into());
+        }
+        let tokens: Vec<String> = text
+            .to_ascii_lowercase()
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        let mut hits: Vec<&Message> = if self.permissions.can_read_body {
+            self.store.search(&SearchQuery {
+                text: text.to_string(),
+                folder_id: folder_id.map(str::to_string),
+                unread_only,
+                ..SearchQuery::default()
+            })
+        } else {
+            let mut out: Vec<&Message> = self
+                .store
+                .messages
+                .iter()
+                .filter(|m| folder_id.is_none_or(|f| m.folder_id == f))
+                .filter(|m| !unread_only || m.is_unread())
+                .filter(|m| {
+                    if tokens.is_empty() {
+                        return true;
+                    }
+                    let mut hay = m.subject.to_ascii_lowercase();
+                    hay.push(' ');
+                    hay.push_str(&m.from.display().to_ascii_lowercase());
+                    hay.push(' ');
+                    hay.push_str(&m.from.email.to_ascii_lowercase());
+                    for a in m.to.iter().chain(m.cc.iter()) {
+                        hay.push(' ');
+                        hay.push_str(&a.display().to_ascii_lowercase());
+                        hay.push(' ');
+                        hay.push_str(&a.email.to_ascii_lowercase());
+                    }
+                    for l in &m.labels {
+                        hay.push(' ');
+                        hay.push_str(&l.to_ascii_lowercase());
+                    }
+                    tokens.iter().all(|t| hay.contains(t.as_str()))
+                })
+                .collect();
+            out.sort_by(|a, b| b.date_unix.cmp(&a.date_unix).then_with(|| b.id.cmp(&a.id)));
+            out
+        };
+        hits.truncate(MAX_RESULTS);
+        let summaries: Vec<MessageSummary> = hits.iter().map(|m| self.summary(m)).collect();
+        if self.permissions.can_read_body {
+            self.log(
+                now,
+                "search_messages",
+                format!(
+                    "body-inclusive search {text:?}: {} messages returned",
+                    summaries.len()
+                ),
+                true,
+                "read-only",
+            );
+        }
+        Ok(summaries)
+    }
+
+    /// Read one message in full. Sensitive: needs
+    /// `can_read_body` and is audited either way.
+    pub fn read_message(&mut self, id: &str, now: i64) -> Result<MessageView, String> {
+        if !self.permissions.can_read_body {
+            self.log(
+                now,
+                "read_message",
+                format!("refused body read of {id}: no body permission"),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read message bodies".into());
+        }
+        match self.store.message(id) {
+            Some(m) => {
+                let view = MessageView {
+                    id: m.id.clone(),
+                    folder_id: m.folder_id.clone(),
+                    from: m.from.clone(),
+                    to: m.to.clone(),
+                    cc: m.cc.clone(),
+                    subject: m.subject_display().to_string(),
+                    date_unix: m.date_unix,
+                    body_text: m.body_text.clone(),
+                    unread: m.is_unread(),
+                    flagged: m.flags.flagged,
+                    attachments: m.attachments.clone(),
+                    labels: m.labels.clone(),
+                };
+                self.log(
+                    now,
+                    "read_message",
+                    format!("read body of {id} {:?}", view.subject),
+                    true,
+                    "read-only",
+                );
+                Ok(view)
+            }
+            None => {
+                self.log(
+                    now,
+                    "read_message",
+                    format!("no message {id}"),
+                    false,
+                    "no state changed",
+                );
+                Err(format!("no message with id {id}"))
+            }
+        }
+    }
+
+    pub fn actions(&self) -> Vec<ActionInfo> {
+        let p = self.permissions;
+        let read_reason = if p.can_read {
+            "allowed".to_string()
+        } else {
+            "permission denied: agent may not read".to_string()
+        };
+        let body_reason = if p.can_read_body {
+            "allowed; every body read is audited".to_string()
+        } else {
+            "permission denied: bodies need their own grant".to_string()
+        };
+        let control_reason = if !p.can_control {
+            "permission denied: agent has read-only access".to_string()
+        } else if p.require_confirmation {
+            "allowed with explicit confirmation".to_string()
+        } else {
+            "allowed".to_string()
+        };
+        let send_reason = if p.can_send {
+            "allowed only with explicit confirmation (always required); queues to Outbox, SMTP not implemented".to_string()
+        } else {
+            "permission denied: sending needs its own grant".to_string()
+        };
+        let info = |name, description, allowed, requires_confirmation, reason: String| ActionInfo {
+            name,
+            description,
+            allowed,
+            requires_confirmation,
+            reason,
+        };
+        vec![
+            info(
+                "list_folders",
+                "List folders with unread counts",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "list_messages",
+                "List message metadata in a folder",
+                p.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            info(
+                "search_messages",
+                "Search metadata (bodies too, audited, with body grant)",
+                p.can_read,
+                false,
+                read_reason,
+            ),
+            info(
+                "read_message",
+                "Read one message body (audited)",
+                p.can_read_body,
+                false,
+                body_reason,
+            ),
+            info(
+                "mark_read",
+                "Mark a message read/unread",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "set_flagged",
+                "Flag or unflag a message",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "move_message",
+                "Move a message to a folder (never into Sent/Outbox)",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "trash_message",
+                "Move a message to Trash",
+                p.can_control,
+                p.require_confirmation,
+                control_reason.clone(),
+            ),
+            info(
+                "create_draft",
+                "Create a compose draft",
+                p.can_control,
+                p.require_confirmation,
+                control_reason,
+            ),
+            info(
+                "queue_draft",
+                "Queue a draft to the Outbox (queued, not sent: no SMTP yet)",
+                p.can_send,
+                true,
+                send_reason,
+            ),
+            info(
+                "send_message",
+                "Send mail over SMTP",
+                false,
+                false,
+                "not implemented: SMTP sending does not exist yet; queue_draft is the honest path"
+                    .into(),
+            ),
+            info(
+                "delete_permanently",
+                "Permanently delete a message",
+                false,
+                false,
+                "not available to agents: trash only, permanent deletion is user-only".into(),
+            ),
+            info(
+                "sync_account",
+                "Sync an account over IMAP",
+                false,
+                false,
+                "not implemented: IMAP sync does not exist yet".into(),
+            ),
+        ]
+    }
+
+    fn gate(&mut self, action: &str, confirmed: bool, now: i64) -> Result<(), String> {
+        if !self.permissions.can_control {
+            self.log(
+                now,
+                action,
+                "refused: read-only".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent has read-only access".into());
+        }
+        if self.permissions.require_confirmation && !confirmed {
+            self.log(
+                now,
+                action,
+                "refused: confirmation required".into(),
+                false,
+                "no state changed",
+            );
+            return Err("confirmation required for this action".into());
+        }
+        Ok(())
+    }
+
+    fn subject_of(&self, id: &str) -> String {
+        self.store
+            .message(id)
+            .map(|m| m.subject_display().to_string())
+            .unwrap_or_default()
+    }
+
+    pub fn mark_read(
+        &mut self,
+        id: &str,
+        read: bool,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate("mark_read", confirmed, now)?;
+        let subject = self.subject_of(id);
+        if self.store.mark_read(id, read) {
+            self.log(
+                now,
+                "mark_read",
+                format!("message {id} {subject:?} read={read}"),
+                true,
+                "mark it the other way to undo",
+            );
+            Ok(())
+        } else {
+            self.log(
+                now,
+                "mark_read",
+                format!("no message {id}"),
+                false,
+                "no state changed",
+            );
+            Err(format!("no message with id {id}"))
+        }
+    }
+
+    pub fn set_flagged(
+        &mut self,
+        id: &str,
+        flagged: bool,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate("set_flagged", confirmed, now)?;
+        let subject = self.subject_of(id);
+        match self.store.message_mut(id) {
+            Some(m) => {
+                let before = m.flags.flagged;
+                m.flags.flagged = flagged;
+                self.log(
+                    now,
+                    "set_flagged",
+                    format!("message {id} {subject:?} flagged {before} -> {flagged}"),
+                    true,
+                    "set the flag back to undo",
+                );
+                Ok(())
+            }
+            None => {
+                self.log(
+                    now,
+                    "set_flagged",
+                    format!("no message {id}"),
+                    false,
+                    "no state changed",
+                );
+                Err(format!("no message with id {id}"))
+            }
+        }
+    }
+
+    pub fn move_message(
+        &mut self,
+        id: &str,
+        folder_id: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.gate("move_message", confirmed, now)?;
+        let subject = self.subject_of(id);
+        let Some(folder) = self.store.folder(folder_id).cloned() else {
+            self.log(
+                now,
+                "move_message",
+                format!("no folder {folder_id}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no folder with id {folder_id}"));
+        };
+        // Moving into Sent/Outbox would fake a sent/queued state
+        // the user never approved; queue_draft is the only path
+        // into the Outbox and nothing reaches Sent until SMTP.
+        if matches!(folder.kind, FolderKind::Sent | FolderKind::Outbox) {
+            self.log(
+                now,
+                "move_message",
+                format!("refused move of {id} into {}", folder.kind.as_str()),
+                false,
+                "no state changed",
+            );
+            return Err(format!(
+                "agents may not move mail into {}; that would fake a sent state",
+                folder.name
+            ));
+        }
+        let from_folder = self.store.message(id).map(|m| m.folder_id.clone());
+        if self.store.move_message(id, folder_id) {
+            self.log(
+                now,
+                "move_message",
+                format!(
+                    "message {id} {subject:?} {} -> {}",
+                    from_folder.unwrap_or_default(),
+                    folder_id
+                ),
+                true,
+                "move it back to undo",
+            );
+            Ok(())
+        } else {
+            self.log(
+                now,
+                "move_message",
+                format!("no message {id}"),
+                false,
+                "no state changed",
+            );
+            Err(format!("no message with id {id}"))
+        }
+    }
+
+    pub fn trash_message(&mut self, id: &str, confirmed: bool, now: i64) -> Result<(), String> {
+        self.gate("trash_message", confirmed, now)?;
+        let subject = self.subject_of(id);
+        if self.store.message(id).is_none() {
+            self.log(
+                now,
+                "trash_message",
+                format!("no message {id}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no message with id {id}"));
+        }
+        if self.store.trash_message(id) {
+            self.log(
+                now,
+                "trash_message",
+                format!("message {id} {subject:?} moved to Trash"),
+                true,
+                "move it out of Trash to undo",
+            );
+            Ok(())
+        } else {
+            self.log(
+                now,
+                "trash_message",
+                format!("message {id} already in Trash; permanent delete refused"),
+                false,
+                "no state changed",
+            );
+            Err("message is already in Trash; permanent deletion is not available to agents".into())
+        }
+    }
+
+    pub fn create_draft(
+        &mut self,
+        account_id: &str,
+        to: Vec<String>,
+        subject: &str,
+        body: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        self.gate("create_draft", confirmed, now)?;
+        if self.store.account(account_id).is_none() {
+            self.log(
+                now,
+                "create_draft",
+                format!("no account {account_id}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no account with id {account_id}"));
+        }
+        let id = format!("agent-draft-{}", self.next_draft);
+        self.next_draft += 1;
+        let mut draft = ComposeDraft::new(&id, account_id, now);
+        draft.edit_recipients(to, now);
+        draft.edit_subject(subject.to_string(), now);
+        draft.edit_body(body.to_string(), now);
+        // Materialize in Drafts exactly like the GUI autosave.
+        if let Some(folder) = self
+            .store
+            .system_folder(account_id, FolderKind::Drafts)
+            .map(|f| f.id.clone())
+        {
+            let from = self.from_address(account_id);
+            let msg = draft.to_message(&folder, from, now);
+            self.store.messages.retain(|m| m.id != msg.id);
+            self.store.messages.push(msg);
+        }
+        self.store.drafts.push(draft);
+        self.log(
+            now,
+            "create_draft",
+            format!("draft {id} {subject:?} created (not sent)"),
+            true,
+            "trash the draft message to undo",
+        );
+        Ok(id)
+    }
+
+    fn from_address(&self, account_id: &str) -> Address {
+        match self.store.account(account_id) {
+            Some(a) => Address::new(Some(&a.display_name), &a.email),
+            None => Address::new(None, "unknown@crabby.local"),
+        }
+    }
+
+    /// Queue a draft to the Outbox. Needs `can_send` and always
+    /// explicit confirmation. The result is queued, never sent:
+    /// SMTP is not implemented.
+    pub fn queue_draft(
+        &mut self,
+        draft_id: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<OutboxEntry, String> {
+        if !self.permissions.can_send {
+            self.log(
+                now,
+                "queue_draft",
+                "refused: no send permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not send or queue mail".into());
+        }
+        if !confirmed {
+            self.log(
+                now,
+                "queue_draft",
+                "refused: confirmation required (always for sending)".into(),
+                false,
+                "no state changed",
+            );
+            return Err("confirmation required for this action".into());
+        }
+        let Some(draft) = self.store.drafts.iter().find(|d| d.id == draft_id).cloned() else {
+            self.log(
+                now,
+                "queue_draft",
+                format!("no draft {draft_id}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no draft with id {draft_id}"));
+        };
+        match draft.queue_outbox(now) {
+            Ok(entry) => {
+                // Materialize into the Outbox as a queued message,
+                // mirroring the GUI; it is labelled queued.
+                if let Some(outbox) = self
+                    .store
+                    .system_folder(&draft.account_id, FolderKind::Outbox)
+                    .map(|f| f.id.clone())
+                {
+                    let from = self.from_address(&draft.account_id);
+                    let mut msg = draft.to_message(&outbox, from, now);
+                    msg.id = format!("outbox-{}", draft.id);
+                    msg.flags.draft = false;
+                    self.store.messages.retain(|m| m.id != msg.id);
+                    self.store.messages.push(msg);
+                }
+                self.store.drafts.retain(|d| d.id != draft.id);
+                self.outbox.push(entry.clone());
+                self.log(
+                    now,
+                    "queue_draft",
+                    format!(
+                        "draft {draft_id} {:?} to {:?} queued in Outbox (not sent: no SMTP yet)",
+                        draft.subject, draft.to
+                    ),
+                    true,
+                    "trash the queued Outbox message to undo",
+                );
+                Ok(entry)
+            }
+            Err(errors) => {
+                self.log(
+                    now,
+                    "queue_draft",
+                    format!("draft {draft_id} invalid: {}", errors.join("; ")),
+                    false,
+                    "no state changed",
+                );
+                Err(format!("cannot queue: {}", errors.join("; ")))
+            }
+        }
+    }
+
+    /// SMTP send. Always refuses until sending exists, whatever
+    /// the permissions, and the attempt is audited so an agent
+    /// cannot quietly believe mail went out.
+    pub fn send_message(
+        &mut self,
+        draft_id: &str,
+        _confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        self.log(
+            now,
+            "send_message",
+            format!("refused send of {draft_id}: SMTP not implemented"),
+            false,
+            "no state changed; nothing was sent",
+        );
+        Err(
+            "SMTP sending is not implemented yet in Crabby Mail; queue_draft queues to the Outbox instead"
+                .into(),
+        )
+    }
+
+    pub fn audit(&self) -> &[AuditEntry] {
+        &self.audit
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::demo_mailbox;
+
+    fn demo_api(perms: AgentPermissions) -> (AgentApi, String, String) {
+        let store = demo_mailbox(1_700_000_000);
+        let account = store.accounts[0].id.clone();
+        let inbox = store
+            .system_folder(&account, FolderKind::Inbox)
+            .unwrap()
+            .id
+            .clone();
+        (AgentApi::new(store, perms), account, inbox)
+    }
+
+    #[test]
+    fn default_grant_reads_metadata_only() {
+        let (mut api, _account, inbox) = demo_api(AgentPermissions::default());
+        let now = 1_700_000_100;
+        let folders = api.list_folders().unwrap();
+        assert!(folders.iter().any(|f| f.kind == "inbox"));
+        let messages = api.list_messages(&inbox).unwrap();
+        assert!(!messages.is_empty());
+        // Snippets are body text: withheld without the body grant.
+        assert!(messages.iter().all(|m| m.snippet.is_empty()));
+        let id = messages[0].id.clone();
+        assert!(api.read_message(&id, now).is_err());
+        assert!(api.mark_read(&id, true, true, now).is_err());
+        assert!(api.trash_message(&id, true, now).is_err());
+        assert_eq!(api.audit().len(), 3);
+        assert!(api.audit().iter().all(|e| !e.ok));
+    }
+
+    #[test]
+    fn metadata_search_cannot_probe_bodies() {
+        let (mut api, _account, _inbox) = demo_api(AgentPermissions::default());
+        let now = 1_700_000_100;
+        // A word that occurs only in some demo body, not metadata.
+        let body_word = api
+            .store
+            .messages
+            .iter()
+            .flat_map(|m| m.body_text.split_whitespace())
+            .find(|w| {
+                let w = w.to_ascii_lowercase();
+                w.len() > 6
+                    && w.chars().all(|c| c.is_ascii_alphabetic())
+                    && !api.store.messages.iter().any(|m| {
+                        m.subject.to_ascii_lowercase().contains(&w)
+                            || m.from.email.to_ascii_lowercase().contains(&w)
+                    })
+            })
+            .map(|w| w.to_ascii_lowercase());
+        if let Some(word) = body_word {
+            let hits = api.search_messages(&word, None, false, now).unwrap();
+            assert!(
+                hits.is_empty(),
+                "body word {word:?} leaked via metadata search"
+            );
+        }
+        // Subject search still works and is not body-audited.
+        let subject_word = api.store.messages[0]
+            .subject
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .to_string();
+        assert!(!api
+            .search_messages(&subject_word, None, false, now)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn body_reads_audited_and_html_omitted() {
+        let perms = AgentPermissions {
+            can_read_body: true,
+            ..AgentPermissions::default()
+        };
+        let (mut api, _account, inbox) = demo_api(perms);
+        let now = 1_700_000_100;
+        let id = api.list_messages(&inbox).unwrap()[0].id.clone();
+        let view = api.read_message(&id, now).unwrap();
+        assert!(!view.body_text.is_empty());
+        assert_eq!(api.audit().len(), 1);
+        assert!(api.audit()[0].ok);
+        assert!(!api.audit()[0]
+            .detail
+            .contains(&view.body_text[..20.min(view.body_text.len())]));
+    }
+
+    #[test]
+    fn control_flow_and_fake_sent_refusals() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_read_body: false,
+            can_control: true,
+            can_send: false,
+            require_confirmation: true,
+        };
+        let (mut api, account, inbox) = demo_api(perms);
+        let now = 1_700_000_100;
+        let id = api.list_messages(&inbox).unwrap()[0].id.clone();
+        assert!(api.mark_read(&id, true, false, now).is_err());
+        api.mark_read(&id, true, true, now).unwrap();
+        api.set_flagged(&id, true, true, now).unwrap();
+        let sent = api
+            .store
+            .system_folder(&account, FolderKind::Sent)
+            .unwrap()
+            .id
+            .clone();
+        assert!(api.move_message(&id, &sent, true, now).is_err());
+        api.trash_message(&id, true, now).unwrap();
+        // Second trash = permanent delete territory: refused.
+        assert!(api.trash_message(&id, true, now).is_err());
+        assert!(api.store.message(&id).is_some());
+    }
+
+    #[test]
+    fn queue_needs_send_grant_and_always_confirmation_never_sent() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_read_body: false,
+            can_control: true,
+            can_send: false,
+            require_confirmation: false,
+        };
+        let (mut api, account, _inbox) = demo_api(perms);
+        let now = 1_700_000_100;
+        let draft = api
+            .create_draft(
+                &account,
+                vec!["friend@example.com".into()],
+                "Hello",
+                "Body",
+                false,
+                now,
+            )
+            .unwrap();
+        assert!(api.queue_draft(&draft, true, now).is_err());
+        api.permissions.can_send = true;
+        // Confirmation always required for sending, even though
+        // the host disabled it for ordinary control.
+        assert!(api.queue_draft(&draft, false, now).is_err());
+        let entry = api.queue_draft(&draft, true, now).unwrap();
+        assert!(entry.state.label().contains("not implemented"));
+        let outbox = api
+            .store
+            .system_folder(&account, FolderKind::Outbox)
+            .unwrap()
+            .id
+            .clone();
+        assert!(api
+            .list_messages(&outbox)
+            .unwrap()
+            .iter()
+            .any(|m| m.subject == "Hello"));
+        // Nothing landed in Sent, and send still refuses.
+        let sent = api
+            .store
+            .system_folder(&account, FolderKind::Sent)
+            .unwrap()
+            .id
+            .clone();
+        assert!(api
+            .list_messages(&sent)
+            .unwrap()
+            .iter()
+            .all(|m| m.subject != "Hello"));
+        assert!(api.send_message(&draft, true, now).is_err());
+        assert!(api
+            .audit()
+            .iter()
+            .any(|e| e.action == "send_message" && !e.ok));
+    }
+
+    #[test]
+    fn actions_catalog_marks_unavailable_verbs() {
+        let (api, _a, _i) = demo_api(AgentPermissions::default());
+        let actions = api.actions();
+        let find = |name: &str| actions.iter().find(|a| a.name == name).unwrap();
+        assert!(!find("read_message").allowed);
+        assert!(find("queue_draft").requires_confirmation);
+        assert!(!find("send_message").allowed);
+        assert!(!find("delete_permanently").allowed);
+        assert!(!find("sync_account").allowed);
+    }
+}

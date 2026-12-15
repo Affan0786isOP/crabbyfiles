@@ -19,10 +19,6 @@ cargo run --manifest-path crates/crabby-mail/Cargo.toml -- --once
 cargo test --manifest-path crates/crabby-mail/Cargo.toml
 ```
 
-This crate is standalone while P1 suite apps land in parallel (it
-carries an empty `[workspace]` table and is not yet in the root
-workspace members). When the coordinator adds it to the root
-`Cargo.toml`, delete that empty table.
 
 ## What works
 
@@ -74,3 +70,19 @@ workspace members). When the coordinator adds it to the root
   vault integration are future work.
 - Date labels in the core are UTC; local-timezone rendering is a
   platform-layer follow-up.
+
+## Agent API
+
+`src/agent.rs` is a semantic facade for agents/automation,
+following the suite pattern: explicit permissions, confirmation
+for control actions, and an audit entry for every control attempt
+and sensitive read. Message bodies need their own `can_read_body`
+grant (default off; snippets withheld and bodies unsearched
+without it, reads always audited). Queueing a draft needs the
+separate `can_send` grant and always explicit confirmation, and
+still only queues to the Outbox labelled not-sent; `send_message`
+always refuses until SMTP exists. There is no permanent-delete
+verb (trash only), no move into Sent/Outbox (that would fake a
+sent state), and no rules/account/sync verbs. Library facade
+only, not a network service or MCP endpoint, until a suite agent
+bus with caller authentication exists.

@@ -7,17 +7,25 @@
 //! find-in-page, reader-mode text extraction from supplied HTML,
 //! privacy settings and clear-data, address suggestions.
 //!
+//! `agent` adds the semantic agent facade (permissions,
+//! confirmation, audit; history behind its own grant).
+//!
 //! What is honestly NOT here yet: a web engine. External URLs are
 //! recorded and shown on an explanatory page; nothing fetches or
 //! renders web pages. Building Crabby's own engine (HTML/CSS/JS)
 //! is the long-term work this shell is shaped for — see README.md.
 
+pub mod agent;
 pub mod library;
 pub mod png;
 pub mod session;
 pub mod tools;
 pub mod url;
 
+pub use agent::{
+    ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
+    TabView,
+};
 pub use library::{
     filename_from_url, human_bytes, sanitize_filename, Bookmark, Bookmarks, Download,
     DownloadState, Downloads, History, HistoryEntry,

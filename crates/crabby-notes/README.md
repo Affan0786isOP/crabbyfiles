@@ -7,11 +7,6 @@ import/export — on the shared Crabby UI engine (own
 platform/render/text/theme crates, pure Rust, no frameworks, no
 webview, no new dependencies, no emojis).
 
-The crate is intentionally standalone for now: it carries its own
-empty `[workspace]` table so it builds without touching the root
-workspace. Suite integration only needs to add
-`crates/crabby-notes` to the root members list (and drop that
-table).
 
 ## Run
 
@@ -61,7 +56,23 @@ not an image or emoji.
   save/load; markdown export with front matter and import that
   also accepts plain markdown (first `# heading` or file name
   as title), single-note and whole-directory.
+- `agent` — semantic facade: metadata reads, audited body reads
+  behind their own permission, create/update/tag/trash/restore
+  behind permissions + confirmation.
 - `png` — dependency-free PNG writer for headless screenshot QA.
+
+## Agent API
+
+`src/agent.rs` follows the suite pattern: explicit permissions,
+confirmation for control actions, and an audit entry for every
+control attempt and sensitive read. Note bodies need their own
+`can_read_body` grant (default off; excerpts withheld and bodies
+unsearched without it, reads always audited). There is no purge
+or empty-trash verb (trash/restore only), no notebook deletion,
+and no attachment/import/export verbs (filesystem stays
+user-only). Library facade only, not a network service or MCP
+endpoint, until a suite agent bus with caller authentication
+exists.
 
 ## Tests
 

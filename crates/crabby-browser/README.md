@@ -62,12 +62,28 @@ restore closed, Alt+Left/Right, Ctrl +/-/0 zoom, F5 reload.
 - `src/url.rs` — address parsing/normalization, internal pages.
 - `src/session.rs` — tabs and session restore format.
 - `src/library.rs` — history, bookmarks, downloads.
+- `src/agent.rs` — semantic agent facade: tabs/bookmarks/
+  downloads reads, audited history reads behind their own
+  permission, control + erasure behind confirmation.
 - `src/tools.rs` — find-in-page, reader extraction, privacy,
   clear-data, suggestions.
 - `src/png.rs` — zero-dependency PNG encoder for `--render`.
 - `src/main.rs` — GUI shell on the engine crates.
 
-The crate carries an empty `[workspace]` table so it builds
-standalone before joining the root workspace; remove that table
-when adding it to the root `members` list. The library itself has
-no dependencies; only the binary uses the engine crates.
+The library itself has no dependencies; only the binary uses the
+engine crates.
+
+## Agent API
+
+`src/agent.rs` is a semantic facade for agents/automation,
+following the suite pattern: explicit permissions, confirmation
+for control actions, and an audit entry for every control attempt
+and sensitive read. Browsing history needs its own
+`can_read_history` grant (default off, always audited); erasing
+history or browsing data always requires explicit confirmation;
+privacy settings are read-only (never agent-writable). Opening a
+tab records the address on the no-engine page, exactly like the
+GUI: nothing is fetched or rendered, and there is no
+start-download verb. Library facade only, not a network service
+or MCP endpoint, until a suite agent bus with caller
+authentication exists.

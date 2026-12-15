@@ -13,12 +13,21 @@
 //!   normalized-subject fallback for reply chains),
 //! - search / filter, compose drafts with autosave state,
 //! - rules / filters (conditions -> move, mark read, flag, label),
-//! - a local JSON store on disk under an app-data-dir abstraction.
+//! - a local JSON store on disk under an app-data-dir abstraction,
+//! - a semantic agent facade (`agent`: permissions, confirmation,
+//!   audit; bodies and queue-to-Outbox behind their own grants).
 //!
 //! Honest stub: IMAP sync and SMTP sending are NOT implemented.
 //! [`sync_account`] and [`send_message`] always return
 //! [`SyncError::NotImplemented`]; the UI shows a "not connected"
 //! state and queued mail lands in the Outbox, never a fake "sent".
+
+pub mod agent;
+
+pub use agent::{
+    ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
+    FolderView, MessageSummary, MessageView,
+};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
