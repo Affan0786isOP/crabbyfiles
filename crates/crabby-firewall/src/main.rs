@@ -1251,13 +1251,13 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
                 d.x() + 44.0,
                 d.y() + 44.0,
                 16.0,
-                if plan.destructive { RED } else { BRAND },
+                if plan.destructive() { RED } else { BRAND },
                 Color::WHITE,
-                !plan.destructive,
+                !plan.destructive(),
             );
             text.draw(p, title, d.x() + 72.0, d.y() + 50.0, 19.0, t.text);
             let mut y = d.y() + 88.0;
-            for line in text.wrap(&plan.summary, 14.0, d.width() - 56.0) {
+            for line in text.wrap(&plan.summary(), 14.0, d.width() - 56.0) {
                 text.draw(p, &line, d.x() + 28.0, y, 14.0, t.text);
                 y += 21.0;
             }
@@ -1295,13 +1295,13 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
                 );
             }
             y += box_h + 26.0;
-            for warn in &plan.warnings {
+            for warn in plan.warnings() {
                 for line in text.wrap(warn, 13.0, d.width() - 56.0) {
                     text.draw(p, &line, d.x() + 28.0, y, 13.0, AMBER);
                     y += 19.0;
                 }
             }
-            if plan.requires_privilege && !app.snap.status.privileged {
+            if plan.requires_privilege() && !app.snap.status.privileged {
                 text.draw(
                     p,
                     "Needs root/admin: the OS will ask for your password (pkexec).",
@@ -1319,7 +1319,7 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32, dialog: 
                 p,
                 confirm,
                 "Confirm",
-                if plan.destructive { 2 } else { 1 },
+                if plan.destructive() { 2 } else { 1 },
             );
         }
         Dialog::NewRule(form) => {

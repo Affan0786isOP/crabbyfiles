@@ -1543,6 +1543,32 @@ impl AgentPolicy {
     }
 }
 
+impl AgentPolicy {
+    /// Authorize one catalog action (`security.status`, …) and audit
+    /// the decision either way. Unknown actions are denied. Only
+    /// `Decision::Allow` may proceed: `NeedsConfirmation` means a
+    /// human must confirm that exact action first (there is no
+    /// confirmation token yet, so hosts must not treat a prior or
+    /// generic confirmation as covering a different action/target).
+    /// The `api_*` payload renderers below are host-internal: call
+    /// this first, never expose them directly to an agent/MCP tool.
+    pub fn authorize(
+        &self,
+        action_id: &str,
+        agent_api_enabled: bool,
+        actor: &str,
+        target: &str,
+        audit: &mut AuditLog,
+    ) -> Decision {
+        let decision = match AGENT_ACTIONS.iter().find(|a| a.id == action_id) {
+            Some(action) => self.evaluate(action.scope, agent_api_enabled),
+            None => Decision::Deny(format!("unknown action {action_id}")),
+        };
+        audit.append(actor, action_id, target, &decision, decision.reason());
+        decision
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Decision {
     Allow,
@@ -1624,7 +1650,19 @@ fn audit_hash(
     detail: &str,
     prev: &str,
 ) -> String {
-    let canonical = format!("{seq}|{unix}|{actor}|{action}|{target}|{decision}|{detail}|{prev}");
+    let mut canonical = String::from("crabby-security-audit-v2");
+    for field in [
+        seq.to_string(),
+        unix.to_string(),
+        actor.to_string(),
+        action.to_string(),
+        target.to_string(),
+        decision.to_string(),
+        detail.to_string(),
+        prev.to_string(),
+    ] {
+        canonical.push_str(&format!("|{}:{}", field.len(), field));
+    }
     hex(&foundation::crypto::sha256(canonical.as_bytes()))
 }
 
@@ -1632,7 +1670,7 @@ fn audit_hash(
 /// entry breaks every later hash, which [`AuditLog::verify`] catches.
 #[derive(Clone, Debug, Default)]
 pub struct AuditLog {
-    pub entries: Vec<AuditEntry>,
+    entries: Vec<AuditEntry>,
 }
 
 impl AuditLog {
@@ -1640,6 +1678,9 @@ impl AuditLog {
         Self {
             entries: Vec::new(),
         }
+    }
+    pub fn entries(&self) -> &[AuditEntry] {
+        &self.entries
     }
     pub fn append(
         &mut self,
@@ -1710,7 +1751,7 @@ impl AuditLog {
         &self.entries[start..]
     }
     pub fn serialize(&self) -> String {
-        let mut out = String::from("# crabby-security audit v1\n");
+        let mut out = String::from("# crabby-security audit v2\n");
         for e in &self.entries {
             out.push_str(&format!(
                 "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
@@ -2280,7 +2321,7 @@ mod tests {
         assert_eq!(log.tail(2).len(), 2);
 
         let parsed = AuditLog::parse(&log.serialize()).unwrap();
-        assert_eq!(parsed.entries, log.entries);
+        assert_eq!(parsed.entries(), log.entries());
 
         let mut tampered = log.clone();
         tampered.entries[0].detail = "edited".into();
@@ -2289,6 +2330,50 @@ mod tests {
         deleted.entries.remove(1);
         assert!(deleted.verify().is_err());
         assert!(AuditLog::parse(&tampered.serialize()).is_err());
+    }
+
+    #[test]
+    fn authorize_audits_every_decision() {
+        let mut policy = AgentPolicy::new();
+        let mut audit = AuditLog::new();
+        // Master switch off, then ungranted, then unknown: all deny.
+        assert!(matches!(
+            policy.authorize("security.status", false, "agent-1", "-", &mut audit),
+            Decision::Deny(_)
+        ));
+        assert!(matches!(
+            policy.authorize("security.status", true, "agent-1", "-", &mut audit),
+            Decision::Deny(_)
+        ));
+        assert!(matches!(
+            policy.authorize("security.explode", true, "agent-1", "-", &mut audit),
+            Decision::Deny(_)
+        ));
+        policy.set_granted(AgentScope::ReadStatus, true).unwrap();
+        assert_eq!(
+            policy.authorize("security.status", true, "agent-1", "-", &mut audit),
+            Decision::Allow
+        );
+        // Granted write still cannot proceed without confirmation.
+        policy.set_granted(AgentScope::ManageQuarantine, true).unwrap();
+        assert!(matches!(
+            policy.authorize(
+                "security.quarantine.delete",
+                true,
+                "agent-1",
+                "entry-1",
+                &mut audit
+            ),
+            Decision::NeedsConfirmation(_)
+        ));
+        assert_eq!(audit.entries().len(), 5);
+        assert!(audit.verify().is_ok());
+        let decisions: Vec<&str> = audit
+            .entries()
+            .iter()
+            .map(|e| e.decision.as_str())
+            .collect();
+        assert_eq!(decisions, vec!["deny", "deny", "deny", "allow", "confirm"]);
     }
 
     #[test]

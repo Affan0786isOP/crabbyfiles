@@ -102,10 +102,21 @@ In `src/lib.rs` (`AgentSession`). An agent never touches argv:
 - **Mutations** need permission **and** explicit human confirmation;
   a granted request returns the `PlannedCommand` for the host to run
   via `execute_plan`. The agent layer executes nothing itself.
+  `PlannedCommand` is sealed (only the planners construct one) and
+  `execute_plan` additionally allowlists the backend programs
+  (`ufw`/`nft`/`iptables`/`netsh`/`pfctl`), so neither an agent nor
+  a host bug can hand it an arbitrary program/argv. Caveat: the
+  `confirmed: bool` is still caller-asserted and is checked before
+  the exact plan exists — a future transport must bind confirmation
+  to the planned command (e.g. a one-shot token over its hash),
+  and destructive actions have no typed-phrase step yet.
 - **Audit**: every request — read, planned, denied, or
   needs-confirmation — is appended to `audit_log()` with sequence,
-  actor, action, target, outcome and detail (including the exact
-  command that was planned).
+  timestamp, actor, action, target, outcome and detail (including
+  the exact command that was planned). Entries are SHA-256
+  hash-chained (`verify_audit()`); the log is in-memory until a
+  host persists it, and tail truncation needs an externally
+  anchored head hash to detect.
 - **JSON**: `snapshot_to_json` / `rule_to_json` for host integration;
   `--once --json` prints the same shape.
 

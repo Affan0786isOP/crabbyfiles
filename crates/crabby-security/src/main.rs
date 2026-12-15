@@ -1433,7 +1433,7 @@ fn draw_agent(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     text.draw(
         p,
-        &format!("{} entries", app.audit.entries.len()),
+        &format!("{} entries", app.audit.entries().len()),
         audit.x() + 16.0,
         audit.y() + 29.0,
         13.0,

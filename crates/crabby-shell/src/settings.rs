@@ -7,7 +7,15 @@
 //! rows that only persist a preference say "stored" in their
 //! description until a compositor/audio backend applies them.
 //! Telemetry is not a preference: Crabby collects none, so the row
-//! is locked off. Preferences persist to
+//! is locked off.
+//!
+//! Agent posture: there is deliberately **no** agent API / MCP
+//! surface here yet — no permissions model, no confirmation flow,
+//! and no audit log. [`apply`] is a human-GUI entry point only and
+//! must not be exposed to an agent or MCP tool as-is; rows flagged
+//! by [`is_sensitive`] (auto-login, location, microphone, camera)
+//! would additionally need per-action human confirmation and an
+//! audit entry before any such exposure. Preferences persist to
 //! `~/.config/crabby/settings.toml` (foundation Config TOML subset);
 //! `CRABBY_SETTINGS_FILE` overrides the path for tests/screenshots.
 
@@ -266,6 +274,25 @@ impl Settings {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
+        // Privacy preferences: owner-only on unix (0600), matching
+        // the quarantine/audit handling elsewhere in the suite.
+        #[cfg(unix)]
+        {
+            // (tail via return: cfg'd block is a statement, not tail)
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&path)?;
+            // mode() only applies on creation; tighten existing files.
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+            return f.write_all(self.to_config().serialize().as_bytes());
+        }
+        #[cfg(not(unix))]
         std::fs::write(&path, self.to_config().serialize())
     }
 }
@@ -822,8 +849,22 @@ pub enum Effect {
     Brightness,
 }
 
+/// Rows whose change weakens sign-in or grants sensor/location
+/// access. Human GUI clicks apply them directly today (stored
+/// preferences, not yet system-applied); any future agent/MCP
+/// exposure must gate these behind a granted permission, explicit
+/// per-action human confirmation, and an audit entry.
+pub fn is_sensitive(id: &str) -> bool {
+    matches!(
+        id,
+        "accounts.auto_login" | "privacy.location" | "privacy.microphone" | "privacy.camera"
+    )
+}
+
 /// Apply one interaction. Returns the effect + a status line.
 /// Locked/info rows are no-ops with an explanatory status.
+/// Human-GUI only: no permission check, confirmation, or audit —
+/// see the module-level agent posture note.
 pub fn apply(s: &mut Settings, id: &str, action: Action) -> (Effect, String) {
     let step_pct = |v: u8, d: i32| (v as i32 + d * 5).clamp(0, 100) as u8;
     match (id, action) {
@@ -966,7 +1007,7 @@ pub fn apply(s: &mut Settings, id: &str, action: Action) -> (Effect, String) {
                 format!("Large cursor {} (stored)", on_off(s.large_cursor)),
             )
         }
-        _ => (Effect::None, String::new()),
+        _ => (Effect::None, format!("Unknown setting: {id}")),
     }
 }
 
@@ -1057,5 +1098,28 @@ mod tests {
         apply(&mut s, "personalization.theme", Action::Choice(1));
         assert_eq!(s.theme, "dark");
         assert_eq!(Category::Display.shifted(-1), Category::Accessibility);
+    }
+
+    #[test]
+    fn sensitive_rows_and_safe_defaults() {
+        // Deny-by-default posture for sign-in/sensors.
+        let s = Settings::default();
+        assert!(!s.auto_login && !s.location && !s.microphone && !s.camera);
+        for id in [
+            "accounts.auto_login",
+            "privacy.location",
+            "privacy.microphone",
+            "privacy.camera",
+        ] {
+            assert!(is_sensitive(id), "{id}");
+        }
+        assert!(!is_sensitive("personalization.theme"));
+        assert!(!is_sensitive("privacy.telemetry")); // locked, not sensitive-toggleable
+        // Unknown ids are an explicit no-op, never a silent mutation.
+        let mut s = Settings::default();
+        let before = s.clone();
+        let (_, status) = apply(&mut s, "privacy.explode", Action::Toggle);
+        assert_eq!(s, before);
+        assert!(status.contains("Unknown setting"));
     }
 }
