@@ -1,6 +1,6 @@
 [package]
 name = "render"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 description = "Software renderer for CrabbyFiles: framebuffer and anti-aliased painter. No external dependencies."
 license = "MIT"
