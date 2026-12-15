@@ -1152,7 +1152,7 @@ impl App {
             24.0,
             Color::from_argb_u32(0x3800_0000),
         );
-        p.rounded_rect(r, 8.0, t.surface);
+        p.rounded_rect(r, 8.0, t.dialog_surface());
         p.border(r, 8.0, 1.0, t.border);
 
         // Header: icon + name + subtitle
@@ -1186,7 +1186,7 @@ impl App {
             p.rounded_rect(icon_r, 10.0, t.accent.with_alpha(46));
             // Document sheet with folded corner lines.
             let sheet = Rect::new(icon_r.left() + 14.0, icon_r.top() + 9.0, 20.0, 30.0);
-            p.rounded_rect(sheet, 3.0, t.surface);
+            p.rounded_rect(sheet, 3.0, t.dialog_surface());
             p.border(sheet, 3.0, 1.0, t.accent.with_alpha(150));
             for i in 0..3 {
                 let ly = sheet.top() + 10.0 + i as f32 * 6.0;
