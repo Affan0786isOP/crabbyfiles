@@ -4,6 +4,8 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod settings;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DesktopApp {
     pub name: String,
