@@ -1,4 +1,4 @@
-# Crabby Mail (P1)
+# Crabby Mail
 
 Local-first mail client for the Crabby suite, built on the Crabby UI
 engine (own platform/render/text/theme crates, pure Rust, no
@@ -19,10 +19,6 @@ cargo run --manifest-path crates/crabby-mail/Cargo.toml -- --once
 cargo test --manifest-path crates/crabby-mail/Cargo.toml
 ```
 
-This crate is standalone while P1 suite apps land in parallel (it
-carries an empty `[workspace]` table and is not yet in the root
-workspace members). When the coordinator adds it to the root
-`Cargo.toml`, delete that empty table.
 
 ## What works
 
@@ -58,19 +54,51 @@ workspace members). When the coordinator adds it to the root
   keyboard navigation (Up/Down, Delete, Tab in compose, Ctrl+N,
   Ctrl+S).
 
-## What is stubbed (honestly)
+## Network: IMAP / SMTP
 
-- **IMAP sync and SMTP sending are not implemented.**
-  `sync_account` / `send_message` in the core always return
-  `SyncError::NotImplemented`. The UI shows "Not connected" /
-  "Demo data - local only", and composed mail queues in the Outbox
-  labeled as queued — never as sent. No real account login exists.
-- The seeded mailbox is labeled demo data (example/local
-  addresses), persisted on first launch so local edits survive.
+Implemented in `src/protocol.rs` over the foundation TLS 1.3
+client (implicit TLS and STARTTLS; no downgrade path):
+
+- IMAP: greeting/capability, `LOGIN`, `LIST` folders (special-use
+  mapping), `SELECT`/`EXAMINE`, `UID SEARCH`, header fetch and
+  full-message fetch (`BODY.PEEK`, so fetching never marks mail
+  read), `UID STORE` flags, `NOOP`/`LOGOUT`. Sync mirrors the
+  folder list and imports the newest Inbox messages, de-duplicated
+  by UIDVALIDITY+UID and Message-ID, refreshing flags on re-sync.
+- SMTP submission: `EHLO`, `STARTTLS`, `AUTH PLAIN` (LOGIN
+  fallback), `MAIL FROM`, per-recipient `RCPT TO` (partial
+  rejection reported), `DATA` with dot-stuffing; Bcc is
+  envelope-only.
+- Offline outbox queue persisted in the local store (envelope +
+  raw message, never credentials), exponential backoff, crash
+  recovery (`Sending` reloads as `Queued`), sent mail moves
+  Outbox -> Sent. Connection states (connecting / TLS / signing
+  in / connected / selected / offline / failed) drive the UI dot
+  and footer; green only when actually connected.
+- Secrets: passwords live only in a redacted, zero-on-drop
+  `Secret`, are refused on plaintext transports (`LOGINDISABLED`
+  honoured), are scrubbed out of server error text, and are never
+  logged or persisted. All command/header interpolation is
+  injection-checked; response sizes are capped.
+
+Tests are mock-server only (loopback sockets scripted in-process,
+fake passwords, simulated STARTTLS upgrade): no real account is
+contacted. The real STARTTLS upgrade runs the foundation TLS
+handshake and still needs a TLS-server fixture / real-server
+interop test.
+
+## Honest limits
+
+- No account-setup or credential-vault UI yet: until an account
+  is configured programmatically the window opens on the labeled
+  demo mailbox (example/local addresses). Password auth only
+  (no OAuth2/XOAUTH2); no IMAP IDLE/CONDSTORE/APPEND.
+- TLS is the foundation TLS 1.3-only client; servers requiring
+  TLS 1.2 will fail the handshake. No revocation checking (see
+  `foundation::tls_client`).
 - HTML bodies are stored but not rendered; the reading pane shows
   plain text only (no remote content).
 - Charset handling is UTF-8 lossy (plus Latin-1 encoded-words);
-  full transcoding, IMAP folder mapping, OAuth, and credential
-  vault integration are future work.
+  full transcoding is future work.
 - Date labels in the core are UTC; local-timezone rendering is a
   platform-layer follow-up.

@@ -2,10 +2,12 @@
 //! platform/render/text/theme crates, no frameworks, no new
 //! dependencies, no emojis: icons are drawn vector shapes).
 //!
-//! P1 is local-first and honest about it: the mailbox is labeled
-//! demo data persisted as JSON under the app data dir, IMAP sync
-//! and SMTP sending are stubbed in the core crate, and composed
-//! mail queues in the Outbox — it is never shown as sent.
+//! Local-first and honest about it: IMAP sync and SMTP sending
+//! are implemented in the core crate over TLS with a persistent
+//! offline Outbox queue, but until an account is configured the
+//! mailbox is labeled demo data persisted as JSON under the app
+//! data dir, and composed mail is never shown as sent before the
+//! server accepts it.
 //!
 //!   crabby-mail [--theme light|dark|glass] [--view inbox|compose]
 //!   crabby-mail --render out.png   (headless screenshot, demo data)
@@ -433,6 +435,26 @@ impl App {
             Ok(entry) => {
                 let draft = state.draft.clone();
                 self.compose = None;
+                // Persistent offline queue entry (envelope + raw
+                // message, never credentials): drained by SMTP
+                // when an account is connected.
+                let outgoing = OutgoingMessage::from_draft(&draft, self.from_address(), now_unix());
+                match QueuedMessage::new(
+                    &format!("queue-{}", draft.id),
+                    &self.account_id,
+                    &draft.id,
+                    &outgoing,
+                    now_unix(),
+                ) {
+                    Ok(queued) => {
+                        self.store.outbox_queue.retain(|q| q.id != queued.id);
+                        self.store.outbox_queue.push(queued);
+                    }
+                    Err(e) => {
+                        self.status = format!("Cannot queue: {e}");
+                        return;
+                    }
+                }
                 // Materialize into the Outbox as a queued message.
                 if let Some(outbox) = self
                     .store
@@ -1081,12 +1103,14 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             12.5,
             NAVY_MUTED,
         );
-        // Honest connection state: amber dot, never a green "online".
-        p.circle(
-            Point::new(card.x() + 20.0, card.bottom() - 15.0),
-            4.0,
-            Color::rgb(0xf5, 0x9e, 0x0b),
-        );
+        // Honest connection state: green only when actually
+        // connected, red on failure, amber otherwise.
+        let dot = match acc.sync_state {
+            SyncState::Connected => Color::rgb(0x22, 0xc5, 0x5e),
+            SyncState::Failed => Color::rgb(0xef, 0x44, 0x44),
+            _ => Color::rgb(0xf5, 0x9e, 0x0b),
+        };
+        p.circle(Point::new(card.x() + 20.0, card.bottom() - 15.0), 4.0, dot);
         text.draw(
             p,
             acc.sync_state.label(),
@@ -1699,7 +1723,23 @@ fn draw_reading(app: &App, text: &Text, p: &mut Painter, l: &Layout, _now: i64) 
 fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     p.fill_rect(l.footer, NAVY_DEEP);
     let left = if app.status.is_empty() {
-        "Local demo mailbox - no account connected - IMAP/SMTP sync not implemented yet".to_string()
+        {
+            let queued = app.store.outbox_queue.len();
+            let base = match app.account().map(|a| a.sync_state) {
+                Some(SyncState::Connected) => "Connected via IMAP/SMTP over TLS".to_string(),
+                Some(SyncState::Offline) | Some(SyncState::OfflineStub) => {
+                    "Offline - queued mail will retry".to_string()
+                }
+                Some(SyncState::Failed) => "Connection failed - mail stays queued".to_string(),
+                _ => "Demo mailbox - no account connected - IMAP/SMTP ready when configured"
+                    .to_string(),
+            };
+            if queued > 0 {
+                format!("{base} - {queued} queued in Outbox")
+            } else {
+                base
+            }
+        }
     } else {
         app.status.clone()
     };
@@ -1861,7 +1901,7 @@ fn draw_compose(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     // Honest send state + validation, left of the buttons.
     let errors = draft.validate();
     let note = if errors.is_empty() {
-        "Send stubbed: queues in Outbox.".to_string()
+        "Queues in Outbox until connected.".to_string()
     } else {
         format!("To queue: {}", errors.join("; "))
     };
@@ -2075,7 +2115,7 @@ fn print_once() {
     let store = demo_mailbox(now_unix());
     let acc = &store.accounts[0];
     println!(
-        "Crabby Mail P1 - {} <{}> - {}",
+        "Crabby Mail - {} <{}> - {}",
         acc.display_name,
         acc.email,
         acc.sync_state.label()
