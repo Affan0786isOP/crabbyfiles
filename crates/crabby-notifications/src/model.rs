@@ -1,0 +1,1333 @@
+//! Notification model: the UI-free core of Crabby Notifications.
+//!
+//! A [`Center`] owns live notifications, closed-notification
+//! history, per-app permissions and the focus (do-not-disturb)
+//! mode. Posting runs a delivery decision (banner, silent
+//! history, or suppressed) from urgency + per-app permission +
+//! focus mode + quiet hours. Grouping is by app, with an
+//! optional per-notification thread key shown inside the group.
+//!
+//! Times are Unix seconds supplied by the caller, so every rule
+//! is deterministic and unit-testable. Critical notifications
+//! never auto-expire (freedesktop convention); other urgencies
+//! expire at their deadline or a default TTL.
+
+pub const MAX_TITLE_CHARS: usize = 120;
+pub const MAX_BODY_CHARS: usize = 1000;
+pub const MAX_ACTIONS: usize = 5;
+pub const DEFAULT_TTL_SECS: i64 = 7 * 24 * 3600;
+pub const DEFAULT_MAX_ITEMS: usize = 200;
+pub const DEFAULT_MAX_HISTORY: usize = 500;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Urgency {
+    Low,
+    Normal,
+    Critical,
+}
+
+impl Urgency {
+    pub fn label(self) -> &'static str {
+        match self {
+            Urgency::Low => "Low",
+            Urgency::Normal => "Normal",
+            Urgency::Critical => "Critical",
+        }
+    }
+    /// freedesktop `urgency` hint byte: 0 low, 1 normal, 2 critical.
+    pub fn dbus_byte(self) -> u8 {
+        match self {
+            Urgency::Low => 0,
+            Urgency::Normal => 1,
+            Urgency::Critical => 2,
+        }
+    }
+    pub fn from_dbus_byte(b: u8) -> Urgency {
+        match b {
+            0 => Urgency::Low,
+            2..=u8::MAX => Urgency::Critical,
+            _ => Urgency::Normal,
+        }
+    }
+    pub fn parse(s: &str) -> Option<Urgency> {
+        match s.to_ascii_lowercase().as_str() {
+            "low" => Some(Urgency::Low),
+            "normal" => Some(Urgency::Normal),
+            "critical" | "urgent" => Some(Urgency::Critical),
+            _ => None,
+        }
+    }
+}
+
+/// Where a notification entered the center. Bridge sources are
+/// labelled so the UI never implies a platform path is wired
+/// when it is only designed (see `platform_bridge`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// Posted by a Crabby suite app / the center itself.
+    Local,
+    /// Arrived through the Linux D-Bus server (stub, not wired).
+    DBus,
+    /// Mirrored from a Windows toast (stub, not wired).
+    WindowsToast,
+    /// Mirrored from macOS Notification Center (stub, not wired).
+    MacToast,
+    /// Seeded demo data, always labelled in the UI.
+    Demo,
+}
+
+impl Source {
+    pub fn label(self) -> &'static str {
+        match self {
+            Source::Local => "Crabby app",
+            Source::DBus => "D-Bus (stub)",
+            Source::WindowsToast => "Windows toast (stub)",
+            Source::MacToast => "macOS (stub)",
+            Source::Demo => "Demo data",
+        }
+    }
+    pub fn tag(self) -> &'static str {
+        match self {
+            Source::Local => "local",
+            Source::DBus => "dbus",
+            Source::WindowsToast => "windows",
+            Source::MacToast => "macos",
+            Source::Demo => "demo",
+        }
+    }
+    pub fn from_tag(s: &str) -> Source {
+        match s {
+            "dbus" => Source::DBus,
+            "windows" => Source::WindowsToast,
+            "macos" => Source::MacToast,
+            "demo" => Source::Demo,
+            _ => Source::Local,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotificationAction {
+    pub id: String,
+    pub label: String,
+}
+
+impl NotificationAction {
+    pub fn new(id: impl Into<String>, label: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            label: label.into(),
+        }
+    }
+}
+
+/// Input for [`Center::post`]. `expires_in_secs: None` uses the
+/// default TTL; `Some(0)` (or negative) means "never expires"
+/// for non-critical items, matching freedesktop
+/// `expire_timeout = 0`.
+#[derive(Clone, Debug)]
+pub struct NewNotification {
+    pub app_id: String,
+    pub app_name: String,
+    pub title: String,
+    pub body: String,
+    pub urgency: Urgency,
+    pub category: Option<String>,
+    pub group_key: Option<String>,
+    pub actions: Vec<NotificationAction>,
+    pub expires_in_secs: Option<i64>,
+    pub source: Source,
+    /// freedesktop `replaces_id`: update this live notification
+    /// in place instead of stacking a new one.
+    pub replaces_id: Option<u64>,
+}
+
+impl NewNotification {
+    pub fn new(
+        app_id: impl Into<String>,
+        app_name: impl Into<String>,
+        title: impl Into<String>,
+        body: impl Into<String>,
+    ) -> Self {
+        Self {
+            app_id: app_id.into(),
+            app_name: app_name.into(),
+            title: title.into(),
+            body: body.into(),
+            urgency: Urgency::Normal,
+            category: None,
+            group_key: None,
+            actions: Vec::new(),
+            expires_in_secs: None,
+            source: Source::Local,
+            replaces_id: None,
+        }
+    }
+    pub fn urgency(mut self, u: Urgency) -> Self {
+        self.urgency = u;
+        self
+    }
+    pub fn action(mut self, id: &str, label: &str) -> Self {
+        self.actions.push(NotificationAction::new(id, label));
+        self
+    }
+    pub fn group(mut self, key: &str) -> Self {
+        self.group_key = Some(key.into());
+        self
+    }
+    pub fn category(mut self, c: &str) -> Self {
+        self.category = Some(c.into());
+        self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Notification {
+    pub id: u64,
+    pub app_id: String,
+    pub app_name: String,
+    pub title: String,
+    pub body: String,
+    pub urgency: Urgency,
+    pub category: Option<String>,
+    pub group_key: Option<String>,
+    pub actions: Vec<NotificationAction>,
+    pub created_unix: i64,
+    pub expires_unix: Option<i64>,
+    pub read: bool,
+    pub snoozed_until_unix: Option<i64>,
+    pub source: Source,
+}
+
+impl Notification {
+    pub fn is_snoozed(&self, now_unix: i64) -> bool {
+        self.snoozed_until_unix
+            .map(|t| t > now_unix)
+            .unwrap_or(false)
+    }
+    pub fn is_expired(&self, now_unix: i64) -> bool {
+        // Critical items never auto-expire, even with a deadline.
+        self.urgency != Urgency::Critical
+            && self.expires_unix.map(|t| t <= now_unix).unwrap_or(false)
+    }
+}
+
+/// Focus / do-not-disturb modes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FocusMode {
+    /// Everything banners (subject to per-app permission).
+    Off,
+    /// Only critical notifications banner; the rest land silently.
+    DoNotDisturb,
+    /// Critical plus apps the user allow-listed for focus.
+    Focus,
+}
+
+impl FocusMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            FocusMode::Off => "Off",
+            FocusMode::DoNotDisturb => "Do not disturb",
+            FocusMode::Focus => "Focus",
+        }
+    }
+    pub fn tag(self) -> &'static str {
+        match self {
+            FocusMode::Off => "off",
+            FocusMode::DoNotDisturb => "dnd",
+            FocusMode::Focus => "focus",
+        }
+    }
+    pub fn parse(s: &str) -> Option<FocusMode> {
+        match s.to_ascii_lowercase().as_str() {
+            "off" | "none" => Some(FocusMode::Off),
+            "dnd" | "do-not-disturb" | "donotdisturb" => Some(FocusMode::DoNotDisturb),
+            "focus" => Some(FocusMode::Focus),
+            _ => None,
+        }
+    }
+}
+
+/// A daily quiet-hours window in local minutes-of-day. Wraps
+/// midnight when `start > end` (e.g. 22:00-07:00). While active
+/// it behaves like Do Not Disturb unless a stricter manual mode
+/// is already on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuietHours {
+    pub start_min: u16,
+    pub end_min: u16,
+    pub enabled: bool,
+}
+
+impl Default for QuietHours {
+    fn default() -> Self {
+        Self {
+            start_min: 22 * 60,
+            end_min: 7 * 60,
+            enabled: false,
+        }
+    }
+}
+
+impl QuietHours {
+    pub fn is_active(&self, minute_of_day: u16) -> bool {
+        if !self.enabled || self.start_min == self.end_min {
+            return false;
+        }
+        let m = minute_of_day % 1440;
+        if self.start_min < self.end_min {
+            m >= self.start_min && m < self.end_min
+        } else {
+            m >= self.start_min || m < self.end_min
+        }
+    }
+    pub fn label(&self) -> String {
+        format!(
+            "{:02}:{:02}-{:02}:{:02}",
+            self.start_min / 60,
+            self.start_min % 60,
+            self.end_min / 60,
+            self.end_min % 60
+        )
+    }
+}
+
+/// Per-app permission row. Unknown apps get a default-allow row
+/// created on first post (OS convention), which the user can
+/// then tighten in the Apps tab. This is separate from the
+/// agent API, which is deny-by-default.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AppPermission {
+    pub app_id: String,
+    pub app_name: String,
+    /// May post at all. Off = suppressed (still audited in history).
+    pub allowed: bool,
+    /// May show a banner/toast. Off = silent history only.
+    pub banners: bool,
+    /// May banner while Focus mode is on (critical always may).
+    pub allow_in_focus: bool,
+    /// Keep closed items in history. Off = closed means gone.
+    pub keep_history: bool,
+}
+
+impl AppPermission {
+    pub fn new(app_id: &str, app_name: &str) -> Self {
+        Self {
+            app_id: app_id.into(),
+            app_name: app_name.into(),
+            allowed: true,
+            banners: true,
+            allow_in_focus: false,
+            keep_history: true,
+        }
+    }
+}
+
+/// What happened to a posted notification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Delivery {
+    /// Show a banner/toast now.
+    Banner,
+    /// Stored in the inbox without interrupting.
+    Silent(String),
+    /// Refused by per-app permission; not stored live.
+    Suppressed(String),
+}
+
+impl Delivery {
+    pub fn label(&self) -> String {
+        match self {
+            Delivery::Banner => "Banner shown".into(),
+            Delivery::Silent(why) => format!("Delivered silently ({why})"),
+            Delivery::Suppressed(why) => format!("Suppressed ({why})"),
+        }
+    }
+    pub fn is_banner(&self) -> bool {
+        matches!(self, Delivery::Banner)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PostOutcome {
+    /// Live id, or `None` when suppressed.
+    pub id: Option<u64>,
+    pub delivery: Delivery,
+    pub replaced: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CloseReason {
+    Dismissed,
+    Expired,
+    Cleared,
+    ActionInvoked(String),
+    Suppressed(String),
+    Replaced,
+}
+
+impl CloseReason {
+    pub fn label(&self) -> String {
+        match self {
+            CloseReason::Dismissed => "Dismissed".into(),
+            CloseReason::Expired => "Expired".into(),
+            CloseReason::Cleared => "Cleared".into(),
+            CloseReason::ActionInvoked(id) => format!("Action: {id}"),
+            CloseReason::Suppressed(why) => format!("Suppressed: {why}"),
+            CloseReason::Replaced => "Replaced".into(),
+        }
+    }
+    /// freedesktop `NotificationClosed` reason codes:
+    /// 1 expired, 2 dismissed, 3 closed by call, 4 undefined.
+    pub fn dbus_code(&self) -> u32 {
+        match self {
+            CloseReason::Expired => 1,
+            CloseReason::Dismissed => 2,
+            CloseReason::Cleared | CloseReason::ActionInvoked(_) => 3,
+            CloseReason::Suppressed(_) | CloseReason::Replaced => 4,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct HistoryEntry {
+    pub id: u64,
+    pub app_id: String,
+    pub app_name: String,
+    pub title: String,
+    pub body: String,
+    pub urgency: Urgency,
+    pub created_unix: i64,
+    pub closed_unix: i64,
+    pub reason: CloseReason,
+    pub source: Source,
+}
+
+/// One app group in the inbox.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Group {
+    pub app_id: String,
+    pub app_name: String,
+    pub notification_ids: Vec<u64>,
+    pub unread: usize,
+    pub critical: usize,
+    pub latest_unix: i64,
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    let t = s.trim();
+    if t.chars().count() <= max {
+        return t.to_string();
+    }
+    let mut out: String = t.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn sanitize_actions(actions: Vec<NotificationAction>) -> Vec<NotificationAction> {
+    let mut out: Vec<NotificationAction> = Vec::new();
+    for a in actions {
+        let id = a.id.trim().to_string();
+        let label = truncate_chars(&a.label, 40);
+        if id.is_empty() || label.is_empty() || out.iter().any(|x| x.id == id) {
+            continue;
+        }
+        out.push(NotificationAction { id, label });
+        if out.len() >= MAX_ACTIONS {
+            break;
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug)]
+pub struct Center {
+    items: Vec<Notification>,   // newest first
+    history: Vec<HistoryEntry>, // newest first
+    pub permissions: Vec<AppPermission>,
+    pub focus: FocusMode,
+    pub quiet_hours: QuietHours,
+    /// Local minute-of-day used for quiet-hours decisions; the
+    /// GUI updates it each tick, tests set it directly.
+    pub minute_of_day: u16,
+    next_id: u64,
+    pub max_items: usize,
+    pub max_history: usize,
+}
+
+impl Default for Center {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            history: Vec::new(),
+            permissions: Vec::new(),
+            focus: FocusMode::Off,
+            quiet_hours: QuietHours::default(),
+            minute_of_day: 12 * 60,
+            next_id: 1,
+            max_items: DEFAULT_MAX_ITEMS,
+            max_history: DEFAULT_MAX_HISTORY,
+        }
+    }
+}
+
+impl Center {
+    pub fn items(&self) -> &[Notification] {
+        &self.items
+    }
+    pub fn history(&self) -> &[HistoryEntry] {
+        &self.history
+    }
+    pub fn get(&self, id: u64) -> Option<&Notification> {
+        self.items.iter().find(|n| n.id == id)
+    }
+    pub fn unread(&self, now_unix: i64) -> usize {
+        self.items
+            .iter()
+            .filter(|n| !n.read && !n.is_snoozed(now_unix))
+            .count()
+    }
+    pub fn snoozed_count(&self, now_unix: i64) -> usize {
+        self.items.iter().filter(|n| n.is_snoozed(now_unix)).count()
+    }
+    pub fn critical_count(&self) -> usize {
+        self.items
+            .iter()
+            .filter(|n| n.urgency == Urgency::Critical)
+            .count()
+    }
+
+    pub fn permission(&self, app_id: &str) -> Option<&AppPermission> {
+        self.permissions.iter().find(|p| p.app_id == app_id)
+    }
+    pub fn permission_mut(&mut self, app_id: &str, app_name: &str) -> &mut AppPermission {
+        if !self.permissions.iter().any(|p| p.app_id == app_id) {
+            self.permissions.push(AppPermission::new(app_id, app_name));
+            self.permissions.sort_by(|a, b| a.app_name.cmp(&b.app_name));
+        }
+        self.permissions
+            .iter_mut()
+            .find(|p| p.app_id == app_id)
+            .expect("just inserted")
+    }
+
+    /// Effective focus mode after quiet hours: manual mode wins,
+    /// quiet hours raise Off to Do Not Disturb.
+    pub fn effective_focus(&self) -> FocusMode {
+        if self.focus != FocusMode::Off {
+            return self.focus;
+        }
+        if self.quiet_hours.is_active(self.minute_of_day) {
+            FocusMode::DoNotDisturb
+        } else {
+            FocusMode::Off
+        }
+    }
+
+    fn decide(&self, perm: &AppPermission, urgency: Urgency) -> Delivery {
+        if !perm.allowed {
+            return Delivery::Suppressed(format!("{} is blocked in Apps", perm.app_name));
+        }
+        if !perm.banners {
+            return Delivery::Silent(format!("banners off for {}", perm.app_name));
+        }
+        match self.effective_focus() {
+            FocusMode::Off => Delivery::Banner,
+            FocusMode::DoNotDisturb => {
+                if urgency == Urgency::Critical {
+                    Delivery::Banner
+                } else {
+                    Delivery::Silent("do not disturb is on".into())
+                }
+            }
+            FocusMode::Focus => {
+                if urgency == Urgency::Critical || perm.allow_in_focus {
+                    Delivery::Banner
+                } else {
+                    Delivery::Silent("focus mode is on".into())
+                }
+            }
+        }
+    }
+
+    /// Post a notification. Returns an error only for invalid
+    /// input (empty title/app); permission and focus outcomes
+    /// are reported in [`PostOutcome::delivery`], never errors.
+    pub fn post(&mut self, new: NewNotification, now_unix: i64) -> Result<PostOutcome, String> {
+        let app_id = new.app_id.trim().to_string();
+        let app_name = truncate_chars(&new.app_name, 60);
+        let title = truncate_chars(&new.title, MAX_TITLE_CHARS);
+        if app_id.is_empty() || app_name.is_empty() {
+            return Err("notification needs an app id and name".into());
+        }
+        if title.is_empty() {
+            return Err("notification title is empty".into());
+        }
+        let perm = self.permission_mut(&app_id, &app_name).clone();
+        let delivery = self.decide(&perm, new.urgency);
+        let expires_unix = match new.expires_in_secs {
+            None => Some(now_unix + DEFAULT_TTL_SECS),
+            Some(secs) if secs > 0 => Some(now_unix + secs),
+            Some(_) => None, // 0 / negative = never expires
+        };
+        let body = truncate_chars(&new.body, MAX_BODY_CHARS);
+        let actions = sanitize_actions(new.actions);
+
+        if let Delivery::Suppressed(why) = &delivery {
+            let id = self.alloc_id();
+            self.push_history(HistoryEntry {
+                id,
+                app_id,
+                app_name,
+                title,
+                body,
+                urgency: new.urgency,
+                created_unix: now_unix,
+                closed_unix: now_unix,
+                reason: CloseReason::Suppressed(why.clone()),
+                source: new.source,
+            });
+            return Ok(PostOutcome {
+                id: None,
+                delivery,
+                replaced: false,
+            });
+        }
+
+        // Replacement updates the live item in place (same id,
+        // fresh content, unread again) per freedesktop rules.
+        if let Some(rid) = new.replaces_id {
+            if let Some(existing) = self.items.iter_mut().find(|n| n.id == rid) {
+                existing.app_id = app_id;
+                existing.app_name = app_name;
+                existing.title = title;
+                existing.body = body;
+                existing.urgency = new.urgency;
+                existing.category = new.category;
+                existing.group_key = new.group_key;
+                existing.actions = actions;
+                existing.created_unix = now_unix;
+                existing.expires_unix = expires_unix;
+                existing.read = false;
+                existing.snoozed_until_unix = None;
+                existing.source = new.source;
+                return Ok(PostOutcome {
+                    id: Some(rid),
+                    delivery,
+                    replaced: true,
+                });
+            }
+        }
+
+        let id = self.alloc_id();
+        self.items.insert(
+            0,
+            Notification {
+                id,
+                app_id,
+                app_name,
+                title,
+                body,
+                urgency: new.urgency,
+                category: new.category,
+                group_key: new.group_key,
+                actions,
+                created_unix: now_unix,
+                expires_unix,
+                read: false,
+                snoozed_until_unix: None,
+                source: new.source,
+            },
+        );
+        self.enforce_cap(now_unix);
+        Ok(PostOutcome {
+            id: Some(id),
+            delivery,
+            replaced: false,
+        })
+    }
+
+    fn alloc_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    fn enforce_cap(&mut self, now_unix: i64) {
+        while self.items.len() > self.max_items.max(1) {
+            // Drop oldest read non-critical first, then oldest
+            // non-critical, then oldest overall (never the newest).
+            let idx = self
+                .items
+                .iter()
+                .rposition(|n| n.read && n.urgency != Urgency::Critical)
+                .or_else(|| {
+                    self.items
+                        .iter()
+                        .rposition(|n| n.urgency != Urgency::Critical)
+                })
+                .unwrap_or(self.items.len() - 1);
+            let dropped = self.items.remove(idx);
+            self.record_closed(dropped, now_unix, CloseReason::Expired);
+        }
+    }
+
+    fn record_closed(&mut self, n: Notification, now_unix: i64, reason: CloseReason) {
+        let keep = self
+            .permission(&n.app_id)
+            .map(|p| p.keep_history)
+            .unwrap_or(true);
+        if !keep {
+            return;
+        }
+        self.push_history(HistoryEntry {
+            id: n.id,
+            app_id: n.app_id,
+            app_name: n.app_name,
+            title: n.title,
+            body: n.body,
+            urgency: n.urgency,
+            created_unix: n.created_unix,
+            closed_unix: now_unix,
+            reason,
+            source: n.source,
+        });
+    }
+
+    fn push_history(&mut self, entry: HistoryEntry) {
+        self.history.insert(0, entry);
+        self.history.truncate(self.max_history.max(1));
+    }
+
+    fn close(&mut self, id: u64, now_unix: i64, reason: CloseReason) -> bool {
+        if let Some(idx) = self.items.iter().position(|n| n.id == id) {
+            let n = self.items.remove(idx);
+            self.record_closed(n, now_unix, reason);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn dismiss(&mut self, id: u64, now_unix: i64) -> bool {
+        self.close(id, now_unix, CloseReason::Dismissed)
+    }
+
+    /// Invoke one of a notification's actions; closes the item
+    /// into history. Errors if the id or action does not exist.
+    pub fn invoke_action(
+        &mut self,
+        id: u64,
+        action_id: &str,
+        now_unix: i64,
+    ) -> Result<NotificationAction, String> {
+        let action = self
+            .get(id)
+            .ok_or_else(|| format!("no live notification with id {id}"))?
+            .actions
+            .iter()
+            .find(|a| a.id == action_id)
+            .cloned()
+            .ok_or_else(|| format!("notification {id} has no action {action_id:?}"))?;
+        self.close(id, now_unix, CloseReason::ActionInvoked(action.id.clone()));
+        Ok(action)
+    }
+
+    /// Clear every live item. Critical items survive unless
+    /// `include_critical` is set (the GUI asks first).
+    pub fn clear_all(&mut self, now_unix: i64, include_critical: bool) -> usize {
+        let mut cleared = 0;
+        let mut i = 0;
+        while i < self.items.len() {
+            if include_critical || self.items[i].urgency != Urgency::Critical {
+                let n = self.items.remove(i);
+                self.record_closed(n, now_unix, CloseReason::Cleared);
+                cleared += 1;
+            } else {
+                i += 1;
+            }
+        }
+        cleared
+    }
+
+    pub fn clear_group(&mut self, app_id: &str, now_unix: i64) -> usize {
+        let ids: Vec<u64> = self
+            .items
+            .iter()
+            .filter(|n| n.app_id == app_id)
+            .map(|n| n.id)
+            .collect();
+        let n = ids.len();
+        for id in ids {
+            self.close(id, now_unix, CloseReason::Cleared);
+        }
+        n
+    }
+
+    pub fn clear_history(&mut self) -> usize {
+        let n = self.history.len();
+        self.history.clear();
+        n
+    }
+
+    /// Snooze for `minutes` (clamped 1..=10080). Snoozed items
+    /// stay live but leave the unread count until they wake.
+    pub fn snooze(&mut self, id: u64, minutes: i64, now_unix: i64) -> Result<i64, String> {
+        let until = now_unix + minutes.clamp(1, 10_080) * 60;
+        let n = self
+            .items
+            .iter_mut()
+            .find(|n| n.id == id)
+            .ok_or_else(|| format!("no live notification with id {id}"))?;
+        n.snoozed_until_unix = Some(until);
+        n.read = true;
+        Ok(until)
+    }
+
+    /// Wake snoozed items whose time has come; returns their ids.
+    pub fn wake_due(&mut self, now_unix: i64) -> Vec<u64> {
+        let mut woken = Vec::new();
+        for n in &mut self.items {
+            if let Some(until) = n.snoozed_until_unix {
+                if until <= now_unix {
+                    n.snoozed_until_unix = None;
+                    n.read = false;
+                    woken.push(n.id);
+                }
+            }
+        }
+        woken
+    }
+
+    /// Move expired items to history; returns how many.
+    pub fn expire_due(&mut self, now_unix: i64) -> usize {
+        let ids: Vec<u64> = self
+            .items
+            .iter()
+            .filter(|n| n.is_expired(now_unix))
+            .map(|n| n.id)
+            .collect();
+        let n = ids.len();
+        for id in ids {
+            self.close(id, now_unix, CloseReason::Expired);
+        }
+        n
+    }
+
+    pub fn mark_read(&mut self, id: u64) -> bool {
+        if let Some(n) = self.items.iter_mut().find(|n| n.id == id) {
+            n.read = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn mark_all_read(&mut self) -> usize {
+        let mut n = 0;
+        for item in &mut self.items {
+            if !item.read {
+                item.read = true;
+                n += 1;
+            }
+        }
+        n
+    }
+
+    /// Inbox grouped by app, most recent group first; ids inside
+    /// a group stay newest-first.
+    pub fn groups(&self) -> Vec<Group> {
+        let mut groups: Vec<Group> = Vec::new();
+        for n in &self.items {
+            if let Some(g) = groups.iter_mut().find(|g| g.app_id == n.app_id) {
+                g.notification_ids.push(n.id);
+                if !n.read {
+                    g.unread += 1;
+                }
+                if n.urgency == Urgency::Critical {
+                    g.critical += 1;
+                }
+                g.latest_unix = g.latest_unix.max(n.created_unix);
+            } else {
+                groups.push(Group {
+                    app_id: n.app_id.clone(),
+                    app_name: n.app_name.clone(),
+                    notification_ids: vec![n.id],
+                    unread: usize::from(!n.read),
+                    critical: usize::from(n.urgency == Urgency::Critical),
+                    latest_unix: n.created_unix,
+                });
+            }
+        }
+        groups.sort_by(|a, b| b.latest_unix.cmp(&a.latest_unix));
+        groups
+    }
+
+    /// Case-insensitive substring search over app, title, body.
+    pub fn search<'a>(&'a self, query: &str) -> Vec<&'a Notification> {
+        let q = query.trim().to_ascii_lowercase();
+        if q.is_empty() {
+            return self.items.iter().collect();
+        }
+        self.items
+            .iter()
+            .filter(|n| {
+                n.app_name.to_ascii_lowercase().contains(&q)
+                    || n.title.to_ascii_lowercase().contains(&q)
+                    || n.body.to_ascii_lowercase().contains(&q)
+            })
+            .collect()
+    }
+
+    // -- persistence support (see persist.rs) --
+    pub fn restore(
+        &mut self,
+        items: Vec<Notification>,
+        history: Vec<HistoryEntry>,
+        permissions: Vec<AppPermission>,
+        focus: FocusMode,
+        quiet_hours: QuietHours,
+    ) {
+        self.next_id = items
+            .iter()
+            .map(|n| n.id)
+            .chain(history.iter().map(|h| h.id))
+            .max()
+            .unwrap_or(0)
+            + 1;
+        self.items = items;
+        self.history = history;
+        self.permissions = permissions;
+        self.focus = focus;
+        self.quiet_hours = quiet_hours;
+    }
+}
+
+/// "just now", "5m ago", "2h ago", "3d ago", else a day count.
+pub fn relative_label(now_unix: i64, then_unix: i64) -> String {
+    let d = now_unix - then_unix;
+    if d < 45 {
+        "just now".into()
+    } else if d < 3600 {
+        format!("{}m ago", (d / 60).max(1))
+    } else if d < 86_400 {
+        format!("{}h ago", d / 3600)
+    } else if d < 7 * 86_400 {
+        format!("{}d ago", d / 86_400)
+    } else {
+        format!("{}w ago", d / (7 * 86_400))
+    }
+}
+
+/// "in 15m", "in 2h", for snooze/expiry hints.
+pub fn future_label(now_unix: i64, then_unix: i64) -> String {
+    let d = then_unix - now_unix;
+    if d <= 0 {
+        "now".into()
+    } else if d < 3600 {
+        format!("in {}m", (d / 60).max(1))
+    } else if d < 86_400 {
+        format!("in {}h", d / 3600)
+    } else {
+        format!("in {}d", d / 86_400)
+    }
+}
+
+/// Deterministic demo seed shared by the GUI `--demo` mode and
+/// tests. Clearly labelled demo data; never mixed with a real
+/// store.
+pub fn seed_demo(center: &mut Center, now_unix: i64) {
+    let post = |c: &mut Center, new: NewNotification, ago: i64| {
+        let _ = c.post(new, now_unix - ago);
+    };
+    let mut mail = NewNotification::new(
+        "crabby-mail",
+        "Crabby Mail",
+        "3 unread messages",
+        "Latest from the release list: v0.1.4 checklist and the signed-build thread.",
+    )
+    .group("inbox")
+    .action("open", "Open inbox")
+    .action("mark-read", "Mark read");
+    mail.source = Source::Demo;
+
+    let mut mail2 = NewNotification::new(
+        "crabby-mail",
+        "Crabby Mail",
+        "Build report ready",
+        "Nightly matrix finished: Linux, Windows and macOS jobs all green.",
+    )
+    .group("inbox")
+    .action("open", "Open");
+    mail2.source = Source::Demo;
+
+    let mut backup = NewNotification::new(
+        "crabby-backup",
+        "Crabby Backup",
+        "Backup completed",
+        "Home folder snapshot finished in 4m 12s. 1,284 files, 212 MB changed.",
+    )
+    .urgency(Urgency::Low)
+    .action("details", "Details");
+    backup.source = Source::Demo;
+
+    let mut security = NewNotification::new(
+        "crabby-security",
+        "Crabby Security",
+        "New sign-in needs review",
+        "A new device signed in to your account. Review it before the session is trusted.",
+    )
+    .urgency(Urgency::Critical)
+    .category("security")
+    .action("review", "Review sign-in")
+    .action("dismiss-device", "Not me");
+    security.source = Source::Demo;
+
+    let mut calendar = NewNotification::new(
+        "crabby-calendar",
+        "Crabby Calendar",
+        "Design review in 30 minutes",
+        "Weekly suite review with the shell team. Agenda is attached to the event.",
+    )
+    .action("join", "Join")
+    .action("snooze-event", "Snooze");
+    calendar.source = Source::Demo;
+
+    let mut store = NewNotification::new(
+        "crabby-store",
+        "Crabby Store",
+        "2 updates available",
+        "Crabby Clock and Crabby Notes have updates ready to install.",
+    )
+    .urgency(Urgency::Low)
+    .action("update", "Update all");
+    store.source = Source::Demo;
+
+    let mut files = NewNotification::new(
+        "crabbyfiles",
+        "CrabbyFiles",
+        "Large copy finished",
+        "Copied 5,000 files to Archive in 1.58s.",
+    )
+    .urgency(Urgency::Low);
+    files.source = Source::Demo;
+
+    // Post oldest-first so the inbox order is chronological.
+    post(center, store, 7200);
+    post(center, backup, 5400);
+    post(center, mail2, 3600);
+    post(center, security, 900);
+    post(center, mail, 240);
+    post(center, files, 180);
+    post(center, calendar, 120);
+
+    // Closed items so History shows varied reasons,
+    // inserted oldest-first.
+    let mut promo = NewNotification::new(
+        "crabby-store",
+        "Crabby Store",
+        "Weekend sale ends soon",
+        "Discounts on suite add-ons end Sunday.",
+    )
+    .urgency(Urgency::Low);
+    promo.source = Source::Demo;
+    promo.expires_in_secs = Some(60);
+    let _ = center.post(promo, now_unix - 86_400);
+    center.expire_due(now_unix - 86_300);
+    if let Ok(out) = center.post(
+        {
+            let mut n = NewNotification::new(
+                "crabby-clock",
+                "Crabby Clock",
+                "Timer finished",
+                "Tea timer reached zero.",
+            );
+            n.source = Source::Demo;
+            n
+        },
+        now_unix - 10_800,
+    ) {
+        if let Some(id) = out.id {
+            center.dismiss(id, now_unix - 10_700);
+        }
+    }
+    if let Ok(out) = center.post(
+        {
+            let mut n = NewNotification::new(
+                "crabby-backup",
+                "Crabby Backup",
+                "Backup finished",
+                "Weekly snapshot completed without errors.",
+            )
+            .action("details", "Details");
+            n.source = Source::Demo;
+            n
+        },
+        now_unix - 7_200,
+    ) {
+        if let Some(id) = out.id {
+            let _ = center.invoke_action(id, "details", now_unix - 7_100);
+        }
+    }
+    // Focus allow-list example: Calendar may banner in Focus.
+    center
+        .permission_mut("crabby-calendar", "Crabby Calendar")
+        .allow_in_focus = true;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOW: i64 = 1_797_372_330;
+
+    fn note(app: &str, title: &str) -> NewNotification {
+        NewNotification::new(app, app, title, "body")
+    }
+
+    #[test]
+    fn post_banner_and_unread() {
+        let mut c = Center::default();
+        let out = c.post(note("mail", "Hi"), NOW).unwrap();
+        assert_eq!(out.delivery, Delivery::Banner);
+        assert_eq!(c.unread(NOW), 1);
+        assert!(c.mark_read(out.id.unwrap()));
+        assert_eq!(c.unread(NOW), 0);
+    }
+
+    #[test]
+    fn empty_title_rejected() {
+        let mut c = Center::default();
+        assert!(c.post(note("mail", "  "), NOW).is_err());
+        assert!(c.items().is_empty());
+    }
+
+    #[test]
+    fn dnd_silences_normal_but_not_critical() {
+        let mut c = Center::default();
+        c.focus = FocusMode::DoNotDisturb;
+        let n = c.post(note("mail", "Hi"), NOW).unwrap();
+        assert!(matches!(n.delivery, Delivery::Silent(_)));
+        let crit = c
+            .post(note("sec", "Alert").urgency(Urgency::Critical), NOW)
+            .unwrap();
+        assert_eq!(crit.delivery, Delivery::Banner);
+        // Silenced items are still in the inbox.
+        assert_eq!(c.items().len(), 2);
+    }
+
+    #[test]
+    fn focus_allows_allowlisted_app() {
+        let mut c = Center::default();
+        c.focus = FocusMode::Focus;
+        c.permission_mut("cal", "Cal").allow_in_focus = true;
+        assert_eq!(
+            c.post(note("cal", "Soon"), NOW).unwrap().delivery,
+            Delivery::Banner
+        );
+        assert!(matches!(
+            c.post(note("mail", "Hi"), NOW).unwrap().delivery,
+            Delivery::Silent(_)
+        ));
+    }
+
+    #[test]
+    fn blocked_app_suppressed_and_audited() {
+        let mut c = Center::default();
+        c.permission_mut("spam", "Spam").allowed = false;
+        let out = c.post(note("spam", "Buy now"), NOW).unwrap();
+        assert!(out.id.is_none());
+        assert!(matches!(out.delivery, Delivery::Suppressed(_)));
+        assert!(c.items().is_empty());
+        assert_eq!(c.history().len(), 1);
+        assert!(matches!(c.history()[0].reason, CloseReason::Suppressed(_)));
+    }
+
+    #[test]
+    fn banners_off_is_silent() {
+        let mut c = Center::default();
+        c.permission_mut("mail", "Mail").banners = false;
+        let out = c.post(note("mail", "Hi"), NOW).unwrap();
+        assert!(matches!(out.delivery, Delivery::Silent(_)));
+        assert_eq!(c.items().len(), 1);
+    }
+
+    #[test]
+    fn quiet_hours_wrap_midnight() {
+        let q = QuietHours {
+            start_min: 22 * 60,
+            end_min: 7 * 60,
+            enabled: true,
+        };
+        assert!(q.is_active(23 * 60));
+        assert!(q.is_active(3 * 60));
+        assert!(!q.is_active(12 * 60));
+        assert!(!q.is_active(7 * 60));
+        let mut c = Center::default();
+        c.quiet_hours = q;
+        c.minute_of_day = 23 * 60 + 30;
+        assert_eq!(c.effective_focus(), FocusMode::DoNotDisturb);
+        // Manual Focus wins over quiet hours.
+        c.focus = FocusMode::Focus;
+        assert_eq!(c.effective_focus(), FocusMode::Focus);
+    }
+
+    #[test]
+    fn replaces_updates_in_place() {
+        let mut c = Center::default();
+        let first = c
+            .post(note("dl", "Downloading 10%"), NOW)
+            .unwrap()
+            .id
+            .unwrap();
+        let mut update = note("dl", "Downloading 90%");
+        update.replaces_id = Some(first);
+        let out = c.post(update, NOW + 60).unwrap();
+        assert!(out.replaced);
+        assert_eq!(out.id, Some(first));
+        assert_eq!(c.items().len(), 1);
+        assert_eq!(c.items()[0].title, "Downloading 90%");
+    }
+
+    #[test]
+    fn expiry_and_critical_never_expires() {
+        let mut c = Center::default();
+        let mut short = note("mail", "Short");
+        short.expires_in_secs = Some(60);
+        c.post(short, NOW).unwrap();
+        let mut crit = note("sec", "Alert").urgency(Urgency::Critical);
+        crit.expires_in_secs = Some(60);
+        c.post(crit, NOW).unwrap();
+        let mut never = note("mail", "Never");
+        never.expires_in_secs = Some(0);
+        c.post(never, NOW).unwrap();
+        assert_eq!(c.expire_due(NOW + 61), 1);
+        assert_eq!(c.items().len(), 2);
+        assert_eq!(c.history()[0].reason, CloseReason::Expired);
+    }
+
+    #[test]
+    fn snooze_wake_cycle() {
+        let mut c = Center::default();
+        let id = c.post(note("mail", "Hi"), NOW).unwrap().id.unwrap();
+        let until = c.snooze(id, 15, NOW).unwrap();
+        assert_eq!(until, NOW + 900);
+        assert_eq!(c.unread(NOW), 0);
+        assert_eq!(c.snoozed_count(NOW), 1);
+        assert!(c.wake_due(NOW + 899).is_empty());
+        assert_eq!(c.wake_due(NOW + 900), vec![id]);
+        assert_eq!(c.unread(NOW + 900), 1);
+        assert!(c.snooze(9999, 15, NOW).is_err());
+    }
+
+    #[test]
+    fn invoke_action_closes_to_history() {
+        let mut c = Center::default();
+        let id = c
+            .post(note("mail", "Hi").action("open", "Open"), NOW)
+            .unwrap()
+            .id
+            .unwrap();
+        assert!(c.invoke_action(id, "nope", NOW).is_err());
+        let a = c.invoke_action(id, "open", NOW + 5).unwrap();
+        assert_eq!(a.label, "Open");
+        assert!(c.items().is_empty());
+        assert_eq!(
+            c.history()[0].reason,
+            CloseReason::ActionInvoked("open".into())
+        );
+    }
+
+    #[test]
+    fn clear_all_spares_critical_unless_asked() {
+        let mut c = Center::default();
+        c.post(note("mail", "Hi"), NOW).unwrap();
+        c.post(note("sec", "Alert").urgency(Urgency::Critical), NOW)
+            .unwrap();
+        assert_eq!(c.clear_all(NOW, false), 1);
+        assert_eq!(c.items().len(), 1);
+        assert_eq!(c.clear_all(NOW, true), 1);
+        assert!(c.items().is_empty());
+        assert_eq!(c.history().len(), 2);
+    }
+
+    #[test]
+    fn grouping_by_app_newest_first() {
+        let mut c = Center::default();
+        c.post(note("mail", "One"), NOW).unwrap();
+        c.post(note("cal", "Soon"), NOW + 10).unwrap();
+        c.post(note("mail", "Two"), NOW + 20).unwrap();
+        let groups = c.groups();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].app_id, "mail");
+        assert_eq!(groups[0].notification_ids.len(), 2);
+        assert_eq!(groups[0].unread, 2);
+        assert_eq!(c.clear_group("mail", NOW + 30), 2);
+        assert_eq!(c.items().len(), 1);
+    }
+
+    #[test]
+    fn cap_drops_oldest_read_first() {
+        let mut c = Center::default();
+        c.max_items = 2;
+        let a = c.post(note("mail", "A"), NOW).unwrap().id.unwrap();
+        c.post(note("mail", "B"), NOW + 1).unwrap();
+        c.mark_read(a);
+        c.post(note("mail", "C"), NOW + 2).unwrap();
+        let titles: Vec<&str> = c.items().iter().map(|n| n.title.as_str()).collect();
+        assert_eq!(titles, vec!["C", "B"]);
+    }
+
+    #[test]
+    fn keep_history_off_drops_closed() {
+        let mut c = Center::default();
+        c.permission_mut("mail", "Mail").keep_history = false;
+        let id = c.post(note("mail", "Hi"), NOW).unwrap().id.unwrap();
+        assert!(c.dismiss(id, NOW));
+        assert!(c.history().is_empty());
+    }
+
+    #[test]
+    fn sanitizes_long_text_and_actions() {
+        let mut c = Center::default();
+        let long = "x".repeat(2000);
+        let mut n = NewNotification::new("mail", "Mail", long.clone(), long);
+        for i in 0..9 {
+            n = n.action(&format!("a{i}"), "Go");
+        }
+        n = n.action("a0", "Duplicate");
+        let id = c.post(n, NOW).unwrap().id.unwrap();
+        let item = c.get(id).unwrap();
+        assert_eq!(item.title.chars().count(), MAX_TITLE_CHARS);
+        assert_eq!(item.body.chars().count(), MAX_BODY_CHARS);
+        assert_eq!(item.actions.len(), MAX_ACTIONS);
+    }
+
+    #[test]
+    fn search_and_labels() {
+        let mut c = Center::default();
+        seed_demo(&mut c, NOW);
+        assert!(!c.search("backup").is_empty());
+        assert!(c.search("zzzz").is_empty());
+        assert_eq!(relative_label(NOW, NOW - 10), "just now");
+        assert_eq!(relative_label(NOW, NOW - 300), "5m ago");
+        assert_eq!(relative_label(NOW, NOW - 7200), "2h ago");
+        assert_eq!(future_label(NOW, NOW + 900), "in 15m");
+        assert_eq!(Urgency::from_dbus_byte(2), Urgency::Critical);
+        assert_eq!(Urgency::Critical.dbus_byte(), 2);
+        assert_eq!(FocusMode::parse("dnd"), Some(FocusMode::DoNotDisturb));
+    }
+
+    #[test]
+    fn demo_seed_shape() {
+        let mut c = Center::default();
+        seed_demo(&mut c, NOW);
+        assert_eq!(c.items().len(), 7);
+        assert_eq!(c.critical_count(), 1);
+        assert_eq!(c.history().len(), 3);
+        assert!(c.groups().len() >= 5);
+        assert!(c
+            .permission("crabby-calendar")
+            .map(|p| p.allow_in_focus)
+            .unwrap_or(false));
+    }
+}

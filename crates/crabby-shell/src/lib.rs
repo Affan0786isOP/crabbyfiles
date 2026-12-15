@@ -5,6 +5,21 @@
 use std::path::{Path, PathBuf};
 
 pub mod settings;
+pub mod settings_accessibility;
+pub mod settings_accounts;
+pub mod settings_apps;
+pub mod settings_devices;
+pub mod settings_display;
+pub mod settings_gaming;
+pub mod settings_input;
+pub mod settings_multitasking;
+pub mod settings_network;
+pub mod settings_notifications;
+pub mod settings_privacy_security;
+pub mod settings_search;
+pub mod settings_storage;
+pub mod settings_system_update;
+pub mod settings_time_language;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DesktopApp {

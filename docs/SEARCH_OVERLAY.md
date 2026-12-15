@@ -1,0 +1,108 @@
+# Crabby Search Overlay
+
+Spotlight-like unified search for the Crabby suite, in
+`crates/crabby-search/` (root workspace member, path
+dependencies only, zero new external
+dependencies, pure Rust on the Crabby UI engine: own
+platform/render/text/theme crates, no C, no frameworks, no
+webview, no emojis — icons are drawn vector shapes).
+Navy/crab/paper palette, Light/Dark/Glass; glass is chrome
+only, the preview pane stays opaque paper in every theme.
+
+## What it does
+
+- One ranked list over six providers: **apps, files,
+  settings, actions, calculator, clipboard**, behind a
+  `Provider` trait (`id/label/category/status/note/items`).
+- **Fuzzy ranking**: exact > prefix > word-prefix > substring
+  > subsequence, with consecutive-run and word-boundary
+  bonuses, spread/length penalties, keyword matches at 3/4
+  weight, subtitle at 1/2, a small per-category nudge, and
+  multi-token AND (`crabby terminal`). Matched letters are
+  highlighted in the title.
+- **Recents/frequents**: executing records frecency
+  (frequency + recency with ~30-day decay, capped so it
+  reorders near-ties without burying exact matches). Empty
+  query shows recents first, then suggestions. History
+  persists with `--store` (line format, ids only).
+- **Keyboard-first**: type to search (focus is always the
+  query), Up/Down, PageUp/PageDown, Enter runs, Tab/Shift+Tab
+  cycles category chips, Ctrl+1-9 quick-runs the numbered
+  rows, Ctrl+K clears, Ctrl+Z undoes, Esc clears then closes.
+  Destructive actions require a second Enter to confirm.
+- **Query prefixes**: `app:` `file:` `set:` `act:` `clip:`,
+  `>` actions, `=` calculator; bare math (`128*46`,
+  `sqrt(144)`, `50%`) is detected automatically.
+- **Preview pane**: heading, category + honest source chips,
+  description, metadata (kind/size/modified for files, etc.),
+  and the action button whose label says whether Enter acts
+  or only explains.
+
+## Honest provider status (shown in the UI, enforced in code)
+
+| Provider | Status | Reality |
+|---|---|---|
+| Apps | Catalog only | 20 Crabby suite apps with keywords. No OS installed-apps scan (no Start Menu / .desktop / LaunchServices enumeration yet); launching needs Crabby Shell integration. |
+| Files | Live scan / Demo data | Real bounded walk at startup: home `Documents`/`Downloads`/`Desktop` (or `--scan-root`), depth 3, 4000-entry cap, hidden/`target`/`node_modules` skipped, names + size + mtime only, never contents. `--demo` swaps in a labelled fixture. Opening a file needs shell/CrabbyFiles integration. |
+| Settings | Catalog only | 13 settings pages with keywords (`wifi` → Network). No shell settings deep links yet. |
+| Actions | Mixed | Theme switching and clear-recents are real inside the overlay (clear is undoable). Lock/sleep/restart/shut down/empty trash/screenshot/new folder/terminal-here are catalog-only. |
+| Calculator | Live | Own evaluator (`+ - * / % ^`, parens, postfix percent, `pi`/`e`, sqrt/abs/round/floor/ceil/ln/log10/sin/cos/tan); Enter copies the result via the platform clipboard. No units/variables — that is Crabby Calculator's job. |
+| Clipboard | Demo data / Not wired yet | Demo entries under `--demo` (labelled, copy-back works); otherwise no entries until wired to the Crabby Clipboard store. The provider accepts injected entries for host integration. |
+
+Executing a catalog item never pretends: the GUI status bar
+and the agent `Execution { wired: false, message }` name the
+missing hookup. There is **no global hotkey, no background
+indexer, no file-content search, and no window translucency
+beyond the Glass theme's painted chrome** yet.
+
+## Semantic agent API (`src/agent.rs`)
+
+Library facade over the same engine/ranking as the GUI,
+following the suite pattern (crabby-clipboard/crabby-services):
+
+- Permissions: `can_query` (default on), `can_execute`,
+  `can_read_clipboard`, `can_read_sensitive`,
+  `require_confirmation` (all default off/on-safe).
+- `query(text, limit, now)` — ranked `ResultView`s carrying
+  category, provider, honest status label, score, verb,
+  `wired` and `destructive` flags. Clipboard results are
+  withheld without `can_read_clipboard`; sensitive-looking
+  entries stay masked without `can_read_sensitive`.
+- `execute(id, confirmed, now)` — destructive actions need
+  confirmation; copy/theme/clear-recents really act (host
+  applies `copy_text`/`theme`); catalog items return
+  `wired: false`. Every attempt is audited; frecency records
+  intent.
+- `undo(now)` — restores recents after clear-recents.
+- `actions()` / `providers()` — capability and honest-status
+  discovery. Not a network endpoint; needs the suite agent
+  bus with caller authentication before exposure.
+
+## Run / test / screenshots
+
+```sh
+cargo run  --manifest-path crates/crabby-search/Cargo.toml -- --demo
+cargo run  --manifest-path crates/crabby-search/Cargo.toml -- --store ~/search-history.crabby
+cargo test --manifest-path crates/crabby-search/Cargo.toml
+cargo run  --manifest-path crates/crabby-search/Cargo.toml -- \
+  --theme glass --query terminal --render out.png
+```
+
+`--render` implies demo data (deterministic, labelled) and
+supports `--query`/`--select` for state screenshots. QA shots
+live in `~/workspace/crabbyfiles-marketing/batchc-search/`
+(Light/Dark/Glass recents, results+preview, calculator,
+files).
+
+## Integration checklist (coordinator)
+
+1. Add `crates/crabby-search` to root workspace members; drop
+   the crate's empty `[workspace]` table and its `Cargo.lock`.
+2. Crabby Shell: global hotkey + overlay window placement,
+   app launching, settings deep links, system actions.
+3. CrabbyFiles indexer: replace the bounded startup scan with
+   the real index (content search, watch updates).
+4. Crabby Clipboard store: inject real entries (respecting its
+   sensitive-entry masking) into `ClipboardProvider`.
+5. OS installed-apps enumeration per platform (Start Menu,
+   `.desktop`, LaunchServices) behind the same provider trait.

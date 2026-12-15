@@ -1,0 +1,398 @@
+//! Semantic agent API: a UI-free facade over the search
+//! engine, following the suite pattern (crabby-clipboard /
+//! crabby-services): explicit permissions, confirmation for
+//! destructive actions, an audit entry for every execute
+//! attempt, and undo where the action is reversible.
+//!
+//! Honesty rules enforced here, not just documented:
+//! - Executing a catalog item (app/setting/system action/file
+//!   open) returns `wired: false` with the missing hookup
+//!   named; it never claims the thing happened.
+//! - Clipboard results are excluded unless the caller holds
+//!   `can_read_clipboard`; sensitive-looking entries stay
+//!   masked even then unless `can_read_sensitive`.
+//! - Library facade only, not a network endpoint.
+
+use crate::model::{Category, Engine, ItemAction, ScoredItem, SourceStatus};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AgentPermissions {
+    pub can_query: bool,
+    pub can_execute: bool,
+    pub can_read_clipboard: bool,
+    pub can_read_sensitive: bool,
+    pub require_confirmation: bool,
+}
+
+impl Default for AgentPermissions {
+    fn default() -> Self {
+        Self {
+            can_query: true,
+            can_execute: false,
+            can_read_clipboard: false,
+            can_read_sensitive: false,
+            require_confirmation: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AuditEntry {
+    pub at_unix: i64,
+    pub action: String,
+    pub detail: String,
+    pub ok: bool,
+    pub undo_note: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActionInfo {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub allowed: bool,
+    pub requires_confirmation: bool,
+    pub reason: String,
+}
+
+/// What an agent sees of a result. Clipboard text is masked
+/// unless permitted; `status` carries the honest source label.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResultView {
+    pub id: String,
+    pub title: String,
+    pub subtitle: String,
+    pub category: String,
+    pub provider: String,
+    pub status: String,
+    pub score: i32,
+    pub verb: String,
+    pub wired: bool,
+    pub destructive: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Execution {
+    pub id: String,
+    /// True only when the action really happened.
+    pub wired: bool,
+    pub message: String,
+    /// Text the host should put on the clipboard, if any.
+    pub copy_text: Option<String>,
+    /// Theme the host should switch to, if any.
+    pub theme: Option<String>,
+    pub undoable: bool,
+}
+
+enum Undo {
+    RestoreHistory(crate::model::History),
+}
+
+pub struct AgentApi {
+    pub engine: Engine,
+    pub permissions: AgentPermissions,
+    audit: Vec<AuditEntry>,
+    undo_stack: Vec<Undo>,
+}
+
+impl AgentApi {
+    pub fn new(engine: Engine, permissions: AgentPermissions) -> Self {
+        Self {
+            engine,
+            permissions,
+            audit: Vec::new(),
+            undo_stack: Vec::new(),
+        }
+    }
+
+    fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
+        self.audit.push(AuditEntry {
+            at_unix: now,
+            action: action.to_string(),
+            detail,
+            ok,
+            undo_note: undo.to_string(),
+        });
+    }
+
+    fn view(&self, scored: &ScoredItem) -> ResultView {
+        let item = &scored.item;
+        let mask = item.category == Category::Clipboard
+            && item.sensitive
+            && !self.permissions.can_read_sensitive;
+        ResultView {
+            id: item.id.clone(),
+            title: if mask {
+                "Sensitive clipboard entry (hidden)".into()
+            } else {
+                item.title.clone()
+            },
+            subtitle: item.subtitle.clone(),
+            category: item.category.singular().to_string(),
+            provider: item.provider.clone(),
+            status: item.status.label().to_string(),
+            score: scored.score,
+            verb: item.action.verb().to_string(),
+            wired: item.action.is_wired(),
+            destructive: item.action.is_destructive(),
+        }
+    }
+
+    /// Ranked query. Clipboard results are withheld entirely
+    /// without `can_read_clipboard`.
+    pub fn query(&self, text: &str, limit: usize, now: i64) -> Result<Vec<ResultView>, String> {
+        if !self.permissions.can_query {
+            return Err("permission denied: agent may not query search".into());
+        }
+        Ok(self
+            .engine
+            .search(text, None, limit.max(1) * 2, now)
+            .iter()
+            .filter(|r| {
+                self.permissions.can_read_clipboard || r.item.category != Category::Clipboard
+            })
+            .take(limit.max(1))
+            .map(|r| self.view(r))
+            .collect())
+    }
+
+    pub fn providers(&self) -> Vec<(String, String, String)> {
+        self.engine
+            .provider_notes()
+            .into_iter()
+            .map(|(label, status, note)| (label, status.label().to_string(), note))
+            .collect()
+    }
+
+    pub fn actions(&self) -> Vec<ActionInfo> {
+        let exec_reason = if !self.permissions.can_execute {
+            "permission denied: agent is query-only".to_string()
+        } else if self.permissions.require_confirmation {
+            "allowed; destructive actions need confirmation".to_string()
+        } else {
+            "allowed".to_string()
+        };
+        vec![
+            ActionInfo {
+                name: "query",
+                description: "Ranked search across providers (clipboard withheld without permission)",
+                allowed: self.permissions.can_query,
+                requires_confirmation: false,
+                reason: if self.permissions.can_query {
+                    "allowed".into()
+                } else {
+                    "permission denied".into()
+                },
+            },
+            ActionInfo {
+                name: "execute",
+                description: "Execute a result by id; catalog items report wired=false",
+                allowed: self.permissions.can_execute,
+                requires_confirmation: self.permissions.require_confirmation,
+                reason: exec_reason,
+            },
+            ActionInfo {
+                name: "undo",
+                description: "Undo the last reversible execution (e.g. clear recents)",
+                allowed: self.permissions.can_execute,
+                requires_confirmation: false,
+                reason: if self.permissions.can_execute {
+                    "allowed when an undoable action exists".into()
+                } else {
+                    "permission denied: agent is query-only".into()
+                },
+            },
+        ]
+    }
+
+    /// Execute a result by id. Records history (frecency) for
+    /// every successful execute, including catalog items the
+    /// user/agent intended to open.
+    pub fn execute(
+        &mut self,
+        id: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Execution, String> {
+        if !self.permissions.can_execute {
+            self.log(now, "execute", format!("{id}: refused, query-only"), false, "no state changed");
+            return Err("permission denied: agent is query-only".into());
+        }
+        let Some(item) = self.engine.find(id) else {
+            self.log(now, "execute", format!("no result {id}"), false, "no state changed");
+            return Err(format!("no search result with id {id}"));
+        };
+        if item.category == Category::Clipboard && !self.permissions.can_read_clipboard {
+            self.log(now, "execute", format!("{id}: clipboard permission refused"), false, "no state changed");
+            return Err("permission denied: clipboard results need can_read_clipboard".into());
+        }
+        if item.action.is_destructive() && self.permissions.require_confirmation && !confirmed {
+            self.log(now, "execute", format!("{id}: confirmation required"), false, "no state changed");
+            return Err("confirmation required for this destructive action".into());
+        }
+
+        let mut execution = Execution {
+            id: id.to_string(),
+            wired: false,
+            message: String::new(),
+            copy_text: None,
+            theme: None,
+            undoable: false,
+        };
+        match &item.action {
+            ItemAction::CopyText(text) => {
+                execution.wired = true;
+                execution.copy_text = Some(text.clone());
+                execution.message = format!("Copied {} result to the clipboard.", item.category.singular().to_lowercase());
+            }
+            ItemAction::RunAction(action) => match action.as_str() {
+                "theme-light" | "theme-dark" | "theme-glass" => {
+                    let theme = action.trim_start_matches("theme-").to_string();
+                    execution.wired = true;
+                    execution.message = format!("Switched overlay theme to {theme}.");
+                    execution.theme = Some(theme);
+                }
+                "clear-recents" => {
+                    let snapshot = self.engine.history.clone();
+                    let removed = self.engine.history.clear();
+                    self.undo_stack.push(Undo::RestoreHistory(snapshot));
+                    execution.wired = true;
+                    execution.undoable = true;
+                    execution.message = format!("Cleared {removed} search recents. Undo restores them.");
+                }
+                other => {
+                    execution.message = format!(
+                        "Not wired yet: '{other}' needs Crabby Shell / OS integration, so nothing was run."
+                    );
+                }
+            },
+            ItemAction::LaunchApp(app) => {
+                execution.message = format!(
+                    "Not wired yet: launching '{app}' needs Crabby Shell integration, so no app was started."
+                );
+            }
+            ItemAction::OpenPath(path) => {
+                execution.message = format!(
+                    "Not wired yet: opening '{path}' needs Crabby Shell / CrabbyFiles integration, so nothing was opened."
+                );
+            }
+            ItemAction::OpenSetting(setting) => {
+                execution.message = format!(
+                    "Not wired yet: settings page '{setting}' has no shell deep link yet, so nothing was opened."
+                );
+            }
+            ItemAction::Info => {
+                execution.message = "Informational result; nothing to execute.".into();
+            }
+        }
+        // Frecency: record intent even for catalog items, but
+        // not for clear-recents (it just erased history).
+        if id != "actions:clear-recents" {
+            self.engine.history.record(id, now);
+        }
+        let undo_note = if execution.undoable {
+            "call undo to restore"
+        } else if execution.wired {
+            "no undo for this action"
+        } else {
+            "nothing happened; nothing to undo"
+        };
+        self.log(
+            now,
+            "execute",
+            format!("{id}: wired={} ({})", execution.wired, item.status.label()),
+            true,
+            undo_note,
+        );
+        Ok(execution)
+    }
+
+    pub fn undo(&mut self, now: i64) -> Result<String, String> {
+        if !self.permissions.can_execute {
+            self.log(now, "undo", "refused: query-only".into(), false, "no state changed");
+            return Err("permission denied: agent is query-only".into());
+        }
+        match self.undo_stack.pop() {
+            Some(Undo::RestoreHistory(history)) => {
+                let n = history.entries.len();
+                self.engine.history = history;
+                self.log(now, "undo", format!("restored {n} recents"), true, "redo by clearing again");
+                Ok(format!("Restored {n} search recents."))
+            }
+            None => {
+                self.log(now, "undo", "nothing to undo".into(), false, "no state changed");
+                Err("nothing to undo".into())
+            }
+        }
+    }
+
+    pub fn audit(&self) -> &[AuditEntry] {
+        &self.audit
+    }
+}
+
+/// Convenience: status label for docs/tests.
+pub fn status_label(status: SourceStatus) -> &'static str {
+    status.label()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Engine;
+    use crate::providers::demo_providers;
+
+    const NOW: i64 = 1_797_372_330;
+
+    fn api(perms: AgentPermissions) -> AgentApi {
+        AgentApi::new(Engine::new(demo_providers(NOW)), perms)
+    }
+
+    #[test]
+    fn query_only_by_default_and_clipboard_withheld() {
+        let mut api = api(AgentPermissions::default());
+        let results = api.query("crabbyfiles.com", 10, NOW).unwrap();
+        assert!(results.iter().all(|r| r.category != "Clipboard"));
+        assert!(api.execute("apps:terminal", true, NOW).is_err());
+        assert_eq!(api.audit().len(), 1);
+        // Honest statuses ride along.
+        let results = api.query("terminal", 5, NOW).unwrap();
+        assert_eq!(results[0].status, "Catalog only");
+        assert!(!results[0].wired);
+    }
+
+    #[test]
+    fn execute_catalog_is_honest_and_calc_copies() {
+        let perms = AgentPermissions {
+            can_execute: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = api(perms);
+        let exec = api.execute("apps:terminal", false, NOW).unwrap();
+        assert!(!exec.wired);
+        assert!(exec.message.contains("Not wired yet"));
+        let exec = api.execute("calculator:128*46", false, NOW).unwrap();
+        assert!(exec.wired);
+        assert_eq!(exec.copy_text.as_deref(), Some("5888"));
+        // Destructive needs confirmation.
+        assert!(api.execute("actions:empty-trash", false, NOW).is_err());
+        let exec = api.execute("actions:empty-trash", true, NOW).unwrap();
+        assert!(!exec.wired); // confirmed, but still not wired
+    }
+
+    #[test]
+    fn clear_recents_undo_roundtrip() {
+        let perms = AgentPermissions {
+            can_execute: true,
+            ..AgentPermissions::default()
+        };
+        let mut api = api(perms);
+        api.engine.history.record("apps:terminal", NOW);
+        assert!(api.execute("actions:clear-recents", false, NOW).is_err());
+        let exec = api.execute("actions:clear-recents", true, NOW).unwrap();
+        assert!(exec.wired && exec.undoable);
+        assert!(api.engine.history.entries.is_empty());
+        api.undo(NOW + 1).unwrap();
+        assert_eq!(api.engine.history.entries.len(), 1);
+        assert!(api.undo(NOW + 2).is_err());
+    }
+}

@@ -1,0 +1,57 @@
+//! Crabby Search core: a Spotlight-like unified search model
+//! over apps, files, settings, actions, calculator and
+//! clipboard, with a provider trait, fuzzy ranking, frecency
+//! recents/frequents, and a semantic agent API with
+//! permissions, audit and undo.
+//!
+//! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
+//! renders the overlay on the shared Crabby UI engine.
+//!
+//! Honest limits: apps/settings/system-actions are catalogs
+//! (executing explains the missing shell hookup instead of
+//! pretending), files are a bounded live scan of a home subset
+//! or a labelled demo fixture, clipboard is demo/injected
+//! until wired to the Crabby Clipboard store, there is no
+//! global hotkey or background indexer yet, and the agent API
+//! is a library facade, not a network endpoint.
+
+pub mod agent;
+pub mod calc;
+pub mod model;
+pub mod png;
+pub mod providers;
+
+pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, Execution, ResultView};
+pub use model::{
+    fuzzy_score, human_size, parse_query, relative_time, score_item, Category, Engine, History,
+    ItemAction, ParsedQuery, Preview, Provider, ScoredItem, SearchItem, SourceStatus,
+};
+pub use png::{encode_png_argb, encode_png_rgba};
+pub use providers::{demo_providers, live_providers};
+
+/// Wall-clock Unix seconds.
+pub fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// Seeded history for demo/render mode so Recents/Frequents
+/// are visible and labelled as demo.
+pub fn demo_history(now: i64) -> History {
+    let mut h = History::default();
+    for (id, uses, age_secs) in [
+        ("apps:terminal", 14, 1_800),
+        ("apps:files", 22, 7_200),
+        ("files:~/Documents/Quarterly report.pdf", 6, 86_400),
+        ("settings:appearance", 4, 2 * 86_400),
+        ("apps:calculator", 9, 3 * 86_400),
+        ("actions:theme-glass", 3, 4 * 86_400),
+    ] {
+        for _ in 0..uses {
+            h.record(id, now - age_secs);
+        }
+    }
+    h
+}

@@ -1,0 +1,995 @@
+//! App registry model: the built-in Crabby suite catalog plus
+//! discovered system apps (`.desktop` files on Linux, Start Menu
+//! entries on Windows), with pinned / recent / frequent ordering,
+//! categories and ranked search.
+//!
+//! The suite table below is the launcher's copy of the known suite
+//! list. A completeness test pins it against that list so a new
+//! suite app cannot silently go missing from the Start menu; the
+//! coordinator updates both together at integration time.
+
+use std::collections::BTreeMap;
+
+/// Where an app entry came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AppSource {
+    /// Built-in Crabby suite catalog.
+    Suite,
+    /// Discovered from a freedesktop `.desktop` file.
+    DesktopFile,
+    /// Discovered from a Windows Start Menu entry (`.lnk` / `.url`
+    /// / exported shortcut fixture).
+    StartMenu,
+    /// Seeded demo fixture, labelled as such in the UI. Never
+    /// present outside `--demo` / headless render QA.
+    DemoFixture,
+}
+
+impl AppSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            AppSource::Suite => "Crabby suite",
+            AppSource::DesktopFile => "Installed (.desktop)",
+            AppSource::StartMenu => "Installed (Start Menu)",
+            AppSource::DemoFixture => "Demo fixture",
+        }
+    }
+}
+
+/// Launcher category. Suite apps carry one primary category;
+/// discovered apps map their freedesktop `Categories=` list (or a
+/// Start Menu folder name) onto the same set.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Category {
+    Productivity,
+    Internet,
+    Media,
+    Graphics,
+    Files,
+    System,
+    Security,
+    Utilities,
+    Development,
+    Other,
+}
+
+impl Category {
+    pub const ALL: [Category; 10] = [
+        Category::Productivity,
+        Category::Internet,
+        Category::Media,
+        Category::Graphics,
+        Category::Files,
+        Category::System,
+        Category::Security,
+        Category::Utilities,
+        Category::Development,
+        Category::Other,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Category::Productivity => "Productivity",
+            Category::Internet => "Internet",
+            Category::Media => "Media",
+            Category::Graphics => "Graphics",
+            Category::Files => "Files",
+            Category::System => "System",
+            Category::Security => "Security",
+            Category::Utilities => "Utilities",
+            Category::Development => "Development",
+            Category::Other => "Other",
+        }
+    }
+
+    pub fn from_label(s: &str) -> Option<Category> {
+        Category::ALL
+            .into_iter()
+            .find(|c| c.label().eq_ignore_ascii_case(s.trim()))
+    }
+
+    /// Map one freedesktop category token onto a launcher category.
+    pub fn from_desktop_token(token: &str) -> Option<Category> {
+        Some(match token.trim() {
+            "Office" | "Calendar" | "ContactManagement" | "Email" | "Finance"
+            | "ProjectManagement" | "Presentation" | "Spreadsheet" | "WordProcessor"
+            | "TextEditor" | "Documentation" | "PDA" => Category::Productivity,
+            "Network" | "WebBrowser" | "Chat" | "InstantMessaging" | "News" | "Feed"
+            | "RemoteAccess" | "Telephony" => Category::Internet,
+            "AudioVideo" | "Audio" | "Video" | "Player" | "Recorder" | "Music" => Category::Media,
+            "Graphics" | "Photography" | "RasterGraphics" | "VectorGraphics" | "2DGraphics"
+            | "3DGraphics" | "Scanning" | "OCR" => Category::Graphics,
+            "FileManager" | "FileTools" | "Archiving" | "Compression" | "Filesystem" => {
+                Category::Files
+            }
+            "System" | "Settings" | "HardwareSettings" | "PackageManager" | "Monitor"
+            | "TerminalEmulator" | "Shell" => Category::System,
+            "Security" | "Firewall" | "Antivirus" => Category::Security,
+            "Utility" | "Accessories" | "Calculator" | "Clock" | "TextTools" | "Viewer"
+            | "Accessibility" | "Amusement" | "Game" => Category::Utilities,
+            "Development" | "IDE" | "Debugger" | "RevisionControl" | "Database"
+            | "WebDevelopment" => Category::Development,
+            _ => return None,
+        })
+    }
+
+    /// Best category for a freedesktop `Categories=` value
+    /// (semicolon separated); `Other` when nothing maps.
+    pub fn from_desktop_categories(categories: &str) -> Category {
+        categories
+            .split(';')
+            .filter_map(Category::from_desktop_token)
+            .next()
+            .unwrap_or(Category::Other)
+    }
+}
+
+/// Vector icon glyph drawn by the GUI (never an emoji, never an
+/// image file). Suite apps pick a glyph; discovered apps fall back
+/// to their initial letter unless a glyph matches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IconGlyph {
+    Crab,
+    Folder,
+    Gauge,
+    Terminal,
+    Pencil,
+    Image,
+    Globe,
+    Mail,
+    Calendar,
+    Note,
+    Play,
+    Document,
+    Archive,
+    Backup,
+    Store,
+    Chip,
+    Disk,
+    List,
+    Gear,
+    Shield,
+    Wrench,
+    Calculator,
+    Clock,
+    Palette,
+    Clipboard,
+    Sliders,
+    Search,
+    Generic,
+}
+
+impl IconGlyph {
+    pub fn from_name(s: &str) -> IconGlyph {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "crab" => IconGlyph::Crab,
+            "folder" => IconGlyph::Folder,
+            "gauge" => IconGlyph::Gauge,
+            "terminal" => IconGlyph::Terminal,
+            "pencil" => IconGlyph::Pencil,
+            "image" => IconGlyph::Image,
+            "globe" => IconGlyph::Globe,
+            "mail" => IconGlyph::Mail,
+            "calendar" => IconGlyph::Calendar,
+            "note" => IconGlyph::Note,
+            "play" => IconGlyph::Play,
+            "document" => IconGlyph::Document,
+            "archive" => IconGlyph::Archive,
+            "backup" => IconGlyph::Backup,
+            "store" => IconGlyph::Store,
+            "chip" => IconGlyph::Chip,
+            "disk" => IconGlyph::Disk,
+            "list" => IconGlyph::List,
+            "gear" => IconGlyph::Gear,
+            "shield" => IconGlyph::Shield,
+            "wrench" => IconGlyph::Wrench,
+            "calculator" => IconGlyph::Calculator,
+            "clock" => IconGlyph::Clock,
+            "palette" => IconGlyph::Palette,
+            "clipboard" => IconGlyph::Clipboard,
+            "sliders" => IconGlyph::Sliders,
+            "search" => IconGlyph::Search,
+            _ => IconGlyph::Generic,
+        }
+    }
+}
+
+/// One launchable (or honestly non-launchable) app entry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppEntry {
+    /// Stable id: `suite:<slug>`, `desktop:<file-stem>`,
+    /// `startmenu:<slug>` or `demo:<slug>`.
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub category: Category,
+    /// Extra search terms (space separated, lower case).
+    pub keywords: String,
+    /// argv, program first. Empty when the target is unknown
+    /// (for example a `.lnk` whose binary target was not parsed);
+    /// such entries are `launchable == false` and say why in
+    /// `note`. Launching never goes through a shell.
+    pub argv: Vec<String>,
+    pub icon: IconGlyph,
+    /// Icon name from the source file, kept for display/debug.
+    pub icon_name: String,
+    pub source: AppSource,
+    /// App expects a terminal (freedesktop `Terminal=true`).
+    pub terminal: bool,
+    pub launchable: bool,
+    /// Honest caveat shown in the detail pane (may be empty).
+    pub note: String,
+}
+
+impl AppEntry {
+    pub fn program(&self) -> Option<&str> {
+        self.argv.first().map(String::as_str)
+    }
+
+    /// argv rendered for display only (never re-parsed for launch).
+    pub fn command_line(&self) -> String {
+        self.argv
+            .iter()
+            .map(|a| {
+                if a.chars().any(|c| c.is_whitespace() || c == '"') {
+                    format!("\"{}\"", a.replace('"', "\\\""))
+                } else {
+                    a.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// Per-app usage: launch count and last-launched time. Feeds the
+/// Recent (by time) and Frequent (by count) sections.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub launches: u32,
+    pub last_launched_unix: i64,
+}
+
+/// One row of the built-in suite catalog.
+struct SuiteApp {
+    slug: &'static str,
+    name: &'static str,
+    description: &'static str,
+    category: Category,
+    keywords: &'static str,
+    argv: &'static [&'static str],
+    icon: IconGlyph,
+    note: &'static str,
+}
+
+use Category as C;
+use IconGlyph as G;
+
+/// The known Crabby suite. Order is the catalog order shown in
+/// "All apps" before alphabetical sorting is applied by views that
+/// want it. Keep in sync with the completeness test's known list.
+const SUITE_APPS: &[SuiteApp] = &[
+    SuiteApp {
+        slug: "files",
+        name: "CrabbyFiles",
+        description: "File explorer: browse, search, copy and organize files",
+        category: C::Files,
+        keywords: "files explorer folder finder file manager",
+        argv: &["crabbyfiles"],
+        icon: G::Folder,
+        note: "",
+    },
+    SuiteApp {
+        slug: "task-manager",
+        name: "Task Manager",
+        description: "CPU, memory and running processes",
+        category: C::System,
+        keywords: "task manager processes cpu memory performance",
+        argv: &["crabby-task-manager"],
+        icon: G::Gauge,
+        note: "",
+    },
+    SuiteApp {
+        slug: "terminal",
+        name: "Terminal",
+        description: "Tabbed terminal for PowerShell and bash",
+        category: C::System,
+        keywords: "terminal shell console command prompt powershell bash",
+        argv: &["crabby-terminal"],
+        icon: G::Terminal,
+        note: "",
+    },
+    SuiteApp {
+        slug: "text-editor",
+        name: "Text Editor",
+        description: "Tabbed editor with syntax highlighting and find/replace",
+        category: C::Productivity,
+        keywords: "editor text notepad code write",
+        argv: &["crabby-text-editor"],
+        icon: G::Pencil,
+        note: "",
+    },
+    SuiteApp {
+        slug: "image-viewer",
+        name: "Image Viewer",
+        description: "Photo viewer with zoom, gallery and EXIF",
+        category: C::Graphics,
+        keywords: "image photo picture viewer gallery exif",
+        argv: &["crabby-image-viewer"],
+        icon: G::Image,
+        note: "",
+    },
+    SuiteApp {
+        slug: "browser",
+        name: "Browser",
+        description: "Tabbed browser: history, bookmarks, downloads, reader",
+        category: C::Internet,
+        keywords: "browser web internet tabs",
+        argv: &["crabby-browser"],
+        icon: G::Globe,
+        note: "",
+    },
+    SuiteApp {
+        slug: "mail",
+        name: "Mail",
+        description: "Local-first mail client",
+        category: C::Internet,
+        keywords: "mail email inbox messages",
+        argv: &["crabby-mail"],
+        icon: G::Mail,
+        note: "",
+    },
+    SuiteApp {
+        slug: "calendar",
+        name: "Calendar",
+        description: "Month, week, day and agenda with reminders and ICS",
+        category: C::Productivity,
+        keywords: "calendar schedule events reminders agenda ics",
+        argv: &["crabby-calendar"],
+        icon: G::Calendar,
+        note: "",
+    },
+    SuiteApp {
+        slug: "notes",
+        name: "Notes",
+        description: "Notebooks, tags and markdown notes",
+        category: C::Productivity,
+        keywords: "notes notebook markdown memo",
+        argv: &["crabby-notes"],
+        icon: G::Note,
+        note: "",
+    },
+    SuiteApp {
+        slug: "media",
+        name: "Media",
+        description: "Music and video player with library",
+        category: C::Media,
+        keywords: "media music video player songs movies",
+        argv: &["crabby-media"],
+        icon: G::Play,
+        note: "",
+    },
+    SuiteApp {
+        slug: "pdf",
+        name: "PDF Reader",
+        description: "PDF reader with editor-lite tools",
+        category: C::Productivity,
+        keywords: "pdf document reader acrobat",
+        argv: &["crabby-pdf"],
+        icon: G::Document,
+        note: "",
+    },
+    SuiteApp {
+        slug: "archive",
+        name: "Archive",
+        description: "ZIP, TAR, gzip, xz, bzip2, zstd, 7z and RAR5 archives",
+        category: C::Files,
+        keywords: "archive zip tar 7z rar compress extract",
+        argv: &["crabby-archive"],
+        icon: G::Archive,
+        note: "",
+    },
+    SuiteApp {
+        slug: "backup",
+        name: "Backup",
+        description: "Local snapshot backup with verify and restore",
+        category: C::Files,
+        keywords: "backup snapshot restore copy",
+        argv: &["crabby-backup"],
+        icon: G::Backup,
+        note: "",
+    },
+    SuiteApp {
+        slug: "store",
+        name: "Store",
+        description: "Suite app catalog and signed updates",
+        category: C::System,
+        keywords: "store apps updates install catalog",
+        argv: &["crabby-store"],
+        icon: G::Store,
+        note: "",
+    },
+    SuiteApp {
+        slug: "device-manager",
+        name: "Device Manager",
+        description: "Hardware and device overview",
+        category: C::System,
+        keywords: "device manager hardware drivers",
+        argv: &["crabby-devmgr"],
+        icon: G::Chip,
+        note: "",
+    },
+    SuiteApp {
+        slug: "disk-management",
+        name: "Disk Management",
+        description: "Disks, partitions and volumes",
+        category: C::System,
+        keywords: "disk management partitions volumes drives storage",
+        argv: &["crabby-diskmgr"],
+        icon: G::Disk,
+        note: "",
+    },
+    SuiteApp {
+        slug: "event-viewer",
+        name: "Event Viewer",
+        description: "System logs: journal, /var/log and kernel",
+        category: C::System,
+        keywords: "event viewer logs journal system",
+        argv: &["crabby-eventviewer"],
+        icon: G::List,
+        note: "",
+    },
+    SuiteApp {
+        slug: "services",
+        name: "Services",
+        description: "Service manager for systemd and friends",
+        category: C::System,
+        keywords: "services systemd daemon start stop",
+        argv: &["crabby-services"],
+        icon: G::Gear,
+        note: "",
+    },
+    SuiteApp {
+        slug: "firewall",
+        name: "Firewall",
+        description: "Firewall status and rules",
+        category: C::Security,
+        keywords: "firewall rules ports network security",
+        argv: &["crabby-firewall"],
+        icon: G::Shield,
+        note: "",
+    },
+    SuiteApp {
+        slug: "security",
+        name: "Security Center",
+        description: "Protection status, file hash and quarantine model",
+        category: C::Security,
+        keywords: "security center protection privacy quarantine hash",
+        argv: &["crabby-security"],
+        icon: G::Shield,
+        note: "Status overview, not an antivirus.",
+    },
+    SuiteApp {
+        slug: "recovery",
+        name: "Recovery",
+        description: "Restore points, backup status and recovery options",
+        category: C::System,
+        keywords: "recovery restore points repair reset",
+        argv: &["crabby-recovery"],
+        icon: G::Wrench,
+        note: "",
+    },
+    SuiteApp {
+        slug: "calculator",
+        name: "Calculator",
+        description: "Standard, scientific, converter and programmer modes",
+        category: C::Utilities,
+        keywords: "calculator math convert units programmer",
+        argv: &["crabby-calculator"],
+        icon: G::Calculator,
+        note: "",
+    },
+    SuiteApp {
+        slug: "clock",
+        name: "Clock",
+        description: "World clock, stopwatch, timers and alarms",
+        category: C::Utilities,
+        keywords: "clock time stopwatch timer alarm world",
+        argv: &["crabby-clock"],
+        icon: G::Clock,
+        note: "",
+    },
+    SuiteApp {
+        slug: "paint",
+        name: "Paint",
+        description: "Raster drawing: brush, shapes and fill",
+        category: C::Graphics,
+        keywords: "paint draw drawing sketch canvas",
+        argv: &["crabby-paint"],
+        icon: G::Palette,
+        note: "",
+    },
+    SuiteApp {
+        slug: "clipboard",
+        name: "Clipboard",
+        description: "Clipboard history with search and pins",
+        category: C::Utilities,
+        keywords: "clipboard history copy paste pins",
+        argv: &["crabby-clipboard"],
+        icon: G::Clipboard,
+        note: "",
+    },
+    SuiteApp {
+        slug: "settings",
+        name: "Settings",
+        description: "Display, sound, network, privacy and personalization",
+        category: C::System,
+        keywords: "settings control center preferences options display sound network privacy",
+        argv: &["crabby-shell", "--view", "settings"],
+        icon: G::Sliders,
+        note: "Opens the Settings view inside Crabby Shell.",
+    },
+    SuiteApp {
+        slug: "shell",
+        name: "Crabby Shell",
+        description: "Taskbar, launcher, notifications and control center",
+        category: C::System,
+        keywords: "shell taskbar desktop launcher notifications",
+        argv: &["crabby-shell"],
+        icon: G::Crab,
+        note: "",
+    },
+    SuiteApp {
+        slug: "launcher",
+        name: "Launcher",
+        description: "This Start menu: pinned, recent, frequent and search",
+        category: C::System,
+        keywords: "launcher start menu apps search pinned",
+        argv: &["crabby-launcher"],
+        icon: G::Search,
+        note: "",
+    },
+];
+
+/// The known suite slugs, for the completeness test and for
+/// integration checks against the workspace member list.
+pub fn known_suite_slugs() -> Vec<&'static str> {
+    SUITE_APPS.iter().map(|a| a.slug).collect()
+}
+
+/// Build the built-in suite catalog as registry entries.
+pub fn suite_entries() -> Vec<AppEntry> {
+    SUITE_APPS
+        .iter()
+        .map(|a| AppEntry {
+            id: format!("suite:{}", a.slug),
+            name: a.name.to_string(),
+            description: a.description.to_string(),
+            category: a.category,
+            keywords: a.keywords.to_string(),
+            argv: a.argv.iter().map(|s| s.to_string()).collect(),
+            icon: a.icon,
+            icon_name: String::new(),
+            source: AppSource::Suite,
+            terminal: false,
+            launchable: true,
+            note: a.note.to_string(),
+        })
+        .collect()
+}
+
+/// Default pinned set for a fresh profile (suite ids, in order).
+pub const DEFAULT_PINNED: &[&str] = &[
+    "suite:files",
+    "suite:browser",
+    "suite:mail",
+    "suite:terminal",
+    "suite:text-editor",
+    "suite:calendar",
+    "suite:notes",
+    "suite:media",
+    "suite:settings",
+    "suite:store",
+];
+
+/// The registry: entries plus pinned order and usage history.
+#[derive(Clone, Debug, Default)]
+pub struct Registry {
+    pub apps: Vec<AppEntry>,
+    /// Pinned app ids in display order.
+    pub pinned: Vec<String>,
+    pub usage: BTreeMap<String, Usage>,
+}
+
+impl Registry {
+    /// Registry preloaded with the Crabby suite catalog and the
+    /// default pinned set.
+    pub fn with_suite() -> Self {
+        Self {
+            apps: suite_entries(),
+            pinned: DEFAULT_PINNED.iter().map(|s| s.to_string()).collect(),
+            usage: BTreeMap::new(),
+        }
+    }
+
+    pub fn get(&self, id: &str) -> Option<&AppEntry> {
+        self.apps.iter().find(|a| a.id == id)
+    }
+
+    /// Add discovered entries, skipping ids already present and
+    /// name duplicates of suite apps (a discovered "CrabbyFiles"
+    /// desktop file should not shadow the suite entry). Returns
+    /// how many were added.
+    pub fn add_discovered(&mut self, entries: Vec<AppEntry>) -> usize {
+        let mut added = 0;
+        for e in entries {
+            if self.apps.iter().any(|a| a.id == e.id) {
+                continue;
+            }
+            if e.source != AppSource::Suite
+                && self
+                    .apps
+                    .iter()
+                    .any(|a| a.source == AppSource::Suite && a.name.eq_ignore_ascii_case(&e.name))
+            {
+                continue;
+            }
+            self.apps.push(e);
+            added += 1;
+        }
+        added
+    }
+
+    pub fn is_pinned(&self, id: &str) -> bool {
+        self.pinned.iter().any(|p| p == id)
+    }
+
+    /// Pin or unpin; returns the new pinned state. Unknown ids
+    /// are refused (false, no state change).
+    pub fn toggle_pin(&mut self, id: &str) -> bool {
+        if self.get(id).is_none() {
+            return false;
+        }
+        if let Some(pos) = self.pinned.iter().position(|p| p == id) {
+            self.pinned.remove(pos);
+            false
+        } else {
+            self.pinned.push(id.to_string());
+            true
+        }
+    }
+
+    /// Pinned entries in pin order (stale ids skipped).
+    pub fn pinned_apps(&self) -> Vec<&AppEntry> {
+        self.pinned.iter().filter_map(|id| self.get(id)).collect()
+    }
+
+    /// Record a launch for Recent/Frequent. Unknown ids ignored.
+    pub fn record_launch(&mut self, id: &str, now_unix: i64) {
+        if self.get(id).is_none() {
+            return;
+        }
+        let u = self.usage.entry(id.to_string()).or_default();
+        u.launches = u.launches.saturating_add(1);
+        u.last_launched_unix = now_unix;
+    }
+
+    /// Most recently launched first (ties: more launches, then name).
+    pub fn recent(&self, limit: usize) -> Vec<&AppEntry> {
+        let mut rows: Vec<(&AppEntry, Usage)> = self
+            .usage
+            .iter()
+            .filter(|(_, u)| u.launches > 0)
+            .filter_map(|(id, u)| self.get(id).map(|a| (a, *u)))
+            .collect();
+        rows.sort_by(|a, b| {
+            b.1.last_launched_unix
+                .cmp(&a.1.last_launched_unix)
+                .then(b.1.launches.cmp(&a.1.launches))
+                .then(a.0.name.cmp(&b.0.name))
+        });
+        rows.into_iter().take(limit).map(|(a, _)| a).collect()
+    }
+
+    /// Most frequently launched first (ties: more recent, then name).
+    pub fn frequent(&self, limit: usize) -> Vec<&AppEntry> {
+        let mut rows: Vec<(&AppEntry, Usage)> = self
+            .usage
+            .iter()
+            .filter(|(_, u)| u.launches > 0)
+            .filter_map(|(id, u)| self.get(id).map(|a| (a, *u)))
+            .collect();
+        rows.sort_by(|a, b| {
+            b.1.launches
+                .cmp(&a.1.launches)
+                .then(b.1.last_launched_unix.cmp(&a.1.last_launched_unix))
+                .then(a.0.name.cmp(&b.0.name))
+        });
+        rows.into_iter().take(limit).map(|(a, _)| a).collect()
+    }
+
+    /// All apps in one category, alphabetical.
+    pub fn by_category(&self, category: Category) -> Vec<&AppEntry> {
+        let mut rows: Vec<&AppEntry> = self
+            .apps
+            .iter()
+            .filter(|a| a.category == category)
+            .collect();
+        rows.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        rows
+    }
+
+    /// Categories that currently have at least one app, in
+    /// canonical order, with counts.
+    pub fn categories_present(&self) -> Vec<(Category, usize)> {
+        Category::ALL
+            .into_iter()
+            .map(|c| (c, self.apps.iter().filter(|a| a.category == c).count()))
+            .filter(|(_, n)| *n > 0)
+            .collect()
+    }
+
+    /// All apps alphabetical (the "All apps" list).
+    pub fn all_sorted(&self) -> Vec<&AppEntry> {
+        let mut rows: Vec<&AppEntry> = self.apps.iter().collect();
+        rows.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then(a.id.cmp(&b.id))
+        });
+        rows
+    }
+
+    /// Ranked search over name, description, keywords, category
+    /// and program. Every whitespace-separated query token must
+    /// match somewhere (AND semantics); ranking prefers exact /
+    /// prefix name matches, then word-prefix, then keyword and
+    /// description hits. An optional category restricts results.
+    /// Empty query returns everything in the category (or all),
+    /// alphabetical.
+    pub fn search(&self, query: &str, category: Option<Category>) -> Vec<&AppEntry> {
+        let tokens: Vec<String> = query.split_whitespace().map(|t| t.to_lowercase()).collect();
+        let mut scored: Vec<(i32, &AppEntry)> = Vec::new();
+        for app in &self.apps {
+            if let Some(c) = category {
+                if app.category != c {
+                    continue;
+                }
+            }
+            if tokens.is_empty() {
+                scored.push((0, app));
+                continue;
+            }
+            let name = app.name.to_lowercase();
+            let desc = app.description.to_lowercase();
+            let keys = app.keywords.to_lowercase();
+            let cat = app.category.label().to_lowercase();
+            let prog = app.program().unwrap_or("").to_lowercase();
+            let mut score = 0i32;
+            let mut matched_all = true;
+            for tok in &tokens {
+                let s = if name == *tok {
+                    100
+                } else if name.starts_with(tok.as_str()) {
+                    80
+                } else if name.split_whitespace().any(|w| w.starts_with(tok.as_str())) {
+                    60
+                } else if name.contains(tok.as_str()) {
+                    45
+                } else if keys.split_whitespace().any(|w| w.starts_with(tok.as_str())) {
+                    35
+                } else if keys.contains(tok.as_str()) || prog.contains(tok.as_str()) {
+                    25
+                } else if desc.contains(tok.as_str()) || cat.contains(tok.as_str()) {
+                    15
+                } else {
+                    matched_all = false;
+                    break;
+                };
+                score += s;
+            }
+            if matched_all {
+                // Pinned and frequently used apps float up slightly.
+                if self.is_pinned(&app.id) {
+                    score += 5;
+                }
+                if let Some(u) = self.usage.get(&app.id) {
+                    score += (u.launches.min(10)) as i32;
+                }
+                scored.push((score, app));
+            }
+        }
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then(a.1.name.to_lowercase().cmp(&b.1.name.to_lowercase()))
+        });
+        scored.into_iter().map(|(_, a)| a).collect()
+    }
+}
+
+/// Slugify a display name for use in an id (`"LibreOffice Writer"`
+/// becomes `"libreoffice-writer"`).
+pub fn slugify(name: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = true; // suppress leading dash
+    for c in name.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "app".to_string()
+    } else {
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The known Crabby suite list (Batch C brief). The registry
+    /// must contain exactly these apps: no missing suite app, no
+    /// invented one.
+    const KNOWN_SUITE: &[&str] = &[
+        "files",
+        "task-manager",
+        "terminal",
+        "text-editor",
+        "image-viewer",
+        "browser",
+        "mail",
+        "calendar",
+        "notes",
+        "media",
+        "pdf",
+        "archive",
+        "backup",
+        "store",
+        "device-manager",
+        "disk-management",
+        "event-viewer",
+        "services",
+        "firewall",
+        "security",
+        "recovery",
+        "calculator",
+        "clock",
+        "paint",
+        "clipboard",
+        "settings",
+        "shell",
+        "launcher",
+    ];
+
+    #[test]
+    fn registry_completeness_vs_known_suite_list() {
+        let reg = Registry::with_suite();
+        assert_eq!(reg.apps.len(), KNOWN_SUITE.len());
+        for slug in KNOWN_SUITE {
+            let id = format!("suite:{slug}");
+            let app = reg.get(&id).unwrap_or_else(|| panic!("missing {id}"));
+            assert_eq!(app.source, AppSource::Suite);
+            assert!(app.launchable, "{id} must be launchable");
+            assert!(!app.argv.is_empty(), "{id} needs argv");
+            assert!(!app.name.is_empty() && !app.description.is_empty());
+            assert!(!app.keywords.is_empty(), "{id} needs search keywords");
+        }
+        // No extras, no duplicate ids or names.
+        let mut ids: Vec<&str> = reg.apps.iter().map(|a| a.id.as_str()).collect();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), KNOWN_SUITE.len());
+        let mut names: Vec<String> = reg.apps.iter().map(|a| a.name.to_lowercase()).collect();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), KNOWN_SUITE.len());
+        assert_eq!(known_suite_slugs().len(), KNOWN_SUITE.len());
+        // Every default pin resolves.
+        assert_eq!(reg.pinned_apps().len(), DEFAULT_PINNED.len());
+        // Settings is a Shell view, labelled honestly.
+        let settings = reg.get("suite:settings").unwrap();
+        assert_eq!(settings.argv, vec!["crabby-shell", "--view", "settings"]);
+        assert!(settings.note.contains("Crabby Shell"));
+    }
+
+    #[test]
+    fn search_ranking_and_filters() {
+        let reg = Registry::with_suite();
+        // Exact / prefix name wins.
+        assert_eq!(reg.search("clock", None)[0].id, "suite:clock");
+        assert_eq!(reg.search("cal", None)[0].id, "suite:calendar");
+        // Keyword hit finds the file explorer by its job.
+        let hits = reg.search("explorer", None);
+        assert_eq!(hits[0].id, "suite:files");
+        // Multi-token AND semantics.
+        let hits = reg.search("task manager", None);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, "suite:task-manager");
+        assert!(reg.search("clock zzznope", None).is_empty());
+        // Category restriction.
+        let sec = reg.search("", Some(Category::Security));
+        assert_eq!(sec.len(), 2);
+        assert!(sec.iter().all(|a| a.category == Category::Security));
+        assert!(reg.search("firewall", Some(Category::Media)).is_empty());
+        // Empty query: everything, alphabetical.
+        let all = reg.search("", None);
+        assert_eq!(all.len(), KNOWN_SUITE.len());
+        assert_eq!(all[0].name, "Archive");
+    }
+
+    #[test]
+    fn pinned_recent_frequent() {
+        let mut reg = Registry::with_suite();
+        assert!(reg.is_pinned("suite:files"));
+        assert!(!reg.toggle_pin("suite:files"));
+        assert!(!reg.is_pinned("suite:files"));
+        assert!(reg.toggle_pin("suite:files"));
+        assert_eq!(reg.pinned_apps().last().unwrap().id, "suite:files");
+        assert!(!reg.toggle_pin("suite:nope"));
+
+        reg.record_launch("suite:clock", 100);
+        reg.record_launch("suite:files", 200);
+        reg.record_launch("suite:clock", 300);
+        reg.record_launch("suite:clock", 400);
+        reg.record_launch("suite:unknown", 500); // ignored
+        let recent: Vec<&str> = reg.recent(10).iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(recent, vec!["suite:clock", "suite:files"]);
+        let frequent: Vec<&str> = reg.frequent(10).iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(frequent, vec!["suite:clock", "suite:files"]);
+        assert_eq!(reg.recent(1).len(), 1);
+    }
+
+    #[test]
+    fn discovered_dedupe_and_categories() {
+        let mut reg = Registry::with_suite();
+        let mk = |id: &str, name: &str| AppEntry {
+            id: id.into(),
+            name: name.into(),
+            description: String::new(),
+            category: Category::Other,
+            keywords: String::new(),
+            argv: vec!["x".into()],
+            icon: IconGlyph::Generic,
+            icon_name: String::new(),
+            source: AppSource::DesktopFile,
+            terminal: false,
+            launchable: true,
+            note: String::new(),
+        };
+        let added = reg.add_discovered(vec![
+            mk("desktop:firefox", "Firefox"),
+            mk("desktop:firefox", "Firefox"),         // duplicate id
+            mk("desktop:crabbyfiles", "CrabbyFiles"), // shadows suite name
+        ]);
+        assert_eq!(added, 1);
+        assert_eq!(
+            Category::from_desktop_categories("Network;WebBrowser;"),
+            Category::Internet
+        );
+        assert_eq!(
+            Category::from_desktop_categories("Utility;TextEditor;"),
+            Category::Utilities
+        );
+        assert_eq!(Category::from_desktop_categories(""), Category::Other);
+        assert!(reg.categories_present().iter().all(|(_, n)| *n > 0));
+    }
+
+    #[test]
+    fn slugify_and_command_line() {
+        assert_eq!(slugify("LibreOffice Writer"), "libreoffice-writer");
+        assert_eq!(slugify("  GIMP  "), "gimp");
+        assert_eq!(slugify("!!!"), "app");
+        let mut e = suite_entries().remove(0);
+        e.argv = vec!["prog".into(), "two words".into()];
+        assert_eq!(e.command_line(), "prog \"two words\"");
+    }
+}

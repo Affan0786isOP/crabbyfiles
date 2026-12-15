@@ -1,0 +1,376 @@
+//! Real Linux readouts from /proc and /sys (read-only, no
+//! privileges). Every field is optional and carries its source
+//! so the UI can label exactly where a number came from - or
+//! honestly say the hardware/source is absent (common in VMs:
+//! no battery, no backlight, no Bluetooth adapter, no rfkill).
+//!
+//! Parsers are pure functions over file contents so they are
+//! unit-tested without touching the host.
+
+use std::path::Path;
+
+use crate::model::{Battery, PowerProfile, QuickState};
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Readout {
+    pub label: String,
+    pub value: String,
+    pub source: String,
+    pub available: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Probe {
+    pub battery: Option<Battery>,
+    pub brightness_pct: Option<u8>,
+    pub wifi_present: bool,
+    pub wifi_up: bool,
+    pub wifi_iface: Option<String>,
+    pub bluetooth_present: bool,
+    pub rfkill_blocked: Option<bool>,
+    pub cpu_governor: Option<String>,
+    pub load_avg: Option<(f32, f32, f32)>,
+    pub readouts: Vec<Readout>,
+}
+
+fn read(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().to_string())
+}
+fn list(dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort();
+    out
+}
+
+/// /sys/class/power_supply/BAT*/capacity + status (+ time hints).
+pub fn parse_battery(capacity: &str, status: &str, name: &str) -> Option<Battery> {
+    let percent: u8 = capacity.trim().parse().ok()?;
+    let status = status.trim();
+    Some(Battery {
+        percent: percent.min(100),
+        charging: status.eq_ignore_ascii_case("Charging"),
+        plugged: !status.eq_ignore_ascii_case("Discharging"),
+        minutes_left: None,
+        source: format!("/sys/class/power_supply/{name}"),
+    })
+}
+
+/// Estimate minutes from energy/power or charge/current pairs
+/// (micro-units in sysfs; the ratio is unit-free).
+pub fn estimate_minutes(remaining: f64, rate: f64) -> Option<u32> {
+    if remaining <= 0.0 || rate <= 0.0 {
+        return None;
+    }
+    Some((remaining / rate * 60.0).round() as u32)
+}
+
+/// /sys/class/backlight/*/actual_brightness over max_brightness.
+pub fn parse_brightness(actual: &str, max: &str) -> Option<u8> {
+    let a: f64 = actual.trim().parse().ok()?;
+    let m: f64 = max.trim().parse().ok()?;
+    if m <= 0.0 {
+        return None;
+    }
+    Some(((a / m) * 100.0).round().clamp(0.0, 100.0) as u8)
+}
+
+/// /proc/loadavg: "0.52 0.58 0.59 2/123 4567".
+pub fn parse_loadavg(s: &str) -> Option<(f32, f32, f32)> {
+    let mut it = s.split_whitespace();
+    Some((
+        it.next()?.parse().ok()?,
+        it.next()?.parse().ok()?,
+        it.next()?.parse().ok()?,
+    ))
+}
+
+/// rfkill state file: 0 = unblocked, 1 = soft-blocked,
+/// 2 = hard-blocked.
+pub fn parse_rfkill_state(s: &str) -> Option<bool> {
+    match s.trim() {
+        "0" => Some(false),
+        "1" | "2" => Some(true),
+        _ => None,
+    }
+}
+
+pub fn probe_linux() -> Probe {
+    let mut p = Probe::default();
+    let mut rows: Vec<Readout> = Vec::new();
+    let mut row = |label: &str, value: String, source: &str, available: bool| {
+        rows.push(Readout {
+            label: label.into(),
+            value,
+            source: source.into(),
+            available,
+        });
+    };
+
+    // Battery.
+    let ps = Path::new("/sys/class/power_supply");
+    for name in list(ps) {
+        let dir = ps.join(&name);
+        if read(&dir.join("type")).as_deref() == Some("Battery") {
+            if let (Some(cap), Some(st)) = (read(&dir.join("capacity")), read(&dir.join("status")))
+            {
+                let mut bat = parse_battery(&cap, &st, &name);
+                if let Some(b) = bat.as_mut() {
+                    // Time estimate from energy_now/power_now or
+                    // charge_now/current_now when present.
+                    let num = |f: &str| read(&dir.join(f)).and_then(|s| s.parse::<f64>().ok());
+                    b.minutes_left = match (num("energy_now"), num("power_now")) {
+                        (Some(e), Some(w)) => estimate_minutes(e, w),
+                        _ => match (num("charge_now"), num("current_now")) {
+                            (Some(c), Some(i)) => estimate_minutes(c, i),
+                            _ => None,
+                        },
+                    };
+                }
+                p.battery = bat;
+                break;
+            }
+        }
+    }
+    match &p.battery {
+        Some(b) => row("Battery", b.label(), &b.source.clone(), true),
+        None => row(
+            "Battery",
+            "No battery found (desktop or VM)".into(),
+            "/sys/class/power_supply",
+            false,
+        ),
+    }
+
+    // Backlight.
+    let bl = Path::new("/sys/class/backlight");
+    for name in list(bl) {
+        let dir = bl.join(&name);
+        if let (Some(a), Some(m)) = (
+            read(&dir.join("actual_brightness")),
+            read(&dir.join("max_brightness")),
+        ) {
+            p.brightness_pct = parse_brightness(&a, &m);
+            if p.brightness_pct.is_some() {
+                row(
+                    "Brightness",
+                    format!("{}%", p.brightness_pct.unwrap()),
+                    &format!("/sys/class/backlight/{name}"),
+                    true,
+                );
+                break;
+            }
+        }
+    }
+    if p.brightness_pct.is_none() {
+        row(
+            "Brightness",
+            "No backlight device (external display or VM)".into(),
+            "/sys/class/backlight",
+            false,
+        );
+    }
+
+    // Network interfaces: wireless ones have a `wireless` or
+    // `phy80211` entry; operstate says up/down.
+    let net = Path::new("/sys/class/net");
+    for name in list(net) {
+        let dir = net.join(&name);
+        if dir.join("wireless").exists() || dir.join("phy80211").exists() {
+            p.wifi_present = true;
+            p.wifi_up = read(&dir.join("operstate")).as_deref() == Some("up");
+            p.wifi_iface = Some(name.clone());
+            break;
+        }
+    }
+    if p.wifi_present {
+        row(
+            "Wi-Fi",
+            format!(
+                "{} ({})",
+                p.wifi_iface.clone().unwrap_or_default(),
+                if p.wifi_up { "up" } else { "down" }
+            ),
+            "/sys/class/net",
+            true,
+        );
+    } else {
+        let ifaces = list(net);
+        row(
+            "Wi-Fi",
+            format!("No wireless interface; present: {}", ifaces.join(", ")),
+            "/sys/class/net",
+            false,
+        );
+    }
+
+    // Bluetooth adapters.
+    let bt = list(Path::new("/sys/class/bluetooth"));
+    p.bluetooth_present = !bt.is_empty();
+    if p.bluetooth_present {
+        row(
+            "Bluetooth",
+            format!("Adapter {}", bt.join(", ")),
+            "/sys/class/bluetooth",
+            true,
+        );
+    } else {
+        row(
+            "Bluetooth",
+            "No adapter found".into(),
+            "/sys/class/bluetooth",
+            false,
+        );
+    }
+
+    // rfkill (airplane derivation: blocked only if every radio is).
+    let rf = Path::new("/sys/class/rfkill");
+    let radios = list(rf);
+    if radios.is_empty() {
+        row(
+            "Airplane (rfkill)",
+            "No rfkill radios exposed".into(),
+            "/sys/class/rfkill",
+            false,
+        );
+    } else {
+        let states: Vec<Option<bool>> = radios
+            .iter()
+            .map(|n| read(&rf.join(n).join("state")).and_then(|s| parse_rfkill_state(&s)))
+            .collect();
+        p.rfkill_blocked = Some(states.iter().all(|s| *s == Some(true)));
+        row(
+            "Airplane (rfkill)",
+            format!(
+                "{} radio(s), {}",
+                radios.len(),
+                if p.rfkill_blocked == Some(true) {
+                    "all blocked"
+                } else {
+                    "not all blocked"
+                }
+            ),
+            "/sys/class/rfkill",
+            true,
+        );
+    }
+
+    // CPU governor hints at the active power profile.
+    let gov = read(Path::new(
+        "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor",
+    ));
+    p.cpu_governor = gov.clone();
+    match &gov {
+        Some(g) => row(
+            "CPU governor",
+            g.clone(),
+            "/sys/devices/system/cpu/cpu0/cpufreq",
+            true,
+        ),
+        None => row(
+            "CPU governor",
+            "Not exposed (VM or no cpufreq)".into(),
+            "/sys/devices/system/cpu/cpu0/cpufreq",
+            false,
+        ),
+    }
+
+    // Volume has no plain /proc or /sys readout; PipeWire/Pulse
+    // is a socket protocol. Say so instead of inventing a number.
+    row(
+        "Volume",
+        "No /proc/sys readout; PipeWire".into(),
+        "wpctl (planned backend)",
+        false,
+    );
+
+    p.load_avg = read(Path::new("/proc/loadavg")).and_then(|s| parse_loadavg(&s));
+    if let Some((a, b, c)) = p.load_avg {
+        row(
+            "Load average",
+            format!("{a:.2} {b:.2} {c:.2}"),
+            "/proc/loadavg",
+            true,
+        );
+    }
+
+    p.readouts = rows;
+    p
+}
+
+impl Probe {
+    /// Seed a QuickState from real readouts where available;
+    /// absent hardware keeps the model default and the UI labels
+    /// it as such (never presented as measured).
+    pub fn seed_state(&self, state: &mut QuickState) {
+        if let Some(b) = &self.battery {
+            state.battery = Some(b.clone());
+        }
+        if let Some(v) = self.brightness_pct {
+            state.brightness = v.max(5);
+        }
+        if self.wifi_present {
+            state.wifi = self.wifi_up;
+        }
+        if self.bluetooth_present {
+            state.bluetooth = true;
+        }
+        if let Some(blocked) = self.rfkill_blocked {
+            state.airplane = blocked;
+        }
+        state.power_profile = match self.cpu_governor.as_deref() {
+            Some("powersave") => PowerProfile::PowerSaver,
+            Some("performance") => PowerProfile::Performance,
+            _ => PowerProfile::Balanced,
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn battery_parse() {
+        let b = parse_battery("82\n", "Discharging", "BAT0").unwrap();
+        assert_eq!(b.percent, 82);
+        assert!(!b.charging && !b.plugged);
+        let c = parse_battery("55", "Charging", "BAT1").unwrap();
+        assert!(c.charging && c.plugged);
+        assert!(parse_battery("x", "Charging", "BAT0").is_none());
+    }
+
+    #[test]
+    fn brightness_and_load_and_rfkill_parse() {
+        assert_eq!(parse_brightness("750", "1000"), Some(75));
+        assert_eq!(parse_brightness("0", "0"), None);
+        assert_eq!(
+            parse_loadavg("0.52 0.58 0.59 2/123 4567"),
+            Some((0.52, 0.58, 0.59))
+        );
+        assert_eq!(parse_rfkill_state("0"), Some(false));
+        assert_eq!(parse_rfkill_state("1"), Some(true));
+        assert_eq!(parse_rfkill_state("2"), Some(true));
+        assert_eq!(parse_rfkill_state("?"), None);
+        assert_eq!(estimate_minutes(30_000_000.0, 10_000_000.0), Some(180));
+        assert_eq!(estimate_minutes(1.0, 0.0), None);
+    }
+
+    #[test]
+    fn probe_never_panics_and_labels_sources() {
+        let p = probe_linux();
+        assert!(!p.readouts.is_empty());
+        for r in &p.readouts {
+            assert!(!r.source.is_empty(), "{}", r.label);
+        }
+        let mut s = QuickState::default();
+        p.seed_state(&mut s);
+    }
+}

@@ -1,0 +1,1974 @@
+//! Crabby Notifications — notification center on the Crabby UI
+//! engine (own platform/render/text/theme crates, no
+//! frameworks, no new dependencies, no emojis: icons are drawn
+//! vector shapes).
+//!
+//!   crabby-notifications [--theme light|dark|glass] [--demo]
+//!                        [--store PATH] [--focus off|dnd|focus]
+//!                        [--tab inbox|history|apps|platform]
+//!                        [--dialog details|clear]
+//!   crabby-notifications --render out.png  (headless screenshot)
+//! Env equivalents: CRABBY_NOTIFICATIONS_THEME / _RENDER / _STORE.
+//!
+//! Honest limits, labelled in the window (Platform tab): no OS
+//! notification system is wired yet — Linux D-Bus, Windows
+//! toast and macOS bridges are designed stubs with tested
+//! payload conversion. Banners are drawn by this window.
+
+mod chrome;
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use chrome::{Btn, Hits, Pal, Text, CRAB, STATUS_H, TITLE_H};
+use crabby_notifications::model::{
+    future_label, relative_label, seed_demo, Center, Delivery, FocusMode, NewNotification,
+    Notification, Source, Urgency,
+};
+use crabby_notifications::{all_bridges, encode_png_argb};
+use foundation::{Color, Point, Rect};
+use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
+use render::{Framebuffer, Painter};
+use ui::ThemeKind;
+
+const TABS: [&str; 4] = ["Inbox", "History", "Apps", "Platform"];
+const DEMO_NOW_UNIX: i64 = 1_797_372_330; // Tue 2026-12-15 17:05:30 at UTC-5
+
+#[derive(Clone, PartialEq)]
+enum Dialog {
+    None,
+    Details(u64),
+    ClearAll,
+    ClearHistory,
+}
+
+struct App {
+    kind: ThemeKind,
+    tab: usize,
+    hover: Point,
+    hits: Hits,
+    status: String,
+    demo: bool,
+    center: Center,
+    store_path: Option<PathBuf>,
+    frozen_now: Option<i64>,
+    start: Instant,
+    selected: Option<u64>,
+    dialog: Dialog,
+    toast: Option<u64>,
+    scroll: f32,
+    test_counter: usize,
+}
+
+impl App {
+    fn new(
+        kind: ThemeKind,
+        demo: bool,
+        store_path: Option<PathBuf>,
+        focus: Option<FocusMode>,
+    ) -> Self {
+        let mut center = Center::default();
+        let mut status: String;
+        if demo {
+            seed_demo(&mut center, DEMO_NOW_UNIX);
+            status = "Demo data: seeded notifications. OS bridges are stubs - see Platform.".into();
+        } else if let Some(path) = &store_path {
+            match crabby_notifications::load(path) {
+                Ok(loaded) => {
+                    center = loaded;
+                    status = format!("Loaded from {}.", path.display());
+                }
+                Err(_) => {
+                    status = "No store yet; notifications you receive will be saved.".into();
+                }
+            }
+        } else {
+            status =
+                "Session only. Start with --store PATH to persist, --demo for sample data.".into();
+        }
+        if let Some(mode) = focus {
+            center.focus = mode;
+            if mode != FocusMode::Off {
+                status = format!(
+                    "{} is on: only {} notifications banner.",
+                    mode.label(),
+                    if mode == FocusMode::Focus {
+                        "critical and allow-listed"
+                    } else {
+                        "critical"
+                    }
+                );
+            }
+        }
+        // Demo opens with the newest banner-worthy item as a
+        // toast, unless a focus mode would have held it back.
+        let toast = if demo && center.effective_focus() == FocusMode::Off {
+            center
+                .items()
+                .iter()
+                .find(|n| n.app_id == "crabby-calendar")
+                .map(|n| n.id)
+        } else {
+            None
+        };
+        let selected = center.items().first().map(|n| n.id);
+        Self {
+            kind,
+            tab: 0,
+            hover: Point::new(-10.0, -10.0),
+            hits: Hits::default(),
+            status,
+            demo,
+            center,
+            store_path,
+            frozen_now: if demo { Some(DEMO_NOW_UNIX) } else { None },
+            start: Instant::now(),
+            selected,
+            dialog: Dialog::None,
+            toast,
+            scroll: 0.0,
+            test_counter: 0,
+        }
+    }
+
+    fn now(&self) -> i64 {
+        match self.frozen_now {
+            Some(t) => t,
+            None => crabby_notifications::now_unix(),
+        }
+    }
+
+    fn persist(&mut self) {
+        if self.demo {
+            return;
+        }
+        if let Some(path) = &self.store_path {
+            if let Err(e) = crabby_notifications::save(&self.center, path) {
+                self.status = format!("Could not save: {e}");
+            }
+        }
+    }
+
+    /// Per-tick housekeeping: expiry and snooze wake-ups.
+    fn tick(&mut self) {
+        if self.demo {
+            return;
+        }
+        let now = self.now();
+        // Local minute-of-day for quiet hours (UTC-based until
+        // the suite shares an offset helper; labelled in UI).
+        self.center.minute_of_day = ((now.rem_euclid(86_400)) / 60) as u16;
+        let expired = self.center.expire_due(now);
+        let woken = self.center.wake_due(now);
+        if expired > 0 || !woken.is_empty() {
+            if let Some(id) = woken.first() {
+                self.toast = Some(*id);
+                self.status = "A snoozed notification is back.".into();
+            }
+            self.persist();
+        }
+        let _ = self.start;
+    }
+
+    fn click(&mut self, pt: Point) {
+        if let Some(id) = self.hits.hit(pt).map(str::to_string) {
+            self.activate(&id);
+        }
+    }
+
+    fn send_test(&mut self) {
+        const SAMPLES: [(&str, &str, &str, &str, Urgency); 4] = [
+            (
+                "crabby-mail",
+                "Crabby Mail",
+                "New message",
+                "A teammate replied to the release checklist thread.",
+                Urgency::Normal,
+            ),
+            (
+                "crabby-backup",
+                "Crabby Backup",
+                "Snapshot verified",
+                "The latest backup passed its integrity check.",
+                Urgency::Low,
+            ),
+            (
+                "crabby-calendar",
+                "Crabby Calendar",
+                "Standup in 10 minutes",
+                "Daily sync with the shell team.",
+                Urgency::Normal,
+            ),
+            (
+                "crabby-security",
+                "Crabby Security",
+                "Password expires soon",
+                "Your password expires in 3 days. Update it to keep access.",
+                Urgency::Critical,
+            ),
+        ];
+        let (app_id, app_name, title, body, urgency) = SAMPLES[self.test_counter % SAMPLES.len()];
+        self.test_counter += 1;
+        let now = self.now();
+        let mut new = NewNotification::new(app_id, app_name, title, body)
+            .urgency(urgency)
+            .action("open", "Open");
+        if self.demo {
+            new.source = Source::Demo;
+        }
+        match self.center.post(new, now) {
+            Ok(outcome) => {
+                self.selected = outcome.id.or(self.selected);
+                self.scroll = 0.0;
+                match &outcome.delivery {
+                    Delivery::Banner => {
+                        self.toast = outcome.id;
+                        self.status = format!("{app_name}: {title}");
+                    }
+                    Delivery::Silent(why) => {
+                        self.toast = None;
+                        self.status = format!("Held silently: {why}. It is in the inbox.");
+                    }
+                    Delivery::Suppressed(why) => {
+                        self.toast = None;
+                        self.status = format!("Suppressed: {why}. Recorded in history.");
+                    }
+                }
+            }
+            Err(e) => self.status = e,
+        }
+        self.persist();
+    }
+
+    fn activate(&mut self, id: &str) {
+        let now = self.now();
+        if let Some(t) = id.strip_prefix("theme:") {
+            if let Some(kind) = chrome::theme_from_str(t) {
+                self.kind = kind;
+            }
+            return;
+        }
+        if let Some(t) = id.strip_prefix("tab:") {
+            if let Ok(n) = t.parse::<usize>() {
+                self.tab = n.min(TABS.len() - 1);
+                self.scroll = 0.0;
+            }
+            return;
+        }
+        // Dialogs swallow everything except their own controls.
+        if self.dialog != Dialog::None && !id.starts_with("dialog-") && !id.starts_with("confirm-")
+        {
+            return;
+        }
+        match id {
+            "focus:off" => self.set_focus(FocusMode::Off),
+            "focus:dnd" => self.set_focus(FocusMode::DoNotDisturb),
+            "focus:focus" => self.set_focus(FocusMode::Focus),
+            "quiet-toggle" => {
+                self.center.quiet_hours.enabled = !self.center.quiet_hours.enabled;
+                self.status = format!(
+                    "Quiet hours {} ({}).",
+                    if self.center.quiet_hours.enabled {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                    self.center.quiet_hours.label()
+                );
+                self.persist();
+            }
+            "send-test" => self.send_test(),
+            "mark-all-read" => {
+                let n = self.center.mark_all_read();
+                self.status = format!("Marked {n} as read.");
+                self.persist();
+            }
+            "clear-all" => self.dialog = Dialog::ClearAll,
+            "clear-history" => self.dialog = Dialog::ClearHistory,
+            "dialog-close" => self.dialog = Dialog::None,
+            "confirm-clear-nocrit" => {
+                let n = self.center.clear_all(now, false);
+                self.dialog = Dialog::None;
+                self.toast = None;
+                self.status = format!("Cleared {n}; critical items kept. See History.");
+                self.persist();
+            }
+            "confirm-clear-all" => {
+                let n = self.center.clear_all(now, true);
+                self.dialog = Dialog::None;
+                self.toast = None;
+                self.selected = None;
+                self.status = format!("Cleared {n} notifications. See History.");
+                self.persist();
+            }
+            "confirm-clear-history" => {
+                let n = self.center.clear_history();
+                self.dialog = Dialog::None;
+                self.status = format!("History cleared ({n} entries).");
+                self.persist();
+            }
+            "toast-close" => self.toast = None,
+            _ => self.activate_item(id, now),
+        }
+    }
+
+    fn set_focus(&mut self, mode: FocusMode) {
+        self.center.focus = mode;
+        self.toast = None;
+        self.status = match mode {
+            FocusMode::Off => "Focus off: banners show normally.".into(),
+            FocusMode::DoNotDisturb => {
+                "Do not disturb on: only critical notifications banner.".into()
+            }
+            FocusMode::Focus => {
+                "Focus on: critical and allow-listed apps (Apps tab) banner.".into()
+            }
+        };
+        self.persist();
+    }
+
+    fn activate_item(&mut self, id: &str, now: i64) {
+        let mut parts = id.splitn(3, ':');
+        let (verb, a, b) = (
+            parts.next().unwrap_or(""),
+            parts.next().unwrap_or(""),
+            parts.next().unwrap_or(""),
+        );
+        match verb {
+            "card" => {
+                if let Ok(nid) = a.parse::<u64>() {
+                    self.selected = Some(nid);
+                    self.center.mark_read(nid);
+                }
+            }
+            "details" | "toast-open" => {
+                if let Ok(nid) = a.parse::<u64>() {
+                    self.selected = Some(nid);
+                    self.dialog = Dialog::Details(nid);
+                    self.toast = None;
+                }
+            }
+            "dismiss" => {
+                if let Ok(nid) = a.parse::<u64>() {
+                    if self.center.dismiss(nid, now) {
+                        self.status = "Dismissed. It is in History.".into();
+                    }
+                    if self.toast == Some(nid) {
+                        self.toast = None;
+                    }
+                    self.persist();
+                }
+            }
+            "snooze" => {
+                if let Ok(nid) = a.parse::<u64>() {
+                    match self.center.snooze(nid, 15, now) {
+                        Ok(_) => self.status = "Snoozed for 15 minutes.".into(),
+                        Err(e) => self.status = e,
+                    }
+                    if self.toast == Some(nid) {
+                        self.toast = None;
+                    }
+                    self.persist();
+                }
+            }
+            "action" => {
+                if let Ok(nid) = a.parse::<u64>() {
+                    match self.center.invoke_action(nid, b, now) {
+                        Ok(action) => {
+                            self.status = format!(
+                                "Action \"{}\" recorded. App callback is not wired yet.",
+                                action.label
+                            );
+                        }
+                        Err(e) => self.status = e,
+                    }
+                    if self.toast == Some(nid) {
+                        self.toast = None;
+                    }
+                    self.persist();
+                }
+            }
+            "clear-group" => {
+                let n = self.center.clear_group(a, now);
+                self.status = format!("Cleared {n} from that app. See History.");
+                self.persist();
+            }
+            "app-toggle" => {
+                // a = app_id (no colons), b = field
+                let app_name = self
+                    .center
+                    .permission(a)
+                    .map(|p| p.app_name.clone())
+                    .unwrap_or_else(|| a.to_string());
+                let perm = self.center.permission_mut(a, &app_name);
+                let (label, value) = match b {
+                    "allowed" => {
+                        perm.allowed = !perm.allowed;
+                        ("Allowed", perm.allowed)
+                    }
+                    "banners" => {
+                        perm.banners = !perm.banners;
+                        ("Banners", perm.banners)
+                    }
+                    "allow_in_focus" => {
+                        perm.allow_in_focus = !perm.allow_in_focus;
+                        ("Banners in Focus", perm.allow_in_focus)
+                    }
+                    _ => {
+                        perm.keep_history = !perm.keep_history;
+                        ("Keep history", perm.keep_history)
+                    }
+                };
+                self.status = format!("{app_name}: {label} {}.", if value { "on" } else { "off" });
+                self.persist();
+            }
+            "dialog-dismiss" => {
+                if let Dialog::Details(nid) = self.dialog {
+                    self.center.dismiss(nid, now);
+                    self.status = "Dismissed. It is in History.".into();
+                    self.persist();
+                }
+                self.dialog = Dialog::None;
+            }
+            "dialog-snooze" => {
+                if let Dialog::Details(nid) = self.dialog {
+                    let mins: i64 = a.parse().unwrap_or(15);
+                    match self.center.snooze(nid, mins, now) {
+                        Ok(_) => self.status = format!("Snoozed for {mins} minutes."),
+                        Err(e) => self.status = e,
+                    }
+                    self.persist();
+                }
+                self.dialog = Dialog::None;
+            }
+            "dialog-action" => {
+                if let Dialog::Details(nid) = self.dialog {
+                    match self.center.invoke_action(nid, a, now) {
+                        Ok(action) => {
+                            self.status = format!(
+                                "Action \"{}\" recorded. App callback is not wired yet.",
+                                action.label
+                            );
+                        }
+                        Err(e) => self.status = e,
+                    }
+                    self.persist();
+                }
+                self.dialog = Dialog::None;
+            }
+            _ => {}
+        }
+    }
+
+    fn move_selection(&mut self, delta: i32) {
+        let ids: Vec<u64> = self.center.items().iter().map(|n| n.id).collect();
+        if ids.is_empty() {
+            return;
+        }
+        let idx = self
+            .selected
+            .and_then(|s| ids.iter().position(|i| *i == s))
+            .unwrap_or(0);
+        let next = (idx as i32 + delta).clamp(0, ids.len() as i32 - 1) as usize;
+        self.selected = Some(ids[next]);
+        self.center.mark_read(ids[next]);
+    }
+}
+
+// ---------- drawing ----------
+
+fn urgency_color(u: Urgency, pal: &Pal) -> Color {
+    // Normal blue lightens on dark surfaces (ink is light there).
+    let dark_surface = pal.ink == chrome::hex(0xe9eff7) || pal.ink == chrome::hex(0xf2f6fb);
+    match u {
+        Urgency::Low => pal.faint,
+        Urgency::Normal => {
+            if dark_surface {
+                chrome::hex(0x7fb2e8)
+            } else {
+                chrome::hex(0x2e6fb8)
+            }
+        }
+        Urgency::Critical => pal.danger,
+    }
+}
+
+/// Deterministic per-app avatar color from the app id.
+fn app_color(app_id: &str) -> Color {
+    const COLORS: [u32; 6] = [0x2e6fb8, 0x1f7a4d, 0x7a4fa3, 0xb26a00, 0x0e7c86, 0xa03d63];
+    let hash: usize = app_id.bytes().map(|b| b as usize).sum();
+    chrome::hex(COLORS[hash % COLORS.len()])
+}
+
+fn avatar(text: &Text, p: &mut Painter, app_id: &str, app_name: &str, cx: f32, cy: f32, r: f32) {
+    p.circle(Point::new(cx, cy), r, app_color(app_id));
+    let initial = app_name.chars().next().unwrap_or('?').to_string();
+    text.draw_center(p, &initial, cx, cy + r * 0.38, r * 1.05, Color::WHITE, true);
+}
+
+fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
+    let pal = chrome::palette(app.kind);
+    let glass = app.kind == ThemeKind::Glass;
+    app.hits.clear();
+    let mut p = Painter::new(fb);
+    p.set_scale(scale);
+    chrome::draw_background(&mut p, w, h, app.kind, &pal);
+    chrome::draw_titlebar(
+        text,
+        &mut p,
+        w,
+        "Crabby Notifications",
+        "Inbox, focus modes, history and per-app permissions",
+        app.kind,
+        &pal,
+        &mut app.hits,
+    );
+    let tabs_y = TITLE_H + 12.0;
+    chrome::tab_strip(
+        text,
+        &mut p,
+        16.0,
+        tabs_y,
+        &TABS,
+        app.tab,
+        &pal,
+        app.hover,
+        &mut app.hits,
+    );
+    // Unread badge on the Inbox tab area + demo chip.
+    let now = app.now();
+    let unread = app.center.unread(now);
+    if unread > 0 {
+        let label = format!("{unread} unread");
+        let cw = text.width(&label, 11.5) + 20.0;
+        let r = Rect::new(w - 16.0 - cw, tabs_y + 5.0, cw, 24.0);
+        p.rounded_rect(r, 12.0, CRAB);
+        text.draw_center(
+            &mut p,
+            &label,
+            r.x() + cw / 2.0,
+            tabs_y + 21.5,
+            11.5,
+            Color::WHITE,
+            true,
+        );
+    }
+    if app.demo {
+        let label = "DEMO DATA";
+        let cw = text.width(label, 11.0) + 18.0;
+        let unread_w = if unread > 0 {
+            text.width(&format!("{unread} unread"), 11.5) + 28.0
+        } else {
+            0.0
+        };
+        let r = Rect::new(w - 16.0 - unread_w - cw, tabs_y + 6.0, cw, 22.0);
+        p.rounded_rect(r, 11.0, CRAB.with_alpha(36));
+        p.border(r, 11.0, 1.0, CRAB.with_alpha(140));
+        text.draw_center(
+            &mut p,
+            label,
+            r.x() + cw / 2.0,
+            tabs_y + 21.0,
+            11.0,
+            CRAB,
+            true,
+        );
+    }
+    let cy = tabs_y + 46.0;
+    let ch = h - STATUS_H - cy - 14.0;
+    match app.tab {
+        0 => draw_inbox(app, text, &mut p, 16.0, cy, w - 32.0, ch, &pal, glass),
+        1 => draw_history(app, text, &mut p, 16.0, cy, w - 32.0, ch, &pal, glass),
+        2 => draw_apps(app, text, &mut p, 16.0, cy, w - 32.0, ch, &pal, glass),
+        _ => draw_platform(app, text, &mut p, 16.0, cy, w - 32.0, ch, &pal, glass),
+    }
+    chrome::draw_statusbar(
+        text,
+        &mut p,
+        w,
+        h,
+        &app.status.clone(),
+        "OS bridges are stubs - see Platform tab",
+        app.kind,
+        &pal,
+    );
+    draw_toast(app, text, &mut p, w, &pal);
+    draw_dialog(app, text, &mut p, w, h, &pal);
+}
+
+fn toggle(
+    text: &Text,
+    p: &mut Painter,
+    x: f32,
+    y: f32,
+    on: bool,
+    pal: &Pal,
+    label: &str,
+    label_w: f32,
+) -> Rect {
+    // Label left, switch right-aligned within label_w.
+    let shown = text.fit(label, 12.5, label_w - 56.0);
+    text.draw(p, &shown, x, y + 16.0, 12.5, pal.ink);
+    let r = Rect::new(x + label_w - 46.0, y, 46.0, 24.0);
+    p.rounded_rect(r, 12.0, if on { CRAB } else { pal.chip });
+    if !on {
+        p.border(r, 12.0, 1.0, pal.border);
+    }
+    let knob_x = if on { r.x() + 34.0 } else { r.x() + 12.0 };
+    p.circle(Point::new(knob_x, y + 12.0), 9.0, Color::WHITE);
+    r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_inbox(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    let now = app.now();
+    let side_w = 292.0;
+    // ---- left column: focus + summary + actions ----
+    let focus_card = Rect::new(x, y, side_w, 216.0);
+    chrome::card(p, focus_card, pal, glass);
+    chrome::heading(text, p, "Focus", x + 16.0, y + 30.0, pal);
+    let effective = app.center.effective_focus();
+    let modes = [
+        (FocusMode::Off, "Off", "focus:off"),
+        (FocusMode::DoNotDisturb, "Do not disturb", "focus:dnd"),
+        (FocusMode::Focus, "Focus", "focus:focus"),
+    ];
+    let widths = [58.0, 124.0, 66.0];
+    let mut mx = x + 16.0;
+    for (i, (mode, label, id)) in modes.iter().enumerate() {
+        let bw = widths[i];
+        let r = Rect::new(mx, y + 44.0, bw, 34.0);
+        mx += bw + 6.0;
+        let style = if app.center.focus == *mode {
+            Btn::Accent
+        } else {
+            Btn::Normal
+        };
+        chrome::button(text, p, r, label, style, pal, r.contains(app.hover), 12.0);
+        app.hits.push(r, *id);
+    }
+    let focus_note = match effective {
+        FocusMode::Off => "Banners show for every allowed app.",
+        FocusMode::DoNotDisturb => {
+            "Only critical notifications banner. The rest wait here silently."
+        }
+        FocusMode::Focus => "Critical plus allow-listed apps banner (set per app in Apps).",
+    };
+    for (i, line) in text
+        .wrap(focus_note, 12.5, side_w - 32.0, 2)
+        .iter()
+        .enumerate()
+    {
+        text.draw(
+            p,
+            line,
+            x + 16.0,
+            y + 102.0 + i as f32 * 17.0,
+            12.5,
+            pal.muted,
+        );
+    }
+    // Quiet hours toggle.
+    let qy = y + 140.0;
+    let quiet_label = format!("Quiet hours {}", app.center.quiet_hours.label());
+    let r = toggle(
+        text,
+        p,
+        x + 16.0,
+        qy,
+        app.center.quiet_hours.enabled,
+        pal,
+        &quiet_label,
+        side_w - 32.0,
+    );
+    app.hits.push(r, "quiet-toggle");
+    text.draw(
+        p,
+        "Acts as do not disturb on schedule.",
+        x + 16.0,
+        qy + 44.0,
+        11.5,
+        pal.faint,
+    );
+    if effective != app.center.focus {
+        text.draw(
+            p,
+            "Quiet hours are active right now.",
+            x + 16.0,
+            qy + 64.0,
+            11.5,
+            pal.warn,
+        );
+    }
+    // Summary counts.
+    let sy = y + 228.0;
+    let summary = Rect::new(x, sy, side_w, 118.0);
+    chrome::card(p, summary, pal, glass);
+    chrome::heading(text, p, "Summary", x + 16.0, sy + 30.0, pal);
+    let rows = [
+        ("Unread", app.center.unread(now)),
+        ("Snoozed", app.center.snoozed_count(now)),
+        ("Critical", app.center.critical_count()),
+        ("In history", app.center.history().len()),
+    ];
+    for (i, (label, value)) in rows.iter().enumerate() {
+        let ry = sy + 52.0 + i as f32 * 17.0;
+        text.draw(p, label, x + 16.0, ry, 12.5, pal.muted);
+        text.draw_right(
+            p,
+            &value.to_string(),
+            x + side_w - 16.0,
+            ry,
+            12.5,
+            pal.ink,
+            true,
+        );
+    }
+    // Actions.
+    let ay = sy + 130.0;
+    let send = Rect::new(x, ay, side_w, 40.0);
+    chrome::button(
+        text,
+        p,
+        send,
+        "Send test notification",
+        Btn::Accent,
+        pal,
+        send.contains(app.hover),
+        13.5,
+    );
+    app.hits.push(send, "send-test");
+    let half = (side_w - 8.0) / 2.0;
+    let mark = Rect::new(x, ay + 48.0, half, 36.0);
+    chrome::button(
+        text,
+        p,
+        mark,
+        "Mark all read",
+        Btn::Normal,
+        pal,
+        mark.contains(app.hover),
+        12.5,
+    );
+    app.hits.push(mark, "mark-all-read");
+    let clear = Rect::new(x + half + 8.0, ay + 48.0, half, 36.0);
+    chrome::button(
+        text,
+        p,
+        clear,
+        "Clear all",
+        Btn::Danger,
+        pal,
+        clear.contains(app.hover),
+        12.5,
+    );
+    app.hits.push(clear, "clear-all");
+    // Delivery explainer fills the column and states the rules.
+    let dy = ay + 96.0;
+    if dy + 150.0 <= y + h {
+        let dcard = Rect::new(x, dy, side_w, 150.0);
+        chrome::card(p, dcard, pal, glass);
+        chrome::heading(text, p, "Delivery", x + 16.0, dy + 30.0, pal);
+        let lines = [
+            ("Banner", "shown now as a toast"),
+            ("Silent", "waits in this inbox"),
+            ("Suppressed", "blocked app, kept in History"),
+        ];
+        for (i, (label, note)) in lines.iter().enumerate() {
+            let ry = dy + 56.0 + i as f32 * 22.0;
+            text.draw_bold(p, label, x + 16.0, ry, 12.5, pal.ink);
+            text.draw(p, note, x + 108.0, ry, 12.5, pal.muted);
+        }
+        text.draw(
+            p,
+            "Critical always banners, even in",
+            x + 16.0,
+            dy + 124.0,
+            12.0,
+            pal.faint,
+        );
+        text.draw(p, "Do Not Disturb.", x + 16.0, dy + 140.0, 12.0, pal.faint);
+    }
+
+    // ---- right column: grouped list ----
+    let lx = x + side_w + 16.0;
+    let lw = w - side_w - 16.0;
+    if app.center.items().is_empty() {
+        let r = Rect::new(lx, y, lw, 180.0);
+        chrome::card(p, r, pal, glass);
+        // Drawn bell: dome, clapper, slash-free (empty, not muted).
+        let c = Point::new(lx + lw / 2.0, y + 62.0);
+        p.circle(c, 26.0, pal.chip);
+        p.circle_border(c, 26.0, 1.5, pal.border);
+        p.rounded_rect(
+            Rect::new(c.x - 11.0, c.y - 14.0, 22.0, 24.0),
+            10.0,
+            pal.muted,
+        );
+        p.fill_rect(Rect::new(c.x - 15.0, c.y + 8.0, 30.0, 4.0), pal.muted);
+        p.circle(Point::new(c.x, c.y + 18.0), 4.0, pal.muted);
+        text.draw_center(
+            p,
+            "All caught up",
+            lx + lw / 2.0,
+            y + 122.0,
+            16.0,
+            pal.ink,
+            true,
+        );
+        text.draw_center(
+            p,
+            "No live notifications. Send a test, or check History.",
+            lx + lw / 2.0,
+            y + 146.0,
+            12.5,
+            pal.muted,
+            false,
+        );
+        return;
+    }
+    let groups = app.center.groups();
+    // Measure total height for scroll clamping.
+    let card_h = 100.0;
+    let group_h = 34.0;
+    let total: f32 = groups
+        .iter()
+        .map(|g| group_h + g.notification_ids.len() as f32 * (card_h + 8.0) + 10.0)
+        .sum();
+    app.scroll = app.scroll.clamp(0.0, (total - h).max(0.0));
+    p.push_clip(Rect::new(lx - 4.0, y - 4.0, lw + 8.0, h + 8.0));
+    let mut cy = y - app.scroll;
+    for group in &groups {
+        if cy + group_h > y - 4.0 && cy < y + h {
+            avatar(
+                text,
+                p,
+                &group.app_id,
+                &group.app_name,
+                lx + 13.0,
+                cy + 15.0,
+                13.0,
+            );
+            text.draw_bold(p, &group.app_name, lx + 34.0, cy + 20.0, 14.0, pal.ink);
+            let count = format!(
+                "{} notification{}",
+                group.notification_ids.len(),
+                if group.notification_ids.len() == 1 {
+                    ""
+                } else {
+                    "s"
+                }
+            );
+            let name_w = text.width(&group.app_name, 14.0);
+            text.draw(p, &count, lx + 42.0 + name_w, cy + 20.0, 12.0, pal.faint);
+            if group.unread > 0 {
+                p.circle(
+                    Point::new(lx + 50.0 + name_w + text.width(&count, 12.0), cy + 15.0),
+                    4.0,
+                    CRAB,
+                );
+            }
+            let clear_r = Rect::new(lx + lw - 76.0, cy + 2.0, 76.0, 26.0);
+            chrome::button(
+                text,
+                p,
+                clear_r,
+                "Clear",
+                Btn::Ghost,
+                pal,
+                clear_r.contains(app.hover),
+                12.0,
+            );
+            if clear_r.y() >= y - 4.0 && clear_r.y() + 26.0 <= y + h + 4.0 {
+                app.hits
+                    .push(clear_r, format!("clear-group:{}", group.app_id));
+            }
+        }
+        cy += group_h;
+        for nid in &group.notification_ids {
+            let Some(n) = app.center.get(*nid).cloned() else {
+                continue;
+            };
+            if cy + card_h > y - 4.0 && cy < y + h {
+                draw_notification_card(app, text, p, &n, lx, cy, lw, card_h, pal, glass, now);
+            }
+            cy += card_h + 8.0;
+        }
+        cy += 10.0;
+    }
+    p.pop_clip();
+    // Scrollbar.
+    if total > h {
+        let track = Rect::new(lx + lw + 2.0, y, 5.0, h);
+        p.rounded_rect(track, 2.5, pal.chip);
+        let thumb_h = (h * h / total).max(40.0);
+        let thumb_y = y + (h - thumb_h) * (app.scroll / (total - h).max(1.0));
+        p.rounded_rect(Rect::new(track.x(), thumb_y, 5.0, thumb_h), 2.5, pal.faint);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_notification_card(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    n: &Notification,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+    now: i64,
+) {
+    let r = Rect::new(x, y, w, h);
+    chrome::card(p, r, pal, glass);
+    if app.selected == Some(n.id) {
+        p.border(r, 10.0, 1.8, CRAB);
+    }
+    // Urgency stripe.
+    p.rounded_rect(
+        Rect::new(x, y + 10.0, 5.0, h - 20.0),
+        2.5,
+        urgency_color(n.urgency, pal),
+    );
+    let tx = x + 18.0;
+    let snoozed = n.is_snoozed(now);
+    // Title row: title left, urgency chip + time right.
+    let time_label = if snoozed {
+        format!(
+            "Snoozed {}",
+            future_label(now, n.snoozed_until_unix.unwrap_or(now))
+        )
+    } else {
+        relative_label(now, n.created_unix)
+    };
+    let chip_label = n.urgency.label();
+    let chip_w = text.width(chip_label, 11.0) + 16.0;
+    let time_w = text.width(&time_label, 11.5);
+    let title_max = w - 36.0 - chip_w - time_w - 24.0;
+    let title = text.fit(&n.title, 14.5, title_max);
+    text.draw_bold(
+        p,
+        &title,
+        tx,
+        y + 26.0,
+        14.5,
+        if n.read { pal.muted } else { pal.ink },
+    );
+    if !n.read {
+        p.circle(Point::new(tx - 8.0, y + 21.0), 3.5, CRAB);
+    }
+    let chip_r = Rect::new(x + w - 14.0 - chip_w, y + 12.0, chip_w, 20.0);
+    p.rounded_rect(chip_r, 10.0, urgency_color(n.urgency, pal).with_alpha(30));
+    text.draw_center(
+        p,
+        chip_label,
+        chip_r.x() + chip_w / 2.0,
+        y + 26.0,
+        11.0,
+        urgency_color(n.urgency, pal),
+        true,
+    );
+    text.draw_right(
+        p,
+        &time_label,
+        chip_r.x() - 10.0,
+        y + 26.0,
+        11.5,
+        pal.faint,
+        false,
+    );
+    // Body, two lines max.
+    let body_lines = text.wrap(&n.body, 12.5, w - 36.0, 2);
+    for (i, line) in body_lines.iter().enumerate() {
+        text.draw(p, line, tx, y + 47.0 + i as f32 * 16.0, 12.5, pal.muted);
+    }
+    // Footer: actions left, Details/Snooze/Dismiss right.
+    let fy = y + h - 34.0;
+    let mut bx = tx;
+    for action in n.actions.iter().take(2) {
+        let bw = (text.width(&action.label, 12.0) + 24.0).min(190.0);
+        let br = Rect::new(bx, fy, bw, 26.0);
+        chrome::button(
+            text,
+            p,
+            br,
+            &action.label,
+            Btn::Selected,
+            pal,
+            br.contains(app.hover),
+            12.0,
+        );
+        app.hits.push(br, format!("action:{}:{}", n.id, action.id));
+        bx += bw + 8.0;
+    }
+    if let Some(key) = &n.group_key {
+        text.draw(
+            p,
+            &format!("Thread: {key}"),
+            bx + 2.0,
+            fy + 17.0,
+            11.5,
+            pal.faint,
+        );
+    }
+    let mut rx = x + w - 14.0;
+    for (label, id) in [
+        ("Dismiss", format!("dismiss:{}", n.id)),
+        ("Snooze 15m", format!("snooze:{}", n.id)),
+        ("Details", format!("details:{}", n.id)),
+    ] {
+        let bw = text.width(label, 12.0) + 22.0;
+        rx -= bw;
+        let br = Rect::new(rx, fy, bw, 26.0);
+        let style = if label == "Dismiss" {
+            Btn::Danger
+        } else {
+            Btn::Normal
+        };
+        chrome::button(text, p, br, label, style, pal, br.contains(app.hover), 12.0);
+        app.hits.push(br, id);
+        rx -= 8.0;
+    }
+    // Whole card selects (registered last in draw order would
+    // win hits, so register first next frame is impossible;
+    // instead the card hit is only added when the click misses
+    // buttons because Hits prefers the last pushed. Push the
+    // card rect now and re-push buttons is wasteful; the title
+    // area hit below covers selection.)
+    let title_hit = Rect::new(x, y, w, 36.0);
+    app.hits.push(title_hit, format!("card:{}", n.id));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_history(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    let now = app.now();
+    chrome::heading(text, p, "Closed notifications", x, y + 16.0, pal);
+    let note = "Dismissed, expired, cleared and suppressed items land here. \
+                Apps can opt out of history in the Apps tab.";
+    text.draw(
+        p,
+        &text.fit(note, 12.5, w - 190.0),
+        x,
+        y + 38.0,
+        12.5,
+        pal.muted,
+    );
+    let clear = Rect::new(x + w - 150.0, y, 150.0, 34.0);
+    chrome::button(
+        text,
+        p,
+        clear,
+        "Clear history",
+        Btn::Danger,
+        pal,
+        clear.contains(app.hover),
+        12.5,
+    );
+    app.hits.push(clear, "clear-history");
+    let list_y = y + 54.0;
+    let list_h = h - 54.0;
+    if app.center.history().is_empty() {
+        let r = Rect::new(x, list_y, w, 120.0);
+        chrome::card(p, r, pal, glass);
+        text.draw_center(
+            p,
+            "No history yet",
+            x + w / 2.0,
+            list_y + 54.0,
+            15.0,
+            pal.ink,
+            true,
+        );
+        text.draw_center(
+            p,
+            "Closed notifications will appear here with the reason they closed.",
+            x + w / 2.0,
+            list_y + 78.0,
+            12.5,
+            pal.muted,
+            false,
+        );
+        return;
+    }
+    let row_h = 58.0;
+    let total = app.center.history().len() as f32 * (row_h + 8.0);
+    app.scroll = app.scroll.clamp(0.0, (total - list_h).max(0.0));
+    p.push_clip(Rect::new(x - 4.0, list_y - 4.0, w + 8.0, list_h + 8.0));
+    let mut cy = list_y - app.scroll;
+    for entry in app.center.history().to_vec() {
+        if cy + row_h > list_y - 4.0 && cy < list_y + list_h {
+            let r = Rect::new(x, cy, w, row_h);
+            chrome::card(p, r, pal, glass);
+            p.rounded_rect(
+                Rect::new(x, cy + 9.0, 5.0, row_h - 18.0),
+                2.5,
+                urgency_color(entry.urgency, pal),
+            );
+            avatar(
+                text,
+                p,
+                &entry.app_id,
+                &entry.app_name,
+                x + 34.0,
+                cy + row_h / 2.0,
+                15.0,
+            );
+            let reason = entry.reason.label();
+            let reason_w = text.width(&reason, 11.5) + 20.0;
+            let title = text.fit(&entry.title, 14.0, w - 220.0 - reason_w);
+            text.draw_bold(p, &title, x + 60.0, cy + 25.0, 14.0, pal.ink);
+            let sub = format!(
+                "{}  ·  {}  ·  closed {}",
+                entry.app_name,
+                entry.source.label(),
+                relative_label(now, entry.closed_unix)
+            );
+            text.draw(
+                p,
+                &text.fit(&sub, 12.0, w - 220.0 - reason_w),
+                x + 60.0,
+                cy + 45.0,
+                12.0,
+                pal.muted,
+            );
+            let chip = Rect::new(x + w - 14.0 - reason_w, cy + 17.0, reason_w, 24.0);
+            p.rounded_rect(chip, 12.0, pal.chip);
+            text.draw_center(
+                p,
+                &reason,
+                chip.x() + reason_w / 2.0,
+                cy + 33.0,
+                11.5,
+                pal.muted,
+                false,
+            );
+        }
+        cy += row_h + 8.0;
+    }
+    p.pop_clip();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_apps(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    chrome::heading(text, p, "Per-app permissions", x, y + 16.0, pal);
+    let note = "Unknown apps are allowed on first post (OS convention) and appear here. \
+                Blocked apps are suppressed and recorded in History.";
+    text.draw(p, &text.fit(note, 12.5, w), x, y + 38.0, 12.5, pal.muted);
+    let list_y = y + 54.0;
+    let list_h = h - 54.0;
+    // Column headers for the four toggles.
+    let cols = ["Allowed", "Banners", "In Focus", "History"];
+    let col_w = 132.0;
+    let cols_x = x + w - col_w * 4.0 - 8.0;
+    for (i, label) in cols.iter().enumerate() {
+        text.draw_right(
+            p,
+            label,
+            cols_x + (i as f32 + 1.0) * col_w - 14.0,
+            list_y + 14.0,
+            12.0,
+            pal.faint,
+            true,
+        );
+    }
+    let rows_y = list_y + 24.0;
+    let row_h = 62.0;
+    let perms = app.center.permissions.clone();
+    let total = perms.len() as f32 * (row_h + 8.0);
+    app.scroll = app.scroll.clamp(0.0, (total - (list_h - 24.0)).max(0.0));
+    p.push_clip(Rect::new(x - 4.0, rows_y - 4.0, w + 8.0, list_h - 20.0));
+    let mut cy = rows_y - app.scroll;
+    for perm in &perms {
+        if cy + row_h > rows_y - 4.0 && cy < rows_y + list_h {
+            let r = Rect::new(x, cy, w, row_h);
+            chrome::card(p, r, pal, glass);
+            avatar(
+                text,
+                p,
+                &perm.app_id,
+                &perm.app_name,
+                x + 34.0,
+                cy + row_h / 2.0,
+                16.0,
+            );
+            let name = text.fit(&perm.app_name, 14.5, cols_x - x - 76.0);
+            text.draw_bold(p, &name, x + 62.0, cy + 28.0, 14.5, pal.ink);
+            text.draw(p, &perm.app_id, x + 62.0, cy + 48.0, 11.5, pal.faint);
+            let values = [
+                ("allowed", perm.allowed),
+                ("banners", perm.banners),
+                ("allow_in_focus", perm.allow_in_focus),
+                ("keep_history", perm.keep_history),
+            ];
+            for (i, (field, on)) in values.iter().enumerate() {
+                let tx = cols_x + i as f32 * col_w;
+                // Switch only (label is the column header).
+                let sr = Rect::new(tx + col_w - 60.0, cy + 19.0, 46.0, 24.0);
+                p.rounded_rect(sr, 12.0, if *on { CRAB } else { pal.chip });
+                if !on {
+                    p.border(sr, 12.0, 1.0, pal.border);
+                }
+                let knob_x = if *on { sr.x() + 34.0 } else { sr.x() + 12.0 };
+                p.circle(Point::new(knob_x, cy + 31.0), 9.0, Color::WHITE);
+                if sr.y() >= rows_y - 4.0 && sr.y() + 24.0 <= rows_y + list_h {
+                    app.hits
+                        .push(sr, format!("app-toggle:{}:{}", perm.app_id, field));
+                }
+            }
+        }
+        cy += row_h + 8.0;
+    }
+    p.pop_clip();
+    if perms.is_empty() {
+        text.draw(
+            p,
+            "No apps have posted yet.",
+            x,
+            rows_y + 24.0,
+            13.0,
+            pal.muted,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_platform(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    x: f32,
+    y: f32,
+    w: f32,
+    _h: f32,
+    pal: &Pal,
+    glass: bool,
+) {
+    chrome::heading(text, p, "Platform bridges", x, y + 16.0, pal);
+    let note = "Honest status: the model, permissions, focus modes and history in this \
+                window are real. No OS notification system is wired yet.";
+    text.draw(p, &text.fit(note, 12.5, w), x, y + 38.0, 12.5, pal.muted);
+    let mut cy = y + 54.0;
+    for bridge in all_bridges() {
+        let summary_lines = text.wrap(bridge.summary, 12.5, w - 36.0, 2);
+        let card_h = 140.0 + summary_lines.len() as f32 * 17.0;
+        let r = Rect::new(x, cy, w, card_h);
+        chrome::card(p, r, pal, glass);
+        text.draw_bold(p, bridge.platform, x + 18.0, cy + 30.0, 16.0, pal.ink);
+        let mech_x = x + 18.0 + text.width(bridge.platform, 16.0) + 12.0;
+        text.draw(p, bridge.mechanism, mech_x, cy + 30.0, 12.5, pal.muted);
+        // Stub chip, top right.
+        let label = bridge.status.label();
+        let cw = text.width(label, 11.0) + 20.0;
+        let chip = Rect::new(x + w - 16.0 - cw, cy + 14.0, cw, 24.0);
+        p.rounded_rect(chip, 12.0, pal.warn.with_alpha(32));
+        p.border(chip, 12.0, 1.0, pal.warn.with_alpha(150));
+        text.draw_center(
+            p,
+            label,
+            chip.x() + cw / 2.0,
+            cy + 30.0,
+            11.0,
+            pal.warn,
+            true,
+        );
+        for (i, line) in summary_lines.iter().enumerate() {
+            text.draw(
+                p,
+                line,
+                x + 18.0,
+                cy + 56.0 + i as f32 * 17.0,
+                12.5,
+                pal.muted,
+            );
+        }
+        // Next steps, two columns.
+        let steps_y = cy + 72.0 + summary_lines.len() as f32 * 17.0;
+        text.draw_bold(p, "Next steps", x + 18.0, steps_y, 12.0, pal.ink);
+        let col_w = (w - 48.0) / 2.0;
+        for (i, step) in bridge.next_steps.iter().enumerate() {
+            let sx = x + 18.0 + (i % 2) as f32 * (col_w + 12.0);
+            let sy = steps_y + 22.0 + (i / 2) as f32 * 20.0;
+            p.circle(Point::new(sx + 4.0, sy - 4.0), 2.5, CRAB);
+            text.draw(
+                p,
+                &text.fit(step, 12.0, col_w - 18.0),
+                sx + 14.0,
+                sy,
+                12.0,
+                pal.muted,
+            );
+        }
+        cy += card_h + 12.0;
+    }
+    let _ = app;
+}
+
+/// Banner toast, top-right. Opaque navy in every theme so it
+/// reads over any content, like an OS banner.
+fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) {
+    if app.dialog != Dialog::None || app.tab != 0 {
+        return;
+    }
+    let Some(n) = app.toast.and_then(|id| app.center.get(id).cloned()) else {
+        return;
+    };
+    let tw = 372.0;
+    let th = 104.0;
+    let x = w - 16.0 - tw;
+    let y = TITLE_H + 56.0;
+    let r = Rect::new(x, y, tw, th);
+    p.shadow(
+        r,
+        14.0,
+        Point::new(0.0, 5.0),
+        14.0,
+        Color::BLACK.with_alpha(70),
+    );
+    p.rounded_rect(r, 14.0, chrome::hex(0x10243e));
+    p.border(r, 14.0, 1.4, CRAB);
+    avatar(text, p, &n.app_id, &n.app_name, x + 30.0, y + 32.0, 16.0);
+    let app_label = text.fit(&n.app_name.to_ascii_uppercase(), 10.5, tw - 120.0);
+    text.draw_bold(p, &app_label, x + 56.0, y + 24.0, 10.5, CRAB);
+    text.draw_right(
+        p,
+        "now",
+        x + tw - 42.0,
+        y + 24.0,
+        11.0,
+        Color::WHITE.with_alpha(160),
+        false,
+    );
+    // Close X (drawn lines, no emoji/glyph font reliance).
+    let cx = x + tw - 22.0;
+    let cy = y + 20.0;
+    p.line(
+        Point::new(cx - 5.0, cy - 5.0),
+        Point::new(cx + 5.0, cy + 5.0),
+        2.0,
+        Color::WHITE.with_alpha(200),
+    );
+    p.line(
+        Point::new(cx + 5.0, cy - 5.0),
+        Point::new(cx - 5.0, cy + 5.0),
+        2.0,
+        Color::WHITE.with_alpha(200),
+    );
+    app.hits
+        .push(Rect::new(cx - 12.0, cy - 12.0, 24.0, 24.0), "toast-close");
+    let title = text.fit(&n.title, 14.5, tw - 72.0);
+    text.draw_bold(p, &title, x + 56.0, y + 46.0, 14.5, Color::WHITE);
+    let body = text.fit(&n.body, 12.5, tw - 72.0);
+    text.draw(
+        p,
+        &body,
+        x + 56.0,
+        y + 66.0,
+        12.5,
+        Color::WHITE.with_alpha(205),
+    );
+    // Footer actions.
+    let fy = y + th - 32.0;
+    let mut bx = x + 16.0;
+    if let Some(action) = n.actions.first() {
+        let bw = text.width(&action.label, 12.0) + 24.0;
+        let br = Rect::new(bx, fy, bw, 24.0);
+        chrome::button(
+            text,
+            p,
+            br,
+            &action.label,
+            Btn::Accent,
+            pal,
+            br.contains(app.hover),
+            12.0,
+        );
+        app.hits.push(br, format!("action:{}:{}", n.id, action.id));
+        bx += bw + 8.0;
+    }
+    let open = Rect::new(bx, fy, 74.0, 24.0);
+    chrome::button(
+        text,
+        p,
+        open,
+        "Open",
+        Btn::Normal,
+        pal,
+        open.contains(app.hover),
+        12.0,
+    );
+    app.hits.push(open, format!("toast-open:{}", n.id));
+    let snooze_label = "Snooze";
+    let sw = text.width(snooze_label, 12.0) + 24.0;
+    let sr = Rect::new(x + tw - 16.0 - sw, fy, sw, 24.0);
+    chrome::button(
+        text,
+        p,
+        sr,
+        snooze_label,
+        Btn::Normal,
+        pal,
+        sr.contains(app.hover),
+        12.0,
+    );
+    app.hits.push(sr, format!("snooze:{}", n.id));
+}
+
+/// Modal dialog. Always opaque (paper surface), including in
+/// Glass, per the suite rule: glass chrome only.
+fn draw_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pal) {
+    if app.dialog == Dialog::None {
+        return;
+    }
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(96));
+    // Only dialog controls are clickable: drop earlier hits.
+    app.hits.clear();
+    let now = app.now();
+    match &app.dialog.clone() {
+        Dialog::Details(nid) => {
+            let Some(n) = app.center.get(*nid).cloned() else {
+                return;
+            };
+            let dw = 580.0f32.min(w - 48.0);
+            let dh = 392.0;
+            let x = (w - dw) / 2.0;
+            let y = (h - dh) / 2.0;
+            let r = Rect::new(x, y, dw, dh);
+            p.shadow(
+                r,
+                16.0,
+                Point::new(0.0, 6.0),
+                18.0,
+                Color::BLACK.with_alpha(80),
+            );
+            p.rounded_rect(r, 16.0, pal.paper);
+            p.border(r, 16.0, 1.0, pal.border);
+            avatar(text, p, &n.app_id, &n.app_name, x + 38.0, y + 40.0, 19.0);
+            let title = text.fit(&n.title, 17.0, dw - 110.0);
+            text.draw_bold(p, &title, x + 70.0, y + 38.0, 17.0, pal.ink);
+            let sub = format!(
+                "{}  ·  {}  ·  {}",
+                n.app_name,
+                n.urgency.label(),
+                relative_label(now, n.created_unix)
+            );
+            text.draw(p, &sub, x + 70.0, y + 60.0, 12.5, pal.muted);
+            let body_lines = text.wrap(&n.body, 13.5, dw - 56.0, 4);
+            for (i, line) in body_lines.iter().enumerate() {
+                text.draw(p, line, x + 28.0, y + 98.0 + i as f32 * 19.0, 13.5, pal.ink);
+            }
+            // Metadata rows.
+            let meta = [
+                ("Source", n.source.label().to_string()),
+                (
+                    "Category",
+                    n.category.clone().unwrap_or_else(|| "none".into()),
+                ),
+                (
+                    "Expires",
+                    match n.expires_unix {
+                        Some(t) if n.urgency != Urgency::Critical => future_label(now, t),
+                        _ => "never (critical or persistent)".into(),
+                    },
+                ),
+                (
+                    "State",
+                    if n.is_snoozed(now) {
+                        format!(
+                            "snoozed {}",
+                            future_label(now, n.snoozed_until_unix.unwrap_or(now))
+                        )
+                    } else if n.read {
+                        "read".into()
+                    } else {
+                        "unread".into()
+                    },
+                ),
+            ];
+            let my = y + 98.0 + body_lines.len() as f32 * 19.0 + 22.0;
+            for (i, (label, value)) in meta.iter().enumerate() {
+                let ry = my + i as f32 * 22.0;
+                text.draw(p, label, x + 28.0, ry, 12.5, pal.faint);
+                text.draw(p, value, x + 128.0, ry, 12.5, pal.ink);
+            }
+            // Action buttons row.
+            let ay = y + dh - 104.0;
+            let mut bx = x + 28.0;
+            for action in n.actions.iter().take(3) {
+                let bw = (text.width(&action.label, 12.5) + 28.0).min(210.0);
+                let br = Rect::new(bx, ay, bw, 34.0);
+                chrome::button(
+                    text,
+                    p,
+                    br,
+                    &action.label,
+                    Btn::Selected,
+                    pal,
+                    br.contains(app.hover),
+                    12.5,
+                );
+                app.hits.push(br, format!("dialog-action:{}", action.id));
+                bx += bw + 8.0;
+            }
+            if n.actions.is_empty() {
+                text.draw(
+                    p,
+                    "No actions on this notification.",
+                    x + 28.0,
+                    ay + 22.0,
+                    12.5,
+                    pal.faint,
+                );
+            }
+            // Bottom row: snooze options, dismiss, close.
+            let by = y + dh - 54.0;
+            let mut bx = x + 28.0;
+            for (label, id) in [
+                ("Snooze 15m", "dialog-snooze:15"),
+                ("Snooze 1h", "dialog-snooze:60"),
+            ] {
+                let bw = text.width(label, 12.5) + 24.0;
+                let br = Rect::new(bx, by, bw, 36.0);
+                chrome::button(
+                    text,
+                    p,
+                    br,
+                    label,
+                    Btn::Normal,
+                    pal,
+                    br.contains(app.hover),
+                    12.5,
+                );
+                app.hits.push(br, id);
+                bx += bw + 8.0;
+            }
+            let close_w = 92.0;
+            let dismiss_w = 104.0;
+            let dismiss_r = Rect::new(
+                x + dw - 28.0 - close_w - 8.0 - dismiss_w,
+                by,
+                dismiss_w,
+                36.0,
+            );
+            chrome::button(
+                text,
+                p,
+                dismiss_r,
+                "Dismiss",
+                Btn::Danger,
+                pal,
+                dismiss_r.contains(app.hover),
+                12.5,
+            );
+            app.hits.push(dismiss_r, "dialog-dismiss");
+            let close_r = Rect::new(x + dw - 28.0 - close_w, by, close_w, 36.0);
+            chrome::button(
+                text,
+                p,
+                close_r,
+                "Close",
+                Btn::Accent,
+                pal,
+                close_r.contains(app.hover),
+                12.5,
+            );
+            app.hits.push(close_r, "dialog-close");
+        }
+        Dialog::ClearAll => {
+            let critical = app.center.critical_count();
+            let total = app.center.items().len();
+            confirm_dialog(
+                app,
+                text,
+                p,
+                w,
+                h,
+                pal,
+                "Clear all notifications?",
+                &format!(
+                    "{total} live notifications will move to History. \
+                     {critical} critical item(s) can be kept."
+                ),
+                &[
+                    ("Keep critical", "confirm-clear-nocrit", Btn::Accent),
+                    ("Clear everything", "confirm-clear-all", Btn::Danger),
+                    ("Cancel", "dialog-close", Btn::Normal),
+                ],
+            );
+        }
+        Dialog::ClearHistory => {
+            let total = app.center.history().len();
+            confirm_dialog(
+                app,
+                text,
+                p,
+                w,
+                h,
+                pal,
+                "Clear history?",
+                &format!("{total} history entries will be deleted permanently."),
+                &[
+                    ("Clear history", "confirm-clear-history", Btn::Danger),
+                    ("Cancel", "dialog-close", Btn::Normal),
+                ],
+            );
+        }
+        Dialog::None => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn confirm_dialog(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    pal: &Pal,
+    title: &str,
+    body: &str,
+    buttons: &[(&str, &str, Btn)],
+) {
+    let dw = 520.0f32.min(w - 48.0);
+    let dh = 212.0;
+    let x = (w - dw) / 2.0;
+    let y = (h - dh) / 2.0;
+    let r = Rect::new(x, y, dw, dh);
+    p.shadow(
+        r,
+        16.0,
+        Point::new(0.0, 6.0),
+        18.0,
+        Color::BLACK.with_alpha(80),
+    );
+    p.rounded_rect(r, 16.0, pal.paper);
+    p.border(r, 16.0, 1.0, pal.border);
+    chrome::crab_mark(p, Point::new(x + 36.0, y + 40.0), 14.0, CRAB);
+    text.draw_bold(p, title, x + 64.0, y + 46.0, 16.5, pal.ink);
+    for (i, line) in text.wrap(body, 13.0, dw - 56.0, 3).iter().enumerate() {
+        text.draw(
+            p,
+            line,
+            x + 28.0,
+            y + 84.0 + i as f32 * 19.0,
+            13.0,
+            pal.muted,
+        );
+    }
+    let by = y + dh - 58.0;
+    let mut bx = x + dw - 28.0;
+    for (label, id, style) in buttons.iter().rev() {
+        let bw = text.width(label, 12.5) + 28.0;
+        bx -= bw;
+        let br = Rect::new(bx, by, bw, 38.0);
+        chrome::button(
+            text,
+            p,
+            br,
+            label,
+            *style,
+            pal,
+            br.contains(app.hover),
+            12.5,
+        );
+        app.hits.push(br, *id);
+        bx -= 8.0;
+    }
+}
+
+// ---------- args + main ----------
+
+struct Args {
+    theme: Option<ThemeKind>,
+    render: Option<String>,
+    demo: bool,
+    help: bool,
+    tab: Option<usize>,
+    store: Option<PathBuf>,
+    focus: Option<FocusMode>,
+    dialog: Option<String>,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut a = Args {
+        theme: None,
+        render: None,
+        demo: false,
+        help: false,
+        tab: None,
+        store: None,
+        focus: None,
+        dialog: None,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        let (key, inline) = match arg.split_once('=') {
+            Some((k, v)) => (k.to_string(), Some(v.to_string())),
+            None => (arg.clone(), None),
+        };
+        let value =
+            |it: &mut std::iter::Skip<std::env::Args>, name: &str| -> Result<String, String> {
+                inline
+                    .clone()
+                    .or_else(|| it.next())
+                    .ok_or_else(|| format!("{name} needs a value"))
+            };
+        match key.as_str() {
+            "--help" | "-h" => a.help = true,
+            "--demo" => a.demo = true,
+            "--theme" => {
+                let v = value(&mut it, "--theme")?;
+                a.theme = Some(
+                    chrome::theme_from_str(&v)
+                        .ok_or_else(|| format!("unknown theme {v:?} (light|dark|glass)"))?,
+                );
+            }
+            "--render" => a.render = Some(value(&mut it, "--render")?),
+            "--tab" => {
+                let v = value(&mut it, "--tab")?;
+                a.tab = Some(match v.to_ascii_lowercase().as_str() {
+                    "inbox" => 0,
+                    "history" => 1,
+                    "apps" => 2,
+                    "platform" => 3,
+                    _ => return Err(format!("unknown tab {v:?}")),
+                });
+            }
+            "--store" => a.store = Some(PathBuf::from(value(&mut it, "--store")?)),
+            "--focus" => {
+                let v = value(&mut it, "--focus")?;
+                a.focus = Some(
+                    FocusMode::parse(&v)
+                        .ok_or_else(|| format!("unknown focus {v:?} (off|dnd|focus)"))?,
+                );
+            }
+            "--dialog" => {
+                let v = value(&mut it, "--dialog")?;
+                match v.to_ascii_lowercase().as_str() {
+                    "details" | "clear" => a.dialog = Some(v.to_ascii_lowercase()),
+                    _ => return Err(format!("unknown dialog {v:?} (details|clear)")),
+                }
+            }
+            other => return Err(format!("unknown argument {other:?} (try --help)")),
+        }
+    }
+    Ok(a)
+}
+
+const HELP: &str = "\
+Crabby Notifications - notification center with focus modes
+
+Usage: crabby-notifications [--theme light|dark|glass] [--demo]
+                            [--store PATH] [--focus off|dnd|focus]
+                            [--tab inbox|history|apps|platform]
+                            [--dialog details|clear]
+                            [--render out.png]
+
+  --theme <name>   Start in Light, Dark or Glass (default: light;
+                   env CRABBY_NOTIFICATIONS_THEME works too)
+  --demo           Seeded demo notifications (labelled)
+  --store <path>   Persist inbox/history/permissions to this file
+                   (env CRABBY_NOTIFICATIONS_STORE works too)
+  --focus <mode>   Start with focus mode off, dnd or focus
+  --tab <name>     Start on inbox, history, apps or platform
+  --dialog <name>  Open the details or clear-all dialog (QA)
+  --render <path>  Render one frame headlessly to a PNG and exit
+                   (demo state; env CRABBY_NOTIFICATIONS_RENDER)
+  --help           This text
+
+Honest limits: no OS notification system is wired yet. Linux
+D-Bus, Windows toast and macOS bridges are designed stubs with
+tested payload conversion; see the Platform tab.
+";
+
+fn main() {
+    platform::enable_dpi_awareness();
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("crabby-notifications: {e}");
+            std::process::exit(2);
+        }
+    };
+    if args.help {
+        print!("{HELP}");
+        return;
+    }
+    let kind = args
+        .theme
+        .or_else(|| {
+            std::env::var("CRABBY_NOTIFICATIONS_THEME")
+                .ok()
+                .and_then(|v| chrome::theme_from_str(&v))
+        })
+        .unwrap_or(ThemeKind::Light);
+    let render = args
+        .render
+        .clone()
+        .or_else(|| std::env::var("CRABBY_NOTIFICATIONS_RENDER").ok());
+    let demo = args.demo || render.is_some();
+    let store = if demo {
+        None
+    } else {
+        args.store
+            .clone()
+            .or_else(|| std::env::var_os("CRABBY_NOTIFICATIONS_STORE").map(PathBuf::from))
+    };
+    let mut app = App::new(kind, demo, store, args.focus);
+    if let Some(tab) = args.tab {
+        app.tab = tab;
+    }
+    if let Some(dialog) = &args.dialog {
+        app.dialog = match dialog.as_str() {
+            "details" => app
+                .center
+                .items()
+                .iter()
+                .find(|n| n.urgency == Urgency::Critical)
+                .or_else(|| app.center.items().first())
+                .map(|n| Dialog::Details(n.id))
+                .unwrap_or(Dialog::None),
+            _ => Dialog::ClearAll,
+        };
+        app.toast = None;
+    }
+    let text = Text::load();
+
+    if let Some(path) = render {
+        let (w, h) = (1280u32, 820u32);
+        let mut fb = Framebuffer::new(w, h);
+        draw(&mut app, &text, &mut fb, w as f32, h as f32, 1.0);
+        let png = encode_png_argb(fb.pixels(), w, h);
+        if let Some(parent) = PathBuf::from(&path).parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        std::fs::write(&path, png).expect("write screenshot png");
+        println!("rendered {path} ({w}x{h})");
+        return;
+    }
+
+    let config = WindowConfig {
+        title: "Crabby Notifications".into(),
+        width: 1180,
+        height: 780,
+    };
+    let mut window = match create_window(&config) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("crabby-notifications: {e}");
+            std::process::exit(1);
+        }
+    };
+    let (mut w, mut h) = window.size();
+    let mut dirty = true;
+    loop {
+        match window.next_event(Duration::from_millis(250)) {
+            Some(Event::Close) => break,
+            Some(Event::Resize { width, height }) => {
+                w = width;
+                h = height;
+                dirty = true;
+            }
+            Some(Event::MouseMove { x, y, .. }) => {
+                app.hover = Point::new(x as f32, y as f32);
+                dirty = true;
+            }
+            Some(Event::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                ..
+            }) => {
+                app.click(Point::new(x as f32, y as f32));
+                dirty = true;
+            }
+            Some(Event::Wheel { delta_y, .. }) => {
+                if app.dialog == Dialog::None {
+                    app.scroll = (app.scroll + delta_y * 42.0).max(0.0);
+                    dirty = true;
+                }
+            }
+            Some(Event::Key {
+                key, pressed: true, ..
+            }) => {
+                match key {
+                    PKey::Escape => {
+                        if app.dialog != Dialog::None {
+                            app.dialog = Dialog::None;
+                        } else {
+                            app.toast = None;
+                        }
+                    }
+                    PKey::Tab => {
+                        if app.dialog == Dialog::None {
+                            app.tab = (app.tab + 1) % TABS.len();
+                            app.scroll = 0.0;
+                        }
+                    }
+                    PKey::Down => app.move_selection(1),
+                    PKey::Up => app.move_selection(-1),
+                    PKey::Delete | PKey::Backspace => {
+                        if app.dialog == Dialog::None {
+                            if let Some(id) = app.selected {
+                                app.activate(&format!("dismiss:{id}"));
+                            }
+                        }
+                    }
+                    PKey::Enter => {
+                        if app.dialog == Dialog::None {
+                            if let Some(id) = app.selected {
+                                app.dialog = Dialog::Details(id);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                dirty = true;
+            }
+            _ => {}
+        }
+        app.tick();
+        if dirty {
+            let scale = window.scale_factor();
+            let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
+            let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
+            draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
+            window.present(fb.pixels(), pw, ph);
+            dirty = false;
+        }
+    }
+    app.persist();
+}
