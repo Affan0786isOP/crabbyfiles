@@ -23,7 +23,8 @@
 //!   elsewhere (and symlinks escaping the scope) return `-1`.
 //! - `set_clipboard(ptr, len) -> i32` requires `clipboard.write`.
 //! - `open_path(ptr, len) -> i32` requires `shell.open`, scoped the
-//!   same way as `read_dir`; the path must exist.
+//!   same way as `read_dir`; the path must exist and must not be an
+//!   executable/script (opening one would run code).
 //! - `refresh() -> i32` — ask the app to reload the listing.
 //!
 //! Capability checks run at call time against the user grant (which
@@ -73,6 +74,14 @@ use std::rc::Rc;
 pub const HOST_MODULE: &str = "crabby";
 const MAX_WASM_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_STRING: u32 = 1024 * 1024;
+/// Bounds on host-side accumulation per command invocation, so a
+/// plugin cannot turn fuel into unbounded host memory (each string
+/// argument may be up to `MAX_STRING` bytes).
+const MAX_LOG_ENTRIES: usize = 1000;
+const MAX_LOG_BYTES: usize = 4096;
+const MAX_ACTIONS: usize = 64;
+const MAX_ACTION_TEXT_BYTES: usize = 64 * 1024;
+const MAX_DIR_ENTRIES: usize = 100_000;
 
 const STATUS_OK: i32 = 0;
 const STATUS_DENIED: i32 = -1;
@@ -93,6 +102,48 @@ impl HostState {
     fn allows(&self, cap: Capability) -> bool {
         self.granted.allows(cap)
     }
+
+    /// Append a log line, truncated to `MAX_LOG_BYTES` (on a char
+    /// boundary) and capped at `MAX_LOG_ENTRIES` lines.
+    fn push_log(&mut self, msg: String) {
+        if self.logs.len() >= MAX_LOG_ENTRIES {
+            return;
+        }
+        let mut msg = msg;
+        if msg.len() > MAX_LOG_BYTES {
+            let mut end = MAX_LOG_BYTES;
+            while !msg.is_char_boundary(end) {
+                end -= 1;
+            }
+            msg.truncate(end);
+        }
+        self.logs.push(msg);
+    }
+
+    /// Queue a host effect; `false` when the per-invocation action
+    /// budget is exhausted (caller reports `STATUS_INVALID`).
+    fn push_action(&mut self, action: PluginAction) -> bool {
+        if self.actions.len() >= MAX_ACTIONS {
+            return false;
+        }
+        self.actions.push(action);
+        true
+    }
+}
+
+/// Extensions whose "open with the default handler" means "run this
+/// code". `shell.open` consent says "open files with other apps";
+/// launching an executable/script the user did not select is a
+/// privilege jump, so plugins may not open these at all. (The user
+/// opening their own executable in the app is unaffected.)
+fn is_executable_path(path: &Path) -> bool {
+    const EXEC_EXTS: &[&str] = &[
+        "exe", "com", "bat", "cmd", "scr", "msi", "ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh",
+        "hta", "lnk", "url", "sh", "bash", "zsh", "desktop", "app", "jar", "run", "appimage",
+    ];
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| EXEC_EXTS.contains(&ext.to_ascii_lowercase().as_str()))
 }
 
 /// Resolve a plugin-supplied path inside its allowed scope: the
@@ -261,10 +312,7 @@ fn host_imports(state: &Rc<RefCell<HostState>>) -> Vec<Import> {
             FuncType::new(vec![ValType::I32, ValType::I32], vec![]),
             Box::new(move |caller, args| {
                 if let Some(msg) = read_arg(caller, args, 0) {
-                    let mut s = st.borrow_mut();
-                    if s.logs.len() < 1000 {
-                        s.logs.push(msg);
-                    }
+                    st.borrow_mut().push_log(msg);
                 }
                 Ok(vec![])
             }),
@@ -285,7 +333,11 @@ fn host_imports(state: &Rc<RefCell<HostState>>) -> Vec<Import> {
                 else {
                     return Ok(vec![Value::I32(STATUS_INVALID)]);
                 };
-                s.actions.push(PluginAction::Notify { title, body });
+                if title.len() + body.len() > MAX_ACTION_TEXT_BYTES
+                    || !s.push_action(PluginAction::Notify { title, body })
+                {
+                    return Ok(vec![Value::I32(STATUS_INVALID)]);
+                }
                 Ok(vec![Value::I32(STATUS_OK)])
             }),
         );
@@ -378,6 +430,7 @@ fn host_imports(state: &Rc<RefCell<HostState>>) -> Vec<Import> {
                     Ok(entries) => {
                         let mut names: Vec<String> = entries
                             .flatten()
+                            .take(MAX_DIR_ENTRIES)
                             .map(|e| {
                                 let mut name = e.file_name().to_string_lossy().into_owned();
                                 if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
@@ -387,7 +440,6 @@ fn host_imports(state: &Rc<RefCell<HostState>>) -> Vec<Import> {
                             })
                             .collect();
                         names.sort();
-                        names.truncate(100_000);
                         let count = names.len() as i32;
                         s.dir_entries = names;
                         Ok(vec![Value::I32(count)])
@@ -446,7 +498,11 @@ fn host_imports(state: &Rc<RefCell<HostState>>) -> Vec<Import> {
                 let Some(text) = read_arg(caller, args, 0) else {
                     return Ok(vec![Value::I32(STATUS_INVALID)]);
                 };
-                s.actions.push(PluginAction::SetClipboard { text });
+                if text.len() > MAX_ACTION_TEXT_BYTES
+                    || !s.push_action(PluginAction::SetClipboard { text })
+                {
+                    return Ok(vec![Value::I32(STATUS_INVALID)]);
+                }
                 Ok(vec![Value::I32(STATUS_OK)])
             }),
         );
@@ -468,9 +524,14 @@ fn host_imports(state: &Rc<RefCell<HostState>>) -> Vec<Import> {
                     Ok(scoped) => scoped,
                     Err(status) => return Ok(vec![Value::I32(status)]),
                 };
-                s.actions.push(PluginAction::OpenPath {
+                if is_executable_path(&scoped) {
+                    return Ok(vec![Value::I32(STATUS_DENIED)]);
+                }
+                if !s.push_action(PluginAction::OpenPath {
                     path: scoped.display().to_string(),
-                });
+                }) {
+                    return Ok(vec![Value::I32(STATUS_INVALID)]);
+                }
                 Ok(vec![Value::I32(STATUS_OK)])
             }),
         );
@@ -481,8 +542,12 @@ fn host_imports(state: &Rc<RefCell<HostState>>) -> Vec<Import> {
             "refresh",
             FuncType::new(vec![], vec![ValType::I32]),
             Box::new(move |_caller, _args| {
-                st.borrow_mut().actions.push(PluginAction::RefreshListing);
-                Ok(vec![Value::I32(STATUS_OK)])
+                let ok = st.borrow_mut().push_action(PluginAction::RefreshListing);
+                Ok(vec![Value::I32(if ok {
+                    STATUS_OK
+                } else {
+                    STATUS_INVALID
+                })])
             }),
         );
     }
@@ -674,6 +739,25 @@ pub fn save_plugin_grant(
     plugin_id: &str,
     granted: &PermissionSet,
 ) -> std::io::Result<()> {
+    // Same alphabet the manifest parser enforces for plugin ids.
+    // This is a public entry point, so re-check here: an unchecked id
+    // containing a quote or newline would inject arbitrary entries
+    // into grants.toml (granting capabilities to other plugins).
+    let valid_id = !plugin_id.is_empty()
+        && plugin_id.len() <= 64
+        && plugin_id.chars().all(|c| {
+            c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '.' || c == '_'
+        })
+        && plugin_id
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric());
+    if !valid_id {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid plugin id: {plugin_id:?}"),
+        ));
+    }
     let mut grants = load_grants(dir).unwrap_or_default();
     grants.insert(plugin_id.to_string(), granted.clone());
     let mut ids: Vec<&String> = grants.keys().collect();
@@ -691,7 +775,36 @@ pub fn save_plugin_grant(
         text.push_str(&format!("\"{id}\" = [{}]\n", caps.join(", ")));
     }
     std::fs::create_dir_all(dir)?;
-    std::fs::write(dir.join("grants.toml"), text)
+    // Write via a temp file + rename, never through the destination
+    // path itself: a `grants.toml` symlink planted in the plugins
+    // directory must not redirect this write onto an arbitrary file
+    // (rename replaces the symlink, it does not follow it). The temp
+    // name is pid-unique; a stale one from a crashed save is simply
+    // overwritten.
+    let tmp = dir.join(format!(".grants.toml.tmp-{}", std::process::id()));
+    let write_tmp = || -> std::io::Result<()> {
+        use std::io::Write as _;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            // Consent decisions are the user's security state.
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(text.as_bytes())?;
+        f.sync_all()
+    };
+    if let Err(e) = write_tmp() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, dir.join("grants.toml")) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn load_grants(dir: &Path) -> Option<std::collections::HashMap<String, PermissionSet>> {
@@ -1192,6 +1305,63 @@ title = "Crash"
             scoped_path(&state, &outside.display().to_string()),
             Err(STATUS_DENIED)
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn host_state_accumulation_is_bounded() {
+        let mut state = HostState::default();
+        state.push_log("x".repeat(MAX_STRING as usize));
+        assert_eq!(state.logs.len(), 1);
+        assert!(state.logs[0].len() <= MAX_LOG_BYTES);
+        for _ in 0..MAX_ACTIONS {
+            assert!(state.push_action(PluginAction::RefreshListing));
+        }
+        assert!(!state.push_action(PluginAction::RefreshListing));
+        assert_eq!(state.actions.len(), MAX_ACTIONS);
+    }
+
+    #[test]
+    fn executable_paths_are_not_openable_by_plugins() {
+        for name in ["setup.exe", "run.SH", "x.desktop", "a.ps1", "b.lnk"] {
+            assert!(is_executable_path(Path::new(name)), "{name}");
+        }
+        for name in ["notes.txt", "photo.png", "archive.tar.gz", "README"] {
+            assert!(!is_executable_path(Path::new(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn save_grant_rejects_injected_id_and_symlink_target() {
+        let root = std::env::temp_dir().join(format!("crabby-grant-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        // TOML injection through the id is refused, nothing written.
+        let evil = "x\" = [\"shell.open\"]\n\"y";
+        assert!(save_plugin_grant(&root, evil, &PermissionSet::new()).is_err());
+        assert!(!root.join("grants.toml").exists());
+        // A planted grants.toml symlink must not redirect the write.
+        #[cfg(unix)]
+        {
+            let victim = root.join("victim.txt");
+            std::fs::write(&victim, "keep me").unwrap();
+            std::os::unix::fs::symlink(&victim, root.join("grants.toml")).unwrap();
+            save_plugin_grant(
+                &root,
+                "test-plugin",
+                &PermissionSet::from_caps([Capability::UiNotify]),
+            )
+            .unwrap();
+            assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+            assert!(!root
+                .join("grants.toml")
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink());
+            let grants = load_grants(&root).unwrap();
+            assert!(grants["test-plugin"].allows(Capability::UiNotify));
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -39,7 +39,9 @@ hello-plugin = ["ui.notify"]
 canonical target must be the current folder, inside it, or a path
 you selected for the command (or inside a selected folder).
 Absolute paths elsewhere, and symlinks escaping that scope, are
-denied.
+denied. `shell.open` also refuses executable/script files
+(`.exe`, `.sh`, `.desktop`, `.ps1`, …): opening those would run
+code, which is not what the consent prompt promises.
 
 ## Manifest
 
