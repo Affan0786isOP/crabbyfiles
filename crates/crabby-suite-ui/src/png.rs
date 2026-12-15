@@ -1,6 +1,11 @@
-//! Minimal PNG encoder for headless screenshot QA (`--render`).
+//! Shared PNG encoder for the Crabby suite: headless screenshot
+//! QA (`--render`) and real image export (Crabby Paint).
 //! Zero dependencies: per-row filter choice plus a fixed-Huffman
-//! DEFLATE stream (RFC 1951) with greedy LZ77 matching.
+//! DEFLATE stream (RFC 1951) with greedy LZ77 matching. This is
+//! the compressed encoder formerly in Crabby Browser/Calendar,
+//! generalized to RGBA; it replaces the stored-DEFLATE copies in
+//! Calculator/Clock/Clipboard/Paint/Notes. Decoded pixels are
+//! identical; encoded bytes are smaller.
 
 fn crc32(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffffu32;
@@ -183,19 +188,24 @@ fn deflate_fixed(data: &[u8]) -> Vec<u8> {
     w.finish()
 }
 
-/// Encode an ARGB framebuffer (`0xAARRGGBB`) as an RGB PNG.
-pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
+fn encode(pixels: &[u32], width: u32, height: u32, bpp: usize, color_type: u8) -> Vec<u8> {
     let (w, h) = (width as usize, height as usize);
-    let stride = w * 3;
+    let stride = w * bpp;
     let mut raw = Vec::with_capacity(h * (1 + stride));
     let mut prev_row = vec![0u8; stride];
     for y in 0..h {
         let mut row = vec![0u8; stride];
         for x in 0..w {
-            let px = pixels.get(y * w + x).copied().unwrap_or(0xff00_0000);
-            row[x * 3] = ((px >> 16) & 0xff) as u8;
-            row[x * 3 + 1] = ((px >> 8) & 0xff) as u8;
-            row[x * 3 + 2] = (px & 0xff) as u8;
+            // RGB drops alpha (opaque screenshots): missing pixels
+            // are black. RGBA preserves alpha: missing are clear.
+            let fallback = if bpp == 4 { 0 } else { 0xff00_0000 };
+            let px = pixels.get(y * w + x).copied().unwrap_or(fallback);
+            row[x * bpp] = ((px >> 16) & 0xff) as u8;
+            row[x * bpp + 1] = ((px >> 8) & 0xff) as u8;
+            row[x * bpp + 2] = (px & 0xff) as u8;
+            if bpp == 4 {
+                row[x * bpp + 3] = ((px >> 24) & 0xff) as u8;
+            }
         }
         let cost = |f: &[u8]| {
             f.iter()
@@ -203,7 +213,7 @@ pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
                 .sum::<u32>()
         };
         let sub: Vec<u8> = (0..stride)
-            .map(|i| row[i].wrapping_sub(if i >= 3 { row[i - 3] } else { 0 }))
+            .map(|i| row[i].wrapping_sub(if i >= bpp { row[i - bpp] } else { 0 }))
             .collect();
         let up: Vec<u8> = (0..stride)
             .map(|i| row[i].wrapping_sub(prev_row[i]))
@@ -224,11 +234,21 @@ pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
     let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&width.to_be_bytes());
     ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]); // 8-bit RGB
+    ihdr.extend_from_slice(&[8, color_type, 0, 0, 0]);
     chunk(&mut png, b"IHDR", &ihdr);
     chunk(&mut png, b"IDAT", &zlib);
     chunk(&mut png, b"IEND", &[]);
     png
+}
+
+/// Encode an ARGB framebuffer (`0xAARRGGBB`) as an RGB PNG.
+pub fn encode_png_argb(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
+    encode(pixels, width, height, 3, 2)
+}
+
+/// Encode an ARGB pixel buffer as an RGBA PNG (alpha preserved).
+pub fn encode_png_rgba(pixels: &[u32], width: u32, height: u32) -> Vec<u8> {
+    encode(pixels, width, height, 4, 6)
 }
 
 #[cfg(test)]
@@ -249,7 +269,7 @@ mod tests {
     }
 
     #[test]
-    fn png_roundtrips_through_render_decoder() {
+    fn png_roundtrips_pixel_exact_rgb_and_rgba() {
         // The render crate's own decoder is the independent check.
         let (w, h) = (64u32, 48u32);
         let mut px = Vec::new();
@@ -258,9 +278,30 @@ mod tests {
                 px.push(0xff00_0000 | (x * 4) << 16 | (y * 5) << 8 | ((x + y) * 2));
             }
         }
-        let png = encode_png_argb(&px, w, h);
-        let img = render::decode_image(&png).expect("decode own png");
-        assert_eq!(img.width, w);
-        assert_eq!(img.height, h);
+        let img = render::decode_image(&encode_png_argb(&px, w, h)).expect("decode rgb");
+        assert_eq!((img.width, img.height), (w, h));
+        assert_eq!(img.pixels, px);
+        let img = render::decode_image(&encode_png_rgba(&px, w, h)).expect("decode rgba");
+        assert_eq!(img.pixels, px);
+    }
+
+    #[test]
+    fn png_roundtrips_incompressible_noise_and_tiny() {
+        // Deterministic xorshift noise: exercises literal-heavy
+        // DEFLATE paths a flat/gradient image never hits.
+        let (w, h) = (173u32, 131u32);
+        let mut state = 0x9e37_79b9u32;
+        let px: Vec<u32> = (0..w * h)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                0xff00_0000 | (state & 0x00ff_ffff)
+            })
+            .collect();
+        let img = render::decode_image(&encode_png_argb(&px, w, h)).expect("decode noise");
+        assert_eq!(img.pixels, px);
+        let img = render::decode_image(&encode_png_rgba(&[0x8012_3456], 1, 1)).expect("1x1");
+        assert_eq!(img.pixels, vec![0x8012_3456]);
     }
 }

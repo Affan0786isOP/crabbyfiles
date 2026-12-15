@@ -34,8 +34,8 @@ brush size, P/B/E/G/L/R/O/I tool shortcuts.
 - Single layer; no text tool and no selection tool yet.
 - The eraser paints the background colour (there is no
   transparency-erase mode on a single layer).
-- PNG export is stored-deflate: valid everywhere but
-  uncompressed, so files are large. BMP export is 32-bit
+- PNG export uses the shared crabby-suite-ui encoder
+  (per-row filters + fixed-Huffman DEFLATE, pure Rust). BMP export is 32-bit
   uncompressed.
 - The agent API is a library facade with permissions,
   confirmation and audit; it is not a network endpoint until

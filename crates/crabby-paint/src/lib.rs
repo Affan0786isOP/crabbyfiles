@@ -7,13 +7,13 @@
 //! is a drawing window on the shared Crabby UI engine.
 //!
 //! Honest limits: one layer, no text or selection tool, the
-//! eraser paints the background colour, PNG export is
-//! stored-deflate (valid but large), and the agent API is a
+//! eraser paints the background colour, PNG export uses the shared
+//! suite-ui encoder (filtered, compressed), and the agent API is a
 //! library facade, not a network endpoint.
 
 pub mod agent;
 pub mod canvas;
-pub mod png;
+pub use crabby_suite_ui::png;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, CanvasInfo};
 pub use canvas::{blend_over, decode_to_canvas, demo_artwork, encode_bmp, Canvas, History};

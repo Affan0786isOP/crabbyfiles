@@ -1,10 +1,10 @@
 //! Shared window chrome for Crabby suite apps: glyph-cached text,
 //! the navy / crab-orange / paper palette in Light, Dark and Glass,
 //! a drawn crab mark (vector shapes, never an emoji or image),
-//! title bar with theme switcher, status bar, buttons and a
-//! click-hit registry. Each suite crate carries its own copy of
-//! this module until the coordinator extracts a shared suite-ui
-//! crate; keep copies in sync when editing.
+//! title bar with theme switcher, status bar, buttons, tabs,
+//! chips / status pills, search bar, modal dialog panel and a
+//! click-hit registry. This is the single shared copy for every
+//! suite app (crate `crabby-suite-ui`); do not fork it per app.
 //!
 //! Glass rule (suite-wide): only chrome is translucent. Content
 //! surfaces that carry reading material (paper, canvas, display)
@@ -634,4 +634,257 @@ pub fn tab_strip(
 pub fn heading(text: &Text, p: &mut Painter, label: &str, x: f32, y: f32, pal: &Pal) {
     p.fill_rect(Rect::new(x, y - 11.0, 4.0, 15.0), CRAB);
     text.draw_bold(p, label, x + 12.0, y, 13.5, pal.ink);
+}
+
+/// Tone for [`status_pill`].
+#[derive(Clone, Copy, PartialEq)]
+pub enum PillTone {
+    /// Quiet chip fill, muted ink (identical to [`chip`]).
+    Neutral,
+    /// Crab-orange outline pill, bold (e.g. a "DEMO DATA" badge).
+    Accent,
+    Good,
+    Warn,
+    Danger,
+}
+
+/// A status pill at (`x`, `y`), 22px tall; returns its width so
+/// callers can chain pills left to right. `Neutral` renders
+/// exactly like [`chip`]; `Accent` matches the demo-data badge
+/// Clipboard drew inline before this extraction.
+pub fn status_pill(
+    text: &Text,
+    p: &mut Painter,
+    label: &str,
+    x: f32,
+    y: f32,
+    pal: &Pal,
+    tone: PillTone,
+) -> f32 {
+    match tone {
+        PillTone::Neutral => chip(text, p, label, x, y, pal),
+        PillTone::Accent => {
+            let w = text.width(label, 11.0) + 18.0;
+            let r = Rect::new(x, y, w, 22.0);
+            p.rounded_rect(r, 11.0, CRAB.with_alpha(36));
+            p.border(r, 11.0, 1.0, CRAB.with_alpha(140));
+            text.draw_center(p, label, x + w / 2.0, y + 15.0, 11.0, CRAB, true);
+            w
+        }
+        PillTone::Good | PillTone::Warn | PillTone::Danger => {
+            let ink = match tone {
+                PillTone::Good => pal.good,
+                PillTone::Warn => pal.warn,
+                _ => pal.danger,
+            };
+            let w = text.width(label, 11.0) + 18.0;
+            let r = Rect::new(x, y, w, 22.0);
+            p.rounded_rect(r, 11.0, ink.with_alpha(30));
+            p.border(r, 11.0, 1.0, ink.with_alpha(130));
+            text.draw_center(p, label, x + w / 2.0, y + 15.0, 11.0, ink, true);
+            w
+        }
+    }
+}
+
+/// Search field: rounded field, crab border when focused, query or
+/// placeholder text starting at `text_inset` from the left edge
+/// (room for a caller-drawn icon). Caller registers the hit rect.
+/// Extracted pixel-identically from Crabby Clipboard's inline
+/// search field (42px tall, 14.5px text).
+#[allow(clippy::too_many_arguments)]
+pub fn search_bar(
+    text: &Text,
+    p: &mut Painter,
+    r: Rect,
+    query: &str,
+    placeholder: &str,
+    focused: bool,
+    pal: &Pal,
+    text_inset: f32,
+) {
+    p.rounded_rect(r, 10.0, pal.field);
+    p.border(
+        r,
+        10.0,
+        if focused { 1.8 } else { 1.0 },
+        if focused { CRAB } else { pal.border },
+    );
+    let shown = if query.is_empty() { placeholder } else { query };
+    text.draw(
+        p,
+        &text.fit(shown, 14.5, r.width() - text_inset - 24.0),
+        r.x() + text_inset,
+        r.y() + r.height() / 2.0 + 6.0,
+        14.5,
+        if query.is_empty() { pal.faint } else { pal.ink },
+    );
+}
+
+/// Centered modal dialog rect, clamped inside the window with a
+/// 16px margin.
+pub fn dialog_rect(w: f32, h: f32, dw: f32, dh: f32) -> Rect {
+    let dw = dw.min((w - 32.0).max(120.0));
+    let dh = dh.min((h - 32.0).max(120.0));
+    Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
+}
+
+/// Modal dialog: dim backdrop, then a fully opaque panel (the
+/// Glass rule — dialogs carry reading material, so they never go
+/// translucent), a [`heading`] title and wrapped body text.
+/// Returns the dialog rect so the caller can place its buttons
+/// and register hits; the caller owns dismissal behaviour.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_dialog(
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    dw: f32,
+    dh: f32,
+    title: &str,
+    body: &str,
+    pal: &Pal,
+) -> Rect {
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(120));
+    let d = dialog_rect(w, h, dw, dh);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 6.0),
+        18.0,
+        Color::BLACK.with_alpha(70),
+    );
+    p.rounded_rect(d, 16.0, pal.paper);
+    p.border(d, 16.0, 1.0, pal.border);
+    heading(text, p, title, d.x() + 22.0, d.y() + 36.0, pal);
+    let lines = text.wrap(body, 13.5, d.width() - 44.0, 8);
+    for (i, line) in lines.iter().enumerate() {
+        text.draw(
+            p,
+            line,
+            d.x() + 22.0,
+            d.y() + 64.0 + i as f32 * 20.0,
+            13.5,
+            pal.muted,
+        );
+    }
+    d
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use render::Framebuffer;
+
+    #[test]
+    fn theme_parse_and_name_roundtrip() {
+        for (s, k, name) in [
+            ("light", ThemeKind::Light, "Light"),
+            ("DARK", ThemeKind::Dark, "Dark"),
+            ("Glass", ThemeKind::Glass, "Glass"),
+        ] {
+            assert_eq!(theme_from_str(s), Some(k));
+            assert_eq!(theme_name(k), name);
+        }
+        assert_eq!(theme_from_str("sepia"), None);
+    }
+
+    #[test]
+    fn glass_content_surfaces_stay_opaque() {
+        let pal = palette(ThemeKind::Glass);
+        // Paper (reading material) is opaque; chrome is not.
+        assert_eq!(pal.paper.a, 255);
+        assert!(pal.chrome.a < 255);
+        for kind in [ThemeKind::Light, ThemeKind::Dark] {
+            assert_eq!(palette(kind).chrome.a, 255);
+        }
+    }
+
+    #[test]
+    fn hits_topmost_wins() {
+        let mut hits = Hits::default();
+        hits.push(Rect::new(0.0, 0.0, 100.0, 100.0), "under");
+        hits.push(Rect::new(10.0, 10.0, 20.0, 20.0), "over");
+        assert_eq!(hits.hit(Point::new(15.0, 15.0)), Some("over"));
+        assert_eq!(hits.hit(Point::new(50.0, 50.0)), Some("under"));
+        assert_eq!(hits.hit(Point::new(500.0, 500.0)), None);
+        hits.clear();
+        assert_eq!(hits.hit(Point::new(15.0, 15.0)), None);
+    }
+
+    #[test]
+    fn dialog_rect_centers_and_clamps() {
+        let d = dialog_rect(800.0, 600.0, 400.0, 200.0);
+        assert_eq!(
+            (d.x(), d.y(), d.width(), d.height()),
+            (200.0, 200.0, 400.0, 200.0)
+        );
+        let d = dialog_rect(300.0, 200.0, 900.0, 900.0);
+        assert!(d.x() >= 0.0 && d.y() >= 0.0 && d.width() <= 300.0 && d.height() <= 200.0);
+    }
+
+    #[test]
+    fn chrome_renders_all_themes() {
+        // Title bar, search bar, pills and dialog paint non-blank
+        // output in Light, Dark and Glass.
+        let text = Text::load();
+        for kind in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass] {
+            let pal = palette(kind);
+            let mut fb = Framebuffer::new(640, 400);
+            {
+                let mut p = Painter::new(&mut fb);
+                let mut hits = Hits::default();
+                draw_background(&mut p, 640.0, 400.0, kind, &pal);
+                draw_titlebar(
+                    &text,
+                    &mut p,
+                    640.0,
+                    "Crabby Test",
+                    "suite-ui",
+                    kind,
+                    &pal,
+                    &mut hits,
+                );
+                search_bar(
+                    &text,
+                    &mut p,
+                    Rect::new(20.0, 80.0, 360.0, 42.0),
+                    "",
+                    "Search",
+                    true,
+                    &pal,
+                    46.0,
+                );
+                let mut x = 20.0;
+                for tone in [
+                    PillTone::Neutral,
+                    PillTone::Accent,
+                    PillTone::Good,
+                    PillTone::Warn,
+                    PillTone::Danger,
+                ] {
+                    x += status_pill(&text, &mut p, "Status", x, 140.0, &pal, tone) + 8.0;
+                }
+                draw_dialog(
+                    &text,
+                    &mut p,
+                    640.0,
+                    400.0,
+                    380.0,
+                    190.0,
+                    "Confirm",
+                    "Dialog body stays opaque in every theme.",
+                    &pal,
+                );
+                draw_statusbar(&text, &mut p, 640.0, 400.0, "Ready", "suite-ui", kind, &pal);
+                assert!(hits.hit(Point::new(600.0, 27.0)).is_some());
+            }
+            let painted = fb.pixels().iter().filter(|&&px| px != 0).count();
+            assert!(painted > 640 * 400 / 2, "{kind:?} painted {painted}");
+            // Dialog centre is opaque paper, even in Glass.
+            let centre = fb.pixels()[200 * 640 + 320];
+            assert_eq!(centre >> 24, 0xff, "{kind:?} dialog centre alpha");
+        }
+    }
 }

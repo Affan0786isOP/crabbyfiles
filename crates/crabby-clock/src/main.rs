@@ -12,7 +12,7 @@
 //! are fixed standard-time offsets (no DST database), and
 //! alarms ring only while Crabby Clock is running.
 
-mod chrome;
+use crabby_suite_ui::chrome;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
