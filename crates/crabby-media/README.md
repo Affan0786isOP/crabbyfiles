@@ -66,3 +66,14 @@ cargo test --manifest-path crates/crabby-media/Cargo.toml
 Screenshot hooks: `CRABBY_MEDIA_RENDER=/path/out.ppm`,
 `CRABBY_MEDIA_THEME=light|dark|glass`,
 `CRABBY_MEDIA_VIEW=library|songs|videos|albums|artists|playlists|recent`.
+
+## Agent API
+
+`src/agent.rs` is a semantic agent facade (suite pattern):
+default read-only search/player state with no filesystem paths
+in track views; play/queue control; confirmation for
+clear-queue/clear-playlist/remove-from-library (catalog-only,
+media files are never deleted); scanning new roots needs a
+separate `can_scan` grant. Every control attempt is audited.
+It is a library facade, not a network endpoint/MCP server,
+until a suite agent bus with caller authentication exists.

@@ -22,6 +22,7 @@
 //! The binary (`src/main.rs`) renders the library + now-playing UI
 //! over a labeled demo catalog, or a real folder when given paths.
 
+pub mod agent;
 pub mod demo;
 pub mod library;
 pub mod player;
@@ -29,6 +30,7 @@ pub mod playlist;
 pub mod subtitles;
 pub mod track;
 
+pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry};
 pub use library::{Library, Query, ScanOptions, ScanReport, SortOrder};
 pub use player::{AudioOutput, PlaybackState, Player, RepeatMode, StubOutput};
 pub use playlist::{Playlist, RecentlyPlayed};

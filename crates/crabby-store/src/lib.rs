@@ -31,6 +31,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::Path;
 
+pub mod agent;
+
 // ------------------------------------------------------------------ version
 
 /// `MAJOR.MINOR.PATCH[-prerelease]`, compared numerically; a release
@@ -977,12 +979,45 @@ fn field_ok(s: &str) -> bool {
 
 impl Manifest {
     pub fn validate(&self) -> Result<(), ManifestError> {
-        if !field_ok(&self.channel) || !field_ok(&self.generated_at) {
-            return invalid("channel/generated-at must be non-empty single-line fields");
+        if !field_ok(&self.channel)
+            || !self
+                .channel
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return invalid("channel must be a bare [A-Za-z0-9_-] name");
+        }
+        // Fixed-width UTC so lexical comparison is chronological;
+        // the agent facade uses it for anti-rollback (a replayed
+        // older signed manifest must not downgrade anyone).
+        let g = self.generated_at.as_bytes();
+        let generated_ok = g.len() == 20
+            && g[4] == b'-'
+            && g[7] == b'-'
+            && g[10] == b'T'
+            && g[13] == b':'
+            && g[16] == b':'
+            && g[19] == b'Z'
+            && g.iter()
+                .enumerate()
+                .all(|(i, b)| matches!(i, 4 | 7 | 10 | 13 | 16 | 19) || b.is_ascii_digit());
+        if !generated_ok {
+            return invalid("generated-at must be YYYY-MM-DDTHH:MM:SSZ (UTC)");
         }
         let mut seen = std::collections::BTreeSet::new();
         for e in &self.entries {
-            if !field_ok(&e.app_id) || e.app_id.contains(char::is_whitespace) {
+            // App ids become directory names at install time, so
+            // they are a strict reverse-DNS-ish charset: no path
+            // separators, no "..", no leading/trailing dot.
+            if !field_ok(&e.app_id)
+                || e.app_id.starts_with('.')
+                || e.app_id.ends_with('.')
+                || e.app_id.contains("..")
+                || !e
+                    .app_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+            {
                 return invalid(format!("bad app id {:?}", e.app_id));
             }
             if !seen.insert(e.app_id.clone()) {
@@ -997,8 +1032,17 @@ impl Manifest {
             if !field_ok(&e.url) {
                 return invalid(format!("bad url for {}", e.app_id));
             }
+            // Relative artifact paths must stay relative on every
+            // OS: no ".." components, no backslashes (Windows
+            // separators / drive-relative paths), no drive colon.
             let url_ok = e.url.starts_with("https://")
-                || (!e.url.contains("://") && !e.url.starts_with('/'));
+                || (!e.url.contains("://")
+                    && !e.url.starts_with('/')
+                    && !e.url.contains('\\')
+                    && !e.url.contains(':')
+                    && e.url
+                        .split('/')
+                        .all(|c| !c.is_empty() && c != "." && c != ".."));
             if !url_ok {
                 return invalid(format!(
                     "url for {} must be https or a local relative path",
@@ -1156,8 +1200,19 @@ pub fn load_signed_manifest_file(
     path: &Path,
     public_key: &[u8; 32],
 ) -> Result<Manifest, ManifestError> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| ManifestError::Io(format!("{}: {e}", path.display())))?;
+    // Bounded read: never slurp an unbounded file just to discover
+    // in parse() that it exceeds MAX_MANIFEST_BYTES.
+    let text = {
+        use std::io::Read as _;
+        let file = std::fs::File::open(path)
+            .map_err(|e| ManifestError::Io(format!("{}: {e}", path.display())))?;
+        let mut buf = Vec::new();
+        file.take((MAX_MANIFEST_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| ManifestError::Io(format!("{}: {e}", path.display())))?;
+        String::from_utf8(buf)
+            .map_err(|_| ManifestError::Invalid("manifest is not UTF-8".into()))?
+    };
     let signed = SignedManifest::parse(&text)?;
     signed.verify(public_key)?;
     Ok(signed.manifest)
@@ -1588,6 +1643,25 @@ mod tests {
         assert!(SignedManifest::sign(m, &TEST_SEED).is_err());
         let mut m = demo_manifest();
         m.entries[0].sha256_hex = "xyz".into();
+        assert!(SignedManifest::sign(m, &TEST_SEED).is_err());
+        // App ids / relative URLs must not be path-traversal vectors.
+        for bad_id in ["../evil", "a/b", ".hidden", "a..b", "a b"] {
+            let mut m = demo_manifest();
+            m.entries[0].app_id = bad_id.into();
+            assert!(SignedManifest::sign(m, &TEST_SEED).is_err(), "{bad_id}");
+        }
+        for bad_url in [
+            "../evil.zip",
+            "a/../../evil.zip",
+            "C:\\evil.zip",
+            "//evil/x",
+        ] {
+            let mut m = demo_manifest();
+            m.entries[0].url = bad_url.into();
+            assert!(SignedManifest::sign(m, &TEST_SEED).is_err(), "{bad_url}");
+        }
+        let mut m = demo_manifest();
+        m.generated_at = "yesterday".into();
         assert!(SignedManifest::sign(m, &TEST_SEED).is_err());
     }
 

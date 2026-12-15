@@ -56,3 +56,18 @@ clearly labeled sample archive is shown.
   screenshot QA (`CRABBY_ARCHIVE_DEMO=1
   CRABBY_ARCHIVE_RENDER=out.ppm`, light + dark). Not yet run on
   real Windows or a real Mac.
+
+## Agent API
+
+`src/agent.rs` is a semantic agent facade (suite pattern):
+default read-only list/integrity; entry contents need a
+separate `can_read_content` grant (size-capped, audited);
+extract/create only inside a host-granted `allowed_root`,
+with confirmation, and `Overwrite::Replace` needs a separate
+`can_overwrite` grant. Extraction preflights path-slip,
+link entries, duplicates, planted symlinks/junctions, and
+the decompression-bomb budget before writing anything, and
+writes through core's contained extraction; creating an
+archive never overwrites an existing file. Library facade
+only, not a network endpoint/MCP server, until a suite agent
+bus with caller authentication exists.

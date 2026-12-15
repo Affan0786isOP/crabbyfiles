@@ -1,0 +1,625 @@
+//! Semantic agent API: a UI-free facade over backup jobs for
+//! agents and automation, following the suite pattern
+//! (crabby-paint / crabby-clipboard): explicit permissions,
+//! confirmation for destructive control actions, and an audit
+//! entry for every control attempt.
+//!
+//! Safety shape (restore + retention are the destructive
+//! surfaces here):
+//! - Default is read-only: jobs, snapshots, history, verify,
+//!   and restore *planning* (which writes nothing).
+//! - Restore is two-step through this facade: `plan_restore`
+//!   stores the plan internally and returns only its summary;
+//!   `execute_restore` runs exactly that stored plan (once,
+//!   then clears it). An agent cannot hand the facade a
+//!   fabricated plan, and `execute_restore` underneath
+//!   re-validates destinations/symlinks/staleness before
+//!   writing. `ConflictPolicy::Overwrite` additionally needs
+//!   the separate `can_overwrite` grant.
+//! - Retention pruning deletes snapshot directories, so it
+//!   needs the separate `can_prune` grant on top of control +
+//!   confirmation. It is never run implicitly by a backup.
+//! - Removing a job from the facade's list deletes nothing on
+//!   disk (snapshots stay); there is no delete-snapshot verb
+//!   other than retention.
+//!
+//! Library facade only, not a network service / MCP endpoint;
+//! see README. A future MCP transport must authenticate the
+//! caller and map tools onto these methods, not bypass them.
+
+use std::path::{Path, PathBuf};
+
+use crate::{
+    apply_retention, execute_restore, list_snapshots, load_history, plan_restore, run_backup,
+    verify_snapshot, BackupJob, ConflictPolicy, HistoryEntry, RestorePlan, RestoreReport,
+    RunReport, VerifyReport,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AgentPermissions {
+    pub can_read: bool,
+    pub can_control: bool,
+    /// Allow restore with `ConflictPolicy::Overwrite`.
+    pub can_overwrite: bool,
+    /// Allow retention pruning (deletes snapshot directories).
+    pub can_prune: bool,
+    pub require_confirmation: bool,
+}
+
+impl Default for AgentPermissions {
+    fn default() -> Self {
+        Self {
+            can_read: true,
+            can_control: false,
+            can_overwrite: false,
+            can_prune: false,
+            require_confirmation: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AuditEntry {
+    pub at_unix: i64,
+    pub action: String,
+    pub detail: String,
+    pub ok: bool,
+    pub undo_note: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ActionInfo {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub allowed: bool,
+    pub requires_confirmation: bool,
+    pub reason: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct JobView {
+    pub id: String,
+    pub name: String,
+    pub sources: Vec<PathBuf>,
+    pub destination: PathBuf,
+    pub enabled: bool,
+    pub snapshot_count: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SnapshotView {
+    pub id: String,
+    pub created_unix: u64,
+    pub files: usize,
+    pub bytes: u64,
+}
+
+/// Summary of a stored restore plan (the plan itself never
+/// leaves the facade).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RestorePlanSummary {
+    pub snapshot_id: String,
+    pub target_root: PathBuf,
+    pub policy: ConflictPolicy,
+    pub summary: String,
+    pub conflicts: usize,
+    pub writable_bytes: u64,
+}
+
+pub struct AgentApi {
+    pub jobs: Vec<BackupJob>,
+    pending_restore: Option<RestorePlan>,
+    pub permissions: AgentPermissions,
+    audit: Vec<AuditEntry>,
+}
+
+impl AgentApi {
+    pub fn new(jobs: Vec<BackupJob>, permissions: AgentPermissions) -> Self {
+        Self {
+            jobs,
+            pending_restore: None,
+            permissions,
+            audit: Vec::new(),
+        }
+    }
+
+    fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
+        self.audit.push(AuditEntry {
+            at_unix: now,
+            action: action.to_string(),
+            detail,
+            ok,
+            undo_note: undo.to_string(),
+        });
+    }
+
+    fn job(&self, id: &str) -> Result<&BackupJob, String> {
+        self.jobs
+            .iter()
+            .find(|j| j.id == id)
+            .ok_or_else(|| format!("no backup job with id {id:?}"))
+    }
+
+    pub fn list_jobs(&self) -> Result<Vec<JobView>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read backup jobs".into());
+        }
+        Ok(self
+            .jobs
+            .iter()
+            .map(|j| JobView {
+                id: j.id.clone(),
+                name: j.name.clone(),
+                sources: j.sources.clone(),
+                destination: j.destination.clone(),
+                enabled: j.enabled,
+                snapshot_count: list_snapshots(j).len(),
+            })
+            .collect())
+    }
+
+    pub fn list_snapshots(&self, job_id: &str) -> Result<Vec<SnapshotView>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read backup jobs".into());
+        }
+        Ok(list_snapshots(self.job(job_id)?)
+            .iter()
+            .map(|s| SnapshotView {
+                id: s.id.clone(),
+                created_unix: s.manifest.created_unix,
+                files: s.manifest.files.len(),
+                bytes: s.manifest.total_bytes(),
+            })
+            .collect())
+    }
+
+    pub fn history(&self, job_id: &str) -> Result<Vec<HistoryEntry>, String> {
+        if !self.permissions.can_read {
+            return Err("permission denied: agent may not read backup jobs".into());
+        }
+        let mut entries = load_history(&self.job(job_id)?.job_dir());
+        entries.truncate(500);
+        Ok(entries)
+    }
+
+    /// Re-hash a snapshot. Read-only, but touches every backed-up
+    /// file, so it is audited.
+    pub fn verify(
+        &mut self,
+        job_id: &str,
+        snapshot_id: &str,
+        now: i64,
+    ) -> Result<VerifyReport, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "verify",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read backup jobs".into());
+        }
+        let dir = self.snapshot_dir(job_id, snapshot_id).map_err(|e| {
+            self.log(now, "verify", e.clone(), false, "no state changed");
+            e
+        })?;
+        match verify_snapshot(&dir) {
+            Ok(report) => {
+                self.log(
+                    now,
+                    "verify",
+                    format!("{job_id}/{snapshot_id}: {}", report.summary()),
+                    report.is_healthy(),
+                    "no state changed",
+                );
+                Ok(report)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "verify",
+                    format!("{job_id}/{snapshot_id}: {e}"),
+                    false,
+                    "no state changed",
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
+    fn snapshot_dir(&self, job_id: &str, snapshot_id: &str) -> Result<PathBuf, String> {
+        let job = self.job(job_id)?;
+        list_snapshots(job)
+            .into_iter()
+            .find(|s| s.id == snapshot_id)
+            .map(|s| s.dir)
+            .ok_or_else(|| format!("no snapshot {snapshot_id:?} for job {job_id:?}"))
+    }
+
+    /// Plan a restore (writes nothing) and store the plan for a
+    /// later confirmed `execute_restore`. Planning again
+    /// replaces any pending plan.
+    pub fn plan_restore(
+        &mut self,
+        job_id: &str,
+        snapshot_id: &str,
+        target_root: &Path,
+        policy: ConflictPolicy,
+        now: i64,
+    ) -> Result<RestorePlanSummary, String> {
+        if !self.permissions.can_read {
+            self.log(
+                now,
+                "plan_restore",
+                "refused: no read permission".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read backup jobs".into());
+        }
+        let dir = self.snapshot_dir(job_id, snapshot_id).map_err(|e| {
+            self.log(now, "plan_restore", e.clone(), false, "no state changed");
+            e
+        })?;
+        match plan_restore(&dir, target_root, policy) {
+            Ok(plan) => {
+                let summary = RestorePlanSummary {
+                    snapshot_id: plan.snapshot_id.clone(),
+                    target_root: plan.target_root.clone(),
+                    policy: plan.policy,
+                    summary: plan.summary(),
+                    conflicts: plan.conflicts(),
+                    writable_bytes: plan.writable_bytes(),
+                };
+                self.log(
+                    now,
+                    "plan_restore",
+                    format!(
+                        "{job_id}/{snapshot_id} -> {} ({policy:?}): {}",
+                        target_root.display(),
+                        summary.summary
+                    ),
+                    true,
+                    "planning writes nothing; execute_restore is the destructive step",
+                );
+                self.pending_restore = Some(plan);
+                Ok(summary)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "plan_restore",
+                    format!("{job_id}/{snapshot_id}: {e}"),
+                    false,
+                    "no state changed",
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
+    pub fn actions(&self) -> Vec<ActionInfo> {
+        let read_reason = if self.permissions.can_read {
+            "allowed".to_string()
+        } else {
+            "permission denied: agent may not read".to_string()
+        };
+        let control_reason = if !self.permissions.can_control {
+            "permission denied: agent has read-only access".to_string()
+        } else if self.permissions.require_confirmation {
+            "allowed with explicit confirmation".to_string()
+        } else {
+            "allowed".to_string()
+        };
+        let mk = |name, description, allowed, confirmation, reason: String| ActionInfo {
+            name,
+            description,
+            allowed,
+            requires_confirmation: confirmation,
+            reason,
+        };
+        vec![
+            mk(
+                "list_jobs",
+                "Jobs and snapshot counts",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "verify",
+                "Re-hash a snapshot (audited)",
+                self.permissions.can_read,
+                false,
+                read_reason.clone(),
+            ),
+            mk(
+                "plan_restore",
+                "Plan a restore, writes nothing",
+                self.permissions.can_read,
+                false,
+                read_reason,
+            ),
+            mk(
+                "run_backup",
+                "Run a backup job now",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "execute_restore",
+                "Execute the pending restore plan",
+                self.permissions.can_control,
+                self.permissions.require_confirmation,
+                control_reason.clone(),
+            ),
+            mk(
+                "execute_restore_overwrite",
+                "Execute a pending Overwrite-policy restore",
+                self.permissions.can_control && self.permissions.can_overwrite,
+                self.permissions.require_confirmation,
+                if !self.permissions.can_overwrite {
+                    "permission denied: overwriting needs can_overwrite".into()
+                } else {
+                    control_reason.clone()
+                },
+            ),
+            mk(
+                "apply_retention",
+                "Prune old snapshots (deletes directories)",
+                self.permissions.can_control && self.permissions.can_prune,
+                self.permissions.require_confirmation,
+                if !self.permissions.can_prune {
+                    "permission denied: pruning needs can_prune".into()
+                } else {
+                    control_reason
+                },
+            ),
+        ]
+    }
+
+    fn gate(&mut self, action: &str, confirmed: bool, now: i64) -> Result<(), String> {
+        if !self.permissions.can_control {
+            self.log(
+                now,
+                action,
+                "refused: read-only".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent has read-only access".into());
+        }
+        if self.permissions.require_confirmation && !confirmed {
+            self.log(
+                now,
+                action,
+                "refused: confirmation required".into(),
+                false,
+                "no state changed",
+            );
+            return Err("confirmation required for this action".into());
+        }
+        Ok(())
+    }
+
+    pub fn run_backup(
+        &mut self,
+        job_id: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<RunReport, String> {
+        self.gate("run_backup", confirmed, now)?;
+        let job = match self.job(job_id) {
+            Ok(j) => j.clone(),
+            Err(e) => {
+                self.log(now, "run_backup", e.clone(), false, "no state changed");
+                return Err(e);
+            }
+        };
+        match run_backup(&job, now.max(0) as u64) {
+            Ok(report) => {
+                self.log(
+                    now,
+                    "run_backup",
+                    format!(
+                        "{job_id}: snapshot {} ({} files)",
+                        report.snapshot_id,
+                        report.manifest.files.len()
+                    ),
+                    true,
+                    "the new snapshot can be pruned by retention; sources were not modified",
+                );
+                Ok(report)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "run_backup",
+                    format!("{job_id}: {e}"),
+                    false,
+                    "partial snapshot was cleaned up",
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
+    /// Execute the plan stored by `plan_restore`, exactly once.
+    /// An Overwrite-policy plan needs `can_overwrite`.
+    pub fn execute_restore(&mut self, confirmed: bool, now: i64) -> Result<RestoreReport, String> {
+        self.gate("execute_restore", confirmed, now)?;
+        let Some(plan) = self.pending_restore.take() else {
+            self.log(
+                now,
+                "execute_restore",
+                "refused: no pending plan".into(),
+                false,
+                "no state changed",
+            );
+            return Err("no pending restore plan; call plan_restore first".into());
+        };
+        if plan.policy == ConflictPolicy::Overwrite && !self.permissions.can_overwrite {
+            // Keep the plan so the host can grant + retry, or re-plan.
+            let detail = format!(
+                "refused: Overwrite policy needs can_overwrite ({} -> {})",
+                plan.snapshot_id,
+                plan.target_root.display()
+            );
+            self.pending_restore = Some(plan);
+            self.log(now, "execute_restore", detail, false, "no state changed");
+            return Err("permission denied: overwriting restore needs can_overwrite".into());
+        }
+        match execute_restore(&plan) {
+            Ok(report) => {
+                self.log(now, "execute_restore", format!("{} -> {}: {} copied, {} overwritten, {} renamed, {} skipped", plan.snapshot_id, plan.target_root.display(), report.copied, report.overwritten, report.renamed, report.skipped), true, "overwritten files cannot be restored from the target; the snapshot itself is unchanged");
+                Ok(report)
+            }
+            Err(e) => {
+                self.log(now, "execute_restore", format!("{}: {e}", plan.snapshot_id), false, "preflight refusals write nothing; a mid-restore I/O error may leave earlier files restored");
+                Err(e.to_string())
+            }
+        }
+    }
+
+    /// Prune snapshots per the job's retention policy. Deletes
+    /// directories: needs `can_prune` + control + confirmation.
+    pub fn apply_retention(
+        &mut self,
+        job_id: &str,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Vec<String>, String> {
+        self.gate("apply_retention", confirmed, now)?;
+        if !self.permissions.can_prune {
+            self.log(
+                now,
+                "apply_retention",
+                "refused: can_prune not granted".into(),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: pruning needs can_prune".into());
+        }
+        let job = match self.job(job_id) {
+            Ok(j) => j.clone(),
+            Err(e) => {
+                self.log(now, "apply_retention", e.clone(), false, "no state changed");
+                return Err(e);
+            }
+        };
+        match apply_retention(&job, now.max(0) as u64) {
+            Ok(removed) => {
+                self.log(
+                    now,
+                    "apply_retention",
+                    format!("{job_id}: pruned {removed:?}"),
+                    true,
+                    "pruned snapshots cannot be restored",
+                );
+                Ok(removed)
+            }
+            Err(e) => {
+                self.log(
+                    now,
+                    "apply_retention",
+                    format!("{job_id}: {e}"),
+                    false,
+                    "some snapshots may already have been pruned",
+                );
+                Err(e.to_string())
+            }
+        }
+    }
+
+    pub fn audit(&self) -> &[AuditEntry] {
+        &self.audit
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Retention;
+
+    fn tempdir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-backup-agent-test-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn setup(tag: &str) -> (PathBuf, BackupJob) {
+        let root = tempdir(tag);
+        let src = root.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), b"alpha").unwrap();
+        let mut job = BackupJob::new("Docs", vec![src], root.join("dest"));
+        job.retention = Retention {
+            keep_last: 1,
+            keep_days: None,
+        };
+        (root, job)
+    }
+
+    #[test]
+    fn read_only_default() {
+        let (root, job) = setup("ro");
+        let id = job.id.clone();
+        let mut api = AgentApi::new(vec![job], AgentPermissions::default());
+        assert_eq!(api.list_jobs().unwrap().len(), 1);
+        assert!(api.run_backup(&id, true, 1_700_000_000).is_err());
+        assert!(api.execute_restore(true, 1_700_000_001).is_err());
+        assert!(api.apply_retention(&id, true, 1_700_000_002).is_err());
+        assert_eq!(api.audit().len(), 3);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn backup_plan_execute_and_prune_gates() {
+        let (root, job) = setup("flow");
+        let id = job.id.clone();
+        let perms = AgentPermissions {
+            can_read: true,
+            can_control: true,
+            can_overwrite: false,
+            can_prune: false,
+            require_confirmation: true,
+        };
+        let mut api = AgentApi::new(vec![job], perms);
+        assert!(api.run_backup(&id, false, 1_700_000_000).is_err());
+        let report = api.run_backup(&id, true, 1_700_000_000).unwrap();
+        let target = root.join("restore");
+        // Overwrite plan executes only with can_overwrite.
+        api.plan_restore(
+            &id,
+            &report.snapshot_id,
+            &target,
+            ConflictPolicy::Overwrite,
+            1_700_000_010,
+        )
+        .unwrap();
+        assert!(api.execute_restore(true, 1_700_000_011).is_err());
+        // Re-plan with a safe policy and execute once.
+        api.plan_restore(
+            &id,
+            &report.snapshot_id,
+            &target,
+            ConflictPolicy::FailOnConflict,
+            1_700_000_012,
+        )
+        .unwrap();
+        let restored = api.execute_restore(true, 1_700_000_013).unwrap();
+        assert_eq!(restored.copied, 1);
+        assert_eq!(std::fs::read(target.join("0-src/a.txt")).unwrap(), b"alpha");
+        // Plan was consumed.
+        assert!(api.execute_restore(true, 1_700_000_014).is_err());
+        // Prune needs its own grant.
+        assert!(api.apply_retention(&id, true, 1_700_000_020).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

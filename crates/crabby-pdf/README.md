@@ -76,3 +76,15 @@ search, `CRABBY_PDF_THEME=light|dark|glass`, `CRABBY_PDF_PAGE=n`.
 - `src/sample.rs` — generated sample PDF
 - `src/json.rs` — own minimal JSON for sidecars (no new deps)
 - `src/main.rs` — GUI on platform/render/text/ui
+
+## Agent API
+
+`src/agent.rs` is a semantic agent facade (suite pattern):
+default read-only metadata; extracted text/search needs a
+separate `can_read_text` grant and is audited (never logging
+the query, text, or note contents); annotation control with
+confirmation for delete/clear/save. The PDF itself is never
+written — the only write is the host-configured annotation
+sidecar, saved atomically. Library facade only, not a network
+endpoint/MCP server, until a suite agent bus with caller
+authentication exists.

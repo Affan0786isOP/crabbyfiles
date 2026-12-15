@@ -18,6 +18,9 @@ pub struct ScanOptions {
     pub probe_tags: bool,
     pub attach_subtitles: bool,
     pub include_hidden: bool,
+    /// Hard cap on files collected in one scan, so pointing the
+    /// scanner (or an agent) at a huge tree cannot run unbounded.
+    pub max_files: usize,
 }
 
 impl Default for ScanOptions {
@@ -27,6 +30,7 @@ impl Default for ScanOptions {
             probe_tags: true,
             attach_subtitles: true,
             include_hidden: false,
+            max_files: 100_000,
         }
     }
 }
@@ -38,6 +42,8 @@ pub struct ScanReport {
     pub skipped_non_media: usize,
     pub errors: usize,
     pub duplicates: usize,
+    /// True when `max_files` stopped collection early.
+    pub truncated: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -170,6 +176,10 @@ fn collect_media(
     report: &mut ScanReport,
 ) {
     if depth > options.max_depth {
+        return;
+    }
+    if found.len() >= options.max_files {
+        report.truncated = true;
         return;
     }
     // A root may be a single media file.
