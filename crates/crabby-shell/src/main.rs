@@ -9,8 +9,14 @@
 //!
 //! P0 basics: customizable taskbar/Start (config file, see
 //! `ShellConfig`), crab mark drawn from the same geometry as the
-//! generated SVG, notification center, clipboard history (real
-//! platform clipboard), PNG screenshot, and a calculator.
+//! generated SVG, notification center (with validated action
+//! buttons), clipboard history (real platform clipboard,
+//! sensitive entries masked in the panel), PNG screenshot
+//! (shell framebuffer only today, not other windows; agent
+//! access gated by a separate permission, see `agent`), and a
+//! calculator. Agent API: `crabby_shell::agent` library facade
+//! with permissions/confirmation/audit, not a network/MCP
+//! endpoint.
 //!
 //! Env hooks for screenshots/tests:
 //!   CRABBY_SHELL_VIEW=launcher|tasks|control|utilities|
@@ -1072,11 +1078,15 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     16.0,
                     Color::WHITE,
                 );
-                let sub = if n.body.is_empty() {
+                let mut sub = if n.body.is_empty() {
                     n.app.clone()
                 } else {
                     format!("{} · {}", n.app, n.body)
                 };
+                if !n.actions.is_empty() {
+                    let labels: Vec<&str> = n.actions.iter().map(|a| a.label.as_str()).collect();
+                    sub = format!("{sub}  [{}]", labels.join("] ["));
+                }
                 text.draw(
                     p,
                     &text.fit(&sub, 13.0, row.width() - 60.0),
@@ -1100,7 +1110,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
             );
             text.draw(
                 p,
-                "Click an entry to copy it back to the clipboard.",
+                "Click an entry to copy it back. Secrets are masked.",
                 body.x(),
                 body.y() + 24.0,
                 15.0,
@@ -1128,7 +1138,10 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     10.0,
                     Color::WHITE.with_alpha(if row.contains(shell.hover) { 42 } else { 20 }),
                 );
-                let one_line = e.replace(['\n', '\r', '\t'], " ");
+                // Sensitive entries are masked in the panel too:
+                // a copied token must not sit readable on screen.
+                // Clicking still copies the real entry back.
+                let one_line = clipboard_preview(e);
                 text.draw(
                     p,
                     &text.fit(&one_line, 14.0, row.width() - 32.0),
@@ -1773,16 +1786,25 @@ fn main() {
             Urgency::Normal,
             now,
         );
-        shell.notifications.push(
+        shell.notifications.push_with_actions(
             "Crabby Shell",
             "Screenshot saved",
             "Pictures/crabby-screenshot.png",
             Urgency::Low,
             now,
+            vec![
+                NotificationAction::new("open", "Open").unwrap(),
+                NotificationAction::new("dismiss", "Dismiss").unwrap(),
+            ],
         );
         shell.clipboard.push("https://crabbyfiles.com");
         shell.clipboard.push("cargo test -p crabby-shell");
         shell.clipboard.push("Meeting notes: ship the shell basics");
+        // Fake token: QA seed must show masking, never a real secret.
+        shell.clipboard.push(&format!(
+            "token is {}",
+            ["ghp", "_1234567890abcdef"].concat()
+        ));
         for k in ["1", "2", "8", "+", "6", "4", "*", "2"] {
             shell.calc.press(k);
         }

@@ -4,6 +4,7 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod agent;
 pub mod settings;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -608,6 +609,32 @@ pub enum Urgency {
     Normal,
     Critical,
 }
+/// A notification action button. `id` is an opaque identifier
+/// the HOST maps to behaviour; it is never a shell command,
+/// path or URL to execute/open, so a notification producer
+/// cannot turn a click into code execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotificationAction {
+    pub id: String,
+    pub label: String,
+}
+impl NotificationAction {
+    /// Validate: id is `[a-z0-9_-]{1,64}`, label 1..=40 chars,
+    /// neither may contain control characters.
+    pub fn new(id: &str, label: &str) -> Option<Self> {
+        let id_ok = (1..=64).contains(&id.len())
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'));
+        let label = label.trim();
+        let label_ok =
+            (1..=40).contains(&label.chars().count()) && !label.chars().any(|c| c.is_control());
+        (id_ok && label_ok).then(|| Self {
+            id: id.into(),
+            label: label.into(),
+        })
+    }
+}
 #[derive(Clone, Debug, PartialEq)]
 pub struct Notification {
     pub id: u64,
@@ -617,6 +644,8 @@ pub struct Notification {
     pub urgency: Urgency,
     pub created_unix: i64,
     pub read: bool,
+    /// At most 3 validated actions; empty for plain notices.
+    pub actions: Vec<NotificationAction>,
 }
 #[derive(Clone, Debug)]
 pub struct NotificationCenter {
@@ -642,18 +671,48 @@ impl NotificationCenter {
         urgency: Urgency,
         now_unix: i64,
     ) -> u64 {
+        self.push_with_actions(app, title, body, urgency, now_unix, Vec::new())
+    }
+    /// Push with action buttons. Title/body/app are length-capped
+    /// and stripped of control characters (a producer must not
+    /// forge UI lines or exhaust memory); invalid/duplicate
+    /// actions are dropped, at most 3 are kept.
+    pub fn push_with_actions(
+        &mut self,
+        app: &str,
+        title: &str,
+        body: &str,
+        urgency: Urgency,
+        now_unix: i64,
+        actions: Vec<NotificationAction>,
+    ) -> u64 {
+        let clean = |t: &str, max: usize| -> String {
+            t.chars()
+                .filter(|c| !c.is_control() || *c == ' ')
+                .take(max)
+                .collect()
+        };
+        let mut kept: Vec<NotificationAction> = Vec::new();
+        for a in actions {
+            if kept.len() < 3 && !kept.iter().any(|k| k.id == a.id) {
+                if let Some(v) = NotificationAction::new(&a.id, &a.label) {
+                    kept.push(v);
+                }
+            }
+        }
         let id = self.next_id;
         self.next_id += 1;
         self.items.insert(
             0,
             Notification {
                 id,
-                app: app.into(),
-                title: title.into(),
-                body: body.into(),
+                app: clean(app, 64),
+                title: clean(title, 200),
+                body: clean(body, 1000),
                 urgency,
                 created_unix: now_unix,
                 read: false,
+                actions: kept,
             },
         );
         // Cap: drop oldest read first, then oldest overall (never the new one).
@@ -686,6 +745,16 @@ impl NotificationCenter {
     pub fn clear(&mut self) {
         self.items.clear();
     }
+    /// Resolve an action click: returns the validated action id
+    /// for the host to dispatch, marks the notification read.
+    /// Unknown notification/action returns None. Never executes
+    /// anything itself.
+    pub fn activate_action(&mut self, id: u64, action_id: &str) -> Option<String> {
+        let n = self.items.iter_mut().find(|n| n.id == id)?;
+        let action = n.actions.iter().find(|a| a.id == action_id)?.id.clone();
+        n.read = true;
+        Some(action)
+    }
     /// Remove non-critical notifications older than `ttl_secs`.
     pub fn expire(&mut self, now_unix: i64, ttl_secs: i64) -> usize {
         let before = self.items.len();
@@ -696,6 +765,85 @@ impl NotificationCenter {
 }
 
 // ----- clipboard history -----
+/// Heuristic secret detection for shell clipboard previews,
+/// mirroring crabby-clipboard's stance (that crate is a full
+/// app, so the shell keeps a small local copy rather than
+/// depending on it). False positives only mask a preview.
+pub fn looks_sensitive_clipboard(text: &str) -> bool {
+    let t = text.trim();
+    if t.contains("-----BEGIN") && t.contains("PRIVATE KEY") {
+        return true;
+    }
+    for prefix in [
+        "ghp_",
+        "gho_",
+        "github_pat_",
+        "sk_live_",
+        "rk_live_",
+        "AKIA",
+        "xoxb-",
+        "xoxp-",
+        "AIza",
+        "glpat-",
+        "npm_",
+        "pypi-",
+    ] {
+        if let Some(pos) = t.find(prefix) {
+            let n = t[pos + prefix.len()..]
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                .count();
+            if n > 8 {
+                return true;
+            }
+        }
+    }
+    for (pos, _) in t.match_indices("sk-") {
+        let boundary = pos == 0 || !t.as_bytes()[pos - 1].is_ascii_alphanumeric();
+        let n = t[pos + 3..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            .count();
+        if boundary && n > 8 {
+            return true;
+        }
+    }
+    let lower = t.to_ascii_lowercase();
+    if lower.contains("bearer ") && t.len() > 24 {
+        return true;
+    }
+    if t.starts_with("eyJ") && t.matches('.').count() == 2 && !t.contains(char::is_whitespace) {
+        return true;
+    }
+    for name in ["password", "passwd", "api_key", "apikey", "secret", "token"] {
+        if lower.contains(name) && (t.contains('=') || t.contains(':')) && t.len() < 300 {
+            return true;
+        }
+    }
+    // Long single token, >=3 character classes: likely a key.
+    if !t.contains(char::is_whitespace) && t.len() >= 20 {
+        let classes = [
+            t.bytes().any(|b| b.is_ascii_lowercase()),
+            t.bytes().any(|b| b.is_ascii_uppercase()),
+            t.bytes().any(|b| b.is_ascii_digit()),
+            t.bytes().any(|b| !b.is_ascii_alphanumeric()),
+        ];
+        if classes.iter().filter(|c| **c).count() >= 3 {
+            return true;
+        }
+    }
+    false
+}
+/// One-line preview safe to render/list: sensitive entries are
+/// masked (exact length withheld, unlike a char count, to avoid
+/// fingerprinting the secret); others are flattened.
+pub fn clipboard_preview(text: &str) -> String {
+    if looks_sensitive_clipboard(text) {
+        "•••••••• (hidden)".to_string()
+    } else {
+        text.replace(['\n', '\r', '\t'], " ")
+    }
+}
 #[derive(Clone, Debug)]
 pub struct ClipboardHistory {
     entries: Vec<String>,
@@ -1033,6 +1181,9 @@ pub fn encode_png(width: u32, height: u32, pixels: &[u32]) -> Vec<u8> {
     png
 }
 /// Save a screenshot PNG into `dir`, never overwriting (`-1`, `-2`, ...).
+/// Uses `create_new` (no exists-check/write race, no following a
+/// pre-planted symlink) and, on Unix, mode 0600: a screenshot may
+/// show private content, so it is not world-readable by default.
 pub fn save_screenshot_png(
     dir: &Path,
     width: u32,
@@ -1050,9 +1201,21 @@ pub fn save_screenshot_png(
         } else {
             dir.join(format!("{stem}-{n}.png"))
         };
-        if !path.exists() {
-            std::fs::write(&path, encode_png(width, height, pixels))?;
-            return Ok(path);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(mut f) => {
+                use std::io::Write;
+                f.write_all(&encode_png(width, height, pixels))?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
         }
     }
     Err(std::io::Error::new(

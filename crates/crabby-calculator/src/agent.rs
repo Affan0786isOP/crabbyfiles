@@ -85,6 +85,26 @@ impl AgentApi {
             self.log(now, "evaluate", expr.into(), false, "no state changed");
             return Err("permission denied: agent may not read the calculator".into());
         }
+        // Bound agent input before the recursive-descent engine:
+        // unbounded length / parenthesis nesting is a stack and
+        // CPU vector once a bus exposes this facade.
+        let depth = expr
+            .chars()
+            .fold((0i32, 0i32), |(d, m), c| {
+                let d = d + i32::from(c == '(') - i32::from(c == ')');
+                (d, m.max(d))
+            })
+            .1;
+        if expr.len() > 4096 || depth > 64 {
+            self.log(
+                now,
+                "evaluate",
+                "expression too large/deep".into(),
+                false,
+                "no state changed",
+            );
+            return Err("expression too large or too deeply nested".into());
+        }
         match evaluate(expr, mode) {
             Ok(v) => {
                 self.log(
