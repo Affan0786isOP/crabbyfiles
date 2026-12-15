@@ -60,3 +60,26 @@ and we'll arrange a safe repro.
 
 CrabbyFiles is MIT-licensed (see `LICENSE`). By contributing, you
 agree your contributions are licensed under the same MIT terms.
+
+## First contribution
+
+Start with `docs/GOOD_FIRST_ISSUES.md`: tester reports (real
+Windows/Mac/Wayland/Arch/Samba), translation review, docs, and
+scoped good-first-issues. Comment on an issue to claim it.
+Labels: `good first issue`, `help wanted`, `hacktoberfest`
+(in season), `testing-needed`, `translation`, `docs`.
+
+## AI disclosure
+
+This project is AI/agent-driven with human direction and
+hardware testing (AI:X, 0rwx.com). Contributions with AI
+assistance are welcome under the same checks; disclose the
+tool and level in your PR (template asks). Clean-room only:
+do not paste code from projects whose license forbids it.
+
+## Recognition and collaborator access
+
+Merged contributors are credited in `CHANGELOG.md` and release
+notes. After 2-3 merged PRs or sustained testing/triage, ask
+for collaborator access in Discord or an issue. Access is
+earned through work, never mass-invited.
