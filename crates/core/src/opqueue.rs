@@ -266,9 +266,23 @@ impl OpQueue {
 
     /// Queue a job; returns its id and pause/cancel control.
     pub fn submit(&mut self, job: OpJob) -> (u64, JobControl) {
+        self.submit_inner(job, false)
+    }
+
+    /// Queue a job already paused, so it cannot start (or finish)
+    /// before the caller gets its control. Pausing after `submit`
+    /// races the worker: a small job can complete first.
+    pub fn submit_paused(&mut self, job: OpJob) -> (u64, JobControl) {
+        self.submit_inner(job, true)
+    }
+
+    fn submit_inner(&mut self, job: OpJob, paused: bool) -> (u64, JobControl) {
         let id = self.next_id;
         self.next_id += 1;
         let control = JobControl::default();
+        if paused {
+            control.pause();
+        }
         let _ = self.tx.send(Queued {
             id,
             job,
@@ -1170,11 +1184,14 @@ mod tests {
         let small = dir.write("small.txt", b"s");
         let dest_dir = dir.mkdir("dest");
         let (mut queue, rx) = OpQueue::spawn();
-        let (id1, ctl1) = queue.submit(OpJob::new(JobKind::Copy, vec![big], dest_dir.clone()));
+        // Submit job 1 already paused: pausing after submit races
+        // the worker, and on a fast runner the 4 MB copy finishes
+        // (letting job 2 legitimately start) before pause lands.
+        let (id1, ctl1) =
+            queue.submit_paused(OpJob::new(JobKind::Copy, vec![big], dest_dir.clone()));
         let (id2, _ctl2) = queue.submit(OpJob::new(JobKind::Copy, vec![small], dest_dir.clone()));
-        // Pause job 1 before it can finish, confirm job 2 has not
-        // started, then cancel job 1 and let job 2 run.
-        ctl1.pause();
+        // Confirm job 2 has not started, then cancel job 1 and
+        // let job 2 run.
         std::thread::sleep(Duration::from_millis(150));
         let mut saw_started2 = false;
         loop {
@@ -1314,10 +1331,9 @@ mod tests {
         }
         let dest_dir = dir.mkdir("dest");
         let (mut queue, rx) = OpQueue::spawn();
-        let (id, ctl) = queue.submit(
+        let (id, ctl) = queue.submit_paused(
             OpJob::new(JobKind::Copy, vec![dir.path().join("src")], dest_dir).with_workers(4),
         );
-        ctl.pause();
         std::thread::sleep(Duration::from_millis(100));
         ctl.cancel();
         let outcome = drain_until_finished(&rx, id);
