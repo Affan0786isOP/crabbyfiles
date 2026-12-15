@@ -20,8 +20,12 @@
 //! Honest limits (see `docs/ACCESSIBILITY.md`):
 //! - Only interfaces that actually answer are advertised:
 //!   Accessible + Component everywhere, Application + Cache on the
-//!   root. Action/Text/EditableText/Value/Selection are *not* claimed
-//!   yet, even though `atspi::interfaces_for` knows their role mapping.
+//!   root, and Action/Text/EditableText/Value/Selection only on
+//!   nodes that support them (see `atspi::served_interfaces_for`).
+//!   Action/EditableText/Value/Selection/GrabFocus push
+//!   `A11yCommand`s to the app, which routes them through the same
+//!   paths as keyboard input; a `true` reply means "queued", and
+//!   the next snapshot shows the result.
 //! - Events are focus + `StateChanged:focused` only; no children/text/
 //!   selection/property change events, and no `Cache` add/remove
 //!   signals. Clients polling `GetChildren`/`Cache.GetItems` still see
@@ -35,15 +39,16 @@
 //!   a11y bus in-process and the wire codec against a real
 //!   `dbus-daemon`.
 
-use crate::accessibility::{A11yNode, Role};
+use crate::accessibility::{A11yCommand, A11yNode, A11yShared, Role, SelectMode};
 use crate::atspi::{
-    self, AtspiRole, AtspiState, IFACE_ACCESSIBLE, IFACE_APPLICATION, IFACE_CACHE, IFACE_COMPONENT,
-    IFACE_SOCKET, OBJECT_PATH_PREFIX, ROOT_OBJECT_PATH,
+    self, AtspiRole, AtspiState, IFACE_ACCESSIBLE, IFACE_ACTION, IFACE_APPLICATION, IFACE_CACHE,
+    IFACE_COMPONENT, IFACE_EDITABLE_TEXT, IFACE_SELECTION, IFACE_SOCKET, IFACE_TEXT, IFACE_VALUE,
+    OBJECT_PATH_PREFIX, ROOT_OBJECT_PATH,
 };
 use platform::dbus::{Message, MessageType, Value, FLAG_NO_REPLY_EXPECTED};
 use platform::dbus_client::{self, BusAddress, ClientError, Connection};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -56,31 +61,10 @@ const ERR_UNKNOWN_PROPERTY: &str = "org.freedesktop.DBus.Error.UnknownProperty";
 const ERR_INVALID_ARGS: &str = "org.freedesktop.DBus.Error.InvalidArgs";
 const ERR_PROPERTY_READ_ONLY: &str = "org.freedesktop.DBus.Error.PropertyReadOnly";
 
-/// The latest accessibility tree snapshot, shared between the app
-/// (writer) and the server thread (reader).
-#[derive(Clone, Default)]
-pub struct SharedTree {
-    inner: Arc<RwLock<(Option<A11yNode>, u64)>>,
-}
-
-impl SharedTree {
-    pub fn new() -> SharedTree {
-        SharedTree::default()
-    }
-
-    /// Publish a fresh snapshot. Cheap enough to call on every redraw
-    /// (the tree is tens of nodes).
-    pub fn set(&self, tree: A11yNode) {
-        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
-        guard.0 = Some(tree);
-        guard.1 = guard.1.wrapping_add(1);
-    }
-
-    fn snapshot(&self) -> (Option<A11yNode>, u64) {
-        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        (guard.0.clone(), guard.1)
-    }
-}
+/// The latest accessibility tree snapshot plus the AT command
+/// queue, shared between the app and the server thread. This is
+/// [`A11yShared`]; the alias keeps the AT-SPI-era name working.
+pub type SharedTree = A11yShared;
 
 /// Server configuration. [`AtspiConfig::from_env`] is the normal path.
 #[derive(Clone, Debug)]
@@ -282,7 +266,14 @@ fn serve_once(
             Some(message) => {
                 if message.message_type == MessageType::MethodCall {
                     let (tree, _) = shared.snapshot();
-                    let reply = dispatch(config, tree.as_ref(), &bus_name, &desktop_ref, &message);
+                    let reply = dispatch(
+                        config,
+                        tree.as_ref(),
+                        &bus_name,
+                        &desktop_ref,
+                        &message,
+                        Some(shared),
+                    );
                     if message.flags & FLAG_NO_REPLY_EXPECTED == 0 {
                         if let Some(reply) = reply {
                             let serial = conn.next_serial();
@@ -460,6 +451,7 @@ fn dispatch(
     bus_name: &str,
     desktop_ref: &Value,
     message: &Message,
+    shared: Option<&A11yShared>,
 ) -> Option<Reply> {
     let path = message.fields.path.as_deref().unwrap_or("");
     let interface = message.fields.interface.as_deref().unwrap_or("");
@@ -482,10 +474,16 @@ fn dispatch(
         tree,
         bus_name,
         desktop_ref,
+        shared,
     };
     Some(match interface {
         IFACE_ACCESSIBLE => ctx.accessible(&target, member, &args),
         IFACE_COMPONENT => ctx.component(&target, member, &args),
+        IFACE_ACTION => ctx.action(&target, member, &args),
+        IFACE_TEXT => ctx.text(&target, member, &args),
+        IFACE_EDITABLE_TEXT => ctx.editable_text(&target, member, &args),
+        IFACE_VALUE => ctx.value_iface(&target, member, &args),
+        IFACE_SELECTION => ctx.selection(&target, member, &args),
         IFACE_APPLICATION => ctx.application(&target, member, &args),
         IFACE_CACHE => ctx.cache(&target, member),
         IFACE_PROPERTIES => ctx.properties(&target, member, &args),
@@ -513,6 +511,10 @@ struct Ctx<'a> {
     tree: Option<&'a A11yNode>,
     bus_name: &'a str,
     desktop_ref: &'a Value,
+    /// Command sink for Action/EditableText/Value/Selection/
+    /// GrabFocus. `None` in pure dispatch tests that do not
+    /// exercise commands; command methods then return `false`.
+    shared: Option<&'a A11yShared>,
 }
 
 impl Ctx<'_> {
@@ -684,11 +686,12 @@ impl Ctx<'_> {
             })]),
             "GetMDIZOrder" => Reply::Values(vec![Value::Int32(0)]),
             "GetAlpha" => Reply::Values(vec![Value::Double(1.0)]),
-            // We cannot move keyboard focus or geometry on AT request
-            // yet; say so instead of pretending.
-            "GrabFocus" | "SetExtents" | "SetPosition" | "SetSize" => {
-                Reply::Values(vec![Value::Bool(false)])
-            }
+            // GrabFocus/ScrollTo queue a Focus command for nodes
+            // with a stable id (the app moves keyboard focus and
+            // scrolls the row into view, as Tab/arrows do).
+            "GrabFocus" | "ScrollTo" => Reply::Values(vec![Value::Bool(self.queue_focus(target))]),
+            // Geometry is the app's layout; AT cannot move it.
+            "SetExtents" | "SetPosition" | "SetSize" => Reply::Values(vec![Value::Bool(false)]),
             _ => err(ERR_UNKNOWN_METHOD, format!("{IFACE_COMPONENT}.{member}")),
         }
     }
@@ -785,6 +788,380 @@ impl Ctx<'_> {
         }
     }
 
+    fn node_of<'t>(&self, target: &Target<'t>) -> Option<&'t A11yNode> {
+        match target {
+            Target::Node { node, .. } => Some(node),
+            Target::Root => None,
+        }
+    }
+
+    fn queue(&self, command: A11yCommand) -> bool {
+        match self.shared {
+            Some(shared) => {
+                shared.push_command(command);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn queue_focus(&self, target: &Target) -> bool {
+        match self.node_of(target).and_then(|n| n.action_id.clone()) {
+            Some(action_id)
+                if self
+                    .node_of(target)
+                    .map(|n| n.is_focusable())
+                    .unwrap_or(false) =>
+            {
+                self.queue(A11yCommand::Focus { action_id })
+            }
+            _ => false,
+        }
+    }
+
+    fn action(&self, target: &Target, member: &str, args: &[Value]) -> Reply {
+        let Some(node) = self.node_of(target) else {
+            return err(
+                ERR_UNKNOWN_METHOD,
+                format!("{IFACE_ACTION} is not on the root"),
+            );
+        };
+        let actions = atspi::actions_for(node);
+        let index = match args.first() {
+            Some(Value::Int32(i)) => *i,
+            _ => -1,
+        };
+        let at = |i: i32| usize::try_from(i).ok().and_then(|i| actions.get(i));
+        match member {
+            "GetActions" => Reply::Values(vec![atspi::get_actions_reply(node)]),
+            "GetName" | "GetLocalizedName" => match at(index) {
+                Some(a) => Reply::Values(vec![Value::String(a.name.to_string())]),
+                None => err(
+                    ERR_INVALID_ARGS,
+                    format!("action index {index} out of range"),
+                ),
+            },
+            "GetDescription" => match at(index) {
+                Some(a) => Reply::Values(vec![Value::String(a.description.to_string())]),
+                None => err(
+                    ERR_INVALID_ARGS,
+                    format!("action index {index} out of range"),
+                ),
+            },
+            "GetKeyBinding" => match at(index) {
+                Some(a) => Reply::Values(vec![Value::String(a.keybinding.to_string())]),
+                None => err(
+                    ERR_INVALID_ARGS,
+                    format!("action index {index} out of range"),
+                ),
+            },
+            "DoAction" => {
+                let ok = at(index).is_some()
+                    && node
+                        .action_id
+                        .clone()
+                        .map(|action_id| self.queue(A11yCommand::Activate { action_id }))
+                        .unwrap_or(false);
+                Reply::Values(vec![Value::Bool(ok)])
+            }
+            _ => err(ERR_UNKNOWN_METHOD, format!("{IFACE_ACTION}.{member}")),
+        }
+    }
+
+    fn text(&self, target: &Target, member: &str, args: &[Value]) -> Reply {
+        let Some(node) = self.node_of(target) else {
+            return err(
+                ERR_UNKNOWN_METHOD,
+                format!("{IFACE_TEXT} is not on the root"),
+            );
+        };
+        if node.role != Role::TextField {
+            return err(
+                ERR_UNKNOWN_METHOD,
+                format!("{IFACE_TEXT} only on text fields"),
+            );
+        }
+        let text = atspi::text_of(node);
+        let char_count = text.chars().count() as i32;
+        let int_arg = |i: usize| match args.get(i) {
+            Some(Value::Int32(v)) => Some(*v),
+            _ => None,
+        };
+        let uint_arg = |i: usize| match args.get(i) {
+            Some(Value::UInt32(v)) => Some(*v),
+            _ => None,
+        };
+        let (sel_start, sel_end) = node
+            .text_selection
+            .map(|(a, b)| (a as i32, b as i32))
+            .unwrap_or((char_count, char_count));
+        match member {
+            "GetText" => match (int_arg(0), int_arg(1)) {
+                (Some(start), Some(end)) => {
+                    Reply::Values(vec![Value::String(atspi::text_range(&text, start, end))])
+                }
+                _ => err(ERR_INVALID_ARGS, "GetText expects (ii)"),
+            },
+            "GetCharacterAtOffset" => match int_arg(0) {
+                Some(offset) => Reply::Values(vec![Value::String(atspi::text_range(
+                    &text,
+                    offset,
+                    offset + 1,
+                ))]),
+                None => err(ERR_INVALID_ARGS, "GetCharacterAtOffset expects (i)"),
+            },
+            "GetStringAtOffset" | "GetTextAtOffset" => match (int_arg(0), uint_arg(1)) {
+                (Some(offset), Some(granularity)) => {
+                    let (s, start, end) = atspi::string_at_offset(&text, offset, granularity);
+                    Reply::Values(vec![
+                        Value::String(s),
+                        Value::Int32(start),
+                        Value::Int32(end),
+                    ])
+                }
+                _ => err(ERR_INVALID_ARGS, "GetStringAtOffset expects (iu)"),
+            },
+            // Deprecated before/after variants: text before/after the
+            // unit at offset (word granularity approximation).
+            "GetTextBeforeOffset" | "GetTextAfterOffset" => match (int_arg(0), uint_arg(1)) {
+                (Some(offset), Some(granularity)) => {
+                    let (_, start, end) = atspi::string_at_offset(&text, offset, granularity);
+                    let (s, a, b) = if member == "GetTextBeforeOffset" {
+                        (atspi::text_range(&text, 0, start), 0, start)
+                    } else {
+                        (atspi::text_range(&text, end, -1), end, char_count)
+                    };
+                    Reply::Values(vec![Value::String(s), Value::Int32(a), Value::Int32(b)])
+                }
+                _ => err(ERR_INVALID_ARGS, "GetTextBefore/AfterOffset expects (iu)"),
+            },
+            "SetCaretOffset" => match int_arg(0) {
+                Some(offset) => {
+                    let offset = offset.clamp(0, char_count) as usize;
+                    let ok = node
+                        .action_id
+                        .clone()
+                        .map(|action_id| {
+                            self.queue(A11yCommand::SetTextSelection {
+                                action_id,
+                                start: offset,
+                                end: offset,
+                            })
+                        })
+                        .unwrap_or(false);
+                    Reply::Values(vec![Value::Bool(ok)])
+                }
+                None => err(ERR_INVALID_ARGS, "SetCaretOffset expects (i)"),
+            },
+            "GetNSelections" => Reply::Values(vec![Value::Int32(i32::from(sel_start != sel_end))]),
+            "GetSelection" => Reply::Values(vec![Value::Int32(sel_start), Value::Int32(sel_end)]),
+            "AddSelection" | "SetSelection" => {
+                // SetSelection(selection_num, start, end);
+                // AddSelection(start, end). Single-selection fields:
+                // both replace the one selection.
+                let pair = if member == "SetSelection" {
+                    (int_arg(1), int_arg(2))
+                } else {
+                    (int_arg(0), int_arg(1))
+                };
+                match pair {
+                    (Some(start), Some(end)) => {
+                        let ok = node
+                            .action_id
+                            .clone()
+                            .map(|action_id| {
+                                self.queue(A11yCommand::SetTextSelection {
+                                    action_id,
+                                    start: start.clamp(0, char_count) as usize,
+                                    end: end.clamp(0, char_count) as usize,
+                                })
+                            })
+                            .unwrap_or(false);
+                        Reply::Values(vec![Value::Bool(ok)])
+                    }
+                    _ => err(ERR_INVALID_ARGS, "selection expects offsets"),
+                }
+            }
+            "RemoveSelection" => {
+                let ok = node
+                    .action_id
+                    .clone()
+                    .map(|action_id| {
+                        self.queue(A11yCommand::SetTextSelection {
+                            action_id,
+                            start: sel_end as usize,
+                            end: sel_end as usize,
+                        })
+                    })
+                    .unwrap_or(false);
+                Reply::Values(vec![Value::Bool(ok)])
+            }
+            "GetCharacterExtents" | "GetRangeExtents" => {
+                // No per-glyph geometry in the tree: report the
+                // field's extents (better than failing magnifiers
+                // outright, documented in ACCESSIBILITY.md).
+                Reply::Values(vec![atspi::get_extents_reply(node)])
+            }
+            "GetOffsetAtPoint" => Reply::Values(vec![Value::Int32(sel_end)]),
+            "GetAttributeValue" => Reply::Values(vec![Value::String(String::new())]),
+            "GetAttributes" => Reply::Values(vec![
+                Value::dict("s", "s", vec![]),
+                Value::Int32(0),
+                Value::Int32(char_count),
+            ]),
+            "GetDefaultAttributes" => Reply::Values(vec![Value::dict("s", "s", vec![])]),
+            "ScrollSubstringTo" | "ScrollSubstringToPoint" => {
+                Reply::Values(vec![Value::Bool(self.queue_focus(target))])
+            }
+            _ => err(ERR_UNKNOWN_METHOD, format!("{IFACE_TEXT}.{member}")),
+        }
+    }
+
+    fn editable_text(&self, target: &Target, member: &str, args: &[Value]) -> Reply {
+        let Some(node) = self.node_of(target) else {
+            return err(
+                ERR_UNKNOWN_METHOD,
+                format!("{IFACE_EDITABLE_TEXT} is not on the root"),
+            );
+        };
+        if node.role != Role::TextField || node.state.read_only || !node.is_actionable() {
+            return err(
+                ERR_UNKNOWN_METHOD,
+                format!("{IFACE_EDITABLE_TEXT} only on editable fields"),
+            );
+        }
+        let action_id = node.action_id.clone().unwrap_or_default();
+        let text = atspi::text_of(node);
+        let set_text = |ctx: &Self, new_text: String| {
+            Reply::Values(vec![Value::Bool(ctx.queue(A11yCommand::SetText {
+                action_id: action_id.clone(),
+                text: new_text,
+            }))])
+        };
+        match member {
+            "SetTextContents" => match args.first() {
+                Some(Value::String(s)) => set_text(self, s.clone()),
+                _ => err(ERR_INVALID_ARGS, "SetTextContents expects (s)"),
+            },
+            "InsertText" => match (args.first(), args.get(1)) {
+                (Some(Value::Int32(pos)), Some(Value::String(insert))) => {
+                    let chars: Vec<char> = text.chars().collect();
+                    let pos = (*pos).clamp(0, chars.len() as i32) as usize;
+                    let mut out: String = chars[..pos].iter().collect();
+                    out.push_str(insert);
+                    out.extend(&chars[pos..]);
+                    set_text(self, out)
+                }
+                _ => err(ERR_INVALID_ARGS, "InsertText expects (isi)"),
+            },
+            "DeleteText" => match (args.first(), args.get(1)) {
+                (Some(Value::Int32(start)), Some(Value::Int32(end))) => {
+                    let chars: Vec<char> = text.chars().collect();
+                    let start = (*start).clamp(0, chars.len() as i32) as usize;
+                    let end = (*end).clamp(start as i32, chars.len() as i32) as usize;
+                    let out: String = chars[..start].iter().chain(chars[end..].iter()).collect();
+                    set_text(self, out)
+                }
+                _ => err(ERR_INVALID_ARGS, "DeleteText expects (ii)"),
+            },
+            // Clipboard access lives in the app/window layer, not
+            // the server thread; say so instead of faking a copy.
+            "CopyText" | "CutText" | "PasteText" => Reply::Values(vec![Value::Bool(false)]),
+            _ => err(
+                ERR_UNKNOWN_METHOD,
+                format!("{IFACE_EDITABLE_TEXT}.{member}"),
+            ),
+        }
+    }
+
+    fn value_iface(&self, target: &Target, member: &str, _args: &[Value]) -> Reply {
+        // Value is property-only in AT-SPI; methods arrive via
+        // org.freedesktop.DBus.Properties (see `property`/`properties`).
+        let _ = target;
+        err(ERR_UNKNOWN_METHOD, format!("{IFACE_VALUE}.{member}"))
+    }
+
+    fn selection(&self, target: &Target, member: &str, args: &[Value]) -> Reply {
+        let Some(node) = self.node_of(target) else {
+            return err(
+                ERR_UNKNOWN_METHOD,
+                format!("{IFACE_SELECTION} is not on the root"),
+            );
+        };
+        if !matches!(node.role, Role::List | Role::Tree | Role::TabList) || node.action_id.is_none()
+        {
+            return err(
+                ERR_UNKNOWN_METHOD,
+                format!("{IFACE_SELECTION} only on selection containers"),
+            );
+        }
+        let action_id = node.action_id.clone().unwrap_or_default();
+        let index = match args.first() {
+            Some(Value::Int32(i)) => *i,
+            _ => -1,
+        };
+        let selected: Vec<usize> = node
+            .children
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.state.selected)
+            .map(|(i, _)| i)
+            .collect();
+        let select_child = |ctx: &Self, mode: SelectMode| {
+            let ok = usize::try_from(index)
+                .ok()
+                .filter(|i| *i < node.children.len())
+                .map(|index| {
+                    ctx.queue(A11yCommand::SelectChild {
+                        action_id: action_id.clone(),
+                        index,
+                        mode,
+                    })
+                })
+                .unwrap_or(false);
+            Reply::Values(vec![Value::Bool(ok)])
+        };
+        match member {
+            "GetSelectedChild" => match usize::try_from(index)
+                .ok()
+                .and_then(|i| selected.get(i))
+                .and_then(|i| node.children.get(*i))
+            {
+                Some(child) => Reply::Values(vec![atspi::object_ref(self.bus_name, child.id)]),
+                None => Reply::Values(vec![atspi::null_ref()]),
+            },
+            "SelectChild" => select_child(self, SelectMode::Replace),
+            "DeselectChild" => select_child(self, SelectMode::Remove),
+            "DeselectSelectedChild" => {
+                // Index into the selected set, not the child list.
+                match usize::try_from(index).ok().and_then(|i| selected.get(i)) {
+                    Some(child_index) => {
+                        Reply::Values(vec![Value::Bool(self.queue(A11yCommand::SelectChild {
+                            action_id,
+                            index: *child_index,
+                            mode: SelectMode::Remove,
+                        }))])
+                    }
+                    None => Reply::Values(vec![Value::Bool(false)]),
+                }
+            }
+            "IsChildSelected" => Reply::Values(vec![Value::Bool(
+                usize::try_from(index)
+                    .ok()
+                    .and_then(|i| node.children.get(i))
+                    .map(|c| c.state.selected)
+                    .unwrap_or(false),
+            )]),
+            "SelectAll" => Reply::Values(vec![Value::Bool(
+                self.queue(A11yCommand::SelectAll { action_id }),
+            )]),
+            "ClearSelection" => Reply::Values(vec![Value::Bool(
+                self.queue(A11yCommand::ClearSelection { action_id }),
+            )]),
+            _ => err(ERR_UNKNOWN_METHOD, format!("{IFACE_SELECTION}.{member}")),
+        }
+    }
+
     fn property(&self, target: &Target, interface: &str, name: &str) -> Option<Value> {
         match (interface, name) {
             (IFACE_ACCESSIBLE, "Name") => Some(Value::String(self.name_of(target))),
@@ -800,8 +1177,59 @@ impl Ctx<'_> {
             (IFACE_ACCESSIBLE, "Locale") => Some(Value::String(locale())),
             (IFACE_ACCESSIBLE, "AccessibleId") => Some(Value::String(match target {
                 Target::Root => "root".to_string(),
-                Target::Node { node, .. } => node.id.to_string(),
+                // Stable semantic id when the node has one; the
+                // positional numeric id only as a fallback.
+                Target::Node { node, .. } => node
+                    .action_id
+                    .clone()
+                    .unwrap_or_else(|| node.id.to_string()),
             })),
+            (IFACE_ACTION, "NActions") => self
+                .node_of(target)
+                .map(|node| Value::Int32(atspi::actions_for(node).len() as i32)),
+            (IFACE_TEXT, "CharacterCount") => self
+                .node_of(target)
+                .filter(|node| node.role == Role::TextField)
+                .map(|node| Value::Int32(atspi::text_of(node).chars().count() as i32)),
+            (IFACE_TEXT, "CaretOffset") => self
+                .node_of(target)
+                .filter(|node| node.role == Role::TextField)
+                .map(|node| {
+                    Value::Int32(
+                        node.text_selection
+                            .map(|(_, end)| end as i32)
+                            .unwrap_or_else(|| atspi::text_of(node).chars().count() as i32),
+                    )
+                }),
+            (IFACE_VALUE, "CurrentValue") => self
+                .node_of(target)
+                .and_then(|node| node.range)
+                .map(|range| Value::Double(range.clamped_value())),
+            (IFACE_VALUE, "MinimumValue") => self
+                .node_of(target)
+                .and_then(|node| node.range)
+                .map(|range| Value::Double(range.min)),
+            (IFACE_VALUE, "MaximumValue") => self
+                .node_of(target)
+                .and_then(|node| node.range)
+                .map(|range| Value::Double(range.max)),
+            (IFACE_VALUE, "MinimumIncrement") => self
+                .node_of(target)
+                .and_then(|node| node.range)
+                .map(|range| Value::Double(range.step)),
+            (IFACE_VALUE, "Text") => self
+                .node_of(target)
+                .and_then(|node| node.range.map(|range| (node, range)))
+                .map(|(node, range)| {
+                    Value::String(
+                        node.value
+                            .clone()
+                            .unwrap_or_else(|| format!("{}", range.clamped_value())),
+                    )
+                }),
+            (IFACE_SELECTION, "NSelectedChildren") => self.node_of(target).map(|node| {
+                Value::Int32(node.children.iter().filter(|c| c.state.selected).count() as i32)
+            }),
             (IFACE_APPLICATION, "ToolkitName") if matches!(target, Target::Root) => {
                 Some(Value::String(self.config.toolkit_name.clone()))
             }
@@ -844,6 +1272,16 @@ impl Ctx<'_> {
                             "HelpText",
                         ],
                         IFACE_APPLICATION => &["ToolkitName", "Version", "AtspiVersion"],
+                        IFACE_ACTION => &["NActions"],
+                        IFACE_TEXT => &["CharacterCount", "CaretOffset"],
+                        IFACE_VALUE => &[
+                            "CurrentValue",
+                            "MinimumValue",
+                            "MaximumValue",
+                            "MinimumIncrement",
+                            "Text",
+                        ],
+                        IFACE_SELECTION => &["NSelectedChildren"],
                         _ => &[],
                     };
                     let entries = names
@@ -861,7 +1299,30 @@ impl Ctx<'_> {
                 }
                 None => err(ERR_INVALID_ARGS, "Properties.GetAll expects (s)"),
             },
-            "Set" => err(ERR_PROPERTY_READ_ONLY, "properties are read-only"),
+            "Set" => match (string_arg(0), string_arg(1), args.get(2)) {
+                (Some(IFACE_VALUE), Some("CurrentValue"), Some(Value::Variant { value, .. })) => {
+                    let new_value = match value.as_ref() {
+                        Value::Double(v) => Some(*v),
+                        Value::Int32(v) => Some(*v as f64),
+                        _ => None,
+                    };
+                    match (
+                        new_value,
+                        self.node_of(target).and_then(|n| n.action_id.clone()),
+                    ) {
+                        (Some(value), Some(action_id))
+                            if self.queue(A11yCommand::SetValue {
+                                action_id: action_id.clone(),
+                                value,
+                            }) =>
+                        {
+                            Reply::Values(vec![])
+                        }
+                        _ => err(ERR_PROPERTY_READ_ONLY, "CurrentValue is not settable here"),
+                    }
+                }
+                _ => err(ERR_PROPERTY_READ_ONLY, "properties are read-only"),
+            },
             _ => err(ERR_UNKNOWN_METHOD, format!("{IFACE_PROPERTIES}.{member}")),
         }
     }
@@ -898,7 +1359,7 @@ fn introspection_xml(target: &Target) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::accessibility::{A11yState, A11yTreeBuilder};
+    use crate::accessibility::{A11yCommand, A11yState, A11yTreeBuilder, RangeValue, SelectMode};
     use foundation::Rect;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::net::{UnixListener, UnixStream};
@@ -947,7 +1408,15 @@ mod tests {
     fn call(tree: &A11yNode, path: &str, interface: &str, member: &str, args: &[Value]) -> Reply {
         let message =
             Message::method_call(1, Some(":1.42"), path, Some(interface), member, args).unwrap();
-        dispatch(&config(), Some(tree), ":1.42", &atspi::null_ref(), &message).unwrap()
+        dispatch(
+            &config(),
+            Some(tree),
+            ":1.42",
+            &atspi::null_ref(),
+            &message,
+            None,
+        )
+        .unwrap()
     }
 
     fn values(reply: Reply) -> Vec<Value> {
@@ -1425,5 +1894,265 @@ mod tests {
 
         handle.stop();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dispatch_action_text_value_selection_commands() {
+        use crate::atspi::{
+            IFACE_ACTION, IFACE_EDITABLE_TEXT, IFACE_SELECTION, IFACE_TEXT, IFACE_VALUE,
+        };
+        let mut b = A11yTreeBuilder::new();
+        let item = b
+            .node(
+                Role::ListItem,
+                "file.txt",
+                foundation::Rect::new(0.0, 40.0, 200.0, 30.0),
+            )
+            .action_id("row:/home/file.txt")
+            .state(A11yState {
+                selected: true,
+                ..Default::default()
+            });
+        let list = b
+            .node(
+                Role::List,
+                "Files",
+                foundation::Rect::new(0.0, 40.0, 200.0, 300.0),
+            )
+            .action_id("list.files")
+            .state(A11yState {
+                multi_selectable: true,
+                ..Default::default()
+            })
+            .children(vec![item]);
+        let field = b
+            .node(
+                Role::TextField,
+                "Search",
+                foundation::Rect::new(0.0, 0.0, 200.0, 30.0),
+            )
+            .value("photo")
+            .action_id("field.search")
+            .text_selection(2, 5);
+        let mut range = RangeValue::new(0.25, 0.0, 1.0);
+        range.step = 0.05;
+        let bar = b
+            .node(
+                Role::ScrollBar,
+                "Scroll",
+                foundation::Rect::new(200.0, 40.0, 14.0, 300.0),
+            )
+            .action_id("list.scroll")
+            .range(range);
+        let tree = b
+            .node(
+                Role::Window,
+                "CrabbyFiles",
+                foundation::Rect::new(0.0, 0.0, 800.0, 600.0),
+            )
+            .children(vec![list, field, bar]);
+        let shared = A11yShared::new();
+        shared.set(tree.clone());
+        let list_id = tree.children[0].id;
+        let item_id = tree.children[0].children[0].id;
+        let field_id = tree.children[1].id;
+        let bar_id = tree.children[2].id;
+        let call_shared = |path: &str, interface: &str, member: &str, args: &[Value]| {
+            let message =
+                Message::method_call(1, Some(":1.42"), path, Some(interface), member, args)
+                    .unwrap();
+            values(
+                dispatch(
+                    &config(),
+                    Some(&tree),
+                    ":1.42",
+                    &atspi::null_ref(),
+                    &message,
+                    Some(&shared),
+                )
+                .unwrap(),
+            )
+        };
+
+        // Interfaces advertised per node.
+        let ifaces = call_shared(
+            &atspi::object_path(item_id),
+            IFACE_ACCESSIBLE,
+            "GetInterfaces",
+            &[],
+        );
+        let Value::Array { items, .. } = &ifaces[0] else {
+            panic!("interfaces array");
+        };
+        assert!(items.contains(&Value::String(IFACE_ACTION.into())));
+        // AccessibleId is the stable action id.
+        let accessible_id = call_shared(
+            &atspi::object_path(item_id),
+            IFACE_PROPERTIES,
+            "Get",
+            &[
+                Value::String(IFACE_ACCESSIBLE.into()),
+                Value::String("AccessibleId".into()),
+            ],
+        );
+        assert_eq!(
+            accessible_id,
+            vec![atspi::property_reply(Value::String(
+                "row:/home/file.txt".into()
+            ))]
+        );
+
+        // Action: name + DoAction queues Activate.
+        assert_eq!(
+            call_shared(
+                &atspi::object_path(item_id),
+                IFACE_ACTION,
+                "GetName",
+                &[Value::Int32(0)]
+            ),
+            vec![Value::String("activate".into())]
+        );
+        assert_eq!(
+            call_shared(
+                &atspi::object_path(item_id),
+                IFACE_ACTION,
+                "DoAction",
+                &[Value::Int32(0)]
+            ),
+            vec![Value::Bool(true)]
+        );
+        assert_eq!(
+            call_shared(
+                &atspi::object_path(item_id),
+                IFACE_ACTION,
+                "DoAction",
+                &[Value::Int32(9)]
+            ),
+            vec![Value::Bool(false)]
+        );
+
+        // Text: contents, caret, selection; EditableText edits queue SetText.
+        assert_eq!(
+            call_shared(
+                &atspi::object_path(field_id),
+                IFACE_TEXT,
+                "GetText",
+                &[Value::Int32(0), Value::Int32(-1)]
+            ),
+            vec![Value::String("photo".into())]
+        );
+        let caret = call_shared(
+            &atspi::object_path(field_id),
+            IFACE_PROPERTIES,
+            "Get",
+            &[
+                Value::String(IFACE_TEXT.into()),
+                Value::String("CaretOffset".into()),
+            ],
+        );
+        assert_eq!(caret, vec![atspi::property_reply(Value::Int32(5))]);
+        assert_eq!(
+            call_shared(
+                &atspi::object_path(field_id),
+                IFACE_EDITABLE_TEXT,
+                "InsertText",
+                &[Value::Int32(5), Value::String("s".into()), Value::Int32(1)]
+            ),
+            vec![Value::Bool(true)]
+        );
+        assert_eq!(
+            call_shared(
+                &atspi::object_path(field_id),
+                IFACE_TEXT,
+                "SetCaretOffset",
+                &[Value::Int32(0)]
+            ),
+            vec![Value::Bool(true)]
+        );
+
+        // Value: properties + CurrentValue write queues SetValue.
+        let current = call_shared(
+            &atspi::object_path(bar_id),
+            IFACE_PROPERTIES,
+            "Get",
+            &[
+                Value::String(IFACE_VALUE.into()),
+                Value::String("CurrentValue".into()),
+            ],
+        );
+        assert_eq!(current, vec![atspi::property_reply(Value::Double(0.25))]);
+        assert_eq!(
+            call_shared(
+                &atspi::object_path(bar_id),
+                IFACE_PROPERTIES,
+                "Set",
+                &[
+                    Value::String(IFACE_VALUE.into()),
+                    Value::String("CurrentValue".into()),
+                    atspi::property_reply(Value::Double(0.5)),
+                ]
+            ),
+            Vec::<Value>::new()
+        );
+
+        // Selection: selected child, IsChildSelected, SelectChild queues.
+        assert_eq!(
+            call_shared(
+                &atspi::object_path(list_id),
+                IFACE_SELECTION,
+                "IsChildSelected",
+                &[Value::Int32(0)]
+            ),
+            vec![Value::Bool(true)]
+        );
+        assert_eq!(
+            call_shared(
+                &atspi::object_path(list_id),
+                IFACE_SELECTION,
+                "SelectChild",
+                &[Value::Int32(0)]
+            ),
+            vec![Value::Bool(true)]
+        );
+        // GrabFocus queues Focus for the row.
+        assert_eq!(
+            call_shared(
+                &atspi::object_path(item_id),
+                IFACE_COMPONENT,
+                "GrabFocus",
+                &[Value::UInt32(0)]
+            ),
+            vec![Value::Bool(true)]
+        );
+
+        assert_eq!(
+            shared.drain_commands(),
+            vec![
+                A11yCommand::Activate {
+                    action_id: "row:/home/file.txt".into()
+                },
+                A11yCommand::SetText {
+                    action_id: "field.search".into(),
+                    text: "photos".into()
+                },
+                A11yCommand::SetTextSelection {
+                    action_id: "field.search".into(),
+                    start: 0,
+                    end: 0
+                },
+                A11yCommand::SetValue {
+                    action_id: "list.scroll".into(),
+                    value: 0.5
+                },
+                A11yCommand::SelectChild {
+                    action_id: "list.files".into(),
+                    index: 0,
+                    mode: SelectMode::Replace
+                },
+                A11yCommand::Focus {
+                    action_id: "row:/home/file.txt".into()
+                },
+            ]
+        );
     }
 }

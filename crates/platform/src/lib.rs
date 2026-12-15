@@ -273,7 +273,21 @@ pub enum NativeHandle {
         hwnd: *mut std::ffi::c_void,
         hinstance: *mut std::ffi::c_void,
     },
+    /// Cocoa `NSWindow*` + content `NSView*` (accessibility
+    /// bridge installs its element tree on the view).
+    Cocoa {
+        ns_window: *mut std::ffi::c_void,
+        ns_view: *mut std::ffi::c_void,
+    },
 }
+
+/// `WM_GETOBJECT` handler (Windows UI Automation): called with
+/// `(hwnd, w_param, l_param)`; return `Some(result)` to answer
+/// the message, `None` to fall through to `DefWindowProcW`
+/// (e.g. MSAA object ids). The platform layer stays
+/// accessibility-agnostic; the app registers the UIA bridge.
+pub type GetObjectHandler =
+    std::sync::Arc<dyn Fn(isize, usize, isize) -> Option<isize> + Send + Sync>;
 
 pub trait Window {
     /// Native handles for GPU presentation, when the backend can
@@ -300,6 +314,9 @@ pub trait Window {
         self.present(framebuffer, width, height);
     }
     fn set_title(&mut self, title: &str);
+    /// Register a `WM_GETOBJECT` handler (Windows UIA provider).
+    /// No-op on backends without that message.
+    fn set_get_object_handler(&mut self, _handler: Option<GetObjectHandler>) {}
     /// Raise the window and give it focus (un-minimizing if
     /// needed), e.g. when a second launch forwards to this
     /// instance. Best effort: window managers may refuse or

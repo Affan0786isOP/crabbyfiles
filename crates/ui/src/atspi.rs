@@ -404,11 +404,141 @@ pub fn interfaces_for(node: &A11yNode) -> Vec<&'static str> {
     ifaces
 }
 
-/// Interfaces the runtime server actually answers for a node today.
-/// No silent advertising: Action/Text/EditableText/Value/Selection stay
-/// unclaimed until their handlers are wired to the app.
-pub fn served_interfaces_for(_node: &A11yNode) -> Vec<&'static str> {
-    vec![IFACE_ACCESSIBLE, IFACE_COMPONENT]
+/// Interfaces the runtime server actually answers for a node.
+/// No silent advertising: Action is claimed only for actionable
+/// nodes (stable `action_id`, enabled) whose activation the app
+/// routes; EditableText only for editable fields with an id;
+/// Value only when the node carries a range.
+pub fn served_interfaces_for(node: &A11yNode) -> Vec<&'static str> {
+    let mut ifaces = vec![IFACE_ACCESSIBLE, IFACE_COMPONENT];
+    if !actions_for(node).is_empty() {
+        ifaces.push(IFACE_ACTION);
+    }
+    if node.role == Role::TextField {
+        ifaces.push(IFACE_TEXT);
+        if node.is_actionable() && !node.state.read_only {
+            ifaces.push(IFACE_EDITABLE_TEXT);
+        }
+    }
+    if node.range.is_some() && matches!(node.role, Role::ProgressBar | Role::ScrollBar) {
+        ifaces.push(IFACE_VALUE);
+    }
+    if matches!(node.role, Role::List | Role::Tree | Role::TabList) && node.action_id.is_some() {
+        ifaces.push(IFACE_SELECTION);
+    }
+    ifaces
+}
+
+/// One AT-SPI action (`org.a11y.atspi.Action`): the name Orca and
+/// friends match on, a description, and the key binding that does
+/// the same thing from the keyboard (empty when none).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActionInfo {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub keybinding: &'static str,
+}
+
+/// Actions a node supports. Empty for non-actionable nodes, which
+/// is also what keeps the Action interface unadvertised for them.
+/// Every action maps to one `A11yCommand::Activate` in the app;
+/// the names follow GTK conventions (`click`/`toggle`/`activate`).
+pub fn actions_for(node: &A11yNode) -> Vec<ActionInfo> {
+    if !node.is_actionable() {
+        return Vec::new();
+    }
+    let action = match node.role {
+        Role::Button | Role::Link | Role::MenuItem | Role::RadioButton => ActionInfo {
+            name: "click",
+            description: "Activate",
+            keybinding: "Enter",
+        },
+        Role::ToggleButton | Role::CheckBox => ActionInfo {
+            name: "toggle",
+            description: "Toggle",
+            keybinding: "Space",
+        },
+        Role::Tab | Role::ListItem | Role::TreeItem => ActionInfo {
+            name: "activate",
+            description: "Activate",
+            keybinding: "Enter",
+        },
+        _ => return Vec::new(),
+    };
+    vec![action]
+}
+
+/// `Action.GetActions() -> a(sss)` (name, description, keybinding).
+pub fn get_actions_reply(node: &A11yNode) -> Value {
+    Value::array(
+        "(sss)",
+        actions_for(node)
+            .into_iter()
+            .map(|a| {
+                Value::Struct(vec![
+                    Value::String(a.name.to_string()),
+                    Value::String(a.description.to_string()),
+                    Value::String(a.keybinding.to_string()),
+                ])
+            })
+            .collect(),
+    )
+}
+
+/// The text a Text-interface node exposes: field contents for a
+/// text field. (Description carries `value` for other roles; the
+/// Text interface is only served on text fields.)
+pub fn text_of(node: &A11yNode) -> String {
+    match node.role {
+        Role::TextField => node.value.clone().unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+/// Character-offset slice, AT-SPI semantics: `end == -1` means to
+/// the end; offsets clamp to the text. Offsets count Unicode
+/// scalar values, as AT-SPI clients expect.
+pub fn text_range(text: &str, start: i32, end: i32) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len() as i32;
+    let start = start.clamp(0, len) as usize;
+    let end = if end < 0 { len } else { end.clamp(0, len) } as usize;
+    if end <= start {
+        return String::new();
+    }
+    chars[start..end].iter().collect()
+}
+
+/// `Text.GetStringAtOffset(offset, granularity) -> (sii)`:
+/// granularity 0=char, 1=word, 2=sentence, 3=line, 4=paragraph.
+/// Our fields are single-line, so line/paragraph/sentence all
+/// resolve to the whole contents; word uses alphanumeric runs.
+pub fn string_at_offset(text: &str, offset: i32, granularity: u32) -> (String, i32, i32) {
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len() as i32;
+    if len == 0 {
+        return (String::new(), 0, 0);
+    }
+    let offset = offset.clamp(0, len - 1);
+    match granularity {
+        0 => (chars[offset as usize].to_string(), offset, offset + 1),
+        1 => {
+            let is_word = |c: char| c.is_alphanumeric() || c == '_';
+            if !is_word(chars[offset as usize]) {
+                return (chars[offset as usize].to_string(), offset, offset + 1);
+            }
+            let mut start = offset;
+            while start > 0 && is_word(chars[(start - 1) as usize]) {
+                start -= 1;
+            }
+            let mut end = offset + 1;
+            while end < len && is_word(chars[end as usize]) {
+                end += 1;
+            }
+            (text_range(text, start, end), start, end)
+        }
+        _ => (text.to_string(), 0, len),
+    }
 }
 
 /// `Description` property value (`s`): the node's value (file kind/size,
@@ -733,5 +863,72 @@ mod tests {
                 Value::Int32(30),
             ])
         );
+    }
+
+    #[test]
+    fn action_text_value_selection_payloads() {
+        // Action only for actionable (id + enabled) nodes.
+        let btn = A11yNode::new(1, Role::Button, "Open", Rect::new(0.0, 0.0, 80.0, 30.0))
+            .action_id("nav.open");
+        assert_eq!(actions_for(&btn)[0].name, "click");
+        assert!(served_interfaces_for(&btn).contains(&IFACE_ACTION));
+        let reply = get_actions_reply(&btn);
+        assert_eq!(reply.signature().unwrap(), "a(sss)");
+        let bytes = encode_body(std::slice::from_ref(&reply), Endian::Little).unwrap();
+        assert_eq!(
+            decode_values("a(sss)", &bytes, Endian::Little).unwrap(),
+            vec![reply]
+        );
+        let no_id = A11yNode::new(2, Role::Button, "Open", Rect::ZERO);
+        assert!(actions_for(&no_id).is_empty());
+        assert!(!served_interfaces_for(&no_id).contains(&IFACE_ACTION));
+        let disabled = A11yNode::new(3, Role::CheckBox, "Hidden", Rect::ZERO)
+            .action_id("toggle.hidden")
+            .state(A11yState {
+                disabled: true,
+                ..Default::default()
+            });
+        assert!(actions_for(&disabled).is_empty());
+        let toggle =
+            A11yNode::new(4, Role::ToggleButton, "Preview", Rect::ZERO).action_id("top.preview");
+        assert_eq!(actions_for(&toggle)[0].name, "toggle");
+
+        // Text slicing in character offsets (multi-byte safe).
+        assert_eq!(text_range("héllo", 1, 3), "él");
+        assert_eq!(text_range("abc", 1, -1), "bc");
+        assert_eq!(text_range("abc", 5, 9), "");
+        assert_eq!(string_at_offset("foo bar baz", 5, 1), ("bar".into(), 4, 7));
+        assert_eq!(string_at_offset("foo bar", 3, 0), (" ".into(), 3, 4));
+        assert_eq!(string_at_offset("foo bar", 3, 3), ("foo bar".into(), 0, 7));
+        assert_eq!(string_at_offset("", 0, 1), (String::new(), 0, 0));
+
+        // Served interfaces: editable field, range, selection container.
+        let field = A11yNode::new(5, Role::TextField, "Search", Rect::ZERO)
+            .value("photo")
+            .action_id("field.search");
+        let ifaces = served_interfaces_for(&field);
+        assert!(ifaces.contains(&IFACE_TEXT));
+        assert!(ifaces.contains(&IFACE_EDITABLE_TEXT));
+        assert_eq!(text_of(&field), "photo");
+        let ro = A11yNode::new(6, Role::TextField, "Path", Rect::ZERO)
+            .action_id("field.path")
+            .state(A11yState {
+                read_only: true,
+                ..Default::default()
+            });
+        assert!(served_interfaces_for(&ro).contains(&IFACE_TEXT));
+        assert!(!served_interfaces_for(&ro).contains(&IFACE_EDITABLE_TEXT));
+
+        let bar = A11yNode::new(7, Role::ScrollBar, "Scroll", Rect::ZERO)
+            .action_id("list.scroll")
+            .range(crate::accessibility::RangeValue::new(0.25, 0.0, 1.0));
+        assert!(served_interfaces_for(&bar).contains(&IFACE_VALUE));
+        let bar_no_range = A11yNode::new(8, Role::ProgressBar, "Copy", Rect::ZERO);
+        assert!(!served_interfaces_for(&bar_no_range).contains(&IFACE_VALUE));
+
+        let list = A11yNode::new(9, Role::List, "Files", Rect::ZERO).action_id("list.files");
+        assert!(served_interfaces_for(&list).contains(&IFACE_SELECTION));
+        let list_no_id = A11yNode::new(10, Role::List, "Files", Rect::ZERO);
+        assert!(!served_interfaces_for(&list_no_id).contains(&IFACE_SELECTION));
     }
 }

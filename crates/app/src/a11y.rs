@@ -7,7 +7,9 @@
 //! at startup and after each focus move.
 
 use crate::*;
-use ui::accessibility::{A11yNode, A11yState, A11yTreeBuilder, Role};
+use ui::accessibility::{
+    A11yCommand, A11yNode, A11yState, A11yTreeBuilder, RangeValue, Role, SelectMode,
+};
 use ui::atspi;
 
 /// One keyboard-focusable control, in traversal order.
@@ -31,6 +33,28 @@ const NAV_NAMES: [&str; 4] = [
     "a11y.nav_up",
     "a11y.nav_refresh",
 ];
+
+/// Character-offset selection of a text field (AT-SPI/UIA/NS
+/// offsets count characters, our fields count bytes).
+fn field_selection(field: &TextField) -> (usize, usize) {
+    let text = field.text();
+    let to_chars = |byte: usize| text[..byte.min(text.len())].chars().count();
+    match field.selection() {
+        Some((start, end)) => (to_chars(start), to_chars(end)),
+        None => {
+            let caret = to_chars(field.cursor());
+            (caret, caret)
+        }
+    }
+}
+
+/// Byte offset for a character offset in `text` (clamped).
+fn char_to_byte(text: &str, chars: usize) -> usize {
+    text.char_indices()
+        .nth(chars)
+        .map(|(byte, _)| byte)
+        .unwrap_or(text.len())
+}
 
 impl App {
     fn nav_enabled(&self, i: usize) -> bool {
@@ -115,6 +139,10 @@ impl App {
 
     /// Move keyboard focus; returns the new target.
     pub(crate) fn cycle_focus(&mut self, forward: bool, w: f32, h: f32) -> Option<FocusTarget> {
+        // Modal overlays own Tab; never move focus underneath one.
+        if self.modal_open() {
+            return None;
+        }
         let targets = self.focus_targets();
         if targets.is_empty() {
             return None;
@@ -327,7 +355,7 @@ impl App {
     /// menus/dialogs which draw after this in `draw`).
     pub(crate) fn draw_focus_ring(&self, p: &mut Painter, w: f32, h: f32) {
         let Some(target) = self.kb_focus else { return };
-        if self.menu.is_some() || self.palette.is_some() || self.nearby.is_some() {
+        if self.modal_open() {
             return;
         }
         let Some(r) = self.focus_rect(target, w, h) else {
@@ -353,6 +381,340 @@ impl App {
         self.kb_focus == Some(target)
     }
 
+    /// True while a modal overlay owns the keyboard. Tab
+    /// traversal and the focus ring must not operate on the
+    /// controls underneath it (keyboard audit fix: the ring
+    /// painted under dialogs and Tab could move focus behind
+    /// them when an overlay did not consume the key).
+    pub(crate) fn modal_open(&self) -> bool {
+        self.menu.is_some()
+            || self.palette.is_some()
+            || self.nearby.is_some()
+            || self.settings_dlg.is_some()
+            || self.properties.is_some()
+            || self.confirm_delete.is_some()
+            || self.wizard.is_some()
+            || self.compare.is_some()
+            || self.organize.is_some()
+            || self.global.is_some()
+            || self.tag_dlg.is_some()
+            || self.batch.is_some()
+            || self.network.dialog.is_some()
+            || self.nearby_net.incoming.is_some()
+            || self.speed.is_some()
+            || self.quicklook
+    }
+
+    /// Focus target for a stable action id, when the node is one
+    /// of the keyboard-traversable controls.
+    fn focus_target_for(&self, action_id: &str) -> Option<FocusTarget> {
+        match action_id {
+            "tab.new" => Some(FocusTarget::NewTab),
+            "nav.back" => Some(FocusTarget::Nav(0)),
+            "nav.forward" => Some(FocusTarget::Nav(1)),
+            "nav.up" => Some(FocusTarget::Nav(2)),
+            "nav.refresh" => Some(FocusTarget::Nav(3)),
+            "field.address" => Some(FocusTarget::Address),
+            "field.search" => Some(FocusTarget::Search),
+            "toggle.hidden" => Some(FocusTarget::ToggleHidden),
+            _ => {
+                if let Some(id) = action_id.strip_prefix("tab:") {
+                    id.parse::<u64>().ok().map(FocusTarget::Tab)
+                } else if let Some(id) = action_id.strip_prefix("top:") {
+                    Self::top_buttons(0.0)
+                        .into_iter()
+                        .find(|(bid, _)| *bid == id)
+                        .map(|(bid, _)| FocusTarget::TopButton(bid))
+                } else if let Some(path) = action_id.strip_prefix("place:") {
+                    self.places
+                        .iter()
+                        .position(|place| place.path.display().to_string() == path)
+                        .map(FocusTarget::Place)
+                } else if let Some(key) = action_id.strip_prefix("sort:") {
+                    SortKey::from_str(key).map(FocusTarget::Sort)
+                } else if let Some(path) = action_id.strip_prefix("row:") {
+                    let tab = self.tab_ref();
+                    tab.visible
+                        .iter()
+                        .position(|&i| {
+                            tab.entries
+                                .get(i)
+                                .map(|e| e.path.display().to_string() == path)
+                                .unwrap_or(false)
+                        })
+                        .map(FocusTarget::Row)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// Apply one assistive-technology command on the UI thread,
+    /// routed through the same paths keyboard input uses
+    /// (`activate_kb_focus`, `menu_action`, field editing).
+    /// Returns true when the command changed something visible.
+    pub(crate) fn apply_a11y_command(
+        &mut self,
+        command: &A11yCommand,
+        w: f32,
+        h: f32,
+        window: &mut dyn Window,
+    ) -> bool {
+        match command {
+            A11yCommand::Activate { action_id } => self.a11y_activate(action_id, w, h, window),
+            A11yCommand::Focus { action_id } => match self.focus_target_for(action_id) {
+                Some(target) => {
+                    self.set_kb_focus(target, w, h);
+                    true
+                }
+                None => false,
+            },
+            A11yCommand::SetText { action_id, text } => match action_id.as_str() {
+                "field.address" => {
+                    self.focus = Focus::Address;
+                    self.address.set_text(text.clone());
+                    true
+                }
+                "field.search" => {
+                    self.focus = Focus::Search;
+                    self.search.set_text(text.clone());
+                    self.refilter();
+                    self.tab().scroll = 0.0;
+                    true
+                }
+                "field.palette" => match &mut self.palette {
+                    Some(palette) => {
+                        palette.field.set_text(text.clone());
+                        palette.sel = 0;
+                        true
+                    }
+                    None => false,
+                },
+                "field.rename" => match &mut self.rename {
+                    Some((_, field)) => {
+                        field.set_text(text.clone());
+                        true
+                    }
+                    None => false,
+                },
+                _ => false,
+            },
+            A11yCommand::SetTextSelection {
+                action_id,
+                start,
+                end,
+            } => {
+                let field = match action_id.as_str() {
+                    "field.address" => Some(&mut self.address),
+                    "field.search" => Some(&mut self.search),
+                    "field.palette" => self.palette.as_mut().map(|p| &mut p.field),
+                    "field.rename" => self.rename.as_mut().map(|(_, f)| f),
+                    _ => None,
+                };
+                match field {
+                    Some(field) => {
+                        let text = field.text().to_string();
+                        let start_byte = char_to_byte(&text, *start);
+                        let end_byte = char_to_byte(&text, *end);
+                        field.set_cursor(start_byte, false);
+                        field.set_cursor(end_byte, true);
+                        true
+                    }
+                    None => false,
+                }
+            }
+            A11yCommand::SetValue { action_id, value } => {
+                if action_id != "list.scroll" {
+                    return false;
+                }
+                let content_h = (h - content_top() - STATUS_H - self.terminal.height()).max(0.0);
+                let total = if self.is_grid() && !self.dual {
+                    let cols = grid_cols(self.content_right(w) - self.content_left(w)).max(1);
+                    (self.tab_ref().visible.len().div_ceil(cols)) as f32 * self.cell_h()
+                } else {
+                    self.tab_ref().visible.len() as f32 * self.row_h()
+                };
+                let max_scroll = (total - content_h).max(0.0);
+                self.tab().scroll = (value.clamp(0.0, 1.0) as f32) * max_scroll;
+                true
+            }
+            A11yCommand::SelectChild {
+                action_id,
+                index,
+                mode,
+            } => {
+                // The index addresses the container's children in
+                // the published tree (viewport rows for the file
+                // list), so resolve it through a fresh tree to the
+                // child's stable id, then act on that.
+                let tree = self.build_a11y_tree(w, h);
+                let child_id = tree
+                    .find_by_action_id(action_id)
+                    .and_then(|container| container.children.get(*index))
+                    .and_then(|child| child.action_id.clone());
+                match child_id {
+                    Some(child_id) => self.a11y_select_child(&child_id, *mode, w, h, window),
+                    None => false,
+                }
+            }
+            A11yCommand::SelectAll { action_id } => {
+                if action_id != "list.files" {
+                    return false;
+                }
+                let paths: Vec<PathBuf> = self
+                    .tab_ref()
+                    .visible
+                    .iter()
+                    .filter_map(|&i| self.tab_ref().entries.get(i))
+                    .map(|e| e.path.clone())
+                    .collect();
+                self.tab().selected = paths.into_iter().collect();
+                true
+            }
+            A11yCommand::ClearSelection { action_id } => {
+                if action_id != "list.files" {
+                    return false;
+                }
+                self.tab().selected.clear();
+                self.tab().anchor = None;
+                true
+            }
+        }
+    }
+
+    fn a11y_select_child(
+        &mut self,
+        child_id: &str,
+        mode: SelectMode,
+        w: f32,
+        h: f32,
+        window: &mut dyn Window,
+    ) -> bool {
+        if let Some(path) = child_id.strip_prefix("row:") {
+            let vi = match self.focus_target_for(child_id) {
+                Some(FocusTarget::Row(vi)) => vi,
+                _ => return false,
+            };
+            let _ = path;
+            match mode {
+                SelectMode::Replace => {
+                    self.select_click(vi, Modifiers::NONE);
+                    self.sync_kb_focus_row(vi);
+                    self.scroll_row_into_view(vi, w, h);
+                }
+                SelectMode::Add => {
+                    let already = self
+                        .visible_entry(vi)
+                        .map(|e| self.tab_ref().selected.contains(&e.path))
+                        .unwrap_or(false);
+                    if !already {
+                        self.select_click(
+                            vi,
+                            Modifiers {
+                                ctrl: true,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    self.sync_kb_focus_row(vi);
+                }
+                SelectMode::Remove => {
+                    let selected = self
+                        .visible_entry(vi)
+                        .map(|e| self.tab_ref().selected.contains(&e.path))
+                        .unwrap_or(false);
+                    if selected {
+                        self.select_click(
+                            vi,
+                            Modifiers {
+                                ctrl: true,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                }
+            }
+            true
+        } else {
+            // Tabs/places: selecting is activating.
+            self.a11y_activate(child_id, w, h, window)
+        }
+    }
+
+    fn a11y_activate(&mut self, action_id: &str, w: f32, h: f32, window: &mut dyn Window) -> bool {
+        if let Some(id) = action_id.strip_prefix("menu:") {
+            if self.menu.is_none() {
+                return false;
+            }
+            self.menu = None;
+            self.menu_action(id, window);
+            return true;
+        }
+        if let Some(id) = action_id.strip_prefix("palette:") {
+            if self.palette.is_none() {
+                return false;
+            }
+            self.palette = None;
+            self.run_command(id, window);
+            return true;
+        }
+        match action_id {
+            "dialog.confirm.confirm" => {
+                self.confirm_delete_key(Key::Enter);
+                return true;
+            }
+            "dialog.confirm.cancel" => {
+                self.confirm_delete_key(Key::Escape);
+                return true;
+            }
+            _ => {}
+        }
+        if let Some(path) = action_id.strip_prefix("row:") {
+            let entry = self
+                .tab_ref()
+                .entries
+                .iter()
+                .find(|e| e.path.display().to_string() == path)
+                .cloned();
+            return match entry {
+                Some(entry) => {
+                    if let Some(FocusTarget::Row(vi)) = self.focus_target_for(action_id) {
+                        self.select_click(vi, Modifiers::NONE);
+                        self.sync_kb_focus_row(vi);
+                    }
+                    self.open_entry(&entry);
+                    true
+                }
+                None => false,
+            };
+        }
+        if let Some(full) = action_id.strip_prefix("archive-row:") {
+            if let Some(session) = &mut self.archive.session {
+                if session.selected.contains(full) {
+                    session.selected.remove(full);
+                } else {
+                    session.selected.insert(full.to_string());
+                }
+                return true;
+            }
+            return false;
+        }
+        // Everything else is a keyboard-focusable control:
+        // focus it, then activate exactly as Enter/Space would.
+        match self.focus_target_for(action_id) {
+            Some(target) => {
+                self.set_kb_focus(target, w, h);
+                if matches!(target, FocusTarget::Row(_)) {
+                    true // focusing a row selects it; Enter opens
+                } else {
+                    self.activate_kb_focus(window)
+                }
+            }
+            None => false,
+        }
+    }
+
     /// Build the accessibility tree from current UI state.
     pub(crate) fn build_a11y_tree(&self, w: f32, h: f32) -> A11yNode {
         let mut b = A11yTreeBuilder::new();
@@ -364,11 +726,14 @@ impl App {
         for (id, r, _close) in tab_rects(self, w) {
             let t = self.tabs.tabs().iter().find(|t| t.id == id);
             let name = t.map(|t| t.title.clone()).unwrap_or_default();
-            let mut node = b.node(Role::Tab, name, r).state(A11yState {
-                selected: self.tabs.active_id() == Some(id),
-                focused: self.focused(FocusTarget::Tab(id)),
-                ..Default::default()
-            });
+            let mut node = b
+                .node(Role::Tab, name, r)
+                .action_id(format!("tab:{id}"))
+                .state(A11yState {
+                    selected: self.tabs.active_id() == Some(id),
+                    focused: self.focused(FocusTarget::Tab(id)),
+                    ..Default::default()
+                });
             if t.map(|t| t.pinned).unwrap_or(false) {
                 node = node.value(i18n::t("mig.already_pinned"));
             }
@@ -376,6 +741,7 @@ impl App {
         }
         tab_children.push(
             b.node(Role::Button, i18n::t("a11y.new_tab"), new_tab_rect(self, w))
+                .action_id("tab.new")
                 .state(A11yState {
                     focused: self.focused(FocusTarget::NewTab),
                     ..Default::default()
@@ -387,6 +753,7 @@ impl App {
                 i18n::t("a11y.tabs"),
                 Rect::new(0.0, 0.0, w, TABS_H),
             )
+            .action_id("list.tabs")
             .children(tab_children);
 
         // Toolbar: nav buttons, address, search, window toggles.
@@ -394,6 +761,7 @@ impl App {
         for i in 0..4 {
             toolbar_children.push(
                 b.node(Role::Button, i18n::t(NAV_NAMES[i]), nav_rect(i, w))
+                    .action_id(["nav.back", "nav.forward", "nav.up", "nav.refresh"][i])
                     .state(A11yState {
                         disabled: !self.nav_enabled(i),
                         focused: self.focused(FocusTarget::Nav(i)),
@@ -403,7 +771,16 @@ impl App {
         }
         toolbar_children.push(
             b.node(Role::TextField, i18n::t("a11y.address"), address_rect(w))
-                .value(tab.current.display().to_string())
+                .value(if self.focus == Focus::Address {
+                    self.address.text().to_string()
+                } else {
+                    tab.current.display().to_string()
+                })
+                .action_id("field.address")
+                .text_selection(
+                    field_selection(&self.address).0,
+                    field_selection(&self.address).1,
+                )
                 .state(A11yState {
                     focused: self.focus == Focus::Address || self.focused(FocusTarget::Address),
                     ..Default::default()
@@ -416,6 +793,11 @@ impl App {
                 search_rect(w),
             )
             .value(self.search.text().to_string())
+            .action_id("field.search")
+            .text_selection(
+                field_selection(&self.search).0,
+                field_selection(&self.search).1,
+            )
             .state(A11yState {
                 focused: self.focus == Focus::Search || self.focused(FocusTarget::Search),
                 ..Default::default()
@@ -442,11 +824,13 @@ impl App {
                 "view-columns" => (i18n::t("menu.column_view"), self.view == ViewMode::Columns),
                 _ => (i18n::t("menu.gallery_view"), self.view == ViewMode::Gallery),
             };
-            toolbar_children.push(b.node(role, name, r).state(A11yState {
-                checked: role != Role::Button && checked,
-                focused: self.focused(FocusTarget::TopButton(id)),
-                ..Default::default()
-            }));
+            toolbar_children.push(b.node(role, name, r).action_id(format!("top:{id}")).state(
+                A11yState {
+                    checked: role != Role::Button && checked,
+                    focused: self.focused(FocusTarget::TopButton(id)),
+                    ..Default::default()
+                },
+            ));
         }
         let toolbar = b
             .node(
@@ -467,6 +851,7 @@ impl App {
                     .focus_rect(FocusTarget::Place(i), w, h)
                     .unwrap_or(Rect::ZERO);
                 b.node(Role::ListItem, place.label.clone(), r)
+                    .action_id(format!("place:{}", place.path.display()))
                     .value(place.path.display().to_string())
                     .state(A11yState {
                         selected: place.path == tab.current,
@@ -481,6 +866,7 @@ impl App {
                 i18n::t("sidebar.quick_access"),
                 Rect::new(sidebar_x(w), side_top, SIDEBAR_W, h - side_top - STATUS_H),
             )
+            .action_id("list.places")
             .children(place_children);
 
         // Column header + view toggles
@@ -514,16 +900,29 @@ impl App {
                 let r = self
                     .focus_rect(FocusTarget::Sort(key), w, h)
                     .unwrap_or(Rect::ZERO);
-                header_children.push(b.node(Role::Button, name, r).state(A11yState {
-                    selected: self.sort_key == key,
-                    focused: self.focused(FocusTarget::Sort(key)),
-                    ..Default::default()
-                }));
+                header_children.push(
+                    b.node(Role::Button, name, r)
+                        .action_id(format!(
+                            "sort:{}",
+                            match key {
+                                SortKey::Name => "name",
+                                SortKey::Type => "type",
+                                SortKey::Size => "size",
+                                SortKey::Modified => "modified",
+                            }
+                        ))
+                        .state(A11yState {
+                            selected: self.sort_key == key,
+                            focused: self.focused(FocusTarget::Sort(key)),
+                            ..Default::default()
+                        }),
+                );
             }
         }
         let hidden_btn = hidden_rect(self.content_right(w), self.content_left(w));
         header_children.push(
             b.node(Role::CheckBox, i18n::t("a11y.show_hidden"), hidden_btn)
+                .action_id("toggle.hidden")
                 .state(A11yState {
                     checked: self.show_hidden,
                     focused: self.focused(FocusTarget::ToggleHidden),
@@ -583,6 +982,7 @@ impl App {
                 let r = self.row_rect(vi, w, h).unwrap_or(Rect::ZERO);
                 Some(
                     b.node(Role::ListItem, entry.name.clone(), r)
+                        .action_id(format!("row:{}", entry.path.display()))
                         .value(value)
                         .state(A11yState {
                             selected: tab.selected.contains(&entry.path),
@@ -614,6 +1014,7 @@ impl App {
                         self.row_h(),
                     );
                     b.node(Role::ListItem, row.name.clone(), r)
+                        .action_id(format!("archive-row:{}", row.full))
                         .value(value)
                         .state(A11yState {
                             selected: session.selected.contains(&row.full),
@@ -648,6 +1049,7 @@ impl App {
                     content_h,
                 ),
             )
+            .action_id("list.files")
             .state(A11yState {
                 multi_selectable: true,
                 ..Default::default()
@@ -817,10 +1219,12 @@ impl App {
                             i18n::t("dialog.trash_restore"),
                             Rect::new(r.left() + 24.0, r.top() + 56.0, bw - 48.0, 20.0),
                         ),
-                        b.node(Role::Button, i18n::t("dialog.cancel"), cancel),
+                        b.node(Role::Button, i18n::t("dialog.cancel"), cancel)
+                            .action_id("dialog.confirm.cancel"),
                         // Enter confirms, Esc cancels (confirm_delete_key),
                         // so the confirm button is the default/focused one.
                         b.node(Role::Button, i18n::t("dialog.move_to_trash"), confirm)
+                            .action_id("dialog.confirm.confirm")
                             .state(A11yState {
                                 focused: true,
                                 ..Default::default()
@@ -902,6 +1306,8 @@ impl App {
                     Rect::new(r.left() + 16.0, r.top() + 14.0, bw - 32.0, 40.0),
                 )
                 .value(pal.field.text().to_string())
+                .action_id("field.palette")
+                .text_selection(field_selection(&pal.field).0, field_selection(&pal.field).1)
                 .state(A11yState {
                     focused: true,
                     ..Default::default()
@@ -916,6 +1322,7 @@ impl App {
                         item.label.clone(),
                         Rect::new(r.left() + 10.0, y, bw - 20.0, 34.0),
                     )
+                    .action_id(format!("palette:{}", item.id))
                     .state(A11yState {
                         selected: row == sel,
                         focused: row == sel,
@@ -933,6 +1340,53 @@ impl App {
                         ..Default::default()
                     })
                     .children(pal_children),
+            );
+        }
+        // Scroll bar for the file list when it overflows: the
+        // Value/RangeValue target AT uses to scroll. Value is the
+        // scroll fraction (0..1), step is one row.
+        {
+            let total = if self.is_grid() && !self.dual {
+                let cols = grid_cols(self.content_right(w) - self.content_left(w)).max(1);
+                (tab.visible.len().div_ceil(cols)) as f32 * self.cell_h()
+            } else {
+                tab.visible.len() as f32 * self.row_h()
+            };
+            let max_scroll = (total - content_h).max(0.0);
+            if max_scroll > 0.0 && self.archive.session.is_none() {
+                let mut range =
+                    RangeValue::new((tab.scroll / max_scroll).clamp(0.0, 1.0) as f64, 0.0, 1.0);
+                range.step = (self.row_h() / max_scroll) as f64;
+                children.push(
+                    b.node(
+                        Role::ScrollBar,
+                        i18n::t("a11y.scrollbar"),
+                        Rect::new(self.content_right(w) - 14.0, content_top(), 14.0, content_h),
+                    )
+                    .action_id("list.scroll")
+                    .range(range),
+                );
+            }
+        }
+        // Inline rename field: previously absent, so AT users
+        // could not read or edit the new name.
+        if let Some((path, field)) = &self.rename {
+            let vi = tab
+                .visible
+                .iter()
+                .position(|&i| tab.entries.get(i).map(|e| &e.path) == Some(path));
+            let r = vi
+                .and_then(|vi| self.row_rect(vi, w, h))
+                .unwrap_or(Rect::new((w - 320.0) / 2.0, (h - 40.0) / 2.0, 320.0, 40.0));
+            children.push(
+                b.node(Role::TextField, i18n::t("a11y.rename"), r)
+                    .value(field.text().to_string())
+                    .action_id("field.rename")
+                    .text_selection(field_selection(field).0, field_selection(field).1)
+                    .state(A11yState {
+                        focused: true,
+                        ..Default::default()
+                    }),
             );
         }
         children.push(status);
@@ -974,6 +1428,7 @@ pub(crate) fn menu_a11y_node(b: &mut A11yTreeBuilder, menu: &ContextMenu) -> A11
             MenuEntry::Item(item) => {
                 let mut node = b
                     .node(Role::MenuItem, item.label.clone(), r)
+                    .action_id(format!("menu:{}", item.id))
                     .state(A11yState {
                         focused: menu.highlighted() == Some(i),
                         selected: menu.highlighted() == Some(i),

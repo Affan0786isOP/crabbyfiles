@@ -868,6 +868,8 @@ pub(crate) static MAIN_STRINGS: &[(&str, [&str; 7])] = &[
     ("a11y.search_everywhere", ["Search everywhere", "Buscar en todas partes", "Rechercher partout", "Überall suchen", "Поиск везде", "どこでも検索", "البحث في كل مكان"]),
     ("a11y.incoming", ["Incoming nearby transfer", "Transferencia cercana entrante", "Transfert à proximité entrant", "Eingehende Nearby-Übertragung", "Входящая передача от ближайшего устройства", "近くの受信転送", "نقل قريب وارد"]),
     ("a11y.context_menu", ["Context menu", "Menú contextual", "Menu contextuel", "Kontextmenü", "Контекстное меню", "コンテキストメニュー", "قائمة السياق"]),
+    ("a11y.scrollbar", ["File list scroll bar", "Barra de desplazamiento de la lista de archivos", "Barre de défilement de la liste de fichiers", "Bildlaufleiste der Dateiliste", "Полоса прокрутки списка файлов", "ファイル一覧のスクロールバー", "شريط تمرير قائمة الملفات"]),
+    ("a11y.rename", ["Rename", "Renombrar", "Renommer", "Umbenennen", "Переименовать", "名前の変更", "إعادة التسمية"]),
     ("a11y.command_palette", ["Command palette", "Paleta de comandos", "Palette de commandes", "Befehlspalette", "Палитра команд", "コマンドパレット", "لوحة الأوامر"]),
     ("plugin.none", ["No plugins in {path}", "No hay complementos en {path}", "Aucun plugin dans {path}", "Keine Plugins in {path}", "В {path} нет плагинов", "{path} にプラグインがありません", "لا إضافات في {path}"]),
     ("plugin.loaded", ["Loaded {plugins} plugin(s), {commands} command(s)", "Cargados {plugins} complemento(s), {commands} comando(s)", "{plugins} plugin(s) chargé(s), {commands} commande(s)", "{plugins} Plugin(s) geladen, {commands} Befehl(e)", "Загружено плагинов: {plugins}, команд: {commands}", "プラグイン {plugins} 件、コマンド {commands} 件を読み込みました", "تم تحميل {plugins} إضافة، {commands} أمر"]),
