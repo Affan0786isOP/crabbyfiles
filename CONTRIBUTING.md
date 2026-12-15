@@ -79,7 +79,11 @@ do not paste code from projects whose license forbids it.
 
 ## Recognition and collaborator access
 
-Merged contributors are credited in `CHANGELOG.md` and release
-notes. After 2-3 merged PRs or sustained testing/triage, ask
+Merged contributors appear in the README contributor grid
+automatically (generated from commit history) and are credited
+by name and role in `CONTRIBUTORS.md`, `CHANGELOG.md`, and
+release notes. Testers and bug reporters are credited in
+`CONTRIBUTORS.md` and the changelog entry for the fix, even
+without a commit. After 2-3 merged PRs or sustained testing/triage, ask
 for collaborator access in Discord or an issue. Access is
 earned through work, never mass-invited.

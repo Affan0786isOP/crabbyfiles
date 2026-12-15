@@ -210,6 +210,29 @@ Judge the project by that evidence: the code, tests, CI, and issues are
 all public. Where something is only VM-, synthetic-, or CI-tested rather
 than proven on real hardware, we say so.
 
+## Contributors
+
+Thanks to everyone who builds, tests, and reports bugs for
+CrabbyFiles. This grid is generated from GitHub commit history and
+updates automatically when a contributor's first PR is merged:
+
+<a href="https://github.com/crabbyfiles/crabbyfiles/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=crabbyfiles/crabbyfiles" alt="CrabbyFiles contributors" />
+</a>
+
+Commit history is only part of the story. Testers, bug reporters,
+translators, and ecosystem collaborators are credited by name and
+role in [`CONTRIBUTORS.md`](CONTRIBUTORS.md) — including our first
+real-user tester, who found and verified the fix for the Arch
+Linux blank-text bug, and the first community contributor to claim
+an issue. Merged contributors are also named in `CHANGELOG.md` and
+release notes.
+
+Want your avatar here? Claim a
+[good first issue](https://github.com/crabbyfiles/crabbyfiles/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
+— see [`docs/GOOD_FIRST_ISSUES.md`](docs/GOOD_FIRST_ISSUES.md) and
+[`CONTRIBUTING.md`](CONTRIBUTING.md).
+
 ## Community
 
 CrabbyFiles is pre-release and built in the open. Bug reports, real-hardware
