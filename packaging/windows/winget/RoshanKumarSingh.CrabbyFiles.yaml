@@ -1,0 +1,7 @@
+# Draft winget manifest - submit only after a release publishes the
+# installer asset and its real SHA256 (replace placeholders below).
+PackageIdentifier: RoshanKumarSingh.CrabbyFiles
+PackageVersion: 0.1.3
+DefaultLocale: en-US
+ManifestType: version
+ManifestVersion: 1.9.0
