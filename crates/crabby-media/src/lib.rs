@@ -2,7 +2,7 @@
 //! suite, on the Crabby UI engine (own platform/render/text/theme
 //! crates, pure Rust, no C/frameworks/webview).
 //!
-//! P1 core (this library):
+//! Core:
 //! - [`library`]: recursive folder scan, catalog, search/filter/sort,
 //!   album/artist grouping.
 //! - [`track`]: media-kind classification, ID3v2/FLAC tag overlay via
@@ -13,24 +13,37 @@
 //!   history-aware previous, volume/mute, end-of-track rules.
 //! - [`subtitles`]: sidecar discovery, SRT/WebVTT cue parsing,
 //!   language/forced/HI flags, track selection.
+//! - [`decoder`] / [`flac`] / [`mp3`]: pure-Rust decoding. WAV/PCM
+//!   and FLAC decode to f32 PCM with sample-accurate seek; MP3 is
+//!   frame-indexed (exact duration/seek map) but not synthesized
+//!   yet, and says so.
+//! - [`output`]: engine thread + PCM sinks — ALSA direct via
+//!   `/dev/snd` ioctls (no libasound), raw pipe to aplay/paplay/
+//!   pw-cat, or honest decode-only when no device exists.
+//!   Position is tied to decoded samples accepted by the sink.
 //!
-//! Honest stub: there is no decoder or audio/video output yet.
-//! [`player::StubOutput`] records transport commands and labels
-//! itself a stub; the UI shows that label. Wiring a real backend is
-//! an `AudioOutput` implementation, not a state-machine rewrite.
-//!
-//! The binary (`src/main.rs`) renders the library + now-playing UI
-//! over a labeled demo catalog, or a real folder when given paths.
+//! Video decoding/output is still a labeled stub (no codec), and
+//! the demo catalog keeps [`player::StubOutput`]; real folders use
+//! the engine. The binary (`src/main.rs`) renders the library +
+//! now-playing UI (with decoded waveform) over the demo catalog,
+//! or a real folder when given paths. `--probe <file>` decodes a
+//! file headlessly and prints codec/format/duration/peak stats.
 
+pub mod decoder;
 pub mod demo;
+pub mod flac;
 pub mod library;
+pub mod mp3;
+pub mod output;
 pub mod player;
 pub mod playlist;
 pub mod subtitles;
 pub mod track;
 
+pub use decoder::{open_decoder, probe_audio, waveform_peaks, AudioFormat, AudioInfo, Decoder};
 pub use library::{Library, Query, ScanOptions, ScanReport, SortOrder};
-pub use player::{AudioOutput, PlaybackState, Player, RepeatMode, StubOutput};
+pub use output::{Engine, EngineOutput, NullSink, PcmSink, PipeSink};
+pub use player::{AudioOutput, OutputBackend, PlaybackState, Player, RepeatMode, StubOutput};
 pub use playlist::{Playlist, RecentlyPlayed};
 pub use subtitles::{Cue, CueSheet, SubtitleFormat, SubtitleSelection, SubtitleTrack};
 pub use track::{classify_extension, classify_path, format_duration, MediaKind, Track};

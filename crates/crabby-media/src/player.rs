@@ -1,13 +1,16 @@
 //! Playback state machine, queue, shuffle/repeat, and the audio
 //! output seam.
 //!
-//! HONEST STUB: P1 has no decoder and no audio/video device output.
-//! [`StubOutput`] accepts the same commands a real backend will, but
-//! produces silence and says so in its label; the UI shows that label
-//! next to the transport. The state machine itself is real: position
-//! advances with `tick`, end-of-track, seek, shuffle order, repeat
-//! modes, and history-based previous all behave as they will with a
-//! real backend, so wiring one later is an output swap, not a rewrite.
+//! Two backends implement [`AudioOutput`]:
+//! - [`crate::output::EngineOutput`]: real decoding (WAV/FLAC) to
+//!   ALSA-direct / player-pipe / decode-only sinks; position comes
+//!   from decoded samples accepted by the sink.
+//! - [`StubOutput`]: demo catalog only; records commands, produces
+//!   no sound, and labels itself a stub in the UI.
+//!
+//! When the backend reports a sample-tied position, `tick` uses it
+//! instead of accumulating wall-clock dt; the stub path keeps the
+//! dt clock so demo behavior is unchanged.
 
 use crate::library::Library;
 use crate::playlist::RecentlyPlayed;
@@ -47,10 +50,11 @@ impl RepeatMode {
     }
 }
 
-/// Commands a real decoder/output backend will implement.
+/// Commands a decoder/output backend implements.
 pub trait AudioOutput {
-    /// Human label shown in the UI; a stub must say it is a stub.
-    fn label(&self) -> &str;
+    /// Human label shown in the UI; a stub must say it is a stub,
+    /// a real backend names its codec + sink.
+    fn label(&self) -> String;
     fn is_real(&self) -> bool;
     fn start(&mut self, track: &Track);
     fn pause(&mut self);
@@ -58,6 +62,113 @@ pub trait AudioOutput {
     fn stop(&mut self);
     fn seek(&mut self, position_secs: f64);
     fn set_volume(&mut self, volume: f32);
+    /// Sample-tied position when the backend decodes real audio.
+    /// `None` = transport falls back to the dt clock (stub/demo).
+    fn position_secs(&self) -> Option<f64> {
+        None
+    }
+    /// Backend reached end of stream.
+    fn finished(&self) -> bool {
+        false
+    }
+    /// Backend error (unsupported codec, device failure, ...).
+    fn error(&self) -> Option<String> {
+        None
+    }
+    /// Min/max waveform peaks of the loaded track, when decoded.
+    fn waveform(&self) -> Option<Vec<(f32, f32)>> {
+        None
+    }
+    fn volume(&self) -> f32 {
+        0.0
+    }
+}
+
+/// The two output backends the player can hold.
+pub enum OutputBackend {
+    Stub(StubOutput),
+    Engine(Box<crate::output::EngineOutput>),
+}
+
+impl AudioOutput for OutputBackend {
+    fn label(&self) -> String {
+        match self {
+            OutputBackend::Stub(o) => o.label(),
+            OutputBackend::Engine(o) => o.label(),
+        }
+    }
+    fn is_real(&self) -> bool {
+        match self {
+            OutputBackend::Stub(o) => o.is_real(),
+            OutputBackend::Engine(o) => o.is_real(),
+        }
+    }
+    fn start(&mut self, track: &Track) {
+        match self {
+            OutputBackend::Stub(o) => o.start(track),
+            OutputBackend::Engine(o) => o.start(track),
+        }
+    }
+    fn pause(&mut self) {
+        match self {
+            OutputBackend::Stub(o) => o.pause(),
+            OutputBackend::Engine(o) => o.pause(),
+        }
+    }
+    fn resume(&mut self) {
+        match self {
+            OutputBackend::Stub(o) => o.resume(),
+            OutputBackend::Engine(o) => o.resume(),
+        }
+    }
+    fn stop(&mut self) {
+        match self {
+            OutputBackend::Stub(o) => o.stop(),
+            OutputBackend::Engine(o) => o.stop(),
+        }
+    }
+    fn seek(&mut self, position_secs: f64) {
+        match self {
+            OutputBackend::Stub(o) => o.seek(position_secs),
+            OutputBackend::Engine(o) => o.seek(position_secs),
+        }
+    }
+    fn set_volume(&mut self, volume: f32) {
+        match self {
+            OutputBackend::Stub(o) => o.set_volume(volume),
+            OutputBackend::Engine(o) => o.set_volume(volume),
+        }
+    }
+    fn position_secs(&self) -> Option<f64> {
+        match self {
+            OutputBackend::Stub(o) => o.position_secs(),
+            OutputBackend::Engine(o) => o.position_secs(),
+        }
+    }
+    fn finished(&self) -> bool {
+        match self {
+            OutputBackend::Stub(o) => o.finished(),
+            OutputBackend::Engine(o) => o.finished(),
+        }
+    }
+    fn error(&self) -> Option<String> {
+        match self {
+            OutputBackend::Stub(o) => o.error(),
+            OutputBackend::Engine(o) => o.error(),
+        }
+    }
+    fn waveform(&self) -> Option<Vec<(f32, f32)>> {
+        match self {
+            OutputBackend::Stub(o) => o.waveform(),
+            OutputBackend::Engine(o) => o.waveform(),
+        }
+    }
+    fn volume(&self) -> f32 {
+        match self {
+            OutputBackend::Stub(o) => o.volume(),
+            OutputBackend::Engine(o) => o.volume(),
+        }
+    }
 }
 
 /// P1 output: records commands, produces no sound. Never presented
@@ -71,8 +182,8 @@ pub struct StubOutput {
 }
 
 impl AudioOutput for StubOutput {
-    fn label(&self) -> &str {
-        "Stub output - no audio device wired yet (P1)"
+    fn label(&self) -> String {
+        "Stub output - demo data, no audio".to_string()
     }
     fn is_real(&self) -> bool {
         false
@@ -95,6 +206,9 @@ impl AudioOutput for StubOutput {
     }
     fn set_volume(&mut self, volume: f32) {
         self.volume = volume;
+    }
+    fn volume(&self) -> f32 {
+        self.volume
     }
 }
 
@@ -138,7 +252,6 @@ impl Rng {
 /// Queue + transport. The queue holds track ids in *play order*;
 /// `order` maps play position -> queue index so toggling shuffle
 /// never loses the original queue or the current track.
-#[derive(Clone, Debug)]
 pub struct Player {
     pub state: PlaybackState,
     pub queue: Vec<u64>,
@@ -153,7 +266,7 @@ pub struct Player {
     /// Played track ids, oldest first; powers shuffle-aware previous.
     history: Vec<u64>,
     pub subtitles: SubtitleSelection,
-    pub output: StubOutput,
+    pub output: OutputBackend,
     rng: Rng,
 }
 
@@ -177,9 +290,17 @@ impl Player {
             muted: false,
             history: Vec::new(),
             subtitles: SubtitleSelection::off(),
-            output: StubOutput::default(),
+            output: OutputBackend::Stub(StubOutput::default()),
             rng: Rng::new(shuffle_seed),
         }
+    }
+
+    /// Player wired to the real decode engine (WAV/FLAC -> ALSA /
+    /// pipe / decode-only). Demo catalogs keep the stub.
+    pub fn with_engine(shuffle_seed: u64) -> Self {
+        let mut player = Self::new(shuffle_seed);
+        player.output = OutputBackend::Engine(Box::new(crate::output::EngineOutput::new()));
+        player
     }
 
     pub fn current_id(&self) -> Option<u64> {
@@ -418,9 +539,10 @@ impl Player {
         true
     }
 
-    /// Advance the clock. Only `Playing` moves; reaching the end of
-    /// a known-duration track applies repeat/next/stop rules.
-    /// Returns true when the current track changed or playback ended.
+    /// Advance the clock. With a real backend, position comes from
+    /// decoded samples and end-of-track from the engine; with the
+    /// stub, dt accumulates as before. Returns true when the
+    /// current track changed or playback ended/stopped on error.
     pub fn tick(
         &mut self,
         library: &Library,
@@ -428,7 +550,25 @@ impl Player {
         recent: &mut RecentlyPlayed,
         now_secs: u64,
     ) -> bool {
-        if self.state != PlaybackState::Playing || dt_secs <= 0.0 {
+        if self.state != PlaybackState::Playing {
+            return false;
+        }
+        // Backend error (e.g. MP3 not synthesized, device failure):
+        // stop rather than churn through the queue.
+        if self.output.error().is_some() {
+            self.state = PlaybackState::Stopped;
+            return true;
+        }
+        if let Some(pos) = self.output.position_secs() {
+            self.position_secs = pos;
+            let duration = self.current(library).and_then(|t| t.duration_secs);
+            let ended = self.output.finished() || duration.map(|d| pos >= d).unwrap_or(false);
+            if !ended {
+                return false;
+            }
+            return self.handle_end_of_track(library, recent, now_secs, 0.0);
+        }
+        if dt_secs <= 0.0 {
             return false;
         }
         self.position_secs += dt_secs;
@@ -438,6 +578,17 @@ impl Player {
         if self.position_secs < duration {
             return false;
         }
+        let overflow = self.position_secs - duration;
+        self.handle_end_of_track(library, recent, now_secs, overflow)
+    }
+
+    fn handle_end_of_track(
+        &mut self,
+        library: &Library,
+        recent: &mut RecentlyPlayed,
+        now_secs: u64,
+        overflow: f64,
+    ) -> bool {
         match self.repeat {
             RepeatMode::One => {
                 self.position_secs = 0.0;
@@ -449,10 +600,10 @@ impl Player {
                 true
             }
             _ => {
-                let overflow = self.position_secs - duration;
                 let advanced = self.next(library, recent, now_secs);
-                if advanced && self.state == PlaybackState::Playing {
-                    // Carry the overshoot into the next track.
+                if advanced && self.state == PlaybackState::Playing && overflow > 0.0 {
+                    // Carry the overshoot into the next track (stub
+                    // clock only; the engine starts at sample 0).
                     self.position_secs = overflow.min(
                         self.current(library)
                             .and_then(|t| t.duration_secs)
@@ -610,8 +761,8 @@ mod tests {
         p.set_volume(2.0);
         assert_eq!(p.volume, 1.0);
         p.toggle_mute();
-        assert_eq!(p.output.volume, 0.0);
+        assert_eq!(p.output.volume(), 0.0);
         p.toggle_mute();
-        assert_eq!(p.output.volume, 1.0);
+        assert_eq!(p.output.volume(), 1.0);
     }
 }
