@@ -3,11 +3,24 @@
 # - Linux job is the quality gate: fmt + full test suite + dependency
 #   allowlist + cargo-audit (ADR 0002: pure-Rust crates only, named
 #   and pinned; see docs/DEPENDENCY_AUDIT.md).
-# - Build matrix produces a downloadable release binary per OS
-#   (Actions tab -> run -> Artifacts), so testers always grab a fresh
-#   native build instead of a stale cross-compiled one.
+# - A downloadable release binary per OS is uploaded as a run
+#   artifact (Actions tab -> run -> Artifacts), so testers always
+#   grab a fresh native build instead of a stale cross-compiled
+#   one. Linux gets a dedicated build job; the Windows/macOS
+#   artifacts come from their test + GUI smoke jobs, which already
+#   build the release binary. That keeps this workflow to ONE
+#   macOS job: on 2026-12-15 run 49611618993 attempt 1 went red
+#   only because the second macOS job was never acquired by a
+#   hosted runner (GitHub macOS arm64 capacity), while every code
+#   job passed and attempt 2 was fully green.
 # Full test suite + GUI smoke run on Windows and macOS too (below);
 # real-hardware checks (DPI, Gatekeeper, Finder, LAN) still manual.
+# Reading run states: rapid pushes cancel superseded runs on
+# purpose (concurrency below), so "cancelled" on an older sha is
+# expected, not a failure; judge the newest run. A fork PR from a
+# first-time contributor shows "action_required" until a maintainer
+# approves the workflow run - that is GitHub policy, not a CI
+# failure, and must not be bypassed (e.g. pull_request_target).
 name: CI
 
 on:
@@ -27,8 +40,9 @@ jobs:
   test-linux:
     name: Test (Linux)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install X11 dev libraries
         run: sudo apt-get update && sudo apt-get install -y libx11-dev
       - uses: dtolnay/rust-toolchain@stable
@@ -278,39 +292,26 @@ jobs:
         run: cargo audit --file crates/tls-rustls/Cargo.lock --deny warnings --ignore RUSTSEC-2024-0436
 
   build:
-    name: Build (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            artifact: crabbyfiles-linux
-            binary: target/release/crabbyfiles
-          - os: windows-latest
-            artifact: crabbyfiles-windows
-            binary: |
-              target/release/crabbyfiles.exe
-              target/release/crabby_shell.dll
-          - os: macos-latest
-            artifact: crabbyfiles-macos
-            binary: target/release/crabbyfiles
+    # Linux only: the Windows/macOS release artifacts are uploaded
+    # by test-windows/test-macos below (they build the same release
+    # binary for the GUI smoke), so no second scarce macOS runner
+    # is requested per run. An artifact now only appears when that
+    # OS's test suite passed, which is the build testers want.
+    name: Build (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Install X11 dev libraries
-        if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libx11-dev
       - uses: dtolnay/rust-toolchain@stable
       - name: Build release binary
         run: cargo build --release -p crabbyfiles
-      - name: Build Windows shell DLL
-        if: runner.os == 'Windows'
-        run: cargo build --release -p crabby-shell-dll
       - name: Upload binary
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact }}
-          path: ${{ matrix.binary }}
+          name: crabbyfiles-linux
+          path: target/release/crabbyfiles
           if-no-files-found: error
 
   test-windows:
@@ -318,7 +319,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - name: Test workspace (Windows)
         run: cargo test --workspace
@@ -326,6 +327,14 @@ jobs:
         run: |
           cargo build --release -p crabbyfiles
           cargo build --release -p crabby-shell-dll
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: crabbyfiles-windows
+          path: |
+            target/release/crabbyfiles.exe
+            target/release/crabby_shell.dll
+          if-no-files-found: error
       - name: GUI smoke (title, subsystem, RAM, double-click, single-instance)
         shell: pwsh
         run: .github/scripts/windows-smoke.ps1 -Exe target/release/crabbyfiles.exe -OutDir smoke-out
@@ -342,12 +351,18 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - name: Test workspace (macOS)
         run: cargo test --workspace
       - name: Build release binary
         run: cargo build --release -p crabbyfiles
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: crabbyfiles-macos
+          path: target/release/crabbyfiles
+          if-no-files-found: error
       - name: GUI smoke (process, RAM, single-instance; screenshot best-effort)
         run: bash .github/scripts/macos-smoke.sh target/release/crabbyfiles smoke-out
       - name: Upload smoke artifacts
@@ -363,7 +378,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - uses: cachix/install-nix-action@v27
         with:
           extra_nix_config: |
