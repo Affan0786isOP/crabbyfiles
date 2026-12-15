@@ -127,23 +127,37 @@ fn scoped_path(state: &HostState, requested: &str) -> std::result::Result<PathBu
     let canonical = match std::fs::canonicalize(&candidate) {
         Ok(c) => c,
         Err(_) => {
-            // Nonexistent path: deny if it lexically escapes every
-            // root (e.g. "/etc" on Windows, where it does not exist
-            // and canonicalize fails), else report not-found. This
-            // keeps scope probing from distinguishing outside paths.
+            // Nonexistent path: resolve the longest existing
+            // ancestor (handles symlinked temp dirs, e.g. macOS
+            // /var -> /private/var) and append the remainder, then
+            // deny if that escapes every root (e.g. "/etc" on
+            // Windows, where it does not exist), else not-found.
+            // Scope probing cannot distinguish outside paths.
             let lexical = normalize_lexical(&candidate);
-            // Canonical roots carry the Windows \\?\ verbatim
-            // prefix; strip it for the lexical comparison.
-            let lexical_roots: Vec<PathBuf> = roots
+            let mut ancestor = lexical.as_path();
+            let mut suffix: Vec<std::ffi::OsString> = Vec::new();
+            let resolved = loop {
+                match std::fs::canonicalize(ancestor) {
+                    Ok(mut base) => {
+                        for part in suffix.iter().rev() {
+                            base.push(part);
+                        }
+                        break base;
+                    }
+                    Err(_) => match ancestor.parent() {
+                        Some(parent) => {
+                            if let Some(name) = ancestor.file_name() {
+                                suffix.push(name.to_os_string());
+                            }
+                            ancestor = parent;
+                        }
+                        None => break lexical.clone(),
+                    },
+                }
+            };
+            if roots
                 .iter()
-                .map(|r| {
-                    let s = r.to_string_lossy();
-                    PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s).to_string())
-                })
-                .collect();
-            if lexical_roots
-                .iter()
-                .any(|root| lexical == *root || lexical.starts_with(root))
+                .any(|root| resolved == *root || resolved.starts_with(root))
             {
                 return Err(STATUS_NOT_FOUND);
             }
