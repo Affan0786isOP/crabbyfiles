@@ -339,7 +339,7 @@ impl App {
     pub(crate) fn draw_collections_sidebar(&self, p: &mut Painter, text: &TextRenderer, h: f32) {
         let t = &self.theme;
         let (header_y, rows) = self.collections_sidebar_rows(h);
-        let header = i18n::t("sidebar.saved_searches");
+        let header = text.fit(&i18n::t("sidebar.saved_searches"), 11.0, SIDEBAR_W - 36.0);
         text.draw(
             p,
             &header,
@@ -387,7 +387,7 @@ impl App {
             );
             text.draw(
                 p,
-                &text.fit(&collection.name, 13.0, r.width() - 66.0),
+                &text.fit(&collection.name, 13.0, r.width() - 52.0),
                 r.left() + 30.0,
                 r.center().y + 5.0,
                 13.0,
@@ -464,7 +464,7 @@ impl App {
         let t = &self.theme;
         let (header_y, rows) = self.tags_sidebar_rows(h);
         let counts: HashMap<String, usize> = self.library.all_tags().into_iter().collect();
-        let header = i18n::t("sidebar.tags");
+        let header = text.fit(&i18n::t("sidebar.tags"), 11.0, SIDEBAR_W - 36.0);
         text.draw(
             p,
             &header,
@@ -504,7 +504,11 @@ impl App {
                 None => {
                     text.draw(
                         p,
-                        &format!("✕  {}", i18n::t("sidebar.all_items")),
+                        &text.fit(
+                            &format!("✕  {}", i18n::t("sidebar.all_items")),
+                            13.0,
+                            r.width() - 24.0,
+                        ),
                         r.left() + 12.0,
                         r.center().y + 5.0,
                         13.0,

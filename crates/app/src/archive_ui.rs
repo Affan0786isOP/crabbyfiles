@@ -566,21 +566,15 @@ impl App {
                 s.dir = row.full.clone();
                 s.selected.clear();
                 s.refresh_rows();
-                s.status = format!(
-                    "{}{}",
+                // Status bar shows the count; only flag skipped rows.
+                s.status = if s.skipped > 0 {
                     crate::i18n::tf(
-                        "common.items",
-                        &[("count", &crate::i18n::fmt_int(s.rows.len() as i64))]
-                    ),
-                    if s.skipped > 0 {
-                        crate::i18n::tf(
-                            "archive.unsafe_hidden",
-                            &[("count", &crate::i18n::fmt_int(s.skipped as i64))],
-                        )
-                    } else {
-                        String::new()
-                    }
-                );
+                        "archive.unsafe_hidden",
+                        &[("count", &crate::i18n::fmt_int(s.skipped as i64))],
+                    )
+                } else {
+                    String::new()
+                };
             }
             return;
         }
@@ -644,10 +638,7 @@ impl App {
                     s.dir = parent;
                     s.refresh_rows();
                     s.selected = HashSet::from([child]);
-                    s.status = crate::i18n::tf(
-                        "common.items",
-                        &[("count", &crate::i18n::fmt_int(s.rows.len() as i64))],
-                    );
+                    s.status = String::new(); // status bar shows the count
                 }
             }
             None => self.archive_close(),

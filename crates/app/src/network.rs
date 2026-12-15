@@ -580,10 +580,7 @@ impl RemoteSession {
     fn refresh(&mut self) {
         match self.list(&self.dir.clone()) {
             Ok(entries) => {
-                self.status = i18n::tf(
-                    "common.items",
-                    &[("count", &i18n::fmt_int(entries.len() as i64))],
-                );
+                self.status = String::new(); // status bar shows the count
                 self.entries = entries;
                 self.selected = None;
                 self.scroll = 0.0;
@@ -1100,10 +1097,7 @@ fn connect(
     };
     let entries = session.list("")?;
     session.status = if security.is_empty() {
-        i18n::tf(
-            "common.items",
-            &[("count", &i18n::fmt_int(entries.len() as i64))],
-        )
+        String::new()
     } else {
         i18n::tf(
             "net.items_security",
@@ -1400,10 +1394,7 @@ impl App {
             match session.list(&dir) {
                 Ok(entries) => {
                     session.dir = dir;
-                    session.status = i18n::tf(
-                        "common.items",
-                        &[("count", &i18n::fmt_int(entries.len() as i64))],
-                    );
+                    session.status = String::new(); // status bar shows the count
                     session.entries = entries;
                     session.selected = None;
                     session.scroll = 0.0;
@@ -1446,10 +1437,7 @@ impl App {
                 match session.list(&parent) {
                     Ok(entries) => {
                         session.dir = parent;
-                        session.status = i18n::tf(
-                            "common.items",
-                            &[("count", &i18n::fmt_int(entries.len() as i64))],
-                        );
+                        session.status = String::new(); // status bar shows the count
                         session.entries = entries;
                         session.selected = None;
                         session.scroll = 0.0;
@@ -1854,7 +1842,7 @@ impl App {
     pub(crate) fn draw_network_sidebar(&self, p: &mut Painter, text: &TextRenderer, h: f32) {
         let t = &self.theme;
         let (header_y, rows) = self.network_sidebar_rows(h);
-        let header = i18n::t("sidebar.network");
+        let header = text.fit(&i18n::t("sidebar.network"), 11.0, SIDEBAR_W - 36.0);
         text.draw(
             p,
             &header,

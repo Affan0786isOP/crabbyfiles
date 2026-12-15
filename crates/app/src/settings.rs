@@ -454,7 +454,7 @@ pub(crate) struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            theme_pref: ThemePref::Light,
+            theme_pref: ThemePref::System,
             accent_hex: ACCENTS[0].1.to_string(),
             density: Density::Comfortable,
             font_size: 14,
@@ -2688,7 +2688,9 @@ mod tests {
             Config::parse("[appearance]\ntheme = \"neon\"\naccent = \"junk\"\nfont_size = 99\n")
                 .unwrap();
         let back = AppSettings::from_config(&bad);
-        assert_eq!(back.theme_pref, ThemePref::Light);
+        // First run / invalid values default to following the system.
+        assert_eq!(back.theme_pref, ThemePref::System);
+        assert_eq!(AppSettings::default().theme_pref, ThemePref::System);
         assert_eq!(back.font_size, 20);
     }
 

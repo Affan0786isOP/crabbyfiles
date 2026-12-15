@@ -538,7 +538,11 @@ pub(crate) fn draw_modal_frame(
         24.0,
         Color::from_argb_u32(0x3800_0000),
     );
-    p.rounded_rect(r, 8.0, t.surface);
+    if t.is_glass() {
+        p.glass_panel(r, 12.0, Color::rgb(0x16, 0x2c, 0x47).with_alpha(232), 16.0);
+    } else {
+        p.rounded_rect(r, 8.0, t.surface);
+    }
     p.border(r, 8.0, 1.0, t.border);
     text.draw(
         p,
@@ -738,7 +742,7 @@ fn wizard_layout(dlg: &WizardDlg, w: f32, h: f32) -> (Rect, Vec<(WizAct, Rect)>)
                     Rect::new(cx, list_top + i as f32 * 40.0, cw, 38.0),
                 ));
             }
-            let by = r.bottom() - 168.0;
+            let by = wizard_import_controls_y(dlg, r);
             acts.push((WizAct::SelectAll, Rect::new(cx, by, 120.0, 36.0)));
             acts.push((WizAct::SelectNone, Rect::new(cx + 132.0, by, 120.0, 36.0)));
             acts.push((WizAct::RegField, Rect::new(cx, by + 48.0, cw - 146.0, 36.0)));
@@ -749,9 +753,14 @@ fn wizard_layout(dlg: &WizardDlg, w: f32, h: f32) -> (Rect, Vec<(WizAct, Rect)>)
         }
         2 => {
             let y0 = r.top() + 128.0;
-            for (i, pref) in [ThemePref::Light, ThemePref::Dark, ThemePref::System]
-                .iter()
-                .enumerate()
+            for (i, pref) in [
+                ThemePref::Light,
+                ThemePref::Dark,
+                ThemePref::Glass,
+                ThemePref::System,
+            ]
+            .iter()
+            .enumerate()
             {
                 acts.push((
                     WizAct::Theme(*pref),
@@ -787,6 +796,19 @@ fn wizard_layout(dlg: &WizardDlg, w: f32, h: f32) -> (Rect, Vec<(WizAct, Rect)>)
         _ => {}
     }
     (r, acts)
+}
+
+/// Y of the Select-all / .reg controls on wizard step 1: directly
+/// under the compact empty-state panel when nothing was imported,
+/// otherwise pinned above the footer under the candidate list.
+fn wizard_import_controls_y(dlg: &WizardDlg, r: Rect) -> f32 {
+    if dlg.candidates.is_empty() {
+        let list_top = r.top() + 118.0;
+        let panel_h = (r.bottom() - 180.0 - list_top).clamp(64.0, 196.0);
+        list_top + panel_h + 16.0
+    } else {
+        r.bottom() - 168.0
+    }
 }
 
 fn candidate_rows_visible(r: Rect) -> usize {
@@ -1196,6 +1218,7 @@ impl App {
                 for (i, (pref, label)) in [
                     (ThemePref::Light, "settings.light"),
                     (ThemePref::Dark, "settings.dark"),
+                    (ThemePref::Glass, "settings.glass"),
                     (ThemePref::System, "common.system_pref"),
                 ]
                 .iter()
@@ -1433,29 +1456,45 @@ impl App {
         let rows = candidate_rows_visible(r);
         let offset = (dlg.scroll / 40.0).floor() as usize;
         if dlg.candidates.is_empty() {
-            // Empty-state panel filling the list area instead of a
-            // lone line floating over blank dialog.
-            let panel = Rect::new(cx, list_top, cw, (r.bottom() - 180.0 - list_top).max(64.0));
+            // Compact empty state: a short panel naming the import
+            // sources, not a giant blank box filling the dialog.
+            let panel_h = (r.bottom() - 180.0 - list_top).clamp(64.0, 196.0);
+            let panel = Rect::new(cx, list_top, cw, panel_h);
             p.rounded_rect(panel, 8.0, t.background);
             p.border(panel, 8.0, 1.0, t.border);
             let line1 = i18n::t("mig.no_imported");
             let line2 = i18n::t("mig.load_reg_hint");
+            text.draw(p, &line1, cx + 20.0, list_top + 34.0, 14.0, t.text);
             text.draw(
                 p,
-                &line1,
-                panel.center().x - text.width(&line1, 14.0) / 2.0,
-                panel.center().y - 6.0,
-                14.0,
-                t.text,
-            );
-            text.draw(
-                p,
-                &text.fit(&line2, 12.5, cw - 48.0),
-                panel.center().x - text.width(&text.fit(&line2, 12.5, cw - 48.0), 12.5) / 2.0,
-                panel.center().y + 18.0,
+                &text.fit(&line2, 12.5, cw - 40.0),
+                cx + 20.0,
+                list_top + 58.0,
                 12.5,
                 t.text_muted,
             );
+            // What can be imported, so the step explains itself
+            // even when nothing was found on this machine.
+            let mut sy = list_top + 94.0;
+            for source in [
+                i18n::t("mig.source_bookmarks"),
+                i18n::t("mig.source_windows"),
+                i18n::t("mig.source_finder"),
+            ] {
+                if sy > panel.bottom() - 14.0 {
+                    break;
+                }
+                p.circle(Point::new(cx + 26.0, sy - 4.0), 3.0, t.accent);
+                text.draw(
+                    p,
+                    &text.fit(&source, 12.5, cw - 64.0),
+                    cx + 40.0,
+                    sy,
+                    12.5,
+                    t.text_muted,
+                );
+                sy += 26.0;
+            }
         }
         for (row, cand) in dlg.candidates.iter().skip(offset).take(rows).enumerate() {
             let y = list_top + row as f32 * 40.0;
@@ -1546,7 +1585,7 @@ impl App {
                 t.text_muted,
             );
         }
-        let by = r.bottom() - 168.0;
+        let by = wizard_import_controls_y(dlg, r);
         draw_button(
             self,
             p,
@@ -1625,7 +1664,7 @@ impl App {
         }
         let t = &self.theme;
         let (header_y, rows) = self.pinned_sidebar_rows(h);
-        let header = i18n::t("mig.pinned_header");
+        let header = text.fit(&i18n::t("mig.pinned_header"), 11.0, SIDEBAR_W - 36.0);
         text.draw(
             p,
             &header,
@@ -1643,15 +1682,29 @@ impl App {
             if *path == self.tab_ref().current {
                 p.rounded_rect(r, 8.0, t.surface_selected);
             }
-            let label = label_for_path(path);
+            let label = text.fit(&label_for_path(path), 13.0, SIDEBAR_W - 64.0);
+            crate::icons::folder(
+                p,
+                Rect::new(
+                    if rtl {
+                        sx + SIDEBAR_W - 40.0
+                    } else {
+                        sx + 20.0
+                    },
+                    r.center().y - 10.0,
+                    20.0,
+                    20.0,
+                ),
+                t,
+            );
             let lx = if rtl {
-                sx + SIDEBAR_W - 24.0 - text.width(&label, 13.0)
+                sx + SIDEBAR_W - 52.0 - text.width(&label, 13.0)
             } else {
-                sx + 24.0
+                sx + 52.0
             };
             text.draw(
                 p,
-                &text.fit(&label, 13.0, SIDEBAR_W - 48.0),
+                &label,
                 lx,
                 r.center().y + 5.0,
                 13.0,
