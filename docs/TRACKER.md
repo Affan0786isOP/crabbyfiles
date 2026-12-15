@@ -46,6 +46,14 @@ Updated: 2026-12-14
   run before first push. Procedure: `docs/PACKAGING.md`.
 
 ## Log
+- 2026-12-15: **Crabby Image Viewer (standalone, own engine).**
+  New `crates/crabby-image-viewer` binary on platform/render/text/ui:
+  folder gallery (filmstrip + grid, natural sort), cursor-anchored
+  wheel zoom, drag pan, double-click fit/100%, rotate, animated GIF,
+  EXIF info panel (JPEG/PNG/WebP/TIFF, camera/lens/exposure/GPS),
+  slideshow, immersive mode, drag-and-drop, clipboard paste.
+  15 unit tests; screenshot QA in docs/CRABBY_IMAGE_VIEWER.md.
+  Built isolated on branch task-image-viewer.
 - 2026-12-14: **v0.1.2 pre-release** — glass theme, audited
   pure-Rust crypto migration, and AUR packaging (recipe bumped to
   0.1.2-1, still not submitted) shipped; 620 tests. Builds remain
