@@ -106,7 +106,9 @@ impl GpuPresent {
             Some(NativeHandle::Win32 { hwnd, hinstance }) => {
                 NativeSurface::Win32 { hwnd, hinstance }
             }
-            None => {
+            // Cocoa handle exists for the accessibility bridge;
+            // there is no Vulkan surface for it (CPU present).
+            Some(NativeHandle::Cocoa { .. }) | None => {
                 self.status = crate::i18n::t("gpu.no_surface");
                 eprintln!("crabbyfiles: {}", self.status);
                 return false;

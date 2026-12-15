@@ -15,14 +15,18 @@ pub mod focus;
 pub mod layout;
 pub mod list;
 pub mod menu;
+pub mod ns_accessibility;
 pub mod plugin;
 pub mod plugin_wasm;
 pub mod tabs;
 pub mod theme;
+pub mod uia;
 pub mod wasm;
 pub mod widgets;
 
-pub use accessibility::{A11yNode, A11yState, A11yTreeBuilder, Role};
+pub use accessibility::{
+    A11yCommand, A11yNode, A11yShared, A11yState, A11yTreeBuilder, RangeValue, Role, SelectMode,
+};
 pub use animation::{Easing, HoverFade, HoverMap, Spring, Tween};
 pub use dialog::{Dialog, DialogButton, DialogKey, DialogOutcome, DialogStack};
 pub use focus::{FocusManager, WidgetId};
