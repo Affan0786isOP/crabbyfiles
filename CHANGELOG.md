@@ -17,6 +17,15 @@ version (currently 0.1.3, pre-release).
   (buttons + keyboard), and PNG screenshots to `~/Pictures`
   (own stored-deflate PNG encoder, no new dependencies; captures the
   shell surface). Pure logic unit-tested in `crates/crabby-shell`.
+- **Crabby Settings / Control Center basics** (shell): Display,
+  Sound, Network, Personalization, Accounts, Privacy and
+  Accessibility categories with sidebar navigation (click, Up/Down,
+  1-7), persisted to `~/.config/crabby/settings.toml`. Real system
+  readouts (DRM, backlight, ALSA cards, interfaces/gateway/DNS,
+  accounts); volume/brightness applied when a backend is present;
+  theme/accent/wallpaper/text-size/high-contrast apply live; the
+  rest are honestly labelled stored preferences. Telemetry locked
+  off. Screenshot: `docs/screenshot-crabby-settings.png`.
 
 ### Community
 - **First external contribution merged**: thank you
