@@ -6,6 +6,22 @@ version (currently 0.1.2, pre-release).
 
 ## [Unreleased]
 
+### Fixed
+- **Arch Linux blank UI text + window-title mojibake** (issue #1,
+  reported by u/zelenin on Reddit — thank you): font discovery no
+  longer trusts fixed Debian paths
+  (`/usr/share/fonts/truetype/...`). It now scans the system font
+  directories recursively (fontconfig `<dir>` entries and XDG dirs
+  included), ranks candidates by family/style (`.ttf`/`.otf`/`.ttc`,
+  Arch layouts like `noto/`, `TTF/`, `cantarell/` included),
+  verifies ASCII coverage + rasterization, and falls back to an
+  embedded 42 KB subset font (SIL OFL, `crates/text/assets/`) so
+  text can never render blank. Script-coverage fonts are likewise
+  found by name anywhere in the font dirs. X11 titles now set
+  `_NET_WM_NAME` as UTF8_STRING with a transliterated Latin-1
+  `WM_NAME` fallback (was UTF-8 bytes stored as Latin-1).
+  `CRABBY_FONT_DIRS` overrides the search dirs.
+
 ### Added
 - **rustls TLS prototype, quarantined** (ADR 0002 migration step 2,
   `docs/RUSTLS_PROTOTYPE.md`): `crates/tls-rustls/` wires rustls
