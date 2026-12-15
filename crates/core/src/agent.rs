@@ -1,0 +1,1960 @@
+//! Safe typed semantic API for agents (AI assistants, scripts, plugins).
+//!
+//! This is the *only* surface an untrusted or semi-trusted agent should
+//! drive. Instead of handing an agent raw paths plus the full [`crate::ops`]
+//! toolbox, the host constructs an [`Agent`] with an explicit
+//! [`AgentPolicy`] and the agent submits typed [`AgentRequest`] values.
+//! Every request is validated against the policy before anything touches
+//! the disk, every attempt (allowed, denied, dry-run, failed) is written
+//! to an audit log, and every mutation records an inverse action so it
+//! can be undone (and redone).
+//!
+//! Safety properties, by construction:
+//!
+//! - **Deny by default.** No granted roots means no access at all. A path
+//!   is usable only when its canonical form lies inside a granted root.
+//!   `..` traversal and symlinks that escape a root are denied, including
+//!   symlinks buried inside a folder being copied.
+//! - **Read-only is real.** A [`Access::ReadOnly`] root can be listed,
+//!   searched, stat'ed and read, never mutated. When roots nest, the
+//!   longest (most specific) matching root decides, so a read-only
+//!   subfolder inside a read-write root stays read-only.
+//! - **No destructive verbs.** There is no permanent-delete request and
+//!   no overwrite conflict policy ([`AgentConflict`] has no `Overwrite`
+//!   variant). Deletion is trash-only, and trash itself needs the
+//!   separate `allow_trash` grant. The granted roots themselves can
+//!   never be moved, renamed, or trashed.
+//! - **Bounded work.** Listings, search walks/results, file reads, and
+//!   copies all have policy caps, checked *before* the operation runs.
+//! - **Content search is opt-in.** Name search is allowed under a read
+//!   grant; `content:` phrases (which read file bodies) additionally
+//!   need `allow_content_search`.
+//! - **Dry-run plans.** [`Agent::plan`] runs the full validation and
+//!   describes the effect without mutating anything, so a host UI can
+//!   show an approval prompt for exactly what would happen.
+//! - **Audit + undo.** [`Agent::audit_log`] records actor, request kind,
+//!   paths, and outcome for every attempt, optionally appended as JSON
+//!   lines to a file. Mutations push an inverse onto the undo stack;
+//!   undoing a copy trashes the copy rather than deleting it, so a
+//!   mistaken undo is itself recoverable.
+//!
+//! Non-goals: this is not an OS sandbox. Code running in-process with
+//! direct filesystem access can bypass it; the API protects against a
+//! *requesting* agent (model, script, plugin) that only has this
+//! surface. Validation and execution are not atomic, so a hostile local
+//! process racing symlink swaps (TOCTOU) is out of scope.
+//!
+//! See `docs/AGENT_API.md` for the full guide.
+
+use std::fs;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+
+use crate::entry::{list_directory, now_unix, Entry};
+use crate::ops::{copy_path, move_path, rename_path, ConflictPolicy, OpError};
+use crate::search::{
+    parse_query, read_text_file, text_matches_phrases, IndexEntry, MAX_CONTENT_BYTES,
+};
+
+/// Access level granted for one root directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Access {
+    ReadOnly,
+    ReadWrite,
+}
+
+/// One granted root directory. Construct via [`AgentPolicy`] helpers or
+/// directly; the path is canonicalized when the [`Agent`] is created and
+/// must exist and be a directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RootGrant {
+    pub path: PathBuf,
+    pub access: Access,
+}
+
+/// What to do when a copy/move destination already exists.
+///
+/// Deliberately has **no `Overwrite` variant**: an agent can never
+/// destroy an existing file through this API. The host can still do so
+/// through [`crate::ops`] after explicit user approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AgentConflict {
+    /// Fail with [`AgentError::Conflict`]. The default.
+    #[default]
+    Fail,
+    /// Leave the destination alone; report `dest: None`.
+    Skip,
+    /// Pick a free name like `file (1).txt`.
+    Rename,
+}
+
+impl AgentConflict {
+    fn to_ops(self) -> ConflictPolicy {
+        match self {
+            AgentConflict::Fail => ConflictPolicy::Fail,
+            AgentConflict::Skip => ConflictPolicy::Skip,
+            AgentConflict::Rename => ConflictPolicy::Rename,
+        }
+    }
+}
+
+/// Policy bounding everything an [`Agent`] may do. Build with
+/// [`AgentPolicy::read_only`] / [`AgentPolicy::read_write`], add roots
+/// with [`AgentPolicy::grant`], then tune caps with the `with_*` methods.
+#[derive(Debug, Clone)]
+pub struct AgentPolicy {
+    pub roots: Vec<RootGrant>,
+    /// Separate grant for trash (the only deletion verb). Default false.
+    pub allow_trash: bool,
+    /// Allow `content:` search phrases, which read file bodies.
+    /// Default false.
+    pub allow_content_search: bool,
+    /// Cap on entries returned by one list/search. Default 1,000.
+    pub max_entries: usize,
+    /// Cap on filesystem entries visited by one search walk.
+    /// Default 50,000.
+    pub max_search_visited: usize,
+    /// Cap on total bytes one copy may move. Default 1 GiB.
+    pub max_copy_bytes: u64,
+    /// Cap on files one copy may move. Default 10,000.
+    pub max_copy_files: u64,
+    /// Cap on bytes returned by one text read. Default 1 MiB.
+    pub max_read_bytes: usize,
+    /// Optional append-only JSON-lines audit sink. Keep it outside the
+    /// granted roots so the agent cannot tamper with its own trail.
+    pub audit_file: Option<PathBuf>,
+}
+
+impl Default for AgentPolicy {
+    fn default() -> Self {
+        AgentPolicy {
+            roots: Vec::new(),
+            allow_trash: false,
+            allow_content_search: false,
+            max_entries: 1_000,
+            max_search_visited: 50_000,
+            max_copy_bytes: 1 << 30,
+            max_copy_files: 10_000,
+            max_read_bytes: 1 << 20,
+            audit_file: None,
+        }
+    }
+}
+
+impl AgentPolicy {
+    /// Policy granting read-only access to one root.
+    pub fn read_only(root: impl Into<PathBuf>) -> AgentPolicy {
+        AgentPolicy::default().grant(root, Access::ReadOnly)
+    }
+
+    /// Policy granting read-write access to one root. Trash still needs
+    /// [`AgentPolicy::with_trash`].
+    pub fn read_write(root: impl Into<PathBuf>) -> AgentPolicy {
+        AgentPolicy::default().grant(root, Access::ReadWrite)
+    }
+
+    pub fn grant(mut self, root: impl Into<PathBuf>, access: Access) -> AgentPolicy {
+        self.roots.push(RootGrant {
+            path: root.into(),
+            access,
+        });
+        self
+    }
+
+    pub fn with_trash(mut self, allow: bool) -> AgentPolicy {
+        self.allow_trash = allow;
+        self
+    }
+
+    pub fn with_content_search(mut self, allow: bool) -> AgentPolicy {
+        self.allow_content_search = allow;
+        self
+    }
+
+    pub fn with_audit_file(mut self, path: impl Into<PathBuf>) -> AgentPolicy {
+        self.audit_file = Some(path.into());
+        self
+    }
+
+    pub fn with_limits(
+        mut self,
+        max_entries: usize,
+        max_search_visited: usize,
+        max_copy_bytes: u64,
+        max_copy_files: u64,
+        max_read_bytes: usize,
+    ) -> AgentPolicy {
+        self.max_entries = max_entries;
+        self.max_search_visited = max_search_visited;
+        self.max_copy_bytes = max_copy_bytes;
+        self.max_copy_files = max_copy_files;
+        self.max_read_bytes = max_read_bytes;
+        self
+    }
+}
+
+/// One typed request from an agent. There is intentionally no variant
+/// for permanent deletion, overwriting, executing programs, or writing
+/// arbitrary file contents.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentRequest {
+    /// List a directory (non-recursive), sorted by name.
+    List {
+        path: PathBuf,
+        include_hidden: bool,
+        /// Requested cap; the policy cap still applies.
+        limit: Option<usize>,
+    },
+    /// Metadata for one path.
+    Stat { path: PathBuf },
+    /// Recursive name search under `root` using the CrabbyFiles query
+    /// syntax (`ext:pdf`, `size:>1mb`, `!draft`, ...). `content:`
+    /// phrases need the content-search grant.
+    Search {
+        root: PathBuf,
+        query: String,
+        include_hidden: bool,
+        limit: Option<usize>,
+    },
+    /// Read a text file, capped by policy. Lossy UTF-8; `truncated`
+    /// in the response says whether the cap cut the file.
+    ReadText {
+        path: PathBuf,
+        max_bytes: Option<usize>,
+    },
+    /// Copy a file or folder tree to the full destination path
+    /// (including the new name). The destination parent must exist.
+    Copy {
+        src: PathBuf,
+        dest: PathBuf,
+        conflict: AgentConflict,
+    },
+    /// Move a file or folder tree to the full destination path.
+    Move {
+        src: PathBuf,
+        dest: PathBuf,
+        conflict: AgentConflict,
+    },
+    /// Rename in place; `new_name` must be a bare file name.
+    Rename { path: PathBuf, new_name: String },
+    /// Create one directory; its parent must exist.
+    CreateDir { path: PathBuf },
+    /// Move to the agent trash. Needs the trash grant. Undoable.
+    Trash { path: PathBuf },
+    /// Undo the most recent mutation by this agent.
+    Undo,
+    /// Redo the most recently undone mutation.
+    Redo,
+}
+
+impl AgentRequest {
+    /// Stable machine-readable kind name, used in the audit log.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            AgentRequest::List { .. } => "list",
+            AgentRequest::Stat { .. } => "stat",
+            AgentRequest::Search { .. } => "search",
+            AgentRequest::ReadText { .. } => "read_text",
+            AgentRequest::Copy { .. } => "copy",
+            AgentRequest::Move { .. } => "move",
+            AgentRequest::Rename { .. } => "rename",
+            AgentRequest::CreateDir { .. } => "create_dir",
+            AgentRequest::Trash { .. } => "trash",
+            AgentRequest::Undo => "undo",
+            AgentRequest::Redo => "redo",
+        }
+    }
+
+    /// Whether the request mutates the filesystem.
+    pub fn is_mutation(&self) -> bool {
+        !matches!(
+            self,
+            AgentRequest::List { .. }
+                | AgentRequest::Stat { .. }
+                | AgentRequest::Search { .. }
+                | AgentRequest::ReadText { .. }
+        )
+    }
+
+    fn audit_paths(&self) -> Vec<PathBuf> {
+        match self {
+            AgentRequest::List { path, .. }
+            | AgentRequest::Stat { path }
+            | AgentRequest::ReadText { path, .. }
+            | AgentRequest::CreateDir { path }
+            | AgentRequest::Trash { path } => vec![path.clone()],
+            AgentRequest::Search { root, .. } => vec![root.clone()],
+            AgentRequest::Copy { src, dest, .. } | AgentRequest::Move { src, dest, .. } => {
+                vec![src.clone(), dest.clone()]
+            }
+            AgentRequest::Rename { path, new_name } => {
+                vec![path.clone(), PathBuf::from(new_name)]
+            }
+            AgentRequest::Undo | AgentRequest::Redo => Vec::new(),
+        }
+    }
+}
+
+/// Metadata for one entry, as returned to the agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub is_hidden: bool,
+    pub size: u64,
+    pub modified_unix: i64,
+    /// Human kind label (`Folder`, `Image`, `Document`, ...).
+    pub kind: &'static str,
+    pub extension: String,
+}
+
+impl From<&Entry> for AgentEntry {
+    fn from(e: &Entry) -> AgentEntry {
+        AgentEntry {
+            name: e.name.clone(),
+            path: e.path.clone(),
+            is_dir: e.is_dir,
+            is_symlink: e.is_symlink,
+            is_hidden: e.is_hidden,
+            size: e.size,
+            modified_unix: e.modified_unix,
+            kind: e.kind.label(),
+            extension: e.extension.clone(),
+        }
+    }
+}
+
+/// Typed result of a successful request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentResponse {
+    Listing {
+        path: PathBuf,
+        entries: Vec<AgentEntry>,
+        /// True when the cap cut the listing short.
+        truncated: bool,
+    },
+    Entry(AgentEntry),
+    SearchResults {
+        root: PathBuf,
+        entries: Vec<AgentEntry>,
+        /// Entries examined during the walk.
+        visited: usize,
+        truncated: bool,
+    },
+    Text {
+        path: PathBuf,
+        text: String,
+        truncated: bool,
+    },
+    /// `dest` is `None` when skipped by the conflict policy.
+    Copied {
+        src: PathBuf,
+        dest: Option<PathBuf>,
+    },
+    Moved {
+        src: PathBuf,
+        dest: Option<PathBuf>,
+    },
+    Renamed {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    CreatedDir {
+        path: PathBuf,
+    },
+    Trashed {
+        original: PathBuf,
+        trashed: PathBuf,
+    },
+    Undone {
+        description: String,
+    },
+    Redone {
+        description: String,
+    },
+}
+
+/// A validated, not-yet-executed request: what *would* happen.
+/// Hosts show this in an approval prompt, then call
+/// [`Agent::execute`] with the same request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentPlan {
+    pub kind: &'static str,
+    pub description: String,
+    pub mutates: bool,
+    /// Resolved (canonical) paths the request would touch.
+    pub paths: Vec<PathBuf>,
+}
+
+/// Outcome recorded for every audited attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuditOutcome {
+    Completed,
+    Denied,
+    Failed,
+    DryRun,
+}
+
+impl AuditOutcome {
+    pub fn label(self) -> &'static str {
+        match self {
+            AuditOutcome::Completed => "completed",
+            AuditOutcome::Denied => "denied",
+            AuditOutcome::Failed => "failed",
+            AuditOutcome::DryRun => "dry_run",
+        }
+    }
+}
+
+/// One append-only audit record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuditEntry {
+    /// Monotonic sequence number within this agent, starting at 1.
+    pub seq: u64,
+    pub unix_time: i64,
+    pub actor: String,
+    pub kind: &'static str,
+    pub paths: Vec<PathBuf>,
+    pub outcome: AuditOutcome,
+    pub detail: String,
+}
+
+impl AuditEntry {
+    /// One JSON object (no trailing newline), for JSON-lines sinks.
+    pub fn to_json(&self) -> String {
+        let paths: Vec<String> = self
+            .paths
+            .iter()
+            .map(|p| format!("\"{}\"", json_escape(&p.to_string_lossy())))
+            .collect();
+        format!(
+            "{{\"seq\":{},\"unix_time\":{},\"actor\":\"{}\",\"kind\":\"{}\",\"paths\":[{}],\"outcome\":\"{}\",\"detail\":\"{}\"}}",
+            self.seq,
+            self.unix_time,
+            json_escape(&self.actor),
+            self.kind,
+            paths.join(","),
+            self.outcome.label(),
+            json_escape(&self.detail),
+        )
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Typed failure. `PermissionDenied` / `OutsideRoot` mean the policy
+/// said no and nothing was touched; hosts can surface these to the
+/// agent so it can adjust instead of retrying blindly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentError {
+    /// Canonical path is not inside any granted root.
+    OutsideRoot {
+        path: PathBuf,
+    },
+    /// Inside a root, but the grant does not allow this (read-only
+    /// root, missing trash/content grant, mutating a root itself).
+    PermissionDenied {
+        reason: String,
+    },
+    NotFound {
+        path: PathBuf,
+    },
+    Conflict {
+        path: PathBuf,
+    },
+    InvalidInput {
+        reason: String,
+    },
+    LimitExceeded {
+        reason: String,
+    },
+    NothingToUndo,
+    NothingToRedo,
+    Io {
+        reason: String,
+    },
+}
+
+impl AgentError {
+    fn is_denial(&self) -> bool {
+        matches!(
+            self,
+            AgentError::OutsideRoot { .. } | AgentError::PermissionDenied { .. }
+        )
+    }
+}
+
+impl std::fmt::Display for AgentError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AgentError::OutsideRoot { path } => {
+                write!(f, "outside granted roots: {}", path.display())
+            }
+            AgentError::PermissionDenied { reason } => write!(f, "permission denied: {reason}"),
+            AgentError::NotFound { path } => write!(f, "not found: {}", path.display()),
+            AgentError::Conflict { path } => {
+                write!(f, "destination already exists: {}", path.display())
+            }
+            AgentError::InvalidInput { reason } => write!(f, "invalid input: {reason}"),
+            AgentError::LimitExceeded { reason } => write!(f, "limit exceeded: {reason}"),
+            AgentError::NothingToUndo => write!(f, "nothing to undo"),
+            AgentError::NothingToRedo => write!(f, "nothing to redo"),
+            AgentError::Io { reason } => write!(f, "io error: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for AgentError {}
+
+impl From<OpError> for AgentError {
+    fn from(e: OpError) -> AgentError {
+        match e {
+            OpError::Conflict(p) => AgentError::Conflict { path: p },
+            OpError::NotFound(p) => AgentError::NotFound { path: p },
+            OpError::InvalidInput(reason) => AgentError::InvalidInput { reason },
+            other => AgentError::Io {
+                reason: other.to_string(),
+            },
+        }
+    }
+}
+
+impl From<std::io::Error> for AgentError {
+    fn from(e: std::io::Error) -> AgentError {
+        AgentError::Io {
+            reason: e.to_string(),
+        }
+    }
+}
+
+pub type AgentResult<T> = Result<T, AgentError>;
+
+/// Inverse/forward record for one mutation, for undo/redo.
+#[derive(Debug, Clone)]
+enum Record {
+    Copy { src: PathBuf, dest: PathBuf },
+    Move { from: PathBuf, to: PathBuf },
+    Rename { from: PathBuf, to: PathBuf },
+    CreateDir { path: PathBuf },
+    Trash { original: PathBuf, trashed: PathBuf },
+}
+
+impl Record {
+    fn describe(&self) -> String {
+        match self {
+            Record::Copy { src, dest } => {
+                format!("Copy {} -> {}", src.display(), dest.display())
+            }
+            Record::Move { from, to } => format!("Move {} -> {}", from.display(), to.display()),
+            Record::Rename { from, to } => {
+                format!("Rename {} -> {}", from.display(), to.display())
+            }
+            Record::CreateDir { path } => format!("Create folder {}", path.display()),
+            Record::Trash { original, .. } => format!("Trash {}", original.display()),
+        }
+    }
+}
+
+/// A validated request with canonical paths, ready to execute.
+enum Validated {
+    List {
+        path: PathBuf,
+        include_hidden: bool,
+        limit: usize,
+    },
+    Stat {
+        path: PathBuf,
+    },
+    Search {
+        root: PathBuf,
+        query: String,
+        include_hidden: bool,
+        limit: usize,
+    },
+    ReadText {
+        path: PathBuf,
+        max_bytes: usize,
+    },
+    Copy {
+        src: PathBuf,
+        dest: PathBuf,
+        conflict: AgentConflict,
+    },
+    Move {
+        src: PathBuf,
+        dest: PathBuf,
+        conflict: AgentConflict,
+    },
+    Rename {
+        path: PathBuf,
+        new_name: String,
+        dest: PathBuf,
+    },
+    CreateDir {
+        path: PathBuf,
+    },
+    Trash {
+        path: PathBuf,
+    },
+    Undo,
+    Redo,
+}
+
+impl Validated {
+    fn plan(&self, kind: &'static str, mutates: bool) -> AgentPlan {
+        let (description, paths) = match self {
+            Validated::List { path, .. } => {
+                (format!("List {}", path.display()), vec![path.clone()])
+            }
+            Validated::Stat { path } => (format!("Stat {}", path.display()), vec![path.clone()]),
+            Validated::Search { root, query, .. } => (
+                format!("Search {query:?} under {}", root.display()),
+                vec![root.clone()],
+            ),
+            Validated::ReadText { path, max_bytes } => (
+                format!("Read up to {max_bytes} bytes of {}", path.display()),
+                vec![path.clone()],
+            ),
+            Validated::Copy { src, dest, .. } => (
+                format!("Copy {} -> {}", src.display(), dest.display()),
+                vec![src.clone(), dest.clone()],
+            ),
+            Validated::Move { src, dest, .. } => (
+                format!("Move {} -> {}", src.display(), dest.display()),
+                vec![src.clone(), dest.clone()],
+            ),
+            Validated::Rename { path, dest, .. } => (
+                format!("Rename {} -> {}", path.display(), dest.display()),
+                vec![path.clone(), dest.clone()],
+            ),
+            Validated::CreateDir { path } => (
+                format!("Create folder {}", path.display()),
+                vec![path.clone()],
+            ),
+            Validated::Trash { path } => (
+                format!("Move {} to trash", path.display()),
+                vec![path.clone()],
+            ),
+            Validated::Undo => ("Undo last mutation".to_string(), Vec::new()),
+            Validated::Redo => ("Redo last undone mutation".to_string(), Vec::new()),
+        };
+        AgentPlan {
+            kind,
+            description,
+            mutates,
+            paths,
+        }
+    }
+}
+
+/// A policy-bound agent session. One per requesting agent; not `Sync` —
+/// serialize requests through one instance so audit sequence and the
+/// undo stack stay coherent.
+pub struct Agent {
+    actor: String,
+    policy: AgentPolicy,
+    /// Canonical granted roots.
+    roots: Vec<RootGrant>,
+    /// Canonical trash directory (created on construction). Keep it
+    /// outside the granted roots.
+    trash_dir: PathBuf,
+    audit: Vec<AuditEntry>,
+    next_seq: u64,
+    undo_stack: Vec<Record>,
+    redo_stack: Vec<Record>,
+}
+
+impl Agent {
+    /// Create a session. Roots must exist and be directories; they are
+    /// canonicalized so later checks compare canonical-to-canonical.
+    /// `trash_dir` is created if missing.
+    pub fn new(
+        actor: impl Into<String>,
+        policy: AgentPolicy,
+        trash_dir: impl Into<PathBuf>,
+    ) -> AgentResult<Agent> {
+        let mut roots = Vec::new();
+        for grant in &policy.roots {
+            let canonical = fs::canonicalize(&grant.path).map_err(|_| AgentError::NotFound {
+                path: grant.path.clone(),
+            })?;
+            if !canonical.is_dir() {
+                return Err(AgentError::InvalidInput {
+                    reason: format!("granted root is not a directory: {}", grant.path.display()),
+                });
+            }
+            roots.push(RootGrant {
+                path: canonical,
+                access: grant.access,
+            });
+        }
+        let trash_dir = trash_dir.into();
+        fs::create_dir_all(&trash_dir)?;
+        let trash_dir = fs::canonicalize(&trash_dir)?;
+        Ok(Agent {
+            actor: actor.into(),
+            policy,
+            roots,
+            trash_dir,
+            audit: Vec::new(),
+            next_seq: 1,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        })
+    }
+
+    pub fn actor(&self) -> &str {
+        &self.actor
+    }
+
+    pub fn policy(&self) -> &AgentPolicy {
+        &self.policy
+    }
+
+    pub fn roots(&self) -> &[RootGrant] {
+        &self.roots
+    }
+
+    pub fn audit_log(&self) -> &[AuditEntry] {
+        &self.audit
+    }
+
+    /// Whole audit log as JSON lines (one object per line).
+    pub fn audit_jsonl(&self) -> String {
+        self.audit
+            .iter()
+            .map(|e| e.to_json())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    /// Description of the mutation [`AgentRequest::Undo`] would revert.
+    pub fn peek_undo(&self) -> Option<String> {
+        self.undo_stack.last().map(|r| r.describe())
+    }
+
+    /// Validate a request and describe its effect, without mutating
+    /// anything. Audited as a dry run (including denials).
+    pub fn plan(&mut self, request: &AgentRequest) -> AgentResult<AgentPlan> {
+        match self.validate(request) {
+            Ok(validated) => {
+                let plan = validated.plan(request.kind(), request.is_mutation());
+                self.record_audit(request, AuditOutcome::DryRun, plan.description.clone());
+                Ok(plan)
+            }
+            Err(e) => {
+                let outcome = if e.is_denial() {
+                    AuditOutcome::Denied
+                } else {
+                    AuditOutcome::Failed
+                };
+                self.record_audit(request, outcome, e.to_string());
+                Err(e)
+            }
+        }
+    }
+
+    /// Validate and execute a request. Every attempt is audited.
+    pub fn execute(&mut self, request: AgentRequest) -> AgentResult<AgentResponse> {
+        let result = self.validate(&request).and_then(|v| self.run(v));
+        match &result {
+            Ok(response) => {
+                let detail = match response {
+                    AgentResponse::Undone { description }
+                    | AgentResponse::Redone { description } => description.clone(),
+                    _ => "ok".to_string(),
+                };
+                self.record_audit(&request, AuditOutcome::Completed, detail);
+            }
+            Err(e) => {
+                let outcome = if e.is_denial() {
+                    AuditOutcome::Denied
+                } else {
+                    AuditOutcome::Failed
+                };
+                self.record_audit(&request, outcome, e.to_string());
+            }
+        }
+        result
+    }
+
+    fn record_audit(&mut self, request: &AgentRequest, outcome: AuditOutcome, detail: String) {
+        let entry = AuditEntry {
+            seq: self.next_seq,
+            unix_time: now_unix(),
+            actor: self.actor.clone(),
+            kind: request.kind(),
+            paths: request.audit_paths(),
+            outcome,
+            detail,
+        };
+        self.next_seq += 1;
+        if let Some(file) = &self.policy.audit_file {
+            // Best-effort append; the in-memory log stays authoritative
+            // for this session. A failed sink must not fail the request
+            // after the fact, but it is visible via audit_log() vs file.
+            if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(file) {
+                let _ = writeln!(f, "{}", entry.to_json());
+            }
+        }
+        self.audit.push(entry);
+    }
+
+    // -- policy resolution -------------------------------------------------
+
+    /// Access granted for a canonical path: the longest matching root
+    /// wins, so nested restrictions hold. `None` = outside all roots.
+    fn access_for(&self, canonical: &Path) -> Option<Access> {
+        self.roots
+            .iter()
+            .filter(|g| canonical.starts_with(&g.path))
+            .max_by_key(|g| g.path.as_os_str().len())
+            .map(|g| g.access)
+    }
+
+    fn require(&self, canonical: &Path, needed: Access) -> AgentResult<()> {
+        match self.access_for(canonical) {
+            None => Err(AgentError::OutsideRoot {
+                path: canonical.to_path_buf(),
+            }),
+            Some(granted) if granted >= needed => Ok(()),
+            Some(_) => Err(AgentError::PermissionDenied {
+                reason: format!("{} is in a read-only root", canonical.display()),
+            }),
+        }
+    }
+
+    /// Resolve an existing path: canonicalize (following symlinks, so a
+    /// link escaping its root resolves outside and is denied) and check
+    /// the grant.
+    fn resolve_existing(&self, path: &Path, needed: Access) -> AgentResult<PathBuf> {
+        if fs::symlink_metadata(path).is_err() {
+            return Err(AgentError::NotFound {
+                path: path.to_path_buf(),
+            });
+        }
+        let canonical = fs::canonicalize(path).map_err(|_| AgentError::NotFound {
+            path: path.to_path_buf(),
+        })?;
+        self.require(&canonical, needed)?;
+        Ok(canonical)
+    }
+
+    /// Resolve a destination that may not exist yet. The parent must
+    /// exist (agents create folders explicitly with `CreateDir`), is
+    /// canonicalized (so a symlinked parent cannot smuggle the write
+    /// outside a root), and the final component must be a bare name.
+    fn resolve_destination(&self, dest: &Path) -> AgentResult<PathBuf> {
+        let name = dest.file_name().ok_or_else(|| AgentError::InvalidInput {
+            reason: format!("destination has no file name: {}", dest.display()),
+        })?;
+        let parent = dest.parent().filter(|p| !p.as_os_str().is_empty());
+        let parent = match parent {
+            Some(p) => p.to_path_buf(),
+            None => PathBuf::from("."),
+        };
+        let canonical_parent =
+            fs::canonicalize(&parent).map_err(|_| AgentError::NotFound { path: parent })?;
+        if !canonical_parent.is_dir() {
+            return Err(AgentError::InvalidInput {
+                reason: format!(
+                    "destination parent is not a directory: {}",
+                    canonical_parent.display()
+                ),
+            });
+        }
+        let resolved = canonical_parent.join(name);
+        self.require(&resolved, Access::ReadWrite)?;
+        Ok(resolved)
+    }
+
+    fn reject_root_itself(&self, canonical: &Path, verb: &str) -> AgentResult<()> {
+        if self.roots.iter().any(|g| g.path == canonical) {
+            return Err(AgentError::PermissionDenied {
+                reason: format!(
+                    "cannot {verb} a granted root itself: {}",
+                    canonical.display()
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    /// Preflight a copy source: count files/bytes against the caps and
+    /// reject any descendant symlink whose target escapes the roots
+    /// (the copy engine follows file symlinks, so an unchecked link
+    /// would leak outside content into the destination).
+    fn preflight_copy(&self, src: &Path) -> AgentResult<()> {
+        let mut files: u64 = 0;
+        let mut bytes: u64 = 0;
+        let mut stack = vec![src.to_path_buf()];
+        while let Some(path) = stack.pop() {
+            let meta = fs::symlink_metadata(&path)?;
+            if meta.file_type().is_symlink() {
+                let target = fs::canonicalize(&path)
+                    .map_err(|_| AgentError::NotFound { path: path.clone() })?;
+                // The link itself sits inside a root (checked by the
+                // walk); its target must too.
+                self.require(&target, Access::ReadOnly)?;
+                if target.is_dir() {
+                    return Err(AgentError::PermissionDenied {
+                        reason: format!(
+                            "refusing to copy through directory symlink: {}",
+                            path.display()
+                        ),
+                    });
+                }
+                files += 1;
+                bytes = bytes.saturating_add(fs::metadata(&target).map(|m| m.len()).unwrap_or(0));
+            } else if meta.is_dir() {
+                for item in fs::read_dir(&path)? {
+                    stack.push(item?.path());
+                }
+            } else {
+                files += 1;
+                bytes = bytes.saturating_add(meta.len());
+            }
+            if files > self.policy.max_copy_files {
+                return Err(AgentError::LimitExceeded {
+                    reason: format!("copy exceeds {} files", self.policy.max_copy_files),
+                });
+            }
+            if bytes > self.policy.max_copy_bytes {
+                return Err(AgentError::LimitExceeded {
+                    reason: format!("copy exceeds {} bytes", self.policy.max_copy_bytes),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn validate(&self, request: &AgentRequest) -> AgentResult<Validated> {
+        match request {
+            AgentRequest::List {
+                path,
+                include_hidden,
+                limit,
+            } => {
+                let path = self.resolve_existing(path, Access::ReadOnly)?;
+                if !path.is_dir() {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("not a directory: {}", path.display()),
+                    });
+                }
+                Ok(Validated::List {
+                    path,
+                    include_hidden: *include_hidden,
+                    limit: self.cap(*limit),
+                })
+            }
+            AgentRequest::Stat { path } => Ok(Validated::Stat {
+                path: self.resolve_existing(path, Access::ReadOnly)?,
+            }),
+            AgentRequest::Search {
+                root,
+                query,
+                include_hidden,
+                limit,
+            } => {
+                let root = self.resolve_existing(root, Access::ReadOnly)?;
+                if !root.is_dir() {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("search root is not a directory: {}", root.display()),
+                    });
+                }
+                if query.trim().is_empty() {
+                    return Err(AgentError::InvalidInput {
+                        reason: "empty search query".to_string(),
+                    });
+                }
+                let parsed = parse_query(query);
+                if !parsed.content_phrases().is_empty() && !self.policy.allow_content_search {
+                    return Err(AgentError::PermissionDenied {
+                        reason: "content search is not granted".to_string(),
+                    });
+                }
+                Ok(Validated::Search {
+                    root,
+                    query: query.clone(),
+                    include_hidden: *include_hidden,
+                    limit: self.cap(*limit),
+                })
+            }
+            AgentRequest::ReadText { path, max_bytes } => {
+                let path = self.resolve_existing(path, Access::ReadOnly)?;
+                if path.is_dir() {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("cannot read a directory as text: {}", path.display()),
+                    });
+                }
+                let cap = max_bytes
+                    .unwrap_or(self.policy.max_read_bytes)
+                    .min(self.policy.max_read_bytes);
+                Ok(Validated::ReadText {
+                    path,
+                    max_bytes: cap,
+                })
+            }
+            AgentRequest::Copy {
+                src,
+                dest,
+                conflict,
+            } => {
+                let src = self.resolve_existing(src, Access::ReadOnly)?;
+                let dest = self.resolve_destination(dest)?;
+                self.check_not_into_itself(&src, &dest, "copy")?;
+                self.preflight_copy(&src)?;
+                Ok(Validated::Copy {
+                    src,
+                    dest,
+                    conflict: *conflict,
+                })
+            }
+            AgentRequest::Move {
+                src,
+                dest,
+                conflict,
+            } => {
+                let src = self.resolve_existing(src, Access::ReadWrite)?;
+                self.reject_root_itself(&src, "move")?;
+                let dest = self.resolve_destination(dest)?;
+                self.check_not_into_itself(&src, &dest, "move")?;
+                Ok(Validated::Move {
+                    src,
+                    dest,
+                    conflict: *conflict,
+                })
+            }
+            AgentRequest::Rename { path, new_name } => {
+                if new_name.is_empty()
+                    || new_name.contains('/')
+                    || new_name.contains('\\')
+                    || new_name == "."
+                    || new_name == ".."
+                {
+                    return Err(AgentError::InvalidInput {
+                        reason: format!("bad name: {new_name:?}"),
+                    });
+                }
+                let path = self.resolve_existing(path, Access::ReadWrite)?;
+                self.reject_root_itself(&path, "rename")?;
+                let dest = path
+                    .parent()
+                    .map(|p| p.join(new_name))
+                    .unwrap_or_else(|| PathBuf::from(new_name));
+                self.require(&dest, Access::ReadWrite)?;
+                if fs::symlink_metadata(&dest).is_ok() {
+                    return Err(AgentError::Conflict { path: dest });
+                }
+                Ok(Validated::Rename {
+                    path,
+                    new_name: new_name.clone(),
+                    dest,
+                })
+            }
+            AgentRequest::CreateDir { path } => {
+                let path = self.resolve_destination(path)?;
+                if fs::symlink_metadata(&path).is_ok() {
+                    return Err(AgentError::Conflict { path });
+                }
+                Ok(Validated::CreateDir { path })
+            }
+            AgentRequest::Trash { path } => {
+                if !self.policy.allow_trash {
+                    return Err(AgentError::PermissionDenied {
+                        reason: "trash is not granted".to_string(),
+                    });
+                }
+                let path = self.resolve_existing(path, Access::ReadWrite)?;
+                self.reject_root_itself(&path, "trash")?;
+                Ok(Validated::Trash { path })
+            }
+            AgentRequest::Undo => {
+                if self.undo_stack.is_empty() {
+                    Err(AgentError::NothingToUndo)
+                } else {
+                    Ok(Validated::Undo)
+                }
+            }
+            AgentRequest::Redo => {
+                if self.redo_stack.is_empty() {
+                    Err(AgentError::NothingToRedo)
+                } else {
+                    Ok(Validated::Redo)
+                }
+            }
+        }
+    }
+
+    fn cap(&self, requested: Option<usize>) -> usize {
+        requested
+            .unwrap_or(self.policy.max_entries)
+            .min(self.policy.max_entries)
+    }
+
+    fn check_not_into_itself(&self, src: &Path, dest: &Path, verb: &str) -> AgentResult<()> {
+        if dest == src {
+            return Err(AgentError::InvalidInput {
+                reason: format!("cannot {verb} a path onto itself: {}", src.display()),
+            });
+        }
+        if src.is_dir() && dest.starts_with(src) {
+            return Err(AgentError::InvalidInput {
+                reason: format!(
+                    "cannot {verb} a folder into itself: {} -> {}",
+                    src.display(),
+                    dest.display()
+                ),
+            });
+        }
+        Ok(())
+    }
+
+    // -- execution ---------------------------------------------------------
+
+    fn run(&mut self, validated: Validated) -> AgentResult<AgentResponse> {
+        let cancel = AtomicBool::new(false);
+        match validated {
+            Validated::List {
+                path,
+                include_hidden,
+                limit,
+            } => {
+                let listing = list_directory(&path)?;
+                let mut entries: Vec<AgentEntry> = listing
+                    .entries
+                    .iter()
+                    .filter(|e| include_hidden || !e.is_hidden)
+                    .map(AgentEntry::from)
+                    .collect();
+                entries.sort_by(|a, b| crate::entry::natural_cmp(&a.name, &b.name));
+                let truncated = entries.len() > limit;
+                entries.truncate(limit);
+                Ok(AgentResponse::Listing {
+                    path,
+                    entries,
+                    truncated,
+                })
+            }
+            Validated::Stat { path } => {
+                let entry = Entry::from_path(&path)?;
+                Ok(AgentResponse::Entry(AgentEntry::from(&entry)))
+            }
+            Validated::Search {
+                root,
+                query,
+                include_hidden,
+                limit,
+            } => self.run_search(root, &query, include_hidden, limit),
+            Validated::ReadText { path, max_bytes } => {
+                let bytes = fs::read(&path)?;
+                let truncated = bytes.len() > max_bytes;
+                let text =
+                    String::from_utf8_lossy(&bytes[..bytes.len().min(max_bytes)]).into_owned();
+                Ok(AgentResponse::Text {
+                    path,
+                    text,
+                    truncated,
+                })
+            }
+            Validated::Copy {
+                src,
+                dest,
+                conflict,
+            } => {
+                let actual = copy_path(&src, &dest, conflict.to_ops(), &cancel, &mut |_| {})?;
+                if let Some(actual) = &actual {
+                    self.push_record(Record::Copy {
+                        src: src.clone(),
+                        dest: actual.clone(),
+                    });
+                }
+                Ok(AgentResponse::Copied { src, dest: actual })
+            }
+            Validated::Move {
+                src,
+                dest,
+                conflict,
+            } => {
+                let actual = move_path(&src, &dest, conflict.to_ops(), &cancel, &mut |_| {})?;
+                if let Some(actual) = &actual {
+                    self.push_record(Record::Move {
+                        from: src.clone(),
+                        to: actual.clone(),
+                    });
+                }
+                Ok(AgentResponse::Moved { src, dest: actual })
+            }
+            Validated::Rename {
+                path,
+                new_name,
+                dest,
+            } => {
+                let actual = rename_path(&path, &new_name)?;
+                debug_assert_eq!(actual, dest);
+                self.push_record(Record::Rename {
+                    from: path.clone(),
+                    to: actual.clone(),
+                });
+                Ok(AgentResponse::Renamed {
+                    from: path,
+                    to: actual,
+                })
+            }
+            Validated::CreateDir { path } => {
+                fs::create_dir(&path)?;
+                self.push_record(Record::CreateDir { path: path.clone() });
+                Ok(AgentResponse::CreatedDir { path })
+            }
+            Validated::Trash { path } => {
+                let trashed = self.move_into_trash(&path)?;
+                self.push_record(Record::Trash {
+                    original: path.clone(),
+                    trashed: trashed.clone(),
+                });
+                Ok(AgentResponse::Trashed {
+                    original: path,
+                    trashed,
+                })
+            }
+            Validated::Undo => {
+                let record = self.undo_stack.pop().ok_or(AgentError::NothingToUndo)?;
+                match self.apply_undo(&record) {
+                    Ok(()) => {
+                        let description = record.describe();
+                        self.redo_stack.push(record);
+                        Ok(AgentResponse::Undone { description })
+                    }
+                    Err(e) => {
+                        // Keep the record: a failed undo must not lose
+                        // the ability to retry after fixing the cause.
+                        self.undo_stack.push(record);
+                        Err(e)
+                    }
+                }
+            }
+            Validated::Redo => {
+                let record = self.redo_stack.pop().ok_or(AgentError::NothingToRedo)?;
+                match self.apply_redo(&record) {
+                    Ok(()) => {
+                        let description = record.describe();
+                        self.undo_stack.push(record);
+                        Ok(AgentResponse::Redone { description })
+                    }
+                    Err(e) => {
+                        self.redo_stack.push(record);
+                        Err(e)
+                    }
+                }
+            }
+        }
+    }
+
+    fn run_search(
+        &self,
+        root: PathBuf,
+        query_text: &str,
+        include_hidden: bool,
+        limit: usize,
+    ) -> AgentResult<AgentResponse> {
+        let query = parse_query(query_text);
+        let phrases = query.content_phrases();
+        let mut entries = Vec::new();
+        let mut visited = 0usize;
+        let mut truncated = false;
+        let mut stack = vec![root.clone()];
+        while let Some(dir) = stack.pop() {
+            let read = match fs::read_dir(&dir) {
+                Ok(r) => r,
+                Err(_) => continue,
+            };
+            for item in read.flatten() {
+                if visited >= self.policy.max_search_visited {
+                    truncated = true;
+                    break;
+                }
+                visited += 1;
+                let meta = match item.metadata() {
+                    Ok(m) => m,
+                    Err(_) => continue,
+                };
+                let path = item.path();
+                let name = item.file_name().to_string_lossy().into_owned();
+                let hidden = name.starts_with('.') && name.len() > 1;
+                // Never descend into symlinked dirs or (unless asked)
+                // hidden dirs: the walk stays inside the granted tree.
+                let is_real_dir = meta.is_dir() && !meta.file_type().is_symlink();
+                if is_real_dir && (include_hidden || !hidden) {
+                    stack.push(path.clone());
+                }
+                if hidden && !include_hidden {
+                    continue;
+                }
+                let index_entry = IndexEntry {
+                    name: name.clone(),
+                    path: path.clone(),
+                    is_dir: is_real_dir,
+                    size: if is_real_dir { 0 } else { meta.len() },
+                    modified_unix: meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0),
+                    extension: path
+                        .extension()
+                        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                        .unwrap_or_default(),
+                };
+                if !query.matches(&index_entry) {
+                    continue;
+                }
+                if !phrases.is_empty()
+                    && (is_real_dir
+                        || !read_text_file(&path, MAX_CONTENT_BYTES)
+                            .is_some_and(|text| text_matches_phrases(&text, &phrases)))
+                {
+                    continue;
+                }
+                if entries.len() >= limit {
+                    truncated = true;
+                    continue;
+                }
+                if let Ok(entry) = Entry::from_path(&path) {
+                    entries.push(AgentEntry::from(&entry));
+                }
+            }
+            if truncated && visited >= self.policy.max_search_visited {
+                break;
+            }
+        }
+        entries.sort_by(|a, b| crate::entry::natural_cmp(&a.name, &b.name));
+        Ok(AgentResponse::SearchResults {
+            root,
+            entries,
+            visited,
+            truncated,
+        })
+    }
+
+    fn push_record(&mut self, record: Record) {
+        self.undo_stack.push(record);
+        self.redo_stack.clear();
+    }
+
+    fn move_into_trash(&self, path: &Path) -> AgentResult<PathBuf> {
+        Ok(crate::ops::move_to_trash_in(path, &self.trash_dir)?)
+    }
+
+    /// Re-check that a recorded path is still inside a writable root
+    /// before undo/redo touches it (policy is fixed per session, but
+    /// the filesystem may have changed under us).
+    fn recheck_writable(&self, path: &Path) -> AgentResult<()> {
+        self.require(path, Access::ReadWrite)
+    }
+
+    fn apply_undo(&self, record: &Record) -> AgentResult<()> {
+        let cancel = AtomicBool::new(false);
+        match record {
+            Record::Copy { dest, .. } => {
+                self.recheck_writable(dest)?;
+                // Trash the copy, never permanently delete it.
+                self.move_into_trash(dest)?;
+            }
+            Record::Move { from, to } | Record::Rename { from, to } => {
+                self.recheck_writable(from)?;
+                self.recheck_writable(to)?;
+                move_path(to, from, ConflictPolicy::Fail, &cancel, &mut |_| {})?;
+            }
+            Record::CreateDir { path } => {
+                self.recheck_writable(path)?;
+                if fs::read_dir(path)
+                    .map(|mut d| d.next().is_none())
+                    .unwrap_or(false)
+                {
+                    fs::remove_dir(path)?;
+                } else {
+                    // Gained contents since creation: trash, don't delete.
+                    self.move_into_trash(path)?;
+                }
+            }
+            Record::Trash { original, trashed } => {
+                self.recheck_writable(original)?;
+                if !trashed.starts_with(&self.trash_dir) {
+                    return Err(AgentError::PermissionDenied {
+                        reason: "trashed path is outside the agent trash".to_string(),
+                    });
+                }
+                if let Some(parent) = original.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                move_path(
+                    trashed,
+                    original,
+                    ConflictPolicy::Fail,
+                    &cancel,
+                    &mut |_| {},
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_redo(&self, record: &Record) -> AgentResult<()> {
+        let cancel = AtomicBool::new(false);
+        match record {
+            Record::Copy { src, dest } => {
+                self.recheck_writable(dest)?;
+                copy_path(src, dest, ConflictPolicy::Fail, &cancel, &mut |_| {})?;
+            }
+            Record::Move { from, to } | Record::Rename { from, to } => {
+                self.recheck_writable(from)?;
+                self.recheck_writable(to)?;
+                move_path(from, to, ConflictPolicy::Fail, &cancel, &mut |_| {})?;
+            }
+            Record::CreateDir { path } => {
+                self.recheck_writable(path)?;
+                fs::create_dir(path)?;
+            }
+            Record::Trash { original, trashed } => {
+                self.recheck_writable(original)?;
+                move_path(
+                    original,
+                    trashed,
+                    ConflictPolicy::Fail,
+                    &cancel,
+                    &mut |_| {},
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::entry::testutil::TempDir;
+
+    struct Fixture {
+        dir: TempDir,
+        root: PathBuf,
+        outside: PathBuf,
+        trash: PathBuf,
+    }
+
+    fn fixture(tag: &str) -> Fixture {
+        let dir = TempDir::new(tag);
+        let root = dir.mkdir("root");
+        let outside = dir.mkdir("outside");
+        let trash = dir.path().join("agent-trash");
+        Fixture {
+            dir,
+            root: fs::canonicalize(root).unwrap(),
+            outside: fs::canonicalize(outside).unwrap(),
+            trash,
+        }
+    }
+
+    fn rw_agent(f: &Fixture) -> Agent {
+        Agent::new(
+            "test-agent",
+            AgentPolicy::read_write(&f.root).with_trash(true),
+            &f.trash,
+        )
+        .unwrap()
+    }
+
+    fn list(path: &Path) -> AgentRequest {
+        AgentRequest::List {
+            path: path.to_path_buf(),
+            include_hidden: false,
+            limit: None,
+        }
+    }
+
+    #[test]
+    fn empty_policy_denies_everything() {
+        let f = fixture("agent-empty");
+        let mut agent = Agent::new("a", AgentPolicy::default(), &f.trash).unwrap();
+        let err = agent.execute(list(&f.root)).unwrap_err();
+        assert!(matches!(err, AgentError::OutsideRoot { .. }));
+        assert_eq!(agent.audit_log()[0].outcome, AuditOutcome::Denied);
+    }
+
+    #[test]
+    fn outside_root_is_denied_for_read_and_write() {
+        let f = fixture("agent-outside");
+        fs::write(f.outside.join("secret.txt"), b"s").unwrap();
+        fs::write(f.root.join("ok.txt"), b"ok").unwrap();
+        let mut agent = rw_agent(&f);
+        assert!(matches!(
+            agent.execute(list(&f.outside)),
+            Err(AgentError::OutsideRoot { .. })
+        ));
+        // Traversal out of the root is resolved before the check.
+        let sneaky = f.root.join("../outside/secret.txt");
+        assert!(matches!(
+            agent.execute(AgentRequest::ReadText {
+                path: sneaky,
+                max_bytes: None
+            }),
+            Err(AgentError::OutsideRoot { .. })
+        ));
+        // Copying out of the root is denied at the destination.
+        assert!(matches!(
+            agent.execute(AgentRequest::Copy {
+                src: f.root.join("ok.txt"),
+                dest: f.outside.join("stolen.txt"),
+                conflict: AgentConflict::Fail,
+            }),
+            Err(AgentError::OutsideRoot { .. })
+        ));
+        assert!(!f.outside.join("stolen.txt").exists());
+    }
+
+    #[test]
+    fn read_only_root_allows_reads_denies_mutations() {
+        let f = fixture("agent-ro");
+        fs::write(f.root.join("a.txt"), b"hello").unwrap();
+        let mut agent = Agent::new(
+            "reader",
+            AgentPolicy::read_only(&f.root).with_trash(true),
+            &f.trash,
+        )
+        .unwrap();
+        assert!(matches!(
+            agent.execute(list(&f.root)).unwrap(),
+            AgentResponse::Listing { entries, .. } if entries.len() == 1
+        ));
+        for req in [
+            AgentRequest::Copy {
+                src: f.root.join("a.txt"),
+                dest: f.root.join("b.txt"),
+                conflict: AgentConflict::Fail,
+            },
+            AgentRequest::Move {
+                src: f.root.join("a.txt"),
+                dest: f.root.join("b.txt"),
+                conflict: AgentConflict::Fail,
+            },
+            AgentRequest::Rename {
+                path: f.root.join("a.txt"),
+                new_name: "b.txt".into(),
+            },
+            AgentRequest::CreateDir {
+                path: f.root.join("sub"),
+            },
+            AgentRequest::Trash {
+                path: f.root.join("a.txt"),
+            },
+        ] {
+            assert!(
+                matches!(agent.execute(req), Err(AgentError::PermissionDenied { .. })),
+                "mutation under read-only root must be denied"
+            );
+        }
+        assert_eq!(fs::read(f.root.join("a.txt")).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn nested_read_only_root_wins_over_read_write_parent() {
+        let f = fixture("agent-nested");
+        let vault = f.root.join("vault");
+        fs::create_dir(&vault).unwrap();
+        fs::write(vault.join("keep.txt"), b"k").unwrap();
+        let policy = AgentPolicy::read_write(&f.root)
+            .grant(&vault, Access::ReadOnly)
+            .with_trash(true);
+        let mut agent = Agent::new("a", policy, &f.trash).unwrap();
+        assert!(matches!(
+            agent.execute(AgentRequest::Trash {
+                path: vault.join("keep.txt")
+            }),
+            Err(AgentError::PermissionDenied { .. })
+        ));
+        // The rest of the parent root stays writable.
+        assert!(agent
+            .execute(AgentRequest::CreateDir {
+                path: f.root.join("work")
+            })
+            .is_ok());
+    }
+
+    #[test]
+    fn list_stat_search_read_happy_path_with_caps() {
+        let f = fixture("agent-reads");
+        fs::write(f.root.join("report.pdf"), b"%PDF").unwrap();
+        fs::write(f.root.join("notes.txt"), b"hello agent").unwrap();
+        fs::write(f.root.join(".hidden"), b"h").unwrap();
+        fs::create_dir(f.root.join("sub")).unwrap();
+        fs::write(f.root.join("sub/report2.pdf"), b"%PDF2").unwrap();
+        let mut agent = rw_agent(&f);
+
+        let AgentResponse::Listing {
+            entries, truncated, ..
+        } = agent.execute(list(&f.root)).unwrap()
+        else {
+            panic!("expected listing");
+        };
+        assert_eq!(entries.len(), 3); // hidden excluded
+        assert!(!truncated);
+
+        let AgentResponse::Entry(entry) = agent
+            .execute(AgentRequest::Stat {
+                path: f.root.join("report.pdf"),
+            })
+            .unwrap()
+        else {
+            panic!("expected entry");
+        };
+        assert_eq!(entry.kind, "Document");
+        assert_eq!(entry.size, 4);
+
+        let AgentResponse::SearchResults { entries, .. } = agent
+            .execute(AgentRequest::Search {
+                root: f.root.clone(),
+                query: "ext:pdf".into(),
+                include_hidden: false,
+                limit: None,
+            })
+            .unwrap()
+        else {
+            panic!("expected search results");
+        };
+        assert_eq!(entries.len(), 2);
+
+        let AgentResponse::Text {
+            text, truncated, ..
+        } = agent
+            .execute(AgentRequest::ReadText {
+                path: f.root.join("notes.txt"),
+                max_bytes: Some(5),
+            })
+            .unwrap()
+        else {
+            panic!("expected text");
+        };
+        assert_eq!(text, "hello");
+        assert!(truncated);
+    }
+
+    #[test]
+    fn copy_conflict_policies_never_overwrite() {
+        let f = fixture("agent-copy");
+        fs::write(f.root.join("a.txt"), b"new").unwrap();
+        fs::write(f.root.join("b.txt"), b"old").unwrap();
+        let mut agent = rw_agent(&f);
+        let copy = |conflict| AgentRequest::Copy {
+            src: f.root.join("a.txt"),
+            dest: f.root.join("b.txt"),
+            conflict,
+        };
+        assert!(matches!(
+            agent.execute(copy(AgentConflict::Fail)),
+            Err(AgentError::Conflict { .. })
+        ));
+        let AgentResponse::Copied { dest, .. } = agent.execute(copy(AgentConflict::Skip)).unwrap()
+        else {
+            panic!("expected copied");
+        };
+        assert_eq!(dest, None);
+        assert_eq!(fs::read(f.root.join("b.txt")).unwrap(), b"old");
+        let AgentResponse::Copied { dest, .. } =
+            agent.execute(copy(AgentConflict::Rename)).unwrap()
+        else {
+            panic!("expected copied");
+        };
+        assert_eq!(dest.unwrap().file_name().unwrap(), "b (1).txt");
+        assert_eq!(fs::read(f.root.join("b.txt")).unwrap(), b"old");
+    }
+
+    #[test]
+    fn copy_undo_trashes_copy_and_redo_recopies() {
+        let f = fixture("agent-copy-undo");
+        fs::write(f.root.join("a.txt"), b"data").unwrap();
+        let mut agent = rw_agent(&f);
+        agent
+            .execute(AgentRequest::Copy {
+                src: f.root.join("a.txt"),
+                dest: f.root.join("b.txt"),
+                conflict: AgentConflict::Fail,
+            })
+            .unwrap();
+        assert!(agent.can_undo());
+        assert!(agent.peek_undo().unwrap().contains("Copy"));
+        agent.execute(AgentRequest::Undo).unwrap();
+        assert!(!f.root.join("b.txt").exists());
+        // The copy went to trash, not oblivion.
+        assert!(f.trash.join("b.txt").exists());
+        agent.execute(AgentRequest::Redo).unwrap();
+        assert_eq!(fs::read(f.root.join("b.txt")).unwrap(), b"data");
+    }
+
+    #[test]
+    fn move_rename_create_dir_and_undo_chain() {
+        let f = fixture("agent-mutations");
+        fs::write(f.root.join("a.txt"), b"x").unwrap();
+        let mut agent = rw_agent(&f);
+        agent
+            .execute(AgentRequest::CreateDir {
+                path: f.root.join("docs"),
+            })
+            .unwrap();
+        agent
+            .execute(AgentRequest::Move {
+                src: f.root.join("a.txt"),
+                dest: f.root.join("docs/a.txt"),
+                conflict: AgentConflict::Fail,
+            })
+            .unwrap();
+        agent
+            .execute(AgentRequest::Rename {
+                path: f.root.join("docs/a.txt"),
+                new_name: "final.txt".into(),
+            })
+            .unwrap();
+        assert!(f.root.join("docs/final.txt").exists());
+        // Undo rename, move, create-dir in reverse order.
+        agent.execute(AgentRequest::Undo).unwrap();
+        assert!(f.root.join("docs/a.txt").exists());
+        agent.execute(AgentRequest::Undo).unwrap();
+        assert!(f.root.join("a.txt").exists());
+        agent.execute(AgentRequest::Undo).unwrap();
+        assert!(!f.root.join("docs").exists());
+        assert!(matches!(
+            agent.execute(AgentRequest::Undo),
+            Err(AgentError::NothingToUndo)
+        ));
+    }
+
+    #[test]
+    fn trash_needs_grant_and_undo_restores() {
+        let f = fixture("agent-trash");
+        fs::write(f.root.join("a.txt"), b"keep me").unwrap();
+        let mut no_trash = Agent::new("a", AgentPolicy::read_write(&f.root), &f.trash).unwrap();
+        assert!(matches!(
+            no_trash.execute(AgentRequest::Trash {
+                path: f.root.join("a.txt")
+            }),
+            Err(AgentError::PermissionDenied { .. })
+        ));
+
+        let mut agent = rw_agent(&f);
+        let AgentResponse::Trashed { trashed, .. } = agent
+            .execute(AgentRequest::Trash {
+                path: f.root.join("a.txt"),
+            })
+            .unwrap()
+        else {
+            panic!("expected trashed");
+        };
+        assert!(!f.root.join("a.txt").exists() && trashed.exists());
+        agent.execute(AgentRequest::Undo).unwrap();
+        assert_eq!(fs::read(f.root.join("a.txt")).unwrap(), b"keep me");
+        agent.execute(AgentRequest::Redo).unwrap();
+        assert!(!f.root.join("a.txt").exists());
+    }
+
+    #[test]
+    fn root_itself_and_into_itself_are_denied() {
+        let f = fixture("agent-root-guard");
+        fs::create_dir(f.root.join("sub")).unwrap();
+        let mut agent = rw_agent(&f);
+        for req in [
+            AgentRequest::Trash {
+                path: f.root.clone(),
+            },
+            AgentRequest::Move {
+                src: f.root.clone(),
+                dest: f.root.join("sub/root-copy"),
+                conflict: AgentConflict::Fail,
+            },
+            AgentRequest::Copy {
+                src: f.root.join("sub"),
+                dest: f.root.join("sub/inner"),
+                conflict: AgentConflict::Fail,
+            },
+            AgentRequest::Copy {
+                src: f.root.join("sub"),
+                dest: f.root.join("sub"),
+                conflict: AgentConflict::Rename,
+            },
+        ] {
+            assert!(agent.execute(req).is_err());
+        }
+        assert!(f.root.join("sub").exists());
+    }
+
+    #[test]
+    fn plan_validates_without_mutating_and_audits() {
+        let f = fixture("agent-plan");
+        fs::write(f.root.join("a.txt"), b"x").unwrap();
+        let mut agent = rw_agent(&f);
+        let plan = agent
+            .plan(&AgentRequest::Copy {
+                src: f.root.join("a.txt"),
+                dest: f.root.join("b.txt"),
+                conflict: AgentConflict::Fail,
+            })
+            .unwrap();
+        assert!(plan.mutates);
+        assert!(plan.description.contains("Copy"));
+        assert!(!f.root.join("b.txt").exists());
+        // A denied plan is audited as denied, not dry-run.
+        assert!(agent.plan(&list(&f.outside)).is_err());
+        let outcomes: Vec<AuditOutcome> = agent.audit_log().iter().map(|e| e.outcome).collect();
+        assert_eq!(outcomes, vec![AuditOutcome::DryRun, AuditOutcome::Denied]);
+    }
+
+    #[test]
+    fn audit_log_and_jsonl_sink_cover_every_attempt() {
+        let f = fixture("agent-audit");
+        fs::write(f.root.join("a.txt"), b"x").unwrap();
+        let audit_file = f.dir.path().join("audit.jsonl");
+        let policy = AgentPolicy::read_write(&f.root)
+            .with_trash(true)
+            .with_audit_file(&audit_file);
+        let mut agent = Agent::new("audited-agent", policy, &f.trash).unwrap();
+        agent.execute(list(&f.root)).unwrap();
+        let _ = agent.execute(list(&f.outside));
+        agent
+            .execute(AgentRequest::Trash {
+                path: f.root.join("a.txt"),
+            })
+            .unwrap();
+        let log = agent.audit_log();
+        assert_eq!(log.len(), 3);
+        assert_eq!(log[0].seq, 1);
+        assert_eq!(log[2].kind, "trash");
+        assert_eq!(log[1].outcome, AuditOutcome::Denied);
+        let jsonl = agent.audit_jsonl();
+        assert_eq!(jsonl.lines().count(), 3);
+        assert!(jsonl.contains("\"actor\":\"audited-agent\""));
+        let on_disk = fs::read_to_string(&audit_file).unwrap();
+        assert_eq!(on_disk.lines().count(), 3);
+        assert_eq!(on_disk.trim_end(), jsonl);
+    }
+
+    #[test]
+    fn content_search_needs_its_own_grant() {
+        let f = fixture("agent-content");
+        fs::write(f.root.join("notes.txt"), b"the launch code is crab").unwrap();
+        let search = || AgentRequest::Search {
+            root: f.root.clone(),
+            query: "content:crab".into(),
+            include_hidden: false,
+            limit: None,
+        };
+        let mut agent = rw_agent(&f);
+        assert!(matches!(
+            agent.execute(search()),
+            Err(AgentError::PermissionDenied { .. })
+        ));
+        let policy = AgentPolicy::read_write(&f.root).with_content_search(true);
+        let mut agent = Agent::new("a", policy, &f.trash).unwrap();
+        let AgentResponse::SearchResults { entries, .. } = agent.execute(search()).unwrap() else {
+            panic!("expected search results");
+        };
+        assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
+    fn copy_limits_are_checked_before_copying() {
+        let f = fixture("agent-limits");
+        fs::write(f.root.join("big.bin"), vec![0u8; 2048]).unwrap();
+        let policy = AgentPolicy::read_write(&f.root).with_limits(10, 100, 1024, 10, 1024);
+        let mut agent = Agent::new("a", policy, &f.trash).unwrap();
+        assert!(matches!(
+            agent.execute(AgentRequest::Copy {
+                src: f.root.join("big.bin"),
+                dest: f.root.join("copy.bin"),
+                conflict: AgentConflict::Fail,
+            }),
+            Err(AgentError::LimitExceeded { .. })
+        ));
+        assert!(!f.root.join("copy.bin").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_escape_is_denied_everywhere() {
+        use std::os::unix::fs::symlink;
+        let f = fixture("agent-symlink");
+        fs::write(f.outside.join("secret.txt"), b"s").unwrap();
+        symlink(f.outside.join("secret.txt"), f.root.join("link.txt")).unwrap();
+        symlink(&f.outside, f.root.join("linkdir")).unwrap();
+        fs::create_dir(f.root.join("tree")).unwrap();
+        fs::write(f.root.join("tree/ok.txt"), b"ok").unwrap();
+        symlink(f.outside.join("secret.txt"), f.root.join("tree/escape.txt")).unwrap();
+        let mut agent = rw_agent(&f);
+        // Reading through an escaping link.
+        assert!(matches!(
+            agent.execute(AgentRequest::ReadText {
+                path: f.root.join("link.txt"),
+                max_bytes: None
+            }),
+            Err(AgentError::OutsideRoot { .. })
+        ));
+        // Writing through a symlinked parent directory.
+        assert!(matches!(
+            agent.execute(AgentRequest::Copy {
+                src: f.root.join("tree/ok.txt"),
+                dest: f.root.join("linkdir/stolen.txt"),
+                conflict: AgentConflict::Fail,
+            }),
+            Err(AgentError::OutsideRoot { .. })
+        ));
+        // Copying a tree that contains an escaping link.
+        assert!(matches!(
+            agent.execute(AgentRequest::Copy {
+                src: f.root.join("tree"),
+                dest: f.root.join("tree-copy"),
+                conflict: AgentConflict::Fail,
+            }),
+            Err(AgentError::OutsideRoot { .. })
+        ));
+        assert!(!f.root.join("tree-copy").exists());
+        assert!(!f.outside.join("stolen.txt").exists());
+    }
+
+    #[test]
+    fn destination_parent_must_exist() {
+        let f = fixture("agent-dest-parent");
+        fs::write(f.root.join("a.txt"), b"x").unwrap();
+        let mut agent = rw_agent(&f);
+        assert!(matches!(
+            agent.execute(AgentRequest::Copy {
+                src: f.root.join("a.txt"),
+                dest: f.root.join("missing/b.txt"),
+                conflict: AgentConflict::Fail,
+            }),
+            Err(AgentError::NotFound { .. })
+        ));
+    }
+}
