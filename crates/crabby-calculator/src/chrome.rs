@@ -360,13 +360,7 @@ pub fn card(p: &mut Painter, r: Rect, pal: &Pal, glass: bool) {
         p.glass_panel(r, 10.0, pal.card, 7.0);
         p.border(r, 10.0, 1.0, pal.border);
     } else {
-        p.shadow(
-            r,
-            10.0,
-            Point::new(0.0, 2.0),
-            6.0,
-            Color::BLACK.with_alpha(18),
-        );
+        p.shadow(r, 10.0, Point::new(0.0, 2.0), 6.0, Color::BLACK.with_alpha(18));
         p.rounded_rect(r, 10.0, pal.card);
         p.border(r, 10.0, 1.0, pal.border);
     }
@@ -523,6 +517,7 @@ pub fn draw_statusbar(
 }
 
 #[derive(Clone, Copy, PartialEq)]
+#[allow(dead_code)]
 pub enum Btn {
     Normal,
     /// Operator/function key: tinted fill, muted ink.
@@ -546,7 +541,11 @@ pub fn button(
     size: f32,
 ) {
     let (fill, ink, bold) = match style {
-        Btn::Normal => (if hover { pal.card_sel } else { pal.key }, pal.ink, false),
+        Btn::Normal => (
+            if hover { pal.card_sel } else { pal.key },
+            pal.ink,
+            false,
+        ),
         Btn::Op => (
             if hover { pal.card_sel } else { pal.key_op },
             pal.ink,
@@ -581,6 +580,7 @@ pub fn button(
     );
 }
 
+#[allow(dead_code)]
 pub fn chip(text: &Text, p: &mut Painter, label: &str, x: f32, y: f32, pal: &Pal) -> f32 {
     let w = text.width(label, 11.5) + 18.0;
     p.rounded_rect(Rect::new(x, y, w, 22.0), 11.0, pal.chip);
