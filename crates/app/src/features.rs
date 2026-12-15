@@ -513,7 +513,7 @@ impl App {
             32.0,
             Color::from_argb_u32(0x6600_0000),
         );
-        p.rounded_rect(r, 16.0, t.surface);
+        p.rounded_rect(r, 16.0, t.dialog_surface());
         p.border(r, 16.0, 1.0, t.border);
         let cache = self.preview_cache.borrow();
         let Some(prev) = cache.as_ref() else {
@@ -1252,7 +1252,7 @@ impl App {
             28.0,
             Color::from_argb_u32(0x5500_0000),
         );
-        p.rounded_rect(r, 14.0, t.surface);
+        p.rounded_rect(r, 14.0, t.dialog_surface());
         p.border(r, 14.0, 1.0, t.border);
         self.draw_field(
             p,
@@ -1334,7 +1334,7 @@ impl App {
             28.0,
             Color::from_argb_u32(0x5500_0000),
         );
-        p.rounded_rect(r, 14.0, t.surface);
+        p.rounded_rect(r, 14.0, t.dialog_surface());
         p.border(r, 14.0, 1.0, t.border);
         text.draw(
             p,
@@ -1885,7 +1885,7 @@ impl App {
             28.0,
             Color::from_argb_u32(0x5500_0000),
         );
-        p.rounded_rect(r, 14.0, t.surface);
+        p.rounded_rect(r, 14.0, t.dialog_surface());
         p.border(r, 14.0, 1.0, t.border);
         text.draw(
             p,
@@ -2313,7 +2313,7 @@ impl App {
             28.0,
             Color::from_argb_u32(0x5500_0000),
         );
-        p.rounded_rect(r, 14.0, t.surface);
+        p.rounded_rect(r, 14.0, t.dialog_surface());
         p.border(r, 14.0, 1.0, t.border);
         text.draw(
             p,
@@ -2888,7 +2888,7 @@ impl App {
             32.0,
             Color::from_argb_u32(0x5500_0000),
         );
-        p.rounded_rect(r, 16.0, t.surface);
+        p.rounded_rect(r, 16.0, t.dialog_surface());
         p.border(r, 16.0, 1.0, t.border);
         let heading = global
             .title
