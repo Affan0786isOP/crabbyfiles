@@ -358,3 +358,816 @@ mod tests {
         assert_eq!(human_kb(2_097_152), "2.0 GiB");
     }
 }
+
+// ---------- P0 shell basics: config, crab SVG, notifications,
+// clipboard history, calculator, screenshot ----------
+
+/// Normalize `#rgb`/`#rrggbb` (leading `#` optional) to `#rrggbb`.
+pub fn normalize_hex_color(s: &str) -> Option<String> {
+    let hex = s.trim().strip_prefix('#').unwrap_or(s.trim());
+    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    match hex.len() {
+        3 => Some(format!(
+            "#{}",
+            hex.bytes()
+                .flat_map(|b| [b, b])
+                .map(|b| (b as char).to_ascii_lowercase())
+                .collect::<String>()
+        )),
+        6 => Some(format!("#{}", hex.to_ascii_lowercase())),
+        _ => None,
+    }
+}
+
+/// Customizable crab mark colors (brand defaults from
+/// `brand/logo/crabbyfiles-icon.svg`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CrabStyle {
+    pub body: String,
+    pub dark: String,
+    pub belly: String,
+    pub background: String,
+    pub plate: bool,
+}
+impl Default for CrabStyle {
+    fn default() -> Self {
+        Self {
+            body: "#f06423".into(),
+            dark: "#c74818".into(),
+            belly: "#fff3e0".into(),
+            background: "#1e3a5f".into(),
+            plate: true,
+        }
+    }
+}
+impl CrabStyle {
+    fn valid(&self) -> CrabStyle {
+        let d = CrabStyle::default();
+        CrabStyle {
+            body: normalize_hex_color(&self.body).unwrap_or(d.body),
+            dark: normalize_hex_color(&self.dark).unwrap_or(d.dark),
+            belly: normalize_hex_color(&self.belly).unwrap_or(d.belly),
+            background: normalize_hex_color(&self.background).unwrap_or(d.background),
+            plate: self.plate,
+        }
+    }
+}
+
+/// The crab mark as a standalone SVG string, geometry mirroring the
+/// brand icon. Colors are validated, so user config can never inject
+/// markup. `size` is clamped to 16..=1024.
+pub fn crab_svg(style: &CrabStyle, size: u32) -> String {
+    let s = style.valid();
+    let size = size.clamp(16, 1024);
+    let plate = if s.plate {
+        format!(
+            "<rect x=\"14\" y=\"14\" width=\"228\" height=\"228\" rx=\"52\" fill=\"{}\"/>",
+            s.background
+        )
+    } else {
+        String::new()
+    };
+    // Claw notches are cut with the plate color; without a plate use
+    // transparency via a mask-free approximation (background color).
+    format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 256 256\" width=\"{size}\" height=\"{size}\" role=\"img\" aria-label=\"Crabby\">\n{plate}\n<g stroke=\"{dark}\" stroke-width=\"15\" stroke-linecap=\"round\"><path d=\"M80 146 L22 182\"/><path d=\"M80 166 L16 208\"/><path d=\"M80 186 L22 228\"/><path d=\"M176 146 L234 182\"/><path d=\"M176 166 L240 208\"/><path d=\"M176 186 L234 228\"/></g>\n<g stroke=\"{body}\" stroke-width=\"24\" stroke-linecap=\"round\"><path d=\"M76 132 L50 98\"/><path d=\"M180 132 L206 98\"/></g>\n<circle cx=\"46\" cy=\"84\" r=\"34\" fill=\"{body}\"/><circle cx=\"210\" cy=\"84\" r=\"34\" fill=\"{body}\"/>\n<circle cx=\"20\" cy=\"66\" r=\"20\" fill=\"{bg}\"/><circle cx=\"236\" cy=\"66\" r=\"20\" fill=\"{bg}\"/>\n<ellipse cx=\"128\" cy=\"152\" rx=\"66\" ry=\"46\" fill=\"{body}\"/>\n<ellipse cx=\"128\" cy=\"168\" rx=\"42\" ry=\"26\" fill=\"{belly}\"/>\n<g stroke=\"{dark}\" stroke-width=\"11\" stroke-linecap=\"round\"><path d=\"M102 118 L102 92\"/><path d=\"M154 118 L154 92\"/></g>\n<circle cx=\"102\" cy=\"84\" r=\"16\" fill=\"{belly}\"/><circle cx=\"154\" cy=\"84\" r=\"16\" fill=\"{belly}\"/>\n<circle cx=\"102\" cy=\"86\" r=\"8\" fill=\"#182030\"/><circle cx=\"154\" cy=\"86\" r=\"8\" fill=\"#182030\"/>\n<path d=\"M110 162 a20 13 0 0 0 36 0\" fill=\"none\" stroke=\"#182030\" stroke-width=\"5\" stroke-linecap=\"round\"/>\n</svg>\n",
+        dark = s.dark,
+        body = s.body,
+        belly = s.belly,
+        bg = s.background,
+    )
+}
+
+/// User-customizable shell settings. Plain `key=value` text at
+/// `~/.config/crabby-shell/config` (or `$XDG_CONFIG_HOME/...`);
+/// unknown keys are ignored, invalid values fall back to defaults.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShellConfig {
+    pub start_label: String,
+    pub accent: String,
+    pub crab: CrabStyle,
+    /// (label, exec) pairs; exec may be an internal `@view` target.
+    pub pinned: Vec<(String, String)>,
+    pub bar_height: u32,
+    pub show_clock: bool,
+    pub notifications_enabled: bool,
+    pub clipboard_history_max: usize,
+}
+impl Default for ShellConfig {
+    fn default() -> Self {
+        Self {
+            start_label: "Start".into(),
+            accent: "#f06423".into(),
+            crab: CrabStyle::default(),
+            pinned: [
+                ("Files", "crabbyfiles"),
+                ("Terminal", "xterm"),
+                ("Browser", "firefox"),
+                ("Tasks", "@tasks"),
+                ("Control", "@control"),
+            ]
+            .iter()
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .collect(),
+            bar_height: 56,
+            show_clock: true,
+            notifications_enabled: true,
+            clipboard_history_max: 30,
+        }
+    }
+}
+impl ShellConfig {
+    pub fn parse(text: &str) -> ShellConfig {
+        let mut c = ShellConfig::default();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let (k, v) = (k.trim(), v.trim());
+            match k {
+                "start_label" if !v.is_empty() => {
+                    c.start_label = v.chars().take(16).collect();
+                }
+                "accent" => {
+                    if let Some(h) = normalize_hex_color(v) {
+                        c.accent = h;
+                    }
+                }
+                "crab_body" => {
+                    if let Some(h) = normalize_hex_color(v) {
+                        c.crab.body = h;
+                    }
+                }
+                "crab_dark" => {
+                    if let Some(h) = normalize_hex_color(v) {
+                        c.crab.dark = h;
+                    }
+                }
+                "crab_belly" => {
+                    if let Some(h) = normalize_hex_color(v) {
+                        c.crab.belly = h;
+                    }
+                }
+                "crab_background" => {
+                    if let Some(h) = normalize_hex_color(v) {
+                        c.crab.background = h;
+                    }
+                }
+                "crab_plate" => c.crab.plate = v != "false",
+                "bar_height" => {
+                    if let Ok(n) = v.parse::<u32>() {
+                        c.bar_height = n.clamp(44, 72);
+                    }
+                }
+                "show_clock" => c.show_clock = v != "false",
+                "notifications" => c.notifications_enabled = v != "false",
+                "clipboard_history_max" => {
+                    if let Ok(n) = v.parse::<usize>() {
+                        c.clipboard_history_max = n.clamp(1, 200);
+                    }
+                }
+                // pinned=Files:crabbyfiles;Terminal:xterm;Tasks:@tasks
+                "pinned" => {
+                    let items: Vec<(String, String)> = v
+                        .split(';')
+                        .filter_map(|item| {
+                            let (label, exec) = item.split_once(':')?;
+                            let (label, exec) = (label.trim(), exec.trim());
+                            (!label.is_empty() && !exec.is_empty())
+                                .then(|| (label.to_string(), exec.to_string()))
+                        })
+                        .take(10)
+                        .collect();
+                    if !items.is_empty() {
+                        c.pinned = items;
+                    }
+                }
+                _ => {}
+            }
+        }
+        c
+    }
+    pub fn to_text(&self) -> String {
+        format!(
+            "# Crabby Shell config\nstart_label={}\naccent={}\ncrab_body={}\ncrab_dark={}\ncrab_belly={}\ncrab_background={}\ncrab_plate={}\nbar_height={}\nshow_clock={}\nnotifications={}\nclipboard_history_max={}\npinned={}\n",
+            self.start_label,
+            self.accent,
+            self.crab.body,
+            self.crab.dark,
+            self.crab.belly,
+            self.crab.background,
+            self.crab.plate,
+            self.bar_height,
+            self.show_clock,
+            self.notifications_enabled,
+            self.clipboard_history_max,
+            self.pinned
+                .iter()
+                .map(|(l, e)| format!("{l}:{e}"))
+                .collect::<Vec<_>>()
+                .join(";"),
+        )
+    }
+}
+pub fn config_path() -> PathBuf {
+    if let Ok(p) = std::env::var("CRABBY_SHELL_CONFIG") {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    let base = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|h| PathBuf::from(h).join(".config"))
+        })
+        .unwrap_or_else(|| PathBuf::from(".config"));
+    base.join("crabby-shell/config")
+}
+pub fn load_config() -> ShellConfig {
+    std::fs::read_to_string(config_path())
+        .map(|t| ShellConfig::parse(&t))
+        .unwrap_or_default()
+}
+
+// ----- notifications -----
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Urgency {
+    Low,
+    Normal,
+    Critical,
+}
+#[derive(Clone, Debug, PartialEq)]
+pub struct Notification {
+    pub id: u64,
+    pub app: String,
+    pub title: String,
+    pub body: String,
+    pub urgency: Urgency,
+    pub created_unix: i64,
+    pub read: bool,
+}
+#[derive(Clone, Debug)]
+pub struct NotificationCenter {
+    items: Vec<Notification>,
+    next_id: u64,
+    pub max: usize,
+}
+impl Default for NotificationCenter {
+    fn default() -> Self {
+        Self {
+            items: Vec::new(),
+            next_id: 1,
+            max: 50,
+        }
+    }
+}
+impl NotificationCenter {
+    pub fn push(
+        &mut self,
+        app: &str,
+        title: &str,
+        body: &str,
+        urgency: Urgency,
+        now_unix: i64,
+    ) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.items.insert(
+            0,
+            Notification {
+                id,
+                app: app.into(),
+                title: title.into(),
+                body: body.into(),
+                urgency,
+                created_unix: now_unix,
+                read: false,
+            },
+        );
+        // Cap: drop oldest read first, then oldest overall (never the new one).
+        while self.items.len() > self.max.max(1) {
+            let idx = self
+                .items
+                .iter()
+                .rposition(|n| n.read && n.id != id)
+                .unwrap_or(self.items.len() - 1);
+            self.items.remove(idx);
+        }
+        id
+    }
+    pub fn items(&self) -> &[Notification] {
+        &self.items
+    }
+    pub fn unread(&self) -> usize {
+        self.items.iter().filter(|n| !n.read).count()
+    }
+    pub fn mark_all_read(&mut self) {
+        for n in &mut self.items {
+            n.read = true;
+        }
+    }
+    pub fn dismiss(&mut self, id: u64) -> bool {
+        let before = self.items.len();
+        self.items.retain(|n| n.id != id);
+        self.items.len() != before
+    }
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+    /// Remove non-critical notifications older than `ttl_secs`.
+    pub fn expire(&mut self, now_unix: i64, ttl_secs: i64) -> usize {
+        let before = self.items.len();
+        self.items
+            .retain(|n| n.urgency == Urgency::Critical || now_unix - n.created_unix < ttl_secs);
+        before - self.items.len()
+    }
+}
+
+// ----- clipboard history -----
+#[derive(Clone, Debug)]
+pub struct ClipboardHistory {
+    entries: Vec<String>,
+    pub max: usize,
+}
+impl ClipboardHistory {
+    pub fn new(max: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            max: max.clamp(1, 200),
+        }
+    }
+    /// Record text: newest first, duplicates move to front. Empty and
+    /// >64 KiB payloads are rejected. Returns whether it was stored.
+    pub fn push(&mut self, text: &str) -> bool {
+        let text = text.trim_end_matches(['\n', '\r']);
+        if text.trim().is_empty() || text.len() > 64 * 1024 {
+            return false;
+        }
+        self.entries.retain(|e| e != text);
+        self.entries.insert(0, text.to_string());
+        self.entries.truncate(self.max);
+        true
+    }
+    pub fn entries(&self) -> &[String] {
+        &self.entries
+    }
+    pub fn remove(&mut self, index: usize) -> Option<String> {
+        (index < self.entries.len()).then(|| self.entries.remove(index))
+    }
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+    pub fn search(&self, query: &str) -> Vec<&String> {
+        let q = query.trim().to_lowercase();
+        self.entries
+            .iter()
+            .filter(|e| q.is_empty() || e.to_lowercase().contains(&q))
+            .collect()
+    }
+}
+impl Default for ClipboardHistory {
+    fn default() -> Self {
+        Self::new(30)
+    }
+}
+
+// ----- calculator -----
+/// Evaluate `+ - * / %`, parentheses and unary minus. `%` is modulo.
+pub fn eval_expr(input: &str) -> Result<f64, String> {
+    struct P<'a> {
+        chars: Vec<char>,
+        pos: usize,
+        depth: usize,
+        _src: &'a str,
+    }
+    impl P<'_> {
+        fn peek(&mut self) -> Option<char> {
+            while self.chars.get(self.pos) == Some(&' ') {
+                self.pos += 1;
+            }
+            self.chars.get(self.pos).copied()
+        }
+        fn bump(&mut self) -> Option<char> {
+            let c = self.peek()?;
+            self.pos += 1;
+            Some(c)
+        }
+        fn expr(&mut self) -> Result<f64, String> {
+            let mut v = self.term()?;
+            loop {
+                match self.peek() {
+                    Some('+') => {
+                        self.bump();
+                        v += self.term()?;
+                    }
+                    Some('-') => {
+                        self.bump();
+                        v -= self.term()?;
+                    }
+                    _ => return Ok(v),
+                }
+            }
+        }
+        fn term(&mut self) -> Result<f64, String> {
+            let mut v = self.factor()?;
+            loop {
+                match self.peek() {
+                    Some('*') => {
+                        self.bump();
+                        v *= self.factor()?;
+                    }
+                    Some('/') => {
+                        self.bump();
+                        let d = self.factor()?;
+                        if d == 0.0 {
+                            return Err("Division by zero".into());
+                        }
+                        v /= d;
+                    }
+                    Some('%') => {
+                        self.bump();
+                        let d = self.factor()?;
+                        if d == 0.0 {
+                            return Err("Division by zero".into());
+                        }
+                        v %= d;
+                    }
+                    _ => return Ok(v),
+                }
+            }
+        }
+        fn factor(&mut self) -> Result<f64, String> {
+            match self.peek() {
+                Some('-') => {
+                    self.bump();
+                    Ok(-self.factor()?)
+                }
+                Some('+') => {
+                    self.bump();
+                    self.factor()
+                }
+                _ => self.primary(),
+            }
+        }
+        fn primary(&mut self) -> Result<f64, String> {
+            match self.bump() {
+                Some('(') => {
+                    self.depth += 1;
+                    if self.depth > 64 {
+                        return Err("Too deeply nested".into());
+                    }
+                    let v = self.expr()?;
+                    self.depth -= 1;
+                    if self.bump() != Some(')') {
+                        return Err("Missing )".into());
+                    }
+                    Ok(v)
+                }
+                Some(c) if c.is_ascii_digit() || c == '.' => {
+                    let mut s = String::from(c);
+                    while let Some(c) = self.chars.get(self.pos).copied() {
+                        if c.is_ascii_digit() || c == '.' {
+                            s.push(c);
+                            self.pos += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    s.parse::<f64>().map_err(|_| format!("Bad number {s}"))
+                }
+                Some(c) => Err(format!("Unexpected '{c}'")),
+                None => Err("Incomplete expression".into()),
+            }
+        }
+    }
+    if input.trim().is_empty() {
+        return Err("Empty expression".into());
+    }
+    let mut p = P {
+        chars: input.chars().collect(),
+        pos: 0,
+        depth: 0,
+        _src: input,
+    };
+    let v = p.expr()?;
+    if p.peek().is_some() {
+        return Err("Trailing characters".into());
+    }
+    if !v.is_finite() {
+        return Err("Result out of range".into());
+    }
+    Ok(v)
+}
+pub fn format_result(v: f64) -> String {
+    if v == v.trunc() && v.abs() < 1e15 {
+        format!("{}", v as i64)
+    } else {
+        let s = format!("{v:.10}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+#[derive(Clone, Debug, Default)]
+pub struct Calculator {
+    pub display: String,
+    pub error: Option<String>,
+    just_evaluated: bool,
+}
+impl Calculator {
+    pub fn press(&mut self, key: &str) {
+        match key {
+            "C" => {
+                self.display.clear();
+                self.error = None;
+                self.just_evaluated = false;
+            }
+            "⌫" | "Del" => {
+                self.display.pop();
+                self.error = None;
+                self.just_evaluated = false;
+            }
+            "=" => match eval_expr(&self.display) {
+                Ok(v) => {
+                    self.display = format_result(v);
+                    self.error = None;
+                    self.just_evaluated = true;
+                }
+                Err(e) => self.error = Some(e),
+            },
+            k if k.len() == 1 && "0123456789.+-*/%()".contains(k) => {
+                // Digit after a result starts fresh; operator continues.
+                if self.just_evaluated
+                    && (k.chars().next().is_some_and(|c| c.is_ascii_digit()) || k == ".")
+                {
+                    self.display.clear();
+                }
+                self.just_evaluated = false;
+                self.error = None;
+                if self.display.len() < 64 {
+                    self.display.push_str(k);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// ----- screenshot -----
+pub fn civil_from_unix(unix_secs: i64, offset_secs: i64) -> (i64, u32, u32, u32, u32, u32) {
+    let t = unix_secs + offset_secs;
+    let days = t.div_euclid(86_400);
+    let secs = t.rem_euclid(86_400);
+    // Civil-from-days (Howard Hinnant algorithm), as in format_date.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let y = if m <= 2 { y + 1 } else { y };
+    (
+        y,
+        m,
+        d,
+        (secs / 3600) as u32,
+        ((secs % 3600) / 60) as u32,
+        (secs % 60) as u32,
+    )
+}
+pub fn screenshot_filename(unix_secs: i64, offset_secs: i64) -> String {
+    let (y, mo, d, h, mi, s) = civil_from_unix(unix_secs, offset_secs);
+    format!("crabby-screenshot-{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}.png")
+}
+pub fn screenshot_dir() -> PathBuf {
+    if let Ok(p) = std::env::var("CRABBY_SCREENSHOT_DIR") {
+        if !p.is_empty() {
+            return PathBuf::from(p);
+        }
+    }
+    std::env::var("HOME")
+        .map(|h| PathBuf::from(h).join("Pictures"))
+        .unwrap_or_else(|_| PathBuf::from("."))
+}
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+fn adler32(data: &[u8]) -> u32 {
+    let (mut a, mut b) = (1u32, 0u32);
+    for &x in data {
+        a = (a + x as u32) % 65_521;
+        b = (b + a) % 65_521;
+    }
+    (b << 16) | a
+}
+/// Encode ARGB pixels (`0xAARRGGBB`, framebuffer format) as a PNG
+/// with stored (uncompressed) deflate blocks. Valid PNG, larger
+/// than a filtered/compressed encode; no new dependencies.
+pub fn encode_png(width: u32, height: u32, pixels: &[u32]) -> Vec<u8> {
+    let mut raw = Vec::with_capacity((width as usize * 4 + 1) * height as usize);
+    for y in 0..height as usize {
+        raw.push(0u8); // filter: none
+        for x in 0..width as usize {
+            let px = pixels.get(y * width as usize + x).copied().unwrap_or(0);
+            raw.extend_from_slice(&[
+                (px >> 16) as u8,
+                (px >> 8) as u8,
+                px as u8,
+                (px >> 24) as u8,
+            ]);
+        }
+    }
+    let mut idat = vec![0x78u8, 0x01]; // zlib header, stored blocks
+    for (i, chunk) in raw.chunks(65_535).enumerate() {
+        let last = (i + 1) * 65_535 >= raw.len();
+        idat.push(u8::from(last));
+        let len = chunk.len() as u16;
+        idat.extend_from_slice(&len.to_le_bytes());
+        idat.extend_from_slice(&(!len).to_le_bytes());
+        idat.extend_from_slice(chunk);
+    }
+    if raw.is_empty() {
+        idat.extend_from_slice(&[1, 0, 0, 0xff, 0xff]);
+    }
+    idat.extend_from_slice(&adler32(&raw).to_be_bytes());
+    let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    let chunk = |png: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]| {
+        png.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        png.extend_from_slice(kind);
+        png.extend_from_slice(data);
+        let mut crc_data = kind.to_vec();
+        crc_data.extend_from_slice(data);
+        png.extend_from_slice(&crc32(&crc_data).to_be_bytes());
+    };
+    let mut ihdr = Vec::new();
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+    chunk(&mut png, b"IHDR", &ihdr);
+    chunk(&mut png, b"IDAT", &idat);
+    chunk(&mut png, b"IEND", &[]);
+    png
+}
+/// Save a screenshot PNG into `dir`, never overwriting (`-1`, `-2`, ...).
+pub fn save_screenshot_png(
+    dir: &Path,
+    width: u32,
+    height: u32,
+    pixels: &[u32],
+    unix_secs: i64,
+    offset_secs: i64,
+) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let name = screenshot_filename(unix_secs, offset_secs);
+    let stem = name.trim_end_matches(".png");
+    for n in 0..1000 {
+        let path = if n == 0 {
+            dir.join(&name)
+        } else {
+            dir.join(format!("{stem}-{n}.png"))
+        };
+        if !path.exists() {
+            std::fs::write(&path, encode_png(width, height, pixels))?;
+            return Ok(path);
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "too many screenshots in the same second",
+    ))
+}
+
+#[cfg(test)]
+mod basics_tests {
+    use super::*;
+
+    #[test]
+    fn config_roundtrip_and_fallbacks() {
+        let c = ShellConfig::parse(
+            "start_label=Crab\naccent=#0AF\ncrab_body=#123456\nbar_height=999\nnotifications=false\npinned=Files:crabbyfiles;Calc:@calculator;Bad\nbogus=1\n",
+        );
+        assert_eq!(c.start_label, "Crab");
+        assert_eq!(c.accent, "#00aaff");
+        assert_eq!(c.crab.body, "#123456");
+        assert_eq!(c.bar_height, 72);
+        assert!(!c.notifications_enabled);
+        assert_eq!(c.pinned.len(), 2);
+        assert_eq!(ShellConfig::parse(&c.to_text()), c);
+        assert_eq!(ShellConfig::parse("accent=notacolor").accent, "#f06423");
+    }
+
+    #[test]
+    fn crab_svg_custom_and_injection_safe() {
+        let mut s = CrabStyle::default();
+        s.body = "#00b3a4".into();
+        let svg = crab_svg(&s, 128);
+        assert!(svg.contains("width=\"128\"") && svg.contains("#00b3a4"));
+        assert!(svg.contains("<ellipse"));
+        s.body = "\"><script>alert(1)</script>".into();
+        let svg = crab_svg(&s, 99999);
+        assert!(!svg.contains("script") && svg.contains("#f06423"));
+        assert!(svg.contains("width=\"1024\""));
+    }
+
+    #[test]
+    fn notifications_unread_expire_cap() {
+        let mut n = NotificationCenter {
+            max: 3,
+            ..Default::default()
+        };
+        n.push("Files", "Copy done", "3 files", Urgency::Normal, 100);
+        let crit = n.push("Shell", "Disk full", "", Urgency::Critical, 100);
+        assert_eq!(n.unread(), 2);
+        n.mark_all_read();
+        assert_eq!(n.unread(), 0);
+        assert_eq!(n.expire(100 + 3600, 60), 1); // critical survives
+        assert_eq!(n.items()[0].id, crit);
+        for i in 0..5 {
+            n.push("A", &format!("t{i}"), "", Urgency::Low, 200);
+        }
+        assert_eq!(n.items().len(), 3);
+        assert!(n.dismiss(n.items()[0].id));
+        n.clear();
+        assert!(n.items().is_empty());
+    }
+
+    #[test]
+    fn clipboard_history_dedupe_and_limits() {
+        let mut h = ClipboardHistory::new(3);
+        assert!(h.push("one"));
+        assert!(h.push("two\n"));
+        assert!(h.push("one")); // moves to front, no duplicate
+        assert_eq!(h.entries(), ["one", "two"]);
+        assert!(!h.push("   "));
+        assert!(!h.push(&"x".repeat(64 * 1024 + 1)));
+        h.push("three");
+        h.push("four");
+        assert_eq!(h.entries(), ["four", "three", "one"]);
+        assert_eq!(h.search("THR").len(), 1);
+        assert_eq!(h.remove(0).as_deref(), Some("four"));
+    }
+
+    #[test]
+    fn calculator_eval_and_keys() {
+        assert_eq!(eval_expr("2+3*4").unwrap(), 14.0);
+        assert_eq!(eval_expr("(2+3)*4").unwrap(), 20.0);
+        assert_eq!(eval_expr("-5+10/4").unwrap(), -2.5);
+        assert_eq!(eval_expr("10%3").unwrap(), 1.0);
+        assert!(eval_expr("1/0").is_err());
+        assert!(eval_expr("2+").is_err());
+        assert!(eval_expr("2 2").is_err());
+        assert!(eval_expr("((((((((((1").is_err());
+        let mut c = Calculator::default();
+        for k in ["1", "2", "+", "3", "="] {
+            c.press(k);
+        }
+        assert_eq!(c.display, "15");
+        c.press("7"); // fresh entry after result
+        assert_eq!(c.display, "7");
+        c.press("⌫");
+        assert_eq!(c.display, "");
+        c.press("C");
+        assert!(c.error.is_none());
+    }
+
+    #[test]
+    fn screenshot_name_and_png() {
+        assert_eq!(
+            screenshot_filename(0, 0),
+            "crabby-screenshot-19700101-000000.png"
+        );
+        assert_eq!(civil_from_unix(1_700_000_000, 0).0, 2023);
+        let png = encode_png(2, 1, &[0xffff_0000, 0xff00_ff00]);
+        assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
+        assert_eq!(&png[12..16], b"IHDR");
+        assert!(png.windows(4).any(|w| w == b"IDAT"));
+        assert!(png.windows(4).any(|w| w == b"IEND"));
+        let dir = std::env::temp_dir().join(format!("crabby-shot-test-{}", std::process::id()));
+        let p1 = save_screenshot_png(&dir, 1, 1, &[0xff00_0000], 0, 0).unwrap();
+        let p2 = save_screenshot_png(&dir, 1, 1, &[0xff00_0000], 0, 0).unwrap();
+        assert_ne!(p1, p2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
