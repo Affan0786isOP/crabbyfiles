@@ -170,3 +170,21 @@ confirmation dialog are opaque in Light, Dark and Glass. Screenshots:
 `docs/screenshot-crabby-settings-storage-dark.png`,
 `docs/screenshot-crabby-settings-bluetooth-glass.png`,
 `docs/screenshot-crabby-settings-confirm-glass.png`.
+
+## Suite integration (2026-12-15)
+
+The ISO profile now ships the full suite, not just CrabbyFiles +
+Shell: `packaging/distro/suite-apps.tsv` (26 apps) drives the cargo
+build, binary install, and generated `.desktop` launcher registration
+in `build-iso.sh`; `validate-distro.sh` fails if a `crabby-*` binary
+crate is missing from the manifest. Session is a registered `Crabby`
+xsessions entry (LightDM autologin, Openbox WM underneath, Crabby
+Shell autostart with suite-pinned taskbar). Defaults via
+`mimeapps.list` (files/text/images/PDF/archives/media/calendar/
+http/mailto → suite apps). First-boot hook `crabby-first-boot` opens
+the CrabbyFiles welcome wizard once per home. Boot branding:
+isolinux splash + guarded menu-title rewrite hook (no custom
+bootloader templates). Still prototype: no installer, no update
+channel, shared icon for all apps, Browser/Mail defaults despite
+shell/stub limits, GRUB splash unthemed. Detail + gaps:
+`packaging/distro/README.md`.

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Crabby First Boot
+Comment=One-time Crabby welcome/setup wizard on first login
+Exec=crabby-first-boot
+Icon=crabbyfiles
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true

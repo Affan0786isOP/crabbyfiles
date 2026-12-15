@@ -1,0 +1,4 @@
+# Crabby Linux live session defaults: pin the suite, not xterm/firefox
+# (neither is in the ISO). Format: crates/crabby-shell ShellConfig.
+start_label=Start
+pinned=Files:crabbyfiles;Terminal:crabby-terminal;Browser:crabby-browser;Editor:crabby-text-editor;Tasks:@tasks;Settings:@control

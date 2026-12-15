@@ -1,0 +1,25 @@
+#!/bin/sh
+# First-boot welcome hook for Crabby Linux (prototype).
+# Runs once per user home: opens CrabbyFiles with its first-run
+# migration/welcome wizard (CRABBY_WIZARD=1) so a fresh live or
+# installed session lands on setup instead of a bare desktop.
+# Idempotent: the openbox autostart and the xdg autostart entry both
+# call this; an atomic lock dir + done marker make it run once.
+# Opt out with CRABBY_FIRST_BOOT=0. In the non-persistent live
+# session every boot is a first boot, so the wizard shows each time;
+# that is intentional for the try-it live demo.
+set -u
+[ "${CRABBY_FIRST_BOOT:-1}" = "0" ] && exit 0
+command -v crabbyfiles >/dev/null 2>&1 || exit 0
+STATE_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/crabby"
+DONE="$STATE_DIR/first-boot-done"
+[ -e "$DONE" ] && exit 0
+mkdir -p "$STATE_DIR" 2>/dev/null || exit 0
+# Atomic claim: only the caller that creates the lock proceeds.
+mkdir "$STATE_DIR/.first-boot-lock" 2>/dev/null || exit 0
+# Mark done before launching: closing the wizard must not retrigger
+# it on the next login. (Re-run manually: rm the marker, run this.)
+: > "$DONE"
+rmdir "$STATE_DIR/.first-boot-lock" 2>/dev/null || true
+CRABBY_WIZARD=1 crabbyfiles >/dev/null 2>&1 &
+exit 0
