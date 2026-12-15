@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Crabby Calculator
+GenericName=Calculator
+Comment=Standard, scientific and programmer modes
+Exec=crabby-calculator
+Icon=crabby-calculator
+Terminal=false
+Categories=Utility;
+Keywords=crabby;math;arithmetic;convert;units;scientific;programmer;
+StartupNotify=true

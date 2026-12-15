@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Crabby Recovery
+GenericName=Recovery
+Comment=Restore points and recovery options
+Exec=crabby-recovery
+Icon=crabby-recovery
+Terminal=false
+Categories=System;
+Keywords=crabby;recovery;restore;points;reset;repair;boot;rescue;
+StartupNotify=true

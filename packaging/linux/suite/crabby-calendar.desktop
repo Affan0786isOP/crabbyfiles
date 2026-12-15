@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Crabby Calendar
+GenericName=Calendar
+Comment=Month, week and agenda with reminders
+Exec=crabby-calendar
+Icon=crabby-calendar
+Terminal=false
+Categories=Office;
+Keywords=crabby;schedule;events;reminders;agenda;dates;appointments;ics;
+StartupNotify=true

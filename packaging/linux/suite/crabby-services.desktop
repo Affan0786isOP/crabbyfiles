@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Crabby Services
+GenericName=Services
+Comment=Start, stop and inspect system services
+Exec=crabby-services
+Icon=crabby-services
+Terminal=false
+Categories=System;
+Keywords=crabby;services;systemd;daemon;start;stop;units;
+StartupNotify=true

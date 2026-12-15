@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Crabby Browser
+GenericName=Browser
+Comment=Tabbed web browser with history and bookmarks
+Exec=crabby-browser
+Icon=crabby-browser
+Terminal=false
+Categories=Network;
+Keywords=crabby;web;internet;tabs;bookmarks;history;downloads;
+StartupNotify=true
