@@ -25,6 +25,21 @@ should be read as "accessibility is done."
   is multi-selectable, the active sort header keeps its `selected`
   state on the wire, and a pinned tab is announced via its description
   instead of a `checked` flag AT-SPI would drop.
+- **WCAG AA text contrast** (`crates/ui/src/theme.rs`, enforced by
+  `all_themes_meet_wcag_aa_text_contrast`): text/muted/faint/danger
+  tokens clear 4.5:1 on every effective (composited) surface in
+  Light, Dark, and Glass, including hover and selected rows.
+  `with_accent` shades user accents until they clear AA as text and
+  weakens the selection tint until row text clears AA on it, so
+  custom accents cannot reintroduce illegible rows. Disabled
+  controls remain dimmer (WCAG-exempt).
+- **Roving tabindex** for the file list: one Tab stop for the whole
+  list, arrow keys (plus Home/End/PageUp/PageDown) move within it,
+  and the focus ring / AT focus follows arrow-key selection.
+- **Tree coverage** includes the context menu (items, highlight,
+  checked/disabled, shortcuts), command palette (query + matches),
+  confirm-delete dialog (title, restore note, both buttons), and
+  the selection count in the status bar.
 - **D-Bus wire codec** (`crates/platform/src/dbus.rs`): message
   framing, signatures, variant/struct/array/dict values with spec
   alignment, SASL `AUTH EXTERNAL` bytes. Verified against a real

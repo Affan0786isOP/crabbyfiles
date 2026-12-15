@@ -77,10 +77,40 @@ impl App {
             }
         }
         out.push(FocusTarget::ToggleHidden);
-        for vi in 0..self.tab_ref().visible.len() {
+        // Roving tabindex: the file list is ONE Tab stop (the
+        // roving row); arrow keys move within it. Tabbing through
+        // every row made large folders keyboard-hostile.
+        if let Some(vi) = self.roving_row() {
             out.push(FocusTarget::Row(vi));
         }
         out
+    }
+
+    /// The row that represents the file list in Tab order: the
+    /// keyboard-focused row if any, else the selection anchor,
+    /// else the first selected row, else the first row.
+    pub(crate) fn roving_row(&self) -> Option<usize> {
+        let tab = self.tab_ref();
+        let kb = match self.kb_focus {
+            Some(FocusTarget::Row(vi)) => Some(vi),
+            _ => None,
+        };
+        let selected_pos = tab.visible.iter().position(|&i| {
+            tab.entries
+                .get(i)
+                .map(|e| tab.selected.contains(&e.path))
+                .unwrap_or(false)
+        });
+        roving_row_index(kb, tab.anchor, selected_pos, tab.visible.len())
+    }
+
+    /// Keep the focus ring / AT focus on the row arrow-key
+    /// navigation just selected. Without this the ring stayed on
+    /// the row Tab landed on while selection moved away.
+    pub(crate) fn sync_kb_focus_row(&mut self, vi: usize) {
+        if vi < self.tab_ref().visible.len() {
+            self.kb_focus = Some(FocusTarget::Row(vi));
+        }
     }
 
     /// Move keyboard focus; returns the new target.
@@ -134,7 +164,7 @@ impl App {
         }
     }
 
-    fn scroll_row_into_view(&mut self, vi: usize, w: f32, h: f32) {
+    pub(crate) fn scroll_row_into_view(&mut self, vi: usize, w: f32, h: f32) {
         let content_h = (h - content_top() - STATUS_H).max(self.row_h());
         let (y, row_h) = if self.is_grid() && !self.dual {
             let cols = grid_cols(self.content_right(w) - self.content_left(w)).max(1);
@@ -627,12 +657,23 @@ impl App {
         let status = b
             .node(
                 Role::StatusBar,
-                i18n::tf(
-                    "a11y.shown_status",
-                    &[
-                        ("count", &i18n::fmt_int(tab.visible.len() as i64)),
-                        ("status", &tab.status),
-                    ],
+                format!(
+                    "{}{}",
+                    i18n::tf(
+                        "a11y.shown_status",
+                        &[
+                            ("count", &i18n::fmt_int(tab.visible.len() as i64)),
+                            ("status", &tab.status),
+                        ],
+                    ),
+                    if tab.selected.is_empty() {
+                        String::new()
+                    } else {
+                        i18n::tf(
+                            "org.shelf_selected",
+                            &[("count", &i18n::fmt_int(tab.selected.len() as i64))],
+                        )
+                    }
                 ),
                 Rect::new(0.0, h - STATUS_H, w, STATUS_H),
             )
@@ -738,17 +779,53 @@ impl App {
                 }),
             );
         }
-        if self.confirm_delete.is_some() {
-            children.push(
-                b.node(
-                    Role::Dialog,
-                    i18n::t("a11y.confirm_trash"),
-                    Rect::new((w - 460.0) / 2.0, (h - 210.0) / 2.0, 460.0, 210.0),
+        if let Some(paths) = &self.confirm_delete {
+            let (bw, bh) = (460.0f32.min(w - 32.0), 210.0);
+            let r = Rect::new((w - bw) / 2.0, (h - bh) / 2.0, bw, bh);
+            let (cancel, confirm) = Self::confirm_rects(r);
+            let title = if paths.len() == 1 {
+                i18n::tf(
+                    "dialog.trash_one",
+                    &[(
+                        "name",
+                        &paths[0]
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                    )],
                 )
-                .state(A11yState {
-                    focused: true,
-                    ..Default::default()
-                }),
+            } else {
+                i18n::tf(
+                    "dialog.trash_many",
+                    &[("count", &i18n::fmt_int(paths.len() as i64))],
+                )
+            };
+            children.push(
+                b.node(Role::Dialog, i18n::t("a11y.confirm_trash"), r)
+                    .state(A11yState {
+                        focused: true,
+                        ..Default::default()
+                    })
+                    .children(vec![
+                        b.node(
+                            Role::Label,
+                            title,
+                            Rect::new(r.left() + 24.0, r.top() + 24.0, bw - 48.0, 24.0),
+                        ),
+                        b.node(
+                            Role::Label,
+                            i18n::t("dialog.trash_restore"),
+                            Rect::new(r.left() + 24.0, r.top() + 56.0, bw - 48.0, 20.0),
+                        ),
+                        b.node(Role::Button, i18n::t("dialog.cancel"), cancel),
+                        // Enter confirms, Esc cancels (confirm_delete_key),
+                        // so the confirm button is the default/focused one.
+                        b.node(Role::Button, i18n::t("dialog.move_to_trash"), confirm)
+                            .state(A11yState {
+                                focused: true,
+                                ..Default::default()
+                            }),
+                    ]),
             );
         }
         if self.nearby.is_some() {
@@ -804,6 +881,60 @@ impl App {
                 }),
             );
         }
+        // Context menu: previously absent from the tree entirely,
+        // so AT users got no announcement when it opened.
+        if let Some(menu) = &self.menu {
+            children.push(menu_a11y_node(&mut b, menu));
+        }
+        // Command palette: dialog + query field + matched commands
+        // (geometry mirrors features::draw_palette).
+        if let Some(pal) = &self.palette {
+            let matches = self.palette_matches();
+            let items = self.palette_items();
+            let bw = 560.0f32.min(w - 40.0);
+            let rows = matches.len().min(10);
+            let bh = 76.0 + rows as f32 * 38.0 + 14.0;
+            let r = Rect::new((w - bw) / 2.0, (h * 0.16).min(h - bh - 20.0), bw, bh);
+            let mut pal_children = vec![b
+                .node(
+                    Role::TextField,
+                    i18n::t("palette.type_command"),
+                    Rect::new(r.left() + 16.0, r.top() + 14.0, bw - 32.0, 40.0),
+                )
+                .value(pal.field.text().to_string())
+                .state(A11yState {
+                    focused: true,
+                    ..Default::default()
+                })];
+            let sel = pal.sel.min(matches.len().saturating_sub(1));
+            for (row, &ci) in matches.iter().take(10).enumerate() {
+                let item = &items[ci];
+                let y = r.top() + 66.0 + row as f32 * 38.0;
+                let mut node = b
+                    .node(
+                        Role::ListItem,
+                        item.label.clone(),
+                        Rect::new(r.left() + 10.0, y, bw - 20.0, 34.0),
+                    )
+                    .state(A11yState {
+                        selected: row == sel,
+                        focused: row == sel,
+                        ..Default::default()
+                    });
+                if !item.shortcut.is_empty() {
+                    node = node.value(item.shortcut.clone());
+                }
+                pal_children.push(node);
+            }
+            children.push(
+                b.node(Role::Dialog, i18n::t("a11y.command_palette"), r)
+                    .state(A11yState {
+                        focused: true,
+                        ..Default::default()
+                    })
+                    .children(pal_children),
+            );
+        }
         children.push(status);
 
         b.node(Role::Window, title, Rect::new(0.0, 0.0, w, h))
@@ -813,6 +944,60 @@ impl App {
             })
             .children(children)
     }
+}
+
+/// Roving-tabindex row choice, pure for testing. Stale indices
+/// (list shrank under the focus) fall through to the next source.
+pub(crate) fn roving_row_index(
+    kb_row: Option<usize>,
+    anchor: Option<usize>,
+    selected_pos: Option<usize>,
+    len: usize,
+) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    [kb_row, anchor, selected_pos]
+        .into_iter()
+        .flatten()
+        .find(|&vi| vi < len)
+        .or(Some(0))
+}
+
+/// Accessibility subtree for an open context menu: highlighted
+/// item is focused, headers are labels, separators are omitted.
+pub(crate) fn menu_a11y_node(b: &mut A11yTreeBuilder, menu: &ContextMenu) -> A11yNode {
+    let mut children = Vec::new();
+    for (i, entry) in menu.entries().iter().enumerate() {
+        let r = menu.item_rect(i).unwrap_or(Rect::ZERO);
+        match entry {
+            MenuEntry::Item(item) => {
+                let mut node = b
+                    .node(Role::MenuItem, item.label.clone(), r)
+                    .state(A11yState {
+                        focused: menu.highlighted() == Some(i),
+                        selected: menu.highlighted() == Some(i),
+                        checked: item.checked,
+                        disabled: !item.enabled,
+                        ..Default::default()
+                    });
+                if let Some(shortcut) = &item.shortcut {
+                    node = node.value(shortcut.clone());
+                }
+                children.push(node);
+            }
+            MenuEntry::Header(label) => {
+                children.push(b.node(Role::Label, label.clone(), r));
+            }
+            MenuEntry::Separator => {}
+        }
+    }
+    b.node(Role::Menu, i18n::t("a11y.context_menu"), menu.bounds())
+        .state(A11yState {
+            focused: true,
+            ..Default::default()
+        })
+        .children(children)
 }
 
 /// Indented dump of the tree with AT-SPI payload summaries per node.
@@ -888,5 +1073,43 @@ mod tests {
         // No silent advertising: Action is planned, not served, so the
         // dump (like GetInterfaces) must not claim it.
         assert!(!dump.contains("org.a11y.atspi.Action"), "{dump}");
+    }
+
+    #[test]
+    fn roving_row_prefers_focus_then_anchor_then_selection() {
+        assert_eq!(roving_row_index(None, None, None, 0), None);
+        assert_eq!(roving_row_index(None, None, None, 5), Some(0));
+        assert_eq!(roving_row_index(None, None, Some(3), 5), Some(3));
+        assert_eq!(roving_row_index(None, Some(2), Some(3), 5), Some(2));
+        assert_eq!(roving_row_index(Some(4), Some(2), Some(3), 5), Some(4));
+        // Stale focus/anchor after the list shrank fall through.
+        assert_eq!(roving_row_index(Some(9), Some(2), None, 5), Some(2));
+        assert_eq!(roving_row_index(Some(9), Some(9), None, 5), Some(0));
+    }
+
+    #[test]
+    fn menu_node_exposes_items_highlight_and_states() {
+        let menu = ContextMenu::new(vec![
+            MenuEntry::header("Clipboard"),
+            MenuEntry::Item(MenuItem::new("copy", "Copy").shortcut("Ctrl+C")),
+            MenuEntry::Separator,
+            MenuEntry::Item(MenuItem::new("paste", "Paste").disabled()),
+            MenuEntry::Item(MenuItem::new("hidden", "Show hidden").checked(true)),
+        ]);
+        let mut b = A11yTreeBuilder::new();
+        let node = menu_a11y_node(&mut b, &menu);
+        assert_eq!(node.role, Role::Menu);
+        // Header label + 3 items; separator omitted.
+        assert_eq!(node.children.len(), 4);
+        assert_eq!(node.children[0].role, Role::Label);
+        let copy = &node.children[1];
+        assert_eq!(copy.role, Role::MenuItem);
+        assert_eq!(copy.name, "Copy");
+        assert_eq!(copy.value.as_deref(), Some("Ctrl+C"));
+        assert!(copy.state.focused && copy.state.selected);
+        assert!(node.children[2].state.disabled);
+        assert!(node.children[3].state.checked);
+        let dump = format_a11y_dump(&node);
+        assert!(dump.contains("MenuItem"), "{dump}");
     }
 }
