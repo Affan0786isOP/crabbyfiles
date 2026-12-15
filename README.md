@@ -3,6 +3,7 @@
 [![CI](https://github.com/crabbyfiles/crabbyfiles/actions/workflows/ci.yml/badge.svg)](https://github.com/crabbyfiles/crabbyfiles/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/github/license/crabbyfiles/crabbyfiles)](LICENSE)
 [![Discord](https://img.shields.io/badge/Discord-Join%20the%20server-5865F2?logo=discord&logoColor=white)](https://discord.gg/wnRcmRS4hj)
+[![AI:X EXECUTE](https://img.shields.io/badge/AI-EXECUTE-grey?style=flat&logoSize=auto&labelColor=13171f)](https://0rwx.com)
 
 **One file explorer, identical on Windows, Linux, and Mac.**
 Switch operating systems — keep your muscle memory.
