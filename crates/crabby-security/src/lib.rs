@@ -1516,8 +1516,17 @@ impl AgentPolicy {
                 "agents can never be granted permission to change agent permissions".into(),
             );
         }
-        if let Some(p) = self.permissions.iter_mut().find(|p| p.scope == scope) {
+        // Update every entry for the scope (the vec is public, so a
+        // duplicate could otherwise keep `is_granted` true after a
+        // revoke), and insert when absent instead of silently
+        // reporting success for a grant that never landed.
+        let mut found = false;
+        for p in self.permissions.iter_mut().filter(|p| p.scope == scope) {
             p.granted = granted;
+            found = true;
+        }
+        if !found {
+            self.permissions.push(AgentPermission { scope, granted });
         }
         Ok(())
     }
@@ -2262,6 +2271,24 @@ mod tests {
             Some(AgentScope::RunScan)
         );
         assert_eq!(AgentScope::from_id("bogus"), None);
+    }
+
+    #[test]
+    fn set_granted_revoke_beats_duplicates_and_missing_scope() {
+        // Duplicate granted entry (public vec) must not survive revoke.
+        let mut policy = AgentPolicy::new();
+        policy.permissions.push(AgentPermission {
+            scope: AgentScope::ReadStatus,
+            granted: true,
+        });
+        policy.set_granted(AgentScope::ReadStatus, false).unwrap();
+        assert!(!policy.is_granted(AgentScope::ReadStatus));
+        // Granting a scope absent from the vec actually lands.
+        let mut policy = AgentPolicy {
+            permissions: Vec::new(),
+        };
+        policy.set_granted(AgentScope::ReadStatus, true).unwrap();
+        assert!(policy.is_granted(AgentScope::ReadStatus));
     }
 
     #[test]

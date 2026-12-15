@@ -793,6 +793,22 @@ impl ConfirmationGate {
         self.pending.take()
     }
 
+    /// Audit a control attempt that never executed (permission
+    /// denied, or confirmation not given), so the trail covers
+    /// refusals as well as executions.
+    pub fn record_refusal(&mut self, action: Action, service_id: &str, outcome: &str) {
+        self.next_seq += 1;
+        self.audit.push(AuditEntry {
+            seq: self.next_seq,
+            action,
+            service_id: service_id.to_string(),
+            command: String::new(),
+            outcome: outcome.to_string(),
+            ok: false,
+            undo_note: action.undo_note(service_id),
+        });
+    }
+
     /// Confirm and execute with the supplied runner (real:
     /// [`run_action`]; tests: a fake). Audits either way.
     pub fn confirm_with<F>(&mut self, runner: F) -> Result<String, String>
@@ -1116,11 +1132,15 @@ impl AgentApi {
         F: FnOnce(Action, &str) -> Result<String, String>,
     {
         if !self.permissions.can_control {
+            self.gate
+                .record_refusal(action, id, "permission denied: agent has read-only access");
             return Err("permission denied: agent has read-only access".into());
         }
         let svc = self.get(id)?;
         let pending = self.gate.request(&svc, action)?;
         if self.permissions.require_confirmation && !confirmed {
+            self.gate
+                .record_refusal(action, id, "confirmation required: not executed");
             return Err(format!(
                 "confirmation required: {} (command: {}; {})",
                 pending.consequence, pending.command, pending.undo_note
@@ -1560,6 +1580,9 @@ autovt@.service alias -
         assert!(api
             .request_action_with("cron.service", Action::Stop, true, |_, _| Ok("x".into()))
             .is_err());
+        // The refusal itself is audited.
+        assert_eq!(api.audit().len(), 1);
+        assert!(!api.audit()[0].ok);
 
         // Control granted, confirmation still required.
         let perms = AgentPermissions {
@@ -1578,18 +1601,19 @@ autovt@.service alias -
             })
             .unwrap_err();
         assert!(err.contains("confirmation required"), "{err}");
-        assert!(
-            api.audit().is_empty(),
-            "unconfirmed request is not an execution"
-        );
+        // Unconfirmed request is audited as a refusal, not executed.
+        assert_eq!(api.audit().len(), 1);
+        assert!(!api.audit()[0].ok);
+        assert!(api.audit()[0].outcome.contains("confirmation"));
         let ok = api
             .request_action_with("cron.service", Action::Stop, true, |a, id| {
                 Ok(format!("{} {id} done", a.verb()))
             })
             .unwrap();
         assert_eq!(ok, "stop cron.service done");
-        assert_eq!(api.audit().len(), 1);
-        assert!(api.audit()[0].undo_note.contains("start cron.service"));
+        assert_eq!(api.audit().len(), 2);
+        assert!(api.audit()[1].ok);
+        assert!(api.audit()[1].undo_note.contains("start cron.service"));
     }
 
     #[test]

@@ -1235,6 +1235,22 @@ fn linux_execute(device: Option<&Device>, action: Action) -> Result<String, Acti
         .ok_or_else(|| {
             ActionError::NotImplemented(format!("{} has no sysfs control path", device.name))
         })?;
+    // The control-file write below must stay inside the real sysfs
+    // device tree. `sysfs_path` normally comes from enumeration, but
+    // `with_devices` accepts caller-supplied records; without this
+    // check a crafted record could point enable/remove/authorized
+    // writes at any same-named file the process can write (which,
+    // when elevated for device control, is a privilege boundary).
+    // Enumeration paths are /sys/bus/{pci,usb}/devices/<id>, whose
+    // canonical form is under /sys/devices.
+    let base = std::fs::canonicalize(&base)
+        .map_err(|e| ActionError::Failed(format!("sysfs path {}: {e}", base.display())))?;
+    if !base.starts_with("/sys/devices") {
+        return Err(ActionError::Failed(format!(
+            "refusing sysfs control write outside /sys/devices: {}",
+            base.display()
+        )));
+    }
     let (file, value): (&str, &str) = match (device.bus.as_str(), action) {
         ("pci", Action::Enable) => ("enable", "1"),
         ("pci", Action::Disable) => ("enable", "0"),
@@ -1749,6 +1765,29 @@ mod tests {
                 Ok(format!("did {}", action.label()))
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_execute_refuses_sysfs_path_outside_device_tree() {
+        // Caller-supplied device record pointing at a temp dir with a
+        // same-named control file: must refuse, file untouched.
+        let dir = std::env::temp_dir().join(format!("crabby-devmgr-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("enable"), "keep").unwrap();
+        let mut d = dev(
+            "pci:0000:00:01.0",
+            "Fake",
+            Category::Network,
+            Status::Working,
+            "pci",
+        );
+        d.sysfs_path = Some(dir.display().to_string());
+        let err = linux_execute(Some(&d), Action::Disable).unwrap_err();
+        assert!(err.to_string().contains("outside /sys/devices"), "{err}");
+        assert_eq!(std::fs::read_to_string(dir.join("enable")).unwrap(), "keep");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

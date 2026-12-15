@@ -1154,14 +1154,16 @@ impl AgentApi {
         self.require(Permission::ReadLogs, "query")?;
         let out: Vec<Event> = query_events(&self.events, filter)
             .into_iter()
-            .take(limit.max(1))
+            .take(limit.clamp(1, 20_000))
             .cloned()
             .collect();
+        // Audit the shape, not the text: a query can itself contain
+        // the secret being searched for (token, hostname, username).
         self.record(
             "query",
             format!(
-                "query={:?} levels={:05b} -> {} events",
-                filter.query,
+                "query_len={} levels={:05b} -> {} events",
+                filter.query.len(),
                 filter.levels.0,
                 out.len()
             ),
@@ -1871,6 +1873,15 @@ mod tests {
         assert!(audit.contains("DENY  export"), "{audit}");
         assert!(audit.contains("DENY  clear_system_logs"), "{audit}");
         assert_eq!(api.audit_log().len(), 5);
+        // Query text itself is never written to the audit log.
+        let _ = api.query(
+            &Filter {
+                query: "hunter2-secret".into(),
+                ..Default::default()
+            },
+            5,
+        );
+        assert!(!api.audit_text().contains("hunter2-secret"));
 
         // With permissions, export + clear work; system clear still gated.
         let mut api = AgentApi::with_data(
