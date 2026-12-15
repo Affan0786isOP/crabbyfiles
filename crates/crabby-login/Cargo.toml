@@ -1,0 +1,21 @@
+[package]
+name = "crabby-login"
+version = "0.1.3"
+edition = "2021"
+license = "MIT"
+description = "Crabby Login: login screen preview with user list and session picker; fail-closed auth stub, no real credential handling"
+
+[[bin]]
+name = "crabby-login"
+path = "src/main.rs"
+
+# Standalone until suite integration: empty workspace table so this
+# crate builds without touching the root workspace.
+[workspace]
+
+[dependencies]
+foundation = { path = "../foundation" }
+platform = { path = "../platform" }
+render = { path = "../render" }
+crabby-text = { path = "../text" }
+ui = { path = "../ui" }
