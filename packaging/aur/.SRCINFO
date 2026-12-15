@@ -1,6 +1,6 @@
 pkgbase = crabbyfiles
 	pkgdesc = Cross-platform file explorer in pure Rust with its own UI engine
-	pkgver = 0.1.2
+	pkgver = 0.1.3
 	pkgrel = 1
 	url = https://crabbyfiles.com
 	arch = x86_64
@@ -14,7 +14,7 @@ pkgbase = crabbyfiles
 	optdepends = noto-fonts: broader script coverage for filenames and UI text
 	optdepends = noto-fonts-cjk: CJK filename rendering
 	options = !debug
-	source = crabbyfiles-0.1.2::git+https://github.com/crabbyfiles/crabbyfiles.git#tag=v0.1.2
+	source = crabbyfiles-0.1.3::git+https://github.com/crabbyfiles/crabbyfiles.git#tag=v0.1.3
 	sha256sums = SKIP
 
 pkgname = crabbyfiles
