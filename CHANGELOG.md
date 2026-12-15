@@ -2,9 +2,39 @@
 
 All notable changes to CrabbyFiles. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow the crate
-version (currently 0.1.2, pre-release).
+version (currently 0.1.3, pre-release).
 
 ## [Unreleased]
+
+### Added
+- **Crabby Shell P0 basics**: customizable taskbar/Start via
+  `~/.config/crabby-shell/config` (start label, accent, crab colors,
+  pinned apps, bar height, clock), Start crab drawn from the brand
+  geometry with a matching customizable, injection-safe `crab_svg()`
+  generator, tray + Utilities entries for a notification center
+  (unread badge, dismiss/clear), clipboard history over the real
+  platform clipboard (dedupe/cap, click to copy back), a calculator
+  (buttons + keyboard), and PNG screenshots to `~/Pictures`
+  (own stored-deflate PNG encoder, no new dependencies; captures the
+  shell surface). Pure logic unit-tested in `crates/crabby-shell`.
+
+### Community
+- **First external contribution merged**: thank you
+  [@Rutonzu](https://github.com/Rutonzu), who claimed
+  [issue #6](https://github.com/crabbyfiles/crabbyfiles/issues/6)
+  and verified the user guide's keyboard shortcuts table against
+  the app's key handlers in
+  [PR #8](https://github.com/crabbyfiles/crabbyfiles/pull/8)
+  (merged 2026-12-15). Credited in `CONTRIBUTORS.md` and the
+  README contributor row.
+
+### Performance
+- **Glass panel interior fast paths**: deep-interior pixels skip the
+  refraction direction/sqrt math, the specular-rim blend is skipped
+  away from the edge, and the top sheen is computed once per row.
+  Output is bit-identical (golden-pixel test); combined with the
+  region-sized downsampled backdrop snapshot and reused scratch
+  buffer, glass chrome allocates nothing in steady state.
 
 ### Fixed
 - **Arch Linux blank UI text + window-title mojibake** (issue #1,
@@ -38,9 +68,9 @@ version (currently 0.1.2, pre-release).
   not use in production, and the blockers to a default switch are
   listed in the prototype doc.
 
-## [0.1.2] - 2026-12-14
+## [0.1.3] - 2026-12-14
 - **AUR packaging (ROADMAP Phase 3, step 1)** — source `PKGBUILD` +
-  `.SRCINFO` in `packaging/aur/` for `crabbyfiles` 0.1.2-1: builds
+  `.SRCINFO` in `packaging/aur/` for `crabbyfiles` 0.1.3-1: builds
   the tagged GitHub release with `cargo build --release --locked`
   (fetch in `prepare()`, offline build/check), depends only on
   `libx11` + `hicolor-icon-theme` (Vulkan/fonts are optdepends),
