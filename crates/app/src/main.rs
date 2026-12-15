@@ -1949,7 +1949,7 @@ impl App {
             16.0,
             Color::rgba(0, 0, 0, 90),
         );
-        p.rounded_rect(rect, 8.0, t.surface);
+        p.rounded_rect(rect, 8.0, t.dialog_surface());
         p.border(rect, 8.0, 1.0, t.border);
         for (row, (index, item, selected)) in candidates.page().into_iter().enumerate() {
             let y = rect.top() + 4.0 + row as f32 * row_h;
