@@ -35,3 +35,8 @@ crabby-recovery|crabby-recovery|Crabby Recovery|Recovery Tool|Restore points, ba
 crabby-security|crabby-security|Crabby Security Center|Security Center|Protection-status overview and privacy toggles (not an antivirus)|System;Security;Utility;||security;privacy;protection;||false
 crabby-services|crabby-services|Crabby Services|Service Manager|Systemd/SysV service manager|System;Utility;||services;systemd;daemons;||false
 crabby-store|crabby-store|Crabby Store|App Store|Crabby suite app catalog and signed update manifests|System;PackageManager;Utility;||store;apps;updates;install;||false
+crabby-launcher|crabby-launcher|Crabby Launcher|App Launcher|Suite app registry and customizable Start menu (Windows/Linux/Crabby)|System;Utility;||launcher;start menu;apps;||true
+crabby-lock|crabby-lock|Crabby Lock|Lock Screen|Lock-screen preview and lockout model (not a secure session lock)|System;Utility;||lock;screen lock;||true
+crabby-notifications|crabby-notifications|Crabby Notifications|Notification Center|Notification center with grouping, focus modes and history|System;Utility;||notifications;alerts;history;||true
+crabby-quicksettings|crabby-quicksettings|Crabby Quick Settings|Quick Settings|Quick toggles, brightness/volume, battery and system tray|System;Utility;||quick settings;tray;wifi;bluetooth;||true
+crabby-search|crabby-search|Crabby Search|Search Overlay|Unified search overlay for apps, files, settings and actions|System;Utility;||search;spotlight;find;||true
