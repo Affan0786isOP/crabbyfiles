@@ -518,22 +518,42 @@ impl<'a> Painter<'a> {
             Some(v) => v,
             None => return,
         };
-        // Snapshot backdrop (with blur margin) before writing.
+        // Snapshot only this panel's backdrop region (with blur
+        // margin) before writing -- never the whole window, and
+        // downsampled: a blur kernel is low-frequency, so at blur
+        // >= 4 a half/quarter-resolution snapshot is visually
+        // identical while copying 4-16x fewer pixels. The buffer
+        // is the framebuffer's reusable scratch, so steady-state
+        // glass chrome allocates nothing per panel or per frame.
+        let step: i32 = if blur >= 8.0 {
+            4
+        } else if blur >= 4.0 {
+            2
+        } else {
+            1
+        };
         let m = blur.ceil() as i32 + 2;
         let sx0 = region.left().floor() as i32 - m;
         let sy0 = region.top().floor() as i32 - m;
         let sx1 = region.right().ceil() as i32 + m;
         let sy1 = region.bottom().ceil() as i32 + m;
-        let (sw, sh) = ((sx1 - sx0).max(0) as usize, (sy1 - sy0).max(0) as usize);
-        let mut snap = vec![Color::TRANSPARENT; sw * sh];
+        let (sw, sh) = (
+            (((sx1 - sx0).max(0) + step - 1) / step) as usize,
+            (((sy1 - sy0).max(0) + step - 1) / step) as usize,
+        );
+        let mut snap = self.fb().take_glass_scratch();
+        snap.clear();
+        snap.resize(sw * sh, Color::TRANSPARENT);
         for y in 0..sh {
             for x in 0..sw {
-                snap[y * sw + x] = self.fb().get_pixel(sx0 + x as i32, sy0 + y as i32);
+                snap[y * sw + x] = self
+                    .fb()
+                    .get_pixel(sx0 + x as i32 * step, sy0 + y as i32 * step);
             }
         }
         let sample = |snap: &[Color], x: f32, y: f32| -> Color {
-            let ix = ((x.round() as i32 - sx0).clamp(0, sw as i32 - 1)) as usize;
-            let iy = ((y.round() as i32 - sy0).clamp(0, sh as i32 - 1)) as usize;
+            let ix = (((x.round() as i32 - sx0) / step).clamp(0, sw as i32 - 1)) as usize;
+            let iy = (((y.round() as i32 - sy0) / step).clamp(0, sh as i32 - 1)) as usize;
             snap[iy * sw + ix]
         };
         let cx0 = (region.left().floor() as i32).max((self.clip.left() - 0.5).ceil() as i32);
@@ -577,6 +597,7 @@ impl<'a> Painter<'a> {
                     .set_pixel(x, y, out.with_alpha((coverage * 255.0) as u8));
             }
         }
+        self.fb().put_glass_scratch(snap);
     }
 
     /// Soft drop shadow for a rounded rectangle: alpha falls off smoothly
@@ -1123,5 +1144,37 @@ mod tests {
         }
         scene.finish();
         assert!(scene.stats().quads >= 2);
+    }
+
+    #[test]
+    fn glass_backdrop_snapshot_is_region_sized_and_reused() {
+        // Large window, small panel: snapshot must be panel-sized
+        // (downsampled), not window-sized, and its buffer retained
+        // for the next panel/frame instead of reallocating.
+        let mut fb = Framebuffer::new(1920, 1080);
+        fb.fill(Color::rgb(0x12, 0x22, 0x38));
+        {
+            let mut p = Painter::new(&mut fb);
+            p.glass_panel(
+                Rect::new(100.0, 100.0, 300.0, 80.0),
+                12.0,
+                Color::WHITE.with_alpha(60),
+                16.0,
+            );
+        }
+        let cap = fb.glass_scratch_capacity();
+        assert!(cap > 0, "scratch not retained");
+        // Quarter-res snapshot of ~332x112 region, far below window.
+        assert!(cap < 20_000, "snapshot too large: {cap}");
+        {
+            let mut p = Painter::new(&mut fb);
+            p.glass_panel(
+                Rect::new(100.0, 100.0, 300.0, 80.0),
+                12.0,
+                Color::WHITE.with_alpha(60),
+                16.0,
+            );
+        }
+        assert_eq!(fb.glass_scratch_capacity(), cap, "buffer reallocated");
     }
 }

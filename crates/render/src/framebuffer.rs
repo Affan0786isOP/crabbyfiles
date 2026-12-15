@@ -9,6 +9,10 @@ pub struct Framebuffer {
     width: u32,
     height: u32,
     pixels: Vec<u32>,
+    /// Reusable glass-backdrop snapshot buffer. Lives here (not in the
+    /// per-frame Painter) so its capacity survives across frames and
+    /// panels: glass chrome never allocates after the first frame.
+    glass_scratch: Vec<Color>,
 }
 
 impl Framebuffer {
@@ -17,7 +21,25 @@ impl Framebuffer {
             width,
             height,
             pixels: vec![0; (width as usize) * (height as usize)],
+            glass_scratch: Vec::new(),
         }
+    }
+
+    /// Take the reusable glass snapshot buffer (capacity retained).
+    pub fn take_glass_scratch(&mut self) -> Vec<Color> {
+        std::mem::take(&mut self.glass_scratch)
+    }
+
+    /// Return the glass snapshot buffer for reuse next panel/frame.
+    pub fn put_glass_scratch(&mut self, scratch: Vec<Color>) {
+        if scratch.capacity() > self.glass_scratch.capacity() {
+            self.glass_scratch = scratch;
+        }
+    }
+
+    /// Capacity of the retained glass snapshot buffer (tests/metrics).
+    pub fn glass_scratch_capacity(&self) -> usize {
+        self.glass_scratch.capacity()
     }
 
     pub fn width(&self) -> u32 {
