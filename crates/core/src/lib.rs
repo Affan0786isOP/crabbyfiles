@@ -5,6 +5,8 @@
 //! channel-based loader thread for async-friendly use from a UI thread.
 //!
 //! Modules:
+//! - [`agent`]: safe typed semantic API for agents (policy roots,
+//!   permissions, audit log, undo; no delete/overwrite verbs)
 //! - [`entry`]: directory enumeration, metadata, sorting, places, folder size
 //! - [`ops`]: copy/move/delete with progress, cancellation, conflicts, undo
 //! - [`rename`]: batch rename with pattern placeholders and find/replace
@@ -40,6 +42,7 @@
 //! - [`update`]: signed release manifest (Ed25519), verified download,
 //!   staged replace-on-restart; no server/key configured yet
 
+pub mod agent;
 pub mod archive;
 pub mod bzip2;
 pub mod duplicates;
@@ -69,6 +72,10 @@ pub mod watch;
 pub mod xz;
 pub mod zstd;
 
+pub use agent::{
+    Access, Agent, AgentConflict, AgentEntry, AgentError, AgentPlan, AgentPolicy, AgentRequest,
+    AgentResponse, AgentResult, AuditEntry, AuditOutcome, RootGrant,
+};
 pub use archive::{
     crc32, deflate, detect_format, extract_archive, extract_zip, inflate, inflate_consumed,
     list_archive, list_zip, read_archive_entry, read_zip_entry, safe_join, write_zip_file,
