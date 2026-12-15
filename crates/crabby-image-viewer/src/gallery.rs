@@ -1,0 +1,247 @@
+//! Gallery discovery: the images beside the opened file (or inside
+//! the opened folder), in natural filename order so `img2` sorts
+//! before `img10` the way every photo app presents a camera roll.
+
+use std::cmp::Ordering;
+use std::path::{Path, PathBuf};
+
+/// Extensions the own-engine decoders in `render` actually support.
+/// AVIF/HEIC/TIFF are deliberately absent: listing a file we cannot
+/// decode would be a broken promise in the filmstrip.
+pub const IMAGE_EXTS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "ppm", "pgm", "pbm",
+];
+
+pub fn is_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| IMAGE_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+        .unwrap_or(false)
+}
+
+/// Case-insensitive natural ordering: digit runs compare by value,
+/// everything else by lowercase char. Ties break on the raw string
+/// so the order is total and stable across filesystems.
+pub fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let (mut ai, mut bi) = (a.chars().peekable(), b.chars().peekable());
+    loop {
+        match (ai.peek(), bi.peek()) {
+            (None, None) => return a.cmp(b),
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(&ca), Some(&cb)) => {
+                if ca.is_ascii_digit() && cb.is_ascii_digit() {
+                    let na = take_number(&mut ai);
+                    let nb = take_number(&mut bi);
+                    match na.cmp(&nb) {
+                        Ordering::Equal => continue,
+                        ord => return ord,
+                    }
+                }
+                let ord = ca
+                    .to_lowercase()
+                    .next()
+                    .unwrap_or(ca)
+                    .cmp(&cb.to_lowercase().next().unwrap_or(cb));
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+                ai.next();
+                bi.next();
+            }
+        }
+    }
+}
+
+fn take_number(chars: &mut std::iter::Peekable<std::str::Chars>) -> (usize, String) {
+    let mut digits = String::new();
+    while let Some(&c) = chars.peek() {
+        if !c.is_ascii_digit() {
+            break;
+        }
+        digits.push(c);
+        chars.next();
+    }
+    // Compare by significant length first, then lexically: exact for
+    // arbitrarily long digit runs, no integer overflow.
+    let trimmed = digits.trim_start_matches('0');
+    (trimmed.len(), trimmed.to_string())
+}
+
+fn sort_paths(paths: &mut [PathBuf]) {
+    paths.sort_by(|a, b| {
+        natural_cmp(
+            &a.file_name().unwrap_or_default().to_string_lossy(),
+            &b.file_name().unwrap_or_default().to_string_lossy(),
+        )
+        .then_with(|| a.cmp(b))
+    });
+}
+
+/// Images in `dir` (non-recursive), naturally sorted. Unreadable
+/// entries are skipped, never fatal.
+pub fn scan_dir(dir: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = match std::fs::read_dir(dir) {
+        Ok(entries) => entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_file() && is_image_path(p))
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    sort_paths(&mut out);
+    out
+}
+
+/// Resolve a launch target to `(gallery, start_index)`:
+/// - a folder: its images, starting at the first;
+/// - a file: its folder's images, starting at that file (the file is
+///   included even if its extension is unusual, so an explicit open
+///   is never silently dropped);
+/// - anything else: empty gallery.
+pub fn scan_gallery(target: &Path) -> (Vec<PathBuf>, usize) {
+    if target.is_dir() {
+        return (scan_dir(target), 0);
+    }
+    if target.is_file() {
+        let parent = target.parent().unwrap_or_else(|| Path::new("."));
+        let mut paths = scan_dir(parent);
+        let canon = target
+            .canonicalize()
+            .unwrap_or_else(|_| target.to_path_buf());
+        let index = match paths
+            .iter()
+            .position(|p| p.canonicalize().unwrap_or_else(|_| p.clone()) == canon)
+        {
+            Some(i) => i,
+            None => {
+                paths.push(target.to_path_buf());
+                sort_paths(&mut paths);
+                paths.iter().position(|p| p == target).unwrap_or(0)
+            }
+        };
+        return (paths, index);
+    }
+    (Vec::new(), 0)
+}
+
+/// Ordered gallery with wrap-around navigation.
+#[derive(Clone, Debug, Default)]
+pub struct Gallery {
+    pub paths: Vec<PathBuf>,
+    pub index: usize,
+}
+
+impl Gallery {
+    pub fn new(paths: Vec<PathBuf>, index: usize) -> Self {
+        let index = if paths.is_empty() {
+            0
+        } else {
+            index.min(paths.len() - 1)
+        };
+        Self { paths, index }
+    }
+    pub fn len(&self) -> usize {
+        self.paths.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.paths.is_empty()
+    }
+    pub fn current(&self) -> Option<&Path> {
+        self.paths.get(self.index).map(|p| p.as_path())
+    }
+    /// Advance with wrap; returns whether the selection changed.
+    pub fn next(&mut self) -> bool {
+        if self.paths.len() < 2 {
+            return false;
+        }
+        self.index = (self.index + 1) % self.paths.len();
+        true
+    }
+    pub fn prev(&mut self) -> bool {
+        if self.paths.len() < 2 {
+            return false;
+        }
+        self.index = (self.index + self.paths.len() - 1) % self.paths.len();
+        true
+    }
+    pub fn select(&mut self, index: usize) -> bool {
+        if index >= self.paths.len() || index == self.index {
+            return false;
+        }
+        self.index = index;
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn natural_order() {
+        let mut names = vec!["img10.jpg", "img2.jpg", "IMG1.jpg", "img02a.jpg", "a.jpg"];
+        names.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(
+            names,
+            vec!["a.jpg", "IMG1.jpg", "img2.jpg", "img02a.jpg", "img10.jpg"]
+        );
+        assert_eq!(
+            natural_cmp("x99999999999999999999", "x100000000000000000000"),
+            Ordering::Less
+        );
+    }
+
+    #[test]
+    fn extensions() {
+        assert!(is_image_path(Path::new("a.JPG")));
+        assert!(is_image_path(Path::new("a.webp")));
+        assert!(!is_image_path(Path::new("a.heic")));
+        assert!(!is_image_path(Path::new("a")));
+    }
+
+    #[test]
+    fn navigation_wraps() {
+        let mut g = Gallery::new(
+            vec![
+                PathBuf::from("a.png"),
+                PathBuf::from("b.png"),
+                PathBuf::from("c.png"),
+            ],
+            2,
+        );
+        assert!(g.next());
+        assert_eq!(g.index, 0);
+        assert!(g.prev());
+        assert_eq!(g.index, 2);
+        assert!(!g.select(2));
+        assert!(!g.select(9));
+        let mut one = Gallery::new(vec![PathBuf::from("a.png")], 0);
+        assert!(!one.next() && !one.prev());
+    }
+
+    #[test]
+    fn scan_folder_and_file() {
+        let dir = std::env::temp_dir().join(format!("crabby-viewer-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["img10.png", "img2.png", "notes.txt", "img1.jpg"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let (paths, index) = scan_gallery(&dir);
+        let names: Vec<String> = paths
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["img1.jpg", "img2.png", "img10.png"]);
+        assert_eq!(index, 0);
+        let (paths, index) = scan_gallery(&dir.join("img2.png"));
+        assert_eq!(paths.len(), 3);
+        assert_eq!(index, 1);
+        // Explicit open of an unusual extension is still honoured.
+        let (paths, index) = scan_gallery(&dir.join("notes.txt"));
+        assert_eq!(paths.len(), 4);
+        assert_eq!(paths[index].file_name().unwrap(), "notes.txt");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

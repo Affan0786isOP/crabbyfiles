@@ -1,0 +1,609 @@
+//! Extended EXIF for the info panel: camera, lens, exposure and GPS,
+//! parsed from JPEG APP1, PNG `eXIf`, WebP `EXIF` and raw TIFF.
+//!
+//! `crabby-core::preview` already extracts make/model/datetime/GPS
+//! for the explorer properties pane; a photo viewer needs the
+//! shooting data too (shutter, aperture, ISO, focal length, lens),
+//! so this parser covers the full ExifIFD/GPS tag set a camera
+//! writes. Defensive throughout: hostile or truncated input yields
+//! the fields that did parse, never a panic or an unbounded alloc.
+
+/// Ordered label/value pairs for display.
+pub type Fields = Vec<(String, String)>;
+
+fn push(fields: &mut Fields, label: &str, value: String) {
+    let value = value.trim().trim_matches('\0').trim().to_string();
+    if !value.is_empty() && !fields.iter().any(|(l, _)| l == label) {
+        fields.push((label.to_string(), value));
+    }
+}
+
+/// Format name from magic bytes, for the info panel header.
+pub fn format_name(data: &[u8]) -> &'static str {
+    if data.starts_with(&[0xFF, 0xD8]) {
+        "JPEG"
+    } else if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+        "PNG"
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        "GIF"
+    } else if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        "WebP"
+    } else if data.starts_with(b"BM") {
+        "BMP"
+    } else if data.len() >= 2 && data[0] == b'P' && (b'1'..=b'6').contains(&data[1]) {
+        "PPM/PGM"
+    } else if data.starts_with(b"II*\0") || data.starts_with(b"MM\0*") {
+        "TIFF"
+    } else {
+        "Image"
+    }
+}
+
+pub fn human_bytes(n: u64) -> String {
+    const UNITS: &[&str] = &["B", "KB", "MB", "GB"];
+    let mut v = n as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 {
+        format!("{n} B")
+    } else {
+        format!("{v:.1} {}", UNITS[u])
+    }
+}
+
+/// Locate the TIFF blob inside a container, if one is present.
+fn tiff_blob(data: &[u8]) -> Option<&[u8]> {
+    if data.starts_with(&[0xFF, 0xD8]) {
+        // JPEG segments until SOS/EOI.
+        let mut pos = 2usize;
+        loop {
+            if data.get(pos) != Some(&0xFF) {
+                return None;
+            }
+            let marker = *data.get(pos + 1)?;
+            if marker == 0xDA || marker == 0xD9 {
+                return None;
+            }
+            let len = u16::from_be_bytes([*data.get(pos + 2)?, *data.get(pos + 3)?]) as usize;
+            if len < 2 {
+                return None;
+            }
+            let segment = data.get(pos + 4..pos + 2 + len)?;
+            if marker == 0xE1 && segment.starts_with(b"Exif\0\0") {
+                return Some(&segment[6..]);
+            }
+            pos += 2 + len;
+        }
+    }
+    if data.starts_with(&[137, 80, 78, 71, 13, 10, 26, 10]) {
+        // PNG chunks: len(4) type(4) data crc(4).
+        let mut pos = 8usize;
+        loop {
+            let len = u32::from_be_bytes([
+                *data.get(pos)?,
+                *data.get(pos + 1)?,
+                *data.get(pos + 2)?,
+                *data.get(pos + 3)?,
+            ]) as usize;
+            let kind = data.get(pos + 4..pos + 8)?;
+            let body = data.get(pos + 8..pos + 8 + len)?;
+            if kind == b"eXIf" {
+                return Some(body);
+            }
+            if kind == b"IEND" {
+                return None;
+            }
+            pos += 12 + len;
+        }
+    }
+    if data.len() >= 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        // WebP chunks: type(4) len-le(4) data padded to even.
+        let mut pos = 12usize;
+        loop {
+            let kind = data.get(pos..pos + 4)?;
+            let len = u32::from_le_bytes([
+                *data.get(pos + 4)?,
+                *data.get(pos + 5)?,
+                *data.get(pos + 6)?,
+                *data.get(pos + 7)?,
+            ]) as usize;
+            let body = data.get(pos + 8..pos + 8 + len)?;
+            if kind == b"EXIF" {
+                return Some(body);
+            }
+            pos += 8 + len + (len % 2);
+        }
+    }
+    if data.starts_with(b"II*\0") || data.starts_with(b"MM\0*") {
+        return Some(data);
+    }
+    None
+}
+
+struct Tiff<'a> {
+    data: &'a [u8],
+    le: bool,
+}
+
+impl<'a> Tiff<'a> {
+    fn u16(&self, off: usize) -> Option<u16> {
+        let b = self.data.get(off..off + 2)?;
+        Some(if self.le {
+            u16::from_le_bytes([b[0], b[1]])
+        } else {
+            u16::from_be_bytes([b[0], b[1]])
+        })
+    }
+    fn u32(&self, off: usize) -> Option<u32> {
+        let b = self.data.get(off..off + 4)?;
+        Some(if self.le {
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+        } else {
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+        })
+    }
+    fn value_bytes(&self, entry: usize, ty: u16, count: u32) -> Option<&'a [u8]> {
+        let unit: usize = match ty {
+            1 | 2 | 6 | 7 => 1,
+            3 | 8 => 2,
+            4 | 9 | 11 => 4,
+            5 | 10 | 12 => 8,
+            _ => return None,
+        };
+        // Cap counts so a hostile header cannot point us at a huge
+        // slice computation (the slice itself is bounds-checked).
+        if count > 1_000_000 {
+            return None;
+        }
+        let total = unit.checked_mul(count as usize)?;
+        if total <= 4 {
+            self.data.get(entry + 8..entry + 8 + total)
+        } else {
+            let off = self.u32(entry + 8)? as usize;
+            self.data.get(off..off + total)
+        }
+    }
+    fn ascii(&self, entry: usize, ty: u16, count: u32) -> Option<String> {
+        if ty != 2 {
+            return None;
+        }
+        Some(
+            String::from_utf8_lossy(self.value_bytes(entry, ty, count)?)
+                .trim_matches('\0')
+                .trim()
+                .to_string(),
+        )
+    }
+    fn long(&self, entry: usize, ty: u16, count: u32) -> Option<u32> {
+        if count < 1 {
+            return None;
+        }
+        match ty {
+            1 | 6 => self.data.get(entry + 8).map(|b| *b as u32),
+            3 | 8 => self.u16(entry + 8).map(|v| v as u32),
+            4 | 9 => self.u32(entry + 8),
+            _ => None,
+        }
+    }
+    fn rationals(&self, entry: usize, ty: u16, count: u32) -> Option<Vec<f64>> {
+        if count > 16 {
+            return None;
+        }
+        let bytes = self.value_bytes(entry, ty, count)?;
+        let sub = Tiff {
+            data: bytes,
+            le: self.le,
+        };
+        let mut out = Vec::new();
+        for i in 0..count as usize {
+            let v = match ty {
+                5 => {
+                    let (n, d) = (sub.u32(i * 8)?, sub.u32(i * 8 + 4)?);
+                    if d == 0 {
+                        0.0
+                    } else {
+                        n as f64 / d as f64
+                    }
+                }
+                10 => {
+                    let (n, d) = (sub.u32(i * 8)? as i32, sub.u32(i * 8 + 4)? as i32);
+                    if d == 0 {
+                        0.0
+                    } else {
+                        n as f64 / d as f64
+                    }
+                }
+                _ => return None,
+            };
+            out.push(v);
+        }
+        Some(out)
+    }
+    fn rational(&self, entry: usize, ty: u16, count: u32) -> Option<f64> {
+        if let Some(v) = self.rationals(entry, ty, count).and_then(|r| r.into_iter().next()) {
+            return Some(v);
+        }
+        // Some writers (PIL) store rationals as a SHORT/LONG pair
+        // instead of type 5; accept that shape too.
+        if count == 2 && (ty == 3 || ty == 4) {
+            let bytes = self.value_bytes(entry, ty, count)?;
+            let sub = Tiff { data: bytes, le: self.le };
+            let (n, d) = if ty == 3 {
+                (sub.u16(0)? as f64, sub.u16(2)? as f64)
+            } else {
+                (sub.u32(0)? as f64, sub.u32(4)? as f64)
+            };
+            if d != 0.0 {
+                return Some(n / d);
+            }
+        }
+        None
+    }
+    fn entries(&self, ifd: usize) -> Vec<(u16, u16, u32, usize)> {
+        let mut out = Vec::new();
+        if let Some(n) = self.u16(ifd) {
+            for i in 0..(n as usize).min(512) {
+                let e = ifd + 2 + i * 12;
+                if let (Some(tag), Some(ty), Some(count)) =
+                    (self.u16(e), self.u16(e + 2), self.u32(e + 4))
+                {
+                    out.push((tag, ty, count, e));
+                }
+            }
+        }
+        out
+    }
+}
+
+fn shutter(v: f64) -> String {
+    if v <= 0.0 {
+        String::new()
+    } else if v < 1.0 {
+        format!("1/{} s", (1.0 / v).round() as i64)
+    } else {
+        format!("{v:.1} s")
+    }
+}
+
+fn trim_num(v: f64) -> String {
+    if (v - v.round()).abs() < 0.05 {
+        format!("{}", v.round() as i64)
+    } else {
+        format!("{v:.1}")
+    }
+}
+
+/// Parse EXIF from any supported container. Empty when none present.
+pub fn parse_exif_fields(data: &[u8]) -> Fields {
+    let mut fields = Fields::new();
+    let Some(blob) = tiff_blob(data) else {
+        return fields;
+    };
+    let le = match blob.get(0..2) {
+        Some(b"II") => true,
+        Some(b"MM") => false,
+        _ => return fields,
+    };
+    let t = Tiff { data: blob, le };
+    if t.u16(2) != Some(42) {
+        return fields;
+    }
+    let Some(ifd0) = t.u32(4).map(|v| v as usize) else {
+        return fields;
+    };
+    let (mut exif_ifd, mut gps_ifd) = (None, None);
+    for (tag, ty, count, e) in t.entries(ifd0) {
+        match tag {
+            0x010F => push(
+                &mut fields,
+                "Camera make",
+                t.ascii(e, ty, count).unwrap_or_default(),
+            ),
+            0x0110 => push(
+                &mut fields,
+                "Camera model",
+                t.ascii(e, ty, count).unwrap_or_default(),
+            ),
+            0x010E => push(
+                &mut fields,
+                "Description",
+                t.ascii(e, ty, count).unwrap_or_default(),
+            ),
+            0x0112 => {
+                if let Some(v) = t.long(e, ty, count) {
+                    push(&mut fields, "Orientation", v.to_string());
+                }
+            }
+            0x0131 => push(
+                &mut fields,
+                "Software",
+                t.ascii(e, ty, count).unwrap_or_default(),
+            ),
+            0x0132 => push(
+                &mut fields,
+                "Modified",
+                t.ascii(e, ty, count).unwrap_or_default(),
+            ),
+            0x013B => push(
+                &mut fields,
+                "Artist",
+                t.ascii(e, ty, count).unwrap_or_default(),
+            ),
+            0x8298 => push(
+                &mut fields,
+                "Copyright",
+                t.ascii(e, ty, count).unwrap_or_default(),
+            ),
+            0x829A => {
+                if let Some(v) = t.rational(e, ty, count) {
+                    push(&mut fields, "Shutter", shutter(v));
+                }
+            }
+            0x829D => {
+                if let Some(v) = t.rational(e, ty, count) {
+                    if v > 0.0 {
+                        push(&mut fields, "Aperture", format!("f/{}", trim_num(v)));
+                    }
+                }
+            }
+            0x8827 => {
+                if let Some(v) = t.long(e, ty, count) {
+                    push(&mut fields, "ISO", v.to_string());
+                }
+            }
+            0x920A => {
+                if let Some(v) = t.rational(e, ty, count) {
+                    if v > 0.0 {
+                        push(&mut fields, "Focal length", format!("{} mm", trim_num(v)));
+                    }
+                }
+            }
+            0x8769 => exif_ifd = t.long(e, ty, count).map(|v| v as usize),
+            0x8825 => gps_ifd = t.long(e, ty, count).map(|v| v as usize),
+            _ => {}
+        }
+    }
+    if let Some(ifd) = exif_ifd {
+        for (tag, ty, count, e) in t.entries(ifd) {
+            match tag {
+                0x9003 => push(
+                    &mut fields,
+                    "Taken",
+                    t.ascii(e, ty, count).unwrap_or_default(),
+                ),
+                0x829A => {
+                    if let Some(v) = t.rational(e, ty, count) {
+                        push(&mut fields, "Shutter", shutter(v));
+                    }
+                }
+                0x829D => {
+                    if let Some(v) = t.rational(e, ty, count) {
+                        if v > 0.0 {
+                            push(&mut fields, "Aperture", format!("f/{}", trim_num(v)));
+                        }
+                    }
+                }
+                0x8827 => {
+                    if let Some(v) = t.long(e, ty, count) {
+                        push(&mut fields, "ISO", v.to_string());
+                    }
+                }
+                0x920A => {
+                    if let Some(v) = t.rational(e, ty, count) {
+                        if v > 0.0 {
+                            push(&mut fields, "Focal length", format!("{} mm", trim_num(v)));
+                        }
+                    }
+                }
+                0xA405 => {
+                    if let Some(v) = t.long(e, ty, count) {
+                        if v > 0 {
+                            push(&mut fields, "Focal (35mm)", format!("{v} mm"));
+                        }
+                    }
+                }
+                0xA434 => push(
+                    &mut fields,
+                    "Lens",
+                    t.ascii(e, ty, count).unwrap_or_default(),
+                ),
+                0xA002 => {
+                    if let Some(v) = t.long(e, ty, count) {
+                        push(&mut fields, "EXIF width", v.to_string());
+                    }
+                }
+                0xA003 => {
+                    if let Some(v) = t.long(e, ty, count) {
+                        push(&mut fields, "EXIF height", v.to_string());
+                    }
+                }
+                0x9209 => {
+                    if let Some(v) = t.long(e, ty, count) {
+                        push(
+                            &mut fields,
+                            "Flash",
+                            if v & 1 == 1 {
+                                "Fired".into()
+                            } else {
+                                "Did not fire".into()
+                            },
+                        );
+                    }
+                }
+                0xA001 => {
+                    if let Some(v) = t.long(e, ty, count) {
+                        push(
+                            &mut fields,
+                            "Color space",
+                            match v {
+                                1 => "sRGB".into(),
+                                2 => "Adobe RGB".into(),
+                                _ => format!("{v}"),
+                            },
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(ifd) = gps_ifd {
+        let (mut lat_ref, mut lon_ref) = (String::new(), String::new());
+        let (mut lat, mut lon, mut alt) = (None, None, None);
+        for (tag, ty, count, e) in t.entries(ifd) {
+            match tag {
+                1 => lat_ref = t.ascii(e, ty, count).unwrap_or_default(),
+                2 => lat = t.rationals(e, ty, count),
+                3 => lon_ref = t.ascii(e, ty, count).unwrap_or_default(),
+                4 => lon = t.rationals(e, ty, count),
+                6 => alt = t.rational(e, ty, count),
+                _ => {}
+            }
+        }
+        let dms = |parts: &[f64], reference: &str| -> Option<f64> {
+            if parts.len() < 3 {
+                return None;
+            }
+            let mut v = parts[0] + parts[1] / 60.0 + parts[2] / 3600.0;
+            if reference.starts_with('S') || reference.starts_with('W') {
+                v = -v;
+            }
+            Some(v)
+        };
+        if let (Some(lat), Some(lon)) = (lat, lon) {
+            if let (Some(la), Some(lo)) = (dms(&lat, &lat_ref), dms(&lon, &lon_ref)) {
+                push(&mut fields, "GPS", format!("{la:.6}, {lo:.6}"));
+            }
+        }
+        if let Some(a) = alt {
+            push(&mut fields, "Altitude", format!("{} m", trim_num(a)));
+        }
+    }
+    fields
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build a little-endian TIFF with IFD0 + ExifIFD + GPS, wrapped
+    /// in a JPEG APP1 segment. Offsets computed as we lay it out.
+    fn exif_jpeg() -> Vec<u8> {
+        let mut tiff: Vec<u8> = Vec::new();
+        let u16le = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_le_bytes());
+        let u32le = |v: &mut Vec<u8>, x: u32| v.extend_from_slice(&x.to_le_bytes());
+        // Header.
+        tiff.extend_from_slice(b"II");
+        u16le(&mut tiff, 42);
+        u32le(&mut tiff, 8); // IFD0 at 8
+                             // Layout: IFD0 (2 entries = 2+24+4=30) at 8..38,
+                             // strings at 38, ExifIFD after strings, rationals after that.
+        let make = b"CrabbyCam\0";
+        let model = b"CC-1\0";
+        let strings_at = 38usize;
+        let exif_at = strings_at + make.len() + model.len();
+        // ExifIFD: 5 entries = 2+60+4 = 66 bytes.
+        let rationals_at = exif_at + 66;
+        // Rationals: shutter 1/250, aperture 28/10, focal 50/1.
+        u16le(&mut tiff, 2);
+        // Make (0x010F ascii)
+        u16le(&mut tiff, 0x010F);
+        u16le(&mut tiff, 2);
+        u32le(&mut tiff, make.len() as u32);
+        u32le(&mut tiff, strings_at as u32);
+        // ExifIFD pointer (0x8769 long)
+        u16le(&mut tiff, 0x8769);
+        u16le(&mut tiff, 4);
+        u32le(&mut tiff, 1);
+        u32le(&mut tiff, exif_at as u32);
+        u32le(&mut tiff, 0); // next IFD
+        assert_eq!(tiff.len(), strings_at);
+        tiff.extend_from_slice(make);
+        tiff.extend_from_slice(model);
+        assert_eq!(tiff.len(), exif_at);
+        u16le(&mut tiff, 5);
+        let rational_entry = |tiff: &mut Vec<u8>, tag: u16, off: usize| {
+            u16le(tiff, tag);
+            u16le(tiff, 5);
+            u32le(tiff, 1);
+            u32le(tiff, off as u32);
+        };
+        rational_entry(&mut tiff, 0x829A, rationals_at); // shutter
+        rational_entry(&mut tiff, 0x829D, rationals_at + 8); // aperture
+                                                             // ISO (0x8827 short, inline)
+        u16le(&mut tiff, 0x8827);
+        u16le(&mut tiff, 3);
+        u32le(&mut tiff, 1);
+        u16le(&mut tiff, 400);
+        u16le(&mut tiff, 0);
+        rational_entry(&mut tiff, 0x920A, rationals_at + 16); // focal
+                                                              // Model is in IFD0 normally; use Lens (0xA434) pointing at model string.
+        u16le(&mut tiff, 0xA434);
+        u16le(&mut tiff, 2);
+        u32le(&mut tiff, model.len() as u32);
+        u32le(&mut tiff, (strings_at + make.len()) as u32);
+        u32le(&mut tiff, 0);
+        assert_eq!(tiff.len(), rationals_at);
+        for (n, d) in [(1u32, 250u32), (28, 10), (50, 1)] {
+            u32le(&mut tiff, n);
+            u32le(&mut tiff, d);
+        }
+        // Wrap in JPEG APP1.
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xE1];
+        let len = (2 + 6 + tiff.len()) as u16;
+        jpeg.extend_from_slice(&len.to_be_bytes());
+        jpeg.extend_from_slice(b"Exif\0\0");
+        jpeg.extend_from_slice(&tiff);
+        jpeg.extend_from_slice(&[0xFF, 0xD9]);
+        jpeg
+    }
+
+    #[test]
+    fn parses_shooting_data() {
+        let fields = parse_exif_fields(&exif_jpeg());
+        let get = |k: &str| fields.iter().find(|(l, _)| l == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("Camera make"), Some("CrabbyCam"));
+        assert_eq!(get("Shutter"), Some("1/250 s"));
+        assert_eq!(get("Aperture"), Some("f/2.8"));
+        assert_eq!(get("ISO"), Some("400"));
+        assert_eq!(get("Focal length"), Some("50 mm"));
+        assert_eq!(get("Lens"), Some("CC-1"));
+    }
+
+    #[test]
+    fn hostile_input_is_empty_not_panic() {
+        assert!(parse_exif_fields(b"").is_empty());
+        assert!(parse_exif_fields(b"not an image at all").is_empty());
+        assert!(parse_exif_fields(&[0xFF, 0xD8, 0xFF, 0xE1, 0xFF, 0xFF]).is_empty());
+        // Every truncation of a valid file must parse without panic.
+        let jpeg = exif_jpeg();
+        for cut in 0..jpeg.len() {
+            let _ = parse_exif_fields(&jpeg[..cut]);
+        }
+    }
+
+    #[test]
+    fn png_exif_chunk() {
+        // Reuse the TIFF blob from the JPEG fixture inside a PNG eXIf.
+        let jpeg = exif_jpeg();
+        let tiff = &jpeg[12..jpeg.len() - 2];
+        let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+        png.extend_from_slice(&(tiff.len() as u32).to_be_bytes());
+        png.extend_from_slice(b"eXIf");
+        png.extend_from_slice(tiff);
+        png.extend_from_slice(&[0, 0, 0, 0]); // CRC ignored by parser
+        let fields = parse_exif_fields(&png);
+        assert!(fields.iter().any(|(l, v)| l == "ISO" && v == "400"));
+    }
+
+    #[test]
+    fn formatting() {
+        assert_eq!(human_bytes(512), "512 B");
+        assert_eq!(human_bytes(2048), "2.0 KB");
+        assert_eq!(format_name(&[0xFF, 0xD8, 0]), "JPEG");
+        assert_eq!(shutter(2.0), "2.0 s");
+    }
+}
