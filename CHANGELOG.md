@@ -6,6 +6,16 @@ version (currently 0.1.3, pre-release).
 
 ## [Unreleased]
 
+### Community
+- **First external contribution merged**: thank you
+  [@Rutonzu](https://github.com/Rutonzu), who claimed
+  [issue #6](https://github.com/crabbyfiles/crabbyfiles/issues/6)
+  and verified the user guide's keyboard shortcuts table against
+  the app's key handlers in
+  [PR #8](https://github.com/crabbyfiles/crabbyfiles/pull/8)
+  (merged 2026-12-15). Credited in `CONTRIBUTORS.md` and the
+  README contributor row.
+
 ### Performance
 - **Glass panel interior fast paths**: deep-interior pixels skip the
   refraction direction/sqrt math, the specular-rim blend is skipped
