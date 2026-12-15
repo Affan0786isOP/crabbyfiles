@@ -6,9 +6,11 @@
 //! signing key exists yet (`UPDATE_PUBLIC_KEY` is `None`, the
 //! manifest URL setting is blank), so checks report exactly that
 //! instead of spinning or pretending. Developers can configure
-//! their own signed manifest via Settings → About or the
-//! `CRABBY_UPDATE_URL` / `CRABBY_UPDATE_PUBKEY` environment overrides;
-//! see `docs/UPDATES.md`.
+//! their own signed manifest via Settings → About or, in debug
+//! builds only, the `CRABBY_UPDATE_URL` / `CRABBY_UPDATE_PUBKEY`
+//! environment overrides. In release builds the environment
+//! overrides are inert: a pinned key that an env var can replace
+//! is not pinned. See `docs/UPDATES.md`.
 
 use crate::settings;
 use crate::*;
@@ -64,24 +66,54 @@ impl UpdateUi {
     }
 }
 
-/// Resolved update configuration: manifest URL + pinned key, from
-/// environment overrides, then Settings, then the built-in
-/// constants. `None` is the shipped, honest state.
-pub(crate) fn configured_with(settings_url: &str) -> Option<(String, [u8; 32])> {
-    let url = std::env::var("CRABBY_UPDATE_URL")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
+/// Pure update-config resolution, split out for testing.
+///
+/// Trust rules:
+/// - `allow_env_overrides` is true only in debug builds. In release
+///   builds `CRABBY_UPDATE_URL` / `CRABBY_UPDATE_PUBKEY` are inert,
+///   so a launcher/shortcut/parent process cannot repoint update
+///   trust to its own key and server.
+/// - A pinned key (`UPDATE_PUBLIC_KEY = Some(..)`) always wins over
+///   an env key, even in debug builds.
+/// - The Settings manifest URL is user-typed configuration and
+///   stays honored; a URL alone is never trusted without the key.
+pub(crate) fn resolve_update_config(
+    settings_url: &str,
+    env_url: Option<&str>,
+    env_pubkey_hex: Option<&str>,
+    pinned_url: &str,
+    pinned_key: Option<[u8; 32]>,
+    allow_env_overrides: bool,
+) -> Option<(String, [u8; 32])> {
+    let url = (allow_env_overrides)
+        .then(|| env_url.map(str::trim).filter(|s| !s.is_empty()))
+        .flatten()
+        .map(str::to_string)
         .or_else(|| {
             let s = settings_url.trim();
             (!s.is_empty()).then(|| s.to_string())
         })
-        .or_else(|| (!UPDATE_MANIFEST_URL.is_empty()).then(|| UPDATE_MANIFEST_URL.to_string()))?;
-    let key = std::env::var("CRABBY_UPDATE_PUBKEY")
-        .ok()
-        .and_then(|hex| update_hex_decode(&hex))
-        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-        .or(UPDATE_PUBLIC_KEY)?;
+        .or_else(|| (!pinned_url.is_empty()).then(|| pinned_url.to_string()))?;
+    let env_key = (allow_env_overrides && pinned_key.is_none())
+        .then(|| env_pubkey_hex)
+        .flatten()
+        .and_then(update_hex_decode)
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok());
+    let key = pinned_key.or(env_key)?;
     Some((url, key))
+}
+
+/// Resolved update configuration: manifest URL + pinned key.
+/// `None` is the shipped, honest state (no server/key yet).
+pub(crate) fn configured_with(settings_url: &str) -> Option<(String, [u8; 32])> {
+    resolve_update_config(
+        settings_url,
+        std::env::var("CRABBY_UPDATE_URL").ok().as_deref(),
+        std::env::var("CRABBY_UPDATE_PUBKEY").ok().as_deref(),
+        UPDATE_MANIFEST_URL,
+        UPDATE_PUBLIC_KEY,
+        cfg!(debug_assertions),
+    )
 }
 
 fn configured() -> Option<(String, [u8; 32])> {
@@ -448,5 +480,86 @@ pub(crate) fn apply_staged_at_startup() -> Option<String> {
             "update.staged_failed",
             &[("error", &e.to_string())],
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex_key(byte: u8) -> String {
+        format!("{byte:02x}").repeat(32)
+    }
+
+    #[test]
+    fn env_overrides_inert_in_release() {
+        // Release (allow_env_overrides = false): env key+URL ignored
+        // entirely; with nothing pinned there is no configuration.
+        assert_eq!(
+            resolve_update_config(
+                "",
+                Some("https://evil.example/manifest.json"),
+                Some(&hex_key(0xAA)),
+                "",
+                None,
+                false,
+            ),
+            None
+        );
+        // Release with a pinned key: pinned key + pinned URL win.
+        let pinned = [7u8; 32];
+        assert_eq!(
+            resolve_update_config(
+                "",
+                Some("https://evil.example/manifest.json"),
+                Some(&hex_key(0xAA)),
+                "https://updates.example/manifest.json",
+                Some(pinned),
+                false,
+            ),
+            Some(("https://updates.example/manifest.json".to_string(), pinned))
+        );
+    }
+
+    #[test]
+    fn pinned_key_wins_even_in_debug() {
+        let pinned = [7u8; 32];
+        let (_, key) = resolve_update_config(
+            "",
+            Some("https://dev.example/manifest.json"),
+            Some(&hex_key(0xAA)),
+            "",
+            Some(pinned),
+            true,
+        )
+        .unwrap();
+        assert_eq!(key, pinned);
+    }
+
+    #[test]
+    fn debug_env_overrides_still_work_unpinned() {
+        let (url, key) = resolve_update_config(
+            "",
+            Some("https://dev.example/manifest.json"),
+            Some(&hex_key(0xAA)),
+            "",
+            None,
+            true,
+        )
+        .unwrap();
+        assert_eq!(url, "https://dev.example/manifest.json");
+        assert_eq!(key, [0xAA; 32]);
+        // Settings URL honored in release when a key is pinned.
+        let pinned = [7u8; 32];
+        let (url, _) = resolve_update_config(
+            "https://mirror.example/manifest.json",
+            None,
+            None,
+            "",
+            Some(pinned),
+            false,
+        )
+        .unwrap();
+        assert_eq!(url, "https://mirror.example/manifest.json");
     }
 }

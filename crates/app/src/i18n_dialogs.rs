@@ -126,7 +126,7 @@ pub(crate) const DIALOG_STRINGS: &[(&str, [&str; 7])] = &[
     ("settings.version", ["Version {version}", "Versión {version}", "Version {version}", "Version {version}", "Версия {version}", "バージョン {version}", "الإصدار {version}"]),
     ("settings.checking", ["Checking…", "Buscando…", "Vérification…", "Prüfe…", "Проверка…", "確認中…", "جارٍ التحقق…"]),
     ("settings.check_updates", ["Check for updates", "Buscar actualizaciones", "Rechercher des mises à jour", "Nach Updates suchen", "Проверить обновления", "更新を確認", "التحقق من التحديثات"]),
-    ("settings.about_tagline", ["One file explorer for Windows, Linux, and Mac — same look, same behavior, wherever you switch.", "Un explorador para Windows, Linux y Mac: mismo aspecto, mismo comportamiento, donde sea.", "Un explorateur pour Windows, Linux et Mac — même aspect, même comportement, partout.", "Ein Dateimanager für Windows, Linux und Mac — gleiches Aussehen, gleiches Verhalten, überall.", "Один файловый менеджер для Windows, Linux и Mac — тот же вид и поведение везде.", "Windows、Linux、Macで同じ見た目・同じ動作のファイルエクスプローラー。", "مستكشف ملفات واحد لـ Windows وLinux وMac — نفس الشكل والسلوك أينما انتقلت."]),
+    ("settings.about_tagline", ["One file explorer for Windows, Linux, and Mac — same look, same behavior, wherever you switch.", "Un explorador para Windows, Linux y Mac: mismo aspecto, mismo comportamiento, donde sea.", "Un explorateur pour Windows, Linux et Mac — même aspect, même comportement, partout.", "Ein Dateimanager für Windows, Linux und Mac — gleiches Aussehen, gleiches Verhalten, überall.", "Один файловый менеджер для Windows, Linux и Mac — тот же вид и поведение везде.", "Windows、Linux、Macで同じ見た目・同じ動作のファイルエクスプローラー。", "مستكشف ملفات واحد لـ Windows وLinux وMac وMac — نفس الشكل والسلوك أينما انتقلت."]),
     ("settings.about_settings_path", ["Settings: {path}", "Ajustes: {path}", "Paramètres : {path}", "Einstellungen: {path}", "Настройки: {path}", "設定: {path}", "الإعدادات: {path}"]),
     ("settings.about_data_path", ["Data: {path}", "Datos: {path}", "Données : {path}", "Daten: {path}", "Данные: {path}", "データ: {path}", "البيانات: {path}"]),
     ("settings.portable_on", ["Portable mode: on (config + data beside the executable)", "Modo portable: activado (configuración y datos junto al ejecutable)", "Mode portable : activé (config + données à côté de l'exécutable)", "Portabler Modus: ein (Konfiguration + Daten neben der ausführbaren Datei)", "Портативный режим: включён (конфигурация и данные рядом с исполняемым файлом)", "ポータブルモード: オン（設定とデータは実行ファイルの隣）", "الوضع المحمول: مشغّل (الإعدادات والبيانات بجانب الملف التنفيذي)"]),
@@ -366,12 +366,15 @@ pub(crate) const FEATURE_STRINGS: &[(&str, [&str; 7])] = &[
     ("nearby.select_or_receive", ["Select file(s) to send, or Receive. Your key: {fingerprint}", "Selecciona archivo(s) para enviar, o Recibir. Tu clave: {fingerprint}", "Sélectionnez des fichiers à envoyer, ou Recevoir. Votre clé : {fingerprint}", "Datei(en) zum Senden auswählen oder Empfangen. Dein Schlüssel: {fingerprint}", "Выберите файл(ы) для отправки или приём. Ваш ключ: {fingerprint}", "送信ファイルを選択、または受信。あなたのキー: {fingerprint}", "اختر ملفات للإرسال أو الاستلام. مفتاحك: {fingerprint}"]),
     ("nearby.sending_note", ["Sending {count} file(s), end-to-end encrypted. Enter the receiver's PIN. Your key: {fingerprint}", "Enviando {count} archivo(s), cifrado de extremo a extremo. Introduce el PIN del receptor. Tu clave: {fingerprint}", "Envoi de {count} fichier(s), chiffré de bout en bout. Saisissez le PIN du récepteur. Votre clé : {fingerprint}", "{count} Datei(en) senden, Ende-zu-Ende-verschlüsselt. PIN des Empfängers eingeben. Dein Schlüssel: {fingerprint}", "Отправка {count} файл(ов), сквозное шифрование. Введите PIN получателя. Ваш ключ: {fingerprint}", "{count} ファイルをエンドツーエンド暗号化で送信。受信側PINを入力。あなたのキー: {fingerprint}", "إرسال {count} ملف مشفرًا من الطرف إلى الطرف. أدخل PIN المستقبِل. مفتاحك: {fingerprint}"]),
     ("nearby.pin_hint", ["PIN (Tab to edit, ↑/↓ pick device)", "PIN (Tab para editar, ↑/↓ elegir dispositivo)", "PIN (Tab pour modifier, ↑/↓ choisir l'appareil)", "PIN (Tab zum Bearbeiten, ↑/↓ Gerät wählen)", "PIN (Tab — изменить, ↑/↓ — выбрать устройство)", "PIN（Tabで編集、↑/↓でデバイス選択）", "PIN (Tab للتحرير، ↑/↓ لاختيار الجهاز)"]),
+    ("nearby.pin_placeholder", ["Enter receiver PIN", "Introduce el PIN del receptor", "PIN du récepteur", "PIN des Empfängers", "PIN получателя", "受信側PINを入力", "أدخل رمز PIN للمستقبِل"]),
+    ("nearby.pin_required", ["Enter the receiver's PIN first.", "Introduce primero el PIN del receptor.", "Saisissez d'abord le PIN du récepteur.", "Zuerst PIN des Empfängers eingeben.", "Сначала введите PIN получателя.", "先に受信側PINを入力してください。", "أدخل رمز PIN للمستقبِل أولًا."]),
     ("nearby.hint", ["Enter: send    Esc: close (receiver keeps listening)", "Intro: enviar    Esc: cerrar (el receptor sigue escuchando)", "Entrée : envoyer    Échap : fermer (le récepteur continue d'écouter)", "Eingabe: senden    Esc: schließen (Empfänger lauscht weiter)", "Enter: отправить    Esc: закрыть (приёмник продолжает слушать)", "Enter: 送信    Esc: 閉じる（受信は継続）", "Enter: إرسال    Esc: إغلاق (المستقبِل يواصل الاستماع)"]),
     ("nearby.qr_title", ["Pairing QR", "QR de emparejamiento", "QR d'appairage", "Pairing-QR", "QR сопряжения", "ペアリングQR", "QR الاقتران"]),
     ("nearby.qr_off_1", ["Turn on Receive to", "Activa Recibir para", "Activez Recevoir pour", "Empfangen einschalten,", "Включите приём, чтобы", "受信をオンにすると", "شغّل الاستلام"]),
     ("nearby.qr_off_2", ["show a pairing code", "mostrar un código de emparejamiento", "afficher un code d'appairage", "um einen Pairing-Code zu zeigen,", "показать код сопряжения,", "ペアリングコードが表示され", "لعرض رمز اقتران"]),
     ("nearby.qr_off_3", ["others can scan.", "que otros pueden escanear.", "que les autres peuvent scanner.", "den andere scannen können.", "который могут сканировать другие.", "他の人がスキャンできます。", "يمكن للآخرين مسحه."]),
-    ("nearby.qr_caption", ["Scan to pair · PIN {pin}", "Escanea para emparejar · PIN {pin}", "Scannez pour appairer · PIN {pin}", "Scannen zum Pairing · PIN {pin}", "Сканируйте для сопряжения · PIN {pin}", "スキャンしてペアリング · PIN {pin}", "امسح للاقتران · PIN {pin}"]),
+    ("nearby.qr_caption", ["Scan to pair · PIN {pin} · keep this code private", "Escanea para emparejar · PIN {pin} · mantén este código privado", "Scannez pour appairer · PIN {pin} · gardez ce code privé", "Scannen zum Pairing · PIN {pin} · Code privat halten", "Сканируйте для сопряжения · PIN {pin} · не показывайте код другим", "スキャンしてペアリング · PIN {pin} · コードは秘密に", "امسح للاقتران · PIN {pin} · حافظ على سرية هذا الرمز"]),
+    ("nearby.pin_rotated", ["Nearby PIN rotated — new PIN {pin}", "PIN cercano renovado — nuevo PIN {pin}", "PIN de proximité renouvelé — nouveau PIN {pin}", "Nearby-PIN erneuert — neue PIN {pin}", "PIN обновлён — новый PIN {pin}", "PINを更新しました — 新しいPIN {pin}", "تم تجديد PIN — PIN الجديد {pin}"]),
     ("nearby.paused_note", [" · paused", " · pausado", " · en pause", " · pausiert", " · пауза", " · 一時停止中", " · متوقف مؤقتًا"]),
     ("nearby.cancelling_note", [" · cancelling…", " · cancelando…", " · annulation…", " · wird abgebrochen…", " · отмена…", " · キャンセル中…", " · جارٍ الإلغاء…"]),
     ("nearby.incoming_title", ["Incoming nearby transfer", "Transferencia cercana entrante", "Transfert de proximité entrant", "Eingehende Übertragung in der Nähe", "Входящая передача рядом", "近くのデバイスからの受信", "نقل قريب وارد"]),
@@ -760,9 +763,9 @@ pub(crate) static MIG_STRINGS: &[(&str, [&str; 7])] = &[
     ("mig.welcome_pinned", ["Welcome! Pinned {count} imported folder(s) in the sidebar.", "¡Bienvenido! Fijadas {count} carpeta(s) importadas en la barra lateral.", "Bienvenue ! {count} dossier(s) importé(s) épinglé(s) dans la barre latérale.", "Willkommen! {count} importierte Ordner in der Seitenleiste angeheftet.", "Добро пожаловать! Закреплено импортированных папок в боковой панели: {count}.", "ようこそ！インポートしたフォルダ {count} 件をサイドバーに固定しました。", "مرحبًا! تم تثبيت {count} مجلد مستورد في الشريط الجانبي."]),
     ("mig.welcome", ["Welcome to CrabbyFiles. Reopen the Migration Assistant any time from Ctrl+Shift+P.", "Bienvenido a CrabbyFiles. Reabre el Asistente de migración cuando quieras desde Ctrl+Shift+P.", "Bienvenue dans CrabbyFiles. Rouvrez l'Assistant de migration à tout moment avec Ctrl+Shift+P.", "Willkommen bei CrabbyFiles. Migrationsassistent jederzeit mit Ctrl+Shift+P erneut öffnen.", "Добро пожаловать в CrabbyFiles. Ассистента миграции можно снова открыть через Ctrl+Shift+P.", "CrabbyFiles へようこそ。移行アシスタントは Ctrl+Shift+P からいつでも開けます。", "مرحبًا بك في CrabbyFiles. أعد فتح مساعد الترحيل في أي وقت من Ctrl+Shift+P."]),
     ("mig.title", ["Welcome to CrabbyFiles — {step}", "Bienvenido a CrabbyFiles — {step}", "Bienvenue dans CrabbyFiles — {step}", "Willkommen bei CrabbyFiles — {step}", "Добро пожаловать в CrabbyFiles — {step}", "CrabbyFiles へようこそ — {step}", "مرحبًا بك في CrabbyFiles — {step}"]),
-    ("mig.subtitle", ["Step {step} of {total} · same explorer on Windows and Linux · skip any time, reopen from Ctrl+Shift+P", "Paso {step} de {total} · mismo explorador en Windows y Linux · omite cuando quieras, reabre desde Ctrl+Shift+P", "Étape {step} sur {total} · même explorateur sur Windows et Linux · ignorez à tout moment, rouvrez avec Ctrl+Shift+P", "Schritt {step} von {total} · gleicher Explorer auf Windows und Linux · jederzeit überspringen, mit Ctrl+Shift+P erneut öffnen", "Шаг {step} из {total} · тот же проводник на Windows и Linux · можно пропустить, снова открыть через Ctrl+Shift+P", "ステップ {step} / {total} · Windows と Linux で同じエクスプローラー · いつでもスキップ、Ctrl+Shift+P で再表示", "الخطوة {step} من {total} · نفس المستكشف على Windows وLinux · تخطَّ في أي وقت، وأعد الفتح من Ctrl+Shift+P"]),
+    ("mig.subtitle", ["Step {step} of {total} · same explorer on Windows, Linux, and Mac · skip any time, reopen from Ctrl+Shift+P", "Paso {step} de {total} · mismo explorador en Windows, Linux y Mac · omite cuando quieras, reabre desde Ctrl+Shift+P", "Étape {step} sur {total} · même explorateur sur Windows, Linux et Mac · ignorez à tout moment, rouvrez avec Ctrl+Shift+P", "Schritt {step} von {total} · gleicher Explorer auf Windows, Linux und Mac · jederzeit überspringen, mit Ctrl+Shift+P erneut öffnen", "Шаг {step} из {total} · тот же проводник на Windows, Linux и Mac · можно пропустить, снова открыть через Ctrl+Shift+P", "ステップ {step} / {total} · Windows、Linux、Mac で同じエクスプローラー · いつでもスキップ、Ctrl+Shift+P で再表示", "الخطوة {step} من {total} · نفس المستكشف على Windows وLinux وMac · تخطَّ في أي وقت، وأعد الفتح من Ctrl+Shift+P"]),
     ("mig.coming_from", ["Coming from Windows File Explorer? Everything you know has an equivalent here:", "¿Vienes del Explorador de archivos de Windows? Todo lo que conoces tiene un equivalente aquí:", "Vous venez de l'Explorateur Windows ? Tout ce que vous connaissez a un équivalent ici :", "Kommen Sie vom Windows-Explorer? Alles Bekannte hat hier eine Entsprechung:", "Переходите из проводника Windows? У всего знакомого здесь есть эквивалент:", "Windows エクスプローラーから移行しますか？知っているものすべてに対応があります:", "قادم من مستكشف ملفات Windows؟ كل ما تعرفه له مكافئ هنا:"]),
-    ("mig.shortcuts_same", ["Shortcuts, tabs, dual pane, and nearby sharing work identically on both systems.", "Atajos, pestañas, doble panel y compartir cercano funcionan igual en ambos sistemas.", "Raccourcis, onglets, double volet et partage à proximité fonctionnent à l'identique sur les deux systèmes.", "Tastenkürzel, Tabs, Doppelansicht und Nearby-Sharing funktionieren auf beiden Systemen identisch.", "Сочетания клавиш, вкладки, две панели и обмен с ближайшими устройствами работают одинаково на обеих системах.", "ショートカット、タブ、デュアルペイン、近くの共有は両システムで同じように動作します。", "الاختصارات وعلامات التبويب واللوحة المزدوجة والمشاركة القريبة تعمل بشكل متماثل على النظامين."]),
+    ("mig.shortcuts_same", ["Shortcuts, tabs, dual pane, and nearby sharing work identically on every system.", "Atajos, pestañas, doble panel y compartir cercano funcionan igual en ambos sistemas.", "Raccourcis, onglets, double volet et partage à proximité fonctionnent à l'identique sur les deux systèmes.", "Tastenkürzel, Tabs, Doppelansicht und Nearby-Sharing funktionieren auf beiden Systemen identisch.", "Сочетания клавиш, вкладки, две панели и обмен с ближайшими устройствами работают одинаково на обеих системах.", "ショートカット、タブ、デュアルペイン、近くの共有は両システムで同じように動作します。", "الاختصارات وعلامات التبويب واللوحة المزدوجة والمشاركة القريبة تعمل بشكل متماثل على النظامين."]),
     ("mig.applied", ["Applied immediately and saved. More options live in Settings (Ctrl+,).", "Se aplica al instante y se guarda. Más opciones en Ajustes (Ctrl+,).", "Appliqué immédiatement et enregistré. Plus d'options dans les Paramètres (Ctrl+,).", "Wird sofort angewendet und gespeichert. Mehr Optionen in den Einstellungen (Ctrl+,).", "Применяется сразу и сохраняется. Больше опций в настройках (Ctrl+,).", "すぐに適用され保存されます。詳細は設定（Ctrl+,）にあります。", "يُطبق فورًا ويُحفظ. المزيد من الخيارات في الإعدادات (Ctrl+,)."]),
     ("mig.default_question", ["Open folders in CrabbyFiles by default, and add “Open in CrabbyFiles” to other file managers?", "¿Abrir carpetas en CrabbyFiles por defecto y añadir «Abrir en CrabbyFiles» a otros gestores de archivos?", "Ouvrir les dossiers dans CrabbyFiles par défaut et ajouter «Ouvrir dans CrabbyFiles» aux autres gestionnaires de fichiers ?", "Ordner standardmäßig in CrabbyFiles öffnen und „In CrabbyFiles öffnen“ zu anderen Dateimanagern hinzufügen?", "Открывать папки в CrabbyFiles по умолчанию и добавить «Открыть в CrabbyFiles» в другие файловые менеджеры?", "フォルダをデフォルトで CrabbyFiles で開き、他のファイルマネージャーに「CrabbyFiles で開く」を追加しますか？", "فتح المجلدات في CrabbyFiles افتراضيًا وإضافة «الفتح في CrabbyFiles» إلى مديري ملفات آخرين؟"]),
     ("mig.make_default", ["Make CrabbyFiles the default file manager (per-user, reversible in Settings → System)", "Hacer CrabbyFiles el gestor de archivos predeterminado (por usuario, reversible en Ajustes → Sistema)", "Faire de CrabbyFiles le gestionnaire de fichiers par défaut (par utilisateur, réversible dans Paramètres → Système)", "CrabbyFiles zum Standard-Dateimanager machen (pro Benutzer, umkehrbar in Einstellungen → System)", "Сделать CrabbyFiles файловым менеджером по умолчанию (для пользователя, обратимо в Настройки → Система)", "CrabbyFiles をデフォルトのファイルマネージャーにする（ユーザーごと、設定 → システムで戻せます）", "جعل CrabbyFiles مدير الملفات الافتراضي (لكل مستخدم، قابل للعكس في الإعدادات ← النظام)"]),
@@ -774,6 +777,9 @@ pub(crate) static MIG_STRINGS: &[(&str, [&str; 7])] = &[
     ("mig.load_reg_hint", ["Load a Windows .reg export below, or just press Next.", "Carga abajo una exportación .reg de Windows, o pulsa Siguiente.", "Chargez un export .reg Windows ci-dessous, ou cliquez sur Suivant.", "Unten einen Windows-.reg-Export laden oder einfach Weiter drücken.", "Загрузите ниже экспорт .reg Windows или просто нажмите «Далее».", "下で Windows .reg エクスポートを読み込むか、「次へ」を押してください。", "حمّل تصدير .reg من Windows أدناه، أو اضغط التالي."]),
     ("mig.no_equivalent", ["{path}  (no equivalent)", "{path}  (sin equivalente)", "{path}  (sans équivalent)", "{path}  (keine Entsprechung)", "{path}  (нет эквивалента)", "{path}  (対応なし)", "{path}  (لا مكافئ)"]),
     ("mig.showing", ["Showing {from}–{to} of {total} (scroll)", "Mostrando {from}–{to} de {total} (desplaza)", "Affichage {from}–{to} sur {total} (défilez)", "{from}–{to} von {total} werden gezeigt (scrollen)", "Показано {from}–{to} из {total} (прокрутка)", "{total} 件中 {from}–{to} 件を表示中（スクロール）", "عرض {from}–{to} من {total} (مرر)"]),
+    ("mig.source_bookmarks", ["Nautilus / Dolphin bookmarks (found automatically)", "Marcadores de Nautilus / Dolphin (automático)", "Signets Nautilus / Dolphin (automatique)", "Nautilus-/Dolphin-Lesezeichen (automatisch)", "Закладки Nautilus / Dolphin (автоматически)", "Nautilus / Dolphin ブックマーク（自動検出）", "إشارات Nautilus / Dolphin (تلقائيًا)"]),
+    ("mig.source_windows", ["Windows Explorer Quick Access (.reg export below)", "Acceso rápido de Windows (.reg abajo)", "Accès rapide Windows (export .reg ci-dessous)", "Windows-Explorer Schnellzugriff (.reg unten)", "Быстрый доступ Windows (экспорт .reg ниже)", "Windows エクスプローラー クイックアクセス（下の .reg）", "الوصول السريع في Windows (تصدير .reg أدناه)"]),
+    ("mig.source_finder", ["Finder favorites on Mac (found automatically)", "Favoritos del Finder en Mac (automático)", "Favoris du Finder sur Mac (automatique)", "Finder-Favoriten auf dem Mac (automatisch)", "Избранное Finder на Mac (автоматически)", "Mac の Finder お気に入り（自動検出）", "مفضلة Finder على Mac (تلقائيًا)"]),
     ("mig.load_reg", ["Load .reg", "Cargar .reg", "Charger .reg", ".reg laden", "Загрузить .reg", ".reg を読み込む", "تحميل .reg"]),
     ("mig.pinned_header", ["PINNED", "FIJADOS", "ÉPINGLÉS", "ANGEHEFTET", "ЗАКРЕПЛЕНО", "固定済み", "المثبّتة"]),
     ("mig.pinned_missing", ["Pinned folder no longer exists: {path}", "La carpeta fijada ya no existe: {path}", "Le dossier épinglé n'existe plus : {path}", "Angehefteter Ordner existiert nicht mehr: {path}", "Закреплённая папка больше не существует: {path}", "固定したフォルダはもう存在しません: {path}", "المجلد المثبّت لم يعد موجودًا: {path}"]),
@@ -869,8 +875,135 @@ pub(crate) static MAIN_STRINGS: &[(&str, [&str; 7])] = &[
     ("plugin.not_loaded", ["Plugin not loaded: {id}", "Complemento no cargado: {id}", "Plugin non chargé : {id}", "Plugin nicht geladen: {id}", "Плагин не загружен: {id}", "プラグインが読み込まれていません: {id}", "الإضافة غير محمّلة: {id}"]),
     ("plugin.copied", ["Copied to clipboard", "Copiado al portapapeles", "Copié dans le presse-papiers", "In Zwischenablage kopiert", "Скопировано в буфер обмена", "クリップボードにコピーしました", "تم النسخ إلى الحافظة"]),
     ("plugin.done", ["{plugin}/{command} done", "{plugin}/{command} listo", "{plugin}/{command} terminé", "{plugin}/{command} fertig", "{plugin}/{command} готово", "{plugin}/{command} 完了", "اكتمل {plugin}/{command}"]),
+    ("plugin.consent_title", ["Allow this plugin?", "¿Permitir este complemento?", "Autoriser ce plugin ?", "Dieses Plugin erlauben?", "Разрешить этот плагин?", "このプラグインを許可しますか？", "السماح بهذه الإضافة؟"]),
+    ("plugin.consent_body", ["{name} {version} requests these permissions. It gets nothing until you allow it.", "{name} {version} solicita estos permisos. No obtiene nada hasta que lo permitas.", "{name} {version} demande ces autorisations. Il n'obtient rien sans votre accord.", "{name} {version} fordert diese Berechtigungen an. Es erhält nichts, bis Sie es erlauben.", "{name} {version} запрашивает эти разрешения. Он ничего не получит, пока вы не разрешите.", "{name} {version} はこれらの権限を要求しています。許可するまで何も得られません。", "{name} {version} يطلب هذه الأذونات. لن يحصل على شيء حتى تسمح له."]),
+    ("plugin.consent_allow", ["Allow", "Permitir", "Autoriser", "Erlauben", "Разрешить", "許可", "سماح"]),
+    ("plugin.consent_deny", ["Deny", "Denegar", "Refuser", "Ablehnen", "Запретить", "拒否", "رفض"]),
+    ("plugin.consent_hint", ["A: allow    Esc: deny", "A: permitir    Esc: denegar", "A : autoriser    Échap : refuser", "A: erlauben    Esc: ablehnen", "A: разрешить    Esc: запретить", "A: 許可    Esc: 拒否", "A: سماح    Esc: رفض"]),
+    ("plugin.consent_granted", ["Plugin {id} allowed", "Complemento {id} permitido", "Plugin {id} autorisé", "Plugin {id} erlaubt", "Плагин {id} разрешён", "プラグイン {id} を許可しました", "تم السماح للإضافة {id}"]),
+    ("plugin.consent_denied", ["Plugin {id} denied (no permissions)", "Complemento {id} denegado (sin permisos)", "Plugin {id} refusé (aucune autorisation)", "Plugin {id} abgelehnt (keine Berechtigungen)", "Плагин {id} запрещён (без разрешений)", "プラグイン {id} を拒否しました（権限なし）", "تم رفض الإضافة {id} (بدون أذونات)"]),
+    ("plugin.consent_save_failed", ["Could not save plugin decision: {error}", "No se pudo guardar la decisión: {error}", "Impossible d'enregistrer la décision : {error}", "Entscheidung konnte nicht gespeichert werden: {error}", "Не удалось сохранить решение: {error}", "決定を保存できませんでした: {error}", "تعذّر حفظ القرار: {error}"]),
     ("plugin.error", ["Plugin {id}: {error}", "Complemento {id}: {error}", "Plugin {id} : {error}", "Plugin {id}: {error}", "Плагин {id}: {error}", "プラグイン {id}: {error}", "الإضافة {id}: {error}"]),
-    ("cli.usage", ["CrabbyFiles — one file explorer for Windows and Linux.\n\nUsage:\n  crabbyfiles [options] [path ...]\n\nOptions:\n  --select <path>     Open the parent folder with <path> selected\n  --new-window        Force a new window/instance (default: reuse the running window, folders open as tabs)\n  --register-shell    Register context menus + default file manager\n  --set-default       Register as the default file manager only\n  --unregister-shell  Remove all shell registration\n  --shell-status      Print current shell registration\n  --version           Print version\n  --help              This text\n\nPaths that are folders open as tabs; files open their parent\nfolder with the file selected.\n", "CrabbyFiles — un explorador de archivos para Windows y Linux.\n\nUso:\n  crabbyfiles [opciones] [ruta ...]\n\nOpciones:\n  --select <ruta>     Abrir la carpeta padre con <ruta> seleccionada\n  --new-window        Forzar una ventana/instancia nueva (por defecto se reutiliza la ventana abierta; las carpetas se abren como pestañas)\n  --register-shell    Registrar menús contextuales + gestor predeterminado\n  --set-default       Registrar solo como gestor predeterminado\n  --unregister-shell  Eliminar todo el registro del sistema\n  --shell-status      Mostrar el registro actual del sistema\n  --version           Mostrar versión\n  --help              Este texto\n\nLas rutas que son carpetas se abren como pestañas; los archivos abren su carpeta padre\ncon el archivo seleccionado.\n", "CrabbyFiles — un explorateur de fichiers pour Windows et Linux.\n\nUsage :\n  crabbyfiles [options] [chemin ...]\n\nOptions :\n  --select <chemin>   Ouvrir le dossier parent avec <chemin> sélectionné\n  --new-window        Forcer une nouvelle fenêtre/instance (par défaut, la fenêtre ouverte est réutilisée ; les dossiers s'ouvrent en onglets)\n  --register-shell    Enregistrer les menus contextuels + gestionnaire par défaut\n  --set-default       Enregistrer seulement comme gestionnaire par défaut\n  --unregister-shell  Supprimer tout l'enregistrement système\n  --shell-status      Afficher l'enregistrement système actuel\n  --version           Afficher la version\n  --help              Ce texte\n\nLes chemins qui sont des dossiers s'ouvrent en onglets ; les fichiers ouvrent leur dossier parent\navec le fichier sélectionné.\n", "CrabbyFiles — ein Dateiexplorer für Windows und Linux.\n\nVerwendung:\n  crabbyfiles [Optionen] [Pfad ...]\n\nOptionen:\n  --select <Pfad>     Übergeordneten Ordner mit ausgewähltem <Pfad> öffnen\n  --new-window        Neues Fenster/neue Instanz erzwingen (standardmäßig wird das laufende Fenster wiederverwendet; Ordner öffnen als Tabs)\n  --register-shell    Kontextmenüs + Standard-Dateimanager registrieren\n  --set-default       Nur als Standard-Dateimanager registrieren\n  --unregister-shell  Gesamte Shell-Registrierung entfernen\n  --shell-status      Aktuelle Shell-Registrierung ausgeben\n  --version           Version ausgeben\n  --help              Dieser Text\n\nPfade, die Ordner sind, öffnen als Tabs; Dateien öffnen ihren übergeordneten\nOrdner mit ausgewählter Datei.\n", "CrabbyFiles — один файловый менеджер для Windows и Linux.\n\nИспользование:\n  crabbyfiles [параметры] [путь ...]\n\nПараметры:\n  --select <путь>     Открыть родительскую папку с выбранным <путь>\n  --new-window        Принудительно открыть новое окно/экземпляр (по умолчанию используется уже открытое окно; папки открываются вкладками)\n  --register-shell    Зарегистрировать контекстные меню + менеджер по умолчанию\n  --set-default       Зарегистрировать только как менеджер по умолчанию\n  --unregister-shell  Удалить всю регистрацию в оболочке\n  --shell-status      Показать текущую регистрацию в оболочке\n  --version           Показать версию\n  --help              Этот текст\n\nПути-папки открываются как вкладки; файлы открывают родительскую папку\nс выбранным файлом.\n", "CrabbyFiles — Windows と Linux 用のファイルエクスプローラー。\n\n使い方:\n  crabbyfiles [オプション] [パス ...]\n\nオプション:\n  --select <パス>     <パス> を選択した状態で親フォルダを開く\n  --new-window        新しいウィンドウ/インスタンスを強制（デフォルトは実行中のウィンドウを再利用し、フォルダーはタブで開きます）\n  --register-shell    コンテキストメニュー + デフォルトファイルマネージャーを登録\n  --set-default       デフォルトファイルマネージャーとしてのみ登録\n  --unregister-shell  シェル登録をすべて削除\n  --shell-status      現在のシェル登録を表示\n  --version           バージョンを表示\n  --help              このテキスト\n\nフォルダのパスはタブとして開きます。ファイルは選択された状態で\n親フォルダを開きます。\n", "CrabbyFiles — مستكشف ملفات واحد لـ Windows وLinux.\n\nالاستخدام:\n  crabbyfiles [خيارات] [مسار ...]\n\nالخيارات:\n  --select <مسار>     فتح المجلد الأصلي مع تحديد <مسار>\n  --new-window        فرض نافذة/نسخة جديدة (افتراضيًا تُعاد استخدام النافذة المفتوحة؛ وتُفتح المجلدات كعلامات تبويب)\n  --register-shell    تسجيل قوائم السياق + مدير الملفات الافتراضي\n  --set-default       التسجيل كمدير ملفات افتراضي فقط\n  --unregister-shell  إزالة كل تسجيلات النظام\n  --shell-status      طباعة تسجيل النظام الحالي\n  --version           طباعة الإصدار\n  --help              هذا النص\n\nالمسارات التي هي مجلدات تُفتح كعلامات تبويب؛ والملفات تفتح مجلدها الأصلي\nمع تحديد الملف.\n"]),
+    ("cli.usage", ["CrabbyFiles — one file explorer for Windows, Linux, and Mac.
+
+Usage:
+  crabbyfiles [options] [path ...]
+
+Options:
+  --select <path>     Open the parent folder with <path> selected
+  --new-window        Force a new window/instance (default: reuse the running window, folders open as tabs)
+  --register-shell    Register context menus + default file manager
+  --set-default       Register as the default file manager only
+  --unregister-shell  Remove all shell registration
+  --shell-status      Print current shell registration
+  --version           Print version
+  --help              This text
+
+Paths that are folders open as tabs; files open their parent
+folder with the file selected.
+", "CrabbyFiles — un explorador de archivos para Windows, Linux y Mac.
+
+Uso:
+  crabbyfiles [opciones] [ruta ...]
+
+Opciones:
+  --select <ruta>     Abrir la carpeta padre con <ruta> seleccionada
+  --new-window        Forzar una ventana/instancia nueva (por defecto se reutiliza la ventana abierta; las carpetas se abren como pestañas)
+  --register-shell    Registrar menús contextuales + gestor predeterminado
+  --set-default       Registrar solo como gestor predeterminado
+  --unregister-shell  Eliminar todo el registro del sistema
+  --shell-status      Mostrar el registro actual del sistema
+  --version           Mostrar versión
+  --help              Este texto
+
+Las rutas que son carpetas se abren como pestañas; los archivos abren su carpeta padre
+con el archivo seleccionado.
+", "CrabbyFiles — un explorateur de fichiers pour Windows, Linux et Mac.
+
+Usage :
+  crabbyfiles [options] [chemin ...]
+
+Options :
+  --select <chemin>   Ouvrir le dossier parent avec <chemin> sélectionné
+  --new-window        Forcer une nouvelle fenêtre/instance (par défaut, la fenêtre ouverte est réutilisée ; les dossiers s'ouvrent en onglets)
+  --register-shell    Enregistrer les menus contextuels + gestionnaire par défaut
+  --set-default       Enregistrer seulement comme gestionnaire par défaut
+  --unregister-shell  Supprimer tout l'enregistrement système
+  --shell-status      Afficher l'enregistrement système actuel
+  --version           Afficher la version
+  --help              Ce texte
+
+Les chemins qui sont des dossiers s'ouvrent en onglets ; les fichiers ouvrent leur dossier parent
+avec le fichier sélectionné.
+", "CrabbyFiles — ein Dateiexplorer für Windows, Linux und Mac.
+
+Verwendung:
+  crabbyfiles [Optionen] [Pfad ...]
+
+Optionen:
+  --select <Pfad>     Übergeordneten Ordner mit ausgewähltem <Pfad> öffnen
+  --new-window        Neues Fenster/neue Instanz erzwingen (standardmäßig wird das laufende Fenster wiederverwendet; Ordner öffnen als Tabs)
+  --register-shell    Kontextmenüs + Standard-Dateimanager registrieren
+  --set-default       Nur als Standard-Dateimanager registrieren
+  --unregister-shell  Gesamte Shell-Registrierung entfernen
+  --shell-status      Aktuelle Shell-Registrierung ausgeben
+  --version           Version ausgeben
+  --help              Dieser Text
+
+Pfade, die Ordner sind, öffnen als Tabs; Dateien öffnen ihren übergeordneten
+Ordner mit ausgewählter Datei.
+", "CrabbyFiles — один файловый менеджер для Windows, Linux и Mac.
+
+Использование:
+  crabbyfiles [параметры] [путь ...]
+
+Параметры:
+  --select <путь>     Открыть родительскую папку с выбранным <путь>
+  --new-window        Принудительно открыть новое окно/экземпляр (по умолчанию используется уже открытое окно; папки открываются вкладками)
+  --register-shell    Зарегистрировать контекстные меню + менеджер по умолчанию
+  --set-default       Зарегистрировать только как менеджер по умолчанию
+  --unregister-shell  Удалить всю регистрацию в оболочке
+  --shell-status      Показать текущую регистрацию в оболочке
+  --version           Показать версию
+  --help              Этот текст
+
+Пути-папки открываются как вкладки; файлы открывают родительскую папку
+с выбранным файлом.
+", "CrabbyFiles — Windows、Linux、Mac 用のファイルエクスプローラー。
+
+使い方:
+  crabbyfiles [オプション] [パス ...]
+
+オプション:
+  --select <パス>     <パス> を選択した状態で親フォルダを開く
+  --new-window        新しいウィンドウ/インスタンスを強制（デフォルトは実行中のウィンドウを再利用し、フォルダーはタブで開きます）
+  --register-shell    コンテキストメニュー + デフォルトファイルマネージャーを登録
+  --set-default       デフォルトファイルマネージャーとしてのみ登録
+  --unregister-shell  シェル登録をすべて削除
+  --shell-status      現在のシェル登録を表示
+  --version           バージョンを表示
+  --help              このテキスト
+
+フォルダのパスはタブとして開きます。ファイルは選択された状態で
+親フォルダを開きます。
+", "CrabbyFiles — مستكشف ملفات واحد لـ Windows وLinux وMac.
+
+الاستخدام:
+  crabbyfiles [خيارات] [مسار ...]
+
+الخيارات:
+  --select <مسار>     فتح المجلد الأصلي مع تحديد <مسار>
+  --new-window        فرض نافذة/نسخة جديدة (افتراضيًا تُعاد استخدام النافذة المفتوحة؛ وتُفتح المجلدات كعلامات تبويب)
+  --register-shell    تسجيل قوائم السياق + مدير الملفات الافتراضي
+  --set-default       التسجيل كمدير ملفات افتراضي فقط
+  --unregister-shell  إزالة كل تسجيلات النظام
+  --shell-status      طباعة تسجيل النظام الحالي
+  --version           طباعة الإصدار
+  --help              هذا النص
+
+المسارات التي هي مجلدات تُفتح كعلامات تبويب؛ والملفات تفتح مجلدها الأصلي
+مع تحديد الملف.
+"]),
     ("cli.status", ["Default file manager: {default}\nContext menus: {menus}\nThumbnail/preview handlers: {handlers}\n{detail}\n", "Gestor de archivos predeterminado: {default}\nMenús contextuales: {menus}\nControladores de miniaturas/vista previa: {handlers}\n{detail}\n", "Gestionnaire de fichiers par défaut : {default}\nMenus contextuels : {menus}\nGestionnaires de miniatures/aperçu : {handlers}\n{detail}\n", "Standard-Dateimanager: {default}\nKontextmenüs: {menus}\nMiniatur-/Vorschau-Handler: {handlers}\n{detail}\n", "Файловый менеджер по умолчанию: {default}\nКонтекстные меню: {menus}\nОбработчики миниатюр/предпросмотра: {handlers}\n{detail}\n", "デフォルトファイルマネージャー: {default}\nコンテキストメニュー: {menus}\nサムネイル/プレビューハンドラー: {handlers}\n{detail}\n", "مدير الملفات الافتراضي: {default}\nقوائم السياق: {menus}\nمعالجات المصغرات/المعاينة: {handlers}\n{detail}\n"]),
     ("cli.yes", ["yes", "sí", "oui", "ja", "да", "はい", "نعم"]),
     ("cli.no", ["no", "no", "non", "nein", "нет", "いいえ", "لا"]),

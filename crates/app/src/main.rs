@@ -758,6 +758,9 @@ struct App {
     update: update_ui::UpdateUi,
     plugins: Vec<ui::WasmPlugin>,
     plugin_errors: Vec<String>,
+    /// Plugins awaiting a first-run capability consent decision
+    /// (deny-by-default; see ui::plugin_wasm).
+    plugin_consent: Vec<ui::PendingPluginConsent>,
     crash_prompt: Option<crash::CrashPrompt>,
     wizard: Option<WizardDlg>,
     compare: Option<CompareDlg>,
@@ -887,6 +890,7 @@ impl App {
             update: update_ui::UpdateUi::new(),
             plugins: Vec::new(),
             plugin_errors: Vec::new(),
+            plugin_consent: Vec::new(),
             crash_prompt: None,
             wizard: None,
             compare: None,
@@ -899,7 +903,10 @@ impl App {
         };
         app.reload();
         let plugin_status = app.reload_plugins();
-        if !app.plugins.is_empty() || !app.plugin_errors.is_empty() {
+        if !app.plugins.is_empty()
+            || !app.plugin_errors.is_empty()
+            || !app.plugin_consent.is_empty()
+        {
             app.tab().status = plugin_status;
         }
         app.start_indexing();
@@ -1132,8 +1139,10 @@ impl App {
                             state.entries.iter().map(|e| e.path.as_path()).collect();
                         state.selected.retain(|p| live.contains(p.as_path()));
                     }
-                    state.status =
-                        i18n::tf("common.items", &[("count", &i18n::fmt_int(total as i64))]);
+                    // The status bar already shows "N items shown";
+                    // a count-only status would duplicate it.
+                    let _ = total;
+                    state.status = String::new();
                     self.load_done = true;
                     changed = true;
                     if is_active {
@@ -1722,9 +1731,10 @@ fn list_columns(list_x: f32, right: f32, rtl: bool) -> ListColumns {
     if rtl {
         // Pill sits at list_x+12..+96 (see hidden_rect); Modified
         // starts clear of it, then Size, then Type, Name at right.
-        let mod_x = list_x + 112.0;
-        let size_x = list_x + 212.0;
-        let type_x = (list_x + list_w * 0.30).max(size_x + 110.0);
+        // Columns are compressed so Name keeps the leftover width.
+        let mod_x = list_x + 104.0;
+        let size_x = list_x + 196.0;
+        let type_x = (list_x + list_w * 0.32).max(size_x + 96.0);
         ListColumns {
             type_x,
             size_x,
@@ -1733,11 +1743,15 @@ fn list_columns(list_x: f32, right: f32, rtl: bool) -> ListColumns {
         }
     } else {
         // Pill sits at right-96..right-12; Modified/Size end well
-        // before it instead of running underneath.
-        let mod_x = right - 280.0;
-        let size_x = right - 380.0;
-        let type_x = (list_x + list_w * 0.58)
-            .min(size_x - 140.0)
+        // before it instead of running underneath. Type/Size/
+        // Modified are compressed (dates ~85px, sizes right-aligned)
+        // so Name — the column people scan — gets the leftover
+        // width instead of truncating around 22 characters when
+        // the preview pane is open.
+        let mod_x = right - 176.0;
+        let size_x = right - 264.0;
+        let type_x = (list_x + list_w * 0.62)
+            .min(size_x - 104.0)
             .max(list_x + 220.0);
         ListColumns {
             type_x,
@@ -2017,15 +2031,18 @@ impl App {
                 Color::rgb(0x1e, 0x3a, 0x5f),
                 Color::rgb(0x0d, 0x1a, 0x2e),
             );
+            // Cool glows only: a warm orange disc over the blue
+            // gradient read as a brown stain through the preview
+            // pane's translucent surface.
             p.circle(
                 Point::new(w * 0.82, h * 0.12),
                 180.0,
-                Color::rgb(0xf0, 0x64, 0x23).with_alpha(70),
+                Color::rgb(0x2e, 0x7f, 0xb8).with_alpha(46),
             );
             p.circle(
                 Point::new(w * 0.15, h * 0.9),
                 220.0,
-                Color::rgb(0x2e, 0x7f, 0xb8).with_alpha(60),
+                Color::rgb(0x1f, 0x6f, 0x8b).with_alpha(42),
             );
         }
 
@@ -2180,7 +2197,7 @@ impl App {
             ),
             t.border,
         );
-        let qa = i18n::t("sidebar.quick_access");
+        let qa = text.fit(&i18n::t("sidebar.quick_access"), 11.0, SIDEBAR_W - 36.0);
         text.draw(
             p,
             &qa,
@@ -2220,7 +2237,11 @@ impl App {
                 }
                 None => icons::folder(&mut p, Rect::new(icon_x, y + 8.0, 20.0, 20.0), t),
             }
-            let label = i18n::place_label(&place.icon, &place.label);
+            let label = text.fit(
+                &i18n::place_label(&place.icon, &place.label),
+                t.font_size,
+                SIDEBAR_W - 64.0,
+            );
             let lx = if rtl {
                 sx + SIDEBAR_W - 52.0 - text.width(&label, t.font_size)
             } else {
@@ -2407,16 +2428,32 @@ impl App {
         };
         let shown = |n: usize| i18n::tn("status.shown", n);
         let left = if let Some(s) = &self.archive.session {
-            format!(
-                "{}    {}    {}",
-                shown(s.rows.len()),
-                i18n::tn("status.selected", s.selected.len()),
-                s.status
-            )
+            if s.status.is_empty() {
+                format!(
+                    "{}    {}",
+                    shown(s.rows.len()),
+                    i18n::tn("status.selected", s.selected.len())
+                )
+            } else {
+                format!(
+                    "{}    {}    {}",
+                    shown(s.rows.len()),
+                    i18n::tn("status.selected", s.selected.len()),
+                    s.status
+                )
+            }
         } else if let Some(s) = &self.network.session {
-            format!("{}    {}", shown(s.entries.len()), s.status)
+            if s.status.is_empty() {
+                shown(s.entries.len())
+            } else {
+                format!("{}    {}", shown(s.entries.len()), s.status)
+            }
         } else if sel_count == 0 {
-            format!("{}    {}", shown(tab.visible.len()), tab.status)
+            if tab.status.is_empty() {
+                shown(tab.visible.len())
+            } else {
+                format!("{}    {}", shown(tab.visible.len()), tab.status)
+            }
         } else if let Some(sel) = &sel_one {
             format!(
                 "{}    {} · {}",
@@ -2513,7 +2550,7 @@ impl App {
             } else {
                 (cols.type_x - (list_x + 52.0) - 12.0).max(40.0)
             };
-            let fitted_name = text.fit(&entry.name, t.font_size, name_avail.min(list_w * 0.5));
+            let fitted_name = text.fit(&entry.name, t.font_size, name_avail);
             if self.rename.as_ref().map(|(p, _)| p) == Some(&entry.path) {
                 let field = &self.rename.as_ref().unwrap().1;
                 let fx = if rtl { w - 48.0 - 340.0 } else { list_x + 48.0 };
@@ -4000,10 +4037,7 @@ fn main() {
             if let Some(s) = &mut app.archive.session {
                 s.dir = dir;
                 s.rows = archive_ui::rows_for(&s.entries, &s.dir.clone());
-                s.status = i18n::tf(
-                    "common.items",
-                    &[("count", &i18n::fmt_int(s.rows.len() as i64))],
-                );
+                s.status = String::new(); // status bar shows the count
             }
         }
     }
@@ -4610,12 +4644,20 @@ mod perf_tests {
         let (list_x, right) = (SIDEBAR_W, 1180.0);
         let cols = list_columns(list_x, right, false);
         let pill = Rect::new(right - 96.0, 0.0, 84.0, 26.0); // hidden_rect LTR
-        assert_eq!((cols.size_x, cols.mod_x), (right - 380.0, right - 280.0));
-        // Header labels (~75px worst case) and row dates (~70px)
-        // end before the pill; size values end before Modified.
-        assert!(cols.mod_x + 80.0 < pill.left(), "modified under pill");
+        assert_eq!((cols.size_x, cols.mod_x), (right - 264.0, right - 176.0));
+        // Modified header label (~60px) and row dates (~70px) end
+        // before the pill; size values end before Modified.
+        assert!(cols.mod_x + 72.0 < pill.left(), "modified under pill");
         assert!(cols.size_end_x < cols.mod_x);
         assert!(cols.type_x + 100.0 <= cols.size_x, "type/size overlap");
+        // Name keeps a usable width even with the preview pane open
+        // (content right edge 876 at the default 1180 window).
+        let narrow = list_columns(SIDEBAR_W, 876.0, false);
+        assert!(
+            narrow.type_x - (SIDEBAR_W + 52.0) > 210.0,
+            "name column too narrow with preview open: {}",
+            narrow.type_x - (SIDEBAR_W + 52.0)
+        );
         // Sort zones follow the columns, pill span excluded by
         // hit-test order in on_mouse_down.
         assert_eq!(

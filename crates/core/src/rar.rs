@@ -21,7 +21,11 @@
 //! record) are listed but never created on disk, mirroring the TAR
 //! reader. There is no RAR writer (the format is proprietary).
 
-use crate::archive::{crc32, safe_join, ArchiveError, Result};
+use crate::archive::{
+    crc32, create_contained_dir, prepare_dest, safe_join, write_contained_file, ArchiveError,
+    ExtractionBudget, Result,
+};
+#[cfg(any(unix, test))]
 use std::fs;
 use std::path::PathBuf;
 
@@ -505,28 +509,34 @@ pub fn read_rar_entry(data: &[u8], entry: &RarEntry) -> Result<Vec<u8>> {
 /// are skipped, never created. Returns paths of files written.
 pub fn extract_rar(data: &[u8], dest: &std::path::Path) -> Result<Vec<PathBuf>> {
     let entries = parse_entries(data)?;
-    // Pre-check so a half-extracted tree is never left behind.
+    // Pre-check so a half-extracted tree is never left behind:
+    // extractability, unsafe names, and the bomb budget.
+    let mut budget = ExtractionBudget::default();
     for entry in &entries {
-        if !entry.is_dir && entry.link_target.is_none() {
+        if entry.link_target.is_some() {
+            continue;
+        }
+        safe_join(dest, &entry.name)?;
+        budget.check_entry(
+            if entry.is_dir { 0 } else { entry.size },
+            Some(entry.packed_size),
+        )?;
+        if !entry.is_dir {
             read_rar_entry(data, entry)?;
         }
     }
-    fs::create_dir_all(dest)?;
+    let dest = prepare_dest(dest)?;
     let mut written = Vec::new();
     for entry in &entries {
         if entry.link_target.is_some() {
             continue;
         }
-        let path = safe_join(dest, &entry.name)?;
         if entry.is_dir {
-            fs::create_dir_all(&path)?;
+            create_contained_dir(&dest, &entry.name)?;
             continue;
         }
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let bytes = read_rar_entry(data, entry)?;
-        fs::write(&path, &bytes)?;
+        let path = write_contained_file(&dest, &entry.name, &bytes)?;
         #[cfg(unix)]
         if let Some(mode) = entry.mode {
             use std::os::unix::fs::PermissionsExt;

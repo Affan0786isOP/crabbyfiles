@@ -77,9 +77,11 @@ pub use agent::{
     AgentResponse, AgentResult, AuditEntry, AuditOutcome, RootGrant,
 };
 pub use archive::{
-    crc32, deflate, detect_format, extract_archive, extract_zip, inflate, inflate_consumed,
-    list_archive, list_zip, read_archive_entry, read_zip_entry, safe_join, write_zip_file,
-    ArchiveEntry, ArchiveError, ArchiveFormat, ZipEntry, ZipWriter,
+    contained_join, crc32, create_contained_dir, deflate, detect_format, extract_archive,
+    extract_zip, inflate, inflate_capped, inflate_consumed, inflate_consumed_capped, list_archive,
+    list_zip, open_contained_file, prepare_dest, read_archive_entry, read_zip_entry, safe_join,
+    write_contained_file, write_zip_file, ArchiveEntry, ArchiveError, ArchiveFormat,
+    ExtractionBudget, ExtractionLimits, ZipEntry, ZipWriter,
 };
 pub use bzip2::{decode_bzip2, is_bzip2};
 pub use duplicates::{find_duplicates, DuplicateGroup};
@@ -98,12 +100,13 @@ pub use lzma::{
 };
 pub use nearby::{
     decode_header, decode_packet, derive_pin, encode_announcement, encode_discovery_query,
-    encode_header, generate_pin, initiator_handshake, pairing_payload, parse_pairing_payload,
-    receive_files, receive_once, receive_once_with_control, responder_handshake, send_files,
+    encode_header, generate_pairing_token, generate_pin, initiator_handshake, pairing_payload,
+    parse_pairing_payload, receive_files, receive_once, receive_once_with_control,
+    responder_handshake, responder_handshake_guarded, responder_handshake_with_secrets, send_files,
     send_files_with_control, verify_pin, DeviceIdentity, DnsPacket, FileMeta, LocalIdentity,
-    NearbyError, PairingInfo, SecureChannel, StaticKeypair, TransferControl, TransferHeader,
-    TransferProgress, TransferState, TrustAssessment, TrustStore, TrustedDevice, PROTOCOL_VERSION,
-    SERVICE_TYPE,
+    NearbyError, PairingInfo, PinGuard, SecureChannel, StaticKeypair, TransferControl,
+    TransferHeader, TransferProgress, TransferState, TrustAssessment, TrustStore, TrustedDevice,
+    PIN_LOCKOUT_SECS, PIN_MAX_ATTEMPTS, PIN_TTL_SECS, PROTOCOL_VERSION, SERVICE_TYPE,
 };
 pub use opqueue::{
     default_copy_workers, ConflictAnswer, ConflictChoice, JobControl, JobKind, JobOutcome, OpEvent,

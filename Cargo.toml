@@ -30,6 +30,10 @@ members = [
     "crates/crabby-store",
     "crates/crabby-text-editor",
     "crates/crabby-image-viewer",
+    "crates/crabby-calculator",
+    "crates/crabby-clock",
+    "crates/crabby-paint",
+    "crates/crabby-clipboard",
 ]
 # crates/tls-rustls is the quarantined rustls prototype (ADR 0002
 # step 2, docs/RUSTLS_PROTOTYPE.md). It is excluded from this

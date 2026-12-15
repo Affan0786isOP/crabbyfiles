@@ -93,13 +93,13 @@ const STRINGS: &[(&str, [&str; 7])] = &[
     (
         "sidebar.connect",
         [
-            "Connect…",
-            "Conectar…",
-            "Se connecter…",
-            "Verbinden…",
-            "Подключить…",
-            "接続…",
-            "اتصال…",
+            "Connect to server",
+            "Conectar a servidor",
+            "Connexion serveur",
+            "Mit Server verbinden",
+            "Подключить к серверу",
+            "サーバーに接続",
+            "الاتصال بالخادم",
         ],
     ),
     (
@@ -455,7 +455,7 @@ const STRINGS: &[(&str, [&str; 7])] = &[
     (
         "sidebar.tags_hint",
         [
-            "Right-click → Tags & Rating…",
+            "Right-click a file for tags",
             "Clic derecho → Etiquetas…",
             "Clic droit → Étiquettes…",
             "Rechtsklick → Tags & Bewertung…",

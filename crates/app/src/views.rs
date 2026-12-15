@@ -602,7 +602,10 @@ impl App {
                     let box_x = card.center().x - box_w / 2.0;
                     let lines = prev.lines.len().min(22);
                     let box_h = lines as f32 * 19.0 + 24.0;
-                    let box_y = card.top() + 24.0;
+                    // Centered in the card (above the caption) so a
+                    // short preview does not leave a giant empty
+                    // card below it.
+                    let box_y = card.top() + ((card.height() - caption_h - box_h) / 2.0).max(24.0);
                     p.rounded_rect(Rect::new(box_x, box_y, box_w, box_h), 10.0, t.background);
                     p.border(Rect::new(box_x, box_y, box_w, box_h), 10.0, 1.0, t.border);
                     for (i, line) in prev.lines.iter().take(lines).enumerate() {
@@ -616,9 +619,17 @@ impl App {
                         );
                     }
                 } else {
+                    // Folder/file placeholder centered in the card
+                    // above the caption, sized to the card, instead
+                    // of a small icon stranded at the top of a giant
+                    // empty card.
+                    let icon = (card.height() * 0.34).clamp(112.0, 176.0);
+                    let block_h = icon + 36.0;
+                    let block_y =
+                        card.top() + ((card.height() - caption_h - block_h) / 2.0).max(16.0);
                     crate::icons::entry(
                         p,
-                        Rect::new(card.center().x - 56.0, card.top() + 48.0, 112.0, 112.0),
+                        Rect::new(card.center().x - icon / 2.0, block_y, icon, icon),
                         entry.kind,
                         entry.is_dir,
                         t,
@@ -635,7 +646,7 @@ impl App {
                         p,
                         &label,
                         card.center().x - tw / 2.0,
-                        card.top() + 196.0,
+                        block_y + icon + 30.0,
                         15.0,
                         t.text_muted,
                     );

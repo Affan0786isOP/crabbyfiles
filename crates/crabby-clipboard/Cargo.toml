@@ -1,0 +1,18 @@
+[package]
+name = "crabby-clipboard"
+version = "0.1.3"
+edition = "2021"
+license = "MIT"
+description = "Crabby Clipboard: clipboard history with search, pins, kind detection and sensitive-entry masking on the Crabby UI engine"
+
+[[bin]]
+name = "crabby-clipboard"
+path = "src/main.rs"
+
+
+[dependencies]
+foundation = { path = "../foundation" }
+platform = { path = "../platform" }
+render = { path = "../render" }
+crabby-text = { path = "../text" }
+ui = { path = "../ui" }

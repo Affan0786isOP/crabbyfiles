@@ -315,8 +315,35 @@ fn find_unquoted(line: &str, target: char) -> Option<usize> {
 }
 
 fn parse_key_path(text: &str) -> Option<Vec<String>> {
+    // Split on dots that are not inside a quoted key segment, so
+    // `"my.plugin" = [...]` is one key (plugin ids may contain dots).
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_basic = false;
+    let mut in_literal = false;
+    for c in text.chars() {
+        match c {
+            '"' if !in_literal => {
+                in_basic = !in_basic;
+                cur.push(c);
+            }
+            '\'' if !in_basic => {
+                in_literal = !in_literal;
+                cur.push(c);
+            }
+            '.' if !in_basic && !in_literal => {
+                parts.push(std::mem::take(&mut cur));
+            }
+            _ => cur.push(c),
+        }
+    }
+    if in_basic || in_literal {
+        return None;
+    }
+    parts.push(cur);
     let mut keys = Vec::new();
-    for part in text.split('.') {
+    for part in &parts {
+        let part = part.as_str();
         let part = part.trim();
         if part.is_empty() {
             return None;

@@ -1,0 +1,34 @@
+//! Crabby Clipboard core: clipboard history with kind
+//! detection, sensitive-entry masking, pinning, dedupe,
+//! search, persistence (sensitive entries never written), and
+//! a semantic agent API with permissions and audit.
+//!
+//! Pure Rust, no new dependencies. The GUI binary (`main.rs`)
+//! captures/copies through the platform clipboard and renders
+//! on the shared Crabby UI engine.
+//!
+//! Honest limits: no background watcher (capture is on-demand
+//! or poll-while-open), secret detection is heuristic, the
+//! store file is plain text, and the agent API is a library
+//! facade, not a network endpoint.
+
+pub mod agent;
+pub mod model;
+pub mod persist;
+pub mod png;
+
+pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, EntryView};
+pub use model::{
+    classify, demo_history, looks_sensitive, masked_preview, relative_time, AddOutcome, Entry,
+    EntryKind, History, Source,
+};
+pub use persist::{deserialize_history, load_history, save_history, serialize_history};
+pub use png::{encode_png_argb, encode_png_rgba};
+
+/// Wall-clock Unix seconds.
+pub fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
