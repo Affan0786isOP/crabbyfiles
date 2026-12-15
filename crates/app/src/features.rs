@@ -5,8 +5,7 @@
 use crate::*;
 use crabby_core::duplicates::find_duplicates_in;
 use crabby_core::nearby::{
-    generate_pin, pairing_payload, send_files_with_control, TransferControl, TransferState,
-    TrustAssessment,
+    pairing_payload, send_files_with_control, TransferControl, TransferState, TrustAssessment,
 };
 use crabby_core::preview::{metadata_for, preview_text_file};
 use crabby_core::rename::{batch_rename, plan_batch_rename, RenameSpec};
@@ -733,8 +732,14 @@ impl App {
         let t = &self.theme;
         for (id, r) in Self::top_buttons(w) {
             let (label, on) = match id {
+                // Label/glyph name the CURRENT theme (like the view
+                // buttons name the current view), not the target.
                 "theme" => (
-                    i18n::t(if t.is_dark() { "top.light" } else { "top.dark" }),
+                    i18n::t(match t.kind {
+                        ui::ThemeKind::Glass => "settings.glass",
+                        ui::ThemeKind::Dark => "top.dark",
+                        ui::ThemeKind::Light => "top.light",
+                    }),
                     t.is_dark(),
                 ),
                 "preview" => (i18n::t("top.preview"), self.preview_open),
@@ -752,9 +757,9 @@ impl App {
             }
             let glyph = match id {
                 "theme" => Some(if t.is_dark() {
-                    crate::icons::Glyph::Sun
-                } else {
                     crate::icons::Glyph::Moon
+                } else {
+                    crate::icons::Glyph::Sun
                 }),
                 "preview" => Some(crate::icons::Glyph::Preview),
                 "dual" => Some(crate::icons::Glyph::Split),
@@ -1845,8 +1850,9 @@ impl App {
         if let Some(dev) = self.nearby_net.devices.first() {
             addr.set_text(dev.addr.to_string());
         }
-        let mut pin = TextField::new(ui::WidgetId(13), &i18n::t("common.pin"));
-        pin.set_text(generate_pin());
+        // The sender types the RECEIVER's PIN; a prefilled random
+        // PIN looked already-entered and was always wrong.
+        let pin = TextField::new(ui::WidgetId(13), &i18n::t("nearby.pin_placeholder"));
         self.nearby = Some(NearbyDlg {
             addr,
             pin,
@@ -2521,6 +2527,13 @@ impl App {
         }
         let addr_text = dlg.addr.text().trim().to_string();
         let pin = dlg.pin.text().trim().to_string();
+        if pin.is_empty() {
+            self.tab().status = i18n::t("nearby.pin_required");
+            let mut dlg = dlg;
+            dlg.pin_focus = true;
+            self.nearby = Some(dlg);
+            return;
+        }
         let paths = dlg.paths.clone();
         let Some(addr) = addr_text
             .to_socket_addrs()
@@ -3098,6 +3111,12 @@ impl App {
     }
 
     pub(crate) fn draw_overlays(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {
+        // The restore-session prompt is raised at startup, before
+        // any other dialog exists, so it is the BOTTOM of the modal
+        // stack: dialogs opened later (Properties, Settings, ...)
+        // draw and take input above it, and it resurfaces when
+        // they close instead of stacking over them.
+        self.draw_crash_prompt(p, text, w, h);
         self.draw_duplicates(p, text, w, h);
         self.draw_treemap(p, text, w, h);
         self.draw_quicklook(p, text, w, h);
@@ -3117,7 +3136,6 @@ impl App {
         self.draw_compare(p, text, w, h);
         self.draw_organize(p, text, w, h);
         self.draw_update_dialog(p, text, w, h);
-        self.draw_crash_prompt(p, text, w, h);
         self.draw_speed_test(p, text, w, h);
     }
 
@@ -3143,9 +3161,6 @@ impl App {
         mods: Modifiers,
         window: &mut dyn Window,
     ) -> Option<bool> {
-        if self.crash_prompt_key(key) {
-            return Some(false);
-        }
         if self.update_dialog_key(key) {
             return Some(false);
         }
@@ -3356,6 +3371,12 @@ impl App {
             }
             return Some(false);
         }
+        // Restore prompt last among modals (bottom of stack, see
+        // draw_overlays): only reaches here when no dialog above
+        // it consumed the key.
+        if self.crash_prompt_key(key) {
+            return Some(false);
+        }
         if self.archive.session.is_some() {
             if let Some(quit) = self.archive_key(key, mods) {
                 return Some(quit);
@@ -3376,8 +3397,7 @@ impl App {
         None
     }
     pub(crate) fn overlay_text(&mut self, s: &str) -> bool {
-        if self.crash_prompt.is_some() || self.update.dialog.is_some() || self.update.restart_prompt
-        {
+        if self.update.dialog.is_some() || self.update.restart_prompt {
             return true;
         }
         if self.speed.is_some() {
@@ -3444,7 +3464,10 @@ impl App {
             }
             return true;
         }
-        self.quicklook || self.dup_view.is_some() || self.treemap.is_some()
+        self.quicklook
+            || self.dup_view.is_some()
+            || self.treemap.is_some()
+            || self.crash_prompt.is_some()
     }
     pub(crate) fn overlay_click(
         &mut self,
@@ -3454,9 +3477,6 @@ impl App {
         h: f32,
         window: &mut dyn Window,
     ) -> bool {
-        if self.crash_prompt_click(x, y, w, h) {
-            return true;
-        }
         if self.update_dialog_click(x, y, w, h) {
             return true;
         }
@@ -3571,6 +3591,10 @@ impl App {
                     }
                 }
             }
+            return true;
+        }
+        // Restore prompt last among modals (bottom of stack).
+        if self.crash_prompt_click(x, y, w, h) {
             return true;
         }
         if self.treemap.is_some() {

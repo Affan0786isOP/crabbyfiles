@@ -103,7 +103,7 @@ impl Theme {
         t.control = Color::WHITE.with_alpha(28);
         t.control_hover = Color::WHITE.with_alpha(46);
         t.surface_hover = Color::WHITE.with_alpha(34);
-        t.surface_selected = Color::rgb(0xf0, 0x64, 0x23).with_alpha(90);
+        t.surface_selected = Color::rgb(0x4c, 0xc2, 0xff).with_alpha(72);
         t.border = Color::WHITE.with_alpha(64);
         // Glass surfaces composite lighter than Dark's (translucent
         // hover/selection over the gradient), so secondary text and
