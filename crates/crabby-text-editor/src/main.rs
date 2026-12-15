@@ -1,0 +1,1505 @@
+//! Crabby Text Editor — standalone tabbed editor on the Crabby UI
+//! engine (own platform/render/text/theme crates; no frameworks, no
+//! webview, no external dependencies beyond the workspace).
+//!
+//! Features: tabs, syntax highlighting (Rust/Python/JS/TS/JSON/TOML/
+//! Markdown/Shell/C/C++/Go/HTML/CSS/YAML), find & replace with case /
+//! whole-word toggles and match highlighting, undo/redo with typing
+//! coalescing, auto-indent, comment toggle, duplicate/delete line,
+//! mouse selection + double-click word select, clipboard, light/dark
+//! themes, per-tab scroll state.
+//!
+//! Usage: crabby-text-editor [FILE...]
+//! Env hooks for screenshots/tests:
+//!   CRABBY_EDIT_RENDER=/path/out.ppm  headless render, then exit
+//!   CRABBY_EDIT_DEMO=1                seed sample tabs + find bar
+//!   CRABBY_EDIT_THEME=light|dark      initial theme (default dark)
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use crabby_text::{AlphaBitmap, Font};
+use crabby_text_editor::{highlight, Editor, Language, TokenKind};
+use foundation::{Color, Point, Rect};
+use platform::{create_window, CursorShape, Event, Key, Modifiers, MouseButton, WindowConfig};
+use render::{Framebuffer, Painter};
+use ui::Theme;
+
+// ---------------------------------------------------------------- text
+struct Text {
+    font: Option<Font>,
+    cache: RefCell<HashMap<(char, u32), (AlphaBitmap, f32)>>,
+}
+impl Text {
+    fn ui() -> Self {
+        Self {
+            font: crabby_text::load_ui_font(),
+            cache: RefCell::new(HashMap::new()),
+        }
+    }
+    fn mono() -> Self {
+        Self {
+            font: crabby_text::load_mono_font(),
+            cache: RefCell::new(HashMap::new()),
+        }
+    }
+    fn width(&self, s: &str, size: f32) -> f32 {
+        self.font
+            .as_ref()
+            .map(|f| f.measure(s, size))
+            .unwrap_or(s.chars().count() as f32 * size * 0.55)
+    }
+    fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
+        let Some(font) = &self.font else { return };
+        let k = p.scale();
+        let ds = size * k;
+        let mut pen = x;
+        for ch in s.chars() {
+            if ch == '\t' {
+                pen += self.width("    ", size);
+                continue;
+            }
+            let key = (ch, (ds * 16.0).round() as u32);
+            let mut cache = self.cache.borrow_mut();
+            if !cache.contains_key(&key) {
+                let gid = font.glyph_id(ch);
+                let adv = font.advance(gid) * size / font.units_per_em() as f32;
+                cache.insert(key, (font.rasterize(gid, ds), adv));
+            }
+            let (bmp, adv) = &cache[&key];
+            let adv = *adv;
+            p.glyph_at(
+                bmp,
+                pen + bmp.left as f32 / k,
+                baseline - bmp.top as f32 / k,
+                color,
+            );
+            drop(cache);
+            pen += adv;
+        }
+    }
+    fn fit(&self, s: &str, size: f32, max: f32) -> String {
+        if self.width(s, size) <= max {
+            return s.into();
+        }
+        let mut out = String::new();
+        for ch in s.chars() {
+            if self.width(&out, size) + self.width("…", size) > max {
+                break;
+            }
+            out.push(ch);
+        }
+        out.push('…');
+        out
+    }
+}
+
+// ---------------------------------------------------------------- state
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Focus {
+    Editor,
+    Find,
+    Replace,
+    Path,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathMode {
+    Open,
+    SaveAs,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    New,
+    Open,
+    Save,
+    Find,
+    Replace,
+    Comment,
+    Duplicate,
+    Theme,
+    FontDown,
+    FontUp,
+    FindPrev,
+    FindNext,
+    ReplaceOne,
+    ReplaceAll,
+    ToggleCase,
+    ToggleWord,
+    CloseFind,
+}
+
+struct App {
+    editor: Editor,
+    theme: Theme,
+    dark: bool,
+    focus: Focus,
+    find_open: bool,
+    find_query: String,
+    replace_text: String,
+    case_sensitive: bool,
+    whole_word: bool,
+    path_mode: Option<PathMode>,
+    path_text: String,
+    status: String,
+    font_size: f32,
+    pending_close: Option<usize>,
+    pending_quit: bool,
+    dragging: bool,
+    last_click: Option<(Instant, usize)>,
+    hover: Point,
+}
+
+impl App {
+    fn new(dark: bool) -> App {
+        App {
+            editor: Editor::new(),
+            theme: if dark { Theme::dark() } else { Theme::light() },
+            dark,
+            focus: Focus::Editor,
+            find_open: false,
+            find_query: String::new(),
+            replace_text: String::new(),
+            case_sensitive: false,
+            whole_word: false,
+            path_mode: None,
+            path_text: String::new(),
+            status: "Ready".into(),
+            font_size: 14.0,
+            pending_close: None,
+            pending_quit: false,
+            dragging: false,
+            last_click: None,
+            hover: Point::ZERO,
+        }
+    }
+
+    fn line_height(&self) -> f32 {
+        (self.font_size * 1.45).round()
+    }
+
+    fn matches(&self) -> Vec<(usize, usize)> {
+        if !self.find_open || self.find_query.is_empty() {
+            return Vec::new();
+        }
+        self.editor
+            .doc()
+            .find_all(&self.find_query, self.case_sensitive, self.whole_word)
+    }
+
+    fn do_find(&mut self, forward: bool) {
+        if self.find_query.is_empty() {
+            return;
+        }
+        let (q, cs, ww) = (
+            self.find_query.clone(),
+            self.case_sensitive,
+            self.whole_word,
+        );
+        match self.editor.doc_mut().find_next(&q, cs, ww, forward) {
+            Some((i, total)) => self.status = format!("Match {} of {total}", i + 1),
+            None => self.status = format!("No matches for “{q}”"),
+        }
+    }
+
+    fn save(&mut self) {
+        let doc = self.editor.doc();
+        match &doc.path {
+            Some(path) => {
+                let (path, text) = (path.clone(), doc.text.clone());
+                match std::fs::write(&path, text) {
+                    Ok(()) => {
+                        self.editor.doc_mut().mark_saved(path.clone());
+                        self.status = format!("Saved {}", path.display());
+                    }
+                    Err(e) => self.status = format!("Save failed: {e}"),
+                }
+            }
+            None => {
+                self.path_mode = Some(PathMode::SaveAs);
+                self.path_text = String::new();
+                self.focus = Focus::Path;
+                self.status = "Save as — type a path, Enter to save".into();
+            }
+        }
+    }
+
+    fn submit_path(&mut self) {
+        let raw = self.path_text.trim().to_string();
+        let mode = self.path_mode.take();
+        self.focus = Focus::Editor;
+        if raw.is_empty() {
+            return;
+        }
+        let path = expand_home(&raw);
+        match mode {
+            Some(PathMode::Open) => match self.editor.open_path(path) {
+                Ok(_) => self.status = format!("Opened {}", self.editor.doc().title()),
+                Err(e) => self.status = e,
+            },
+            Some(PathMode::SaveAs) => {
+                let text = self.editor.doc().text.clone();
+                match std::fs::write(&path, text) {
+                    Ok(()) => {
+                        self.editor.doc_mut().mark_saved(path.clone());
+                        self.status = format!("Saved {}", path.display());
+                    }
+                    Err(e) => self.status = format!("Save failed: {e}"),
+                }
+            }
+            None => {}
+        }
+    }
+
+    fn request_close(&mut self, idx: usize) -> bool {
+        if self.editor.tabs[idx].dirty && self.pending_close != Some(idx) {
+            self.pending_close = Some(idx);
+            self.status = format!(
+                "“{}” has unsaved changes — close again to discard",
+                self.editor.tabs[idx].title()
+            );
+            return false;
+        }
+        self.pending_close = None;
+        self.editor.close_tab(idx);
+        self.status = "Tab closed".into();
+        true
+    }
+
+    fn run_action(&mut self, action: Action) {
+        match action {
+            Action::New => {
+                self.editor.new_tab();
+                self.focus = Focus::Editor;
+                self.status = "New tab".into();
+            }
+            Action::Open => {
+                self.path_mode = Some(PathMode::Open);
+                self.path_text = String::new();
+                self.focus = Focus::Path;
+                self.status = "Open — type a path, Enter to open".into();
+            }
+            Action::Save => self.save(),
+            Action::Find | Action::Replace => {
+                self.find_open = true;
+                let sel = self.editor.doc().selected_text().to_string();
+                if !sel.is_empty() && !sel.contains('\n') {
+                    self.find_query = sel;
+                }
+                self.focus = if action == Action::Find {
+                    Focus::Find
+                } else {
+                    Focus::Replace
+                };
+                self.do_find(true);
+            }
+            Action::Comment => {
+                if self.editor.doc_mut().toggle_comment() {
+                    self.status = "Toggled comment".into();
+                } else {
+                    self.status = "No line comment in this language".into();
+                }
+            }
+            Action::Duplicate => self.editor.doc_mut().duplicate_line(),
+            Action::Theme => {
+                self.dark = !self.dark;
+                self.theme = if self.dark {
+                    Theme::dark()
+                } else {
+                    Theme::light()
+                };
+                self.status = if self.dark {
+                    "Dark theme"
+                } else {
+                    "Light theme"
+                }
+                .into();
+            }
+            Action::FontDown => self.font_size = (self.font_size - 1.0).max(10.0),
+            Action::FontUp => self.font_size = (self.font_size + 1.0).min(28.0),
+            Action::FindPrev => self.do_find(false),
+            Action::FindNext => self.do_find(true),
+            Action::ReplaceOne => {
+                let (q, r, cs, ww) = (
+                    self.find_query.clone(),
+                    self.replace_text.clone(),
+                    self.case_sensitive,
+                    self.whole_word,
+                );
+                if self.editor.doc_mut().replace_current(&q, &r, cs, ww) {
+                    self.status = "Replaced".into();
+                } else {
+                    self.status = "Nothing to replace".into();
+                }
+            }
+            Action::ReplaceAll => {
+                let (q, r, cs, ww) = (
+                    self.find_query.clone(),
+                    self.replace_text.clone(),
+                    self.case_sensitive,
+                    self.whole_word,
+                );
+                let n = self.editor.doc_mut().replace_all(&q, &r, cs, ww);
+                self.status = format!("Replaced {n} occurrence{}", if n == 1 { "" } else { "s" });
+            }
+            Action::ToggleCase => {
+                self.case_sensitive = !self.case_sensitive;
+                self.do_find(true);
+            }
+            Action::ToggleWord => {
+                self.whole_word = !self.whole_word;
+                self.do_find(true);
+            }
+            Action::CloseFind => {
+                self.find_open = false;
+                self.focus = Focus::Editor;
+            }
+        }
+    }
+}
+
+fn expand_home(raw: &str) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(raw)
+}
+
+// ---------------------------------------------------------------- layout
+const TAB_H: f32 = 44.0;
+const TOOL_H: f32 = 38.0;
+const STATUS_H: f32 = 27.0;
+
+fn editor_rect(w: f32, h: f32) -> Rect {
+    Rect::new(
+        0.0,
+        TAB_H + TOOL_H,
+        w,
+        (h - TAB_H - TOOL_H - STATUS_H).max(0.0),
+    )
+}
+
+fn tab_rects(app: &App, w: f32) -> Vec<Rect> {
+    let n = app.editor.tabs.len().max(1);
+    let avail = (w - 64.0).max(120.0);
+    let tw = (avail / n as f32).clamp(110.0, 196.0);
+    (0..n)
+        .map(|i| Rect::new(10.0 + i as f32 * (tw + 4.0), 7.0, tw, 32.0))
+        .collect()
+}
+
+fn toolbar_buttons(w: f32) -> Vec<(Rect, Action, &'static str)> {
+    let items: [(Action, &str, f32); 7] = [
+        (Action::New, "New", 52.0),
+        (Action::Open, "Open", 58.0),
+        (Action::Save, "Save", 54.0),
+        (Action::Find, "Find", 52.0),
+        (Action::Replace, "Replace", 72.0),
+        (Action::Comment, "Comment", 78.0),
+        (Action::Duplicate, "Duplicate line", 108.0),
+    ];
+    let mut out = Vec::new();
+    let mut x = 10.0;
+    for (i, (action, label, bw)) in items.into_iter().enumerate() {
+        if i == 3 || i == 5 {
+            x += 10.0; // group separator gap
+        }
+        out.push((Rect::new(x, TAB_H + 5.0, bw, 28.0), action, label));
+        x += bw + 4.0;
+    }
+    // Right cluster: A- A+ theme.
+    let right: [(Action, &str, f32); 3] = [
+        (Action::FontDown, "A-", 36.0),
+        (Action::FontUp, "A+", 36.0),
+        (Action::Theme, "Theme", 62.0),
+    ];
+    let total: f32 = right.iter().map(|r| r.2 + 4.0).sum();
+    let mut x = w - 10.0 - total;
+    for (action, label, bw) in right {
+        out.push((Rect::new(x, TAB_H + 5.0, bw, 28.0), action, label));
+        x += bw + 4.0;
+    }
+    out
+}
+
+/// Find card geometry: (card, find_field, replace_field, buttons).
+fn find_layout(w: f32) -> (Rect, Rect, Rect, Vec<(Rect, Action, &'static str)>) {
+    let cw = 560.0f32.min(w - 24.0);
+    let card = Rect::new(w - cw - 12.0, TAB_H + TOOL_H + 10.0, cw, 92.0);
+    let field_w = cw - 196.0;
+    let find_f = Rect::new(card.x() + 12.0, card.y() + 10.0, field_w, 30.0);
+    let repl_f = Rect::new(card.x() + 12.0, card.y() + 50.0, field_w, 30.0);
+    let bx = card.x() + 20.0 + field_w;
+    let btn =
+        |x: f32, y: f32, bw: f32, a: Action, l: &'static str| (Rect::new(x, y, bw, 30.0), a, l);
+    let buttons = vec![
+        btn(bx, card.y() + 10.0, 38.0, Action::FindPrev, "<"),
+        btn(bx + 42.0, card.y() + 10.0, 38.0, Action::FindNext, ">"),
+        btn(bx + 84.0, card.y() + 10.0, 38.0, Action::ToggleCase, "Aa"),
+        btn(bx + 126.0, card.y() + 10.0, 38.0, Action::ToggleWord, "W"),
+        btn(bx, card.y() + 50.0, 80.0, Action::ReplaceOne, "Replace"),
+        btn(bx + 84.0, card.y() + 50.0, 80.0, Action::ReplaceAll, "All"),
+    ];
+    (card, find_f, repl_f, buttons)
+}
+
+fn path_layout(w: f32) -> (Rect, Rect) {
+    let cw = 640.0f32.min(w - 24.0);
+    let card = Rect::new((w - cw) / 2.0, TAB_H + TOOL_H + 14.0, cw, 76.0);
+    let field = Rect::new(card.x() + 14.0, card.y() + 32.0, cw - 28.0, 32.0);
+    (card, field)
+}
+
+// ---------------------------------------------------------------- colours
+fn hex(v: u32) -> Color {
+    Color::from_argb_u32(0xff00_0000 | v)
+}
+
+fn token_color(kind: TokenKind, dark: bool, theme: &Theme) -> Color {
+    match (kind, dark) {
+        (TokenKind::Keyword, true) => hex(0xc586c0),
+        (TokenKind::Keyword, false) => hex(0xaf00db),
+        (TokenKind::String, true) => hex(0xce9178),
+        (TokenKind::String, false) => hex(0xa31515),
+        (TokenKind::Comment, true) => hex(0x6a9955),
+        (TokenKind::Comment, false) => hex(0x008000),
+        (TokenKind::Number, true) => hex(0xb5cea8),
+        (TokenKind::Number, false) => hex(0x098658),
+        (TokenKind::Type, true) => hex(0x4ec9b0),
+        (TokenKind::Type, false) => hex(0x267f99),
+        (TokenKind::Function, true) => hex(0xdcdcaa),
+        (TokenKind::Function, false) => hex(0x795e26),
+        (TokenKind::Property, true) => hex(0x9cdcfe),
+        (TokenKind::Property, false) => hex(0x0451a5),
+        (TokenKind::Heading, true) => hex(0x569cd6),
+        (TokenKind::Heading, false) => hex(0x0431fa),
+        (TokenKind::Link, true) => hex(0x4ec9b0),
+        (TokenKind::Link, false) => hex(0x267f99),
+        _ => theme.text,
+    }
+}
+
+/// Visual column for a char column, expanding tabs to 4-stops.
+fn visual_col(line: &str, char_col: usize) -> usize {
+    let mut v = 0;
+    for ch in line.chars().take(char_col) {
+        if ch == '\t' {
+            v += 4 - (v % 4);
+        } else {
+            v += 1;
+        }
+    }
+    v
+}
+
+fn expand_tabs(line: &str) -> String {
+    let mut out = String::new();
+    let mut v = 0;
+    for ch in line.chars() {
+        if ch == '\t' {
+            let n = 4 - (v % 4);
+            out.push_str(&" ".repeat(n));
+            v += n;
+        } else {
+            out.push(ch);
+            v += 1;
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------- draw
+fn draw(
+    app: &App,
+    ui_text: &Text,
+    mono: &Text,
+    fb: &mut Framebuffer,
+    w: f32,
+    h: f32,
+    scale: f32,
+    blink_on: bool,
+) {
+    let t = &app.theme;
+    let mut p = Painter::new(fb);
+    p.set_scale(scale);
+    p.clear(t.background);
+
+    // ---- tab bar
+    p.fill_rect(Rect::new(0.0, 0.0, w, TAB_H), t.surface);
+    let tabs = tab_rects(app, w);
+    for (i, rect) in tabs.iter().enumerate() {
+        let doc = &app.editor.tabs[i];
+        let active = i == app.editor.active;
+        let hovered = rect.contains(app.hover);
+        let fill = if active {
+            t.content
+        } else if hovered {
+            t.surface_hover
+        } else {
+            t.control
+        };
+        p.rounded_rect(*rect, 8.0, fill);
+        if active {
+            p.fill_rect(
+                Rect::new(
+                    rect.x() + 10.0,
+                    rect.bottom() - 3.0,
+                    rect.width() - 20.0,
+                    3.0,
+                ),
+                hex(0xf06423),
+            );
+        }
+        // Language dot.
+        let dot = match doc.language() {
+            Language::Rust => hex(0xf06423),
+            Language::Python => hex(0x3776ab),
+            Language::Markdown => hex(0x569cd6),
+            Language::Json | Language::Toml | Language::Yaml => hex(0xdcdcaa),
+            _ => t.text_faint,
+        };
+        p.circle(Point::new(rect.x() + 16.0, rect.center().y), 4.0, dot);
+        let title = ui_text.fit(&doc.title(), 13.0, rect.width() - 62.0);
+        ui_text.draw(
+            &mut p,
+            &title,
+            rect.x() + 28.0,
+            rect.center().y + 4.5,
+            13.0,
+            if active { t.text } else { t.text_muted },
+        );
+        if doc.dirty {
+            p.circle(
+                Point::new(rect.right() - 16.0, rect.center().y),
+                4.0,
+                hex(0xf06423),
+            );
+        } else {
+            ui_text.draw(
+                &mut p,
+                "×",
+                rect.right() - 21.0,
+                rect.center().y + 5.0,
+                15.0,
+                t.text_faint,
+            );
+        }
+    }
+    if let Some(last) = tabs.last() {
+        let plus = Rect::new(last.right() + 6.0, 7.0, 34.0, 32.0);
+        if plus.contains(app.hover) {
+            p.rounded_rect(plus, 8.0, t.surface_hover);
+        }
+        ui_text.draw(
+            &mut p,
+            "+",
+            plus.center().x - 5.0,
+            plus.center().y + 6.0,
+            18.0,
+            t.text_muted,
+        );
+    }
+
+    // ---- toolbar
+    p.fill_rect(Rect::new(0.0, TAB_H, w, TOOL_H), t.surface);
+    p.fill_rect(Rect::new(0.0, TAB_H + TOOL_H - 1.0, w, 1.0), t.border);
+    for (rect, _action, label) in toolbar_buttons(w) {
+        let hovered = rect.contains(app.hover);
+        p.rounded_rect(rect, 6.0, if hovered { t.control_hover } else { t.control });
+        p.border(rect, 6.0, 1.0, t.border);
+        let lw = ui_text.width(label, 12.5);
+        ui_text.draw(
+            &mut p,
+            label,
+            rect.center().x - lw / 2.0,
+            rect.center().y + 4.5,
+            12.5,
+            t.text,
+        );
+    }
+
+    // ---- editor area
+    let area = editor_rect(w, h);
+    p.fill_rect(area, t.content);
+    let doc = app.editor.doc();
+    let lh = app.line_height();
+    let char_w = mono.width("M", app.font_size).max(1.0);
+    let digits = format!("{}", doc.line_count()).len().max(3);
+    let gutter_w = digits as f32 * char_w + 26.0;
+    let visible = ((area.height() - 12.0) / lh).floor().max(1.0) as usize;
+    let first = doc.scroll_line.min(doc.line_count().saturating_sub(1));
+    let (cur_line, cur_col) = doc.line_col(doc.cursor);
+    let (sel_a, sel_b) = doc.selection();
+    let matches = app.matches();
+    let spans = highlight(&doc.text, doc.language());
+
+    p.fill_rect(Rect::new(0.0, area.y(), gutter_w, area.height()), t.surface);
+    p.fill_rect(
+        Rect::new(gutter_w - 1.0, area.y(), 1.0, area.height()),
+        t.border,
+    );
+
+    p.push_clip(area);
+    for row in 0..visible {
+        let line_idx = first + row;
+        if line_idx >= doc.line_count() {
+            break;
+        }
+        let y = area.y() + 6.0 + row as f32 * lh;
+        let baseline = y + lh * 0.72;
+        if line_idx == cur_line {
+            p.fill_rect(
+                Rect::new(gutter_w, y, area.width() - gutter_w, lh),
+                if app.dark {
+                    hex(0x2a2d2e)
+                } else {
+                    hex(0xf0f4fa)
+                },
+            );
+        }
+        // Line number.
+        let num = format!("{}", line_idx + 1);
+        let nw = mono.width(&num, app.font_size - 1.5);
+        mono.draw(
+            &mut p,
+            &num,
+            gutter_w - 12.0 - nw,
+            baseline,
+            app.font_size - 1.5,
+            if line_idx == cur_line {
+                t.text
+            } else {
+                t.text_faint
+            },
+        );
+
+        let (ls, le) = doc.line_range(line_idx);
+        let line = &doc.text[ls..le];
+        let x0 = gutter_w + 14.0 - doc.scroll_col as f32 * char_w;
+
+        // Find-match highlights.
+        for &(ms, me) in &matches {
+            if me <= ls || ms >= le {
+                continue;
+            }
+            let a = doc.line_col(ms.max(ls)).1;
+            let b = doc.line_col(me.min(le)).1;
+            let x = x0 + visual_col(line, a) as f32 * char_w;
+            let mw = (visual_col(line, b) - visual_col(line, a)) as f32 * char_w;
+            let current = ms == sel_a && me == sel_b;
+            p.rounded_rect(
+                Rect::new(x - 1.0, y + 2.0, mw + 2.0, lh - 4.0),
+                3.0,
+                if current {
+                    hex(0xf06423).with_alpha(110)
+                } else {
+                    hex(0xffd54d).with_alpha(if app.dark { 55 } else { 90 })
+                },
+            );
+        }
+        // Selection (the current find match already highlights itself).
+        let sel_is_match = matches.iter().any(|&(ms, me)| ms == sel_a && me == sel_b);
+        if !sel_is_match && sel_b > ls && sel_a < le {
+            let a = doc.line_col(sel_a.max(ls)).1;
+            let b = if sel_b > le {
+                line.chars().count() + 1
+            } else {
+                doc.line_col(sel_b).1
+            };
+            let x = x0 + visual_col(line, a) as f32 * char_w;
+            let sw = (visual_col(line, b.min(line.chars().count())) - visual_col(line, a)) as f32
+                * char_w
+                + if sel_b > le { char_w * 0.6 } else { 0.0 };
+            p.fill_rect(
+                Rect::new(x, y + 1.0, sw.max(2.0), lh - 2.0),
+                t.surface_selected,
+            );
+        }
+
+        // Syntax spans over plain text.
+        let expanded = expand_tabs(line);
+        // Map byte offset in line -> visual col, for span x positions.
+        let vcol_of_byte = |byte: usize| -> usize {
+            visual_col(line, line[..byte.min(line.len())].chars().count())
+        };
+        let mut plain_from = 0usize; // visual col
+        let total_v = expanded.chars().count();
+        let draw_run = |p: &mut Painter, from_v: usize, to_v: usize, color: Color| {
+            if to_v <= from_v {
+                return;
+            }
+            let s: String = expanded.chars().skip(from_v).take(to_v - from_v).collect();
+            if s.trim().is_empty() {
+                return;
+            }
+            mono.draw(
+                p,
+                &s,
+                x0 + from_v as f32 * char_w,
+                baseline,
+                app.font_size,
+                color,
+            );
+        };
+        if let Some(line_spans) = spans.get(line_idx) {
+            for span in line_spans {
+                let sv = vcol_of_byte(span.start);
+                let ev = vcol_of_byte(span.end);
+                draw_run(&mut p, plain_from, sv, t.text);
+                draw_run(&mut p, sv, ev, token_color(span.kind, app.dark, t));
+                plain_from = ev;
+            }
+        }
+        draw_run(&mut p, plain_from, total_v, t.text);
+
+        // Caret.
+        if line_idx == cur_line && blink_on && app.focus == Focus::Editor {
+            let cx = x0 + visual_col(line, cur_col) as f32 * char_w;
+            p.fill_rect(Rect::new(cx, y + 2.0, 2.0, lh - 4.0), hex(0xf06423));
+        }
+    }
+    p.pop_clip();
+
+    // Empty-document ghost hints.
+    if doc.text.is_empty() {
+        let hints = [
+            "Start typing, or open a file.",
+            "",
+            "Ctrl+O  Open        Ctrl+S  Save        Ctrl+N  New tab",
+            "Ctrl+F  Find        Ctrl+H  Replace     Ctrl+/  Comment",
+            "Ctrl+D  Duplicate   Ctrl+W  Close tab   Ctrl+Q  Quit",
+        ];
+        for (i, hint) in hints.iter().enumerate() {
+            mono.draw(
+                &mut p,
+                hint,
+                gutter_w + 28.0,
+                area.y() + 44.0 + i as f32 * (lh + 4.0),
+                app.font_size,
+                t.text_faint,
+            );
+        }
+    }
+
+    // Scrollbar.
+    let total = doc.line_count();
+    if total > visible {
+        let track = Rect::new(w - 10.0, area.y() + 4.0, 6.0, area.height() - 8.0);
+        let thumb_h = (track.height() * visible as f32 / total as f32).max(28.0);
+        let max_scroll = (total - visible).max(1) as f32;
+        let thumb_y = track.y() + (track.height() - thumb_h) * (first as f32 / max_scroll).min(1.0);
+        p.rounded_rect(track, 3.0, t.control);
+        p.rounded_rect(
+            Rect::new(track.x(), thumb_y, 6.0, thumb_h),
+            3.0,
+            t.text_faint.with_alpha(160),
+        );
+    }
+
+    // ---- find / replace card
+    if app.find_open {
+        let (card, find_f, repl_f, buttons) = find_layout(w);
+        p.shadow(
+            card,
+            10.0,
+            Point::new(0.0, 4.0),
+            14.0,
+            Color::BLACK.with_alpha(70),
+        );
+        p.rounded_rect(card, 10.0, t.surface);
+        p.border(card, 10.0, 1.0, t.border);
+        for (field, value, placeholder, focused) in [
+            (find_f, &app.find_query, "Find", app.focus == Focus::Find),
+            (
+                repl_f,
+                &app.replace_text,
+                "Replace with",
+                app.focus == Focus::Replace,
+            ),
+        ] {
+            p.rounded_rect(field, 6.0, t.content);
+            p.border(
+                field,
+                6.0,
+                if focused { 2.0 } else { 1.0 },
+                if focused { t.accent } else { t.border },
+            );
+            if value.is_empty() {
+                ui_text.draw(
+                    &mut p,
+                    placeholder,
+                    field.x() + 10.0,
+                    field.center().y + 4.5,
+                    13.0,
+                    t.text_faint,
+                );
+            } else {
+                let shown = ui_text.fit(value, 13.0, field.width() - 70.0);
+                ui_text.draw(
+                    &mut p,
+                    &shown,
+                    field.x() + 10.0,
+                    field.center().y + 4.5,
+                    13.0,
+                    t.text,
+                );
+                if focused && blink_on {
+                    let cx = field.x() + 11.0 + ui_text.width(&shown, 13.0);
+                    p.fill_rect(
+                        Rect::new(cx, field.y() + 6.0, 1.6, field.height() - 12.0),
+                        t.accent,
+                    );
+                }
+            }
+        }
+        // Match count inside the find field, right-aligned.
+        let count_label = if app.find_query.is_empty() {
+            String::new()
+        } else if matches.is_empty() {
+            "No results".to_string()
+        } else {
+            let cur = matches.iter().position(|&(s, e)| s == sel_a && e == sel_b);
+            match cur {
+                Some(i) => format!("{} of {}", i + 1, matches.len()),
+                None => format!("{} matches", matches.len()),
+            }
+        };
+        if !count_label.is_empty() {
+            let cw = ui_text.width(&count_label, 12.0);
+            ui_text.draw(
+                &mut p,
+                &count_label,
+                find_f.right() - cw - 10.0,
+                find_f.center().y + 4.0,
+                12.0,
+                if matches.is_empty() {
+                    t.danger
+                } else {
+                    t.text_muted
+                },
+            );
+        }
+        for (rect, action, label) in buttons {
+            let toggled = (action == Action::ToggleCase && app.case_sensitive)
+                || (action == Action::ToggleWord && app.whole_word);
+            let hovered = rect.contains(app.hover);
+            let fill = if toggled {
+                t.surface_selected
+            } else if hovered {
+                t.control_hover
+            } else {
+                t.control
+            };
+            p.rounded_rect(rect, 6.0, fill);
+            p.border(rect, 6.0, 1.0, if toggled { t.accent } else { t.border });
+            let lw = ui_text.width(label, 12.5);
+            ui_text.draw(
+                &mut p,
+                label,
+                rect.center().x - lw / 2.0,
+                rect.center().y + 4.5,
+                12.5,
+                t.text,
+            );
+        }
+        ui_text.draw(
+            &mut p,
+            "×",
+            card.right() - 20.0,
+            card.y() + 2.0,
+            1.0,
+            t.text_faint,
+        );
+    }
+
+    // ---- path card (open / save as)
+    if let Some(mode) = app.path_mode {
+        let (card, field) = path_layout(w);
+        p.shadow(
+            card,
+            10.0,
+            Point::new(0.0, 4.0),
+            14.0,
+            Color::BLACK.with_alpha(70),
+        );
+        p.rounded_rect(card, 10.0, t.surface);
+        p.border(card, 10.0, 1.0, t.border);
+        let label = match mode {
+            PathMode::Open => "Open file — path (~/ works), Enter to open, Esc to cancel",
+            PathMode::SaveAs => "Save as — path (~/ works), Enter to save, Esc to cancel",
+        };
+        ui_text.draw(
+            &mut p,
+            label,
+            card.x() + 14.0,
+            card.y() + 22.0,
+            12.5,
+            t.text_muted,
+        );
+        p.rounded_rect(field, 6.0, t.content);
+        p.border(field, 6.0, 2.0, t.accent);
+        let shown = ui_text.fit(&app.path_text, 13.5, field.width() - 24.0);
+        ui_text.draw(
+            &mut p,
+            &shown,
+            field.x() + 10.0,
+            field.center().y + 4.5,
+            13.5,
+            t.text,
+        );
+        if blink_on {
+            let cx = field.x() + 11.0 + ui_text.width(&shown, 13.5);
+            p.fill_rect(
+                Rect::new(cx, field.y() + 6.0, 1.6, field.height() - 12.0),
+                t.accent,
+            );
+        }
+    }
+
+    // ---- status bar
+    let sy = h - STATUS_H;
+    p.fill_rect(
+        Rect::new(0.0, sy, w, STATUS_H),
+        if app.dark {
+            hex(0x1e1e1e)
+        } else {
+            hex(0xe8e8e8)
+        },
+    );
+    p.fill_rect(Rect::new(0.0, sy, w, 1.0), t.border);
+    let sel_chars = doc.selected_text().chars().count();
+    let left = format!(
+        "Ln {}, Col {}{}   ·   {}",
+        cur_line + 1,
+        cur_col + 1,
+        if sel_chars > 0 {
+            format!("  ({sel_chars} selected)")
+        } else {
+            String::new()
+        },
+        app.status
+    );
+    ui_text.draw(
+        &mut p,
+        &ui_text.fit(&left, 12.0, w * 0.58),
+        12.0,
+        sy + 17.5,
+        12.0,
+        t.text_muted,
+    );
+    let right = format!(
+        "{}   ·   UTF-8   ·   LF   ·   Spaces: 4   ·   {} words   ·   {}",
+        doc.language().name(),
+        doc.word_count(),
+        if doc.dirty { "● Unsaved" } else { "Saved" }
+    );
+    let rw = ui_text.width(&right, 12.0);
+    ui_text.draw(
+        &mut p,
+        &right,
+        w - rw - 12.0,
+        sy + 17.5,
+        12.0,
+        if doc.dirty {
+            hex(0xf06423)
+        } else {
+            t.text_muted
+        },
+    );
+}
+
+/// Keep the caret on screen (vertical + horizontal).
+fn ensure_visible(app: &mut App, w: f32, h: f32, mono: &Text) {
+    let area = editor_rect(w, h);
+    let lh = app.line_height();
+    let visible = ((area.height() - 12.0) / lh).floor().max(1.0) as usize;
+    let char_w = mono.width("M", app.font_size).max(1.0);
+    let doc = app.editor.doc_mut();
+    let (line, col) = doc.line_col(doc.cursor);
+    if line < doc.scroll_line {
+        doc.scroll_line = line;
+    } else if line >= doc.scroll_line + visible {
+        doc.scroll_line = line + 1 - visible;
+    }
+    let line_text = doc.line_text(line).to_string();
+    let vcol = visual_col(&line_text, col);
+    let digits = format!("{}", doc.line_count()).len().max(3);
+    let gutter_w = digits as f32 * char_w + 26.0;
+    let cols_visible = ((area.width() - gutter_w - 28.0) / char_w).floor().max(8.0) as usize;
+    if vcol < doc.scroll_col {
+        doc.scroll_col = vcol;
+    } else if vcol >= doc.scroll_col + cols_visible {
+        doc.scroll_col = vcol + 1 - cols_visible;
+    }
+}
+
+/// Map a mouse point in the editor area to a byte offset.
+fn offset_at(app: &App, mono: &Text, w: f32, h: f32, x: f32, y: f32) -> Option<usize> {
+    let area = editor_rect(w, h);
+    if !area.contains(Point::new(x, y)) {
+        return None;
+    }
+    let doc = app.editor.doc();
+    let lh = app.line_height();
+    let char_w = mono.width("M", app.font_size).max(1.0);
+    let digits = format!("{}", doc.line_count()).len().max(3);
+    let gutter_w = digits as f32 * char_w + 26.0;
+    let row = (((y - area.y() - 6.0) / lh).floor() as isize).max(0) as usize;
+    let line = (doc.scroll_line + row).min(doc.line_count() - 1);
+    let vcol = (((x - gutter_w - 14.0) / char_w).round() as isize).max(0) as usize + doc.scroll_col;
+    // Visual col -> char col (tabs).
+    let text = doc.line_text(line);
+    let mut v = 0usize;
+    let mut col = text.chars().count();
+    for (i, ch) in text.chars().enumerate() {
+        let adv = if ch == '\t' { 4 - (v % 4) } else { 1 };
+        if v + adv > vcol {
+            col = if vcol - v >= adv / 2 + adv % 2 && adv == 1 {
+                i + 1
+            } else {
+                i
+            };
+            break;
+        }
+        v += adv;
+        col = i + 1;
+    }
+    Some(doc.offset_of(line, col))
+}
+
+fn demo_app(dark: bool) -> App {
+    let mut app = App::new(dark);
+    let rust = "// Crabby Text Editor — own engine, no webview.\nuse std::path::PathBuf;\n\n/// A tabbed editor with syntax highlighting\n/// and find/replace, in pure Rust.\npub struct CrabbyEditor {\n    tabs: Vec<Document>,\n    active: usize,\n}\n\nimpl CrabbyEditor {\n    pub fn open(&mut self, path: PathBuf) -> Result<usize, String> {\n        let text = std::fs::read_to_string(&path)\n            .map_err(|e| format!(\"cannot open {}: {e}\", path.display()))?;\n        self.tabs.push(Document::from_path(path, text));\n        self.active = self.tabs.len() - 1;\n        Ok(self.active)\n    }\n\n    pub fn find(&mut self, query: &str) -> usize {\n        let count = self.doc().find_all(query, false, false).len();\n        println!(\"crabby found {count} matches for {query:?}\");\n        count\n    }\n}\n\nfn main() {\n    let mut editor = CrabbyEditor::new();\n    editor.open(\"notes.md\".into()).expect(\"open\");\n    assert_eq!(editor.find(\"crabby\"), 3);\n}\n";
+    app.editor.tabs[0] =
+        crabby_text_editor::Document::from_path(PathBuf::from("crabby_editor.rs"), rust.into());
+    app.editor.tabs.push(crabby_text_editor::Document::from_path(
+        PathBuf::from("README.md"),
+        "# Crabby Text Editor\n\nTabs, **syntax highlighting** and `find/replace`\non the Crabby UI engine.\n\n- Pure Rust, no frameworks\n- See [crabbyfiles.com](https://crabbyfiles.com)\n".into(),
+    ));
+    let mut notes = crabby_text_editor::Document::untitled(2);
+    notes.text = "shopping list\neggs, coffee, crab cakes\n".into();
+    notes.dirty = true;
+    app.editor.tabs.push(notes);
+    app.editor.active = 0;
+    app.find_open = true;
+    app.find_query = "crabby".into();
+    app.replace_text = "crabby".into();
+    app.focus = Focus::Find;
+    app.do_find(true);
+    app
+}
+
+fn main() {
+    platform::enable_dpi_awareness();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("Crabby Text Editor\n\nUsage: crabby-text-editor [FILE...]\n\nShortcuts: Ctrl+N/O/S/W/Q tabs+files, Ctrl+F/H find/replace,\nCtrl+Z/Y undo/redo, Ctrl+/ comment, Ctrl+D duplicate line,\nCtrl+Shift+K delete line, Ctrl+Tab cycle tabs, Ctrl+=/- font size.");
+        return;
+    }
+    if args.iter().any(|a| a == "--version") {
+        println!("crabby-text-editor {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    let dark = std::env::var("CRABBY_EDIT_THEME").as_deref() != Ok("light");
+    let demo = std::env::var("CRABBY_EDIT_DEMO").is_ok() || args.iter().any(|a| a == "--demo");
+    let mut app = if demo { demo_app(dark) } else { App::new(dark) };
+    for arg in &args {
+        if !arg.starts_with('-') {
+            if let Err(e) = app.editor.open_path(PathBuf::from(arg)) {
+                app.status = e;
+            }
+        }
+    }
+    let ui_text = Text::ui();
+    let mono = Text::mono();
+
+    if let Ok(path) = std::env::var("CRABBY_EDIT_RENDER") {
+        let (w, h) = (1280u32, 800u32);
+        ensure_visible(&mut app, w as f32, h as f32, &mono);
+        let mut fb = Framebuffer::new(w, h);
+        draw(
+            &app, &ui_text, &mono, &mut fb, w as f32, h as f32, 1.0, true,
+        );
+        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+        for px in fb.pixels() {
+            ppm.extend_from_slice(&[
+                ((px >> 16) & 0xff) as u8,
+                ((px >> 8) & 0xff) as u8,
+                (px & 0xff) as u8,
+            ]);
+        }
+        std::fs::write(&path, ppm).expect("write render");
+        println!("rendered {path}");
+        return;
+    }
+
+    let config = WindowConfig {
+        title: "Crabby Text Editor".into(),
+        width: 1280,
+        height: 800,
+    };
+    let mut window = match create_window(&config) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("crabby-text-editor: {e}");
+            std::process::exit(1);
+        }
+    };
+    let (mut w, mut h) = window.size();
+    let start = Instant::now();
+    let mut last_blink = true;
+    let mut dirty = true;
+    loop {
+        let blink_on = (start.elapsed().as_millis() / 530) % 2 == 0;
+        if blink_on != last_blink {
+            last_blink = blink_on;
+            dirty = true;
+        }
+        match window.next_event(Duration::from_millis(120)) {
+            Some(Event::Close) => {
+                if app.editor.any_dirty() && !app.pending_quit {
+                    app.pending_quit = true;
+                    app.status = "Unsaved changes — close again to discard".into();
+                    dirty = true;
+                } else {
+                    break;
+                }
+            }
+            Some(Event::Resize { width, height }) => {
+                w = width;
+                h = height;
+                dirty = true;
+            }
+            Some(Event::MouseMove { x, y, .. }) => {
+                app.hover = Point::new(x as f32, y as f32);
+                if app.dragging {
+                    if let Some(off) =
+                        offset_at(&app, &mono, w as f32, h as f32, x as f32, y as f32)
+                    {
+                        app.editor.doc_mut().cursor = off;
+                    }
+                }
+                dirty = true;
+            }
+            Some(Event::MouseUp { .. }) => app.dragging = false,
+            Some(Event::Wheel { delta_y, .. }) => {
+                let doc = app.editor.doc_mut();
+                let max = doc.line_count().saturating_sub(1);
+                let next = (doc.scroll_line as isize + (delta_y * 3.0).round() as isize)
+                    .clamp(0, max as isize);
+                doc.scroll_line = next as usize;
+                dirty = true;
+            }
+            Some(Event::DropFiles { paths, .. }) => {
+                for path in paths {
+                    if let Err(e) = app.editor.open_path(path) {
+                        app.status = e;
+                    }
+                }
+                dirty = true;
+            }
+            Some(Event::PasteText(s)) => {
+                match app.focus {
+                    Focus::Editor => app.editor.doc_mut().insert(&s.replace("\r\n", "\n")),
+                    Focus::Find => app.find_query.push_str(s.trim()),
+                    Focus::Replace => app.replace_text.push_str(s.trim()),
+                    Focus::Path => app.path_text.push_str(s.trim()),
+                }
+                dirty = true;
+            }
+            Some(Event::MouseDown {
+                x,
+                y,
+                button: MouseButton::Left,
+                modifiers,
+            }) => {
+                let pt = Point::new(x as f32, y as f32);
+                handle_click(&mut app, &mono, w as f32, h as f32, pt, modifiers);
+                dirty = true;
+            }
+            Some(Event::Text(s)) => {
+                let clean: String = s.chars().filter(|c| *c >= ' ' && *c != '\u{7f}').collect();
+                if !clean.is_empty() {
+                    match app.focus {
+                        Focus::Editor => app.editor.doc_mut().insert(&clean),
+                        Focus::Find => {
+                            app.find_query.push_str(&clean);
+                            app.do_find(true);
+                        }
+                        Focus::Replace => app.replace_text.push_str(&clean),
+                        Focus::Path => app.path_text.push_str(&clean),
+                    }
+                    app.pending_quit = false;
+                    dirty = true;
+                }
+            }
+            Some(Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+            }) => {
+                if handle_key(&mut app, key, modifiers, &mut window) {
+                    break; // quit confirmed
+                }
+                dirty = true;
+            }
+            _ => {}
+        }
+        if dirty {
+            ensure_visible(&mut app, w as f32, h as f32, &mono);
+            let doc = app.editor.doc();
+            window.set_title(&format!(
+                "{}{} — Crabby Text Editor",
+                if doc.dirty { "● " } else { "" },
+                doc.title()
+            ));
+            let area = editor_rect(w as f32, h as f32);
+            window.set_text_input_rect(Some((area.x(), area.y(), area.width(), area.height())));
+            window.set_cursor(if area.contains(app.hover) {
+                CursorShape::Text
+            } else {
+                CursorShape::Default
+            });
+            let scale = window.scale_factor();
+            let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
+            let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
+            draw(
+                &app, &ui_text, &mono, &mut fb, w as f32, h as f32, scale, blink_on,
+            );
+            window.present(fb.pixels(), pw, ph);
+            dirty = false;
+        }
+    }
+}
+
+fn handle_click(app: &mut App, mono: &Text, w: f32, h: f32, pt: Point, modifiers: Modifiers) {
+    // Tabs + new-tab button.
+    let tabs = tab_rects(app, w);
+    for (i, rect) in tabs.iter().enumerate() {
+        if rect.contains(pt) {
+            if pt.x >= rect.right() - 30.0 && i == app.editor.active {
+                app.request_close(i);
+            } else {
+                app.editor.active = i;
+                app.focus = Focus::Editor;
+                app.pending_close = None;
+            }
+            return;
+        }
+    }
+    if let Some(last) = tabs.last() {
+        if Rect::new(last.right() + 6.0, 7.0, 34.0, 32.0).contains(pt) {
+            app.run_action(Action::New);
+            return;
+        }
+    }
+    for (rect, action, _) in toolbar_buttons(w) {
+        if rect.contains(pt) {
+            app.run_action(action);
+            return;
+        }
+    }
+    if app.find_open {
+        let (card, find_f, repl_f, buttons) = find_layout(w);
+        if find_f.contains(pt) {
+            app.focus = Focus::Find;
+            return;
+        }
+        if repl_f.contains(pt) {
+            app.focus = Focus::Replace;
+            return;
+        }
+        for (rect, action, _) in buttons {
+            if rect.contains(pt) {
+                app.run_action(action);
+                return;
+            }
+        }
+        if card.contains(pt) {
+            return;
+        }
+    }
+    if app.path_mode.is_some() {
+        return; // modal-ish: Esc/Enter only
+    }
+    if let Some(off) = offset_at(app, mono, w, h, pt.x, pt.y) {
+        app.focus = Focus::Editor;
+        let now = Instant::now();
+        let double = matches!(app.last_click, Some((t, o)) if now.duration_since(t) < Duration::from_millis(400) && o.abs_diff(off) <= 2);
+        app.last_click = Some((now, off));
+        if double {
+            app.editor.doc_mut().select_word_at(off);
+        } else if modifiers.shift {
+            app.editor.doc_mut().move_to(off, true);
+            app.dragging = true;
+        } else {
+            app.editor.doc_mut().move_to(off, false);
+            app.dragging = true;
+        }
+    }
+}
+
+/// Returns true when the app should quit.
+fn handle_key(
+    app: &mut App,
+    key: Key,
+    m: Modifiers,
+    window: &mut Box<dyn platform::Window>,
+) -> bool {
+    let primary = m.primary();
+    // Field editing for find/replace/path.
+    if app.focus != Focus::Editor && !primary {
+        let field = match app.focus {
+            Focus::Find => &mut app.find_query,
+            Focus::Replace => &mut app.replace_text,
+            Focus::Path => &mut app.path_text,
+            Focus::Editor => unreachable!(),
+        };
+        match key {
+            Key::Backspace => {
+                field.pop();
+                if app.focus == Focus::Find {
+                    app.do_find(true);
+                }
+                return false;
+            }
+            Key::Enter => {
+                match app.focus {
+                    Focus::Find => app.do_find(!m.shift),
+                    Focus::Replace => app.run_action(Action::ReplaceOne),
+                    Focus::Path => app.submit_path(),
+                    Focus::Editor => {}
+                }
+                return false;
+            }
+            Key::Escape => {
+                if app.focus == Focus::Path {
+                    app.path_mode = None;
+                } else {
+                    app.find_open = false;
+                }
+                app.focus = Focus::Editor;
+                return false;
+            }
+            Key::Tab => {
+                app.focus = match app.focus {
+                    Focus::Find => Focus::Replace,
+                    Focus::Replace => Focus::Find,
+                    other => other,
+                };
+                return false;
+            }
+            _ => return false,
+        }
+    }
+
+    if primary {
+        match key {
+            Key::Char('n') | Key::Char('t') => app.run_action(Action::New),
+            Key::Char('o') => app.run_action(Action::Open),
+            Key::Char('s') if m.shift => {
+                app.path_mode = Some(PathMode::SaveAs);
+                app.path_text = app
+                    .editor
+                    .doc()
+                    .path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                app.focus = Focus::Path;
+            }
+            Key::Char('s') => app.save(),
+            Key::Char('w') => {
+                let idx = app.editor.active;
+                app.request_close(idx);
+            }
+            Key::Char('q') => {
+                if app.editor.any_dirty() && !app.pending_quit {
+                    app.pending_quit = true;
+                    app.status = "Unsaved changes — Ctrl+Q again to discard".into();
+                } else {
+                    return true;
+                }
+            }
+            Key::Char('f') => app.run_action(Action::Find),
+            Key::Char('h') => app.run_action(Action::Replace),
+            Key::Char('z') if m.shift => {
+                app.editor.doc_mut().redo();
+            }
+            Key::Char('z') => {
+                app.editor.doc_mut().undo();
+            }
+            Key::Char('y') => {
+                app.editor.doc_mut().redo();
+            }
+            Key::Char('a') => app.editor.doc_mut().select_all(),
+            Key::Char('c') => {
+                let sel = app.editor.doc().selected_text().to_string();
+                if !sel.is_empty() {
+                    window.set_clipboard_text(sel);
+                    app.status = "Copied".into();
+                }
+            }
+            Key::Char('x') => {
+                let sel = app.editor.doc().selected_text().to_string();
+                if !sel.is_empty() {
+                    window.set_clipboard_text(sel);
+                    app.editor.doc_mut().backspace();
+                    app.status = "Cut".into();
+                }
+            }
+            Key::Char('v') => window.request_clipboard_text(),
+            Key::Char('/') => app.run_action(Action::Comment),
+            Key::Char('d') => app.run_action(Action::Duplicate),
+            Key::Char('k') if m.shift => app.editor.doc_mut().delete_line(),
+            Key::Char('=') | Key::Char('+') => app.run_action(Action::FontUp),
+            Key::Char('-') => app.run_action(Action::FontDown),
+            Key::Tab => app.editor.cycle(!m.shift),
+            Key::Left => app.editor.doc_mut().move_word_left(m.shift),
+            Key::Right => app.editor.doc_mut().move_word_right(m.shift),
+            Key::Home => app.editor.doc_mut().move_to(0, m.shift),
+            Key::End => {
+                let end = app.editor.doc().text.len();
+                app.editor.doc_mut().move_to(end, m.shift);
+            }
+            Key::Backspace => app.editor.doc_mut().delete_word_back(),
+            _ => {}
+        }
+        return false;
+    }
+
+    match key {
+        Key::Enter => app.editor.doc_mut().insert_newline(),
+        Key::Backspace => app.editor.doc_mut().backspace(),
+        Key::Delete => app.editor.doc_mut().delete_forward(),
+        Key::Tab => app.editor.doc_mut().indent(m.shift),
+        Key::Escape => {
+            if app.find_open {
+                app.run_action(Action::CloseFind);
+            } else if app.editor.doc().has_selection() {
+                let c = app.editor.doc().cursor;
+                app.editor.doc_mut().move_to(c, false);
+            }
+        }
+        Key::Left => app.editor.doc_mut().move_left(m.shift),
+        Key::Right => app.editor.doc_mut().move_right(m.shift),
+        Key::Up => app.editor.doc_mut().move_vertical(-1, m.shift),
+        Key::Down => app.editor.doc_mut().move_vertical(1, m.shift),
+        Key::Home => app.editor.doc_mut().move_home(m.shift),
+        Key::End => app.editor.doc_mut().move_end(m.shift),
+        Key::PageUp => app.editor.doc_mut().move_vertical(-24, m.shift),
+        Key::PageDown => app.editor.doc_mut().move_vertical(24, m.shift),
+        Key::F(3) => {
+            if app.find_open {
+                app.do_find(!m.shift);
+            }
+        }
+        _ => {}
+    }
+    false
+}

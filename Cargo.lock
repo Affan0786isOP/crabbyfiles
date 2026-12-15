@@ -138,6 +138,17 @@ name = "crabby-text"
 version = "0.1.3"
 
 [[package]]
+name = "crabby-text-editor"
+version = "0.1.3"
+dependencies = [
+ "crabby-text",
+ "foundation",
+ "platform",
+ "render",
+ "ui",
+]
+
+[[package]]
 name = "crabbyfiles"
 version = "0.1.3"
 dependencies = [
