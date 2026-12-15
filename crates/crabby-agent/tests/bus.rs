@@ -1,0 +1,484 @@
+//! Integration tests: grants/denial, confirmation, dry-run,
+//! undo ids, MCP dispatch, and authenticated IPC.
+
+use std::path::PathBuf;
+
+use crabby_agent::bus::CallOptions;
+use crabby_agent::{ipc, mcp, HostOptions, Json, Registry};
+
+fn temp_workspace(name: &str) -> PathBuf {
+    let base =
+        std::env::temp_dir().join(format!("crabby-agent-test-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("workspace/docs")).unwrap();
+    std::fs::write(base.join("workspace/docs/report.txt"), b"quarterly").unwrap();
+    std::fs::write(base.join("outside.txt"), b"secret").unwrap();
+    base
+}
+
+fn registry(base: &PathBuf, grants: &[&str]) -> Registry {
+    let opts = HostOptions {
+        read_write_roots: vec![base.join("workspace")],
+        allow_trash: true,
+        grants: grants.iter().map(|g| g.to_string()).collect(),
+        trust_client_confirmation: true,
+        trash_dir: Some(base.join("trash")),
+        actor: "test".into(),
+        ..Default::default()
+    };
+    opts.build_registry().unwrap()
+}
+
+fn args(pairs: Vec<(&str, Json)>) -> Json {
+    Json::obj(pairs)
+}
+
+#[test]
+fn deny_by_default_and_grant_scoping() {
+    let base = temp_workspace("deny");
+    let root = base.join("workspace");
+    let mut reg = registry(&base, &[]); // no grants at all
+    let err = reg
+        .call(
+            "test",
+            "files.list",
+            &args(vec![("path", Json::s(root.to_string_lossy()))]),
+            CallOptions::default(),
+            100,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "permission_denied");
+    // Denial is audited.
+    assert_eq!(reg.audit_log().len(), 1);
+    assert_eq!(reg.audit_log()[0].outcome.label(), "denied");
+
+    // Readonly grant: reads pass, mutations still denied.
+    let mut reg = registry(&base, &["readonly"]);
+    assert!(reg
+        .call(
+            "test",
+            "calculator.evaluate",
+            &args(vec![("expression", Json::s("2+2"))]),
+            CallOptions::default(),
+            100,
+        )
+        .is_ok());
+    let err = reg
+        .call(
+            "test",
+            "clock.add_alarm",
+            &args(vec![
+                ("label", Json::s("Gym")),
+                ("hour", Json::Num(7.0)),
+                ("minute", Json::Num(0.0)),
+            ]),
+            CallOptions {
+                confirmed: true,
+                ..Default::default()
+            },
+            100,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "permission_denied");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn confirmation_dry_run_undo_and_escape_denial() {
+    let base = temp_workspace("flow");
+    let root = base.join("workspace");
+    let src = root.join("docs/report.txt");
+    let dest = root.join("docs/copy.txt");
+    let copy_args = args(vec![
+        ("src", Json::s(src.to_string_lossy())),
+        ("dest", Json::s(dest.to_string_lossy())),
+    ]);
+    let mut reg = registry(&base, &["readonly", "files.copy"]);
+
+    // Dry-run plans without touching disk.
+    let plan = reg
+        .call(
+            "test",
+            "files.copy",
+            &copy_args,
+            CallOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+            100,
+        )
+        .unwrap();
+    assert!(plan.get("plan").unwrap().as_str().unwrap().contains("Copy"));
+    assert!(!dest.exists());
+
+    // Unconfirmed mutation is refused with the plan attached.
+    let err = reg
+        .call(
+            "test",
+            "files.copy",
+            &copy_args,
+            CallOptions::default(),
+            101,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "needs_confirmation");
+    assert!(!dest.exists());
+
+    // Confirmed copy succeeds and returns an undo id.
+    let result = reg
+        .call(
+            "test",
+            "files.copy",
+            &copy_args,
+            CallOptions {
+                confirmed: true,
+                ..Default::default()
+            },
+            102,
+        )
+        .unwrap();
+    assert!(dest.exists());
+    let undo_id = result.get("undo_id").unwrap().as_str().unwrap().to_string();
+
+    // Undo trashes the copy; a second undo of the same id conflicts.
+    reg.call(
+        "test",
+        "bus.undo",
+        &args(vec![("undo_id", Json::s(&undo_id))]),
+        CallOptions {
+            confirmed: true,
+            ..Default::default()
+        },
+        103,
+    )
+    .unwrap();
+    assert!(!dest.exists());
+    let err = reg
+        .call(
+            "test",
+            "bus.undo",
+            &args(vec![("undo_id", Json::s(&undo_id))]),
+            CallOptions {
+                confirmed: true,
+                ..Default::default()
+            },
+            104,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "conflict");
+
+    // Escaping the granted root is denied by the core policy.
+    let err = reg
+        .call(
+            "test",
+            "files.read_text",
+            &args(vec![(
+                "path",
+                Json::s(root.join("../outside.txt").to_string_lossy()),
+            )]),
+            CallOptions::default(),
+            105,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "permission_denied");
+
+    // Every attempt audited, in order.
+    let outcomes: Vec<&str> = reg.audit_log().iter().map(|e| e.outcome.label()).collect();
+    assert_eq!(
+        outcomes,
+        vec![
+            "dry_run",
+            "denied",
+            "completed",
+            "completed",
+            "failed",
+            "denied"
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn client_confirmation_not_trusted_by_default() {
+    let base = temp_workspace("trust");
+    let mut reg = registry(&base, &["clock.*"]);
+    reg.set_trust_client_confirmation(false);
+    // confirmed:true from the client alone must not approve.
+    let err = reg
+        .call(
+            "test",
+            "clock.add_alarm",
+            &args(vec![
+                ("label", Json::s("Gym")),
+                ("hour", Json::Num(7.0)),
+                ("minute", Json::Num(0.0)),
+            ]),
+            CallOptions {
+                confirmed: true,
+                ..Default::default()
+            },
+            100,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "needs_confirmation");
+
+    // Server-side prompt approval does.
+    reg.set_prompt(Box::new(|p| {
+        matches!(p.action_id.as_str(), "clock.add_alarm" | "bus.undo")
+    }));
+    let ok = reg
+        .call(
+            "test",
+            "clock.add_alarm",
+            &args(vec![
+                ("label", Json::s("Gym")),
+                ("hour", Json::Num(7.0)),
+                ("minute", Json::Num(0.0)),
+            ]),
+            CallOptions::default(),
+            101,
+        )
+        .unwrap();
+    let undo_id = ok.get("undo_id").unwrap().as_str().unwrap().to_string();
+    reg.call(
+        "test",
+        "bus.undo",
+        &args(vec![("undo_id", Json::s(undo_id))]),
+        CallOptions::default(),
+        102,
+    )
+    .unwrap();
+    let alarms = reg
+        .call(
+            "test",
+            "clock.list_alarms",
+            &args(vec![]),
+            CallOptions::default(),
+            103,
+        )
+        .unwrap();
+    assert_eq!(alarms.get("alarms").unwrap().as_arr().unwrap().len(), 0);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn suite_actions_and_registry_listing() {
+    let base = temp_workspace("suite");
+    let mut reg = registry(&base, &["readonly", "clipboard.add", "paint.clear"]);
+    let actions = reg
+        .call(
+            "test",
+            "bus.actions",
+            &args(vec![]),
+            CallOptions::default(),
+            100,
+        )
+        .unwrap();
+    let list = actions.get("actions").unwrap().as_arr().unwrap();
+    // files 9 + calculator 6 + clock 7 + clipboard 5 + paint 5 + bus 3
+    assert_eq!(list.len(), 35);
+    assert!(list.iter().any(|a| {
+        a.get("id").and_then(Json::as_str) == Some("files.trash")
+            && a.get("allowed").and_then(Json::as_bool) == Some(false)
+    }));
+
+    // Clipboard add (no confirmation needed) + undo.
+    let added = reg
+        .call(
+            "test",
+            "clipboard.add",
+            &args(vec![("text", Json::s("hello bus"))]),
+            CallOptions::default(),
+            101,
+        )
+        .unwrap();
+    let undo_id = added.get("undo_id").unwrap().as_str().unwrap().to_string();
+    reg.call(
+        "test",
+        "bus.undo",
+        &args(vec![("undo_id", Json::s(undo_id))]),
+        CallOptions {
+            confirmed: true,
+            ..Default::default()
+        },
+        102,
+    )
+    .unwrap();
+
+    // Paint export denied: no export root beyond workspace root
+    // is granted, and outside paths are refused. (Export root
+    // defaults to the rw root here, so use an outside path.)
+    let err = reg
+        .call(
+            "test",
+            "paint.export",
+            &args(vec![(
+                "path",
+                Json::s(base.join("evil.png").to_string_lossy()),
+            )]),
+            CallOptions {
+                confirmed: true,
+                ..Default::default()
+            },
+            103,
+        )
+        .unwrap_err();
+    // paint.export itself is not granted under readonly+add+clear.
+    assert_eq!(err.code(), "permission_denied");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn mcp_dispatch() {
+    let base = temp_workspace("mcp");
+    let mut reg = registry(&base, &["readonly"]);
+    let init = Json::parse(
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#,
+    )
+    .unwrap();
+    let reply = mcp::handle_message(&mut reg, "mcp", &init, 100).unwrap();
+    assert_eq!(
+        reply
+            .get("result")
+            .unwrap()
+            .get("protocolVersion")
+            .unwrap()
+            .as_str(),
+        Some("2025-03-26")
+    );
+    // Notification: no reply.
+    let note = Json::parse(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).unwrap();
+    assert!(mcp::handle_message(&mut reg, "mcp", &note, 100).is_none());
+
+    let list = Json::parse(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
+    let reply = mcp::handle_message(&mut reg, "mcp", &list, 100).unwrap();
+    let tools = reply
+        .get("result")
+        .unwrap()
+        .get("tools")
+        .unwrap()
+        .as_arr()
+        .unwrap();
+    assert!(tools
+        .iter()
+        .any(|t| t.get("name").and_then(Json::as_str) == Some("files__list")));
+
+    // Granted read works; ungranted mutation is an isError result.
+    let call = Json::parse(
+        r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"calculator__evaluate","arguments":{"expression":"6*7"}}}"#,
+    )
+    .unwrap();
+    let reply = mcp::handle_message(&mut reg, "mcp", &call, 100).unwrap();
+    let result = reply.get("result").unwrap();
+    assert_eq!(result.get("isError").and_then(Json::as_bool), Some(false));
+    assert_eq!(
+        result
+            .get("structuredContent")
+            .unwrap()
+            .get("value")
+            .and_then(Json::as_f64),
+        Some(42.0)
+    );
+
+    let denied = Json::parse(
+        r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"files__trash","arguments":{"path":"/tmp/x","_confirmed":true}}}"#,
+    )
+    .unwrap();
+    let reply = mcp::handle_message(&mut reg, "mcp", &denied, 100).unwrap();
+    let result = reply.get("result").unwrap();
+    assert_eq!(result.get("isError").and_then(Json::as_bool), Some(true));
+    assert_eq!(
+        result
+            .get("structuredContent")
+            .unwrap()
+            .get("code")
+            .and_then(Json::as_str),
+        Some("permission_denied")
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn ipc_requires_token() {
+    let base = temp_workspace("ipc");
+    let mut reg = registry(&base, &["readonly"]);
+    let bad = ipc::request_json(
+        "wrong-token",
+        "ipc",
+        "calculator.evaluate",
+        args(vec![("expression", Json::s("1+1"))]),
+        CallOptions::default(),
+    );
+    let reply = ipc::handle_request(&mut reg, "right-token", &bad, 100);
+    assert_eq!(reply.get("ok").and_then(Json::as_bool), Some(false));
+    assert_eq!(
+        reply
+            .get("error")
+            .unwrap()
+            .get("code")
+            .and_then(Json::as_str),
+        Some("unauthenticated")
+    );
+    // Refusal audited.
+    assert_eq!(reg.audit_log().last().unwrap().outcome.label(), "denied");
+
+    let good = ipc::request_json(
+        "right-token",
+        "ipc",
+        "calculator.evaluate",
+        args(vec![("expression", Json::s("1+1"))]),
+        CallOptions::default(),
+    );
+    let reply = ipc::handle_request(&mut reg, "right-token", &good, 101);
+    assert_eq!(reply.get("ok").and_then(Json::as_bool), Some(true));
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn ipc_socket_round_trip_and_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = temp_workspace("sock");
+    let dir = base.join("run");
+    let server = ipc::IpcServer::bind(&dir).unwrap();
+    let mode = std::fs::metadata(server.socket_path())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600);
+    let token_mode = std::fs::metadata(server.token_path())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(token_mode, 0o600);
+
+    let mut reg = registry(&base, &["readonly"]);
+    let socket = server.socket_path().to_path_buf();
+    let token = server.token().to_string();
+    let client = std::thread::spawn(move || {
+        let req = ipc::request_json(
+            &token,
+            "ipc-test",
+            "calculator.evaluate",
+            args(vec![("expression", Json::s("3*3"))]),
+            CallOptions::default(),
+        );
+        ipc::client_call(&socket, &req).unwrap()
+    });
+    server.serve(&mut reg, Some(1), &|| 100).unwrap();
+    let reply = client.join().unwrap();
+    assert_eq!(reply.get("ok").and_then(Json::as_bool), Some(true));
+    assert_eq!(
+        reply
+            .get("result")
+            .unwrap()
+            .get("value")
+            .and_then(Json::as_f64),
+        Some(9.0)
+    );
+    drop(server);
+    assert!(!dir.join("crabby-agent.sock").exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
