@@ -805,9 +805,15 @@ mod conpty_helpers {
         )
     }
 
-    /// Shell to run: `%COMSPEC%` when set (the user's configured
-    /// command interpreter, normally cmd.exe), else cmd.exe.
-    pub fn choose_shell(comspec: Option<&str>) -> String {
+    /// Shell to run on Windows: PowerShell 7 (`pwsh.exe`), then
+    /// Windows PowerShell (`powershell.exe`) — both give Unix-style
+    /// aliases like `ls` — then `%COMSPEC%`, else cmd.exe.
+    pub fn choose_shell(comspec: Option<&str>, exists: impl Fn(&str) -> bool) -> String {
+        for candidate in ["pwsh.exe", "powershell.exe"] {
+            if exists(candidate) {
+                return candidate.to_string();
+            }
+        }
         match comspec.map(str::trim) {
             Some(shell) if !shell.is_empty() => shell.to_string(),
             _ => "cmd.exe".to_string(),
@@ -1051,7 +1057,11 @@ mod pty {
                     crate::i18n::t("term.needs_pty"),
                 )
             })?;
-            let shell = choose_shell(std::env::var("COMSPEC").ok().as_deref());
+            let shell = choose_shell(std::env::var("COMSPEC").ok().as_deref(), |name| {
+                std::env::var_os("PATH")
+                    .map(|paths| std::env::split_paths(&paths).any(|d| d.join(name).is_file()))
+                    .unwrap_or(false)
+            });
             let mut env_block = build_env_block(std::env::vars_os().map(|(k, v)| {
                 (
                     k.to_string_lossy().into_owned(),
@@ -1382,7 +1392,11 @@ impl TerminalPane {
                 self.session = Some(session);
                 self.status = format!(
                     "{} · {}",
-                    std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into()),
+                    if cfg!(windows) {
+                        "PowerShell".to_string()
+                    } else {
+                        std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())
+                    },
                     cwd.display()
                 );
             }
@@ -1618,12 +1632,17 @@ mod tests {
         assert_eq!(clamp_coord(80, 24), (80, 24));
         assert_eq!(clamp_coord(0, 0), (1, 1));
         assert_eq!(clamp_coord(usize::MAX, 40_000), (i16::MAX, i16::MAX));
+        assert_eq!(choose_shell(None, |n| n == "pwsh.exe"), "pwsh.exe");
         assert_eq!(
-            choose_shell(Some(r"C:\Windows\System32\cmd.exe")),
+            choose_shell(None, |n| n == "powershell.exe"),
+            "powershell.exe"
+        );
+        assert_eq!(
+            choose_shell(Some(r"C:\Windows\System32\cmd.exe"), |_| false),
             r"C:\Windows\System32\cmd.exe"
         );
-        assert_eq!(choose_shell(Some("  ")), "cmd.exe");
-        assert_eq!(choose_shell(None), "cmd.exe");
+        assert_eq!(choose_shell(Some("  "), |_| false), "cmd.exe");
+        assert_eq!(choose_shell(None, |_| false), "cmd.exe");
     }
 
     #[test]
