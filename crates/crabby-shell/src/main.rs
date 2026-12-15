@@ -7,9 +7,17 @@
 //! (taskbar shows pinned + launched-this-session), sound control is
 //! not wired to PipeWire/ALSA yet.
 //!
+//! P0 basics: customizable taskbar/Start (config file, see
+//! `ShellConfig`), crab mark drawn from the same geometry as the
+//! generated SVG, notification center, clipboard history (real
+//! platform clipboard), PNG screenshot, and a calculator.
+//!
 //! Env hooks for screenshots/tests:
-//!   CRABBY_SHELL_VIEW=launcher|tasks|control|utilities
-//!   CRABBY_SHELL_RENDER=/path/out.ppm  (headless render, then exit)
+//!   CRABBY_SHELL_VIEW=launcher|tasks|control|utilities|
+//!                     notifications|clipboard|calculator
+//!   CRABBY_SHELL_RENDER=/path/out.ppm  (headless render, then exit;
+//!                     seeds demo notifications/clipboard for QA)
+//!   CRABBY_SHELL_CONFIG=/path/config   CRABBY_SCREENSHOT_DIR=/path
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -92,6 +100,9 @@ enum View {
     Tasks,
     Control,
     Utilities,
+    Notifications,
+    Clipboard,
+    Calculator,
 }
 
 struct Shell {
@@ -105,18 +116,18 @@ struct Shell {
     cpu_pct: HashMap<u32, f32>,
     proc_selected: Option<u32>,
     launched: Vec<String>,
+    config: ShellConfig,
+    notifications: NotificationCenter,
+    clipboard: ClipboardHistory,
+    calc: Calculator,
+    pending_clipboard_set: Option<String>,
+    want_clipboard_read: bool,
+    pending_screenshot: bool,
     status: String,
     last_refresh: Instant,
     hover: Point,
 }
 
-const PINNED: &[(&str, &str)] = &[
-    ("Files", "crabbyfiles"),
-    ("Terminal", "xterm"),
-    ("Browser", "firefox"),
-    ("Tasks", "@tasks"),
-    ("Control", "@control"),
-];
 const UTILITIES: &[(&str, &str, &str)] = &[
     ("File Manager", "CrabbyFiles", "crabbyfiles"),
     ("Terminal", "xterm", "xterm"),
@@ -124,11 +135,24 @@ const UTILITIES: &[(&str, &str, &str)] = &[
     ("Task Manager", "Processes, CPU, memory", "@tasks"),
     ("Control Center", "Theme, network, system", "@control"),
     ("App Launcher", "All installed apps", "@launcher"),
+    ("Notifications", "Alerts and history", "@notifications"),
+    ("Clipboard", "Copied text history", "@clipboard"),
+    ("Calculator", "Quick arithmetic", "@calculator"),
+    ("Screenshot", "Save PNG to Pictures", "@screenshot"),
 ];
 
 impl Shell {
     fn new(view: View) -> Self {
+        let config = load_config();
+        let clipboard = ClipboardHistory::new(config.clipboard_history_max);
         let mut s = Self {
+            config,
+            notifications: NotificationCenter::default(),
+            clipboard,
+            calc: Calculator::default(),
+            pending_clipboard_set: None,
+            want_clipboard_read: false,
+            pending_screenshot: false,
             theme: Theme::glass(),
             view,
             apps: discover_apps(),
@@ -162,11 +186,37 @@ impl Shell {
         self.procs = procs;
         self.last_refresh = now;
     }
+    fn notify(&mut self, title: &str, body: &str, urgency: Urgency) {
+        if self.config.notifications_enabled {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            self.notifications
+                .push("Crabby Shell", title, body, urgency, now);
+        }
+    }
     fn launch(&mut self, name: &str, exec: &str) {
         match exec {
-            "@tasks" => self.view = View::Tasks,
+            "@tasks" => {
+                self.view = View::Tasks;
+                self.refresh_procs();
+            }
             "@control" => self.view = View::Control,
             "@launcher" => self.view = View::Launcher,
+            "@notifications" => {
+                self.view = View::Notifications;
+                self.notifications.mark_all_read();
+            }
+            "@clipboard" => {
+                self.view = View::Clipboard;
+                self.want_clipboard_read = true;
+            }
+            "@calculator" => self.view = View::Calculator,
+            "@screenshot" => {
+                self.pending_screenshot = true;
+                self.view = View::Desktop;
+            }
             _ => {
                 let argv = exec_argv(exec);
                 if argv.is_empty() {
@@ -178,9 +228,14 @@ impl Shell {
                             self.launched.push(name.into());
                         }
                         self.status = format!("Launched {name}");
+                        self.notify(&format!("Launched {name}"), "", Urgency::Low);
                         self.view = View::Desktop;
                     }
-                    Err(e) => self.status = format!("Could not launch {name}: {e}"),
+                    Err(e) => {
+                        self.status = format!("Could not launch {name}: {e}");
+                        let msg = self.status.clone();
+                        self.notify("Launch failed", &msg, Urgency::Normal);
+                    }
                 }
             }
         }
@@ -207,29 +262,96 @@ impl Shell {
 }
 
 // ---------- layout ----------
-const BAR_H: f32 = 56.0;
-fn start_rect(h: f32) -> Rect {
-    Rect::new(10.0, h - BAR_H + 8.0, 104.0, 40.0)
+fn bar_h(shell: &Shell) -> f32 {
+    shell.config.bar_height as f32
 }
-fn pinned_rect(i: usize, h: f32) -> Rect {
-    Rect::new(126.0 + i as f32 * 92.0, h - BAR_H + 8.0, 84.0, 40.0)
+fn start_rect(h: f32, bh: f32) -> Rect {
+    Rect::new(10.0, h - bh + (bh - 40.0) / 2.0, 116.0, 40.0)
 }
-fn panel_rect(w: f32, h: f32) -> Rect {
+fn pinned_rect(i: usize, h: f32, bh: f32) -> Rect {
+    Rect::new(
+        138.0 + i as f32 * 92.0,
+        h - bh + (bh - 40.0) / 2.0,
+        84.0,
+        40.0,
+    )
+}
+/// Tray buttons (notifications, clipboard, calculator, screenshot),
+/// left of the reserved clock block.
+fn tray_rect(i: usize, w: f32, h: f32, bh: f32) -> Rect {
+    Rect::new(
+        w - 150.0 - (4 - i) as f32 * 48.0,
+        h - bh + (bh - 40.0) / 2.0,
+        40.0,
+        40.0,
+    )
+}
+fn accent(shell: &Shell) -> Color {
+    Color::from_hex(&shell.config.accent).unwrap_or(Color::rgb(0xf0, 0x64, 0x23))
+}
+/// Draw the crab mark with painter primitives, mirroring
+/// `crab_svg` geometry/colors (customizable via config).
+fn draw_crab(p: &mut Painter, cx: f32, cy: f32, r: f32, style: &CrabStyle) {
+    let body = Color::from_hex(&style.body).unwrap_or(Color::rgb(0xf0, 0x64, 0x23));
+    let dark = Color::from_hex(&style.dark).unwrap_or(Color::rgb(0xc7, 0x48, 0x18));
+    let belly = Color::from_hex(&style.belly).unwrap_or(Color::rgb(0xff, 0xf3, 0xe0));
+    let u = r / 66.0; // brand body rx=66 in a 256 viewBox
+    let pt = |x: f32, y: f32| Point::new(cx + (x - 128.0) * u, cy + (y - 152.0) * u);
+    for (x1, y1, x2, y2) in [
+        (80.0, 146.0, 22.0, 182.0),
+        (80.0, 166.0, 16.0, 208.0),
+        (80.0, 186.0, 22.0, 228.0),
+        (176.0, 146.0, 234.0, 182.0),
+        (176.0, 166.0, 240.0, 208.0),
+        (176.0, 186.0, 234.0, 228.0),
+    ] {
+        p.line(pt(x1, y1), pt(x2, y2), 15.0 * u, dark);
+    }
+    p.line(pt(76.0, 132.0), pt(50.0, 98.0), 24.0 * u, body);
+    p.line(pt(180.0, 132.0), pt(206.0, 98.0), 24.0 * u, body);
+    p.circle(pt(46.0, 84.0), 34.0 * u, body);
+    p.circle(pt(210.0, 84.0), 34.0 * u, body);
+    let ellipse = |p: &mut Painter, ex: f32, ey: f32, rx: f32, ry: f32, c: Color| {
+        let pts: Vec<Point> = (0..28)
+            .map(|i| {
+                let a = i as f32 / 28.0 * std::f32::consts::TAU;
+                pt(ex + rx * a.cos(), ey + ry * a.sin())
+            })
+            .collect();
+        p.polygon(&pts, c);
+    };
+    ellipse(p, 128.0, 152.0, 66.0, 46.0, body);
+    ellipse(p, 128.0, 168.0, 42.0, 26.0, belly);
+    p.line(pt(102.0, 118.0), pt(102.0, 92.0), 11.0 * u, dark);
+    p.line(pt(154.0, 118.0), pt(154.0, 92.0), 11.0 * u, dark);
+    p.circle(pt(102.0, 84.0), 16.0 * u, belly);
+    p.circle(pt(154.0, 84.0), 16.0 * u, belly);
+    p.circle(pt(102.0, 86.0), 8.0 * u, Color::rgb(0x18, 0x20, 0x30));
+    p.circle(pt(154.0, 86.0), 8.0 * u, Color::rgb(0x18, 0x20, 0x30));
+}
+fn panel_rect(w: f32, h: f32, bh: f32) -> Rect {
     let pw = (w * 0.72).clamp(520.0, 860.0);
-    let ph = (h - BAR_H - 48.0).clamp(320.0, 620.0);
-    Rect::new((w - pw) / 2.0, (h - BAR_H - ph) / 2.0, pw, ph)
+    let ph = (h - bh - 48.0).clamp(320.0, 620.0);
+    Rect::new((w - pw) / 2.0, (h - bh - ph) / 2.0, pw, ph)
 }
 
-fn now_clock() -> (String, String) {
-    let secs = SystemTime::now()
+fn unix_now() -> i64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+fn tz_offset() -> i64 {
+    // Cached: spawning `date` per frame made renders take seconds.
+    static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *OFFSET.get_or_init(tz_offset_uncached)
+}
+fn tz_offset_uncached() -> i64 {
     // Local offset via `date +%z` once per call is wasteful; cache in env
     // is overkill — parse /etc/localtime is out of scope, use TZ offset
     // from CRABBY_TZ_OFFSET_SECS or fall back to UTC and label honestly
     // in control center. Distro session sets it from the system.
-    let off: i64 = std::env::var("CRABBY_TZ_OFFSET_SECS")
+    std::env::var("CRABBY_TZ_OFFSET_SECS")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or_else(|| {
@@ -246,7 +368,10 @@ fn now_clock() -> (String, String) {
                     Some(sign * (hh * 3600 + mm * 60))
                 })
                 .unwrap_or(0)
-        });
+        })
+}
+fn now_clock() -> (String, String) {
+    let (secs, off) = (unix_now(), tz_offset());
     (format_clock(secs, off), format_date(secs, off))
 }
 
@@ -294,7 +419,7 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             &mut p,
             &shell.status,
             38.0,
-            h - BAR_H - 18.0,
+            h - bar_h(shell) - 18.0,
             14.0,
             Color::WHITE.with_alpha(210),
         );
@@ -305,50 +430,46 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
 
     // Taskbar.
-    let bar = Rect::new(0.0, h - BAR_H, w, BAR_H);
+    let bh = bar_h(shell);
+    let bar = Rect::new(0.0, h - bh, w, bh);
     p.glass_panel(bar, 0.0, Color::rgb(0x12, 0x22, 0x38).with_alpha(215), 6.0);
     p.line(
-        Point::new(0.0, h - BAR_H),
-        Point::new(w, h - BAR_H),
+        Point::new(0.0, h - bh),
+        Point::new(w, h - bh),
         1.0,
         Color::WHITE.with_alpha(50),
     );
-    let sr = start_rect(h);
+    let sr = start_rect(h, bh);
     let active = shell.view == View::Launcher;
     p.rounded_rect(
         sr,
         10.0,
         if active {
-            Color::rgb(0xf0, 0x64, 0x23)
+            accent(shell)
         } else {
             Color::WHITE.with_alpha(36)
         },
     );
-    p.circle(
-        Point::new(sr.x() + 22.0, sr.center().y),
-        9.0,
-        Color::rgb(0xf0, 0x64, 0x23),
-    );
-    p.circle(
-        Point::new(sr.x() + 18.0, sr.center().y - 3.0),
-        2.2,
-        Color::WHITE,
-    );
-    p.circle(
-        Point::new(sr.x() + 26.0, sr.center().y - 3.0),
-        2.2,
-        Color::WHITE,
+    draw_crab(
+        &mut p,
+        sr.x() + 25.0,
+        sr.center().y + 2.0,
+        11.0,
+        &shell.config.crab,
     );
     text.draw(
         &mut p,
-        "Start",
-        sr.x() + 38.0,
+        &shell.config.start_label.clone(),
+        sr.x() + 46.0,
         sr.center().y + 6.0,
         16.0,
         Color::WHITE,
     );
-    for (i, (name, _)) in PINNED.iter().enumerate() {
-        let r = pinned_rect(i, h);
+    for (i, (name, _)) in shell.config.pinned.iter().enumerate() {
+        let r = pinned_rect(i, h, bh);
+        if r.right() > tray_rect(0, w, h, bh).x() - 8.0 {
+            break;
+        }
         let running = shell.launched.iter().any(|n| n == name);
         let hov = r.contains(shell.hover);
         p.rounded_rect(r, 10.0, Color::WHITE.with_alpha(if hov { 52 } else { 26 }));
@@ -364,29 +485,71 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             p.rounded_rect(
                 Rect::new(r.center().x - 12.0, r.bottom() - 5.0, 24.0, 3.0),
                 1.5,
-                Color::rgb(0xf0, 0x64, 0x23),
+                accent(shell),
+            );
+        }
+    }
+    // Tray: notifications (unread badge), clipboard, calculator, screenshot.
+    for (i, label) in ["Alerts", "Clip", "Calc", "Shot"].iter().enumerate() {
+        let r = tray_rect(i, w, h, bh);
+        let on = matches!(
+            (i, shell.view),
+            (0, View::Notifications) | (1, View::Clipboard) | (2, View::Calculator)
+        );
+        p.rounded_rect(
+            r,
+            10.0,
+            if on {
+                accent(shell)
+            } else if r.contains(shell.hover) {
+                Color::WHITE.with_alpha(52)
+            } else {
+                Color::WHITE.with_alpha(26)
+            },
+        );
+        text.draw(
+            &mut p,
+            label,
+            r.center().x - text.width(label, 11.0) / 2.0,
+            r.center().y + 4.0,
+            11.0,
+            Color::WHITE,
+        );
+        if i == 0 && shell.notifications.unread() > 0 {
+            let badge = Rect::new(r.right() - 18.0, r.y() + 2.0, 16.0, 16.0);
+            p.rounded_rect(badge, 8.0, Color::rgb(0xdc, 0x26, 0x26));
+            let n = shell.notifications.unread().min(99).to_string();
+            text.draw(
+                &mut p,
+                &n,
+                badge.center().x - text.width(&n, 10.0) / 2.0,
+                badge.center().y + 3.5,
+                10.0,
+                Color::WHITE,
             );
         }
     }
     // Clock + date right.
-    let cw = text.width(&clock, 17.0);
-    text.draw(
-        &mut p,
-        &clock,
-        w - cw - 20.0,
-        h - BAR_H + 24.0,
-        17.0,
-        Color::WHITE,
-    );
-    let dw = text.width(&date, 12.0);
-    text.draw(
-        &mut p,
-        &date,
-        w - dw - 20.0,
-        h - BAR_H + 43.0,
-        12.0,
-        Color::WHITE.with_alpha(180),
-    );
+    if shell.config.show_clock {
+        let cw = text.width(&clock, 17.0);
+        text.draw(
+            &mut p,
+            &clock,
+            w - cw - 20.0,
+            h - bh + bh / 2.0 - 4.0,
+            17.0,
+            Color::WHITE,
+        );
+        let dw = text.width(&date, 12.0);
+        text.draw(
+            &mut p,
+            &date,
+            w - dw - 20.0,
+            h - bh + bh / 2.0 + 15.0,
+            12.0,
+            Color::WHITE.with_alpha(180),
+        );
+    }
     let _ = t;
 }
 
@@ -396,12 +559,46 @@ fn panel_title(view: View) -> &'static str {
         View::Tasks => "Task Manager",
         View::Control => "Control Center",
         View::Utilities => "Utilities",
+        View::Notifications => "Notifications",
+        View::Clipboard => "Clipboard",
+        View::Calculator => "Calculator",
         View::Desktop => "",
     }
 }
 
+fn clear_btn_rect(body: Rect) -> Rect {
+    Rect::new(body.right() - 120.0, body.y(), 120.0, 36.0)
+}
+fn calc_buttons(body: Rect) -> Vec<(&'static str, Rect)> {
+    let gw = body.width().min(440.0);
+    let bw = (gw - 30.0) / 4.0;
+    let rows: [&[&str]; 5] = [
+        &["C", "Del", "%", "/"],
+        &["7", "8", "9", "*"],
+        &["4", "5", "6", "-"],
+        &["1", "2", "3", "+"],
+        &["0", ".", "="],
+    ];
+    let mut out = Vec::new();
+    for (r, row) in rows.iter().enumerate() {
+        for (c, label) in row.iter().enumerate() {
+            let span = if *label == "=" { 2.0 } else { 1.0 };
+            out.push((
+                *label,
+                Rect::new(
+                    body.x() + c as f32 * (bw + 10.0),
+                    body.y() + 118.0 + r as f32 * 66.0,
+                    bw * span + 10.0 * (span - 1.0),
+                    56.0,
+                ),
+            ));
+        }
+    }
+    out
+}
+
 fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
-    let r = panel_rect(w, h);
+    let r = panel_rect(w, h, bar_h(shell));
     p.shadow(
         r,
         16.0,
@@ -704,7 +901,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 &mut y,
             );
             for (i, label) in ["Light", "Dark", "Glass"].iter().enumerate() {
-                let br = Rect::new(body.x() + 200.0 + i as f32 * 104.0, y - 26.0, 94.0, 34.0);
+                let br = Rect::new(body.x() + 200.0 + i as f32 * 104.0, y - 24.0, 94.0, 34.0);
                 p.rounded_rect(br, 9.0, Color::WHITE.with_alpha(34));
                 text.draw(
                     p,
@@ -715,7 +912,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     Color::WHITE,
                 );
             }
-            y += 18.0;
+            y += 30.0;
             let nets = net_interfaces();
             let net = if nets.is_empty() {
                 "No network interfaces found".into()
@@ -755,14 +952,24 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 "Crabby Shell v1 · Linux · X11 (Openbox WM underneath)",
                 &mut y,
             );
+            line(p, "Config", &config_path().display().to_string(), &mut y);
+            line(
+                p,
+                "Crab / accent",
+                &format!(
+                    "{} body · {} accent · Start label \"{}\"",
+                    shell.config.crab.body, shell.config.accent, shell.config.start_label
+                ),
+                &mut y,
+            );
         }
         View::Utilities => {
             for (i, (name, desc, _)) in UTILITIES.iter().enumerate() {
                 let cell = Rect::new(
                     body.x() + (i % 3) as f32 * (body.width() / 3.0) + 4.0,
-                    body.y() + (i / 3) as f32 * 120.0,
+                    body.y() + (i / 3) as f32 * 112.0,
                     body.width() / 3.0 - 8.0,
-                    108.0,
+                    104.0,
                 );
                 p.rounded_rect(
                     cell,
@@ -792,13 +999,200 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 );
             }
         }
+        View::Notifications => {
+            let cb = clear_btn_rect(body);
+            p.rounded_rect(cb, 9.0, Color::WHITE.with_alpha(34));
+            text.draw(
+                p,
+                "Clear all",
+                cb.center().x - text.width("Clear all", 14.0) / 2.0,
+                cb.center().y + 5.0,
+                14.0,
+                Color::WHITE,
+            );
+            text.draw(
+                p,
+                &format!(
+                    "{} notifications · {} unread",
+                    shell.notifications.items().len(),
+                    shell.notifications.unread()
+                ),
+                body.x(),
+                body.y() + 24.0,
+                15.0,
+                Color::WHITE.with_alpha(200),
+            );
+            if shell.notifications.items().is_empty() {
+                text.draw(
+                    p,
+                    "No notifications. Launches and screenshots will appear here.",
+                    body.x(),
+                    body.y() + 80.0,
+                    15.0,
+                    Color::WHITE.with_alpha(170),
+                );
+            }
+            for (i, n) in shell.notifications.items().iter().take(6).enumerate() {
+                let row = Rect::new(
+                    body.x(),
+                    body.y() + 48.0 + i as f32 * 74.0,
+                    body.width(),
+                    66.0,
+                );
+                p.rounded_rect(
+                    row,
+                    12.0,
+                    Color::WHITE.with_alpha(if n.read { 16 } else { 34 }),
+                );
+                if !n.read {
+                    p.circle(
+                        Point::new(row.x() + 18.0, row.y() + 20.0),
+                        5.0,
+                        accent(shell),
+                    );
+                }
+                text.draw(
+                    p,
+                    &text.fit(&n.title, 16.0, row.width() - 60.0),
+                    row.x() + 34.0,
+                    row.y() + 26.0,
+                    16.0,
+                    Color::WHITE,
+                );
+                let sub = if n.body.is_empty() {
+                    n.app.clone()
+                } else {
+                    format!("{} · {}", n.app, n.body)
+                };
+                text.draw(
+                    p,
+                    &text.fit(&sub, 13.0, row.width() - 60.0),
+                    row.x() + 34.0,
+                    row.y() + 50.0,
+                    13.0,
+                    Color::WHITE.with_alpha(170),
+                );
+            }
+        }
+        View::Clipboard => {
+            let cb = clear_btn_rect(body);
+            p.rounded_rect(cb, 9.0, Color::WHITE.with_alpha(34));
+            text.draw(
+                p,
+                "Clear",
+                cb.center().x - text.width("Clear", 14.0) / 2.0,
+                cb.center().y + 5.0,
+                14.0,
+                Color::WHITE,
+            );
+            text.draw(
+                p,
+                "Click an entry to copy it back to the clipboard.",
+                body.x(),
+                body.y() + 24.0,
+                15.0,
+                Color::WHITE.with_alpha(200),
+            );
+            if shell.clipboard.entries().is_empty() {
+                text.draw(
+                    p,
+                    "Nothing copied yet. Copy text in any app, then reopen Clipboard.",
+                    body.x(),
+                    body.y() + 80.0,
+                    15.0,
+                    Color::WHITE.with_alpha(170),
+                );
+            }
+            for (i, e) in shell.clipboard.entries().iter().take(8).enumerate() {
+                let row = Rect::new(
+                    body.x(),
+                    body.y() + 48.0 + i as f32 * 52.0,
+                    body.width(),
+                    44.0,
+                );
+                p.rounded_rect(
+                    row,
+                    10.0,
+                    Color::WHITE.with_alpha(if row.contains(shell.hover) { 42 } else { 20 }),
+                );
+                let one_line = e.replace(['\n', '\r', '\t'], " ");
+                text.draw(
+                    p,
+                    &text.fit(&one_line, 14.0, row.width() - 32.0),
+                    row.x() + 16.0,
+                    row.center().y + 5.0,
+                    14.0,
+                    Color::WHITE,
+                );
+            }
+        }
+        View::Calculator => {
+            let gw = body.width().min(440.0);
+            let disp = Rect::new(body.x(), body.y(), gw, 92.0);
+            p.rounded_rect(disp, 14.0, Color::BLACK.with_alpha(90));
+            let shown = if shell.calc.display.is_empty() {
+                "0"
+            } else {
+                &shell.calc.display
+            };
+            let fitted = text.fit(shown, 34.0, gw - 32.0);
+            text.draw(
+                p,
+                &fitted,
+                disp.right() - 16.0 - text.width(&fitted, 34.0),
+                disp.y() + 46.0,
+                34.0,
+                Color::WHITE,
+            );
+            if let Some(err) = &shell.calc.error {
+                text.draw(
+                    p,
+                    err,
+                    disp.x() + 16.0,
+                    disp.y() + 76.0,
+                    14.0,
+                    Color::rgb(0xff, 0x8a, 0x80),
+                );
+            }
+            for (label, r) in calc_buttons(body) {
+                let is_op = matches!(label, "C" | "Del" | "%" | "/" | "*" | "-" | "+" | "=");
+                p.rounded_rect(
+                    r,
+                    12.0,
+                    if label == "=" {
+                        accent(shell)
+                    } else if r.contains(shell.hover) {
+                        Color::WHITE.with_alpha(52)
+                    } else {
+                        Color::WHITE.with_alpha(if is_op { 38 } else { 22 })
+                    },
+                );
+                text.draw(
+                    p,
+                    label,
+                    r.center().x - text.width(label, 18.0) / 2.0,
+                    r.center().y + 6.0,
+                    18.0,
+                    Color::WHITE,
+                );
+            }
+            text.draw(
+                p,
+                "Keyboard: digits, + - * / %, Enter = equals.",
+                body.x() + gw + 28.0,
+                body.y() + 40.0,
+                14.0,
+                Color::WHITE.with_alpha(170),
+            );
+        }
         View::Desktop => {}
     }
 }
 
 fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
-    if start_rect(h).contains(pt) {
+    let bh = bar_h(shell);
+    if start_rect(h, bh).contains(pt) {
         shell.view = if shell.view == View::Launcher {
             View::Desktop
         } else {
@@ -806,8 +1200,34 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
         };
         return;
     }
-    for (i, (name, exec)) in PINNED.iter().enumerate() {
-        if pinned_rect(i, h).contains(pt) {
+    for (i, exec) in ["@notifications", "@clipboard", "@calculator", "@screenshot"]
+        .iter()
+        .enumerate()
+    {
+        if tray_rect(i, w, h, bh).contains(pt) {
+            if shell.view
+                == [
+                    View::Notifications,
+                    View::Clipboard,
+                    View::Calculator,
+                    View::Desktop,
+                ][i]
+                && i < 3
+            {
+                shell.view = View::Desktop;
+            } else {
+                shell.launch("Tray", exec);
+            }
+            return;
+        }
+    }
+    let pinned = shell.config.pinned.clone();
+    for (i, (name, exec)) in pinned.iter().enumerate() {
+        let r = pinned_rect(i, h, bh);
+        if r.right() > tray_rect(0, w, h, bh).x() - 8.0 {
+            break;
+        }
+        if r.contains(pt) {
             shell.launch(name, exec);
             return;
         }
@@ -815,7 +1235,7 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
     if shell.view == View::Desktop {
         return;
     }
-    let r = panel_rect(w, h);
+    let r = panel_rect(w, h, bh);
     if !r.contains(pt) {
         shell.view = View::Desktop;
         return;
@@ -888,12 +1308,16 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
         }
         View::Control => {
             // Theme buttons row (mirrors draw offsets).
-            let y = body.y() + 24.0 + 34.0 + 8.0;
             for (i, kind) in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass]
                 .iter()
                 .enumerate()
             {
-                let br = Rect::new(body.x() + 200.0 + i as f32 * 104.0, y - 26.0, 94.0, 34.0);
+                let br = Rect::new(
+                    body.x() + 200.0 + i as f32 * 104.0,
+                    body.y() + 68.0,
+                    94.0,
+                    34.0,
+                );
                 if br.contains(pt) {
                     shell.theme = match kind {
                         ThemeKind::Light => Theme::light(),
@@ -909,12 +1333,67 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
             for (i, (name, _, exec)) in UTILITIES.iter().enumerate() {
                 let cell = Rect::new(
                     body.x() + (i % 3) as f32 * (body.width() / 3.0) + 4.0,
-                    body.y() + (i / 3) as f32 * 120.0,
+                    body.y() + (i / 3) as f32 * 112.0,
                     body.width() / 3.0 - 8.0,
-                    108.0,
+                    104.0,
                 );
                 if cell.contains(pt) {
                     shell.launch(name, exec);
+                    return;
+                }
+            }
+        }
+        View::Notifications => {
+            if clear_btn_rect(body).contains(pt) {
+                shell.notifications.clear();
+                return;
+            }
+            let ids: Vec<u64> = shell
+                .notifications
+                .items()
+                .iter()
+                .take(6)
+                .map(|n| n.id)
+                .collect();
+            for (i, id) in ids.iter().enumerate() {
+                let row = Rect::new(
+                    body.x(),
+                    body.y() + 48.0 + i as f32 * 74.0,
+                    body.width(),
+                    66.0,
+                );
+                if row.contains(pt) {
+                    shell.notifications.dismiss(*id);
+                    shell.status = "Notification dismissed".into();
+                    return;
+                }
+            }
+        }
+        View::Clipboard => {
+            if clear_btn_rect(body).contains(pt) {
+                shell.clipboard.clear();
+                return;
+            }
+            let entries: Vec<String> = shell.clipboard.entries().iter().take(8).cloned().collect();
+            for (i, e) in entries.iter().enumerate() {
+                let row = Rect::new(
+                    body.x(),
+                    body.y() + 48.0 + i as f32 * 52.0,
+                    body.width(),
+                    44.0,
+                );
+                if row.contains(pt) {
+                    shell.pending_clipboard_set = Some(e.clone());
+                    shell.status = "Copied to clipboard".into();
+                    shell.view = View::Desktop;
+                    return;
+                }
+            }
+        }
+        View::Calculator => {
+            for (label, r) in calc_buttons(body) {
+                if r.contains(pt) {
+                    shell.calc.press(label);
                     return;
                 }
             }
@@ -929,11 +1408,38 @@ fn main() {
         Ok("tasks") => View::Tasks,
         Ok("control") => View::Control,
         Ok("utilities") => View::Utilities,
+        Ok("notifications") => View::Notifications,
+        Ok("clipboard") => View::Clipboard,
+        Ok("calculator") => View::Calculator,
         _ => View::Desktop,
     };
     let mut shell = Shell::new(view);
     let text = Text::load();
 
+    if std::env::var("CRABBY_SHELL_RENDER").is_ok() {
+        // QA seed (render mode only): show populated panels + badge.
+        let now = unix_now();
+        shell.notifications.push(
+            "CrabbyFiles",
+            "Copy complete",
+            "12 files copied",
+            Urgency::Normal,
+            now,
+        );
+        shell.notifications.push(
+            "Crabby Shell",
+            "Screenshot saved",
+            "Pictures/crabby-screenshot.png",
+            Urgency::Low,
+            now,
+        );
+        shell.clipboard.push("https://crabbyfiles.com");
+        shell.clipboard.push("cargo test -p crabby-shell");
+        shell.clipboard.push("Meeting notes: ship the shell basics");
+        for k in ["1", "2", "8", "+", "6", "4", "*", "2"] {
+            shell.calc.press(k);
+        }
+    }
     if let Ok(path) = std::env::var("CRABBY_SHELL_RENDER") {
         let (w, h) = (1280u32, 800u32);
         let mut fb = Framebuffer::new(w, h);
@@ -979,10 +1485,17 @@ fn main() {
                 button: MouseButton::Left,
                 ..
             }) => click(&mut shell, x as f32, y as f32, w as f32, h as f32),
+            Some(Event::PasteText(s)) => {
+                shell.clipboard.push(&s);
+            }
             Some(Event::Text(s)) => {
                 if shell.view == View::Launcher {
                     shell.query.push_str(&s);
                     shell.selected = 0;
+                } else if shell.view == View::Calculator {
+                    for ch in s.chars() {
+                        shell.calc.press(&ch.to_string());
+                    }
                 }
             }
             Some(Event::Key {
@@ -993,6 +1506,8 @@ fn main() {
                     shell.query.pop();
                     shell.selected = 0;
                 }
+                Key::Backspace if shell.view == View::Calculator => shell.calc.press("⌫"),
+                Key::Enter if shell.view == View::Calculator => shell.calc.press("="),
                 Key::Enter if shell.view == View::Launcher => {
                     let apps: Vec<DesktopApp> = filter_apps(&shell.apps, &shell.query)
                         .into_iter()
@@ -1014,6 +1529,45 @@ fn main() {
                 _ => dirty = false,
             },
             _ => {}
+        }
+        // Pending platform actions queued by click/key handling.
+        if shell.want_clipboard_read {
+            shell.want_clipboard_read = false;
+            window.request_clipboard_text();
+        }
+        if let Some(text_to_copy) = shell.pending_clipboard_set.take() {
+            window.set_clipboard_text(text_to_copy);
+        }
+        if shell.pending_screenshot {
+            shell.pending_screenshot = false;
+            // Capture the desktop (no open panel) at device pixels.
+            let scale = window.scale_factor();
+            let (pw, ph) = (
+                ((w as f32 * scale) as u32).max(1),
+                ((h as f32 * scale) as u32).max(1),
+            );
+            let mut fb = Framebuffer::new(pw, ph);
+            draw(&shell, &text, &mut fb, w as f32, h as f32, scale);
+            match save_screenshot_png(
+                &screenshot_dir(),
+                pw,
+                ph,
+                fb.pixels(),
+                unix_now(),
+                tz_offset(),
+            ) {
+                Ok(path) => {
+                    shell.status = format!("Screenshot saved: {}", path.display());
+                    let msg = shell.status.clone();
+                    shell.notify("Screenshot saved", &msg, Urgency::Low);
+                }
+                Err(e) => {
+                    shell.status = format!("Screenshot failed: {e}");
+                    let msg = shell.status.clone();
+                    shell.notify("Screenshot failed", &msg, Urgency::Normal);
+                }
+            }
+            dirty = true;
         }
         if shell.view == View::Tasks && shell.last_refresh.elapsed() > Duration::from_secs(2) {
             shell.refresh_procs();

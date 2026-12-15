@@ -6,6 +6,18 @@ version (currently 0.1.3, pre-release).
 
 ## [Unreleased]
 
+### Added
+- **Crabby Shell P0 basics**: customizable taskbar/Start via
+  `~/.config/crabby-shell/config` (start label, accent, crab colors,
+  pinned apps, bar height, clock), Start crab drawn from the brand
+  geometry with a matching customizable, injection-safe `crab_svg()`
+  generator, tray + Utilities entries for a notification center
+  (unread badge, dismiss/clear), clipboard history over the real
+  platform clipboard (dedupe/cap, click to copy back), a calculator
+  (buttons + keyboard), and PNG screenshots to `~/Pictures`
+  (own stored-deflate PNG encoder, no new dependencies; captures the
+  shell surface). Pure logic unit-tested in `crates/crabby-shell`.
+
 ### Performance
 - **Glass panel interior fast paths**: deep-interior pixels skip the
   refraction direction/sqrt math, the specular-rim blend is skipped
@@ -65,6 +77,8 @@ version (currently 0.1.3, pre-release).
   per-user, no admin) documented for winget-style deployment.
   Builds remain unsigned.
 
+=======
+>>>>>>> p0-crabby-shell-basics
 ## [0.1.3] - 2026-12-14
 - **AUR packaging (ROADMAP Phase 3, step 1)** — source `PKGBUILD` +
   `.SRCINFO` in `packaging/aur/` for `crabbyfiles` 0.1.3-1: builds
