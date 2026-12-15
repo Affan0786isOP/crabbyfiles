@@ -1174,17 +1174,18 @@ pub fn plan_create_point(
             "Not acknowledged: creating a point needs admin rights.".into()
         },
     });
-    if let Some(phrase) = typed_phrase {
-        checks.push(GateCheck {
-            name: "Typed confirmation".into(),
-            passed: phrase == CREATE_PHRASE,
-            detail: if phrase == CREATE_PHRASE {
-                "Phrase matches.".into()
-            } else {
-                format!("Type \"{CREATE_PHRASE}\" exactly.")
-            },
-        });
-    }
+    // Always gated: omitting the phrase fails, it never skips the
+    // check (an agent caller must not bypass typed confirmation by
+    // simply not sending one).
+    checks.push(GateCheck {
+        name: "Typed confirmation".into(),
+        passed: typed_phrase == Some(CREATE_PHRASE),
+        detail: if typed_phrase == Some(CREATE_PHRASE) {
+            "Phrase matches.".into()
+        } else {
+            format!("Type \"{CREATE_PHRASE}\" exactly.")
+        },
+    });
     checks.push(GateCheck {
         name: "Not sample data".into(),
         passed: !state.sample_data,
@@ -1333,6 +1334,30 @@ pub struct AuditEntry {
     pub target: String,
     pub outcome: String,
     pub detail: String,
+    pub prev_hash: String,
+    pub hash: String,
+}
+
+/// Length-prefixed canonical form, so field boundaries can never be
+/// shifted by embedding a separator in a target/detail string.
+fn audit_hash(e: &AuditEntry) -> String {
+    let mut canonical = String::from("crabby-recovery-audit-v1");
+    for field in [
+        e.seq.to_string(),
+        e.unix.to_string(),
+        e.actor.label().to_string(),
+        e.action.clone(),
+        e.target.clone(),
+        e.outcome.clone(),
+        e.detail.clone(),
+        e.prev_hash.clone(),
+    ] {
+        canonical.push_str(&format!("|{}:{}", field.len(), field));
+    }
+    foundation::crypto::sha256(canonical.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1356,7 +1381,7 @@ impl AuditLog {
         detail: &str,
     ) -> &AuditEntry {
         let seq = self.entries.len() as u64 + 1;
-        self.entries.push(AuditEntry {
+        let mut entry = AuditEntry {
             seq,
             unix: now_unix(),
             actor,
@@ -1364,8 +1389,36 @@ impl AuditLog {
             target: target.into(),
             outcome: outcome.into(),
             detail: detail.into(),
-        });
+            prev_hash: self
+                .entries
+                .last()
+                .map(|e| e.hash.clone())
+                .unwrap_or_else(|| "genesis".into()),
+            hash: String::new(),
+        };
+        entry.hash = audit_hash(&entry);
+        self.entries.push(entry);
         self.entries.last().unwrap()
+    }
+    /// Verify the hash chain: editing, deleting, or reordering an
+    /// entry breaks it. (Tail truncation needs an externally
+    /// anchored head hash; the log is in-memory until a host
+    /// persists it.)
+    pub fn verify(&self) -> Result<(), String> {
+        let mut prev = "genesis".to_string();
+        for (i, e) in self.entries.iter().enumerate() {
+            if e.seq != i as u64 + 1 {
+                return Err(format!("audit seq gap at entry {}", i + 1));
+            }
+            if e.prev_hash != prev {
+                return Err(format!("audit chain broken at seq {}", e.seq));
+            }
+            if audit_hash(e) != e.hash {
+                return Err(format!("audit entry seq {} was modified", e.seq));
+            }
+            prev = e.hash.clone();
+        }
+        Ok(())
     }
     pub fn to_json_lines(&self) -> String {
         self.entries
@@ -1379,6 +1432,8 @@ impl AuditLog {
                     ("target", Json::str(&e.target)),
                     ("outcome", Json::str(&e.outcome)),
                     ("detail", Json::str(&e.detail)),
+                    ("prev_hash", Json::str(&e.prev_hash)),
+                    ("hash", Json::str(&e.hash)),
                 ])
                 .to_string()
             })
@@ -2339,6 +2394,8 @@ mod tests {
             !plan_create_point(&state, "timeshift", "x", true, Some("create please"))
                 .gates_passed()
         );
+        // Omitting the phrase must fail the gate, not skip it.
+        assert!(!plan_create_point(&state, "timeshift", "x", true, None).gates_passed());
         assert!(validate_label(&"x".repeat(81)).is_err());
     }
 
@@ -2459,8 +2516,20 @@ mod tests {
 
         assert_eq!(audit.entries().len(), 12);
         assert_eq!(audit.entries()[0].seq, 1);
+        assert!(audit.verify().is_ok());
+        let mut tampered = audit.clone();
+        tampered.entries[0].detail = "edited".into();
+        assert!(tampered.verify().is_err());
+        // Agent plan_create without the typed phrase fails its gates
+        // (still planned_not_executed territory: never executable).
+        let mut no_phrase = AgentRequest::new("recovery.plan_create");
+        no_phrase.target = "provider:timeshift".into();
+        no_phrase.label = "Agent point".into();
+        no_phrase.admin_acknowledged = true;
+        let r = agent_dispatch(&state, Actor::Agent, &read_plan, &no_phrase, &mut audit);
+        assert!(!r.ok && r.code == "gate_failed");
         let jsonl = audit.to_json_lines();
-        assert_eq!(jsonl.lines().count(), 12);
+        assert_eq!(jsonl.lines().count(), 13);
         assert!(jsonl.contains("\"outcome\":\"disabled\""));
     }
 

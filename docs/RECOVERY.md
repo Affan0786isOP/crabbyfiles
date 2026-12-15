@@ -62,9 +62,16 @@ admin terminal. Nothing is executed and no point is claimed.
 ## Semantic agent API
 
 `agent_dispatch(state, actor, permissions, request, audit)` — every
-call, allowed or denied, appends an audit entry
-(`seq, unix, actor, action, target, outcome, detail`; export via
-`AuditLog::to_json_lines`).
+call, allowed or denied, appends a SHA-256 hash-chained audit entry
+(`seq, unix, actor, action, target, outcome, detail, prev_hash,
+hash`; verify via `AuditLog::verify`, export via
+`AuditLog::to_json_lines`). The log is in-memory until a host
+persists it; tail truncation needs an externally anchored head
+hash. Actor/permissions are caller-asserted (no session or master
+switch yet), and the typed phrase is a public constant — it proves
+intent in the GUI, not human presence for an agent caller, which
+is acceptable only because execution stays disabled. Omitting the
+phrase fails the gate; it never skips it.
 
 | Action | Permission | Result |
 | --- | --- | --- |

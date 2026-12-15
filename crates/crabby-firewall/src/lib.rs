@@ -26,6 +26,7 @@ pub use winmac::{
     parse_netsh_profiles, parse_netsh_rules, parse_pfctl_info, parse_socketfilterfw_apps,
     parse_socketfilterfw_state, snapshot_from_macos, snapshot_from_netsh, NetshProfile,
 };
+use std::time::{SystemTime, UNIX_EPOCH};
 
 // ---------------------------------------------------------------- model
 
@@ -1280,15 +1281,33 @@ pub fn demo_snapshot() -> Snapshot {
 /// this argv in a dialog (or an agent with permission + confirmation).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PlannedCommand {
-    pub program: String,
-    pub args: Vec<String>,
-    pub summary: String,
-    pub requires_privilege: bool,
-    pub destructive: bool,
-    pub warnings: Vec<String>,
+    program: String,
+    args: Vec<String>,
+    summary: String,
+    requires_privilege: bool,
+    destructive: bool,
+    warnings: Vec<String>,
 }
 
 impl PlannedCommand {
+    pub fn program(&self) -> &str {
+        &self.program
+    }
+    pub fn args(&self) -> &[String] {
+        &self.args
+    }
+    pub fn summary(&self) -> &str {
+        &self.summary
+    }
+    pub fn requires_privilege(&self) -> bool {
+        self.requires_privilege
+    }
+    pub fn destructive(&self) -> bool {
+        self.destructive
+    }
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
     pub fn display(&self) -> String {
         let mut s = self.program.clone();
         for a in &self.args {
@@ -1621,6 +1640,18 @@ pub fn execute_plan(plan: &PlannedCommand, confirmed: bool) -> Result<String, St
     if !confirmed {
         return Err("Not confirmed: show the exact command and ask first".into());
     }
+    // Defense in depth: PlannedCommand is sealed (only the planners
+    // above construct it), but never exec anything outside the known
+    // firewall backends even if a future planner regresses.
+    if !matches!(
+        plan.program.as_str(),
+        "ufw" | "nft" | "iptables" | "netsh" | "pfctl"
+    ) {
+        return Err(format!(
+            "Refusing to execute non-firewall program {:?}",
+            plan.program
+        ));
+    }
     let (program, args): (String, Vec<String>) =
         if plan.requires_privilege && !is_privileged() && cfg!(target_os = "linux") {
             match which("pkexec") {
@@ -1701,11 +1732,36 @@ pub struct AgentAction {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AuditEntry {
     pub seq: u64,
+    pub unix: u64,
     pub actor: String,
     pub action: String,
     pub target: String,
     pub outcome: String, // "planned" | "denied" | "needs-confirmation" | "read"
     pub detail: String,
+    pub prev_hash: String,
+    pub hash: String,
+}
+
+/// Length-prefixed canonical form, so field boundaries can never be
+/// shifted by embedding a separator in e.g. a rule name.
+fn audit_hash(e: &AuditEntry) -> String {
+    let mut canonical = String::from("crabby-firewall-audit-v1");
+    for field in [
+        e.seq.to_string(),
+        e.unix.to_string(),
+        e.actor.clone(),
+        e.action.clone(),
+        e.target.clone(),
+        e.outcome.clone(),
+        e.detail.clone(),
+        e.prev_hash.clone(),
+    ] {
+        canonical.push_str(&format!("|{}:{}", field.len(), field));
+    }
+    foundation::crypto::sha256(canonical.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 pub struct AgentSession {
@@ -1735,14 +1791,47 @@ impl AgentSession {
     }
     fn log(&mut self, action: &str, target: &str, outcome: &str, detail: &str) {
         self.seq += 1;
-        self.audit.push(AuditEntry {
+        let mut entry = AuditEntry {
             seq: self.seq,
+            unix: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
             actor: self.actor.clone(),
             action: action.into(),
             target: target.into(),
             outcome: outcome.into(),
             detail: detail.into(),
-        });
+            prev_hash: self
+                .audit
+                .last()
+                .map(|e| e.hash.clone())
+                .unwrap_or_else(|| "genesis".into()),
+            hash: String::new(),
+        };
+        entry.hash = audit_hash(&entry);
+        self.audit.push(entry);
+    }
+
+    /// Verify the hash chain: editing, deleting, or reordering an
+    /// entry breaks it. (Tail truncation is only detectable against
+    /// an externally anchored head hash; the log is in-memory until
+    /// a host persists it.)
+    pub fn verify_audit(&self) -> Result<(), String> {
+        let mut prev = "genesis".to_string();
+        for (i, e) in self.audit.iter().enumerate() {
+            if e.seq != i as u64 + 1 {
+                return Err(format!("audit seq gap at entry {}", i + 1));
+            }
+            if e.prev_hash != prev {
+                return Err(format!("audit chain broken at seq {}", e.seq));
+            }
+            if audit_hash(e) != e.hash {
+                return Err(format!("audit entry seq {} was modified", e.seq));
+            }
+            prev = e.hash.clone();
+        }
+        Ok(())
     }
 
     pub fn actions(&self) -> Vec<AgentAction> {
@@ -1916,9 +2005,11 @@ impl AgentSession {
             rule_id,
             confirmed,
         )?;
-        let rule = snap
-            .get(rule_id)
-            .ok_or_else(|| format!("No rule with id '{rule_id}' (refresh first)"))?;
+        let Some(rule) = snap.get(rule_id) else {
+            let e = format!("No rule with id '{rule_id}' (refresh first)");
+            self.log("firewall.delete_rule", rule_id, "denied", &e);
+            return Err(e);
+        };
         match plan_delete(rule) {
             Ok(plan) => {
                 self.log("firewall.delete_rule", rule_id, "planned", &plan.display());
@@ -2401,7 +2492,7 @@ table inet filter {
 
         let plan = plan_create(&rule, Backend::Nftables).unwrap();
         assert_eq!(plan.program, "nft");
-        assert!(plan.args.last().unwrap().contains("tcp dport 8080 accept"));
+        assert!(plan.args().last().unwrap().contains("tcp dport 8080 accept"));
 
         let plan = plan_create(&rule, Backend::Iptables).unwrap();
         assert!(plan
@@ -2449,16 +2540,21 @@ table inet filter {
 
     #[test]
     fn execute_refuses_without_confirmation() {
-        let plan = PlannedCommand {
-            program: "true".into(),
-            args: vec![],
-            summary: "noop".into(),
-            requires_privilege: false,
-            destructive: false,
-            warnings: vec![],
-        };
+        // PlannedCommand is sealed: only planners construct one, so an
+        // agent/host cannot hand execute_plan an arbitrary program.
+        let snap = demo_snapshot();
+        let rule = Rule::new_port(
+            "Web",
+            Action::Allow,
+            Direction::Inbound,
+            Protocol::Tcp,
+            (8080, 8080),
+            Profile::Home,
+            Backend::Ufw,
+        );
+        let plan = plan_create(&rule, snap.status.backend).unwrap();
+        assert_eq!(plan.program(), "ufw");
         assert!(execute_plan(&plan, false).is_err());
-        assert!(execute_plan(&plan, true).is_ok());
     }
 
     #[test]
@@ -2503,7 +2599,7 @@ table inet filter {
         );
         assert!(w.request_create(&snap, &rule, false).is_err());
         let plan = w.request_create(&snap, &rule, true).unwrap();
-        assert_eq!(plan.program, "ufw");
+        assert_eq!(plan.program(), "ufw");
         let id = snap.rules[0].id.clone();
         assert!(
             w.request_delete(&snap, &id, true).is_err(),
@@ -2521,6 +2617,17 @@ table inet filter {
         );
         assert!(w.audit_log().iter().all(|e| e.actor == "agent-w"));
         assert_eq!(w.actions().len(), 6);
+        // Hash chain verifies; a missing-rule delete is audited too.
+        assert!(w.verify_audit().is_ok());
+        assert!(w.request_delete(&snap, "no-such-rule", true).is_err());
+        let last = w.audit_log().last().unwrap();
+        assert_eq!(last.outcome, "denied");
+        assert!(last.detail.contains("No rule with id"));
+        assert!(w.verify_audit().is_ok());
+        let mut tampered = AgentSession::read_only("agent-x");
+        tampered.audit = w.audit_log().to_vec();
+        tampered.audit[0].detail = "edited".into();
+        assert!(tampered.verify_audit().is_err());
     }
 
     #[test]
