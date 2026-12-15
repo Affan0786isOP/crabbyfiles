@@ -18,18 +18,24 @@
 //!   CRABBY_SHELL_RENDER=/path/out.ppm  (headless render, then exit;
 //!                     seeds demo notifications/clipboard for QA)
 //!   CRABBY_SHELL_CONFIG=/path/config   CRABBY_SCREENSHOT_DIR=/path
+//!   CRABBY_SHELL_VIEW=launcher|tasks|control|settings|utilities
+//!   CRABBY_SETTINGS_CATEGORY=display|sound|network|personalization|
+//!     accounts|privacy|accessibility
+//!   CRABBY_SETTINGS_FILE=/path/settings.toml (isolated preferences)
+//!   CRABBY_SHELL_RENDER=/path/out.ppm  (headless render, then exit)
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::process::Command;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crabby_shell::settings::{self, Action, Category, Effect, RowKind, Settings, Snapshot};
 use crabby_shell::*;
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
-use ui::{Theme, ThemeKind};
+use ui::Theme;
 
 // ---------- text ----------
 struct Text {
@@ -123,6 +129,9 @@ struct Shell {
     pending_clipboard_set: Option<String>,
     want_clipboard_read: bool,
     pending_screenshot: bool,
+    settings: Settings,
+    category: Category,
+    snapshot: Snapshot,
     status: String,
     last_refresh: Instant,
     hover: Point,
@@ -133,7 +142,7 @@ const UTILITIES: &[(&str, &str, &str)] = &[
     ("Terminal", "xterm", "xterm"),
     ("Web Browser", "Firefox", "firefox"),
     ("Task Manager", "Processes, CPU, memory", "@tasks"),
-    ("Control Center", "Theme, network, system", "@control"),
+    ("Settings", "Display, sound, network, privacy", "@control"),
     ("App Launcher", "All installed apps", "@launcher"),
     ("Notifications", "Alerts and history", "@notifications"),
     ("Clipboard", "Copied text history", "@clipboard"),
@@ -145,6 +154,12 @@ impl Shell {
     fn new(view: View) -> Self {
         let config = load_config();
         let clipboard = ClipboardHistory::new(config.clipboard_history_max);
+        let settings = Settings::load();
+        let theme = theme_for(&settings.theme);
+        let category = std::env::var("CRABBY_SETTINGS_CATEGORY")
+            .ok()
+            .and_then(|v| Category::from_name(&v))
+            .unwrap_or(Category::Display);
         let mut s = Self {
             config,
             notifications: NotificationCenter::default(),
@@ -153,7 +168,10 @@ impl Shell {
             pending_clipboard_set: None,
             want_clipboard_read: false,
             pending_screenshot: false,
-            theme: Theme::glass(),
+            theme,
+            settings,
+            category,
+            snapshot: settings::snapshot(),
             view,
             apps: discover_apps(),
             query: String::new(),
@@ -259,6 +277,93 @@ impl Shell {
             self.refresh_procs();
         }
     }
+}
+
+fn theme_for(name: &str) -> Theme {
+    match name {
+        "light" => Theme::light(),
+        "dark" => Theme::dark(),
+        _ => Theme::glass(),
+    }
+}
+fn accent_color(s: &Settings) -> Color {
+    match s.accent.as_str() {
+        "blue" => Color::rgb(0x2f, 0x7d, 0xf6),
+        "green" => Color::rgb(0x1f, 0xa8, 0x6b),
+        "purple" => Color::rgb(0x8b, 0x5c, 0xf6),
+        _ => Color::rgb(0xf0, 0x64, 0x23),
+    }
+}
+fn wallpaper_colors(s: &Settings) -> (Color, Color) {
+    match s.wallpaper.as_str() {
+        "sunset" => (Color::rgb(0x5b, 0x2a, 0x4a), Color::rgb(0x2a, 0x14, 0x2e)),
+        "forest" => (Color::rgb(0x1d, 0x42, 0x33), Color::rgb(0x0e, 0x24, 0x1c)),
+        "mono" => (Color::rgb(0x2b, 0x2f, 0x36), Color::rgb(0x14, 0x16, 0x1a)),
+        _ => (Color::rgb(0x1e, 0x3a, 0x5f), Color::rgb(0x12, 0x22, 0x38)),
+    }
+}
+
+impl Shell {
+    /// Persist + apply one Settings interaction, honestly reporting
+    /// whether a real backend took it or it is only stored.
+    fn settings_action(&mut self, id: &str, action: Action) {
+        let (effect, mut status) = settings::apply(&mut self.settings, id, action);
+        match effect {
+            Effect::Theme => self.theme = theme_for(&self.settings.theme),
+            Effect::Volume => {
+                if apply_volume(&self.settings) {
+                    status.push_str(" (applied)");
+                } else {
+                    status.push_str(" (stored; no wpctl/pactl backend)");
+                }
+            }
+            Effect::Brightness => {
+                if apply_brightness(self.settings.brightness_pct) {
+                    status.push_str(" (applied)");
+                    self.snapshot = settings::snapshot();
+                } else {
+                    status.push_str(" (stored; backlight not writable)");
+                }
+            }
+            Effect::None => {}
+        }
+        if let Err(e) = self.settings.save() {
+            status = format!("Could not save settings: {e}");
+        }
+        self.status = status;
+    }
+}
+
+fn run_ok(cmd: &str, args: &[&str]) -> bool {
+    Command::new(cmd)
+        .args(args)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+fn apply_volume(s: &Settings) -> bool {
+    let pct = format!("{}%", s.volume_pct);
+    let mute = if s.muted { "1" } else { "0" };
+    run_ok("wpctl", &["set-mute", "@DEFAULT_AUDIO_SINK@", mute])
+        && run_ok("wpctl", &["set-volume", "@DEFAULT_AUDIO_SINK@", &pct])
+        || run_ok("pactl", &["set-sink-mute", "@DEFAULT_SINK@", mute])
+            && run_ok("pactl", &["set-sink-volume", "@DEFAULT_SINK@", &pct])
+}
+fn apply_brightness(pct: u8) -> bool {
+    let Ok(rd) = std::fs::read_dir("/sys/class/backlight") else {
+        return false;
+    };
+    for e in rd.flatten() {
+        if let Ok(max) = std::fs::read_to_string(e.path().join("max_brightness")) {
+            if let Ok(max) = max.trim().parse::<u64>() {
+                let v = (max * pct as u64 + 50) / 100;
+                return std::fs::write(e.path().join("brightness"), v.to_string()).is_ok();
+            }
+        }
+    }
+    false
 }
 
 // ---------- layout ----------
@@ -380,16 +485,12 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     let mut p = Painter::new(fb);
     p.set_scale(scale);
     // Desktop: deep-sea gradient + brand mark + clock widget.
-    p.rounded_rect_gradient(
-        Rect::new(0.0, 0.0, w, h),
-        0.0,
-        Color::rgb(0x1e, 0x3a, 0x5f),
-        Color::rgb(0x12, 0x22, 0x38),
-    );
+    let (wp_top, wp_bottom) = wallpaper_colors(&shell.settings);
+    p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, wp_top, wp_bottom);
     p.circle(
         Point::new(w * 0.82, h * 0.24),
         150.0,
-        Color::rgb(0xf0, 0x64, 0x23).with_alpha(36),
+        accent_color(&shell.settings).with_alpha(36),
     );
     p.circle(
         Point::new(w * 0.14, h * 0.72),
@@ -557,7 +658,7 @@ fn panel_title(view: View) -> &'static str {
     match view {
         View::Launcher => "Apps",
         View::Tasks => "Task Manager",
-        View::Control => "Control Center",
+        View::Control => "Settings",
         View::Utilities => "Utilities",
         View::Notifications => "Notifications",
         View::Clipboard => "Clipboard",
@@ -620,7 +721,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
     for (i, (label, _)) in [
         ("Apps", View::Launcher),
         ("Tasks", View::Tasks),
-        ("Control", View::Control),
+        ("Settings", View::Control),
         ("Utilities", View::Utilities),
     ]
     .iter()
@@ -874,95 +975,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 Color::WHITE.with_alpha(150),
             );
         }
-        View::Control => {
-            let info = sys_info();
-            let mut y = body.y() + 24.0;
-            let line = |p: &mut Painter, k: &str, v: &str, y: &mut f32| {
-                text.draw(p, k, body.x(), *y, 15.0, Color::WHITE.with_alpha(170));
-                text.draw(
-                    p,
-                    &text.fit(v, 15.0, body.width() - 220.0),
-                    body.x() + 200.0,
-                    *y,
-                    15.0,
-                    Color::WHITE,
-                );
-                *y += 34.0;
-            };
-            line(p, "Device", &hostname(), &mut y);
-            line(
-                p,
-                "Theme",
-                match shell.theme.kind {
-                    ThemeKind::Light => "Light",
-                    ThemeKind::Dark => "Dark",
-                    ThemeKind::Glass => "Glass",
-                },
-                &mut y,
-            );
-            for (i, label) in ["Light", "Dark", "Glass"].iter().enumerate() {
-                let br = Rect::new(body.x() + 200.0 + i as f32 * 104.0, y - 24.0, 94.0, 34.0);
-                p.rounded_rect(br, 9.0, Color::WHITE.with_alpha(34));
-                text.draw(
-                    p,
-                    label,
-                    br.center().x - text.width(label, 14.0) / 2.0,
-                    br.center().y + 5.0,
-                    14.0,
-                    Color::WHITE,
-                );
-            }
-            y += 30.0;
-            let nets = net_interfaces();
-            let net = if nets.is_empty() {
-                "No network interfaces found".into()
-            } else {
-                nets.iter()
-                    .map(|(n, s)| format!("{n} ({s})"))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            };
-            line(p, "Network", &net, &mut y);
-            line(
-                p,
-                "Sound",
-                "Not wired yet — PipeWire/ALSA control is planned",
-                &mut y,
-            );
-            line(
-                p,
-                "Memory",
-                &format!(
-                    "{} available of {}",
-                    human_kb(info.mem_avail_kb),
-                    human_kb(info.mem_total_kb)
-                ),
-                &mut y,
-            );
-            line(
-                p,
-                "Processors",
-                &format!("{} · load {:.2}", info.cpu_count, info.load1),
-                &mut y,
-            );
-            line(p, "Apps installed", &shell.apps.len().to_string(), &mut y);
-            line(
-                p,
-                "Session",
-                "Crabby Shell v1 · Linux · X11 (Openbox WM underneath)",
-                &mut y,
-            );
-            line(p, "Config", &config_path().display().to_string(), &mut y);
-            line(
-                p,
-                "Crab / accent",
-                &format!(
-                    "{} body · {} accent · Start label \"{}\"",
-                    shell.config.crab.body, shell.config.accent, shell.config.start_label
-                ),
-                &mut y,
-            );
-        }
+        View::Control => draw_settings(shell, text, p, body, r),
         View::Utilities => {
             for (i, (name, desc, _)) in UTILITIES.iter().enumerate() {
                 let cell = Rect::new(
@@ -1189,6 +1202,319 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
     }
 }
 
+// ---------- Settings / Control Center ----------
+struct SettingsLayout {
+    sidebar: Vec<Rect>,
+    rows: Vec<Rect>,
+    detail_x: f32,
+}
+impl SettingsLayout {
+    fn new(body: Rect, row_count: usize) -> Self {
+        let sidebar = (0..Category::ALL.len())
+            .map(|i| Rect::new(body.x(), body.y() + i as f32 * 54.0, 188.0, 46.0))
+            .collect();
+        let detail_x = body.x() + 206.0;
+        let avail = (body.height() - 30.0).max(120.0);
+        let row_h = (avail / row_count.max(1) as f32 - 8.0).clamp(40.0, 62.0);
+        let rows = (0..row_count)
+            .map(|i| {
+                Rect::new(
+                    detail_x,
+                    body.y() + i as f32 * (row_h + 8.0),
+                    body.right() - detail_x,
+                    row_h,
+                )
+            })
+            .collect();
+        Self {
+            sidebar,
+            rows,
+            detail_x,
+        }
+    }
+    fn toggle_rect(&self, row: Rect) -> Rect {
+        Rect::new(row.right() - 68.0, row.center().y - 14.0, 52.0, 28.0)
+    }
+    fn choice_segments(&self, row: Rect, n: usize) -> Vec<Rect> {
+        let total = (row.width() * 0.52).clamp(180.0, 320.0);
+        let w = total / n.max(1) as f32;
+        (0..n)
+            .map(|i| {
+                Rect::new(
+                    row.right() - 16.0 - total + i as f32 * w,
+                    row.center().y - 16.0,
+                    w - 4.0,
+                    32.0,
+                )
+            })
+            .collect()
+    }
+    fn stepper_buttons(&self, row: Rect) -> (Rect, Rect) {
+        (
+            Rect::new(row.right() - 252.0, row.center().y - 16.0, 36.0, 32.0),
+            Rect::new(row.right() - 52.0, row.center().y - 16.0, 36.0, 32.0),
+        )
+    }
+}
+
+fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel: Rect) {
+    let s = &shell.settings;
+    let accent = accent_color(s);
+    let ts = (s.text_scale_pct as f32 / 100.0).clamp(1.0, 1.3);
+    let rows = settings::rows(shell.category, s, &shell.snapshot);
+    let lay = SettingsLayout::new(body, rows.len());
+    // Sidebar.
+    for (i, cat) in Category::ALL.iter().enumerate() {
+        let r = lay.sidebar[i];
+        let on = *cat == shell.category;
+        p.rounded_rect(
+            r,
+            11.0,
+            if on {
+                accent
+            } else if r.contains(shell.hover) {
+                Color::WHITE.with_alpha(44)
+            } else {
+                Color::WHITE.with_alpha(18)
+            },
+        );
+        p.circle(
+            Point::new(r.x() + 24.0, r.center().y),
+            13.0,
+            if on {
+                Color::WHITE.with_alpha(60)
+            } else {
+                accent.with_alpha(200)
+            },
+        );
+        let initial = &cat.label()[..1];
+        text.draw(
+            p,
+            initial,
+            r.x() + 24.0 - text.width(initial, 14.0) / 2.0,
+            r.center().y + 5.0,
+            14.0,
+            Color::WHITE,
+        );
+        text.draw(
+            p,
+            cat.label(),
+            r.x() + 46.0,
+            r.center().y + 5.0,
+            14.5,
+            Color::WHITE,
+        );
+    }
+    // Detail rows.
+    for (i, row) in rows.iter().enumerate() {
+        let r = lay.rows[i];
+        let card_alpha = if s.high_contrast { 72 } else { 24 };
+        p.rounded_rect(r, 12.0, Color::WHITE.with_alpha(card_alpha));
+        if s.high_contrast {
+            p.border(r, 12.0, 1.0, Color::WHITE.with_alpha(120));
+        }
+        let control_w = match &row.kind {
+            RowKind::Toggle { .. } => 84.0,
+            RowKind::Choice { .. } => (r.width() * 0.52).clamp(180.0, 320.0) + 24.0,
+            RowKind::Stepper { .. } => 268.0,
+            RowKind::Info(_) => r.width() * 0.46,
+        };
+        let label = text.fit(&row.label, 15.0 * ts, r.width() - control_w - 28.0);
+        text.draw(
+            p,
+            &label,
+            r.x() + 16.0,
+            r.y() + 25.0 * ts,
+            15.0 * ts,
+            Color::WHITE,
+        );
+        let desc = text.fit(&row.desc, 12.0 * ts, r.width() - control_w - 28.0);
+        text.draw(
+            p,
+            &desc,
+            r.x() + 16.0,
+            r.y() + 45.0 * ts,
+            12.0 * ts,
+            Color::WHITE.with_alpha(if s.high_contrast { 235 } else { 165 }),
+        );
+        match &row.kind {
+            RowKind::Info(value) => {
+                let v = text.fit(value, 14.0 * ts, control_w - 16.0);
+                text.draw(
+                    p,
+                    &v,
+                    r.right() - 16.0 - text.width(&v, 14.0 * ts),
+                    r.center().y + 5.0,
+                    14.0 * ts,
+                    Color::WHITE.with_alpha(225),
+                );
+            }
+            RowKind::Toggle { on, locked } => {
+                let tr = lay.toggle_rect(r);
+                p.rounded_rect(
+                    tr,
+                    14.0,
+                    if *on {
+                        accent
+                    } else {
+                        Color::WHITE.with_alpha(if *locked { 36 } else { 64 })
+                    },
+                );
+                let kx = if *on {
+                    tr.right() - 15.0
+                } else {
+                    tr.x() + 15.0
+                };
+                p.circle(Point::new(kx, tr.center().y), 11.0, Color::WHITE);
+                if *locked {
+                    text.draw(
+                        p,
+                        "Off",
+                        tr.x() - 34.0,
+                        tr.center().y + 5.0,
+                        13.0,
+                        Color::WHITE.with_alpha(180),
+                    );
+                }
+            }
+            RowKind::Choice { options, selected } => {
+                for (j, seg) in lay.choice_segments(r, options.len()).iter().enumerate() {
+                    p.rounded_rect(
+                        *seg,
+                        9.0,
+                        if j == *selected {
+                            accent
+                        } else {
+                            Color::WHITE.with_alpha(34)
+                        },
+                    );
+                    let label = text.fit(&options[j], 13.0, seg.width() - 8.0);
+                    text.draw(
+                        p,
+                        &label,
+                        seg.center().x - text.width(&label, 13.0) / 2.0,
+                        seg.center().y + 5.0,
+                        13.0,
+                        Color::WHITE,
+                    );
+                }
+            }
+            RowKind::Stepper { label, frac } => {
+                let (minus, plus) = lay.stepper_buttons(r);
+                for (btn, glyph) in [(minus, "-"), (plus, "+")] {
+                    p.rounded_rect(btn, 9.0, Color::WHITE.with_alpha(40));
+                    text.draw(
+                        p,
+                        glyph,
+                        btn.center().x - text.width(glyph, 16.0) / 2.0,
+                        btn.center().y + 6.0,
+                        16.0,
+                        Color::WHITE,
+                    );
+                }
+                let bar = Rect::new(
+                    minus.right() + 12.0,
+                    r.center().y - 4.0,
+                    plus.x() - minus.right() - 24.0,
+                    8.0,
+                );
+                p.rounded_rect(bar, 4.0, Color::WHITE.with_alpha(40));
+                p.rounded_rect(
+                    Rect::new(bar.x(), bar.y(), bar.width() * frac.clamp(0.0, 1.0), 8.0),
+                    4.0,
+                    accent,
+                );
+                text.draw(
+                    p,
+                    label,
+                    bar.center().x - text.width(label, 13.0) / 2.0,
+                    bar.y() - 8.0,
+                    13.0,
+                    Color::WHITE,
+                );
+            }
+        }
+    }
+    // Device summary fills the panel and grounds every category.
+    if let Some(last) = lay.rows.last() {
+        let card = Rect::new(
+            lay.detail_x,
+            last.bottom() + 14.0,
+            body.right() - lay.detail_x,
+            (panel.bottom() - 36.0 - (last.bottom() + 14.0)).clamp(0.0, 118.0),
+        );
+        if card.height() >= 64.0 {
+            p.rounded_rect(card, 12.0, Color::WHITE.with_alpha(16));
+            p.circle(
+                Point::new(card.x() + 36.0, card.y() + 36.0),
+                20.0,
+                accent.with_alpha(215),
+            );
+            let initial = shell
+                .snapshot
+                .hostname
+                .chars()
+                .next()
+                .unwrap_or('C')
+                .to_uppercase()
+                .to_string();
+            text.draw(
+                p,
+                &initial,
+                card.x() + 36.0 - text.width(&initial, 18.0) / 2.0,
+                card.y() + 42.0,
+                18.0,
+                Color::WHITE,
+            );
+            text.draw(
+                p,
+                &shell.snapshot.hostname,
+                card.x() + 68.0,
+                card.y() + 32.0,
+                17.0,
+                Color::WHITE,
+            );
+            let summary = format!(
+                "Crabby Shell · {} processors · {} memory available of {}",
+                shell.snapshot.cpu_count,
+                human_kb(shell.snapshot.mem_avail_kb),
+                human_kb(shell.snapshot.mem_total_kb)
+            );
+            text.draw(
+                p,
+                &text.fit(&summary, 13.0, card.width() - 84.0),
+                card.x() + 68.0,
+                card.y() + 54.0,
+                13.0,
+                Color::WHITE.with_alpha(175),
+            );
+            if card.height() >= 100.0 {
+                text.draw(
+                    p,
+                    "Preferences: ~/.config/crabby/settings.toml (local only)",
+                    card.x() + 68.0,
+                    card.y() + 80.0,
+                    12.5,
+                    Color::WHITE.with_alpha(150),
+                );
+            }
+        }
+    }
+    let hint = if shell.status.is_empty() {
+        "Up/Down or 1-7 switches category · preferences save locally".to_string()
+    } else {
+        shell.status.clone()
+    };
+    text.draw(
+        p,
+        &text.fit(&hint, 12.5, panel.width() - 48.0),
+        lay.detail_x,
+        panel.bottom() - 14.0,
+        12.5,
+        Color::WHITE.with_alpha(175),
+    );
+}
+
 fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
     let bh = bar_h(shell);
@@ -1307,26 +1633,47 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
             }
         }
         View::Control => {
-            // Theme buttons row (mirrors draw offsets).
-            for (i, kind) in [ThemeKind::Light, ThemeKind::Dark, ThemeKind::Glass]
-                .iter()
-                .enumerate()
-            {
-                let br = Rect::new(
-                    body.x() + 200.0 + i as f32 * 104.0,
-                    body.y() + 68.0,
-                    94.0,
-                    34.0,
-                );
-                if br.contains(pt) {
-                    shell.theme = match kind {
-                        ThemeKind::Light => Theme::light(),
-                        ThemeKind::Dark => Theme::dark(),
-                        ThemeKind::Glass => Theme::glass(),
-                    };
-                    shell.status = "Theme changed (applies to shell chrome)".into();
+            let rows = settings::rows(shell.category, &shell.settings, &shell.snapshot);
+            let lay = SettingsLayout::new(body, rows.len());
+            for (i, cat) in Category::ALL.iter().enumerate() {
+                if lay.sidebar[i].contains(pt) {
+                    shell.category = *cat;
+                    shell.snapshot = settings::snapshot();
                     return;
                 }
+            }
+            for (i, row) in rows.iter().enumerate() {
+                let rr = lay.rows[i];
+                if !rr.contains(pt) {
+                    continue;
+                }
+                match &row.kind {
+                    RowKind::Toggle { locked, .. } => {
+                        if *locked {
+                            shell.status = "Telemetry is always off in Crabby".into();
+                        } else {
+                            shell.settings_action(row.id, Action::Toggle);
+                        }
+                    }
+                    RowKind::Choice { options, .. } => {
+                        for (j, seg) in lay.choice_segments(rr, options.len()).iter().enumerate() {
+                            if seg.contains(pt) {
+                                shell.settings_action(row.id, Action::Choice(j));
+                                break;
+                            }
+                        }
+                    }
+                    RowKind::Stepper { .. } => {
+                        let (minus, plus) = lay.stepper_buttons(rr);
+                        if minus.contains(pt) {
+                            shell.settings_action(row.id, Action::Step(-1));
+                        } else if plus.contains(pt) {
+                            shell.settings_action(row.id, Action::Step(1));
+                        }
+                    }
+                    RowKind::Info(_) => {}
+                }
+                return;
             }
         }
         View::Utilities => {
@@ -1406,7 +1753,7 @@ fn main() {
     let view = match std::env::var("CRABBY_SHELL_VIEW").as_deref() {
         Ok("launcher") => View::Launcher,
         Ok("tasks") => View::Tasks,
-        Ok("control") => View::Control,
+        Ok("control") | Ok("settings") => View::Control,
         Ok("utilities") => View::Utilities,
         Ok("notifications") => View::Notifications,
         Ok("clipboard") => View::Clipboard,
@@ -1502,6 +1849,18 @@ fn main() {
                 key, pressed: true, ..
             }) => match key {
                 Key::Escape => shell.view = View::Desktop,
+                Key::Down if shell.view == View::Control => {
+                    shell.category = shell.category.shifted(1);
+                    shell.snapshot = settings::snapshot();
+                }
+                Key::Up if shell.view == View::Control => {
+                    shell.category = shell.category.shifted(-1);
+                    shell.snapshot = settings::snapshot();
+                }
+                Key::Char(c @ '1'..='7') if shell.view == View::Control => {
+                    shell.category = Category::ALL[(c as u8 - b'1') as usize];
+                    shell.snapshot = settings::snapshot();
+                }
                 Key::Backspace if shell.view == View::Launcher => {
                     shell.query.pop();
                     shell.selected = 0;
@@ -1579,6 +1938,33 @@ fn main() {
             let mut fb = Framebuffer::new(pw.max(1), ph.max(1));
             draw(&shell, &text, &mut fb, w as f32, h as f32, scale);
             window.present(fb.pixels(), pw, ph);
+        }
+    }
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn settings_layout_never_overlaps() {
+        let body = Rect::new(24.0, 64.0, 812.0, 532.0);
+        for n in 4..=5 {
+            let lay = SettingsLayout::new(body, n);
+            assert_eq!(lay.sidebar.len(), 7);
+            for w in lay.rows.windows(2) {
+                assert!(w[0].bottom() <= w[1].y(), "rows overlap");
+            }
+            for row in &lay.rows {
+                assert!(row.right() <= body.right() + 0.1);
+                for seg in lay.choice_segments(*row, 4) {
+                    assert!(seg.x() >= row.x() && seg.right() <= row.right());
+                }
+                let (minus, plus) = lay.stepper_buttons(*row);
+                assert!(minus.right() < plus.x() && plus.right() <= row.right());
+                let tr = lay.toggle_rect(*row);
+                assert!(tr.right() <= row.right());
+            }
         }
     }
 }

@@ -204,6 +204,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "crabby-image-viewer"
+version = "0.1.3"
+dependencies = [
+ "crabby-text",
+ "foundation",
+ "platform",
+ "render",
+ "ui",
+]
+
+[[package]]
 name = "crabby-mail"
 version = "0.1.3"
 dependencies = [

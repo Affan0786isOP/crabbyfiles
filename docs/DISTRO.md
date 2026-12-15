@@ -134,3 +134,18 @@ QA renders: `CRABBY_SHELL_VIEW=desktop|launcher|tasks|control|
 utilities|notifications|clipboard|calculator` with
 `CRABBY_SHELL_RENDER=/path/out.ppm` (render mode seeds demo
 notifications/clipboard so panels are not empty).
+(CPU% deltas, RSS, SIGTERM end-task); Settings / Control Center
+with Display, Sound, Network, Personalization, Accounts, Privacy
+and Accessibility basics (`crates/crabby-shell/src/settings.rs`):
+real readouts where the system exposes them (DRM displays,
+backlight, `/proc/asound/cards`, interfaces/gateway/DNS,
+`/etc/passwd` accounts), volume/brightness applied via
+wpctl/pactl/backlight when available, theme/accent/wallpaper and
+accessibility text size/contrast applied live, everything else an
+honestly-labelled stored preference in
+`~/.config/crabby/settings.toml`; telemetry is locked off (Crabby
+collects none). Utilities grid. Rendered with the own UI engine
+(platform/render/text/theme). Screenshots:
+`docs/screenshot-crabby-shell.png`,
+`docs/screenshot-crabby-shell-tasks.png`,
+`docs/screenshot-crabby-settings.png`.

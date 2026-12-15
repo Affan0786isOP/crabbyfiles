@@ -25,6 +25,15 @@ version (currently 0.1.3, pre-release).
   Output is bit-identical (golden-pixel test); combined with the
   region-sized downsampled backdrop snapshot and reused scratch
   buffer, glass chrome allocates nothing in steady state.
+- **Crabby Settings / Control Center basics** (shell): Display,
+  Sound, Network, Personalization, Accounts, Privacy and
+  Accessibility categories with sidebar navigation (click, Up/Down,
+  1-7), persisted to `~/.config/crabby/settings.toml`. Real system
+  readouts (DRM, backlight, ALSA cards, interfaces/gateway/DNS,
+  accounts); volume/brightness applied when a backend is present;
+  theme/accent/wallpaper/text-size/high-contrast apply live; the
+  rest are honestly labelled stored preferences. Telemetry locked
+  off. Screenshot: `docs/screenshot-crabby-settings.png`.
 
 ### Fixed
 - **Glass dialogs/menus/Settings are opaque**: in the glass theme,
@@ -77,8 +86,6 @@ version (currently 0.1.3, pre-release).
   per-user, no admin) documented for winget-style deployment.
   Builds remain unsigned.
 
-=======
->>>>>>> p0-crabby-shell-basics
 ## [0.1.3] - 2026-12-14
 - **AUR packaging (ROADMAP Phase 3, step 1)** — source `PKGBUILD` +
   `.SRCINFO` in `packaging/aur/` for `crabbyfiles` 0.1.3-1: builds
