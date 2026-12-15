@@ -342,19 +342,19 @@ impl AnnotationStore {
     }
 
     pub fn save(&self, sidecar: &Path, document_name: &str) -> std::io::Result<()> {
-        std::fs::write(sidecar, self.to_json(document_name).to_pretty())
+        crate::atomic_write(sidecar, self.to_json(document_name).to_pretty().as_bytes())
     }
 
     /// Load a sidecar; a missing file is an empty store, a
     /// corrupt file is an error the caller can surface (never
     /// silently discard someone's notes).
     pub fn load(sidecar: &Path) -> Result<AnnotationStore, String> {
-        match std::fs::read_to_string(sidecar) {
-            Ok(text) => {
+        match crate::read_text_capped(sidecar, 16 * 1024 * 1024) {
+            Ok(Some(text)) => {
                 let json = Json::parse(&text).map_err(|e| e.to_string())?;
                 Ok(Self::from_json(&json))
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::new()),
+            Ok(None) => Ok(Self::new()),
             Err(e) => Err(e.to_string()),
         }
     }

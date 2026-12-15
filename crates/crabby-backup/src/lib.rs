@@ -47,6 +47,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use foundation::crypto::Sha256;
 
+pub mod agent;
+
 pub const MANIFEST_VERSION: u32 = 1;
 pub const MANIFEST_NAME: &str = "manifest.txt";
 pub const HISTORY_NAME: &str = "history.log";
@@ -499,7 +501,7 @@ impl SnapshotManifest {
 /// A snapshot-relative path must stay inside the snapshot: no
 /// absolute paths, no `..`, no backslashes, no empty components.
 pub fn check_rel_path(rel: &str) -> Result<()> {
-    if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') {
+    if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') || rel.contains(':') {
         return invalid(format!("unsafe relative path {rel:?}"));
     }
     if rel
@@ -824,6 +826,15 @@ pub fn list_snapshots(job: &BackupJob) -> Vec<SnapshotInfo> {
             continue;
         }
         let dir = entry.path();
+        // A symlinked "snapshot" is never listed (and so never
+        // pruned or hard-linked from): retention must only ever
+        // remove real directories inside snapshots/.
+        if fs::symlink_metadata(&dir)
+            .map(|m| m.file_type().is_symlink() || !m.is_dir())
+            .unwrap_or(true)
+        {
+            continue;
+        }
         if let Ok(text) = fs::read_to_string(dir.join(MANIFEST_NAME)) {
             if let Ok(manifest) = SnapshotManifest::from_text(&text) {
                 out.push(SnapshotInfo {
@@ -1027,6 +1038,13 @@ pub fn verify_snapshot(snapshot_dir: &Path) -> Result<VerifyReport> {
     for f in &manifest.files {
         report.checked += 1;
         let path = snapshot_dir.join("files").join(&f.rel_path);
+        if fs::symlink_metadata(&path)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            report.corrupt.push(f.rel_path.clone());
+            continue;
+        }
         match hash_file(&path) {
             Ok((size, hash)) if size == f.size && hash == f.sha256_hex => report.ok += 1,
             Ok(_) => report.corrupt.push(f.rel_path.clone()),
@@ -1143,7 +1161,12 @@ pub fn plan_restore(
         check_rel_path(&f.rel_path)?;
         let source = snapshot_dir.join("files").join(&f.rel_path);
         let mut destination = target_root.join(&f.rel_path);
-        let kind = if !destination.exists() {
+        // A symlink at (or above) the destination would redirect
+        // the restore write outside target_root. That is a hard
+        // conflict under every policy, including Overwrite.
+        let kind = if restore_path_has_symlink(target_root, &destination) {
+            RestoreActionKind::Fail
+        } else if !destination.exists() {
             RestoreActionKind::Copy
         } else if hash_file(&destination)
             .map(|(size, hash)| size == f.size && hash == f.sha256_hex)
@@ -1205,8 +1228,39 @@ pub struct RestoreReport {
     pub bytes: u64,
 }
 
+/// True if any existing component of `destination` below
+/// `target_root` (including the final component) is a symlink.
+/// The root itself may be a user-chosen symlink; links *inside*
+/// it are what would redirect a write elsewhere.
+fn restore_path_has_symlink(target_root: &Path, destination: &Path) -> bool {
+    let Ok(rel) = destination.strip_prefix(target_root) else {
+        return true; // outside the root counts as unsafe
+    };
+    let mut cur = target_root.to_path_buf();
+    for comp in rel.components() {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return true;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    false
+}
+
 /// Execute a plan. Refuses (writing nothing) if the plan contains a
-/// `Fail` action. Never deletes; overwriting is a plain file copy.
+/// `Fail` action, if any action's destination is not the one
+/// `plan_restore` would have produced under `plan.target_root`
+/// (plans are plain data and must not become an arbitrary
+/// copy-anywhere primitive), if a destination chain contains a
+/// symlink, if a source is missing/not a regular file/is a
+/// symlink, or if the target changed since planning (a `Copy` /
+/// `Rename` destination that now exists, an `Overwrite` target
+/// that vanished). All checks run before the first write.
+/// Never deletes; overwriting is a plain file copy.
 pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
     if plan
         .actions
@@ -1221,6 +1275,75 @@ pub fn execute_restore(plan: &RestorePlan) -> Result<RestoreReport> {
                 .count(),
             plan.policy
         ));
+    }
+    // Preflight every action before writing anything.
+    for a in &plan.actions {
+        if a.kind == RestoreActionKind::Skip {
+            continue;
+        }
+        check_rel_path(&a.rel_path)?;
+        let expected = plan.target_root.join(&a.rel_path);
+        let dest_ok = if a.kind == RestoreActionKind::Rename {
+            // Keep-both: same directory, `name.restored[-n]` name.
+            let orig = expected
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            a.destination.parent() == expected.parent()
+                && a.destination
+                    .file_name()
+                    .map(|n| {
+                        let n = n.to_string_lossy();
+                        n == format!("{orig}.restored")
+                            || n.strip_prefix(&format!("{orig}.restored-"))
+                                .map(|rest| {
+                                    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+                                })
+                                .unwrap_or(false)
+                    })
+                    .unwrap_or(false)
+        } else {
+            a.destination == expected
+        };
+        if !dest_ok {
+            return invalid(format!(
+                "restore refused: destination {} is not under target {} for {:?}",
+                a.destination.display(),
+                plan.target_root.display(),
+                a.rel_path
+            ));
+        }
+        if restore_path_has_symlink(&plan.target_root, &a.destination) {
+            return invalid(format!(
+                "restore refused: {} is or passes through a symlink",
+                a.destination.display()
+            ));
+        }
+        match fs::symlink_metadata(&a.source) {
+            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
+            _ => {
+                return invalid(format!(
+                    "restore refused: source {} is missing or not a regular file",
+                    a.source.display()
+                ))
+            }
+        }
+        let dest_exists = fs::symlink_metadata(&a.destination).is_ok();
+        match a.kind {
+            RestoreActionKind::Copy | RestoreActionKind::Rename if dest_exists => {
+                return invalid(format!(
+                    "restore refused: {} appeared since planning; re-plan",
+                    a.destination.display()
+                ))
+            }
+            RestoreActionKind::Overwrite if !dest_exists => {
+                return invalid(format!(
+                    "restore refused: {} vanished since planning; re-plan",
+                    a.destination.display()
+                ))
+            }
+            _ => {}
+        }
     }
     let mut report = RestoreReport::default();
     for a in &plan.actions {
@@ -1265,6 +1388,12 @@ pub fn apply_retention(job: &BackupJob, now_unix: u64) -> Result<Vec<String>> {
         }
         // Paranoia: the dir must be a direct child of snapshots_dir.
         if snap.dir.parent() != Some(job.snapshots_dir().as_path()) {
+            continue;
+        }
+        if fs::symlink_metadata(&snap.dir)
+            .map(|m| m.file_type().is_symlink() || !m.is_dir())
+            .unwrap_or(true)
+        {
             continue;
         }
         fs::remove_dir_all(&snap.dir)?;
@@ -1967,5 +2096,88 @@ mod tests {
         assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
         assert!(png.windows(4).any(|w| w == b"IDAT"));
         assert!(png.windows(4).any(|w| w == b"IEND"));
+    }
+}
+
+#[cfg(test)]
+mod agent_audit_tests {
+    use super::*;
+
+    fn tempdir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-backup-audit-test-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn backed_up(tag: &str) -> (PathBuf, BackupJob, RunReport) {
+        let root = tempdir(tag);
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), b"alpha").unwrap();
+        let job = BackupJob::new("Docs", vec![src], root.join("dest"));
+        let report = run_backup(&job, 1_700_000_000).unwrap();
+        (root, job, report)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restore_refuses_symlink_destination() {
+        let (root, _job, report) = backed_up("symlink-restore");
+        let outside = root.join("outside.txt");
+        fs::write(&outside, b"original").unwrap();
+        let target = root.join("target");
+        fs::create_dir_all(target.join("0-src")).unwrap();
+        std::os::unix::fs::symlink(&outside, target.join("0-src/a.txt")).unwrap();
+        // Every policy, including Overwrite, plans this as Fail...
+        for policy in [
+            ConflictPolicy::Overwrite,
+            ConflictPolicy::SkipExisting,
+            ConflictPolicy::KeepBoth,
+            ConflictPolicy::FailOnConflict,
+        ] {
+            let plan = plan_restore(&report.snapshot_dir, &target, policy).unwrap();
+            assert_eq!(plan.actions[0].kind, RestoreActionKind::Fail, "{policy:?}");
+            assert!(execute_restore(&plan).is_err(), "{policy:?}");
+            assert_eq!(fs::read(&outside).unwrap(), b"original");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn execute_restore_refuses_fabricated_plan() {
+        let (root, _job, report) = backed_up("fabricated");
+        let target = root.join("target");
+        // A hand-built plan pointing outside target_root must not
+        // become an arbitrary-copy primitive.
+        let evil = RestorePlan {
+            snapshot_id: report.snapshot_id.clone(),
+            target_root: target.clone(),
+            policy: ConflictPolicy::Overwrite,
+            actions: vec![RestoreAction {
+                rel_path: "0-src/a.txt".into(),
+                source: report.snapshot_dir.join("files/0-src/a.txt"),
+                destination: root.join("escaped.txt"),
+                kind: RestoreActionKind::Copy,
+                size: 5,
+            }],
+        };
+        assert!(execute_restore(&evil).is_err());
+        assert!(!root.join("escaped.txt").exists());
+        // Stale plan: destination appeared after planning.
+        let plan = plan_restore(
+            &report.snapshot_dir,
+            &target,
+            ConflictPolicy::FailOnConflict,
+        )
+        .unwrap();
+        fs::create_dir_all(target.join("0-src")).unwrap();
+        fs::write(target.join("0-src/a.txt"), b"newer").unwrap();
+        assert!(execute_restore(&plan).is_err());
+        assert_eq!(fs::read(target.join("0-src/a.txt")).unwrap(), b"newer");
+        let _ = fs::remove_dir_all(&root);
     }
 }

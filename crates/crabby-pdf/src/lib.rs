@@ -21,6 +21,7 @@
 //!   tests and screenshot QA
 //! - [`json`] — own minimal JSON for the sidecar files
 
+pub mod agent;
 pub mod annotations;
 pub mod document;
 pub mod json;
@@ -31,6 +32,7 @@ pub mod scan;
 pub mod search;
 pub mod view;
 
+pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry};
 pub use annotations::{Annotation, AnnotationKind, AnnotationStore, HighlightColor, PageRect};
 pub use document::{Document, OpenError};
 pub use print::PrintSettings;
@@ -38,3 +40,57 @@ pub use recent::{RecentEntry, RecentFiles};
 pub use scan::OutlineItem;
 pub use search::{SearchHit, SearchOptions, SearchSession};
 pub use view::{ViewState, ZoomMode};
+
+/// Write `bytes` to `path` atomically: write a sibling temp
+/// file, then rename over the destination. Rename replaces a
+/// symlinked destination itself instead of following it (a
+/// planted sidecar symlink cannot redirect the write), and a
+/// crash mid-write leaves the previous file intact instead of
+/// a truncated one.
+pub(crate) fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let mut tmp_name = path.as_os_str().to_os_string();
+    tmp_name.push(format!(".tmp-{}", std::process::id()));
+    let tmp = std::path::PathBuf::from(tmp_name);
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Read a text file with a hard size cap (sidecars/recent lists
+/// are small; an unbounded read is a memory DoS from a planted
+/// or corrupt file). `Ok(None)` = missing.
+pub(crate) fn read_text_capped(
+    path: &std::path::Path,
+    max_bytes: u64,
+) -> std::io::Result<Option<String>> {
+    use std::io::Read as _;
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} exceeds {max_bytes} byte cap", path.display()),
+        ));
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
