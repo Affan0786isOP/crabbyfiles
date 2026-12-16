@@ -1202,7 +1202,13 @@ mod tests {
         }
         assert!(engine.error().is_none(), "{:?}", engine.error());
         assert!((engine.position_secs().unwrap() - 0.1).abs() < 0.01);
-        assert!(engine.waveform().is_some());
+        // Waveform peaks are computed on a background thread;
+        // playback can finish first (seen on Windows CI).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while engine.waveform().is_none() {
+            assert!(Instant::now() < deadline, "waveform never computed");
+            std::thread::sleep(Duration::from_millis(2));
+        }
         {
             let rec = recorded.lock().unwrap();
             assert_eq!(rec.samples.len(), 1600);
@@ -1263,6 +1269,10 @@ mod tests {
         assert!(!engine.is_real());
     }
 
+    // Uses `sh -c 'cat > file'` as the pipe command; Windows has
+    // no sh on PATH in CI. PipeSink itself is platform-neutral
+    // (command is caller-configured).
+    #[cfg(unix)]
     #[test]
     fn pipe_sink_writes_exact_pcm_bytes() {
         let dir = std::env::temp_dir().join("crabby-media-test");
