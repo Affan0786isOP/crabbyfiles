@@ -93,6 +93,19 @@ impl WidgetKind {
         }
     }
 
+    /// How often this widget's data is re-read, in seconds.
+    /// `None` means no provider is connected, so there is
+    /// nothing to refresh and the card must say so instead of
+    /// implying live data (weather, media today).
+    pub fn refresh_interval_secs(self) -> Option<u64> {
+        match self {
+            WidgetKind::Clock | WidgetKind::System => Some(1),
+            WidgetKind::Battery | WidgetKind::Network => Some(5),
+            WidgetKind::Calendar | WidgetKind::Notes => Some(30),
+            WidgetKind::Weather | WidgetKind::Media => None,
+        }
+    }
+
     pub fn default_size(self) -> WidgetSize {
         match self {
             WidgetKind::Clock => WidgetSize::Large,
@@ -390,6 +403,32 @@ impl Board {
         Ok(before)
     }
 
+    /// Duplicate a widget directly after the original: same
+    /// kind, size and per-widget settings, fresh id, and a
+    /// " copy" title suffix (capped like any title) so the two
+    /// cards are distinguishable on the board and in the store.
+    pub fn duplicate(&mut self, id: u64) -> Result<u64, String> {
+        if self.widgets.len() >= MAX_WIDGETS {
+            return Err(format!("board is full ({MAX_WIDGETS} widgets)"));
+        }
+        let pos = self
+            .index_of(id)
+            .ok_or_else(|| format!("no widget with id {id}"))?;
+        let mut copy = self.widgets[pos].clone();
+        copy.id = self.next_id;
+        self.next_id += 1;
+        let base = copy.display_title().to_string();
+        copy.config.title = cap(&format!("{base} copy"), 48);
+        let new_id = copy.id;
+        self.widgets.insert(pos + 1, copy);
+        Ok(new_id)
+    }
+
+    /// How many widgets of `kind` are on the board.
+    pub fn count_kind(&self, kind: WidgetKind) -> usize {
+        self.widgets.iter().filter(|w| w.kind == kind).count()
+    }
+
     /// First-fit row-major packing into `columns` columns.
     /// Placements never overlap and never exceed the column
     /// count (a Wide widget on a narrower grid is clamped).
@@ -549,5 +588,109 @@ mod tests {
         }
         assert_eq!(WidgetKind::from_id("nope"), None);
         assert_eq!(WidgetSize::Wide.next(), WidgetSize::Small);
+    }
+}
+
+/// Refresh/staleness state for one widget's data source.
+/// Pure time arithmetic (caller supplies `now_unix`) so the
+/// board, tests and frozen screenshots agree. A widget with
+/// no provider connected never claims to be live.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefreshState {
+    pub interval_secs: Option<u64>,
+    pub last_refresh_unix: Option<i64>,
+}
+
+impl RefreshState {
+    pub fn for_kind(kind: WidgetKind) -> Self {
+        Self {
+            interval_secs: kind.refresh_interval_secs(),
+            last_refresh_unix: None,
+        }
+    }
+
+    pub fn mark_refreshed(&mut self, now_unix: i64) {
+        self.last_refresh_unix = Some(now_unix);
+    }
+
+    /// True when a re-read is due (or has never happened).
+    /// Provider-less widgets are never "due": there is
+    /// nothing to re-read.
+    pub fn is_due(&self, now_unix: i64) -> bool {
+        match (self.interval_secs, self.last_refresh_unix) {
+            (None, _) => false,
+            (Some(_), None) => true,
+            (Some(interval), Some(last)) => now_unix.saturating_sub(last) >= interval as i64,
+        }
+    }
+
+    /// Honest freshness label for the card footer.
+    pub fn staleness_label(&self, now_unix: i64) -> String {
+        match (self.interval_secs, self.last_refresh_unix) {
+            (None, _) => "No provider connected".to_string(),
+            (Some(_), None) => "Not read yet".to_string(),
+            (Some(_), Some(last)) => {
+                let age = now_unix.saturating_sub(last).max(0);
+                if age <= 1 {
+                    "Live".to_string()
+                } else if age < 60 {
+                    format!("Updated {age}s ago")
+                } else {
+                    format!("Updated {}m ago", age / 60)
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod refresh_duplicate_tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_copies_settings_after_original_with_fresh_id() {
+        let mut board = Board::starter();
+        let clock = board.widgets[0].id;
+        board.widgets[0].config.title = "Studio clock".into();
+        board.widgets[0].size = WidgetSize::Large;
+        let copy_id = board.duplicate(clock).expect("duplicate");
+        assert_ne!(copy_id, clock);
+        assert_eq!(board.index_of(copy_id), Some(1));
+        let copy = board.get(copy_id).expect("copy present");
+        assert_eq!(copy.kind, WidgetKind::Clock);
+        assert_eq!(copy.size, WidgetSize::Large);
+        assert_eq!(copy.display_title(), "Studio clock copy");
+        assert_eq!(board.count_kind(WidgetKind::Clock), 2);
+        assert!(board.duplicate(999_999).is_err());
+    }
+
+    #[test]
+    fn duplicate_respects_board_cap() {
+        let mut board = Board::new();
+        for _ in 0..MAX_WIDGETS {
+            board.add(WidgetKind::Notes).expect("add");
+        }
+        let first = board.widgets[0].id;
+        assert!(board.duplicate(first).is_err());
+        assert_eq!(board.widgets.len(), MAX_WIDGETS);
+    }
+
+    #[test]
+    fn refresh_state_is_honest_about_providers_and_staleness() {
+        let weather = RefreshState::for_kind(WidgetKind::Weather);
+        assert!(!weather.is_due(10_000));
+        assert_eq!(weather.staleness_label(10_000), "No provider connected");
+
+        let mut system = RefreshState::for_kind(WidgetKind::System);
+        assert!(system.is_due(100));
+        assert_eq!(system.staleness_label(100), "Not read yet");
+        system.mark_refreshed(100);
+        assert!(!system.is_due(100));
+        assert!(system.is_due(101));
+        assert_eq!(system.staleness_label(101), "Live");
+        assert_eq!(system.staleness_label(130), "Updated 30s ago");
+        assert_eq!(system.staleness_label(100 + 180), "Updated 3m ago");
+        // Clock skew backwards never shows a negative age.
+        assert_eq!(system.staleness_label(50), "Live");
     }
 }

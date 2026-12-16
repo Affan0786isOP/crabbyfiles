@@ -6,7 +6,7 @@
 //! not-connected state plainly instead of sample data.
 
 use crabby_widgets::media::MediaState;
-use crabby_widgets::model::{WidgetInstance, WidgetKind};
+use crabby_widgets::model::{RefreshState, WidgetInstance, WidgetKind};
 use crabby_widgets::suite_data::{Source, SuiteData};
 use crabby_widgets::system::{format_bytes, primary_interface, SystemSnapshot};
 use crabby_widgets::time::{
@@ -53,6 +53,21 @@ pub fn draw_card(
 ) {
     let glass = kind == ThemeKind::Glass;
     chrome::card(p, rect, pal, glass);
+    // Per-kind accent: a coloured keyline under the card's top
+    // edge and a tinted icon tile, so the board reads as a set
+    // of distinct OS widgets rather than identical grey boxes.
+    let accent = kind_color(widget.kind);
+    p.push_clip(rect);
+    p.fill_rect(
+        Rect::new(rect.x() + 18.0, rect.y() + 1.0, rect.width() - 36.0, 2.5),
+        accent.with_alpha(190),
+    );
+    p.circle(
+        Point::new(rect.x() + rect.width() - 6.0, rect.y() - 30.0),
+        64.0,
+        accent.with_alpha(20),
+    );
+    p.pop_clip();
     if ctx.selected {
         p.border(rect, 10.0, 1.8, CRAB);
     }
@@ -62,26 +77,29 @@ pub fn draw_card(
 
     let (x, y, w, h) = (rect.x(), rect.y(), rect.width(), rect.height());
     // Header: icon + title, edit controls on the right.
+    let tile = Rect::new(x + 10.0, y + 3.0, 24.0, 24.0);
+    p.rounded_rect(tile, 7.0, accent.with_alpha(42));
+    p.border(tile, 7.0, 1.0, accent.with_alpha(110));
     draw_icon(
         p,
         widget.kind,
         Point::new(x + 22.0, y + HEADER_H / 2.0 + 1.0),
-        CRAB,
+        accent,
         pal,
     );
     let controls_w = if !ctx.edit_mode {
         0.0
     } else if w < 360.0 {
-        162.0
+        204.0
     } else {
-        196.0
+        244.0
     };
     let title = text.fit(
         widget.display_title(),
-        13.5,
+        14.0,
         (w - 48.0 - controls_w).max(30.0),
     );
-    text.draw_bold(p, &title, x + 40.0, y + 19.0, 13.5, pal.ink);
+    text.draw_bold(p, &title, x + 42.0, y + 20.0, 14.0, pal.ink);
     if ctx.edit_mode {
         draw_edit_controls(text, p, rect, widget, ctx, pal, hits);
     }
@@ -126,8 +144,47 @@ pub fn draw_card(
         },
         _ => widget.kind.data_source(),
     };
-    let source = text.fit(source_label, 10.5, w - 32.0);
+    // Freshness label (right): live only for per-second
+    // sources, an explicit refresh cadence for slower ones,
+    // and "No provider connected" where nothing is wired.
+    let mut refresh = RefreshState::for_kind(widget.kind);
+    if widget.kind.refresh_interval_secs() == Some(1) {
+        refresh.mark_refreshed(ctx.now_unix);
+    }
+    let fresh = match widget.kind.refresh_interval_secs() {
+        None => refresh.staleness_label(ctx.now_unix),
+        Some(1) => refresh.staleness_label(ctx.now_unix),
+        Some(secs) => format!("Refresh {secs}s"),
+    };
+    let fresh_w = text.width(&fresh, 10.5) + 16.0;
+    let source = text.fit(source_label, 10.5, (w - 32.0 - fresh_w).max(40.0));
     text.draw(p, &source, x + 16.0, y + h - 6.0, 10.5, pal.faint);
+    let dot_color = match widget.kind.refresh_interval_secs() {
+        None => pal.warn,
+        Some(1) => pal.good,
+        Some(_) => accent,
+    };
+    p.circle(
+        Point::new(x + w - 16.0 - text.width(&fresh, 10.5) - 8.0, y + h - 10.0),
+        3.0,
+        dot_color,
+    );
+    text.draw_right(p, &fresh, x + w - 16.0, y + h - 6.0, 10.5, pal.muted, false);
+}
+
+/// Distinct, muted accent per widget kind (drawn shapes and
+/// tints only; no emoji, no icon font).
+fn kind_color(kind: WidgetKind) -> Color {
+    match kind {
+        WidgetKind::Clock => CRAB,
+        WidgetKind::Calendar => chrome::hex(0xd94f6a),
+        WidgetKind::Weather => chrome::hex(0xe8a33d),
+        WidgetKind::System => chrome::hex(0x3a9ad9),
+        WidgetKind::Notes => chrome::hex(0x2a9d8f),
+        WidgetKind::Media => chrome::hex(0x9b5de5),
+        WidgetKind::Battery => chrome::hex(0x43aa5b),
+        WidgetKind::Network => chrome::hex(0x4cc9c0),
+    }
 }
 
 fn draw_edit_controls(
@@ -148,7 +205,7 @@ fn draw_edit_controls(
     } else {
         (26.0, 56.0, 42.0)
     };
-    let buttons: [(&str, String, f32, Btn); 5] = [
+    let buttons: [(&str, String, f32, Btn); 6] = [
         (
             "<",
             format!("w-move-left:{}", widget.id),
@@ -173,13 +230,46 @@ fn draw_edit_controls(
             edit_w,
             Btn::Normal,
         ),
+        (
+            "Copy",
+            format!("w-duplicate:{}", widget.id),
+            edit_w,
+            Btn::Normal,
+        ),
         ("X", format!("w-remove:{}", widget.id), arrow_w, Btn::Danger),
     ];
-    let total: f32 = buttons.iter().map(|b| b.2).sum::<f32>() + 4.0 * 4.0;
+    let total: f32 = buttons.iter().map(|b| b.2).sum::<f32>() + 5.0 * 4.0;
     let mut bx = rect.x() + rect.width() - 10.0 - total;
     for (label, id, bw, style) in buttons {
         let r = Rect::new(bx, rect.y() + 3.0, bw, 22.0);
-        chrome::button(text, p, r, label, style, pal, r.contains(ctx.hover), 11.5);
+        let hover = r.contains(ctx.hover);
+        let fill = if hover { pal.card_sel } else { pal.chip };
+        p.rounded_rect(r, 6.0, fill);
+        p.border(
+            r,
+            6.0,
+            1.0,
+            if style == Btn::Danger {
+                pal.danger.with_alpha(160)
+            } else {
+                pal.border
+            },
+        );
+        let color = if style == Btn::Danger {
+            pal.danger
+        } else {
+            pal.ink
+        };
+        let fitted = text.fit(label, 11.5, bw - 6.0);
+        text.draw_center(
+            p,
+            &fitted,
+            r.x() + bw / 2.0,
+            r.y() + 15.5,
+            11.5,
+            color,
+            false,
+        );
         hits.push(r, id);
         bx += bw + 4.0;
     }
@@ -503,10 +593,10 @@ fn draw_calendar(
     // Prev / Today / Next navigation.
     let nav: [(&str, String, f32); 3] = [
         ("<", format!("cal-prev:{}", widget.id), 26.0),
-        ("Today", format!("cal-today:{}", widget.id), 52.0),
+        ("Today", format!("cal-today:{}", widget.id), 68.0),
         (">", format!("cal-next:{}", widget.id), 26.0),
     ];
-    let mut bx = r.x() + r.width() - 112.0;
+    let mut bx = r.x() + r.width() - 128.0;
     for (label, id, bw) in nav {
         let br = Rect::new(bx, r.y() - 2.0, bw, 22.0);
         let style = if label == "Today" && is_current {
@@ -561,7 +651,11 @@ fn draw_calendar(
         // medium cards) instead of overlapping each other.
         let day_font = row_h.min(11.5).max(8.5);
         if is_today {
-            p.circle(Point::new(cx, cy), (row_h / 2.0).min(10.0), CRAB);
+            p.circle(
+                Point::new(cx, cy),
+                (row_h / 2.0 - 1.0).clamp(5.0, 10.0),
+                CRAB,
+            );
         }
         text.draw_center(
             p,
@@ -692,11 +786,11 @@ fn draw_weather(
     );
     // Units chip (display preference only until a provider lands).
     let units = if widget.config.units_celsius {
-        "°C"
+        "Celsius"
     } else {
-        "°F"
+        "Fahrenheit"
     };
-    let chip = Rect::new(r.x() + r.width() - 92.0, r.y(), 40.0, 24.0);
+    let chip = Rect::new(r.x() + r.width() - 186.0, r.y(), 112.0, 24.0);
     chrome::button(
         text,
         p,
@@ -708,7 +802,7 @@ fn draw_weather(
         12.0,
     );
     hits.push(chip, format!("w-units:{}", widget.id));
-    let set = Rect::new(r.x() + r.width() - 46.0, r.y(), 46.0, 24.0);
+    let set = Rect::new(r.x() + r.width() - 66.0, r.y(), 66.0, 24.0);
     chrome::button(
         text,
         p,
@@ -731,6 +825,26 @@ fn draw_weather(
             12.5,
             pal.muted,
         );
+    }
+    // What a connected provider would fill, labelled as
+    // unavailable rather than invented (no fake forecast).
+    if r.height() > 105.0 {
+        let rows = ["Hourly forecast", "Severe-weather alerts"];
+        let mut ry = r.y() + r.height() - 34.0;
+        for row in rows {
+            p.circle(Point::new(r.x() + 5.0, ry - 4.0), 3.0, pal.warn);
+            text.draw(p, row, r.x() + 16.0, ry, 12.0, pal.muted);
+            text.draw_right(
+                p,
+                "unavailable",
+                r.x() + r.width(),
+                ry,
+                12.0,
+                pal.faint,
+                false,
+            );
+            ry += 16.0;
+        }
     }
 }
 
