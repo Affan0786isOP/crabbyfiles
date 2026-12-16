@@ -142,7 +142,10 @@ pub use search::{
     make_snippet, parse_query, KindFilter, ModifiedBucket, Query, SearchFilters, SearchIndex,
     SizeBucket, Snippet, TypeFilter, MAX_CONTENT_BYTES,
 };
-pub use sevenzip::{extract_7z, is_7z, list_7z, read_7z_entry, SevenZipEntry, SevenZipWriter};
+pub use sevenzip::{
+    extract_7z, extract_7z_with_password, is_7z, list_7z, list_7z_with_password, read_7z_entry,
+    read_7z_entry_index_with_password, read_7z_entry_with_password, SevenZipEntry, SevenZipWriter,
+};
 pub use sha256::{sha256_hex, Sha256};
 pub use speedtest::{
     fmt_bytes as speed_fmt_bytes, fmt_count as speed_fmt_count, fmt_duration as speed_fmt_duration,

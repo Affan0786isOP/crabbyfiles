@@ -44,7 +44,7 @@ nothing here claims real-Windows/Mac proof.
   persistence (v1 still readable). No IME composition;
   brush/adjustments do not affect text objects.
 - Archive: traditional ZipCrypto decryption (stored/deflate)
-  with password APIs in the app; strong / 7z / RAR encryption
+  with password APIs in the app; strong / RAR encryption
   still detection-only (see remaining #2).
 - Archive: WinZip AES decryption end to end (AE-1/AE-2,
   AES-128/192/256, stored/deflate) through the same app
@@ -57,6 +57,42 @@ nothing here claims real-Windows/Mac proof.
   readable by pyzipper before pinning. No 7-Zip/WinZip binary
   exists on the build VM, so those readers are not yet
   directly tested. No encrypted-ZIP writer is offered.
+- Archive: AES-256 7z encrypted-entry decryption end to end.
+  Core implements the AES coder (`06F10701`): salt/IV property
+  parsing (incl. short zero-padded IV and the no-salt/no-IV
+  lone-byte form), SHA-256 key derivation over the UTF-16LE
+  password (`salt || password || counter-LE64` repeated
+  2^NumCyclesPower into one hash; `0x3F` direct mode; cycles
+  above 24 refused before hashing, as 7-Zip does), AES-256-CBC
+  over the existing audited pure-Rust `aes`/`sha2` crates in
+  `foundation` (no new dependency; CBC is our construction over
+  the block cipher, like CMAC/CCM; `foundation::aes` gained a
+  legacy-only `decrypt_block`). Chained with Copy/Deflate/LZMA
+  (and by construction LZMA2/bzip2/Delta) folders, solid
+  folders, and AES-encrypted headers ("encrypt file names"):
+  header-encrypted archives refuse to list without a password
+  and open via `ArchiveDoc::open_bytes_with_password` /
+  `open_path_with_password` (password not retained). Wired
+  through the same app password APIs as WinZip AES
+  (read/preview/integrity/extract); 7z has no password
+  verifier, so a wrong password reports
+  wrong-password-or-corrupt via downstream coder/CRC failure,
+  and truncated/non-block-aligned ciphertext is refused.
+  Fixture provenance: no py7zr/7z/libarchive binary exists on
+  the build VM, so the three pinned fixtures
+  (`sevenzip_fixture_aes_{deflate,lzma,header}.hex`) are
+  spec-built and cross-verified with an independent Python
+  implementation (hashlib KDF vectors, OpenSSL AES-256-CBC,
+  zlib deflate, liblzma raw LZMA1): solid Deflate+AES at
+  cycles=19 with a non-ASCII password, LZMA+AES with no salt,
+  and Copy+AES with an encrypted header and short IV.
+  Third-party-reader interop (a real 7-Zip/py7zr-written
+  encrypted archive) is therefore NOT yet proven and stays in
+  remaining #2. No encrypted-7z writer is offered, and the GUI
+  still has no password prompt (model APIs only, same as ZIP).
+  Per-entry reads re-derive the key (stateless core API), so
+  integrity/extract over many entries in one solid encrypted
+  folder repeats the KDF per entry.
 - PDF: signature creation + verification (Ed25519 detached CMS).
 - Archive: 7z writing end to end. Core `SevenZipWriter` emits
   one solid folder (Copy, or Deflate when that shrinks it —
@@ -98,12 +134,13 @@ nothing here claims real-Windows/Mac proof.
 1. Media decode depth: SILK/Hybrid Opus, AAC/ALAC (MP4/M4A),
    video frame decoding, WASAPI/CoreAudio output backends.
    Largest honest-stub surface in the suite.
-2. Archive: AES-256 7z encrypted-entry decryption (ZIP
-   ZipCrypto and WinZip AES now decrypt), compressed RAR
-   extraction, an LZMA encoder
+2. Archive: compressed RAR extraction, an LZMA encoder
    so 7z output can use the format's native coder, third-party
-   7z interop verification, and create-model timestamps.
-   RAR writing stays unoffered (proprietary format).
+   7z interop verification (including a real 7-Zip/py7zr-written
+   AES-encrypted archive and header-encrypted archive, and a
+   third-party reader opening Crabby-written 7z), a GUI password
+   prompt for the model password APIs, and create-model
+   timestamps. RAR writing stays unoffered (proprietary format).
 3. PDF: real-document fidelity checks beyond synthetic
    fixtures.
 4. Browser: overflow on inline boxes, root overflow
@@ -117,8 +154,8 @@ nothing here claims real-Windows/Mac proof.
 7. Paint: IME composition.
 8. Screenshot thin spots (2026-12-16 counts): Notes 12,
    Task Manager 12, Clock 12, Clipboard 12 — add surface
-   coverage as those apps deepen. (Archive 16, Paint 18,
-   Explorer properties 7 after this round; gallery 934 PNGs,
+   coverage as those apps deepen. (Archive 19, Paint 18,
+   Explorer properties 7 after this round; gallery 937 PNGs,
    index recounted.)
 9. Real-hardware verification debt across all apps: Windows
     and Mac runs, high-DPI, real FTP/CalDAV/IMAP servers, and
