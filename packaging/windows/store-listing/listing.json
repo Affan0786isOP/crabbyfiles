@@ -1,0 +1,44 @@
+{
+  "advertising": false,
+  "age_rating_expected": "Everyone",
+  "app_name": "CrabbyFiles",
+  "capabilities": [
+    "runFullTrust"
+  ],
+  "category": "Productivity",
+  "collects_personal_information": false,
+  "comment": "Microsoft Store listing source of truth (draft). Validated by validate-store-listing.py. No Partner Center submission exists yet; privacy_url must be live before submitting (see docs/PRIVACY_STORE.md).",
+  "description": "CrabbyFiles is a fast, familiar file manager that looks and behaves the same on Windows and Linux: tabs, dual panes, quick search, previews, archives, network locations, and nearby sharing between your own devices.\n\nBuilt in pure Rust with its own UI engine, it starts fast and stays light even in folders with a hundred thousand files.\n\nPrivacy is a design rule, not a setting: no telemetry, no analytics, no account, and no CrabbyFiles server. The search index is built locally, crash logs stay on your device, and the network is used only when you start it (a network location you typed, nearby sharing on your LAN, or an update check you asked for).",
+  "features": [
+    "Tabs and dual-pane browsing with a familiar Windows-style layout",
+    "Instant local search over a private on-device index",
+    "Previews, archives, batch rename, and rich file properties",
+    "Network locations: SMB, WebDAV, FTP, HTTP",
+    "Encrypted nearby sharing between your own devices",
+    "Light, Dark, and Glass themes with density controls",
+    "No telemetry, no account, no ads"
+  ],
+  "icons": {
+    "app_icon_512": "assets/icons/crabbyfiles-512.png",
+    "store_logo_300": "packaging/windows/store-listing/assets/StoreLogo-300.png"
+  },
+  "in_app_purchases": false,
+  "keywords": [
+    "file manager",
+    "file explorer",
+    "files",
+    "dual pane",
+    "search"
+  ],
+  "privacy_url": "https://crabbyfiles.com/privacy",
+  "publisher_display_name": "CrabbyFiles",
+  "screenshots": [
+    "screenshots/file-explorer/views-themes/light.png",
+    "screenshots/file-explorer/explorer-depth/batch-rename-dark.png",
+    "screenshots/file-explorer/archive/archive.png",
+    "screenshots/file-explorer/views-themes/grid-thumbnails-glass.png"
+  ],
+  "short_description": "A fast, familiar file manager for Windows and Linux. No telemetry, no account, your files stay yours.",
+  "support_email": "hello@crabbyfiles.com",
+  "support_url": "https://crabbyfiles.com"
+}
