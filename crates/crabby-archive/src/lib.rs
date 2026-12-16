@@ -1,6 +1,6 @@
 //! Crabby Archive — standalone archive manager model for the Crabby
 //! suite. All container/codec work is delegated to `crabby-core`
-//! (own ZIP/TAR/gzip/xz/bzip2/zstd/7z/RAR5 readers, ZIP/TAR/gzip
+//! (own ZIP/TAR/gzip/xz/bzip2/zstd/7z/RAR5 readers, ZIP/TAR/gzip/7z
 //! writers, zip-slip-safe extraction); this crate is the app layer:
 //! open/list model, selective extraction with preflight path-slip
 //! protection, create-archive spec (format + compression level),
@@ -11,8 +11,12 @@
 //! - Reading: ZIP, TAR, TAR.GZ, gzip/xz/bzip2/zstd single-file or
 //!   tar-wrapping streams, 7z (copy/LZMA/LZMA2/deflate/bzip2/delta),
 //!   RAR5 stored entries (compressed RAR entries list only).
-//! - Writing: ZIP, TAR, TAR.GZ only. 7z/RAR writing is not
-//!   implemented in crabby-core and is not offered here.
+//! - Writing: ZIP, TAR, TAR.GZ, and 7z (one solid folder, Copy or
+//!   Deflate coder — core has no LZMA encoder yet, so 7z output is
+//!   never claimed to be LZMA; empty files/dirs via the format's
+//!   empty-stream bits, per-file CRCs, no timestamps because the
+//!   create model carries none). RAR writing is not offered: the
+//!   format is proprietary and its compression is unpublished.
 //! - Compression levels map onto the one deflate encoder core has:
 //!   `Store` stores, every other level deflates (and stores when
 //!   deflate would grow the entry). The level is kept in the spec so
@@ -49,6 +53,7 @@ use crabby_core::archive::{
     read_archive_entry, safe_join, write_contained_file, ArchiveError, ArchiveFormat,
     ExtractionBudget, ZipWriter,
 };
+use crabby_core::sevenzip::SevenZipWriter;
 
 pub mod agent;
 pub mod analysis;
@@ -1082,6 +1087,7 @@ pub enum CreateFormat {
     Zip,
     Tar,
     TarGz,
+    SevenZip,
 }
 
 impl CreateFormat {
@@ -1090,6 +1096,7 @@ impl CreateFormat {
             CreateFormat::Zip => "ZIP",
             CreateFormat::Tar => "TAR",
             CreateFormat::TarGz => "TAR.GZ",
+            CreateFormat::SevenZip => "7Z",
         }
     }
     pub fn extension(&self) -> &'static str {
@@ -1097,19 +1104,27 @@ impl CreateFormat {
             CreateFormat::Zip => "zip",
             CreateFormat::Tar => "tar",
             CreateFormat::TarGz => "tar.gz",
+            CreateFormat::SevenZip => "7z",
         }
     }
     pub fn next(&self) -> Self {
         match self {
             CreateFormat::Zip => CreateFormat::Tar,
             CreateFormat::Tar => CreateFormat::TarGz,
-            CreateFormat::TarGz => CreateFormat::Zip,
+            CreateFormat::TarGz => CreateFormat::SevenZip,
+            CreateFormat::SevenZip => CreateFormat::Zip,
         }
     }
-    /// Only ZIP/TAR/TAR.GZ are writable in core today; 7z/RAR are
-    /// read-only and deliberately not offered for creation.
-    pub fn all() -> [CreateFormat; 3] {
-        [CreateFormat::Zip, CreateFormat::Tar, CreateFormat::TarGz]
+    /// ZIP/TAR/TAR.GZ/7z are writable in core today; RAR is
+    /// read-only (proprietary, unpublished compression) and is
+    /// deliberately not offered for creation.
+    pub fn all() -> [CreateFormat; 4] {
+        [
+            CreateFormat::Zip,
+            CreateFormat::Tar,
+            CreateFormat::TarGz,
+            CreateFormat::SevenZip,
+        ]
     }
 }
 
@@ -1203,6 +1218,20 @@ pub fn create_archive(spec: CreateSpec, items: &[CreateItem]) -> Result<Vec<u8>>
                 }
             }
             Ok(w.finish())
+        }
+        CreateFormat::SevenZip => {
+            let mut w = SevenZipWriter::new();
+            for item in items {
+                if item.is_dir {
+                    w.add_dir(&item.archive_name);
+                } else {
+                    w.add_file(&item.archive_name, &item.data);
+                }
+            }
+            // Store level = Copy coder; other levels Deflate the
+            // solid folder (falling back to Copy when Deflate
+            // would grow it, inside the writer).
+            Ok(w.finish(spec.level.compresses()))
         }
         CreateFormat::Tar | CreateFormat::TarGz => {
             let mut w = TarWriter::new();
@@ -1641,6 +1670,71 @@ mod tests {
             assert!(dir.join("docs/hello.txt").exists());
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn sevenzip_round_trip_create_open_extract() {
+        for (level, method) in [
+            (CompressionLevel::Normal, "Deflate"),
+            (CompressionLevel::Store, "Copy"),
+        ] {
+            let spec = CreateSpec {
+                format: CreateFormat::SevenZip,
+                level,
+            };
+            let mut queue = items();
+            queue.push(CreateItem {
+                archive_name: "docs/empty.txt".into(),
+                data: vec![],
+                is_dir: false,
+            });
+            let bytes = create_archive(spec, &queue).unwrap();
+            assert!(crabby_core::sevenzip::is_7z(&bytes), "{level:?}");
+            let doc = ArchiveDoc::open_bytes("a.7z".into(), bytes).unwrap();
+            assert_eq!(doc.format, ArchiveFormat::SevenZip, "{level:?}");
+            assert_eq!(doc.file_count(), 3, "{level:?}");
+            assert!(!doc.has_encrypted());
+            let hello = doc
+                .entries
+                .iter()
+                .find(|e| e.name == "docs/hello.txt")
+                .unwrap();
+            assert_eq!(hello.method, method, "{level:?}");
+            assert_eq!(
+                doc.read_entry(hello.index).unwrap(),
+                b"hello crabby archive ".repeat(30)
+            );
+            let empty = doc
+                .entries
+                .iter()
+                .find(|e| e.name == "docs/empty.txt")
+                .unwrap();
+            assert_eq!(doc.read_entry(empty.index).unwrap(), b"");
+            assert!(doc.test_integrity().is_clean(), "{level:?}");
+            let dir = tempdir(&format!("7z-{method}"));
+            let report = doc.extract_all(&dir, Overwrite::Fail).unwrap();
+            assert_eq!(report.written.len(), 3);
+            assert_eq!(
+                fs::read(dir.join("docs/hello.txt")).unwrap(),
+                b"hello crabby archive ".repeat(30)
+            );
+            assert!(dir.join("docs/empty.txt").exists());
+            let _ = fs::remove_dir_all(&dir);
+        }
+        // Format cycle visits every writable format exactly once.
+        let mut seen = Vec::new();
+        let mut format = CreateFormat::Zip;
+        for _ in 0..CreateFormat::all().len() {
+            seen.push(format);
+            format = format.next();
+        }
+        assert_eq!(format, CreateFormat::Zip);
+        assert_eq!(seen.len(), CreateFormat::all().len());
+        for format in CreateFormat::all() {
+            assert!(seen.contains(&format), "{format:?} unreachable in cycle");
+        }
+        assert_eq!(CreateFormat::SevenZip.label(), "7Z");
+        assert_eq!(CreateFormat::SevenZip.extension(), "7z");
     }
 
     #[test]

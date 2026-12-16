@@ -907,6 +907,18 @@ const STRINGS: &[(&str, [&str; 7])] = &[
             "ضغط إلى TAR.GZ",
         ],
     ),
+    (
+        "menu.compress_7z",
+        [
+            "Compress to 7Z",
+            "Comprimir en 7Z",
+            "Compresser en 7Z",
+            "Als 7Z komprimieren",
+            "Сжать в 7Z",
+            "7Zに圧縮",
+            "ضغط إلى 7Z",
+        ],
+    ),
     // Status / transient
     (
         "status.path_copied",

@@ -2,9 +2,11 @@
 //! engine (own platform/render/text/theme crates, no frameworks).
 //!
 //! Open/list/extract/test ZIP, TAR, TAR.GZ, gzip/xz/bzip2/zstd, 7z
-//! and RAR5 (stored) via crabby-core; create ZIP/TAR/TAR.GZ from a
-//! drag-and-drop queue. Password-protected entries are detected and
-//! flagged; decryption is not supported yet and is never faked.
+//! and RAR5 (stored) via crabby-core; create ZIP/TAR/TAR.GZ/7Z from
+//! a drag-and-drop queue (the Format button cycles all four).
+//! Password-protected entries are detected and flagged; traditional
+//! ZIP password decryption is supported, AES/strong/7z/RAR
+//! encryption is refused with the reason and never faked.
 //!
 //! Usage: crabby-archive [--theme light|dark|glass] [ARCHIVE]
 //! Drop an archive on the window to open it; drop other files to
@@ -17,8 +19,9 @@
 //! QA hooks: CRABBY_ARCHIVE_RENDER=/path/out.ppm renders headless
 //! and exits; CRABBY_ARCHIVE_DEMO=1 loads the labeled sample,
 //! queues two sample files, and runs the integrity test;
-//! CRABBY_ARCHIVE_DIALOG=preview|inspect, CRABBY_ARCHIVE_FILTER=text,
-//! CRABBY_ARCHIVE_SORT=name|size|modified.
+//! CRABBY_ARCHIVE_DIALOG=preview|inspect|none, CRABBY_ARCHIVE_FILTER=text,
+//! CRABBY_ARCHIVE_SORT=name|size|modified,
+//! CRABBY_ARCHIVE_FORMAT=zip|tar|tar.gz|7z preselects the create format.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -28,7 +31,7 @@ use std::time::Duration;
 use crabby_archive::analysis::preflight_create;
 use crabby_archive::{
     analyze_listing, format_label, format_size, looks_like_archive, sample_archive, ArchiveDoc,
-    CreateSpec, DropQueue, EntryPreview, EntryView, Overwrite, QueueState, SortKey,
+    CreateFormat, CreateSpec, DropQueue, EntryPreview, EntryView, Overwrite, QueueState, SortKey,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
@@ -1342,6 +1345,13 @@ fn main() {
         Ok("modified") => app.sort = SortKey::ModifiedDesc,
         _ => {}
     }
+    match std::env::var("CRABBY_ARCHIVE_FORMAT").as_deref() {
+        Ok("zip") => app.spec.format = CreateFormat::Zip,
+        Ok("tar") => app.spec.format = CreateFormat::Tar,
+        Ok("tar.gz") => app.spec.format = CreateFormat::TarGz,
+        Ok("7z") => app.spec.format = CreateFormat::SevenZip,
+        _ => {}
+    }
     if std::env::var_os("CRABBY_ARCHIVE_DEMO").is_some() {
         // Screenshot QA: labeled sample + real queued files + test.
         let demo_dir = std::env::temp_dir().join("crabby-archive-demo");
@@ -1364,6 +1374,7 @@ fn main() {
             app.open_preview();
         }
         Ok("inspect") => app.inspect = true,
+        Ok("none") => app.inspect = false,
         _ => {}
     }
 

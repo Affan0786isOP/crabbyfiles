@@ -2967,6 +2967,7 @@ impl App {
             }
             v.push(item("compress-zip", i18n::t("menu.compress_zip"), ""));
             v.push(item("compress-targz", i18n::t("menu.compress_targz"), ""));
+            v.push(item("compress-7z", i18n::t("menu.compress_7z"), ""));
             v.push(MenuEntry::Separator);
             v.push(item("trash", i18n::t("menu.trash"), "Del"));
             v.push(MenuEntry::Separator);
@@ -3102,8 +3103,9 @@ impl App {
             "view-columns" => self.set_view(ViewMode::Columns),
             "view-gallery" => self.set_view(ViewMode::Gallery),
             "toggle-terminal" => self.toggle_terminal(),
-            "compress-zip" => self.compress_selected(false),
-            "compress-targz" => self.compress_selected(true),
+            "compress-zip" => self.compress_selected(archive_ui::CompressFormat::Zip),
+            "compress-targz" => self.compress_selected(archive_ui::CompressFormat::TarGz),
+            "compress-7z" => self.compress_selected(archive_ui::CompressFormat::SevenZip),
             "open-archive" => {
                 if let Some(e) = self.selected_entries().into_iter().next() {
                     self.try_open_archive(&e.path.clone());

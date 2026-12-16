@@ -2839,7 +2839,9 @@ impl SemanticApp for MediaApp {
                     .collect();
                 let current = token.payload.get("current_id").and_then(Json::as_u64);
                 let len = queue.len();
-                self.api.player.restore_queue(queue, current);
+                self.api
+                    .player
+                    .restore_queue(&self.api.library, queue, current);
                 Ok(Json::obj(vec![("queue_len", Json::Num(len as f64))]))
             }
             Some("resume") => {
@@ -3419,9 +3421,10 @@ impl SemanticApp for ArchiveApp {
                     "zip" => crabby_archive::CreateFormat::Zip,
                     "tar" => crabby_archive::CreateFormat::Tar,
                     "tar_gz" | "targz" => crabby_archive::CreateFormat::TarGz,
+                    "7z" | "sevenzip" => crabby_archive::CreateFormat::SevenZip,
                     other => {
                         return Err(BusError::InvalidInput {
-                            reason: format!("format must be zip|tar|tar_gz, got {other:?}"),
+                            reason: format!("format must be zip|tar|tar_gz|7z, got {other:?}"),
                         })
                     }
                 };

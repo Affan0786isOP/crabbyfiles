@@ -22,7 +22,7 @@
 //! - [`xz`]: xz container reader (blocks, index, CRC32/64/SHA-256 checks)
 //! - [`bzip2`]: bzip2 decoder (Huffman, inverse BWT, RLE stages, CRC)
 //! - [`zstd`]: zstd decoder (frames, Huffman literals, FSE sequences)
-//! - [`sevenzip`]: 7z reader (copy/LZMA/LZMA2/deflate/bzip2/delta coders)
+//! - [`sevenzip`]: 7z reader (copy/LZMA/LZMA2/deflate/bzip2/delta coders) + writer (solid Copy/Deflate)
 //! - [`rar`]: RAR5 reader (stored entries; compressed entries list
 //!   only, RAR4/encrypted/split are honest `Unsupported`)
 //! - [`nearby`]: nearby sharing (identity, mDNS, SPAKE2-style PAKE
@@ -136,7 +136,7 @@ pub use search::{
     make_snippet, parse_query, KindFilter, ModifiedBucket, Query, SearchFilters, SearchIndex,
     SizeBucket, Snippet, TypeFilter, MAX_CONTENT_BYTES,
 };
-pub use sevenzip::{extract_7z, is_7z, list_7z, read_7z_entry, SevenZipEntry};
+pub use sevenzip::{extract_7z, is_7z, list_7z, read_7z_entry, SevenZipEntry, SevenZipWriter};
 pub use sha256::{sha256_hex, Sha256};
 pub use speedtest::{
     fmt_bytes as speed_fmt_bytes, fmt_count as speed_fmt_count, fmt_duration as speed_fmt_duration,

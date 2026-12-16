@@ -1,4 +1,16 @@
-//! 7z archive reader, std only. No writer.
+//! 7z archive reader and writer, std only.
+//!
+//! The writer ([`SevenZipWriter`]) emits one solid folder coded
+//! with Copy (stored) or Deflate (core's own encoder; there is no
+//! LZMA encoder in the tree yet, so we never claim LZMA output),
+//! a plain (unencoded) header, per-pack/folder/substream CRC-32s,
+//! UTF-16LE names with `/` separators (as libarchive writes), and
+//! Windows attributes carrying the Unix mode in the high 16 bits
+//! plus the `0x8000` marker. Empty files and directories use the
+//! empty-stream/empty-file bitvectors; an archive of only those
+//! has no streams info at all. No encryption, no timestamps (the
+//! create model carries none; a fabricated epoch would be a lie
+//! in the listing), no anti items.
 //!
 //! Supported:
 //! - Signature header and next-header CRC-32 verification
@@ -30,8 +42,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::archive::{
-    crc32, create_contained_dir, inflate_capped, prepare_dest, safe_join, write_contained_file,
-    ArchiveError, ExtractionBudget, Result,
+    crc32, create_contained_dir, deflate, inflate_capped, prepare_dest, safe_join,
+    write_contained_file, ArchiveError, ExtractionBudget, Result,
 };
 use crate::lzma::{decode_lzma, decode_lzma2, LzmaProps};
 
@@ -1045,6 +1057,211 @@ pub fn extract_7z(data: &[u8], dest: &Path) -> Result<Vec<PathBuf>> {
     Ok(written)
 }
 
+// ---------- writer ----------
+
+/// Append a 7z variable-length UINT64 in canonical (shortest) form.
+fn push_vint(out: &mut Vec<u8>, value: u64) {
+    if value < 0x80 {
+        out.push(value as u8);
+        return;
+    }
+    for extra in 1..8usize {
+        // `extra` following bytes: 7-extra value bits ride in the
+        // first byte behind `extra` leading ones and a zero bit.
+        if value < (1u64 << (7 + 7 * extra)) {
+            out.push((0xFFu8 << (8 - extra)) | (value >> (8 * extra)) as u8);
+            out.extend_from_slice(&value.to_le_bytes()[..extra]);
+            return;
+        }
+    }
+    out.push(0xFF);
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+/// Append an MSB-first bitvector (the FilesInfo empty-stream /
+/// empty-file encoding).
+fn push_bitset(out: &mut Vec<u8>, bits: &[bool]) {
+    for chunk in bits.chunks(8) {
+        let mut byte = 0u8;
+        for (i, &bit) in chunk.iter().enumerate() {
+            if bit {
+                byte |= 0x80 >> i;
+            }
+        }
+        out.push(byte);
+    }
+}
+
+/// Append one FilesInfo property: id, size, payload.
+fn push_property(header: &mut Vec<u8>, id: u8, payload: &[u8]) {
+    header.push(id);
+    push_vint(header, payload.len() as u64);
+    header.extend_from_slice(payload);
+}
+
+/// Builds a 7z archive in memory, mirroring [`crate::archive::ZipWriter`].
+/// Names are stored as given (backslashes normalized to `/`, a
+/// trailing `/` on directories stripped); callers validate names
+/// with the same path-slip rules as extraction before writing.
+#[derive(Default)]
+pub struct SevenZipWriter {
+    /// (name, data); `None` data is a directory.
+    entries: Vec<(String, Option<Vec<u8>>)>,
+}
+
+impl SevenZipWriter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_dir(&mut self, name: &str) {
+        let name = name.replace('\\', "/");
+        let name = name.trim_end_matches('/');
+        if !name.is_empty() {
+            self.entries.push((name.to_string(), None));
+        }
+    }
+
+    pub fn add_file(&mut self, name: &str, data: &[u8]) {
+        self.entries
+            .push((name.replace('\\', "/"), Some(data.to_vec())));
+    }
+
+    /// Serialize. With `compress`, the solid folder is Deflate-coded
+    /// when that actually shrinks it, and Copy-coded otherwise
+    /// (same honesty rule as the ZIP writer: never grow the data
+    /// and call it compression).
+    pub fn finish(self, compress: bool) -> Vec<u8> {
+        // Non-empty files share one solid folder, in entry order;
+        // empty files and directories carry no stream.
+        let stream_files: Vec<&[u8]> = self
+            .entries
+            .iter()
+            .filter_map(|(_, data)| data.as_deref().filter(|d| !d.is_empty()))
+            .collect();
+        let unpack: Vec<u8> = stream_files.concat();
+        let (coder_id, packed): (&[u8], Vec<u8>) = if compress && unpack.len() > 16 {
+            let deflated = deflate(&unpack);
+            if deflated.len() < unpack.len() {
+                (&[0x04, 0x01, 0x08], deflated)
+            } else {
+                (&[0x00], unpack.clone())
+            }
+        } else {
+            (&[0x00], unpack.clone())
+        };
+
+        let mut header = vec![K_HEADER];
+        if !stream_files.is_empty() {
+            header.push(K_MAIN_STREAMS_INFO);
+            // PackInfo: one packed stream at offset 0, with its CRC.
+            header.push(K_PACK_INFO);
+            push_vint(&mut header, 0);
+            push_vint(&mut header, 1);
+            header.push(K_SIZE);
+            push_vint(&mut header, packed.len() as u64);
+            header.push(K_CRC);
+            header.push(1); // all digests defined
+            header.extend_from_slice(&crc32(&packed).to_le_bytes());
+            header.push(K_END);
+            // UnpackInfo: one folder, one 1-in/1-out coder, folder CRC.
+            header.push(K_UNPACK_INFO);
+            header.push(K_FOLDER);
+            push_vint(&mut header, 1);
+            header.push(0); // folder data inline, not external
+            push_vint(&mut header, 1); // coders in folder
+            header.push(coder_id.len() as u8); // id length, no props/complex flags
+            header.extend_from_slice(coder_id);
+            header.push(K_CODERS_UNPACK_SIZE);
+            push_vint(&mut header, unpack.len() as u64);
+            header.push(K_CRC);
+            header.push(1);
+            header.extend_from_slice(&crc32(&unpack).to_le_bytes());
+            header.push(K_END);
+            // SubStreamsInfo only when the folder holds more than one
+            // file; a single substream is the format default and its
+            // digest is the folder digest above.
+            if stream_files.len() > 1 {
+                header.push(K_SUB_STREAMS_INFO);
+                header.push(K_NUM_UNPACK_STREAM);
+                push_vint(&mut header, stream_files.len() as u64);
+                header.push(K_SIZE);
+                for data in &stream_files[..stream_files.len() - 1] {
+                    push_vint(&mut header, data.len() as u64);
+                }
+                header.push(K_CRC);
+                header.push(1);
+                for data in &stream_files {
+                    header.extend_from_slice(&crc32(data).to_le_bytes());
+                }
+                header.push(K_END);
+            }
+            header.push(K_END); // main streams info
+        }
+
+        // FilesInfo.
+        header.push(K_FILES_INFO);
+        push_vint(&mut header, self.entries.len() as u64);
+        let empty_stream: Vec<bool> = self
+            .entries
+            .iter()
+            .map(|(_, data)| data.as_deref().is_none_or(|d| d.is_empty()))
+            .collect();
+        if empty_stream.iter().any(|&b| b) {
+            let mut payload = Vec::new();
+            push_bitset(&mut payload, &empty_stream);
+            push_property(&mut header, K_EMPTY_STREAM, &payload);
+            // Among empty-stream entries: 1 = empty file, 0 = directory.
+            let empty_file: Vec<bool> = self
+                .entries
+                .iter()
+                .zip(&empty_stream)
+                .filter(|(_, &empty)| empty)
+                .map(|((_, data), _)| data.is_some())
+                .collect();
+            let mut payload = Vec::new();
+            push_bitset(&mut payload, &empty_file);
+            push_property(&mut header, K_EMPTY_FILE, &payload);
+        }
+        let mut names = vec![0u8]; // names inline, not external
+        for (name, _) in &self.entries {
+            for unit in name.encode_utf16() {
+                names.extend_from_slice(&unit.to_le_bytes());
+            }
+            names.extend_from_slice(&[0, 0]);
+        }
+        push_property(&mut header, K_NAME, &names);
+        let mut attribs = vec![1u8, 0]; // all defined, inline
+        for (_, data) in &self.entries {
+            // Unix mode in the high 16 bits + 0x8000 marker, as
+            // libarchive writes; low bits are Windows attributes.
+            let attrib: u32 = if data.is_none() {
+                (0o40755 << 16) | 0x8010 // directory
+            } else {
+                (0o100644 << 16) | 0x8020 // archive
+            };
+            attribs.extend_from_slice(&attrib.to_le_bytes());
+        }
+        push_property(&mut header, K_WIN_ATTRIB, &attribs);
+        header.push(K_END); // files info
+        header.push(K_END); // header
+
+        // Signature header, packed data, header.
+        let mut out = Vec::with_capacity(32 + packed.len() + header.len());
+        out.extend_from_slice(&SIGNATURE);
+        out.extend_from_slice(&[0, 4]); // version 0.4
+        let mut start = Vec::with_capacity(20);
+        start.extend_from_slice(&(packed.len() as u64).to_le_bytes());
+        start.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        start.extend_from_slice(&crc32(&header).to_le_bytes());
+        out.extend_from_slice(&crc32(&start).to_le_bytes());
+        out.extend_from_slice(&start);
+        out.extend_from_slice(&packed);
+        out.extend_from_slice(&header);
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1307,5 +1524,193 @@ mod tests {
         ));
         assert!(!dir.parent().unwrap().join("evil.txt").exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn writer_vint_roundtrip() {
+        for value in [
+            0,
+            1,
+            127,
+            128,
+            16_383,
+            16_384,
+            (1 << 21) - 1,
+            1 << 21,
+            (1 << 28) + 5,
+            u32::MAX as u64,
+            1 << 56,
+            u64::MAX,
+        ] {
+            let mut buf = Vec::new();
+            push_vint(&mut buf, value);
+            let mut cur = Cursor::new(&buf);
+            assert_eq!(cur.vint().unwrap(), value, "vint {value}");
+            assert_eq!(cur.pos, buf.len(), "vint {value} consumed all bytes");
+        }
+    }
+
+    fn writer_sample(compress: bool) -> Vec<u8> {
+        // Stream files interleaved with empty/dir entries, so the
+        // substream-to-file assignment has to skip correctly.
+        let mut w = SevenZipWriter::new();
+        w.add_file("hello.txt", &b"Hello, unify explorer!\n".repeat(10));
+        w.add_file("empty.txt", b"");
+        w.add_dir("dir");
+        w.add_file(
+            "dir/data.bin",
+            &(0..256).map(|i| i as u8).collect::<Vec<_>>().repeat(4),
+        );
+        w.add_file("ünïcodé.txt", b"unicode\n");
+        w.add_dir("dir/nested/");
+        w.finish(compress)
+    }
+
+    #[test]
+    fn writer_roundtrip_stored_and_deflate() {
+        for (compress, method) in [(false, "Copy"), (true, "Deflate")] {
+            let data = writer_sample(compress);
+            assert!(is_7z(&data));
+            assert_eq!(&data[6..8], &[0, 4], "version 0.4");
+            let entries = list_7z(&data).unwrap();
+            let names: Vec<&str> = entries.iter().map(|e| e.name.as_str()).collect();
+            assert_eq!(
+                names,
+                [
+                    "hello.txt",
+                    "empty.txt",
+                    "dir",
+                    "dir/data.bin",
+                    "ünïcodé.txt",
+                    "dir/nested"
+                ],
+                "compress={compress}"
+            );
+            assert!(entries[2].is_dir && entries[5].is_dir);
+            assert!(!entries[1].is_dir && entries[1].size == 0);
+            for entry in entries.iter().filter(|e| e.has_stream) {
+                assert_eq!(entry.method, method, "compress={compress}");
+                assert!(entry.solid, "one solid folder");
+                assert!(
+                    entry.packed_size.is_none(),
+                    "solid: no per-entry packed size"
+                );
+                assert!(entry.folder_packed_size.is_some_and(|n| n > 0));
+                assert!(entry.crc32.is_some(), "per-file CRC present");
+                assert!(!entry.encrypted);
+            }
+            assert_eq!(
+                read_7z_entry(&data, &entries[0]).unwrap(),
+                b"Hello, unify explorer!\n".repeat(10)
+            );
+            assert_eq!(read_7z_entry(&data, &entries[1]).unwrap(), b"");
+            let expect: Vec<u8> = (0..256).map(|i| i as u8).collect::<Vec<_>>().repeat(4);
+            assert_eq!(read_7z_entry(&data, &entries[3]).unwrap(), expect);
+            assert_eq!(read_7z_entry(&data, &entries[4]).unwrap(), b"unicode\n");
+
+            let dir = tempdir(if compress {
+                "writer-deflate"
+            } else {
+                "writer-copy"
+            });
+            let written = extract_7z(&data, &dir).unwrap();
+            assert_eq!(written.len(), 4);
+            assert!(dir.join("dir/nested").is_dir());
+            assert_eq!(fs::read(dir.join("dir/data.bin")).unwrap(), expect);
+            assert_eq!(fs::read(dir.join("empty.txt")).unwrap(), b"");
+            let _ = fs::remove_dir_all(&dir);
+        }
+        // Deflate must actually shrink this compressible sample.
+        assert!(writer_sample(true).len() < writer_sample(false).len());
+    }
+
+    #[test]
+    fn writer_only_dirs_empty_and_no_entries() {
+        let mut w = SevenZipWriter::new();
+        w.add_dir("only");
+        w.add_file("only/empty.txt", b"");
+        let data = w.finish(true);
+        let entries = list_7z(&data).unwrap();
+        assert_eq!(entries.len(), 2);
+        assert!(entries[0].is_dir);
+        assert_eq!(read_7z_entry(&data, &entries[1]).unwrap(), b"");
+        let dir = tempdir("writer-empty-only");
+        let written = extract_7z(&data, &dir).unwrap();
+        assert_eq!(written.len(), 1);
+        assert!(dir.join("only").is_dir());
+        let _ = fs::remove_dir_all(&dir);
+
+        // Zero entries is still a valid (header-only) 7z archive;
+        // the create-archive layer refuses it before this point.
+        let data = SevenZipWriter::new().finish(false);
+        assert!(is_7z(&data));
+        assert!(list_7z(&data).unwrap().is_empty());
+    }
+
+    #[test]
+    fn writer_single_file_and_incompressible_fallback() {
+        // One stream file: no SubStreamsInfo, folder digest is the
+        // file digest; listing must still carry the CRC.
+        let mut w = SevenZipWriter::new();
+        w.add_file("one.txt", &b"single ".repeat(50));
+        let data = w.finish(true);
+        let entries = list_7z(&data).unwrap();
+        assert_eq!(entries[0].method, "Deflate");
+        assert!(!entries[0].solid);
+        assert!(entries[0].packed_size.is_some_and(|n| n < 350));
+        assert_eq!(entries[0].crc32, Some(crc32(&b"single ".repeat(50))));
+        assert_eq!(
+            read_7z_entry(&data, &entries[0]).unwrap(),
+            b"single ".repeat(50)
+        );
+
+        // Deterministic incompressible bytes: compress=true must
+        // fall back to Copy rather than grow the payload.
+        let mut state = 0x1234_5678u32;
+        let noise: Vec<u8> = (0..4096)
+            .map(|_| {
+                state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (state >> 24) as u8
+            })
+            .collect();
+        let mut w = SevenZipWriter::new();
+        w.add_file("noise.bin", &noise);
+        let data = w.finish(true);
+        let entries = list_7z(&data).unwrap();
+        assert_eq!(entries[0].method, "Copy");
+        assert_eq!(read_7z_entry(&data, &entries[0]).unwrap(), noise);
+    }
+
+    #[test]
+    fn writer_many_files_and_corruption_detected() {
+        let mut w = SevenZipWriter::new();
+        let mut expected = Vec::new();
+        for i in 0..20u8 {
+            let body = vec![i; (i as usize + 1) * 37];
+            w.add_file(&format!("f{i:02}.bin"), &body);
+            expected.push(body);
+        }
+        let data = w.finish(true);
+        let entries = list_7z(&data).unwrap();
+        assert_eq!(entries.len(), 20);
+        for (entry, body) in entries.iter().zip(&expected) {
+            assert_eq!(
+                &read_7z_entry(&data, entry).unwrap(),
+                body,
+                "{}",
+                entry.name
+            );
+        }
+
+        // Flip a packed-data byte in a stored archive: folder/file
+        // CRCs must refuse the read, never return corrupt bytes.
+        let mut w = SevenZipWriter::new();
+        w.add_file("a.txt", b"stored payload for crc check");
+        let mut bad = w.finish(false);
+        bad[32] ^= 0xFF;
+        let entries = list_7z(&bad).unwrap();
+        assert!(matches!(
+            read_7z_entry(&bad, &entries[0]),
+            Err(ArchiveError::CrcMismatch { .. })
+        ));
     }
 }

@@ -7,6 +7,31 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added / Fixed (Archive 7z writing, 2026-12-16)
+- **Archive**: 7z creation end to end. Core `SevenZipWriter`
+  (one solid folder, Copy or Deflate coder — no LZMA encoder in
+  the tree yet, so output is never claimed to be LZMA; plain
+  header, pack/folder/substream CRC-32s, empty-file/directory
+  bitvectors, libarchive-layout attributes, no fabricated
+  timestamps) wired into the Archive app Format cycle
+  (ZIP/TAR/TAR.GZ/7Z), Explorer context menu and command
+  palette ("Compress to 7Z", all i18n catalogs), and the agent
+  `create_archive` format (`7z`). Round-trip tested through the
+  app model and Explorer extraction; header cross-checked
+  against the libarchive fixtures and an independent Python
+  parse. Third-party-reader interop not yet proven (no external
+  7z tool on the build VM).
+- **Agent fix**: `restore_queue` undo call site updated for the
+  media `&Library` parameter; main did not compile
+  `crabby-agent` before this.
+- **Evidence**: `cargo fmt --check` clean; `cargo test
+  --workspace` 3,069 passed, 0 failed, 5 ignored on the VM
+  (not real-Windows/Mac proof). Screenshots 925 to 928 PNGs on
+  disk (Archive create-7Z Light/Dark/Glass added; 9 shots from
+  the Browser/Media/Paint gap merges filed into the index,
+  which now matches disk exactly). Remaining ranked gaps in
+  `docs/CORE_SUITE_GAPS.md`.
+
 ### Added / Fixed (core-suite gap round, 2026-12-16)
 - **Calendar**: ICS absolute `TRIGGER;VALUE=DATE-TIME` reminders
   import (before/at/after start, TZID and floating forms,
