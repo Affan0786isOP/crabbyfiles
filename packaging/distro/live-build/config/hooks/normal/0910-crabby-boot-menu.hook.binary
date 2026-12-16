@@ -1,15 +1,44 @@
 #!/bin/sh
 # Boot-menu branding, low-risk style: rewrite menu titles in the
-# generated bootloader configs only. No custom bootloader templates
-# (config/bootloaders would replace live-build's whole theme in some
-# versions and could break booting); the splash image ships via
-# includes.binary/isolinux/splash.png. Every step is guarded: if a
-# file or string is absent this hook is a no-op, never a build failure.
+# generated bootloader configs only, and point GRUB at the Crabby
+# theme when it landed in the binary tree. No custom bootloader
+# templates (config/bootloaders would replace live-build's whole
+# theme in some versions and could break booting); the isolinux
+# splash and the GRUB theme ship via includes.binary/. Every step
+# is guarded and idempotent: if a file or string is absent this
+# hook is a no-op, never a build failure, and re-running it does
+# not duplicate the theme lines.
 set -u
 for f in isolinux/*.cfg boot/grub/grub.cfg grub/grub.cfg; do
   [ -f "$f" ] || continue
   # "Debian GNU/Linux" -> honest Crabby branding; keep "live" wording.
   sed -i 's/Debian GNU\/Linux/Crabby Linux (prototype, based on Debian)/g' "$f" 2>/dev/null || true
   sed -i 's/menu title.*/menu title Crabby Linux (prototype, based on Debian)/' "$f" 2>/dev/null || true
+done
+
+# GRUB (UEFI) theme. The theme path is relative to the GRUB root
+# on the ISO; try the layouts live-build generates and only wire
+# the one whose theme file actually exists.
+for grub_cfg in boot/grub/grub.cfg grub/grub.cfg; do
+  [ -f "$grub_cfg" ] || continue
+  case "$grub_cfg" in
+    boot/grub/grub.cfg) theme_dir="boot/grub/themes/crabby" ;;
+    *) theme_dir="grub/themes/crabby" ;;
+  esac
+  [ -f "$theme_dir/theme.txt" ] || continue
+  grep -q "themes/crabby/theme.txt" "$grub_cfg" 2>/dev/null && continue
+  # Prepend: theme/gfxmode must be set before the first menuentry
+  # renders. insmod is best-effort (modules may already be loaded
+  # or built into the GRUB image); a failed insmod must not stop
+  # boot, so each line is independent.
+  tmp="$grub_cfg.crabby-tmp"
+  {
+    echo "# Crabby theme (0910-crabby-boot-menu hook)"
+    echo "insmod png"
+    echo "insmod gfxterm"
+    echo "set gfxmode=1024x768,auto"
+    echo "set theme=/$theme_dir/theme.txt"
+    cat "$grub_cfg"
+  } > "$tmp" 2>/dev/null && mv "$tmp" "$grub_cfg" || rm -f "$tmp"
 done
 exit 0

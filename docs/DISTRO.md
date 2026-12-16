@@ -211,3 +211,47 @@ installer, no persistence, no secure lock/greeter (LightDM
 autologin only), Openbox WM underneath, GRUB splash unthemed, and a
 QEMU boot of this exact profile still needs a privileged host/CI
 run.
+
+## Installer/distro next pass (2026-12-16, branch work)
+
+- **Windows ISCC in CI**: `packaging.yml` gains a
+  `windows-installer` job (ISCC compile against stub binaries +
+  silent Compact/components/sweep/uninstall smoke via
+  `packaging/windows/build-installer.ps1`) on every
+  packaging-path change, and a manual `full_installer` dispatch
+  that builds the whole suite and compiles the real (unsigned)
+  installer as an artifact. Publishing `setup.exe` + SHA256SUMS
+  and real Windows 10/11 hardware smoke remain human steps.
+- **Packaging path filter fixed**: the workflow now also triggers
+  on `crates/*/src/main.rs`, `crates/*/src/bin/**` (catalog
+  sources), `assets/**` (shipped icons), `Cargo.toml`, `LICENSE`,
+  `README.md`, and the two docs the `.iss` ships — previously a
+  new binary target or icon change could drift the catalog
+  without running the checker. `test-packaging.py` asserts the
+  push/PR lists stay identical and complete.
+- **QEMU boot test in CI**: `distro-iso.yml` boots the built ISO
+  headless (`packaging/distro/qemu-boot-test.sh`, direct kernel
+  boot + serial log) and asserts `CRABBY_BOOT_OK` from
+  `crabby-boot-smoke.service`, which runs only under
+  `crabby.smoke=1`. Menu rendering/LightDM login still manual.
+- **GRUB theme**: `includes.binary/boot/grub/themes/crabby/`
+  (background + menu colours, no custom fonts), wired by the
+  guarded/idempotent 0910 hook only when present in the tree;
+  fixture-tested in `validate-distro.sh`. Real UEFI rendering
+  unverified.
+- **Persistence**: design only (`packaging/distro/PERSISTENCE.md`:
+  opt-in boot entry, home-only union, LUKS default because of
+  autologin, gated destructive setup tool) with a read-only
+  `check-persistence.py` enforcing the conf rules in the
+  validator. Not enabled in the ISO.
+- **Settings UI binding**: Display rows now bind to the display
+  model (connected monitors, real DRM resolutions, orientation,
+  expanded scale steps; xrandr apply attempt, confirmation-gated;
+  refresh deliberately not offered — sysfs carries no rate).
+  Default Apps writes every role key (browser http+https+
+  text/html in one write), shows the system default and names
+  split/stored divergence, validates desktop ids. Time zone uses
+  the `settings_time_language` catalog (21 zones + fixed offsets)
+  with a confirmed `timedatectl` apply attempt. Choice rows keep
+  full option lists; the segmented UI renders a sliding
+  4-window (`choice_window`) instead of truncating candidates.

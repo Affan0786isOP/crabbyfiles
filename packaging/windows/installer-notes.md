@@ -34,8 +34,22 @@ release asset must have a matching line in the release
    disk space, not download size. Splitting suite apps into separate
    downloads is future work if installer size becomes a problem.
 2. Run `python3 packaging/check-suite-catalog.py`, then compile:
-   `ISCC.exe packaging\windows\crabbyfiles.iss`
+   `pwsh packaging/windows/build-installer.ps1` (locates ISCC,
+   preflights every catalog exe + DLL, prints the SHA-256), or
+   directly `ISCC.exe packaging\windows\crabbyfiles.iss`.
    Output: `dist\crabbyfiles-<version>-setup.exe`.
+
+CI (`.github/workflows/packaging.yml`): the `windows-installer`
+job compiles the `.iss` with ISCC against stub binaries (a copied
+`where.exe` per catalog row) and silent install/reinstall/
+uninstall-smokes Compact, named components, the
+deselect-on-upgrade sweep, and uninstall on every packaging-path
+change. That proves the script compiles and the silent switches
+work; it does not prove the real binaries work. The full
+release-binary build + real installer compile is the manual
+`workflow_dispatch` run with `full_installer=true`, which uploads
+the unsigned `setup.exe` as a 7-day artifact (publishing it is
+still a human release step).
 
 ## Choices baked into the script
 
@@ -131,21 +145,18 @@ negative tests), both in CI (`.github/workflows/packaging.yml`).
 None of that compiles or runs the Windows installer. Still open,
 in dependency order:
 
-- [ ] **ISCC compile**: `crabbyfiles.iss` has never been compiled
-      with Inno Setup's ISCC (not available in the Linux VM; no
-      Windows CI job does it yet). First compile needs every
-      catalog exe + `crabby_shell.dll` in `target\release\`
-      (build list in the `.iss` header) on Windows or a
-      windows-gnu cross build, then `ISCC.exe
-      packaging\windows\crabbyfiles.iss`. Until that passes, treat
-      the script as statically checked only.
-- [ ] **Real Windows smoke**: install/upgrade/uninstall on clean
-      Windows 10 and 11, including Full/Compact/Custom, the
-      opt-in `shell` component (all 9 exes, only Crabby Shell in
-      the Start Menu), deselect-on-upgrade cleanup, per-user vs
-      all-users scope, and the silent `/TYPE` + `/COMPONENTS` +
-      `/TASKS` switches below. No silent install/uninstall has
-      been verified on Windows yet.
+- [ ] **ISCC compile**: wired in CI (stub compile + silent smoke
+      per packaging change; full build on manual dispatch, see
+      Build above). Still open until a green `windows-installer`
+      run is observed on GitHub and a full-build artifact exists;
+      a local Linux VM cannot compile it.
+- [ ] **Real Windows smoke**: the CI silent smoke covers
+      Compact/named-components/sweep/uninstall with stub (and,
+      on dispatch, real) binaries on a hosted runner. Still owed:
+      install/upgrade/uninstall on clean Windows 10 and 11
+      hardware/VMs, Full/Custom wizard flows, the opt-in `shell`
+      component Start Menu shape, per-user vs all-users scope,
+      and `/TASKS` switches.
 - [ ] **Publish `setup.exe`**: no `crabbyfiles-<version>-setup.exe`
       release asset (or its `SHA256SUMS.txt` line) exists yet;
       that asset + hash are what unblock the winget manifest

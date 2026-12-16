@@ -1,0 +1,153 @@
+<#
+.SYNOPSIS
+  Compile packaging/windows/crabbyfiles.iss with Inno Setup (ISCC),
+  optionally with stub binaries and a silent install/uninstall smoke.
+
+.DESCRIPTION
+  Real build (release): build the suite first (exact -p list is in
+  the .iss header), then:
+      pwsh packaging/windows/build-installer.ps1
+  Output: dist/crabbyfiles-<version>-setup.exe + its SHA-256.
+
+  CI stub build (-StubBinaries -SmokeTest): copies a small signed
+  Windows system binary (where.exe) as every catalog exe + the
+  shell DLL, compiles the installer, then silently installs
+  Compact, reinstalls with named components (proving the
+  deselect-on-upgrade sweep), and silently uninstalls, asserting
+  files at each step. This proves the .iss compiles and the
+  component/silent switches work; it does NOT prove the real
+  suite binaries work -- that is the full-build dispatch job and
+  real-hardware smoke in installer-notes.md. Stub mode refuses to
+  overwrite a target/release that already holds real binaries
+  (no stub marker file) unless -Force is given.
+#>
+param(
+    [switch]$StubBinaries,
+    [switch]$SmokeTest,
+    [switch]$Force,
+    [string]$IsccPath = ""
+)
+$ErrorActionPreference = "Stop"
+$Root = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+$Iss = Join-Path $Root "packaging\windows\crabbyfiles.iss"
+$ReleaseDir = Join-Path $Root "target\release"
+$Marker = Join-Path $ReleaseDir ".crabby-stub-binaries"
+
+function Find-Iscc {
+    if ($IsccPath) { return $IsccPath }
+    $cmd = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    $candidates = @(
+        (Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"),
+        (Join-Path $env:ProgramFiles "Inno Setup 6\ISCC.exe"),
+        "C:\ProgramData\chocolatey\lib\innosetup\tools\ISCC.exe"
+    )
+    foreach ($c in $candidates) {
+        if ($c -and (Test-Path $c)) { return $c }
+    }
+    throw "ISCC.exe not found. Install Inno Setup 6 (choco install innosetup -y) or pass -IsccPath."
+}
+
+# Catalog binary names (column 2 of packaging/suite-apps.tsv).
+$Catalog = Join-Path $Root "packaging\suite-apps.tsv"
+$Binaries = Get-Content $Catalog |
+    Where-Object { $_ -and -not $_.StartsWith("#") -and -not $_.StartsWith("id`t") } |
+    ForEach-Object { ($_ -split "`t")[1] }
+if ($Binaries.Count -eq 0) { throw "no binaries parsed from $Catalog" }
+
+if ($StubBinaries) {
+    $existing = Join-Path $ReleaseDir "crabbyfiles.exe"
+    if ((Test-Path $existing) -and -not (Test-Path $Marker) -and -not $Force) {
+        throw "$existing exists without a stub marker; refusing to overwrite real binaries (pass -Force to replace)."
+    }
+    New-Item -ItemType Directory -Force $ReleaseDir | Out-Null
+    $stubSource = Join-Path $env:SystemRoot "System32\where.exe"
+    if (-not (Test-Path $stubSource)) { throw "stub source $stubSource not found" }
+    foreach ($bin in $Binaries) {
+        Copy-Item $stubSource (Join-Path $ReleaseDir "$bin.exe") -Force
+    }
+    Copy-Item $stubSource (Join-Path $ReleaseDir "crabby_shell.dll") -Force
+    Set-Content $Marker "stub binaries for ISCC compile smoke; not a release" -Encoding ascii
+    Write-Host "stub binaries: $($Binaries.Count) exes + crabby_shell.dll from where.exe"
+}
+
+# Preflight: ISCC compiles every [Files] entry, so a missing
+# optional exe fails the build with a cryptic error. Name them all.
+$missing = @()
+foreach ($bin in $Binaries) {
+    if (-not (Test-Path (Join-Path $ReleaseDir "$bin.exe"))) { $missing += "$bin.exe" }
+}
+if (-not (Test-Path (Join-Path $ReleaseDir "crabby_shell.dll"))) {
+    $missing += "crabby_shell.dll"
+}
+if ($missing.Count -gt 0) {
+    throw ("missing in target\release: " + ($missing -join ", ") +
+        ". Build the suite first (cargo build --release, -p list in the .iss header) or pass -StubBinaries.")
+}
+
+$Iscc = Find-Iscc
+Write-Host "ISCC: $Iscc"
+& $Iscc $Iss
+if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
+
+$Setup = Get-ChildItem (Join-Path $Root "dist\crabbyfiles-*-setup.exe") |
+    Sort-Object LastWriteTime -Descending | Select-Object -First 1
+if (-not $Setup) { throw "ISCC succeeded but no dist\crabbyfiles-*-setup.exe was produced" }
+$Hash = (Get-FileHash $Setup.FullName -Algorithm SHA256).Hash.ToLower()
+Write-Host "installer: $($Setup.FullName) ($($Setup.Length) bytes)"
+Write-Host "sha256: $Hash  $($Setup.Name)"
+
+if ($SmokeTest) {
+    $base = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:TEMP }
+    $Dir = Join-Path $base "crabby-install-smoke"
+    if (Test-Path $Dir) { Remove-Item $Dir -Recurse -Force }
+
+    function Invoke-Silent([string]$Exe, [string[]]$Arguments, [string]$What) {
+        $proc = Start-Process $Exe -ArgumentList $Arguments -Wait -PassThru -NoNewWindow
+        if ($proc.ExitCode -ne 0) {
+            throw "$What failed with exit code $($proc.ExitCode)"
+        }
+        Write-Host "ok: $What"
+    }
+    function Assert-File([string]$Name, [bool]$ShouldExist, [string]$What) {
+        $exists = Test-Path (Join-Path $Dir $Name)
+        if ($exists -ne $ShouldExist) {
+            throw "smoke: $Name existence=$exists, expected $ShouldExist ($What)"
+        }
+        Write-Host "ok: $Name present=$exists ($What)"
+    }
+
+    # 1. Compact silent install: core + DLL only.
+    Invoke-Silent $Setup.FullName @(
+        "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER",
+        "/TYPE=compact", "/DIR=$Dir") "silent compact install"
+    Assert-File "crabbyfiles.exe" $true "compact"
+    Assert-File "crabby_shell.dll" $true "compact"
+    Assert-File "crabby-terminal.exe" $false "compact excludes suite apps"
+    Assert-File "unins000.exe" $true "uninstaller written"
+
+    # 2. Reinstall naming components: terminal + shell layer land,
+    #    an unnamed app (browser) does not.
+    Invoke-Silent $Setup.FullName @(
+        "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER",
+        "/COMPONENTS=core,apps,apps\terminal,shell", "/DIR=$Dir") `
+        "silent component install"
+    Assert-File "crabby-terminal.exe" $true "named component"
+    Assert-File "crabby-shell.exe" $true "opt-in shell component"
+    Assert-File "crabby-browser.exe" $false "unnamed component excluded"
+
+    # 3. Back to compact: deselect-on-upgrade sweep removes them.
+    Invoke-Silent $Setup.FullName @(
+        "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER",
+        "/TYPE=compact", "/DIR=$Dir") "silent compact reinstall (sweep)"
+    Assert-File "crabby-terminal.exe" $false "deselect sweep"
+    Assert-File "crabby-shell.exe" $false "deselect sweep (shell)"
+    Assert-File "crabbyfiles.exe" $true "core survives sweep"
+
+    # 4. Silent uninstall removes core + DLL.
+    Invoke-Silent (Join-Path $Dir "unins000.exe") @(
+        "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") "silent uninstall"
+    Assert-File "crabbyfiles.exe" $false "after uninstall"
+    Assert-File "crabby_shell.dll" $false "after uninstall"
+    Write-Host "installer smoke: all checks passed"
+}

@@ -1,4 +1,8 @@
 # Manual only; ISO artifacts are large, 7-day retention.
+# After the ISO builds, a QEMU boot test boots it headless with
+# crabby.smoke=1 and asserts CRABBY_BOOT_OK on the serial log
+# (packaging/distro/qemu-boot-test.sh). A red boot test fails
+# the run even though the ISO artifact still uploads.
 # Build runs in a Debian trixie container: Ubuntu's live-build is too old
 # for trixie (security suite + Contents layout changed).
 name: Distro ISO (prototype)
@@ -28,7 +32,22 @@ jobs:
               apt-get update &&
               apt-get install -y live-build xorriso squashfs-tools debootstrap debian-archive-keyring &&
               sh packaging/distro/build-iso.sh /work/distro-build'
+      - name: QEMU boot test (serial CRABBY_BOOT_OK)
+        run: |
+          sudo apt-get install -y qemu-system-x86 xorriso
+          ISO=$(ls distro-build/*.iso | head -n1)
+          echo "booting $ISO"
+          sh packaging/distro/qemu-boot-test.sh "$ISO" qemu-serial.log
+      - name: Upload QEMU serial log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: crabby-linux-qemu-serial-log
+          path: qemu-serial.log
+          retention-days: 7
+          if-no-files-found: warn
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: crabby-linux-prototype-iso
           path: distro-build/*.iso

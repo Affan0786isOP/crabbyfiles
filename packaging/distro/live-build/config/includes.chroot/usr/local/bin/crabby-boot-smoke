@@ -1,0 +1,58 @@
+#!/bin/sh
+# Boot smoke checks, run ONLY when the kernel command line carries
+# crabby.smoke=1 (ConditionKernelCommandLine in the unit; the
+# check is repeated here so running this by hand on a normal boot
+# is a no-op). Writes one marker line to the serial console and
+# powers off: CRABBY_BOOT_OK, or CRABBY_BOOT_FAIL + reasons.
+# packaging/distro/qemu-boot-test.sh asserts on the marker.
+set -u
+
+case " $(cat /proc/cmdline 2>/dev/null) " in
+  *" crabby.smoke=1 "*) ;;
+  *) echo "crabby-boot-smoke: crabby.smoke=1 not on cmdline; no-op"; exit 0 ;;
+esac
+
+FAIL=""
+check() { # description command...
+  desc="$1"; shift
+  if "$@" >/dev/null 2>&1; then
+    echo "smoke ok: $desc"
+  else
+    echo "smoke FAIL: $desc"
+    FAIL="$FAIL $desc;"
+  fi
+}
+
+check "os-release ID=crabby" grep -qx "ID=crabby" /etc/os-release
+for bin in crabbyfiles crabby-shell crabby-terminal crabby-browser \
+           crabby-text-editor crabby-agent crabby-agent-mcp; do
+  check "binary $bin" test -x "/usr/local/bin/$bin"
+done
+check "xsessions entry" test -f /usr/share/xsessions/crabby.desktop
+check "system mimeapps" test -f /usr/share/applications/mimeapps.list
+check "files default is crabbyfiles" \
+  grep -q "^inode/directory=crabbyfiles.desktop" \
+  /usr/share/applications/mimeapps.list
+check "desktop entry crabbyfiles" \
+  test -f /usr/share/applications/crabbyfiles.desktop
+check "first-boot hook" test -x /usr/local/bin/crabby-first-boot
+# Preview login/lock must not be the session (honest-stub rule).
+if grep -RqsE 'Exec=(crabby-login|crabby-lock|crabby-wm)( |$)' \
+    /usr/share/xsessions /etc/xdg/autostart 2>/dev/null; then
+  echo "smoke FAIL: preview login/lock/wm wired as session"
+  FAIL="$FAIL preview-wired-as-session;"
+fi
+
+if [ -z "$FAIL" ]; then
+  MARKER="CRABBY_BOOT_OK"
+else
+  MARKER="CRABBY_BOOT_FAIL:$FAIL"
+fi
+echo "$MARKER"
+# Serial console is the CI assertion channel; /dev/console is the
+# human one. Best-effort both, then power off so QEMU exits.
+echo "$MARKER" > /dev/ttyS0 2>/dev/null || true
+echo "$MARKER" > /dev/console 2>/dev/null || true
+sync
+systemctl poweroff --no-block 2>/dev/null || poweroff -f 2>/dev/null || true
+exit 0
