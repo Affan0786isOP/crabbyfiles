@@ -15,7 +15,12 @@
 //!       Alt+Shift+= split right · Alt+Shift+- split down ·
 //!       Alt+arrows switch pane · Ctrl+Shift+X close pane ·
 //!       Ctrl+Up/Down jump between shell-integration prompts ·
-//!       URLs/paths in output are underlined (link detection).
+//!       URLs/paths in output are underlined; Ctrl+click opens
+//!       them (http/https/mailto via the OS handler, file paths
+//!       with the default app). Drag to select text, double-click
+//!       selects a word, Ctrl+Shift+C copies, Ctrl+Shift+V pastes
+//!       (control characters stripped; multi-line pastes warn in
+//!       the status bar). Ctrl+= / Ctrl+- / Ctrl+0 zoom the font.
 //!       --import-profiles FILE prints profiles found in a Windows
 //!       Terminal settings.json / alacritty.toml / kitty.conf.
 //!       CRABBY_TERMINAL_SESSION=path restores tabs/panes from and
@@ -26,7 +31,8 @@
 //! and exits; CRABBY_TERMINAL_DEMO=1 first opens bash + PowerShell
 //! tabs and runs a demo command in the active one;
 //! CRABBY_TERMINAL_FIND=<query> seeds find for screenshots;
-//! CRABBY_TERMINAL_SPLIT=right|down also opens a split pane.
+//! CRABBY_TERMINAL_SPLIT=right|down also opens a split pane;
+//! CRABBY_TERMINAL_SELECT=1 seeds a text selection (screenshot QA).
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -34,17 +40,20 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crabby_suite_ui::chrome as suite;
-use crabby_terminal::links::find_links;
+use crabby_terminal::links::{find_links, link_at, LinkKind};
 use crabby_terminal::panes::{PaneFocus, SplitLayout, SplitOrientation};
 use crabby_terminal::persistence::{SessionState, SplitState, TabState};
 use crabby_terminal::profiles::{resolve_current, Os, ProfileKind};
 use crabby_terminal::search::{find_matches, first_at_or_after, step, SearchMatch};
+use crabby_terminal::selection::{
+    paste_submits, sanitize_paste, word_range, CellPos, PaneId, Selection,
+};
 use crabby_terminal::session::TabSession;
 use crabby_terminal::tabs::TabSet;
 use crabby_terminal::{CELL_H, FONT_SIZE};
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
-use platform::{create_window, Event, Key, MouseButton, WindowConfig};
+use platform::{create_window, Event, Key, Modifiers, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
 
@@ -174,6 +183,16 @@ struct App {
     find_matches: Vec<SearchMatch>,
     find_current: Option<usize>,
     find_tab: usize,
+    /// Drag/word text selection in one pane (selection.rs).
+    selection: Option<Selection>,
+    /// Terminal font size (Ctrl+=/-/0 zoom), points.
+    font_size: f32,
+    /// Transient status-bar notice (copy/paste/link feedback).
+    notice: Option<String>,
+    /// Text waiting to be put on the OS clipboard by the main
+    /// loop (which owns the window).
+    pending_copy: Option<String>,
+    last_click: Option<(Instant, PaneId, CellPos)>,
 }
 
 impl App {
@@ -196,6 +215,11 @@ impl App {
             find_matches: Vec::new(),
             find_current: None,
             find_tab: 0,
+            selection: None,
+            font_size: FONT_SIZE,
+            notice: None,
+            pending_copy: None,
+            last_click: None,
         };
         app.open_tab(initial, 100, 30);
         app
@@ -438,14 +462,18 @@ const PANE_HEADER_H: f32 = 28.0;
 fn body_area(w: f32, h: f32) -> Rect {
     Rect::new(0.0, tab_bar_h(), w, (h - tab_bar_h() - status_h()).max(0.0))
 }
-fn grid_size(text: &Text, w: f32, h: f32) -> (usize, usize) {
-    grid_size_in(text, body_area(w, h), false)
+/// Row height at the current zoom (CELL_H is the 100% value).
+fn cell_h(font_size: f32) -> f32 {
+    CELL_H * font_size / FONT_SIZE
 }
-fn grid_size_in(text: &Text, rect: Rect, header: bool) -> (usize, usize) {
-    let cell_w = text.mono_cell_w(FONT_SIZE);
+fn grid_size(text: &Text, w: f32, h: f32, font_size: f32) -> (usize, usize) {
+    grid_size_in(text, body_area(w, h), false, font_size)
+}
+fn grid_size_in(text: &Text, rect: Rect, header: bool, font_size: f32) -> (usize, usize) {
+    let cell_w = text.mono_cell_w(font_size);
     let cols = (((rect.width() - 24.0) / cell_w).floor() as usize).max(10);
     let head = if header { PANE_HEADER_H } else { 0.0 };
-    let rows = (((rect.height() - head - 12.0) / CELL_H).floor() as usize).max(3);
+    let rows = (((rect.height() - head - 12.0) / cell_h(font_size)).floor() as usize).max(3);
     (cols, rows)
 }
 /// (primary cols/rows, secondary cols/rows when split).
@@ -455,11 +483,11 @@ fn pane_sizes(text: &Text, app: &App, w: f32, h: f32) -> ((usize, usize), Option
         Some((layout, _)) => {
             let (primary, secondary, _) = layout.rects(area);
             (
-                grid_size_in(text, primary, true),
-                Some(grid_size_in(text, secondary, true)),
+                grid_size_in(text, primary, true, app.font_size),
+                Some(grid_size_in(text, secondary, true, app.font_size)),
             )
         }
-        None => (grid_size_in(text, area, false), None),
+        None => (grid_size_in(text, area, false, app.font_size), None),
     }
 }
 fn pane_close_rect(rect: Rect) -> Rect {
@@ -654,6 +682,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
                     "Pane 1",
                     false,
                     true,
+                    PaneId::Primary,
                 );
                 draw_pane(
                     &mut p,
@@ -666,6 +695,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
                     "Pane 2",
                     true,
                     false,
+                    PaneId::Secondary,
                 );
                 // Divider with grip dots.
                 p.fill_rect(
@@ -685,7 +715,19 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
                     p.circle(pt, 2.0, Color::rgb(0xc9, 0xd6, 0xe6));
                 }
             }
-            None => draw_pane(&mut p, app, text, tab, area, true, false, "", false, true),
+            None => draw_pane(
+                &mut p,
+                app,
+                text,
+                tab,
+                area,
+                true,
+                false,
+                "",
+                false,
+                true,
+                PaneId::Primary,
+            ),
         }
         // Find card (Windows Terminal style, top-right).
         if app.find_open {
@@ -795,7 +837,10 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
             None => (tab.status.clone(), tab.cols(), tab.rows(), ""),
         };
         let status = text.fit(
-            &format!("{status_text}{focus_label}"),
+            &match &app.notice {
+                Some(notice) => notice.clone(),
+                None => format!("{status_text}{focus_label}"),
+            },
             12.0,
             (w - 560.0).max(80.0),
         );
@@ -830,11 +875,11 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         };
         let right = if app.split.is_some() {
             format!(
-                "{cols}\u{d7}{rows}{exit_note}{link_note} \u{b7} Alt+arrows switch pane \u{b7} Ctrl+Shift+F find \u{b7} Ctrl+Shift+X close pane"
+                "{cols}\u{d7}{rows}{exit_note}{link_note} \u{b7} drag select \u{b7} Ctrl+Shift+C/V copy/paste \u{b7} Ctrl+click link"
             )
         } else {
             format!(
-                "{cols}\u{d7}{rows}{exit_note}{link_note} \u{b7} Ctrl+Shift+F find \u{b7} Alt+Shift+= split \u{b7} Ctrl+Shift+L theme"
+                "{cols}\u{d7}{rows}{exit_note}{link_note} \u{b7} drag select \u{b7} Ctrl+Shift+C/V copy/paste \u{b7} Ctrl+click link \u{b7} Ctrl+Shift+F find"
             )
         };
         let rw = text.width(&right, 12.0);
@@ -863,6 +908,7 @@ fn draw_pane(
     label: &str,
     closable: bool,
     show_find: bool,
+    pane_id: PaneId,
 ) {
     let t = &app.theme;
     let head = if header { PANE_HEADER_H } else { 0.0 };
@@ -929,7 +975,8 @@ fn draw_pane(
             );
         }
     }
-    let cell_w = text.mono_cell_w(FONT_SIZE);
+    let cell_w = text.mono_cell_w(app.font_size);
+    let cell_h = cell_h(app.font_size);
     let origin_x = rect.x() + 12.0;
     let origin_y = rect.y() + head + 6.0;
     p.push_clip(Rect::new(
@@ -942,9 +989,22 @@ fn draw_pane(
         let Some(line) = tab.visible_line(tab.scroll_offset, row) else {
             continue;
         };
-        let y = origin_y + row as f32 * CELL_H;
+        let y = origin_y + row as f32 * cell_h;
         if y > rect.bottom() {
             break;
+        }
+        // Selection highlight under the glyphs.
+        if let Some(sel) = &app.selection {
+            if sel.pane == pane_id {
+                let abs_line = tab.top_line() + row;
+                if let Some((from, to)) = sel.cols_on_line(abs_line, line.len()) {
+                    let sx = origin_x + from as f32 * cell_w;
+                    p.fill_rect(
+                        Rect::new(sx, y, (to - from + 1) as f32 * cell_w, cell_h),
+                        Color::rgba(0x26, 0x4f, 0x78, 200),
+                    );
+                }
+            }
         }
         // Find highlights under the glyphs (primary pane only;
         // matches are computed against the active tab).
@@ -960,7 +1020,7 @@ fn draw_pane(
                 }
                 let current = app.find_current == Some(mi);
                 p.rounded_rect(
-                    Rect::new(hx - 1.0, y + 1.0, m.len as f32 * cell_w + 2.0, CELL_H - 2.0),
+                    Rect::new(hx - 1.0, y + 1.0, m.len as f32 * cell_w + 2.0, cell_h - 2.0),
                     3.0,
                     if current {
                         Color::rgb(0xf0, 0x64, 0x23)
@@ -985,7 +1045,7 @@ fn draw_pane(
                     Some(false) => Color::rgb(0xf8, 0x51, 0x49),
                     None => ACCENT,
                 };
-                p.circle(Point::new(rect.x() + 6.0, y + CELL_H / 2.0), 3.0, color);
+                p.circle(Point::new(rect.x() + 6.0, y + cell_h / 2.0), 3.0, color);
             }
         }
         // Link underlines (URLs, paths, e-mails).
@@ -997,7 +1057,7 @@ fn draw_pane(
                     continue;
                 }
                 p.fill_rect(
-                    Rect::new(lx, y + CELL_H - 2.5, link.len as f32 * cell_w, 1.4),
+                    Rect::new(lx, y + cell_h - 2.5, link.len as f32 * cell_w, 1.4),
                     Color::rgba(0x4c, 0xc2, 0xff, 190),
                 );
             }
@@ -1008,7 +1068,7 @@ fn draw_pane(
                 break;
             }
             if cell.bg.a != 0 {
-                p.fill_rect(Rect::new(x, y, cell_w + 0.5, CELL_H), cell.bg);
+                p.fill_rect(Rect::new(x, y, cell_w + 0.5, cell_h), cell.bg);
             }
             if cell.ch != ' ' {
                 let mut buf = [0u8; 4];
@@ -1022,18 +1082,18 @@ fn draw_pane(
                             m.line == tab.top_line() + row && col >= m.col && col < m.col + m.len
                         });
                 let fg = if on_current { Color::WHITE } else { cell.fg };
-                text.draw_mono(p, s, x, y + CELL_H - 4.0, FONT_SIZE, fg);
+                text.draw_mono(p, s, x, y + cell_h - 4.0, app.font_size, fg);
                 if cell.bold {
-                    text.draw_mono(p, s, x + 0.7, y + CELL_H - 4.0, FONT_SIZE, fg);
+                    text.draw_mono(p, s, x + 0.7, y + cell_h - 4.0, app.font_size, fg);
                 }
             }
         }
     }
     if focused && app.blink_on && tab.scroll_offset == 0 && tab.cursor().2 && !tab.exited {
         let x = origin_x + tab.cursor().0 as f32 * cell_w;
-        let y = origin_y + tab.cursor().1 as f32 * CELL_H;
+        let y = origin_y + tab.cursor().1 as f32 * cell_h;
         p.fill_rect(
-            Rect::new(x, y, cell_w, CELL_H),
+            Rect::new(x, y, cell_w, cell_h),
             Color::rgba(214, 222, 235, 200),
         );
         if let Some(cell) = tab
@@ -1046,8 +1106,8 @@ fn draw_pane(
                     p,
                     cell.ch.encode_utf8(&mut buf),
                     x,
-                    y + CELL_H - 4.0,
-                    FONT_SIZE,
+                    y + cell_h - 4.0,
+                    app.font_size,
                     BODY_BG,
                 );
             }
@@ -1094,7 +1154,112 @@ fn draw_pane(
     }
 }
 
-fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32, cols: usize, rows: usize) -> bool {
+/// Pane rectangles: (primary, secondary) — secondary None unsplit.
+fn pane_rects(app: &App, w: f32, h: f32) -> (Rect, Option<Rect>) {
+    let area = body_area(w, h);
+    match &app.split {
+        Some((layout, _)) => {
+            let (primary, secondary, _) = layout.rects(area);
+            (primary, Some(secondary))
+        }
+        None => (area, None),
+    }
+}
+
+/// Map a point inside a pane to an absolute cell position.
+fn cell_at(
+    text: &Text,
+    app: &App,
+    tab: &TabSession,
+    rect: Rect,
+    header: bool,
+    pt: Point,
+) -> CellPos {
+    let head = if header { PANE_HEADER_H } else { 0.0 };
+    let cell_w = text.mono_cell_w(app.font_size);
+    let col = (((pt.x - rect.x() - 12.0) / cell_w).floor() as isize)
+        .clamp(0, tab.cols().saturating_sub(1) as isize) as usize;
+    let row = (((pt.y - rect.y() - head - 6.0) / cell_h(app.font_size)).floor() as isize)
+        .clamp(0, tab.rows().saturating_sub(1) as isize) as usize;
+    CellPos::new(tab.top_line() + row, col)
+}
+
+/// Open a detected link with the OS handler. Only the kinds
+/// links.rs detects; URLs go through the http(s)-only opener,
+/// e-mail becomes a mailto: path-open, file paths open with the
+/// default app (resolved against the pane cwd when relative).
+fn open_link(app: &mut App, kind: LinkKind, target: &str, cwd: &std::path::Path) {
+    let result = match kind {
+        LinkKind::Url if target.starts_with("http://") || target.starts_with("https://") => {
+            platform::shell::open_url(target)
+        }
+        LinkKind::Url => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "only http(s) links open from the terminal",
+        )),
+        LinkKind::Email => {
+            platform::shell::open_path(std::path::Path::new(&format!("mailto:{target}")))
+        }
+        LinkKind::FilePath => {
+            let path = std::path::Path::new(target);
+            let resolved = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                cwd.join(path)
+            };
+            if resolved.exists() {
+                platform::shell::open_path(&resolved)
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!("{} does not exist", resolved.display()),
+                ))
+            }
+        }
+    };
+    app.notice = Some(match result {
+        Ok(()) => format!("Opened {target}"),
+        Err(e) => format!("Could not open {target}: {e}"),
+    });
+}
+
+/// Copy the current selection (queued for the main loop, which
+/// owns the window/clipboard). Returns false with no selection.
+fn copy_selection(app: &mut App) -> bool {
+    let Some(sel) = app.selection else {
+        return false;
+    };
+    let lines = match sel.pane {
+        PaneId::Primary => app.tabs.active().map(|t| t.search_lines()),
+        PaneId::Secondary => app.split.as_ref().map(|(_, t)| t.search_lines()),
+    };
+    let Some(lines) = lines else {
+        return false;
+    };
+    let text = sel.extract(&lines);
+    if text.is_empty() {
+        return false;
+    }
+    let chars = text.chars().count();
+    app.pending_copy = Some(text);
+    app.notice = Some(format!(
+        "Copied {chars} character{} \u{b7} Ctrl+Shift+V pastes",
+        if chars == 1 { "" } else { "s" }
+    ));
+    true
+}
+
+fn click(
+    app: &mut App,
+    text: &Text,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    cols: usize,
+    rows: usize,
+    modifiers: Modifiers,
+) -> bool {
     let pt = Point::new(x, y);
     if app.find_open {
         let (card, prev, next, close) = find_layout(w);
@@ -1121,6 +1286,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32, cols: usize, rows: usize
         }
         if tab_rect(i, w, count).contains(pt) {
             app.tabs.activate(i);
+            app.selection = None;
             if let Some((layout, _)) = &mut app.split {
                 layout.focus = PaneFocus::Primary;
             }
@@ -1146,24 +1312,79 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32, cols: usize, rows: usize
             return true;
         }
     }
-    // Body: divider drag, pane close, pane focus.
+    // Body: divider drag, pane close, pane focus, then text
+    // selection / Ctrl+click link opening.
     let area = body_area(w, h);
     if let Some((layout, _)) = &app.split {
         let (_, secondary_rect, _) = layout.rects(area);
         if pane_close_rect(secondary_rect).contains(pt) {
             app.close_split();
+            app.selection = None;
             return true;
         }
         if layout.divider_contains(area, pt) {
             app.dragging_divider = true;
             return true;
         }
-        if let Some(focus) = layout.pane_at(area, pt) {
-            if let Some((layout, _)) = &mut app.split {
-                layout.focus = focus;
-            }
+    }
+    if !area.contains(pt) {
+        return true;
+    }
+    let (primary_rect, secondary_rect) = pane_rects(app, w, h);
+    let (pane_id, rect, header) = match secondary_rect {
+        Some(r) if r.contains(pt) => (PaneId::Secondary, r, true),
+        _ => (PaneId::Primary, primary_rect, app.split.is_some()),
+    };
+    if let Some((layout, _)) = &mut app.split {
+        layout.focus = match pane_id {
+            PaneId::Primary => PaneFocus::Primary,
+            PaneId::Secondary => PaneFocus::Secondary,
+        };
+    }
+    // Snapshot what we need from the session, then mutate app.
+    let (pos, line_text, cwd) = {
+        let tab = match pane_id {
+            PaneId::Primary => app.tabs.active(),
+            PaneId::Secondary => app.split.as_ref().map(|(_, t)| t),
+        };
+        let Some(tab) = tab else { return true };
+        let pos = cell_at(text, app, tab, rect, header, pt);
+        let row = pos.line - tab.top_line();
+        let line_text = tab
+            .visible_line(tab.scroll_offset, row)
+            .map(|line| line.iter().map(|c| c.ch).collect::<String>())
+            .unwrap_or_default();
+        (pos, line_text, tab.cwd.clone())
+    };
+    if modifiers.ctrl {
+        // Ctrl+click opens a detected link under the cursor.
+        let links = find_links(line_text.trim_end());
+        if let Some(link) = link_at(&links, pos.col).cloned() {
+            open_link(app, link.kind, &link.target, &cwd);
+            return true;
+        }
+        app.notice = Some("No link under the cursor \u{b7} Ctrl+click a URL or path".into());
+        return true;
+    }
+    // Double-click selects the word/path under the cursor.
+    let now = Instant::now();
+    let double = matches!(
+        app.last_click,
+        Some((at, pane, prev)) if pane == pane_id && prev == pos && now.duration_since(at) < Duration::from_millis(450)
+    );
+    app.last_click = Some((now, pane_id, pos));
+    if double {
+        if let Some((from, to)) = word_range(line_text.trim_end(), pos.col) {
+            let mut sel = Selection::start(pane_id, CellPos::new(pos.line, from));
+            sel.extend_to(CellPos::new(pos.line, to));
+            sel.finish();
+            app.selection = Some(sel);
+            app.notice = Some("Word selected \u{b7} Ctrl+Shift+C copies".into());
+            return true;
         }
     }
+    app.selection = Some(Selection::start(pane_id, pos));
+    app.notice = None;
     true
 }
 
@@ -1253,7 +1474,7 @@ fn main() {
     let (profile, cwd) = parse_args();
     let text = Text::load();
     let (w0, h0) = (1100u32, 700u32);
-    let (cols, rows) = grid_size(&text, w0 as f32, h0 as f32);
+    let (cols, rows) = grid_size(&text, w0 as f32, h0 as f32, FONT_SIZE);
     let mut app = App::new(cwd, profile);
     // Session restore (layout + cwd; shells respawn).
     let session_path = std::env::var_os("CRABBY_TERMINAL_SESSION").map(PathBuf::from);
@@ -1348,6 +1569,21 @@ fn main() {
         }
         app.blink_on = true;
     }
+    if std::env::var_os("CRABBY_TERMINAL_SELECT").is_some() {
+        // Screenshot QA: a finished drag selection over the first
+        // output lines of the active pane.
+        if let Some(tab) = app.tabs.active() {
+            let top = tab.top_line();
+            let mut sel = Selection::start(PaneId::Primary, CellPos::new(top, 0));
+            sel.extend_to(CellPos::new(top + 2, 38));
+            sel.finish();
+            app.selection = Some(sel);
+            app.notice = Some(
+                "Selected 3 lines \u{b7} Ctrl+Shift+C copies \u{b7} Ctrl+Shift+V pastes".into(),
+            );
+        }
+        app.blink_on = true;
+    }
     if let Ok(path) = std::env::var("CRABBY_TERMINAL_RENDER") {
         let (w, h) = (1280u32, 800u32);
         let (primary, secondary) = pane_sizes(&text, &app, w as f32, h as f32);
@@ -1381,9 +1617,12 @@ fn main() {
     };
     let (mut w, mut h) = window.size();
     loop {
-        let (cols, rows) = grid_size(&text, w as f32, h as f32);
+        let (cols, rows) = grid_size(&text, w as f32, h as f32, app.font_size);
         let (primary, secondary) = pane_sizes(&text, &app, w as f32, h as f32);
         let mut dirty = app.poll_all(primary, secondary);
+        if let Some(text) = app.pending_copy.take() {
+            window.set_clipboard_text(text);
+        }
         match window.next_event(Duration::from_millis(50)) {
             Some(Event::Close) => {
                 if let Some(path) = &session_path {
@@ -1403,21 +1642,68 @@ fn main() {
                     if let Some((layout, _)) = &mut app.split {
                         layout.drag_to(area, app.hover);
                     }
+                } else if matches!(&app.selection, Some(sel) if sel.dragging) {
+                    let pane_id = app.selection.unwrap().pane;
+                    let (primary_rect, secondary_rect) = pane_rects(&app, w as f32, h as f32);
+                    let (rect, header) = match (pane_id, secondary_rect) {
+                        (PaneId::Secondary, Some(r)) => (r, true),
+                        _ => (primary_rect, app.split.is_some()),
+                    };
+                    let pos = {
+                        let tab = match pane_id {
+                            PaneId::Primary => app.tabs.active(),
+                            PaneId::Secondary => app.split.as_ref().map(|(_, t)| t),
+                        };
+                        tab.map(|tab| cell_at(&text, &app, tab, rect, header, app.hover))
+                    };
+                    if let (Some(pos), Some(sel)) = (pos, &mut app.selection) {
+                        sel.extend_to(pos);
+                    }
                 }
                 dirty = true;
             }
             Some(Event::MouseUp { .. }) => {
                 app.dragging_divider = false;
+                if let Some(sel) = &mut app.selection {
+                    if sel.dragging {
+                        sel.finish();
+                        if sel.is_empty() {
+                            // A plain click: focus only, no selection.
+                            app.selection = None;
+                        } else {
+                            app.notice = Some("Text selected \u{b7} Ctrl+Shift+C copies".into());
+                        }
+                    }
+                }
                 dirty = true;
             }
             Some(Event::MouseDown {
                 x,
                 y,
                 button: MouseButton::Left,
-                ..
+                modifiers,
             }) => {
-                if !click(&mut app, x as f32, y as f32, w as f32, h as f32, cols, rows) {
+                if !click(
+                    &mut app, &text, x as f32, y as f32, w as f32, h as f32, cols, rows, modifiers,
+                ) {
                     break;
+                }
+                dirty = true;
+            }
+            Some(Event::PasteText(pasted)) => {
+                let clean = sanitize_paste(&pasted);
+                if !clean.is_empty() {
+                    if paste_submits(&pasted) {
+                        app.notice = Some(
+                            "Pasted multi-line text \u{2014} each line runs as a command".into(),
+                        );
+                    } else {
+                        app.notice = Some("Pasted from clipboard".into());
+                    }
+                    app.selection = None;
+                    if let Some(tab) = app.focused_mut() {
+                        tab.send_text(&clean);
+                    }
                 }
                 dirty = true;
             }
@@ -1449,8 +1735,12 @@ fn main() {
                         app.find_query.push_str(&clean);
                         app.refresh_find(true);
                     }
-                } else if let Some(tab) = app.focused_mut() {
-                    tab.send_text(&s);
+                } else {
+                    app.selection = None;
+                    app.notice = None;
+                    if let Some(tab) = app.focused_mut() {
+                        tab.send_text(&s);
+                    }
                 }
                 dirty = true;
             }
@@ -1485,6 +1775,37 @@ fn main() {
                 }
                 if !handled {
                     match key {
+                        Key::Char(c) if shortcut && c.eq_ignore_ascii_case(&'c') => {
+                            if !copy_selection(&mut app) {
+                                app.notice = Some(
+                                    "Nothing selected \u{b7} drag over text or double-click a word"
+                                        .into(),
+                                );
+                            }
+                        }
+                        Key::Char(c) if shortcut && c.eq_ignore_ascii_case(&'v') => {
+                            window.request_clipboard_text();
+                        }
+                        Key::Char(c)
+                            if modifiers.ctrl && !modifiers.alt && (c == '=' || c == '+') =>
+                        {
+                            app.font_size = (app.font_size + 1.0).min(28.0);
+                            app.notice = Some(format!(
+                                "Font size {:.0}pt \u{b7} Ctrl+0 resets",
+                                app.font_size
+                            ));
+                        }
+                        Key::Char(c) if modifiers.ctrl && !modifiers.alt && c == '-' => {
+                            app.font_size = (app.font_size - 1.0).max(9.0);
+                            app.notice = Some(format!(
+                                "Font size {:.0}pt \u{b7} Ctrl+0 resets",
+                                app.font_size
+                            ));
+                        }
+                        Key::Char(c) if modifiers.ctrl && !modifiers.alt && c == '0' => {
+                            app.font_size = FONT_SIZE;
+                            app.notice = Some(format!("Font size {:.0}pt", app.font_size));
+                        }
                         Key::Char(c) if shortcut && c.eq_ignore_ascii_case(&'f') => {
                             app.find_open = !app.find_open;
                             if app.find_open {

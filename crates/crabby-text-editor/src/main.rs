@@ -11,22 +11,35 @@
 //! sidebar (click a symbol to jump) and a minimap strip (click or
 //! drag to scroll). Outline is line-shape based, not a parser.
 //!
+//! Session: theme/font/outline settings, open tabs (path, caret,
+//! scroll), recent files and unsaved-buffer recovery are kept in a
+//! per-user session file (session.rs) and restored on launch;
+//! files changed on disk by another program reload automatically
+//! when the tab is clean, and warn (keeping your edits) when dirty.
+//! CRABBY_EDIT_SESSION=<path> relocates the session file,
+//! CRABBY_EDIT_SESSION=off disables persistence.
+//!
 //! Usage: crabby-text-editor [FILE...]
 //! Env hooks for screenshots/tests:
 //!   CRABBY_EDIT_RENDER=/path/out.ppm  headless render, then exit
 //!   CRABBY_EDIT_DEMO=1                seed sample tabs + find bar
 //!   CRABBY_EDIT_THEME=light|dark|glass  initial theme (default dark)
+//!   CRABBY_EDIT_RECOVERED=1  demo: recovered unsaved tab (QA)
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::time::SystemTime;
 use std::time::{Duration, Instant};
 
 use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
+use crabby_text_editor::session::{
+    default_session_path, SessionState, TabState, ThemeChoice, MAX_RECOVERY_BYTES,
+};
 use crabby_text_editor::snippets::{by_prefix, TabStopSession};
 use crabby_text_editor::{
-    compute_folds, highlight, Editor, FoldState, Language, MinimapKind, TokenKind,
+    compute_folds, highlight, Document, Editor, FoldState, Language, MinimapKind, TokenKind,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, CursorShape, Event, Key, Modifiers, MouseButton, WindowConfig};
@@ -171,6 +184,16 @@ struct App {
     snippet: Option<TabStopSession>,
     last_click: Option<(Instant, usize)>,
     hover: Point,
+    /// Session file (None = persistence off / demo).
+    session_path: Option<PathBuf>,
+    recent: Vec<PathBuf>,
+    /// (mtime, len) last seen per open file, for external-change
+    /// detection.
+    file_stamps: HashMap<PathBuf, (SystemTime, u64)>,
+    /// Stamp we already warned about per dirty file.
+    external_warned: HashMap<PathBuf, (SystemTime, u64)>,
+    last_session_save: Instant,
+    last_external_check: Instant,
 }
 
 impl App {
@@ -201,7 +224,239 @@ impl App {
             snippet: None,
             last_click: None,
             hover: Point::ZERO,
+            session_path: None,
+            recent: Vec::new(),
+            file_stamps: HashMap::new(),
+            external_warned: HashMap::new(),
+            last_session_save: Instant::now(),
+            last_external_check: Instant::now(),
         }
+    }
+
+    fn theme_choice(&self) -> ThemeChoice {
+        match self.theme.kind {
+            ThemeKind::Light => ThemeChoice::Light,
+            ThemeKind::Dark => ThemeChoice::Dark,
+            ThemeKind::Glass => ThemeChoice::Glass,
+        }
+    }
+
+    fn note_recent(&mut self, path: PathBuf) {
+        self.recent.retain(|p| p != &path);
+        self.recent.insert(0, path);
+        self.recent
+            .truncate(crabby_text_editor::session::MAX_RECENT);
+    }
+
+    fn stamp_file(&mut self, path: &PathBuf) {
+        if let Ok(meta) = std::fs::metadata(path) {
+            if let Ok(mtime) = meta.modified() {
+                self.file_stamps.insert(path.clone(), (mtime, meta.len()));
+            }
+        }
+    }
+
+    fn snapshot_session(&self) -> SessionState {
+        SessionState {
+            theme: self.theme_choice(),
+            font_size: self.font_size,
+            outline_open: self.outline_open,
+            tabs: self
+                .editor
+                .tabs
+                .iter()
+                .map(|doc| TabState {
+                    path: doc.path.clone(),
+                    cursor: doc.cursor,
+                    scroll_line: doc.scroll_line,
+                    recovery: if doc.dirty && doc.text.len() <= MAX_RECOVERY_BYTES {
+                        Some(doc.text.clone())
+                    } else {
+                        None
+                    },
+                })
+                .collect(),
+            active: self.editor.active,
+            recent: self.recent.clone(),
+        }
+    }
+
+    /// Write the session file atomically (tmp + rename) so a
+    /// crash mid-write cannot corrupt the recovery copy.
+    fn save_session(&mut self) {
+        let Some(path) = self.session_path.clone() else {
+            return;
+        };
+        self.last_session_save = Instant::now();
+        let text = self.snapshot_session().serialize();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp = path.with_extension("txt.tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+
+    /// Restore settings/recent, and (when `restore_tabs`) the tab
+    /// set with caret/scroll and any recovered unsaved buffers.
+    /// Returns a status line describing what happened.
+    fn restore_session(&mut self, state: SessionState, restore_tabs: bool) -> String {
+        let kind = match state.theme {
+            ThemeChoice::Light => ThemeKind::Light,
+            ThemeChoice::Dark => ThemeKind::Dark,
+            ThemeChoice::Glass => ThemeKind::Glass,
+        };
+        self.theme = suite::theme_for(kind);
+        self.dark = kind != ThemeKind::Light;
+        self.font_size = state.font_size;
+        self.outline_open = state.outline_open;
+        self.recent = state.recent.clone();
+        if !restore_tabs || state.tabs.is_empty() {
+            return "Ready".into();
+        }
+        let mut tabs: Vec<Document> = Vec::new();
+        let mut recovered = 0usize;
+        let mut missing = 0usize;
+        for (i, tab) in state.tabs.iter().enumerate() {
+            let mut doc = match (&tab.path, &tab.recovery) {
+                (Some(path), recovery) => match std::fs::read(path) {
+                    Ok(bytes) => match Document::from_bytes(path.clone(), &bytes) {
+                        Ok(mut doc) => {
+                            if let Some(text) = recovery {
+                                if *text != doc.text {
+                                    doc.text = text.clone();
+                                    doc.dirty = true;
+                                    recovered += 1;
+                                }
+                            }
+                            doc
+                        }
+                        Err(_) => {
+                            missing += 1;
+                            continue;
+                        }
+                    },
+                    Err(_) => {
+                        // File gone: keep the recovered buffer as
+                        // an untitled tab rather than losing it.
+                        match recovery {
+                            Some(text) => {
+                                let mut doc = Document::untitled(i + 1);
+                                doc.text = text.clone();
+                                doc.dirty = true;
+                                recovered += 1;
+                                missing += 1;
+                                doc
+                            }
+                            None => {
+                                missing += 1;
+                                continue;
+                            }
+                        }
+                    }
+                },
+                (None, Some(text)) => {
+                    let mut doc = Document::untitled(i + 1);
+                    doc.text = text.clone();
+                    doc.dirty = true;
+                    recovered += 1;
+                    doc
+                }
+                (None, None) => continue,
+            };
+            doc.cursor = tab.cursor.min(doc.text.len());
+            while doc.cursor > 0 && !doc.text.is_char_boundary(doc.cursor) {
+                doc.cursor -= 1;
+            }
+            doc.anchor = doc.cursor;
+            doc.scroll_line = tab.scroll_line.min(doc.line_count().saturating_sub(1));
+            tabs.push(doc);
+        }
+        if tabs.is_empty() {
+            return "Ready".into();
+        }
+        self.editor.tabs = tabs;
+        self.editor.active = state.active.min(self.editor.tabs.len() - 1);
+        let paths: Vec<PathBuf> = self
+            .editor
+            .tabs
+            .iter()
+            .filter_map(|d| d.path.clone())
+            .collect();
+        for path in paths {
+            self.stamp_file(&path);
+        }
+        let mut status = format!(
+            "Session restored \u{b7} {} tab{}",
+            self.editor.tabs.len(),
+            if self.editor.tabs.len() == 1 { "" } else { "s" }
+        );
+        if recovered > 0 {
+            status.push_str(&format!(
+                " \u{b7} {recovered} unsaved buffer{} recovered (not yet saved to disk)",
+                if recovered == 1 { "" } else { "s" }
+            ));
+        }
+        if missing > 0 {
+            status.push_str(&format!(" \u{b7} {missing} file(s) no longer on disk"));
+        }
+        status
+    }
+
+    /// Files changed on disk by another program: reload clean
+    /// tabs in place; warn once per change on dirty tabs and keep
+    /// the user's edits (Save overwrites, as in VS Code/Notepad++).
+    fn check_external_changes(&mut self) -> bool {
+        self.last_external_check = Instant::now();
+        let mut changed_ui = false;
+        for idx in 0..self.editor.tabs.len() {
+            let Some(path) = self.editor.tabs[idx].path.clone() else {
+                continue;
+            };
+            let Ok(meta) = std::fs::metadata(&path) else {
+                continue;
+            };
+            let Ok(mtime) = meta.modified() else {
+                continue;
+            };
+            let stamp = (mtime, meta.len());
+            match self.file_stamps.get(&path) {
+                None => {
+                    self.file_stamps.insert(path, stamp);
+                }
+                Some(&known) if known == stamp => {}
+                Some(_) => {
+                    if self.editor.tabs[idx].dirty {
+                        if self.external_warned.get(&path) != Some(&stamp) {
+                            self.external_warned.insert(path.clone(), stamp);
+                            self.status = format!(
+                                "{} changed on disk \u{2014} your unsaved edits are kept; Save overwrites",
+                                self.editor.tabs[idx].title()
+                            );
+                            changed_ui = true;
+                        }
+                    } else if let Ok(bytes) = std::fs::read(&path) {
+                        if let Ok(mut doc) = Document::from_bytes(path.clone(), &bytes) {
+                            let old = &self.editor.tabs[idx];
+                            doc.cursor = old.cursor.min(doc.text.len());
+                            while doc.cursor > 0 && !doc.text.is_char_boundary(doc.cursor) {
+                                doc.cursor -= 1;
+                            }
+                            doc.anchor = doc.cursor;
+                            doc.scroll_line =
+                                old.scroll_line.min(doc.line_count().saturating_sub(1));
+                            let title = doc.title();
+                            self.editor.tabs[idx] = doc;
+                            self.file_stamps.insert(path.clone(), stamp);
+                            self.status = format!("Reloaded {title} (changed on disk)");
+                            changed_ui = true;
+                        }
+                    }
+                }
+            }
+        }
+        changed_ui
     }
 
     fn line_height(&self) -> f32 {
@@ -241,6 +496,9 @@ impl App {
                 match std::fs::write(&path, bytes) {
                     Ok(()) => {
                         self.editor.doc_mut().mark_saved(path.clone());
+                        self.stamp_file(&path);
+                        self.note_recent(path.clone());
+                        self.external_warned.remove(&path);
                         self.status = if lossy > 0 {
                             format!(
                                 "Saved {} ({lossy} characters not representable in {}, written as ?)",
@@ -272,8 +530,10 @@ impl App {
         }
         let path = expand_home(&raw);
         match mode {
-            Some(PathMode::Open) => match self.editor.open_path(path) {
+            Some(PathMode::Open) => match self.editor.open_path(path.clone()) {
                 Ok(_) => {
+                    self.stamp_file(&path);
+                    self.note_recent(path);
                     let doc = self.editor.doc();
                     self.status = if doc.decode_had_errors {
                         format!(
@@ -293,6 +553,8 @@ impl App {
                 match std::fs::write(&path, bytes) {
                     Ok(()) => {
                         self.editor.doc_mut().mark_saved(path.clone());
+                        self.stamp_file(&path);
+                        self.note_recent(path.clone());
                         self.status = format!("Saved {}", path.display());
                     }
                     Err(e) => self.status = format!("Save failed: {e}"),
@@ -1619,7 +1881,8 @@ Usage: crabby-text-editor [FILE...]
 Shortcuts: Ctrl+N/O/S/W/Q tabs+files, Ctrl+F/H find/replace,
 Ctrl+Z/Y undo/redo, Ctrl+/ comment, Ctrl+D duplicate line, Ctrl+G go to line,
 Ctrl+Shift+K delete line, Ctrl+Shift+O outline, Ctrl+Tab cycle tabs,
-Ctrl+=/- font size. Multi-cursor: Ctrl+Shift+D add occurrence,
+Ctrl+=/- font size. Session (tabs, settings, unsaved-buffer
+recovery) restores on launch; CRABBY_EDIT_SESSION=off disables. Multi-cursor: Ctrl+Shift+D add occurrence,
 Ctrl+Shift+L all occurrences, Ctrl+Alt+Up/Down add cursor, Alt+click,
 Esc collapse. Folding: Ctrl+Shift+[ / ] or gutter chevron.
 Snippets: type a prefix (fn, impl, for, test...) then Tab.
@@ -1659,10 +1922,48 @@ Outline + minimap: click to jump/scroll."
         app.run_action(Action::Goto);
         app.goto_text = "12:5".into();
     }
+    // Session persistence: settings + recent always restore;
+    // tabs restore only when no files were named on the command
+    // line. Demo mode never touches the real session file.
+    if !demo {
+        app.session_path = match std::env::var("CRABBY_EDIT_SESSION").as_deref() {
+            Ok("off") => None,
+            Ok(path) => Some(PathBuf::from(path)),
+            Err(_) => default_session_path(),
+        };
+        if let Some(path) = &app.session_path {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                match SessionState::parse(&text) {
+                    Ok(state) => {
+                        let has_files = args.iter().any(|a| !a.starts_with('-'));
+                        app.status = app.restore_session(state, !has_files);
+                    }
+                    Err(e) => {
+                        app.status = format!("Session not restored: {e}");
+                    }
+                }
+            }
+        }
+    }
+    if demo && std::env::var_os("CRABBY_EDIT_RECOVERED").is_some() {
+        // Screenshot QA: a recovered unsaved buffer, clearly
+        // labelled as not yet on disk.
+        app.find_open = false;
+        app.focus = Focus::Editor;
+        app.editor.active = 2;
+        app.status =
+            "Session restored \u{b7} 3 tabs \u{b7} 1 unsaved buffer recovered (not yet saved to disk)"
+                .into();
+    }
     for arg in &args {
         if !arg.starts_with('-') {
-            if let Err(e) = app.editor.open_path(PathBuf::from(arg)) {
-                app.status = e;
+            let path = PathBuf::from(arg);
+            match app.editor.open_path(path.clone()) {
+                Ok(_) => {
+                    app.stamp_file(&path);
+                    app.note_recent(path);
+                }
+                Err(e) => app.status = e,
             }
         }
     }
@@ -1706,6 +2007,16 @@ Outline + minimap: click to jump/scroll."
     let mut last_blink = true;
     let mut dirty = true;
     loop {
+        if app.last_external_check.elapsed() > Duration::from_secs(2)
+            && app.check_external_changes()
+        {
+            dirty = true;
+        }
+        if app.session_path.is_some() && app.last_session_save.elapsed() > Duration::from_secs(10) {
+            // Recovery copy stays fresh while editing, not only
+            // on a clean quit.
+            app.save_session();
+        }
         let blink_on = (start.elapsed().as_millis() / 530) % 2 == 0;
         if blink_on != last_blink {
             last_blink = blink_on;
@@ -1718,6 +2029,7 @@ Outline + minimap: click to jump/scroll."
                     app.status = "Unsaved changes — close again to discard".into();
                     dirty = true;
                 } else {
+                    app.save_session();
                     break;
                 }
             }
@@ -1771,8 +2083,12 @@ Outline + minimap: click to jump/scroll."
             }
             Some(Event::DropFiles { paths, .. }) => {
                 for path in paths {
-                    if let Err(e) = app.editor.open_path(path) {
-                        app.status = e;
+                    match app.editor.open_path(path.clone()) {
+                        Ok(_) => {
+                            app.stamp_file(&path);
+                            app.note_recent(path);
+                        }
+                        Err(e) => app.status = e,
                     }
                 }
                 dirty = true;
@@ -1820,6 +2136,7 @@ Outline + minimap: click to jump/scroll."
                 modifiers,
             }) => {
                 if handle_key(&mut app, key, modifiers, &mut window) {
+                    app.save_session();
                     break; // quit confirmed
                 }
                 dirty = true;

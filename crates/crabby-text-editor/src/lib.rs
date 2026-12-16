@@ -24,6 +24,7 @@ pub mod encoding;
 pub mod folding;
 pub mod multicursor;
 pub mod outline;
+pub mod session;
 pub mod snippets;
 
 pub use agent::{
