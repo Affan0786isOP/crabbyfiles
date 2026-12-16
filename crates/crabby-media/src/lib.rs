@@ -30,6 +30,12 @@
 //!   conversion; the engine retries a rate-rejecting device at
 //!   standard rates behind it instead of dropping to silence.
 //!
+//! //! - [`smart`]: rule-based smart playlists (match all/any, sort,
+//!   limit, presets, text persistence) over library + track stats.
+//! - [`analysis`]: waveform buckets, loudness (peak/RMS/crest dBFS),
+//!   Hann-windowed radix-2 FFT, log-band spectrogram, spectral
+//!   centroid from decoded/synthetic PCM.
+//!
 //! Video decoding/output is still a labeled stub (no codec), and
 //! the demo catalog keeps [`player::StubOutput`]; real folders use
 //! the engine. The binary (`src/main.rs`) renders the library +
@@ -38,6 +44,7 @@
 //! file headlessly and prints codec/format/duration/peak stats.
 
 pub mod agent;
+pub mod analysis;
 pub mod decoder;
 pub mod demo;
 pub mod flac;
@@ -50,6 +57,7 @@ pub mod output;
 pub mod player;
 pub mod playlist;
 pub mod resample;
+pub mod smart;
 pub mod subtitles;
 pub mod track;
 pub mod vorbis;
@@ -66,7 +74,15 @@ pub use opus::{parse_opus_head, parse_opus_packet, OpusHead, OpusMode, OpusPacke
 pub use output::{Engine, EngineOutput, NullSink, PcmSink, PipeSink, ResamplingSink};
 pub use player::{AudioOutput, OutputBackend, PlaybackState, Player, RepeatMode, StubOutput};
 pub use playlist::{Playlist, RecentlyPlayed};
+pub use analysis::{
+    dominant_frequency, downmix, fft_magnitudes, loudness, spectral_centroid, spectrogram,
+    synthetic_pcm, waveform_buckets, zero_crossing_rate, Loudness, Spectrogram, WaveBucket,
+};
 pub use resample::Resampler;
+pub use smart::{
+    presets as smart_presets, stats_from_recent, MatchMode, Rule, RuleField, RuleOp, RuleValue,
+    SmartPlaylist, SmartSort, StatsMap, TrackStats,
+};
 pub use subtitles::{Cue, CueSheet, SubtitleFormat, SubtitleSelection, SubtitleTrack};
 pub use track::{classify_extension, classify_path, format_duration, MediaKind, Track};
 pub use vorbis::{VorbisDecoder, VorbisSetup};

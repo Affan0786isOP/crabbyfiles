@@ -1,0 +1,697 @@
+//! Smart playlists: rule-based, self-updating track selection, the
+//! iTunes/Music-app model. A [`SmartPlaylist`] is a set of
+//! [`Rule`]s combined with match-all / match-any, an ordering, and
+//! an optional limit ("25 most played", "jazz from the 60s under
+//! 6 minutes"). Evaluation is a pure function of the library plus
+//! per-track [`TrackStats`] (rating, play count, last played,
+//! added order) so it is fully testable and clock-free: "now" is
+//! injected for recency rules.
+//!
+//! Rules serialize to a compact text form for persistence; unknown
+//! lines are ignored on parse (forward compatibility).
+
+use std::collections::HashMap;
+
+use crate::library::Library;
+use crate::playlist::RecentlyPlayed;
+use crate::track::{format_duration, MediaKind, Track};
+
+/// Per-track listening stats the library catalog itself does not
+/// carry. Missing entries read as zeros / never played.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TrackStats {
+    /// 0 = unrated, 1..=5 stars.
+    pub rating: u8,
+    pub play_count: u32,
+    /// Unix seconds; 0 = never played.
+    pub last_played_secs: u64,
+    /// Monotonic add order (higher = added later).
+    pub added_seq: u64,
+}
+
+pub type StatsMap = HashMap<u64, TrackStats>;
+
+/// Build stats from recently-played history (play counts + last
+/// played) layered over add order = track id order.
+pub fn stats_from_recent(library: &Library, recent: &RecentlyPlayed) -> StatsMap {
+    let mut map = StatsMap::new();
+    for track in library.tracks() {
+        map.insert(
+            track.id,
+            TrackStats {
+                rating: 0,
+                play_count: recent.play_count(track.id),
+                last_played_secs: recent.last_played(track.id).unwrap_or(0),
+                added_seq: track.id,
+            },
+        );
+    }
+    map
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleField {
+    Title,
+    Artist,
+    Album,
+    Genre,
+    Kind,
+    Year,
+    DurationSecs,
+    Rating,
+    PlayCount,
+    LastPlayedDaysAgo,
+    AddedWithinDays,
+}
+
+impl RuleField {
+    pub fn label(self) -> &'static str {
+        match self {
+            RuleField::Title => "Title",
+            RuleField::Artist => "Artist",
+            RuleField::Album => "Album",
+            RuleField::Genre => "Genre",
+            RuleField::Kind => "Kind",
+            RuleField::Year => "Year",
+            RuleField::DurationSecs => "Duration",
+            RuleField::Rating => "Rating",
+            RuleField::PlayCount => "Play count",
+            RuleField::LastPlayedDaysAgo => "Last played (days ago)",
+            RuleField::AddedWithinDays => "Added within (days)",
+        }
+    }
+
+    fn is_text(self) -> bool {
+        matches!(
+            self,
+            RuleField::Title
+                | RuleField::Artist
+                | RuleField::Album
+                | RuleField::Genre
+                | RuleField::Kind
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleOp {
+    Contains,
+    DoesNotContain,
+    Is,
+    IsNot,
+    GreaterThan,
+    LessThan,
+    AtLeast,
+    AtMost,
+    Between,
+}
+
+impl RuleOp {
+    pub fn label(self) -> &'static str {
+        match self {
+            RuleOp::Contains => "contains",
+            RuleOp::DoesNotContain => "does not contain",
+            RuleOp::Is => "is",
+            RuleOp::IsNot => "is not",
+            RuleOp::GreaterThan => "is greater than",
+            RuleOp::LessThan => "is less than",
+            RuleOp::AtLeast => "is at least",
+            RuleOp::AtMost => "is at most",
+            RuleOp::Between => "is between",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum RuleValue {
+    Text(String),
+    Number(f64),
+    Range(f64, f64),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rule {
+    pub field: RuleField,
+    pub op: RuleOp,
+    pub value: RuleValue,
+}
+
+impl Rule {
+    pub fn text(field: RuleField, op: RuleOp, value: impl Into<String>) -> Rule {
+        Rule {
+            field,
+            op,
+            value: RuleValue::Text(value.into()),
+        }
+    }
+
+    pub fn number(field: RuleField, op: RuleOp, value: f64) -> Rule {
+        Rule {
+            field,
+            op,
+            value: RuleValue::Number(value),
+        }
+    }
+
+    pub fn between(field: RuleField, lo: f64, hi: f64) -> Rule {
+        Rule {
+            field,
+            op: RuleOp::Between,
+            value: RuleValue::Range(lo.min(hi), lo.max(hi)),
+        }
+    }
+
+    fn text_of(&self, track: &Track) -> String {
+        match self.field {
+            RuleField::Title => track.title.clone(),
+            RuleField::Artist => track.display_artist().to_string(),
+            RuleField::Album => track.display_album().to_string(),
+            RuleField::Genre => track.genre.clone(),
+            RuleField::Kind => track.kind.label().to_string(),
+            _ => String::new(),
+        }
+    }
+
+    fn number_of(&self, track: &Track, stats: &TrackStats, now_secs: u64) -> Option<f64> {
+        match self.field {
+            RuleField::Year => track.year.map(|y| y as f64),
+            RuleField::DurationSecs => track.duration_secs,
+            RuleField::Rating => Some(stats.rating.min(5) as f64),
+            RuleField::PlayCount => Some(stats.play_count as f64),
+            RuleField::LastPlayedDaysAgo => {
+                if stats.last_played_secs == 0 {
+                    // Never played counts as "long ago" so
+                    // "not played in 90 days" includes it.
+                    Some(f64::INFINITY)
+                } else {
+                    Some(now_secs.saturating_sub(stats.last_played_secs) as f64 / 86_400.0)
+                }
+            }
+            RuleField::AddedWithinDays => {
+                // added_seq is an order, not a timestamp; the caller
+                // maps recency through stats when they have real
+                // dates. Here: days since epoch of added_seq is
+                // meaningless, so treat added_seq as a Unix time
+                // when it looks like one (> 2001-09-09), else None.
+                if stats.added_seq > 1_000_000_000 {
+                    Some(now_secs.saturating_sub(stats.added_seq) as f64 / 86_400.0)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub fn matches(&self, track: &Track, stats: &TrackStats, now_secs: u64) -> bool {
+        if self.field.is_text() {
+            let hay = self.text_of(track).to_ascii_lowercase();
+            let needle = match &self.value {
+                RuleValue::Text(t) => t.to_ascii_lowercase(),
+                _ => return false,
+            };
+            return match self.op {
+                RuleOp::Contains => hay.contains(&needle),
+                RuleOp::DoesNotContain => !hay.contains(&needle),
+                RuleOp::Is => hay == needle,
+                RuleOp::IsNot => hay != needle,
+                _ => false,
+            };
+        }
+        let Some(actual) = self.number_of(track, stats, now_secs) else {
+            // Unknown year/duration never matches a numeric rule,
+            // including negations: we do not claim knowledge we lack.
+            return false;
+        };
+        match (&self.value, self.op) {
+            (RuleValue::Number(n), RuleOp::Is) => (actual - n).abs() < 0.5,
+            (RuleValue::Number(n), RuleOp::IsNot) => (actual - n).abs() >= 0.5,
+            (RuleValue::Number(n), RuleOp::GreaterThan) => actual > *n,
+            (RuleValue::Number(n), RuleOp::LessThan) => actual < *n,
+            (RuleValue::Number(n), RuleOp::AtLeast) => actual >= *n,
+            (RuleValue::Number(n), RuleOp::AtMost) => actual <= *n,
+            (RuleValue::Range(lo, hi), RuleOp::Between) => actual >= *lo && actual <= *hi,
+            _ => false,
+        }
+    }
+
+    /// Human-readable rule, e.g. `Genre contains "Jazz"`,
+    /// `Duration is less than 6:00`, `Rating is at least 4 stars`.
+    pub fn describe(&self) -> String {
+        let value = match (&self.value, self.field) {
+            (RuleValue::Text(t), _) => format!("\"{t}\""),
+            (RuleValue::Number(n), RuleField::DurationSecs) => {
+                format_duration(Some(*n))
+            }
+            (RuleValue::Number(n), RuleField::Rating) => format!("{} stars", *n as u32),
+            (RuleValue::Number(n), _) => {
+                if n.fract() == 0.0 {
+                    format!("{}", *n as i64)
+                } else {
+                    format!("{n:.1}")
+                }
+            }
+            (RuleValue::Range(lo, hi), RuleField::DurationSecs) => format!(
+                "{} and {}",
+                format_duration(Some(*lo)),
+                format_duration(Some(*hi))
+            ),
+            (RuleValue::Range(lo, hi), _) => format!("{} and {}", *lo as i64, *hi as i64),
+        };
+        format!("{} {} {}", self.field.label(), self.op.label(), value)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MatchMode {
+    #[default]
+    All,
+    Any,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SmartSort {
+    #[default]
+    Title,
+    Artist,
+    Album,
+    Year,
+    Duration,
+    PlayCount,
+    LastPlayed,
+    RecentlyAdded,
+    Rating,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SmartPlaylist {
+    pub name: String,
+    pub mode: MatchMode,
+    pub rules: Vec<Rule>,
+    pub sort: SmartSort,
+    pub descending: bool,
+    pub limit: Option<usize>,
+}
+
+impl SmartPlaylist {
+    pub fn new(name: impl Into<String>) -> Self {
+        SmartPlaylist {
+            name: name.into(),
+            mode: MatchMode::All,
+            rules: Vec::new(),
+            sort: SmartSort::Title,
+            descending: false,
+            limit: None,
+        }
+    }
+
+    pub fn with_rule(mut self, rule: Rule) -> Self {
+        self.rules.push(rule);
+        self
+    }
+
+    /// Evaluate against the library. Empty rule set matches
+    /// everything (a "whole library" smart playlist), then
+    /// sort + limit apply.
+    pub fn evaluate(&self, library: &Library, stats: &StatsMap, now_secs: u64) -> Vec<u64> {
+        let default_stats = TrackStats::default();
+        let mut hits: Vec<&Track> = library
+            .tracks()
+            .iter()
+            .filter(|track| {
+                let s = stats.get(&track.id).unwrap_or(&default_stats);
+                if self.rules.is_empty() {
+                    return true;
+                }
+                match self.mode {
+                    MatchMode::All => {
+                        self.rules.iter().all(|r| r.matches(track, s, now_secs))
+                    }
+                    MatchMode::Any => {
+                        self.rules.iter().any(|r| r.matches(track, s, now_secs))
+                    }
+                }
+            })
+            .collect();
+        let stat = |t: &Track| stats.get(&t.id).copied().unwrap_or_default();
+        let ci = |s: &str| s.to_ascii_lowercase();
+        hits.sort_by(|a, b| {
+            let ord = match self.sort {
+                SmartSort::Title => ci(&a.title).cmp(&ci(&b.title)),
+                SmartSort::Artist => ci(a.display_artist())
+                    .cmp(&ci(b.display_artist()))
+                    .then(ci(&a.title).cmp(&ci(&b.title))),
+                SmartSort::Album => ci(a.display_album())
+                    .cmp(&ci(b.display_album()))
+                    .then(a.track_no.cmp(&b.track_no)),
+                SmartSort::Year => a
+                    .year
+                    .unwrap_or(u32::MAX)
+                    .cmp(&b.year.unwrap_or(u32::MAX)),
+                SmartSort::Duration => a
+                    .duration_secs
+                    .unwrap_or(f64::INFINITY)
+                    .partial_cmp(&b.duration_secs.unwrap_or(f64::INFINITY))
+                    .unwrap_or(std::cmp::Ordering::Equal),
+                SmartSort::PlayCount => stat(a).play_count.cmp(&stat(b).play_count),
+                SmartSort::LastPlayed => {
+                    stat(a).last_played_secs.cmp(&stat(b).last_played_secs)
+                }
+                SmartSort::RecentlyAdded => stat(a).added_seq.cmp(&stat(b).added_seq),
+                SmartSort::Rating => stat(a).rating.cmp(&stat(b).rating),
+            };
+            if self.descending {
+                ord.reverse()
+            } else {
+                ord
+            }
+        });
+        if let Some(limit) = self.limit {
+            hits.truncate(limit);
+        }
+        hits.iter().map(|t| t.id).collect()
+    }
+
+    /// One-line summary for cards: `Match all: Genre contains
+    /// "Jazz" · Year is between 1950 and 1969 · limit 25`.
+    pub fn describe(&self) -> String {
+        let mode = match self.mode {
+            MatchMode::All => "Match all",
+            MatchMode::Any => "Match any",
+        };
+        let mut parts: Vec<String> = self.rules.iter().map(|r| r.describe()).collect();
+        if parts.is_empty() {
+            parts.push("Whole library".to_string());
+        }
+        let mut out = format!("{mode}: {}", parts.join(" · "));
+        if let Some(limit) = self.limit {
+            out.push_str(&format!(" · limit {limit}"));
+        }
+        out
+    }
+
+    /// Compact persistence form (one rule per line).
+    pub fn to_text(&self) -> String {
+        let mut out = format!(
+            "crabby-smart 1\nname {}\nmode {}\nsort {:?} {}\n",
+            self.name,
+            match self.mode {
+                MatchMode::All => "all",
+                MatchMode::Any => "any",
+            },
+            self.sort,
+            if self.descending { "desc" } else { "asc" },
+        );
+        if let Some(limit) = self.limit {
+            out.push_str(&format!("limit {limit}\n"));
+        }
+        for rule in &self.rules {
+            out.push_str(&format!("rule {:?} {:?} ", rule.field, rule.op));
+            match &rule.value {
+                RuleValue::Text(t) => out.push_str(&format!("text {t}\n")),
+                RuleValue::Number(n) => out.push_str(&format!("num {n}\n")),
+                RuleValue::Range(lo, hi) => out.push_str(&format!("range {lo} {hi}\n")),
+            }
+        }
+        out
+    }
+
+    pub fn from_text(text: &str) -> Option<SmartPlaylist> {
+        let mut lines = text.lines();
+        if !lines.next()?.trim().starts_with("crabby-smart ") {
+            return None;
+        }
+        let mut playlist = SmartPlaylist::new("Smart Playlist");
+        for line in lines {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("name ") {
+                playlist.name = rest.to_string();
+            } else if let Some(rest) = line.strip_prefix("mode ") {
+                playlist.mode = if rest == "any" {
+                    MatchMode::Any
+                } else {
+                    MatchMode::All
+                };
+            } else if let Some(rest) = line.strip_prefix("limit ") {
+                playlist.limit = rest.parse().ok();
+            } else if let Some(rest) = line.strip_prefix("sort ") {
+                let mut parts = rest.split_whitespace();
+                playlist.sort = match parts.next() {
+                    Some("Artist") => SmartSort::Artist,
+                    Some("Album") => SmartSort::Album,
+                    Some("Year") => SmartSort::Year,
+                    Some("Duration") => SmartSort::Duration,
+                    Some("PlayCount") => SmartSort::PlayCount,
+                    Some("LastPlayed") => SmartSort::LastPlayed,
+                    Some("RecentlyAdded") => SmartSort::RecentlyAdded,
+                    Some("Rating") => SmartSort::Rating,
+                    _ => SmartSort::Title,
+                };
+                playlist.descending = parts.next() == Some("desc");
+            } else if let Some(rest) = line.strip_prefix("rule ") {
+                if let Some(rule) = parse_rule(rest) {
+                    playlist.rules.push(rule);
+                }
+            }
+            // Unknown lines ignored (forward compatibility).
+        }
+        Some(playlist)
+    }
+}
+
+fn parse_rule(rest: &str) -> Option<Rule> {
+    let mut parts = rest.splitn(4, ' ');
+    let field = match parts.next()? {
+        "Title" => RuleField::Title,
+        "Artist" => RuleField::Artist,
+        "Album" => RuleField::Album,
+        "Genre" => RuleField::Genre,
+        "Kind" => RuleField::Kind,
+        "Year" => RuleField::Year,
+        "DurationSecs" => RuleField::DurationSecs,
+        "Rating" => RuleField::Rating,
+        "PlayCount" => RuleField::PlayCount,
+        "LastPlayedDaysAgo" => RuleField::LastPlayedDaysAgo,
+        "AddedWithinDays" => RuleField::AddedWithinDays,
+        _ => return None,
+    };
+    let op = match parts.next()? {
+        "Contains" => RuleOp::Contains,
+        "DoesNotContain" => RuleOp::DoesNotContain,
+        "Is" => RuleOp::Is,
+        "IsNot" => RuleOp::IsNot,
+        "GreaterThan" => RuleOp::GreaterThan,
+        "LessThan" => RuleOp::LessThan,
+        "AtLeast" => RuleOp::AtLeast,
+        "AtMost" => RuleOp::AtMost,
+        "Between" => RuleOp::Between,
+        _ => return None,
+    };
+    let kind = parts.next()?;
+    let value = parts.next().unwrap_or("");
+    let value = match kind {
+        "text" => RuleValue::Text(value.to_string()),
+        "num" => RuleValue::Number(value.parse().ok()?),
+        "range" => {
+            let mut nums = value.split_whitespace();
+            RuleValue::Range(nums.next()?.parse().ok()?, nums.next()?.parse().ok()?)
+        }
+        _ => return None,
+    };
+    Some(Rule { field, op, value })
+}
+
+/// Built-in smart playlists shown in the UI. Each is a real rule
+/// set evaluated live against the current library/stats.
+pub fn presets() -> Vec<SmartPlaylist> {
+    vec![
+        SmartPlaylist {
+            name: "Most Played".into(),
+            sort: SmartSort::PlayCount,
+            descending: true,
+            limit: Some(25),
+            ..SmartPlaylist::new("Most Played")
+        }
+        .with_rule(audio_only())
+        .with_rule(Rule::number(RuleField::PlayCount, RuleOp::AtLeast, 1.0)),
+        SmartPlaylist {
+            name: "Recently Added".into(),
+            sort: SmartSort::RecentlyAdded,
+            descending: true,
+            limit: Some(25),
+            ..SmartPlaylist::new("Recently Added")
+        }
+        .with_rule(audio_only()),
+        SmartPlaylist {
+            name: "Forgotten Favorites".into(),
+            sort: SmartSort::LastPlayed,
+            descending: false,
+            limit: Some(25),
+            ..SmartPlaylist::new("Forgotten Favorites")
+        }
+        .with_rule(audio_only())
+        .with_rule(Rule::number(RuleField::Rating, RuleOp::AtLeast, 4.0))
+        .with_rule(Rule::number(
+            RuleField::LastPlayedDaysAgo,
+            RuleOp::GreaterThan,
+            90.0,
+        )),
+        SmartPlaylist {
+            name: "Short & Sweet".into(),
+            sort: SmartSort::Duration,
+            descending: false,
+            limit: Some(50),
+            ..SmartPlaylist::new("Short & Sweet")
+        }
+        .with_rule(Rule::text(RuleField::Kind, RuleOp::Is, "Audio"))
+        .with_rule(Rule::number(
+            RuleField::DurationSecs,
+            RuleOp::LessThan,
+            210.0,
+        )),
+        SmartPlaylist {
+            name: "Long Listen".into(),
+            sort: SmartSort::Duration,
+            descending: true,
+            limit: Some(25),
+            ..SmartPlaylist::new("Long Listen")
+        }
+        .with_rule(Rule::text(RuleField::Kind, RuleOp::Is, "Audio"))
+        .with_rule(Rule::number(
+            RuleField::DurationSecs,
+            RuleOp::AtLeast,
+            420.0,
+        )),
+        SmartPlaylist {
+            name: "Never Played".into(),
+            sort: SmartSort::Artist,
+            descending: false,
+            limit: None,
+            ..SmartPlaylist::new("Never Played")
+        }
+        .with_rule(audio_only())
+        .with_rule(Rule::number(RuleField::PlayCount, RuleOp::Is, 0.0)),
+    ]
+}
+
+/// Convenience: kind rule value for audio-only presets.
+pub fn audio_only() -> Rule {
+    Rule::text(RuleField::Kind, RuleOp::Is, MediaKind::Audio.label())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::demo::demo_library;
+
+    fn stats_for(lib: &Library) -> StatsMap {
+        let mut map = StatsMap::new();
+        for (i, t) in lib.tracks().iter().enumerate() {
+            map.insert(
+                t.id,
+                TrackStats {
+                    rating: if i % 3 == 0 { 5 } else { 3 },
+                    play_count: (i * 2) as u32,
+                    last_played_secs: if i == 0 { 0 } else { 1_700_000_000 },
+                    added_seq: t.id,
+                },
+            );
+        }
+        map
+    }
+
+    #[test]
+    fn rules_match_all_any_and_describe() {
+        let (lib, _) = demo_library();
+        let stats = stats_for(&lib);
+        let jazz60s = SmartPlaylist::new("Jazz 60s")
+            .with_rule(Rule::text(RuleField::Genre, RuleOp::Contains, "jazz"))
+            .with_rule(Rule::between(RuleField::Year, 1960.0, 1969.0));
+        let hits = jazz60s.evaluate(&lib, &stats, 1_800_000_000);
+        // Only A Love Supreme (1965) is 60s jazz in the demo set.
+        assert_eq!(hits.len(), 1);
+        assert!(jazz60s.describe().contains("Genre contains \"jazz\""));
+
+        let mut any = SmartPlaylist::new("Soul or Rock");
+        any.mode = MatchMode::Any;
+        any.rules = vec![
+            Rule::text(RuleField::Genre, RuleOp::Is, "Soul"),
+            Rule::text(RuleField::Genre, RuleOp::Is, "Rock"),
+        ];
+        assert_eq!(any.evaluate(&lib, &stats, 0).len(), 4);
+    }
+
+    #[test]
+    fn sort_limit_and_presets_evaluate() {
+        let (lib, _) = demo_library();
+        let stats = stats_for(&lib);
+        let mut top = SmartPlaylist::new("Top 3 played");
+        top.sort = SmartSort::PlayCount;
+        top.descending = true;
+        top.limit = Some(3);
+        let hits = top.evaluate(&lib, &stats, 0);
+        assert_eq!(hits.len(), 3);
+        // Highest play_count belongs to the last demo track.
+        assert_eq!(hits[0], lib.tracks().last().unwrap().id);
+
+        for preset in presets() {
+            let hits = preset.evaluate(&lib, &stats, 1_800_000_000);
+            if let Some(limit) = preset.limit {
+                assert!(hits.len() <= limit, "{}", preset.name);
+            }
+        }
+        // Short & Sweet: audio under 3:30 in demo = 2 tracks (154s, 177s).
+        let short = presets()
+            .into_iter()
+            .find(|p| p.name == "Short & Sweet")
+            .unwrap();
+        assert_eq!(short.evaluate(&lib, &stats, 0).len(), 2);
+    }
+
+    #[test]
+    fn unknown_fields_never_match_numeric_rules() {
+        let (lib, _) = demo_library();
+        let mut track = lib.tracks()[0].clone();
+        track.year = None;
+        track.duration_secs = None;
+        let rule = Rule::number(RuleField::Year, RuleOp::IsNot, 1959.0);
+        assert!(!rule.matches(&track, &TrackStats::default(), 0));
+    }
+
+    #[test]
+    fn text_round_trip() {
+        let playlist = SmartPlaylist {
+            name: "Evening Jazz".into(),
+            mode: MatchMode::Any,
+            sort: SmartSort::Duration,
+            descending: true,
+            limit: Some(10),
+            rules: vec![
+                Rule::text(RuleField::Genre, RuleOp::Contains, "jazz"),
+                Rule::between(RuleField::Year, 1950.0, 1969.0),
+                Rule::number(RuleField::DurationSecs, RuleOp::LessThan, 360.0),
+            ],
+        };
+        let back = SmartPlaylist::from_text(&playlist.to_text()).unwrap();
+        assert_eq!(back, playlist);
+        assert!(SmartPlaylist::from_text("nope").is_none());
+    }
+
+    #[test]
+    fn never_played_and_forgotten() {
+        let (lib, _) = demo_library();
+        let stats = stats_for(&lib);
+        let never = presets()
+            .into_iter()
+            .find(|p| p.name == "Never Played")
+            .unwrap();
+        // Only track 0 has play_count 0 in the fixture stats.
+        assert_eq!(never.evaluate(&lib, &stats, 1_800_000_000).len(), 1);
+        let forgotten = presets()
+            .into_iter()
+            .find(|p| p.name == "Forgotten Favorites")
+            .unwrap();
+        // 5-star tracks last played in 2023 (or never) qualify.
+        assert!(!forgotten.evaluate(&lib, &stats, 1_800_000_000).is_empty());
+    }
+}
