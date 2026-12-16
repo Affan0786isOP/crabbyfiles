@@ -46,6 +46,14 @@ profile templates | vm-plan [name] | classify <code> <stderr...>`.
   warnings), ordered bring-up steps including guest-side ones,
   and a state machine where `SeamlessReady` is only reachable
   after the guest agent connects — never assumed at boot.
+  Hypervisor capability model covers KVM (probed via `/dev/kvm`),
+  Hyper-V and Virtualization.framework (honest `Unknown` on their
+  host OS until a real probe lands, manual/no plan), and TCG.
+  Shared folders reject sensitive host roots (`/`, `/etc`, a whole
+  home) and argv-unsafe paths; no shares means no host filesystem
+  access by default. Clipboard policy (direction + 1 MiB cap),
+  per-guest-window lifecycle, and snapshot/rollback gating on a
+  stopped VM are modeled; enforcement lives in the guest agent.
 
 - **Prefix management** (`prefix.rs`): real inspection of Wine
   prefixes and Proton compatdata — structural markers
