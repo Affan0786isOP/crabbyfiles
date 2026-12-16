@@ -564,6 +564,41 @@ impl Document {
         true
     }
 
+    pub fn toggle_underline(&mut self, block: usize, start: usize, end: usize) -> bool {
+        self.toggle_char_flag(block, start, end, |s| &mut s.underline)
+    }
+    pub fn toggle_strike(&mut self, block: usize, start: usize, end: usize) -> bool {
+        self.toggle_char_flag(block, start, end, |s| &mut s.strike)
+    }
+    fn toggle_char_flag(
+        &mut self,
+        block: usize,
+        start: usize,
+        end: usize,
+        flag: impl Fn(&mut CharStyle) -> &mut bool,
+    ) -> bool {
+        if self.para(block).is_none() || start >= end {
+            return false;
+        }
+        self.checkpoint();
+        if let Some(p) = self.para_mut(block) {
+            // Flip based on first overlapping run, as italic does.
+            let mut seen = 0usize;
+            let mut cur = false;
+            for run in &p.runs {
+                let len = run.text.chars().count();
+                if seen + len > start && seen < end {
+                    let mut style = run.style;
+                    cur = *flag(&mut style);
+                    break;
+                }
+                seen += len;
+            }
+            p.style_range(start, end, |s| *flag(s) = !cur);
+        }
+        true
+    }
+
     /// Display number for a numbered-list paragraph (1-based,
     /// restarting after any non-numbered block at same/lower level).
     pub fn list_number(&self, block: usize) -> Option<usize> {
@@ -1069,6 +1104,19 @@ fn parse_inline(s: &str) -> Vec<Run> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toggle_underline_and_strike() {
+        let mut d = Document::from_plain_text("t", "hello world");
+        assert!(d.toggle_underline(0, 0, 5));
+        assert!(d.para(0).unwrap().runs[0].style.underline);
+        assert!(d.toggle_underline(0, 0, 5));
+        assert!(!d.para(0).unwrap().runs[0].style.underline);
+        assert!(d.toggle_strike(0, 6, 11));
+        assert!(d.para(0).unwrap().runs.iter().any(|r| r.style.strike));
+        assert!(!d.toggle_underline(0, 3, 3));
+        assert!(!d.toggle_strike(99, 0, 1));
+    }
 
     #[test]
     fn insert_and_delete_keep_runs_normalized() {

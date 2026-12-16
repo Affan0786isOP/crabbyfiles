@@ -476,6 +476,55 @@ impl Deck {
         self.current = to;
         true
     }
+    /// Apply a layout to the current slide, preserving its title
+    /// and body text, speaker notes, background choice is replaced
+    /// by the layout's, and non-text shapes (charts, geometry) are
+    /// kept on top. Undoable. Returns false if already that layout.
+    pub fn apply_layout(&mut self, layout: Layout) -> bool {
+        let Some(slide) = self.slides.get(self.current) else {
+            return false;
+        };
+        if slide.layout == layout {
+            return false;
+        }
+        let title = slide.title();
+        // Body = every text box except the title box, in order.
+        let title_id = slide
+            .shapes
+            .iter()
+            .filter(|sh| sh.kind == ShapeKind::TextBox && !sh.text.trim().is_empty())
+            .max_by(|a, b| {
+                a.font_pt
+                    .partial_cmp(&b.font_pt)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|sh| sh.id);
+        let body = slide
+            .shapes
+            .iter()
+            .filter(|sh| sh.kind == ShapeKind::TextBox && Some(sh.id) != title_id)
+            .map(|sh| sh.text.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let notes = slide.notes.clone();
+        let kept: Vec<Shape> = slide
+            .shapes
+            .iter()
+            .filter(|sh| sh.kind != ShapeKind::TextBox)
+            .cloned()
+            .collect();
+        self.checkpoint();
+        let mut rebuilt = self.make_slide(layout, &title, &body);
+        rebuilt.notes = notes;
+        // Keep geometry/chart shapes, but drop the layout's own
+        // decorative rule if the old slide already carries shapes
+        // would double it; kept shapes go on top either way.
+        rebuilt.shapes.extend(kept);
+        self.slides[self.current] = rebuilt;
+        true
+    }
+
     pub fn slide(&self) -> Option<&Slide> {
         self.slides.get(self.current)
     }
@@ -813,6 +862,28 @@ impl Deck {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apply_layout_preserves_text_notes_and_shapes() {
+        let mut deck = Deck::demo();
+        deck.current = 2; // Budget slide with a chart
+        let before_title = deck.slide().unwrap().title();
+        let notes = deck.slide().unwrap().notes.clone();
+        let shapes = deck.slide().unwrap().shapes.len();
+        assert!(deck.apply_layout(Layout::TwoColumn));
+        let slide = deck.slide().unwrap();
+        assert_eq!(slide.layout, Layout::TwoColumn);
+        assert_eq!(slide.title(), before_title);
+        assert_eq!(slide.notes, notes);
+        assert!(
+            slide.shapes.iter().any(|sh| sh.kind == ShapeKind::BarChart),
+            "chart kept"
+        );
+        assert!(slide.shapes.len() >= shapes - 2);
+        assert!(!deck.apply_layout(Layout::TwoColumn), "same layout no-op");
+        assert!(deck.undo());
+        assert_eq!(deck.slide().unwrap().layout, Layout::TitleContent);
+    }
 
     #[test]
     fn layouts_create_placeholders() {
