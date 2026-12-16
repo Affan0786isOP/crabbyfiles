@@ -74,11 +74,16 @@ projection `to_shared`, `ActionError -> AgentError`).
   keystores, etc. are denied for read/stat/copy/move/rename and
   hidden from list/search (content search included), even under a
   read/write grant. Copy/rename laundering to a benign name and
-  planting a credential name are both denied. Host override:
+  planting a credential name are both denied — including through
+  a tree: a credential-named descendant, or a benign-named
+  symlink whose target is credential-named (`notes.txt -> ../.env`
+  inside a copied folder), blocks copy/move and is invisible to
+  list/search, so the secret cannot be materialized or probed
+  under the link's name. Host override:
   `AgentPolicy::with_sensitive_read(true)`. Trash of a sensitive
-  file stays allowed (undoable, exposes nothing). This is a
-  denylist, not a proof — real secrets also belong behind `Deny`
-  roots.
+  file (or a tree containing one) stays allowed (undoable,
+  exposes nothing). This is a denylist, not a proof — real
+  secrets also belong behind `Deny` roots.
 - **Windows-unsafe names rejected everywhere.** ADS colons
   (`file.txt:stream`), reserved device names (`CON`, `COM1`, ...),
   trailing dot/space, and illegal characters are refused for

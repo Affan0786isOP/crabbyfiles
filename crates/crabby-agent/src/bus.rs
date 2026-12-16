@@ -468,7 +468,11 @@ impl Registry {
     /// `<path>.head`). Opens and fully verifies any existing log
     /// now, so corruption/truncation/symlink/lock problems fail at
     /// setup, and the sequence continues from the verified tail.
-    /// Keep the file outside every agent-writable root.
+    /// The file must lie outside every agent-writable root;
+    /// `HostOptions::build_registry` enforces that for the
+    /// roots it grants, and direct registry hosts must run
+    /// `crabby_core::validate_audit_file_outside_roots`
+    /// themselves before calling this.
     pub fn set_audit_file(&mut self, path: impl Into<PathBuf>) -> Result<(), BusError> {
         self.set_audit_file_with_config(path, AuditConfig::default())
     }

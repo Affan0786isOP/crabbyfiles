@@ -516,6 +516,58 @@ fn ipc_socket_round_trip_and_permissions() {
     let _ = std::fs::remove_dir_all(&base);
 }
 
+#[cfg(windows)]
+#[test]
+fn ipc_named_pipe_round_trip() {
+    // Windows counterpart of the Unix socket round trip:
+    // bind derives the pipe name from the dir, the client
+    // finds it via endpoint_path, token auth + host gate
+    // apply identically. Runs in CI's Windows job.
+    let base = temp_workspace("pipe");
+    let dir = base.join("run");
+    let server = ipc::IpcServer::bind(&dir).unwrap();
+    assert!(
+        server
+            .socket_path()
+            .to_string_lossy()
+            .starts_with(r"\\.\pipe\crabby-agent-"),
+        "{}",
+        server.socket_path().display()
+    );
+    assert_eq!(ipc::endpoint_path(&dir), server.socket_path());
+    // A second bind on the same dir must fail (first-instance
+    // creation), not adopt the live pipe.
+    assert!(ipc::IpcServer::bind(&dir).is_err());
+
+    let (mut host, session) = host(&base, &["readonly"]);
+    let pipe = server.socket_path().to_path_buf();
+    let token = server.token().to_string();
+    let client = std::thread::spawn(move || {
+        let req = ipc::request_json(
+            &token,
+            "calculator.evaluate",
+            args(vec![("expression", Json::s("3*3"))]),
+            false,
+            None,
+        );
+        ipc::client_call(&pipe, &req).unwrap()
+    });
+    server.serve(&mut host, &session, Some(1), &|| 100).unwrap();
+    let reply = client.join().unwrap();
+    assert_eq!(reply.get("ok").and_then(Json::as_bool), Some(true));
+    assert_eq!(
+        reply
+            .get("result")
+            .unwrap()
+            .get("value")
+            .and_then(Json::as_f64),
+        Some(9.0)
+    );
+    drop(server);
+    assert!(!dir.join("crabby-agent.token").exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
 #[test]
 fn persistent_audit_survives_registry_rebuild_and_detects_truncation() {
     let base = temp_workspace("audit-persist");

@@ -130,12 +130,15 @@ available to a live session (grant state and audit trail only).
   approval is audited. Launching with it means accepting
   unattended mutations within the grants — keep grants narrow.
 - **`serve-ipc --prompt`:** the approver asks on the server
-  terminal at plan time; the client then presents the token
-  to execute the approved plan once.
+  terminal at plan time, showing the exact arguments as well
+  as the plan (escaped; oversized arguments are denied rather
+  than approved truncated); the client then presents the
+  token to execute the approved plan once.
 - **Embedded host (suite GUI):** install an approver that
   shows the plan in a native prompt, or defer and call
   `approve`/`deny` from the UI. `Host::pending` lists live
-  confirmations for display (plan, actor, expiry; never the
+  confirmations for display (plan, actor, description,
+  exact arguments, expiry; never the
   token, which only exists as a hash at rest — the approver
   callback receives the token handle for deferred decisions).
 
@@ -145,11 +148,13 @@ available to a live session (grant state and audit trail only).
   deferred approve/deny API exist; no suite window renders the
   prompt yet. Until then the stdio binary offers only the
   pending-expire default and explicit pre-approval.
-- **Windows named pipe IPC:** still unimplemented (MCP stdio
-  is the Windows transport). When added it must bind a host
-  session exactly like the Unix socket does, with an ACL
-  restricting the pipe to the current user; never a TCP
-  fallback.
+  `Host::pending` summaries carry the description and exact
+  arguments for that UI (redacted in `Debug` output).
+- **Windows named pipe IPC:** implemented with the same host
+  session binding as the Unix socket, a current-user-only
+  DACL, first-instance creation, and no TCP fallback; CI's
+  Windows job runs the round-trip test, but it has not yet
+  been verified on real Windows hardware.
 - **In-process registry API:** `Registry::call` still accepts
   caller-asserted actor/confirmation by design for host code.
   It must never be wired directly to an agent channel; the

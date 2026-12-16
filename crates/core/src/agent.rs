@@ -627,6 +627,46 @@ fn resolve_lexical(path: &Path) -> AgentResult<PathBuf> {
     Ok(resolved)
 }
 
+/// Validate that a persistent audit log (and the sidecar files
+/// `foundation::audit` maintains beside it: `<log>.head` anchor,
+/// `<log>.lock`, `<log>.new` rotation staging) lies outside every
+/// granted/agent-writable root. Shared by [`Agent::new`] and by
+/// hosts that keep the audit sink outside the core agent (the
+/// suite bus), which must run the same check against every root
+/// they grant — a sink the agent can reach through a file root
+/// is a trail the agent can read, move, or trash.
+///
+/// Roots are resolved lexically-canonical (nearest existing
+/// ancestor), so a not-yet-created audit file under a symlinked
+/// directory is judged by where it will actually land. Overlap
+/// in either direction is refused: a root that *is* a sidecar
+/// path (a directory named `audit.jsonl.head`) would collide
+/// with the anchor just as surely as an audit file inside a root.
+pub fn validate_audit_file_outside_roots(audit_file: &Path, roots: &[PathBuf]) -> AgentResult<()> {
+    let audit_resolved = resolve_lexical(audit_file)?;
+    let mut guarded = vec![audit_resolved.clone()];
+    for suffix in [".head", ".lock", ".new"] {
+        let mut name = audit_resolved.as_os_str().to_os_string();
+        name.push(suffix);
+        guarded.push(PathBuf::from(name));
+    }
+    for root in roots {
+        let root_resolved = resolve_lexical(root)?;
+        for path in &guarded {
+            if path.starts_with(&root_resolved) || root_resolved.starts_with(path) {
+                return Err(AgentError::InvalidInput {
+                    reason: format!(
+                        "audit file must be outside granted roots: {} overlaps root {}",
+                        audit_file.display(),
+                        root.display()
+                    ),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 impl Agent {
     /// Create a session. Roots must exist and be directories; they are
     /// canonicalized so later checks compare canonical-to-canonical.
@@ -682,15 +722,8 @@ impl Agent {
             }
         }
         if let Some(audit_file) = &policy.audit_file {
-            let audit_resolved = resolve_lexical(audit_file)?;
-            if roots.iter().any(|g| audit_resolved.starts_with(&g.path)) {
-                return Err(AgentError::InvalidInput {
-                    reason: format!(
-                        "audit file must be outside granted roots: {}",
-                        audit_file.display()
-                    ),
-                });
-            }
+            let root_paths: Vec<PathBuf> = roots.iter().map(|g| g.path.clone()).collect();
+            validate_audit_file_outside_roots(audit_file, &root_paths)?;
         }
         // Open (and fully verify) the persistent audit log at
         // construction: a corrupt, truncated, symlinked, or
@@ -1158,16 +1191,23 @@ impl Agent {
         Ok(())
     }
 
-    /// Preflight a copy source: count files/bytes against the caps and
-    /// reject any descendant symlink whose target escapes the roots
-    /// (the copy engine follows file symlinks, so an unchecked link
-    /// would leak outside content into the destination).
-    /// Walk a tree about to be copied/moved/trashed. With `caps`, also
-    /// enforce the copy size/file limits. Move/trash need the symlink
-    /// check too: their cross-device fallback is copy+delete, which
-    /// would otherwise materialize content from a symlink escaping the
-    /// roots (and delete the original tree).
-    fn preflight_tree(&self, src: &Path, caps: bool) -> AgentResult<()> {
+    /// Walk a tree about to be copied/moved/trashed. With `caps`,
+    /// also enforce the copy size/file limits. Move/trash need
+    /// the symlink check too: their cross-device fallback is
+    /// copy+delete, which would otherwise materialize content
+    /// from a symlink escaping the roots (and delete the
+    /// original tree).
+    ///
+    /// Unless `allow_sensitive` (trash-bound moves only: the
+    /// secret lands in the agent trash, outside every root,
+    /// still under its sensitive name, and undo restores it),
+    /// credential-named descendants and symlinks whose *target*
+    /// is credential-named are refused. Checking only the tree
+    /// root and the destination name left a laundering path:
+    /// copy a folder containing `notes.txt -> ../.env` and the
+    /// copy engine materializes the secret as a benign-named
+    /// regular file the agent may then read.
+    fn preflight_tree(&self, src: &Path, caps: bool, allow_sensitive: bool) -> AgentResult<()> {
         let mut files: u64 = 0;
         let mut bytes: u64 = 0;
         let mut stack = vec![src.to_path_buf()];
@@ -1188,6 +1228,18 @@ impl Agent {
                             reason: format!("unsafe name {name:?}: {reason}"),
                         });
                     }
+                    if !allow_sensitive
+                        && !self.policy.allow_sensitive_read
+                        && crabby_agent_types::is_sensitive_file_name(&name)
+                    {
+                        return Err(AgentError::PermissionDenied {
+                            reason: format!(
+                                "sensitive file name {name:?} inside {} is denied by \
+                                 default; host must grant sensitive read",
+                                src.display()
+                            ),
+                        });
+                    }
                 }
             }
             let meta = fs::symlink_metadata(&path)?;
@@ -1197,6 +1249,12 @@ impl Agent {
                 // The link itself sits inside a root (checked by the
                 // walk); its target must too.
                 self.require(&target, Access::ReadOnly)?;
+                // A benign-named link to a credential-named target
+                // is still the credential: copying/moving the tree
+                // would materialize it under the link's name.
+                if !allow_sensitive {
+                    self.check_not_sensitive(&target)?;
+                }
                 if target.is_dir() {
                     return Err(AgentError::PermissionDenied {
                         reason: format!(
@@ -1237,6 +1295,10 @@ impl Agent {
                 limit,
             } => {
                 let path = self.resolve_existing(path, Access::ReadOnly)?;
+                // Listing a credential-named directory (or a
+                // benign symlink to one) enumerates its contents
+                // under benign names; gate it like reading it.
+                self.check_not_sensitive(&path)?;
                 if !path.is_dir() {
                     return Err(AgentError::InvalidInput {
                         reason: format!("not a directory: {}", path.display()),
@@ -1260,6 +1322,7 @@ impl Agent {
                 limit,
             } => {
                 let root = self.resolve_existing(root, Access::ReadOnly)?;
+                self.check_not_sensitive(&root)?;
                 if !root.is_dir() {
                     return Err(AgentError::InvalidInput {
                         reason: format!("search root is not a directory: {}", root.display()),
@@ -1310,7 +1373,7 @@ impl Agent {
                 self.check_not_sensitive(&src)?;
                 let dest = self.resolve_destination(dest)?;
                 self.check_not_into_itself(&src, &dest, "copy")?;
-                self.preflight_tree(&src, true)?;
+                self.preflight_tree(&src, true, false)?;
                 Ok(Validated::Copy {
                     src,
                     dest,
@@ -1328,7 +1391,7 @@ impl Agent {
                 self.reject_ancestor_of_nested_root(&src, "move")?;
                 let dest = self.resolve_destination(dest)?;
                 self.check_not_into_itself(&src, &dest, "move")?;
-                self.preflight_tree(&src, false)?;
+                self.preflight_tree(&src, false, false)?;
                 Ok(Validated::Move {
                     src,
                     dest,
@@ -1386,7 +1449,7 @@ impl Agent {
                 let path = self.resolve_existing(path, Access::ReadWrite)?;
                 self.reject_root_itself(&path, "trash")?;
                 self.reject_ancestor_of_nested_root(&path, "trash")?;
-                self.preflight_tree(&path, false)?;
+                self.preflight_tree(&path, false, true)?;
                 Ok(Validated::Trash { path })
             }
             AgentRequest::Undo => {
@@ -1452,6 +1515,21 @@ impl Agent {
                     .filter(|e| {
                         self.policy.allow_sensitive_read
                             || !crabby_agent_types::is_sensitive_file_name(&e.name)
+                    })
+                    // A benign-named symlink is judged by its
+                    // target: links escaping the roots, into a
+                    // denied subtree, or onto a credential-named
+                    // file are invisible, matching search. The
+                    // link's own path is inside the root either
+                    // way, so the lexical filters above cannot
+                    // see this.
+                    .filter(|e| {
+                        !e.is_symlink
+                            || fs::canonicalize(&e.path).is_ok_and(|target| {
+                                self.access_for(&target)
+                                    .is_some_and(|a| a.allows(Access::ReadOnly))
+                                    && self.check_not_sensitive(&target).is_ok()
+                            })
                     })
                     .filter(|e| crabby_agent_types::windows_unsafe_name_reason(&e.name).is_none())
                     .map(AgentEntry::from)
@@ -1613,16 +1691,21 @@ impl Agent {
                     Err(_) => continue,
                 };
                 let path = item.path();
-                // A symlink whose target leaves the roots (or is broken)
-                // is invisible to search: returning it would leak the
-                // target's existence, and content-matching it would read
-                // outside file bodies as a match oracle.
+                // A symlink whose target leaves the roots (or is
+                // broken), or whose target is credential-named
+                // however benign the link's own name, is
+                // invisible to search: returning it would leak
+                // the target's existence, and content-matching it
+                // would read the target body as a match oracle
+                // (a `notes.txt -> ../.env` link must not make
+                // `content:` search probe the secret).
                 if meta.file_type().is_symlink() {
                     match fs::canonicalize(&path) {
                         Ok(target)
                             if self
                                 .access_for(&target)
-                                .is_some_and(|a| a.allows(Access::ReadOnly)) => {}
+                                .is_some_and(|a| a.allows(Access::ReadOnly))
+                                && self.check_not_sensitive(&target).is_ok() => {}
                         _ => continue,
                     }
                 }
@@ -1705,7 +1788,7 @@ impl Agent {
         // Re-walk at execution time (undo paths reach here without a
         // fresh validate): a tree that gained an escaping symlink must
         // not be copy+deleted into the trash across devices.
-        self.preflight_tree(path, false)?;
+        self.preflight_tree(path, false, true)?;
         Ok(crate::ops::move_to_trash_in(path, &self.trash_dir)?)
     }
 
@@ -1741,7 +1824,7 @@ impl Agent {
             Record::Move { from, to } | Record::Rename { from, to } => {
                 self.recheck_writable(from)?;
                 self.recheck_writable(to)?;
-                self.preflight_tree(to, false)?;
+                self.preflight_tree(to, false, false)?;
                 move_path(to, from, ConflictPolicy::Fail, &cancel, &mut |_| {})?;
             }
             Record::CreateDir { path } => {
@@ -1789,14 +1872,14 @@ impl Agent {
                 // Source may have been replaced by an escaping symlink
                 // since the undo; re-validate it like a fresh copy.
                 let src = self.resolve_existing(src, Access::ReadOnly)?;
-                self.preflight_tree(&src, true)?;
+                self.preflight_tree(&src, true, false)?;
                 self.recheck_writable(dest)?;
                 copy_path(&src, dest, ConflictPolicy::Fail, &cancel, &mut |_| {})?;
             }
             Record::Move { from, to } | Record::Rename { from, to } => {
                 self.recheck_writable(from)?;
                 self.recheck_writable(to)?;
-                self.preflight_tree(from, false)?;
+                self.preflight_tree(from, false, false)?;
                 move_path(from, to, ConflictPolicy::Fail, &cancel, &mut |_| {})?;
             }
             Record::CreateDir { path } => {
@@ -1810,7 +1893,7 @@ impl Agent {
                         reason: "trashed path is outside the agent trash".to_string(),
                     });
                 }
-                self.preflight_tree(original, false)?;
+                self.preflight_tree(original, false, true)?;
                 move_path(
                     original,
                     trashed,
@@ -2877,6 +2960,139 @@ mod tests {
             "query text leaked into audit log: {persisted}"
         );
         assert!(persisted.contains("query 19 chars"), "{persisted}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sensitive_symlink_cannot_be_laundered_through_tree_copy() {
+        // Regression: preflight checked only that a descendant
+        // symlink's target stayed inside the roots. Copying a
+        // folder holding `notes.txt -> ../.env` materialized
+        // the secret under the benign link name, readable at
+        // leisure. Same for a credential-named descendant and
+        // for content search through the link.
+        use std::os::unix::fs::symlink;
+        let f = fixture("agent-sensitive-symlink");
+        fs::write(f.root.join(".env"), b"SECRET").unwrap();
+        let bundle = f.root.join("bundle");
+        fs::create_dir(&bundle).unwrap();
+        fs::write(bundle.join("ok.txt"), b"ok").unwrap();
+        symlink("../.env", bundle.join("notes.txt")).unwrap();
+        let policy = AgentPolicy::read_write(&f.root)
+            .with_trash(true)
+            .with_content_search(true);
+        let mut agent = Agent::new("a", policy, &f.trash).unwrap();
+
+        for req in [
+            AgentRequest::Copy {
+                src: bundle.clone(),
+                dest: f.root.join("clone"),
+                conflict: AgentConflict::Fail,
+            },
+            AgentRequest::Move {
+                src: bundle.clone(),
+                dest: f.root.join("moved"),
+                conflict: AgentConflict::Fail,
+            },
+        ] {
+            assert!(
+                matches!(agent.execute(req), Err(AgentError::PermissionDenied { .. })),
+                "tree containing a symlink to .env must not copy/move"
+            );
+        }
+        assert!(!f.root.join("clone/notes.txt").exists());
+        assert!(bundle.join("notes.txt").exists(), "source tree untouched");
+
+        // The link is invisible in listings and search, and
+        // content search cannot probe the secret through it.
+        let AgentResponse::Listing { entries, .. } = agent
+            .execute(AgentRequest::List {
+                path: bundle.clone(),
+                include_hidden: true,
+                limit: None,
+            })
+            .unwrap()
+        else {
+            panic!("listing");
+        };
+        assert!(
+            entries.iter().all(|e| e.name != "notes.txt"),
+            "symlink to .env listed: {entries:?}"
+        );
+        let AgentResponse::SearchResults { entries, .. } = agent
+            .execute(AgentRequest::Search {
+                root: f.root.clone(),
+                query: "content:SECRET".into(),
+                include_hidden: true,
+                limit: None,
+            })
+            .unwrap()
+        else {
+            panic!("search");
+        };
+        assert!(entries.is_empty(), "content search probed .env via symlink");
+
+        // Trash stays exempt: the bundle (link included) can be
+        // trashed and restored; nothing is exposed either way.
+        agent
+            .execute(AgentRequest::Trash {
+                path: bundle.clone(),
+            })
+            .unwrap();
+        agent.execute(AgentRequest::Undo).unwrap();
+        assert!(bundle.join("ok.txt").exists());
+
+        // A credential-named descendant blocks copy/move too,
+        // even though the destination would keep the name.
+        let proj = f.root.join("proj");
+        fs::create_dir(&proj).unwrap();
+        fs::write(proj.join(".env"), b"SECRET").unwrap();
+        fs::write(proj.join("main.txt"), b"m").unwrap();
+        assert!(matches!(
+            agent.execute(AgentRequest::Copy {
+                src: proj.clone(),
+                dest: f.root.join("proj-clone"),
+                conflict: AgentConflict::Fail,
+            }),
+            Err(AgentError::PermissionDenied { .. })
+        ));
+        // Host sensitive-read override lifts all of the above.
+        let policy = AgentPolicy::read_write(&f.root).with_sensitive_read(true);
+        let mut agent = Agent::new("a", policy, &f.trash).unwrap();
+        assert!(agent
+            .execute(AgentRequest::Copy {
+                src: bundle,
+                dest: f.root.join("clone"),
+                conflict: AgentConflict::Fail,
+            })
+            .is_ok());
+    }
+
+    #[test]
+    fn audit_sidecar_paths_must_also_clear_roots() {
+        // A granted root that is the anchor path itself (a
+        // directory named `audit.jsonl.head`) collides with the
+        // sidecar even though the audit file is outside it.
+        let f = fixture("agent-audit-sidecar");
+        let audit_file = f.outside.join("audit.jsonl");
+        let anchor_dir = f.outside.join("audit.jsonl.head");
+        fs::create_dir(&anchor_dir).unwrap();
+        assert!(matches!(
+            Agent::new(
+                "test-agent",
+                AgentPolicy::read_write(&anchor_dir).with_audit_file(&audit_file),
+                &f.trash,
+            ),
+            Err(AgentError::InvalidInput { .. })
+        ));
+        // The shared validator, as hosts outside the core use it.
+        assert!(validate_audit_file_outside_roots(
+            &f.root.join("audit.jsonl"),
+            std::slice::from_ref(&f.root)
+        )
+        .is_err());
+        let clean = f.outside.join("clean.jsonl");
+        assert!(validate_audit_file_outside_roots(&clean, std::slice::from_ref(&f.root)).is_ok());
     }
 
     #[test]

@@ -25,9 +25,12 @@
 //!   the doc's threat model; external anchoring is future work).
 //! - **Durability.** Appends are fsynced before the anchor moves
 //!   (configurable). A crash between the two leaves the anchor
-//!   behind a chain-valid log, which open recovers by re-anchoring;
-//!   an anchor *ahead* of the log is treated as truncation and
-//!   refused.
+//!   behind a chain-valid log by at most that one entry, which
+//!   open recovers by re-anchoring; a larger lag is not a crash
+//!   window this writer can produce (a failed anchor write
+//!   poisons the handle before any further append), so it is
+//!   refused rather than laundered into the anchor. An anchor
+//!   *ahead* of the log is treated as truncation and refused.
 //! - **Fail closed, never silent.** Symlinked log/anchor paths are
 //!   refused, files are created `0600` on Unix, a second live
 //!   handle on the same log is refused (advisory file lock), and
@@ -60,6 +63,21 @@ const MAX_ACTION_BYTES: usize = 256;
 const MAX_OUTCOME_BYTES: usize = 64;
 const MAX_DETAIL_BYTES: usize = 2048;
 const TRUNCATION_MARKER: &str = " [truncated]";
+/// Largest anchor lag open may recover by re-anchoring. The
+/// writer fsyncs one entry, then moves the anchor, and a failed
+/// anchor write poisons the handle, so a genuine crash can leave
+/// the anchor behind by exactly one entry (the rotation genesis
+/// included). Anything further behind means entries were
+/// appended without anchoring — by a foreign writer, since the
+/// chain hash has no secret — and re-anchoring them would
+/// launder them into the trusted head.
+pub const MAX_ANCHOR_RECOVERY_LAG: u64 = 1;
+/// Largest torn tail open may truncate. A torn append is a
+/// prefix of one stored line; stored fields are capped above
+/// (2,624 bytes total) and JSON escaping expands a byte to at
+/// most 6 (`\u00XX`), so no genuine torn line approaches this.
+/// A longer unparseable tail is foreign bytes, not a crash.
+const MAX_TORN_TAIL_BYTES: u64 = 32 * 1024;
 
 /// Tunables for [`PersistentAuditLog::open`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -576,6 +594,9 @@ struct Scan {
     /// A trailing partial/unparseable chunk follows the complete
     /// lines (torn write or tampering; the anchor decides which).
     torn_tail: bool,
+    /// Bytes in that trailing chunk (`bytes.len() - complete_bytes`
+    /// when `torn_tail`, else 0).
+    torn_bytes: u64,
 }
 
 /// Parse and chain-verify raw log bytes. A trailing chunk that is
@@ -622,6 +643,11 @@ fn scan_log(bytes: &[u8]) -> AuditResult<Scan> {
         entries,
         complete_bytes: offset as u64,
         torn_tail,
+        torn_bytes: if torn_tail {
+            (bytes.len() - offset) as u64
+        } else {
+            0
+        },
     })
 }
 
@@ -698,8 +724,11 @@ fn report_of(entries: &[StoredEntry]) -> VerifyReport {
 }
 
 /// Cross-check a scanned segment against an anchor, if one is
-/// supplied. `allow_anchor_behind` is for open-time crash recovery;
-/// strict verification requires exact agreement.
+/// supplied. `allow_anchor_behind` is for open-time crash
+/// recovery and is bounded by [`MAX_ANCHOR_RECOVERY_LAG`]:
+/// strict verification requires exact agreement, and recovery
+/// may re-anchor at most the one entry a crash between log
+/// fsync and anchor rename can leave unanchored.
 fn check_anchor(
     entries: &[StoredEntry],
     anchor: &Anchor,
@@ -710,6 +739,23 @@ fn check_anchor(
         return Err(AuditError::Truncated {
             anchor_seq: anchor.seq,
             log_seq: head_seq,
+        });
+    }
+    // The recovery bound, enforced before any branch can wave a
+    // behind anchor through (genesis and rotation included).
+    // Without it, anyone able to append chain-valid entries to
+    // the log alone — the hash has no secret — could have an
+    // arbitrary forged tail re-anchored as trusted on next open.
+    if head_seq - anchor.seq > MAX_ANCHOR_RECOVERY_LAG {
+        return Err(AuditError::AnchorMismatch {
+            reason: format!(
+                "anchor is {} entries behind the log (anchor seq {}, log seq {}); \
+                 recovery covers at most {MAX_ANCHOR_RECOVERY_LAG} unanchored entry, \
+                 so this is entries appended without anchoring, not a crash window",
+                head_seq - anchor.seq,
+                anchor.seq,
+                head_seq
+            ),
         });
     }
     if anchor.seq == 0 {
@@ -1087,7 +1133,21 @@ impl PersistentAuditLog {
                 if scan.torn_tail {
                     // A torn tail is recoverable only if the anchor
                     // does not cover it: the append never completed,
-                    // so nothing anchored is being discarded.
+                    // so nothing anchored is being discarded. It
+                    // must also be no larger than one stored line
+                    // could be; a longer tail is foreign bytes and
+                    // truncating it would silently discard them.
+                    if scan.torn_bytes > MAX_TORN_TAIL_BYTES {
+                        return Err(AuditError::Corrupt {
+                            seq: Some(scan.entries.last().map(|e| e.seq + 1).unwrap_or(1)),
+                            reason: format!(
+                                "unparseable tail is {} bytes, larger than one \
+                                 torn audit entry can be ({MAX_TORN_TAIL_BYTES}); \
+                                 refusing to discard it",
+                                scan.torn_bytes
+                            ),
+                        });
+                    }
                     let complete_seq = scan.entries.last().map(|e| e.seq).unwrap_or(0);
                     if anchor.seq > complete_seq {
                         return Err(AuditError::Corrupt {
@@ -1647,6 +1707,87 @@ mod tests {
         let log = open(&path);
         assert_eq!(log.head().seq, 2);
         log.verify().unwrap();
+    }
+
+    #[test]
+    fn anchor_behind_by_more_than_one_is_not_recovered() {
+        // The crash window is one entry: append fsyncs, then the
+        // anchor moves, and a failed anchor write poisons the
+        // handle. A lag of two or more can only be entries
+        // appended without anchoring (the chain hash is public,
+        // so a foreign writer can forge chain-valid entries);
+        // open must refuse instead of re-anchoring them as
+        // trusted, and must leave the anchor untouched.
+        let dir = TempDir::new("behind-bound");
+        let path = dir.log();
+        let first_head;
+        {
+            let mut log = open(&path);
+            first_head = log.append(record("a", "one")).unwrap().hash;
+            log.append(record("b", "two")).unwrap();
+            log.append(record("c", "three")).unwrap();
+        }
+        write_anchor(
+            &anchor_path_for(&path),
+            &Anchor {
+                seq: 1,
+                head: first_head,
+            },
+            true,
+        )
+        .unwrap();
+        match PersistentAuditLog::open(&path, AuditConfig::default()) {
+            Err(AuditError::AnchorMismatch { reason }) => {
+                assert!(reason.contains("2 entries behind"), "{reason}");
+            }
+            Err(e) => panic!("expected AnchorMismatch, got {e}"),
+            Ok(_) => panic!("anchor lag of 2 must not recover"),
+        }
+        let anchor = read_anchor(&anchor_path_for(&path)).unwrap().unwrap();
+        assert_eq!(anchor.seq, 1, "refused recovery must not move the anchor");
+
+        // Same bound at genesis: an anchor still at seq 0 with
+        // two entries in the log is not a first-append crash.
+        write_anchor(
+            &anchor_path_for(&path),
+            &Anchor {
+                seq: 0,
+                head: [0u8; 32],
+            },
+            true,
+        )
+        .unwrap();
+        assert!(matches!(
+            PersistentAuditLog::open(&path, AuditConfig::default()),
+            Err(AuditError::AnchorMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn oversized_torn_tail_is_not_discarded() {
+        // A torn append is a prefix of one capped stored line.
+        // A tail far larger than that is foreign bytes; open
+        // must refuse rather than silently truncate them away.
+        let dir = TempDir::new("torn-oversized");
+        let path = dir.log();
+        {
+            let mut log = open(&path);
+            log.append(record("a", "one")).unwrap();
+        }
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(&vec![b'x'; (MAX_TORN_TAIL_BYTES + 1) as usize])
+            .unwrap();
+        drop(f);
+        let before = fs::metadata(&path).unwrap().len();
+        assert!(matches!(
+            PersistentAuditLog::open(&path, AuditConfig::default()),
+            Err(AuditError::Corrupt { .. })
+        ));
+        assert_eq!(
+            fs::metadata(&path).unwrap().len(),
+            before,
+            "refused recovery must not truncate the log"
+        );
     }
 
     #[cfg(unix)]

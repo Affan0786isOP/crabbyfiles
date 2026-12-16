@@ -46,7 +46,7 @@
 //!   wrong-session presentation are distinct audited errors.
 //!
 //! See `docs/AGENT_MCP_HOST.md` for the threat model and the
-//! remaining wiring (GUI approval prompt, Windows named pipe).
+//! remaining wiring (GUI approval prompt).
 
 use crate::bus::{ActionDescriptor, AuditOutcome, BusError, CallOptions, Registry};
 use crate::json::Json;
@@ -194,6 +194,80 @@ pub struct ApprovalRequest {
     pub expires_at: i64,
 }
 
+/// Largest arguments rendering an approver prompt will show
+/// in full. Beyond this the prompt truncates and says so: a
+/// human cannot approve arguments they cannot see, so
+/// terminal approvers should deny oversized requests (the
+/// bundled CLI does) rather than approve a truncated view.
+pub const APPROVAL_ARGUMENTS_DISPLAY_LIMIT: usize = 16 * 1024;
+
+/// Escape a string for a terminal approval prompt. Plan text
+/// and arguments are agent-influenced (paths, labels, argv,
+/// bodies): raw newlines or ANSI escapes could forge prompt
+/// lines or hide the real request, and bidi/zero-width
+/// controls can reorder what the human reads. Controls render
+/// as visible escapes; printable text passes through.
+fn escape_for_prompt(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || (c as u32) == 0x7f => {
+                out.push_str(&format!("\\u{{{:04x}}}", c as u32));
+            }
+            // Bidi overrides/isolates, zero-width and BOM:
+            // invisible reordering of the displayed request.
+            '\u{061c}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{feff}' => {
+                out.push_str(&format!("\\u{{{:04x}}}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Render an approval request for a human approver: actor,
+/// action, description, plan, the exact arguments (canonical
+/// JSON, escaped, truncated only past
+/// [`APPROVAL_ARGUMENTS_DISPLAY_LIMIT`] with the truncation
+/// stated), plan hash, and expiry. Approvers must show the
+/// arguments, not just the plan: many plans are generic
+/// (`settings.set`) while the arguments carry the value,
+/// path, or argv actually being approved.
+pub fn approval_prompt_text(request: &ApprovalRequest) -> String {
+    let arguments = escape_for_prompt(&request.arguments.to_string_compact());
+    let arguments = if arguments.len() > APPROVAL_ARGUMENTS_DISPLAY_LIMIT {
+        let mut cut = APPROVAL_ARGUMENTS_DISPLAY_LIMIT;
+        while !arguments.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        format!(
+            "{}... [truncated: {} bytes total, showing first {}]",
+            &arguments[..cut],
+            arguments.len(),
+            cut
+        )
+    } else {
+        arguments
+    };
+    format!(
+        "permission prompt: {} wants {}\n  description: {}\n  plan: {}\n  arguments: {}\n  plan_hash: {}  expires_at: {}\n",
+        escape_for_prompt(&request.actor),
+        escape_for_prompt(&request.action_id),
+        escape_for_prompt(&request.description),
+        escape_for_prompt(&request.plan),
+        arguments,
+        request.plan_hash,
+        request.expires_at,
+    )
+}
+
 /// A planned mutation awaiting (or carrying) host approval.
 /// Returned to the agent by the transport; executing it
 /// requires presenting `token` back through the same session
@@ -212,14 +286,19 @@ pub struct PendingPlan {
 /// UI listing what is waiting. No token: only its hash is
 /// stored, so a listing cannot re-issue it — approval uses
 /// the token captured by the approver callback at request
-/// time.
+/// time. `description` and the exact `arguments` are included
+/// so an asynchronous approval UI shows the human everything
+/// the synchronous approver sees; plan text alone is generic
+/// for many actions and must not be the only thing approved.
 #[derive(Clone)]
 pub struct PendingSummary {
     pub session_id: SessionId,
     pub actor: String,
     pub action_id: String,
+    pub description: String,
     pub plan: String,
     pub plan_hash: String,
+    pub arguments: Json,
     pub expires_at: i64,
     pub status: ApprovalStatus,
 }
@@ -230,8 +309,13 @@ impl std::fmt::Debug for PendingSummary {
             .field("session_id", &self.session_id)
             .field("actor", &self.actor)
             .field("action_id", &self.action_id)
+            .field("description", &self.description)
             .field("plan", &self.plan)
             .field("plan_hash", &self.plan_hash)
+            // Arguments may carry bodies/argv the approver must
+            // see in the UI, but Debug output ends up in logs:
+            // keep the values out of it.
+            .field("arguments", &"<redacted>")
             .field("expires_at", &self.expires_at)
             .field("status", &self.status)
             .finish()
@@ -462,6 +546,7 @@ struct Pending {
     session_id: SessionId,
     actor: String,
     action_id: String,
+    description: String,
     arguments: Json,
     plan: String,
     plan_hash: String,
@@ -773,6 +858,7 @@ impl Host {
             session_id: session.clone(),
             actor,
             action_id: action_id.to_string(),
+            description: planned.descriptor.description.clone(),
             arguments,
             plan: planned.plan.clone(),
             plan_hash: plan_hash.clone(),
@@ -960,8 +1046,10 @@ impl Host {
                 session_id: p.session_id.clone(),
                 actor: p.actor.clone(),
                 action_id: p.action_id.clone(),
+                description: p.description.clone(),
                 plan: p.plan.clone(),
                 plan_hash: p.plan_hash.clone(),
+                arguments: p.arguments.clone(),
                 expires_at: p.expires_at,
                 status: p.status,
             })

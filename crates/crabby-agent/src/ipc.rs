@@ -1,15 +1,27 @@
-//! Local IPC transport: authenticated Unix-domain socket.
+//! Local IPC transport: authenticated Unix-domain socket on
+//! Unix, authenticated named pipe on Windows.
 //!
-//! Security model — there is deliberately **no network
+//! Security model — there is deliberately **no network**
 //! listener** (no TCP, loopback or otherwise):
 //!
 //! - The socket lives in a host-chosen directory (runtime dir)
 //!   and is created mode `0600`; only the same OS user can
-//!   connect at all.
+//!   connect at all. On Windows the pipe name is derived from
+//!   the canonical directory, created with
+//!   `FILE_FLAG_FIRST_PIPE_INSTANCE` (a pre-created/squatted
+//!   pipe fails the bind instead of being adopted) and an
+//!   explicit protected DACL granting only the current user
+//!   (plus SYSTEM/administrators) — the default pipe DACL
+//!   would let Everyone read. Remote clients are rejected
+//!   (`PIPE_REJECT_REMOTE_CLIENTS`). A spare pipe instance is
+//!   kept open at all times so the name never becomes free
+//!   for another process to squat between connections.
 //! - Every request must present a bearer token the server
 //!   generated at startup into a `0600` token file next to the
-//!   socket. Comparison is constant-time. A wrong/missing
-//!   token is refused before dispatch and audited.
+//!   socket (on Windows: in the host-chosen directory, which
+//!   the host must keep user-private, e.g. under
+//!   `%LOCALAPPDATA%`). Comparison is constant-time. A
+//!   wrong/missing token is refused before dispatch and audited.
 //! - One request per connection, one bounded JSON line each
 //!   way, with a read timeout — no long-lived unauthenticated
 //!   sessions, no framing ambiguity.
@@ -26,12 +38,11 @@
 //!   `confirmation_token` executes it once after host
 //!   approval.
 //!
-//! Windows named pipes are not implemented yet (the single-
-//! instance guard in `platform` shows the pattern); `serve`
-//! returns `Unsupported` there rather than falling back to TCP.
+//! Other platforms return `Unsupported` rather than falling
+//! back to TCP.
 
 use crate::host::{Host, SessionId};
-use crate::json::{Json, MAX_JSON_BYTES};
+use crate::json::Json;
 
 /// One IPC request envelope. Deliberately has no actor,
 /// confirmation, or permission fields: those are host-owned
@@ -135,18 +146,63 @@ pub fn handle_request(
     }
 }
 
-/// Generate a fresh 256-bit hex token from the OS RNG.
-#[cfg(unix)]
+/// Generate a fresh 256-bit hex token from the OS RNG
+/// (foundation's audited path: `/dev/urandom` on Unix,
+/// `BCryptGenRandom` on Windows).
 pub fn generate_token() -> std::io::Result<String> {
-    use std::io::Read as _;
     let mut bytes = [0u8; 32];
-    std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    foundation::tls::fill_random(&mut bytes).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("OS randomness unavailable for IPC token: {e:?}"),
+        )
+    })?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The endpoint a client connects to for a server bound in
+/// `dir`: `<dir>/crabby-agent.sock` on Unix, the derived
+/// named-pipe path on Windows.
+pub fn endpoint_path(dir: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        std::path::PathBuf::from(pipe_name_for_dir(dir))
+    }
+    #[cfg(not(windows))]
+    {
+        dir.join("crabby-agent.sock")
+    }
+}
+
+/// Named-pipe name for a server directory. Derived from the
+/// canonicalized directory (lowercased, `\\?\` prefix
+/// stripped: Windows paths are case-insensitive) so server
+/// and client agree without a discovery file, and distinct
+/// directories get distinct pipes. The name itself is not a
+/// secret — the DACL, first-instance creation, and bearer
+/// token are the security boundary.
+#[cfg_attr(not(windows), allow(dead_code))] // exercised by tests off Windows
+pub(crate) fn pipe_name_for_dir(dir: &std::path::Path) -> String {
+    let canonical = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let mut key = canonical.to_string_lossy().to_lowercase();
+    if let Some(stripped) = key.strip_prefix(r"\\?\") {
+        key = stripped.to_string();
+    }
+    let digest = crabby_core::sha256_hex(key.as_bytes());
+    format!(r"\\.\pipe\crabby-agent-{}", &digest[..32])
+}
+
+/// Read the token a server wrote into its directory.
+pub fn read_token(dir: &std::path::Path) -> std::io::Result<String> {
+    Ok(std::fs::read_to_string(dir.join("crabby-agent.token"))?
+        .trim()
+        .to_string())
 }
 
 #[cfg(unix)]
 mod unix {
     use super::*;
+    use crate::json::MAX_JSON_BYTES;
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
@@ -268,22 +324,47 @@ mod unix {
         Json::parse(line.trim())
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     }
-
-    /// Read the token a server wrote next to its socket.
-    pub fn read_token(dir: &Path) -> std::io::Result<String> {
-        Ok(std::fs::read_to_string(dir.join("crabby-agent.token"))?
-            .trim()
-            .to_string())
-    }
 }
 
 #[cfg(unix)]
-pub use unix::{client_call, read_token, IpcServer};
+pub use unix::{client_call, IpcServer};
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+#[path = "ipc_windows.rs"]
+mod windows;
+#[cfg(windows)]
+pub use windows::{client_call, IpcServer};
+
+#[cfg(not(any(unix, windows)))]
 pub fn unsupported() -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::Unsupported,
-        "local IPC transport is Unix-socket only for now; use MCP stdio on this platform",
+        "local IPC transport needs Unix sockets or Windows named pipes; use MCP stdio on this platform",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pipe_name_is_stable_and_dir_specific() {
+        let a = pipe_name_for_dir(std::path::Path::new("/tmp/crabby-ipc-a"));
+        let b = pipe_name_for_dir(std::path::Path::new("/tmp/crabby-ipc-b"));
+        assert!(a.starts_with(r"\\.\pipe\crabby-agent-"), "{a}");
+        assert_eq!(a.len(), r"\\.\pipe\crabby-agent-".len() + 32);
+        assert_ne!(a, b);
+        assert_eq!(
+            a,
+            pipe_name_for_dir(std::path::Path::new("/tmp/crabby-ipc-a"))
+        );
+    }
+
+    #[test]
+    fn token_is_256_bit_hex() {
+        let token = generate_token().unwrap();
+        assert_eq!(token.len(), 64);
+        assert!(token.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(token, generate_token().unwrap());
+    }
 }
