@@ -18,7 +18,7 @@
 //!
 //!   crabby-browser [--theme light|dark|glass] [URL]
 //!   crabby-browser --render out.png [--page start|history|
-//!       bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|overflow|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file]
+//!       bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|overflow|rootoverflow|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file]
 //!       (--page web/engine renders the bundled fixture offline)
 //!   crabby-browser --once   (text summary, then exit)
 //! Env equivalents: CRABBY_BROWSER_THEME / _RENDER / _PAGE.
@@ -571,6 +571,11 @@ struct App {
     page: Option<LoadedPage>,
     page_error: Option<String>,
     page_scroll: f32,
+    /// Horizontal page scroll, for content wider than the
+    /// viewport when the propagated viewport overflow-x is
+    /// user-scrollable. Locked at 0 by `overflow-x: hidden`
+    /// on html/body (the draw clamp enforces it).
+    page_scroll_x: f32,
     /// `#fragment` waiting for the next page layout to scroll to.
     pending_anchor: Option<String>,
     /// Last page canvas size (CSS px), for `@media`/`matchMedia`
@@ -632,6 +637,8 @@ const POSFLOAT_DEMO_HTML: &str = include_str!("../tests/fixtures/posfloat.html")
 const CSSMEDIA_DEMO_HTML: &str = include_str!("../tests/fixtures/cssmedia.html");
 const OVERFLOW_DEMO_HTML: &str = include_str!("../tests/fixtures/overflow.html");
 const OVERFLOW_DEMO_URL: &str = "https://example.com/overflow.html";
+const ROOT_OVERFLOW_DEMO_HTML: &str = include_str!("../tests/fixtures/root-overflow.html");
+const ROOT_OVERFLOW_DEMO_URL: &str = "https://example.com/root-overflow.html";
 const CSSMEDIA_DEMO_URL: &str = "https://example.com/cssmedia.html";
 const POSFLOAT_DEMO_URL: &str = "https://example.com/posfloat.html";
 const JS_DEMO_URL: &str = "https://example.com/js-demo.html";
@@ -709,6 +716,7 @@ impl App {
             page: None,
             page_error: None,
             page_scroll: 0.0,
+            page_scroll_x: 0.0,
             pending_anchor: None,
             viewport: (1180.0, 600.0),
             pending_initiator: None,
@@ -843,6 +851,7 @@ impl App {
         self.scroll_drag = None;
         self.reader_open = false;
         self.page_scroll = 0.0;
+        self.page_scroll_x = 0.0;
         self.menu_open = false;
         self.sync_address();
         self.refresh_find();
@@ -870,6 +879,7 @@ impl App {
         self.page = None;
         self.page_error = None;
         self.page_scroll = 0.0;
+        self.page_scroll_x = 0.0;
         self.scroll_state.clear();
         self.page_scroll_boxes.clear();
         self.scroll_drag = None;
@@ -986,6 +996,30 @@ impl App {
         }
     }
 
+    /// Root-propagation + inline-block overflow fixture for
+    /// screenshot QA (--page rootoverflow). Seeds the
+    /// auto/scroll chips partway scrolled, like the overflow
+    /// fixture; the page itself demonstrates propagated
+    /// overflow-x:hidden (wide banner cut, no h-bar) and
+    /// overflow-y:scroll (v-bar despite fitting).
+    fn load_root_overflow_demo_page(&mut self) {
+        self.load_fixture_page(ROOT_OVERFLOW_DEMO_HTML, ROOT_OVERFLOW_DEMO_URL);
+        if let Some(page) = &self.page {
+            let layout = layout_document_viewport(
+                &page.doc,
+                1180.0,
+                640.0,
+                1.0,
+                &approx_measure,
+                &self.form_state,
+            );
+            for b in &layout.scroll_boxes {
+                self.scroll_state
+                    .set(&b.key, b.max_x() * 0.4, b.max_y() * 0.45);
+            }
+        }
+    }
+
     /// Point a document's `@media`/`matchMedia` environment at
     /// the current canvas size and shell theme. Called before
     /// scripts run and again at draw time (resize/theme change
@@ -1002,6 +1036,7 @@ impl App {
     fn load_fixture_page(&mut self, html: &str, url: &str) {
         self.page_error = None;
         self.page_scroll = 0.0;
+        self.page_scroll_x = 0.0;
         let mut doc = parse_html(html, url);
         self.apply_media_env(&mut doc);
         doc.load_external_stylesheets();
@@ -1126,6 +1161,7 @@ impl App {
         if let Some(url) = moved {
             self.reader_open = false;
             self.page_scroll = 0.0;
+            self.page_scroll_x = 0.0;
             if url.starts_with("crabby://") {
                 self.page = None;
                 self.page_error = None;
@@ -1758,6 +1794,7 @@ impl App {
                 self.stash_scroll();
                 self.session.open_start_tab();
                 self.page_scroll = 0.0;
+                self.page_scroll_x = 0.0;
                 self.address_focused = true;
                 self.address.clear();
                 self.status = "New tab".into();
@@ -3958,6 +3995,7 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     if let Some(fragment) = app.pending_anchor.take() {
         if fragment.is_empty() {
             app.page_scroll = 0.0;
+            app.page_scroll_x = 0.0;
         } else if let Some(y) = layout.anchor_y(&fragment) {
             app.page_scroll = y;
             app.status = format!("Jumped to #{fragment}");
@@ -3965,10 +4003,19 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
             app.status = format!("Anchor #{fragment} not found on this page");
         }
     }
-    let max_scroll = (layout.height - canvas.height()).max(0.0);
+    // Root overflow propagation decides whether the page
+    // itself may scroll on each axis: a propagated `hidden`
+    // (or `clip`, interpreted as `hidden`) locks the axis at
+    // 0 whatever wheel/keyboard asked for, `auto` scrolls
+    // only past the content extent, `scroll` likewise (its
+    // bar shows even when the content fits, below).
+    let max_scroll = layout.max_scroll_y(canvas.height());
     app.page_scroll = app.page_scroll.clamp(0.0, max_scroll);
+    let max_scroll_x = layout.max_scroll_x(canvas.width());
+    app.page_scroll_x = app.page_scroll_x.clamp(0.0, max_scroll_x);
     let scroll = app.page_scroll;
-    let ox = canvas.x();
+    let scroll_x = app.page_scroll_x;
+    let ox = canvas.x() - scroll_x;
     let oy = canvas.y() - scroll;
     app.page_scroll_boxes = layout
         .scroll_boxes
@@ -3983,10 +4030,20 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         // only inside its padding box. push_clip intersects
         // with the canvas clip above.
         let culled = match item {
-            Paint::Fill { y, h, .. } | Paint::Image { y, h, .. } | Paint::Control { y, h, .. } => {
-                *y + *h < scroll || *y > scroll + canvas.height()
+            Paint::Fill { x, y, w, h, .. }
+            | Paint::Image { x, y, w, h, .. }
+            | Paint::Control { x, y, w, h, .. } => {
+                *y + *h < scroll
+                    || *y > scroll + canvas.height()
+                    || *x + *w < scroll_x
+                    || *x > scroll_x + canvas.width()
             }
-            Paint::Text { y, .. } => *y < scroll - 40.0 || *y > scroll + canvas.height() + 40.0,
+            Paint::Text { x, y, .. } => {
+                *y < scroll - 40.0
+                    || *y > scroll + canvas.height() + 40.0
+                    || *x < scroll_x - 400.0
+                    || *x > scroll_x + canvas.width() + 40.0
+            }
         };
         if culled {
             continue;
@@ -4199,13 +4256,41 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
             t.text,
         );
     }
-    // Scrollbar thumb.
-    if max_scroll > 0.0 {
+    // Viewport scrollbar thumbs. `scroll` shows its bar even
+    // when the content fits (thumb fills the track); `auto`
+    // only on overflow; propagated `hidden` shows none.
+    if layout.shows_viewport_vbar(canvas.height()) {
         let track_h = canvas.height() - 8.0;
-        let thumb_h = (track_h * canvas.height() / layout.height).clamp(36.0, track_h);
-        let thumb_y = canvas.y() + 4.0 + (track_h - thumb_h) * (scroll / max_scroll);
+        let thumb_h = if layout.height > canvas.height() {
+            (track_h * canvas.height() / layout.height).clamp(36.0, track_h)
+        } else {
+            track_h
+        };
+        let thumb_y = if max_scroll > 0.0 {
+            canvas.y() + 4.0 + (track_h - thumb_h) * (scroll / max_scroll)
+        } else {
+            canvas.y() + 4.0
+        };
         p.rounded_rect(
             Rect::new(canvas.right() - 10.0, thumb_y, 6.0, thumb_h),
+            3.0,
+            Color::rgba(90, 100, 115, 170),
+        );
+    }
+    if layout.shows_viewport_hbar(canvas.width()) {
+        let track_w = canvas.width() - 8.0;
+        let thumb_w = if layout.width > canvas.width() {
+            (track_w * canvas.width() / layout.width).clamp(36.0, track_w)
+        } else {
+            track_w
+        };
+        let thumb_x = if max_scroll_x > 0.0 {
+            canvas.x() + 4.0 + (track_w - thumb_w) * (scroll_x / max_scroll_x)
+        } else {
+            canvas.x() + 4.0
+        };
+        p.rounded_rect(
+            Rect::new(thumb_x, canvas.bottom() - 10.0, thumb_w, 6.0),
             3.0,
             Color::rgba(90, 100, 115, 170),
         );
@@ -5601,7 +5686,7 @@ struct Args {
 
 const HELP: &str = "Crabby Browser - browser on the Crabby UI engine (minimal HTML/CSS engine slice + JS subset)\n\
 Usage: crabby-browser [--theme light|dark|glass] [URL]\n\
-       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file]\n\
+       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|overflow|rootoverflow|about|menu|find|clear|reader|autofill|print|historysearch|picker-select|picker-color|picker-file]\n\
        crabby-browser --once\n\
 Keys: Ctrl+T new tab, Ctrl+W close, Ctrl+L address, Ctrl+F find, Ctrl+D bookmark,\n\
       Ctrl+H history, Ctrl+J downloads, Ctrl+Tab cycle, Ctrl+Shift+T restore,\n\
@@ -5665,6 +5750,7 @@ fn apply_page(app: &mut App, page: &str) {
         "posfloat" => app.load_posfloat_demo_page(),
         "cssmedia" => app.load_cssmedia_demo_page(),
         "overflow" => app.load_overflow_demo_page(),
+        "rootoverflow" => app.load_root_overflow_demo_page(),
         "menu" => app.menu_open = true,
         "find" => {
             app.find_open = true;
@@ -5979,6 +6065,7 @@ fn main() {
                     let pt = Point::new(x as f32, y as f32);
                     if !app.wheel_over_page(pt, dx, dy) {
                         app.page_scroll = (app.page_scroll + dy * 48.0).max(0.0);
+                        app.page_scroll_x = (app.page_scroll_x + dx * 48.0).max(0.0);
                     }
                     dirty = true;
                 }
@@ -6165,13 +6252,22 @@ fn main() {
                         }
                         Key::PageDown => app.page_scroll += 520.0,
                         Key::PageUp => app.page_scroll = (app.page_scroll - 520.0).max(0.0),
-                        Key::Home if !app.address_focused => app.page_scroll = 0.0,
+                        Key::Home if !app.address_focused => {
+                            app.page_scroll = 0.0;
+                            app.page_scroll_x = 0.0;
+                        }
                         Key::End if !app.address_focused => app.page_scroll = f32::MAX / 4.0,
                         Key::Down if !app.address_focused && !app.find_open => {
                             app.page_scroll += 56.0
                         }
                         Key::Up if !app.address_focused && !app.find_open => {
                             app.page_scroll = (app.page_scroll - 56.0).max(0.0)
+                        }
+                        Key::Right if !modifiers.alt && !app.address_focused && !app.find_open => {
+                            app.page_scroll_x += 56.0
+                        }
+                        Key::Left if !modifiers.alt && !app.address_focused && !app.find_open => {
+                            app.page_scroll_x = (app.page_scroll_x - 56.0).max(0.0)
                         }
                         Key::Tab if primary => {
                             app.stash_scroll();

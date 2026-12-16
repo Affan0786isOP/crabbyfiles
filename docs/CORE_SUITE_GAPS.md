@@ -31,6 +31,30 @@ nothing here claims real-Windows/Mac proof.
 - Browser: paint-time `overflow:hidden/auto/scroll/clip`
   clipping to the padding box, then scrollable overflow proper
   (auto/scroll offsets, overlay scrollbars, wheel/drag/track).
+- Browser: root overflow propagation (CSS Overflow 3 section
+  3.3) and inline-box overflow. `html` values propagate to
+  the viewport unless html is `visible` in both axes, when
+  body's do; the element propagated from uses `visible`
+  itself, viewport `visible` reads as `auto` and `clip` as
+  `hidden`, and axis coupling now also computes `clip`
+  beside a scrollable axis to `hidden`. A propagated
+  `hidden` axis locks page scroll (wheel/keys, no bar, paint
+  clipped at the viewport in the display list), `scroll`
+  always bars, `auto` bars only on overflow, and wide
+  content is reachable by horizontal page scroll (explicit
+  widths wider than the containing block now overflow
+  instead of clamping to fit). `display:inline-block` is a
+  real atomic inline-level block container (shrink-to-fit,
+  width/height, overflow hidden/clip/auto/scroll with
+  offsets and bars, nested inside scrollers); plain
+  non-replaced inline boxes keep the spec behavior
+  (width/height/overflow inapplicable, words flow and wrap,
+  no invented clip). Limits: inline-block baseline is
+  approximated by the bottom margin edge, percentage widths
+  resolve against the viewport at collection time, `contain`
+  is not parsed so it cannot disable body propagation, and
+  programmatic scrolling of a `hidden` viewport axis is not
+  offered (no JS scroll API yet).
 - Media: Matroska/WebM EBML probe demux (container, tracks,
   chapters, duration) and embedded text subtitle cue extraction
   from Clusters. Enclosed-codec decoding still unclaimed.
@@ -106,8 +130,7 @@ nothing here claims real-Windows/Mac proof.
    RAR writing stays unoffered (proprietary format).
 3. PDF: real-document fidelity checks beyond synthetic
    fixtures.
-4. Browser: overflow on inline boxes, root overflow
-   propagation, border-radius clip shaping, zlib preset
+4. Browser: border-radius clip shaping, zlib preset
    dictionaries.
 5. Explorer: drag-out on unsupported platforms; Windows NTFS ACL
    editing and multi-select permissions editing.
@@ -118,7 +141,7 @@ nothing here claims real-Windows/Mac proof.
 8. Screenshot thin spots (2026-12-16 counts): Notes 12,
    Task Manager 12, Clock 12, Clipboard 12 — add surface
    coverage as those apps deepen. (Archive 16, Paint 18,
-   Explorer properties 7 after this round; gallery 934 PNGs,
+   Explorer properties 7 after this round; gallery 937 PNGs,
    index recounted.)
 9. Real-hardware verification debt across all apps: Windows
     and Mac runs, high-DPI, real FTP/CalDAV/IMAP servers, and

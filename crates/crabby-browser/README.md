@@ -121,11 +121,23 @@ Real today:
   scrollbars (track + proportional thumb, `auto` only on
   overflow, `scroll` always) paint over the padding-box edge,
   and wheel (incl. shift+wheel), thumb drag and track paging
-  route to the innermost box that can move. Limits: overlay
+  route to the innermost box that can move. Root propagation
+  follows CSS Overflow 3 section 3.3: `html` overflow goes to
+  the viewport unless html is `visible` in both axes, when
+  body's does; the element propagated from uses `visible`
+  itself, viewport `visible` reads as `auto` and `clip` as
+  `hidden`, a propagated `hidden` axis locks page scroll
+  (no bar, paint clipped at the viewport), `scroll` always
+  bars, and wide content scrolls horizontally.
+  `display:inline-block` is an atomic inline-level block
+  container, so width/height/overflow apply to it in the
+  line; a plain non-replaced inline box ignores all three
+  per spec and its words flow and wrap. Limits: overlay
   bars take no layout space, negative (left/top) overflow is
-  not scrollable, overflow on inline boxes and root
-  propagation are not modeled, and `scrollTop` etc. are not
-  exposed to JS yet.
+  not scrollable, inline-block baseline is approximated by
+  the bottom margin edge, `contain` is not parsed (so it
+  cannot disable body propagation), and `scrollTop` etc.
+  are not exposed to JS yet.
 - **Service workers**: designed, with a pure
   registry/lifecycle/cache model (`src/service_worker.rs`),
   but **not wired**: `navigator.serviceWorker` does not exist

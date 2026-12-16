@@ -79,16 +79,17 @@ pub use autofill::{
 };
 pub use engine::{
     approx_measure, cache_bytes, clear_cache, clear_cookies, cookie_count, decode_entities,
-    document_cookie, fetch, fetch_binary, fetch_binary_from, fetch_from, fetch_request,
-    fetch_subresource, fetch_subresource_from, image_url_for, is_blocked_link, layout_document,
-    layout_document_viewport, layout_document_viewport_with_scroll, layout_document_with_state,
-    open_net_state, parse_css, parse_html, parse_media_query_list, parse_tracks, pick_srcset,
-    resolve_url, scrollbar_offset_for_thumb, scrollbar_thumb, set_block_third_party_cookies,
-    set_document_cookie, AlignItems, AttrOp, AttrSelector, Clear, ClipRect, Combinator, ControlHit,
-    ControlKind, CssColor, Display, Document, FetchError, Fetched, FlexDirection, FloatSide,
-    FormInfo, FormState, HttpRequest, Justify, Layout, LinkHit, MediaEnv, MediaQuery,
-    MediaQueryList, Offset, Overflow, Paint, Position, PseudoClass, ScrollBox, ScrollState,
-    ScrollbarHit, SelectOptionHit, Selector, SimpleSelector, StyleRule, StyleSheet, TrackSize,
+    document_cookie, effective_overflow, fetch, fetch_binary, fetch_binary_from, fetch_from,
+    fetch_request, fetch_subresource, fetch_subresource_from, image_url_for, is_blocked_link,
+    layout_document, layout_document_viewport, layout_document_viewport_with_scroll,
+    layout_document_with_state, open_net_state, parse_css, parse_html, parse_media_query_list,
+    parse_tracks, pick_srcset, propagate_root_overflow, resolve_url, scrollbar_offset_for_thumb,
+    scrollbar_thumb, set_block_third_party_cookies, set_document_cookie, AlignItems, AttrOp,
+    AttrSelector, Clear, ClipRect, Combinator, ControlHit, ControlKind, CssColor, Display,
+    Document, FetchError, Fetched, FlexDirection, FloatSide, FormInfo, FormState, HttpRequest,
+    Justify, Layout, LinkHit, MediaEnv, MediaQuery, MediaQueryList, Offset, Overflow, Paint,
+    Position, PseudoClass, RootOverflow, ScrollBox, ScrollState, ScrollbarHit, SelectOptionHit,
+    Selector, SimpleSelector, StyleRule, StyleSheet, TrackSize, ViewportOverflowSource,
     MAX_IMAGE_BYTES, SCROLLBAR_MIN_THUMB, SCROLLBAR_W,
 };
 pub use forms::{
