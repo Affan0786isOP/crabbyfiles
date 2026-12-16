@@ -5,12 +5,13 @@
 # Env: SKIP_CARGO=1 reuses target/release binaries (CI builds them first,
 #      outside the Debian container); every suite binary must exist.
 # The full Crabby suite (packaging/suite-apps.tsv, the single
-# catalog every installer reads: 36 binaries incl. crabby-agent
+# catalog every installer reads: 38 binaries incl. crabby-agent
 # and crabby-agent-mcp) is built, installed to /usr/local/bin by
 # stage-suite.sh, and registered with generated .desktop entries
 # so the Crabby Shell launcher discovers all of it. Default apps
 # come from the checked-in skel mimeapps.list, also installed
-# system-wide. Prototype live ISO only: no installer.
+# system-wide. Prototype live ISO only: installer is dry-run
+# only (docs/DISTRO_INSTALLER.md), persistence setup refused.
 set -eu
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 WORK="${1:-$ROOT/target/distro-build}"

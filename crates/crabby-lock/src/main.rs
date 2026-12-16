@@ -22,7 +22,7 @@ use crabby_suite_ui::chrome;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use chrome::{Btn, Hits, Pal, Text, CRAB, STATUS_H, TITLE_H};
+use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_lock::encode_png_argb;
 use crabby_lock::model::{
     format_media_time, preview_notification, relative_age, AccessibilitySettings, AutoLockPolicy,
@@ -418,8 +418,8 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         &pal,
         &mut app.hits,
     );
-    let cy = TITLE_H + 12.0;
-    let ch = h - STATUS_H - cy - 12.0;
+    let cy = chrome::title_h() + 12.0;
+    let ch = h - chrome::status_h() - cy - 12.0;
     let left_w = 540.0f32.min(w * 0.44);
     draw_lock_panel(app, text, &mut p, 16.0, cy, left_w, ch, &pal, glass);
     let rx = 16.0 + left_w + 16.0;
@@ -693,14 +693,18 @@ fn draw_lock_panel(
             true,
         );
     } else {
-        chrome::button(
+        chrome::button_ex(
             text,
             p,
             unlock,
             "Unlock",
             Btn::Accent,
             pal,
-            unlock.contains(app.hover),
+            chrome::BtnState {
+                hover: unlock.contains(app.hover),
+                pressed: false,
+                focused: true,
+            },
             16.0,
         );
         app.hits.push(unlock, "unlock");
@@ -715,19 +719,22 @@ fn draw_lock_panel(
         let bw = text.width(label, 13.0) + 42.0;
         let r = Rect::new(ux, uy, bw, 34.0);
         let selected = i == app.controller.selected;
-        let fill = if selected {
-            pal.card_sel
-        } else if r.contains(app.hover) && app.policy.allow_user_switching {
-            pal.card_sel
+        let style = if selected {
+            chrome::Btn::Selected
+        } else if app.policy.allow_user_switching {
+            chrome::Btn::Normal
         } else {
-            pal.key
+            chrome::Btn::Disabled
         };
-        p.rounded_rect(r, 8.0, fill);
-        p.border(
+        chrome::button_surface(
+            p,
             r,
-            8.0,
-            if selected { 1.6 } else { 1.0 },
-            if selected { CRAB } else { pal.border },
+            style,
+            pal,
+            chrome::BtnState {
+                hover: r.contains(app.hover),
+                ..Default::default()
+            },
         );
         // Avatar dot inside the chip, label left-aligned after it.
         p.circle(Point::new(ux + 16.0, uy + 17.0), 9.0, chrome::hex(0x10243e));

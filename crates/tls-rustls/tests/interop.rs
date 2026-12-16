@@ -9,8 +9,8 @@
 #![cfg(feature = "prototype")]
 
 use crabby_tls_rustls::{
-    client_config, client_config_with_versions, connect, provider, roots_from_pem_bundle,
-    server_config_from_pem, TLS12, TLS13,
+    client_config, client_config_with_versions, confidentiality_limit, connect, connect_over,
+    connect_with_timeout, provider, roots_from_pem_bundle, server_config_from_pem, TLS12, TLS13,
 };
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -140,9 +140,15 @@ fn large_payload_echo() {
 
 #[test]
 fn untrusted_ca_is_rejected() {
+    // Empty root store is refused at config time (fail closed,
+    // before any handshake could tempt a no-verify fallback).
+    assert!(client_config(rustls::RootCertStore::empty(), &[]).is_err());
+    // A root store that does not contain the test CA: webpki
+    // must refuse the chain at handshake time.
     let port = spawn_echo_server(RSA_LEAF_PEM, RSA_KEY_PEM, V13);
-    // Empty root store: webpki must refuse the chain.
-    let config = client_config(rustls::RootCertStore::empty(), &[]).expect("client config");
+    let (roots, added, _) = roots_from_pem_bundle(ECDSA_LEAF_PEM);
+    assert_eq!(added, 1);
+    let config = client_config(roots, &[]).expect("client config");
     assert!(
         connect("localhost", port, config).is_err(),
         "untrusted chain must not connect"
@@ -192,4 +198,98 @@ fn provider_offers_only_modern_suites_tls13_first() {
     assert_eq!(groups, ["X25519", "secp256r1", "secp384r1"]);
     // Arc is used by client_config; keep the import honest.
     let _ = Arc::new(provider);
+}
+
+#[test]
+fn provider_aes_gcm_suites_have_record_limits() {
+    // rustls-rustcrypto sets u64::MAX on every suite; the
+    // wrapper must correct AES-GCM to the RFC 8446 §5.5 limit
+    // so rustls KeyUpdates (TLS 1.3) instead of encrypting past
+    // it under one key. ChaCha20-Poly1305 keeps u64::MAX.
+    use rustls::CipherSuite::*;
+    assert_eq!(confidentiality_limit(TLS13_AES_128_GCM_SHA256), 1 << 24);
+    assert_eq!(confidentiality_limit(TLS13_AES_256_GCM_SHA384), 1 << 24);
+    assert_eq!(
+        confidentiality_limit(TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256),
+        1 << 24
+    );
+    assert_eq!(
+        confidentiality_limit(TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384),
+        1 << 24
+    );
+    assert_eq!(
+        confidentiality_limit(TLS13_CHACHA20_POLY1305_SHA256),
+        u64::MAX
+    );
+    assert_eq!(
+        confidentiality_limit(TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256),
+        u64::MAX
+    );
+    // And the provider actually carries the corrected suites
+    // (same names/order as the pinned list above).
+    let names: Vec<String> = provider()
+        .cipher_suites
+        .iter()
+        .map(|s| format!("{:?}", s.suite()))
+        .collect();
+    assert_eq!(names.len(), 9);
+    assert_eq!(names[0], "TLS13_AES_128_GCM_SHA256");
+}
+
+#[test]
+fn client_config_rejects_bad_alpn_and_disables_resumption() {
+    let (roots, _, _) = roots_from_pem_bundle(CA_PEM);
+    assert!(client_config(roots.clone(), &[b""]).is_err());
+    let (roots, _, _) = roots_from_pem_bundle(CA_PEM);
+    assert!(client_config(roots, &[&[b'x'; 256]]).is_err());
+    let (roots, _, _) = roots_from_pem_bundle(CA_PEM);
+    let config = client_config(roots, &[b"http/1.1"]).expect("client config");
+    assert!(!config.enable_early_data, "0-RTT must stay off");
+    assert!(config.check_selected_alpn);
+    assert!(config.require_ems, "TLS 1.2 EMS must be required");
+}
+
+#[test]
+fn handshake_deadline_bounds_trickling_peer() {
+    // A peer that accepts TCP and then sends nothing (or
+    // trickles) must not hold the handshake past the deadline.
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        let (_sock, _) = listener.accept().expect("accept");
+        thread::sleep(std::time::Duration::from_secs(10));
+    });
+    let (roots, _, _) = roots_from_pem_bundle(CA_PEM);
+    let config = client_config(roots, &[]).expect("client config");
+    let started = std::time::Instant::now();
+    let result = connect_with_timeout(
+        "localhost",
+        port,
+        config,
+        std::time::Duration::from_millis(300),
+    );
+    assert!(result.is_err(), "silent peer must not handshake");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "deadline not enforced: {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn connect_over_and_shutdown_close_notify() {
+    // connect_over is the CONNECT-tunnel seam (already-connected
+    // socket, separate server name); shutdown sends close_notify
+    // so the echo server sees a clean EOF, not a truncation.
+    let port = spawn_echo_server(RSA_LEAF_PEM, RSA_KEY_PEM, V13);
+    let (roots, _, _) = roots_from_pem_bundle(CA_PEM);
+    let config = client_config(roots, &[b"echo"]).expect("client config");
+    let sock = std::net::TcpStream::connect(("127.0.0.1", port)).expect("tcp connect");
+    let mut stream = connect_over(sock, "localhost", config, std::time::Duration::from_secs(5))
+        .expect("tls over socket");
+    stream.write_all(b"ping").expect("write");
+    let mut buf = [0u8; 4];
+    stream.read_exact(&mut buf).expect("read echo");
+    assert_eq!(&buf, b"ping");
+    stream.shutdown().expect("shutdown");
 }

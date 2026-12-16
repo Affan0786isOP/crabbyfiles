@@ -2,18 +2,44 @@
 
 Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during development, organized by OS function so anyone can review the current state of each surface. Light, Dark and Glass theme variants are included where they were captured.
 
-**332 screenshots.** Exact duplicates were removed by content hash. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size.
+**416 screenshots.** Exact duplicates were removed by content hash. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size.
 
 ## Index
 
 - [accessibility-i18n](#accessibility-i18n) — 11 shots. Accessibility themes and internationalization (Arabic, Spanish, Hindi, Portuguese, Chinese, Korean, Italian)
-- [apps/browser](#appsbrowser) — 14 shots. Crabby Browser engine, reader and JavaScript pages
-- [apps/image-viewer](#appsimage-viewer) — 3 shots. Crabby Image Viewer and EXIF
+- [apps/archive](#appsarchive) — 3 shots. Crabby Archive manager
+- [apps/backup](#appsbackup) — 3 shots. Crabby Backup
+- [apps/browser](#appsbrowser) — 17 shots. Crabby Browser engine, reader and JavaScript pages
+- [apps/calculator](#appscalculator) — 3 shots. Crabby Calculator
+- [apps/calendar](#appscalendar) — 3 shots. Crabby Calendar
+- [apps/clipboard](#appsclipboard) — 3 shots. Crabby Clipboard history
+- [apps/clock](#appsclock) — 3 shots. Crabby Clock
+- [apps/devmgr](#appsdevmgr) — 3 shots. Crabby Device Manager
+- [apps/diskmgr](#appsdiskmgr) — 3 shots. Crabby Disk Management
+- [apps/eventviewer](#appseventviewer) — 3 shots. Crabby Event Viewer
+- [apps/firewall](#appsfirewall) — 3 shots. Crabby Firewall
+- [apps/image-viewer](#appsimageviewer) — 6 shots. Crabby Image Viewer and EXIF
+- [apps/launcher](#appslauncher) — 3 shots. Crabby Launcher
+- [apps/lock](#appslock) — 3 shots. Crabby Lock screen
+- [apps/login](#appslogin) — 3 shots. Crabby Login greeter
 - [apps/mail](#appsmail) — 10 shots. Crabby Mail inbox, compose and account setup
 - [apps/media](#appsmedia) — 6 shots. Crabby Media player
-- [apps/task-manager](#appstask-manager) — 3 shots. Crabby Task Manager
-- [apps/terminal](#appsterminal) — 2 shots. Crabby Terminal
-- [apps/text-editor](#appstext-editor) — 1 shots. Crabby Text Editor
+- [apps/notes](#appsnotes) — 3 shots. Crabby Notes
+- [apps/notifications](#appsnotifications) — 3 shots. Crabby Notifications center
+- [apps/paint](#appspaint) — 3 shots. Crabby Paint
+- [apps/pdf](#appspdf) — 3 shots. Crabby PDF reader
+- [apps/quicksettings](#appsquicksettings) — 3 shots. Crabby Quick Settings
+- [apps/recovery](#appsrecovery) — 3 shots. Crabby Recovery
+- [apps/search](#appssearch) — 3 shots. Crabby Search
+- [apps/security](#appssecurity) — 6 shots. Crabby Security Center
+- [apps/services](#appsservices) — 3 shots. Crabby Services
+- [apps/shell](#appsshell) — 3 shots. Crabby Shell desktop
+- [apps/store](#appsstore) — 6 shots. Crabby Store
+- [apps/task-manager](#appstaskmanager) — 3 shots. Crabby Task Manager
+- [apps/terminal](#appsterminal) — 5 shots. Crabby Terminal
+- [apps/text-editor](#appstexteditor) — 4 shots. Crabby Text Editor
+- [apps/widgets](#appswidgets) — 3 shots. Crabby Widgets board
+- [apps/wm](#appswm) — 3 shots. Crabby Window Management
 - [compatibility](#compatibility) — 3 shots. Proton/Wine detection, learned launch plan, seamless VM (Light/Dark/Glass)
 - [density](#density) — 24 shots. Size/density presets (Compact/Default/Spacious/Large) x Light/Dark/Glass, desktop + Settings sliders
 - [file-explorer/archive](#file-explorerarchive) — 4 shots. Archive browsing, creation and compression
@@ -76,9 +102,41 @@ Accessibility themes and internationalization (Arabic, Spanish, Hindi, Portugues
 ### light.png
 <img src="accessibility-i18n/light.png" width="720" alt="light.png">
 
+## apps/archive
+
+Crabby Archive manager. Suite polish round 2: `archive-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh archive`.
+
+### archive-dark.png
+<img src="apps/archive/archive-dark.png" width="720" alt="archive-dark.png">
+
+### archive-glass.png
+<img src="apps/archive/archive-glass.png" width="720" alt="archive-glass.png">
+
+### archive-light.png
+<img src="apps/archive/archive-light.png" width="720" alt="archive-light.png">
+
+## apps/backup
+
+Crabby Backup. Suite polish round 2: `backup-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh backup`.
+
+### backup-dark.png
+<img src="apps/backup/backup-dark.png" width="720" alt="backup-dark.png">
+
+### backup-glass.png
+<img src="apps/backup/backup-glass.png" width="720" alt="backup-glass.png">
+
+### backup-light.png
+<img src="apps/backup/backup-light.png" width="720" alt="backup-light.png">
+
 ## apps/browser
 
-Crabby Browser engine, reader and JavaScript pages
+Crabby Browser engine, reader and JavaScript pages. Suite polish round 2: `browser-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh browser`.
+
+### browser-dark.png
+<img src="apps/browser/browser-dark.png" width="720" alt="browser-dark.png">
+
+### browser-glass.png
+<img src="apps/browser/browser-glass.png" width="720" alt="browser-glass.png">
 
 ### browser-js-dark.png
 <img src="apps/browser/browser-js-dark.png" width="720" alt="browser-js-dark.png">
@@ -89,6 +147,9 @@ Crabby Browser engine, reader and JavaScript pages
 ### browser-js-light.png
 <img src="apps/browser/browser-js-light.png" width="720" alt="browser-js-light.png">
 
+### browser-js-shots-engine-light.png
+<img src="apps/browser/browser-js-shots-engine-light.png" width="720" alt="browser-js-shots-engine-light.png">
+
 ### browser-js2-dark.png
 <img src="apps/browser/browser-js2-dark.png" width="720" alt="browser-js2-dark.png">
 
@@ -98,8 +159,8 @@ Crabby Browser engine, reader and JavaScript pages
 ### browser-js2-light.png
 <img src="apps/browser/browser-js2-light.png" width="720" alt="browser-js2-light.png">
 
-### browser-js-shots-engine-light.png
-<img src="apps/browser/browser-js-shots-engine-light.png" width="720" alt="browser-js-shots-engine-light.png">
+### browser-light.png
+<img src="apps/browser/browser-light.png" width="720" alt="browser-light.png">
 
 ### engine-dark.png
 <img src="apps/browser/engine-dark.png" width="720" alt="engine-dark.png">
@@ -122,9 +183,113 @@ Crabby Browser engine, reader and JavaScript pages
 ### reader-glass.png
 <img src="apps/browser/reader-glass.png" width="720" alt="reader-glass.png">
 
+## apps/calculator
+
+Crabby Calculator. Suite polish round 2: `calculator-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh calculator`.
+
+### calculator-dark.png
+<img src="apps/calculator/calculator-dark.png" width="720" alt="calculator-dark.png">
+
+### calculator-glass.png
+<img src="apps/calculator/calculator-glass.png" width="720" alt="calculator-glass.png">
+
+### calculator-light.png
+<img src="apps/calculator/calculator-light.png" width="720" alt="calculator-light.png">
+
+## apps/calendar
+
+Crabby Calendar. Suite polish round 2: `calendar-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh calendar`.
+
+### calendar-dark.png
+<img src="apps/calendar/calendar-dark.png" width="720" alt="calendar-dark.png">
+
+### calendar-glass.png
+<img src="apps/calendar/calendar-glass.png" width="720" alt="calendar-glass.png">
+
+### calendar-light.png
+<img src="apps/calendar/calendar-light.png" width="720" alt="calendar-light.png">
+
+## apps/clipboard
+
+Crabby Clipboard history. Suite polish round 2: `clipboard-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh clipboard`.
+
+### clipboard-dark.png
+<img src="apps/clipboard/clipboard-dark.png" width="720" alt="clipboard-dark.png">
+
+### clipboard-glass.png
+<img src="apps/clipboard/clipboard-glass.png" width="720" alt="clipboard-glass.png">
+
+### clipboard-light.png
+<img src="apps/clipboard/clipboard-light.png" width="720" alt="clipboard-light.png">
+
+## apps/clock
+
+Crabby Clock. Suite polish round 2: `clock-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh clock`.
+
+### clock-dark.png
+<img src="apps/clock/clock-dark.png" width="720" alt="clock-dark.png">
+
+### clock-glass.png
+<img src="apps/clock/clock-glass.png" width="720" alt="clock-glass.png">
+
+### clock-light.png
+<img src="apps/clock/clock-light.png" width="720" alt="clock-light.png">
+
+## apps/devmgr
+
+Crabby Device Manager. Suite polish round 2: `devmgr-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh devmgr`.
+
+### devmgr-dark.png
+<img src="apps/devmgr/devmgr-dark.png" width="720" alt="devmgr-dark.png">
+
+### devmgr-glass.png
+<img src="apps/devmgr/devmgr-glass.png" width="720" alt="devmgr-glass.png">
+
+### devmgr-light.png
+<img src="apps/devmgr/devmgr-light.png" width="720" alt="devmgr-light.png">
+
+## apps/diskmgr
+
+Crabby Disk Management. Suite polish round 2: `diskmgr-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh diskmgr`.
+
+### diskmgr-dark.png
+<img src="apps/diskmgr/diskmgr-dark.png" width="720" alt="diskmgr-dark.png">
+
+### diskmgr-glass.png
+<img src="apps/diskmgr/diskmgr-glass.png" width="720" alt="diskmgr-glass.png">
+
+### diskmgr-light.png
+<img src="apps/diskmgr/diskmgr-light.png" width="720" alt="diskmgr-light.png">
+
+## apps/eventviewer
+
+Crabby Event Viewer. Suite polish round 2: `eventviewer-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh eventviewer`.
+
+### eventviewer-dark.png
+<img src="apps/eventviewer/eventviewer-dark.png" width="720" alt="eventviewer-dark.png">
+
+### eventviewer-glass.png
+<img src="apps/eventviewer/eventviewer-glass.png" width="720" alt="eventviewer-glass.png">
+
+### eventviewer-light.png
+<img src="apps/eventviewer/eventviewer-light.png" width="720" alt="eventviewer-light.png">
+
+## apps/firewall
+
+Crabby Firewall. Suite polish round 2: `firewall-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh firewall`.
+
+### firewall-dark.png
+<img src="apps/firewall/firewall-dark.png" width="720" alt="firewall-dark.png">
+
+### firewall-glass.png
+<img src="apps/firewall/firewall-glass.png" width="720" alt="firewall-glass.png">
+
+### firewall-light.png
+<img src="apps/firewall/firewall-light.png" width="720" alt="firewall-light.png">
+
 ## apps/image-viewer
 
-Crabby Image Viewer and EXIF
+Crabby Image Viewer and EXIF. Suite polish round 2: `image-viewer-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh image-viewer`.
 
 ### crabby-image-viewer-exif.png
 <img src="apps/image-viewer/crabby-image-viewer-exif.png" width="720" alt="crabby-image-viewer-exif.png">
@@ -135,9 +300,57 @@ Crabby Image Viewer and EXIF
 ### crabby-image-viewer.png
 <img src="apps/image-viewer/crabby-image-viewer.png" width="720" alt="crabby-image-viewer.png">
 
+### image-viewer-dark.png
+<img src="apps/image-viewer/image-viewer-dark.png" width="720" alt="image-viewer-dark.png">
+
+### image-viewer-glass.png
+<img src="apps/image-viewer/image-viewer-glass.png" width="720" alt="image-viewer-glass.png">
+
+### image-viewer-light.png
+<img src="apps/image-viewer/image-viewer-light.png" width="720" alt="image-viewer-light.png">
+
+## apps/launcher
+
+Crabby Launcher. Suite polish round 2: `launcher-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh launcher`.
+
+### launcher-dark.png
+<img src="apps/launcher/launcher-dark.png" width="720" alt="launcher-dark.png">
+
+### launcher-glass.png
+<img src="apps/launcher/launcher-glass.png" width="720" alt="launcher-glass.png">
+
+### launcher-light.png
+<img src="apps/launcher/launcher-light.png" width="720" alt="launcher-light.png">
+
+## apps/lock
+
+Crabby Lock screen. Suite polish round 2: `lock-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh lock`.
+
+### lock-dark.png
+<img src="apps/lock/lock-dark.png" width="720" alt="lock-dark.png">
+
+### lock-glass.png
+<img src="apps/lock/lock-glass.png" width="720" alt="lock-glass.png">
+
+### lock-light.png
+<img src="apps/lock/lock-light.png" width="720" alt="lock-light.png">
+
+## apps/login
+
+Crabby Login greeter. Suite polish round 2: `login-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh login`.
+
+### login-dark.png
+<img src="apps/login/login-dark.png" width="720" alt="login-dark.png">
+
+### login-glass.png
+<img src="apps/login/login-glass.png" width="720" alt="login-glass.png">
+
+### login-light.png
+<img src="apps/login/login-light.png" width="720" alt="login-light.png">
+
 ## apps/mail
 
-Crabby Mail inbox, compose and account setup
+Crabby Mail inbox, compose and account setup. Suite polish round 2: `mail-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh mail`.
 
 ### mail-account-dark.png
 <img src="apps/mail/mail-account-dark.png" width="720" alt="mail-account-dark.png">
@@ -171,7 +384,7 @@ Crabby Mail inbox, compose and account setup
 
 ## apps/media
 
-Crabby Media player
+Crabby Media player. Suite polish round 2: `media-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh media`.
 
 ### demo.png
 <img src="apps/media/demo.png" width="720" alt="demo.png">
@@ -191,9 +404,170 @@ Crabby Media player
 ### real2-nowbar.png
 <img src="apps/media/real2-nowbar.png" width="720" alt="real2-nowbar.png">
 
+## apps/notes
+
+Crabby Notes. Suite polish round 2: `notes-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh notes`.
+
+### notes-dark.png
+<img src="apps/notes/notes-dark.png" width="720" alt="notes-dark.png">
+
+### notes-glass.png
+<img src="apps/notes/notes-glass.png" width="720" alt="notes-glass.png">
+
+### notes-light.png
+<img src="apps/notes/notes-light.png" width="720" alt="notes-light.png">
+
+## apps/notifications
+
+Crabby Notifications center. Suite polish round 2: `notifications-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh notifications`.
+
+### notifications-dark.png
+<img src="apps/notifications/notifications-dark.png" width="720" alt="notifications-dark.png">
+
+### notifications-glass.png
+<img src="apps/notifications/notifications-glass.png" width="720" alt="notifications-glass.png">
+
+### notifications-light.png
+<img src="apps/notifications/notifications-light.png" width="720" alt="notifications-light.png">
+
+## apps/paint
+
+Crabby Paint. Suite polish round 2: `paint-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh paint`.
+
+### paint-dark.png
+<img src="apps/paint/paint-dark.png" width="720" alt="paint-dark.png">
+
+### paint-glass.png
+<img src="apps/paint/paint-glass.png" width="720" alt="paint-glass.png">
+
+### paint-light.png
+<img src="apps/paint/paint-light.png" width="720" alt="paint-light.png">
+
+## apps/pdf
+
+Crabby PDF reader. Suite polish round 2: `pdf-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh pdf`.
+
+### pdf-dark.png
+<img src="apps/pdf/pdf-dark.png" width="720" alt="pdf-dark.png">
+
+### pdf-glass.png
+<img src="apps/pdf/pdf-glass.png" width="720" alt="pdf-glass.png">
+
+### pdf-light.png
+<img src="apps/pdf/pdf-light.png" width="720" alt="pdf-light.png">
+
+## apps/quicksettings
+
+Crabby Quick Settings. Suite polish round 2: `quicksettings-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh quicksettings`.
+
+### quicksettings-dark.png
+<img src="apps/quicksettings/quicksettings-dark.png" width="720" alt="quicksettings-dark.png">
+
+### quicksettings-glass.png
+<img src="apps/quicksettings/quicksettings-glass.png" width="720" alt="quicksettings-glass.png">
+
+### quicksettings-light.png
+<img src="apps/quicksettings/quicksettings-light.png" width="720" alt="quicksettings-light.png">
+
+## apps/recovery
+
+Crabby Recovery. Suite polish round 2: `recovery-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh recovery`.
+
+### recovery-dark.png
+<img src="apps/recovery/recovery-dark.png" width="720" alt="recovery-dark.png">
+
+### recovery-glass.png
+<img src="apps/recovery/recovery-glass.png" width="720" alt="recovery-glass.png">
+
+### recovery-light.png
+<img src="apps/recovery/recovery-light.png" width="720" alt="recovery-light.png">
+
+## apps/search
+
+Crabby Search. Suite polish round 2: `search-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh search`.
+
+### search-dark.png
+<img src="apps/search/search-dark.png" width="720" alt="search-dark.png">
+
+### search-glass.png
+<img src="apps/search/search-glass.png" width="720" alt="search-glass.png">
+
+### search-light.png
+<img src="apps/search/search-light.png" width="720" alt="search-light.png">
+
+## apps/security
+
+Crabby Security Center. Suite polish round 2: `security-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh security`.
+
+### security-dark.png
+<img src="apps/security/security-dark.png" width="720" alt="security-dark.png">
+
+### security-glass.png
+<img src="apps/security/security-glass.png" width="720" alt="security-glass.png">
+
+### security-light.png
+<img src="apps/security/security-light.png" width="720" alt="security-light.png">
+
+### security-agent-dark.png
+<img src="apps/security/security-agent-dark.png" width="720" alt="security-agent-dark.png">
+
+### security-agent-glass.png
+<img src="apps/security/security-agent-glass.png" width="720" alt="security-agent-glass.png">
+
+### security-agent-light.png
+<img src="apps/security/security-agent-light.png" width="720" alt="security-agent-light.png">
+
+## apps/services
+
+Crabby Services. Suite polish round 2: `services-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh services`.
+
+### services-dark.png
+<img src="apps/services/services-dark.png" width="720" alt="services-dark.png">
+
+### services-glass.png
+<img src="apps/services/services-glass.png" width="720" alt="services-glass.png">
+
+### services-light.png
+<img src="apps/services/services-light.png" width="720" alt="services-light.png">
+
+## apps/shell
+
+Crabby Shell desktop. Suite polish round 2: `shell-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh shell`.
+
+### shell-dark.png
+<img src="apps/shell/shell-dark.png" width="720" alt="shell-dark.png">
+
+### shell-glass.png
+<img src="apps/shell/shell-glass.png" width="720" alt="shell-glass.png">
+
+### shell-light.png
+<img src="apps/shell/shell-light.png" width="720" alt="shell-light.png">
+
+## apps/store
+
+Crabby Store. Suite polish round 2: `store-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh store`.
+
+### store-dark.png
+<img src="apps/store/store-dark.png" width="720" alt="store-dark.png">
+
+### store-glass.png
+<img src="apps/store/store-glass.png" width="720" alt="store-glass.png">
+
+### store-light.png
+<img src="apps/store/store-light.png" width="720" alt="store-light.png">
+
+### store-updates-dark.png
+<img src="apps/store/store-updates-dark.png" width="720" alt="store-updates-dark.png">
+
+### store-updates-glass.png
+<img src="apps/store/store-updates-glass.png" width="720" alt="store-updates-glass.png">
+
+### store-updates-light.png
+<img src="apps/store/store-updates-light.png" width="720" alt="store-updates-light.png">
+
 ## apps/task-manager
 
-Crabby Task Manager
+Crabby Task Manager. Suite polish round 2: `task-manager-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh task-manager`.
 
 ### task-manager-dark.png
 <img src="apps/task-manager/task-manager-dark.png" width="720" alt="task-manager-dark.png">
@@ -206,20 +580,64 @@ Crabby Task Manager
 
 ## apps/terminal
 
-Crabby Terminal
+Crabby Terminal. Suite polish round 2: `terminal-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh terminal`.
 
 ### crabby-terminal.png
 <img src="apps/terminal/crabby-terminal.png" width="720" alt="crabby-terminal.png">
+
+### terminal-dark.png
+<img src="apps/terminal/terminal-dark.png" width="720" alt="terminal-dark.png">
+
+### terminal-glass.png
+<img src="apps/terminal/terminal-glass.png" width="720" alt="terminal-glass.png">
+
+### terminal-light.png
+<img src="apps/terminal/terminal-light.png" width="720" alt="terminal-light.png">
 
 ### terminal.png
 <img src="apps/terminal/terminal.png" width="720" alt="terminal.png">
 
 ## apps/text-editor
 
-Crabby Text Editor
+Crabby Text Editor. Suite polish round 2: `text-editor-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh text-editor`.
+
+### text-editor-dark.png
+<img src="apps/text-editor/text-editor-dark.png" width="720" alt="text-editor-dark.png">
+
+### text-editor-glass.png
+<img src="apps/text-editor/text-editor-glass.png" width="720" alt="text-editor-glass.png">
+
+### text-editor-light.png
+<img src="apps/text-editor/text-editor-light.png" width="720" alt="text-editor-light.png">
 
 ### text-editor.png
 <img src="apps/text-editor/text-editor.png" width="720" alt="text-editor.png">
+
+## apps/widgets
+
+Crabby Widgets board. Suite polish round 2: `widgets-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh widgets`.
+
+### widgets-dark.png
+<img src="apps/widgets/widgets-dark.png" width="720" alt="widgets-dark.png">
+
+### widgets-glass.png
+<img src="apps/widgets/widgets-glass.png" width="720" alt="widgets-glass.png">
+
+### widgets-light.png
+<img src="apps/widgets/widgets-light.png" width="720" alt="widgets-light.png">
+
+## apps/wm
+
+Crabby Window Management. Suite polish round 2: `wm-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh wm`.
+
+### wm-dark.png
+<img src="apps/wm/wm-dark.png" width="720" alt="wm-dark.png">
+
+### wm-glass.png
+<img src="apps/wm/wm-glass.png" width="720" alt="wm-glass.png">
+
+### wm-light.png
+<img src="apps/wm/wm-light.png" width="720" alt="wm-light.png">
 
 ## file-explorer/archive
 

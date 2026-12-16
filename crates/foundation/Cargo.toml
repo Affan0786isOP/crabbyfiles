@@ -37,3 +37,17 @@ curve25519-dalek = { version = "=5.1.0", default-features = false, features = [
     "precomputed-tables",
     "zeroize",
 ] }
+# Direct dep for the AES block cipher under our AES-CMAC/CCM
+# constructions (crates/foundation/src/aes.rs, SMB 3.x). Already
+# in the tree at exactly this version as the aes-gcm backend, so
+# promoting it adds no new package to Cargo.lock or the CI
+# allowlist. No features: block encryption only.
+aes = { version = "=0.9.4", default-features = false }
+# NIST P-256 ECDH (TLS secp256r1 group) via RustCrypto, replacing
+# our variable-time scalar multiplication in the production path
+# (own code kept as p256::reference). ecdh only: no getrandom
+# (seeds come from our OS RNG), no ecdsa/pkcs8/pem surface.
+# Transitive tree (elliptic-curve/primefield/primeorder/ff/group
+# and support crates) is allowlisted in CI at exact versions and
+# justified in docs/DEPENDENCY_AUDIT.md.
+p256 = { version = "=0.14.0", default-features = false, features = ["ecdh"] }

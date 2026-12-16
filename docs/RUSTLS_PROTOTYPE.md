@@ -12,7 +12,7 @@ summary lives in `docs/DEPENDENCY_AUDIT.md` ("Step 2 status").
 
 - is **excluded from the shipped workspace** (root `Cargo.toml`
   `exclude`) and carries **its own `Cargo.lock`**, so the main
-  lockfile (42 external crates), CI allowlist, and app binary are
+  lockfile, CI allowlist, and app binary are
   byte-for-byte unaffected. This matters because rustls's optional
   `aws-lc-rs`/`ring` dependencies appear in any lockfile that
   resolves rustls, even when never built — quarantine keeps that
@@ -32,6 +32,20 @@ summary lives in `docs/DEPENDENCY_AUDIT.md` ("Step 2 status").
   TLS 1.2 first; our wrapper reorders), only ECDHE+AEAD suites
   (3× TLS 1.3, 6× TLS 1.2), key exchange X25519/secp256r1/
   secp384r1, certificate verification by rustls-webpki 0.103.17;
+- corrects the provider's AES-GCM `confidentiality_limit`
+  (upstream `u64::MAX` on every suite) to the RFC 8446 §5.5
+  2^24-record limit in leaked-once suite copies, so rustls
+  KeyUpdates TLS 1.3 connections instead of encrypting past
+  the AEAD limit under one key (2026-12-16);
+- client config fails closed on an empty root store or malformed
+  ALPN, disables session resumption and 0-RTT (policy decision
+  for the switch, not a library default), and requires Extended
+  Master Secret for TLS 1.2; `connect`/`connect_with_timeout`/
+  `connect_over` mirror the shipped client's seam (overall
+  handshake deadline, CONNECT-tunnel socket + separate server
+  name) and `PrototypeTlsStream::shutdown` sends close_notify.
+  Read-side truncation is stricter than the shipped client:
+  EOF without close_notify is an `UnexpectedEof` error;
 - reuses the shipped client's trust anchors for parity:
   `roots_from_foundation`/`system_roots` convert
   `foundation::tls_client::RootStore` (same `$SSL_CERT_FILE` /
@@ -67,11 +81,14 @@ are C/assembly and out under ADR 0002. The pure-Rust options:
 
 ## Evidence gathered
 
-- **Loopback tests (in CI):** 9 interop tests — TLS 1.3 and
+- **Loopback tests (in CI):** 13 interop tests — TLS 1.3 and
   TLS 1.2, RSA and ECDSA leaves, echo round-trips including
   256 KiB across records, default config prefers TLS 1.3,
   untrusted CA rejected, wrong hostname rejected, provider suite/
-  group list pinned exactly.
+  group list pinned exactly, AES-GCM record-limit correction,
+  config hardening (empty roots, bad ALPN, no 0-RTT, EMS),
+  handshake deadline against a silent peer, and the
+  `connect_over` + close_notify seam.
 - **Cross-implementation (manual, 2026-12-14, OpenSSL 3.0.13
   `s_server -www` + probe):** all four combinations connected and
   fetched HTTP 200 — RSA/TLS 1.3 (`TLS13_AES_128_GCM_SHA256`),
@@ -88,7 +105,7 @@ are C/assembly and out under ADR 0002. The pure-Rust options:
   73 are in the built feature tree on Linux (the rest is
   optional-feature metadata — ring/cc/shlex/serde and friends,
   never built — plus platform crates for Windows/WASI). The
-  shipped workspace lockfile is untouched at 42. New direct
+  shipped workspace lockfile is untouched by the prototype. New direct
   crates beyond step 1's families: rustls, rustls-webpki,
   rustls-pki-types, rustls-rustcrypto, p256, p384, rsa, ecdsa,
   elliptic-curve and their RustCrypto trait/support tree,
@@ -125,18 +142,20 @@ are C/assembly and out under ADR 0002. The pure-Rust options:
    requirement or a follow-up; rustls-pure shows a pure-Rust
    ML-KEM path exists (ml-kem crate) if we later write/adopt
    glue that includes it.
-4. **Provider sharp edges to review before trusting:**
-   `confidentiality_limit: u64::MAX` on every suite (no AEAD
-   record-count limit enforcement), TLS 1.2 suites listed before
-   TLS 1.3 upstream (we reorder), `paste` unmaintained in the
-   tree, getrandom as a second OS-randomness path beside our
-   `fill_random`.
+4. **Provider sharp edges:** `confidentiality_limit: u64::MAX`
+   on every suite and TLS 1.2 suites listed before TLS 1.3 are
+   both corrected in our wrapper (2026-12-16); remaining:
+   `paste` unmaintained in the tree, getrandom as a second
+   OS-randomness path beside our `fill_random`.
 5. **Integration work not done:** `crabby-core::net` still calls
-   `foundation::tls_client` directly; no runtime switch, no
-   session resumption/0-RTT policy, no client-cert support
-   decision, binary-size re-measurement (audit estimate
-   +0.5–1.5 MiB) once it is linked into the app, and the
-   real-server interop sweep from a direct-egress machine.
+   `foundation::tls_client` directly and there is no runtime
+   switch; the prototype now mirrors the shipped client's
+   `connect`/`connect_over`/`shutdown` seam and has an explicit
+   no-resumption/no-0-RTT policy, but caller migration,
+   client-cert support decision, binary-size re-measurement
+   (audit estimate +0.5–1.5 MiB) once it is linked into the
+   app, and the real-server interop sweep from a
+   direct-egress machine remain.
 6. **rustls 0.24 is in dev** (0.24.0-dev.3 at evaluation time)
    and will require explicit provider passing everywhere; pin
    stays on 0.23.48 until 0.24 is stable and the provider

@@ -1,0 +1,162 @@
+# Crabby Linux installer, persistence enable, first-boot wizard
+
+Status: **prototype, dry-run only** (2026-12-16, branch
+`feat/distro-installer-prototype`). Nothing here installs,
+partitions, formats or writes a disk. Demo disks and requirement
+values are labelled as demo data in the UI. Gates before any real
+install are at the bottom; until they pass, `execute_real`
+refuses in code, not just in prose.
+
+## Why not Calamares itself
+
+`docs/DISTRO.md` planned Calamares (Debian archive package). This
+prototype is **Calamares-style**, not Calamares: the same step
+flow and job vocabulary, implemented in pure Rust on the Crabby
+UI engine (`crates/crabby-installer`, own platform/render/text,
+no Qt, no C, no new dependencies) per the dependency policy.
+That keeps one UI engine across suite/shell/installer, identical
+Light/Dark/Glass rendering, and a testable model. If a real
+Calamares config is preferred later, the model here (steps,
+validation, job list) maps onto its modules one-to-one.
+
+## Installer (`crabby-installer`)
+
+Steps, Calamares order: **Welcome** (language + requirement
+checks: RAM/disk hard gates, firmware, network, power) →
+**Location** (time zone) → **Keyboard** (layout + test field) →
+**Partitions** → **Users** → **Summary** → **Install** →
+**Finished**. Sidebar shows progress; Back is disabled once
+installing starts (Calamares rule).
+
+Partitions:
+
+- Modes: erase disk, install alongside (shrink, size picker),
+  manual (choose root/EFI partitions).
+- Layout computation: 1 GiB EFI, root ext4/btrfs, optional
+  separate `/home`, optional 4 GiB swap, optional LUKS root;
+  layout bar (minimum visible segment for EFI/swap, exact sizes
+  in the legend) and per-partition format flags.
+- Refusals: the live boot medium as target, disks under 16 GiB,
+  alongside sizes that cannot shrink, manual root under 16 GiB,
+  UEFI without an EFI partition, root == EFI.
+- Optional live-persistence plan (below) joins the same summary
+  and job plan.
+
+Users: name, username (derived from name, validated; `root` and
+the live user `crabby` refused), computer name, password +
+confirm (strength meter, common-password floor, autologin with
+a weak password refused), administrator/autologin toggles. The
+password never appears in the summary, plan, JSON or log
+(test-asserted).
+
+Summary requires the erase acknowledgement for erase-disk mode.
+The job plan uses Calamares module names — `partition`,
+`mount`, `unpackfs`, `machineid`, `fstab`, `locale`,
+`keyboard`, `users`, `displaymanager`, `grub`, `umount` (plus
+`luks`/`persistence` when chosen) — with destructive jobs
+flagged and weights driving the Install progress simulation.
+
+CLI (no GUI, scriptable, all dry-run):
+
+```sh
+crabby-installer --dry-run-plan [--json]
+crabby-installer --persistence-plan
+crabby-installer --check-persistence [persistence.conf]
+crabby-installer --first-boot-plan
+crabby-installer --step partitions --theme glass --render out.png
+crabby-installer --first-boot --fb-step appearance --render out.png
+```
+
+Catalog: `packaging/suite-apps.tsv` row `installer`
+(tools, NoDisplay, like the agent tools) so every installer and
+the ISO ship it; the live session adds a visible
+"Install Crabby Linux (prototype)" entry
+(`crabby-installer-live.desktop`). Suite count 36 → 37.
+
+## Persistence enable design
+
+Implements `packaging/distro/PERSISTENCE.md` as code
+(`crates/crabby-installer/src/persistence.rs`) plus boot wiring:
+
+- **Opt-in only.** The default boot entry is unchanged and
+  non-persistent. The boot-menu hook
+  (`0910-crabby-boot-menu.hook.binary`) derives a separate
+  "Crabby Linux (persistent, home-only, LUKS)" GRUB entry and
+  isolinux label from the first live entry's kernel/append
+  lines, appending `persistence persistence-encryption=luks`.
+  Guarded and idempotent; no-op without a live entry; never
+  adds `crabby.smoke`; validator fixture-tests all of it.
+- **Home-only union** (`/home/crabby union`), LUKS by default
+  because the live session autologins; unencrypted is an
+  explicit, warned choice. `check_conf` is the Rust twin of
+  `check-persistence.py` (same rejections: `/ union`, bind,
+  outside-home, duplicates).
+- **Setup is gated and refused.** `crabby-persistence-setup`
+  in the ISO prints the plan / checks a conf and refuses the
+  destructive step; there is no `--yes`. The plan model requires
+  the typed device name to match exactly, refuses the boot
+  medium and undersized/oversized requests, warns below 4 GiB
+  (8 GiB recommended) and on existing data.
+
+## First-boot wizard
+
+`crabby-installer --first-boot` is the OS-level OOBE: Welcome →
+Appearance (Light/Dark/Glass + accent, applied live) → Default
+apps (Browser/Mail defaults keep-or-drop, honestly labelled) →
+Privacy (telemetry locked off; recent files, clipboard history,
+agent access deny-by-default) → Updates (stable/manual, never
+silent) → Done (apply plan). Choices render to a
+`~/.config/crabby/settings.toml` snippet (`--first-boot-plan`).
+
+The `crabby-first-boot` hook now prefers this wizard and falls
+back to the CrabbyFiles migration wizard if the installer binary
+is absent. Once-per-home marker + lock and `CRABBY_FIRST_BOOT=0`
+opt-out are unchanged; with home-only persistence the marker
+persists, so the wizard runs once. The decision logic is also
+in `firstboot::should_run` with tests.
+
+## Screenshots
+
+Rendered headlessly (`--render`, 1280×820), verified visually in
+Light/Dark/Glass for partitions and Light for every step:
+
+- `docs/screenshot-crabby-installer-welcome.png`
+- `docs/screenshot-crabby-installer-partitions.png`
+  (+ `-dark`, `-glass`)
+- `docs/screenshot-crabby-installer-users.png`
+- `docs/screenshot-crabby-installer-summary.png`
+- `docs/screenshot-crabby-installer-install.png`
+- `docs/screenshot-crabby-firstboot-welcome.png`
+- `docs/screenshot-crabby-firstboot-appearance.png`
+
+## Tests
+
+- `cargo test -p crabby-installer` — 20 tests: step validation
+  and install lock, boot-medium/small-disk refusal, layout sums,
+  alongside/manual rules, user/password rules, erase
+  acknowledgement, Calamares-shaped plan + password non-leak,
+  persistence defaults/conf checker/typed confirmation/refusals,
+  first-boot once-per-home/opt-out/settings generation.
+- `packaging/distro/validate-distro.sh` — catalog exact-set
+  (37), installer NoDisplay + live entry, first-boot
+  preference/fallback/once/opt-out, GRUB/isolinux persistent
+  entry idempotence and default-entry isolation, persistence
+  checker + setup refusal.
+- `packaging/check-suite-catalog.py`, `packaging/test-packaging.py`.
+
+## Gates before a real install
+
+1. Privileged helper design (polkit-style split: GUI unprivileged,
+   helper executes a signed-off plan; no shell string building).
+2. Real disk probing (lsblk/udev) replacing demo disks;
+   requirements from the actual machine.
+3. QEMU install test: install to a virtual disk from the ISO,
+   boot the installed system, first-boot wizard runs once.
+4. Persistence QEMU two-boot + LUKS wrong-passphrase tests, then
+   real USB on real hardware (PERSISTENCE.md test plan).
+5. Real-hardware install (BIOS + UEFI), dual-boot alongside
+   shrink against a real Windows partition, Secure Boot story.
+6. Update channel for the installed system (Debian + Crabby
+   repo) before calling it an installed distro.
+
+Until then: prototype, dry-run, labelled everywhere.

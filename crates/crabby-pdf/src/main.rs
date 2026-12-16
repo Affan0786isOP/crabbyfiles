@@ -26,6 +26,7 @@ use crabby_pdf::{
     bake_annotations, AnnotationStore, BakeMode, Document, HighlightColor, PageRect, PrintSettings,
     RecentFiles, SearchOptions, SearchSession, ViewState, ZoomMode,
 };
+use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -38,8 +39,16 @@ const NAVY_DEEP: Color = Color::rgb(0x0b, 0x17, 0x28);
 const CRAB: Color = Color::rgb(0xf0, 0x64, 0x23);
 const PAPER: Color = Color::rgb(0xf7, 0xf3, 0xea);
 
-const TOOLBAR_H: f32 = 54.0;
-const STATUS_H: f32 = 28.0;
+/// Density-scaled (was const 54.0 at 100%).
+fn toolbar_h() -> f32 {
+    54.0 * crabby_suite_ui::current_density()
+        .ui()
+        .max(crabby_suite_ui::current_density().text())
+}
+/// Density-scaled (was const 28.0 at 100%).
+fn status_h() -> f32 {
+    28.0 / 32.0 * crabby_suite_ui::density_metrics().status_h
+}
 const SIDEBAR_W: f32 = 254.0;
 
 // ---------- text (same pattern as crabby-terminal) ----------
@@ -49,12 +58,17 @@ struct Text {
 }
 impl Text {
     fn load() -> Self {
+        static DENSITY_ONCE: std::sync::Once = std::sync::Once::new();
+        DENSITY_ONCE.call_once(|| {
+            crabby_suite_ui::load_and_publish_density();
+        });
         Text {
             font: crabby_text::load_ui_font(),
             cache: RefCell::new(HashMap::new()),
         }
     }
     fn width(&self, s: &str, size: f32) -> f32 {
+        let size = size * crabby_suite_ui::current_density().text();
         self.font
             .as_ref()
             .map(|f| f.measure(s, size))
@@ -75,6 +89,7 @@ impl Text {
         out
     }
     fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
+        let size = size * crabby_suite_ui::current_density().text();
         let Some(font) = &self.font else { return };
         let k = p.scale();
         let mut pen = x;
@@ -359,9 +374,9 @@ impl App {
 
     fn cycle_theme(&mut self) {
         self.theme = match self.theme.kind {
-            ThemeKind::Light => Theme::dark(),
-            ThemeKind::Dark => Theme::glass(),
-            ThemeKind::Glass => Theme::light(),
+            ThemeKind::Light => suite::theme_for(ThemeKind::Dark),
+            ThemeKind::Dark => suite::theme_for(ThemeKind::Glass),
+            ThemeKind::Glass => suite::theme_for(ThemeKind::Light),
         };
     }
 
@@ -488,7 +503,7 @@ fn zoom_label_rect() -> Rect {
 }
 
 fn sidebar_tabs() -> [(Rect, SidebarTab, &'static str); 3] {
-    let y = TOOLBAR_H + 10.0;
+    let y = toolbar_h() + 10.0;
     let w = (SIDEBAR_W - 24.0) / 3.0;
     [
         (Rect::new(12.0, y, w, 30.0), SidebarTab::Outline, "Outline"),
@@ -504,9 +519,9 @@ fn sidebar_tabs() -> [(Rect, SidebarTab, &'static str); 3] {
 fn canvas_rect(w: f32, h: f32) -> Rect {
     Rect::new(
         SIDEBAR_W,
-        TOOLBAR_H,
+        toolbar_h(),
         (w - SIDEBAR_W).max(50.0),
-        (h - TOOLBAR_H - STATUS_H).max(50.0),
+        (h - toolbar_h() - status_h()).max(50.0),
     )
 }
 
@@ -584,23 +599,29 @@ fn button(
     hover: Point,
 ) {
     let hov = rect.contains(hover) && enabled;
-    let bg = if active {
-        CRAB
-    } else if hov {
-        theme.control_hover
+    let pal = suite::palette(theme.kind);
+    let style = if !enabled {
+        suite::Btn::Disabled
+    } else if active {
+        suite::Btn::Accent
     } else {
-        theme.control
+        suite::Btn::Normal
     };
-    p.rounded_rect(rect, 7.0, bg);
-    if !active {
-        p.border(rect, 7.0, 1.0, theme.border);
-    }
-    let color = if active {
-        Color::WHITE
-    } else if enabled {
-        theme.text
+    let (color, _) = suite::button_surface(
+        p,
+        rect,
+        style,
+        &pal,
+        suite::BtnState {
+            hover: hov,
+            ..Default::default()
+        },
+    );
+    // Disabled buttons sit on navy chrome: faint ink would vanish.
+    let color = if enabled {
+        color
     } else {
-        theme.text_faint
+        Color::rgb(0xb9, 0xc7, 0xda)
     };
     text.draw_centered(p, label, rect, 13.0, color);
 }
@@ -619,29 +640,41 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     };
     p.fill_rect(Rect::new(0.0, 0.0, w, h), chrome_bg);
     if t.is_glass() {
-        p.glass_panel(Rect::new(0.0, 0.0, w, TOOLBAR_H), 0.0, t.surface, 18.0);
+        p.glass_panel(Rect::new(0.0, 0.0, w, toolbar_h()), 0.0, t.surface, 18.0);
         p.glass_panel(
-            Rect::new(0.0, TOOLBAR_H, SIDEBAR_W, h - TOOLBAR_H),
+            Rect::new(0.0, toolbar_h(), SIDEBAR_W, h - toolbar_h()),
             0.0,
             t.content,
             18.0,
         );
     } else {
-        p.fill_rect(Rect::new(0.0, 0.0, w, TOOLBAR_H), t.surface);
+        suite::panel_gradient(
+            &mut p,
+            Rect::new(0.0, 0.0, w, toolbar_h()),
+            suite::palette(t.kind).chrome_top,
+            suite::palette(t.kind).chrome_bottom,
+            t.is_glass(),
+        );
         p.fill_rect(
-            Rect::new(0.0, TOOLBAR_H, SIDEBAR_W, h - TOOLBAR_H),
+            Rect::new(0.0, toolbar_h(), SIDEBAR_W, h - toolbar_h()),
             t.surface,
         );
     }
-    p.fill_rect(Rect::new(0.0, TOOLBAR_H - 1.0, w, 1.0), t.border);
+    p.fill_rect(Rect::new(0.0, toolbar_h() - 1.0, w, 1.0), t.border);
     p.fill_rect(
-        Rect::new(SIDEBAR_W - 1.0, TOOLBAR_H, 1.0, h - TOOLBAR_H),
+        Rect::new(SIDEBAR_W - 1.0, toolbar_h(), 1.0, h - toolbar_h()),
         t.border,
     );
 
     // Brand mark: navy rounded square, crab-orange dot pair.
     let mark = Rect::new(14.0, 11.0, 32.0, 32.0);
-    p.rounded_rect(mark, 8.0, NAVY);
+    suite::button_surface(
+        &mut p,
+        mark,
+        suite::Btn::Accent,
+        &suite::palette(t.kind),
+        suite::BtnState::default(),
+    );
     p.circle(
         Point::new(mark.x() + 11.0, mark.center().y - 2.0),
         5.0,
@@ -657,9 +690,16 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         2.0,
         PAPER,
     );
-    text.draw(&mut p, "Crabby PDF", 54.0, 30.0, 16.0, t.text);
+    text.draw(&mut p, "Crabby PDF", 54.0, 30.0, 16.0, Color::WHITE);
     let subtitle = text.fit(&app.doc.title, 11.5, 132.0);
-    text.draw(&mut p, &subtitle, 54.0, 46.0, 11.5, t.text_muted);
+    text.draw(
+        &mut p,
+        &subtitle,
+        54.0,
+        46.0,
+        11.5,
+        Color::rgb(0xb4, 0xc4, 0xd8),
+    );
 
     for (rect, _action, label, enabled, active) in toolbar_buttons(w, app) {
         button(&mut p, text, t, rect, &label, enabled, active, app.hover);
@@ -669,7 +709,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         &app.view.page_label(),
         page_label_rect(),
         13.0,
-        t.text,
+        Color::WHITE,
     );
     let canvas = canvas_rect(w, h);
     let (pw0, ph0) = app.doc.page_size(app.view.page).unwrap_or((612.0, 792.0));
@@ -681,7 +721,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         &format!("{}%", (eff * 100.0).round() as i32),
         zoom_label_rect(),
         13.0,
-        t.text,
+        Color::WHITE,
     );
 
     draw_sidebar(app, text, &mut p, h);
@@ -691,9 +731,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     }
 
     // Status bar.
-    let status_rect = Rect::new(0.0, h - STATUS_H, w, STATUS_H);
+    let status_rect = Rect::new(0.0, h - status_h(), w, status_h());
     p.fill_rect(status_rect, t.surface);
-    p.fill_rect(Rect::new(0.0, h - STATUS_H, w, 1.0), t.border);
+    p.fill_rect(Rect::new(0.0, h - status_h(), w, 1.0), t.border);
     let left = if app.status.is_empty() {
         app.doc.summary()
     } else {
@@ -727,11 +767,13 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
     let t = app.theme.clone();
     for (rect, tab, label) in sidebar_tabs() {
         let active = app.tab == tab;
-        if active {
-            p.rounded_rect(rect, 7.0, t.surface_selected);
-        } else if rect.contains(app.hover) {
-            p.rounded_rect(rect, 7.0, t.surface_hover);
-        }
+        suite::list_row(
+            p,
+            rect,
+            &suite::palette(t.kind),
+            rect.contains(app.hover),
+            active,
+        );
         text.draw_centered(
             p,
             label,
@@ -751,8 +793,8 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
             );
         }
     }
-    let top = TOOLBAR_H + 50.0;
-    let bottom = h - STATUS_H - 8.0;
+    let top = toolbar_h() + 50.0;
+    let bottom = h - status_h() - 8.0;
     p.push_clip(Rect::new(0.0, top, SIDEBAR_W, bottom - top));
     match app.tab {
         SidebarTab::Outline => {
@@ -779,11 +821,13 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
             for item in flat {
                 let rect = Rect::new(8.0, y, SIDEBAR_W - 16.0, 32.0);
                 let current = item.page == Some(app.view.page);
-                if current {
-                    p.rounded_rect(rect, 6.0, t.surface_selected);
-                } else if rect.contains(app.hover) {
-                    p.rounded_rect(rect, 6.0, t.surface_hover);
-                }
+                suite::list_row(
+                    p,
+                    rect,
+                    &suite::palette(t.kind),
+                    rect.contains(app.hover),
+                    current,
+                );
                 let indent = 12.0 + item.depth as f32 * 16.0;
                 let label = text.fit(&item.title, 13.0, SIDEBAR_W - indent - 52.0);
                 text.draw(
@@ -1030,7 +1074,7 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, _dark:
 }
 
 fn search_bar_rect(w: f32) -> Rect {
-    Rect::new(w - 452.0, TOOLBAR_H + 12.0, 436.0, 44.0)
+    Rect::new(w - 452.0, toolbar_h() + 12.0, 436.0, 44.0)
 }
 
 fn draw_search_bar(app: &App, text: &Text, p: &mut Painter, w: f32) {
@@ -1459,7 +1503,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         }
     }
     // Sidebar rows.
-    if x < SIDEBAR_W && y > TOOLBAR_H + 44.0 {
+    if x < SIDEBAR_W && y > toolbar_h() + 44.0 {
         sidebar_click(app, pt, h);
         return;
     }
@@ -1514,7 +1558,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
 }
 
 fn sidebar_click(app: &mut App, pt: Point, h: f32) {
-    let top = TOOLBAR_H + 50.0;
+    let top = toolbar_h() + 50.0;
     let _ = h;
     match app.tab {
         SidebarTab::Outline => {
@@ -1660,9 +1704,9 @@ fn mouse_up(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
 fn parse_args() -> (Option<PathBuf>, Theme) {
     let mut file = None;
     let mut theme = match std::env::var("CRABBY_PDF_THEME").as_deref() {
-        Ok("dark") => Theme::dark(),
-        Ok("glass") => Theme::glass(),
-        _ => Theme::light(),
+        Ok("dark") => suite::theme_for(ThemeKind::Dark),
+        Ok("glass") => suite::theme_for(ThemeKind::Glass),
+        _ => suite::theme_for(ThemeKind::Light),
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -1675,9 +1719,9 @@ fn parse_args() -> (Option<PathBuf>, Theme) {
                 std::process::exit(0);
             }
             "--theme" => match args.next().as_deref() {
-                Some("dark") => theme = Theme::dark(),
-                Some("glass") => theme = Theme::glass(),
-                _ => theme = Theme::light(),
+                Some("dark") => theme = suite::theme_for(ThemeKind::Dark),
+                Some("glass") => theme = suite::theme_for(ThemeKind::Glass),
+                _ => theme = suite::theme_for(ThemeKind::Light),
             },
             other if !other.starts_with('-') => file = Some(PathBuf::from(other)),
             _ => {}

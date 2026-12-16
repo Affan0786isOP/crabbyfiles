@@ -184,9 +184,10 @@ reports the version they got.
   own lockfile/CI allowlist. Before default switch: clear
   `paste` advisory RUSTSEC-2024-0436, prove no C provider
   (`ring`/`aws-lc`/`cc`) in built tree, interop vs real servers.
-- Remaining own-code primitives (P-256, RSA verify, AES
-  block/CMAC for SMB) migrate to audited pure-Rust crates or
-  stay labelled reference with vector tests. Claims stay
+- Remaining own-code primitives (RSA/ECDSA verify, CMAC/CCM
+  constructions for SMB) migrate to audited pure-Rust crates or
+  stay labelled reference with vector tests. (P-256 ECDH and the
+  AES block cipher migrated 2026-12-16.) Claims stay
   "pure Rust, own UI engine, audited pure-Rust crypto, no
   C/frameworks".
 

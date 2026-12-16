@@ -43,8 +43,8 @@ self-contained executable, no telemetry, no ads, no account.
 ## Status — read this before downloading
 
 Pre-release **0.1.3**. **620 tests green**, ~120k lines of Rust
-across 8 workspace crates plus 8 direct audited pure-Rust crypto
-crates (42 with transitive deps, all pinned and CI-allowlisted),
+across 8 workspace crates plus 10 direct audited pure-Rust crypto
+crates (56 with transitive deps, all pinned and CI-allowlisted),
 developed spec-first
 (`docs/spec/BLUEPRINT.md`, `docs/TRACKER.md`).
 
@@ -123,7 +123,7 @@ Dependency policy follows that goal: **pure Rust only, own engine,
 audited pure-Rust crates for security-critical code, no C, no UI
 frameworks** ([ADR 0002](docs/adr/0002-pure-rust-dependencies.md)).
 Step 1 has landed — crypto primitives (SHA-2/HMAC/HKDF, AES-GCM,
-ChaCha20-Poly1305, X25519, Ed25519) now run on RustCrypto/dalek
+ChaCha20-Poly1305, X25519, Ed25519, P-256 ECDH, AES block) now run on RustCrypto/dalek
 behind our internal APIs, dual-run tested against our own
 reference implementations; TLS (rustls) is step 2. Full map:
 [`docs/DEPENDENCY_AUDIT.md`](docs/DEPENDENCY_AUDIT.md).

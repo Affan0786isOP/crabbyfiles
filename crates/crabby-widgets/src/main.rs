@@ -29,7 +29,7 @@ mod view;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use chrome::{Btn, Hits, Pal, Text, CRAB, STATUS_H, TITLE_H};
+use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_widgets::media::{MediaProvider, MediaState, StubMediaProvider};
 use crabby_widgets::model::{Board, TodoItem, WidgetConfig, WidgetKind, BOARD_COLUMNS};
 use crabby_widgets::suite_data::{load_suite_data, SuiteData, SuitePaths};
@@ -547,9 +547,9 @@ fn seed_demo(board: &mut Board) {
 fn board_area(w: f32, h: f32) -> Rect {
     Rect::new(
         BOARD_PAD,
-        TITLE_H + TOOLBAR_H + 6.0,
+        chrome::title_h() + TOOLBAR_H + 6.0,
         w - BOARD_PAD * 2.0,
-        h - STATUS_H - (TITLE_H + TOOLBAR_H + 6.0) - 12.0,
+        h - chrome::status_h() - (chrome::title_h() + TOOLBAR_H + 6.0) - 12.0,
     )
 }
 
@@ -683,7 +683,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
 }
 
 fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) {
-    let y = TITLE_H + 9.0;
+    let y = chrome::title_h() + 9.0;
     let edit_r = Rect::new(BOARD_PAD, y, 118.0, 34.0);
     chrome::button(
         text,
@@ -764,9 +764,7 @@ fn draw_add_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, 
     let mut y = r.y() + 72.0;
     for kind in WidgetKind::ALL {
         let row = Rect::new(r.x() + 16.0, y, dw - 32.0, 54.0);
-        if row.contains(app.hover) {
-            p.rounded_rect(row, 10.0, pal.chip);
-        }
+        chrome::list_row(p, row, pal, row.contains(app.hover), false);
         view::draw_icon(
             p,
             kind,

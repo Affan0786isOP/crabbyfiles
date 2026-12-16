@@ -13,6 +13,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use crabby_suite_ui::chrome as suite;
 use crabby_task_manager::*;
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
@@ -21,8 +22,16 @@ use render::{Framebuffer, Painter};
 use ui::{Theme, ThemeKind};
 
 const BRAND: Color = Color::rgb(0xf0, 0x64, 0x23);
-const ROW_H: f32 = 30.0;
-const HEADER_H: f32 = 34.0;
+/// Density-scaled (was const 30.0 at 100%).
+fn row_h() -> f32 {
+    30.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+}
+/// Density-scaled (was const 34.0 at 100%).
+fn header_h() -> f32 {
+    34.0 * crabby_suite_ui::current_density()
+        .ui()
+        .max(crabby_suite_ui::current_density().text())
+}
 
 // ---------- text (same glyph-cache approach as the explorer/shell) ----------
 struct Text {
@@ -31,18 +40,26 @@ struct Text {
 }
 impl Text {
     fn load() -> Self {
+        // Shared density/scale/text settings (Shell/Explorer
+        // Settings) drive this app's text, buttons and rows.
+        static DENSITY_ONCE: std::sync::Once = std::sync::Once::new();
+        DENSITY_ONCE.call_once(|| {
+            crabby_suite_ui::load_and_publish_density();
+        });
         Self {
             font: crabby_text::load_ui_font(),
             cache: RefCell::new(HashMap::new()),
         }
     }
     fn width(&self, s: &str, size: f32) -> f32 {
+        let size = size * crabby_suite_ui::current_density().text();
         self.font
             .as_ref()
             .map(|f| f.measure(s, size))
             .unwrap_or(s.len() as f32 * size * 0.55)
     }
     fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
+        let size = size * crabby_suite_ui::current_density().text();
         let Some(font) = &self.font else { return };
         let k = p.scale();
         let ds = size * k;
@@ -276,12 +293,12 @@ fn layout(w: f32, h: f32) -> Layout {
     let footer_h = 84.0;
     let table_y = search.bottom() + 14.0;
     let table = Rect::new(pad, table_y, w - pad * 2.0, h - table_y - footer_h - 16.0);
-    let header = Rect::new(table.x(), table.y(), table.width(), HEADER_H);
+    let header = Rect::new(table.x(), table.y(), table.width(), header_h());
     let rows_area = Rect::new(
         table.x(),
-        table.y() + HEADER_H,
+        table.y() + header_h(),
         table.width(),
-        table.height() - HEADER_H,
+        table.height() - header_h(),
     );
     let footer = Rect::new(pad, h - footer_h - 8.0, w - pad * 2.0, footer_h);
     let force_btn = Rect::new(footer.right() - 118.0, footer.bottom() - 42.0, 118.0, 38.0);
@@ -331,7 +348,7 @@ fn columns(table: Rect, header_y: f32) -> Cols {
     let pid_r = user_x - 16.0;
     let name_x = table.x() + 16.0;
     let name_w = (pid_r - 76.0 - name_x).max(80.0);
-    let zone = |x: f32, w: f32| Rect::new(x, header_y, w, HEADER_H);
+    let zone = |x: f32, w: f32| Rect::new(x, header_y, w, header_h());
     Cols {
         name_x,
         name_w,
@@ -354,7 +371,7 @@ fn columns(table: Rect, header_y: f32) -> Cols {
 }
 
 fn visible_count(l: &Layout) -> usize {
-    ((l.rows_area.height() / ROW_H).floor() as usize).max(1)
+    ((l.rows_area.height() / row_h()).floor() as usize).max(1)
 }
 
 // ---------- drawing ----------
@@ -483,10 +500,12 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     {
         let r = l.theme_btns[i];
         if t.kind == *kind {
-            p.rounded_rect(
+            suite::button_surface(
+                &mut p,
                 Rect::new(r.x() + 3.0, r.y() + 3.0, r.width() - 6.0, r.height() - 6.0),
-                8.0,
-                if t.is_glass() { BRAND } else { t.accent },
+                suite::Btn::Accent,
+                &suite::palette(t.kind),
+                suite::BtnState::default(),
             );
         }
         let col = if t.kind == *kind {
@@ -497,16 +516,16 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         text.draw_center(&mut p, label, r.center().x, r.center().y + 5.0, 13.0, col);
     }
     let rb = l.refresh_btn;
-    p.rounded_rect(
+    suite::button_surface(
+        &mut p,
         rb,
-        10.0,
-        if rb.contains(app.hover) {
-            t.control_hover
-        } else {
-            t.control
+        suite::Btn::Normal,
+        &suite::palette(t.kind),
+        suite::BtnState {
+            hover: rb.contains(app.hover),
+            ..Default::default()
         },
     );
-    p.border(rb, 10.0, 1.0, t.border);
     text.draw_center(
         &mut p,
         "Refresh",
@@ -520,8 +539,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
 
     // Search + result count.
     let s = l.search;
-    p.rounded_rect(s, 10.0, t.control);
-    p.border(s, 10.0, 1.0, t.border);
+    suite::field_surface(&mut p, s, &suite::palette(t.kind), false);
     p.circle_border(
         Point::new(s.x() + 20.0, s.center().y - 2.0),
         6.0,
@@ -839,21 +857,19 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&ProcR
         let idx = app.scroll + i;
         let r = Rect::new(
             l.table.x() + 6.0,
-            l.rows_area.y() + 4.0 + i as f32 * ROW_H,
+            l.rows_area.y() + 4.0 + i as f32 * row_h(),
             l.table.width() - 12.0,
-            ROW_H - 2.0,
+            row_h() - 2.0,
         );
         let selected = app.selected == Some(row.proc.pid);
-        if selected {
-            p.rounded_rect(r, 7.0, t.surface_selected);
-            p.rounded_rect(
-                Rect::new(r.x(), r.y() + 5.0, 3.0, r.height() - 10.0),
-                1.5,
-                BRAND,
-            );
-        } else if r.contains(app.hover) {
-            p.rounded_rect(r, 7.0, t.surface_hover);
-        } else if idx % 2 == 1 && !t.is_glass() {
+        suite::list_row(
+            p,
+            r,
+            &suite::palette(t.kind),
+            r.contains(app.hover),
+            selected,
+        );
+        if !(selected) && !(r.contains(app.hover)) && idx % 2 == 1 && !t.is_glass() {
             p.rounded_rect(r, 7.0, t.surface_hover.with_alpha(90));
         }
         // Heat tints behind CPU / memory numbers.
@@ -1093,9 +1109,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     {
         if l.theme_btns[i].contains(pt) {
             app.theme = match kind {
-                ThemeKind::Light => Theme::light(),
-                ThemeKind::Dark => Theme::dark(),
-                ThemeKind::Glass => Theme::glass(),
+                ThemeKind::Light => suite::theme_for(ThemeKind::Light),
+                ThemeKind::Dark => suite::theme_for(ThemeKind::Dark),
+                ThemeKind::Glass => suite::theme_for(ThemeKind::Glass),
             };
             return;
         }
@@ -1121,7 +1137,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         }
     }
     if l.rows_area.contains(pt) {
-        let idx = app.scroll + ((y - l.rows_area.y() - 4.0) / ROW_H).floor().max(0.0) as usize;
+        let idx = app.scroll + ((y - l.rows_area.y() - 4.0) / row_h()).floor().max(0.0) as usize;
         let vis = app.visible();
         if let Some(row) = vis.get(idx) {
             let pid = row.proc.pid;
@@ -1132,9 +1148,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
 
 fn theme_from(choice: ThemeChoice) -> Theme {
     match choice {
-        ThemeChoice::Light => Theme::light(),
-        ThemeChoice::Dark => Theme::dark(),
-        ThemeChoice::Glass => Theme::glass(),
+        ThemeChoice::Light => suite::theme_for(ThemeKind::Light),
+        ThemeChoice::Dark => suite::theme_for(ThemeKind::Dark),
+        ThemeChoice::Glass => suite::theme_for(ThemeKind::Glass),
     }
 }
 

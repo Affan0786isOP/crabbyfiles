@@ -15,6 +15,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::time::Duration;
 
 use crabby_recovery::*;
+use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -34,18 +35,26 @@ struct Text {
 }
 impl Text {
     fn load() -> Self {
+        // Shared density/scale/text settings (Shell/Explorer
+        // Settings) drive this app's text, buttons and rows.
+        static DENSITY_ONCE: std::sync::Once = std::sync::Once::new();
+        DENSITY_ONCE.call_once(|| {
+            crabby_suite_ui::load_and_publish_density();
+        });
         Self {
             font: crabby_text::load_ui_font(),
             cache: RefCell::new(HashMap::new()),
         }
     }
     fn width(&self, s: &str, size: f32) -> f32 {
+        let size = size * crabby_suite_ui::current_density().text();
         self.font
             .as_ref()
             .map(|f| f.measure(s, size))
             .unwrap_or(s.len() as f32 * size * 0.55)
     }
     fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
+        let size = size * crabby_suite_ui::current_density().text();
         let Some(font) = &self.font else { return };
         let k = p.scale();
         let ds = size * k;
@@ -407,11 +416,19 @@ fn detail_panel(content: Rect) -> Rect {
     Rect::new(content.x(), content.bottom() - 84.0, content.width(), 84.0)
 }
 
-const ROW_H: f32 = 46.0;
-const TABLE_HEADER_H: f32 = 36.0;
+/// Density-scaled (was const 46.0 at 100%).
+fn row_h() -> f32 {
+    46.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+}
+/// Density-scaled (was const 36.0 at 100%).
+fn table_header_h() -> f32 {
+    36.0 * crabby_suite_ui::current_density()
+        .ui()
+        .max(crabby_suite_ui::current_density().text())
+}
 
 fn visible_rows(table: Rect) -> usize {
-    (((table.height() - TABLE_HEADER_H - 8.0) / ROW_H).floor() as usize).max(1)
+    (((table.height() - table_header_h() - 8.0) / row_h()).floor() as usize).max(1)
 }
 
 fn list_row(content: Rect, i: usize, top: f32, row_h: f32) -> Rect {
@@ -465,41 +482,23 @@ fn chip(
 fn button(app: &App, text: &Text, p: &mut Painter, r: Rect, label: &str, style: ButtonStyle) {
     let t = &app.theme;
     let hovered = r.contains(app.hover);
-    match style {
-        ButtonStyle::Primary => {
-            p.rounded_rect(
-                r,
-                10.0,
-                if hovered {
-                    BRAND.with_alpha(235)
-                } else {
-                    BRAND
-                },
-            );
-            text.draw_center(
-                p,
-                label,
-                r.center().x,
-                r.center().y + 5.0,
-                13.5,
-                Color::WHITE,
-            );
-        }
-        ButtonStyle::Normal => {
-            p.rounded_rect(r, 10.0, if hovered { t.control_hover } else { t.control });
-            p.border(r, 10.0, 1.0, t.border);
-            text.draw_center(p, label, r.center().x, r.center().y + 5.0, 13.5, t.text);
-        }
-        ButtonStyle::DangerDisabled => {
-            p.rounded_rect(
-                r,
-                10.0,
-                t.danger.with_alpha(if t.is_glass() { 44 } else { 26 }),
-            );
-            p.border(r, 10.0, 1.0, t.danger.with_alpha(170));
-            text.draw_center(p, label, r.center().x, r.center().y + 5.0, 13.5, t.danger);
-        }
-    }
+    let pal = suite::palette(t.kind);
+    let style = match style {
+        ButtonStyle::Primary => suite::Btn::Accent,
+        ButtonStyle::Normal => suite::Btn::Normal,
+        ButtonStyle::DangerDisabled => suite::Btn::Danger,
+    };
+    let (ink, _) = suite::button_surface(
+        p,
+        r,
+        style,
+        &pal,
+        suite::BtnState {
+            hover: hovered,
+            ..Default::default()
+        },
+    );
+    text.draw_center(p, label, r.center().x, r.center().y + 5.0, 13.5, ink);
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -777,10 +776,12 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     {
         let r = l.theme_btns[i];
         if t.kind == *kind {
-            p.rounded_rect(
+            suite::button_surface(
+                &mut p,
                 Rect::new(r.x() + 3.0, r.y() + 3.0, r.width() - 6.0, r.height() - 6.0),
-                8.0,
-                if t.is_glass() { BRAND } else { t.accent },
+                suite::Btn::Accent,
+                &suite::palette(t.kind),
+                suite::BtnState::default(),
             );
         }
         let col = if t.kind == *kind {
@@ -820,16 +821,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     for (i, section) in Section::ALL.iter().enumerate() {
         let r = l.nav[i];
         let active = app.section == *section;
-        if active {
-            p.rounded_rect(r, 10.0, t.surface_selected);
-            p.rounded_rect(
-                Rect::new(r.x(), r.y() + 8.0, 3.0, r.height() - 16.0),
-                1.5,
-                BRAND,
-            );
-        } else if r.contains(app.hover) {
-            p.rounded_rect(r, 10.0, t.surface_hover);
-        }
+        suite::list_row(p, r, &suite::palette(t.kind), r.contains(app.hover), active);
         let icon_color = if active {
             if t.is_glass() {
                 BRAND
@@ -1068,7 +1060,7 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     // Table.
     let table = points_table(l.content);
     panel(app, p, table, t.radius_lg);
-    let hy = table.y() + TABLE_HEADER_H / 2.0 + 5.0;
+    let hy = table.y() + table_header_h() / 2.0 + 5.0;
     let label_x = table.x() + 44.0;
     let provider_x = table.x() + table.width() * 0.44;
     let created_x = table.x() + table.width() * 0.60;
@@ -1078,8 +1070,8 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw_right(p, "Kind", table.right() - 96.0, hy, 13.0, t.text_muted);
     text.draw_right(p, "Size", table.right() - 20.0, hy, 13.0, t.text_muted);
     p.line(
-        Point::new(table.x() + 12.0, table.y() + TABLE_HEADER_H),
-        Point::new(table.right() - 12.0, table.y() + TABLE_HEADER_H),
+        Point::new(table.x() + 12.0, table.y() + table_header_h()),
+        Point::new(table.right() - 12.0, table.y() + table_header_h()),
         1.0,
         t.border,
     );
@@ -1125,9 +1117,9 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         let page = visible_rows(table);
         p.push_clip(Rect::new(
             table.x() + 1.0,
-            table.y() + TABLE_HEADER_H,
+            table.y() + table_header_h(),
             table.width() - 2.0,
-            table.height() - TABLE_HEADER_H - 4.0,
+            table.height() - table_header_h() - 4.0,
         ));
         for (i, point) in app
             .state
@@ -1140,21 +1132,19 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             let idx = app.scroll + i;
             let r = Rect::new(
                 table.x() + 6.0,
-                table.y() + TABLE_HEADER_H + 4.0 + i as f32 * ROW_H,
+                table.y() + table_header_h() + 4.0 + i as f32 * row_h(),
                 table.width() - 12.0,
-                ROW_H - 2.0,
+                row_h() - 2.0,
             );
             let selected = app.selected.as_deref() == Some(point.id.as_str());
-            if selected {
-                p.rounded_rect(r, 7.0, t.surface_selected);
-                p.rounded_rect(
-                    Rect::new(r.x(), r.y() + 6.0, 3.0, r.height() - 12.0),
-                    1.5,
-                    BRAND,
-                );
-            } else if r.contains(app.hover) {
-                p.rounded_rect(r, 7.0, t.surface_hover);
-            } else if idx % 2 == 1 && !t.is_glass() {
+            suite::list_row(
+                p,
+                r,
+                &suite::palette(t.kind),
+                r.contains(app.hover),
+                selected,
+            );
+            if !(selected) && !(r.contains(app.hover)) && idx % 2 == 1 && !t.is_glass() {
                 p.rounded_rect(r, 7.0, t.surface_hover.with_alpha(90));
             }
             let base = r.center().y + 5.0;
@@ -1206,9 +1196,9 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         if app.state.points.len() > page {
             let track = Rect::new(
                 table.right() - 8.0,
-                table.y() + TABLE_HEADER_H + 6.0,
+                table.y() + table_header_h() + 6.0,
                 4.0,
-                table.height() - TABLE_HEADER_H - 12.0,
+                table.height() - table_header_h() - 12.0,
             );
             p.rounded_rect(track, 2.0, t.border.with_alpha(90));
             let thumb_h = (track.height() * page as f32 / app.state.points.len() as f32).max(28.0);
@@ -1230,9 +1220,9 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     if !app.state.points.is_empty() {
         let strip_y = table.bottom() - 68.0;
         let rows_end = table.y()
-            + TABLE_HEADER_H
+            + table_header_h()
             + 4.0
-            + app.state.points.len().min(visible_rows(table)) as f32 * ROW_H;
+            + app.state.points.len().min(visible_rows(table)) as f32 * row_h();
         if strip_y > rows_end + 8.0 {
             p.line(
                 Point::new(table.x() + 12.0, strip_y),
@@ -2341,9 +2331,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     {
         if l.theme_btns[i].contains(pt) {
             app.theme = match kind {
-                ThemeKind::Light => Theme::light(),
-                ThemeKind::Dark => Theme::dark(),
-                ThemeKind::Glass => Theme::glass(),
+                ThemeKind::Light => suite::theme_for(ThemeKind::Light),
+                ThemeKind::Dark => suite::theme_for(ThemeKind::Dark),
+                ThemeKind::Glass => suite::theme_for(ThemeKind::Glass),
             };
             return;
         }
@@ -2399,9 +2389,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     match app.section {
         Section::Points => {
             let table = points_table(l.content);
-            let rows_top = table.y() + TABLE_HEADER_H + 4.0;
+            let rows_top = table.y() + table_header_h() + 4.0;
             if pt.x >= table.x() && pt.x <= table.right() && pt.y >= rows_top {
-                let idx = app.scroll + ((pt.y - rows_top) / ROW_H).floor().max(0.0) as usize;
+                let idx = app.scroll + ((pt.y - rows_top) / row_h()).floor().max(0.0) as usize;
                 if idx < app.scroll + visible_rows(table) {
                     if let Some(point) = app.state.points.get(idx) {
                         app.selected = Some(point.id.clone());
@@ -2432,9 +2422,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
 
 fn theme_from(choice: ThemeChoice) -> Theme {
     match choice {
-        ThemeChoice::Light => Theme::light(),
-        ThemeChoice::Dark => Theme::dark(),
-        ThemeChoice::Glass => Theme::glass(),
+        ThemeChoice::Light => suite::theme_for(ThemeKind::Light),
+        ThemeChoice::Dark => suite::theme_for(ThemeKind::Dark),
+        ThemeChoice::Glass => suite::theme_for(ThemeKind::Glass),
     }
 }
 

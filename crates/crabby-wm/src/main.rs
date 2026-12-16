@@ -22,7 +22,7 @@ use crabby_suite_ui::chrome;
 
 use std::time::Duration;
 
-use chrome::{Btn, Hits, Pal, Text, CRAB, STATUS_H, TITLE_H};
+use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_wm::encode_png_argb;
 use crabby_wm::model::{
     demo_wm, AltTabSession, Direction, FocusPolicy, Geo, LayoutKind, Placement, SnapLayout,
@@ -682,11 +682,16 @@ fn draw_canvas(
 }
 
 fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32, pal: &Pal, glass: bool) {
-    let r = Rect::new(0.0, TITLE_H, SIDEBAR_W, h - TITLE_H - STATUS_H);
+    let r = Rect::new(
+        0.0,
+        chrome::title_h(),
+        SIDEBAR_W,
+        h - chrome::title_h() - chrome::status_h(),
+    );
     chrome::panel(p, r, pal.sidebar, glass);
     let x = 16.0;
     let w = SIDEBAR_W - 32.0;
-    let mut y = TITLE_H + 16.0;
+    let mut y = chrome::title_h() + 16.0;
     let on = pal.on_chrome;
     let muted = pal.on_chrome_muted;
 
@@ -844,7 +849,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32, pal: &Pal, 
     y += 48.0;
 
     // Real host probe, labelled model-only.
-    let card_h = (h - STATUS_H - 14.0 - y).max(60.0);
+    let card_h = (h - chrome::status_h() - 14.0 - y).max(60.0);
     let card = Rect::new(x, y, w, card_h);
     p.rounded_rect(card, 10.0, Color::WHITE.with_alpha(14));
     p.border(card, 10.0, 1.0, Color::WHITE.with_alpha(34));
@@ -1000,7 +1005,12 @@ fn draw_overview(app: &mut App, text: &Text, p: &mut Painter, area: Rect, pal: &
 fn draw_alt_tab(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal: &Pal) {
     // Dim the desktop behind the switcher.
     p.fill_rect(
-        Rect::new(SIDEBAR_W, TITLE_H, w - SIDEBAR_W, h - TITLE_H - STATUS_H),
+        Rect::new(
+            SIDEBAR_W,
+            chrome::title_h(),
+            w - SIDEBAR_W,
+            h - chrome::title_h() - chrome::status_h(),
+        ),
         Color::BLACK.with_alpha(105),
     );
     let Some(session) = app.alt_tab.clone() else {
@@ -1013,7 +1023,7 @@ fn draw_alt_tab(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, pal
     let panel_w = shown.len() as f32 * tile_w + (shown.len() as f32 + 1.0) * gap;
     let panel_h = tile_h + 92.0;
     let px = SIDEBAR_W + ((w - SIDEBAR_W) - panel_w) / 2.0;
-    let py = TITLE_H + ((h - TITLE_H - STATUS_H) - panel_h) / 2.0;
+    let py = chrome::title_h() + ((h - chrome::title_h() - chrome::status_h()) - panel_h) / 2.0;
     let panel = Rect::new(px, py, panel_w, panel_h);
     // Opaque switcher panel in every theme.
     p.shadow(
@@ -1221,8 +1231,8 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
 
     let main_x = SIDEBAR_W + 18.0;
     let main_w = w - main_x - 18.0;
-    let main_y = TITLE_H + 16.0;
-    let main_h = h - main_y - STATUS_H - 14.0;
+    let main_y = chrome::title_h() + 16.0;
+    let main_h = h - main_y - chrome::status_h() - 14.0;
     match app.view {
         View::Tiling | View::AltTab | View::Snap => {
             let canvas = Rect::new(main_x, main_y, main_w, main_h - 118.0);

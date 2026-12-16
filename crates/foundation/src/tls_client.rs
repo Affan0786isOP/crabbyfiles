@@ -21,7 +21,10 @@
 //! resumption/0-RTT, client authentication, or renegotiation
 //! (TLS 1.2 is refused). EOF without `close_notify` is reported as a
 //! clean EOF by `Read` (check [`TlsStream::received_close_notify`]
-//! if truncation matters).
+//! if truncation matters). AEAD record limits are enforced
+//! (RFC 8446 §5.5): sending KeyUpdates automatically before the
+//! AES-GCM limit, and application data past the limit from a
+//! peer that never KeyUpdates is refused.
 
 use crate::tls::{
     content_type, encode_handshake, encode_record, finished_verify_data, handshake_type,
@@ -765,6 +768,19 @@ impl TlsStream {
     }
 
     fn send_record(&mut self, inner_type: u8, plaintext: &[u8]) -> Result<()> {
+        // Rotate before the AEAD confidentiality limit: the
+        // KeyUpdate record itself is protected under the old
+        // key, so it must be sent while one record of budget
+        // remains, then application data continues under the
+        // new key. Without this a long-lived AES-GCM connection
+        // (large download/upload) would encrypt past 2^24
+        // records under one key.
+        if self.tx.sequence().saturating_add(1) >= self.suite.confidentiality_limit() {
+            let update = encode_handshake(handshake_type::KEY_UPDATE, &[0]);
+            let record = self.tx.encrypt(content_type::HANDSHAKE, &update)?;
+            self.tcp.write_all(&record)?;
+            self.rotate_tx();
+        }
         let record = self.tx.encrypt(inner_type, plaintext)?;
         self.tcp.write_all(&record)?;
         Ok(())
@@ -874,6 +890,14 @@ impl TlsStream {
                         fragment,
                     };
                     let (inner_type, plaintext) = self.rx.decrypt_record(&record, &header)?;
+                    // decrypt_record allows one grace record past
+                    // the AEAD limit for a KeyUpdate; application
+                    // data past the limit is refused, not delivered.
+                    if inner_type == content_type::APPLICATION_DATA
+                        && self.rx.sequence() > self.suite.confidentiality_limit()
+                    {
+                        return protocol("peer exceeded AEAD record limit without KeyUpdate");
+                    }
                     match inner_type {
                         content_type::APPLICATION_DATA => {
                             self.plain = plaintext;

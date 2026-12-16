@@ -17,7 +17,7 @@ use crabby_suite_ui::chrome;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use chrome::{Btn, Hits, Pal, Text, CRAB, STATUS_H, TITLE_H};
+use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_paint::canvas::{decode_to_canvas, demo_artwork, encode_bmp, Canvas, History};
 use crabby_paint::encode_png_argb;
 use crabby_paint::png::encode_png_rgba;
@@ -598,9 +598,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     app.hits.clear();
 
     // Layout regions.
-    let toolbar_y = TITLE_H + 10.0;
+    let toolbar_y = chrome::title_h() + 10.0;
     let content_y = toolbar_y + 50.0;
-    let content_h = h - STATUS_H - content_y - 12.0;
+    let content_h = h - chrome::status_h() - content_y - 12.0;
     let tools_w = 104.0;
     let palette_w = 208.0;
     let canvas_area = Rect::new(
@@ -927,12 +927,7 @@ fn draw_tools(
     for (i, tool) in TOOLS.iter().enumerate() {
         let r = Rect::new(x + 10.0, cy, w - 20.0, 46.0);
         let active = *tool == app.tool;
-        if active {
-            p.rounded_rect(r, 10.0, pal.card_sel);
-            p.border(r, 10.0, 1.6, CRAB);
-        } else if r.contains(app.hover) {
-            p.rounded_rect(r, 10.0, pal.chip);
-        }
+        chrome::list_row(p, r, pal, r.contains(app.hover), active);
         tool_icon(
             p,
             *tool,
@@ -985,12 +980,7 @@ fn draw_tools(
             34.0,
         );
         let active = (app.brush_radius - radius).abs() < 0.1;
-        if active {
-            p.rounded_rect(r, 8.0, pal.card_sel);
-            p.border(r, 8.0, 1.4, CRAB);
-        } else if r.contains(app.hover) {
-            p.rounded_rect(r, 8.0, pal.chip);
-        }
+        chrome::list_row(p, r, pal, r.contains(app.hover), active);
         p.circle(
             Point::new(r.x() + cell / 2.0, r.y() + 17.0),
             (radius * 0.42).clamp(1.5, 13.0),

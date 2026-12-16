@@ -19,7 +19,7 @@ use crabby_suite_ui::chrome;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use chrome::{Btn, Hits, Pal, Text, CRAB, STATUS_H, TITLE_H};
+use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_clipboard::model::{demo_history, AddOutcome, Entry, EntryKind, History, Source};
 use crabby_clipboard::{
     encode_png_argb, load_history, masked_preview, relative_time, save_history,
@@ -471,8 +471,8 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         &pal,
         &mut app.hits,
     );
-    let cy = TITLE_H + 14.0;
-    let ch = h - STATUS_H - cy - 14.0;
+    let cy = chrome::title_h() + 14.0;
+    let ch = h - chrome::status_h() - cy - 14.0;
     let sidebar_w = 236.0;
     draw_sidebar(app, text, &mut p, 16.0, cy, sidebar_w, ch, &pal, glass);
     let main_x = 16.0 + sidebar_w + 14.0;
@@ -860,9 +860,7 @@ fn draw_list(
         );
         // Pin + copy buttons.
         let pin_r = Rect::new(x + w - 92.0, cy + 14.0, 38.0, 36.0);
-        if pin_r.contains(app.hover) {
-            p.rounded_rect(pin_r, 8.0, pal.chip);
-        }
+        chrome::list_row(p, pin_r, pal, pin_r.contains(app.hover), false);
         pin_icon(
             p,
             Point::new(pin_r.x() + 19.0, pin_r.y() + 14.0),

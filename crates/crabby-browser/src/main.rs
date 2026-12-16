@@ -29,6 +29,7 @@ use std::collections::HashMap;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crabby_browser::*;
+use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key, MouseButton, WindowConfig};
@@ -41,11 +42,29 @@ const CRAB: Color = Color::rgb(0xf0, 0x64, 0x23);
 const PAPER: Color = Color::rgb(0xf7, 0xf3, 0xec);
 const GREEN: Color = Color::rgb(0x2e, 0x9e, 0x5b);
 
-const TAB_BAR_H: f32 = 44.0;
-const TOOLBAR_H: f32 = 52.0;
-const BOOKMARKS_H: f32 = 34.0;
-const STATUS_H: f32 = 28.0;
-const CHROME_H: f32 = TAB_BAR_H + TOOLBAR_H + BOOKMARKS_H;
+/// Density-scaled (was const 44.0 at 100%).
+fn tab_bar_h() -> f32 {
+    44.0 / 38.0 * crabby_suite_ui::density_metrics().tab_h
+}
+/// Density-scaled (was const 52.0 at 100%).
+fn toolbar_h() -> f32 {
+    52.0 * crabby_suite_ui::current_density()
+        .ui()
+        .max(crabby_suite_ui::current_density().text())
+}
+/// Density-scaled (was const 34.0 at 100%).
+fn bookmarks_h() -> f32 {
+    34.0 * crabby_suite_ui::current_density()
+        .ui()
+        .max(crabby_suite_ui::current_density().text())
+}
+/// Density-scaled (was const 28.0 at 100%).
+fn status_h() -> f32 {
+    28.0 / 32.0 * crabby_suite_ui::density_metrics().status_h
+}
+fn chrome_h() -> f32 {
+    tab_bar_h() + toolbar_h() + bookmarks_h()
+}
 
 fn now_secs() -> u64 {
     SystemTime::now()
@@ -61,18 +80,26 @@ struct Text {
 }
 impl Text {
     fn load() -> Self {
+        // Shared density/scale/text settings (Shell/Explorer
+        // Settings) drive this app's text, buttons and rows.
+        static DENSITY_ONCE: std::sync::Once = std::sync::Once::new();
+        DENSITY_ONCE.call_once(|| {
+            crabby_suite_ui::load_and_publish_density();
+        });
         Self {
             font: crabby_text::load_ui_font(),
             cache: RefCell::new(HashMap::new()),
         }
     }
     fn width(&self, s: &str, size: f32) -> f32 {
+        let size = size * crabby_suite_ui::current_density().text();
         self.font
             .as_ref()
             .map(|f| f.measure(s, size))
             .unwrap_or(s.len() as f32 * size * 0.55)
     }
     fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
+        let size = size * crabby_suite_ui::current_density().text();
         let Some(font) = &self.font else { return };
         let k = p.scale();
         let ds = size * k;
@@ -1387,9 +1414,9 @@ fn url_encode(s: &str) -> String {
 
 fn theme_for(kind: ThemeKind) -> Theme {
     let base = match kind {
-        ThemeKind::Light => Theme::light(),
-        ThemeKind::Dark => Theme::dark(),
-        ThemeKind::Glass => Theme::glass(),
+        ThemeKind::Light => suite::theme_for(ThemeKind::Light),
+        ThemeKind::Dark => suite::theme_for(ThemeKind::Dark),
+        ThemeKind::Glass => suite::theme_for(ThemeKind::Glass),
     };
     base.with_accent(CRAB)
 }
@@ -1437,22 +1464,22 @@ fn button(
 ) {
     let t = app.theme;
     let hovered = rect.contains(app.hover);
-    let fill = if primary {
-        if hovered {
-            CRAB.lerp(Color::WHITE, 0.12)
-        } else {
-            CRAB
-        }
-    } else if hovered {
-        t.control_hover
+    let pal = suite::palette(t.kind);
+    let style = if primary {
+        suite::Btn::Accent
     } else {
-        t.control
+        suite::Btn::Normal
     };
-    p.rounded_rect(rect, 8.0, fill);
-    if !primary {
-        p.border(rect, 8.0, 1.0, t.border);
-    }
-    let color = if primary { Color::WHITE } else { t.text };
+    let (color, _) = suite::button_surface(
+        p,
+        rect,
+        style,
+        &pal,
+        suite::BtnState {
+            hover: hovered,
+            ..Default::default()
+        },
+    );
     let label = text.fit(label, 13.5, rect.width() - 16.0);
     text.draw_center(
         p,
@@ -1485,7 +1512,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     draw_toolbar(app, text, &mut p, w);
     draw_bookmarks_bar(app, text, &mut p, w);
     // Content.
-    let content = Rect::new(0.0, CHROME_H, w, h - CHROME_H - STATUS_H);
+    let content = Rect::new(0.0, chrome_h(), w, h - chrome_h() - status_h());
     p.fill_rect(content, content_bg(app));
     p.push_clip(content);
     match app.current_internal() {
@@ -1523,9 +1550,9 @@ fn chrome_panel(app: &App, p: &mut Painter, rect: Rect) {
 
 fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     let t = app.theme;
-    chrome_panel(app, p, Rect::new(0.0, 0.0, w, TAB_BAR_H));
+    chrome_panel(app, p, Rect::new(0.0, 0.0, w, tab_bar_h()));
     // Crab mark at the left of the tab strip.
-    draw_crab(p, 26.0, TAB_BAR_H / 2.0 + 2.0, 11.0, CRAB);
+    draw_crab(p, 26.0, tab_bar_h() / 2.0 + 2.0, 11.0, CRAB);
     let count = app.session.tabs().len();
     let avail = (w - 300.0).max(240.0);
     let tab_w = (avail / count.max(1) as f32).clamp(118.0, 228.0);
@@ -1546,7 +1573,7 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         .collect();
     for (i, (title, pinned, internal)) in tabs.iter().enumerate() {
         let tw = if *pinned { 46.0 } else { tab_w };
-        let rect = Rect::new(x, 7.0, tw, TAB_BAR_H - 7.0);
+        let rect = Rect::new(x, 7.0, tw, tab_bar_h() - 7.0);
         let is_active = i == active;
         let fill = if is_active {
             content_bg(app)
@@ -1607,7 +1634,7 @@ fn draw_tab_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         p,
         &label,
         w - 16.0,
-        TAB_BAR_H / 2.0 + 4.5,
+        tab_bar_h() / 2.0 + 4.5,
         12.5,
         t.text_faint,
     );
@@ -1622,7 +1649,7 @@ fn toolbar_button(
     draw_icon: impl Fn(&mut Painter, Point, Color),
 ) {
     let t = app.theme;
-    let rect = Rect::new(x, TAB_BAR_H + 8.0, 36.0, 36.0);
+    let rect = Rect::new(x, tab_bar_h() + 8.0, 36.0, 36.0);
     if enabled && rect.contains(app.hover) {
         p.rounded_rect(rect, 9.0, t.surface_hover);
     }
@@ -1635,7 +1662,7 @@ fn toolbar_button(
 
 fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     let t = app.theme;
-    chrome_panel(app, p, Rect::new(0.0, TAB_BAR_H, w, TOOLBAR_H));
+    chrome_panel(app, p, Rect::new(0.0, tab_bar_h(), w, toolbar_h()));
     let (can_back, can_fwd) = {
         let tab = app.session.active();
         (tab.can_go_back(), tab.can_go_forward())
@@ -1654,7 +1681,12 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     });
 
     // Address pill.
-    let addr = Rect::new(176.0, TAB_BAR_H + 8.0, (w - 176.0 - 150.0).max(200.0), 36.0);
+    let addr = Rect::new(
+        176.0,
+        tab_bar_h() + 8.0,
+        (w - 176.0 - 150.0).max(200.0),
+        36.0,
+    );
     let addr_fill = if t.is_glass() {
         Color::rgb(0x10, 0x24, 0x40)
     } else {
@@ -1716,7 +1748,7 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
         |p, c, col| icon_download(p, c, 9.0, col),
     );
     if app.downloads.active_count() > 0 {
-        p.circle(Point::new(rx + 42.0 + 28.0, TAB_BAR_H + 14.0), 5.0, CRAB);
+        p.circle(Point::new(rx + 42.0 + 28.0, tab_bar_h() + 14.0), 5.0, CRAB);
     }
     toolbar_button(app, p, rx + 84.0, true, Action::MenuToggle, |p, c, col| {
         icon_menu_dots(p, c, col)
@@ -1725,9 +1757,9 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
 
 fn draw_bookmarks_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     let t = app.theme;
-    let y = TAB_BAR_H + TOOLBAR_H;
-    chrome_panel(app, p, Rect::new(0.0, y, w, BOOKMARKS_H));
-    p.fill_rect(Rect::new(0.0, y + BOOKMARKS_H - 1.0, w, 1.0), t.border);
+    let y = tab_bar_h() + toolbar_h();
+    chrome_panel(app, p, Rect::new(0.0, y, w, bookmarks_h()));
+    p.fill_rect(Rect::new(0.0, y + bookmarks_h() - 1.0, w, 1.0), t.border);
     let items: Vec<(String, String)> = app
         .bookmarks
         .items()
@@ -1778,7 +1810,13 @@ fn draw_bookmarks_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     {
         let rect = Rect::new(seg_x + i as f32 * seg_w, y + 5.0, seg_w, 24.0);
         if app.theme.kind == *kind {
-            p.rounded_rect(rect.inset(2.0, 2.0, 2.0, 2.0), 6.0, CRAB);
+            suite::button_surface(
+                p,
+                rect.inset(2.0, 2.0, 2.0, 2.0),
+                suite::Btn::Accent,
+                &suite::palette(t.kind),
+                suite::BtnState::default(),
+            );
             text.draw_center(
                 p,
                 label,
@@ -1803,8 +1841,8 @@ fn draw_bookmarks_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
 
 fn draw_status(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let t = app.theme;
-    let y = h - STATUS_H;
-    chrome_panel(app, p, Rect::new(0.0, y, w, STATUS_H));
+    let y = h - status_h();
+    chrome_panel(app, p, Rect::new(0.0, y, w, status_h()));
     p.fill_rect(Rect::new(0.0, y, w, 1.0), t.border);
     let status = text.fit(&app.status, 12.0, (w - 460.0).max(120.0));
     text.draw(p, &status, 14.0, y + 18.0, 12.0, t.text_muted);
@@ -2021,9 +2059,13 @@ fn list_row(
     meta: &str,
 ) {
     let t = app.theme;
-    if rect.contains(app.hover) {
-        p.rounded_rect(rect, 10.0, t.surface_hover);
-    }
+    suite::list_row(
+        p,
+        rect,
+        &suite::palette(t.kind),
+        rect.contains(app.hover),
+        false,
+    );
     icon_globe(
         p,
         Point::new(rect.x() + 24.0, rect.center().y),
@@ -2250,9 +2292,13 @@ fn draw_downloads(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     y += 6.0;
     for (id, filename, source, state, progress, size) in rows {
         let rect = Rect::new(col.x() + 6.0, y, col.width() - 12.0, 72.0);
-        if rect.contains(app.hover) {
-            p.rounded_rect(rect, 10.0, t.surface_hover);
-        }
+        suite::list_row(
+            p,
+            rect,
+            &suite::palette(t.kind),
+            rect.contains(app.hover),
+            false,
+        );
         icon_download(
             p,
             Point::new(rect.x() + 24.0, rect.y() + 26.0),
@@ -2378,7 +2424,13 @@ fn segmented<T: Copy + PartialEq>(
     for (i, (value, label)) in options.iter().enumerate() {
         let seg = Rect::new(rect.x() + i as f32 * seg_w, rect.y(), seg_w, rect.height());
         if *value == selected {
-            p.rounded_rect(seg.inset(2.0, 2.0, 2.0, 2.0), 7.0, CRAB);
+            suite::button_surface(
+                p,
+                seg.inset(2.0, 2.0, 2.0, 2.0),
+                suite::Btn::Accent,
+                &suite::palette(t.kind),
+                suite::BtnState::default(),
+            );
             text.draw_center(
                 p,
                 label,
@@ -3238,7 +3290,7 @@ fn draw_reader(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
 
 fn draw_find_bar(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     let t = app.theme;
-    let rect = Rect::new(w - 452.0, CHROME_H + 12.0, 436.0, 48.0);
+    let rect = Rect::new(w - 452.0, chrome_h() + 12.0, 436.0, 48.0);
     p.shadow(
         rect,
         12.0,
@@ -3334,7 +3386,7 @@ fn draw_menu(app: &mut App, text: &Text, p: &mut Painter, w: f32) {
     ];
     let rect = Rect::new(
         w - 272.0,
-        TAB_BAR_H + TOOLBAR_H - 4.0,
+        tab_bar_h() + toolbar_h() - 4.0,
         256.0,
         items.len() as f32 * 38.0 + 16.0,
     );

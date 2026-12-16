@@ -13,8 +13,8 @@ use rustls::{
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 #[derive(Debug)]
 pub enum Error {
@@ -46,20 +46,95 @@ impl From<rustls::Error> for Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
+/// AEAD confidentiality limit for one traffic key, by suite
+/// (RFC 8446 §5.5; draft-irtf-cfrg-aead-limits): AES-GCM suites
+/// get 2^24 records, ChaCha20-Poly1305 effectively the whole
+/// 64-bit sequence space.
+pub fn confidentiality_limit(suite: rustls::CipherSuite) -> u64 {
+    use rustls::CipherSuite::*;
+    match suite {
+        TLS13_AES_128_GCM_SHA256
+        | TLS13_AES_256_GCM_SHA384
+        | TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+        | TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+        | TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+        | TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 => 1 << 24,
+        _ => u64::MAX,
+    }
+}
+
+/// The upstream provider's suites with corrected
+/// `confidentiality_limit`s. rustls-rustcrypto 0.1.0-pre.0 sets
+/// `u64::MAX` on every suite, including AES-GCM, which would
+/// let a long-lived connection encrypt past the AEAD limit
+/// under one key instead of KeyUpdating (TLS 1.3) or failing
+/// (TLS 1.2, which has no rekey). Suites are `&'static`, so the
+/// corrected copies are leaked once and cached; everything else
+/// (hash/HKDF/AEAD/PRF providers, signature schemes) is the
+/// upstream suite's own.
+fn corrected_suites() -> Vec<SupportedCipherSuite> {
+    static SUITES: OnceLock<Vec<SupportedCipherSuite>> = OnceLock::new();
+    SUITES
+        .get_or_init(|| {
+            let upstream = rustls_rustcrypto::provider();
+            let mut suites: Vec<SupportedCipherSuite> = upstream
+                .cipher_suites
+                .iter()
+                .map(|suite| {
+                    let limit = confidentiality_limit(suite.suite());
+                    match suite {
+                        SupportedCipherSuite::Tls13(inner) => SupportedCipherSuite::Tls13(
+                            Box::leak(Box::new(rustls::Tls13CipherSuite {
+                                common: rustls::CipherSuiteCommon {
+                                    suite: inner.common.suite,
+                                    hash_provider: inner.common.hash_provider,
+                                    confidentiality_limit: limit,
+                                },
+                                hkdf_provider: inner.hkdf_provider,
+                                aead_alg: inner.aead_alg,
+                                quic: inner.quic,
+                            })),
+                        ),
+                        SupportedCipherSuite::Tls12(inner) => SupportedCipherSuite::Tls12(
+                            Box::leak(Box::new(rustls::Tls12CipherSuite {
+                                common: rustls::CipherSuiteCommon {
+                                    suite: inner.common.suite,
+                                    hash_provider: inner.common.hash_provider,
+                                    confidentiality_limit: limit,
+                                },
+                                prf_provider: inner.prf_provider,
+                                kx: inner.kx,
+                                sign: inner.sign,
+                                aead_alg: inner.aead_alg,
+                            })),
+                        ),
+                    }
+                })
+                .collect();
+            // TLS 1.3 suites before TLS 1.2 (upstream lists 1.2 first).
+            suites.sort_by_key(|suite| match suite {
+                SupportedCipherSuite::Tls13(_) => 0,
+                SupportedCipherSuite::Tls12(_) => 1,
+            });
+            suites
+        })
+        .clone()
+}
+
 /// The pure-Rust CryptoProvider under evaluation:
-/// `rustls-rustcrypto` over RustCrypto/dalek primitives, with one
-/// deliberate change from its defaults — TLS 1.3 suites are offered
-/// before TLS 1.2 suites (upstream lists TLS 1.2 first). Only
-/// ECDHE + AEAD suites exist in the provider at all; there is no
-/// RSA key exchange, no CBC, no static DH to accidentally enable.
-/// Key-exchange groups are X25519, secp256r1, secp384r1 (no
-/// post-quantum hybrid — see docs/RUSTLS_PROTOTYPE.md).
+/// `rustls-rustcrypto` over RustCrypto/dalek primitives, with
+/// two deliberate changes from its defaults — TLS 1.3 suites
+/// are offered before TLS 1.2 suites (upstream lists TLS 1.2
+/// first), and AES-GCM suites carry the RFC 8446 §5.5
+/// confidentiality limit instead of `u64::MAX` (see
+/// [`corrected_suites`]). Only ECDHE + AEAD suites exist in the
+/// provider at all; there is no RSA key exchange, no CBC, no
+/// static DH to accidentally enable. Key-exchange groups are
+/// X25519, secp256r1, secp384r1 (no post-quantum hybrid — see
+/// docs/RUSTLS_PROTOTYPE.md).
 pub fn provider() -> CryptoProvider {
     let mut provider = rustls_rustcrypto::provider();
-    provider.cipher_suites.sort_by_key(|suite| match suite {
-        SupportedCipherSuite::Tls13(_) => 0,
-        SupportedCipherSuite::Tls12(_) => 1,
-    });
+    provider.cipher_suites = corrected_suites();
     provider
 }
 
@@ -110,8 +185,10 @@ pub fn system_roots() -> Result<RootCertStore> {
 }
 
 /// Client config: TLS 1.3 + TLS 1.2 (in that preference order),
-/// certificate verification by rustls-webpki against `roots`, no
-/// client authentication, optional ALPN protocol list.
+/// certificate verification by rustls-webpki against `roots`
+/// (empty store refused), no client authentication, optional
+/// ALPN protocol list, session resumption and 0-RTT disabled,
+/// Extended Master Secret required for TLS 1.2.
 pub fn client_config(roots: RootCertStore, alpn: &[&[u8]]) -> Result<Arc<ClientConfig>> {
     client_config_with_versions(
         roots,
@@ -127,11 +204,35 @@ pub fn client_config_with_versions(
     alpn: &[&[u8]],
     versions: &[&'static SupportedProtocolVersion],
 ) -> Result<Arc<ClientConfig>> {
+    // Fail closed at config time, not handshake time: an empty
+    // root store can only ever reject (or, worse, tempt a caller
+    // into a no-verify fallback), and malformed ALPN ids would
+    // produce a ClientHello no server can answer sensibly.
+    if roots.roots.is_empty() {
+        return Err(Error::Invalid("empty root store".into()));
+    }
+    for proto in alpn {
+        if proto.is_empty() || proto.len() > 255 {
+            return Err(Error::Invalid("invalid ALPN protocol id".into()));
+        }
+    }
     let mut config = ClientConfig::builder_with_provider(Arc::new(provider()))
         .with_protocol_versions(versions)?
         .with_root_certificates(roots)
         .with_no_client_auth();
     config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+    config.check_selected_alpn = true;
+    // No resumption, no 0-RTT: session tickets/PSKs are a
+    // tracking and replay surface this client does not need
+    // (the shipped TLS client has neither), and enabling them
+    // is a deliberate policy decision for the step-2 switch,
+    // not a library default to inherit silently.
+    config.resumption = rustls::client::Resumption::disabled();
+    config.enable_early_data = false;
+    // TLS 1.2: require Extended Master Secret (RFC 7627) so a
+    // resumed/renegotiated session cannot be spliced onto this
+    // handshake; every maintained server supports it.
+    config.require_ems = true;
     Ok(Arc::new(config))
 }
 
@@ -154,13 +255,14 @@ pub fn server_config_from_pem(
         .iter()
         .find_map(|label| pem_blocks(key_pem, label).into_iter().next())
         .ok_or_else(|| Error::Invalid("no private key block in key PEM".into()))?;
-    let config = ServerConfig::builder_with_provider(Arc::new(provider()))
+    let mut config = ServerConfig::builder_with_provider(Arc::new(provider()))
         .with_protocol_versions(versions)?
         .with_no_client_auth()
         .with_single_cert(
             certs,
             PrivateKeyDer::try_from(key).map_err(|e| Error::Invalid(e.to_string()))?,
         )?;
+    config.send_tls13_tickets = 0;
     Ok(Arc::new(config))
 }
 
@@ -197,6 +299,20 @@ impl PrototypeTlsStream {
     pub fn set_write_timeout(&self, timeout: Option<Duration>) -> io::Result<()> {
         self.inner.sock.set_write_timeout(timeout)
     }
+
+    /// Send `close_notify` and half-close the TCP connection,
+    /// matching `foundation::tls_client::TlsStream::shutdown`.
+    /// Note the read side is stricter than the shipped client:
+    /// rustls reports EOF without `close_notify` as an
+    /// `UnexpectedEof` error, not a clean EOF, so truncation
+    /// cannot be mistaken for a complete response.
+    pub fn shutdown(&mut self) -> Result<()> {
+        self.inner.conn.send_close_notify();
+        // Flush the alert; ignore a peer that has already gone.
+        let _ = self.inner.conn.complete_io(&mut self.inner.sock);
+        let _ = self.inner.sock.shutdown(std::net::Shutdown::Write);
+        Ok(())
+    }
 }
 
 impl Read for PrototypeTlsStream {
@@ -214,17 +330,43 @@ impl Write for PrototypeTlsStream {
     }
 }
 
+/// Default overall deadline for TCP connect + TLS handshake.
+pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// TCP-connect to `host:port` and complete the TLS handshake
-/// (SNI + hostname verification against `host`). The handshake is
-/// driven to completion before returning, so certificate and
-/// protocol failures surface here, not on first read.
+/// (SNI + hostname verification against `host`), with
+/// [`DEFAULT_HANDSHAKE_TIMEOUT`] as the overall deadline. The
+/// handshake is driven to completion before returning, so
+/// certificate and protocol failures surface here, not on
+/// first read.
 pub fn connect(host: &str, port: u16, config: Arc<ClientConfig>) -> Result<PrototypeTlsStream> {
+    connect_with_timeout(host, port, config, DEFAULT_HANDSHAKE_TIMEOUT)
+}
+
+/// [`connect`] with an explicit overall deadline covering DNS
+/// resolution results, every TCP connect attempt, and the
+/// handshake. A per-read timeout alone lets a trickling peer
+/// hold the handshake open indefinitely, one byte per timeout
+/// window; the deadline is re-applied as the socket timeout
+/// before every handshake I/O step.
+pub fn connect_with_timeout(
+    host: &str,
+    port: u16,
+    config: Arc<ClientConfig>,
+    timeout: Duration,
+) -> Result<PrototypeTlsStream> {
+    let deadline = Instant::now() + timeout;
     // Try every resolved address (localhost may resolve to ::1
-    // first while the server listens on 127.0.0.1 only).
+    // first while the server listens on 127.0.0.1 only), each
+    // bounded by the time remaining to the deadline.
     let mut last_err: Option<io::Error> = None;
     let mut sock = None;
     for addr in (host, port).to_socket_addrs()? {
-        match TcpStream::connect_timeout(&addr, Duration::from_secs(15)) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(&addr, remaining) {
             Ok(s) => {
                 sock = Some(s);
                 break;
@@ -237,18 +379,47 @@ pub fn connect(host: &str, port: u16, config: Arc<ClientConfig>) -> Result<Proto
             io::Error::new(io::ErrorKind::NotFound, format!("cannot resolve {host}"))
         }))
     })?;
-    sock.set_read_timeout(Some(Duration::from_secs(15)))?;
-    sock.set_write_timeout(Some(Duration::from_secs(15)))?;
-    let server_name = ServerName::try_from(host.to_string())
-        .map_err(|_| Error::Invalid(format!("invalid server name: {host}")))?;
+    handshake_over(sock, host, config, deadline)
+}
+
+/// Handshake over an already-connected TCP stream (e.g. through
+/// a CONNECT tunnel), mirroring
+/// `foundation::tls_client::TlsStream::connect_over` — the seam
+/// the step-2 switch needs so callers in `crabby-core::net`,
+/// the browser, and mail do not change shape. `server_name` is
+/// used for SNI + hostname verification; `timeout` is the
+/// overall handshake deadline.
+pub fn connect_over(
+    sock: TcpStream,
+    server_name: &str,
+    config: Arc<ClientConfig>,
+    timeout: Duration,
+) -> Result<PrototypeTlsStream> {
+    handshake_over(sock, server_name, config, Instant::now() + timeout)
+}
+
+fn handshake_over(
+    sock: TcpStream,
+    server_name: &str,
+    config: Arc<ClientConfig>,
+    deadline: Instant,
+) -> Result<PrototypeTlsStream> {
+    let server_name = ServerName::try_from(server_name.to_string())
+        .map_err(|_| Error::Invalid(format!("invalid server name: {server_name}")))?;
     let conn = ClientConnection::new(config, server_name)?;
     let mut stream = PrototypeTlsStream {
         inner: StreamOwned::new(conn, sock),
     };
-    // Drive the handshake to completion (including peer
-    // verification) before handing the stream to the caller, so
-    // failures surface here. Timeouts surface as io errors.
     while stream.inner.conn.is_handshaking() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "tls handshake deadline exceeded",
+            )));
+        }
+        stream.inner.sock.set_read_timeout(Some(remaining))?;
+        stream.inner.sock.set_write_timeout(Some(remaining))?;
         stream
             .inner
             .conn

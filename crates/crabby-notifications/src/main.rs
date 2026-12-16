@@ -20,7 +20,7 @@ use crabby_suite_ui::chrome;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use chrome::{Btn, Hits, Pal, Text, CRAB, STATUS_H, TITLE_H};
+use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_notifications::model::{
     future_label, relative_label, seed_demo, Center, Delivery, FocusMode, NewNotification,
     Notification, Source, Urgency,
@@ -540,7 +540,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         &pal,
         &mut app.hits,
     );
-    let tabs_y = TITLE_H + 12.0;
+    let tabs_y = chrome::title_h() + 12.0;
     chrome::tab_strip(
         text,
         &mut p,
@@ -592,7 +592,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         );
     }
     let cy = tabs_y + 46.0;
-    let ch = h - STATUS_H - cy - 14.0;
+    let ch = h - chrome::status_h() - cy - 14.0;
     match app.tab {
         0 => draw_inbox(app, text, &mut p, 16.0, cy, w - 32.0, ch, &pal, glass),
         1 => draw_history(app, text, &mut p, 16.0, cy, w - 32.0, ch, &pal, glass),
@@ -754,14 +754,18 @@ fn draw_inbox(
     // Actions.
     let ay = sy + 130.0;
     let send = Rect::new(x, ay, side_w, 40.0);
-    chrome::button(
+    chrome::button_ex(
         text,
         p,
         send,
         "Send test notification",
         Btn::Accent,
         pal,
-        send.contains(app.hover),
+        chrome::BtnState {
+            hover: send.contains(app.hover),
+            pressed: false,
+            focused: true,
+        },
         13.5,
     );
     app.hits.push(send, "send-test");
@@ -1364,7 +1368,7 @@ fn draw_toast(app: &mut App, text: &Text, p: &mut Painter, w: f32, pal: &Pal) {
     let tw = 372.0;
     let th = 104.0;
     let x = w - 16.0 - tw;
-    let y = TITLE_H + 56.0;
+    let y = chrome::title_h() + 56.0;
     let r = Rect::new(x, y, tw, th);
     p.shadow(
         r,
