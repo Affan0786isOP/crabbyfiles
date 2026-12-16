@@ -66,6 +66,9 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 - [shell/search](#shellsearch) — 3 shots. Shell search overlay
 - [shell/widgets](#shellwidgets) — 28 shots. Desktop widgets board and configuration
 - [shell/window-management](#shellwindow-management) — 21 shots. Window tiling, overview, Alt-Tab and snap
+- [system/disk-management](#systemdisk-management) — 3 shots. Disk Management with kernel health signals (Light/Dark/Glass)
+- [system/security](#systemsecurity) — 3 shots. Security Center with kernel-hardening check (Light/Dark/Glass)
+- [system/task-manager](#systemtask-manager) — 3 shots. Task Manager with PSI stall + per-process I/O (Light/Dark/Glass)
 
 ## accessibility-i18n
 
@@ -1588,3 +1591,42 @@ Size & density customization QA: Compact / Default / Spacious / Large presets in
 
 ### morning-2026-12-16-contact-sheet.png
 <img src="qa-contact-sheets/morning-2026-12-16-contact-sheet.png" width="720" alt="morning-2026-12-16-contact-sheet.png">
+
+## system/disk-management
+
+Disk Management: real kernel health signals from sysfs (device state, NVMe firmware/transport, block I/O counters), explicitly no SMART verdict.
+
+### disk-management-health-signals-light.png
+<img src="system/disk-management/disk-management-health-signals-light.png" width="720" alt="disk-management-health-signals-light.png">
+
+### disk-management-health-signals-dark.png
+<img src="system/disk-management/disk-management-health-signals-dark.png" width="720" alt="disk-management-health-signals-dark.png">
+
+### disk-management-health-signals-glass.png
+<img src="system/disk-management/disk-management-health-signals-glass.png" width="720" alt="disk-management-health-signals-glass.png">
+
+## system/security
+
+Security Center: kernel-hardening check from real /proc/sys + /sys/kernel/security readouts (ASLR, kptr/dmesg restrictions, unprivileged BPF, ptrace scope, lockdown, LSM).
+
+### security-kernel-hardening-light.png
+<img src="system/security/security-kernel-hardening-light.png" width="720" alt="security-kernel-hardening-light.png">
+
+### security-kernel-hardening-dark.png
+<img src="system/security/security-kernel-hardening-dark.png" width="720" alt="security-kernel-hardening-dark.png">
+
+### security-kernel-hardening-glass.png
+<img src="system/security/security-kernel-hardening-glass.png" width="720" alt="security-kernel-hardening-glass.png">
+
+## system/task-manager
+
+Task Manager: Linux PSI stall pressure (cpu/mem/io avg10) in the System card, per-process storage I/O totals and open FD count in the detail line.
+
+### task-manager-pressure-io-light.png
+<img src="system/task-manager/task-manager-pressure-io-light.png" width="720" alt="task-manager-pressure-io-light.png">
+
+### task-manager-pressure-io-dark.png
+<img src="system/task-manager/task-manager-pressure-io-dark.png" width="720" alt="task-manager-pressure-io-dark.png">
+
+### task-manager-pressure-io-glass.png
+<img src="system/task-manager/task-manager-pressure-io-glass.png" width="720" alt="task-manager-pressure-io-glass.png">
