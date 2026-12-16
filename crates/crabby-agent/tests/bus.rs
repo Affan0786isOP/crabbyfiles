@@ -294,11 +294,11 @@ fn suite_actions_and_registry_listing() {
         .unwrap();
     let list = actions.get("actions").unwrap().as_arr().unwrap();
     // bus.actions is granted-actions-only discovery: the full
-    // 309-action catalog stays host-side (registry.descriptors),
+    // 310-action catalog stays host-side (registry.descriptors),
     // and ungranted/sensitive/unavailable verbs are not
     // disclosed to this caller.
-    assert_eq!(reg.descriptors().len(), 309);
-    assert!(list.len() < 309);
+    assert_eq!(reg.descriptors().len(), 310);
+    assert!(list.len() < 310);
     assert!(list
         .iter()
         .all(|a| a.get("allowed").and_then(Json::as_bool) == Some(true)));
@@ -312,6 +312,7 @@ fn suite_actions_and_registry_listing() {
     assert!(ids.contains(&"clipboard.add"));
     assert!(ids.contains(&"bus.actions"));
     assert!(ids.contains(&"bus.undo"));
+    assert!(ids.contains(&"bus.session"));
     // Not disclosed: ungranted mutation, sensitive status reads
     // (readonly excludes them), unavailable control verbs, and
     // bus.audit (sensitive, no explicit grant).
@@ -321,6 +322,25 @@ fn suite_actions_and_registry_listing() {
     assert!(list
         .iter()
         .all(|a| a.get("available").and_then(Json::as_bool) == Some(true)));
+    // Host-side catalog (310): auth/login/lock control verbs
+    // are unavailable honest stubs; status verbs are sensitive
+    // and excluded from `readonly`.
+    for (desc, allowed, _) in reg.descriptors() {
+        if desc.id.starts_with("auth.")
+            || desc.id.starts_with("login.")
+            || desc.id.starts_with("lock.")
+        {
+            let verb = desc.id.rsplit('.').next().unwrap_or("");
+            if matches!(verb, "status" | "actions" | "policy") {
+                assert!(desc.available, "{}", desc.id);
+            } else {
+                assert!(!desc.available && !allowed, "{}", desc.id);
+            }
+            if verb == "status" {
+                assert!(desc.sensitive && !allowed, "{}", desc.id);
+            }
+        }
+    }
 
     // Clipboard add (no confirmation needed) + undo.
     let added = reg

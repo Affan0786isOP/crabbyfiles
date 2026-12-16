@@ -61,7 +61,9 @@
 //! See `docs/AGENT_MCP_HOST.md` for the threat model and the
 //! remaining wiring (GUI approval prompt).
 
-use crate::bus::{ActionDescriptor, AuditOutcome, BusError, CallOptions, Registry};
+use crate::bus::{
+    introspection_json, ActionDescriptor, AuditOutcome, BusError, CallOptions, Registry,
+};
 use crate::json::Json;
 
 pub use crabby_agent_types::SessionQuota;
@@ -680,8 +682,9 @@ impl Host {
     /// patterns (`files.list`, `clock.*`, `readonly`, `*`).
     /// Grants intersect with the registry's; an empty grant
     /// list can do nothing but list its (empty) granted-action
-    /// set via `bus.actions`. The default
-    /// [`SessionQuota`] bounds requests/mutations.
+    /// set via `bus.actions` and introspect itself via
+    /// `bus.session` (`bus.audit` needs an explicit grant).
+    /// The default [`SessionQuota`] bounds requests/mutations.
     pub fn open_session(
         &mut self,
         actor: impl Into<String>,
@@ -802,6 +805,11 @@ impl Host {
                     // Filtered discovery: listed only when the
                     // session actually has granted actions.
                     "bus.actions" => any_effective,
+                    // Own-session introspection only (own grants
+                    // + allowed list); safe for any live session.
+                    // bus.audit falls through to grants_allow:
+                    // sensitive, so `readonly` never covers it.
+                    "bus.session" => true,
                     // Gated on the original action + ownership
                     // at request time; listed when usable.
                     "bus.undo" => {
@@ -820,6 +828,67 @@ impl Host {
                 (desc, allowed, reason)
             })
             .collect()
+    }
+
+    /// Capability introspection for one live session: the
+    /// agent-facing `bus.session` payload. Effective grants
+    /// are registry ∩ session (the same annotation
+    /// [`Host::descriptors`] returns), plus this session's
+    /// pending-confirmation counts and the confirmation TTL.
+    /// Only this session's own grant patterns are echoed —
+    /// never another session, a token, or the registry's
+    /// wider grant patterns. Unknown/revoked sessions are
+    /// refused, so introspection cannot probe dead sessions.
+    pub fn session_introspection(
+        &mut self,
+        session: &SessionId,
+        include_actions: bool,
+        now_unix: i64,
+    ) -> Result<Json, HostError> {
+        let (actor, grants) = {
+            let found = self.session(session)?;
+            (found.actor.clone(), found.grants.clone())
+        };
+        self.sweep_expired(now_unix);
+        let pending_count = |status: ApprovalStatus| {
+            self.pending
+                .iter()
+                .filter(|p| &p.session_id == session && !p.consumed && p.status == status)
+                .count()
+        };
+        let descriptors = self.descriptors(session);
+        Ok(introspection_json(
+            "host_session",
+            &actor,
+            &grants,
+            &descriptors,
+            include_actions,
+            vec![
+                ("session_id", Json::s(session.as_str())),
+                ("confirmation_ttl_secs", Json::Num(self.ttl_secs as f64)),
+                (
+                    "host_approver_installed",
+                    Json::Bool(self.approver.is_some()),
+                ),
+                (
+                    "pending_confirmations",
+                    Json::obj(vec![
+                        (
+                            "pending",
+                            Json::Num(pending_count(ApprovalStatus::Pending) as f64),
+                        ),
+                        (
+                            "approved",
+                            Json::Num(pending_count(ApprovalStatus::Approved) as f64),
+                        ),
+                        (
+                            "denied",
+                            Json::Num(pending_count(ApprovalStatus::Denied) as f64),
+                        ),
+                    ]),
+                ),
+            ],
+        ))
     }
 
     fn session(&self, session: &SessionId) -> Result<&Session, HostError> {
@@ -929,8 +998,10 @@ impl Host {
         // this session's): `bus.actions` lists only actions
         // this session may use; `bus.audit` needs an explicit
         // effective grant and returns only this actor's
-        // entries unless both layers grant `*`. A dry-run of
-        // either plans instead of reading.
+        // entries unless both layers grant `*`; `bus.session`
+        // introspects only this session. Quota was charged
+        // above, so meta reads cannot loop for free. A dry-run
+        // of any of them plans instead of reading.
         if is_meta_read(action_id) && !dry_run {
             if action_id == "bus.actions" {
                 if let Some(reason) = self.registry.audit_sink_error() {
@@ -958,6 +1029,30 @@ impl Host {
                     "actions",
                     Json::Arr(actions),
                 )])));
+            }
+            if action_id == "bus.session" {
+                // Fail closed like bus.actions: no unaudited
+                // introspection (bus.audit read is the exception).
+                if let Some(reason) = self.registry.audit_sink_error() {
+                    return Err(HostError::Bus(BusError::Failed {
+                        reason: format!(
+                            "audit sink failed earlier, refusing unaudited work: {reason}"
+                        ),
+                    }));
+                }
+                let include_actions = arguments
+                    .get("include_actions")
+                    .and_then(Json::as_bool)
+                    .unwrap_or(true);
+                let result = self.session_introspection(session, include_actions, now_unix)?;
+                self.registry.record_host_event(
+                    &actor,
+                    action_id,
+                    AuditOutcome::Completed,
+                    "session introspection (host session scope)".to_string(),
+                    now_unix,
+                );
+                return Ok(RequestOutcome::Completed(result));
             }
             let audit_allowed = self
                 .descriptors(session)
@@ -1027,6 +1122,7 @@ impl Host {
         }
         if action_id != "bus.undo"
             && action_id != "bus.actions"
+            && action_id != "bus.session"
             && !grants_allow(&grants, &descriptor)
         {
             let err = HostError::Bus(BusError::PermissionDenied {
@@ -1365,7 +1461,7 @@ impl Host {
 }
 
 fn is_meta_read(action_id: &str) -> bool {
-    matches!(action_id, "bus.actions" | "bus.audit")
+    matches!(action_id, "bus.actions" | "bus.audit" | "bus.session")
 }
 
 /// Session grant patterns, same grammar as registry grants.

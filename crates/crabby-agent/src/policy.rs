@@ -539,6 +539,23 @@ pub fn simulate_descriptor(
             checks,
         );
     }
+    if action_id == "bus.session" {
+        // Own-session introspection: echoes only the caller's
+        // grants and allowed actions; no grant needed, and it
+        // cannot widen grants or read another session.
+        checks.push(PolicyCheck::new(
+            "meta_read",
+            CheckStatus::Info,
+            "bus.session introspects only the caller's own session; \
+             bus.audit still needs an explicit grant",
+        ));
+        facade_unknown(&mut checks);
+        return finish(
+            PolicyDecision::Allow,
+            "bus.session is own-session introspection".into(),
+            checks,
+        );
+    }
     if action_id == "bus.audit" {
         // Sensitive read: falls through to the grant checks
         // below (`readonly` never covers it), and the real

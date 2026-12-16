@@ -94,7 +94,7 @@ pub fn handle_message(
                 (
                     "instructions",
                     Json::s(
-                        "Crabby suite semantic actions. Deny-by-default: ungranted tools \
+                        "Crabby suite semantic actions. Call bus__session to introspect this session's effective grants and allowed actions. Deny-by-default: ungranted tools \
                          return permission_denied. Pass _dry_run:true to plan a mutation. \
                          A confirmation-gated mutation returns a plan and a single-use \
                          confirmation_token; it executes only after host approval, by \

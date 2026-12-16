@@ -123,6 +123,16 @@ actor's entries unless both grant layers are `*`. Sessions
 carry a request/mutation quota with optional expiry and a
 per-session pending-prompt cap, so a looping agent cannot
 fatigue the approver or exhaust the global pending pool.
+`bus.session` is answered by the host gate with
+session-effective grant state (registry ∩ session), never the
+registry's wider grants: it returns the session's actor, its
+own grant patterns, allowed-action list and counts
+(total/available/allowed/readonly/mutating/confirmation-gated/
+sensitive), per-app totals, the confirmation TTL, and this
+session's pending/approved/denied confirmation counts. It
+echoes no other session, no token, and no registry grant
+patterns, and unknown/revoked sessions are refused. Meta reads
+charge the session quota like any other request.
 
 ## Operator postures
 

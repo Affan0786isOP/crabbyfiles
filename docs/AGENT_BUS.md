@@ -33,11 +33,12 @@ cargo run -p crabby-agent --bin crabby-agent-mcp -- --help
 - **Action ids** are `app.verb`: `files.list`, `files.copy`,
   `files.search`, `files.trash`, `calculator.evaluate`,
   `clock.add_alarm`, `clipboard.list`, `paint.clear`, plus meta
-  actions `bus.actions`, `bus.audit`, `bus.undo` (**309 total**:
+  actions `bus.actions`, `bus.audit`, `bus.session`,
+  `bus.undo` (**310 total**:
   files 9, calculator 6, clock 7, clipboard 5, paint 5,
   terminal 12, task_manager 12, text_editor 19, image_viewer
   17, P1 apps 97, shell/settings/system-tools/shell-adjacent
-  99, auth 5, login 6, lock 7, bus 3 — 267 available, 42
+  99, auth 5, login 6, lock 7, bus 4 — 268 available, 42
   unavailable including the never-grantable credential/unlock/
   sign-in verbs; verified by `facade-audit`, see below).
   MCP `tools/list` and `bus.actions` show only actions granted
@@ -49,6 +50,13 @@ cargo run -p crabby-agent --bin crabby-agent-mcp -- --help
   listing, `facade-audit`). Agent arguments never carry
   authority: `actor`/`permissions`/`confirmed` keys inside
   arguments are rejected, not ignored.
+  `bus.session` is the compact own-session introspection
+  form: actor, the session's own grant patterns, allowed-action
+  ids (`include_actions: false` omits the list), counts,
+  per-app totals, confirmation TTL, and pending-confirmation
+  counts for this session only. It never widens grants and
+  does not disclose other sessions, tokens, or registry grant
+  patterns; `bus.audit` remains explicit-grant, own-entries.
 - **Deny by default.** A fresh registry grants nothing. The host
   grants patterns: an action id (`files.copy`), an app wildcard
   (`clock.*`), `readonly` (every non-mutating, non-sensitive
