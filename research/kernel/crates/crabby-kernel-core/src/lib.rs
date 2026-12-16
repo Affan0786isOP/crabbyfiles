@@ -9,11 +9,11 @@
 //! crate and is only verified by actually booting (QEMU/OVMF smoke
 //! script, see `../../scripts/qemu-smoke.sh`).
 //!
-//! Honest scope: this is a research prototype, not a kernel. There is
-//! no scheduler, no userspace, no syscall surface.
-//! (Own GDT/IDT/paging/stack and APIC/PS2 interrupts landed in
-//! the kernel-cpu-irq rung; their encodings live in x86/paging/
-//! apic/ps2 here.) See `../../README.md` for the status matrix.
+//! Honest scope: this is a research prototype, not a kernel. There
+//! is no userspace and no syscall surface; the scheduler and heap
+//! are subsets (cooperative switching, boundary-tag allocator —
+//! see `../../docs/SCHED_HEAP.md`), and PCI drivers probe but do
+//! not operate devices yet. See `../../README.md`.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -23,9 +23,11 @@ pub mod apic;
 pub mod bootinfo;
 pub mod console;
 pub mod driver;
+pub mod heap;
 pub mod log;
 pub mod memmap;
 pub mod paging;
 pub mod pci;
 pub mod ps2;
+pub mod sched;
 pub mod x86;
