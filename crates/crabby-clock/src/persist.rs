@@ -136,6 +136,9 @@ pub struct Store {
     pub alarms: Vec<Alarm>,
     pub timers: Vec<CountdownTimer>,
     pub focus: Option<FocusSession>,
+    /// Last time the app was known running (Unix seconds),
+    /// for missed-alarm detection. 0 in legacy files.
+    pub last_seen_unix: i64,
 }
 
 fn clean_label(label: &str) -> String {
@@ -177,6 +180,7 @@ pub fn serialize_store(
 ) -> String {
     let mut out = String::from(STORE_HEADER);
     out.push('\n');
+    out.push_str(&format!("seen {}\n", now_ms / 1000));
     // Alarm lines reuse the v1 record format.
     let v1 = serialize_alarms(alarms);
     for line in v1.lines().skip(1) {
@@ -222,6 +226,7 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
             alarms: deserialize_alarms(text)?,
             timers: Vec::new(),
             focus: None,
+            last_seen_unix: 0,
         });
     }
     if header != STORE_HEADER {
@@ -265,6 +270,8 @@ pub fn deserialize_store(text: &str, now_ms: i64) -> Result<Store, String> {
                 (ends >= 0).then_some(ends),
                 now_ms,
             ));
+        } else if let Some(rest) = line.strip_prefix("seen ") {
+            store.last_seen_unix = rest.trim().parse().map_err(|_| parse("seen timestamp"))?;
         } else if let Some(rest) = line.strip_prefix("focus ") {
             let parts: Vec<&str> = rest.split_whitespace().collect();
             if parts.len() != 9 {
@@ -302,9 +309,20 @@ pub fn save_store(
     now_ms: i64,
     path: &Path,
 ) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+    }
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, serialize_store(alarms, timers, focus, now_ms))
         .map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
     std::fs::rename(&tmp, path).map_err(|e| format!("cannot rename to {}: {e}", path.display()))
 }
 
@@ -333,6 +351,7 @@ mod store_tests {
         let text = serialize_store(&[alarm.clone()], &[running, paused], Some(&focus), 100_000);
         let back = deserialize_store(&text, 160_000).unwrap();
         assert_eq!(back.alarms, vec![alarm]);
+        assert_eq!(back.last_seen_unix, 100);
         assert_eq!(back.timers.len(), 2);
         assert_eq!(back.timers[0].state, TimerState::Running);
         assert_eq!(back.timers[0].remaining_ms(160_000), 120_000);

@@ -5,8 +5,11 @@
 //! dependencies, no emojis: icons are drawn vector shapes).
 //!
 //!   crabby-calculator [--theme light|dark|glass] [--demo]
+//!                     [--store PATH]
 //!   crabby-calculator --render out.png   (headless screenshot)
-//! Env equivalents: CRABBY_CALCULATOR_THEME / _RENDER.
+//! Env equivalents: CRABBY_CALCULATOR_THEME / _RENDER / _STORE.
+//! With --store, the history tape, memory register and angle
+//! mode persist across runs (demo/render never write).
 //!
 //! Keyboard: digits and operators type into the expression,
 //! Enter evaluates, Backspace deletes a token, Esc clears,
@@ -26,6 +29,7 @@ use crabby_calculator::convert::{convert, Base, BitOp, WordSize, CATEGORIES};
 use crabby_calculator::engine::format_number;
 use crabby_calculator::engine::{evaluate_with_x, AngleMode};
 use crabby_calculator::graph::{analysis_summary, derivative, integrate};
+use crabby_calculator::persist::{load_into, save};
 use crabby_calculator::{encode_png_argb, Calculator, Key};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
@@ -49,6 +53,7 @@ struct App {
     hits: Hits,
     status: String,
     demo: bool,
+    store_path: Option<PathBuf>,
     pending_copy: Option<String>,
     want_paste: bool,
     // Units tab
@@ -78,7 +83,11 @@ struct App {
 
 impl App {
     fn new(kind: ThemeKind, demo: bool) -> Self {
-        Self {
+        Self::with_store(kind, demo, None)
+    }
+
+    fn with_store(kind: ThemeKind, demo: bool, store_path: Option<PathBuf>) -> Self {
+        let mut app = Self {
             kind,
             calc: if demo {
                 Calculator::demo()
@@ -115,6 +124,35 @@ impl App {
             loan_principal: 200_000.0,
             loan_rate: 6.0,
             loan_years: 30,
+            store_path,
+        };
+        if !demo {
+            if let Some(path) = &app.store_path {
+                match load_into(&mut app.calc, path) {
+                    Ok(()) => {
+                        app.status = format!(
+                            "History and memory loaded from {}. Enter evaluates.",
+                            path.display()
+                        );
+                    }
+                    Err(_) => {
+                        app.status =
+                            "Type an expression or use the keypad. History will be saved.".into();
+                    }
+                }
+            }
+        }
+        app
+    }
+
+    fn persist(&mut self) {
+        if self.demo {
+            return;
+        }
+        if let Some(path) = &self.store_path {
+            if let Err(e) = save(&self.calc, path) {
+                self.status = format!("Could not save history: {e}");
+            }
         }
     }
 
@@ -153,6 +191,7 @@ impl App {
         }
         if id == "hist-clear" {
             self.calc.clear_history();
+            self.persist();
             self.status = "History cleared.".into();
             return;
         }
@@ -416,6 +455,9 @@ impl App {
             _ => return,
         };
         self.calc.press(key);
+        if matches!(name, "eq" | "mc" | "madd" | "msub" | "ms" | "angle") {
+            self.persist();
+        }
         if let Some(err) = self.calc.error() {
             self.status = err.to_string();
         } else if name == "angle" {
@@ -727,7 +769,7 @@ const SCI_KEYS: [[KeyDef; 4]; 6] = [
         ("(", "lp", Btn::Op),
         (")", "rp", Btn::Op),
         ("mod", "mod", Btn::Op),
-        ("sqrt", "sqrt", Btn::Op),
+        ("cbrt", "cbrt", Btn::Op),
     ],
     [
         ("sinh", "sinh", Btn::Op),
@@ -1925,6 +1967,7 @@ struct Args {
     demo: bool,
     help: bool,
     tab: Option<usize>,
+    store: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -1934,6 +1977,7 @@ fn parse_args() -> Result<Args, String> {
         demo: false,
         help: false,
         tab: None,
+        store: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -1959,6 +2003,7 @@ fn parse_args() -> Result<Args, String> {
                 );
             }
             "--render" => a.render = Some(value(&mut it, "--render")?),
+            "--store" => a.store = Some(PathBuf::from(value(&mut it, "--store")?)),
             "--tab" => {
                 let v = value(&mut it, "--tab")?;
                 a.tab = Some(match v.to_ascii_lowercase().as_str() {
@@ -1982,11 +2027,14 @@ Crabby Calculator — standard, scientific, units, programmer,
 graphing, and date/statistics modes
 
 Usage: crabby-calculator [--theme light|dark|glass] [--demo]
-                         [--render out.png]
+                         [--store PATH] [--render out.png]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
                    env CRABBY_CALCULATOR_THEME works too)
   --demo           Seeded history/memory, labelled DEMO DATA
+  --store <path>   Persist history tape, memory and angle mode
+                   (env CRABBY_CALCULATOR_STORE too; demo and
+                   render modes never write the store)
   --tab <name>     Start on standard|scientific|units|programmer|graphing|date
   --render <path>  Render one frame headlessly to a PNG and exit
                    (demo state; env CRABBY_CALCULATOR_RENDER too)
@@ -2025,7 +2073,14 @@ fn main() {
         .clone()
         .or_else(|| std::env::var("CRABBY_CALCULATOR_RENDER").ok());
     let demo = args.demo || render.is_some();
-    let mut app = App::new(kind, demo);
+    let store = if demo {
+        None
+    } else {
+        args.store
+            .clone()
+            .or_else(|| std::env::var_os("CRABBY_CALCULATOR_STORE").map(PathBuf::from))
+    };
+    let mut app = App::with_store(kind, demo, store);
     if let Some(tab) = args.tab {
         app.tab = tab;
     }
@@ -2140,7 +2195,10 @@ fn main() {
                     PKey::Enter => match app.tab {
                         3 => app.prog_equals(),
                         2 | 4 | 5 => {}
-                        _ => app.calc.press(Key::Equals),
+                        _ => {
+                            app.calc.press(Key::Equals);
+                            app.persist();
+                        }
                     },
                     PKey::Escape => match app.tab {
                         2 => app.unit_value = "0".into(),
@@ -2201,5 +2259,27 @@ mod gui_wiring_tests {
         assert!(geometric_mean(&values).is_some());
         assert!(histogram(&values).len() > 1);
         assert!(derivative("x^2", 0.0).unwrap().abs() < 0.001);
+    }
+
+    #[test]
+    fn store_persists_history_and_demo_never_writes() {
+        let dir = std::env::temp_dir().join(format!("crabby-calc-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("calc.store");
+        let _ = std::fs::remove_file(&path);
+        let mut app = App::with_store(ThemeKind::Light, false, Some(path.clone()));
+        app.calc.set_expression("6*7");
+        app.press_named("eq");
+        assert!(path.exists(), "equals writes the store");
+        let back = App::with_store(ThemeKind::Light, false, Some(path.clone()));
+        assert_eq!(back.calc.history.len(), 1);
+        assert_eq!(back.calc.history[0].result, 42.0);
+        // Demo with a store path must not touch it.
+        let demo_path = dir.join("demo.store");
+        let _ = std::fs::remove_file(&demo_path);
+        let mut demo = App::with_store(ThemeKind::Light, true, Some(demo_path.clone()));
+        demo.press_named("eq");
+        assert!(!demo_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

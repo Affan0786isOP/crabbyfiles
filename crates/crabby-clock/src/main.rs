@@ -28,8 +28,8 @@ use crabby_clock::time::{
     format_remaining, format_time, OffsetSource,
 };
 use crabby_clock::{
-    day_part, effective_offset, encode_png_argb, load_store, relative_day_label, save_store,
-    DayPart,
+    day_part, effective_offset, encode_png_argb, load_store, missed_alarms, relative_day_label,
+    save_store, DayPart,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
@@ -170,13 +170,40 @@ impl App {
                         .max()
                         .unwrap_or(0)
                         + 1;
+                    let missed = missed_alarms(
+                        &store.alarms,
+                        store.last_seen_unix,
+                        app.time.now_unix(),
+                        app.offset_min,
+                    );
+                    let missed_note = if missed.is_empty() {
+                        None
+                    } else {
+                        let first = missed[0];
+                        app.ringing = Some(first.id);
+                        Some(if missed.len() == 1 {
+                            format!(
+                                "Missed alarm while Crabby Clock was closed: {} ({}).",
+                                first.label,
+                                first.time_label()
+                            )
+                        } else {
+                            format!(
+                                "Missed {} alarms while closed, first: {} ({}).",
+                                missed.len(),
+                                first.label,
+                                first.time_label()
+                            )
+                        })
+                    };
                     app.alarms = store.alarms;
                     app.timers = store.timers;
                     if let Some(focus) = store.focus {
                         app.focus = focus;
                     }
-                    app.status =
-                        format!("Alarms, timers and focus loaded from {}.", path.display());
+                    app.status = missed_note.unwrap_or_else(|| {
+                        format!("Alarms, timers and focus loaded from {}.", path.display())
+                    });
                 }
                 Err(_) => {
                     app.status =
@@ -484,6 +511,19 @@ impl App {
                         TimerState::Running => t.pause(now_ms),
                         _ => t.start(now_ms),
                     }
+                }
+            }
+            "extend" => {
+                if let Some(t) = self.timers.iter_mut().find(|t| t.id == tid) {
+                    let remaining = t.extend(now_ms, 60_000);
+                    self.status = format!(
+                        "{} extended by 1 min ({} left).",
+                        t.label,
+                        format_duration_ms(remaining, false)
+                    );
+                }
+                if self.finished_timer == Some(tid) {
+                    self.finished_timer = None;
                 }
             }
             "reset" => {
@@ -1322,7 +1362,7 @@ fn draw_timer_tab(
     chrome::heading(text, p, "Quick timers", x, y + 18.0, pal);
     let mut cx = x;
     for (i, (label, _)) in TIMER_PRESETS.iter().enumerate() {
-        let bw = text.width(label, 13.5) + 30.0;
+        let bw = text.width(label, 13.5) + 44.0;
         let r = Rect::new(cx, y + 30.0, bw, 36.0);
         chrome::button(
             text,
@@ -1342,7 +1382,7 @@ fn draw_timer_tab(
     text.draw(p, "Custom:", x, cy + 24.0, 14.0, pal.muted);
     let mut cx = x + 76.0;
     for (label, step) in [("-10", -10), ("-1", -1), ("+1", 1), ("+10", 10)] {
-        let r = Rect::new(cx, cy, 52.0, 36.0);
+        let r = Rect::new(cx, cy, 60.0, 36.0);
         chrome::button(
             text,
             p,
@@ -1354,7 +1394,7 @@ fn draw_timer_tab(
             13.5,
         );
         app.hits.push(r, format!("custom-step:{step}"));
-        cx += 60.0;
+        cx += 68.0;
     }
     let value = format!("{} min", app.custom_minutes);
     text.draw_bold(p, &value, cx + 6.0, cy + 24.0, 16.0, pal.ink);
@@ -1454,7 +1494,7 @@ fn draw_timer_tab(
                 CRAB,
             );
         }
-        let bw = (cw - 32.0 - 16.0) / 3.0;
+        let bw = (cw - 32.0 - 24.0) / 4.0;
         let by = r.y() + chh - 48.0;
         let toggle_label = match timer.state {
             TimerState::Running => "Pause",
@@ -1464,6 +1504,7 @@ fn draw_timer_tab(
         };
         for (j, (label, action, style)) in [
             (toggle_label, "toggle", Btn::Accent),
+            ("+1 min", "extend", Btn::Normal),
             ("Reset", "reset", Btn::Normal),
             ("Delete", "delete", Btn::Danger),
         ]
