@@ -2298,9 +2298,14 @@ mod tests {
         dlg.apply_mode_field_text();
         assert_eq!(dlg.mode, Some(0o640));
         assert!(!dlg.octal_error());
+        // read_only() reads the Windows attribute bit on Windows and
+        // the owner-write mode bit elsewhere.
+        #[cfg(not(windows))]
         assert!(!dlg.read_only());
         dlg.mode_field.set_text("0444");
         dlg.apply_mode_field_text();
+        assert_eq!(dlg.mode, Some(0o444));
+        #[cfg(not(windows))]
         assert!(dlg.read_only());
     }
 
