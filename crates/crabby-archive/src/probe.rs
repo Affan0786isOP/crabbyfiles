@@ -611,7 +611,7 @@ pub fn probe_archive(file_name: &str, data: &[u8]) -> ArchiveProbe {
         if let Some(n) = z.encrypted_entries {
             if n > 0 {
                 probe.warnings.push(format!(
-                    "{n} password-protected entr{} (decryption not supported)",
+                    "{n} password-protected entr{} (traditional ZIP password decrypts with password; AES/strong not supported)",
                     if n == 1 { "y" } else { "ies" }
                 ));
             }
