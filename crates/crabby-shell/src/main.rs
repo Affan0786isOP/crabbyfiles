@@ -408,7 +408,9 @@ impl Shell {
             s.desktop_selected = Some(DesktopSel::File(0));
         }
         match std::env::var("CRABBY_SHELL_MENU").as_deref() {
-            Ok("desktop") => s.open_context_menu(CtxTarget::EmptyDesktop, 430.0, 300.0, 1280.0, 800.0),
+            Ok("desktop") => {
+                s.open_context_menu(CtxTarget::EmptyDesktop, 430.0, 300.0, 1280.0, 800.0)
+            }
             Ok("entry") if !s.desktop_entries.is_empty() => {
                 s.desktop_selected = Some(DesktopSel::File(0));
                 s.open_context_menu(CtxTarget::File(0), 150.0, 220.0, 1280.0, 800.0)
@@ -495,8 +497,7 @@ impl Shell {
             self.sys_prev_cpu = cpu_now;
         }
         let mem_pct = if info.mem_total_kb > 0 {
-            (info.mem_total_kb.saturating_sub(info.mem_avail_kb)) as f32
-                / info.mem_total_kb as f32
+            (info.mem_total_kb.saturating_sub(info.mem_avail_kb)) as f32 / info.mem_total_kb as f32
                 * 100.0
         } else {
             0.0
@@ -552,9 +553,10 @@ impl Shell {
         // the user's default app wins. Honest status on failure.
         let spawned = if entry.is_dir() {
             let files = resolve_launch_program("crabbyfiles", exe_dir().as_deref());
-            Command::new(&files).arg(&entry.path).spawn().or_else(|_| {
-                Command::new(opener_program()).arg(&entry.path).spawn()
-            })
+            Command::new(&files)
+                .arg(&entry.path)
+                .spawn()
+                .or_else(|_| Command::new(opener_program()).arg(&entry.path).spawn())
         } else {
             Command::new(opener_program()).arg(&entry.path).spawn()
         };
@@ -586,7 +588,9 @@ impl Shell {
             self.status = "Taskbar is full (10 pins)".into();
             return;
         }
-        self.config.pinned.push((name.to_string(), exec.to_string()));
+        self.config
+            .pinned
+            .push((name.to_string(), exec.to_string()));
         self.save_config();
         self.status = format!("Pinned {name} to taskbar");
     }
@@ -1275,7 +1279,10 @@ fn desktop_cell_rect(i: usize, h: f32, bh: f32) -> Rect {
     )
 }
 fn desktop_rows(h: f32, bh: f32) -> usize {
-    desktop::grid_rows(h - bh - 36.0 * desktop_cell_scale(), 100.0 * desktop_cell_scale())
+    desktop::grid_rows(
+        h - bh - 36.0 * desktop_cell_scale(),
+        100.0 * desktop_cell_scale(),
+    )
 }
 fn entry_icon(kind: EntryKind) -> SuiteIcon {
     match kind {
@@ -1933,7 +1940,14 @@ fn draw(shell: &Shell, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
 /// Desktop icons: suite apps first, then real `~/Desktop`
 /// entries, column-major. Hover plate, accent selection plate
 /// with label pill, extension badge on files, text shadow.
-fn draw_desktop_icons(shell: &Shell, text: &Text, p: &mut Painter, tok: &os::OsTokens, w: f32, h: f32) {
+fn draw_desktop_icons(
+    shell: &Shell,
+    text: &Text,
+    p: &mut Painter,
+    tok: &os::OsTokens,
+    w: f32,
+    h: f32,
+) {
     let bh = bar_h(shell);
     let s = desktop_cell_scale();
     // Keep icons clear of the widget stack on the right.
@@ -1975,9 +1989,28 @@ fn draw_desktop_icons(shell: &Shell, text: &Text, p: &mut Painter, tok: &os::OsT
             p.border(r, 14.0, 1.0, Color::WHITE.with_alpha(70));
         }
         let tile_size = 50.0 * s;
-        let tile_r = Rect::new(r.center().x - tile_size / 2.0, r.y() + 7.0 * s, tile_size, tile_size);
-        p.shadow(tile_r, 14.0, Point::new(0.0, 4.0), 10.0, Color::BLACK.with_alpha(85));
-        draw_app_tile(p, text, icon, tile, &name, Point::new(r.center().x, r.y() + 32.0 * s), tile_size);
+        let tile_r = Rect::new(
+            r.center().x - tile_size / 2.0,
+            r.y() + 7.0 * s,
+            tile_size,
+            tile_size,
+        );
+        p.shadow(
+            tile_r,
+            14.0,
+            Point::new(0.0, 4.0),
+            10.0,
+            Color::BLACK.with_alpha(85),
+        );
+        draw_app_tile(
+            p,
+            text,
+            icon,
+            tile,
+            &name,
+            Point::new(r.center().x, r.y() + 32.0 * s),
+            tile_size,
+        );
         if !badge.is_empty() {
             let bw = text.width(&badge, 9.0) + 10.0;
             let br = Rect::new(tile_r.right() - bw + 4.0, tile_r.bottom() - 9.0, bw, 16.0);
@@ -1989,7 +2022,11 @@ fn draw_desktop_icons(shell: &Shell, text: &Text, p: &mut Painter, tok: &os::OsT
         let label_y = r.y() + 74.0 * s;
         let lines = wrap_desktop_label(text, &name, r.width() - 6.0);
         if selected {
-            let lw = lines.iter().map(|l| text.width(l, 12.5)).fold(0.0f32, f32::max) + 14.0;
+            let lw = lines
+                .iter()
+                .map(|l| text.width(l, 12.5))
+                .fold(0.0f32, f32::max)
+                + 14.0;
             let lh = if lines.len() > 1 { 36.0 } else { 20.0 };
             let pill = Rect::new(r.center().x - lw / 2.0, label_y - 14.0, lw, lh);
             p.rounded_rect(pill, 9.0, tok.accent);
@@ -1998,7 +2035,14 @@ fn draw_desktop_icons(shell: &Shell, text: &Text, p: &mut Painter, tok: &os::OsT
             let lx = r.center().x - text.width(line, 12.5) / 2.0;
             let ly = label_y + li as f32 * 15.0;
             if !selected {
-                text.draw(p, line, lx + 1.0, ly + 1.0, 12.5, Color::BLACK.with_alpha(150));
+                text.draw(
+                    p,
+                    line,
+                    lx + 1.0,
+                    ly + 1.0,
+                    12.5,
+                    Color::BLACK.with_alpha(150),
+                );
             }
             text.draw(
                 p,
@@ -2006,7 +2050,11 @@ fn draw_desktop_icons(shell: &Shell, text: &Text, p: &mut Painter, tok: &os::OsT
                 lx,
                 ly,
                 12.5,
-                if selected { Color::WHITE } else { tok.wallpaper_ink() },
+                if selected {
+                    Color::WHITE
+                } else {
+                    tok.wallpaper_ink()
+                },
             );
         }
     }
@@ -2020,7 +2068,9 @@ fn wrap_desktop_label(text: &Text, name: &str, max_w: f32) -> Vec<String> {
     let mut best: Option<usize> = None;
     for (i, ch) in name.char_indices() {
         if matches!(ch, ' ' | '-' | '_') && i > 2 && i < name.len() - 2 {
-            if best.is_none_or(|b| (i as i32 - name.len() as i32 / 2).abs() < (b as i32 - name.len() as i32 / 2).abs()) {
+            if best.is_none_or(|b| {
+                (i as i32 - name.len() as i32 / 2).abs() < (b as i32 - name.len() as i32 / 2).abs()
+            }) {
                 best = Some(i);
             }
         }
@@ -2039,7 +2089,13 @@ fn wrap_desktop_label(text: &Text, name: &str, max_w: f32) -> Vec<String> {
 }
 
 fn widget_card_bg(shell: &Shell, p: &mut Painter, r: Rect, tok: &os::OsTokens) {
-    p.shadow(r, 18.0, Point::new(0.0, 6.0), 18.0, Color::BLACK.with_alpha(70));
+    p.shadow(
+        r,
+        18.0,
+        Point::new(0.0, 6.0),
+        18.0,
+        Color::BLACK.with_alpha(70),
+    );
     os::draw_acrylic(p, r, 18.0, tok, false);
     if r.contains(shell.hover) {
         p.border(r, 18.0, 1.4, tok.accent.with_alpha(150));
@@ -2055,14 +2111,29 @@ fn widget_header(
     title: &str,
     tok: &os::OsTokens,
 ) {
-    draw_app_tile(p, text, icon, tile, title, Point::new(r.x() + 28.0, r.y() + 27.0), 34.0);
+    draw_app_tile(
+        p,
+        text,
+        icon,
+        tile,
+        title,
+        Point::new(r.x() + 28.0, r.y() + 27.0),
+        34.0,
+    );
     text.draw_bold(p, title, r.x() + 54.0, r.y() + 33.0, 15.0, tok.text);
 }
 
 /// Live widget stack: clock + workspaces, mini calendar with
 /// today, system bars (real /proc values), notifications.
 /// Clicking a card opens its full surface.
-fn draw_widget_stack(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok: &os::OsTokens) {
+fn draw_widget_stack(
+    shell: &Shell,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    tok: &os::OsTokens,
+) {
     if shell.view != View::Desktop || !shell.widgets_on {
         return;
     }
@@ -2073,23 +2144,42 @@ fn draw_widget_stack(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32
         match id {
             "clock" => {
                 // Accent wash + crab mark, big time, date, workspace pills.
-                p.rounded_rect(Rect::new(r.x() + 10.0, r.y() + 18.0, 5.0, r.height() - 36.0), 2.5, tok.accent);
+                p.rounded_rect(
+                    Rect::new(r.x() + 10.0, r.y() + 18.0, 5.0, r.height() - 36.0),
+                    2.5,
+                    tok.accent,
+                );
                 draw_crab(p, r.x() + 40.0, r.y() + 42.0, 17.0, &shell.config.crab);
                 text.draw_bold(p, &clock, r.x() + 74.0, r.y() + 58.0, 42.0, tok.text);
                 text.draw(p, &date, r.x() + 76.0, r.y() + 82.0, 15.0, tok.muted);
-                text.draw(p, "Crabby Shell", r.x() + 24.0, r.bottom() - 16.0, 12.5, tok.accent);
+                text.draw(
+                    p,
+                    "Crabby Shell",
+                    r.x() + 24.0,
+                    r.bottom() - 16.0,
+                    12.5,
+                    tok.accent,
+                );
                 for i in 0..shell.workspaces.count() {
                     let c = Point::new(
                         r.right() - 26.0 - (shell.workspaces.count() - 1 - i) as f32 * 20.0,
                         r.bottom() - 20.0,
                     );
                     if i == shell.workspaces.current() {
-                        p.rounded_rect(Rect::new(c.x - 10.0, c.y - 4.0, 20.0, 8.0), 4.0, tok.accent);
+                        p.rounded_rect(
+                            Rect::new(c.x - 10.0, c.y - 4.0, 20.0, 8.0),
+                            4.0,
+                            tok.accent,
+                        );
                     } else {
                         p.circle(c, 4.0, tok.faint);
                     }
                     if shell.workspaces.urgent_count(i) > 0 {
-                        p.circle(Point::new(c.x + 8.0, c.y - 8.0), 3.5, Color::rgb(0xdc, 0x26, 0x26));
+                        p.circle(
+                            Point::new(c.x + 8.0, c.y - 8.0),
+                            3.5,
+                            Color::rgb(0xdc, 0x26, 0x26),
+                        );
                     }
                 }
             }
@@ -2104,20 +2194,53 @@ fn draw_widget_stack(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32
                     13.0,
                     tok.muted,
                 );
-                draw_month_grid(text, p, Rect::new(r.x() + 16.0, r.y() + 52.0, r.width() - 32.0, r.height() - 66.0), ty, tmo, Some(td), None, tok, 13.0);
+                draw_month_grid(
+                    text,
+                    p,
+                    Rect::new(
+                        r.x() + 16.0,
+                        r.y() + 52.0,
+                        r.width() - 32.0,
+                        r.height() - 66.0,
+                    ),
+                    ty,
+                    tmo,
+                    Some(td),
+                    None,
+                    tok,
+                    13.0,
+                );
             }
             "system" => {
                 widget_header(text, p, r, SuiteIcon::Tasks, 0x0f766e, "System", tok);
                 let host = hostname();
-                text.draw(p, &text.fit(&host, 12.5, 120.0), r.right() - 18.0 - text.width(&text.fit(&host, 12.5, 120.0), 12.5), r.y() + 33.0, 12.5, tok.muted);
+                text.draw(
+                    p,
+                    &text.fit(&host, 12.5, 120.0),
+                    r.right() - 18.0 - text.width(&text.fit(&host, 12.5, 120.0), 12.5),
+                    r.y() + 33.0,
+                    12.5,
+                    tok.muted,
+                );
                 let bars = [
-                    ("CPU", shell.sys.cpu_pct, format!("{:.0}% · {} cores", shell.sys.cpu_pct, shell.sys.cpu_count)),
+                    (
+                        "CPU",
+                        shell.sys.cpu_pct,
+                        format!("{:.0}% · {} cores", shell.sys.cpu_pct, shell.sys.cpu_count),
+                    ),
                     ("Memory", shell.sys.mem_pct, shell.sys.mem_label.clone()),
                 ];
                 for (i, (label, pct, value)) in bars.iter().enumerate() {
                     let y = r.y() + 66.0 + i as f32 * 38.0;
                     text.draw(p, label, r.x() + 20.0, y, 13.0, tok.text);
-                    text.draw(p, value, r.right() - 18.0 - text.width(value, 12.5), y, 12.5, tok.muted);
+                    text.draw(
+                        p,
+                        value,
+                        r.right() - 18.0 - text.width(value, 12.5),
+                        y,
+                        12.5,
+                        tok.muted,
+                    );
                     let track = Rect::new(r.x() + 20.0, y + 8.0, r.width() - 38.0, 8.0);
                     p.rounded_rect(track, 4.0, tok.faint.with_alpha(70));
                     let fill_w = (track.width() * pct.clamp(0.0, 100.0) / 100.0).max(8.0);
@@ -2138,24 +2261,67 @@ fn draw_widget_stack(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32
                     foot.push(format!("up {}", shell.sys.uptime));
                 }
                 foot.push(format!("load {:.2}", shell.sys.load1));
-                text.draw(p, &foot.join("  ·  "), r.x() + 20.0, r.bottom() - 14.0, 12.5, tok.muted);
+                text.draw(
+                    p,
+                    &foot.join("  ·  "),
+                    r.x() + 20.0,
+                    r.bottom() - 14.0,
+                    12.5,
+                    tok.muted,
+                );
             }
             _ => {
-                widget_header(text, p, r, SuiteIcon::Events, 0x2563eb, "Notifications", tok);
+                widget_header(
+                    text,
+                    p,
+                    r,
+                    SuiteIcon::Events,
+                    0x2563eb,
+                    "Notifications",
+                    tok,
+                );
                 let unread = shell.notifications.unread();
                 if unread > 0 {
                     let badge = Rect::new(r.right() - 52.0, r.y() + 14.0, 34.0, 24.0);
                     p.rounded_rect(badge, 12.0, Color::rgb(0xdc, 0x26, 0x26));
                     let n = unread.min(99).to_string();
-                    text.draw(p, &n, badge.center().x - text.width(&n, 13.0) / 2.0, badge.center().y + 4.5, 13.0, Color::WHITE);
+                    text.draw(
+                        p,
+                        &n,
+                        badge.center().x - text.width(&n, 13.0) / 2.0,
+                        badge.center().y + 4.5,
+                        13.0,
+                        Color::WHITE,
+                    );
                 }
                 match shell.notifications.items().last() {
                     Some(n) => {
-                        text.draw_bold(p, &text.fit(&n.title, 14.0, r.width() - 40.0), r.x() + 20.0, r.y() + 68.0, 14.0, tok.text);
-                        text.draw(p, &text.fit(&format!("{} · {}", n.app, n.body), 12.5, r.width() - 40.0), r.x() + 20.0, r.y() + 90.0, 12.5, tok.muted);
+                        text.draw_bold(
+                            p,
+                            &text.fit(&n.title, 14.0, r.width() - 40.0),
+                            r.x() + 20.0,
+                            r.y() + 68.0,
+                            14.0,
+                            tok.text,
+                        );
+                        text.draw(
+                            p,
+                            &text.fit(&format!("{} · {}", n.app, n.body), 12.5, r.width() - 40.0),
+                            r.x() + 20.0,
+                            r.y() + 90.0,
+                            12.5,
+                            tok.muted,
+                        );
                     }
                     None => {
-                        text.draw(p, "All caught up", r.x() + 20.0, r.y() + 72.0, 14.0, tok.muted);
+                        text.draw(
+                            p,
+                            "All caught up",
+                            r.x() + 20.0,
+                            r.y() + 72.0,
+                            14.0,
+                            tok.muted,
+                        );
                     }
                 }
             }
@@ -2180,7 +2346,14 @@ fn draw_month_grid(
     let ch = (area.height() - 20.0) / 6.0;
     for (i, wd) in desktop::WEEKDAY_SHORT.iter().enumerate() {
         let cx = area.x() + cw * i as f32 + cw / 2.0;
-        text.draw(p, wd, cx - text.width(wd, 11.0) / 2.0, area.y() + 12.0, 11.0, tok.faint);
+        text.draw(
+            p,
+            wd,
+            cx - text.width(wd, 11.0) / 2.0,
+            area.y() + 12.0,
+            11.0,
+            tok.faint,
+        );
     }
     for (i, day) in desktop::month_grid(year, month).into_iter().enumerate() {
         let Some(day) = day else { continue };
@@ -2189,9 +2362,18 @@ fn draw_month_grid(
         let is_today = today == Some(day);
         let is_sel = selected == Some(day);
         if is_today {
-            p.circle(Point::new(cx, cy), (ch.min(cw) / 2.0 - 2.0).clamp(10.0, 22.0), tok.accent);
+            p.circle(
+                Point::new(cx, cy),
+                (ch.min(cw) / 2.0 - 2.0).clamp(10.0, 22.0),
+                tok.accent,
+            );
         } else if is_sel {
-            p.circle_border(Point::new(cx, cy), (ch.min(cw) / 2.0 - 2.0).clamp(10.0, 22.0), 1.6, tok.accent);
+            p.circle_border(
+                Point::new(cx, cy),
+                (ch.min(cw) / 2.0 - 2.0).clamp(10.0, 22.0),
+                1.6,
+                tok.accent,
+            );
         }
         let weekend = i % 7 >= 5;
         let label = day.to_string();
@@ -2214,16 +2396,28 @@ fn draw_month_grid(
 
 /// Context menu overlay: acrylic, shadow, checkmarks, shortcuts.
 fn draw_context_menu(shell: &Shell, text: &Text, p: &mut Painter, tok: &os::OsTokens) {
-    let Some(menu) = &shell.context_menu else { return };
+    let Some(menu) = &shell.context_menu else {
+        return;
+    };
     let r = menu.rect;
     let pal = palette(&shell.theme);
-    p.shadow(r, 16.0, Point::new(0.0, 8.0), 24.0, Color::BLACK.with_alpha(110));
+    p.shadow(
+        r,
+        16.0,
+        Point::new(0.0, 8.0),
+        24.0,
+        Color::BLACK.with_alpha(110),
+    );
     os::draw_acrylic(p, r, 14.0, tok, true);
     // Opaque enough to read on any wallpaper.
     p.rounded_rect(r, 14.0, pal.panel.with_alpha(238));
     p.border(r, 14.0, 1.0, tok.stroke_strong);
     let row_h = menu_row_h();
-    for (item, (y, h)) in menu.items.iter().zip(desktop::menu_rows(&menu.items, r.y(), row_h)) {
+    for (item, (y, h)) in menu
+        .items
+        .iter()
+        .zip(desktop::menu_rows(&menu.items, r.y(), row_h))
+    {
         if item.separator {
             p.line(
                 Point::new(r.x() + 14.0, y + h / 2.0),
@@ -2235,15 +2429,37 @@ fn draw_context_menu(shell: &Shell, text: &Text, p: &mut Painter, tok: &os::OsTo
         }
         let row = Rect::new(r.x() + 6.0, y, r.width() - 12.0, h);
         if row.contains(shell.hover) {
-            p.rounded_rect(row, 9.0, if item.danger { Color::rgb(0xdc, 0x26, 0x26).with_alpha(36) } else { tok.hover });
+            p.rounded_rect(
+                row,
+                9.0,
+                if item.danger {
+                    Color::rgb(0xdc, 0x26, 0x26).with_alpha(36)
+                } else {
+                    tok.hover
+                },
+            );
         }
         if item.checked {
             // Check mark drawn with two strokes (no glyph font).
             let c = Point::new(r.x() + 22.0, y + h / 2.0);
-            p.line(Point::new(c.x - 5.0, c.y), Point::new(c.x - 1.0, c.y + 4.0), 2.0, tok.accent);
-            p.line(Point::new(c.x - 1.0, c.y + 4.0), Point::new(c.x + 6.0, c.y - 5.0), 2.0, tok.accent);
+            p.line(
+                Point::new(c.x - 5.0, c.y),
+                Point::new(c.x - 1.0, c.y + 4.0),
+                2.0,
+                tok.accent,
+            );
+            p.line(
+                Point::new(c.x - 1.0, c.y + 4.0),
+                Point::new(c.x + 6.0, c.y - 5.0),
+                2.0,
+                tok.accent,
+            );
         }
-        let ink = if item.danger { Color::rgb(0xdc, 0x26, 0x26) } else { pal.text };
+        let ink = if item.danger {
+            Color::rgb(0xdc, 0x26, 0x26)
+        } else {
+            pal.text
+        };
         let label = text.fit(&item.label, 14.0, r.width() - 110.0);
         text.draw(p, &label, r.x() + 40.0, y + h / 2.0 + 5.0, 14.0, ink);
         if !item.shortcut.is_empty() {
@@ -2260,7 +2476,14 @@ fn draw_context_menu(shell: &Shell, text: &Text, p: &mut Painter, tok: &os::OsTo
 }
 
 /// Taskbar hover tooltip (pinned apps, tray, workspaces, clock…).
-fn draw_taskbar_tooltip(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok: &os::OsTokens) {
+fn draw_taskbar_tooltip(
+    shell: &Shell,
+    text: &Text,
+    p: &mut Painter,
+    w: f32,
+    h: f32,
+    tok: &os::OsTokens,
+) {
     if shell.context_menu.is_some() {
         return;
     }
@@ -2288,7 +2511,10 @@ fn draw_taskbar_tooltip(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: 
         });
         anchor_x = status_rect(w, h, bh).center().x;
     } else {
-        for (i, name) in ["Notifications", "Clipboard", "Calculator", "Screenshot"].iter().enumerate() {
+        for (i, name) in ["Notifications", "Clipboard", "Calculator", "Screenshot"]
+            .iter()
+            .enumerate()
+        {
             if tray_rect(i, w, h, bh).contains(pt) {
                 label = Some(name.to_string());
                 anchor_x = tray_rect(i, w, h, bh).center().x;
@@ -2298,7 +2524,11 @@ fn draw_taskbar_tooltip(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: 
             let r = pinned_rect(i, h, bh);
             if r.contains(pt) {
                 let running = shell.launched.iter().any(|n| n == name);
-                label = Some(if running { format!("{name} · running") } else { name.clone() });
+                label = Some(if running {
+                    format!("{name} · running")
+                } else {
+                    name.clone()
+                });
                 anchor_x = r.center().x;
             }
         }
@@ -2314,7 +2544,13 @@ fn draw_taskbar_tooltip(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: 
     let tw = text.width(&label, 13.0) + 24.0;
     let x = (anchor_x - tw / 2.0).clamp(8.0, (w - tw - 8.0).max(8.0));
     let r = Rect::new(x, h - bh - 44.0, tw, 34.0);
-    p.shadow(r, 10.0, Point::new(0.0, 4.0), 12.0, Color::BLACK.with_alpha(90));
+    p.shadow(
+        r,
+        10.0,
+        Point::new(0.0, 4.0),
+        12.0,
+        Color::BLACK.with_alpha(90),
+    );
     os::draw_acrylic(p, r, 10.0, tok, true);
     let pal = palette(&shell.theme);
     p.rounded_rect(r, 10.0, pal.panel.with_alpha(242));
@@ -3331,7 +3567,12 @@ fn cal_nav_rects(body: Rect) -> (Rect, Rect, Rect) {
 }
 fn cal_grid_area(body: Rect) -> Rect {
     let left_w = (body.width() * 0.58).min(560.0);
-    Rect::new(body.x() + 18.0, body.y() + 66.0, left_w - 36.0, body.height() - 86.0)
+    Rect::new(
+        body.x() + 18.0,
+        body.y() + 66.0,
+        left_w - 36.0,
+        body.height() - 86.0,
+    )
 }
 fn cal_open_app_rect(body: Rect) -> Rect {
     let left_w = (body.width() * 0.58).min(560.0);
@@ -4381,7 +4622,15 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
             text.draw_bold(p, &title, card.x() + 22.0, card.y() + 40.0, 24.0, pal.text);
             let (prev, today_btn, next) = cal_nav_rects(body);
             for (label, r) in [("<", prev), ("Today", today_btn), (">", next)] {
-                p.rounded_rect(r, 10.0, if r.contains(shell.hover) { pal.card_hover } else { pal.panel });
+                p.rounded_rect(
+                    r,
+                    10.0,
+                    if r.contains(shell.hover) {
+                        pal.card_hover
+                    } else {
+                        pal.panel
+                    },
+                );
                 p.border(r, 10.0, 1.0, pal.border);
                 text.draw(
                     p,
@@ -4415,7 +4664,13 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
             p.border(agenda, 16.0, 1.0, pal.border);
             let wd = desktop::weekday(shell.cal_year, shell.cal_month, shell.cal_day);
             const WD_FULL: [&str; 7] = [
-                "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
+                "Monday",
+                "Tuesday",
+                "Wednesday",
+                "Thursday",
+                "Friday",
+                "Saturday",
+                "Sunday",
             ];
             text.draw_bold(
                 p,
@@ -4437,18 +4692,55 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 14.0,
                 pal.muted,
             );
-            text.draw_bold(p, "Notifications", agenda.x() + 20.0, agenda.y() + 104.0, 14.0, pal.text);
+            text.draw_bold(
+                p,
+                "Notifications",
+                agenda.x() + 20.0,
+                agenda.y() + 104.0,
+                14.0,
+                pal.text,
+            );
             let items: Vec<_> = shell.notifications.items().iter().rev().take(5).collect();
             if items.is_empty() {
-                text.draw(p, "Nothing new. You're all caught up.", agenda.x() + 20.0, agenda.y() + 132.0, 13.5, pal.muted);
+                text.draw(
+                    p,
+                    "Nothing new. You're all caught up.",
+                    agenda.x() + 20.0,
+                    agenda.y() + 132.0,
+                    13.5,
+                    pal.muted,
+                );
             }
             for (i, n) in items.iter().enumerate() {
-                let row = Rect::new(agenda.x() + 14.0, agenda.y() + 118.0 + i as f32 * 58.0, agenda.width() - 28.0, 50.0);
+                let row = Rect::new(
+                    agenda.x() + 14.0,
+                    agenda.y() + 118.0 + i as f32 * 58.0,
+                    agenda.width() - 28.0,
+                    50.0,
+                );
                 p.rounded_rect(row, 12.0, pal.panel);
                 p.border(row, 12.0, 1.0, pal.border);
-                p.rounded_rect(Rect::new(row.x(), row.y() + 10.0, 5.0, 30.0), 2.5, tok.accent);
-                text.draw_bold(p, &text.fit(&n.title, 13.5, row.width() - 36.0), row.x() + 16.0, row.y() + 22.0, 13.5, pal.text);
-                text.draw(p, &text.fit(&format!("{} · {}", n.app, n.body), 12.0, row.width() - 36.0), row.x() + 16.0, row.y() + 40.0, 12.0, pal.muted);
+                p.rounded_rect(
+                    Rect::new(row.x(), row.y() + 10.0, 5.0, 30.0),
+                    2.5,
+                    tok.accent,
+                );
+                text.draw_bold(
+                    p,
+                    &text.fit(&n.title, 13.5, row.width() - 36.0),
+                    row.x() + 16.0,
+                    row.y() + 22.0,
+                    13.5,
+                    pal.text,
+                );
+                text.draw(
+                    p,
+                    &text.fit(&format!("{} · {}", n.app, n.body), 12.0, row.width() - 36.0),
+                    row.x() + 16.0,
+                    row.y() + 40.0,
+                    12.0,
+                    pal.muted,
+                );
             }
             let open_btn = cal_open_app_rect(body);
             p.rounded_rect(open_btn, 11.0, tok.accent);
@@ -5214,11 +5506,19 @@ fn execute_menu(shell: &mut Shell, id: &str, target: CtxTarget) {
         "refresh" => {
             shell.refresh_desktop();
             shell.refresh_sys();
-            shell.status = format!("Desktop refreshed · {} item(s)", shell.desktop_entries.len());
+            shell.status = format!(
+                "Desktop refreshed · {} item(s)",
+                shell.desktop_entries.len()
+            );
         }
         "widgets" => {
             shell.widgets_on = !shell.widgets_on;
-            shell.status = if shell.widgets_on { "Widgets shown" } else { "Widgets hidden" }.into();
+            shell.status = if shell.widgets_on {
+                "Widgets shown"
+            } else {
+                "Widgets hidden"
+            }
+            .into();
         }
         "new_folder" | "new_text" => {
             let dir = desktop::desktop_dir();
@@ -5293,7 +5593,10 @@ fn execute_menu(shell: &mut Shell, id: &str, target: CtxTarget) {
         "pin" => match target {
             CtxTarget::Suite(i) => {
                 let (name, id) = DESKTOP_ICONS[i];
-                let exec = suite_app_by_id(id).map(|a| a.exec).unwrap_or(id).to_string();
+                let exec = suite_app_by_id(id)
+                    .map(|a| a.exec)
+                    .unwrap_or(id)
+                    .to_string();
                 shell.pin_app(name, &exec);
             }
             CtxTarget::File(i) => {
@@ -5314,7 +5617,12 @@ fn execute_menu(shell: &mut Shell, id: &str, target: CtxTarget) {
                 CtxTarget::Pinned(i) => shell.config.pinned.get(i).map(|(_, e)| e.clone()),
                 CtxTarget::Suite(i) => {
                     let (_, id) = DESKTOP_ICONS[i];
-                    Some(suite_app_by_id(id).map(|a| a.exec).unwrap_or(id).to_string())
+                    Some(
+                        suite_app_by_id(id)
+                            .map(|a| a.exec)
+                            .unwrap_or(id)
+                            .to_string(),
+                    )
                 }
                 _ => None,
             };
@@ -5433,10 +5741,10 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
     if shell.context_menu.is_some() {
         let menu = shell.context_menu.take().unwrap();
         if menu.rect.contains(pt) {
-            for (item, (ry, rh)) in menu
-                .items
-                .iter()
-                .zip(desktop::menu_rows(&menu.items, menu.rect.y(), menu_row_h()))
+            for (item, (ry, rh)) in
+                menu.items
+                    .iter()
+                    .zip(desktop::menu_rows(&menu.items, menu.rect.y(), menu_row_h()))
             {
                 if !item.separator && pt.y >= ry && pt.y < ry + rh {
                     let id = item.id;
@@ -5615,15 +5923,17 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                 let target = if i < DESKTOP_ICONS.len() {
                     format!("suite:{i}")
                 } else {
-                    format!("file:{}", shell.desktop_entries[i - DESKTOP_ICONS.len()].path.display())
+                    format!(
+                        "file:{}",
+                        shell.desktop_entries[i - DESKTOP_ICONS.len()]
+                            .path
+                            .display()
+                    )
                 };
                 let now = Instant::now();
-                let double = shell
-                    .last_desktop_click
-                    .as_ref()
-                    .is_some_and(|(t, id)| {
-                        id == &target && now.duration_since(*t) <= Duration::from_millis(450)
-                    });
+                let double = shell.last_desktop_click.as_ref().is_some_and(|(t, id)| {
+                    id == &target && now.duration_since(*t) <= Duration::from_millis(450)
+                });
                 if i < DESKTOP_ICONS.len() {
                     shell.desktop_selected = Some(DesktopSel::Suite(i));
                 } else {
@@ -6916,7 +7226,10 @@ mod layout_tests {
         // Desktop grid wraps column-major and stays above the bar.
         let rows = desktop_rows(800.0, 56.0);
         assert!(rows >= 6);
-        assert_eq!(desktop_cell_rect(rows, 800.0, 56.0).y(), desktop_cell_rect(0, 800.0, 56.0).y());
+        assert_eq!(
+            desktop_cell_rect(rows, 800.0, 56.0).y(),
+            desktop_cell_rect(0, 800.0, 56.0).y()
+        );
         assert!(desktop_cell_rect(rows, 800.0, 56.0).x() > desktop_cell_rect(0, 800.0, 56.0).x());
         for i in 0..24 {
             assert!(desktop_cell_rect(i, 800.0, 56.0).bottom() <= 800.0 - 56.0);
