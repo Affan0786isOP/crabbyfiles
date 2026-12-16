@@ -42,6 +42,11 @@ use crabby_core::archive::{
 };
 
 pub mod agent;
+pub mod analysis;
+pub use analysis::{
+    analyze_listing, preflight_create, unsafe_entry_name, CreatePreflight, CreateProblem,
+    ListingHealth,
+};
 use crabby_core::tar::{gzip, TarWriter};
 
 pub type Result<T> = std::result::Result<T, ArchiveError>;
@@ -844,15 +849,28 @@ pub struct CreateItem {
 /// Build real archive bytes. Names are validated with the same
 /// path-slip rules as extraction; duplicates are rejected.
 pub fn create_archive(spec: CreateSpec, items: &[CreateItem]) -> Result<Vec<u8>> {
-    if items.is_empty() {
-        return Err(ArchiveError::Invalid("nothing to archive"));
+    // One preflight for GUI report and writer alike: unsafe,
+    // duplicate, case-colliding, Windows-hostile, and
+    // file-is-parent names are refused before any bytes exist.
+    let preflight = preflight_create(items);
+    if let Some(problem) = preflight.problems.first() {
+        return Err(ArchiveError::Invalid(match problem {
+            CreateProblem::Empty => "nothing to archive",
+            CreateProblem::UnsafeName(_) => "unsafe archive entry name",
+            CreateProblem::DuplicateName(_) => "duplicate archive entry name",
+            CreateProblem::CaseCollision(..) => {
+                "entry names collide on case-insensitive filesystems"
+            }
+            CreateProblem::FileIsParent(_) => {
+                "archive entry is both a file and a parent directory"
+            }
+            CreateProblem::WindowsHostile(_) => {
+                "entry name Windows cannot extract as-is"
+            }
+        }));
     }
-    let mut seen = HashSet::new();
     for item in items {
         safe_join(Path::new("/__crabby_archive__"), &item.archive_name)?;
-        if !seen.insert(item.archive_name.trim_end_matches('/').to_string()) {
-            return Err(ArchiveError::Invalid("duplicate archive entry name"));
-        }
     }
     match spec.format {
         CreateFormat::Zip => {

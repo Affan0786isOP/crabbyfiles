@@ -1,0 +1,428 @@
+//! Listing health analysis and create-archive preflight.
+//!
+//! Health: what a user should know before extracting — duplicate
+//! destinations (including case-insensitive collisions that only
+//! bite on Windows/macOS filesystems), unsafe names, link/split/
+//! encrypted entries, empty files, the largest entries, and real
+//! compression savings where packed sizes are known (solid 7z
+//! entries without per-entry packed sizes are counted as unknown,
+//! never estimated).
+//!
+//! Create preflight: validate a [`CreateItem`] set before any
+//! bytes are written — empty set, unsafe names, exact and
+//! case-insensitive duplicates, a file that is also a parent
+//! directory, Windows-reserved device names and trailing
+//! dot/space components (which Windows silently strips, creating
+//! collisions), and total size. `create_archive` runs this same
+//! preflight so the GUI report and the writer can never disagree.
+
+use crate::{format_size, CreateItem, Encryption, EntryView};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ListingHealth {
+    pub files: usize,
+    pub directories: usize,
+    pub total_unpacked: u64,
+    /// Sum over entries whose packed size is known.
+    pub total_packed_known: u64,
+    pub packed_unknown: usize,
+    /// `1 - packed/unpacked` over known-packed entries only.
+    pub savings_ratio: Option<f64>,
+    pub empty_files: usize,
+    pub encrypted: usize,
+    pub links: usize,
+    pub split: usize,
+    /// Names appearing more than once (exact).
+    pub duplicate_names: Vec<String>,
+    /// Groups that collide only case-insensitively, e.g.
+    /// `Docs/Readme.txt` vs `docs/README.txt`.
+    pub case_collisions: Vec<Vec<String>>,
+    /// Entries extraction would refuse on name alone.
+    pub unsafe_names: Vec<String>,
+    /// Up to 5 largest files: (name, size), descending.
+    pub largest: Vec<(String, u64)>,
+}
+
+impl ListingHealth {
+    pub fn is_clean(&self) -> bool {
+        self.duplicate_names.is_empty()
+            && self.case_collisions.is_empty()
+            && self.unsafe_names.is_empty()
+            && self.links == 0
+            && self.split == 0
+    }
+
+    /// One-line health verdict for the sidebar/status bar.
+    pub fn summary(&self) -> String {
+        if self.is_clean() && self.encrypted == 0 {
+            return match self.savings_ratio {
+                Some(r) if self.total_unpacked > 0 => format!(
+                    "Clean · {:.0}% smaller packed",
+                    r * 100.0
+                ),
+                _ => "Clean listing".into(),
+            };
+        }
+        let mut parts = Vec::new();
+        if !self.unsafe_names.is_empty() {
+            parts.push(format!("{} unsafe name(s)", self.unsafe_names.len()));
+        }
+        if !self.duplicate_names.is_empty() {
+            parts.push(format!("{} duplicate(s)", self.duplicate_names.len()));
+        }
+        if !self.case_collisions.is_empty() {
+            parts.push(format!(
+                "{} case collision(s)",
+                self.case_collisions.len()
+            ));
+        }
+        if self.links > 0 {
+            parts.push(format!("{} link(s)", self.links));
+        }
+        if self.split > 0 {
+            parts.push(format!("{} split", self.split));
+        }
+        if self.encrypted > 0 {
+            parts.push(format!("{} password-protected", self.encrypted));
+        }
+        parts.join(" · ")
+    }
+}
+
+/// Name-only extraction safety, mirroring the path-slip rules:
+/// absolute paths, drive letters, `..` components, backslash
+/// separators smuggling traversal, and empty names are unsafe.
+pub fn unsafe_entry_name(name: &str) -> bool {
+    let n = name.trim();
+    if n.is_empty() {
+        return true;
+    }
+    if n.starts_with('/') || n.starts_with('\\') {
+        return true;
+    }
+    let bytes = n.as_bytes();
+    if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        return true; // drive letter
+    }
+    n.split(['/', '\\']).any(|c| c == "..")
+}
+
+pub fn analyze_listing(entries: &[EntryView]) -> ListingHealth {
+    let mut h = ListingHealth::default();
+    let mut exact: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut folded: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut known_unpacked: u64 = 0;
+    for e in entries {
+        let key = e.name.trim_end_matches('/');
+        *exact.entry(key).or_default() += 1;
+        let group = folded.entry(key.to_lowercase()).or_default();
+        if !group.iter().any(|n| n == key) {
+            group.push(key.to_string());
+        }
+        if unsafe_entry_name(&e.name) {
+            h.unsafe_names.push(e.name.clone());
+        }
+        if e.is_link {
+            h.links += 1;
+        }
+        if e.split {
+            h.split += 1;
+        }
+        if e.encryption == Encryption::Yes {
+            h.encrypted += 1;
+        }
+        if e.is_dir {
+            h.directories += 1;
+            continue;
+        }
+        h.files += 1;
+        h.total_unpacked += e.size;
+        if e.size == 0 && !e.is_link {
+            h.empty_files += 1;
+        }
+        match e.packed_size {
+            Some(p) => {
+                h.total_packed_known += p;
+                known_unpacked += e.size;
+            }
+            None => h.packed_unknown += 1,
+        }
+        h.largest.push((e.name.clone(), e.size));
+    }
+    h.duplicate_names = exact
+        .into_iter()
+        .filter(|(_, n)| *n > 1)
+        .map(|(name, _)| name.to_string())
+        .collect();
+    h.case_collisions = folded.into_values().filter(|g| g.len() > 1).collect();
+    if known_unpacked > 0 {
+        h.savings_ratio =
+            Some(1.0 - h.total_packed_known as f64 / known_unpacked as f64);
+    }
+    h.largest.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    h.largest.truncate(5);
+    h
+}
+
+// ---------------------------------------------------------- create
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CreateProblem {
+    Empty,
+    UnsafeName(String),
+    DuplicateName(String),
+    CaseCollision(String, String),
+    FileIsParent(String),
+    /// CON/PRN/AUX/NUL/COM1-9/LPT1-9, or a component ending in a
+    /// dot or space: Windows strips/rejects these, so an archive
+    /// that is fine on Linux breaks on extraction there.
+    WindowsHostile(String),
+}
+
+impl std::fmt::Display for CreateProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => write!(f, "nothing to archive"),
+            Self::UnsafeName(n) => write!(f, "unsafe entry name: {n}"),
+            Self::DuplicateName(n) => write!(f, "duplicate entry name: {n}"),
+            Self::CaseCollision(a, b) => {
+                write!(f, "names collide on case-insensitive filesystems: {a} / {b}")
+            }
+            Self::FileIsParent(n) => {
+                write!(f, "{n} is both a file and a parent directory")
+            }
+            Self::WindowsHostile(n) => {
+                write!(f, "name Windows cannot extract as-is: {n}")
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CreatePreflight {
+    pub files: usize,
+    pub directories: usize,
+    pub total_bytes: u64,
+    pub problems: Vec<CreateProblem>,
+}
+
+impl CreatePreflight {
+    pub fn is_ready(&self) -> bool {
+        self.problems.is_empty()
+    }
+    pub fn summary(&self) -> String {
+        if self.is_ready() {
+            format!(
+                "Ready: {} file(s), {} folder(s), {}",
+                self.files,
+                self.directories,
+                format_size(self.total_bytes)
+            )
+        } else {
+            format!(
+                "Not ready: {}",
+                self.problems
+                    .iter()
+                    .map(|p| p.to_string())
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        }
+    }
+}
+
+fn windows_hostile(name: &str) -> bool {
+    const RESERVED: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6",
+        "COM7", "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6",
+        "LPT7", "LPT8", "LPT9",
+    ];
+    name.split('/').any(|comp| {
+        let stem = comp.split('.').next().unwrap_or(comp);
+        RESERVED.contains(&stem.to_ascii_uppercase().as_str())
+            || comp.ends_with('.')
+            || comp.ends_with(' ')
+            || comp.chars().any(|c| matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    })
+}
+
+pub fn preflight_create(items: &[CreateItem]) -> CreatePreflight {
+    let mut pf = CreatePreflight::default();
+    if items.is_empty() {
+        pf.problems.push(CreateProblem::Empty);
+        return pf;
+    }
+    let mut exact: BTreeMap<String, usize> = BTreeMap::new();
+    let mut folded: BTreeMap<String, String> = BTreeMap::new();
+    let mut file_names: Vec<String> = Vec::new();
+    for item in items {
+        let key = item.archive_name.trim_end_matches('/').to_string();
+        if unsafe_entry_name(&item.archive_name) {
+            pf.problems
+                .push(CreateProblem::UnsafeName(item.archive_name.clone()));
+        } else if windows_hostile(&key) {
+            pf.problems
+                .push(CreateProblem::WindowsHostile(item.archive_name.clone()));
+        }
+        let count = exact.entry(key.clone()).or_default();
+        *count += 1;
+        if *count == 2 {
+            pf.problems.push(CreateProblem::DuplicateName(key.clone()));
+        }
+        match folded.get(&key.to_lowercase()) {
+            Some(prev) if *prev != key => {
+                pf.problems
+                    .push(CreateProblem::CaseCollision(prev.clone(), key.clone()));
+            }
+            _ => {
+                folded.insert(key.to_lowercase(), key.clone());
+            }
+        }
+        if item.is_dir {
+            pf.directories += 1;
+        } else {
+            pf.files += 1;
+            pf.total_bytes += item.data.len() as u64;
+            file_names.push(key);
+        }
+    }
+    for item in items {
+        let key = item.archive_name.trim_end_matches('/');
+        if file_names
+            .iter()
+            .any(|f| key.len() > f.len() && key.starts_with(f) && key[f.len()..].starts_with('/'))
+        {
+            let parent = file_names
+                .iter()
+                .find(|f| key.len() > f.len() && key.starts_with(f.as_str()))
+                .cloned()
+                .unwrap_or_default();
+            let problem = CreateProblem::FileIsParent(parent);
+            if !pf.problems.contains(&problem) {
+                pf.problems.push(problem);
+            }
+        }
+    }
+    pf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{create_archive, sample_archive, CreateFormat, CreateSpec};
+
+    fn entry(name: &str, size: u64, packed: Option<u64>) -> EntryView {
+        EntryView {
+            index: 0,
+            name: name.into(),
+            size,
+            packed_size: packed,
+            is_dir: name.ends_with('/'),
+            modified_unix: None,
+            method: "Deflate".into(),
+            encryption: Encryption::No,
+            is_link: false,
+            crc32: None,
+            solid: false,
+            split: false,
+            detail: String::new(),
+        }
+    }
+
+    #[test]
+    fn sample_listing_is_clean_with_real_savings() {
+        let doc = sample_archive();
+        let h = analyze_listing(&doc.entries);
+        assert!(h.is_clean(), "{}", h.summary());
+        assert_eq!(h.files, doc.file_count());
+        assert!(h.savings_ratio.unwrap() > 0.5);
+        assert!(h.summary().contains("Clean"));
+        assert!(!h.largest.is_empty());
+    }
+
+    #[test]
+    fn health_flags_duplicates_case_unsafe_and_unknown_packed() {
+        let mut link = entry("link", 0, None);
+        link.is_link = true;
+        let entries = vec![
+            entry("Docs/Readme.txt", 100, Some(50)),
+            entry("docs/README.txt", 100, Some(50)),
+            entry("Docs/Readme.txt", 100, Some(50)),
+            entry("../escape.txt", 10, Some(10)),
+            entry("C:/abs.txt", 10, None),
+            entry("empty.txt", 0, Some(2)),
+            link,
+        ];
+        let h = analyze_listing(&entries);
+        assert!(!h.is_clean());
+        assert_eq!(h.duplicate_names, vec!["Docs/Readme.txt"]);
+        assert_eq!(h.case_collisions.len(), 1);
+        assert_eq!(h.unsafe_names.len(), 2);
+        assert_eq!(h.packed_unknown, 2, "abs + link: unknown, not estimated");
+        assert_eq!(h.empty_files, 1);
+        assert_eq!(h.links, 1);
+        assert!(h.summary().contains("unsafe"));
+    }
+
+    fn item(name: &str, data: &[u8], is_dir: bool) -> CreateItem {
+        CreateItem {
+            archive_name: name.into(),
+            data: data.to_vec(),
+            is_dir,
+        }
+    }
+
+    #[test]
+    fn create_preflight_catches_what_writer_must_refuse() {
+        assert_eq!(
+            preflight_create(&[]).problems,
+            vec![CreateProblem::Empty]
+        );
+        let ok = preflight_create(&[item("a.txt", b"hi", false), item("dir", b"", true)]);
+        assert!(ok.is_ready(), "{}", ok.summary());
+        assert_eq!(ok.total_bytes, 2);
+
+        let bad = preflight_create(&[
+            item("Readme.txt", b"a", false),
+            item("README.txt", b"b", false),
+            item("CON.txt", b"c", false),
+            item("trailing. ", b"d", false),
+            item("parent", b"e", false),
+            item("parent/child.txt", b"f", false),
+            item("../evil", b"g", false),
+        ]);
+        assert!(!bad.is_ready());
+        assert!(bad
+            .problems
+            .iter()
+            .any(|p| matches!(p, CreateProblem::CaseCollision(..))));
+        assert_eq!(
+            bad.problems
+                .iter()
+                .filter(|p| matches!(p, CreateProblem::WindowsHostile(_)))
+                .count(),
+            2
+        );
+        assert!(bad
+            .problems
+            .iter()
+            .any(|p| matches!(p, CreateProblem::FileIsParent(n) if n == "parent")));
+        assert!(bad
+            .problems
+            .iter()
+            .any(|p| matches!(p, CreateProblem::UnsafeName(_))));
+
+        // The writer itself refuses the same set (no GUI/writer drift).
+        let spec = CreateSpec {
+            format: CreateFormat::Zip,
+            ..Default::default()
+        };
+        assert!(create_archive(spec, &[item("CON.txt", b"x", false)]).is_err());
+        assert!(create_archive(
+            spec,
+            &[item("a.txt", b"x", false), item("A.txt", b"y", false)]
+        )
+        .is_err());
+    }
+}

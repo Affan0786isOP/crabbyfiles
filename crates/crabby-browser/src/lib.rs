@@ -45,6 +45,7 @@
 //! history behind its own grant).
 
 pub mod agent;
+pub mod autofill;
 pub mod engine;
 pub mod forms;
 pub mod gzip;
@@ -60,6 +61,10 @@ pub mod tools;
 pub mod url;
 pub mod webfonts;
 
+pub use autofill::{
+    classify as classify_field, origin_allows_autofill, plan_fill, AutofillProfile, FieldInfo,
+    FieldKind, FillDecision, PlannedFill,
+};
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
     TabView,

@@ -422,6 +422,23 @@ pub struct Group {
     pub latest_unix: i64,
 }
 
+impl Group {
+    /// Ids shown in the inbox for this group: all of them, or
+    /// just the newest when the group is collapsed (the rest
+    /// sit behind a "+N more" pill in the UI).
+    pub fn visible_ids(&self, collapsed: bool) -> &[u64] {
+        if collapsed {
+            &self.notification_ids[..1.min(self.notification_ids.len())]
+        } else {
+            &self.notification_ids
+        }
+    }
+    /// How many notifications a collapsed group hides.
+    pub fn hidden_count(&self, collapsed: bool) -> usize {
+        self.notification_ids.len() - self.visible_ids(collapsed).len()
+    }
+}
+
 fn truncate_chars(s: &str, max: usize) -> String {
     let t = s.trim();
     if t.chars().count() <= max {
@@ -1350,6 +1367,22 @@ mod tests {
         assert_eq!(groups[0].unread, 2);
         assert_eq!(c.clear_group("mail", NOW + 30), 2);
         assert_eq!(c.items().len(), 1);
+    }
+
+    #[test]
+    fn collapsed_group_shows_newest_and_counts_hidden() {
+        let mut c = Center::default();
+        c.post(note("mail", "One"), NOW).unwrap();
+        c.post(note("mail", "Two"), NOW + 10).unwrap();
+        c.post(note("mail", "Three"), NOW + 20).unwrap();
+        let groups = c.groups();
+        let g = &groups[0];
+        assert_eq!(g.visible_ids(false).len(), 3);
+        assert_eq!(g.hidden_count(false), 0);
+        assert_eq!(g.visible_ids(true).len(), 1);
+        assert_eq!(g.hidden_count(true), 2);
+        // The visible one is the newest.
+        assert_eq!(c.get(g.visible_ids(true)[0]).unwrap().title, "Three");
     }
 
     #[test]
