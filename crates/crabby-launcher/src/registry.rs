@@ -491,7 +491,7 @@ const SUITE_APPS: &[SuiteApp] = &[
     SuiteApp {
         slug: "lock",
         name: "Lock Screen (Preview)",
-        description: "Lock-screen preview; does not lock your session",
+        description: "Lock-screen preview",
         category: C::Security,
         keywords: "lock screen preview pin password session secure",
         argv: &["crabby-lock"],
@@ -501,7 +501,7 @@ const SUITE_APPS: &[SuiteApp] = &[
     SuiteApp {
         slug: "login",
         name: "Login Screen (Preview)",
-        description: "Greeter preview; does not log you in",
+        description: "Greeter preview",
         category: C::Security,
         keywords: "login greeter sign in user session preview",
         argv: &["crabby-login"],

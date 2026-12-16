@@ -455,14 +455,15 @@ fn draw_hero(p: &mut Painter, card: Rect, pal: &Pal, glass: bool) {
             CRAB.with_alpha(alpha),
         );
     }
-    // Fine dot field in the top corners (wallpaper texture).
+    // Fine dot field in the top corners (wallpaper texture),
+    // clear of the clock and of the switch-user row below.
     for row in 0..5 {
-        for col in 0..9 {
-            let dx = x + 22.0 + col as f32 * 16.0;
-            let dy = y + h - 34.0 - row as f32 * 16.0;
+        for col in 0..7 {
+            let dx = x + 24.0 + col as f32 * 16.0;
+            let dy = y + 56.0 + row as f32 * 16.0;
             p.circle(Point::new(dx, dy), 1.6, pal.ink.with_alpha(26));
             p.circle(
-                Point::new(x + w - 22.0 - col as f32 * 16.0, dy),
+                Point::new(x + w - 24.0 - col as f32 * 16.0, dy),
                 1.6,
                 pal.ink.with_alpha(26),
             );
@@ -483,14 +484,14 @@ fn draw_hero(p: &mut Painter, card: Rect, pal: &Pal, glass: bool) {
 /// Caps Lock state everywhere, so clicking toggles a labelled
 /// simulation rather than pretending to sense the keyboard.
 fn draw_caps_chip(text: &Text, p: &mut Painter, field: Rect, caps_on: bool, pal: &Pal) -> Rect {
-    let chip = Rect::new(field.right() - 64.0, field.y() + 11.0, 52.0, 26.0);
+    let chip = Rect::new(field.right() - 68.0, field.y() + 11.0, 56.0, 26.0);
     if caps_on {
         p.rounded_rect(chip, 8.0, pal.warn.with_alpha(46));
         p.border(chip, 8.0, 1.4, pal.warn);
         text.draw_center(
             p,
             "CAPS",
-            chip.x() + 26.0,
+            chip.x() + 28.0,
             chip.y() + 18.0,
             11.5,
             pal.warn,
@@ -501,7 +502,7 @@ fn draw_caps_chip(text: &Text, p: &mut Painter, field: Rect, caps_on: bool, pal:
         text.draw_center(
             p,
             "caps",
-            chip.x() + 26.0,
+            chip.x() + 28.0,
             chip.y() + 18.0,
             11.5,
             pal.faint,
@@ -536,9 +537,9 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     let cy = chrome::title_h() + 12.0;
     let ch = h - chrome::status_h() - cy - 12.0;
     let left_w = 540.0f32.min(w * 0.44);
-    draw_lock_panel(app, text, &mut p, 16.0, cy, left_w, ch, &pal, glass);
-    let rx = 16.0 + left_w + 16.0;
-    let rw = w - rx - 16.0;
+    draw_lock_panel(app, text, &mut p, 20.0, cy, left_w, ch, &pal, glass);
+    let rx = 20.0 + left_w + 16.0;
+    let rw = w - rx - 20.0;
     draw_side_cards(app, text, &mut p, rx, cy, rw, ch, &pal, glass);
     if app.controller.phase == LockPhase::UnlockedDemo {
         draw_unlocked_dialog(app, text, &mut p, w, h, &pal);
@@ -578,21 +579,21 @@ fn draw_lock_panel(
     } else {
         "PREVIEW"
     };
-    let cw = text.width(chip_label, 11.0) + 18.0;
-    let chip = Rect::new(x + 14.0, y + 12.0, cw, 22.0);
+    let cw = text.width(chip_label, 11.5) + 24.0;
+    let chip = Rect::new(x + 18.0, y + 14.0, cw, 24.0);
     p.rounded_rect(chip, 11.0, CRAB.with_alpha(36));
     p.border(chip, 11.0, 1.0, CRAB.with_alpha(150));
     text.draw_center(
         p,
         chip_label,
         chip.x() + cw / 2.0,
-        y + 27.0,
-        11.0,
+        y + 30.0,
+        11.5,
         CRAB,
         true,
     );
     // 12/24h toggle, top-right.
-    let toggle = Rect::new(x + w - 14.0 - 84.0, y + 10.0, 84.0, 26.0);
+    let toggle = Rect::new(x + w - 18.0 - 94.0, y + 12.0, 94.0, 28.0);
     chrome::button(
         text,
         p,
@@ -612,7 +613,7 @@ fn draw_lock_panel(
         p,
         &format_time(&local, app.hour12, false),
         cx,
-        y + 84.0,
+        y + 82.0,
         58.0 * ts,
         pal.ink,
         true,
@@ -621,7 +622,7 @@ fn draw_lock_panel(
         p,
         &format_date_long(&local),
         cx,
-        y + 112.0,
+        y + 110.0,
         16.0 * ts,
         pal.muted,
         false,
@@ -630,7 +631,7 @@ fn draw_lock_panel(
         p,
         &format!("Local time ({})", app.offset_source.label()),
         cx,
-        y + 132.0,
+        y + 128.0,
         11.5,
         pal.faint,
         false,
@@ -639,22 +640,22 @@ fn draw_lock_panel(
     // Avatar, name, hint.
     let user = app.controller.current_user().cloned();
     if let Some(user) = &user {
-        let center = Point::new(cx, y + 176.0);
+        let center = Point::new(cx, y + 172.0);
         p.circle(center, 42.0, CRAB.with_alpha(36));
         p.circle(center, 36.0, CRAB);
         p.circle_border(center, 36.0, 2.0, Color::WHITE.with_alpha(200));
         p.circle_border(center, 42.0, 1.2, CRAB.with_alpha(120));
-        text.draw_center(p, &user.initials(), cx, y + 186.0, 23.0, Color::WHITE, true);
+        text.draw_center(p, &user.initials(), cx, y + 182.0, 23.0, Color::WHITE, true);
         text.draw_center(
             p,
             &user.display_name,
             cx,
-            y + 230.0,
+            y + 226.0,
             21.0 * ts,
             pal.ink,
             true,
         );
-        text.draw_center(p, &user.session_hint, cx, y + 250.0, 12.5, pal.muted, false);
+        text.draw_center(p, &user.session_hint, cx, y + 246.0, 12.5, pal.muted, false);
     }
 
     // Credential field (opaque in every theme), danger-red
@@ -664,7 +665,7 @@ fn draw_lock_panel(
         .shake_started
         .map(|t| shake_offset_ms(t.elapsed().as_millis() as u64, app.a11y.reduce_motion))
         .unwrap_or(0.0);
-    let field = Rect::new(cx - 180.0 + shake, y + 264.0, 360.0, 48.0);
+    let field = Rect::new(cx - 180.0 + shake, y + 258.0, 360.0, 48.0);
     p.shadow(
         field,
         10.0,
@@ -712,7 +713,7 @@ fn draw_lock_panel(
     let caps_chip = draw_caps_chip(text, p, field, app.caps_lock, pal);
     app.hits.push(caps_chip, "caps-toggle");
     // Kind switch + demo reject toggle.
-    let kind_btn = Rect::new(cx - 180.0, y + 326.0, 170.0, 32.0);
+    let kind_btn = Rect::new(cx - 180.0, y + 318.0, 176.0, 34.0);
     chrome::button(
         text,
         p,
@@ -725,7 +726,7 @@ fn draw_lock_panel(
     );
     app.hits.push(kind_btn, "kind-toggle");
     if app.demo {
-        let r = Rect::new(cx + 0.0, y + 326.0, 180.0, 32.0);
+        let r = Rect::new(cx + 4.0, y + 318.0, 176.0, 34.0);
         chrome::button(
             text,
             p,
@@ -750,7 +751,7 @@ fn draw_lock_panel(
             p,
             "Auth backend: none (stub)",
             cx + 12.0,
-            y + 347.0,
+            y + 340.0,
             12.5,
             pal.faint,
         );
@@ -766,18 +767,18 @@ fn draw_lock_panel(
             EntryFeedback::Ready => (pal.muted, false),
             _ => (pal.danger, true),
         };
-        text.draw_center(p, &msg, cx, y + 378.0, 13.0 * ts, color, bold);
+        text.draw_center(p, &msg, cx, y + 372.0, 13.0 * ts, color, bold);
     }
 
     // PIN pad or password keyboard hint.
-    let pad_y = y + 388.0;
+    let pad_y = y + 380.0;
     if entry.kind == CredentialKind::Pin {
         let labels = [
             "1", "2", "3", "4", "5", "6", "7", "8", "9", "Clear", "0", "Back",
         ];
         let bw = 104.0;
         let bh = 42.0;
-        let gap = 7.0;
+        let gap = 8.0;
         let start_x = cx - (bw * 3.0 + gap * 2.0) / 2.0;
         for (i, label) in labels.iter().enumerate() {
             let col = (i % 3) as f32;
@@ -824,7 +825,7 @@ fn draw_lock_panel(
 
     // Unlock button, with lockout countdown when throttled.
     let remaining = app.controller.current_lockout().remaining_secs(now);
-    let unlock = Rect::new(cx - 164.0, y + h - 128.0, 328.0, 46.0);
+    let unlock = Rect::new(cx - 164.0, y + h - 124.0, 328.0, 46.0);
     if remaining > 0 {
         p.rounded_rect(unlock, 9.0, pal.chip);
         p.border(unlock, 9.0, 1.2, pal.border);
@@ -857,8 +858,8 @@ fn draw_lock_panel(
 
     // User switching row.
     let uy = y + h - 68.0;
-    text.draw(p, "Switch user", x + 24.0, uy + 22.0, 13.0, pal.muted);
-    let mut ux = x + 116.0;
+    text.draw(p, "Switch user", x + 28.0, uy + 22.0, 13.0, pal.muted);
+    let mut ux = x + 120.0;
     for (i, u) in app.controller.users.iter().enumerate() {
         let label = u.display_name.split_whitespace().next().unwrap_or("");
         let bw = text.width(label, 13.0) + 42.0;
@@ -934,21 +935,21 @@ fn draw_side_cards(
 ) {
     let now = app.time.now_unix();
     // Notifications.
-    let notif_h = 196.0;
+    let notif_h = 204.0;
     let card = Rect::new(x, y, w, notif_h);
     chrome::card(p, card, pal, glass);
-    chrome::heading(text, p, "Notifications", x + 16.0, y + 28.0, pal);
+    chrome::heading(text, p, "Notifications", x + 20.0, y + 30.0, pal);
     text.draw(
         p,
         &format!("{} waiting · sample data", app.notifications.len()),
-        x + 150.0,
-        y + 28.0,
+        x + 156.0,
+        y + 30.0,
         12.0,
         pal.faint,
     );
     let priv_label = app.policy.privacy.label();
-    let pw = text.width(priv_label, 12.5) + 48.0;
-    let priv_btn = Rect::new(x + w - 16.0 - pw, y + 12.0, pw, 30.0);
+    let pw = text.width(priv_label, 12.5) + 68.0;
+    let priv_btn = Rect::new(x + w - 20.0 - pw, y + 12.0, pw, 32.0);
     chrome::button(
         text,
         p,
@@ -983,13 +984,13 @@ fn draw_side_cards(
             false,
         );
     } else {
-        let mut ry = y + 52.0;
+        let mut ry = y + 54.0;
         for n in &app.notifications {
             let preview = preview_notification(n, app.policy.privacy);
-            let row = Rect::new(x + 12.0, ry, w - 24.0, 42.0);
+            let row = Rect::new(x + 16.0, ry, w - 32.0, 44.0);
             p.rounded_rect(row, 8.0, pal.chip);
             // App tile with initial.
-            let tile = Rect::new(row.x() + 8.0, ry + 7.0, 28.0, 28.0);
+            let tile = Rect::new(row.x() + 9.0, ry + 7.0, 30.0, 30.0);
             p.rounded_rect(tile, 7.0, chrome::hex(0x10243e));
             let initial = preview
                 .app
@@ -1000,8 +1001,8 @@ fn draw_side_cards(
             text.draw_center(
                 p,
                 &initial,
-                tile.x() + 14.0,
-                ry + 27.0,
+                tile.x() + 15.0,
+                ry + 28.0,
                 14.0,
                 Color::WHITE,
                 true,
@@ -1010,8 +1011,8 @@ fn draw_side_cards(
             text.draw_bold(
                 p,
                 &text.fit(&title, 13.5, w - 220.0),
-                row.x() + 48.0,
-                ry + 19.0,
+                row.x() + 52.0,
+                ry + 20.0,
                 13.5,
                 pal.ink,
             );
@@ -1022,16 +1023,16 @@ fn draw_side_cards(
             text.draw(
                 p,
                 &text.fit(&sub, 12.0, w - 220.0),
-                row.x() + 48.0,
-                ry + 36.0,
+                row.x() + 52.0,
+                ry + 38.0,
                 12.0,
                 pal.muted,
             );
             text.draw_right(
                 p,
                 &relative_age(n.at_unix, now),
-                row.x() + row.width() - 12.0,
-                ry + 19.0,
+                row.x() + row.width() - 14.0,
+                ry + 20.0,
                 11.5,
                 pal.faint,
                 false,
@@ -1040,35 +1041,35 @@ fn draw_side_cards(
                 text.draw_right(
                     p,
                     app_name,
-                    row.x() + row.width() - 12.0,
-                    ry + 36.0,
+                    row.x() + row.width() - 14.0,
+                    ry + 38.0,
                     11.5,
                     pal.faint,
                     false,
                 );
             }
-            ry += 48.0;
+            ry += 50.0;
         }
     }
 
     // Media.
     let media_y = y + notif_h + 12.0;
-    let media_h = 150.0;
+    let media_h = 144.0;
     let card = Rect::new(x, media_y, w, media_h);
     chrome::card(p, card, pal, glass);
-    chrome::heading(text, p, "Media", x + 16.0, media_y + 28.0, pal);
+    chrome::heading(text, p, "Media", x + 20.0, media_y + 28.0, pal);
     if !app.policy.show_media_controls {
         text.draw(
             p,
             "Media controls are hidden by policy.",
-            x + 16.0,
+            x + 20.0,
             media_y + 62.0,
             13.5,
             pal.muted,
         );
     } else {
         // Album tile with drawn note.
-        let tile = Rect::new(x + 16.0, media_y + 44.0, 64.0, 64.0);
+        let tile = Rect::new(x + 20.0, media_y + 42.0, 62.0, 62.0);
         p.rounded_rect(tile, 10.0, chrome::hex(0x10243e));
         p.circle(Point::new(tile.x() + 26.0, tile.y() + 46.0), 7.0, CRAB);
         p.line(
@@ -1086,7 +1087,7 @@ fn draw_side_cards(
         text.draw_bold(
             p,
             &text.fit(&app.media.title, 16.0, w - 360.0),
-            x + 96.0,
+            x + 100.0,
             media_y + 62.0,
             16.0,
             pal.ink,
@@ -1098,13 +1099,13 @@ fn draw_side_cards(
                 13.0,
                 w - 360.0,
             ),
-            x + 96.0,
+            x + 100.0,
             media_y + 84.0,
             13.0,
             pal.muted,
         );
         // Progress.
-        let bar = Rect::new(x + 96.0, media_y + 98.0, w - 96.0 - 150.0, 7.0);
+        let bar = Rect::new(x + 100.0, media_y + 94.0, w - 100.0 - 190.0, 7.0);
         p.rounded_rect(bar, 3.5, pal.chip);
         let frac = app.media.progress();
         if frac > 0.0 {
@@ -1121,14 +1122,14 @@ fn draw_side_cards(
                 format_media_time(app.media.position_secs),
                 format_media_time(app.media.duration_secs)
             ),
-            x + 96.0,
-            media_y + 124.0,
+            x + 100.0,
+            media_y + 120.0,
             12.0,
             pal.faint,
         );
         // Transport controls (drawn shapes).
-        let controls_y = media_y + 52.0;
-        let mut bx = x + w - 16.0 - 52.0 * 3.0 - 16.0;
+        let controls_y = media_y + 48.0;
+        let mut bx = x + w - 20.0 - 52.0 * 3.0 - 16.0;
         for (id, kind) in [("media-prev", 0), ("media-play", 1), ("media-next", 2)] {
             let r = Rect::new(bx, controls_y, 52.0, 44.0);
             chrome::button(
@@ -1164,9 +1165,9 @@ fn draw_side_cards(
             bx += 60.0;
         }
         // Volume.
-        let vy = media_y + 108.0;
-        let plus = Rect::new(x + w - 52.0, vy, 36.0, 30.0);
-        let minus = Rect::new(x + w - 140.0, vy, 36.0, 30.0);
+        let vy = media_y + 102.0;
+        let plus = Rect::new(x + w - 58.0, vy, 38.0, 32.0);
+        let minus = Rect::new(x + w - 146.0, vy, 38.0, 32.0);
         chrome::button(
             text,
             p,
@@ -1188,7 +1189,7 @@ fn draw_side_cards(
             15.0,
         );
         // Plus drawn as shapes: the button font fit drops it.
-        let pc = Point::new(plus.x() + plus.width() / 2.0, plus.y() + 15.0);
+        let pc = Point::new(plus.x() + plus.width() / 2.0, plus.y() + 16.0);
         p.line(
             Point::new(pc.x - 6.0, pc.y),
             Point::new(pc.x + 6.0, pc.y),
@@ -1206,8 +1207,8 @@ fn draw_side_cards(
         text.draw_center(
             p,
             &format!("{}%", app.media.volume),
-            x + w - 78.0,
-            vy + 20.0,
+            x + w - 83.0,
+            vy + 21.0,
             13.0,
             pal.muted,
             true,
@@ -1215,8 +1216,8 @@ fn draw_side_cards(
         text.draw_right(
             p,
             "Volume",
-            x + w - 148.0,
-            vy + 20.0,
+            x + w - 154.0,
+            vy + 21.0,
             12.0,
             pal.faint,
             false,
@@ -1228,11 +1229,11 @@ fn draw_side_cards(
     let sh = y + h - sy;
     let card = Rect::new(x, sy, w, sh);
     chrome::card(p, card, pal, glass);
-    let col_w = (w - 48.0) / 2.0;
-    chrome::heading(text, p, "System status", x + 16.0, sy + 28.0, pal);
+    let col_w = (w - 56.0) / 2.0;
+    chrome::heading(text, p, "System status", x + 20.0, sy + 30.0, pal);
     // Battery bar + label.
-    let by = sy + 48.0;
-    let batt = Rect::new(x + 16.0, by, 64.0, 26.0);
+    let by = sy + 52.0;
+    let batt = Rect::new(x + 20.0, by, 64.0, 26.0);
     p.border(batt, 5.0, 1.6, pal.muted);
     p.fill_rect(Rect::new(batt.x() + 66.0, by + 7.0, 4.0, 12.0), pal.muted);
     let fill_w = (60.0 * app.battery.percent as f32 / 100.0).max(2.0);
@@ -1251,26 +1252,26 @@ fn draw_side_cards(
     text.draw(
         p,
         &text.fit(&app.battery.label(), 13.0, col_w - 90.0),
-        x + 96.0,
+        x + 100.0,
         by + 18.0,
         13.0,
         pal.ink,
     );
     // Network: signal bars + label.
-    let ny = by + 44.0;
+    let ny = by + 52.0;
     for i in 0..4 {
         let bh = 6.0 + i as f32 * 5.0;
         let on = i < app.network.signal_bars;
         p.rounded_rect(
-            Rect::new(x + 16.0 + i as f32 * 11.0, ny + 24.0 - bh, 7.0, bh),
+            Rect::new(x + 20.0 + i as f32 * 11.0, ny + 24.0 - bh, 7.0, bh),
             2.0,
             if on { CRAB } else { pal.chip },
         );
     }
     text.draw(
         p,
-        &text.fit(&app.network.label(), 13.0, col_w - 70.0),
-        x + 68.0,
+        &text.fit(&app.network.label(), 13.0, col_w - 80.0),
+        x + 72.0,
         ny + 18.0,
         13.0,
         pal.ink,
@@ -1278,36 +1279,36 @@ fn draw_side_cards(
     text.draw(
         p,
         "Status feeds are sample data;",
-        x + 16.0,
-        ny + 52.0,
+        x + 20.0,
+        ny + 58.0,
         12.0,
         pal.faint,
     );
     text.draw(
         p,
         "no OS status source is wired yet.",
-        x + 16.0,
-        ny + 70.0,
+        x + 20.0,
+        ny + 78.0,
         12.0,
         pal.faint,
     );
     text.draw(
         p,
         "Agent API: read-only, no unlock action.",
-        x + 16.0,
-        ny + 96.0,
+        x + 20.0,
+        ny + 108.0,
         12.0,
         pal.faint,
     );
 
     // Policy column.
-    let px = x + 32.0 + col_w;
-    chrome::heading(text, p, "Auto-lock policy", px, sy + 28.0, pal);
-    let mut ry = sy + 44.0;
+    let px = x + 36.0 + col_w;
+    chrome::heading(text, p, "Auto-lock policy", px, sy + 30.0, pal);
+    let mut ry = sy + 42.0;
     // Idle timeout stepper.
-    text.draw(p, "Lock after idle", px, ry + 20.0, 13.0, pal.muted);
-    let minus = Rect::new(px + col_w - 150.0, ry, 34.0, 30.0);
-    let plus = Rect::new(px + col_w - 34.0, ry, 34.0, 30.0);
+    text.draw(p, "Lock after idle", px, ry + 21.0, 13.0, pal.muted);
+    let minus = Rect::new(px + col_w - 158.0, ry, 36.0, 32.0);
+    let plus = Rect::new(px + col_w - 36.0, ry, 36.0, 32.0);
     chrome::button(
         text,
         p,
@@ -1328,7 +1329,7 @@ fn draw_side_cards(
         plus.contains(app.hover),
         15.0,
     );
-    let pc = Point::new(plus.x() + plus.width() / 2.0, plus.y() + 15.0);
+    let pc = Point::new(plus.x() + plus.width() / 2.0, plus.y() + 16.0);
     p.line(
         Point::new(pc.x - 6.0, pc.y),
         Point::new(pc.x + 6.0, pc.y),
@@ -1346,13 +1347,13 @@ fn draw_side_cards(
     text.draw_center(
         p,
         &app.policy.idle_label(),
-        px + col_w - 75.0,
-        ry + 20.0,
+        px + col_w - 79.0,
+        ry + 21.0,
         13.0,
         pal.ink,
         true,
     );
-    ry += 38.0;
+    ry += 36.0;
     for (label, on, id) in [
         (
             "Lock on suspend",
@@ -1385,12 +1386,12 @@ fn draw_side_cards(
         );
         app.hits
             .push(Rect::new(px + col_w - 52.0, ry + 2.0, 52.0, 28.0), id);
-        ry += 34.0;
+        ry += 32.0;
     }
-    text.draw(p, "Require credential", px, ry + 20.0, 13.0, pal.muted);
+    text.draw(p, "Require credential", px, ry + 21.0, 13.0, pal.muted);
     let grace_label = app.policy.grace_label();
-    let gw = text.width(&grace_label, 12.5) + 44.0;
-    let grace = Rect::new(px + col_w - gw, ry, gw, 30.0);
+    let gw = text.width(&grace_label, 12.5) + 68.0;
+    let grace = Rect::new(px + col_w - gw, ry, gw, 32.0);
     chrome::button(
         text,
         p,
@@ -1404,27 +1405,27 @@ fn draw_side_cards(
     app.hits.push(grace, "grace-cycle");
 
     // Accessibility row across the bottom of the card.
-    let ay = sy + sh - 76.0;
-    p.fill_rect(Rect::new(x + 16.0, ay - 14.0, w - 32.0, 1.0), pal.border);
-    chrome::heading(text, p, "Accessibility", x + 16.0, ay + 12.0, pal);
+    let ay = sy + sh - 70.0;
+    p.fill_rect(Rect::new(x + 20.0, ay - 14.0, w - 40.0, 1.0), pal.border);
+    chrome::heading(text, p, "Accessibility", x + 20.0, ay + 12.0, pal);
     text.draw_right(
         p,
         "Focus starts on the credential field",
-        x + w - 16.0,
+        x + w - 20.0,
         ay + 12.0,
         12.0,
         pal.faint,
         false,
     );
-    let mut ax = x + 16.0;
+    let mut ax = x + 20.0;
     for (label, on, id) in [
         ("Large text", app.a11y.large_text, "a11y-large"),
         ("High contrast", app.a11y.high_contrast, "a11y-contrast"),
         ("Reduce motion", app.a11y.reduce_motion, "a11y-motion"),
         ("Announcements", app.a11y.announcements, "a11y-announce"),
     ] {
-        let bw = text.width(label, 12.5) + 48.0;
-        let r = Rect::new(ax, ay + 22.0, bw, 32.0);
+        let bw = text.width(label, 12.5) + 64.0;
+        let r = Rect::new(ax, ay + 22.0, bw, 34.0);
         chrome::button(
             text,
             p,
@@ -1436,7 +1437,7 @@ fn draw_side_cards(
             12.5,
         );
         app.hits.push(r, id);
-        ax += bw + 8.0;
+        ax += bw + 10.0;
     }
 }
 
