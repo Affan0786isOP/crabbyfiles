@@ -186,6 +186,27 @@ impl Config {
         }
     }
 
+    /// Overlay `other` onto `self`: tables merge recursively, every
+    /// other value replaces. Keys only in `self` are preserved, so a
+    /// writer that owns a subset of a shared settings file (shell vs
+    /// explorer vs extension modules, all reachable through one
+    /// `CRABBY_SETTINGS_FILE`) can save without clobbering the rest.
+    pub fn merge(&mut self, other: &Config) {
+        fn merge_into(dst: &mut BTreeMap<String, Value>, src: &BTreeMap<String, Value>) {
+            for (key, value) in src {
+                match (dst.get_mut(key), value) {
+                    (Some(Value::Table(dst_inner)), Value::Table(src_inner)) => {
+                        merge_into(dst_inner, src_inner);
+                    }
+                    _ => {
+                        dst.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+        }
+        merge_into(&mut self.root, &other.root);
+    }
+
     /// Deterministic serialization: root scalars first, then sections
     /// sorted by name (BTreeMap order), nested sections flattened to
     /// dotted headers.
@@ -576,6 +597,29 @@ mod tests {
         let config = Config::parse("a.b.c = \"x\\ty\\u0041\"\nplain = 'C:\\path'\n").unwrap();
         assert_eq!(config.get_string("a.b.c"), Some("x\tyA"));
         assert_eq!(config.get_string("plain"), Some("C:\\path"));
+    }
+
+    #[test]
+    fn merge_preserves_unknown_keys() {
+        // Shared-file writers: shell keys overlay, explorer and
+        // extension keys already on disk survive untouched.
+        let mut disk = Config::parse(
+            "[appearance]\ntheme = \"dark\"\n[personalization]\ntheme = \"glass\"\n[ext.gaming.game]\nmode = \"on\"\n",
+        )
+        .unwrap();
+        let mut shell = Config::new();
+        shell.set("personalization.theme", Value::String("light".into()));
+        shell.set("display.brightness_pct", Value::Integer(70));
+        disk.merge(&shell);
+        assert_eq!(disk.get_string("personalization.theme"), Some("light"));
+        assert_eq!(disk.get_string("appearance.theme"), Some("dark"));
+        assert_eq!(disk.get_string("ext.gaming.game.mode"), Some("on"));
+        assert_eq!(disk.get_int("display.brightness_pct"), Some(70));
+        // A scalar replacing a table (and vice versa) still wins.
+        let mut other = Config::new();
+        other.set("appearance", Value::String("flat".into()));
+        disk.merge(&other);
+        assert_eq!(disk.get_string("appearance"), Some("flat"));
     }
 
     #[test]
