@@ -2794,6 +2794,30 @@ mod tests {
     const ARTICLE: &str = include_str!("../tests/fixtures/article.html");
     const MALFORMED: &str = include_str!("../tests/fixtures/malformed.html");
 
+    /// Accept with a deadline. The HTTPS tests' client may error
+    /// before connecting (no system CA bundle on Windows / in the
+    /// Nix sandbox), so a blocking accept() + join() would hang
+    /// the whole suite there.
+    fn accept_timeout(listener: &TcpListener) -> Option<TcpStream> {
+        listener.set_nonblocking(true).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    return Some(stream);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if std::time::Instant::now() >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return None,
+            }
+        }
+    }
+
     fn laid_out(html: &str, base: &str) -> (Document, Layout) {
         let doc = parse_html(html, base);
         let layout = layout_document(&doc, 900.0, 1.0, &approx_measure);
@@ -3057,7 +3081,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
-            if let Ok((mut stream, _)) = listener.accept() {
+            if let Some(mut stream) = accept_timeout(&listener) {
                 let mut buf = [0u8; 1024];
                 let _ = stream.read(&mut buf);
                 let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nhi");
@@ -3108,7 +3132,11 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
+            // Client may error before connecting (no CA bundle);
+            // then there is no CONNECT to assert on.
+            let Some(mut stream) = accept_timeout(&listener) else {
+                return;
+            };
             let mut buf = [0u8; 4096];
             let n = stream.read(&mut buf).unwrap();
             let request = String::from_utf8_lossy(&buf[..n]).into_owned();
