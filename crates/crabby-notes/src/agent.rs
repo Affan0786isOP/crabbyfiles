@@ -9,7 +9,7 @@
 //! and title/tag search need only `can_read`, but excerpts and
 //! snippets are withheld and body text is not searched or
 //! returned unless the caller holds the separate
-//! `can_read_body` permission; reading a body is always
+//! `can_read_sensitive` permission; reading a body is always
 //! audited. Audit details carry ids, titles and word counts,
 //! never body text.
 //!
@@ -28,45 +28,10 @@ use crate::search::SearchIndex;
 /// dump the whole library.
 pub const MAX_RESULTS: usize = 200;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct AgentPermissions {
-    /// Notebooks, note metadata, title/tag search.
-    pub can_read: bool,
-    /// Note bodies, excerpts, full-text search. Separate from
-    /// `can_read` on purpose; every body read is audited.
-    pub can_read_body: bool,
-    pub can_control: bool,
-    pub require_confirmation: bool,
-}
-
-impl Default for AgentPermissions {
-    fn default() -> Self {
-        Self {
-            can_read: true,
-            can_read_body: false,
-            can_control: false,
-            require_confirmation: true,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct AuditEntry {
-    pub at_unix: i64,
-    pub action: String,
-    pub detail: String,
-    pub ok: bool,
-    pub undo_note: String,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct ActionInfo {
-    pub name: &'static str,
-    pub description: &'static str,
-    pub allowed: bool,
-    pub requires_confirmation: bool,
-    pub reason: String,
-}
+/// Shared suite types (crabby-agent-types), re-exported under the
+/// historical names. The body grant is the shared
+/// `can_read_sensitive` field (formerly `can_read_sensitive`).
+pub use crabby_agent_types::{ActionInfo, AgentPermissions, AuditEntry};
 
 /// Note metadata. `excerpt` is empty unless the caller may
 /// read bodies: an excerpt is body text and is gated like one.
@@ -108,13 +73,8 @@ impl AgentApi {
     }
 
     fn log(&mut self, now: i64, action: &str, detail: String, ok: bool, undo: &str) {
-        self.audit.push(AuditEntry {
-            at_unix: now,
-            action: action.to_string(),
-            detail,
-            ok,
-            undo_note: undo.to_string(),
-        });
+        self.audit
+            .push(AuditEntry::new(now, action, detail, ok, undo));
     }
 
     fn read_gate(&self) -> Result<(), String> {
@@ -136,7 +96,7 @@ impl AgentApi {
             trashed: n.trashed,
             updated_at: n.updated_at,
             word_count: n.word_count(),
-            excerpt: if self.permissions.can_read_body {
+            excerpt: if self.permissions.can_read_sensitive {
                 n.excerpt(120)
             } else {
                 String::new()
@@ -163,7 +123,7 @@ impl AgentApi {
             .collect())
     }
 
-    /// Search notes. Without `can_read_body` only titles and
+    /// Search notes. Without `can_read_sensitive` only titles and
     /// tags are matched, so search cannot be used as an oracle
     /// for body contents; with it, the full-text index runs and
     /// the search is audited.
@@ -178,7 +138,7 @@ impl AgentApi {
             );
             return Err("permission denied: agent may not read notes".into());
         }
-        if self.permissions.can_read_body {
+        if self.permissions.can_read_sensitive {
             let index = SearchIndex::build(&self.store);
             let hits: Vec<SearchHit> = index
                 .search(query)
@@ -237,10 +197,10 @@ impl AgentApi {
         Ok(hits)
     }
 
-    /// Read one note in full. Sensitive: needs `can_read_body`
+    /// Read one note in full. Sensitive: needs `can_read_sensitive`
     /// and is audited either way.
     pub fn read_note(&mut self, id: Id, now: i64) -> Result<Note, String> {
-        if !self.permissions.can_read_body {
+        if !self.permissions.can_read_sensitive {
             self.log(
                 now,
                 "read_note",
@@ -286,7 +246,7 @@ impl AgentApi {
         } else {
             "permission denied: agent may not read".to_string()
         };
-        let body_reason = if p.can_read_body {
+        let body_reason = if p.can_read_sensitive {
             "allowed; every body read is audited".to_string()
         } else {
             "permission denied: bodies need their own grant".to_string()
@@ -298,12 +258,8 @@ impl AgentApi {
         } else {
             "allowed".to_string()
         };
-        let info = |name, description, allowed, requires_confirmation, reason: String| ActionInfo {
-            name,
-            description,
-            allowed,
-            requires_confirmation,
-            reason,
+        let info = |name, description, allowed, requires_confirmation, reason: String| {
+            ActionInfo::new(name, description, allowed, requires_confirmation, reason)
         };
         vec![
             info(
@@ -330,7 +286,7 @@ impl AgentApi {
             info(
                 "read_note",
                 "Read one note body (audited)",
-                p.can_read_body,
+                p.can_read_sensitive,
                 false,
                 body_reason,
             ),
@@ -823,7 +779,7 @@ mod tests {
         let now = 1_700_000_100;
         assert!(api.search_notes("zebraunicorn", now).unwrap().is_empty());
         assert_eq!(api.search_notes("shopping", now).unwrap().len(), 1);
-        api.permissions.can_read_body = true;
+        api.permissions.can_read_sensitive = true;
         let hits = api.search_notes("zebraunicorn", now).unwrap();
         assert_eq!(hits.len(), 1);
         assert!(hits[0].snippet.contains("zebraunicorn"));
@@ -836,7 +792,7 @@ mod tests {
     #[test]
     fn body_read_audited_without_body_in_detail() {
         let perms = AgentPermissions {
-            can_read_body: true,
+            can_read_sensitive: true,
             ..AgentPermissions::default()
         };
         let mut api = demo_api(perms);
@@ -855,7 +811,7 @@ mod tests {
     fn control_flow_trash_restore_and_trashed_edit_refusal() {
         let perms = AgentPermissions {
             can_read: true,
-            can_read_body: false,
+            can_read_sensitive: false,
             can_control: true,
             require_confirmation: true,
         };

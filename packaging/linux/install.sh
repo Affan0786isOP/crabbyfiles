@@ -15,10 +15,14 @@
 #   packaging/linux/install.sh --uninstall [--apps=ID,...|--suite=...]
 #
 # CrabbyFiles core is always installed. --suite (full) adds the
-# everyday apps + system tools; the Crabby Shell layer is only
-# in --suite=all / --suite=shell / --apps=shell, mirroring the
+# everyday apps + system tools; the Crabby Shell layer (shell
+# plus its launcher/notifications/quicksettings/search/widgets/
+# wm/lock/login surfaces, installed NoDisplay) is only in
+# --suite=all / --suite=shell / --apps=<id>, mirroring the
 # Windows installer's opt-in shell component. The app list is
-# packaging/suite-apps.tsv. Optional binaries are looked up in
+# packaging/suite-apps.tsv, the single catalog for every
+# platform installer (see packaging/check-suite-catalog.py).
+# Optional binaries are looked up in
 # --bin-dir, else beside the positional core binary, else
 # target/release/ in this repo; every selected binary must exist
 # before anything is installed.
@@ -51,11 +55,20 @@ refresh_caches() {
 
 # Catalog rows, parallel arrays indexed alike.
 IDS=() BINARIES=() DISPLAYS=() APP_GROUPS=() CATEGORIES=() COMMENTS=()
-while IFS=$'\t' read -r id binary display group categories comment; do
+NODISPLAY=() GENERICS=() MIMETYPES=() KEYWORDS=() EXECARGS=()
+PACKAGES=() TERMINALS=()
+# Tab is IFS whitespace and would collapse the catalog's empty
+# MimeType/ExecArgs fields; translate to \037 (unit separator)
+# so empty fields survive the read.
+while IFS=$'\037' read -r id binary display group categories comment \
+        nodisplay generic mimetype keywords execargs package terminal; do
     case "$id" in ''|'#'*|id) continue ;; esac
     IDS+=("$id") BINARIES+=("$binary") DISPLAYS+=("$display")
     APP_GROUPS+=("$group") CATEGORIES+=("$categories") COMMENTS+=("$comment")
-done < "$CATALOG"
+    NODISPLAY+=("$nodisplay") GENERICS+=("$generic")
+    MIMETYPES+=("$mimetype") KEYWORDS+=("$keywords") EXECARGS+=("$execargs")
+    PACKAGES+=("$package") TERMINALS+=("$terminal")
+done < <(tr '\t' '\037' < "$CATALOG")
 
 index_of() { # id -> index, or fail
     local i
@@ -204,20 +217,30 @@ for id in "${SELECTED[@]:-}"; do
         # Per-app icons do not exist yet; the shared CrabbyFiles
         # icon is used until each app ships its own.
         mkdir -p "$APP_DIR"
-        cat > "$APP_DIR/$binary.desktop" <<EOF
-[Desktop Entry]
-Type=Application
-Version=1.0
-Name=${DISPLAYS[$i]}
-Comment=${COMMENTS[$i]}
-Exec=$BIN_DIR/$binary
-Icon=crabbyfiles
-Terminal=false
-Categories=${CATEGORIES[$i]}
-Keywords=crabby;${binary};
-StartupNotify=true
-StartupWMClass=$binary
-EOF
+        {
+            echo "[Desktop Entry]"
+            echo "Type=Application"
+            echo "Version=1.0"
+            echo "Name=${DISPLAYS[$i]}"
+            echo "GenericName=${GENERICS[$i]}"
+            echo "Comment=${COMMENTS[$i]}"
+            if [[ -n "${EXECARGS[$i]}" ]]; then
+                echo "Exec=$BIN_DIR/$binary ${EXECARGS[$i]}"
+            else
+                echo "Exec=$BIN_DIR/$binary"
+            fi
+            echo "Icon=crabbyfiles"
+            echo "Terminal=${TERMINALS[$i]}"
+            echo "Categories=${CATEGORIES[$i]}"
+            [[ -n "${MIMETYPES[$i]}" ]] && echo "MimeType=${MIMETYPES[$i]}"
+            echo "Keywords=crabby;${KEYWORDS[$i]}"
+            echo "StartupNotify=true"
+            echo "StartupWMClass=$binary"
+            # Shell surfaces and headless agent tools are not
+            # launched from app menus.
+            [[ "${NODISPLAY[$i]}" == true ]] && echo "NoDisplay=true"
+            true
+        } > "$APP_DIR/$binary.desktop"
     fi
     echo "installed ${DISPLAYS[$i]}"
 done

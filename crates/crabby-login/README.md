@@ -19,11 +19,10 @@ frameworks, no webview, no new dependencies, no emojis).
 > providers and loginwindow — see
 > [`docs/LOGIN_SCREEN.md`](../../docs/LOGIN_SCREEN.md).
 
-The crate is intentionally standalone for now: it carries its
-own empty `[workspace]` table so it builds without touching the
-root workspace. Suite integration only needs to add
-`crates/crabby-login` to the root members list (and drop that
-table and this crate's `Cargo.lock`).
+Integrated into the suite: workspace member, shared model in
+`crates/crabby-auth`, chrome/PNG from `crates/crabby-suite-ui`,
+registered in the shell/launcher registries and packaging as an
+honest preview. See `docs/LOGIN_LOCK_INTEGRATION.md`.
 
 ## Real readout, honest fallback
 

@@ -1,0 +1,724 @@
+//! Read-only views over sibling Crabby suite data, so the
+//! board shows real suite state instead of only its own
+//! board-local config:
+//!
+//! - **Crabby Notes** store file (`crabby-notes-store v1`,
+//!   the `--store` file crabby-notes writes): active note
+//!   count and the most recent titles, pinned first.
+//! - **Crabby Clock** alarms file (`crabby-clock-alarms 1`):
+//!   the next enabled alarm at the board's fixed offset.
+//! - **Crabby Calendar** ICS export (`--export-ics` output,
+//!   or any `.ics`): the next upcoming events. Recurring
+//!   series are counted and labelled, never expanded here —
+//!   expansion (with timezones) is crabby-calendar's job, and
+//!   inventing occurrences would be fake data. Events whose
+//!   `DTSTART` carries a named `TZID` are likewise counted as
+//!   offset-unresolved rather than guessed.
+//!
+//! Everything is opt-in by explicit path (`--notes-store`,
+//! `--clock-store`, `--calendar-ics` or the matching env
+//! vars): the sibling apps have no shared default store
+//! location to discover, and guessing one would risk showing
+//! the wrong person's notes. Files are only read, never
+//! written, and reads are size-capped. A configured-but-
+//! unreadable source is labelled unavailable on the card
+//! with the error, never silently replaced by sample data.
+//!
+//! Media has no equivalent: crabby-media keeps no session
+//! store on disk, so the media card stays honestly
+//! not-connected (see `media.rs`).
+
+use std::path::{Path, PathBuf};
+
+use crate::time::{civil_from_unix, days_from_civil, unix_from_civil, Civil};
+
+/// Cap for sibling store reads. A notes store with bodies can
+/// be larger than the board file, but a widget glance never
+/// needs to slurp an unbounded file.
+pub const MAX_SUITE_BYTES: u64 = 8 * 1_048_576;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SuitePaths {
+    pub notes_store: Option<PathBuf>,
+    pub clock_store: Option<PathBuf>,
+    pub calendar_ics: Option<PathBuf>,
+}
+
+/// One sibling source: not configured, loaded, or configured
+/// but unreadable (error kept for the card label).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Source<T> {
+    NotConfigured,
+    Loaded(T),
+    Unavailable(String),
+}
+
+impl<T> Source<T> {
+    pub fn loaded(&self) -> Option<&T> {
+        match self {
+            Source::Loaded(v) => Some(v),
+            _ => None,
+        }
+    }
+    pub fn is_configured(&self) -> bool {
+        !matches!(self, Source::NotConfigured)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NotesSummary {
+    /// Non-trashed, non-archived notes.
+    pub active: usize,
+    pub pinned: usize,
+    /// Pinned first, then most recently updated (max 3).
+    pub recent_titles: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct NextAlarm {
+    pub label: String,
+    pub hour: u32,
+    pub minute: u32,
+    /// 0 = today, 1 = tomorrow, ...
+    pub days_until: i64,
+    /// 0 = Sunday .. 6 = Saturday, of the alarm day.
+    pub weekday: u32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClockSummary {
+    pub enabled: usize,
+    pub total: usize,
+    pub next: Option<NextAlarm>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct UpcomingEvent {
+    pub title: String,
+    pub start_unix: i64,
+    pub all_day: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CalendarSummary {
+    /// Next non-recurring events, soonest first (max 3).
+    pub upcoming: Vec<UpcomingEvent>,
+    /// RRULE series present but not expanded here.
+    pub recurring_series: usize,
+    /// Events skipped because DTSTART names a TZID this
+    /// board cannot resolve (no timezone database).
+    pub tz_unresolved: usize,
+    pub total_events: usize,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SuiteData {
+    pub notes: Source<NotesSummary>,
+    pub clock: Source<ClockSummary>,
+    pub calendar: Source<CalendarSummary>,
+}
+
+impl Default for SuiteData {
+    fn default() -> Self {
+        Self {
+            notes: Source::NotConfigured,
+            clock: Source::NotConfigured,
+            calendar: Source::NotConfigured,
+        }
+    }
+}
+
+fn read_capped(path: &Path) -> Result<String, String> {
+    let meta =
+        std::fs::metadata(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    if meta.len() > MAX_SUITE_BYTES {
+        return Err(format!(
+            "{} is {} bytes, over the {MAX_SUITE_BYTES}-byte read cap",
+            path.display(),
+            meta.len()
+        ));
+    }
+    std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+}
+
+fn load<T>(path: &Option<PathBuf>, parse: impl Fn(&str) -> Result<T, String>) -> Source<T> {
+    match path {
+        None => Source::NotConfigured,
+        Some(p) => match read_capped(p).and_then(|text| parse(&text)) {
+            Ok(v) => Source::Loaded(v),
+            Err(e) => Source::Unavailable(e),
+        },
+    }
+}
+
+/// Load every configured sibling source. `now_unix` and
+/// `offset_min` are the board's clock, so "next alarm" and
+/// "upcoming" agree with what the clock/calendar cards show.
+pub fn load_suite_data(paths: &SuitePaths, now_unix: i64, offset_min: i32) -> SuiteData {
+    SuiteData {
+        notes: load(&paths.notes_store, parse_notes_store),
+        clock: load(&paths.clock_store, |text| {
+            parse_clock_alarms(text, now_unix, offset_min)
+        }),
+        calendar: load(&paths.calendar_ics, |text| {
+            parse_calendar_ics(text, now_unix, offset_min)
+        }),
+    }
+}
+
+// ---------- Crabby Notes store ----------
+
+fn unescape_notes_field(s: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                other => return Err(format!("bad escape \\{other:?} in notes store")),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Ok(out)
+}
+
+/// Parse the `crabby-notes-store v1` line format (see
+/// crabby-notes `persist.rs`). Bodies/attachments are
+/// skipped: titles and flags are all a glance needs, and
+/// note bodies stay out of the widget surface.
+pub fn parse_notes_store(text: &str) -> Result<NotesSummary, String> {
+    let mut lines = text.lines();
+    match lines.next() {
+        Some("crabby-notes-store\tv1") => {}
+        _ => return Err("not a crabby-notes store file (bad header)".into()),
+    }
+    struct Row {
+        pinned: bool,
+        updated_at: i64,
+        title: String,
+    }
+    let mut rows: Vec<Row> = Vec::new();
+    for (n, line) in lines.enumerate() {
+        let mut fields = line.split('\t');
+        match fields.next() {
+            Some("note") => {
+                let f: Vec<&str> = fields.collect();
+                // id, notebook, pinned, archived, trashed,
+                // created, updated, tags, title
+                if f.len() != 9 {
+                    return Err(format!("notes store line {}: malformed note record", n + 2));
+                }
+                let flag = |s: &str| match s {
+                    "0" => Ok(false),
+                    "1" => Ok(true),
+                    _ => Err(format!("notes store line {}: bad flag", n + 2)),
+                };
+                let pinned = flag(f[2])?;
+                let archived = flag(f[3])?;
+                let trashed = flag(f[4])?;
+                let updated_at: i64 = f[6]
+                    .parse()
+                    .map_err(|_| format!("notes store line {}: bad timestamp", n + 2))?;
+                if archived || trashed {
+                    continue;
+                }
+                let title = unescape_notes_field(f[8])?;
+                let title = if title.trim().is_empty() {
+                    "Untitled note".to_string()
+                } else {
+                    title.trim().to_string()
+                };
+                rows.push(Row {
+                    pinned,
+                    updated_at,
+                    title,
+                });
+            }
+            // next-id / notebook / body / attachment records
+            // carry nothing the card shows.
+            Some("next-id" | "notebook" | "body" | "attachment") => {}
+            Some(other) => {
+                return Err(format!(
+                    "notes store line {}: unknown record {other:?}",
+                    n + 2
+                ))
+            }
+            None => {}
+        }
+    }
+    let active = rows.len();
+    let pinned = rows.iter().filter(|r| r.pinned).count();
+    rows.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then(b.updated_at.cmp(&a.updated_at))
+            .then(a.title.cmp(&b.title))
+    });
+    Ok(NotesSummary {
+        active,
+        pinned,
+        recent_titles: rows.into_iter().take(3).map(|r| r.title).collect(),
+    })
+}
+
+// ---------- Crabby Clock alarms ----------
+
+/// Parse the `crabby-clock-alarms 1` format (see crabby-clock
+/// `persist.rs`) and compute the next enabled alarm at the
+/// board's fixed offset. One-shot alarms (no repeat days)
+/// fire at the next occurrence of their time.
+pub fn parse_clock_alarms(
+    text: &str,
+    now_unix: i64,
+    offset_min: i32,
+) -> Result<ClockSummary, String> {
+    let mut lines = text.lines();
+    match lines.next() {
+        Some(h) if h.trim() == "crabby-clock-alarms 1" => {}
+        _ => return Err("not a crabby-clock alarms file (bad header)".into()),
+    }
+    struct Alarm {
+        label: String,
+        hour: u32,
+        minute: u32,
+        days: [bool; 7],
+        enabled: bool,
+    }
+    let mut alarms: Vec<Alarm> = Vec::new();
+    for (n, line) in lines.enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let bad = |what: &str| format!("clock alarms line {}: bad {what}", n + 2);
+        let mut parts = line.splitn(6, ' ');
+        if parts.next() != Some("alarm") {
+            return Err(bad("record"));
+        }
+        let _id: u64 = parts
+            .next()
+            .and_then(|v| v.parse().ok())
+            .ok_or_else(|| bad("id"))?;
+        let (hour, minute) = parts
+            .next()
+            .and_then(|v| {
+                let (h, m) = v.split_once(':')?;
+                let h: u32 = h.parse().ok()?;
+                let m: u32 = m.parse().ok()?;
+                (h <= 23 && m <= 59).then_some((h, m))
+            })
+            .ok_or_else(|| bad("time"))?;
+        let days_str = parts.next().ok_or_else(|| bad("days"))?;
+        if days_str.len() != 7 || !days_str.bytes().all(|b| b == b'0' || b == b'1') {
+            return Err(bad("days"));
+        }
+        let mut days = [false; 7];
+        for (i, b) in days_str.bytes().enumerate() {
+            days[i] = b == b'1';
+        }
+        let enabled = match parts.next() {
+            Some("1") => true,
+            Some("0") => false,
+            _ => return Err(bad("enabled flag")),
+        };
+        let label = parts.next().unwrap_or("Alarm").trim().to_string();
+        alarms.push(Alarm {
+            label: if label.is_empty() {
+                "Alarm".into()
+            } else {
+                label
+            },
+            hour,
+            minute,
+            days,
+            enabled,
+        });
+    }
+    let today = civil_from_unix(now_unix, offset_min);
+    let mut best: Option<(i64, NextAlarm)> = None;
+    for alarm in alarms.iter().filter(|a| a.enabled) {
+        let repeats = alarm.days.iter().any(|d| *d);
+        for days_until in 0..8i64 {
+            let weekday = ((today.weekday as i64 + days_until).rem_euclid(7)) as u32;
+            if repeats && !alarm.days[weekday as usize] {
+                continue;
+            }
+            let date_days = days_from_civil(today.year, today.month, today.day) + days_until;
+            let (y, m, d) = crate::time::civil_from_days(date_days);
+            let at = unix_from_civil(
+                &Civil {
+                    year: y,
+                    month: m,
+                    day: d,
+                    hour: alarm.hour,
+                    minute: alarm.minute,
+                    second: 0,
+                    weekday,
+                },
+                offset_min,
+            );
+            if at <= now_unix {
+                continue;
+            }
+            let candidate = NextAlarm {
+                label: alarm.label.clone(),
+                hour: alarm.hour,
+                minute: alarm.minute,
+                days_until,
+                weekday,
+            };
+            if best.as_ref().is_none_or(|(t, _)| at < *t) {
+                best = Some((at, candidate));
+            }
+            break; // first future day is this alarm's next
+        }
+    }
+    Ok(ClockSummary {
+        enabled: alarms.iter().filter(|a| a.enabled).count(),
+        total: alarms.len(),
+        next: best.map(|(_, n)| n),
+    })
+}
+
+// ---------- Crabby Calendar ICS ----------
+
+fn unescape_ics_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n' | 'N') => out.push(' '),
+                Some(c) => out.push(c),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Parse an ICS `DTSTART` value. Returns `(start_unix,
+/// all_day)`, or `None` for a named-TZID / unparseable value
+/// the caller counts as unresolved. Floating times are read
+/// at the board offset (the same fixed-offset model the
+/// calendar card already labels).
+fn parse_dtstart(params: &str, value: &str, offset_min: i32) -> Option<(i64, bool)> {
+    if params.to_ascii_uppercase().contains("TZID=") {
+        return None;
+    }
+    let v = value.trim();
+    let digits = |s: &str| -> Option<Vec<u32>> {
+        s.chars()
+            .map(|c| c.to_digit(10))
+            .collect::<Option<Vec<_>>>()
+    };
+    if v.len() == 8 {
+        // All-day DATE: local midnight at the board offset.
+        let d = digits(v)?;
+        let (y, m, day) = (
+            (d[0] * 1000 + d[1] * 100 + d[2] * 10 + d[3]) as i64,
+            d[4] * 10 + d[5],
+            d[6] * 10 + d[7],
+        );
+        if !(1..=12).contains(&m) || day == 0 || day > crate::time::days_in_month(y, m) {
+            return None;
+        }
+        return Some((
+            unix_from_civil(
+                &Civil {
+                    year: y,
+                    month: m,
+                    day,
+                    hour: 0,
+                    minute: 0,
+                    second: 0,
+                    weekday: 0,
+                },
+                offset_min,
+            ),
+            true,
+        ));
+    }
+    // DATE-TIME: YYYYMMDDTHHMMSS with optional trailing Z.
+    let (body, utc) = match v.strip_suffix('Z') {
+        Some(b) => (b, true),
+        None => (v, false),
+    };
+    let (date, time) = body.split_once('T')?;
+    if date.len() != 8 || time.len() != 6 {
+        return None;
+    }
+    let d = digits(date)?;
+    let t = digits(time)?;
+    let (y, m, day) = (
+        (d[0] * 1000 + d[1] * 100 + d[2] * 10 + d[3]) as i64,
+        d[4] * 10 + d[5],
+        d[6] * 10 + d[7],
+    );
+    let (hh, mm, ss) = (t[0] * 10 + t[1], t[2] * 10 + t[3], t[4] * 10 + t[5]);
+    if !(1..=12).contains(&m)
+        || day == 0
+        || day > crate::time::days_in_month(y, m)
+        || hh > 23
+        || mm > 59
+        || ss > 60
+    {
+        return None;
+    }
+    let civil = Civil {
+        year: y,
+        month: m,
+        day,
+        hour: hh,
+        minute: mm,
+        second: ss.min(59),
+        weekday: 0,
+    };
+    Some((
+        unix_from_civil(&civil, if utc { 0 } else { offset_min }),
+        false,
+    ))
+}
+
+/// Parse an `.ics` file for the next upcoming events.
+/// Cancelled events are dropped; recurring series and
+/// named-TZID events are counted, not guessed (see module
+/// docs). An event that started within the last hour still
+/// counts as upcoming (it may be in progress).
+pub fn parse_calendar_ics(
+    text: &str,
+    now_unix: i64,
+    offset_min: i32,
+) -> Result<CalendarSummary, String> {
+    // Unfold continuation lines (RFC 5545: CRLF + one WSP).
+    let mut logical: Vec<String> = Vec::new();
+    for raw in text.lines() {
+        if let Some(rest) = raw.strip_prefix([' ', '\t']) {
+            match logical.last_mut() {
+                Some(prev) => prev.push_str(rest),
+                None => return Err("ics: continuation line with nothing before it".into()),
+            }
+        } else {
+            logical.push(raw.trim_end_matches('\r').to_string());
+        }
+    }
+    if !logical
+        .iter()
+        .any(|l| l.trim().eq_ignore_ascii_case("BEGIN:VCALENDAR"))
+    {
+        return Err("not an ICS calendar file (no BEGIN:VCALENDAR)".into());
+    }
+    let mut upcoming: Vec<UpcomingEvent> = Vec::new();
+    let mut recurring_series = 0usize;
+    let mut tz_unresolved = 0usize;
+    let mut total_events = 0usize;
+    let mut in_event = false;
+    let mut title = String::new();
+    let mut start: Option<(i64, bool)> = None;
+    let mut start_seen = false;
+    let mut recurring = false;
+    let mut cancelled = false;
+    for line in &logical {
+        let line = line.trim();
+        if line.eq_ignore_ascii_case("BEGIN:VEVENT") {
+            in_event = true;
+            title.clear();
+            start = None;
+            start_seen = false;
+            recurring = false;
+            cancelled = false;
+            continue;
+        }
+        if line.eq_ignore_ascii_case("END:VEVENT") {
+            if in_event && !cancelled {
+                total_events += 1;
+                if recurring {
+                    recurring_series += 1;
+                } else if let Some((start_unix, all_day)) = start {
+                    if start_unix >= now_unix - 3600 {
+                        upcoming.push(UpcomingEvent {
+                            title: if title.is_empty() {
+                                "Untitled event".into()
+                            } else {
+                                title.clone()
+                            },
+                            start_unix,
+                            all_day,
+                        });
+                    }
+                } else if start_seen {
+                    tz_unresolved += 1;
+                }
+            }
+            in_event = false;
+            continue;
+        }
+        if !in_event {
+            continue;
+        }
+        let Some((name_params, value)) = line.split_once(':') else {
+            continue;
+        };
+        let (name, params) = match name_params.split_once(';') {
+            Some((n, p)) => (n, p),
+            None => (name_params, ""),
+        };
+        match name.to_ascii_uppercase().as_str() {
+            "SUMMARY" => title = unescape_ics_text(value),
+            "DTSTART" => {
+                start_seen = true;
+                start = parse_dtstart(params, value, offset_min);
+            }
+            "RRULE" => recurring = true,
+            "STATUS" if value.trim().eq_ignore_ascii_case("CANCELLED") => cancelled = true,
+            _ => {}
+        }
+    }
+    upcoming.sort_by(|a, b| a.start_unix.cmp(&b.start_unix).then(a.title.cmp(&b.title)));
+    upcoming.truncate(3);
+    Ok(CalendarSummary {
+        upcoming,
+        recurring_series,
+        tz_unresolved,
+        total_events,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Tue 2026-12-15 17:05:30 at UTC-5.
+    const NOW: i64 = 1_797_372_330;
+    const OFFSET: i32 = -300;
+
+    #[test]
+    fn notes_store_recent_pinned_first_archived_trashed_hidden() {
+        let text = "crabby-notes-store\tv1\n\
+            next-id\t6\n\
+            notebook\t1\t2563eb\tWork\n\
+            note\t1\t1\t0\t0\t0\t100\t500\t\tOlder note\n\
+            body\t1\tsecret body text\n\
+            note\t2\t-\t1\t0\t0\t100\t400\t\tPinned older\n\
+            note\t3\t-\t0\t0\t0\t100\t900\t\tNewest note\n\
+            note\t4\t-\t0\t1\t0\t100\t999\t\tArchived\n\
+            note\t5\t-\t0\t0\t1\t100\t999\t\tTrashed\n";
+        let s = parse_notes_store(text).unwrap();
+        assert_eq!(s.active, 3);
+        assert_eq!(s.pinned, 1);
+        assert_eq!(
+            s.recent_titles,
+            ["Pinned older", "Newest note", "Older note"]
+        );
+        assert!(parse_notes_store("nope").is_err());
+        assert!(parse_notes_store("crabby-notes-store\tv1\nnote\t1\tbad\n").is_err());
+        assert!(parse_notes_store("crabby-notes-store\tv1\nmystery\t1\n").is_err());
+    }
+
+    #[test]
+    fn clock_next_alarm_respects_days_enabled_and_now() {
+        // Tue 17:05 local. Weekday 07:30 already passed today,
+        // so next is Wed; the 18:15 one-shot today wins.
+        let text = "crabby-clock-alarms 1\n\
+            alarm 1 07:30 0111110 1 Wake up\n\
+            alarm 2 18:15 0000000 1 Gym\n\
+            alarm 3 17:30 0000000 0 Disabled soon\n";
+        let s = parse_clock_alarms(text, NOW, OFFSET).unwrap();
+        assert_eq!((s.enabled, s.total), (2, 3));
+        let next = s.next.unwrap();
+        assert_eq!(next.label, "Gym");
+        assert_eq!(next.days_until, 0);
+        assert_eq!((next.hour, next.minute), (18, 15));
+        // Without the one-shot, weekday alarm lands tomorrow.
+        let text = "crabby-clock-alarms 1\nalarm 1 07:30 0111110 1 Wake up\n";
+        let next = parse_clock_alarms(text, NOW, OFFSET).unwrap().next.unwrap();
+        assert_eq!(next.days_until, 1);
+        assert_eq!(next.weekday, 3); // Wednesday
+                                     // Weekend-only from Tuesday: Saturday is 4 days out.
+        let text = "crabby-clock-alarms 1\nalarm 1 09:00 1000001 1 Weekend\n";
+        let next = parse_clock_alarms(text, NOW, OFFSET).unwrap().next.unwrap();
+        assert_eq!(next.days_until, 4);
+        assert!(parse_clock_alarms("nope", NOW, OFFSET).is_err());
+        assert!(parse_clock_alarms(
+            "crabby-clock-alarms 1\nalarm 1 25:00 0000000 1 X\n",
+            NOW,
+            OFFSET
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn calendar_ics_upcoming_recurring_and_tz_counted_not_guessed() {
+        let text = "BEGIN:VCALENDAR\r\n\
+            VERSION:2.0\r\n\
+            BEGIN:VEVENT\r\n\
+            SUMMARY:Past event\r\n\
+            DTSTART:20261214T150000Z\r\n\
+            END:VEVENT\r\n\
+            BEGIN:VEVENT\r\n\
+            SUMMARY:Design review\\, weekly sync\r\n\
+            DTSTART:20261216T140000Z\r\n\
+            END:VEVENT\r\n\
+            BEGIN:VEVENT\r\n\
+            SUMMARY:All-day deadline\r\n\
+            DTSTART;VALUE=DATE:20261218\r\n\
+            END:VEVENT\r\n\
+            BEGIN:VEVENT\r\n\
+            SUMMARY:Standup\r\n\
+            DTSTART:20261216T143000Z\r\n\
+            RRULE:FREQ=DAILY\r\n\
+            END:VEVENT\r\n\
+            BEGIN:VEVENT\r\n\
+            SUMMARY:Named zone call\r\n\
+            DTSTART;TZID=America/New_York:20261217T100000\r\n\
+            END:VEVENT\r\n\
+            BEGIN:VEVENT\r\n\
+            SUMMARY:Cancelled thing\r\n\
+            DTSTART:20261217T100000Z\r\n\
+            STATUS:CANCELLED\r\n\
+            END:VEVENT\r\n\
+            END:VCALENDAR\r\n";
+        let s = parse_calendar_ics(text, NOW, OFFSET).unwrap();
+        assert_eq!(s.total_events, 5);
+        assert_eq!(s.recurring_series, 1);
+        assert_eq!(s.tz_unresolved, 1);
+        assert_eq!(s.upcoming.len(), 2);
+        assert_eq!(s.upcoming[0].title, "Design review, weekly sync");
+        assert!(!s.upcoming[0].all_day);
+        // 2026-12-16 14:00 UTC = 09:00 at UTC-5.
+        let c = civil_from_unix(s.upcoming[0].start_unix, OFFSET);
+        assert_eq!((c.day, c.hour, c.minute), (16, 9, 0));
+        assert_eq!(s.upcoming[1].title, "All-day deadline");
+        assert!(s.upcoming[1].all_day);
+        assert!(parse_calendar_ics("hello", NOW, OFFSET).is_err());
+    }
+
+    #[test]
+    fn load_suite_data_labels_unavailable_and_unconfigured() {
+        let dir = std::env::temp_dir().join(format!("crabby-widgets-suite-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let notes = dir.join("notes.txt");
+        std::fs::write(&notes, "garbage").unwrap();
+        let paths = SuitePaths {
+            notes_store: Some(notes),
+            clock_store: Some(dir.join("missing.txt")),
+            calendar_ics: None,
+        };
+        let data = load_suite_data(&paths, NOW, OFFSET);
+        assert!(matches!(data.notes, Source::Unavailable(_)));
+        assert!(matches!(data.clock, Source::Unavailable(_)));
+        assert!(matches!(data.calendar, Source::NotConfigured));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

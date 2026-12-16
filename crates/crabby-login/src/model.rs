@@ -9,7 +9,7 @@
 //! dots; characters are validated for class and discarded at the
 //! input boundary. There is no password buffer, hash, file or log
 //! anywhere in this crate. Authentication sits behind the
-//! [`LoginAuthenticator`] trait whose only implementations are a
+//! shared [`Authenticator`] trait whose only implementations are a
 //! fail-closed unavailable stub and a labelled demo stub
 //! ("Preview only: does not log you in"). Power actions are
 //! *planned and confirmed* here, never executed. Real login
@@ -19,6 +19,15 @@
 //!
 //! All state machines take `now` (Unix seconds) so lockout timing
 //! is deterministic in tests.
+
+// Shared login/lock model (single copy in `crabby-auth`):
+// credential entry, lockout, authenticator boundary.
+/// Historical name for the shared authenticator trait.
+pub use crabby_auth::Authenticator as LoginAuthenticator;
+pub use crabby_auth::{
+    AuthContext, AuthOutcome, Authenticator, CredentialEntry, CredentialKind, DemoAuthenticator,
+    LockoutPolicy, LockoutState, UnavailableAuthenticator,
+};
 
 // ---------- users ----------
 
@@ -56,21 +65,7 @@ impl LoginUser {
 
     /// Up-to-two-letter avatar initials drawn in a circle.
     pub fn initials(&self) -> String {
-        let mut out = String::new();
-        for word in self.display_name.split_whitespace().take(2) {
-            if let Some(c) = word.chars().next() {
-                out.extend(c.to_uppercase());
-            }
-        }
-        if out.is_empty() {
-            if let Some(c) = self.username.chars().next() {
-                out.extend(c.to_uppercase());
-            }
-        }
-        if out.is_empty() {
-            out.push('?');
-        }
-        out
+        crabby_auth::initials_for(&self.display_name, &self.username)
     }
 }
 
@@ -162,226 +157,6 @@ pub fn sample_sessions() -> Vec<DesktopSession> {
         DesktopSession::sample("crabby-shell-x11", "Crabby Shell (X11)", SessionKind::X11),
         DesktopSession::sample("recovery", "Recovery Console", SessionKind::Sample),
     ]
-}
-
-// ---------- credential entry (length only, by design) ----------
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CredentialKind {
-    Password,
-    Pin,
-}
-
-impl CredentialKind {
-    pub fn label(self) -> &'static str {
-        match self {
-            CredentialKind::Password => "Password",
-            CredentialKind::Pin => "PIN",
-        }
-    }
-    pub fn min_len(self) -> usize {
-        match self {
-            CredentialKind::Pin => 4,
-            CredentialKind::Password => 1,
-        }
-    }
-    pub fn max_len(self) -> usize {
-        match self {
-            CredentialKind::Pin => 12,
-            CredentialKind::Password => 128,
-        }
-    }
-    pub fn other(self) -> Self {
-        match self {
-            CredentialKind::Pin => CredentialKind::Password,
-            CredentialKind::Password => CredentialKind::Pin,
-        }
-    }
-}
-
-/// Masked credential field model. The typed characters are
-/// intentionally NOT retained: `push` validates the character
-/// class (digits for a PIN, non-control for a password) and
-/// increments a counter, then discards the character. A production
-/// greeter must hand the real buffer to PAM / the OS stack over a
-/// zeroizing, locked-memory path this preview does not implement.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CredentialEntry {
-    pub kind: CredentialKind,
-    len: usize,
-}
-
-impl CredentialEntry {
-    pub fn new(kind: CredentialKind) -> Self {
-        Self { kind, len: 0 }
-    }
-    pub fn len(&self) -> usize {
-        self.len
-    }
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-    pub fn push(&mut self, c: char) -> bool {
-        let ok = match self.kind {
-            CredentialKind::Pin => c.is_ascii_digit(),
-            CredentialKind::Password => !c.is_control(),
-        };
-        if !ok || self.len >= self.kind.max_len() {
-            return false;
-        }
-        self.len += 1;
-        true
-    }
-    pub fn backspace(&mut self) -> bool {
-        if self.len == 0 {
-            return false;
-        }
-        self.len -= 1;
-        true
-    }
-    pub fn clear(&mut self) {
-        self.len = 0;
-    }
-    /// Switching kind always clears: a PIN must never be silently
-    /// reinterpreted as a password or vice versa.
-    pub fn set_kind(&mut self, kind: CredentialKind) {
-        self.kind = kind;
-        self.len = 0;
-    }
-    pub fn is_submittable(&self) -> bool {
-        self.len >= self.kind.min_len()
-    }
-}
-
-// ---------- lockout / backoff ----------
-
-/// Failed-attempt throttling: first `free_attempts` failures are
-/// unthrottled, then `base_secs * 2^n` capped at `max_secs`.
-/// Mirrors the shape of PAM `faillock` / Windows account lockout;
-/// in production the OS stack owns the real counters.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LockoutPolicy {
-    pub free_attempts: u32,
-    pub base_secs: i64,
-    pub max_secs: i64,
-}
-
-impl Default for LockoutPolicy {
-    fn default() -> Self {
-        Self {
-            free_attempts: 3,
-            base_secs: 5,
-            max_secs: 300,
-        }
-    }
-}
-
-impl LockoutPolicy {
-    pub fn delay_after(&self, failures: u32) -> i64 {
-        if failures <= self.free_attempts {
-            return 0;
-        }
-        let n = failures - self.free_attempts - 1;
-        let mut delay = self.base_secs.max(1);
-        for _ in 0..n.min(30) {
-            delay = delay.saturating_mul(2);
-            if delay >= self.max_secs {
-                return self.max_secs;
-            }
-        }
-        delay.min(self.max_secs)
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LockoutState {
-    pub consecutive_failures: u32,
-    pub locked_until_unix: Option<i64>,
-}
-
-impl LockoutState {
-    pub fn remaining_secs(&self, now_unix: i64) -> i64 {
-        self.locked_until_unix
-            .map(|u| (u - now_unix).max(0))
-            .unwrap_or(0)
-    }
-    pub fn is_locked_out(&self, now_unix: i64) -> bool {
-        self.remaining_secs(now_unix) > 0
-    }
-    pub fn record_failure(&mut self, policy: &LockoutPolicy, now_unix: i64) -> i64 {
-        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-        let delay = policy.delay_after(self.consecutive_failures);
-        self.locked_until_unix = if delay > 0 {
-            Some(now_unix + delay)
-        } else {
-            None
-        };
-        delay
-    }
-    pub fn record_success(&mut self) {
-        self.consecutive_failures = 0;
-        self.locked_until_unix = None;
-    }
-}
-
-// ---------- authenticator boundary ----------
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AuthOutcome {
-    Accepted,
-    Rejected,
-    /// No backend wired. Never a wrong credential (no lockout
-    /// penalty) and never success (fail closed).
-    BackendUnavailable,
-}
-
-/// The seam where greetd/PAM (Linux), a Winlogon credential
-/// provider (Windows) or loginwindow (macOS) plugs in. Note the
-/// signature: only the entry *length* crosses it, because this
-/// preview never retains the credential. A production backend
-/// replaces this trait with one that owns the secure buffer and
-/// the PAM conversation; it does not widen this one.
-pub trait LoginAuthenticator {
-    fn verify(
-        &mut self,
-        username: &str,
-        session_id: &str,
-        kind: CredentialKind,
-        entry_len: usize,
-    ) -> AuthOutcome;
-    fn backend_label(&self) -> &'static str;
-}
-
-/// Default: no backend, always unavailable, fail closed.
-pub struct UnavailableAuthenticator;
-
-impl LoginAuthenticator for UnavailableAuthenticator {
-    fn verify(&mut self, _u: &str, _s: &str, _k: CredentialKind, _l: usize) -> AuthOutcome {
-        AuthOutcome::BackendUnavailable
-    }
-    fn backend_label(&self) -> &'static str {
-        "Preview only: does not log you in (no auth backend wired)"
-    }
-}
-
-/// Demo-only stub for previewing the flow. Accepts any submittable
-/// entry, or rejects everything when `reject_all` is set (lockout
-/// preview). Verifies nothing; must never ship as a real backend.
-pub struct DemoAuthenticator {
-    pub reject_all: bool,
-}
-
-impl LoginAuthenticator for DemoAuthenticator {
-    fn verify(&mut self, _u: &str, _s: &str, _k: CredentialKind, _l: usize) -> AuthOutcome {
-        if self.reject_all {
-            AuthOutcome::Rejected
-        } else {
-            AuthOutcome::Accepted
-        }
-    }
-    fn backend_label(&self) -> &'static str {
-        "Preview only: does not log you in (demo stub, verifies nothing)"
-    }
 }
 
 // ---------- power menu: plan + confirm, never execute ----------
@@ -809,7 +584,12 @@ impl GreeterController {
             self.announcement = format!("Enter at least {} characters.", self.entry.kind.min_len());
             return SubmitResult::EntryTooShort;
         }
-        let outcome = auth.verify(&username, &session_id, self.entry.kind, self.entry.len());
+        let outcome = auth.verify(&AuthContext {
+            user_id: &username,
+            session_id: Some(&session_id),
+            kind: self.entry.kind,
+            entry_len: self.entry.len(),
+        });
         self.entry.clear(); // cleared on every submit path
         match outcome {
             AuthOutcome::Accepted => {
@@ -870,7 +650,7 @@ mod tests {
 
     struct RejectAuth;
     impl LoginAuthenticator for RejectAuth {
-        fn verify(&mut self, _u: &str, _s: &str, _k: CredentialKind, _l: usize) -> AuthOutcome {
+        fn verify(&mut self, _ctx: &AuthContext<'_>) -> AuthOutcome {
             AuthOutcome::Rejected
         }
         fn backend_label(&self) -> &'static str {
@@ -951,7 +731,7 @@ mod tests {
         assert!(c.select_user(0));
         assert_eq!(c.current_lockout().consecutive_failures, 4);
         // Demo success resets.
-        let mut demo = DemoAuthenticator { reject_all: false };
+        let mut demo = DemoAuthenticator::new(false, "test stub");
         type_pw(&mut c, "secret");
         assert_eq!(c.submit(&mut demo, t0 + 100), SubmitResult::AcceptedDemo);
         assert_eq!(c.current_lockout(), LockoutState::default());
@@ -961,7 +741,9 @@ mod tests {
     #[test]
     fn unavailable_backend_fails_closed_without_penalty() {
         let mut c = controller();
-        let mut auth = UnavailableAuthenticator;
+        let mut auth = UnavailableAuthenticator::new(
+            "Preview only: does not log you in (no auth backend wired)",
+        );
         assert!(auth.backend_label().contains("does not log you in"));
         for i in 0..6 {
             type_pw(&mut c, "secret");

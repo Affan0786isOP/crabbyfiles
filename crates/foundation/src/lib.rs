@@ -1,12 +1,14 @@
 //! Foundation types for CrabbyFiles: geometry, color, crypto, TLS.
 //!
 //! Shared by the renderer, text engine, UI engine, and application
-//! layers. Pure Rust throughout: our own engine code plus, since
+//! layers. [`audit`] is the persistent hash-chained audit log every
+//! agent surface can adopt (docs/AGENT_AUDIT_PERSISTENCE.md). Pure Rust throughout: our own engine code plus, since
 //! ADR 0002, audited pure-Rust crypto crates behind the internal
 //! APIs in [`crypto`], [`aes`], and [`verify`] (no C, no
 //! frameworks; see docs/DEPENDENCY_AUDIT.md).
 
 pub mod aes;
+pub mod audit;
 pub mod color;
 pub mod config;
 pub mod crypto;

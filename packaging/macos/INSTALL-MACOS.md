@@ -53,8 +53,11 @@ inside the app bundle).
 
 The suite zip contains one `.app` bundle per Crabby suite app
 (CrabbyFiles core plus everyday apps and system tools; the
-Crabby Shell layer only when it was explicitly included at
-packaging time) instead of a single app. There is no `.pkg`
+Crabby Shell layer — shell plus its launcher, notifications,
+quick settings, search, widgets, window management, lock and
+login surface bundles — only when it was explicitly included
+at packaging time) instead of a single app. The lock/login
+bundles are previews, not a secure session lock/greeter. There is no `.pkg`
 installer with a component-choice page yet — that needs
 Developer ID signing/notarization — so picking apps is manual:
 

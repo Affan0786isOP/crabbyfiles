@@ -1,0 +1,1841 @@
+//! Persistent, append-only, hash-chained audit log.
+//!
+//! Shared home rationale: `foundation` is the lowest crate in the
+//! workspace (41 crates depend on it, including `crabby-core` and,
+//! transitively, `crabby-agent`), and it already wraps the audited
+//! pure-Rust SHA-256 (ADR 0002) and the OS randomness source. Every
+//! agent facade can therefore adopt this log without a dependency
+//! cycle or a new external crate. See
+//! `docs/AGENT_AUDIT_PERSISTENCE.md` for the format, threat model,
+//! and anchoring limits.
+//!
+//! Guarantees, when a log is open:
+//! - **Hash chain.** Each entry commits to its predecessor
+//!   (`prev_hash`) and to length-prefixed canonical encodings of all
+//!   its fields, so editing, deleting, or reordering any stored
+//!   entry breaks verification at that point.
+//! - **Monotonic sequence across sessions.** `seq` is recovered
+//!   from the verified tail on open and never resets; each process
+//!   stamps entries with a fresh random `session` id.
+//! - **Anchored head.** A sibling `<log>.head` file records
+//!   `{seq, head}` and is rewritten atomically (temp file + rename
+//!   + directory fsync) after every append, so truncating the tail
+//!   of the log is detectable. The anchor is *local*: an attacker
+//!   who can rewrite both files can forge a consistent pair (see
+//!   the doc's threat model; external anchoring is future work).
+//! - **Durability.** Appends are fsynced before the anchor moves
+//!   (configurable). A crash between the two leaves the anchor
+//!   behind a chain-valid log, which open recovers by re-anchoring;
+//!   an anchor *ahead* of the log is treated as truncation and
+//!   refused.
+//! - **Fail closed, never silent.** Symlinked log/anchor paths are
+//!   refused, files are created `0600` on Unix, a second live
+//!   handle on the same log is refused (advisory file lock), and
+//!   every sink error is returned to the caller. After a failed
+//!   append the handle is poisoned: further appends error until
+//!   the log is reopened and re-verified.
+//! - **Rotation.** Past `max_bytes` the log is archived by rename
+//!   and a new segment starts whose first entry (`audit.rotate`)
+//!   links back to the prior head hash; `seq` continues.
+
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use crate::crypto::Sha256;
+
+/// Domain separator for the entry hash, versioned with the format.
+const HASH_DOMAIN: &[u8] = b"crabby-audit-v1";
+/// Format version written as `"v"` in every record.
+const FORMAT_VERSION: u64 = 1;
+/// Action id of the first entry of a rotated segment.
+pub const ROTATE_ACTION: &str = "audit.rotate";
+/// Default rotation cap: 16 MiB of JSON lines per segment.
+pub const DEFAULT_MAX_BYTES: u64 = 16 * 1024 * 1024;
+/// Stored-field caps. Detail is truncated (with a marker) rather
+/// than rejected so auditing a pathological request still records
+/// that it happened; see the privacy rules in the doc.
+const MAX_ACTOR_BYTES: usize = 256;
+const MAX_ACTION_BYTES: usize = 256;
+const MAX_OUTCOME_BYTES: usize = 64;
+const MAX_DETAIL_BYTES: usize = 2048;
+const TRUNCATION_MARKER: &str = " [truncated]";
+
+/// Tunables for [`PersistentAuditLog::open`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AuditConfig {
+    /// fsync the log (and anchor) on every append. Default true;
+    /// disabling trades crash durability for throughput and is
+    /// only appropriate for tests or explicitly ephemeral hosts.
+    pub fsync: bool,
+    /// Rotate to an archive segment once an append would push the
+    /// log past this many bytes. `0` disables rotation.
+    pub max_bytes: u64,
+}
+
+impl Default for AuditConfig {
+    fn default() -> AuditConfig {
+        AuditConfig {
+            fsync: true,
+            max_bytes: DEFAULT_MAX_BYTES,
+        }
+    }
+}
+
+/// One record as supplied by the caller. `seq`, `session`,
+/// `prev_hash`, and `hash` are assigned by the log.
+#[derive(Clone, Copy, Debug)]
+pub struct AuditRecord<'a> {
+    pub unix_time: i64,
+    pub actor: &'a str,
+    pub action: &'a str,
+    /// Short outcome label, e.g. `completed` / `denied` / `failed`.
+    pub outcome: &'a str,
+    /// Human-readable detail. Must never contain file contents or
+    /// secrets; for query-like input record its length only.
+    pub detail: &'a str,
+}
+
+/// One entry as stored on disk (and returned by a successful
+/// append), with the chain fields filled in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoredEntry {
+    pub seq: u64,
+    pub unix_time: i64,
+    pub session: String,
+    pub actor: String,
+    pub action: String,
+    pub outcome: String,
+    pub detail: String,
+    pub prev_hash: [u8; 32],
+    pub hash: [u8; 32],
+}
+
+impl StoredEntry {
+    pub fn hash_hex(&self) -> String {
+        to_hex(&self.hash)
+    }
+    pub fn prev_hash_hex(&self) -> String {
+        to_hex(&self.prev_hash)
+    }
+}
+
+/// The externally-checkable head of a log: the last sequence number
+/// and its entry hash. This is what the `.head` anchor file holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Anchor {
+    pub seq: u64,
+    pub head: [u8; 32],
+}
+
+impl Anchor {
+    pub fn head_hex(&self) -> String {
+        to_hex(&self.head)
+    }
+}
+
+/// Result of a successful [`verify_file`] / [`PersistentAuditLog::verify`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifyReport {
+    /// Entries in the verified segment.
+    pub entries: u64,
+    /// Sequence number of the first entry (1, or higher for a
+    /// rotated segment; 0 when the segment is empty).
+    pub first_seq: u64,
+    /// Sequence number of the last entry (0 when empty).
+    pub head_seq: u64,
+    pub head: [u8; 32],
+    /// True when the segment starts with an `audit.rotate` genesis
+    /// link to a prior segment instead of the zero genesis.
+    pub rotated_segment: bool,
+}
+
+/// Every way opening, appending to, or verifying a log can fail.
+/// Callers must surface these; nothing in this module swallows a
+/// sink error.
+#[derive(Debug)]
+pub enum AuditError {
+    Io {
+        context: String,
+        source: io::Error,
+    },
+    /// The log or anchor path is a symlink; following it would let
+    /// a planted link redirect the trail. Refused outright.
+    SymlinkRefused {
+        path: PathBuf,
+    },
+    /// Another live handle (this process or another) holds the log.
+    Locked {
+        path: PathBuf,
+    },
+    /// Stored bytes do not parse, or the hash chain / sequence
+    /// continuity is broken: an edit, deletion, or reorder.
+    Corrupt {
+        seq: Option<u64>,
+        reason: String,
+    },
+    /// The anchor records entries the log no longer has: the tail
+    /// was truncated (or the log was replaced with a shorter one).
+    Truncated {
+        anchor_seq: u64,
+        log_seq: u64,
+    },
+    /// Log and anchor disagree about the head at the same seq, or
+    /// the anchor is missing/malformed for a non-empty log.
+    AnchorMismatch {
+        reason: String,
+    },
+    /// The file changed size under this handle despite the lock
+    /// (advisory locks do not stop a non-cooperating writer).
+    ConcurrentModification {
+        expected_bytes: u64,
+        actual_bytes: u64,
+    },
+    /// A previous append failed partway; reopen to re-verify and
+    /// recover before appending again.
+    Poisoned {
+        reason: String,
+    },
+}
+
+impl std::fmt::Display for AuditError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AuditError::Io { context, source } => write!(f, "{context}: {source}"),
+            AuditError::SymlinkRefused { path } => {
+                write!(f, "audit path is a symlink, refusing: {}", path.display())
+            }
+            AuditError::Locked { path } => {
+                write!(f, "audit log already open elsewhere: {}", path.display())
+            }
+            AuditError::Corrupt { seq, reason } => match seq {
+                Some(seq) => write!(f, "audit log corrupt at seq {seq}: {reason}"),
+                None => write!(f, "audit log corrupt: {reason}"),
+            },
+            AuditError::Truncated {
+                anchor_seq,
+                log_seq,
+            } => write!(
+                f,
+                "audit log truncated: anchor records seq {anchor_seq}, log ends at seq {log_seq}"
+            ),
+            AuditError::AnchorMismatch { reason } => {
+                write!(f, "audit anchor mismatch: {reason}")
+            }
+            AuditError::ConcurrentModification {
+                expected_bytes,
+                actual_bytes,
+            } => write!(
+                f,
+                "audit log changed under this handle: expected {expected_bytes} bytes, found {actual_bytes}"
+            ),
+            AuditError::Poisoned { reason } => {
+                write!(f, "audit log handle poisoned by earlier failure ({reason}); reopen to recover")
+            }
+        }
+    }
+}
+
+impl std::error::Error for AuditError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            AuditError::Io { source, .. } => Some(source),
+            _ => None,
+        }
+    }
+}
+
+pub type AuditResult<T> = Result<T, AuditError>;
+
+fn io_err(context: impl Into<String>) -> impl Fn(io::Error) -> AuditError {
+    let context = context.into();
+    move |source| AuditError::Io {
+        context: context.clone(),
+        source,
+    }
+}
+
+// ------------------------------------------------------------ encoding
+
+pub fn to_hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(DIGITS[(b >> 4) as usize] as char);
+        out.push(DIGITS[(b & 0xf) as usize] as char);
+    }
+    out
+}
+
+fn from_hex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    let nibble = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(s.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        out.push((nibble(pair[0])? << 4) | nibble(pair[1])?);
+    }
+    Some(out)
+}
+
+fn hash_from_hex(s: &str) -> Option<[u8; 32]> {
+    from_hex(s)?.try_into().ok()
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Truncate to at most `max` bytes on a char boundary, appending
+/// the truncation marker (counted inside the cap).
+fn cap_field(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.to_string();
+    }
+    let budget = max.saturating_sub(TRUNCATION_MARKER.len());
+    let mut end = budget.min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{}", &s[..end], TRUNCATION_MARKER)
+}
+
+/// Canonical entry hash: SHA-256 over the domain separator, the
+/// previous hash, fixed-width seq/time, and length-prefixed string
+/// fields. Length prefixes make field boundaries unambiguous, so
+/// no two distinct field tuples can collide by concatenation.
+fn entry_hash(
+    prev_hash: &[u8; 32],
+    seq: u64,
+    unix_time: i64,
+    session: &str,
+    actor: &str,
+    action: &str,
+    outcome: &str,
+    detail: &str,
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(HASH_DOMAIN);
+    h.update(prev_hash);
+    h.update(&seq.to_be_bytes());
+    h.update(&unix_time.to_be_bytes());
+    for field in [session, actor, action, outcome, detail] {
+        h.update(&(field.len() as u32).to_be_bytes());
+        h.update(field.as_bytes());
+    }
+    h.finalize()
+}
+
+fn entry_to_line(e: &StoredEntry) -> String {
+    format!(
+        "{{\"v\":{},\"seq\":{},\"ts\":{},\"session\":\"{}\",\"actor\":\"{}\",\"action\":\"{}\",\"outcome\":\"{}\",\"detail\":\"{}\",\"prev\":\"{}\",\"hash\":\"{}\"}}\n",
+        FORMAT_VERSION,
+        e.seq,
+        e.unix_time,
+        json_escape(&e.session),
+        json_escape(&e.actor),
+        json_escape(&e.action),
+        json_escape(&e.outcome),
+        json_escape(&e.detail),
+        to_hex(&e.prev_hash),
+        to_hex(&e.hash),
+    )
+}
+
+fn anchor_to_json(a: &Anchor) -> String {
+    format!(
+        "{{\"v\":{},\"seq\":{},\"head\":\"{}\"}}\n",
+        FORMAT_VERSION,
+        a.seq,
+        to_hex(&a.head)
+    )
+}
+
+// ------------------------------------------------------------ parsing
+//
+// A strict parser for the flat JSON objects this module writes
+// (string and integer values only). Anything else is corruption,
+// including legacy pre-chain JSON lines from older sinks.
+
+enum JsonValue {
+    Str(String),
+    Int(i64),
+}
+
+fn parse_flat_object(line: &str) -> Option<Vec<(String, JsonValue)>> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let skip_ws = |i: &mut usize| {
+        while *i < bytes.len() && matches!(bytes[*i], b' ' | b'\t' | b'\r' | b'\n') {
+            *i += 1;
+        }
+    };
+    fn parse_string(bytes: &[u8], i: &mut usize) -> Option<String> {
+        if bytes.get(*i) != Some(&b'"') {
+            return None;
+        }
+        *i += 1;
+        let mut out = String::new();
+        loop {
+            let b = *bytes.get(*i)?;
+            *i += 1;
+            match b {
+                b'"' => return Some(out),
+                b'\\' => {
+                    let esc = *bytes.get(*i)?;
+                    *i += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000c}'),
+                        b'u' => {
+                            let hex = std::str::from_utf8(bytes.get(*i..*i + 4)?).ok()?;
+                            let mut code = u32::from_str_radix(hex, 16).ok()?;
+                            *i += 4;
+                            // Combine a surrogate pair if present.
+                            if (0xd800..0xdc00).contains(&code)
+                                && bytes.get(*i..*i + 2) == Some(b"\\u".as_slice())
+                            {
+                                let hex2 = std::str::from_utf8(bytes.get(*i + 2..*i + 6)?).ok()?;
+                                let low = u32::from_str_radix(hex2, 16).ok()?;
+                                if (0xdc00..0xe000).contains(&low) {
+                                    code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00);
+                                    *i += 6;
+                                }
+                            }
+                            out.push(char::from_u32(code)?);
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => {
+                    // Copy one UTF-8 scalar; reject raw control chars.
+                    if b < 0x20 {
+                        return None;
+                    }
+                    let start = *i - 1;
+                    let width = if b < 0x80 {
+                        1
+                    } else if b >= 0xf0 {
+                        4
+                    } else if b >= 0xe0 {
+                        3
+                    } else {
+                        2
+                    };
+                    let s = std::str::from_utf8(bytes.get(start..start + width)?).ok()?;
+                    out.push_str(s);
+                    *i = start + width;
+                }
+            }
+        }
+    }
+
+    skip_ws(&mut i);
+    if bytes.get(i) != Some(&b'{') {
+        return None;
+    }
+    i += 1;
+    let mut fields = Vec::new();
+    loop {
+        skip_ws(&mut i);
+        if bytes.get(i) == Some(&b'}') {
+            i += 1;
+            break;
+        }
+        let key = parse_string(bytes, &mut i)?;
+        skip_ws(&mut i);
+        if bytes.get(i) != Some(&b':') {
+            return None;
+        }
+        i += 1;
+        skip_ws(&mut i);
+        let value = if bytes.get(i) == Some(&b'"') {
+            JsonValue::Str(parse_string(bytes, &mut i)?)
+        } else {
+            let start = i;
+            if bytes.get(i) == Some(&b'-') {
+                i += 1;
+            }
+            while bytes.get(i).is_some_and(|b| b.is_ascii_digit()) {
+                i += 1;
+            }
+            if i == start || (i == start + 1 && bytes[start] == b'-') {
+                return None;
+            }
+            JsonValue::Int(line[start..i].parse().ok()?)
+        };
+        fields.push((key, value));
+        skip_ws(&mut i);
+        match bytes.get(i) {
+            Some(&b',') => i += 1,
+            Some(&b'}') => {
+                i += 1;
+                break;
+            }
+            _ => return None,
+        }
+    }
+    skip_ws(&mut i);
+    if i != bytes.len() {
+        return None;
+    }
+    Some(fields)
+}
+
+fn field_str<'a>(fields: &'a [(String, JsonValue)], key: &str) -> Option<&'a str> {
+    fields
+        .iter()
+        .find(|(k, _)| k == key)
+        .and_then(|(_, v)| match v {
+            JsonValue::Str(s) => Some(s.as_str()),
+            JsonValue::Int(_) => None,
+        })
+}
+
+fn field_int(fields: &[(String, JsonValue)], key: &str) -> Option<i64> {
+    fields
+        .iter()
+        .find(|(k, _)| k == key)
+        .and_then(|(_, v)| match v {
+            JsonValue::Int(n) => Some(*n),
+            JsonValue::Str(_) => None,
+        })
+}
+
+fn parse_entry_line(line: &str) -> Option<StoredEntry> {
+    let fields = parse_flat_object(line)?;
+    if fields.len() != 10 {
+        return None; // unknown or duplicate fields are not our format
+    }
+    if field_int(&fields, "v")? != FORMAT_VERSION as i64 {
+        return None;
+    }
+    let seq = u64::try_from(field_int(&fields, "seq")?).ok()?;
+    if seq == 0 {
+        return None;
+    }
+    Some(StoredEntry {
+        seq,
+        unix_time: field_int(&fields, "ts")?,
+        session: field_str(&fields, "session")?.to_string(),
+        actor: field_str(&fields, "actor")?.to_string(),
+        action: field_str(&fields, "action")?.to_string(),
+        outcome: field_str(&fields, "outcome")?.to_string(),
+        detail: field_str(&fields, "detail")?.to_string(),
+        prev_hash: hash_from_hex(field_str(&fields, "prev")?)?,
+        hash: hash_from_hex(field_str(&fields, "hash")?)?,
+    })
+}
+
+fn parse_anchor(text: &str) -> Option<Anchor> {
+    let fields = parse_flat_object(text.trim())?;
+    if fields.len() != 3 {
+        return None;
+    }
+    if field_int(&fields, "v")? != FORMAT_VERSION as i64 {
+        return None;
+    }
+    Some(Anchor {
+        seq: u64::try_from(field_int(&fields, "seq")?).ok()?,
+        head: hash_from_hex(field_str(&fields, "head")?)?,
+    })
+}
+
+/// Outcome of scanning raw log bytes.
+struct Scan {
+    entries: Vec<StoredEntry>,
+    /// Bytes covered by complete, newline-terminated lines.
+    complete_bytes: u64,
+    /// A trailing partial/unparseable chunk follows the complete
+    /// lines (torn write or tampering; the anchor decides which).
+    torn_tail: bool,
+}
+
+/// Parse and chain-verify raw log bytes. A trailing chunk that is
+/// not a complete newline-terminated parseable line is reported as
+/// a torn tail rather than corruption; every complete line must
+/// parse and chain correctly.
+fn scan_log(bytes: &[u8]) -> AuditResult<Scan> {
+    let mut entries: Vec<StoredEntry> = Vec::new();
+    let mut offset = 0usize;
+    let mut torn_tail = false;
+    while offset < bytes.len() {
+        let Some(nl) = bytes[offset..].iter().position(|&b| b == b'\n') else {
+            torn_tail = true;
+            break;
+        };
+        let line = &bytes[offset..offset + nl];
+        let is_last_chunk = offset + nl + 1 == bytes.len();
+        let parsed = std::str::from_utf8(line).ok().and_then(parse_entry_line);
+        match parsed {
+            Some(entry) => {
+                verify_chain_link(&entries, &entry)?;
+                entries.push(entry);
+                offset += nl + 1;
+            }
+            None if is_last_chunk => {
+                // Complete-looking line that does not parse, at the
+                // very tail: could be a torn write that happened to
+                // include the newline, or tampering. The anchor
+                // check in the caller distinguishes them.
+                torn_tail = true;
+                break;
+            }
+            None => {
+                return Err(AuditError::Corrupt {
+                    seq: entries.last().map(|e| e.seq + 1),
+                    reason: "unparseable entry (edited, or a legacy pre-chain audit line; \
+                             move the old file aside to start a chained log)"
+                        .to_string(),
+                });
+            }
+        }
+    }
+    Ok(Scan {
+        entries,
+        complete_bytes: offset as u64,
+        torn_tail,
+    })
+}
+
+/// Check one entry against its predecessor (or the segment genesis
+/// rules for the first entry).
+fn verify_chain_link(prev: &[StoredEntry], entry: &StoredEntry) -> AuditResult<()> {
+    let corrupt = |reason: &str| AuditError::Corrupt {
+        seq: Some(entry.seq),
+        reason: reason.to_string(),
+    };
+    match prev.last() {
+        None => {
+            if entry.action == ROTATE_ACTION {
+                // Rotated segment: prev_hash links to the prior
+                // segment's head, named in the detail for humans.
+                if entry.seq == 1 {
+                    return Err(corrupt("rotation genesis at seq 1"));
+                }
+            } else if entry.seq != 1 || entry.prev_hash != [0u8; 32] {
+                return Err(corrupt(
+                    "first entry is neither the zero genesis (seq 1) nor a rotation link; \
+                     head of log may have been deleted",
+                ));
+            }
+        }
+        Some(p) => {
+            if entry.seq != p.seq + 1 {
+                return Err(corrupt(&format!(
+                    "sequence discontinuity: expected {}, found {} (entry deleted or reordered)",
+                    p.seq + 1,
+                    entry.seq
+                )));
+            }
+            if entry.prev_hash != p.hash {
+                return Err(corrupt(
+                    "prev_hash does not match predecessor (entry edited, deleted, or reordered)",
+                ));
+            }
+        }
+    }
+    let recomputed = entry_hash(
+        &entry.prev_hash,
+        entry.seq,
+        entry.unix_time,
+        &entry.session,
+        &entry.actor,
+        &entry.action,
+        &entry.outcome,
+        &entry.detail,
+    );
+    if recomputed != entry.hash {
+        return Err(corrupt("entry hash mismatch (entry was edited)"));
+    }
+    Ok(())
+}
+
+fn report_of(entries: &[StoredEntry]) -> VerifyReport {
+    match (entries.first(), entries.last()) {
+        (Some(first), Some(last)) => VerifyReport {
+            entries: entries.len() as u64,
+            first_seq: first.seq,
+            head_seq: last.seq,
+            head: last.hash,
+            rotated_segment: first.action == ROTATE_ACTION,
+        },
+        _ => VerifyReport {
+            entries: 0,
+            first_seq: 0,
+            head_seq: 0,
+            head: [0u8; 32],
+            rotated_segment: false,
+        },
+    }
+}
+
+/// Cross-check a scanned segment against an anchor, if one is
+/// supplied. `allow_anchor_behind` is for open-time crash recovery;
+/// strict verification requires exact agreement.
+fn check_anchor(
+    entries: &[StoredEntry],
+    anchor: &Anchor,
+    allow_anchor_behind: bool,
+) -> AuditResult<()> {
+    let head_seq = entries.last().map(|e| e.seq).unwrap_or(0);
+    if anchor.seq > head_seq {
+        return Err(AuditError::Truncated {
+            anchor_seq: anchor.seq,
+            log_seq: head_seq,
+        });
+    }
+    if anchor.seq == 0 {
+        if anchor.head != [0u8; 32] {
+            return Err(AuditError::AnchorMismatch {
+                reason: "anchor seq 0 with a non-zero head".to_string(),
+            });
+        }
+        if head_seq > 0 && !allow_anchor_behind {
+            return Err(AuditError::AnchorMismatch {
+                reason: format!("anchor is at genesis but log has {head_seq} entries"),
+            });
+        }
+        return Ok(());
+    }
+    // Rotation crash window: the new segment is in place but the
+    // anchor still names the prior segment's head, which the
+    // rotation genesis commits to via prev_hash.
+    if let Some(first) = entries.first() {
+        if first.action == ROTATE_ACTION
+            && first.seq == anchor.seq + 1
+            && first.prev_hash == anchor.head
+        {
+            if allow_anchor_behind {
+                return Ok(());
+            }
+            return Err(AuditError::AnchorMismatch {
+                reason: format!(
+                    "anchor is behind the log (anchor seq {}, log seq {}):                      crash during rotation anchoring",
+                    anchor.seq, head_seq
+                ),
+            });
+        }
+    }
+    // Otherwise the entry the anchor names must be present in this
+    // segment with that hash.
+    match entries.iter().find(|e| e.seq == anchor.seq) {
+        Some(e) if e.hash == anchor.head => {}
+        Some(_) => {
+            return Err(AuditError::AnchorMismatch {
+                reason: format!("anchor head does not match log entry at seq {}", anchor.seq),
+            });
+        }
+        None => {
+            return Err(AuditError::AnchorMismatch {
+                reason: format!(
+                    "anchor names seq {} which is not in this segment ({}..={})",
+                    anchor.seq,
+                    entries.first().map(|e| e.seq).unwrap_or(0),
+                    head_seq
+                ),
+            });
+        }
+    }
+    if anchor.seq < head_seq && !allow_anchor_behind {
+        return Err(AuditError::AnchorMismatch {
+            reason: format!(
+                "anchor is behind the log (anchor seq {}, log seq {}): \
+                 crash before anchoring, or entries appended without anchoring",
+                anchor.seq, head_seq
+            ),
+        });
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------ filesystem
+
+/// The anchor path for a log path: `<log>.head` beside it.
+pub fn anchor_path_for(log_path: &Path) -> PathBuf {
+    let mut name = log_path.as_os_str().to_os_string();
+    name.push(".head");
+    PathBuf::from(name)
+}
+
+fn staging_path_for(log_path: &Path) -> PathBuf {
+    let mut name = log_path.as_os_str().to_os_string();
+    name.push(".new");
+    PathBuf::from(name)
+}
+
+/// Refuse if `path` exists as a symlink. Missing is fine.
+fn refuse_symlink(path: &Path) -> AuditResult<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(AuditError::SymlinkRefused {
+            path: path.to_path_buf(),
+        }),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(io_err(format!("stat {}", path.display()))(e)),
+    }
+}
+
+/// Take the advisory exclusive lock, mapping contention to
+/// [`AuditError::Locked`].
+fn lock_exclusive(file: &File, path: &Path) -> AuditResult<()> {
+    match file.try_lock() {
+        Ok(()) => Ok(()),
+        Err(fs::TryLockError::WouldBlock) => Err(AuditError::Locked {
+            path: path.to_path_buf(),
+        }),
+        Err(fs::TryLockError::Error(e)) => {
+            Err(io_err(format!("lock audit log {}", path.display()))(e))
+        }
+    }
+}
+
+fn exists(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+/// OpenOptions with `0600` creation mode and `O_NOFOLLOW` on Unix.
+/// The no-follow flag closes the check-then-open race for the final
+/// component; on Windows there is no std equivalent, so the
+/// `refuse_symlink` pre-check is the (documented) best effort.
+fn secure_options() -> OpenOptions {
+    let mut opts = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        opts.custom_flags(0o400000); // O_NOFOLLOW
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
+        opts.custom_flags(0x0100); // O_NOFOLLOW
+    }
+    opts
+}
+
+/// Tighten an existing file to `0600` on Unix if it is wider.
+fn tighten_perms(file: &File, path: &Path) -> AuditResult<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = file
+            .metadata()
+            .map_err(io_err(format!("stat {}", path.display())))?;
+        if meta.permissions().mode() & 0o077 != 0 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(io_err(format!("chmod 0600 {}", path.display())))?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (file, path);
+    Ok(())
+}
+
+/// fsync a directory so a rename/creation inside it is durable.
+/// Unix only; Windows has no std equivalent (documented limit).
+fn sync_dir(dir: &Path) -> AuditResult<()> {
+    #[cfg(unix)]
+    {
+        let d = File::open(dir).map_err(io_err(format!("open dir {}", dir.display())))?;
+        d.sync_all()
+            .map_err(io_err(format!("fsync dir {}", dir.display())))?;
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+    Ok(())
+}
+
+fn parent_dir(path: &Path) -> AuditResult<PathBuf> {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => Ok(p.to_path_buf()),
+        _ => std::env::current_dir().map_err(io_err("current dir")),
+    }
+}
+
+/// Atomically replace the anchor file: write a fresh `0600` temp
+/// file in the same directory, fsync it, rename over the anchor,
+/// fsync the directory. A symlinked anchor is refused first
+/// (rename would replace the link itself on Unix, but refusing is
+/// the clearer signal that something planted it).
+fn write_anchor(anchor_path: &Path, anchor: &Anchor, fsync: bool) -> AuditResult<()> {
+    refuse_symlink(anchor_path)?;
+    let dir = parent_dir(anchor_path)?;
+    static TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tmp = dir.join(format!(
+        ".crabby-audit-head-{}-{}-{}.tmp",
+        std::process::id(),
+        anchor.seq,
+        TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+    ));
+    let _ = fs::remove_file(&tmp); // stale temp from a crashed write
+    let mut opts = secure_options();
+    opts.write(true).create_new(true);
+    let mut f = opts
+        .open(&tmp)
+        .map_err(io_err(format!("create anchor temp {}", tmp.display())))?;
+    let write_result = (|| -> AuditResult<()> {
+        f.write_all(anchor_to_json(anchor).as_bytes())
+            .map_err(io_err("write anchor"))?;
+        if fsync {
+            f.sync_all().map_err(io_err("fsync anchor"))?;
+        }
+        Ok(())
+    })();
+    drop(f);
+    if let Err(e) = write_result {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    fs::rename(&tmp, anchor_path).map_err(io_err(format!(
+        "rename anchor into {}",
+        anchor_path.display()
+    )))?;
+    if fsync {
+        sync_dir(&dir)?;
+    }
+    Ok(())
+}
+
+fn read_anchor(anchor_path: &Path) -> AuditResult<Option<Anchor>> {
+    refuse_symlink(anchor_path)?;
+    match fs::read_to_string(anchor_path) {
+        Ok(text) => match parse_anchor(&text) {
+            Some(a) => Ok(Some(a)),
+            None => Err(AuditError::AnchorMismatch {
+                reason: format!("anchor file is malformed: {}", anchor_path.display()),
+            }),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io_err(format!("read anchor {}", anchor_path.display()))(e)),
+    }
+}
+
+fn new_session_id() -> String {
+    let mut raw = [0u8; 16];
+    if crate::tls::fill_random(&mut raw).is_ok() {
+        return to_hex(&raw);
+    }
+    // Session ids only need to distinguish processes in the trail,
+    // not to be secret; fall back to pid + time if the OS RNG is
+    // unavailable rather than failing the audit open.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seed = format!("{}:{nanos}", std::process::id());
+    to_hex(&crate::crypto::sha256(seed.as_bytes())[..16])
+}
+
+// ------------------------------------------------------------ the log
+
+/// An open persistent audit log. Holds an advisory exclusive lock
+/// for its lifetime; drop releases it. Not `Sync`: serialize
+/// appends through one handle (hosts already serialize calls).
+pub struct PersistentAuditLog {
+    path: PathBuf,
+    anchor_path: PathBuf,
+    file: File,
+    config: AuditConfig,
+    session: String,
+    /// Seq of the last entry (0 = empty log).
+    seq: u64,
+    head: [u8; 32],
+    /// Current file size, tracked to detect foreign writes.
+    bytes: u64,
+    /// Set when open truncated a torn, unanchored tail (crash
+    /// mid-append). Surfaced so hosts can log the recovery.
+    recovered_torn_tail: bool,
+    poisoned: Option<String>,
+}
+
+impl PersistentAuditLog {
+    /// Open (creating if needed) the log at `path`, verifying the
+    /// full chain and the `<path>.head` anchor before returning.
+    /// The parent directory must already exist; hosts choose a
+    /// location outside any agent-writable root.
+    pub fn open(path: impl Into<PathBuf>, config: AuditConfig) -> AuditResult<PersistentAuditLog> {
+        let path = path.into();
+        let anchor_path = anchor_path_for(&path);
+        let dir = parent_dir(&path)?;
+        if !dir.is_dir() {
+            return Err(AuditError::Io {
+                context: format!("audit log parent does not exist: {}", dir.display()),
+                source: io::Error::new(io::ErrorKind::NotFound, "parent directory missing"),
+            });
+        }
+        refuse_symlink(&path)?;
+        refuse_symlink(&anchor_path)?;
+        Self::recover_rotation_staging(&path, &anchor_path)?;
+
+        // Create-or-open. create_new first so a fresh log is born
+        // 0600 with no window; fall back to opening the existing
+        // file (still O_NOFOLLOW on Unix).
+        let mut create_opts = secure_options();
+        create_opts.read(true).append(true).create_new(true);
+        let (mut file, created) = match create_opts.open(&path) {
+            Ok(f) => (f, true),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                let mut opts = secure_options();
+                opts.read(true).append(true);
+                let f = opts
+                    .open(&path)
+                    .map_err(io_err(format!("open audit log {}", path.display())))?;
+                (f, false)
+            }
+            Err(e) => return Err(io_err(format!("create audit log {}", path.display()))(e)),
+        };
+        // One live writer per log. try_lock is advisory (flock /
+        // LockFileEx): cooperating handles serialize by refusal,
+        // and append() additionally checks the file size so a
+        // non-cooperating writer is detected, not silently merged.
+        lock_exclusive(&file, &path)?;
+        tighten_perms(&file, &path)?;
+        if created && config.fsync {
+            sync_dir(&dir)?;
+        }
+
+        let mut raw = Vec::new();
+        file.seek(SeekFrom::Start(0))
+            .map_err(io_err("seek audit log"))?;
+        file.read_to_end(&mut raw)
+            .map_err(io_err("read audit log"))?;
+        let scan = scan_log(&raw)?;
+        let anchor = read_anchor(&anchor_path)?;
+
+        let mut recovered_torn_tail = false;
+        let mut bytes = raw.len() as u64;
+        match (&anchor, scan.entries.is_empty()) {
+            (None, true) => {
+                // Fresh log: anchor the genesis so later truncation
+                // to empty is detectable from the start.
+                write_anchor(
+                    &anchor_path,
+                    &Anchor {
+                        seq: 0,
+                        head: [0u8; 32],
+                    },
+                    config.fsync,
+                )?;
+            }
+            (None, false) => {
+                return Err(AuditError::AnchorMismatch {
+                    reason: format!(
+                        "anchor file missing for non-empty log {} (deleted, or log copied \
+                         without its .head); refusing to trust or extend it",
+                        path.display()
+                    ),
+                });
+            }
+            (Some(anchor), _) => {
+                if scan.torn_tail {
+                    // A torn tail is recoverable only if the anchor
+                    // does not cover it: the append never completed,
+                    // so nothing anchored is being discarded.
+                    let complete_seq = scan.entries.last().map(|e| e.seq).unwrap_or(0);
+                    if anchor.seq > complete_seq {
+                        return Err(AuditError::Corrupt {
+                            seq: Some(complete_seq + 1),
+                            reason: "anchored entry is torn/unparseable".to_string(),
+                        });
+                    }
+                    check_anchor(&scan.entries, anchor, true)?;
+                    file.set_len(scan.complete_bytes)
+                        .map_err(io_err("truncate torn audit tail"))?;
+                    if config.fsync {
+                        file.sync_all().map_err(io_err("fsync audit log"))?;
+                    }
+                    bytes = scan.complete_bytes;
+                    recovered_torn_tail = true;
+                } else {
+                    // Anchor-behind is the crash-between-append-and-
+                    // anchor window: chain-valid, recover by
+                    // re-anchoring below. Anchor-ahead is
+                    // truncation and errors inside check_anchor.
+                    check_anchor(&scan.entries, anchor, true)?;
+                }
+                let head_seq = scan.entries.last().map(|e| e.seq).unwrap_or(0);
+                if anchor.seq < head_seq {
+                    let last = scan.entries.last().expect("head_seq > 0");
+                    write_anchor(
+                        &anchor_path,
+                        &Anchor {
+                            seq: last.seq,
+                            head: last.hash,
+                        },
+                        config.fsync,
+                    )?;
+                }
+            }
+        }
+
+        let (seq, head) = match scan.entries.last() {
+            Some(last) => (last.seq, last.hash),
+            None => (0, [0u8; 32]),
+        };
+        Ok(PersistentAuditLog {
+            path,
+            anchor_path,
+            file,
+            config,
+            session: new_session_id(),
+            seq,
+            head,
+            bytes,
+            recovered_torn_tail,
+            poisoned: None,
+        })
+    }
+
+    /// Rotation staging recovery. Rotation writes the next segment
+    /// to `<log>.new`, renames `<log>` to its archive, then renames
+    /// `<log>.new` into place. A crash can leave:
+    /// - staging beside an intact log: the rotation never
+    ///   committed; discard the staging file.
+    /// - staging with no log: the archive rename committed but the
+    ///   staging rename did not; move staging into place (its
+    ///   genesis link is verified by the normal open path).
+    fn recover_rotation_staging(path: &Path, anchor_path: &Path) -> AuditResult<()> {
+        let staging = staging_path_for(path);
+        if !exists(&staging) {
+            return Ok(());
+        }
+        refuse_symlink(&staging)?;
+        if exists(path) {
+            fs::remove_file(&staging).map_err(io_err(format!(
+                "discard stale rotation staging {}",
+                staging.display()
+            )))?;
+        } else if exists(anchor_path) {
+            fs::rename(&staging, path).map_err(io_err(format!(
+                "recover rotation staging into {}",
+                path.display()
+            )))?;
+        } else {
+            // No log and no anchor: nothing was ever anchored;
+            // staging alone is not a trail. Discard it.
+            fs::remove_file(&staging).map_err(io_err(format!(
+                "discard orphan rotation staging {}",
+                staging.display()
+            )))?;
+        }
+        Ok(())
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    pub fn anchor_path(&self) -> &Path {
+        &self.anchor_path
+    }
+    pub fn session(&self) -> &str {
+        &self.session
+    }
+    /// Current anchored head (last seq + entry hash).
+    pub fn head(&self) -> Anchor {
+        Anchor {
+            seq: self.seq,
+            head: self.head,
+        }
+    }
+    pub fn recovered_torn_tail(&self) -> bool {
+        self.recovered_torn_tail
+    }
+    /// Why this handle is poisoned, if a previous append failed.
+    pub fn poisoned_reason(&self) -> Option<&str> {
+        self.poisoned.as_deref()
+    }
+
+    /// Append one record: assign seq/session, chain, write, fsync
+    /// (per config), then atomically move the anchor. The entry is
+    /// durable and anchored before this returns `Ok`. Any failure
+    /// is returned and poisons the handle.
+    pub fn append(&mut self, record: AuditRecord<'_>) -> AuditResult<StoredEntry> {
+        if let Some(reason) = &self.poisoned {
+            return Err(AuditError::Poisoned {
+                reason: reason.clone(),
+            });
+        }
+        match self.append_inner(record) {
+            Ok(entry) => Ok(entry),
+            Err(e) => {
+                self.poisoned = Some(e.to_string());
+                Err(e)
+            }
+        }
+    }
+
+    fn append_inner(&mut self, record: AuditRecord<'_>) -> AuditResult<StoredEntry> {
+        // Detect a non-cooperating writer before chaining onto a
+        // head that is no longer the file's tail.
+        let actual = self
+            .file
+            .metadata()
+            .map_err(io_err("stat audit log"))?
+            .len();
+        if actual != self.bytes {
+            return Err(AuditError::ConcurrentModification {
+                expected_bytes: self.bytes,
+                actual_bytes: actual,
+            });
+        }
+        let entry = self.build_entry(record, self.seq + 1, self.head);
+        let line = entry_to_line(&entry);
+        if self.config.max_bytes > 0
+            && self.bytes > 0
+            && self.bytes + line.len() as u64 > self.config.max_bytes
+        {
+            self.rotate(record.unix_time)?;
+            // Rotation consumed one seq for its genesis entry.
+            let entry = self.build_entry(record, self.seq + 1, self.head);
+            return self.write_entry(entry);
+        }
+        self.write_entry(entry)
+    }
+
+    fn build_entry(&self, record: AuditRecord<'_>, seq: u64, prev_hash: [u8; 32]) -> StoredEntry {
+        let actor = cap_field(record.actor, MAX_ACTOR_BYTES);
+        let action = cap_field(record.action, MAX_ACTION_BYTES);
+        let outcome = cap_field(record.outcome, MAX_OUTCOME_BYTES);
+        let detail = cap_field(record.detail, MAX_DETAIL_BYTES);
+        let hash = entry_hash(
+            &prev_hash,
+            seq,
+            record.unix_time,
+            &self.session,
+            &actor,
+            &action,
+            &outcome,
+            &detail,
+        );
+        StoredEntry {
+            seq,
+            unix_time: record.unix_time,
+            session: self.session.clone(),
+            actor,
+            action,
+            outcome,
+            detail,
+            prev_hash,
+            hash,
+        }
+    }
+
+    fn write_entry(&mut self, entry: StoredEntry) -> AuditResult<StoredEntry> {
+        let line = entry_to_line(&entry);
+        self.file
+            .write_all(line.as_bytes())
+            .map_err(io_err("append audit entry"))?;
+        if self.config.fsync {
+            self.file.sync_all().map_err(io_err("fsync audit log"))?;
+        }
+        // Anchor after the entry is durable. If this fails, the
+        // entry is in the log but unanchored; the handle poisons
+        // and reopen recovers by re-anchoring the valid chain.
+        write_anchor(
+            &self.anchor_path,
+            &Anchor {
+                seq: entry.seq,
+                head: entry.hash,
+            },
+            self.config.fsync,
+        )?;
+        self.seq = entry.seq;
+        self.head = entry.hash;
+        self.bytes += line.len() as u64;
+        Ok(entry)
+    }
+
+    /// Archive the current segment and start a new one whose first
+    /// entry links to the prior head. Archives are named
+    /// `<log>.<last_seq>.archive` (`.1`, `.2`, … on collision) and
+    /// are never deleted by this module; retention is the
+    /// operator's policy.
+    fn rotate(&mut self, unix_time: i64) -> AuditResult<()> {
+        let prior = self.head();
+        let genesis = self.build_entry(
+            AuditRecord {
+                unix_time,
+                actor: "crabby-audit",
+                action: ROTATE_ACTION,
+                outcome: "completed",
+                detail: &format!("prior_seq={} prior_head={}", prior.seq, to_hex(&prior.head)),
+            },
+            prior.seq + 1,
+            prior.head,
+        );
+        // Stage the new segment beside the log and make it durable
+        // before either rename, so a crash leaves a recoverable
+        // state (see recover_rotation_staging).
+        let staging = staging_path_for(&self.path);
+        refuse_symlink(&staging)?;
+        let _ = fs::remove_file(&staging);
+        let genesis_line = entry_to_line(&genesis);
+        {
+            let mut opts = secure_options();
+            opts.write(true).create_new(true);
+            let mut f = opts.open(&staging).map_err(io_err(format!(
+                "create rotation staging {}",
+                staging.display()
+            )))?;
+            f.write_all(genesis_line.as_bytes())
+                .map_err(io_err("write rotation genesis"))?;
+            if self.config.fsync {
+                f.sync_all().map_err(io_err("fsync rotation staging"))?;
+            }
+        }
+        let archive = self.archive_path(prior.seq);
+        if self.config.fsync {
+            self.file.sync_all().map_err(io_err("fsync audit log"))?;
+        }
+        fs::rename(&self.path, &archive).map_err(io_err(format!(
+            "archive audit segment to {}",
+            archive.display()
+        )))?;
+        fs::rename(&staging, &self.path).map_err(io_err(format!(
+            "move new audit segment into {}",
+            self.path.display()
+        )))?;
+        if self.config.fsync {
+            sync_dir(&parent_dir(&self.path)?)?;
+        }
+        // Reopen + relock the new segment (the old handle now
+        // points at the archive inode).
+        let mut opts = secure_options();
+        opts.read(true).append(true);
+        let file = opts.open(&self.path).map_err(io_err(format!(
+            "open new audit segment {}",
+            self.path.display()
+        )))?;
+        lock_exclusive(&file, &self.path)?;
+        self.file = file;
+        self.seq = genesis.seq;
+        self.head = genesis.hash;
+        self.bytes = genesis_line.len() as u64;
+        write_anchor(
+            &self.anchor_path,
+            &Anchor {
+                seq: genesis.seq,
+                head: genesis.hash,
+            },
+            self.config.fsync,
+        )?;
+        Ok(())
+    }
+
+    fn archive_path(&self, last_seq: u64) -> PathBuf {
+        let base = format!("{}.{}.archive", self.path.display(), last_seq);
+        if !exists(Path::new(&base)) {
+            return PathBuf::from(base);
+        }
+        for n in 1.. {
+            let candidate = format!("{base}.{n}");
+            if !exists(Path::new(&candidate)) {
+                return PathBuf::from(candidate);
+            }
+        }
+        unreachable!()
+    }
+
+    /// Re-read the log and anchor from disk and verify them
+    /// strictly (anchor must match the head exactly). Detects
+    /// edits/reorders/deletions (chain), tail truncation (anchor
+    /// ahead), and unanchored appends (anchor behind).
+    pub fn verify(&self) -> AuditResult<VerifyReport> {
+        verify_file(&self.path, Some(&self.anchor_path))
+    }
+}
+
+/// Verify a log segment on disk without opening it for append.
+/// With `anchor_path`, the anchor must match the segment head
+/// exactly; without one, only the internal chain is checked (the
+/// mode for archived segments, whose head is committed by the next
+/// segment's rotation genesis). A torn tail is corruption here:
+/// strict verification never discards bytes.
+pub fn verify_file(log_path: &Path, anchor_path: Option<&Path>) -> AuditResult<VerifyReport> {
+    refuse_symlink(log_path)?;
+    let raw = fs::read(log_path).map_err(io_err(format!("read {}", log_path.display())))?;
+    let scan = scan_log(&raw)?;
+    if scan.torn_tail {
+        return Err(AuditError::Corrupt {
+            seq: scan.entries.last().map(|e| e.seq + 1),
+            reason: "torn or unparseable tail".to_string(),
+        });
+    }
+    if let Some(anchor_path) = anchor_path {
+        match read_anchor(anchor_path)? {
+            Some(anchor) => check_anchor(&scan.entries, &anchor, false)?,
+            None if scan.entries.is_empty() => {}
+            None => {
+                return Err(AuditError::AnchorMismatch {
+                    reason: format!("anchor file missing: {}", anchor_path.display()),
+                });
+            }
+        }
+    }
+    Ok(report_of(&scan.entries))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> TempDir {
+            let n = COUNTER.fetch_add(1, Ordering::SeqCst);
+            let dir = std::env::temp_dir().join(format!(
+                "crabby-audit-test-{}-{tag}-{n}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            TempDir(dir)
+        }
+        fn log(&self) -> PathBuf {
+            self.0.join("audit.jsonl")
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn record<'a>(action: &'a str, detail: &'a str) -> AuditRecord<'a> {
+        AuditRecord {
+            unix_time: 1_700_000_000,
+            actor: "tester",
+            action,
+            outcome: "completed",
+            detail,
+        }
+    }
+
+    fn open(path: &Path) -> PersistentAuditLog {
+        PersistentAuditLog::open(path.to_path_buf(), AuditConfig::default()).unwrap()
+    }
+
+    #[test]
+    fn append_reopen_seq_continuity_and_session_change() {
+        let dir = TempDir::new("continuity");
+        let path = dir.log();
+        let session1;
+        {
+            let mut log = open(&path);
+            session1 = log.session().to_string();
+            let e1 = log.append(record("files.list", "a")).unwrap();
+            let e2 = log.append(record("files.copy", "b")).unwrap();
+            assert_eq!((e1.seq, e2.seq), (1, 2));
+            assert_eq!(e1.prev_hash, [0u8; 32]);
+            assert_eq!(e2.prev_hash, e1.hash);
+            assert_eq!(log.head().seq, 2);
+        }
+        {
+            let mut log = open(&path);
+            assert_ne!(log.session(), session1, "new process, new session id");
+            let e3 = log.append(record("files.trash", "c")).unwrap();
+            assert_eq!(e3.seq, 3, "seq continues across sessions");
+            let report = log.verify().unwrap();
+            assert_eq!(report.entries, 3);
+            assert_eq!(report.head_seq, 3);
+            assert!(!report.rotated_segment);
+        }
+        // Anchor on disk names the head.
+        let anchor = read_anchor(&anchor_path_for(&path)).unwrap().unwrap();
+        assert_eq!(anchor.seq, 3);
+    }
+
+    #[test]
+    fn tamper_edit_delete_reorder_truncate_detected() {
+        let dir = TempDir::new("tamper");
+        let path = dir.log();
+        {
+            let mut log = open(&path);
+            for i in 0..4 {
+                log.append(record("files.list", &format!("entry {i}")))
+                    .unwrap();
+            }
+        }
+        let original = fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = original.lines().collect();
+        let anchor = anchor_path_for(&path);
+
+        // Edit a detail in place.
+        let edited = original.replacen("entry 1", "entry X", 1);
+        fs::write(&path, &edited).unwrap();
+        assert!(matches!(
+            verify_file(&path, Some(&anchor)),
+            Err(AuditError::Corrupt { seq: Some(2), .. })
+        ));
+        assert!(PersistentAuditLog::open(&path, AuditConfig::default()).is_err());
+
+        // Delete a middle entry.
+        let deleted = format!("{}\n{}\n{}\n", lines[0], lines[2], lines[3]);
+        fs::write(&path, &deleted).unwrap();
+        assert!(matches!(
+            verify_file(&path, Some(&anchor)),
+            Err(AuditError::Corrupt { .. })
+        ));
+
+        // Reorder two entries.
+        let reordered = format!("{}\n{}\n{}\n{}\n", lines[0], lines[2], lines[1], lines[3]);
+        fs::write(&path, &reordered).unwrap();
+        assert!(matches!(
+            verify_file(&path, Some(&anchor)),
+            Err(AuditError::Corrupt { .. })
+        ));
+
+        // Truncate the tail: chain still valid, anchor catches it.
+        let truncated = format!("{}\n{}\n", lines[0], lines[1]);
+        fs::write(&path, &truncated).unwrap();
+        assert!(
+            verify_file(&path, None).is_ok(),
+            "chain alone cannot see truncation"
+        );
+        assert!(matches!(
+            verify_file(&path, Some(&anchor)),
+            Err(AuditError::Truncated {
+                anchor_seq: 4,
+                log_seq: 2
+            })
+        ));
+        assert!(matches!(
+            PersistentAuditLog::open(&path, AuditConfig::default()),
+            Err(AuditError::Truncated { .. })
+        ));
+
+        // Delete the anchor: refuse to trust the log.
+        fs::write(&path, &original).unwrap();
+        fs::remove_file(&anchor).unwrap();
+        assert!(matches!(
+            PersistentAuditLog::open(&path, AuditConfig::default()),
+            Err(AuditError::AnchorMismatch { .. })
+        ));
+    }
+
+    #[test]
+    fn torn_tail_recovered_only_when_unanchored() {
+        let dir = TempDir::new("torn");
+        let path = dir.log();
+        {
+            let mut log = open(&path);
+            log.append(record("a", "one")).unwrap();
+            log.append(record("b", "two")).unwrap();
+        }
+        // Simulate a crash mid-append: partial third line, anchor
+        // still at seq 2.
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(b"{\"v\":1,\"seq\":3,\"ts\":").unwrap();
+        drop(f);
+        {
+            let mut log = open(&path);
+            assert!(log.recovered_torn_tail());
+            let e = log.append(record("c", "three")).unwrap();
+            assert_eq!(e.seq, 3);
+            log.verify().unwrap();
+        }
+        // But if the anchor covers the torn entry, it is corruption.
+        let anchor = anchor_path_for(&path);
+        let text = fs::read_to_string(&path).unwrap();
+        let mut lines: Vec<&str> = text.lines().collect();
+        lines.truncate(2);
+        fs::write(
+            &path,
+            format!("{}\n{}\n{{\"v\":1,\"seq\":3", lines[0], lines[1]),
+        )
+        .unwrap();
+        assert!(anchor.exists());
+        assert!(matches!(
+            PersistentAuditLog::open(&path, AuditConfig::default()),
+            Err(AuditError::Corrupt { .. })
+        ));
+    }
+
+    #[test]
+    fn anchor_behind_recovers_by_reanchoring() {
+        // Crash between log fsync and anchor rename.
+        let dir = TempDir::new("behind");
+        let path = dir.log();
+        let first_head;
+        {
+            let mut log = open(&path);
+            first_head = log.append(record("a", "one")).unwrap().hash;
+            log.append(record("b", "two")).unwrap();
+        }
+        write_anchor(
+            &anchor_path_for(&path),
+            &Anchor {
+                seq: 1,
+                head: first_head,
+            },
+            true,
+        )
+        .unwrap();
+        // Strict verify flags it; open recovers.
+        assert!(matches!(
+            verify_file(&path, Some(&anchor_path_for(&path))),
+            Err(AuditError::AnchorMismatch { .. })
+        ));
+        let log = open(&path);
+        assert_eq!(log.head().seq, 2);
+        log.verify().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_refused_and_perms_0600() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = TempDir::new("symlink");
+        let target = dir.0.join("elsewhere.jsonl");
+        fs::write(&target, "").unwrap();
+        let path = dir.log();
+        symlink(&target, &path).unwrap();
+        assert!(matches!(
+            PersistentAuditLog::open(&path, AuditConfig::default()),
+            Err(AuditError::SymlinkRefused { .. })
+        ));
+        fs::remove_file(&path).unwrap();
+
+        // Fresh log + anchor are 0600 even under a permissive umask
+        // expectation; a pre-existing wider file is tightened.
+        {
+            let mut log = open(&path);
+            log.append(record("a", "one")).unwrap();
+        }
+        for p in [&path, &anchor_path_for(&path)] {
+            let mode = fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{} mode {mode:o}", p.display());
+        }
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        let _log = open(&path);
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "existing wider perms tightened on open");
+
+        // Symlinked anchor refused too.
+        drop(_log);
+        let anchor = anchor_path_for(&path);
+        let saved = fs::read(&anchor).unwrap();
+        fs::remove_file(&anchor).unwrap();
+        symlink(&target, &anchor).unwrap();
+        assert!(matches!(
+            PersistentAuditLog::open(&path, AuditConfig::default()),
+            Err(AuditError::SymlinkRefused { .. })
+        ));
+        fs::remove_file(&anchor).unwrap();
+        fs::write(&anchor, saved).unwrap();
+    }
+
+    #[test]
+    fn second_live_handle_refused() {
+        let dir = TempDir::new("locked");
+        let path = dir.log();
+        let mut first = open(&path);
+        first.append(record("a", "one")).unwrap();
+        assert!(matches!(
+            PersistentAuditLog::open(&path, AuditConfig::default()),
+            Err(AuditError::Locked { .. })
+        ));
+        drop(first);
+        // After release, reopening works and seq continues.
+        let mut second = open(&path);
+        assert_eq!(second.append(record("b", "two")).unwrap().seq, 2);
+    }
+
+    #[test]
+    fn foreign_write_detected_and_poisons() {
+        let dir = TempDir::new("foreign");
+        let path = dir.log();
+        let mut log = open(&path);
+        log.append(record("a", "one")).unwrap();
+        // A non-cooperating writer appends behind the lock's back.
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(b"junk\n").unwrap();
+        drop(f);
+        assert!(matches!(
+            log.append(record("b", "two")),
+            Err(AuditError::ConcurrentModification { .. })
+        ));
+        assert!(matches!(
+            log.append(record("b", "two")),
+            Err(AuditError::Poisoned { .. })
+        ));
+        assert!(log.poisoned_reason().is_some());
+    }
+
+    #[test]
+    fn rotation_archives_and_chain_continues() {
+        let dir = TempDir::new("rotate");
+        let path = dir.log();
+        let config = AuditConfig {
+            fsync: true,
+            max_bytes: 900,
+        };
+        let mut seqs = Vec::new();
+        {
+            let mut log = PersistentAuditLog::open(&path, config).unwrap();
+            for i in 0..12 {
+                let e = log
+                    .append(record("files.list", &format!("rotation filler {i}")))
+                    .unwrap();
+                seqs.push(e.seq);
+            }
+            log.verify().unwrap();
+        }
+        // Seqs strictly increase; rotation genesis entries consume
+        // seqs too, so gaps in caller-visible seqs are expected but
+        // the stored chain has none (verify above + below).
+        assert!(seqs.windows(2).all(|w| w[1] > w[0]));
+        let archives: Vec<PathBuf> = fs::read_dir(&dir.0)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.to_string_lossy().contains(".archive"))
+            .collect();
+        assert!(!archives.is_empty(), "rotation produced an archive");
+        for archive in &archives {
+            let report = verify_file(archive, None).unwrap();
+            assert!(report.entries > 0);
+        }
+        // Current segment is a rotated segment anchored exactly,
+        // and reopening continues the sequence.
+        let report = verify_file(&path, Some(&anchor_path_for(&path))).unwrap();
+        assert!(report.rotated_segment);
+        // Reopen without the tiny cap so this append does not
+        // itself rotate (which would consume a genesis seq).
+        let mut log = PersistentAuditLog::open(&path, AuditConfig::default()).unwrap();
+        let next = log.append(record("after", "reopen")).unwrap();
+        assert_eq!(next.seq, report.head_seq + 1);
+        log.verify().unwrap();
+    }
+
+    #[test]
+    fn legacy_unchained_line_rejected_with_guidance() {
+        let dir = TempDir::new("legacy");
+        let path = dir.log();
+        fs::write(
+            &path,
+            "{\"seq\":1,\"unix_time\":1,\"actor\":\"a\",\"kind\":\"list\",\"paths\":[],\"outcome\":\"completed\",\"detail\":\"ok\"}\n{\"seq\":2,\"unix_time\":2,\"actor\":\"a\",\"kind\":\"list\",\"paths\":[],\"outcome\":\"completed\",\"detail\":\"ok\"}\n",
+        )
+        .unwrap();
+        match PersistentAuditLog::open(&path, AuditConfig::default()) {
+            Err(AuditError::Corrupt { reason, .. }) => {
+                assert!(reason.contains("legacy"), "reason: {reason}");
+            }
+            Err(e) => panic!("expected Corrupt, got {e}"),
+            Ok(_) => panic!("legacy log must not open"),
+        }
+    }
+
+    #[test]
+    fn field_caps_and_escaping_round_trip() {
+        let dir = TempDir::new("caps");
+        let path = dir.log();
+        let long_detail = "x".repeat(5000);
+        {
+            let mut log = open(&path);
+            let e = log
+                .append(AuditRecord {
+                    unix_time: -5,
+                    actor: "a\"b\\c\n",
+                    action: "files.search",
+                    outcome: "completed",
+                    detail: &long_detail,
+                })
+                .unwrap();
+            assert!(e.detail.len() <= MAX_DETAIL_BYTES);
+            assert!(e.detail.ends_with(TRUNCATION_MARKER));
+            log.append(record("unicode", "héllo 🦀 \"quoted\""))
+                .unwrap();
+        }
+        let log = open(&path);
+        log.verify().unwrap();
+        assert_eq!(log.head().seq, 2);
+    }
+
+    #[test]
+    fn missing_parent_is_an_error_not_a_panic() {
+        let dir = TempDir::new("parent");
+        let path = dir.0.join("nope").join("audit.jsonl");
+        assert!(PersistentAuditLog::open(&path, AuditConfig::default()).is_err());
+    }
+    #[test]
+    fn rotation_crash_window_anchor_recovers() {
+        // Crash after the new segment was renamed into place but
+        // before the anchor moved: anchor still names the prior
+        // segment head, which the rotation genesis commits to.
+        let dir = TempDir::new("rotate-crash");
+        let path = dir.log();
+        let prior_head;
+        {
+            let mut log = open(&path);
+            prior_head = log.append(record("a", "one")).unwrap().hash;
+        }
+        fs::rename(&path, dir.0.join("audit.jsonl.1.archive")).unwrap();
+        let genesis = StoredEntry {
+            seq: 2,
+            unix_time: 1_700_000_100,
+            session: "00".repeat(16),
+            actor: "crabby-audit".into(),
+            action: ROTATE_ACTION.into(),
+            outcome: "completed".into(),
+            detail: format!("prior_seq=1 prior_head={}", to_hex(&prior_head)),
+            prev_hash: prior_head,
+            hash: [0u8; 32],
+        };
+        let genesis = StoredEntry {
+            hash: entry_hash(
+                &genesis.prev_hash,
+                genesis.seq,
+                genesis.unix_time,
+                &genesis.session,
+                &genesis.actor,
+                &genesis.action,
+                &genesis.outcome,
+                &genesis.detail,
+            ),
+            ..genesis
+        };
+        fs::write(&path, entry_to_line(&genesis)).unwrap();
+        // Strict verify flags the behind anchor; open recovers.
+        assert!(verify_file(&path, Some(&anchor_path_for(&path))).is_err());
+        let mut log = open(&path);
+        assert_eq!(log.head().seq, 2);
+        assert_eq!(log.append(record("b", "two")).unwrap().seq, 3);
+        log.verify().unwrap();
+    }
+}

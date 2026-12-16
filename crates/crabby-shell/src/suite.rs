@@ -90,6 +90,7 @@ pub enum SuiteIcon {
     Clock,
     Paint,
     Clipboard,
+    Widgets,
     Settings,
     Devices,
     Disk,
@@ -98,6 +99,8 @@ pub enum SuiteIcon {
     Firewall,
     Security,
     Recovery,
+    Lock,
+    Login,
     Generic,
 }
 
@@ -123,6 +126,7 @@ impl SuiteIcon {
             SuiteIcon::Clock => "crabby-clock",
             SuiteIcon::Paint => "crabby-paint",
             SuiteIcon::Clipboard => "crabby-clipboard",
+            SuiteIcon::Widgets => "crabby-widgets",
             SuiteIcon::Settings => "crabby-settings",
             SuiteIcon::Devices => "crabby-devmgr",
             SuiteIcon::Disk => "crabby-diskmgr",
@@ -131,6 +135,8 @@ impl SuiteIcon {
             SuiteIcon::Firewall => "crabby-firewall",
             SuiteIcon::Security => "crabby-security",
             SuiteIcon::Recovery => "crabby-recovery",
+            SuiteIcon::Lock => "crabby-lock",
+            SuiteIcon::Login => "crabby-login",
             SuiteIcon::Generic => "application-x-executable",
         }
     }
@@ -380,6 +386,19 @@ pub const SUITE_APPS: &[SuiteApp] = &[
         pinned_default: false,
         fallback: Some("@clipboard"),
     },
+    SuiteApp {
+        id: "crabby-widgets",
+        name: "Widgets",
+        short_name: "Widgets",
+        description: "Widget board: clock, calendar, system and notes",
+        exec: "crabby-widgets",
+        icon: I::Widgets,
+        tile_rgb: 0x0f766e,
+        category: Utilities,
+        keywords: "widgets dashboard board clock calendar weather system battery network glance",
+        pinned_default: false,
+        fallback: None,
+    },
     // ---- System ----
     SuiteApp {
         id: "crabby-task-manager",
@@ -513,6 +532,32 @@ pub const SUITE_APPS: &[SuiteApp] = &[
         pinned_default: false,
         fallback: None,
     },
+    SuiteApp {
+        id: "crabby-lock",
+        name: "Lock (Preview)",
+        short_name: "Lock",
+        description: "Lock-screen preview; does not lock your session",
+        exec: "crabby-lock",
+        icon: I::Lock,
+        tile_rgb: 0x334155,
+        category: Security,
+        keywords: "lock screen preview pin password session secure",
+        pinned_default: false,
+        fallback: None,
+    },
+    SuiteApp {
+        id: "crabby-login",
+        name: "Login (Preview)",
+        short_name: "Login",
+        description: "Greeter preview; does not log you in",
+        exec: "crabby-login",
+        icon: I::Login,
+        tile_rgb: 0x7c3aed,
+        category: Security,
+        keywords: "login greeter sign in user session preview",
+        pinned_default: false,
+        fallback: None,
+    },
 ];
 
 pub fn suite_app_by_id(id: &str) -> Option<&'static SuiteApp> {
@@ -544,6 +589,20 @@ pub fn pinned_defaults() -> Vec<(String, String)> {
         .filter_map(|id| suite_app_by_id(id))
         .map(|a| (a.short_name.to_string(), a.exec.to_string()))
         .collect()
+}
+
+/// The shell's lock action. There is no real session-lock backend
+/// yet (Wayland ext-session-lock / OS lock is design-only, see
+/// `docs/LOGIN_LOCK_INTEGRATION.md`), so this opens the labelled
+/// preview and says so. It must never claim the session is locked,
+/// grab input, or invoke a platform lock command until a reviewed
+/// backend exists.
+pub fn lock_preview_action() -> (&'static str, &'static str, &'static str) {
+    (
+        "Lock (Preview)",
+        "crabby-lock",
+        "Opened the lock-screen preview. Your session is NOT locked.",
+    )
 }
 
 /// Basename of the first argv word of an exec line
@@ -858,6 +917,7 @@ mod tests {
             "crabby-clock",
             "crabby-paint",
             "crabby-clipboard",
+            "crabby-widgets",
             "crabby-settings",
             "crabby-devmgr",
             "crabby-diskmgr",
@@ -990,7 +1050,7 @@ mod tests {
         assert!(launcher_apps(&apps, LauncherFilter::All, "zzzz").is_empty());
         // Empty query honours the chip filter.
         let sec = launcher_apps(&apps, LauncherFilter::Category(SuiteCategory::Security), "");
-        assert_eq!(sec.len(), 2);
+        assert_eq!(sec.len(), 4); // firewall, security, lock, login
         let inst = launcher_apps(&apps, LauncherFilter::Installed, "");
         assert_eq!(inst.len(), 1);
         let all = launcher_apps(&apps, LauncherFilter::All, "");
@@ -1054,6 +1114,19 @@ mod tests {
             if a.id == "crabbyfiles" {
                 continue;
             }
+            // Shell surfaces are nodisplay rows in the single
+            // catalog (packaging/suite-apps.tsv): installers
+            // generate their NoDisplay entries, so no checked-in
+            // visible .desktop may exist for them here
+            // (check-suite-catalog.py enforces the same rule).
+            if matches!(a.id, "crabby-widgets" | "crabby-lock" | "crabby-login") {
+                assert!(
+                    !dir.join(format!("{}.desktop", a.id)).exists(),
+                    "{} is a shell surface; its NoDisplay entry is installer-generated",
+                    a.id
+                );
+                continue;
+            }
             let path = dir.join(format!("{}.desktop", a.id));
             let text = std::fs::read_to_string(&path)
                 .unwrap_or_else(|e| panic!("missing {}: {e}", path.display()));
@@ -1061,5 +1134,31 @@ mod tests {
             let text = text.replace("\r\n", "\n");
             assert_eq!(text, desktop_entry(a), "{} is stale", path.display());
         }
+    }
+
+    #[test]
+    fn lock_and_login_previews_registered_and_honest() {
+        for (id, exec) in [
+            ("crabby-lock", "crabby-lock"),
+            ("crabby-login", "crabby-login"),
+        ] {
+            let a = suite_app_by_id(id).expect(id);
+            assert_eq!(a.exec, exec);
+            assert!(a.name.contains("(Preview)"), "{}", a.name);
+            assert!(!a.pinned_default);
+            assert_eq!(a.category, SuiteCategory::Security);
+        }
+        let (name, exec, notice) = lock_preview_action();
+        assert_eq!(exec, "crabby-lock");
+        assert!(name.contains("Preview"));
+        assert!(notice.contains("NOT locked"), "{notice}");
+        // Searchable from Start.
+        let apps = merge_launcher_apps(&[]);
+        assert!(launcher_apps(&apps, LauncherFilter::All, "lock")
+            .iter()
+            .any(|a| a.exec == "crabby-lock"));
+        assert!(launcher_apps(&apps, LauncherFilter::All, "login")
+            .iter()
+            .any(|a| a.exec == "crabby-login"));
     }
 }

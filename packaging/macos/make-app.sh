@@ -13,9 +13,14 @@
 # always built; --suite (full) adds everyday apps + system
 # tools, and the Crabby Shell layer is only in --suite=all /
 # --suite=shell / --apps=shell (opt-in, as on Windows/Linux).
-# The app list is packaging/suite-apps.tsv; each selected app
-# becomes "<Display Name>.app" beside CrabbyFiles.app. There is
-# no .pkg installer yet: users drag the bundles they want to
+# The app list is packaging/suite-apps.tsv (the single catalog
+# for every platform); each selected app becomes
+# "<Display Name>.app" beside CrabbyFiles.app. The shell layer
+# (--suite=all/shell) also bundles its surfaces (launcher,
+# notifications, quicksettings, search, widgets, wm, lock,
+# login) as their own .app bundles: macOS has no NoDisplay, so
+# simply do not drag the ones you do not want to /Applications.
+# There is no .pkg installer yet: users drag the bundles they want to
 # /Applications (see INSTALL-MACOS.md). A signed/notarized .pkg
 # with a component-choice page needs a Developer ID account.
 #
@@ -75,12 +80,17 @@ if [ -n "$APPS" ]; then
 fi
 missing=""
 [ -f "$BIN" ] || missing="$missing crabbyfiles($BIN)"
-while IFS="$(printf '\t')" read -r id binary display group categories comment; do
+# \037 separator: tab is IFS whitespace and would collapse the
+# catalog's empty MimeType/ExecArgs fields.
+while IFS="$(printf '\037')" read -r id binary display group categories \
+        comment nodisplay generic mimetype keywords execargs package terminal; do
     case "$id" in ''|'#'*|id|files) continue ;; esac
     if selected "$id" "$group" && [ ! -f "$BIN_DIR/$binary" ]; then
         missing="$missing $binary($BIN_DIR/$binary)"
     fi
-done < "$CATALOG"
+done <<EOF
+$(tr '\t' '\037' < "$CATALOG")
+EOF
 if [ -n "$missing" ]; then
     echo "error: missing binaries, no bundles written:$missing" >&2
     echo "build them first: cargo build --release" >&2
@@ -161,12 +171,15 @@ make_bundle() { # $1=id $2=binary $3=display $4=source binary path
 
 mkdir -p "$OUT"
 make_bundle files crabbyfiles CrabbyFiles "$BIN"
-while IFS="$(printf '\t')" read -r id binary display group categories comment; do
+while IFS="$(printf '\037')" read -r id binary display group categories \
+        comment nodisplay generic mimetype keywords execargs package terminal; do
     case "$id" in ''|'#'*|id|files) continue ;; esac
     if selected "$id" "$group"; then
         make_bundle "$id" "$binary" "$display" "$BIN_DIR/$binary"
     fi
-done < "$CATALOG"
+done <<EOF
+$(tr '\t' '\037' < "$CATALOG")
+EOF
 
 echo "note: unsigned/unnotarized. For distribution: codesign --deep --options runtime \\"
 echo "  --sign 'Developer ID Application: ...' <each .app> && notarize."

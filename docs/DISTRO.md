@@ -174,10 +174,11 @@ confirmation dialog are opaque in Light, Dark and Glass. Screenshots:
 ## Suite integration (2026-12-15)
 
 The ISO profile now ships the full suite, not just CrabbyFiles +
-Shell: `packaging/distro/suite-apps.tsv` (26 apps) drives the cargo
+Shell: `packaging/suite-apps.tsv` (36 binaries; the single catalog
+every installer reads, no distro-local manifest) drives the cargo
 build, binary install, and generated `.desktop` launcher registration
 in `build-iso.sh`; `validate-distro.sh` fails if a `crabby-*` binary
-crate is missing from the manifest. Session is a registered `Crabby`
+binary target is missing from the catalog. Session is a registered `Crabby`
 xsessions entry (LightDM autologin, Openbox WM underneath, Crabby
 Shell autostart with suite-pinned taskbar). Defaults via
 `mimeapps.list` (files/text/images/PDF/archives/media/calendar/
@@ -188,3 +189,25 @@ bootloader templates). Still prototype: no installer, no update
 channel, shared icon for all apps, Browser/Mail defaults despite
 shell/stub limits, GRUB splash unthemed. Detail + gaps:
 `packaging/distro/README.md`.
+
+## Distro integration pass (2026-12-15)
+
+The single catalog now covers **every** workspace binary target
+exactly — including `crabby-agent`/`crabby-agent-mcp` (previously
+excluded from the installer catalog; now `tools`/`nodisplay`/
+`terminal` rows built by the `crabby-agent` package) and the
+shell-layer/preview apps (Launcher, Notifications, Quick Settings,
+Search, Widgets, Login, Lock, Window Management, all `NoDisplay`).
+Staging is extracted to `packaging/distro/stage-suite.sh`, shared by
+`build-iso.sh` and the validator's dry-run staging test (stub
+binaries in, 36 binaries + desktop entries + mirrored mimeapps out;
+a missing binary fails loudly). The validator also checks every
+claimed MimeType has a suite default (editor source types added),
+no xterm/Firefox in the package list (xterm removed — Crabby
+Terminal is the session terminal), preview login/lock/wm are not
+wired as session components, and the first-boot hook runs once per
+home with `CRABBY_FIRST_BOOT=0` honored. Still honest gaps: no
+installer, no persistence, no secure lock/greeter (LightDM
+autologin only), Openbox WM underneath, GRUB splash unthemed, and a
+QEMU boot of this exact profile still needs a privileged host/CI
+run.

@@ -10,9 +10,10 @@ name = "crabby-login"
 path = "src/main.rs"
 
 [dependencies]
+crabby-auth = { path = "../crabby-auth" }
+crabby-suite-ui = { path = "../crabby-suite-ui" }
 foundation = { path = "../foundation" }
 platform = { path = "../platform" }
 render = { path = "../render" }
 crabby-text = { path = "../text" }
 ui = { path = "../ui" }
-crabby-suite-ui = { path = "../crabby-suite-ui" }

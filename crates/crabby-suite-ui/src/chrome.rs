@@ -234,6 +234,17 @@ pub struct Pal {
     pub good: Color,
     pub warn: Color,
     pub danger: Color,
+    /// OS tokens (see `os`): accent, elevation, strokes, acrylic.
+    pub accent: Color,
+    pub accent_soft: Color,
+    pub surface0: Color,
+    pub surface1: Color,
+    pub surface2: Color,
+    pub surface3: Color,
+    pub hover: Color,
+    pub selected: Color,
+    pub stroke_strong: Color,
+    pub acrylic: Color,
 }
 
 pub fn palette(kind: ThemeKind) -> Pal {
@@ -241,31 +252,41 @@ pub fn palette(kind: ThemeKind) -> Pal {
         ThemeKind::Light => Pal {
             chrome: hex(0x10243e),
             sidebar: hex(0x142c4c),
-            bg: hex(0xf3eee3),
+            bg: hex(0xe9eef5),
             card: hex(0xffffff),
-            card_sel: hex(0xffe9dc),
+            card_sel: hex(0xffe3d3),
             paper: hex(0xfffdf6),
             ink: hex(0x1c2b3a),
             muted: hex(0x5d6b7a),
             faint: hex(0x8a97a5),
-            border: hex(0xe0d8c6),
-            chip: hex(0xf1e8d8),
+            border: hex(0xd5dde8),
+            chip: hex(0xe4ebf4),
             field: hex(0xffffff),
             key: hex(0xffffff),
-            key_op: hex(0xf1e8d8),
+            key_op: hex(0xe4ebf4),
             on_chrome: hex(0xf2f6fb),
             on_chrome_muted: Color::WHITE.with_alpha(170),
             good: hex(0x1f7a4d),
             warn: hex(0xb26a00),
             danger: hex(0xc0392b),
+            accent: CRAB,
+            accent_soft: CRAB.with_alpha(34),
+            surface0: hex(0xe9eef5),
+            surface1: hex(0xf5f7fb),
+            surface2: hex(0xffffff),
+            surface3: hex(0xffffff),
+            hover: Color::BLACK.with_alpha(14),
+            selected: CRAB.with_alpha(38),
+            stroke_strong: Color::BLACK.with_alpha(52),
+            acrylic: Color::rgb(0xf4, 0xf7, 0xfb).with_alpha(216),
         },
         ThemeKind::Dark => Pal {
             chrome: hex(0x0b1828),
             sidebar: hex(0x0f2138),
-            bg: hex(0x13253c),
-            card: hex(0x1a3049),
+            bg: hex(0x141a23),
+            card: hex(0x232e3d),
             card_sel: hex(0x274263),
-            paper: hex(0x12263f),
+            paper: hex(0x1b232f),
             ink: hex(0xe9eff7),
             muted: hex(0xa9b8c9),
             faint: hex(0x7d90a6),
@@ -279,6 +300,16 @@ pub fn palette(kind: ThemeKind) -> Pal {
             good: hex(0x4cc38a),
             warn: hex(0xe8a33d),
             danger: hex(0xe5736a),
+            accent: CRAB,
+            accent_soft: CRAB.with_alpha(46),
+            surface0: hex(0x141a23),
+            surface1: hex(0x1b232f),
+            surface2: hex(0x232e3d),
+            surface3: hex(0x2c3a4d),
+            hover: Color::WHITE.with_alpha(20),
+            selected: CRAB.with_alpha(56),
+            stroke_strong: Color::WHITE.with_alpha(58),
+            acrylic: Color::rgb(0x18, 0x22, 0x30).with_alpha(222),
         },
         ThemeKind::Glass => Pal {
             chrome: Color::rgb(0x16, 0x30, 0x4f).with_alpha(150),
@@ -300,6 +331,16 @@ pub fn palette(kind: ThemeKind) -> Pal {
             good: hex(0x5fd39b),
             warn: hex(0xf0b35e),
             danger: hex(0xff8a7a),
+            accent: CRAB,
+            accent_soft: CRAB.with_alpha(64),
+            surface0: Color::rgb(0x12, 0x26, 0x42).with_alpha(150),
+            surface1: Color::rgb(0x18, 0x32, 0x54).with_alpha(168),
+            surface2: Color::WHITE.with_alpha(30),
+            surface3: Color::WHITE.with_alpha(46),
+            hover: Color::WHITE.with_alpha(34),
+            selected: CRAB.with_alpha(84),
+            stroke_strong: Color::WHITE.with_alpha(104),
+            acrylic: Color::rgb(0x16, 0x2f, 0x4e).with_alpha(196),
         },
     }
 }
@@ -355,24 +396,19 @@ impl Hits {
 
 // ---------- drawing helpers ----------
 pub fn draw_background(p: &mut Painter, w: f32, h: f32, kind: ThemeKind, pal: &Pal) {
-    if kind == ThemeKind::Glass {
-        p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, h), 0.0, hex(0x1d3d63), hex(0x0a1626));
-        p.circle(Point::new(w - 140.0, 60.0), 190.0, CRAB.with_alpha(52));
-        p.circle(
-            Point::new(120.0, h - 40.0),
-            220.0,
-            Color::rgb(0x1f, 0x9d, 0x6b).with_alpha(44),
+    // Every theme gets the procedural OS wallpaper scene (Light is
+    // a light scene); content cards/dialogs stay opaque on top.
+    let tok = crate::os::tokens(kind, pal.accent);
+    crate::os::draw_wallpaper(p, Rect::new(0.0, 0.0, w, h), &tok, "ocean");
+    if kind != ThemeKind::Glass {
+        // Calm the scene under app content so text surfaces win.
+        p.fill_rect(
+            Rect::new(0.0, 0.0, w, h),
+            pal.bg
+                .with_alpha(if kind == ThemeKind::Light { 150 } else { 168 }),
         );
-        p.circle(
-            Point::new(w * 0.55, h + 60.0),
-            260.0,
-            Color::rgb(0x2e, 0x6f, 0xb8).with_alpha(40),
-        );
-    } else {
-        p.fill_rect(Rect::new(0.0, 0.0, w, h), pal.bg);
     }
 }
-
 pub fn panel(p: &mut Painter, r: Rect, fill: Color, glass: bool) {
     if glass {
         p.glass_panel(r, 0.0, fill, 7.0);
@@ -388,13 +424,19 @@ pub fn card(p: &mut Painter, r: Rect, pal: &Pal, glass: bool) {
     } else {
         p.shadow(
             r,
+            12.0,
+            Point::new(0.0, 3.0),
             10.0,
-            Point::new(0.0, 2.0),
-            6.0,
-            Color::BLACK.with_alpha(18),
+            Color::BLACK.with_alpha(30),
         );
-        p.rounded_rect(r, 10.0, pal.card);
-        p.border(r, 10.0, 1.0, pal.border);
+        p.rounded_rect(r, 12.0, pal.card);
+        p.border(r, 12.0, 1.0, pal.border);
+        p.line(
+            Point::new(r.x() + 12.0, r.y() + 1.0),
+            Point::new(r.right() - 12.0, r.y() + 1.0),
+            1.0,
+            Color::WHITE.with_alpha(90),
+        );
     }
 }
 
@@ -470,9 +512,40 @@ pub fn draw_titlebar(
     hits: &mut Hits,
 ) {
     let glass = kind == ThemeKind::Glass;
-    panel(p, Rect::new(0.0, 0.0, w, TITLE_H), pal.chrome, glass);
+    if glass {
+        panel(p, Rect::new(0.0, 0.0, w, TITLE_H), pal.chrome, glass);
+    } else {
+        p.rounded_rect_gradient(
+            Rect::new(0.0, 0.0, w, TITLE_H),
+            0.0,
+            pal.chrome.lerp(Color::WHITE, 0.10),
+            pal.chrome,
+        );
+    }
     p.fill_rect(Rect::new(0.0, TITLE_H - 2.0, w, 2.0), CRAB);
-    crab_mark(p, Point::new(30.0, TITLE_H / 2.0 + 2.0), 13.0, CRAB);
+    p.line(
+        Point::new(0.0, 1.0),
+        Point::new(w, 1.0),
+        1.0,
+        Color::WHITE.with_alpha(64),
+    );
+    // App tile: accent squircle with the crab mark, like the shell.
+    let tile = Rect::new(14.0, TITLE_H / 2.0 - 16.0, 32.0, 32.0);
+    p.shadow(
+        tile,
+        9.0,
+        Point::new(0.0, 2.0),
+        6.0,
+        Color::BLACK.with_alpha(70),
+    );
+    p.rounded_rect(tile, 9.0, CRAB);
+    p.border(tile, 9.0, 1.0, Color::WHITE.with_alpha(80));
+    crab_mark(
+        p,
+        Point::new(tile.center().x, tile.center().y + 1.0),
+        9.5,
+        Color::WHITE,
+    );
     text.draw_bold(p, title, 58.0, 26.0, 17.0, pal.on_chrome);
     text.draw(p, subtitle, 58.0, 44.0, 11.5, pal.on_chrome_muted);
     // Theme switcher.
@@ -586,7 +659,24 @@ pub fn button(
         Btn::Disabled => (pal.key.with_alpha(120), pal.faint, false),
     };
     if style != Btn::Ghost {
+        if hover && style != Btn::Disabled {
+            p.shadow(
+                r,
+                8.0,
+                Point::new(0.0, 2.0),
+                6.0,
+                Color::BLACK.with_alpha(36),
+            );
+        }
         p.rounded_rect(r, 8.0, fill);
+        if matches!(style, Btn::Accent) {
+            p.line(
+                Point::new(r.x() + 8.0, r.y() + 1.0),
+                Point::new(r.right() - 8.0, r.y() + 1.0),
+                1.0,
+                Color::WHITE.with_alpha(110),
+            );
+        }
         if matches!(style, Btn::Normal | Btn::Selected | Btn::Op) {
             p.border(r, 8.0, 1.0, pal.border);
         }

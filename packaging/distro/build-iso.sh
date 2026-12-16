@@ -4,25 +4,32 @@
 # Usage: packaging/distro/build-iso.sh [workdir]
 # Env: SKIP_CARGO=1 reuses target/release binaries (CI builds them first,
 #      outside the Debian container); every suite binary must exist.
-# The full Crabby suite (suite-apps.tsv) is built, installed to
-# /usr/local/bin, and registered with generated .desktop entries so the
-# Crabby Shell launcher discovers all of it. Default apps come from the
-# checked-in skel mimeapps.list, also installed system-wide.
+# The full Crabby suite (packaging/suite-apps.tsv, the single
+# catalog every installer reads: 36 binaries incl. crabby-agent
+# and crabby-agent-mcp) is built, installed to /usr/local/bin by
+# stage-suite.sh, and registered with generated .desktop entries
+# so the Crabby Shell launcher discovers all of it. Default apps
+# come from the checked-in skel mimeapps.list, also installed
+# system-wide. Prototype live ISO only: no installer.
 set -eu
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 WORK="${1:-$ROOT/target/distro-build}"
 PROFILE="$ROOT/packaging/distro/live-build"
-MANIFEST="$ROOT/packaging/distro/suite-apps.tsv"
+MANIFEST="$ROOT/packaging/suite-apps.tsv"
 
 command -v lb >/dev/null || { echo "live-build not installed (apt install live-build xorriso squashfs-tools)"; exit 1; }
 [ -f "$MANIFEST" ] || { echo "missing $MANIFEST"; exit 1; }
 
-# Package list for cargo, binary list for staging: from the manifest.
+# Package list for cargo from the catalog's package column
+# (crabby-agent builds both agent binaries; dedupe packages).
 PKGS=""
-while IFS="|" read -r pkg bin _rest; do
-  case "$pkg" in ''|'#'*) continue ;; esac
-  PKGS="$PKGS -p $pkg"
-done < "$MANIFEST"
+while IFS="$(printf '\037')" read -r id _bin _display _group _cats \
+    _comment _nodisplay _generic _mime _keywords _args pkg _terminal; do
+  case "$id" in ''|'#'*|id) continue ;; esac
+  case " $PKGS " in *" -p $pkg "*) ;; *) PKGS="$PKGS -p $pkg" ;; esac
+done <<EOF
+$(tr '\t' '\037' < "$MANIFEST")
+EOF
 
 if [ "${SKIP_CARGO:-}" != "1" ]; then
   echo "== building Crabby suite (release):$PKGS =="
@@ -34,52 +41,10 @@ echo "== staging profile in $WORK =="
 mkdir -p "$WORK"
 cp -r "$PROFILE/config" "$WORK/"
 INC="$WORK/config/includes.chroot"
-mkdir -p "$INC/usr/local/bin" "$INC/usr/share/applications" \
-         "$INC/usr/share/icons/hicolor/256x256/apps" \
-         "$INC/etc/skel/.config"
-
-MISSING=""
-while IFS="|" read -r pkg bin name generic comment cats mime keywords args nodisplay; do
-  case "$pkg" in ''|'#'*) continue ;; esac
-  if [ ! -x "$ROOT/target/release/$bin" ]; then
-    MISSING="$MISSING $bin"
-    continue
-  fi
-  install -m755 "$ROOT/target/release/$bin" "$INC/usr/local/bin/$bin"
-  # Generated desktop entry: launcher registration for the whole suite.
-  {
-    echo "[Desktop Entry]"
-    echo "Type=Application"
-    echo "Version=1.0"
-    echo "Name=$name"
-    echo "GenericName=$generic"
-    echo "Comment=$comment"
-    if [ -n "$args" ]; then echo "Exec=$bin $args"; else echo "Exec=$bin"; fi
-    echo "Icon=crabbyfiles"
-    echo "Terminal=false"
-    echo "Categories=$cats"
-    [ -n "$mime" ] && echo "MimeType=$mime"
-    [ -n "$keywords" ] && echo "Keywords=$keywords"
-    echo "StartupNotify=true"
-    echo "StartupWMClass=$bin"
-    [ "$nodisplay" = "true" ] && echo "NoDisplay=true"
-  } > "$INC/usr/share/applications/$bin.desktop"
-  chmod 644 "$INC/usr/share/applications/$bin.desktop"
-done < "$MANIFEST"
-if [ -n "$MISSING" ]; then
-  echo "missing suite binaries in target/release:$MISSING" >&2
+if ! sh "$ROOT/packaging/distro/stage-suite.sh" "$ROOT/target/release" "$INC"; then
   echo "build them first (cargo build --release$PKGS) or unset SKIP_CARGO" >&2
   exit 1
 fi
-
-install -m644 "$ROOT/assets/icons/crabbyfiles-256.png" \
-        "$INC/usr/share/icons/hicolor/256x256/apps/crabbyfiles.png"
-# Default applications: checked-in skel mimeapps.list is the source;
-# mirror it system-wide so defaults hold for any user, not just skel.
-install -m644 "$INC/etc/skel/.config/mimeapps.list" \
-        "$INC/usr/share/applications/mimeapps.list"
-chmod 755 "$INC/usr/local/bin/crabby-first-boot" \
-          "$INC/etc/skel/.config/openbox/autostart"
 
 cd "$WORK"
 lb config \

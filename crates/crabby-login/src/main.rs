@@ -4,7 +4,7 @@
 //! vector shapes).
 //!
 //!   crabby-login [--theme light|dark|glass] [--demo] [--real]
-//!                [--state greeter|password|pin|lockout|power|signed-in]
+//!                [--state greeter|password|pin|error|lockout|power|signed-in]
 //!                [--offset-min N] [--now UNIX]
 //!   crabby-login --render out.png   (headless screenshot, demo)
 //! Env equivalents: CRABBY_LOGIN_THEME / CRABBY_LOGIN_RENDER.
@@ -81,6 +81,7 @@ enum SeedState {
     Password,
     Pin,
     Lockout,
+    Error,
     Power,
     SignedIn,
 }
@@ -195,7 +196,10 @@ impl App {
             }
             SeedState::Lockout => {
                 self.reject_demo = true;
-                let mut auth = DemoAuthenticator { reject_all: true };
+                let mut auth = DemoAuthenticator::new(
+                    true,
+                    "Preview only: does not log you in (demo stub, verifies nothing)",
+                );
                 for i in 0..4 {
                     for c in "password".chars() {
                         self.controller.entry.push(c);
@@ -204,6 +208,18 @@ impl App {
                 }
                 self.status =
                     "Demo lockout preview: entry is throttled after repeated failures.".into();
+            }
+            SeedState::Error => {
+                self.reject_demo = true;
+                let mut auth = DemoAuthenticator::new(
+                    true,
+                    "Preview only: does not log you in (demo stub, verifies nothing)",
+                );
+                for c in "password".chars() {
+                    self.controller.entry.push(c);
+                }
+                self.controller.submit(&mut auth, now);
+                self.status = "Incorrect password (demo). Nothing was verified; try again.".into();
             }
             SeedState::Power => {
                 self.power.request(PowerAction::ShutDown);
@@ -214,7 +230,10 @@ impl App {
                 for c in "password".chars() {
                     self.controller.entry.push(c);
                 }
-                let mut auth = DemoAuthenticator { reject_all: false };
+                let mut auth = DemoAuthenticator::new(
+                    false,
+                    "Preview only: does not log you in (demo stub, verifies nothing)",
+                );
                 self.controller.submit(&mut auth, now);
             }
         }
@@ -229,12 +248,15 @@ impl App {
     fn submit(&mut self) {
         let now = self.time.now_unix();
         let result = if self.demo {
-            let mut auth = DemoAuthenticator {
-                reject_all: self.reject_demo,
-            };
+            let mut auth = DemoAuthenticator::new(
+                self.reject_demo,
+                "Preview only: does not log you in (demo stub, verifies nothing)",
+            );
             self.controller.submit(&mut auth, now)
         } else {
-            let mut auth = UnavailableAuthenticator;
+            let mut auth = UnavailableAuthenticator::new(
+                "Preview only: does not log you in (no auth backend wired)",
+            );
             self.controller.submit(&mut auth, now)
         };
         self.status = match result {
@@ -1342,6 +1364,7 @@ fn parse_args() -> Result<Args, String> {
                     "password" => SeedState::Password,
                     "pin" => SeedState::Pin,
                     "lockout" => SeedState::Lockout,
+                    "error" => SeedState::Error,
                     "power" => SeedState::Power,
                     "signed-in" => SeedState::SignedIn,
                     _ => return Err(format!("unknown state {v:?}")),
@@ -1372,7 +1395,7 @@ const HELP: &str = "\
 Crabby Login - greeter preview (preview only: does not log you in)
 
 Usage: crabby-login [--theme light|dark|glass] [--demo] [--real]
-                    [--state greeter|password|pin|lockout|power|signed-in]
+                    [--state greeter|password|pin|error|lockout|power|signed-in]
                     [--offset-min N] [--now UNIX]
                     [--render out.png]
 

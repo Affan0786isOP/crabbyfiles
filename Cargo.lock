@@ -111,12 +111,44 @@ dependencies = [
 name = "crabby-agent"
 version = "0.1.3"
 dependencies = [
+ "crabby-archive",
+ "crabby-backup",
+ "crabby-browser",
  "crabby-calculator",
+ "crabby-calendar",
  "crabby-clipboard",
  "crabby-clock",
  "crabby-core",
+ "crabby-devmgr",
+ "crabby-diskmgr",
+ "crabby-eventviewer",
+ "crabby-firewall",
+ "crabby-image-viewer",
+ "crabby-launcher",
+ "crabby-mail",
+ "crabby-media",
+ "crabby-notes",
+ "crabby-notifications",
  "crabby-paint",
+ "crabby-pdf",
+ "crabby-quicksettings",
+ "crabby-recovery",
+ "crabby-search",
+ "crabby-security",
+ "crabby-services",
+ "crabby-shell",
+ "crabby-store",
+ "crabby-task-manager",
+ "crabby-terminal",
+ "crabby-text-editor",
+ "crabby-widgets",
+ "crabby-wm",
+ "foundation",
 ]
+
+[[package]]
+name = "crabby-agent-types"
+version = "0.1.3"
 
 [[package]]
 name = "crabby-archive"
@@ -129,6 +161,10 @@ dependencies = [
  "render",
  "ui",
 ]
+
+[[package]]
+name = "crabby-auth"
+version = "0.1.3"
 
 [[package]]
 name = "crabby-backup"
@@ -157,6 +193,7 @@ dependencies = [
 name = "crabby-calculator"
 version = "0.1.3"
 dependencies = [
+ "crabby-agent-types",
  "crabby-suite-ui",
  "crabby-text",
  "foundation",
@@ -205,6 +242,7 @@ dependencies = [
 name = "crabby-core"
 version = "0.1.3"
 dependencies = [
+ "crabby-agent-types",
  "foundation",
 ]
 
@@ -212,6 +250,7 @@ dependencies = [
 name = "crabby-devmgr"
 version = "0.1.3"
 dependencies = [
+ "crabby-agent-types",
  "crabby-text",
  "foundation",
  "platform",
@@ -279,6 +318,7 @@ dependencies = [
 name = "crabby-lock"
 version = "0.1.3"
 dependencies = [
+ "crabby-auth",
  "crabby-suite-ui",
  "crabby-text",
  "foundation",
@@ -291,6 +331,7 @@ dependencies = [
 name = "crabby-login"
 version = "0.1.3"
 dependencies = [
+ "crabby-auth",
  "crabby-suite-ui",
  "crabby-text",
  "foundation",
@@ -326,6 +367,7 @@ dependencies = [
 name = "crabby-notes"
 version = "0.1.3"
 dependencies = [
+ "crabby-agent-types",
  "crabby-suite-ui",
  "crabby-text",
  "foundation",
@@ -430,7 +472,9 @@ dependencies = [
 name = "crabby-shell"
 version = "0.1.3"
 dependencies = [
+ "crabby-suite-ui",
  "crabby-text",
+ "crabby-wm",
  "foundation",
  "platform",
  "render",

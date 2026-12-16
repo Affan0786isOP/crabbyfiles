@@ -21,11 +21,10 @@ webview, no new dependencies, no emojis).
 > Wayland `ext-session-lock`, X11, Windows and macOS paths and
 > the gaps that remain.
 
-The crate is intentionally standalone for now: it carries its
-own empty `[workspace]` table so it builds without touching the
-root workspace. Suite integration only needs to add
-`crates/crabby-lock` to the root members list (and drop that
-table and this crate's `Cargo.lock`).
+Integrated into the suite: workspace member, shared model in
+`crates/crabby-auth`, chrome/PNG from `crates/crabby-suite-ui`,
+registered in the shell/launcher registries and packaging as an
+honest preview. See `docs/LOGIN_LOCK_INTEGRATION.md`.
 
 ## Run
 

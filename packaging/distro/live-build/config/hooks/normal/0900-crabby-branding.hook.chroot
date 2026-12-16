@@ -7,7 +7,10 @@ NAME="Crabby Linux"
 ID=crabby
 ID_LIKE=debian
 VERSION_ID="0.1-prototype"
+VERSION="0.1 prototype (based on Debian trixie)"
 HOME_URL="https://crabbyfiles.com"
+SUPPORT_URL="https://crabbyfiles.com"
+BUG_REPORT_URL="https://github.com/crabbyfiles/crabbyfiles/issues"
 OSR
 cat > /etc/issue <<'ISSUE'
 Crabby Linux (prototype, based on Debian) \n \l

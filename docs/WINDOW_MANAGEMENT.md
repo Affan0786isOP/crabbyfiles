@@ -1,10 +1,19 @@
 # Crabby Window Management / Workspaces / Alt-Tab
 
-Status: standalone crate `crates/crabby-wm` (own empty
-`[workspace]`, not yet in the root members list). Pure Rust on
-the shared Crabby UI engine; no new external dependencies; no
-emojis; Light/Dark/Glass with opaque dialogs and content
-surfaces.
+Status: workspace crate `crates/crabby-wm`, integrated into
+the shell, launcher catalog and distro packaging
+(`packaging/suite-apps.tsv`). Pure Rust on the shared
+Crabby UI engine; no new external dependencies (direct
+libX11 FFI like the platform crate); no emojis;
+Light/Dark/Glass with opaque dialogs and content surfaces.
+
+Single source of truth: `crabby_wm::Wm` is the only
+window/workspace/MRU model in the suite. Crabby Shell's
+`workspaces` module is a thin index-based adapter over it
+(workspace chips, launched-this-session ids, Alt-Tab
+sessions are `crabby_wm::AltTabSession` values); its former
+shell-local MRU/sticky/urgency copy is gone, so shell and WM
+semantics cannot drift.
 
 ## What it is
 
@@ -75,25 +84,74 @@ Wayland session), connected DRM outputs with first mode from
 `/sys/class/drm`, and a `/proc/*/comm` scan for known
 compositor/WM processes. The demo sidebar shows this probe.
 
-Not wired: any compositor **control** channel. The windows on
-the canvas are model windows and are labelled MODEL. Control
-paths, shortest first:
+Real window listing (Linux/X11, `ewmh` module,
+`crabby-wm --list-windows [--display :0]`): read-only EWMH.
+Reads `_NET_CLIENT_LIST_STACKING`/`_NET_CLIENT_LIST`,
+`_NET_ACTIVE_WINDOW`, `_NET_CURRENT_DESKTOP`,
+`_NET_NUMBER_OF_DESKTOPS`, `_NET_DESKTOP_NAMES`,
+`_NET_WORKAREA`, `_NET_SUPPORTED`,
+`_NET_SUPPORTING_WM_CHECK`, and per window `_NET_WM_NAME`
+(fallback `WM_NAME`), `WM_CLASS`, `_NET_WM_DESKTOP`
+(0xFFFFFFFF = sticky), `_NET_WM_STATE` (hidden/maximized/
+fullscreen/above/demands-attention), `_NET_WM_PID`, ICCCM
+`WM_STATE` iconic, and root-relative geometry. A temporary
+X error handler makes windows vanishing mid-read survivable
+instead of fatal. `ewmh::sync_into` imports the snapshot
+into the model keeping X ids as model ids (sticky, urgent,
+minimized/maximized/fullscreen, stacking, MRU with the
+active window first); the shell adapter exposes the same
+path as `WorkspaceManager::sync_ewmh`. On a bare X server
+with no EWMH WM (Xvfb) the snapshot honestly reports
+`supported: false` and the CLI exits non-zero; it never
+invents windows. This is the channel the distro's Openbox
+session answers.
 
-1. **X11/EWMH** — `_NET_CLIENT_LIST`, `_NET_ACTIVE_WINDOW`,
-   `_NET_WM_DESKTOP`, `_NET_NUMBER_OF_DESKTOPS`,
-   `_NET_DESKTOP_NAMES`, `_NET_WORKAREA`,
-   `_NET_MOVERESIZE_WINDOW`, `_NET_CLOSE_WINDOW` (a polite
-   request to the WM, never a kill). Any X client may read
-   these; the platform crate already has an X11 client for its
-   own window.
-2. **Wayland** — no generic window list exists by design.
-   `wlr-foreign-toplevel-management-unstable-v1` (wlroots:
-   sway, Hyprland, labwc) lists/activates/closes toplevels;
-   `ext-workspace-v1` lists/activates workspaces. GNOME/Mutter
-   exposes neither to arbitrary clients (needs a shell
-   extension); KWin has D-Bus/scripting. A Crabby compositor
-   would implement this model natively — that is the long-term
-   suite direction.
+Not wired: any compositor **control** channel. The windows on
+the canvas are model windows and are labelled MODEL; listing
+real windows does not move them. Control paths, shortest
+first:
+
+1. **X11/EWMH control** — `_NET_ACTIVE_WINDOW` and
+   `_NET_CURRENT_DESKTOP` client messages to focus/switch,
+   `_NET_WM_DESKTOP` to move between desktops,
+   `_NET_MOVERESIZE_WINDOW` for tile/snap placement,
+   `_NET_WM_STATE` add/remove for maximize/fullscreen/above,
+   `_NET_CLOSE_WINDOW` (a polite request to the WM, never a
+   kill). Each write must stay behind the agent API's
+   deny-by-default permissions and the UI's confirm-first
+   close; that gating design is why control is a separate
+   step from the read-only listing above.
+2. **Wayland** — no generic window list exists by design;
+   a client cannot enumerate other clients' toplevels
+   unless the compositor offers a protocol for it:
+   - `wlr-foreign-toplevel-management-unstable-v1`
+     (wlroots compositors: sway, Hyprland, labwc, wayfire,
+     river) publishes a handle per toplevel with title,
+     app_id, state (activated/maximized/fullscreen/
+     minimized) and output enter/leave, and accepts
+     activate/close/maximize/fullscreen/minimize requests.
+     It has no geometry and no workspace assignment.
+   - `ext-workspace-v1` (newer wlroots, some others) lists
+     workspace groups/workspaces and accepts activate;
+     combined with foreign-toplevel it covers the shell's
+     chips + Alt-Tab, still without tiling geometry.
+   - `ext-foreign-toplevel-list-v1` is the standardized
+     read-only successor for listing (title/app_id only).
+   - GNOME/Mutter exposes none of these to arbitrary
+     clients (needs a shell extension running inside
+     gnome-shell, D-Bus to the extension); KWin offers
+     D-Bus (`org.kde.KWin`) plus its JavaScript scripting
+     API. Both are per-compositor adapters behind the same
+     snapshot type, not a generic channel.
+   - Implementation shape when wired: a pure-Rust Wayland
+     wire client (the platform crate already speaks the
+     protocol for its own windows) binding the globals,
+     translating handles into the same snapshot/`sync_into`
+     path EWMH uses, requests gated exactly like X11
+     control. A Crabby compositor would implement this
+     model natively — that is the long-term suite direction,
+     and the model is deliberately compositor-shaped so it
+     can become that compositor's core unchanged.
 3. **Windows** — `EnumWindows`, `GetWindowPlacement`,
    `SetWindowPos`; virtual desktops via `IVirtualDesktopManager`
    (documented surface is small); Alt-Tab belongs to the shell.
@@ -108,7 +166,8 @@ internally conflict-free keymap.
 ## GUI demo
 
 `crabby-wm [--theme light|dark|glass] [--view
-tiling|overview|alttab|dialog] [--render out.png]`
+tiling|overview|alttab|snap|dialog] [--render out.png]
+[--list-windows [--display :0]]`
 
 - Tiling view: monitor bezel canvas with the active workspace
   tiled live (layout buttons reflow), floating always-on-top
@@ -118,6 +177,8 @@ tiling|overview|alttab|dialog] [--render out.png]`
   preview; click switches the primary display.
 - Alt-Tab: dimmed desktop + opaque MRU overlay; Tab/Shift+Tab
   cycle, Enter commits, Esc cancels, click commits.
+- Snap: applies the Main + stack snap layout to the active
+  workspace so zones are visible states, not just buttons.
 - Close always opens an opaque confirmation dialog (Glass
   included); Esc cancels.
 
@@ -132,13 +193,17 @@ repair, chord parse/format, registry conflicts, session
 classification, DRM mode parsing, and agent deny-by-default /
 read-only / close-gating with audit.
 
-## Integration notes for the coordinator
+## Integration state
 
-- Add `crates/crabby-wm` to root workspace members and drop
-  its empty `[workspace]` table + `Cargo.lock`.
+- Root workspace member; shell depends on it (adapter, see
+  top); launcher catalog entry `suite:window-management`
+  (argv `crabby-wm`, honest model/EWMH note); distro
+  `suite-apps.tsv` row ships the binary + desktop file.
 - `chrome.rs`/`png.rs` are the usual per-crate suite copies;
   fold into a shared suite-ui crate when that extraction
   happens.
-- Natural next step: X11/EWMH readout behind the same model
-  (list real windows read-only first), then
-  `wlr-foreign-toplevel` for wlroots compositors.
+- Next steps, in order: gated X11/EWMH control requests
+  behind the agent permissions; `wlr-foreign-toplevel` +
+  `ext-workspace` listing for wlroots compositors; global
+  hotkey registration per channel (X11 `XGrabKey`, Wayland
+  compositor bindings, Win32 `RegisterHotKey`).

@@ -1,0 +1,471 @@
+//! Integration tests: high-risk facades (terminal, task
+//! manager, text editor, image viewer) in the unified
+//! registry + MCP listing. Deny-by-default, sensitive reads
+//! excluded from readonly, unavailable verbs never grantable,
+//! destructive verbs host-confirmation-only, redacted audit.
+
+use std::path::PathBuf;
+
+use crabby_agent::bus::CallOptions;
+use crabby_agent::{mcp, Host, HostOptions, Json, Registry};
+
+fn temp_workspace(name: &str) -> PathBuf {
+    let base =
+        std::env::temp_dir().join(format!("crabby-agent-ttev-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(base.join("workspace")).unwrap();
+    std::fs::write(base.join("workspace/note.txt"), b"secret body text").unwrap();
+    std::fs::write(base.join("outside.txt"), b"outside").unwrap();
+    base
+}
+
+fn registry(base: &PathBuf, grants: &[&str]) -> Registry {
+    let opts = HostOptions {
+        read_write_roots: vec![base.join("workspace")],
+        grants: grants.iter().map(|g| g.to_string()).collect(),
+        // Even with client confirmation trusted, destructive
+        // verbs must stay host-confirmation-only.
+        trust_client_confirmation: true,
+        trash_dir: Some(base.join("trash")),
+        actor: "test".into(),
+        ..Default::default()
+    };
+    opts.build_registry().unwrap()
+}
+
+fn args(pairs: Vec<(&str, Json)>) -> Json {
+    Json::obj(pairs)
+}
+fn confirmed() -> CallOptions {
+    CallOptions {
+        confirmed: true,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn registry_lists_all_four_apps_with_honest_availability() {
+    let base = temp_workspace("list");
+    let mut reg = registry(&base, &["*"]);
+    let actions = reg
+        .call(
+            "test",
+            "bus.actions",
+            &args(vec![]),
+            CallOptions::default(),
+            100,
+        )
+        .unwrap();
+    let list = actions.get("actions").unwrap().as_arr().unwrap();
+    // Base 35 (incl. bus) + terminal 12 + task_manager 12 +
+    // text_editor 19 + image_viewer 17 + P1 apps 94 +
+    // shell/settings/system/shell-adjacent 99.
+    assert_eq!(list.len(), 288);
+    let find = |id: &str| {
+        list.iter()
+            .find(|a| a.get("id").and_then(Json::as_str) == Some(id))
+            .unwrap_or_else(|| panic!("missing {id}"))
+    };
+    for id in [
+        "terminal.run_argv",
+        "task_manager.kill_process",
+        "text_editor.save",
+        "image_viewer.read_exif",
+    ] {
+        assert_eq!(
+            find(id).get("available").and_then(Json::as_bool),
+            Some(true),
+            "{id}"
+        );
+    }
+    // Unavailable verbs are listed but never allowed, even by *.
+    for id in [
+        "terminal.execute_shell_string",
+        "terminal.send_input",
+        "task_manager.kill_by_name",
+        "task_manager.start_process",
+        "text_editor.delete_file",
+        "text_editor.run_document",
+        "image_viewer.delete_image",
+        "image_viewer.read_pixels",
+    ] {
+        let a = find(id);
+        assert_eq!(
+            a.get("available").and_then(Json::as_bool),
+            Some(false),
+            "{id}"
+        );
+        assert_eq!(
+            a.get("allowed").and_then(Json::as_bool),
+            Some(false),
+            "{id}"
+        );
+        let err = reg
+            .call("test", id, &args(vec![]), confirmed(), 101)
+            .unwrap_err();
+        assert_eq!(err.code(), "not_available", "{id}");
+    }
+    // Destructive verbs are host-confirmation-only; sensitive
+    // reads are flagged.
+    for id in [
+        "terminal.run_argv",
+        "terminal.open_tab",
+        "terminal.close_tab",
+        "task_manager.kill_process",
+        "text_editor.save",
+        "text_editor.save_as",
+        "text_editor.open_path",
+        "image_viewer.open_gallery",
+    ] {
+        assert_eq!(
+            find(id)
+                .get("host_confirmation_only")
+                .and_then(Json::as_bool),
+            Some(true),
+            "{id}"
+        );
+        assert_eq!(
+            find(id)
+                .get("requires_confirmation")
+                .and_then(Json::as_bool),
+            Some(true),
+            "{id}"
+        );
+    }
+    for id in [
+        "terminal.read_output",
+        "task_manager.read_cmdline",
+        "text_editor.read_document",
+        "text_editor.search",
+        "image_viewer.read_exif",
+    ] {
+        assert_eq!(
+            find(id).get("sensitive").and_then(Json::as_bool),
+            Some(true),
+            "{id}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn readonly_excludes_sensitive_and_mutations() {
+    let base = temp_workspace("readonly");
+    let mut reg = registry(&base, &["readonly"]);
+    // Metadata reads pass.
+    for id in [
+        "terminal.list_tabs",
+        "task_manager.system_summary",
+        "text_editor.list_tabs",
+        "image_viewer.view_state",
+    ] {
+        assert!(
+            reg.call("test", id, &args(vec![]), CallOptions::default(), 100)
+                .is_ok(),
+            "{id}"
+        );
+    }
+    // Sensitive reads and mutations do not.
+    for (id, a) in [
+        (
+            "terminal.read_output",
+            args(vec![("index", Json::Num(0.0))]),
+        ),
+        (
+            "task_manager.read_cmdline",
+            args(vec![("pid", Json::Num(1.0))]),
+        ),
+        (
+            "text_editor.read_document",
+            args(vec![("tab", Json::Num(0.0))]),
+        ),
+        ("image_viewer.read_exif", args(vec![])),
+        ("text_editor.new_tab", args(vec![])),
+        (
+            "task_manager.kill_process",
+            args(vec![
+                ("pid", Json::Num(1.0)),
+                ("expected_name", Json::s("init")),
+            ]),
+        ),
+    ] {
+        let err = reg.call("test", id, &a, confirmed(), 101).unwrap_err();
+        assert_eq!(err.code(), "permission_denied", "{id}");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn sensitive_read_needs_host_capability_not_just_grant() {
+    let base = temp_workspace("caps");
+    // Explicit grant, but host capability flags are off.
+    let mut reg = registry(
+        &base,
+        &["text_editor.read_document", "image_viewer.read_exif"],
+    );
+    let err = reg
+        .call(
+            "test",
+            "text_editor.read_document",
+            &args(vec![("tab", Json::Num(0.0))]),
+            CallOptions::default(),
+            100,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "permission_denied");
+    let err = reg
+        .call(
+            "test",
+            "image_viewer.read_exif",
+            &args(vec![]),
+            CallOptions::default(),
+            101,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "permission_denied");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn destructive_needs_host_prompt_not_client_confirmation() {
+    let base = temp_workspace("hostonly");
+    let mut reg = registry(&base, &["terminal.*", "task_manager.*", "text_editor.*"]);
+    // Client-asserted confirmation (trusted for ordinary
+    // mutations) must not approve run_argv or kill.
+    let err = reg
+        .call(
+            "test",
+            "terminal.run_argv",
+            &args(vec![
+                ("program", Json::s("echo")),
+                ("args", Json::Arr(vec![Json::s("hunter2-secret")])),
+            ]),
+            confirmed(),
+            100,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "needs_confirmation");
+    // Plan is redacted: no argv values.
+    let plan = err.to_json();
+    let plan = plan.get("plan").and_then(Json::as_str).unwrap_or("");
+    assert!(plan.contains("echo"), "{plan}");
+    assert!(!plan.contains("hunter2-secret"), "{plan}");
+
+    let err = reg
+        .call(
+            "test",
+            "task_manager.kill_process",
+            &args(vec![
+                ("pid", Json::Num(1.0)),
+                ("expected_name", Json::s("init")),
+            ]),
+            confirmed(),
+            101,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "needs_confirmation");
+
+    // Dry-run plan for editor insert carries counts, not text.
+    let plan = reg
+        .call(
+            "test",
+            "text_editor.insert_text",
+            &args(vec![
+                ("tab", Json::Num(0.0)),
+                ("text", Json::s("hunter2-secret")),
+            ]),
+            CallOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+            102,
+        )
+        .unwrap();
+    let plan = plan.get("plan").and_then(Json::as_str).unwrap();
+    assert!(!plan.contains("hunter2-secret"), "{plan}");
+
+    // Audit detail never carries argv/text contents.
+    for entry in reg.audit_log() {
+        assert!(!entry.detail.contains("hunter2-secret"), "{}", entry.detail);
+    }
+
+    // Host prompt approval is the path that works: editor
+    // open inside the root, then body read still needs the
+    // host body capability (off here) so it stays denied.
+    reg.set_prompt(Box::new(|_| true));
+    let note = base.join("workspace/note.txt");
+    let err = reg
+        .call(
+            "test",
+            "text_editor.open_path",
+            &args(vec![("path", Json::s(note.to_string_lossy()))]),
+            CallOptions::default(),
+            103,
+        )
+        .unwrap_err();
+    // Facade needs control + body grant; body capability off.
+    assert_eq!(err.code(), "permission_denied");
+    // Outside the root is denied by confinement regardless.
+    let outside = base.join("outside.txt");
+    let err = reg
+        .call(
+            "test",
+            "text_editor.open_path",
+            &args(vec![("path", Json::s(outside.to_string_lossy()))]),
+            CallOptions::default(),
+            104,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "permission_denied");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn editor_flow_with_host_capabilities_and_prompt() {
+    let base = temp_workspace("editor");
+    let opts = HostOptions {
+        read_write_roots: vec![base.join("workspace")],
+        grants: vec!["text_editor.*".into()],
+        allow_editor_body: true,
+        allow_editor_save: true,
+        trash_dir: Some(base.join("trash")),
+        actor: "test".into(),
+        ..Default::default()
+    };
+    let mut reg = opts.build_registry().unwrap();
+    reg.set_prompt(Box::new(|_| true));
+    let note = base.join("workspace/note.txt");
+    let opened = reg
+        .call(
+            "test",
+            "text_editor.open_path",
+            &args(vec![("path", Json::s(note.to_string_lossy()))]),
+            CallOptions::default(),
+            100,
+        )
+        .unwrap();
+    let tab = opened.get("index").unwrap().as_f64().unwrap();
+    let body = reg
+        .call(
+            "test",
+            "text_editor.read_document",
+            &args(vec![("tab", Json::Num(tab))]),
+            CallOptions::default(),
+            101,
+        )
+        .unwrap();
+    assert_eq!(
+        body.get("text").and_then(Json::as_str),
+        Some("secret body text")
+    );
+    // Save-as outside the write root is confined out.
+    let err = reg
+        .call(
+            "test",
+            "text_editor.save_as",
+            &args(vec![
+                ("tab", Json::Num(tab)),
+                ("path", Json::s(base.join("evil.txt").to_string_lossy())),
+            ]),
+            CallOptions::default(),
+            102,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "permission_denied");
+    assert!(!base.join("evil.txt").exists());
+    // Audit carries no body text.
+    for entry in reg.audit_log() {
+        assert!(!entry.detail.contains("secret body"), "{}", entry.detail);
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn agent_args_cannot_carry_authority() {
+    let base = temp_workspace("authority");
+    let mut reg = registry(&base, &["*"]);
+    for key in ["actor", "permissions", "confirmed", "_confirmed"] {
+        let err = reg
+            .call(
+                "test",
+                "terminal.list_tabs",
+                &args(vec![(key, Json::Bool(true))]),
+                CallOptions::default(),
+                100,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), "invalid_input", "{key}");
+    }
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn mcp_listing_matches_registry_and_hides_client_confirmation_for_destructive() {
+    let base = temp_workspace("mcp");
+    let reg = registry(&base, &["readonly"]);
+    let mut host = Host::new(reg);
+    let session = host
+        .open_session("mcp", vec!["readonly".to_string()])
+        .unwrap();
+    let list = Json::parse(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).unwrap();
+    let reply = mcp::handle_message(&mut host, &session, &list, 100).unwrap();
+    let tools = reply
+        .get("result")
+        .unwrap()
+        .get("tools")
+        .unwrap()
+        .as_arr()
+        .unwrap();
+    // 1:1 with registry descriptors.
+    assert_eq!(tools.len(), host.registry().descriptors().len());
+    assert_eq!(tools.len(), 288);
+    let find = |name: &str| {
+        tools
+            .iter()
+            .find(|t| t.get("name").and_then(Json::as_str) == Some(name))
+            .unwrap_or_else(|| panic!("missing tool {name}"))
+    };
+    for name in [
+        "terminal__run_argv",
+        "task_manager__kill_process",
+        "text_editor__save",
+        "image_viewer__read_exif",
+        "terminal__send_input",
+    ] {
+        find(name);
+    }
+    // No tool schema advertises _confirmed (host tokens only);
+    // destructive tools advertise the token + dry-run.
+    let run = find("terminal__run_argv");
+    let props = run.get("inputSchema").unwrap().get("properties").unwrap();
+    assert!(props.get("_confirmed").is_none());
+    assert!(props.get("_dry_run").is_some());
+    assert!(props.get("_confirmation_token").is_some());
+    assert!(props.get("actor").is_none() && props.get("permissions").is_none());
+    assert_eq!(
+        run.get("x-crabby-host-confirmation-only")
+            .and_then(Json::as_bool),
+        Some(true)
+    );
+    let unavailable = find("terminal__send_input");
+    assert_eq!(
+        unavailable
+            .get("x-crabby-available")
+            .and_then(Json::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        unavailable.get("x-crabby-allowed").and_then(Json::as_bool),
+        Some(false)
+    );
+    // MCP call with _confirmed cannot approve a destructive
+    // verb (and it is ungranted under readonly anyway).
+    let call = Json::parse(
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"task_manager__kill_process","arguments":{"pid":1,"expected_name":"init","_confirmed":true}}}"#,
+    )
+    .unwrap();
+    let reply = mcp::handle_message(&mut host, &session, &call, 101).unwrap();
+    let result = reply.get("result").unwrap();
+    assert_eq!(result.get("isError").and_then(Json::as_bool), Some(true));
+    let _ = std::fs::remove_dir_all(&base);
+}

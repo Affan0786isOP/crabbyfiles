@@ -366,6 +366,16 @@ pub fn builtin_catalog() -> Catalog {
             }],
         ),
         entry(
+            "com.crabbyfiles.widgets",
+            "Crabby Widgets",
+            "Widget board: clock, calendar, system and notes",
+            "A reorderable widget dashboard on the Crabby UI engine: live clock, mini calendar, system/battery/network readouts, notes and to-dos. Weather and media show an honest not-connected state until a provider/session backend is wired.",
+            Category::Productivity,
+            Some("0.1.3"),
+            Availability::Preview,
+            vec![],
+        ),
+        entry(
             "com.crabbyfiles.text-editor",
             "Crabby Text Editor",
             "Planned: lightweight editor on the Crabby engine",

@@ -11,3 +11,5 @@ platform = { path = "../platform" }
 render = { path = "../render" }
 crabby-text = { path = "../text" }
 ui = { path = "../ui" }
+crabby-wm = { path = "../crabby-wm" }
+crabby-suite-ui = { path = "../crabby-suite-ui" }

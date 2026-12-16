@@ -1074,6 +1074,7 @@ pub const ALLOWED_PROGRAMS: &[&str] = &[
     "crabby-shell",
     "crabby-store",
     "crabby-task-manager",
+    "crabby-widgets",
     "crabbyfiles",
 ];
 

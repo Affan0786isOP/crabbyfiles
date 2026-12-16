@@ -1,87 +1,277 @@
 #!/usr/bin/env python3
 """Check every installer agrees with packaging/suite-apps.tsv.
 
-The Linux and macOS scripts read the TSV at install time, so they
-cannot drift. The Inno Setup script cannot (ISCC has no TSV
-reader), so this checker verifies that crabbyfiles.iss carries a
-component, a [Files] entry and a Start Menu [Icons] entry for
-every optional app, that every catalog binary is a real workspace
-crate, and that no stale crabby-*.exe sneaks into the .iss.
+The catalog is the single source of truth: the Linux installer,
+the macOS bundle builder and the distro ISO build read the TSV
+at packaging time, so they cannot drift. The Inno Setup script
+cannot (ISCC has no TSV reader), so this checker verifies that
+crabbyfiles.iss carries, for every catalog row, a component (or
+the shared unchecked "shell" component for the shell layer), a
+[Files] entry bound to it, a Start Menu [Icons] entry unless
+the row is nodisplay, and a deselect-on-upgrade sweep entry.
+
+It also checks the reverse direction, which is how the shell
+surfaces (launcher/notifications/quicksettings/search/widgets/
+wm/lock/login) once drifted out of every installer except the
+distro: every workspace binary target must have a catalog row
+or an explicit exclusion below, the checked-in Linux suite
+.desktop files must match the visible apps/tools rows
+(nodisplay headless tools excluded), no
+second distro manifest may reappear, and the version strings
+packaging repeats (.iss AppVersion, AUR pkgver/.SRCINFO, Nix
+version) must equal crates/app/Cargo.toml.
 
 Stdlib only. Exit 1 with one line per problem.
+Usage: check-suite-catalog.py [--root DIR]  (--root exists so
+packaging/test-packaging.py can run negative tests against a
+mutated fixture tree.)
 """
+import argparse
 import pathlib
 import re
 import sys
 
-ROOT = pathlib.Path(__file__).resolve().parent.parent
-TSV = ROOT / "packaging" / "suite-apps.tsv"
-ISS = ROOT / "packaging" / "windows" / "crabbyfiles.iss"
 GROUPS = {"core", "apps", "tools", "shell"}
+
+# Workspace binary targets deliberately NOT in the catalog.
+# Adding a binary crate without a catalog row fails this check
+# until it is catalogued or excluded here with a reason. (The
+# headless crabby-agent CLI + crabby-agent-mcp MCP server ARE
+# catalogued: tools/nodisplay/terminal rows, so every installer
+# and the distro ISO ship them with no menu presence.)
+EXCLUDED_BINARIES = {
+    # Explorer thumbnail COM server DLL; installed by the Inno
+    # core component beside crabbyfiles.exe, not an app.
+    "crabby_shell": "thumbnail COM DLL, core component file",
+    # Quarantined rustls prototype (excluded from the workspace,
+    # ADR 0002 step 2); never shipped.
+    "probe": "tls-rustls prototype, excluded from workspace",
+}
+
+# Checked-in packaging/linux/suite/*.desktop files that are not
+# catalog binaries: Settings is a view inside crabby-shell
+# (Exec=crabby-shell --view=control), registered by the shell
+# registry in crates/crabby-shell/src/suite.rs, not an installer
+# component. Shell surfaces get generated NoDisplay entries from
+# install.sh instead of checked-in files.
+EXTRA_SUITE_DESKTOPS = {"crabby-settings"}
+
+
+def workspace_binaries(root):
+    """Map binary target name -> crate dir, from Cargo.toml files.
+
+    Covers explicit [[bin]] names, src/main.rs (binary named
+    after the package) and src/bin/*.rs. Library-only crates
+    (foundation, platform, crabby-suite-ui, ...) yield nothing.
+    Values are (crate dir, cargo package name) so the catalog's
+    package column can be checked (crabby-agent-mcp is built by
+    the crabby-agent package).
+    """
+    binaries = {}
+    for manifest in sorted(root.glob("crates/*/Cargo.toml")):
+        crate = manifest.parent
+        text = manifest.read_text()
+        pkg = re.search(r'\[package\][^\[]*?^name\s*=\s*"([^"]+)"',
+                        text, re.M | re.S)
+        names = re.findall(r'\[\[bin\]\][^\[]*?^name\s*=\s*"([^"]+)"',
+                           text, re.M | re.S)
+        if (crate / "src" / "main.rs").is_file() and pkg:
+            names.append(pkg.group(1))
+        names += [p.stem for p in sorted(crate.glob("src/bin/*.rs"))]
+        for name in names:
+            binaries.setdefault(name, (crate, pkg.group(1) if pkg else None))
+    return binaries
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", type=pathlib.Path, default=None)
+    args = parser.parse_args()
+    root = args.root or pathlib.Path(__file__).resolve().parent.parent
     problems = []
+    err = problems.append
+
     rows = []
-    for lineno, line in enumerate(TSV.read_text().splitlines(), 1):
+    tsv = root / "packaging" / "suite-apps.tsv"
+    for lineno, line in enumerate(tsv.read_text().splitlines(), 1):
         if not line or line.startswith("#"):
             continue
         fields = line.split("\t")
         if fields[0] == "id":
+            if len(fields) != 13:
+                err(f"suite-apps.tsv:{lineno}: header has "
+                    f"{len(fields)} fields, expected 13")
             continue
-        if len(fields) != 6:
-            problems.append(f"suite-apps.tsv:{lineno}: expected 6 fields")
+        if len(fields) != 13:
+            err(f"suite-apps.tsv:{lineno}: expected 13 fields, "
+                f"got {len(fields)}")
             continue
         rows.append(fields)
     ids = [r[0] for r in rows]
     binaries = [r[1] for r in rows]
-    if len(ids) != len(set(ids)):
-        problems.append("suite-apps.tsv: duplicate id")
-    if len(binaries) != len(set(binaries)):
-        problems.append("suite-apps.tsv: duplicate binary")
-    cores = [r for r in rows if r[3] == "core"]
-    if len(cores) != 1:
-        problems.append(f"suite-apps.tsv: expected 1 core row, got {len(cores)}")
-    for app_id, binary, _display, group, categories, _comment in rows:
+    groups = [r[3] for r in rows]
+    for label, values in (("id", ids), ("binary", binaries),
+                          ("display", [r[2] for r in rows])):
+        if len(values) != len(set(values)):
+            err(f"suite-apps.tsv: duplicate {label}")
+    if groups.count("core") != 1:
+        err(f"suite-apps.tsv: expected 1 core row, "
+            f"got {groups.count('core')}")
+    for (app_id, _bin, display, group, categories, comment,
+         nodisplay, generic, _mime, _kw, execargs, package,
+         terminal) in rows:
+        if not re.fullmatch(r"[a-z0-9-]+", app_id):
+            err(f"{app_id}: id must be a lowercase slug")
         if group not in GROUPS:
-            problems.append(f"{app_id}: unknown group {group!r}")
+            err(f"{app_id}: unknown group {group!r}")
         if not categories.endswith(";"):
-            problems.append(f"{app_id}: Categories must end with ';'")
-        # Every catalog binary must be a workspace crate package
-        # (crates/app ships the crabbyfiles binary).
-        crate = ROOT / "crates" / ("app" if binary == "crabbyfiles" else binary)
-        manifest = crate / "Cargo.toml"
-        if not manifest.is_file():
-            problems.append(f"{app_id}: no crate at {crate.relative_to(ROOT)}")
-        elif f'name = "{binary}"' not in manifest.read_text():
-            problems.append(f"{app_id}: {manifest} package name is not {binary!r}")
+            err(f"{app_id}: Categories must end with ';'")
+        if not display or not comment or not generic:
+            err(f"{app_id}: display/comment/generic must be non-empty")
+        if nodisplay not in ("true", "false"):
+            err(f"{app_id}: nodisplay must be true/false")
+        if nodisplay == "true" and group not in ("shell", "tools"):
+            err(f"{app_id}: only shell surfaces and headless "
+                "tools may be nodisplay")
+        if terminal not in ("true", "false"):
+            err(f"{app_id}: terminal must be true/false")
+        if terminal == "true" and nodisplay != "true":
+            err(f"{app_id}: terminal rows are headless and "
+                "must be nodisplay")
+        if not re.fullmatch(r"[a-z0-9-]+", package):
+            err(f"{app_id}: package must be a cargo package name")
+        if execargs not in ("", "%F", "%U"):
+            err(f"{app_id}: execargs must be '', %F or %U")
 
-    iss = ISS.read_text()
-    for app_id, binary, display, group, _cat, _comment in rows:
+    # Catalog <-> workspace binary crates, both directions.
+    ws_binaries = workspace_binaries(root)
+    for row in rows:
+        binary, package = row[1], row[11]
+        if binary not in ws_binaries:
+            err(f"{binary}: catalog row but no workspace binary target")
+        elif ws_binaries[binary][1] != package:
+            err(f"{binary}: catalog package {package} != workspace "
+                f"package {ws_binaries[binary][1]}")
+    for binary, (crate, _pkg) in sorted(ws_binaries.items()):
+        if binary not in binaries and binary not in EXCLUDED_BINARIES:
+            err(f"{binary} ({crate.relative_to(root)}): workspace "
+                "binary with no suite-apps.tsv row and no exclusion "
+                "in check-suite-catalog.py (installer drift)")
+
+    # Inno script.
+    iss = (root / "packaging/windows/crabbyfiles.iss").read_text()
+    for (app_id, binary, display, group, _cat, _comment,
+         nodisplay, *_rest) in rows:
         if group == "core":
             continue
-        # The shell layer is a single top-level component.
+        # Shell layer = one unchecked top-level component bundling
+        # crabby-shell plus its surfaces; apps/tools get one
+        # component each under their group.
         component = "shell" if group == "shell" else f"{group}\\{app_id}"
-        if not re.search(rf'Name:\s*"{re.escape(component)}"', iss):
-            problems.append(f"crabbyfiles.iss: missing component {component}")
-        if f"\\{binary}.exe" not in iss:
-            problems.append(f"crabbyfiles.iss: missing [Files] entry {binary}.exe")
-        if f'Components: {component}' not in iss:
-            problems.append(f"crabbyfiles.iss: {binary}.exe not bound to {component}")
-        if f'{{group}}\\{display}"' not in iss:
-            problems.append(f"crabbyfiles.iss: missing Start Menu icon for {display}")
+        if group != "shell" and not re.search(
+                rf'Name:\s*"{re.escape(component)}"', iss):
+            err(f"crabbyfiles.iss: missing component {component}")
+        if not re.search(rf"{re.escape(binary)}\.exe\"[^\n]*"
+                         rf"Components: {re.escape(component)}\b", iss):
+            err(f"crabbyfiles.iss: {binary}.exe [Files] entry missing "
+                f"or not bound to {component}")
+        if nodisplay == "true":
+            if f'{{group}}\\{display}"' in iss:
+                err(f"crabbyfiles.iss: nodisplay {display} must not "
+                    "get a Start Menu icon")
+        elif f'{{group}}\\{display}"' not in iss:
+            err(f"crabbyfiles.iss: missing Start Menu icon for {display}")
+        if f"RemoveIfDeselected('{component}', '{binary}.exe'" not in iss:
+            err(f"crabbyfiles.iss: missing deselect sweep for {binary}.exe")
+        if group in ("apps", "tools") and not re.search(
+                rf'Name: "{group}\\{re.escape(app_id)}";[^\n]*Types: full\b',
+                iss):
+            err(f"crabbyfiles.iss: {group}\\{app_id} must be Types: full")
     known = {f"{b}.exe" for b in binaries}
     for exe in sorted(set(re.findall(r"crabby-[a-z-]+\.exe", iss)) - known):
-        problems.append(f"crabbyfiles.iss: {exe} is not in suite-apps.tsv")
+        err(f"crabbyfiles.iss: {exe} is not in suite-apps.tsv")
+    if not re.search(r'Name: "core";[^\n]*Types: full compact custom;'
+                     r'[^\n]*Flags: fixed', iss):
+        err("crabbyfiles.iss: core must be fixed in full/compact/custom")
+    if not re.search(r'Name: "shell";[^\n]*Flags: unchecked', iss):
+        err("crabbyfiles.iss: shell component must be unchecked")
+    if re.search(r'Name: "shell";[^\n]*Types:', iss):
+        err("crabbyfiles.iss: shell must be in no install Type")
+    # Header cargo build list: every catalog package (the
+    # package column; crabby-agent builds both agent binaries)
+    # plus the shell DLL.
+    built = set(re.findall(r"-p\s+([a-z0-9-]+)", iss.split("[Setup]")[0]))
+    for package in sorted({r[11] for r in rows}):
+        if package not in built:
+            err(f"crabbyfiles.iss header: build list misses -p {package}")
+    if "crabby-shell-dll" not in built:
+        err("crabbyfiles.iss header: build list misses -p crabby-shell-dll")
+
+    # Version strings packaging repeats.
+    app_manifest = (root / "crates/app/Cargo.toml").read_text()
+    match = re.search(r'^version\s*=\s*"([^"]+)"', app_manifest, re.M)
+    version = match.group(1) if match else None
+    if not version:
+        err("crates/app/Cargo.toml: no version found")
+    else:
+        checks = [
+            ("crabbyfiles.iss AppVersion",
+             re.search(r'#define AppVersion "([^"]+)"', iss)),
+            ("packaging/aur/PKGBUILD pkgver", re.search(
+                r"^pkgver=(\S+)",
+                (root / "packaging/aur/PKGBUILD").read_text(), re.M)),
+            ("packaging/aur/.SRCINFO pkgver", re.search(
+                r"^\s*pkgver = (\S+)",
+                (root / "packaging/aur/.SRCINFO").read_text(), re.M)),
+            ("packaging/nix/package.nix version", re.search(
+                r'^\s*version = "([^"]+)";',
+                (root / "packaging/nix/package.nix").read_text(), re.M)),
+        ]
+        for label, found in checks:
+            if not found:
+                err(f"{label}: not found")
+            elif found.group(1) != version:
+                err(f"{label} is {found.group(1)}, crates/app is {version}")
+
+    # No second catalog may reappear; every consumer reads the TSV.
+    if (root / "packaging/distro/suite-apps.tsv").exists():
+        err("packaging/distro/suite-apps.tsv exists: the distro must "
+            "read packaging/suite-apps.tsv, not a second manifest")
+    for rel in ("packaging/distro/build-iso.sh",
+                "packaging/distro/stage-suite.sh",
+                "packaging/distro/validate-distro.sh",
+                "packaging/linux/install.sh",
+                "packaging/macos/make-app.sh"):
+        text = (root / rel).read_text()
+        if "suite-apps.tsv" not in text:
+            err(f"{rel}: does not reference suite-apps.tsv")
+        if "distro/suite-apps" in text:
+            err(f"{rel}: references the removed distro manifest")
+
+    # Checked-in Linux suite .desktop files == visible apps/tools.
+    suite_dir = root / "packaging/linux/suite"
+    on_disk = {p.stem for p in suite_dir.glob("*.desktop")}
+    expected = {r[1] for r in rows
+                if r[3] in ("apps", "tools") and r[6] == "false"}
+    expected |= EXTRA_SUITE_DESKTOPS
+    for name in sorted(expected - on_disk):
+        err(f"packaging/linux/suite/{name}.desktop missing")
+    for name in sorted(on_disk - expected):
+        err(f"packaging/linux/suite/{name}.desktop is not a visible "
+            "apps/tools catalog row (stale or shell surface)")
 
     if problems:
         print("suite catalog check FAILED:")
         for problem in problems:
             print(f"  - {problem}")
         return 1
-    optional = len(rows) - len(cores)
-    print(f"suite catalog OK: {len(cores)} core + {optional} optional apps "
-          "agree across suite-apps.tsv, crates/, and crabbyfiles.iss")
+    counts = {g: groups.count(g) for g in GROUPS}
+    hidden = sum(1 for r in rows if r[6] == "true")
+    print(f"suite catalog OK: {len(rows)} rows ({counts['core']} core + "
+          f"{counts['apps']} apps + {counts['tools']} tools + "
+          f"{counts['shell']} shell, {hidden} nodisplay) agree across "
+          "suite-apps.tsv, crates/, crabbyfiles.iss, linux suite "
+          "desktops, and packaging versions")
     return 0
 
 

@@ -1,0 +1,616 @@
+//! P1 facade registry wiring: completeness against each
+//! facade's own `actions()` catalog, per-app smoke dispatch,
+//! and permission-denied paths (deny-by-default, readonly,
+//! sensitive surfaces, unavailable verbs, MCP arg stripping).
+
+use std::collections::BTreeSet;
+
+use crabby_agent::apps_p1::{
+    register_p1, ArchiveApp, BackupApp, BrowserApp, CalendarApp, MailApp, MediaApp, NotesApp,
+    P1Options, PdfApp, StoreApp,
+};
+use crabby_agent::{mcp, CallOptions, Host, Json, Registry};
+
+const NOW: i64 = 1_700_000_200;
+const P1_APPS: [&str; 9] = [
+    "browser", "mail", "calendar", "notes", "media", "pdf", "archive", "backup", "store",
+];
+
+fn registry_with_demo_state(opts: &P1Options) -> Registry {
+    let mut history = crabby_browser::History::new();
+    history.record("https://example.com/", "Example", 1_700_000_000);
+    let mut bookmarks = crabby_browser::Bookmarks::new();
+    bookmarks.add("Example", "https://example.com/", "", 1_700_000_000);
+    let mut registry = Registry::new();
+    registry.register(Box::new(BrowserApp::new(
+        crabby_browser::Session::new(),
+        history,
+        bookmarks,
+        crabby_browser::Downloads::new(),
+        crabby_browser::PrivacySettings::default(),
+        opts.allow_history,
+    )));
+    registry.register(Box::new(MailApp::new(
+        crabby_mail::demo_mailbox(NOW),
+        opts.allow_mail_body,
+        opts.allow_mail_queue,
+    )));
+    registry.register(Box::new(CalendarApp::new(
+        crabby_calendar::demo::demo_store(crabby_calendar::Date::new(2026, 12, 15).unwrap()),
+        opts.allow_calendar_details,
+    )));
+    registry.register(Box::new(NotesApp::new(
+        crabby_notes::demo_store(NOW),
+        opts.allow_notes_body,
+    )));
+    registry.register(Box::new(MediaApp::new(
+        crabby_media::demo::demo_library().0,
+        opts.allow_media_scan,
+    )));
+    registry.register(Box::new(PdfApp::new(
+        crabby_pdf::Document::sample(),
+        crabby_pdf::AnnotationStore::new(),
+        None,
+        opts.allow_pdf_text,
+    )));
+    registry.register(Box::new(ArchiveApp::new(
+        crabby_archive::sample_archive(),
+        opts.archive_root.clone(),
+        opts.allow_archive_content,
+        opts.allow_overwrite,
+    )));
+    registry.register(Box::new(BackupApp::new(
+        Vec::new(),
+        opts.allow_overwrite,
+        opts.allow_backup_prune,
+    )));
+    registry.register(Box::new(StoreApp::new(
+        opts.store_pinned_key,
+        &opts.store_channel,
+    )));
+    registry
+}
+
+fn call(reg: &mut Registry, id: &str, args: Json) -> Result<Json, crabby_agent::BusError> {
+    reg.call(
+        "test-agent",
+        id,
+        &args,
+        CallOptions {
+            dry_run: false,
+            confirmed: true,
+        },
+        NOW,
+    )
+}
+
+fn obj(pairs: Vec<(&str, Json)>) -> Json {
+    Json::obj(pairs)
+}
+
+#[test]
+fn every_facade_action_registered_exactly_once() {
+    // Catalogs straight from the facades, independent of the
+    // adapters under test.
+    let catalogs: Vec<(&str, Vec<String>)> = vec![
+        (
+            "browser",
+            crabby_browser::AgentApi::new(
+                crabby_browser::Session::new(),
+                crabby_browser::History::new(),
+                crabby_browser::Bookmarks::new(),
+                crabby_browser::Downloads::new(),
+                crabby_browser::PrivacySettings::default(),
+                crabby_browser::AgentPermissions::default(),
+            )
+            .actions()
+            .iter()
+            .map(|a| a.name.to_string())
+            .collect(),
+        ),
+        (
+            "mail",
+            crabby_mail::AgentApi::new(
+                crabby_mail::MailStore::new(),
+                crabby_mail::AgentPermissions::default(),
+            )
+            .actions()
+            .iter()
+            .map(|a| a.name.to_string())
+            .collect(),
+        ),
+        (
+            "calendar",
+            crabby_calendar::AgentApi::new(
+                crabby_calendar::CalendarStore::new(),
+                crabby_calendar::AgentPermissions::default(),
+            )
+            .actions()
+            .iter()
+            .map(|a| a.name.to_string())
+            .collect(),
+        ),
+        (
+            "notes",
+            crabby_notes::AgentApi::new(
+                crabby_notes::Store::new(),
+                crabby_notes::AgentPermissions::default(),
+            )
+            .actions()
+            .iter()
+            .map(|a| a.name.to_string())
+            .collect(),
+        ),
+        (
+            "media",
+            crabby_media::AgentApi::new(
+                crabby_media::Library::new(),
+                crabby_media::AgentPermissions::default(),
+            )
+            .actions()
+            .iter()
+            .map(|a| a.name.to_string())
+            .collect(),
+        ),
+        (
+            "pdf",
+            crabby_pdf::AgentApi::new(
+                crabby_pdf::Document::sample(),
+                crabby_pdf::AnnotationStore::new(),
+                None,
+                crabby_pdf::AgentPermissions::default(),
+            )
+            .actions()
+            .iter()
+            .map(|a| a.name.to_string())
+            .collect(),
+        ),
+        (
+            "archive",
+            crabby_archive::agent::AgentApi::new(
+                crabby_archive::sample_archive(),
+                None,
+                crabby_archive::agent::AgentPermissions::default(),
+            )
+            .actions()
+            .iter()
+            .map(|a| a.name.to_string())
+            .collect(),
+        ),
+        (
+            "backup",
+            crabby_backup::agent::AgentApi::new(
+                Vec::new(),
+                crabby_backup::agent::AgentPermissions::default(),
+            )
+            .actions()
+            .iter()
+            .map(|a| a.name.to_string())
+            .collect(),
+        ),
+        (
+            "store",
+            crabby_store::agent::AgentApi::new(
+                None,
+                "stable",
+                crabby_store::agent::AgentPermissions::default(),
+            )
+            .actions()
+            .iter()
+            .map(|a| a.name.to_string())
+            .collect(),
+        ),
+    ];
+
+    let mut registry = Registry::new();
+    register_p1(&mut registry, &P1Options::new());
+    let descriptors = registry.descriptors();
+    let ids: Vec<&str> = descriptors
+        .iter()
+        .map(|(d, _, _)| d.id.as_str())
+        .filter(|id| !id.starts_with("bus."))
+        .collect();
+    let unique: BTreeSet<&str> = ids.iter().copied().collect();
+    assert_eq!(ids.len(), unique.len(), "duplicate registrations: {ids:?}");
+
+    // Documented extras: facade methods omitted from catalogs.
+    let extras: BTreeSet<&str> = [
+        "pdf.add_highlight",
+        "backup.list_snapshots",
+        "backup.history",
+    ]
+    .into_iter()
+    .collect();
+    let mut expected: BTreeSet<String> = extras.iter().map(|s| s.to_string()).collect();
+    for (app, names) in &catalogs {
+        assert!(P1_APPS.contains(app));
+        for name in names {
+            expected.insert(format!("{app}.{name}"));
+        }
+    }
+    let actual: BTreeSet<String> = ids.iter().map(|s| s.to_string()).collect();
+    assert_eq!(actual, expected);
+    // 91 catalog verbs + 3 extras.
+    assert_eq!(actual.len(), 94);
+}
+
+#[test]
+fn deny_by_default_and_readonly_limits() {
+    let opts = P1Options::new();
+    let mut registry = registry_with_demo_state(&opts);
+    // No grants: everything denied, including reads.
+    for id in ["browser.list_tabs", "mail.list_folders", "store.search"] {
+        let err = call(&mut registry, id, obj(vec![])).unwrap_err();
+        assert_eq!(err.code(), "permission_denied", "{id}");
+    }
+    // Readonly grant: plain reads pass, mutations and
+    // sensitive reads (facade-gated) do not.
+    registry.grant("readonly");
+    assert!(call(&mut registry, "browser.list_tabs", obj(vec![])).is_ok());
+    assert!(call(&mut registry, "notes.list_notes", obj(vec![])).is_ok());
+    for (id, args) in [
+        (
+            "browser.open_tab",
+            obj(vec![("input", Json::s("example.com"))]),
+        ),
+        ("notes.create_note", obj(vec![("title", Json::s("x"))])),
+        ("mail.trash_message", obj(vec![("id", Json::s("m1"))])),
+        (
+            "store.install",
+            obj(vec![
+                ("app_id", Json::s("com.crabbyfiles.files")),
+                ("artifact_hex", Json::s("00")),
+            ]),
+        ),
+        // Sensitive reads are excluded from `readonly` on the
+        // bus and facade-gated default-off besides.
+        (
+            "browser.search_history",
+            obj(vec![("query", Json::s("example"))]),
+        ),
+        ("browser.top_sites", obj(vec![])),
+        ("pdf.page_text", obj(vec![("page", Json::Num(0.0))])),
+        ("archive.read_entry", obj(vec![("index", Json::Num(0.0))])),
+    ] {
+        let err = call(&mut registry, id, args).unwrap_err();
+        assert_eq!(err.code(), "permission_denied", "{id}: {err}");
+    }
+    // Denials are audited.
+    assert!(registry
+        .audit_log()
+        .iter()
+        .any(|e| e.action_id == "browser.search_history"));
+}
+
+#[test]
+fn per_app_smoke_via_registry_dispatch() {
+    let mut opts = P1Options::new();
+    opts.allow_history = true;
+    opts.allow_mail_body = true;
+    opts.allow_calendar_details = true;
+    opts.allow_notes_body = true;
+    opts.allow_pdf_text = true;
+    opts.allow_archive_content = true;
+    let mut registry = registry_with_demo_state(&opts);
+    registry.grant("*");
+    registry.set_trust_client_confirmation(true);
+
+    // browser
+    let tabs = call(&mut registry, "browser.list_tabs", obj(vec![])).unwrap();
+    assert!(tabs.get("tabs").is_some());
+    let hist = call(
+        &mut registry,
+        "browser.search_history",
+        obj(vec![("query", Json::s("example"))]),
+    )
+    .unwrap();
+    assert_eq!(
+        hist.get("history").and_then(Json::as_arr).map(<[_]>::len),
+        Some(1)
+    );
+    assert!(call(
+        &mut registry,
+        "browser.add_bookmark",
+        obj(vec![
+            ("title", Json::s("Rust")),
+            ("url", Json::s("https://rust-lang.org/")),
+        ]),
+    )
+    .is_ok());
+
+    // mail
+    let folders = call(&mut registry, "mail.list_folders", obj(vec![])).unwrap();
+    let folder_id = folders
+        .get("folders")
+        .and_then(Json::as_arr)
+        .and_then(|f| f.first())
+        .and_then(|f| f.get("id"))
+        .and_then(Json::as_str)
+        .expect("demo mailbox has folders")
+        .to_string();
+    let messages = call(
+        &mut registry,
+        "mail.list_messages",
+        obj(vec![("folder_id", Json::s(folder_id))]),
+    )
+    .unwrap();
+    assert!(messages.get("messages").is_some());
+    let draft = call(
+        &mut registry,
+        "mail.create_draft",
+        obj(vec![
+            ("account_id", Json::s("demo")),
+            ("to", Json::Arr(vec![Json::s("a@example.com")])),
+            ("subject", Json::s("hi")),
+            ("body", Json::s("body")),
+        ]),
+    );
+    // Account id depends on demo state; either a draft id or a
+    // typed refusal is a valid smoke outcome, never a panic.
+    assert!(draft.is_ok() || draft.unwrap_err().code() != "unknown_action");
+
+    // calendar
+    assert!(call(&mut registry, "calendar.list_calendars", obj(vec![])).is_ok());
+    let occ = call(
+        &mut registry,
+        "calendar.occurrences_between",
+        obj(vec![
+            ("start_unix", Json::Num(1_700_000_000.0)),
+            ("end_unix", Json::Num(1_730_000_000.0)),
+        ]),
+    );
+    assert!(occ.is_ok(), "{occ:?}");
+
+    // notes: create + trash + bus undo restores.
+    let created = call(
+        &mut registry,
+        "notes.create_note",
+        obj(vec![("title", Json::s("smoke")), ("body", Json::s("text"))]),
+    )
+    .unwrap();
+    let note_id = created.get("id").and_then(Json::as_u64).expect("note id");
+    let trashed = call(
+        &mut registry,
+        "notes.trash_note",
+        obj(vec![("id", Json::Num(note_id as f64))]),
+    )
+    .unwrap();
+    let undo_id = trashed
+        .get("undo_id")
+        .and_then(Json::as_str)
+        .expect("trash returns undo id")
+        .to_string();
+    assert!(call(
+        &mut registry,
+        "bus.undo",
+        obj(vec![("undo_id", Json::s(undo_id))]),
+    )
+    .is_ok());
+    let read = call(
+        &mut registry,
+        "notes.read_note",
+        obj(vec![("id", Json::Num(note_id as f64))]),
+    )
+    .unwrap();
+    assert!(read.get("note").is_some());
+
+    // media
+    assert!(call(&mut registry, "media.search", obj(vec![])).is_ok());
+    assert!(call(&mut registry, "media.player_info", obj(vec![])).is_ok());
+    assert!(call(&mut registry, "media.pause", obj(vec![])).is_ok());
+
+    // pdf
+    let info = call(&mut registry, "pdf.info", obj(vec![])).unwrap();
+    assert!(info.get("page_count").is_some());
+    assert!(call(
+        &mut registry,
+        "pdf.page_text",
+        obj(vec![("page", Json::Num(0.0))]),
+    )
+    .is_ok());
+    assert!(call(
+        &mut registry,
+        "pdf.add_note",
+        obj(vec![("page", Json::Num(0.0)), ("text", Json::s("note"))]),
+    )
+    .is_ok());
+
+    // archive
+    let entries = call(&mut registry, "archive.list", obj(vec![])).unwrap();
+    assert!(!entries
+        .get("entries")
+        .and_then(Json::as_arr)
+        .unwrap()
+        .is_empty());
+    assert!(call(&mut registry, "archive.test_integrity", obj(vec![])).is_ok());
+    assert!(call(
+        &mut registry,
+        "archive.read_entry",
+        obj(vec![("index", Json::Num(0.0))]),
+    )
+    .is_ok());
+
+    // backup (no jobs in session state)
+    let jobs = call(&mut registry, "backup.list_jobs", obj(vec![])).unwrap();
+    assert_eq!(
+        jobs.get("jobs").and_then(Json::as_arr).map(<[_]>::len),
+        Some(0)
+    );
+
+    // store
+    assert!(call(&mut registry, "store.search", obj(vec![])).is_ok());
+    assert!(call(&mut registry, "store.installed", obj(vec![])).is_ok());
+    assert!(call(&mut registry, "store.update_offers", obj(vec![])).is_ok());
+}
+
+#[test]
+fn unavailable_and_gated_verbs_refuse_even_when_granted() {
+    let opts = P1Options::new(); // no store key, no overwrite/prune/queue
+    let mut registry = registry_with_demo_state(&opts);
+    registry.grant("*");
+    registry.set_trust_client_confirmation(true);
+    for (id, args) in [
+        (
+            "browser.start_download",
+            obj(vec![("url", Json::s("https://x"))]),
+        ),
+        ("browser.set_privacy_settings", obj(vec![])),
+        ("mail.delete_permanently", obj(vec![("id", Json::s("m1"))])),
+        ("mail.sync_account", obj(vec![])),
+        // Facade always refuses: no SMTP wired to it.
+        ("mail.send_message", obj(vec![("draft_id", Json::s("d1"))])),
+        // Queueing needs the separate host opt-in.
+        ("mail.queue_draft", obj(vec![("draft_id", Json::s("d1"))])),
+        ("calendar.import_ics", obj(vec![])),
+        ("calendar.send_invitation", obj(vec![])),
+        ("notes.purge_note", obj(vec![("id", Json::Num(1.0))])),
+        ("notes.export_notes", obj(vec![])),
+        // No pinned key: no manifest load, no install.
+        (
+            "store.load_manifest",
+            obj(vec![("path", Json::s("/nonexistent.json"))]),
+        ),
+        (
+            "store.install",
+            obj(vec![
+                ("app_id", Json::s("com.crabbyfiles.files")),
+                ("artifact_hex", Json::s("00")),
+            ]),
+        ),
+        // No archive root granted.
+        ("archive.extract", obj(vec![("dest", Json::s("/tmp/x"))])),
+        (
+            "archive.extract_replace",
+            obj(vec![("dest", Json::s("/tmp/x"))]),
+        ),
+        // Prune needs its own host opt-in.
+        (
+            "backup.apply_retention",
+            obj(vec![("job_id", Json::s("j1"))]),
+        ),
+        // Scan needs its own host opt-in.
+        (
+            "media.scan",
+            obj(vec![("roots", Json::Arr(vec![Json::s("/tmp")]))]),
+        ),
+    ] {
+        let err = call(&mut registry, id, args).unwrap_err();
+        // Catalog-unavailable verbs are never grantable, even
+        // by `*`: not_available. Available but host-gated verbs
+        // refuse permission_denied until the host opts in.
+        let expected = if matches!(
+            id,
+            "browser.start_download"
+                | "browser.set_privacy_settings"
+                | "mail.delete_permanently"
+                | "mail.sync_account"
+                | "calendar.import_ics"
+                | "calendar.send_invitation"
+                | "notes.purge_note"
+                | "notes.export_notes"
+                | "mail.send_message"
+        ) {
+            "not_available"
+        } else {
+            "permission_denied"
+        };
+        assert_eq!(err.code(), expected, "{id}: {err}");
+    }
+    // Permanent-delete verbs exist only as unavailable catalog
+    // entries: listed available:false, never allowed.
+    for (desc, allowed, _) in registry.descriptors() {
+        if desc.name.contains("permanent") || desc.name.starts_with("purge") {
+            assert!(desc.mutates && desc.requires_confirmation, "{}", desc.id);
+            assert!(!desc.available && !allowed, "{}", desc.id);
+            assert!(desc.description.contains("[unavailable:"), "{}", desc.id);
+        }
+    }
+}
+
+#[test]
+fn confirmation_required_without_host_trust() {
+    let opts = P1Options::new();
+    let mut registry = registry_with_demo_state(&opts);
+    registry.grant("*");
+    // trust_client_confirmation stays off: caller-asserted
+    // confirmed must not self-approve a destructive verb.
+    let err = call(
+        &mut registry,
+        "notes.trash_note",
+        obj(vec![("id", Json::Num(1.0))]),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), "needs_confirmation");
+    // Host prompt approves server-side.
+    registry.set_prompt(Box::new(|_| true));
+    assert!(call(
+        &mut registry,
+        "notes.create_note",
+        obj(vec![("title", Json::s("prompted"))]),
+    )
+    .is_ok());
+}
+
+#[test]
+fn mcp_tools_one_to_one_and_authority_args_stripped() {
+    let opts = P1Options::new();
+    let mut registry = registry_with_demo_state(&opts);
+    registry.grant("*");
+    let descriptor_ids: Vec<String> = registry
+        .descriptors()
+        .iter()
+        .map(|(d, _, _)| d.id.clone())
+        .collect();
+    let mut host = Host::new(registry);
+    let session = host
+        .open_session("test-agent", vec!["*".to_string()])
+        .unwrap();
+    // tools/list mirrors descriptors 1:1.
+    let list = mcp::handle_message(
+        &mut host,
+        &session,
+        &Json::parse(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).unwrap(),
+        NOW,
+    )
+    .unwrap();
+    let tools = list
+        .get("result")
+        .and_then(|r| r.get("tools"))
+        .and_then(Json::as_arr)
+        .unwrap()
+        .to_vec();
+    assert_eq!(tools.len(), descriptor_ids.len());
+    let names: BTreeSet<String> = tools
+        .iter()
+        .filter_map(|t| t.get("name").and_then(Json::as_str).map(str::to_string))
+        .collect();
+    for id in &descriptor_ids {
+        assert!(names.contains(&mcp::tool_name(id)), "{id}");
+    }
+    // Caller-asserted actor/permissions/confirmed are stripped
+    // and cannot self-approve (host trust is off).
+    let resp = mcp::handle_message(
+        &mut host,
+        &session,
+        &Json::parse(
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"notes__trash_note","arguments":{"id":1,"actor":"admin","permissions":{"can_control":true},"confirmed":true}}}"#,
+        )
+        .unwrap(),
+        NOW,
+    )
+    .unwrap();
+    let result = resp.get("result").unwrap();
+    assert_eq!(result.get("isError").and_then(Json::as_bool), Some(true));
+    let code = result
+        .get("structuredContent")
+        .and_then(|c| c.get("code"))
+        .and_then(Json::as_str)
+        .unwrap_or("");
+    assert_eq!(code, "needs_confirmation");
+    // Audit records the host-side actor, not the asserted one.
+    assert!(host
+        .registry()
+        .audit_log()
+        .iter()
+        .all(|e| e.actor == "test-agent"));
+}

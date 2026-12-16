@@ -7,3 +7,4 @@ license = "MIT"
 
 [dependencies]
 foundation = { path = "../foundation" }
+crabby-agent-types = { path = "../crabby-agent-types" }

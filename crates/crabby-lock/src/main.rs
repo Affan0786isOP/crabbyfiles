@@ -3,7 +3,7 @@
 //! dependencies, no emojis: icons are drawn vector shapes).
 //!
 //!   crabby-lock [--theme light|dark|glass] [--demo]
-//!               [--state locked|pin|password|lockout|unlocked]
+//!               [--state locked|pin|password|error|lockout|unlocked]
 //!               [--offset-min N] [--now UNIX]
 //!   crabby-lock --render out.png   (headless screenshot, demo)
 //! Env equivalents: CRABBY_LOCK_THEME / CRABBY_LOCK_RENDER.
@@ -77,6 +77,7 @@ enum SeedState {
     Pin,
     Password,
     Lockout,
+    Error,
     Unlocked,
 }
 
@@ -214,7 +215,8 @@ impl App {
             }
             SeedState::Lockout => {
                 self.reject_demo = true;
-                let mut auth = DemoAuthenticator { reject_all: true };
+                let mut auth =
+                    DemoAuthenticator::new(true, "Demo stub: accepts any entry, verifies nothing");
                 for i in 0..4 {
                     for c in "1234".chars() {
                         self.controller.entry.push(c);
@@ -225,11 +227,22 @@ impl App {
                 self.status =
                     "Demo lockout preview: entry is throttled after repeated failures.".into();
             }
+            SeedState::Error => {
+                self.reject_demo = true;
+                let mut auth =
+                    DemoAuthenticator::new(true, "Demo stub: accepts any entry, verifies nothing");
+                for c in "1234".chars() {
+                    self.controller.entry.push(c);
+                }
+                self.controller.submit(&mut auth, now);
+                self.status = "Incorrect PIN (demo). Nothing was verified; try again.".into();
+            }
             SeedState::Unlocked => {
                 for c in "1234".chars() {
                     self.controller.entry.push(c);
                 }
-                let mut auth = DemoAuthenticator { reject_all: false };
+                let mut auth =
+                    DemoAuthenticator::new(false, "Demo stub: accepts any entry, verifies nothing");
                 self.controller.submit(&mut auth, now);
             }
         }
@@ -252,12 +265,13 @@ impl App {
     fn submit(&mut self) {
         let now = self.time.now_unix();
         let result = if self.demo {
-            let mut auth = DemoAuthenticator {
-                reject_all: self.reject_demo,
-            };
+            let mut auth = DemoAuthenticator::new(
+                self.reject_demo,
+                "Demo stub: accepts any entry, verifies nothing",
+            );
             self.controller.submit(&mut auth, now)
         } else {
-            let mut auth = UnavailableAuthenticator;
+            let mut auth = UnavailableAuthenticator::new("No authentication backend wired (stub)");
             self.controller.submit(&mut auth, now)
         };
         self.status = match result {
@@ -1388,6 +1402,7 @@ fn parse_args() -> Result<Args, String> {
                     "pin" => SeedState::Pin,
                     "password" => SeedState::Password,
                     "lockout" => SeedState::Lockout,
+                    "error" => SeedState::Error,
                     "unlocked" => SeedState::Unlocked,
                     _ => return Err(format!("unknown state {v:?}")),
                 };
@@ -1417,7 +1432,7 @@ const HELP: &str = "\
 Crabby Lock — lock screen preview (not a secure session lock)
 
 Usage: crabby-lock [--theme light|dark|glass] [--demo]
-                   [--state locked|pin|password|lockout|unlocked]
+                   [--state locked|pin|password|error|lockout|unlocked]
                    [--offset-min N] [--now UNIX]
                    [--render out.png]
 

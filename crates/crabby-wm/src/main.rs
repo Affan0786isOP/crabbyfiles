@@ -4,14 +4,17 @@
 //! emojis: icons are drawn vector shapes).
 //!
 //!   crabby-wm [--theme light|dark|glass]
-//!             [--view tiling|overview|alttab|dialog]
+//!             [--view tiling|overview|alttab|snap|dialog]
 //!   crabby-wm --render out.png   (headless screenshot)
+//!   crabby-wm --list-windows     (real X11/EWMH readout)
 //! Env equivalents: CRABBY_WM_THEME / _VIEW / _RENDER.
 //!
 //! Honest scope: the windows on the canvas are model windows.
 //! The sidebar shows the real host probe (session, DRM outputs,
-//! compositor process on Linux); no compositor control channel
-//! is wired yet, so nothing here moves real windows. Closing a
+//! compositor process on Linux) and `--list-windows` lists real
+//! windows read-only from an X11/EWMH window manager; no
+//! control channel is wired, so nothing here moves real
+//! windows. Closing a
 //! window always asks first, in the UI and in the agent API;
 //! there is no kill action anywhere.
 
@@ -38,6 +41,7 @@ enum View {
     Tiling,
     Overview,
     AltTab,
+    Snap,
 }
 
 impl View {
@@ -46,6 +50,7 @@ impl View {
             "tiling" => Some(View::Tiling),
             "overview" => Some(View::Overview),
             "alttab" | "alt-tab" => Some(View::AltTab),
+            "snap" => Some(View::Snap),
             _ => None,
         }
     }
@@ -54,6 +59,7 @@ impl View {
             View::Tiling => "Tiling",
             View::Overview => "Overview",
             View::AltTab => "Alt-Tab",
+            View::Snap => "Snap",
         }
     }
 }
@@ -89,6 +95,9 @@ impl App {
         if view == View::AltTab {
             app.begin_alt_tab();
         }
+        if view == View::Snap {
+            app.enter_snap();
+        }
         if dialog {
             app.confirm_close = app.wm.focused;
         }
@@ -109,6 +118,23 @@ impl App {
         self.alt_tab = Some(self.wm.alt_tab_begin(false));
         self.view = View::AltTab;
         self.status = "Alt-Tab: Tab cycles, Enter switches, Esc cancels.".into();
+    }
+
+    /// Snap view: apply the Main + stack snap layout to the
+    /// active workspace so the zones are visible, not just
+    /// buttons. Model windows only, like every view here.
+    fn enter_snap(&mut self) {
+        let ws = self.active_workspace();
+        match self.wm.apply_snap_layout(ws, SnapLayout::MainAndStack) {
+            Ok(n) => {
+                self.status = format!(
+                    "Snap layout Main + stack applied to {n} model window(s). Drag-to-edge zones: 15."
+                );
+            }
+            Err(e) => self.status = e,
+        }
+        self.alt_tab = None;
+        self.view = View::Snap;
     }
 
     fn commit_alt_tab(&mut self) {
@@ -195,6 +221,7 @@ impl App {
                     self.status = "Workspace overview: click a workspace to switch.".into();
                 }
                 "alttab" => self.begin_alt_tab(),
+                "snap" => self.enter_snap(),
                 _ => {}
             }
             return;
@@ -761,13 +788,14 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32, pal: &Pal, 
 
     text.draw_bold(p, "VIEW", x, y + 12.0, 11.5, muted);
     y += 22.0;
-    for (i, view) in [View::Tiling, View::Overview, View::AltTab]
+    for (i, view) in [View::Tiling, View::Overview, View::AltTab, View::Snap]
         .iter()
         .enumerate()
     {
-        let bw = (w - 16.0) / 3.0;
-        let bx = x + i as f32 * (bw + 8.0);
-        let r = Rect::new(bx, y, bw, 34.0);
+        let bw = (w - 8.0) / 2.0;
+        let bx = x + (i % 2) as f32 * (bw + 8.0);
+        let by = y + (i / 2) as f32 * 42.0;
+        let r = Rect::new(bx, by, bw, 34.0);
         let sel = *view == app.view;
         p.rounded_rect(
             r,
@@ -785,7 +813,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32, pal: &Pal, 
             p,
             view.label(),
             bx + bw / 2.0,
-            y + 21.5,
+            by + 21.5,
             12.0,
             if sel { Color::WHITE } else { on },
             sel,
@@ -798,7 +826,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32, pal: &Pal, 
             ),
         );
     }
-    y += 48.0;
+    y += 90.0;
 
     // Focus policy cycler.
     let r = Rect::new(x, y, w, 34.0);
@@ -1196,7 +1224,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
     let main_y = TITLE_H + 16.0;
     let main_h = h - main_y - STATUS_H - 14.0;
     match app.view {
-        View::Tiling | View::AltTab => {
+        View::Tiling | View::AltTab | View::Snap => {
             let canvas = Rect::new(main_x, main_y, main_w, main_h - 118.0);
             draw_canvas(
                 app,
@@ -1205,7 +1233,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
                 canvas,
                 &pal,
                 glass,
-                app.view == View::Tiling,
+                app.view != View::AltTab,
             );
             // Minimized strip.
             let minimized: Vec<Window> = app
@@ -1304,6 +1332,8 @@ struct Args {
     view: Option<View>,
     dialog: bool,
     render: Option<String>,
+    list_windows: bool,
+    display: Option<String>,
     help: bool,
 }
 
@@ -1313,6 +1343,8 @@ fn parse_args() -> Result<Args, String> {
         view: None,
         dialog: false,
         render: None,
+        list_windows: false,
+        display: None,
         help: false,
     };
     let mut it = std::env::args().skip(1);
@@ -1344,11 +1376,13 @@ fn parse_args() -> Result<Args, String> {
                     a.view = Some(View::Tiling);
                 } else {
                     a.view = Some(View::from_str(&v).ok_or_else(|| {
-                        format!("unknown view {v:?} (tiling|overview|alttab|dialog)")
+                        format!("unknown view {v:?} (tiling|overview|alttab|snap|dialog)")
                     })?);
                 }
             }
             "--render" => a.render = Some(value(&mut it, "--render")?),
+            "--list-windows" => a.list_windows = true,
+            "--display" => a.display = Some(value(&mut it, "--display")?),
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
@@ -1359,8 +1393,9 @@ const HELP: &str = "\
 Crabby Window Management — tiling, workspaces, Alt-Tab, snap
 
 Usage: crabby-wm [--theme light|dark|glass]
-                 [--view tiling|overview|alttab|dialog]
+                 [--view tiling|overview|alttab|snap|dialog]
                  [--render out.png]
+                 [--list-windows [--display :0]]
 
   --theme <name>   Light, Dark or Glass (default: light;
                    env CRABBY_WM_THEME works too)
@@ -1368,13 +1403,16 @@ Usage: crabby-wm [--theme light|dark|glass]
                    'dialog' shows the close confirmation
   --render <path>  Render one frame headlessly to a PNG
                    (env CRABBY_WM_RENDER too)
+  --list-windows   List real windows read-only from the
+                   X11/EWMH window manager and exit
+  --display <name> X display for --list-windows ($DISPLAY)
   --help           This text
 
-The windows are a model desktop. The host probe in the
-sidebar reads the real session/DRM/compositor state on
-Linux; no compositor control channel is wired yet, so
-nothing here moves real windows. Closing always asks
-first; there is no kill action.
+The canvas windows are a model desktop. The host probe in
+the sidebar reads the real session/DRM/compositor state on
+Linux and --list-windows reads the real EWMH window list;
+no control channel is wired, so nothing here moves real
+windows. Closing always asks first; there is no kill action.
 ";
 
 fn main() {
@@ -1388,6 +1426,66 @@ fn main() {
     };
     if args.help {
         print!("{HELP}");
+        return;
+    }
+    if args.list_windows {
+        match crabby_wm::ewmh_list_windows(args.display.as_deref()) {
+            Ok(snap) => {
+                println!("{}", snap.summary());
+                if let Some(active) = snap.active_window {
+                    println!("active: 0x{active:x}");
+                }
+                for win in &snap.windows {
+                    let desktop = win
+                        .desktop
+                        .map(|d| (d + 1).to_string())
+                        .unwrap_or_else(|| "all".into());
+                    let rect = win
+                        .rect
+                        .map(|r| format!("{}x{}+{}+{}", r.w, r.h, r.x, r.y))
+                        .unwrap_or_else(|| "?".into());
+                    let mut flags = Vec::new();
+                    if win.minimized {
+                        flags.push("minimized");
+                    }
+                    if win.maximized {
+                        flags.push("maximized");
+                    }
+                    if win.fullscreen {
+                        flags.push("fullscreen");
+                    }
+                    if win.always_on_top {
+                        flags.push("above");
+                    }
+                    if win.urgent {
+                        flags.push("urgent");
+                    }
+                    println!(
+                        "0x{:x} desktop={} {} [{}] {} ({}){}",
+                        win.id,
+                        desktop,
+                        rect,
+                        win.app,
+                        win.title,
+                        win.pid
+                            .map(|p| format!("pid {p}"))
+                            .unwrap_or_else(|| "pid ?".into()),
+                        if flags.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" {}", flags.join(","))
+                        },
+                    );
+                }
+                if !snap.supported {
+                    std::process::exit(1);
+                }
+            }
+            Err(e) => {
+                eprintln!("crabby-wm: {e}");
+                std::process::exit(1);
+            }
+        }
         return;
     }
     let kind = args

@@ -435,6 +435,16 @@ const SUITE_APPS: &[SuiteApp] = &[
         note: "",
     },
     SuiteApp {
+        slug: "widgets",
+        name: "Widgets",
+        description: "Widget board: clock, calendar, weather, system, notes and media",
+        category: C::Utilities,
+        keywords: "widgets dashboard board clock calendar weather system battery network glance",
+        argv: &["crabby-widgets"],
+        icon: G::Widgets,
+        note: "Weather and media show a not-connected state until a provider/session backend is wired.",
+    },
+    SuiteApp {
         slug: "paint",
         name: "Paint",
         description: "Raster drawing: brush, shapes and fill",
@@ -473,6 +483,36 @@ const SUITE_APPS: &[SuiteApp] = &[
         argv: &["crabby-shell"],
         icon: G::Crab,
         note: "",
+    },
+    SuiteApp {
+        slug: "lock",
+        name: "Lock Screen (Preview)",
+        description: "Lock-screen preview; does not lock your session",
+        category: C::Security,
+        keywords: "lock screen preview pin password session secure",
+        argv: &["crabby-lock"],
+        icon: G::Lock,
+        note: "Preview only: opening this does not lock your session.",
+    },
+    SuiteApp {
+        slug: "login",
+        name: "Login Screen (Preview)",
+        description: "Greeter preview; does not log you in",
+        category: C::Security,
+        keywords: "login greeter sign in user session preview",
+        argv: &["crabby-login"],
+        icon: G::Login,
+        note: "Preview only: this does not log you in.",
+    },
+    SuiteApp {
+        slug: "window-management",
+        name: "Window Management",
+        description: "Tiling layouts, snap zones, workspaces and Alt-Tab",
+        category: C::System,
+        keywords: "window manager tiling snap workspaces alt-tab desktop",
+        argv: &["crabby-wm"],
+        icon: G::Windows,
+        note: "Model desktop plus read-only EWMH window listing on X11; does not move real windows yet.",
     },
     SuiteApp {
         slug: "launcher",
@@ -800,8 +840,12 @@ mod tests {
         "clock",
         "paint",
         "clipboard",
+        "widgets",
         "settings",
+        "lock",
+        "login",
         "shell",
+        "window-management",
         "launcher",
     ];
 
@@ -869,7 +913,7 @@ mod tests {
         assert!(reg.search("clock zzznope", None).is_empty());
         // Category restriction.
         let sec = reg.search("", Some(Category::Security));
-        assert_eq!(sec.len(), 2);
+        assert_eq!(sec.len(), 4); // firewall, security, lock, login
         assert!(sec.iter().all(|a| a.category == Category::Security));
         assert!(reg.search("firewall", Some(Category::Media)).is_empty());
         // Empty query: everything, alphabetical.
@@ -943,5 +987,21 @@ mod tests {
         let mut e = suite_entries().remove(0);
         e.argv = vec!["prog".into(), "two words".into()];
         assert_eq!(e.command_line(), "prog \"two words\"");
+    }
+
+    #[test]
+    fn lock_and_login_previews_registered_and_honest() {
+        let entries = suite_entries();
+        for (slug, argv0) in [("lock", "crabby-lock"), ("login", "crabby-login")] {
+            let e = entries
+                .iter()
+                .find(|e| e.id == format!("suite:{slug}"))
+                .expect(slug);
+            assert_eq!(e.argv, vec![argv0.to_string()]);
+            assert!(e.name.contains("(Preview)"), "{}", e.name);
+            assert!(e.note.contains("Preview only"), "{}", e.note);
+        }
+        assert_eq!(IconGlyph::from_name("lock"), IconGlyph::Lock);
+        assert_eq!(IconGlyph::from_name("login"), IconGlyph::Login);
     }
 }

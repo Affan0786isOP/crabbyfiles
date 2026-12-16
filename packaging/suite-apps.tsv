@@ -1,36 +1,66 @@
-# Crabby suite app catalog: the single list every installer reads
-# or is checked against (packaging/check-suite-catalog.py).
+# Crabby suite app catalog: THE single list every installer reads
+# or is checked against (packaging/check-suite-catalog.py):
+# Windows Inno (crabbyfiles.iss), Linux install.sh, macOS
+# make-app.sh, and the distro ISO build (packaging/distro/).
+# There is no second distro manifest anymore; do not add one.
 # Columns (tab-separated): id, binary, display name, group,
-# freedesktop Categories, comment.
+# freedesktop Categories, comment, nodisplay, GenericName,
+# MimeType, Keywords, ExecArgs (%F, %U or empty), package
+# (cargo package providing the binary; differs from binary
+# only for crabby-agent-mcp, built by crabby-agent), and
+# terminal (true only for the headless agent CLI/MCP rows,
+# which are tools/nodisplay: shipped everywhere including
+# the distro ISO, but given no menu/desktop presence).
 # Groups: core (always installed), apps (everyday apps),
 # tools (system tools), shell (opt-in shell layer, never a
-# shell replacement and never enabled by default).
-# Adding an app: add a row here, add its component/file/icon to
-# packaging/windows/crabbyfiles.iss, then run the checker.
-id	binary	display	group	categories	comment
-files	crabbyfiles	CrabbyFiles	core	System;FileTools;FileManager;Utility;	Cross-platform file explorer built entirely in Rust
-archive	crabby-archive	Crabby Archive	apps	Utility;Archiving;Compression;	Archive manager (ZIP, TAR, gzip, xz, bzip2, zstd, 7z, RAR5)
-browser	crabby-browser	Crabby Browser	apps	Network;WebBrowser;	Tabbed browser shell on the Crabby UI engine
-calculator	crabby-calculator	Crabby Calculator	apps	Utility;Calculator;	Standard, scientific and programmer calculator with unit conversion
-calendar	crabby-calendar	Crabby Calendar	apps	Office;Calendar;	Calendar with recurrence, reminders and ICS import/export
-clipboard	crabby-clipboard	Crabby Clipboard	apps	Utility;	Clipboard history with search, pins and sensitive-entry masking
-clock	crabby-clock	Crabby Clock	apps	Utility;Clock;	World clock, stopwatch, timers and alarms
-image-viewer	crabby-image-viewer	Crabby Image Viewer	apps	Graphics;Viewer;Photography;	Photo viewer with zoom, gallery and EXIF
-mail	crabby-mail	Crabby Mail	apps	Network;Email;	Local-first mail client (sync is still stubbed)
-media	crabby-media	Crabby Media	apps	AudioVideo;Player;	Music and video player and library
-notes	crabby-notes	Crabby Notes	apps	Office;TextEditor;	Notebooks, tags and markdown notes
-paint	crabby-paint	Crabby Paint	apps	Graphics;RasterGraphics;	Lightweight raster drawing
-pdf	crabby-pdf	Crabby PDF	apps	Office;Viewer;	PDF reader and editor-lite
-terminal	crabby-terminal	Crabby Terminal	apps	System;TerminalEmulator;	Tabbed terminal
-text-editor	crabby-text-editor	Crabby Text Editor	apps	Utility;TextEditor;	Tabbed text editor with syntax highlighting and find/replace
-backup	crabby-backup	Crabby Backup	tools	System;Archiving;	Local snapshot backup with verify and restore
-devmgr	crabby-devmgr	Crabby Device Manager	tools	System;HardwareSettings;	Hardware and device manager
-diskmgr	crabby-diskmgr	Crabby Disk Management	tools	System;Filesystem;	Disks, partitions and volumes tool
-eventviewer	crabby-eventviewer	Crabby Event Viewer	tools	System;Monitor;	System log viewer
-firewall	crabby-firewall	Crabby Firewall	tools	System;Security;Network;	Firewall status and rules manager
-recovery	crabby-recovery	Crabby Recovery	tools	System;	Restore points, backup status and gated recovery options
-security	crabby-security	Crabby Security Center	tools	System;Security;	Protection-status overview and privacy toggles (not an antivirus)
-services	crabby-services	Crabby Services	tools	System;	Service manager
-store	crabby-store	Crabby Store	tools	System;PackageManager;	Crabby suite app catalog and updater
-task-manager	crabby-task-manager	Crabby Task Manager	tools	System;Monitor;	CPU, memory and process manager
-shell	crabby-shell	Crabby Shell	shell	System;Utility;	Taskbar, launcher, task manager and control center (shell layer, not a shell replacement)
+# shell replacement and never enabled by default; on Windows
+# the whole layer is the single unchecked "shell" component,
+# on Linux/macOS each row is also selectable via --apps=<id>).
+# nodisplay=true rows are shell surfaces and the headless
+# agent tools: installed as binaries but given no Start
+# Menu shortcut / visible .desktop entry (Linux writes
+# NoDisplay=true; the distro ISO also hides crabby-shell
+# itself because there it is the session).
+# Adding an app: add a row here, add its [Files] entry (plus
+# component/icon unless nodisplay) to
+# packaging/windows/crabbyfiles.iss, then run the checker and
+# packaging/test-packaging.py. The checker fails if a workspace
+# binary crate has no row here (explicit exclusions, with
+# reasons, live in check-suite-catalog.py).
+id	binary	display	group	categories	comment	nodisplay	generic	mimetype	keywords	execargs	package	terminal
+files	crabbyfiles	CrabbyFiles	core	System;FileTools;FileManager;Utility;	Cross-platform file explorer built entirely in Rust	false	File Manager	inode/directory;x-scheme-handler/file;	files;folders;explorer;file manager;	%F	crabbyfiles	false
+archive	crabby-archive	Crabby Archive	apps	Utility;Archiving;Compression;	Archive manager (ZIP, TAR, gzip, xz, bzip2, zstd, 7z, RAR5)	false	Archive Manager	application/zip;application/x-tar;application/gzip;application/x-xz;application/x-bzip2;application/zstd;application/x-7z-compressed;application/vnd.rar;	archive;zip;extract;compress;	%F	crabby-archive	false
+browser	crabby-browser	Crabby Browser	apps	Network;WebBrowser;	Tabbed browser shell on the Crabby UI engine	false	Web Browser	text/html;x-scheme-handler/http;x-scheme-handler/https;	browser;web;internet;	%U	crabby-browser	false
+calculator	crabby-calculator	Crabby Calculator	apps	Utility;Calculator;	Standard, scientific and programmer calculator with unit conversion	false	Calculator		calculator;math;converter;		crabby-calculator	false
+calendar	crabby-calendar	Crabby Calendar	apps	Office;Calendar;	Calendar with recurrence, reminders and ICS import/export	false	Calendar	text/calendar;	calendar;events;reminders;schedule;	%F	crabby-calendar	false
+clipboard	crabby-clipboard	Crabby Clipboard	apps	Utility;	Clipboard history with search, pins and sensitive-entry masking	false	Clipboard Manager		clipboard;history;paste;		crabby-clipboard	false
+clock	crabby-clock	Crabby Clock	apps	Utility;Clock;	World clock, stopwatch, timers and alarms	false	Clock		clock;timer;stopwatch;alarm;		crabby-clock	false
+image-viewer	crabby-image-viewer	Crabby Image Viewer	apps	Graphics;Viewer;Photography;	Photo viewer with zoom, gallery and EXIF	false	Image Viewer	image/png;image/jpeg;image/gif;image/webp;image/bmp;image/svg+xml;	photos;images;pictures;viewer;	%F	crabby-image-viewer	false
+mail	crabby-mail	Crabby Mail	apps	Network;Email;	Local-first mail client (sync is still stubbed)	false	Mail Client	x-scheme-handler/mailto;	mail;email;inbox;	%U	crabby-mail	false
+media	crabby-media	Crabby Media	apps	AudioVideo;Player;	Music and video player and library	false	Media Player	audio/mpeg;audio/flac;audio/ogg;audio/wav;video/mp4;video/webm;video/x-matroska;	music;video;player;media;	%F	crabby-media	false
+notes	crabby-notes	Crabby Notes	apps	Office;TextEditor;Utility;	Notebooks, tags and markdown notes	false	Notes		notes;notebook;markdown;		crabby-notes	false
+paint	crabby-paint	Crabby Paint	apps	Graphics;RasterGraphics;	Lightweight raster drawing	false	Paint Program	image/png;image/jpeg;image/bmp;	paint;draw;sketch;	%F	crabby-paint	false
+pdf	crabby-pdf	Crabby PDF	apps	Office;Viewer;	PDF reader and editor-lite	false	PDF Reader	application/pdf;	pdf;documents;reader;	%F	crabby-pdf	false
+terminal	crabby-terminal	Crabby Terminal	apps	System;TerminalEmulator;Utility;	Tabbed terminal	false	Terminal		terminal;shell;console;command line;		crabby-terminal	false
+text-editor	crabby-text-editor	Crabby Text Editor	apps	Utility;TextEditor;Development;	Tabbed text editor with syntax highlighting and find/replace	false	Text Editor	text/plain;text/markdown;text/x-rust;text/x-python;text/x-csrc;text/x-shellscript;application/json;	editor;notepad;text;code;	%F	crabby-text-editor	false
+backup	crabby-backup	Crabby Backup	tools	System;Archiving;Utility;	Local snapshot backup with verify and restore	false	Backup Tool		backup;snapshot;restore;		crabby-backup	false
+devmgr	crabby-devmgr	Crabby Device Manager	tools	System;HardwareSettings;Utility;	Hardware and device manager	false	Device Manager		devices;hardware;drivers;		crabby-devmgr	false
+diskmgr	crabby-diskmgr	Crabby Disk Management	tools	System;Filesystem;Utility;	Disks, partitions and volumes tool	false	Disk Tool		disks;partitions;volumes;storage;		crabby-diskmgr	false
+eventviewer	crabby-eventviewer	Crabby Event Viewer	tools	System;Monitor;Utility;	System log viewer	false	Log Viewer		logs;events;journal;		crabby-eventviewer	false
+firewall	crabby-firewall	Crabby Firewall	tools	System;Security;Network;	Firewall status and rules manager	false	Firewall Tool		firewall;security;rules;		crabby-firewall	false
+recovery	crabby-recovery	Crabby Recovery	tools	System;Utility;	Restore points, backup status and gated recovery options	false	Recovery Tool		recovery;restore;repair;		crabby-recovery	false
+security	crabby-security	Crabby Security Center	tools	System;Security;Utility;	Protection-status overview and privacy toggles (not an antivirus)	false	Security Center		security;privacy;protection;		crabby-security	false
+services	crabby-services	Crabby Services	tools	System;Utility;	Service manager	false	Service Manager		services;systemd;daemons;		crabby-services	false
+store	crabby-store	Crabby Store	tools	System;PackageManager;Utility;	Crabby suite app catalog and updater	false	App Store		store;apps;updates;install;		crabby-store	false
+task-manager	crabby-task-manager	Crabby Task Manager	tools	System;Monitor;Utility;	CPU, memory and process manager	false	Task Manager		tasks;processes;cpu;memory;		crabby-task-manager	false
+agent	crabby-agent	Crabby Agent	tools	System;Utility;	Semantic action bus CLI for the Crabby suite (permission-gated, not a GUI app)	true	Agent CLI		agent;automation;actions;		crabby-agent	true
+agent-mcp	crabby-agent-mcp	Crabby Agent MCP	tools	System;Utility;	MCP stdio adapter for the Crabby action bus (for agent tools, not interactive)	true	MCP Server		mcp;agent;automation;		crabby-agent	true
+shell	crabby-shell	Crabby Shell	shell	System;Utility;	Taskbar, launcher, task manager and control center (shell layer, not a shell replacement)	false	Desktop Shell		shell;taskbar;launcher;start menu;		crabby-shell	false
+launcher	crabby-launcher	Crabby Launcher	shell	System;Utility;	Suite app registry and customizable Start menu (Windows/Linux/Crabby)	true	App Launcher		launcher;start menu;apps;		crabby-launcher	false
+notifications	crabby-notifications	Crabby Notifications	shell	System;Utility;	Notification center with grouping, focus modes and history	true	Notification Center		notifications;alerts;history;		crabby-notifications	false
+quicksettings	crabby-quicksettings	Crabby Quick Settings	shell	System;Utility;	Quick toggles, brightness/volume, battery and system tray	true	Quick Settings		quick settings;tray;wifi;bluetooth;		crabby-quicksettings	false
+search	crabby-search	Crabby Search	shell	System;Utility;	Unified search overlay for apps, files, settings and actions	true	Search Overlay		search;spotlight;find;		crabby-search	false
+widgets	crabby-widgets	Crabby Widgets	shell	System;Utility;	Widget dashboard: clock, calendar, weather, system, notes, media	true	Widget Board		widgets;dashboard;clock;weather;		crabby-widgets	false
+wm	crabby-wm	Crabby Window Management	shell	System;Utility;	Tiling layouts, snap zones, workspaces and Alt-Tab switcher	true	Window Manager		windows;tiling;workspaces;alt-tab;		crabby-wm	false
+lock	crabby-lock	Crabby Lock (Preview)	shell	System;Utility;	Lock-screen preview and lockout model (not a secure session lock)	true	Lock Screen		lock;screen lock;		crabby-lock	false
+login	crabby-login	Crabby Login (Preview)	shell	System;Utility;	Greeter/login-screen preview and auth model (preview only)	true	Login Screen		login;greeter;sign in;		crabby-login	false
