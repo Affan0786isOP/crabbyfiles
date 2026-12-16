@@ -1623,8 +1623,7 @@ impl App {
     /// PINNED section rows; empty (zero height) when nothing is pinned,
     /// so the sidebar layout is unchanged for users without favorites.
     pub(crate) fn pinned_sidebar_rows(&self, h: f32) -> (f32, Vec<(Rect, usize)>) {
-        let side_top = TABS_H + TOOLBAR_H;
-        let header_y = side_top + 48.0 + self.places.len() as f32 * 42.0 + 14.0;
+        let header_y = self.places_bottom() + 16.0;
         let card_y = h - STATUS_H - self.terminal.height() - 104.0;
         let mut rows = Vec::new();
         if self.library.favorites.items.is_empty() {
@@ -1660,6 +1659,11 @@ impl App {
         }
         let t = &self.theme;
         let (header_y, rows) = self.pinned_sidebar_rows(h);
+        // No room for this section above the status bar:
+        // skip it instead of painting over the status bar.
+        if header_y + 44.0 > h - STATUS_H - self.terminal.height() {
+            return;
+        }
         let header = text.fit(&i18n::t("mig.pinned_header"), 11.0, SIDEBAR_W - 36.0);
         text.draw(
             p,

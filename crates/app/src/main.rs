@@ -167,12 +167,17 @@ fn name_matches(name: &str, query: &str) -> bool {
     name.to_lowercase().contains(query)
 }
 
-const TABS_H: f32 = 38.0;
-const TOOLBAR_H: f32 = 58.0;
-const HEADER_H: f32 = 38.0;
-const STATUS_H: f32 = 34.0;
-const SIDEBAR_W: f32 = 232.0;
-const CELL_W: f32 = 118.0;
+/// Titlebar/tab strip height (crab mark + tabs + view cluster).
+const TABS_H: f32 = 46.0;
+/// Address/search toolbar height.
+const TOOLBAR_H: f32 = 56.0;
+/// Command bar (New/Cut/Copy/Paste/...) height, Explorer-style:
+/// a dedicated row under the address bar, above the panes.
+const COMMAND_H: f32 = 52.0;
+const HEADER_H: f32 = 40.0;
+const STATUS_H: f32 = 36.0;
+const SIDEBAR_W: f32 = 244.0;
+const CELL_W: f32 = 128.0;
 const CLIP_MARKER: &str = "crabbyfiles-clipboard-v1";
 
 fn load_font() -> Option<Font> {
@@ -1536,8 +1541,16 @@ impl App {
 fn toolbar_y() -> f32 {
     TABS_H
 }
+fn command_y() -> f32 {
+    TABS_H + TOOLBAR_H
+}
+/// Top of the panes (sidebar / file list / preview), below the
+/// titlebar, address toolbar, and command bar.
+fn chrome_top() -> f32 {
+    TABS_H + TOOLBAR_H + COMMAND_H
+}
 fn content_top() -> f32 {
-    TABS_H + TOOLBAR_H + HEADER_H
+    chrome_top() + HEADER_H
 }
 /// Sidebar left edge: left in LTR, right in RTL (mirrored chrome).
 fn sidebar_x(w: f32) -> f32 {
@@ -1604,14 +1617,18 @@ fn tab_strip_rects(count: usize, w: f32, rtl: bool) -> Vec<Rect> {
     // exactly instead, so strip + "+" always end clear of the
     // cluster; narrow tabs just lose their close button (see
     // `tab_close_rect`).
-    let avail = w - TOP_BUTTONS_RESERVE - 10.0 - (NEW_TAB_GAP + NEW_TAB_W) - (n - 1.0) * 4.0;
+    // 52px at the leading edge holds the crab app mark, but only
+    // on wide windows: in a narrow window the mark would push the
+    // strip (and "+") under the top-button cluster.
+    let lead = if w >= 1000.0 { 52.0 } else { 10.0 };
+    let avail = w - TOP_BUTTONS_RESERVE - lead - (NEW_TAB_GAP + NEW_TAB_W) - (n - 1.0) * 4.0;
     let tw = (avail / n).clamp(0.0, 200.0);
     (0..count.max(1))
         .map(|i| {
             if rtl {
-                Rect::new(w - 10.0 - tw - i as f32 * (tw + 4.0), 6.0, tw, TABS_H - 8.0)
+                Rect::new(w - lead - tw - i as f32 * (tw + 4.0), 7.0, tw, TABS_H - 9.0)
             } else {
-                Rect::new(10.0 + i as f32 * (tw + 4.0), 6.0, tw, TABS_H - 8.0)
+                Rect::new(lead + i as f32 * (tw + 4.0), 7.0, tw, TABS_H - 9.0)
             }
         })
         .collect()
@@ -1662,6 +1679,315 @@ fn tab_rects(app: &App, w: f32) -> Vec<(u64, Rect, Rect)> {
 }
 fn new_tab_rect(app: &App, w: f32) -> Rect {
     new_tab_rect_for(app.tabs.tabs().len(), w, i18n::is_rtl())
+}
+
+// ---- command bar ---------------------------------------------------------
+/// One command-bar button: menu-action id, label key, glyph.
+/// Groups are separated by hairlines, Explorer command-bar style.
+struct CmdBtn {
+    id: &'static str,
+    label_key: &'static str,
+    glyph: icons::Glyph,
+    group: u8,
+    primary: bool,
+}
+const CMD_BUTTONS: &[CmdBtn] = &[
+    CmdBtn {
+        id: "new-folder",
+        label_key: "cmd.new",
+        glyph: icons::Glyph::NewFolder,
+        group: 0,
+        primary: true,
+    },
+    CmdBtn {
+        id: "cut",
+        label_key: "menu.cut",
+        glyph: icons::Glyph::Cut,
+        group: 1,
+        primary: false,
+    },
+    CmdBtn {
+        id: "copy",
+        label_key: "menu.copy",
+        glyph: icons::Glyph::Copy,
+        group: 1,
+        primary: false,
+    },
+    CmdBtn {
+        id: "paste",
+        label_key: "menu.paste",
+        glyph: icons::Glyph::Paste,
+        group: 1,
+        primary: false,
+    },
+    CmdBtn {
+        id: "rename",
+        label_key: "menu.rename",
+        glyph: icons::Glyph::Pencil,
+        group: 2,
+        primary: false,
+    },
+    CmdBtn {
+        id: "nearby",
+        label_key: "cmd.share",
+        glyph: icons::Glyph::Share,
+        group: 2,
+        primary: false,
+    },
+    CmdBtn {
+        id: "trash",
+        label_key: "cmd.delete",
+        glyph: icons::Glyph::Trash,
+        group: 2,
+        primary: false,
+    },
+    CmdBtn {
+        id: "properties",
+        label_key: "menu.properties",
+        glyph: icons::Glyph::Properties,
+        group: 3,
+        primary: false,
+    },
+];
+
+impl App {
+    pub(crate) fn cmd_enabled(&self, id: &str) -> bool {
+        // Archive/network sessions are not local folders: the local
+        // file commands do not apply there (their own header
+        // Close/Disconnect button stays available).
+        if self.archive.session.is_some() || self.network.session.is_some() {
+            return false;
+        }
+        let sel = self.selected_count();
+        match id {
+            "new-folder" | "paste" => true,
+            "rename" | "properties" => sel == 1,
+            _ => sel > 0,
+        }
+    }
+    /// Command-bar button rects, shared by draw and hit-test.
+    /// Labels collapse to icon-only in narrow windows.
+    pub(crate) fn command_rects(
+        &self,
+        text: &TextRenderer,
+        w: f32,
+    ) -> Vec<(&'static CmdBtn, Rect)> {
+        let rtl = i18n::is_rtl();
+        let labels = w >= 940.0;
+        let y = command_y() + 7.0;
+        let mut out = Vec::new();
+        let mut x = if rtl { w - 14.0 } else { 14.0 };
+        let mut prev_group = 0u8;
+        for (i, btn) in CMD_BUTTONS.iter().enumerate() {
+            if i > 0 && btn.group != prev_group {
+                x += if rtl { -13.0 } else { 13.0 };
+            }
+            prev_group = btn.group;
+            let bw = if labels {
+                46.0 + text.width(&i18n::t(btn.label_key), 13.0)
+            } else {
+                42.0
+            };
+            let rect = if rtl {
+                x -= bw;
+                Rect::new(x, y, bw, COMMAND_H - 14.0)
+            } else {
+                let r = Rect::new(x, y, bw, COMMAND_H - 14.0);
+                x += bw + 4.0;
+                r
+            };
+            if rtl {
+                x -= 4.0;
+            }
+            out.push((btn, rect));
+        }
+        out
+    }
+    pub(crate) fn draw_command_bar(&self, p: &mut Painter, text: &TextRenderer, w: f32) {
+        let t = &self.theme;
+        let y = command_y();
+        if t.is_glass() {
+            p.glass_panel(
+                Rect::new(6.0, y + 2.0, w - 12.0, COMMAND_H - 4.0),
+                14.0,
+                t.surface,
+                14.0,
+            );
+        } else {
+            p.fill_rect(Rect::new(0.0, y, w, COMMAND_H), t.surface);
+        }
+        p.fill_rect(Rect::new(0.0, y + COMMAND_H - 1.0, w, 1.0), t.border);
+        let labels = w >= 940.0;
+        let rects = self.command_rects(text, w);
+        // Group separators between button groups.
+        for pair in rects.windows(2) {
+            if pair[0].0.group != pair[1].0.group {
+                let sx = if i18n::is_rtl() {
+                    pair[1].1.right() + 6.0
+                } else {
+                    pair[0].1.right() + 6.0
+                };
+                p.fill_rect(Rect::new(sx, y + 12.0, 1.0, COMMAND_H - 24.0), t.border);
+            }
+        }
+        for (btn, r) in rects {
+            let enabled = self.cmd_enabled(btn.id);
+            if btn.primary && enabled {
+                p.rounded_rect(r, 8.0, t.accent);
+                if r.contains(self.hover) {
+                    p.rounded_rect(r, 8.0, Color::WHITE.with_alpha(28));
+                }
+            } else {
+                if enabled {
+                    self.draw_hover(p, r, 8.0, format!("cmd:{}", btn.id), r.contains(self.hover));
+                }
+                p.border(
+                    r,
+                    8.0,
+                    1.0,
+                    t.border.with_alpha(if enabled { 210 } else { 150 }),
+                );
+            }
+            let fg = if !enabled {
+                t.text_muted.with_alpha(165)
+            } else if btn.primary {
+                t.accent_text
+            } else if btn.id == "trash" && r.contains(self.hover) {
+                t.danger
+            } else {
+                t.text
+            };
+            let label = i18n::t(btn.label_key);
+            if labels {
+                let total = 20.0 + 7.0 + text.width(&label, 13.0);
+                let gx = r.left() + (r.width() - total) / 2.0;
+                icons::glyph(
+                    p,
+                    Rect::new(gx, r.center().y - 10.0, 20.0, 20.0),
+                    btn.glyph,
+                    fg,
+                );
+                text.draw(p, &label, gx + 27.0, r.center().y + 4.5, 13.0, fg);
+            } else {
+                icons::glyph(
+                    p,
+                    Rect::new(r.center().x - 10.0, r.center().y - 10.0, 20.0, 20.0),
+                    btn.glyph,
+                    fg,
+                );
+            }
+        }
+    }
+
+    // ---- sidebar places layout ------------------------------------------
+    /// (rows, this-pc header baseline, bottom) for the places
+    /// section. Quick-access folders are 38px rows; the drive row
+    /// under THIS PC is taller to hold its capacity bar. Draw,
+    /// click, and the pinned-section offset all share this.
+    pub(crate) fn place_layout(&self, w: f32) -> (Vec<(Rect, usize)>, Option<f32>, f32) {
+        let sx = sidebar_x(w);
+        let top = chrome_top();
+        let mut rows = Vec::new();
+        let mut y = top + 40.0;
+        let mut this_pc_y = None;
+        for (i, place) in self.places.iter().enumerate() {
+            if place.icon == "drive" && this_pc_y.is_none() {
+                this_pc_y = Some(y + 16.0);
+                y += 30.0;
+                rows.push((Rect::new(sx + 10.0, y, SIDEBAR_W - 20.0, 58.0), i));
+                y += 64.0;
+            } else {
+                rows.push((Rect::new(sx + 10.0, y, SIDEBAR_W - 20.0, 38.0), i));
+                y += 42.0;
+            }
+        }
+        (rows, this_pc_y, y - 4.0)
+    }
+    pub(crate) fn places_bottom(&self) -> f32 {
+        self.place_layout(self.win_w).2
+    }
+}
+
+/// (free, total) bytes for the volume holding `path`, when the OS
+/// can tell us. Linux: statvfs; Windows: GetDiskFreeSpaceExW;
+/// other platforms return None and the sidebar shows no bar
+/// rather than a made-up number.
+fn drive_space(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        #[repr(C)]
+        struct Statvfs {
+            f_bsize: u64,
+            f_frsize: u64,
+            f_blocks: u64,
+            f_bfree: u64,
+            f_bavail: u64,
+            f_files: u64,
+            f_ffree: u64,
+            f_favail: u64,
+            f_fsid: u64,
+            f_flag: u64,
+            f_namemax: u64,
+            f_spare: [i32; 6],
+        }
+        extern "C" {
+            fn statvfs(path: *const u8, buf: *mut Statvfs) -> i32;
+        }
+        let cpath = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        let mut st = Statvfs {
+            f_bsize: 0,
+            f_frsize: 0,
+            f_blocks: 0,
+            f_bfree: 0,
+            f_bavail: 0,
+            f_files: 0,
+            f_ffree: 0,
+            f_favail: 0,
+            f_fsid: 0,
+            f_flag: 0,
+            f_namemax: 0,
+            f_spare: [0; 6],
+        };
+        if unsafe { statvfs(cpath.as_ptr() as *const u8, &mut st) } != 0 || st.f_frsize == 0 {
+            return None;
+        }
+        Some((
+            st.f_bavail.saturating_mul(st.f_frsize),
+            st.f_blocks.saturating_mul(st.f_frsize),
+        ))
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetDiskFreeSpaceExW(
+                dir: *const u16,
+                free_to_caller: *mut u64,
+                total: *mut u64,
+                total_free: *mut u64,
+            ) -> i32;
+        }
+        let wide: Vec<u16> = path
+            .to_string_lossy()
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let (mut free, mut total) = (0u64, 0u64);
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, &mut total, std::ptr::null_mut())
+        };
+        if ok == 0 || total == 0 {
+            None
+        } else {
+            Some((free, total))
+        }
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 /// What a left click in the tab bar lands on (pure, so hit
@@ -1748,8 +2074,8 @@ fn list_columns(list_x: f32, right: f32, rtl: bool) -> ListColumns {
         // so Name — the column people scan — gets the leftover
         // width instead of truncating around 22 characters when
         // the preview pane is open.
-        let mod_x = right - 176.0;
-        let size_x = right - 264.0;
+        let mod_x = right - 164.0;
+        let size_x = right - 248.0;
         let type_x = (list_x + list_w * 0.62)
             .min(size_x - 104.0)
             .max(list_x + 220.0);
@@ -1824,22 +2150,33 @@ impl App {
         field: &TextField,
         focused: bool,
     ) {
+        self.draw_field_ex(p, text, rect, field, focused, 0.0)
+    }
+    fn draw_field_ex(
+        &self,
+        p: &mut Painter,
+        text: &TextRenderer,
+        rect: Rect,
+        field: &TextField,
+        focused: bool,
+        indent: f32,
+    ) {
         let t = &self.theme;
         if focused {
             // Report the focused field to the IME (candidate
             // window anchor) after this frame.
             *self.ime_anchor.borrow_mut() = Some(rect);
         }
-        p.rounded_rect(rect, 6.0, t.control);
+        p.rounded_rect(rect, 8.0, t.control);
         p.border(
             rect,
-            6.0,
+            8.0,
             if focused { 2.0 } else { 1.0 },
             if focused { t.accent } else { t.border },
         );
         let size = t.font_size;
-        let inner_x = rect.left() + 12.0;
-        let inner_w = rect.width() - 24.0;
+        let inner_x = rect.left() + 12.0 + indent;
+        let inner_w = rect.width() - 24.0 - indent;
         let baseline = rect.center().y + 5.0;
         // IME composition spliced in at the cursor, underlined;
         // the committed text itself is untouched until commit.
@@ -2046,7 +2383,7 @@ impl App {
             );
         }
 
-        // Tabs bar
+        // Tabs bar (titlebar): crab app mark, folder tabs, view cluster.
         if t.is_glass() {
             p.glass_panel(
                 Rect::new(6.0, 4.0, w - 12.0, TABS_H - 4.0),
@@ -2055,16 +2392,47 @@ impl App {
                 14.0,
             );
         } else {
-            p.fill_rect(Rect::new(0.0, 0.0, w, TABS_H), t.surface_hover);
+            // Slight vertical gradient so the titlebar reads as
+            // chrome, not a flat slab; active tab sits on the
+            // toolbar surface color below it.
+            p.rounded_rect_gradient(
+                Rect::new(0.0, 0.0, w, TABS_H),
+                0.0,
+                t.surface_hover,
+                t.background,
+            );
+        }
+        let rtl_tabs = i18n::is_rtl();
+        if w >= 1000.0 {
+            let crab_x = if rtl_tabs { w - 42.0 } else { 12.0 };
+            icons::crab(&mut p, Rect::new(crab_x, TABS_H / 2.0 - 15.0, 30.0, 30.0));
         }
         for (id, r, close) in tab_rects(self, w) {
             let active = self.tabs.active_id() == Some(id);
-            p.rounded_rect(r, 8.0, if active { t.surface } else { t.background });
-            if !active {
-                self.draw_hover(&mut p, r, 8.0, format!("tab:{id}"), r.contains(self.hover));
-            }
             if active {
-                p.border(r, 8.0, 1.0, t.border);
+                // Active tab: raised card merging into the toolbar,
+                // accent underline like a real OS tab strip.
+                p.shadow(
+                    r,
+                    9.0,
+                    Point::new(0.0, 2.0),
+                    8.0,
+                    Color::from_argb_u32(0x1f00_0000),
+                );
+                p.rounded_rect(r, 9.0, t.surface);
+                p.border(r, 9.0, 1.0, t.border);
+                p.rounded_rect(
+                    Rect::new(
+                        r.left() + 12.0,
+                        r.bottom() - 3.0,
+                        (r.width() - 24.0).max(0.0),
+                        3.0,
+                    ),
+                    1.5,
+                    t.accent,
+                );
+            } else {
+                self.draw_hover(&mut p, r, 9.0, format!("tab:{id}"), r.contains(self.hover));
             }
             let title = self
                 .tabs
@@ -2073,11 +2441,45 @@ impl App {
                 .find(|x| x.id == id)
                 .map(|x| x.title.clone())
                 .unwrap_or_default();
-            let label = text.fit(&title, 13.0, r.width() - 44.0);
-            text.draw(p, &label, r.left() + 12.0, r.center().y + 5.0, 13.0, t.text);
+            // Folder "favicon" so tabs scan like Explorer tabs.
+            let show_icon = r.width() >= 84.0;
+            let text_x = if rtl_tabs {
+                r.right() - 12.0 - if show_icon { 26.0 } else { 0.0 }
+            } else {
+                r.left() + 12.0 + if show_icon { 26.0 } else { 0.0 }
+            };
+            if show_icon {
+                let ix = if rtl_tabs {
+                    r.right() - 32.0
+                } else {
+                    r.left() + 10.0
+                };
+                icons::folder(&mut p, Rect::new(ix, r.center().y - 10.0, 20.0, 20.0), t);
+            }
+            let label = text.fit(
+                &title,
+                13.0,
+                r.width() - if show_icon { 66.0 } else { 40.0 },
+            );
+            let lx = if rtl_tabs {
+                text_x - text.width(&label, 13.0)
+            } else {
+                text_x
+            };
+            text.draw(
+                p,
+                &label,
+                lx,
+                r.center().y + 4.5,
+                13.0,
+                if active { t.text } else { t.text_muted },
+            );
             // Zero-size close rect = tab too narrow for a close
             // button (see tab_close_rect); draw no glyph.
             if close.width() > 0.0 {
+                if close.contains(self.hover) {
+                    p.circle(close.center(), 10.0, t.surface_hover);
+                }
                 icons::glyph(
                     &mut p,
                     Rect::new(close.left() + 4.0, close.top() + 4.0, 12.0, 12.0),
@@ -2090,8 +2492,18 @@ impl App {
         // Drawn last (on top) and hit-tested first (tab_bar_hit);
         // `nt` is the same rect for both.
         let nt = new_tab_rect(self, w);
-        p.rounded_rect(nt, 8.0, t.background);
-        self.draw_hover(&mut p, nt, 8.0, "new-tab".into(), nt.contains(self.hover));
+        self.draw_hover(
+            &mut p,
+            Rect::new(
+                nt.left() + 3.0,
+                nt.top() + 7.0,
+                nt.width() - 6.0,
+                TABS_H - 14.0,
+            ),
+            8.0,
+            "new-tab".into(),
+            nt.contains(self.hover),
+        );
         icons::glyph(
             &mut p,
             Rect::new(nt.center().x - 8.0, nt.center().y - 8.0, 16.0, 16.0),
@@ -2153,16 +2565,34 @@ impl App {
         } else {
             self.draw_breadcrumbs(&mut p, text, w);
         }
-        self.draw_field(
+        self.draw_field_ex(
             &mut p,
             text,
             search_rect(w),
             &self.search,
             self.focus == Focus::Search,
+            26.0,
         );
+        // Magnifier inside the search box (placeholder text is
+        // indented by draw_field's caller convention below).
+        {
+            let sr = search_rect(w);
+            let gx = if i18n::is_rtl() {
+                sr.right() - 30.0
+            } else {
+                sr.left() + 10.0
+            };
+            icons::glyph(
+                &mut p,
+                Rect::new(gx, sr.center().y - 9.0, 18.0, 18.0),
+                icons::Glyph::Search,
+                t.text_muted,
+            );
+        }
+        self.draw_command_bar(&mut p, text, w);
 
         // Sidebar (right side in RTL)
-        let side_top = ty + TOOLBAR_H;
+        let side_top = chrome_top();
         let sx = sidebar_x(w);
         let rtl = i18n::is_rtl();
         if t.is_glass() {
@@ -2201,53 +2631,92 @@ impl App {
         text.draw(
             p,
             &qa,
-            sidebar_text_x(text, &qa, 11.0, w, 18.0),
-            side_top + 30.0,
+            sidebar_text_x(text, &qa, 11.0, w, 20.0),
+            side_top + 28.0,
             11.0,
             t.text_muted,
         );
-        for (i, place) in self.places.iter().enumerate() {
-            let y = side_top + 48.0 + i as f32 * 42.0;
-            let row = Rect::new(sx + 10.0, y, SIDEBAR_W - 20.0, 36.0);
-            if place.path == tab.current {
-                p.rounded_rect(row, 6.0, t.surface_selected);
-                p.rounded_rect(Rect::new(sx + 10.0, y + 10.0, 3.0, 16.0), 1.5, t.accent);
+        let (place_rows, this_pc_y, _places_bottom) = self.place_layout(w);
+        if let Some(hy) = this_pc_y {
+            let hdr = text.fit(&i18n::t("sidebar.this_pc"), 11.0, SIDEBAR_W - 36.0);
+            text.draw(
+                p,
+                &hdr,
+                sidebar_text_x(text, &hdr, 11.0, w, 20.0),
+                hy,
+                11.0,
+                t.text_muted,
+            );
+        }
+        for (row, i) in place_rows {
+            let place = &self.places[i];
+            let y = row.top();
+            let selected = place.path == tab.current;
+            if selected {
+                p.rounded_rect(row, 8.0, t.surface_selected);
+                let bar_x = if rtl { row.right() - 3.0 } else { row.left() };
+                p.rounded_rect(
+                    Rect::new(bar_x, y + (row.height() - 20.0) / 2.0, 3.0, 20.0),
+                    1.5,
+                    t.accent,
+                );
             } else {
                 self.draw_hover(
                     &mut p,
                     row,
-                    6.0,
+                    8.0,
                     format!("place:{}", place.path.display()),
                     row.contains(self.hover),
                 );
             }
             let icon_x = if rtl {
-                sx + SIDEBAR_W - 40.0
+                sx + SIDEBAR_W - 44.0
             } else {
                 sx + 20.0
             };
-            let place_glyph = match place.icon {
-                "home" => Some(icons::Glyph::Home),
-                "drive" => Some(icons::Glyph::Drive),
-                _ => None,
-            };
-            match place_glyph {
-                Some(g) => {
-                    icons::glyph(&mut p, Rect::new(icon_x, y + 8.0, 20.0, 20.0), g, t.accent)
-                }
-                None => icons::folder(&mut p, Rect::new(icon_x, y + 8.0, 20.0, 20.0), t),
-            }
+            let is_drive = place.icon == "drive";
+            let icon_y = if is_drive { y + 8.0 } else { y + 7.0 };
+            icons::place(&mut p, Rect::new(icon_x, icon_y, 24.0, 24.0), place.icon, t);
             let label = text.fit(
                 &i18n::place_label(&place.icon, &place.label),
                 t.font_size,
-                SIDEBAR_W - 64.0,
+                SIDEBAR_W - 72.0,
             );
             let lx = if rtl {
-                sx + SIDEBAR_W - 52.0 - text.width(&label, t.font_size)
+                sx + SIDEBAR_W - 56.0 - text.width(&label, t.font_size)
             } else {
-                sx + 52.0
+                sx + 56.0
             };
-            text.draw(p, &label, lx, y + 24.0, t.font_size, t.text);
+            if is_drive {
+                text.draw(p, &label, lx, y + 22.0, t.font_size, t.text);
+                // Capacity bar + free/total, when the OS reports it.
+                if let Some((free, total)) = drive_space(&place.path) {
+                    if total > 0 {
+                        let used_frac = 1.0 - free as f32 / total as f32;
+                        let bar = Rect::new(sx + 20.0, y + 34.0, SIDEBAR_W - 40.0, 6.0);
+                        p.rounded_rect(bar, 3.0, t.surface_hover);
+                        let fill_w = (bar.width() * used_frac).clamp(6.0, bar.width());
+                        let fill = if used_frac > 0.92 { t.danger } else { t.accent };
+                        p.rounded_rect(Rect::new(bar.left(), bar.top(), fill_w, 6.0), 3.0, fill);
+                        let caption = i18n::tf(
+                            "drive.free_of",
+                            &[
+                                ("free", &i18n::fmt_size(free)),
+                                ("total", &i18n::fmt_size(total)),
+                            ],
+                        );
+                        let caption = text.fit(&caption, 11.5, SIDEBAR_W - 40.0);
+                        let cx = if rtl {
+                            sx + SIDEBAR_W - 20.0 - text.width(&caption, 11.5)
+                        } else {
+                            sx + 20.0
+                        };
+                        text.draw(p, &caption, cx, y + 54.0, 11.5, t.text_muted);
+                    }
+                }
+            } else {
+                text.draw(p, &label, lx, y + 24.0, t.font_size, t.text);
+            }
         }
         self.draw_pinned_sidebar(&mut p, text, h);
         self.draw_network_sidebar(&mut p, text, h);
@@ -2257,7 +2726,7 @@ impl App {
         let list_x = self.content_left(w);
         let right = self.content_right(w);
         let list_w = right - list_x;
-        let header_y = ty + TOOLBAR_H;
+        let header_y = chrome_top();
         p.fill_rect(Rect::new(list_x, header_y, list_w, HEADER_H), t.content);
         p.fill_rect(
             Rect::new(list_x, header_y + HEADER_H - 1.0, list_w, 1.0),
@@ -2296,7 +2765,6 @@ impl App {
                 t.text_muted,
             );
         } else if self.view == ViewMode::List {
-            let arrow = if self.sort_asc { " ↑" } else { " ↓" };
             let cols = list_columns(list_x, right, rtl);
             let (name_x, type_x, size_x, mod_x) = if rtl {
                 (
@@ -2308,18 +2776,48 @@ impl App {
             } else {
                 (list_x + 58.0, cols.type_x, cols.size_x, cols.mod_x)
             };
+            // Column separators (hairlines) so the header reads as
+            // a table header, not floating words.
+            for sep_x in [cols.type_x - 14.0, cols.size_x - 14.0, cols.mod_x - 14.0] {
+                if sep_x > list_x + 40.0 && sep_x < right - 8.0 {
+                    p.fill_rect(
+                        Rect::new(sep_x, header_y + 9.0, 1.0, HEADER_H - 18.0),
+                        t.border,
+                    );
+                }
+            }
             for (label, key, x) in [
                 (i18n::t("col.name"), SortKey::Name, name_x),
                 (i18n::t("col.type"), SortKey::Type, type_x),
                 (i18n::t("col.size"), SortKey::Size, size_x),
                 (i18n::t("col.modified"), SortKey::Modified, mod_x),
             ] {
-                let s = if self.sort_key == key {
-                    format!("{label}{arrow}")
-                } else {
-                    label.to_string()
-                };
-                text.draw(p, &s, x, header_y + 25.0, 13.0, t.text_muted);
+                let active = self.sort_key == key;
+                text.draw(
+                    p,
+                    &label,
+                    x,
+                    header_y + 26.0,
+                    13.0,
+                    if active { t.text } else { t.text_muted },
+                );
+                if active {
+                    icons::glyph(
+                        &mut p,
+                        Rect::new(
+                            x + text.width(&label, 13.0) + 3.0,
+                            header_y + HEADER_H / 2.0 - 6.0,
+                            12.0,
+                            12.0,
+                        ),
+                        if self.sort_asc {
+                            icons::Glyph::ChevronUp
+                        } else {
+                            icons::Glyph::ChevronDown
+                        },
+                        t.accent,
+                    );
+                }
             }
         } else {
             let label = match self.view {
@@ -2410,6 +2908,9 @@ impl App {
                 ViewMode::Gallery => self.draw_gallery(&mut p, text, w, h),
                 ViewMode::List => self.draw_list(&mut p, text, right, top, content_h),
             }
+            if tab.visible.is_empty() && matches!(self.view, ViewMode::List | ViewMode::Grid) {
+                self.draw_empty_state(&mut p, text, list_x, top, list_w, content_h);
+            }
             p.pop_clip();
         }
         self.draw_preview_pane(&mut p, text, w, h);
@@ -2488,15 +2989,60 @@ impl App {
         } else {
             format!("{}    {}", self.index_status, tab.current.display())
         };
+        // Right: path/index text, then a segmented view switcher
+        // (list/grid) like Explorer's status-bar view buttons.
+        let switch_w = 76.0;
         let rw = text.width(&right, 12.5);
+        let right_fit = text.fit(&right, 12.5, (w * 0.44).max(80.0));
+        let rfw = text.width(&right_fit, 12.5);
+        let _ = rw;
         text.draw(
             p,
-            &right,
-            if rtl { 16.0 } else { w - rw - 16.0 },
-            sy + 22.0,
+            &right_fit,
+            if rtl {
+                switch_w + 28.0
+            } else {
+                w - switch_w - 28.0 - rfw
+            },
+            sy + 23.0,
             12.5,
             t.text_muted,
         );
+        let seg = Rect::new(
+            if rtl { 12.0 } else { w - switch_w - 12.0 },
+            sy + 5.0,
+            switch_w,
+            STATUS_H - 10.0,
+        );
+        p.rounded_rect(seg, 7.0, t.surface_hover);
+        for (i, (mode, glyph)) in [
+            (ViewMode::List, icons::Glyph::List),
+            (ViewMode::Grid, icons::Glyph::Grid),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let half = Rect::new(
+                seg.left() + 2.0 + i as f32 * (switch_w / 2.0 - 2.0),
+                seg.top() + 2.0,
+                switch_w / 2.0 - 4.0,
+                seg.height() - 4.0,
+            );
+            if self.view == *mode {
+                p.rounded_rect(half, 5.0, t.control);
+                p.border(half, 5.0, 1.0, t.border);
+            }
+            icons::glyph(
+                &mut p,
+                Rect::new(half.center().x - 8.0, half.center().y - 8.0, 16.0, 16.0),
+                *glyph,
+                if self.view == *mode {
+                    t.accent
+                } else {
+                    t.text_muted
+                },
+            );
+        }
 
         self.draw_focus_ring(&mut p, w, h);
         self.draw_overlays(&mut p, text, w, h);
@@ -2506,6 +3052,36 @@ impl App {
             menu.render(&mut p, t, text);
         }
         self.draw_drag_ghost(&mut p, text);
+    }
+
+    fn draw_empty_state(
+        &self,
+        p: &mut Painter,
+        text: &TextRenderer,
+        list_x: f32,
+        top: f32,
+        list_w: f32,
+        content_h: f32,
+    ) {
+        let t = &self.theme;
+        let cx = list_x + list_w / 2.0;
+        let cy = top + content_h / 2.0 - 30.0;
+        // Soft disc + big folder mark, Explorer empty-folder style.
+        p.circle(Point::new(cx, cy), 52.0, t.surface_hover.with_alpha(110));
+        icons::folder(p, Rect::new(cx - 34.0, cy - 30.0, 68.0, 68.0), t);
+        let searching = !self.search.text().is_empty();
+        let title = i18n::t(if searching {
+            "empty.search_title"
+        } else {
+            "empty.title"
+        });
+        let tw = text.width(&title, 16.0);
+        text.draw(p, &title, cx - tw / 2.0, cy + 84.0, 16.0, t.text);
+        if !searching {
+            let hint = i18n::t("empty.hint");
+            let hw = text.width(&hint, 13.0);
+            text.draw(p, &hint, cx - hw / 2.0, cy + 108.0, 13.0, t.text_muted);
+        }
     }
 
     fn draw_list(&self, p: &mut Painter, text: &TextRenderer, w: f32, top: f32, content_h: f32) {
@@ -2524,20 +3100,30 @@ impl App {
             let y = top + vi as f32 * self.row_h() - tab.scroll;
             let row = Rect::new(list_x + 6.0, y + 2.0, list_w - 12.0, self.row_h() - 4.0);
             if tab.selected.contains(&entry.path) {
-                p.rounded_rect(row, 6.0, t.surface_selected);
+                p.rounded_rect(row, 7.0, t.surface_selected);
+                p.border(row, 7.0, 1.0, t.accent.with_alpha(140));
             } else {
+                // Faint zebra striping keeps long lists scannable.
+                if vi % 2 == 1 {
+                    p.rounded_rect(
+                        row,
+                        7.0,
+                        t.surface_hover
+                            .with_alpha(if t.is_glass() { 26 } else { 70 }),
+                    );
+                }
                 self.draw_hover(
                     p,
                     row,
-                    6.0,
+                    7.0,
                     format!("row:{}", entry.path.display()),
                     row.contains(self.hover),
                 );
             }
-            let icon_x = if rtl { w - 40.0 } else { list_x + 16.0 };
+            let icon_x = if rtl { w - 42.0 } else { list_x + 16.0 };
             icons::entry(
                 p,
-                Rect::new(icon_x, y + (self.row_h() - 24.0) / 2.0, 24.0, 24.0),
+                Rect::new(icon_x, y + (self.row_h() - 26.0) / 2.0, 26.0, 26.0),
                 entry.kind,
                 entry.is_dir,
                 t,
@@ -2603,10 +3189,6 @@ impl App {
                 13.0,
                 t.text_muted,
             );
-            p.fill_rect(
-                Rect::new(list_x, y + self.row_h() - 1.0, list_w, 1.0),
-                t.border.with_alpha(90),
-            );
         }
     }
 
@@ -2629,7 +3211,20 @@ impl App {
                 let cell = Rect::new(x, y, CELL_W - 10.0, self.cell_h() - 10.0);
                 if tab.selected.contains(&entry.path) {
                     p.rounded_rect(cell, 10.0, t.surface_selected);
+                    p.border(cell, 10.0, 1.0, t.accent.with_alpha(140));
                 } else {
+                    // Resting tile card so the grid reads as tiles,
+                    // not icons floating on a blank page.
+                    p.rounded_rect(
+                        cell,
+                        10.0,
+                        if t.is_glass() {
+                            Color::WHITE.with_alpha(16)
+                        } else {
+                            t.background
+                        },
+                    );
+                    p.border(cell, 10.0, 1.0, t.border.with_alpha(130));
                     self.draw_hover(
                         p,
                         cell,
@@ -2640,7 +3235,7 @@ impl App {
                 }
                 icons::entry(
                     p,
-                    Rect::new(cell.center().x - 24.0, y + 12.0, 48.0, 48.0),
+                    Rect::new(cell.center().x - 27.0, y + 12.0, 54.0, 54.0),
                     entry.kind,
                     entry.is_dir,
                     t,
@@ -2655,9 +3250,52 @@ impl App {
                         true,
                     );
                 } else {
-                    let name = text.fit(&entry.name, t.font_size - 1.5, CELL_W - 18.0);
-                    let tw = text.width(&name, t.font_size - 1.5);
-                    text.draw(p, &name, cell.center().x - tw / 2.0, y + 80.0, 12.5, t.text);
+                    // Two-line name wrap (Explorer grid style) when
+                    // the cell is tall enough; one fitted line in
+                    // compact density.
+                    let size = t.font_size - 1.5;
+                    let max_w = CELL_W - 20.0;
+                    let mut lines: Vec<String> = Vec::new();
+                    if text.width(&entry.name, size) <= max_w || self.cell_h() < 104.0 {
+                        lines.push(text.fit(&entry.name, size, max_w));
+                    } else {
+                        let mut first = String::new();
+                        for word in entry.name.split_inclusive(' ') {
+                            if text.width(&format!("{first}{word}"), size) > max_w
+                                && !first.is_empty()
+                            {
+                                break;
+                            }
+                            first.push_str(word);
+                        }
+                        if first.is_empty() || first.len() >= entry.name.len() {
+                            // Single long word: hard-split by width.
+                            let mut cut = entry.name.len();
+                            while cut > 1 && text.width(&entry.name[..cut], size) > max_w {
+                                cut -= 1;
+                                while cut > 0 && !entry.name.is_char_boundary(cut) {
+                                    cut -= 1;
+                                }
+                            }
+                            first = entry.name[..cut].to_string();
+                        }
+                        let rest = entry.name[first.len()..].trim_start().to_string();
+                        lines.push(first.trim_end().to_string());
+                        if !rest.is_empty() {
+                            lines.push(text.fit(&rest, size, max_w));
+                        }
+                    }
+                    for (li, line) in lines.iter().enumerate() {
+                        let tw = text.width(line, size);
+                        text.draw(
+                            p,
+                            line,
+                            cell.center().x - tw / 2.0,
+                            y + 82.0 + li as f32 * 16.0,
+                            size,
+                            t.text,
+                        );
+                    }
                     self.draw_entry_marks(p, text, entry, cell.center().x - 24.0, y + 92.0);
                     self.draw_git_badge(p, text, entry, cell.right() - 22.0, y + 14.0);
                 }
@@ -2667,11 +3305,11 @@ impl App {
 }
 
 fn hidden_rect(right: f32, list_x: f32) -> Rect {
-    let header_y = TABS_H + TOOLBAR_H;
+    let header_y = chrome_top();
     if i18n::is_rtl() {
-        Rect::new(list_x + 12.0, header_y + 6.0, 84.0, 26.0)
+        Rect::new(list_x + 12.0, header_y + 6.0, 78.0, 26.0)
     } else {
-        Rect::new(right - 96.0, header_y + 6.0, 84.0, 26.0)
+        Rect::new(right - 90.0, header_y + 6.0, 78.0, 26.0)
     }
 }
 
@@ -3167,8 +3805,29 @@ impl App {
                 if search_rect(w).contains(p) {
                     self.kb_focus = Some(FocusTarget::Search);
                     self.focus = Focus::Search;
-                    Self::field_click(&mut self.search, search_rect(w), x, text);
+                    let sr = search_rect(w);
+                    Self::field_click(
+                        &mut self.search,
+                        Rect::new(sr.left() + 26.0, sr.top(), sr.width() - 26.0, sr.height()),
+                        x,
+                        text,
+                    );
                     return;
+                }
+            }
+            return;
+        }
+        // Command bar spans the full width (over the sidebar's
+        // x-range too), so it is hit-tested before the sidebar.
+        if y >= command_y() && y < chrome_top() {
+            if button == MouseButton::Left {
+                for (btn, r) in self.command_rects(text, w) {
+                    if r.contains(p) {
+                        if self.cmd_enabled(btn.id) {
+                            self.menu_action(btn.id, window);
+                        }
+                        break;
+                    }
                 }
             }
             return;
@@ -3188,25 +3847,38 @@ impl App {
                 return;
             }
             if button == MouseButton::Left {
-                let idx = ((y - TABS_H - TOOLBAR_H - 48.0) / 42.0).floor();
-                if idx >= 0.0 {
-                    if let Some(place) = self.places.get(idx as usize) {
-                        self.kb_focus = Some(FocusTarget::Place(idx as usize));
-                        let path = place.path.clone();
-                        self.navigate(path);
+                for (row, idx) in self.place_layout(w).0 {
+                    if row.contains(p) {
+                        if let Some(place) = self.places.get(idx) {
+                            self.kb_focus = Some(FocusTarget::Place(idx));
+                            let path = place.path.clone();
+                            self.navigate(path);
+                        }
+                        break;
                     }
                 }
             }
             return;
         }
-        // Header: sort + toggles
+        // Command bar + header: commands, sort + toggles
         if y < content_top() {
+            if button == MouseButton::Left && y >= command_y() && y < chrome_top() {
+                for (btn, r) in self.command_rects(text, w) {
+                    if r.contains(p) {
+                        if self.cmd_enabled(btn.id) {
+                            self.menu_action(btn.id, window);
+                        }
+                        return;
+                    }
+                }
+                return;
+            }
             if button == MouseButton::Left {
                 let hidden_btn = if self.network.session.is_some() || self.archive.session.is_some()
                 {
                     Rect::new(
                         self.content_right(w) - 116.0,
-                        TABS_H + TOOLBAR_H + 6.0,
+                        chrome_top() + 7.0,
                         104.0,
                         26.0,
                     )
@@ -3238,6 +3910,31 @@ impl App {
                         self.sort_asc = true;
                     }
                     self.reload();
+                }
+            }
+            return;
+        }
+        // Status bar view switcher.
+        if y >= h - STATUS_H {
+            if button == MouseButton::Left {
+                let switch_w = 76.0;
+                let seg = Rect::new(
+                    if i18n::is_rtl() {
+                        12.0
+                    } else {
+                        w - switch_w - 12.0
+                    },
+                    h - STATUS_H + 5.0,
+                    switch_w,
+                    STATUS_H - 10.0,
+                );
+                if seg.contains(p) {
+                    let first_half = x < seg.center().x;
+                    self.set_view(if first_half {
+                        ViewMode::List
+                    } else {
+                        ViewMode::Grid
+                    });
                 }
             }
             return;
@@ -4718,8 +5415,8 @@ mod perf_tests {
         // Default window: sidebar 232, content right edge 1180.
         let (list_x, right) = (SIDEBAR_W, 1180.0);
         let cols = list_columns(list_x, right, false);
-        let pill = Rect::new(right - 96.0, 0.0, 84.0, 26.0); // hidden_rect LTR
-        assert_eq!((cols.size_x, cols.mod_x), (right - 264.0, right - 176.0));
+        let pill = Rect::new(right - 90.0, 0.0, 78.0, 26.0); // hidden_rect LTR
+        assert_eq!((cols.size_x, cols.mod_x), (right - 248.0, right - 164.0));
         // Modified header label (~60px) and row dates (~70px) end
         // before the pill; size values end before Modified.
         assert!(cols.mod_x + 72.0 < pill.left(), "modified under pill");
@@ -4775,6 +5472,40 @@ mod perf_tests {
             sort_key_at(right - 60.0, list_x, right, true),
             SortKey::Name
         );
+    }
+
+    #[test]
+    fn drive_space_reports_real_volume() {
+        // The sidebar capacity bar must come from the OS, never a
+        // fabricated number: on Linux/Windows the temp volume
+        // reports sane free <= total; elsewhere None is honest.
+        if let Some((free, total)) = drive_space(&std::env::temp_dir()) {
+            assert!(total > 0 && free <= total, "free={free} total={total}");
+        } else {
+            assert!(!cfg!(any(target_os = "linux", windows)));
+        }
+    }
+
+    #[test]
+    fn command_bar_groups_and_ids() {
+        // Every command maps to a real menu action id, groups are
+        // ordered, and exactly one primary (New) button exists.
+        let ids: Vec<&str> = CMD_BUTTONS.iter().map(|b| b.id).collect();
+        assert_eq!(
+            ids,
+            [
+                "new-folder",
+                "cut",
+                "copy",
+                "paste",
+                "rename",
+                "nearby",
+                "trash",
+                "properties"
+            ]
+        );
+        assert_eq!(CMD_BUTTONS.iter().filter(|b| b.primary).count(), 1);
+        assert!(CMD_BUTTONS.windows(2).all(|w| w[0].group <= w[1].group));
     }
 
     #[test]

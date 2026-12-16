@@ -199,6 +199,17 @@ impl App {
                     t.surface_hover
                 },
             );
+            if is_current {
+                p.fill_rect(
+                    Rect::new(rect.left(), rect.top() + 28.0, rect.width(), 2.0),
+                    t.accent,
+                );
+            }
+            crate::icons::folder(
+                p,
+                Rect::new(rect.left() + 10.0, rect.top() + 6.0, 18.0, 18.0),
+                t,
+            );
             let title = col
                 .dir
                 .file_name()
@@ -206,11 +217,11 @@ impl App {
                 .unwrap_or_else(|| col.dir.display().to_string());
             text.draw(
                 p,
-                &text.fit(&title, 12.5, rect.width() - 24.0),
-                rect.left() + 12.0,
+                &text.fit(&title, 12.5, rect.width() - 48.0),
+                rect.left() + 34.0,
                 rect.top() + 20.0,
                 12.5,
-                if is_current { t.accent } else { t.text_muted },
+                if is_current { t.text } else { t.text_muted },
             );
             p.fill_rect(
                 Rect::new(rect.right() - 1.0, rect.top(), 1.0, rect.height()),
@@ -239,14 +250,18 @@ impl App {
                     COL_ROW_H - 4.0,
                 );
                 if selected || on_path {
-                    p.fill_rect(
+                    p.rounded_rect(
                         row,
+                        6.0,
                         if selected {
                             t.surface_selected
                         } else {
                             t.surface_hover
                         },
                     );
+                    if selected {
+                        p.border(row, 6.0, 1.0, t.accent.with_alpha(140));
+                    }
                 } else {
                     self.draw_hover(
                         p,
@@ -686,20 +701,19 @@ impl App {
         );
         let counter = format!("{} / {}", sel_vi + 1, tab.visible.len());
         let cw = text.width(&counter, 13.0);
+        let pill = Rect::new(
+            card.right() - 24.0 - cw - 20.0,
+            card.bottom() - 52.0,
+            cw + 20.0,
+            26.0,
+        );
+        p.rounded_rect(pill, 13.0, t.surface_hover);
         text.draw(
             p,
             &counter,
-            card.right() - 24.0 - cw,
-            card.bottom() - 38.0,
+            pill.left() + 10.0,
+            card.bottom() - 35.0,
             13.0,
-            t.text_muted,
-        );
-        text.draw(
-            p,
-            "‹ ›  or ← →",
-            card.right() - 24.0 - text.width("‹ ›  or ← →", 12.0),
-            card.bottom() - 16.0,
-            12.0,
             t.text_muted,
         );
         // Prev / next chevrons on the card edges, in soft discs.
@@ -744,6 +758,15 @@ impl App {
             if selected {
                 p.rounded_rect(tile, 10.0, t.surface_selected);
                 p.border(tile, 10.0, 2.0, t.accent);
+            } else {
+                p.rounded_rect(tile, 10.0, t.surface_hover.with_alpha(80));
+                self.draw_hover(
+                    p,
+                    tile,
+                    10.0,
+                    format!("film:{}", e.path.display()),
+                    tile.contains(self.hover),
+                );
             }
             // Thumbnail (cached, decoded on a worker thread) or icon
             // placeholder while the decode is in flight.

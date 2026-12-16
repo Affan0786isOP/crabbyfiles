@@ -396,7 +396,7 @@ impl App {
         self.ensure_preview();
         let t = &self.theme;
         let x = if i18n::is_rtl() { 0.0 } else { w - PREVIEW_W };
-        let top = TABS_H + TOOLBAR_H;
+        let top = chrome_top();
         let bottom = h - STATUS_H - self.terminal.height();
         p.fill_rect(Rect::new(x, top, PREVIEW_W, bottom - top), t.surface);
         p.fill_rect(
@@ -412,78 +412,117 @@ impl App {
             ),
             t.border,
         );
+        // Pane header: icon + label, aligned with the column header.
+        icons::glyph(
+            p,
+            Rect::new(x + 16.0, top + 11.0, 18.0, 18.0),
+            icons::Glyph::Preview,
+            t.text_muted,
+        );
         text.draw(
             p,
             &i18n::t("top.preview"),
-            x + 18.0,
-            top + 30.0,
-            11.0,
-            t.text_muted,
-        );
-        let cache = self.preview_cache.borrow();
-        let Some(prev) = cache.as_ref() else {
-            text.draw(
-                p,
-                &i18n::t("preview.select"),
-                x + 18.0,
-                top + 62.0,
-                13.5,
-                t.text_muted,
-            );
-            return;
-        };
-        let mut y = top + 58.0;
-        text.draw(
-            p,
-            &text.fit(&prev.title, 16.0, PREVIEW_W - 36.0),
-            x + 18.0,
-            y,
-            16.0,
+            x + 42.0,
+            top + 26.0,
+            13.0,
             t.text,
         );
-        y += 16.0;
+        p.fill_rect(Rect::new(x, top + HEADER_H - 1.0, PREVIEW_W, 1.0), t.border);
+        let cache = self.preview_cache.borrow();
+        let Some(prev) = cache.as_ref() else {
+            // Empty state: soft disc + mark + hint, centered.
+            let cx = x + PREVIEW_W / 2.0;
+            let cy = top + (bottom - top) / 2.0 - 40.0;
+            p.circle(Point::new(cx, cy), 44.0, t.surface_hover.with_alpha(110));
+            icons::glyph(
+                p,
+                Rect::new(cx - 24.0, cy - 24.0, 48.0, 48.0),
+                icons::Glyph::Preview,
+                t.text_faint,
+            );
+            let hint = i18n::t("preview.select");
+            let hw = text.width(&hint, 13.0);
+            text.draw(p, &hint, cx - hw / 2.0, cy + 72.0, 13.0, t.text_muted);
+            return;
+        };
+        let mut y = top + HEADER_H + 18.0;
+        // Hero card: image, text excerpt, or a big type icon.
         if let Some(img) = &prev.image {
-            let ih = Self::blit(p, img, x + 18.0, y, PREVIEW_W - 36.0, 210.0);
-            p.border(
-                Rect::new(x + 18.0, y, PREVIEW_W - 36.0, ih),
-                6.0,
-                1.0,
-                t.border,
-            );
-            y += ih + 16.0;
+            let card = Rect::new(x + 16.0, y, PREVIEW_W - 32.0, 196.0);
+            p.rounded_rect(card, 10.0, t.content);
+            p.border(card, 10.0, 1.0, t.border);
+            let ih = Self::blit(p, img, x + 24.0, y + 8.0, PREVIEW_W - 48.0, 180.0);
+            let _ = ih;
+            y += 212.0;
         } else if !prev.lines.is_empty() {
-            let box_h = (prev.lines.len().min(12) as f32) * 18.0 + 18.0;
+            let box_h = (prev.lines.len().min(10) as f32) * 18.0 + 20.0;
             p.rounded_rect(
-                Rect::new(x + 14.0, y, PREVIEW_W - 28.0, box_h),
-                8.0,
-                t.background,
+                Rect::new(x + 16.0, y, PREVIEW_W - 32.0, box_h),
+                10.0,
+                t.content,
             );
             p.border(
-                Rect::new(x + 14.0, y, PREVIEW_W - 28.0, box_h),
-                8.0,
+                Rect::new(x + 16.0, y, PREVIEW_W - 32.0, box_h),
+                10.0,
                 1.0,
                 t.border,
             );
-            for (i, line) in prev.lines.iter().take(12).enumerate() {
+            for (i, line) in prev.lines.iter().take(10).enumerate() {
                 text.draw(
                     p,
-                    &text.fit(line, 12.0, PREVIEW_W - 52.0),
-                    x + 26.0,
-                    y + 24.0 + i as f32 * 18.0,
+                    &text.fit(line, 12.0, PREVIEW_W - 56.0),
+                    x + 28.0,
+                    y + 26.0 + i as f32 * 18.0,
                     12.0,
                     t.text,
                 );
             }
             y += box_h + 16.0;
+        } else {
+            // No renderable preview: big file-type icon on a card,
+            // like Explorer's details pane for opaque types.
+            let card = Rect::new(x + 16.0, y, PREVIEW_W - 32.0, 150.0);
+            p.rounded_rect(card, 10.0, t.content);
+            p.border(card, 10.0, 1.0, t.border);
+            let entry = self.single_selected_entry();
+            match &entry {
+                Some(e) => icons::entry(
+                    p,
+                    Rect::new(card.center().x - 40.0, card.center().y - 40.0, 80.0, 80.0),
+                    e.kind,
+                    e.is_dir,
+                    t,
+                ),
+                None => icons::folder(
+                    p,
+                    Rect::new(card.center().x - 40.0, card.center().y - 40.0, 80.0, 80.0),
+                    t,
+                ),
+            }
+            y += 166.0;
         }
+        text.draw(
+            p,
+            &text.fit(&prev.title, 16.0, PREVIEW_W - 36.0),
+            x + 18.0,
+            y + 6.0,
+            16.0,
+            t.text,
+        );
+        y += 26.0;
+        // Detail rows with hairline separators.
         for (label, value) in &prev.fields {
-            if y > bottom - 24.0 {
+            if y > bottom - 40.0 {
                 break;
             }
-            text.draw(p, label, x + 18.0, y + 14.0, 12.0, t.text_muted);
-            let v = text.fit(value, 12.5, PREVIEW_W - 118.0);
-            text.draw(p, &v, x + 104.0, y + 14.0, 12.5, t.text);
-            y += 24.0;
+            p.fill_rect(
+                Rect::new(x + 18.0, y, PREVIEW_W - 36.0, 1.0),
+                t.border.with_alpha(140),
+            );
+            text.draw(p, label, x + 18.0, y + 20.0, 12.0, t.text_muted);
+            let v = text.fit(value, 12.5, PREVIEW_W - 122.0);
+            text.draw(p, &v, x + 108.0, y + 20.0, 12.5, t.text);
+            y += 30.0;
         }
         text.draw(
             p,
@@ -597,8 +636,9 @@ impl App {
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| p.display().to_string())
         };
-        // Drop middle segments until it fits.
-        let avail = rect.width() - 24.0;
+        // Drop middle segments until it fits (32px for the
+        // leading folder mark).
+        let avail = rect.width() - 56.0;
         let measure = |segs: &[PathBuf]| -> f32 {
             segs.iter()
                 .map(|p| text.width(&label(p), 13.5) + 26.0)
@@ -613,7 +653,7 @@ impl App {
         let mut out = Vec::new();
         if i18n::is_rtl() {
             // Root at the right, descending leftwards.
-            let mut x = rect.right() - 10.0;
+            let mut x = rect.right() - 36.0;
             for (i, seg) in segs.iter().enumerate() {
                 if elided && i == 1 {
                     x -= 22.0;
@@ -632,7 +672,7 @@ impl App {
             }
             return out;
         }
-        let mut x = rect.left() + 10.0;
+        let mut x = rect.left() + 36.0;
         for (i, seg) in segs.iter().enumerate() {
             if elided && i == 1 {
                 out.push((
@@ -652,8 +692,16 @@ impl App {
     pub(crate) fn draw_breadcrumbs(&self, p: &mut Painter, text: &TextRenderer, w: f32) {
         let t = &self.theme;
         let rect = address_rect(w);
-        p.rounded_rect(rect, 9.0, t.background);
+        p.rounded_rect(rect, 9.0, t.control);
         p.border(rect, 9.0, 1.0, t.border);
+        // Leading folder mark inside the address box.
+        let rtl = i18n::is_rtl();
+        let fx = if rtl {
+            rect.right() - 30.0
+        } else {
+            rect.left() + 9.0
+        };
+        icons::folder(p, Rect::new(fx, rect.center().y - 10.0, 20.0, 20.0), t);
         let segs = self.breadcrumb_rects(text, w);
         let n = segs.len();
         for (i, (r, _, lab)) in segs.iter().enumerate() {
@@ -673,20 +721,20 @@ impl App {
                 r.left() + 8.0,
                 r.center().y + 5.0,
                 13.5,
-                if last { t.text } else { t.accent },
+                if last { t.text } else { t.text_muted },
             );
             if !last {
-                text.draw(
+                // Vector chevron, not a text glyph.
+                let cx = if rtl { r.left() - 10.0 } else { r.right() };
+                icons::glyph(
                     p,
-                    if i18n::is_rtl() { "‹" } else { "›" },
-                    if i18n::is_rtl() {
-                        r.left() - 9.0
+                    Rect::new(cx, r.center().y - 6.0, 12.0, 12.0),
+                    if rtl {
+                        icons::Glyph::Back
                     } else {
-                        r.right() + 1.0
+                        icons::Glyph::ChevronRight
                     },
-                    r.center().y + 5.0,
-                    13.5,
-                    t.text_muted,
+                    t.text_faint,
                 );
             }
         }
@@ -716,21 +764,47 @@ impl App {
             // Mirrored: cluster hugs the left edge, order flipped.
             let mut x = 10.0;
             for (id, bw) in labels.into_iter().rev() {
-                out.push((id, Rect::new(x, 6.0, bw - 6.0, TABS_H - 8.0)));
+                out.push((id, Rect::new(x, 8.0, bw - 6.0, TABS_H - 16.0)));
                 x += bw;
             }
         } else {
             let mut x = w - 10.0;
             for (id, bw) in labels {
                 x -= bw;
-                out.push((id, Rect::new(x, 6.0, bw - 6.0, TABS_H - 8.0)));
+                out.push((id, Rect::new(x, 8.0, bw - 6.0, TABS_H - 16.0)));
             }
         }
         out
     }
     pub(crate) fn draw_top_buttons(&self, p: &mut Painter, text: &TextRenderer, w: f32) {
         let t = &self.theme;
-        for (id, r) in Self::top_buttons(w) {
+        // Segmented-control tracks behind the view cluster and the
+        // utility cluster, so the titlebar reads as grouped
+        // controls instead of nine loose pills.
+        let buttons = Self::top_buttons(w);
+        for group in [
+            ["view-list", "view-grid", "view-columns", "view-gallery"].as_slice(),
+            ["theme", "preview", "dual", "terminal", "settings"].as_slice(),
+        ] {
+            let rects: Vec<Rect> = buttons
+                .iter()
+                .filter(|(id, _)| group.contains(id))
+                .map(|(_, r)| *r)
+                .collect();
+            if let (Some(first), Some(last)) = (rects.first(), rects.last()) {
+                let left = first.left().min(last.left()) - 4.0;
+                let right = first.right().max(last.right()) + 4.0;
+                let track = Rect::new(left, 5.0, right - left, TABS_H - 10.0);
+                p.rounded_rect(
+                    track,
+                    9.0,
+                    t.surface_hover
+                        .with_alpha(if t.is_glass() { 42 } else { 150 }),
+                );
+                p.border(track, 9.0, 1.0, t.border.with_alpha(160));
+            }
+        }
+        for (id, r) in buttons {
             let (label, on) = match id {
                 // Label/glyph name the CURRENT theme (like the view
                 // buttons name the current view), not the target.
@@ -751,9 +825,18 @@ impl App {
                 "view-columns" => (i18n::t("view.columns"), self.view == ViewMode::Columns),
                 _ => (i18n::t("view.gallery"), self.view == ViewMode::Gallery),
             };
-            p.rounded_rect(r, 6.0, if on { t.surface_selected } else { t.background });
-            if !on {
-                self.draw_hover(p, r, 6.0, format!("top:{id}"), r.contains(self.hover));
+            if on {
+                p.shadow(
+                    r,
+                    7.0,
+                    Point::new(0.0, 1.0),
+                    5.0,
+                    Color::from_argb_u32(0x1a00_0000),
+                );
+                p.rounded_rect(r, 7.0, t.control);
+                p.border(r, 7.0, 1.0, t.border);
+            } else {
+                self.draw_hover(p, r, 7.0, format!("top:{id}"), r.contains(self.hover));
             }
             let glyph = match id {
                 "theme" => Some(if t.is_dark() {
@@ -1440,9 +1523,9 @@ impl App {
     fn content_overlay_rect(&self, w: f32, h: f32) -> Rect {
         Rect::new(
             self.content_left(w),
-            TABS_H + TOOLBAR_H,
+            chrome_top(),
             self.content_right(w) - self.content_left(w),
-            h - TABS_H - TOOLBAR_H - STATUS_H,
+            h - chrome_top() - STATUS_H,
         )
     }
     fn draw_duplicates(&self, p: &mut Painter, text: &TextRenderer, w: f32, h: f32) {

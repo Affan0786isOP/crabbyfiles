@@ -1842,6 +1842,11 @@ impl App {
     pub(crate) fn draw_network_sidebar(&self, p: &mut Painter, text: &TextRenderer, h: f32) {
         let t = &self.theme;
         let (header_y, rows) = self.network_sidebar_rows(h);
+        // No room for this section above the status bar:
+        // skip it instead of painting over the status bar.
+        if header_y + 44.0 > h - STATUS_H - self.terminal.height() {
+            return;
+        }
         let header = text.fit(&i18n::t("sidebar.network"), 11.0, SIDEBAR_W - 36.0);
         text.draw(
             p,

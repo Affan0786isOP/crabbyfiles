@@ -318,7 +318,7 @@ impl App {
         let net_bottom = net_rows
             .last()
             .map(|(r, _)| r.bottom())
-            .unwrap_or(TABS_H + TOOLBAR_H + 48.0);
+            .unwrap_or(chrome_top() + 48.0);
         let header_y = net_bottom + 14.0;
         let card_y = h - STATUS_H - self.terminal.height() - 104.0;
         let mut rows = Vec::new();
@@ -339,6 +339,11 @@ impl App {
     pub(crate) fn draw_collections_sidebar(&self, p: &mut Painter, text: &TextRenderer, h: f32) {
         let t = &self.theme;
         let (header_y, rows) = self.collections_sidebar_rows(h);
+        // No room for this section above the status bar:
+        // skip it instead of painting over the status bar.
+        if header_y + 44.0 > h - STATUS_H - self.terminal.height() {
+            return;
+        }
         let header = text.fit(&i18n::t("sidebar.saved_searches"), 11.0, SIDEBAR_W - 36.0);
         text.draw(
             p,
@@ -463,6 +468,9 @@ impl App {
     pub(crate) fn draw_tags_sidebar(&self, p: &mut Painter, text: &TextRenderer, h: f32) {
         let t = &self.theme;
         let (header_y, rows) = self.tags_sidebar_rows(h);
+        if header_y + 44.0 > h - STATUS_H - self.terminal.height() {
+            return;
+        }
         let counts: HashMap<String, usize> = self.library.all_tags().into_iter().collect();
         let header = text.fit(&i18n::t("sidebar.tags"), 11.0, SIDEBAR_W - 36.0);
         text.draw(
