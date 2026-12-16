@@ -8,10 +8,12 @@ exact bytes, the URL is https and ends with the same filename, and
 version matches the repo (crates/app/Cargo.toml +
 packaging/windows/crabbyfiles.iss).
 
-As of v0.1.3 no `crabbyfiles-<version>-setup.exe` has been published
-(releases ship portable zips), so there is deliberately no committed
-winget manifest yet. Run this only after the setup.exe is a real
-GitHub release asset; see packaging/windows/winget/README.md.
+As of the v0.2.0 packaging prep no
+`crabbyfiles-<version>-setup.exe` has been published (releases so
+far ship portable zips), so the committed files under
+packaging/windows/winget/draft-0.2.0/ are a non-submittable draft
+with placeholder URL/hash. Run this only after the setup.exe is a
+real GitHub release asset; see packaging/windows/winget/README.md.
 
 Usage:
   generate-winget-manifest.py \
@@ -125,13 +127,20 @@ PackageName: CrabbyFiles
 PackageUrl: https://crabbyfiles.com
 License: MIT
 LicenseUrl: https://github.com/crabbyfiles/crabbyfiles/blob/main/LICENSE
-ShortDescription: Fast cross-platform file explorer in pure Rust with its own UI engine
+ShortDescription: Fast cross-platform file explorer and suite in pure Rust with its own UI engine
 Description: >-
   CrabbyFiles is a polished file explorer with a familiar Windows
   feel, built in pure Rust on its own UI engine (own platform layer,
   CPU renderer, and text engine; audited pure-Rust crypto crates, no
   C or UI frameworks). Tabs, search, previews, and nearby sharing,
-  with no telemetry. Free and MIT-licensed.
+  with no telemetry. The default install is the Full type:
+  CrabbyFiles core plus 14 suite apps and 15 system tools, each
+  with its own Start Menu entry; the opt-in Crabby Shell layer is
+  not included and never replaces the Windows shell. For
+  CrabbyFiles core only, install with --custom "/TYPE=compact".
+  The installer is currently unsigned, so SmartScreen will warn.
+  Free and MIT-licensed.
+ReleaseNotesUrl: https://github.com/crabbyfiles/crabbyfiles/releases/tag/v{version}
 Moniker: crabbyfiles
 Tags:
 - file-explorer

@@ -1,6 +1,6 @@
 [package]
 name = "crabby-archive"
-version = "0.1.3"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Crabby Archive: standalone archive manager on the Crabby engine (ZIP/TAR/gzip/xz/bzip2/zstd/7z/RAR5 via crabby-core)"

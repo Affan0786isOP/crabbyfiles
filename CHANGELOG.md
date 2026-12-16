@@ -2,9 +2,12 @@
 
 All notable changes to CrabbyFiles. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions follow the crate
-version (currently 0.1.3, pre-release).
+version (currently 0.2.0, pre-release; packaging prep on
+`release/v0.2-packaging`, not yet tagged or published).
 
 ## [Unreleased]
+
+## [0.2.0] - unreleased
 
 ### Added
 - **Crabby Agent Host GUI approval window** (`crabby-agent-host`):
@@ -80,7 +83,7 @@ version (currently 0.1.3, pre-release).
   (`navigator.serviceWorker` absent).
 - **Distro installer prototype, persistence enable design,
   first-boot wizard** (`crates/crabby-installer`, catalog tools/
-  NoDisplay, suite 38 binaries): Calamares-style GUI steps and
+  NoDisplay, suite 39 binaries): Calamares-style GUI steps and
   job plan on the own UI engine, **dry-run only** (`execute_real`
   refuses, demo data labelled); opt-in home-only LUKS persistent
   boot entry derived by the boot-menu hook with the default entry
@@ -143,7 +146,7 @@ version (currently 0.1.3, pre-release).
   get/set/reset over the UI row ids via `crabby-shell settings
   list|get|set|reset|--json`, gated by Privacy > Agent access.
 - **Suite installer / packaging selection**: one catalog
-  (`packaging/suite-apps.tsv`: core + 14 everyday apps + 10 system
+  (`packaging/suite-apps.tsv`: core + 14 everyday apps + 15 system
   tools + opt-in Crabby Shell layer) drives every platform.
   Windows Inno installer gains Full/Compact/Custom component
   selection (core fixed, shell unchecked and in no type), a Start
@@ -229,10 +232,14 @@ version (currently 0.1.3, pre-release).
   then Windows PowerShell (`powershell.exe`), then `%COMSPEC%`/cmd
   — so Unix-style aliases like `ls` work out of the box instead of
   landing in cmd.exe. Not yet verified on real Windows hardware.
-- **Windows installer**: Inno Setup script bumped to 0.1.3;
-  silent install (`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`,
-  per-user, no admin) documented for winget-style deployment.
-  Builds remain unsigned.
+- **Windows installer / v0.2 packaging prep**: version bumped to
+  0.2.0 across every crate, the Inno script, macOS plist, AUR
+  recipe and Nix package; silent install
+  (`/VERYSILENT /SUPPRESSMSGBOXES /NORESTART`, per-user, no admin)
+  documented for winget-style deployment, with a non-submittable
+  winget draft under `packaging/windows/winget/draft-0.2.0/`
+  (no published `setup.exe` or hash yet). Builds remain unsigned;
+  draft release notes: `docs/releases/v0.2.0-draft-notes.md`.
 
 ## [0.1.3] - 2026-12-14
 - **AUR packaging (ROADMAP Phase 3, step 1)** — source `PKGBUILD` +

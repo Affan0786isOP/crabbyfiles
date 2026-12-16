@@ -1,6 +1,6 @@
 [package]
 name = "crabby-search"
-version = "0.1.3"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Crabby Search: Spotlight-like unified search overlay (apps, files, settings, actions, calculator, clipboard) on the Crabby UI engine"

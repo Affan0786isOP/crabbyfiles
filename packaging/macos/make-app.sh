@@ -35,7 +35,7 @@ ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 CATALOG="$ROOT/packaging/suite-apps.tsv"
 VERSION=$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' \
     "$ROOT/crates/app/Cargo.toml" | head -n 1)
-[ -n "$VERSION" ] || VERSION=0.1.3
+[ -n "$VERSION" ] || VERSION=0.2.0
 
 BIN="" OUT="" BIN_DIR="" SUITE="" APPS=""
 for arg in "$@"; do

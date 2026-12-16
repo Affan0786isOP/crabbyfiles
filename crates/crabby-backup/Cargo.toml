@@ -1,6 +1,6 @@
 [package]
 name = "crabby-backup"
-version = "0.1.3"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 description = "Crabby Backup: local snapshot backup with incremental diff, verify and restore on the Crabby UI engine"

@@ -34,7 +34,7 @@
 ; Uninstall: unins000.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 
 #define AppName "CrabbyFiles"
-#define AppVersion "0.1.3"
+#define AppVersion "0.2.0"
 #define AppPublisher "Roshan Kumar Singh"
 #define AppExeName "crabbyfiles.exe"
 #define ShellDllName "crabby_shell.dll"

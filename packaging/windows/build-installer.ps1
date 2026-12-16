@@ -71,6 +71,13 @@ if ($StubBinaries) {
     Write-Host "stub binaries: $($Binaries.Count) exes + crabby_shell.dll from where.exe"
 }
 
+# A stub marker with no -StubBinaries means target/release holds
+# where.exe copies: compiling that as a "real" installer would
+# produce a publishable-looking setup.exe full of stubs. Refuse.
+if (-not $StubBinaries -and (Test-Path $Marker)) {
+    throw "$Marker exists: target\release holds stub binaries. Rebuild the real suite (and delete the marker) before compiling a release installer."
+}
+
 # Preflight: ISCC compiles every [Files] entry, so a missing
 # optional exe fails the build with a cryptic error. Name them all.
 $missing = @()
@@ -90,12 +97,22 @@ Write-Host "ISCC: $Iscc"
 & $Iscc $Iss
 if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
 
-$Setup = Get-ChildItem (Join-Path $Root "dist\crabbyfiles-*-setup.exe") |
-    Sort-Object LastWriteTime -Descending | Select-Object -First 1
-if (-not $Setup) { throw "ISCC succeeded but no dist\crabbyfiles-*-setup.exe was produced" }
+# Exact versioned output name from the .iss AppVersion: never pick
+# up a stale setup.exe from an older version left in dist\.
+$IssText = Get-Content $Iss -Raw
+if ($IssText -notmatch '#define AppVersion "([^"]+)"') {
+    throw "could not parse AppVersion from $Iss"
+}
+$SetupName = "crabbyfiles-$($Matches[1])-setup.exe"
+$SetupPath = Join-Path $Root "dist\$SetupName"
+if (-not (Test-Path $SetupPath)) {
+    throw "ISCC succeeded but $SetupPath was not produced"
+}
+$Setup = Get-Item $SetupPath
 $Hash = (Get-FileHash $Setup.FullName -Algorithm SHA256).Hash.ToLower()
 Write-Host "installer: $($Setup.FullName) ($($Setup.Length) bytes)"
 Write-Host "sha256: $Hash  $($Setup.Name)"
+Write-Host "SHA256SUMS.txt line: $Hash  $($Setup.Name)"
 
 if ($SmokeTest) {
     $base = if ($env:RUNNER_TEMP) { $env:RUNNER_TEMP } else { $env:TEMP }
@@ -126,7 +143,21 @@ if ($SmokeTest) {
     Assert-File "crabby-terminal.exe" $false "compact excludes suite apps"
     Assert-File "unins000.exe" $true "uninstaller written"
 
-    # 2. Reinstall naming components: terminal + shell layer land,
+    # 2. Default (no /TYPE) silent install = Full, the winget
+    #    default: suite apps + tools land, shell layer does not.
+    Invoke-Silent $Setup.FullName @(
+        "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER",
+        "/DIR=$Dir") "silent default (full) install"
+    Assert-File "crabby-terminal.exe" $true "full includes suite apps"
+    Assert-File "crabby-browser.exe" $true "full includes suite apps"
+    Assert-File "crabby-agent.exe" $true "full includes agent CLI tool"
+    Assert-File "crabby-agent-mcp.exe" $true "full includes agent MCP tool"
+    Assert-File "crabby-agent-host.exe" $true "full includes agent host tool"
+    Assert-File "crabby-compat.exe" $true "full includes compat tool"
+    Assert-File "crabby-installer.exe" $true "full includes installer tool"
+    Assert-File "crabby-shell.exe" $false "full excludes opt-in shell layer"
+
+    # 3. Reinstall naming components: terminal + shell layer land,
     #    an unnamed app (browser) does not.
     Invoke-Silent $Setup.FullName @(
         "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER",
@@ -136,15 +167,17 @@ if ($SmokeTest) {
     Assert-File "crabby-shell.exe" $true "opt-in shell component"
     Assert-File "crabby-browser.exe" $false "unnamed component excluded"
 
-    # 3. Back to compact: deselect-on-upgrade sweep removes them.
+    # 4. Back to compact: deselect-on-upgrade sweep removes them.
     Invoke-Silent $Setup.FullName @(
         "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER",
         "/TYPE=compact", "/DIR=$Dir") "silent compact reinstall (sweep)"
     Assert-File "crabby-terminal.exe" $false "deselect sweep"
     Assert-File "crabby-shell.exe" $false "deselect sweep (shell)"
+    Assert-File "crabby-agent-host.exe" $false "deselect sweep (tools)"
+    Assert-File "crabby-browser.exe" $false "deselect sweep (apps)"
     Assert-File "crabbyfiles.exe" $true "core survives sweep"
 
-    # 4. Silent uninstall removes core + DLL.
+    # 5. Silent uninstall removes core + DLL.
     Invoke-Silent (Join-Path $Dir "unins000.exe") @(
         "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") "silent uninstall"
     Assert-File "crabbyfiles.exe" $false "after uninstall"

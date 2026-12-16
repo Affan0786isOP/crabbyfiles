@@ -2,7 +2,7 @@
 
 Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during development, organized by OS function so anyone can review the current state of each surface. Light, Dark and Glass theme variants are included where they were captured.
 
-**419 screenshots.** Exact duplicates were removed by content hash. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size.
+**422 screenshots.** Suite app shots were re-rendered for the v0.2.0 packaging prep (35 apps x Light/Dark/Glass via `tools/render-suite-screenshots.sh`, now including agent-host and the installer prototype); unchanged renders are byte-identical. Exact duplicates were removed by content hash. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size.
 
 ## Index
 
@@ -20,6 +20,7 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 - [apps/eventviewer](#appseventviewer) — 3 shots. Crabby Event Viewer
 - [apps/firewall](#appsfirewall) — 3 shots. Crabby Firewall
 - [apps/image-viewer](#appsimageviewer) — 6 shots. Crabby Image Viewer and EXIF
+- [apps/installer](#appsinstaller) — 3 shots. Crabby Installer prototype (dry-run, Light/Dark/Glass)
 - [apps/launcher](#appslauncher) — 3 shots. Crabby Launcher
 - [apps/lock](#appslock) — 3 shots. Crabby Lock screen
 - [apps/login](#appslogin) — 3 shots. Crabby Login greeter
@@ -322,6 +323,19 @@ Crabby Image Viewer and EXIF. Suite polish round 2: `image-viewer-light/dark/gla
 
 ### image-viewer-light.png
 <img src="apps/image-viewer/image-viewer-light.png" width="720" alt="image-viewer-light.png">
+
+## apps/installer
+
+Crabby Installer prototype welcome step (Calamares-style, dry-run only, demo data; Light/Dark/Glass).
+
+### installer-dark.png
+<img src="apps/installer/installer-dark.png" width="720" alt="installer-dark.png">
+
+### installer-glass.png
+<img src="apps/installer/installer-glass.png" width="720" alt="installer-glass.png">
+
+### installer-light.png
+<img src="apps/installer/installer-light.png" width="720" alt="installer-light.png">
 
 ## apps/launcher
 

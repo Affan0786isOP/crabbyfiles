@@ -4,13 +4,25 @@ Run top to bottom for every release. Nothing ships with an unchecked box
 unless the exception is written next to it.
 
 ## Version & docs
-- [ ] Bump version in every `crates/*/Cargo.toml`,
-      `packaging/windows/crabbyfiles.iss` (`AppVersion`), and
+- [ ] Bump version in every `crates/*/Cargo.toml` (and both
+      lockfiles, incl. `crates/tls-rustls/Cargo.lock`),
+      `packaging/windows/crabbyfiles.iss` (`AppVersion`),
       `packaging/macos/Info.plist` (`CFBundleShortVersionString`/
-      `CFBundleVersion`) — they must match.
+      `CFBundleVersion`), `packaging/aur/PKGBUILD` + `.SRCINFO`
+      (`pkgver`, reset `pkgrel=1`) and
+      `packaging/nix/package.nix` — they must all match
+      (`python3 packaging/check-suite-catalog.py` checks the
+      packaging subset). AUR `pkgver` pins tag `v<pkgver>`: do not
+      push the recipe until that tag exists.
 - [ ] Update `CHANGELOG.md` (move Unreleased → version + date).
 - [ ] Update `docs/TRACKER.md` status table and log.
-- [ ] README status/features still accurate; screenshots current.
+- [ ] README status/features still accurate; screenshots current
+      (re-render suite apps Light/Dark/Glass with
+      `tools/render-suite-screenshots.sh`, update the count/index
+      in `screenshots/README.md`, spot-check the README hero
+      shots). Draft release notes prepared (v0.2.0:
+      `docs/releases/v0.2.0-draft-notes.md`) with the planned
+      asset set and honest limits.
 
 ## Quality gates
 - [ ] `cargo test --workspace` green (record the count).
@@ -29,7 +41,12 @@ unless the exception is written next to it.
 
 ## Windows
 - [ ] `cargo build --release` on Windows; app launches, navigates, copies.
-- [ ] Inno Setup installer builds (`ISCC.exe packaging\windows\crabbyfiles.iss`).
+- [ ] Inno Setup installer builds (`ISCC.exe packaging\windows\crabbyfiles.iss`,
+      or `pwsh packaging/windows/build-installer.ps1`; CI stub
+      compile + silent Compact/Full/components/sweep/uninstall
+      smoke green, and the manual `full_installer=true` dispatch
+      produced the real `crabbyfiles-<version>-setup.exe`).
+      Never publish a stub-marker build — the script refuses.
 - [ ] Install / upgrade / uninstall on clean Windows 10 and 11 VMs.
 - [ ] Exe + installer code-signed; SmartScreen behavior checked.
 - [ ] `.ico` embedded (exe resources + `SetupIconFile`).
@@ -82,3 +99,13 @@ unless the exception is written next to it.
       are in the release notes.
 - [ ] Signing status stated: unsigned until Authenticode/Developer ID
       certs exist; never imply signed when not.
+- [ ] winget (first submission still pending): only after the
+      setup.exe asset + `SHA256SUMS.txt` line are published,
+      regenerate the manifest from that exact asset
+      (`tools/signing/generate-winget-manifest.py`; the
+      `packaging/windows/winget/draft-*/` placeholders must never
+      be submitted), `winget validate` + test-install the Full
+      default and `--custom "/TYPE=compact"`, confirm
+      ProductCode/DisplayVersion, then PR to
+      `microsoft/winget-pkgs` (see
+      `packaging/windows/winget/README.md`).
