@@ -11,15 +11,23 @@
 //! with an own HTML tokenizer/DOM, basic CSS cascade and box /
 //! inline-flow layout, and hit-testable links.
 //!
-//! Honest limits (labeled in the UI): no JavaScript, no external
-//! stylesheets/scripts/images/fonts, no flex/grid/positioning,
-//! no form submission, no cookies/cache, synchronous fetch.
+//! JavaScript runs in the own subset interpreter in [`js`]
+//! (inline + external scripts, DOM hooks, timers/promises drained
+//! after load); external stylesheets load as subresources and
+//! gzip/deflate bodies decode via the own inflate in [`gzip`].
+//!
+//! Honest limits (labeled in the UI): JS is a subset, not a full
+//! engine (see `js` module docs); images/fonts are not fetched,
+//! no flex/grid/positioning, no form submission, no
+//! cookies/cache, synchronous fetch.
 //! See README.md and `engine` module docs. `agent` adds the
 //! semantic agent facade (permissions, confirmation, audit;
 //! history behind its own grant).
 
 pub mod agent;
 pub mod engine;
+pub mod gzip;
+pub mod js;
 pub mod library;
 pub use crabby_suite_ui::png;
 pub mod session;
@@ -31,9 +39,11 @@ pub use agent::{
     TabView,
 };
 pub use engine::{
-    approx_measure, decode_entities, fetch, is_blocked_link, layout_document, parse_css,
-    parse_html, resolve_url, CssColor, Document, FetchError, Fetched, Layout, LinkHit, Paint,
+    approx_measure, decode_entities, fetch, fetch_subresource, is_blocked_link, layout_document,
+    parse_css, parse_html, resolve_url, CssColor, Document, FetchError, Fetched, Layout, LinkHit,
+    Paint,
 };
+pub use js::{run_document_scripts, ScriptReport};
 pub use library::{
     filename_from_url, human_bytes, sanitize_filename, Bookmark, Bookmarks, Download,
     DownloadState, Downloads, History, HistoryEntry,

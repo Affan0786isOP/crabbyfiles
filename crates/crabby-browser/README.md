@@ -41,6 +41,20 @@ Real today:
   `pre`, headings, alt-text image placeholders, hit-testable
   links with hover URL, scrolling (wheel/PageUp/PageDown), zoom.
   2 MiB body cap, 12 s fetch timeout, 5 redirects.
+  External stylesheets load as subresources in document order,
+  and `gzip`/`deflate` content-encoding is decoded by the own
+  DEFLATE inflate (`src/gzip.rs`, checksums verified).
+- **JavaScript subset** (`src/js.rs`, own lexer/parser/tree-walking
+  interpreter, no new dependencies): inline and external scripts
+  in document order with per-script error isolation; variables,
+  functions/closures, arrow functions, template literals,
+  objects/arrays with common methods, `console`/`Math`/`JSON`,
+  DOM query and mutation (`getElementById`, `querySelector`,
+  `textContent`/`innerHTML`, `classList`, `style`,
+  `createElement`/`appendChild`), `DOMContentLoaded`/`load`,
+  timers and a minimal `Promise` drained after load, synchronous
+  `fetch()`. Bounded by step/depth/size caps. Architecture and
+  limits: `JS_ARCHITECTURE.md`.
 - Reader fallback from the loaded page's DOM (drops
   script/style/nav/header/footer/aside/form and `display:none`
   subtrees); sample article only when no page is loaded, labeled.
@@ -52,16 +66,17 @@ Real today:
 - Internal pages: start, history, bookmarks, downloads,
   settings, about; menu, find bar, clear-data dialog, reader.
 
-**Engine limits, labeled in an in-page banner:** no JavaScript;
-no external stylesheets/scripts/images/fonts are fetched (images
-show as alt-text placeholders); no flex/grid/floats/positioning
-or pseudo/attribute selectors (such rules are dropped, content
+**Engine limits, labeled in an in-page banner:** JavaScript is a
+subset, not a full engine (no classes/modules/regex/async; see
+`JS_ARCHITECTURE.md`); images/fonts are not fetched (images show
+as alt-text placeholders); no flex/grid/floats/positioning or
+pseudo/attribute selectors (such rules are dropped, content
 still flows as blocks); forms cannot be submitted; no
 cookies/cache (back/forward and tab switches refetch or ask for
-Reload); no gzip content-encoding; fetch is synchronous;
-charsets beyond UTF-8/windows-1252 decode lossy. JS-heavy sites
-will render as their static HTML shell -- use Reader view. This
-is a first slice, not a general-purpose browser engine yet.
+Reload); fetch and script execution are synchronous; charsets
+beyond UTF-8/windows-1252 decode lossy. Heavy JS sites may
+render partially -- use Reader view. This is a growing slice,
+not a general-purpose browser engine yet.
 
 ## Run
 
@@ -72,7 +87,8 @@ cargo run -p crabby-browser -- --once
 # --page web/engine/reader render the bundled fixture offline,
 # labeled as a demo -- real navigation fetches the typed URL):
 cargo run -p crabby-browser -- --render out.png --theme glass --page engine
-# --page: start|history|bookmarks|downloads|settings|web|engine|about|menu|find|clear|reader
+# --page: start|history|bookmarks|downloads|settings|web|engine|js|about|menu|find|clear|reader
+# (--page js renders the JS fixture; its heading/list only exist after the script runs)
 ```
 
 Keys: Ctrl+T/W/L/F/D/H/J, Ctrl+Tab, Ctrl+1..9, Ctrl+Shift+T
@@ -82,6 +98,8 @@ wheel / PageUp / PageDown / Home / End scroll the page.
 ## Layout
 
 - `src/engine.rs` -- fetch, HTML DOM, CSS, layout, links, reader.
+- `src/js.rs` -- JavaScript subset interpreter + DOM hooks.
+- `src/gzip.rs` -- own DEFLATE inflate, gzip/zlib wrappers.
 - `src/agent.rs` -- semantic agent facade (see Agent API below).
 - `src/url.rs` -- address parsing/normalization, internal pages.
 - `src/session.rs` -- tabs and session restore format.
