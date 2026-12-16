@@ -1,7 +1,9 @@
 # Compatibility: Proton/Wine detection, seamless VM, failure learning
 
 Crate: `crates/crabby-compat` (pure std, no dependencies). CLI:
-`crabby-compat detect | plan <program> | vm-plan [name] | classify <code> <stderr...>`.
+`crabby-compat detect | plan <program> | open <program> |
+prefix inspect <dir> | assoc decide <file> | image inspect <disk> |
+profile templates | vm-plan [name] | classify <code> <stderr...>`.
 
 ## What is real
 
@@ -45,17 +47,67 @@ Crate: `crates/crabby-compat` (pure std, no dependencies). CLI:
   and a state machine where `SeamlessReady` is only reachable
   after the guest agent connects — never assumed at boot.
 
+- **Prefix management** (`prefix.rs`): real inspection of Wine
+  prefixes and Proton compatdata — structural markers
+  (`drive_c`, `system.reg`, `user.reg`, `dosdevices`, `pfx/` +
+  `version` file), health states (missing / empty / initialized /
+  partial with the missing markers named / foreign directory),
+  inferred arch (`syswow64`), configured Windows version parsed
+  from `user.reg`, drive mappings read from `dosdevices` symlinks
+  (with a warning when `z:` maps to `/`), and a bounded size walk
+  that never follows links out of the prefix. A managed-prefix
+  registry persists as local text (duplicate id/path rejected,
+  orphan detection by re-inspection). Create/delete/drive-mapping
+  are plans with hard refusals (shallow paths, foreign
+  directories, remapping `c:`); Proton compatdata honestly has no
+  init command — it initializes on first launch.
+- **Per-app profiles** (`profile.rs`): runtime choice, managed
+  prefix, DXVK/VKD3D/esync/fsync, DLL overrides
+  (`WINEDLLOVERRIDES`), extra env, args, Windows version, and a
+  Wine virtual desktop (`explorer /desktop=...`, wired into the
+  launch plan; Proton plans warn instead of applying it). Fields
+  are tri-state so global defaults layer under exact-path >
+  file-name > extension profiles, with provenance lines explaining
+  the resolution. Settings that cannot be expressed in a launch
+  request (Windows version lives in the prefix registry) come back
+  as explicit notes, never silently dropped. Generic templates
+  (DX11 game, legacy app, MSI installer) are labeled unverified
+  starting points, not per-title claims.
+- **`.exe` association** (`association.rs`): decision function for
+  double-clicking a Windows program — structural classification
+  (a renamed text file is rejected), per-extension handler table
+  (Crabby / ask / seamless VM / none), `.lnk` shortcut target
+  parsing (documented shell-link structure, bounds-checked), and
+  freedesktop wiring: reads current `mimeapps.list` defaults,
+  renders the `crabby-compat.desktop` entry, patches
+  `mimeapps.list` as a pure transform preserving unrelated lines,
+  and can install into a caller-supplied config directory.
+- **VM image/snapshot model** (`vmimage.rs`): real qcow2 header
+  parsing (version, virtual size, cluster size, backing file,
+  internal snapshot count, encryption flag), backing-chain
+  validation on disk with cycle/depth/missing guards, a
+  `qemu-img snapshot -l` output parser, and an image/snapshot
+  registry with tree validation (parents, duplicate names,
+  cycles). Snapshot create/revert/delete, clone, and grow-only
+  resize are `qemu-img` argv plans; snapshots of a running VM are
+  refused, overlay deletion with children is refused, and
+  shrinking an image is refused outright.
+
 ## What is not done (honest limits)
 
-- Nothing executes Wine, Proton, or QEMU. Plans are dry runs; a
-  future backend may execute one after explicit user confirmation.
+- Nothing executes Wine, Proton, QEMU, or `qemu-img`. Plans are
+  dry runs; a future backend may execute one after explicit user
+  confirmation. Prefix deletion has no implementation at all in
+  this crate (recursive delete needs confirmation at execution).
 - No disk-image creation, ISO download, Windows licensing, or
-  guest-agent communication. Seamless windows/clipboard/
+  guest-agent communication. Snapshot plans assume the registry
+  matches the image; reconciling against `qemu-img snapshot -l`
+  output is parsed but not yet auto-merged. Seamless windows/clipboard/
   drag-and-drop need SPICE guest tools (Windows) or spice-vdagent
   (Linux) installed inside the guest.
 - Shared folders use 9p in this subset; virtiofs (needs
   virtiofsd) is a later step. No GPU passthrough/VFIO, no
-  Looking Glass, no snapshot management.
+  Looking Glass, snapshot execution.
 - Failure learning is counts, not a model, and only as good as
   the recorded history. Signatures are stored locally only.
 - The Settings gaming profiles (`settings_gaming.rs`) are not yet
@@ -67,5 +119,9 @@ Crate: `crates/crabby-compat` (pure std, no dependencies). CLI:
 `tools/render-compat-screenshots.py` from the real fixture report
 (`cargo run -p crabby-compat --example compat_report`): fixture
 Steam/Bottles/PATH tree → detection → learned recommendation →
-launch plan → VM plan. The page layout is a preview rendering of
-that computed data, not a shipped GUI surface.
+launch plan → VM plan. `depth-{light,dark,glass}.png` come from
+`crates/crabby-compat/tools/render-depth-screenshots.py` over
+`--example compat_depth_report`: fixture prefixes → profile
+resolution → association decisions → qcow2 image/snapshot plans.
+The page layout is a preview rendering of that computed data, not
+a shipped GUI surface.

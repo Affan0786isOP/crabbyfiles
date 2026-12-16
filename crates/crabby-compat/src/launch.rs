@@ -19,6 +19,15 @@ pub enum RuntimeChoice {
     WineOnly,
 }
 
+/// Wine virtual desktop (`explorer /desktop=name,WxH`), set from a
+/// per-app profile. Proton plans warn instead of applying it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DesktopSpec {
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct LaunchRequest {
     pub program: PathBuf,
@@ -33,6 +42,7 @@ pub struct LaunchRequest {
     pub fsync: bool,
     /// Extra env, filtered through the allowlist in `build_launch_plan`.
     pub extra_env: Vec<(String, String)>,
+    pub desktop: Option<DesktopSpec>,
 }
 
 impl LaunchRequest {
@@ -48,6 +58,7 @@ impl LaunchRequest {
             esync: false,
             fsync: true,
             extra_env: Vec::new(),
+            desktop: None,
         }
     }
 }
@@ -213,6 +224,13 @@ pub fn build_launch_plan(
         if req.fsync {
             env.push(("PROTON_NO_FSYNC".into(), "0".into()));
         }
+        if req.desktop.is_some() {
+            warnings.push(
+                "virtual desktop requested but not applied on Proton; \
+                 use a Wine profile for explorer /desktop"
+                    .into(),
+            );
+        }
         let mut argv = vec![
             runtime.executable.to_string_lossy().into_owned(),
             "run".into(),
@@ -237,8 +255,24 @@ pub fn build_launch_plan(
         let mut argv = match req.program_kind {
             BinaryKind::MsiInstaller => vec![exe, "msiexec".into(), "/i".into(), program],
             BinaryKind::BatchScript => vec![exe, "cmd".into(), "/c".into(), program],
-            _ => vec![exe, program],
+            _ => match &req.desktop {
+                Some(d) => vec![
+                    exe,
+                    "explorer".into(),
+                    format!("/desktop={},{}x{}", d.name, d.width, d.height),
+                    program,
+                ],
+                None => vec![exe, program],
+            },
         };
+        if req.desktop.is_some()
+            && matches!(
+                req.program_kind,
+                BinaryKind::MsiInstaller | BinaryKind::BatchScript
+            )
+        {
+            warnings.push("virtual desktop not applied to MSI/batch host-tool launches".into());
+        }
         argv.extend(req.args.iter().cloned());
         argv
     };
@@ -374,5 +408,28 @@ mod tests {
         .unwrap();
         assert_eq!(plan.runtime_id, "wine:wine");
         assert!(plan.reasons.iter().any(|r| r.contains("avoided")));
+    }
+
+    #[test]
+    fn virtual_desktop_wraps_wine_but_warns_on_proton() {
+        let mut r = req(BinaryKind::PeExecutable);
+        r.choice = RuntimeChoice::WineOnly;
+        r.desktop = Some(DesktopSpec {
+            name: "crabby".into(),
+            width: 1920,
+            height: 1080,
+        });
+        let plan = build_launch_plan(&r, &[wine()], None).unwrap();
+        assert_eq!(
+            plan.argv[1..3],
+            [
+                "explorer".to_string(),
+                "/desktop=crabby,1920x1080".to_string()
+            ]
+        );
+        r.choice = RuntimeChoice::ProtonOnly;
+        let plan = build_launch_plan(&r, &[proton()], None).unwrap();
+        assert!(!plan.argv.iter().any(|a| a == "explorer"));
+        assert!(plan.warnings.iter().any(|w| w.contains("virtual desktop")));
     }
 }
