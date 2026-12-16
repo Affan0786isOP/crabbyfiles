@@ -7,16 +7,17 @@
 //!   album/artist grouping.
 //! - [`track`]: media-kind classification, ID3v2/FLAC tag overlay via
 //!   the explorer's preview parsers, plus own duration readers
-//!   (ID3 TLEN, FLAC STREAMINFO, WAV RIFF, MP4 mvhd).
+//!   (ID3 TLEN, FLAC STREAMINFO, WAV RIFF, MP4 mvhd, AVI avih).
 //! - [`playlist`]: playlists and recently-played history.
 //! - [`player`]: queue, shuffle (deterministic), repeat, seek,
 //!   history-aware previous, volume/mute, end-of-track rules.
 //! - [`subtitles`]: sidecar discovery, SRT/WebVTT cue parsing,
 //!   language/forced/HI flags, track selection.
 //! - [`decoder`] / [`flac`] / [`mp3`] / [`ogg`] / [`vorbis`] /
-//!   [`opus`]: pure-Rust decoding. WAV/PCM, FLAC, Ogg FLAC
-//!   (RFC 5334 packets reassembled into the FLAC decoder), and
-//!   Ogg Vorbis floor-1 (setup/floor/residue/IMDCT in
+//!   [`opus`]: pure-Rust decoding. WAV/PCM (incl. IMA/MS
+//!   ADPCM), AIFF/AIFC, FLAC, Ogg FLAC (RFC 5334 packets
+//!   reassembled into the FLAC decoder), and Ogg Vorbis
+//!   floor-0/1 (setup/floor/residue/IMDCT in
 //!   [`vorbis`]) decode to f32 PCM; MPEG Layers I/II/III (MP3,
 //!   ISO tables in [`mp3_l3_tables`], reservoir/granule decode
 //!   in [`mp3_synth`]) synthesize PCM. Ogg Opus is indexed
@@ -40,9 +41,12 @@
 //!   Hann-windowed radix-2 FFT, log-band spectrogram, spectral
 //!   centroid from decoded/synthetic PCM.
 //!
-//! Video decoding/output is still a labeled stub (no codec), and
-//! the demo catalog keeps [`player::StubOutput`]; real folders use
-//! the engine. The binary (`src/main.rs`) renders the library +
+//! Video ([`video`]): AVI and MP4/MOV demux with frame indexes;
+//! Motion JPEG and raw (RGB/YUV) frames decode to images, and a
+//! decodable audio track (PCM/ADPCM/MP3) plays through the same
+//! engine. Inter-frame codecs (H.264 etc.) are indexed only and
+//! say so. The demo catalog keeps [`player::StubOutput`]; real
+//! folders use the engine. The binary (`src/main.rs`) renders the library +
 //! now-playing UI (with decoded waveform) over the demo catalog,
 //! or a real folder when given paths. `--probe <file>` decodes a
 //! file headlessly and prints codec/format/duration/peak stats.
@@ -66,9 +70,14 @@ pub mod resample;
 pub mod smart;
 pub mod subtitles;
 pub mod track;
+pub mod video;
 pub mod vorbis;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry};
+pub use analysis::{
+    dominant_frequency, downmix, fft_magnitudes, loudness, spectral_centroid, spectrogram,
+    synthetic_pcm, waveform_buckets, zero_crossing_rate, Loudness, Spectrogram, WaveBucket,
+};
 pub use celt::{
     celt_end_band, finalise_energies, CeltAllocation, CeltEnergyState, CeltFrameAnalysis,
     CeltHeader, RangeDecoder,
@@ -84,10 +93,6 @@ pub use opus::{parse_opus_head, parse_opus_packet, OpusHead, OpusMode, OpusPacke
 pub use output::{Engine, EngineOutput, NullSink, PcmSink, PipeSink, ResamplingSink};
 pub use player::{AudioOutput, OutputBackend, PlaybackState, Player, RepeatMode, StubOutput};
 pub use playlist::{Playlist, RecentlyPlayed};
-pub use analysis::{
-    dominant_frequency, downmix, fft_magnitudes, loudness, spectral_centroid, spectrogram,
-    synthetic_pcm, waveform_buckets, zero_crossing_rate, Loudness, Spectrogram, WaveBucket,
-};
 pub use resample::Resampler;
 pub use smart::{
     presets as smart_presets, stats_from_recent, MatchMode, Rule, RuleField, RuleOp, RuleValue,
@@ -95,4 +100,7 @@ pub use smart::{
 };
 pub use subtitles::{Cue, CueSheet, SubtitleFormat, SubtitleSelection, SubtitleTrack};
 pub use track::{classify_extension, classify_path, format_duration, MediaKind, Track};
+pub use video::{
+    looks_like_video_container, open_video, probe_video, VideoAudioInfo, VideoDecoder, VideoInfo,
+};
 pub use vorbis::{VorbisDecoder, VorbisSetup};

@@ -289,6 +289,9 @@ pub fn duration_from_bytes(data: &[u8], path: &Path) -> Option<f64> {
     if matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "m4a") {
         return mp4_duration(data);
     }
+    if ext == "avi" {
+        return avi_duration(data);
+    }
     None
 }
 
@@ -408,6 +411,25 @@ pub fn wav_duration(data: &[u8]) -> Option<f64> {
     match (byte_rate, data_len) {
         (Some(rate), Some(len)) if rate > 0 => Some(len as f64 / rate as f64),
         _ => None,
+    }
+}
+
+/// AVI: `avih` microseconds-per-frame x total frames, from the
+/// head window (the header sits at the front of the file).
+pub fn avi_duration(data: &[u8]) -> Option<f64> {
+    if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"AVI " {
+        return None;
+    }
+    let idx = data.windows(4).position(|w| w == b"avih")?;
+    let body = data.get(idx + 8..idx + 8 + 20)?;
+    let le32 =
+        |off: usize| u32::from_le_bytes([body[off], body[off + 1], body[off + 2], body[off + 3]]);
+    let usec_per_frame = le32(0) as f64;
+    let total_frames = le32(16) as f64;
+    if usec_per_frame > 0.0 && total_frames > 0.0 {
+        Some(usec_per_frame * total_frames / 1_000_000.0)
+    } else {
+        None
     }
 }
 

@@ -1,21 +1,26 @@
 //! Crabby Media — music/video player + library UI on the Crabby UI
 //! engine (own platform/render/text/theme crates, no frameworks).
 //!
-//! Library scan, tags, search, playlists, queue, shuffle/repeat/
+//! Library scan, tags, search, playlists, queue, shuffle/repeat,
 //! seek and subtitle selection are real model code (see the
-//! library crate). Audio decoding is real for WAV/FLAC (pure Rust)
-//! with ALSA-direct / player-pipe / decode-only output; MP3 is
-//! frame-indexed but not synthesized yet, and video has no codec —
-//! the transport label always says which path is active. With no
+//! library crate). Audio decoding is real (WAV incl. ADPCM, AIFF,
+//! FLAC, Ogg Vorbis/FLAC, MPEG Layers I/II/III; pure Rust) with
+//! ALSA-direct / player-pipe / decode-only output. Video files
+//! (AVI, MP4/MOV) demux with a frame index; Motion JPEG and raw
+//! frames render in the video panel at the transport position
+//! while a decodable audio track plays through the engine, and
+//! inter-frame codecs (H.264 etc.) are labeled indexed-only.
+//! The transport label always says which path is active. With no
 //! folder arguments the catalog is built-in demo data (stub
 //! output) and the title bar labels it "Demo data".
 //!
 //! Usage: crabby-media [folder ...]   (scan real folders)
 //!        crabby-media --probe <file> [--resample <hz>] [--dump-pcm <f>]
-//!        (decode headlessly, print stats)
+//!        [--dump-frame <f.ppm>] (decode headlessly, print stats)
 //! Env hooks for screenshots/tests:
 //!   CRABBY_MEDIA_RENDER=/path/out.ppm   headless render, then exit
 //!   CRABBY_MEDIA_RENDER_DELAY_MS=n      let playback advance first
+//!   CRABBY_MEDIA_SEEK_SECS=n            seek before headless render
 //!   CRABBY_MEDIA_THEME=light|dark|glass
 //!   CRABBY_MEDIA_VIEW=library|songs|videos|albums|artists|playlists|recent|smart
 
@@ -24,12 +29,18 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crabby_media::analysis::{
+    downmix, loudness, spectrogram, synthetic_pcm, waveform_buckets, Loudness, Spectrogram,
+    WaveBucket,
+};
 use crabby_media::demo::demo_library;
-use crabby_media::analysis::{downmix, loudness, spectrogram, synthetic_pcm, waveform_buckets, Loudness, Spectrogram, WaveBucket};
-use crabby_media::smart::{presets as smart_presets, stats_from_recent, SmartPlaylist, StatsMap, TrackStats};
+use crabby_media::smart::{
+    presets as smart_presets, stats_from_recent, SmartPlaylist, StatsMap, TrackStats,
+};
 use crabby_media::{
-    format_duration, open_decoder, AudioOutput, Library, MediaKind, PlaybackState, Player,
-    Playlist, Query, RecentlyPlayed, RepeatMode, ScanOptions, SortOrder, Track,
+    format_duration, open_decoder, open_video, AudioOutput, CueSheet, Library, MediaKind,
+    PlaybackState, Player, Playlist, Query, RecentlyPlayed, RepeatMode, ScanOptions, SortOrder,
+    Track, VideoDecoder,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
@@ -184,6 +195,13 @@ struct App {
     demo: bool,
     status: String,
     last_click: Option<(u64, Instant)>,
+    /// Open video decoder for the current track, cached by id.
+    video_dec: RefCell<Option<(u64, VideoDecoder)>>,
+    /// Last decoded video frame (track id, frame index, image,
+    /// label), so redraws do not re-decode the same frame.
+    video_frame: RefCell<Option<(u64, usize, render::image::Image, String)>>,
+    /// Parsed subtitle cue sheet for the current track.
+    cue_sheet: RefCell<Option<(u64, usize, CueSheet)>>,
 }
 
 fn now_secs() -> u64 {
@@ -235,6 +253,9 @@ impl App {
             demo,
             status,
             last_click: None,
+            video_dec: RefCell::new(None),
+            video_frame: RefCell::new(None),
+            cue_sheet: RefCell::new(None),
         };
         // Start on the first playlist (or first tracks) so the
         // now-playing bar and queue show real model state.
@@ -391,11 +412,102 @@ impl App {
                 self.library.search(&query).into_iter().cloned().collect()
             }
         };
-        if self.query.is_empty() || !matches!(self.view, View::Playlists | View::Recent | View::Smart) {
+        if self.query.is_empty()
+            || !matches!(self.view, View::Playlists | View::Recent | View::Smart)
+        {
             return base;
         }
         let q = Query::text(self.query.clone());
         base.into_iter().filter(|t| q.matches(t)).collect()
+    }
+
+    /// Decoded video frame for the current track at the
+    /// transport position, plus a label naming container/codec/
+    /// frame. `None` when the current track is not a real,
+    /// decodable video file.
+    fn current_video_frame(&self) -> Option<(render::image::Image, String)> {
+        let track = self.player.current(&self.library)?;
+        if self.demo || track.kind != MediaKind::Video {
+            return None;
+        }
+        let id = track.id;
+        let path = track.path.clone();
+        {
+            let mut cache = self.video_dec.borrow_mut();
+            if cache.as_ref().map(|(cid, _)| *cid) != Some(id) {
+                *cache = open_video(&path).ok().map(|dec| (id, dec));
+            }
+        }
+        let cache = self.video_dec.borrow();
+        let (_, dec) = cache.as_ref()?;
+        if !dec.info().decodable {
+            return None;
+        }
+        let index = dec.frame_at_time(self.player.position_secs);
+        {
+            let frame_cache = self.video_frame.borrow();
+            if let Some((cid, cindex, img, label)) = frame_cache.as_ref() {
+                if *cid == id && *cindex == index {
+                    return Some((img.clone(), label.clone()));
+                }
+            }
+        }
+        let img = dec.decode_frame(index).ok()?;
+        let info = dec.info();
+        let label = format!(
+            "{} {} - {}x{} - frame {}/{} - {:.2} fps",
+            info.container,
+            info.codec,
+            info.width,
+            info.height,
+            index + 1,
+            info.frame_count,
+            info.fps
+        );
+        *self.video_frame.borrow_mut() = Some((id, index, img.clone(), label.clone()));
+        Some((img, label))
+    }
+
+    /// Why the current video track shows no frames, when it is a
+    /// real video file whose codec is indexed-only.
+    fn current_video_gap(&self) -> Option<String> {
+        let track = self.player.current(&self.library)?;
+        if self.demo || track.kind != MediaKind::Video {
+            return None;
+        }
+        let id = track.id;
+        let path = track.path.clone();
+        let mut cache = self.video_dec.borrow_mut();
+        if cache.as_ref().map(|(cid, _)| *cid) != Some(id) {
+            *cache = open_video(&path).ok().map(|dec| (id, dec));
+        }
+        let (_, dec) = cache.as_ref()?;
+        if dec.info().decodable {
+            None
+        } else {
+            dec.info().unsupported_reason.clone()
+        }
+    }
+
+    /// Active subtitle cue text at the transport position.
+    fn current_cue(&self) -> Option<String> {
+        let track = self.player.current(&self.library)?;
+        let active = self.player.subtitles.active?;
+        let sub = track.subtitles.get(active)?;
+        let path = sub.path.clone()?;
+        let key = (track.id, active);
+        {
+            let mut cache = self.cue_sheet.borrow_mut();
+            if cache.as_ref().map(|(id, idx, _)| (*id, *idx)) != Some(key) {
+                let text = std::fs::read_to_string(&path).ok()?;
+                *cache = Some((key.0, key.1, CueSheet::parse(sub.format, &text)));
+            }
+        }
+        let cache = self.cue_sheet.borrow();
+        let (_, _, sheet) = cache.as_ref()?;
+        sheet
+            .cue_at(self.player.position_secs)
+            .map(|cue| cue.text.clone())
     }
 
     fn play_track(&mut self, id: u64) {
@@ -942,12 +1054,12 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, h: f32, glass: bool) {
         (
             "Demo catalog: stub output.",
             "Open a folder to play",
-            "real WAV/FLAC audio.",
+            "real audio and video.",
         )
     } else {
         (
-            "WAV/FLAC/MP3 decode in",
-            "pure Rust; Opus indexed.",
+            "Audio + MJPEG/raw video",
+            "decode in pure Rust.",
             "Label shows output path.",
         )
     };
@@ -1052,9 +1164,23 @@ fn draw_main(
         line_c,
     );
 
+    // Video panel: when the current track is a real video file,
+    // the bottom of the main area shows the decoded frame at
+    // the transport position (or the honest indexed-only gap).
+    let video = app.current_video_frame();
+    let video_gap = if video.is_none() {
+        app.current_video_gap()
+    } else {
+        None
+    };
+    let panel_h = if video.is_some() || video_gap.is_some() {
+        (main.height() * 0.58).min(400.0)
+    } else {
+        0.0
+    };
     let current = app.player.current_id();
     let top = rows_top(0.0);
-    let max_rows = ((main.bottom() - top) / row_h()).floor() as usize;
+    let max_rows = (((main.bottom() - panel_h - top) / row_h()).floor() as usize).max(1);
     for (i, track) in visible.iter().take(max_rows).enumerate() {
         let ry = top + i as f32 * row_h();
         let row = Rect::new(main.x() + 12.0, ry, main.width() - 24.0, row_h() - 4.0);
@@ -1153,6 +1279,117 @@ fn draw_main(
             muted,
         );
     }
+    if panel_h > 0.0 {
+        draw_video_panel(app, text, p, main, panel_h, video, video_gap);
+    }
+}
+
+/// Letterboxed decoded frame + codec label + subtitle cue, or
+/// the indexed-only explanation for inter-frame codecs.
+fn draw_video_panel(
+    app: &App,
+    text: &Text,
+    p: &mut Painter,
+    main: Rect,
+    panel_h: f32,
+    video: Option<(render::image::Image, String)>,
+    gap: Option<String>,
+) {
+    let panel = Rect::new(
+        main.x() + 24.0,
+        main.bottom() - panel_h - 12.0,
+        main.width() - 48.0,
+        panel_h,
+    );
+    p.rounded_rect(panel, 12.0, Color::rgb(0x05, 0x08, 0x0d));
+    match video {
+        Some((img, label)) => {
+            // Letterbox: fit inside the panel, keep aspect.
+            let avail = Rect::new(
+                panel.x() + 10.0,
+                panel.y() + 30.0,
+                panel.width() - 20.0,
+                panel.height() - 42.0,
+            );
+            let scale = (avail.width() / img.width as f32).min(avail.height() / img.height as f32);
+            let dw = img.width as f32 * scale;
+            let dh = img.height as f32 * scale;
+            let dest = Rect::new(
+                avail.x() + (avail.width() - dw) / 2.0,
+                avail.y() + (avail.height() - dh) / 2.0,
+                dw,
+                dh,
+            );
+            p.image_rect(&img, dest);
+            pill(
+                p,
+                text,
+                "VIDEO",
+                panel.x() + 12.0,
+                panel.y() + 8.0,
+                CRAB,
+                Color::WHITE,
+            );
+            text.draw_fit(
+                p,
+                &label,
+                panel.x() + 76.0,
+                panel.y() + 22.0,
+                12.5,
+                panel.width() - 92.0,
+                Color::WHITE.with_alpha(220),
+            );
+            if let Some(cue) = app.current_cue() {
+                // Subtitle overlay: dark strip + centered text.
+                let cue_w = (text.width(&cue, 15.0) + 28.0).min(dest.width() - 16.0);
+                let strip = Rect::new(
+                    dest.x() + (dest.width() - cue_w) / 2.0,
+                    dest.bottom() - 40.0,
+                    cue_w,
+                    30.0,
+                );
+                p.rounded_rect(strip, 6.0, Color::BLACK.with_alpha(185));
+                let tw = text.width(&cue, 15.0).min(cue_w - 20.0);
+                text.draw_fit(
+                    p,
+                    &cue,
+                    strip.x() + (cue_w - tw) / 2.0,
+                    strip.y() + 21.0,
+                    15.0,
+                    cue_w - 20.0,
+                    Color::WHITE,
+                );
+            }
+        }
+        None => {
+            icon_film(
+                p,
+                panel.x() + 34.0,
+                panel.y() + 34.0,
+                16.0,
+                Color::WHITE.with_alpha(200),
+            );
+            text.draw(
+                p,
+                "Video indexed only",
+                panel.x() + 62.0,
+                panel.y() + 40.0,
+                16.0,
+                Color::WHITE,
+            );
+            if let Some(gap) = gap {
+                text.draw_fit(
+                    p,
+                    &gap,
+                    panel.x() + 24.0,
+                    panel.y() + 72.0,
+                    13.0,
+                    panel.width() - 48.0,
+                    Color::WHITE.with_alpha(205),
+                );
+            }
+        }
+    }
 }
 
 fn smart_card_rect(main: Rect, i: usize) -> Rect {
@@ -1225,10 +1462,30 @@ fn draw_smart(
                 NAVY.with_alpha(10)
             },
         );
-        p.border(r, 12.0, if selected { 2.0 } else { 1.0 }, if selected { CRAB } else { line_c });
+        p.border(
+            r,
+            12.0,
+            if selected { 2.0 } else { 1.0 },
+            if selected { CRAB } else { line_c },
+        );
         let count = playlist.evaluate(&app.library, &stats, now).len();
-        text.draw_fit(p, &playlist.name, r.x() + 14.0, r.y() + 26.0, 15.0, r.width() - 70.0, ink);
-        text.draw_right(p, &count.to_string(), r.right() - 14.0, r.y() + 26.0, 16.0, CRAB);
+        text.draw_fit(
+            p,
+            &playlist.name,
+            r.x() + 14.0,
+            r.y() + 26.0,
+            15.0,
+            r.width() - 70.0,
+            ink,
+        );
+        text.draw_right(
+            p,
+            &count.to_string(),
+            r.right() - 14.0,
+            r.y() + 26.0,
+            16.0,
+            CRAB,
+        );
         // Rule summary, wrapped by hand into two fitted lines.
         let desc = playlist.describe();
         let (line1, line2) = match desc.char_indices().nth(36) {
@@ -1238,9 +1495,25 @@ fn draw_smart(
             }
             _ => (desc, String::new()),
         };
-        text.draw_fit(p, &line1, r.x() + 14.0, r.y() + 48.0, 11.5, r.width() - 28.0, muted);
+        text.draw_fit(
+            p,
+            &line1,
+            r.x() + 14.0,
+            r.y() + 48.0,
+            11.5,
+            r.width() - 28.0,
+            muted,
+        );
         if !line2.is_empty() {
-            text.draw_fit(p, &line2, r.x() + 14.0, r.y() + 64.0, 11.5, r.width() - 28.0, muted);
+            text.draw_fit(
+                p,
+                &line2,
+                r.x() + 14.0,
+                r.y() + 64.0,
+                11.5,
+                r.width() - 28.0,
+                muted,
+            );
         }
     }
 
@@ -1276,7 +1549,15 @@ fn draw_smart(
             current == Some(track.id),
         );
         icon_note(p, x + 10.0, ry + 15.0, 9.0, muted);
-        text.draw_fit(p, &track.title, x + 30.0, ry + 20.0, 13.5, main.width() * 0.36, ink);
+        text.draw_fit(
+            p,
+            &track.title,
+            x + 30.0,
+            ry + 20.0,
+            13.5,
+            main.width() * 0.36,
+            ink,
+        );
         text.draw_fit(
             p,
             track.display_artist(),
@@ -1293,25 +1574,64 @@ fn draw_smart(
             "never played".to_string()
         };
         text.draw_right(p, &meta, main.right() - 92.0, ry + 20.0, 12.0, muted);
-        text.draw_right(p, &track.duration_label(), main.right() - 24.0, ry + 20.0, 12.5, muted);
+        text.draw_right(
+            p,
+            &track.duration_label(),
+            main.right() - 24.0,
+            ry + 20.0,
+            12.5,
+            muted,
+        );
     }
     if visible.is_empty() {
-        text.draw(p, "No tracks match these rules yet.", x, list_top + 36.0, 13.0, muted);
+        text.draw(
+            p,
+            "No tracks match these rules yet.",
+            x,
+            list_top + 36.0,
+            13.0,
+            muted,
+        );
     }
 
     // Analysis strip: spectrogram + waveform + loudness.
-    let strip = Rect::new(x, main.bottom() - spec_h, main.width() - 48.0, spec_h - 12.0);
+    let strip = Rect::new(
+        x,
+        main.bottom() - spec_h,
+        main.width() - 48.0,
+        spec_h - 12.0,
+    );
     p.rounded_rect(strip, 12.0, Color::rgb(0x0d, 0x1f, 0x36));
     let title = format!("Spectrogram · {}", app.spec_label);
-    text.draw_fit(p, &title, strip.x() + 14.0, strip.y() + 22.0, 12.5, strip.width() - 240.0, Color::WHITE);
+    text.draw_fit(
+        p,
+        &title,
+        strip.x() + 14.0,
+        strip.y() + 22.0,
+        12.5,
+        strip.width() - 240.0,
+        Color::WHITE,
+    );
     if let Some(loud) = &app.spec_loud {
         let info = format!(
             "peak {:.1} dBFS · RMS {:.1} dBFS · crest {:.1} dB",
             loud.peak_db, loud.rms_db, loud.crest_db
         );
-        text.draw_right(p, &info, strip.right() - 14.0, strip.y() + 22.0, 11.5, Color::WHITE.with_alpha(200));
+        text.draw_right(
+            p,
+            &info,
+            strip.right() - 14.0,
+            strip.y() + 22.0,
+            11.5,
+            Color::WHITE.with_alpha(200),
+        );
     }
-    let plot = Rect::new(strip.x() + 14.0, strip.y() + 32.0, strip.width() - 28.0, strip.height() - 46.0);
+    let plot = Rect::new(
+        strip.x() + 14.0,
+        strip.y() + 32.0,
+        strip.width() - 28.0,
+        strip.height() - 46.0,
+    );
     if let Some(spec) = &app.spec {
         if !spec.frames.is_empty() {
             let cell_w = plot.width() / spec.frames.len() as f32;
@@ -1341,12 +1661,24 @@ fn draw_smart(
                 let top = mid - bucket.max.clamp(0.0, 1.0) * plot.height() * 0.42;
                 let bottom = mid - bucket.min.clamp(-1.0, 0.0) * plot.height() * 0.42;
                 p.fill_rect(
-                    Rect::new(plot.x() + i as f32 * bw, top, (bw * 0.7).max(1.0), (bottom - top).max(1.0)),
+                    Rect::new(
+                        plot.x() + i as f32 * bw,
+                        top,
+                        (bw * 0.7).max(1.0),
+                        (bottom - top).max(1.0),
+                    ),
                     Color::WHITE.with_alpha(95),
                 );
             }
         }
-        text.draw(p, "30 Hz", plot.x(), plot.bottom() + 12.0, 10.0, Color::WHITE.with_alpha(160));
+        text.draw(
+            p,
+            "30 Hz",
+            plot.x(),
+            plot.bottom() + 12.0,
+            10.0,
+            Color::WHITE.with_alpha(160),
+        );
         text.draw_right(
             p,
             &format!("{:.0} kHz", spec.max_hz / 1000.0),
@@ -1872,7 +2204,95 @@ fn probe(
     path: &std::path::Path,
     dump_pcm: Option<&std::path::Path>,
     resample_rate: Option<u32>,
+    dump_frame: Option<&std::path::Path>,
 ) -> i32 {
+    // Video containers probe as video first (frames + audio
+    // track), so an AVI/MP4 reports its codec honestly instead
+    // of only its sound.
+    if let Ok(head) = std::fs::read(path).map(|b| b.into_iter().take(16).collect::<Vec<u8>>()) {
+        if crabby_media::looks_like_video_container(&head) {
+            if let Ok(dec) = open_video(path) {
+                let info = dec.info();
+                println!(
+                    "{}: {} {} ({}), {}x{}, {:.2} fps, {} frames, duration {}",
+                    path.display(),
+                    info.container,
+                    info.codec,
+                    info.fourcc,
+                    info.width,
+                    info.height,
+                    info.fps,
+                    info.frame_count,
+                    format_duration(Some(info.duration_secs)),
+                );
+                match &info.audio {
+                    Some(a) => println!(
+                        "audio: {} {} Hz {} ch{}",
+                        a.codec,
+                        a.sample_rate,
+                        a.channels,
+                        if a.decodable {
+                            " (decodable)"
+                        } else {
+                            " (not decoded yet)"
+                        }
+                    ),
+                    None => println!("audio: none"),
+                }
+                if !info.decodable {
+                    println!(
+                        "indexed only: {}",
+                        info.unsupported_reason
+                            .as_deref()
+                            .unwrap_or("frame decoding not implemented")
+                    );
+                    return 0;
+                }
+                // Decode first/middle/last frames as a sanity check.
+                let mut checksum = 0u64;
+                for idx in [0, info.frame_count / 2, info.frame_count - 1] {
+                    match dec.decode_frame(idx) {
+                        Ok(img) => {
+                            checksum = checksum
+                                .wrapping_add(img.pixels.iter().map(|p| *p as u64).sum::<u64>());
+                            if idx == info.frame_count / 2 {
+                                if let Some(out) = dump_frame {
+                                    let mut ppm =
+                                        format!("P6\n{} {}\n255\n", img.width, img.height)
+                                            .into_bytes();
+                                    for px in &img.pixels {
+                                        ppm.extend_from_slice(&[
+                                            ((px >> 16) & 0xff) as u8,
+                                            ((px >> 8) & 0xff) as u8,
+                                            (px & 0xff) as u8,
+                                        ]);
+                                    }
+                                    match std::fs::write(out, &ppm) {
+                                        Ok(()) => println!(
+                                            "wrote frame {idx} ({}x{}) to {}",
+                                            img.width,
+                                            img.height,
+                                            out.display()
+                                        ),
+                                        Err(e) => {
+                                            eprintln!("cannot write {}: {e}", out.display());
+                                            return 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("frame {idx} decode error: {e}");
+                            return 1;
+                        }
+                    }
+                }
+                println!("decoded sample frames ok, pixel checksum {checksum:016x}");
+                return 0;
+            }
+        }
+    }
     match crabby_media::probe_audio(path) {
         Ok(info) => {
             println!(
@@ -2001,11 +2421,21 @@ fn main() {
                     .position(|a| a == "--resample")
                     .and_then(|i| args.get(i + 1))
                     .and_then(|v| v.parse::<u32>().ok());
-                std::process::exit(probe(std::path::Path::new(file), dump, resample))
+                let dump_frame = args
+                    .iter()
+                    .position(|a| a == "--dump-frame")
+                    .and_then(|i| args.get(i + 1))
+                    .map(std::path::Path::new);
+                std::process::exit(probe(
+                    std::path::Path::new(file),
+                    dump,
+                    resample,
+                    dump_frame,
+                ))
             }
             None => {
                 eprintln!(
-                    "usage: crabby-media --probe <file> [--resample <hz>] [--dump-pcm <file>]"
+                    "usage: crabby-media --probe <file> [--resample <hz>] [--dump-pcm <file>] [--dump-frame <file.ppm>]"
                 );
                 std::process::exit(2);
             }
@@ -2031,6 +2461,11 @@ fn main() {
     let text = Text::load();
 
     if let Ok(path) = std::env::var("CRABBY_MEDIA_RENDER") {
+        if let Ok(secs) = std::env::var("CRABBY_MEDIA_SEEK_SECS") {
+            if let Ok(secs) = secs.parse::<f64>() {
+                app.player.seek(&app.library, secs);
+            }
+        }
         // Let the engine decode/advance so screenshots show real
         // position + waveform, not the load instant.
         if let Ok(ms) = std::env::var("CRABBY_MEDIA_RENDER_DELAY_MS") {

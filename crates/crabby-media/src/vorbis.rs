@@ -6,10 +6,12 @@
 //!
 //! Honest scope:
 //! - Floor 1 (what every encoder since ~2002 emits, including
-//!   libvorbis) synthesizes. Floor 0 setup is parsed and
-//!   validated, but a stream whose mapping references a floor-0
-//!   floor is reported `Unsupported` by name instead of faking
-//!   PCM; floor-0 LSP curve synthesis is the remaining gap.
+//!   libvorbis) and floor 0 (LSP curve synthesis, spec §6)
+//!   both synthesize. Floor 0 has no encoder fixture — no
+//!   maintained encoder emits it — so it is verified against
+//!   the spec's curve-computation formula with independently
+//!   computed vectors and a synthetic packet/setup round-trip,
+//!   not against a reference decode.
 //! - The IMDCT is a direct O(n^2) kernel with a precomputed
 //!   cosine table per block size (8 MiB for a 2048 block). It is
 //!   correct but not fast; an FFT-based IMDCT is future work and
@@ -750,21 +752,172 @@ impl VorbisSetup {
     }
 
     /// Why synthesis cannot run for this setup, if it cannot.
-    /// Floor 0 is the one real gap today.
+    /// Floor 0 and floor 1 both synthesize; the remaining gap
+    /// is a malformed floor-0 configuration (zero order/rate/
+    /// bark map, or a book that cannot yield VQ vectors).
     pub fn synthesis_gap(&self) -> Option<String> {
         for mapping in &self.mappings {
             for submap in &mapping.submaps {
-                if self.floors[submap.floor as usize].is_floor0() {
-                    return Some(
-                        "Ogg Vorbis stream uses floor 0; floor-1 synthesis is implemented, \
-                         floor-0 LSP curve synthesis is not yet"
-                            .into(),
-                    );
+                if let Floor::Zero(f) = &self.floors[submap.floor as usize] {
+                    if f.order == 0 || f.rate == 0 || f.bark_map_size == 0 {
+                        return Some(format!(
+                            "Ogg Vorbis floor 0 config is degenerate (order {}, rate {}, bark map {})",
+                            f.order, f.rate, f.bark_map_size
+                        ));
+                    }
+                    if f.amplitude_bits == 0 || f.amplitude_bits > 32 {
+                        return Some(format!(
+                            "Ogg Vorbis floor 0 amplitude bits {} out of range",
+                            f.amplitude_bits
+                        ));
+                    }
+                    if f.books.is_empty() {
+                        return Some("Ogg Vorbis floor 0 has no LSP codebooks".into());
+                    }
+                    for &b in &f.books {
+                        match self.codebooks.get(b as usize) {
+                            Some(book) if book.lookup_type != 0 && book.dimensions > 0 => {}
+                            _ => {
+                                return Some(format!(
+                                    "Ogg Vorbis floor 0 book {b} has no VQ lookup"
+                                ))
+                            }
+                        }
+                    }
                 }
             }
         }
         None
     }
+}
+
+// ------------------------------------------------------------------
+// Floor 0 curve decode/synthesis (spec section 6)
+// ------------------------------------------------------------------
+
+/// Bark scale (spec section 6, errata-corrected parenthesis).
+fn bark(x: f64) -> f64 {
+    13.1 * (0.00074 * x).atan() + 2.24 * (0.0000000185 * x * x).atan() + 0.0001 * x
+}
+
+/// Floor-0 curve computation: LSP coefficients + amplitude ->
+/// linear floor curve of length `n`, synthesized on a Bark
+/// frequency axis and mapped to linear bins (spec section 6,
+/// "curve computation"). Bins sharing a Bark map index share a
+/// value. The exponent is clamped so a pathological coefficient
+/// set (p+q -> 0 at some omega) yields a large finite curve
+/// instead of inf/NaN poisoning the IMDCT; real streams stay
+/// far from the clamp.
+pub fn floor0_curve(floor: &Floor0, amplitude: u32, coefficients: &[f32], n: usize) -> Vec<f32> {
+    let order = floor.order as usize;
+    let bark_size = floor.bark_map_size.max(1) as f64;
+    let rate = floor.rate as f64;
+    let denom_bark = bark(0.5 * rate);
+    let amp_scale = amplitude as f64 * floor.amplitude_offset as f64
+        / ((1u64 << floor.amplitude_bits.min(32)) - 1) as f64;
+    let mut out = vec![0.0f32; n];
+    let mut last_map: Option<i64> = None;
+    let mut value = 0.0f64;
+    for i in 0..n {
+        let map = ((bark(rate * i as f64 / (2.0 * n as f64)) * bark_size / denom_bark).floor()
+            as i64)
+            .min(floor.bark_map_size as i64 - 1);
+        if last_map == Some(map) {
+            out[i] = value as f32;
+            continue;
+        }
+        last_map = Some(map);
+        let omega = std::f64::consts::PI * map as f64 / bark_size;
+        let cos_w = omega.cos();
+        let coeff = |idx: usize| -> f64 { coefficients.get(idx).copied().unwrap_or(0.0) as f64 };
+        let (mut p, mut q);
+        if order % 2 == 1 {
+            p = 1.0 - cos_w * cos_w;
+            for j in 0..order.saturating_sub(1) / 2 {
+                let d = coeff(2 * j + 1).cos() - cos_w;
+                p *= 4.0 * d * d;
+            }
+            q = 0.25;
+            for j in 0..(order + 1) / 2 {
+                let d = coeff(2 * j).cos() - cos_w;
+                q *= 4.0 * d * d;
+            }
+        } else {
+            p = (1.0 - cos_w) / 2.0;
+            q = (1.0 + cos_w) / 2.0;
+            for j in 0..order / 2 {
+                let d = coeff(2 * j + 1).cos() - cos_w;
+                p *= 4.0 * d * d;
+                let d = coeff(2 * j).cos() - cos_w;
+                q *= 4.0 * d * d;
+            }
+        }
+        let denom = (p + q).sqrt();
+        let exponent = if denom > 0.0 {
+            0.11512925 * (amp_scale / denom - floor.amplitude_offset as f64)
+        } else {
+            80.0
+        };
+        value = exponent.clamp(-80.0, 80.0).exp();
+        out[i] = value as f32;
+    }
+    out
+}
+
+/// Decode one channel's floor-0 curve of length `n`.
+/// `Ok(None)` = amplitude zero (channel unused/silent), which
+/// per spec is also the result of an end-of-packet condition
+/// during floor decode.
+fn decode_floor0(
+    setup: &VorbisSetup,
+    floor: &Floor0,
+    n: usize,
+    r: &mut BitReader<'_>,
+) -> DecodeResult<Option<Vec<f32>>> {
+    let Some(amplitude) = r.read(floor.amplitude_bits) else {
+        return Ok(None);
+    };
+    if amplitude == 0 {
+        return Ok(None);
+    }
+    let Some(booknumber) = r.read(ilog(floor.books.len() as u32)) else {
+        return Ok(None);
+    };
+    let Some(&book_idx) = floor.books.get(booknumber as usize) else {
+        return Err(DecodeError::Invalid(format!(
+            "floor 0 booknumber {booknumber} out of range"
+        )));
+    };
+    let book = setup
+        .codebooks
+        .get(book_idx as usize)
+        .ok_or_else(|| DecodeError::Invalid(format!("floor 0 book {book_idx} out of range")))?;
+    // Read VQ vectors until `order` coefficients are filled.
+    // Each vector's scalars are offset by the previous vector's
+    // last scalar (spec steps 6-11; `last` carries across
+    // vectors, it is not reset).
+    let mut coefficients: Vec<f32> = Vec::with_capacity(floor.order as usize);
+    let mut last = 0.0f32;
+    while (coefficients.len() as u32) < floor.order {
+        let entry = match book.decode_scalar(r) {
+            Ok(e) => e,
+            Err(_) => return Ok(None), // end-of-packet: unused
+        };
+        let Some(mut vector) = book.vector(entry) else {
+            return Err(DecodeError::Invalid(format!(
+                "floor 0 book {book_idx} entry {entry} has no VQ vector"
+            )));
+        };
+        for v in vector.iter_mut() {
+            *v += last;
+        }
+        if let Some(&tail) = vector.last() {
+            last = tail;
+        }
+        coefficients.extend_from_slice(&vector);
+    }
+    coefficients.truncate(floor.order as usize);
+    Ok(Some(floor0_curve(floor, amplitude, &coefficients, n)))
 }
 
 // ------------------------------------------------------------------
@@ -1222,8 +1375,8 @@ pub struct VorbisDecoder {
 
 impl VorbisDecoder {
     /// `audio_packets` excludes the three header packets.
-    /// Returns `Unsupported` for floor-0 streams (see module
-    /// docs); the caller keeps those indexed-only.
+    /// Returns `Unsupported` only for a degenerate floor-0
+    /// configuration (see `synthesis_gap`).
     pub fn new(
         setup: VorbisSetup,
         audio_packets: Vec<Vec<u8>>,
@@ -1306,11 +1459,7 @@ impl VorbisDecoder {
             let submap = mapping.submaps[mapping.mux[ch]];
             let floor = match &setup.floors[submap.floor as usize] {
                 Floor::One(f) => decode_floor1(setup, f, n, &mut r)?,
-                Floor::Zero(_) => {
-                    return Err(DecodeError::Unsupported(
-                        "floor 0 synthesis not implemented".into(),
-                    ))
-                }
+                Floor::Zero(f) => decode_floor0(setup, f, n, &mut r)?,
             };
             no_residue[ch] = floor.is_none();
             floors.push(floor);
@@ -1655,20 +1804,97 @@ mod tests {
     }
 
     #[test]
-    fn floor0_setup_reports_honest_gap() {
+    fn floor0_curve_matches_spec_formula() {
+        // Expected values computed independently from the spec
+        // section 6 curve-computation formula (Bark map, odd/even
+        // p/q products, exp amplitude mapping).
+        let floor = Floor0 {
+            order: 4,
+            rate: 44_100,
+            bark_map_size: 128,
+            amplitude_bits: 8,
+            amplitude_offset: 20,
+            books: vec![0],
+        };
+        let curve = floor0_curve(&floor, 200, &[0.4, 0.9, 1.6, 2.4], 16);
+        let expected = [
+            25.90905345f32,
+            0.54890117,
+            0.32662306,
+            0.29904083,
+            0.29002050,
+            0.28692361,
+            0.28650004,
+            0.28670109,
+            0.28709677,
+            0.28758045,
+            0.28790235,
+            0.28819341,
+            0.28832040,
+            0.28852588,
+            0.28860072,
+            0.28865512,
+        ];
+        for (got, want) in curve.iter().zip(expected) {
+            assert!(
+                (got - want).abs() < 1e-5 * want.abs().max(1.0),
+                "{got} vs {want}"
+            );
+        }
+        // Odd order.
+        let floor = Floor0 {
+            order: 3,
+            rate: 22_050,
+            bark_map_size: 64,
+            amplitude_bits: 6,
+            amplitude_offset: 20,
+            books: vec![0],
+        };
+        let curve = floor0_curve(&floor, 50, &[0.3, 0.9, 1.7], 8);
+        let expected = [
+            7424783.83472218f32,
+            0.51698249,
+            0.23290105,
+            0.19352140,
+            0.17999659,
+            0.17522333,
+            0.17233408,
+            0.17131987,
+        ];
+        for (got, want) in curve.iter().zip(expected) {
+            assert!(
+                (got - want).abs() < 1e-4 * want.abs().max(1.0),
+                "{got} vs {want}"
+            );
+        }
+    }
+
+    #[test]
+    fn floor0_packet_decode_and_degenerate_gap() {
+        // Dim-2 lookup-2 book: entry 0 = [0.4, 0.9], entry 1 =
+        // [0.7, 1.5]; with the carried `last` offset the second
+        // vector lands at [1.6, 2.4].
+        let mut book = bare_codebook(2, 2, 2);
+        book.delta_value = 0.1;
+        book.multiplicands = vec![4, 9, 7, 15];
+        book.lengths = vec![1, 1];
+        let (map, max_len) = Codebook::build_decode_map(&book.lengths).unwrap();
+        book.decode_map = map;
+        book.max_len = max_len;
+        let floor = Floor0 {
+            order: 4,
+            rate: 44_100,
+            bark_map_size: 128,
+            amplitude_bits: 8,
+            amplitude_offset: 20,
+            books: vec![0],
+        };
         let setup = VorbisSetup {
             channels: 1,
             sample_rate: 44_100,
             block_sizes: [256, 2048],
-            codebooks: Vec::new(),
-            floors: vec![Floor::Zero(Floor0 {
-                order: 10,
-                rate: 44_100,
-                bark_map_size: 128,
-                amplitude_bits: 8,
-                amplitude_offset: 0,
-                books: vec![],
-            })],
+            codebooks: vec![book],
+            floors: vec![Floor::Zero(floor.clone())],
             residues: vec![Residue {
                 residue_type: 1,
                 begin: 0,
@@ -1693,12 +1919,31 @@ mod tests {
                 mapping: 0,
             }],
         };
-        let gap = setup.synthesis_gap().expect("floor 0 must report a gap");
-        assert!(gap.contains("floor 0"), "{gap}");
-        match VorbisDecoder::new(setup, Vec::new(), None) {
-            Err(DecodeError::Unsupported(msg)) => assert!(msg.contains("floor 0")),
-            other => panic!("expected Unsupported, got {:?}", other.map(|_| ())),
+        assert_eq!(setup.synthesis_gap(), None);
+        assert!(VorbisDecoder::new(setup.clone(), Vec::new(), None).is_ok());
+        // Packet: amplitude 200 (8 bits), booknumber (ilog(1) =
+        // 1 bit, value 0), then entry 0 (bit 0), entry 1 (bit 1).
+        let bytes = [200u8, 0b100];
+        let mut r = BitReader::new(&bytes);
+        let curve = decode_floor0(&setup, &floor, 16, &mut r)
+            .unwrap()
+            .expect("nonzero amplitude yields a curve");
+        let direct = floor0_curve(&floor, 200, &[0.4, 0.9, 1.6, 2.4], 16);
+        for (got, want) in curve.iter().zip(direct) {
+            assert!((got - want).abs() < 1e-6, "{got} vs {want}");
         }
+        // Amplitude zero = silent channel; truncated = silent.
+        let mut r = BitReader::new(&[0u8]);
+        assert!(decode_floor0(&setup, &floor, 16, &mut r).unwrap().is_none());
+        let mut r = BitReader::new(&[]);
+        assert!(decode_floor0(&setup, &floor, 16, &mut r).unwrap().is_none());
+        // Degenerate config (no books) still reports a gap.
+        let mut bad = setup;
+        if let Floor::Zero(f) = &mut bad.floors[0] {
+            f.books.clear();
+        }
+        let gap = bad.synthesis_gap().expect("no books must report a gap");
+        assert!(gap.contains("floor 0"), "{gap}");
     }
 
     #[test]
