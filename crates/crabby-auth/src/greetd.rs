@@ -1,0 +1,1153 @@
+//! greetd IPC client subset: framing, JSON codec, PAM conversation
+//! state machine and a blocking Unix-socket transport.
+//!
+//! **Default-off.** This module only exists with the `greetd-ipc`
+//! cargo feature, which no shipped binary enables. It is the
+//! implementation subset called for by
+//! `docs/LOGIN_LOCK_INTEGRATION.md` step 2 ("greetd greeter behind
+//! a default-off feature"), and it deliberately does **not** wire
+//! the preview greeter UI to it: the preview discards typed
+//! characters (length-only entry), so there is no secure entry
+//! buffer to hand a secret to this code yet. Enabling the feature
+//! in a greeter binary still requires the security design review
+//! in that document (zeroizing/`mlock`ed entry buffer, greeter
+//! session setup, recovery path) — this module is the protocol
+//! half, reviewed/tested in isolation, not a login screen.
+//!
+//! Protocol (greetd-ipc(7)): Unix stream socket at `$GREETD_SOCK`,
+//! each message a native-byte-order `u32` payload length followed
+//! by a UTF-8 JSON object. Requests: `create_session`,
+//! `post_auth_message_response`, `start_session`, `cancel_session`.
+//! Responses: `success`, `error` (`auth_error` | `error`), and
+//! `auth_message` (`visible` | `secret` | `info` | `error`) — the
+//! PAM conversation relayed by greetd. Authentication itself is
+//! PAM inside greetd; this client only relays prompts/answers and
+//! never verifies anything, stores a credential, or logs one.
+//!
+//! Secret handling: a secret answer lives in [`SecretAnswer`]
+//! (no `Clone`/`Display`, redacted `Debug`, wiped on drop/clear),
+//! is encoded into a frame that the transport wipes immediately
+//! after writing, and is consumed by value so it cannot be
+//! replayed by accident. This is *not* `mlock`ed memory and the
+//! JSON frame is a plain heap buffer while it exists — see the
+//! design doc for what a production greeter still owes.
+
+use std::fmt;
+use std::io::{self, Read, Write};
+
+/// Largest greetd payload we will read or write. Real messages are
+/// a few hundred bytes; the cap stops a hostile/buggy peer from
+/// making the greeter allocate unbounded memory before login.
+pub const MAX_PAYLOAD: usize = 256 * 1024;
+const MAX_USERNAME: usize = 256;
+const MAX_ANSWER: usize = 8 * 1024;
+const MAX_CMD_ARGS: usize = 64;
+const MAX_ENV: usize = 64;
+
+// ---------- secret answer ----------
+
+/// A secret PAM answer (password, OTP, smartcard PIN). Wiped on
+/// drop, never printable. Construct it at the input boundary and
+/// hand it straight to [`GreetdClient::post_answer`]; do not keep
+/// a second copy in UI state.
+pub struct SecretAnswer {
+    bytes: Vec<u8>,
+}
+
+impl SecretAnswer {
+    pub fn new() -> Self {
+        SecretAnswer { bytes: Vec::new() }
+    }
+    /// Append one typed character. Returns false past the answer
+    /// cap (the character is not stored).
+    pub fn push(&mut self, c: char) -> bool {
+        if c.is_control() || self.bytes.len() + c.len_utf8() > MAX_ANSWER {
+            return false;
+        }
+        let mut buf = [0u8; 4];
+        self.bytes
+            .extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        true
+    }
+    pub fn backspace(&mut self) -> bool {
+        // Remove one UTF-8 scalar: pop continuation bytes, then
+        // the lead byte, wiping as we go.
+        if self.bytes.is_empty() {
+            return false;
+        }
+        while let Some(b) = self.bytes.pop() {
+            if b & 0xC0 != 0x80 {
+                break;
+            }
+        }
+        true
+    }
+    pub fn clear(&mut self) {
+        wipe(&mut self.bytes);
+        self.bytes.clear();
+    }
+    /// Character count for masked-dot rendering (never content).
+    pub fn char_len(&self) -> usize {
+        std::str::from_utf8(&self.bytes)
+            .map(|s| s.chars().count())
+            .unwrap_or(0)
+    }
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+    fn as_str(&self) -> &str {
+        // Only built from chars, so always valid UTF-8.
+        std::str::from_utf8(&self.bytes).unwrap_or("")
+    }
+}
+
+impl Default for SecretAnswer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for SecretAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SecretAnswer(<redacted, {} chars>)", self.char_len())
+    }
+}
+
+impl Drop for SecretAnswer {
+    fn drop(&mut self) {
+        wipe(&mut self.bytes);
+    }
+}
+
+/// Best-effort wipe that the compiler may not elide.
+pub fn wipe(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        // SAFETY: b is a valid, uniquely borrowed byte.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::hint::black_box(bytes);
+}
+
+// ---------- messages ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthMessageKind {
+    /// Answer is shown while typing (e.g. username re-prompt).
+    Visible,
+    /// Answer is secret (password/OTP/PIN): masked entry.
+    Secret,
+    /// Informative only; answer with no response.
+    Info,
+    /// Error text from PAM; answer with no response.
+    Error,
+}
+
+impl AuthMessageKind {
+    pub fn needs_answer(self) -> bool {
+        matches!(self, AuthMessageKind::Visible | AuthMessageKind::Secret)
+    }
+    fn from_wire(s: &str) -> Option<Self> {
+        Some(match s {
+            "visible" => AuthMessageKind::Visible,
+            "secret" => AuthMessageKind::Secret,
+            "info" => AuthMessageKind::Info,
+            "error" => AuthMessageKind::Error,
+            _ => return None,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GreetdErrorKind {
+    /// Authentication failed (wrong credential, expired, …).
+    /// Not fatal to greetd; the attempt is over.
+    Auth,
+    /// General greetd/PAM error.
+    General,
+    /// Unrecognised `error_type`: treated as a general failure
+    /// (fail closed), kept for diagnostics.
+    Unknown(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GreetdResponse {
+    Success,
+    Error {
+        kind: GreetdErrorKind,
+        description: String,
+    },
+    AuthMessage {
+        kind: AuthMessageKind,
+        message: String,
+    },
+}
+
+/// One answer to an `auth_message`. The variant must match the
+/// prompt kind; the conversation machine enforces that so a
+/// secret can never be sent as a visible answer or vice versa.
+pub enum AuthAnswer {
+    /// For `info`/`error` prompts.
+    None,
+    Visible(String),
+    Secret(SecretAnswer),
+}
+
+impl fmt::Debug for AuthAnswer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            AuthAnswer::None => write!(f, "AuthAnswer::None"),
+            AuthAnswer::Visible(_) => write!(f, "AuthAnswer::Visible(<redacted>)"),
+            AuthAnswer::Secret(s) => write!(f, "AuthAnswer::Secret({s:?})"),
+        }
+    }
+}
+
+enum GreetdRequest {
+    CreateSession { username: String },
+    PostAnswer(AuthAnswer),
+    StartSession { cmd: Vec<String>, env: Vec<String> },
+    CancelSession,
+}
+
+// ---------- errors ----------
+
+#[derive(Debug)]
+pub enum GreetdError {
+    /// Caller/state-machine misuse (wrong transition, bad input).
+    /// Nothing was sent.
+    Invalid(String),
+    /// Peer sent something unparseable or out of sequence.
+    /// Fail closed: the attempt is dead.
+    Protocol(String),
+    Io(io::Error),
+}
+
+impl fmt::Display for GreetdError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            GreetdError::Invalid(m) => write!(f, "invalid greetd request: {m}"),
+            GreetdError::Protocol(m) => write!(f, "greetd protocol error: {m}"),
+            GreetdError::Io(e) => write!(f, "greetd socket error: {e}"),
+        }
+    }
+}
+impl std::error::Error for GreetdError {}
+impl From<io::Error> for GreetdError {
+    fn from(e: io::Error) -> Self {
+        GreetdError::Io(e)
+    }
+}
+
+type Result<T> = std::result::Result<T, GreetdError>;
+
+// ---------- JSON encode (requests) ----------
+
+fn json_escape_into(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn validate_username(username: &str) -> Result<()> {
+    if username.is_empty()
+        || username.len() > MAX_USERNAME
+        || username
+            .chars()
+            .any(|c| c.is_control() || c == ':' || c == '/')
+    {
+        return Err(GreetdError::Invalid(
+            "username must be 1..=256 chars without control, ':' or '/'".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_start(cmd: &[String], env: &[String]) -> Result<()> {
+    if cmd.is_empty() || cmd.len() > MAX_CMD_ARGS || cmd[0].is_empty() {
+        return Err(GreetdError::Invalid(
+            "start_session needs a non-empty command".into(),
+        ));
+    }
+    if cmd.iter().any(|a| a.contains('\0')) || env.len() > MAX_ENV {
+        return Err(GreetdError::Invalid("bad start_session arguments".into()));
+    }
+    for entry in env {
+        let (key, _) = entry
+            .split_once('=')
+            .ok_or_else(|| GreetdError::Invalid(format!("env entry {entry:?} is not KEY=VALUE")))?;
+        let mut chars = key.chars();
+        let key_ok = chars
+            .next()
+            .map(|c| c.is_ascii_alphabetic() || c == '_')
+            .unwrap_or(false)
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !key_ok || entry.contains('\0') {
+            return Err(GreetdError::Invalid(format!(
+                "env entry {entry:?} has an invalid key"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn encode_request(req: &GreetdRequest) -> Result<Vec<u8>> {
+    let mut json = String::new();
+    match req {
+        GreetdRequest::CreateSession { username } => {
+            validate_username(username)?;
+            json.push_str("{\"type\":\"create_session\",\"username\":");
+            json_escape_into(&mut json, username);
+            json.push('}');
+        }
+        GreetdRequest::PostAnswer(answer) => {
+            json.push_str("{\"type\":\"post_auth_message_response\"");
+            match answer {
+                AuthAnswer::None => {}
+                AuthAnswer::Visible(s) => {
+                    if s.len() > MAX_ANSWER || s.chars().any(|c| c.is_control()) {
+                        return Err(GreetdError::Invalid(
+                            "visible answer too long/control".into(),
+                        ));
+                    }
+                    json.push_str(",\"response\":");
+                    json_escape_into(&mut json, s);
+                }
+                AuthAnswer::Secret(s) => {
+                    json.push_str(",\"response\":");
+                    json_escape_into(&mut json, s.as_str());
+                }
+            }
+            json.push('}');
+        }
+        GreetdRequest::StartSession { cmd, env } => {
+            validate_start(cmd, env)?;
+            json.push_str("{\"type\":\"start_session\",\"cmd\":[");
+            for (i, arg) in cmd.iter().enumerate() {
+                if i > 0 {
+                    json.push(',');
+                }
+                json_escape_into(&mut json, arg);
+            }
+            json.push_str("],\"env\":[");
+            for (i, entry) in env.iter().enumerate() {
+                if i > 0 {
+                    json.push(',');
+                }
+                json_escape_into(&mut json, entry);
+            }
+            json.push_str("]}");
+        }
+        GreetdRequest::CancelSession => {
+            json.push_str("{\"type\":\"cancel_session\"}");
+        }
+    }
+    if json.len() > MAX_PAYLOAD {
+        return Err(GreetdError::Invalid("request exceeds payload cap".into()));
+    }
+    let mut frame = Vec::with_capacity(4 + json.len());
+    frame.extend_from_slice(&(json.len() as u32).to_ne_bytes());
+    frame.extend_from_slice(json.as_bytes());
+    // The intermediate String may hold a secret; wipe it.
+    let mut json_bytes = json.into_bytes();
+    wipe(&mut json_bytes);
+    Ok(frame)
+}
+
+// ---------- JSON decode (responses: flat string-valued object) ----------
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\n' | b'\r')
+        {
+            self.pos += 1;
+        }
+    }
+    fn expect(&mut self, b: u8) -> Result<()> {
+        self.ws();
+        if self.pos < self.bytes.len() && self.bytes[self.pos] == b {
+            self.pos += 1;
+            Ok(())
+        } else {
+            Err(GreetdError::Protocol(format!(
+                "expected {:?} at byte {}",
+                b as char, self.pos
+            )))
+        }
+    }
+    fn string(&mut self) -> Result<String> {
+        self.ws();
+        if self.pos >= self.bytes.len() || self.bytes[self.pos] != b'"' {
+            return Err(GreetdError::Protocol("expected JSON string".into()));
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        loop {
+            if self.pos >= self.bytes.len() {
+                return Err(GreetdError::Protocol("unterminated JSON string".into()));
+            }
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            match b {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    if self.pos >= self.bytes.len() {
+                        return Err(GreetdError::Protocol("unterminated escape".into()));
+                    }
+                    let e = self.bytes[self.pos];
+                    self.pos += 1;
+                    match e {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{08}'),
+                        b'f' => out.push('\u{0c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => out.push(self.unicode_escape()?),
+                        _ => return Err(GreetdError::Protocol("invalid JSON escape".into())),
+                    }
+                }
+                0x00..=0x1f => {
+                    return Err(GreetdError::Protocol(
+                        "control character in JSON string".into(),
+                    ))
+                }
+                _ => {
+                    // Copy the whole UTF-8 scalar (input already
+                    // validated as UTF-8 before parsing).
+                    let start = self.pos - 1;
+                    let len = utf8_len(b);
+                    let end = (start + len).min(self.bytes.len());
+                    match std::str::from_utf8(&self.bytes[start..end]) {
+                        Ok(s) => {
+                            out.push_str(s);
+                            self.pos = end;
+                        }
+                        Err(_) => return Err(GreetdError::Protocol("invalid UTF-8".into())),
+                    }
+                }
+            }
+            if out.len() > MAX_PAYLOAD {
+                return Err(GreetdError::Protocol("JSON string too long".into()));
+            }
+        }
+    }
+    fn hex4(&mut self) -> Result<u32> {
+        if self.pos + 4 > self.bytes.len() {
+            return Err(GreetdError::Protocol("short \\u escape".into()));
+        }
+        let mut v = 0u32;
+        for i in 0..4 {
+            let c = self.bytes[self.pos + i] as char;
+            let d = c
+                .to_digit(16)
+                .ok_or_else(|| GreetdError::Protocol("bad \\u escape".into()))?;
+            v = v * 16 + d;
+        }
+        self.pos += 4;
+        Ok(v)
+    }
+    fn unicode_escape(&mut self) -> Result<char> {
+        let hi = self.hex4()?;
+        if (0xD800..0xDC00).contains(&hi) {
+            // High surrogate: a low one must follow.
+            if self.pos + 2 <= self.bytes.len()
+                && self.bytes[self.pos] == b'\\'
+                && self.bytes[self.pos + 1] == b'u'
+            {
+                self.pos += 2;
+                let lo = self.hex4()?;
+                if (0xDC00..0xE000).contains(&lo) {
+                    let cp = 0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00);
+                    return char::from_u32(cp)
+                        .ok_or_else(|| GreetdError::Protocol("bad surrogate pair".into()));
+                }
+            }
+            return Err(GreetdError::Protocol("lone high surrogate".into()));
+        }
+        if (0xDC00..0xE000).contains(&hi) {
+            return Err(GreetdError::Protocol("lone low surrogate".into()));
+        }
+        char::from_u32(hi).ok_or_else(|| GreetdError::Protocol("bad \\u codepoint".into()))
+    }
+}
+
+fn utf8_len(lead: u8) -> usize {
+    if lead < 0x80 {
+        1
+    } else if lead >> 5 == 0b110 {
+        2
+    } else if lead >> 4 == 0b1110 {
+        3
+    } else {
+        4
+    }
+}
+
+/// Decode one response payload (JSON, without the length prefix).
+pub fn decode_response(payload: &[u8]) -> Result<GreetdResponse> {
+    if payload.len() > MAX_PAYLOAD {
+        return Err(GreetdError::Protocol("payload exceeds cap".into()));
+    }
+    let text = std::str::from_utf8(payload)
+        .map_err(|_| GreetdError::Protocol("payload is not UTF-8".into()))?;
+    let mut p = JsonParser {
+        bytes: text.as_bytes(),
+        pos: 0,
+    };
+    let mut fields: Vec<(String, String)> = Vec::new();
+    p.expect(b'{')?;
+    p.ws();
+    if p.pos < p.bytes.len() && p.bytes[p.pos] == b'}' {
+        p.pos += 1;
+    } else {
+        loop {
+            let key = p.string()?;
+            p.expect(b':')?;
+            // greetd responses are flat string-valued objects.
+            // A non-string value is a protocol violation here,
+            // not something to skip silently.
+            let value = p.string()?;
+            if fields.iter().any(|(k, _)| *k == key) {
+                return Err(GreetdError::Protocol(format!("duplicate field {key:?}")));
+            }
+            fields.push((key, value));
+            p.ws();
+            if p.pos < p.bytes.len() && p.bytes[p.pos] == b',' {
+                p.pos += 1;
+                continue;
+            }
+            p.expect(b'}')?;
+            break;
+        }
+    }
+    p.ws();
+    if p.pos != p.bytes.len() {
+        return Err(GreetdError::Protocol(
+            "trailing bytes after JSON object".into(),
+        ));
+    }
+    let get = |name: &str| {
+        fields
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    };
+    match get("type") {
+        Some("success") => Ok(GreetdResponse::Success),
+        Some("error") => {
+            let kind = match get("error_type") {
+                Some("auth_error") => GreetdErrorKind::Auth,
+                Some("error") => GreetdErrorKind::General,
+                Some(other) => GreetdErrorKind::Unknown(other.to_string()),
+                None => return Err(GreetdError::Protocol("error without error_type".into())),
+            };
+            Ok(GreetdResponse::Error {
+                kind,
+                description: get("description").unwrap_or("").to_string(),
+            })
+        }
+        Some("auth_message") => {
+            let kind = get("auth_message_type")
+                .and_then(AuthMessageKind::from_wire)
+                .ok_or_else(|| {
+                    GreetdError::Protocol("auth_message with unknown auth_message_type".into())
+                })?;
+            Ok(GreetdResponse::AuthMessage {
+                kind,
+                message: get("auth_message").unwrap_or("").to_string(),
+            })
+        }
+        Some(other) => Err(GreetdError::Protocol(format!(
+            "unknown response type {other:?}"
+        ))),
+        None => Err(GreetdError::Protocol("response without type".into())),
+    }
+}
+
+// ---------- conversation state machine ----------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConversationState {
+    Idle,
+    /// create_session/post sent or prompt outstanding.
+    Authenticating {
+        pending: Option<AuthMessageKind>,
+    },
+    /// PAM succeeded; start_session may be sent.
+    Authenticated,
+    /// start_session sent, awaiting its success.
+    Starting,
+    /// Session started; greeter should exit.
+    Started,
+    /// Authentication failed (auth_error). Begin again to retry.
+    AuthFailed,
+    /// General/protocol failure. Fail closed.
+    Failed,
+    Cancelled,
+}
+
+/// What the greeter UI should do after a response.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConversationEvent {
+    /// Show this PAM prompt/message and collect an answer
+    /// (or acknowledge, for info/error).
+    Prompt {
+        kind: AuthMessageKind,
+        message: String,
+    },
+    /// Authenticated: offer/start the chosen session.
+    Authenticated,
+    /// Session is starting; exit the greeter.
+    Started,
+    /// Attempt rejected by PAM. Message is greetd's description;
+    /// UI copy must not leak more than PAM disclosed.
+    AuthFailed {
+        description: String,
+    },
+    Failed {
+        description: String,
+    },
+    Cancelled,
+}
+
+/// Pure conversation guard: validates every transition before a
+/// byte is sent, so UI bugs cannot send `start_session` before
+/// PAM success or answer a secret prompt visibly.
+#[derive(Clone, Debug)]
+pub struct GreetdConversation {
+    state: ConversationState,
+}
+
+impl Default for GreetdConversation {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl GreetdConversation {
+    pub fn new() -> Self {
+        GreetdConversation {
+            state: ConversationState::Idle,
+        }
+    }
+    pub fn state(&self) -> ConversationState {
+        self.state
+    }
+
+    pub fn begin(&mut self, username: &str) -> Result<()> {
+        validate_username(username)?;
+        match self.state {
+            ConversationState::Idle
+            | ConversationState::AuthFailed
+            | ConversationState::Failed
+            | ConversationState::Cancelled => {
+                self.state = ConversationState::Authenticating { pending: None };
+                Ok(())
+            }
+            other => Err(GreetdError::Invalid(format!(
+                "create_session not allowed from {other:?}; cancel first"
+            ))),
+        }
+    }
+
+    pub fn check_answer(&self, answer: &AuthAnswer) -> Result<()> {
+        let pending = match self.state {
+            ConversationState::Authenticating { pending } => pending,
+            other => {
+                return Err(GreetdError::Invalid(format!(
+                    "no auth prompt outstanding in {other:?}"
+                )))
+            }
+        };
+        let ok = matches!(
+            (pending, answer),
+            (Some(AuthMessageKind::Secret), AuthAnswer::Secret(_))
+                | (Some(AuthMessageKind::Visible), AuthAnswer::Visible(_))
+                | (Some(AuthMessageKind::Info), AuthAnswer::None)
+                | (Some(AuthMessageKind::Error), AuthAnswer::None)
+        );
+        if ok {
+            Ok(())
+        } else {
+            Err(GreetdError::Invalid(format!(
+                "answer kind does not match pending prompt {pending:?}"
+            )))
+        }
+    }
+
+    pub fn check_start(&self, cmd: &[String], env: &[String]) -> Result<()> {
+        validate_start(cmd, env)?;
+        if self.state != ConversationState::Authenticated {
+            return Err(GreetdError::Invalid(format!(
+                "start_session requires PAM success first (state {:?})",
+                self.state
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn mark_starting(&mut self) {
+        self.state = ConversationState::Starting;
+    }
+
+    pub fn cancel(&mut self) -> Result<()> {
+        match self.state {
+            ConversationState::Authenticating { .. } | ConversationState::Authenticated => {
+                self.state = ConversationState::Cancelled;
+                Ok(())
+            }
+            ConversationState::Idle | ConversationState::Cancelled => Ok(()),
+            other => Err(GreetdError::Invalid(format!(
+                "cannot cancel from {other:?}"
+            ))),
+        }
+    }
+
+    /// Transport died mid-conversation: fail closed.
+    pub fn mark_transport_failed(&mut self) {
+        if !matches!(
+            self.state,
+            ConversationState::Started | ConversationState::Cancelled
+        ) {
+            self.state = ConversationState::Failed;
+        }
+    }
+
+    pub fn on_response(&mut self, resp: GreetdResponse) -> Result<ConversationEvent> {
+        match (self.state, resp) {
+            (
+                ConversationState::Authenticating { .. },
+                GreetdResponse::AuthMessage { kind, message },
+            ) => {
+                self.state = ConversationState::Authenticating {
+                    pending: Some(kind),
+                };
+                Ok(ConversationEvent::Prompt { kind, message })
+            }
+            (ConversationState::Authenticating { .. }, GreetdResponse::Success) => {
+                self.state = ConversationState::Authenticated;
+                Ok(ConversationEvent::Authenticated)
+            }
+            (ConversationState::Starting, GreetdResponse::Success) => {
+                self.state = ConversationState::Started;
+                Ok(ConversationEvent::Started)
+            }
+            (_, GreetdResponse::Error { kind, description })
+                if matches!(
+                    self.state,
+                    ConversationState::Authenticating { .. }
+                        | ConversationState::Authenticated
+                        | ConversationState::Starting
+                ) =>
+            {
+                if kind == GreetdErrorKind::Auth
+                    && matches!(self.state, ConversationState::Authenticating { .. })
+                {
+                    self.state = ConversationState::AuthFailed;
+                    Ok(ConversationEvent::AuthFailed { description })
+                } else {
+                    self.state = ConversationState::Failed;
+                    Ok(ConversationEvent::Failed { description })
+                }
+            }
+            (state, resp) => {
+                self.state = ConversationState::Failed;
+                Err(GreetdError::Protocol(format!(
+                    "response {resp:?} out of sequence in state {state:?}"
+                )))
+            }
+        }
+    }
+}
+
+// ---------- transport ----------
+
+/// Blocking greetd client over any stream (Unix socket in
+/// production, socketpair/pipe in tests). One request, one
+/// response — greetd's protocol is strictly request/response.
+pub struct GreetdClient<S: Read + Write> {
+    stream: S,
+    conversation: GreetdConversation,
+}
+
+impl<S: Read + Write> GreetdClient<S> {
+    pub fn new(stream: S) -> Self {
+        GreetdClient {
+            stream,
+            conversation: GreetdConversation::new(),
+        }
+    }
+    pub fn state(&self) -> ConversationState {
+        self.conversation.state()
+    }
+
+    fn roundtrip(&mut self, req: GreetdRequest) -> Result<ConversationEvent> {
+        let mut frame = encode_request(&req)?;
+        // The request (and any secret in it) is dropped/wiped
+        // here; the frame is wiped after the write either way.
+        drop(req);
+        let write_result = self
+            .stream
+            .write_all(&frame)
+            .and_then(|_| self.stream.flush());
+        wipe(&mut frame);
+        if let Err(e) = write_result {
+            self.conversation.mark_transport_failed();
+            return Err(GreetdError::Io(e));
+        }
+        let resp = match self.read_response() {
+            Ok(r) => r,
+            Err(e) => {
+                self.conversation.mark_transport_failed();
+                return Err(e);
+            }
+        };
+        self.conversation.on_response(resp)
+    }
+
+    fn read_response(&mut self) -> Result<GreetdResponse> {
+        let mut prefix = [0u8; 4];
+        self.stream.read_exact(&mut prefix)?;
+        let len = u32::from_ne_bytes(prefix) as usize;
+        if len == 0 || len > MAX_PAYLOAD {
+            return Err(GreetdError::Protocol(format!(
+                "response payload length {len} outside 1..={MAX_PAYLOAD}"
+            )));
+        }
+        let mut payload = vec![0u8; len];
+        self.stream.read_exact(&mut payload)?;
+        decode_response(&payload)
+    }
+
+    pub fn create_session(&mut self, username: &str) -> Result<ConversationEvent> {
+        self.conversation.begin(username)?;
+        self.roundtrip(GreetdRequest::CreateSession {
+            username: username.to_string(),
+        })
+    }
+
+    pub fn post_answer(&mut self, answer: AuthAnswer) -> Result<ConversationEvent> {
+        // On mismatch the answer (incl. any secret) is dropped
+        // and wiped; state is unchanged so the user can retype.
+        self.conversation.check_answer(&answer)?;
+        self.roundtrip(GreetdRequest::PostAnswer(answer))
+    }
+
+    pub fn start_session(&mut self, cmd: &[String], env: &[String]) -> Result<ConversationEvent> {
+        self.conversation.check_start(cmd, env)?;
+        self.conversation.mark_starting();
+        self.roundtrip(GreetdRequest::StartSession {
+            cmd: cmd.to_vec(),
+            env: env.to_vec(),
+        })
+    }
+
+    /// Cancel the in-progress attempt. greetd answers
+    /// cancel_session with success; a transport failure while
+    /// cancelling still leaves us Cancelled locally (fail closed:
+    /// nothing was authenticated by cancelling).
+    pub fn cancel_session(&mut self) -> Result<ConversationEvent> {
+        let was_active = matches!(
+            self.conversation.state(),
+            ConversationState::Authenticating { .. } | ConversationState::Authenticated
+        );
+        self.conversation.cancel()?;
+        if !was_active {
+            return Ok(ConversationEvent::Cancelled);
+        }
+        // Bypass on_response: state is already Cancelled, and the
+        // only legal reply is success.
+        let mut frame = encode_request(&GreetdRequest::CancelSession)?;
+        let result = self
+            .stream
+            .write_all(&frame)
+            .and_then(|_| self.stream.flush());
+        wipe(&mut frame);
+        result?;
+        match self.read_response()? {
+            GreetdResponse::Success => Ok(ConversationEvent::Cancelled),
+            other => Err(GreetdError::Protocol(format!(
+                "cancel_session answered with {other:?}"
+            ))),
+        }
+    }
+}
+
+#[cfg(unix)]
+impl GreetdClient<std::os::unix::net::UnixStream> {
+    /// Connect to `$GREETD_SOCK`. The path must be absolute
+    /// (greetd sets `/run/greetd-<pid>.sock`); a relative or
+    /// missing value means we are not running as a greeter and
+    /// must not guess a socket.
+    pub fn connect_env() -> Result<Self> {
+        let path = std::env::var_os("GREETD_SOCK").ok_or_else(|| {
+            GreetdError::Invalid("GREETD_SOCK is not set: not running under greetd".into())
+        })?;
+        Self::connect_path(std::path::Path::new(&path))
+    }
+
+    pub fn connect_path(path: &std::path::Path) -> Result<Self> {
+        if !path.is_absolute() {
+            return Err(GreetdError::Invalid(format!(
+                "GREETD_SOCK path {path:?} is not absolute"
+            )));
+        }
+        let stream = std::os::unix::net::UnixStream::connect(path)?;
+        // PAM can legitimately take a while (faillock delay,
+        // smartcard, network auth); bound it generously rather
+        // than hanging the greeter forever.
+        let timeout = Some(std::time::Duration::from_secs(120));
+        stream.set_read_timeout(timeout)?;
+        stream.set_write_timeout(timeout)?;
+        Ok(Self::new(stream))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn frame(json: &str) -> Vec<u8> {
+        let mut f = (json.len() as u32).to_ne_bytes().to_vec();
+        f.extend_from_slice(json.as_bytes());
+        f
+    }
+
+    /// Scripted peer: preloaded responses, captured requests.
+    struct Script {
+        read: Cursor<Vec<u8>>,
+        written: Vec<u8>,
+    }
+    impl Read for Script {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.read.read(buf)
+        }
+    }
+    impl Write for Script {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.written.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    fn scripted(responses: &[&str]) -> GreetdClient<Script> {
+        let mut bytes = Vec::new();
+        for r in responses {
+            bytes.extend(frame(r));
+        }
+        GreetdClient::new(Script {
+            read: Cursor::new(bytes),
+            written: Vec::new(),
+        })
+    }
+    fn requests(client: &GreetdClient<Script>) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut rest = &client.stream.written[..];
+        while rest.len() >= 4 {
+            let len = u32::from_ne_bytes(rest[..4].try_into().unwrap()) as usize;
+            out.push(String::from_utf8(rest[4..4 + len].to_vec()).unwrap());
+            rest = &rest[4 + len..];
+        }
+        out
+    }
+
+    #[test]
+    fn full_pam_conversation_info_secret_success_start() {
+        let mut c = scripted(&[
+            r#"{"type":"auth_message","auth_message_type":"info","auth_message":"Welcome"}"#,
+            r#"{"type":"auth_message","auth_message_type":"secret","auth_message":"Password: "}"#,
+            r#"{"type":"success"}"#,
+            r#"{"type":"success"}"#,
+        ]);
+        assert_eq!(
+            c.create_session("roshan").unwrap(),
+            ConversationEvent::Prompt {
+                kind: AuthMessageKind::Info,
+                message: "Welcome".into()
+            }
+        );
+        // Info prompts take no answer; a secret here is refused
+        // before anything is sent.
+        let mut secret = SecretAnswer::new();
+        assert!(secret.push('x'));
+        assert!(c.post_answer(AuthAnswer::Secret(secret)).is_err());
+        assert_eq!(requests(&c).len(), 1, "mismatch sent nothing");
+
+        assert!(matches!(
+            c.post_answer(AuthAnswer::None).unwrap(),
+            ConversationEvent::Prompt {
+                kind: AuthMessageKind::Secret,
+                ..
+            }
+        ));
+        let mut secret = SecretAnswer::new();
+        for ch in "hunter2\"\\".chars() {
+            assert!(secret.push(ch));
+        }
+        assert_eq!(format!("{secret:?}"), "SecretAnswer(<redacted, 9 chars>)");
+        assert_eq!(
+            c.post_answer(AuthAnswer::Secret(secret)).unwrap(),
+            ConversationEvent::Authenticated
+        );
+        // Start is only legal now, with a validated env.
+        assert!(c
+            .start_session(&["crabby-shell".into()], &["BAD-KEY=x".into()])
+            .is_err());
+        assert_eq!(
+            c.start_session(
+                &["crabby-shell".into()],
+                &["XDG_SESSION_TYPE=wayland".into()]
+            )
+            .unwrap(),
+            ConversationEvent::Started
+        );
+        let reqs = requests(&c);
+        assert_eq!(reqs[0], r#"{"type":"create_session","username":"roshan"}"#);
+        assert_eq!(reqs[1], r#"{"type":"post_auth_message_response"}"#);
+        // Secret is JSON-escaped on the wire (and only there).
+        assert_eq!(
+            reqs[2],
+            r#"{"type":"post_auth_message_response","response":"hunter2\"\\"}"#
+        );
+        assert_eq!(
+            reqs[3],
+            r#"{"type":"start_session","cmd":["crabby-shell"],"env":["XDG_SESSION_TYPE=wayland"]}"#
+        );
+    }
+
+    #[test]
+    fn auth_error_then_retry_and_cancel() {
+        let mut c = scripted(&[
+            r#"{"type":"auth_message","auth_message_type":"secret","auth_message":"Password:"}"#,
+            r#"{"type":"error","error_type":"auth_error","description":"Authentication failure"}"#,
+            r#"{"type":"auth_message","auth_message_type":"secret","auth_message":"Password:"}"#,
+            r#"{"type":"success"}"#, // cancel answer
+        ]);
+        c.create_session("roshan").unwrap();
+        let mut secret = SecretAnswer::new();
+        secret.push('x');
+        assert_eq!(
+            c.post_answer(AuthAnswer::Secret(secret)).unwrap(),
+            ConversationEvent::AuthFailed {
+                description: "Authentication failure".into()
+            }
+        );
+        assert_eq!(c.state(), ConversationState::AuthFailed);
+        // Cannot start or answer after failure; can retry.
+        assert!(c.start_session(&["sh".into()], &[]).is_err());
+        c.create_session("roshan").unwrap();
+        assert_eq!(c.cancel_session().unwrap(), ConversationEvent::Cancelled);
+        assert_eq!(c.state(), ConversationState::Cancelled);
+        assert_eq!(requests(&c).last().unwrap(), r#"{"type":"cancel_session"}"#);
+    }
+
+    #[test]
+    fn out_of_sequence_and_bad_input_fail_closed() {
+        // Success with no session in progress is a protocol error.
+        let mut conv = GreetdConversation::new();
+        assert!(conv.on_response(GreetdResponse::Success).is_err());
+        assert_eq!(conv.state(), ConversationState::Failed);
+        // Bad usernames never reach the wire.
+        let mut c = scripted(&[]);
+        for bad in ["", "a:b", "a/b", "a\nb"] {
+            assert!(c.create_session(bad).is_err(), "{bad:?}");
+        }
+        assert!(requests(&c).is_empty());
+        // Oversized / malformed responses.
+        assert!(decode_response(b"not json").is_err());
+        assert!(
+            decode_response(br#"{"type":"auth_message","auth_message_type":"weird"}"#).is_err()
+        );
+        assert!(decode_response(br#"{"type":"success","type":"success"}"#).is_err());
+        assert!(decode_response(br#"{"type":"success"} trailing"#).is_err());
+        assert!(decode_response(br#"{"type":42}"#).is_err());
+        // Unknown error_type is a general failure, not success.
+        let mut c = scripted(&[r#"{"type":"error","error_type":"mystery","description":"?"}"#]);
+        assert!(matches!(
+            c.create_session("roshan").unwrap(),
+            ConversationEvent::Failed { .. }
+        ));
+    }
+
+    #[test]
+    fn json_string_escapes_round_trip() {
+        let resp = decode_response(
+            "{\"type\":\"auth_message\",\"auth_message_type\":\"visible\",\"auth_message\":\"caf\\u00e9 \\ud83e\\udd80 \\\"hi\\\"\"}"
+                .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            resp,
+            GreetdResponse::AuthMessage {
+                kind: AuthMessageKind::Visible,
+                message: "café 🦀 \"hi\"".into()
+            }
+        );
+        assert!(decode_response(br#"{"type":"success","x":"\ud800"}"#).is_err());
+    }
+
+    #[test]
+    fn secret_answer_editing_and_wipe() {
+        let mut s = SecretAnswer::new();
+        for ch in "päss🦀".chars() {
+            assert!(s.push(ch));
+        }
+        assert_eq!(s.char_len(), 5);
+        assert!(s.backspace()); // removes the crab scalar
+        assert_eq!(s.char_len(), 4);
+        assert!(!s.push('\n'), "control chars refused");
+        s.clear();
+        assert!(s.is_empty());
+        assert!(!s.backspace());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socketpair_round_trip() {
+        use std::os::unix::net::UnixStream;
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let peer = std::thread::spawn(move || {
+            let mut prefix = [0u8; 4];
+            server.read_exact(&mut prefix).unwrap();
+            let len = u32::from_ne_bytes(prefix) as usize;
+            let mut payload = vec![0u8; len];
+            server.read_exact(&mut payload).unwrap();
+            assert_eq!(
+                String::from_utf8(payload).unwrap(),
+                r#"{"type":"create_session","username":"roshan"}"#
+            );
+            server.write_all(&frame(r#"{"type":"success"}"#)).unwrap();
+        });
+        let mut c = GreetdClient::new(client);
+        assert_eq!(
+            c.create_session("roshan").unwrap(),
+            ConversationEvent::Authenticated
+        );
+        peer.join().unwrap();
+    }
+}

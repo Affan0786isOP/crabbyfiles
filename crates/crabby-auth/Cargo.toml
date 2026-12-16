@@ -5,4 +5,11 @@ edition = "2021"
 license = "MIT"
 description = "Shared login/lock model: length-only masked entry, lockout/backoff, fail-closed authenticator boundary, notification privacy (no real credential handling)"
 
+[features]
+# greetd IPC/PAM conversation client subset (src/greetd.rs).
+# Default-off by design: no shipped binary enables it, and the
+# preview greeter must not until the security review gates in
+# docs/LOGIN_LOCK_INTEGRATION.md are met.
+greetd-ipc = []
+
 [dependencies]

@@ -30,6 +30,20 @@ version (currently 0.1.3, pre-release).
   `crates/core/src/archive.rs`).
 
 ### Added
+- **Shell login/lock design subset + Wayland layer-shell live
+  bind** (isolated branch): `crabby-auth` gains a default-off
+  `greetd-ipc` feature (greetd IPC framing/JSON codec, PAM
+  conversation state machine, zeroizing secret answer, Unix
+  transport; no binary enables it, preview greeter unchanged)
+  and a fail-closed `session_lock` policy machine for
+  ext-session-lock (no protocol/credential code). The Wayland
+  client now binds `zwlr_layer_shell_v1` live when advertised
+  (capped v5, honest absence fallback) and can
+  create/configure/ack/destroy a real layer surface; buffer
+  presentation/input routing and shell-binary driving are not
+  wired, and nothing here is a login screen or session lock.
+  See `docs/LOGIN_LOCK_INTEGRATION.md` and
+  `docs/SHELL_WM_CONTROL.md`.
 - **Distro installer prototype, persistence enable design,
   first-boot wizard** (`crates/crabby-installer`, catalog tools/
   NoDisplay, suite 38 binaries): Calamares-style GUI steps and
