@@ -164,6 +164,7 @@ a regression test. Real hardware remains untested.
 | Storage/network drivers | virtio-blk/net + NVMe **probe-only** (identified, registers decoded, never operated; no DMA/IRQ grant) — see `docs/DRIVERS.md` |
 | USB, GPU, audio drivers | **Design only** — see `docs/DRIVERS.md` |
 | Userspace, syscalls, ELF loading | **Subset implemented + QEMU-verified**: static ELF64 loader (W^X, hostile-header validation), per-process CR3, `int 0x80` syscalls (exit/write/yield/getpid/uptime/brk), fault-kill; no fork/exec/signals/IPC/FS, no ASLR, FPU state not saved — see `docs/USERSPACE.md` |
+| Dual-personality syscall/capability layer | **Model only, host-tested**: typed syscall table, deny-by-default capability tokens, Linux/Windows translation stubs (file/process subset) over common kernel objects, agent semantic gateway above the kernel, audit/undo hooks — not wired into the boot image, no Linux/Windows binary runs on it — see `docs/KERNEL_PERSONALITY.md` |
 | Separate kernel image loaded by bootloader | **Not implemented** — unified image; `BootInfo` is already a versioned `repr(C)` ABI so the split does not change the contract |
 | Secure Boot signing | **Not implemented** — unsigned image; will not boot with Secure Boot enforcing |
 | Real-hardware boot | **Not tested** — QEMU/OVMF only (see smoke result above) |

@@ -30,6 +30,7 @@ pub mod log;
 pub mod memmap;
 pub mod paging;
 pub mod pci;
+pub mod personality;
 pub mod process;
 pub mod ps2;
 pub mod sched;
