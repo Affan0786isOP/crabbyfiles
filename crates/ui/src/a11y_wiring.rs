@@ -37,14 +37,13 @@
 
 use foundation::Rect;
 
-use crate::a11y_settings::{
-    AccessibilitySettings, KeyFilterState, Modifier, StickyKeys, SystemPreferences,
-};
+use crate::a11y_settings::{AccessibilitySettings, Modifier, StickyState, SystemPreferences};
 use crate::accessibility::{A11yNode, LiveRegion, Role};
 use crate::focus::WidgetId;
 use crate::focus_nav::{
     FocusEntry, FocusModality, FocusRegistry, NavDirection, NavKey, NavOutcome,
 };
+use crate::input_aids::{DeliveredKey, InputAids, KeyDownOutcome, KeyUpOutcome};
 use crate::semantics::{audit_tree, Announcement, AnnouncementQueue, SemanticIssue, SemanticNode};
 use crate::theme::Theme;
 
@@ -77,8 +76,7 @@ pub struct A11ySurface {
     pub settings: AccessibilitySettings,
     pub system: SystemPreferences,
     announcements: AnnouncementQueue,
-    sticky: StickyKeys,
-    key_filter_state: KeyFilterState,
+    input_aids: InputAids,
 }
 
 impl Default for A11ySurface {
@@ -97,8 +95,7 @@ impl A11ySurface {
             settings: settings.clamped(),
             system,
             announcements: AnnouncementQueue::default(),
-            sticky: StickyKeys::new(),
-            key_filter_state: KeyFilterState::default(),
+            input_aids: InputAids::new(),
         }
     }
 
@@ -113,9 +110,7 @@ impl A11ySurface {
         let change = self.settings.diff(&settings);
         self.settings = settings.clamped();
         self.system = system;
-        if !self.settings.sticky_keys {
-            self.sticky.clear();
-        }
+        self.input_aids.settings_changed(&self.settings);
         change
     }
 
@@ -389,43 +384,68 @@ impl A11ySurface {
 
     // ---------- keyboard input aids ----------
 
+    /// Route a real platform key-down through sticky/slow/bounce
+    /// keys. This is the entry point surfaces must call before
+    /// acting on a key; see [`crate::input_aids`] for outcomes.
+    pub fn process_key_down(
+        &mut self,
+        key: platform::Key,
+        modifiers: platform::Modifiers,
+        now_ms: u64,
+    ) -> KeyDownOutcome {
+        self.input_aids
+            .key_down(key, modifiers, now_ms, &self.settings)
+    }
+
+    pub fn process_key_up(&mut self, key: platform::Key, now_ms: u64) -> KeyUpOutcome {
+        self.input_aids.key_up(key, now_ms, &self.settings)
+    }
+
+    /// Deliver a matured slow key (call every frame/tick).
+    pub fn poll_input(&mut self, now_ms: u64) -> Option<DeliveredKey> {
+        self.input_aids.poll(now_ms, &self.settings)
+    }
+
+    pub fn input_pending(&self) -> bool {
+        self.input_aids.has_pending()
+    }
+
+    pub fn sticky_state(&self, m: Modifier) -> StickyState {
+        self.input_aids.sticky_state(m)
+    }
+
+    pub fn sticky_active(&self) -> Vec<Modifier> {
+        self.input_aids.sticky_active()
+    }
+
+    pub fn sticky_any(&self) -> bool {
+        self.input_aids.sticky_any()
+    }
+
     /// Sticky-keys tap (only when enabled in settings). Returns
     /// the modifiers now latched/locked for the next key.
     pub fn sticky_tap(&mut self, modifier: Modifier) -> Vec<Modifier> {
-        if !self.settings.sticky_keys {
-            return Vec::new();
-        }
-        self.sticky.tap(modifier);
-        self.sticky.active()
+        self.input_aids.sticky_tap(modifier, &self.settings)
     }
 
     /// Modifiers sticky keys contributes to a non-modifier key
     /// press (latched ones are consumed, locked persist).
     pub fn sticky_consume(&mut self) -> Vec<Modifier> {
-        if !self.settings.sticky_keys {
-            return Vec::new();
-        }
-        self.sticky.consume_for_key()
+        self.input_aids.sticky_consume(&self.settings)
     }
 
     /// Slow/bounce key filter, gated by settings. `key` is a
     /// stable key code, `now_ms` a monotonic clock.
     pub fn key_down_accepted(&mut self, key: u32, now_ms: u64) -> bool {
-        self.settings
-            .key_filter
-            .key_down(&mut self.key_filter_state, key, now_ms)
+        self.input_aids.filter_key_down(key, now_ms, &self.settings)
     }
 
     pub fn key_poll_accepted(&mut self, now_ms: u64) -> bool {
-        self.settings
-            .key_filter
-            .poll(&mut self.key_filter_state, now_ms)
+        self.input_aids.filter_poll(now_ms, &self.settings)
     }
 
     pub fn key_up(&mut self, key: u32, now_ms: u64) {
-        self.settings
-            .key_filter
-            .key_up(&mut self.key_filter_state, key, now_ms);
+        self.input_aids.filter_key_up(key, now_ms, &self.settings);
     }
 }
 

@@ -447,6 +447,14 @@ pub(crate) struct AppSettings {
     pub focus_highlight: bool,
     pub captions: bool,
     pub large_pointer: bool,
+    /// Keyboard input aids, wired into the real input path
+    /// (see `ui::input_aids`): sticky keys latch/lock modifiers,
+    /// slow keys require a hold, bounce keys ignore fast repeats.
+    pub sticky_keys: bool,
+    pub slow_keys: bool,
+    pub slow_keys_delay_ms: i64,
+    pub bounce_keys: bool,
+    pub bounce_keys_window_ms: i64,
     pub auto_backup: bool,
     /// No settings file existed at load (true first run). Not persisted.
     pub first_run: bool,
@@ -506,6 +514,11 @@ impl Default for AppSettings {
             focus_highlight: true,
             captions: false,
             large_pointer: false,
+            sticky_keys: false,
+            slow_keys: false,
+            slow_keys_delay_ms: 500,
+            bounce_keys: false,
+            bounce_keys_window_ms: 500,
             auto_backup: true,
             first_run: false,
         }
@@ -678,6 +691,17 @@ impl AppSettings {
                 .unwrap_or(true),
             captions: cfg.get_bool("accessibility.captions").unwrap_or(false),
             large_pointer: cfg.get_bool("accessibility.large_pointer").unwrap_or(false),
+            sticky_keys: cfg.get_bool("accessibility.sticky_keys").unwrap_or(false),
+            slow_keys: cfg.get_bool("accessibility.slow_keys").unwrap_or(false),
+            slow_keys_delay_ms: cfg
+                .get_int("accessibility.slow_keys_delay_ms")
+                .unwrap_or(500)
+                .clamp(50, 5000),
+            bounce_keys: cfg.get_bool("accessibility.bounce_keys").unwrap_or(false),
+            bounce_keys_window_ms: cfg
+                .get_int("accessibility.bounce_keys_window_ms")
+                .unwrap_or(500)
+                .clamp(50, 5000),
             auto_backup: cfg.get_bool("recovery.auto_backup").unwrap_or(true),
             first_run: false,
         }
@@ -823,6 +847,23 @@ impl AppSettings {
             "accessibility.large_pointer",
             ConfigValue::Bool(self.large_pointer),
         );
+        cfg.set(
+            "accessibility.sticky_keys",
+            ConfigValue::Bool(self.sticky_keys),
+        );
+        cfg.set("accessibility.slow_keys", ConfigValue::Bool(self.slow_keys));
+        cfg.set(
+            "accessibility.slow_keys_delay_ms",
+            ConfigValue::Integer(self.slow_keys_delay_ms),
+        );
+        cfg.set(
+            "accessibility.bounce_keys",
+            ConfigValue::Bool(self.bounce_keys),
+        );
+        cfg.set(
+            "accessibility.bounce_keys_window_ms",
+            ConfigValue::Integer(self.bounce_keys_window_ms),
+        );
         cfg.set("recovery.auto_backup", ConfigValue::Bool(self.auto_backup));
     }
 
@@ -902,8 +943,13 @@ impl AppSettings {
             ),
             underline_links: false,
             cursor_scale: if self.large_pointer { 2.0 } else { 1.0 },
-            sticky_keys: false,
-            key_filter: ui::KeyFilter::default(),
+            sticky_keys: self.sticky_keys,
+            key_filter: ui::KeyFilter {
+                slow_keys: self.slow_keys,
+                accept_delay_ms: self.slow_keys_delay_ms.max(0) as u64,
+                bounce_keys: self.bounce_keys,
+                bounce_window_ms: self.bounce_keys_window_ms.max(0) as u64,
+            },
             mouse_keys: false,
             mouse_keys_speed: 400,
         }
@@ -1182,6 +1228,8 @@ fn control_w(cw: f32) -> f32 {
 fn row_h(section: usize, i: usize) -> f32 {
     if section >= 6 && i == 0 {
         96.0 // depth hero card
+    } else if section == 9 && i >= 1 {
+        48.0 // Accessibility has nine rows; compact cards fit them
     } else if section == 0 && i == 1 {
         ACCENT_CARD_H
     } else {
@@ -1421,12 +1469,14 @@ fn layout(
             // Depth pages: hero (row 0) + six control rows.
             // Kind per row: 0 toggle, 1 segment x3, 2 segment x4,
             // 3 slider, 4 action button. Id = section*10 + row.
-            const KINDS: [[u8; 6]; 5] = [
-                [3, 3, 0, 0, 4, 0], // Display
-                [1, 3, 2, 2, 0, 4], // Power
-                [0, 0, 1, 1, 1, 4], // Privacy
-                [3, 0, 0, 0, 0, 0], // Accessibility
-                [0, 4, 4, 4, 4, 4], // Recovery
+            const KINDS: [&[u8]; 5] = [
+                &[3, 3, 0, 0, 4, 0], // Display
+                &[1, 3, 2, 2, 0, 4], // Power
+                &[0, 0, 1, 1, 1, 4], // Privacy
+                // Accessibility: text, contrast, focus, motion,
+                // captions, pointer, sticky, slow, bounce keys.
+                &[3, 0, 0, 0, 0, 0, 0, 0, 0],
+                &[0, 4, 4, 4, 4, 4], // Recovery
             ];
             for (j, kind) in KINDS[section - 6].iter().enumerate() {
                 let row = j + 1;
@@ -2931,6 +2981,9 @@ impl App {
             94 => s.reduce_motion = !s.reduce_motion,
             95 => s.captions = !s.captions,
             96 => s.large_pointer = !s.large_pointer,
+            97 => s.sticky_keys = !s.sticky_keys,
+            98 => s.slow_keys = !s.slow_keys,
+            99 => s.bounce_keys = !s.bounce_keys,
             101 => s.auto_backup = !s.auto_backup,
             _ => {}
         }
@@ -2939,7 +2992,7 @@ impl App {
         }
         // High contrast / focus highlight / large pointer take
         // effect immediately, not on next launch.
-        if matches!(id, 92 | 93 | 96) {
+        if matches!(id, 92 | 93 | 96 | 97 | 98 | 99) {
             self.apply_appearance();
             self.sync_a11y_surface();
         }
@@ -3071,6 +3124,11 @@ impl App {
                 s.focus_highlight = d.focus_highlight;
                 s.captions = d.captions;
                 s.large_pointer = d.large_pointer;
+                s.sticky_keys = d.sticky_keys;
+                s.slow_keys = d.slow_keys;
+                s.slow_keys_delay_ms = d.slow_keys_delay_ms;
+                s.bounce_keys = d.bounce_keys;
+                s.bounce_keys_window_ms = d.bounce_keys_window_ms;
                 s.auto_backup = d.auto_backup;
                 if let Some(dlg) = &mut self.settings_dlg {
                     dlg.reset_armed = false;
@@ -3098,6 +3156,9 @@ impl App {
             94 => s.reduce_motion,
             95 => s.captions,
             96 => s.large_pointer,
+            97 => s.sticky_keys,
+            98 => s.slow_keys,
+            99 => s.bounce_keys,
             101 => s.auto_backup,
             _ => false,
         }
@@ -3391,8 +3452,8 @@ impl App {
             t.accent_text,
         );
         // Row labels.
-        let rows: [(&str, &str); 6] = match section {
-            6 => [
+        let rows: &[(&str, &str)] = match section {
+            6 => &[
                 ("Brightness", "If backlight is writable"),
                 ("Display scale", "75–200%, all Crabby apps"),
                 ("Night light", "Warm tint preference"),
@@ -3400,7 +3461,7 @@ impl App {
                 ("Displays", "Re-read display devices"),
                 ("Adaptive brightness", "Ambient sensor if present"),
             ],
-            7 => [
+            7 => &[
                 ("Power mode", "Background work budget"),
                 ("Battery saver at", "Engage saver below this"),
                 ("Turn screen off", "Crabby shell preference"),
@@ -3408,7 +3469,7 @@ impl App {
                 ("Battery saver", "Reduce background indexing"),
                 ("Battery", "Re-read power supplies"),
             ],
-            8 => [
+            8 => &[
                 ("Diagnostics", "Off: nothing collected"),
                 ("Activity history", "Recent files, local only"),
                 ("Camera", "Apps must ask first"),
@@ -3416,15 +3477,18 @@ impl App {
                 ("Location", "Apps must ask first"),
                 ("Permissions store", "Where these choices live"),
             ],
-            9 => [
+            9 => &[
                 ("Text size", "80–225%, text only"),
                 ("High contrast", "Stronger borders, focus"),
                 ("Focus highlight", "Keyboard focus ring"),
                 ("Reduce motion", "Instant states, no fades"),
                 ("Captions", "Captions in media apps"),
                 ("Large pointer", "Bigger cursor in apps"),
+                ("Sticky keys", "Tap Ctrl/Shift/Alt, then the key"),
+                ("Slow keys", "Hold a key 500 ms to register"),
+                ("Bounce keys", "Ignore fast repeats of a key"),
             ],
-            _ => [
+            _ => &[
                 ("Auto-backup settings", "Snapshot before update"),
                 ("Recovery snapshot", "Copy settings locally"),
                 ("Export settings", "settings-export.toml"),
@@ -3473,7 +3537,7 @@ impl App {
             }
         }
         // Footer: backend honesty + last action status.
-        let footer_y = row_top(section, 7, r) + 6.0;
+        let footer_y = row_top(section, rows.len() + 1, r) + 6.0;
         let backend = if d.fixture {
             format!("{} · fixture data (CRABBY_SYSFS_ROOT)", d.platform_label)
         } else {
@@ -3868,6 +3932,53 @@ mod tests {
         assert_eq!(plain.a11y_settings().contrast, ui::ContrastMode::Off);
         assert!(!plain.a11y_settings().focus_indicator.always_visible);
         assert_eq!(plain.a11y_settings().focus_indicator.thickness, 2.0);
+    }
+
+    #[test]
+    fn keyboard_aids_settings_roundtrip_and_reach_input_path() {
+        // Regression: sticky/slow/bounce were hardcoded off in
+        // a11y_settings() and had no Settings rows, so the input
+        // aids could never be enabled.
+        let s = AppSettings {
+            sticky_keys: true,
+            slow_keys: true,
+            slow_keys_delay_ms: 750,
+            bounce_keys: true,
+            bounce_keys_window_ms: 300,
+            ..AppSettings::default()
+        };
+        let a11y = s.a11y_settings();
+        assert!(a11y.sticky_keys);
+        assert!(a11y.key_filter.slow_keys && a11y.key_filter.accept_delay_ms == 750);
+        assert!(a11y.key_filter.bounce_keys && a11y.key_filter.bounce_window_ms == 300);
+        // Persisted and reloaded intact.
+        let mut cfg = Config::parse("").unwrap();
+        s.apply_to_config(&mut cfg);
+        let back = AppSettings::from_config(&Config::parse(&cfg.serialize()).unwrap());
+        assert!(back.sticky_keys && back.slow_keys && back.bounce_keys);
+        assert_eq!(back.slow_keys_delay_ms, 750);
+        assert_eq!(back.bounce_keys_window_ms, 300);
+        // Out-of-range delays clamp instead of wedging input.
+        let cfg = Config::parse(
+            "[accessibility]\nslow_keys_delay_ms = 99999\nbounce_keys_window_ms = 1\n",
+        )
+        .unwrap();
+        let clamped = AppSettings::from_config(&cfg);
+        assert_eq!(clamped.slow_keys_delay_ms, 5000);
+        assert_eq!(clamped.bounce_keys_window_ms, 50);
+        // Accessibility page: nine rows, sticky/slow/bounce
+        // toggles (97/98/99) inside the dialog at 1280x800.
+        let (r, acts) = layout(9, 1280.0, 800.0, 0, false, false);
+        for id in [97u8, 98, 99] {
+            let (_, rect) = acts
+                .iter()
+                .find(|(a, _)| matches!(a, Act::DepthToggle(i) if *i == id))
+                .unwrap_or_else(|| panic!("toggle {id} missing"));
+            assert!(
+                rect.bottom() <= r.bottom(),
+                "toggle {id} overflows dialog: {rect:?} vs {r:?}"
+            );
+        }
     }
 
     #[test]
