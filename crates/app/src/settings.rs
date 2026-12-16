@@ -48,37 +48,10 @@ impl ThemePref {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Density {
-    Compact,
-    Comfortable,
-    Spacious,
-}
-impl Density {
-    pub(crate) fn id(self) -> &'static str {
-        match self {
-            Density::Compact => "compact",
-            Density::Comfortable => "comfortable",
-            Density::Spacious => "spacious",
-        }
-    }
-    fn from_id(id: &str) -> Option<Self> {
-        match id {
-            "compact" => Some(Density::Compact),
-            "comfortable" => Some(Density::Comfortable),
-            "spacious" => Some(Density::Spacious),
-            _ => None,
-        }
-    }
-    /// (list row height, grid cell height, spacing scale)
-    pub(crate) fn metrics(self) -> (f32, f32, f32) {
-        match self {
-            Density::Compact => (30.0, 92.0, 0.8),
-            Density::Comfortable => (36.0, 108.0, 1.0),
-            Density::Spacious => (44.0, 124.0, 1.25),
-        }
-    }
-}
+/// Density preset: the shared `ui` model (Compact /
+/// Comfortable / Spacious), so Explorer, shell, Settings and
+/// suite apps agree on padding/row/control geometry.
+pub(crate) use ui::Density;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Visibility {
@@ -414,6 +387,10 @@ pub(crate) struct AppSettings {
     pub accent_hex: String,
     pub density: Density,
     pub font_size: i64,
+    /// UI scale slider, 75-200% step 5 (everything scales).
+    pub ui_scale_pct: i64,
+    /// Text size slider, 80-225% step 5 (text only).
+    pub text_scale_pct: i64,
     pub preview: bool,
     pub dual: bool,
     pub view: ViewMode,
@@ -458,6 +435,8 @@ impl Default for AppSettings {
             accent_hex: ACCENTS[0].1.to_string(),
             density: Density::Comfortable,
             font_size: 14,
+            ui_scale_pct: 100,
+            text_scale_pct: 100,
             preview: true,
             dual: false,
             view: ViewMode::List,
@@ -532,6 +511,22 @@ impl AppSettings {
                 .get_int("appearance.font_size")
                 .unwrap_or(d.font_size)
                 .clamp(11, 20),
+            ui_scale_pct: ui::UiScaleSettings::new(
+                Density::Comfortable,
+                cfg.get_int("appearance.ui_scale_pct")
+                    .or_else(|| cfg.get_int("display.scale_pct"))
+                    .unwrap_or(d.ui_scale_pct),
+                100,
+            )
+            .ui_scale_pct as i64,
+            text_scale_pct: ui::UiScaleSettings::new(
+                Density::Comfortable,
+                100,
+                cfg.get_int("appearance.text_scale_pct")
+                    .or_else(|| cfg.get_int("accessibility.text_scale_pct"))
+                    .unwrap_or(d.text_scale_pct),
+            )
+            .text_scale_pct as i64,
             preview: cfg.get_bool("appearance.preview_pane").unwrap_or(d.preview),
             dual: cfg.get_bool("appearance.dual_pane").unwrap_or(d.dual),
             view: cfg
@@ -604,6 +599,30 @@ impl AppSettings {
         cfg.set("appearance.accent", s(&self.accent_hex));
         cfg.set("appearance.density", s(self.density.id()));
         cfg.set("appearance.font_size", ConfigValue::Integer(self.font_size));
+        cfg.set(
+            "appearance.ui_scale_pct",
+            ConfigValue::Integer(self.ui_scale_pct),
+        );
+        cfg.set(
+            "appearance.text_scale_pct",
+            ConfigValue::Integer(self.text_scale_pct),
+        );
+        // Mirror to the shell's legacy keys: one shared file, so
+        // changing scale in Explorer moves the shell/suite too.
+        cfg.set("display.scale_pct", ConfigValue::Integer(self.ui_scale_pct));
+        cfg.set(
+            "accessibility.text_scale_pct",
+            ConfigValue::Integer(self.text_scale_pct),
+        );
+        cfg.set("personalization.density", s(self.density.id()));
+        cfg.set(
+            "appearance.density_preset",
+            s(match self.density {
+                Density::Compact => "compact",
+                Density::Comfortable => "default",
+                Density::Spacious => "spacious",
+            }),
+        );
         cfg.set("appearance.preview_pane", ConfigValue::Bool(self.preview));
         cfg.set("appearance.dual_pane", ConfigValue::Bool(self.dual));
         cfg.set("appearance.view", s(self.view.id()));
@@ -718,9 +737,13 @@ impl AppSettings {
             ThemePref::System if system_dark() => Theme::dark(),
             ThemePref::System => Theme::light(),
         };
-        let (row, _cell, spacing) = self.density.metrics();
         base.with_accent(self.accent_color())
-            .with_metrics(row, self.font_size as f32, spacing)
+            .with_density(self.density_settings(), self.font_size as f32)
+    }
+
+    /// The shared density/scale/text model for this record.
+    pub(crate) fn density_settings(&self) -> ui::UiScaleSettings {
+        ui::UiScaleSettings::new(self.density, self.ui_scale_pct, self.text_scale_pct)
     }
 
     pub(crate) fn index_root_paths(&self) -> Vec<PathBuf> {
@@ -857,6 +880,8 @@ enum Act {
     Accent(usize),
     Density(Density),
     FontDelta(i64),
+    UiScaleSlider,
+    TextScaleSlider,
     TogglePreview,
     LanguageCycle,
     ToggleDual,
@@ -903,7 +928,7 @@ const TRUSTED_ROW_H: f32 = 48.0;
 
 fn dialog_rect(w: f32, h: f32) -> Rect {
     let bw = 896.0f32.min(w - 32.0).max(320.0);
-    let bh = 600.0f32.min(h - 32.0).max(320.0);
+    let bh = 736.0f32.min(h - 32.0).max(320.0);
     Rect::new((w - bw) / 2.0, (h - bh) / 2.0, bw, bh)
 }
 
@@ -1073,11 +1098,21 @@ fn layout(
                 Act::FontDelta(1),
                 Rect::new(kx + 80.0, control_y(section, 3, &r), CONTROL_H, CONTROL_H),
             ));
-            acts.push((Act::TogglePreview, toggle_rect(section, 4, &r)));
-            acts.push((Act::ToggleDual, toggle_rect(section, 5, &r)));
+            // Sliders span the control column (value drawn at
+            // the trailing end); click position sets the value.
+            acts.push((
+                Act::UiScaleSlider,
+                Rect::new(kx, control_y(section, 4, &r), kw, CONTROL_H),
+            ));
+            acts.push((
+                Act::TextScaleSlider,
+                Rect::new(kx, control_y(section, 5, &r), kw, CONTROL_H),
+            ));
+            acts.push((Act::TogglePreview, toggle_rect(section, 6, &r)));
+            acts.push((Act::ToggleDual, toggle_rect(section, 7, &r)));
             acts.push((
                 Act::LanguageCycle,
-                Rect::new(kx, control_y(section, 6, &r), 256.0f32.min(kw), CONTROL_H),
+                Rect::new(kx, control_y(section, 8, &r), 256.0f32.min(kw), CONTROL_H),
             ));
         }
         1 => {
@@ -1269,6 +1304,9 @@ impl App {
                 self.settings.font_size = (self.settings.font_size + d).clamp(11, 20);
                 self.apply_appearance();
             }
+            // Slider value comes from the click position (see
+            // settings_click); the bare act changes nothing.
+            Act::UiScaleSlider | Act::TextScaleSlider => {}
             Act::LanguageCycle => {
                 let order: Vec<&str> = std::iter::once("system")
                     .chain(i18n::LANGUAGES.iter().map(|(id, _)| *id))
@@ -1390,6 +1428,25 @@ impl App {
         }
         for (act, rect) in acts {
             if rect.contains(pt) {
+                // Slider rows: position along the track (mirrored
+                // in RTL) is the value, snapped to the 5% grid.
+                if matches!(act, Act::UiScaleSlider | Act::TextScaleSlider) {
+                    let mut frac = ((x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+                    if i18n::is_rtl() {
+                        frac = 1.0 - frac;
+                    }
+                    let cur = self.settings.density_settings();
+                    let next = if act == Act::UiScaleSlider {
+                        cur.ui_scale_from_frac(frac)
+                    } else {
+                        cur.text_scale_from_frac(frac)
+                    };
+                    self.settings.ui_scale_pct = next.ui_scale_pct as i64;
+                    self.settings.text_scale_pct = next.text_scale_pct as i64;
+                    self.apply_appearance();
+                    self.save_settings();
+                    return true;
+                }
                 self.settings_act(act);
                 return true;
             }
@@ -1561,7 +1618,7 @@ impl App {
         }
         p.border(rect, 6.0, 1.0, if selected { t.accent } else { t.border });
         let size = (t.font_size - 1.0).min(13.5);
-        let label = text.fit(label, size, rect.width() - 16.0);
+        let label = text.fit(label, size, rect.width() - t.button_pad_x * 2.0);
         let tw = text.width(&label, size);
         text.draw(
             p,
@@ -1570,6 +1627,45 @@ impl App {
             rect.center().y + size * 0.36,
             size,
             if selected { t.accent_text } else { t.text },
+        );
+    }
+    /// Percent slider: track, accent fill to the knob, value at
+    /// the trailing end. Click position sets the value (5% grid).
+    fn draw_slider(&self, p: &mut Painter, text: &TextRenderer, rect: Rect, frac: f32, pct: i64) {
+        let t = &self.theme;
+        let rtl = i18n::is_rtl();
+        let value = format!("{pct}%");
+        let vw = text.width(&value, 13.0);
+        let track_w = (rect.width() - vw - 24.0).max(60.0);
+        let track_x = if rtl {
+            rect.right() - track_w
+        } else {
+            rect.left()
+        };
+        let track = Rect::new(track_x, rect.center().y - 3.0, track_w, 6.0);
+        p.rounded_rect(track, 3.0, t.background);
+        p.border(track, 3.0, 1.0, t.border);
+        let fill_w = track_w * frac.clamp(0.0, 1.0);
+        let fill_x = if rtl {
+            track.right() - fill_w
+        } else {
+            track.left()
+        };
+        p.rounded_rect(Rect::new(fill_x, track.top(), fill_w, 6.0), 3.0, t.accent);
+        let knob_x = if rtl {
+            track.right() - fill_w
+        } else {
+            track.left() + fill_w
+        };
+        p.circle(Point::new(knob_x, rect.center().y), 9.0, t.accent);
+        p.circle_border(Point::new(knob_x, rect.center().y), 9.0, 1.5, t.accent_text);
+        text.draw(
+            p,
+            &value,
+            if rtl { rect.left() } else { rect.right() - vw },
+            rect.center().y + 4.5,
+            13.0,
+            t.text,
         );
     }
     /// One setting card: surface fill on the page background, hairline
@@ -1840,7 +1936,7 @@ impl App {
         );
         let s = &self.settings;
         // Setting cards behind the rows of this section.
-        let row_count = [7usize, 5, 3, 3, 6, 3][dlg.section.min(5)];
+        let row_count = [9usize, 5, 3, 3, 6, 3][dlg.section.min(5)];
         for i in 0..row_count {
             self.draw_card(p, card_rect(dlg.section, i, &r, rtl));
         }
@@ -1873,14 +1969,28 @@ impl App {
                     p,
                     text,
                     card(4),
-                    &i18n::t("settings.preview_pane"),
-                    "Ctrl+Shift+V",
+                    &i18n::t("settings.ui_scale"),
+                    &i18n::t("settings.ui_scale_sub"),
                 );
-                self.draw_row_label(p, text, card(5), &i18n::t("settings.dual_pane"), "F6");
+                self.draw_row_label(
+                    p,
+                    text,
+                    card(5),
+                    &i18n::t("settings.text_scale"),
+                    &i18n::t("settings.text_scale_sub"),
+                );
                 self.draw_row_label(
                     p,
                     text,
                     card(6),
+                    &i18n::t("settings.preview_pane"),
+                    "Ctrl+Shift+V",
+                );
+                self.draw_row_label(p, text, card(7), &i18n::t("settings.dual_pane"), "F6");
+                self.draw_row_label(
+                    p,
+                    text,
+                    card(8),
                     &i18n::t("settings.language"),
                     &i18n::t("settings.language_sub"),
                 );
@@ -1974,6 +2084,20 @@ impl App {
                                 *rect,
                                 if *d < 0 { "−" } else { "+" },
                                 false,
+                            );
+                        }
+                        Act::UiScaleSlider => {
+                            let cur = s.density_settings();
+                            self.draw_slider(p, text, *rect, cur.ui_scale_frac(), s.ui_scale_pct);
+                        }
+                        Act::TextScaleSlider => {
+                            let cur = s.density_settings();
+                            self.draw_slider(
+                                p,
+                                text,
+                                *rect,
+                                cur.text_scale_frac(),
+                                s.text_scale_pct,
                             );
                         }
                         Act::LanguageCycle => {
@@ -2652,6 +2776,8 @@ mod tests {
             accent_hex: "#E11D48".into(),
             density: Density::Compact,
             font_size: 16,
+            ui_scale_pct: 125,
+            text_scale_pct: 150,
             show_hidden: true,
             confirm_delete: true,
             single_click: true,
@@ -2674,6 +2800,9 @@ mod tests {
         assert_eq!(back.accent_hex, "#E11D48");
         assert_eq!(back.density, Density::Compact);
         assert_eq!(back.font_size, 16);
+        assert_eq!((back.ui_scale_pct, back.text_scale_pct), (125, 150));
+        // Mirrored shell keys ride along in the shared file.
+        assert!(text.contains("scale_pct = 125"));
         assert!(back.show_hidden && back.confirm_delete && back.single_click);
         assert!(back.reduce_motion);
         assert!(text.contains("reduce_motion"));
@@ -2811,8 +2940,18 @@ mod tests {
             t.accent.r > 0xe1 && t.accent.r > t.accent.g && t.accent.g > t.accent.b
                 || t.accent.r > t.accent.b
         );
-        assert_eq!(t.row_height, 44.0);
+        assert_eq!(t.row_height, 46.0); // Spacious (was 44)
         assert_eq!(t.font_size, 16.0);
+        assert_eq!(t.button_pad_x, 20.0);
+        // Sliders compose: 125% UI x 150% text on a 16px base.
+        let s2 = AppSettings {
+            ui_scale_pct: 125,
+            text_scale_pct: 150,
+            ..s
+        };
+        let t2 = s2.theme();
+        assert!((t2.font_size - 30.0).abs() < 0.01);
+        assert!(t2.row_height >= t2.font_size * 1.9);
         assert_eq!(split_paths(" ~/a, /b ;~/c "), vec!["~/a", "/b", "~/c"]);
     }
 }

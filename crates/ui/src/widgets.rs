@@ -2,6 +2,7 @@
 //! Painting is done by the app/engine walking the tree with `render`;
 //! this module owns state and behavior so it is fully unit-testable.
 
+use crate::density::UiScaleSettings;
 use crate::focus::WidgetId;
 use crate::layout::LayoutNode;
 use crate::theme::Theme;
@@ -47,13 +48,22 @@ pub struct Button {
 
 impl Button {
     pub fn new(id: WidgetId, label: impl Into<String>) -> Self {
+        Self::with_density(id, label, UiScaleSettings::default())
+    }
+
+    /// Sized from the shared density model: label estimate plus
+    /// `button_pad_x` on both sides (16px default, up from the
+    /// old fixed 12px), `control_height` tall (36px default).
+    pub fn with_density(id: WidgetId, label: impl Into<String>, settings: UiScaleSettings) -> Self {
         let label = label.into();
-        let w = 24.0 + label.chars().count() as f32 * 8.0;
+        let m = settings.metrics();
+        let text_w = label.chars().count() as f32 * settings.body_font_size() * 0.57;
+        let w = text_w + m.button_pad_x * 2.0;
         Self {
             id,
             label,
             state: ButtonState::Normal,
-            layout: LayoutNode::leaf(Size::new(w, 36.0)),
+            layout: LayoutNode::leaf(Size::new(w, m.control_height)),
         }
     }
 
@@ -178,7 +188,10 @@ impl TextField {
             anchor: None,
             undo: Vec::new(),
             redo: Vec::new(),
-            layout: LayoutNode::leaf(Size::new(240.0, 36.0)),
+            layout: LayoutNode::leaf(Size::new(
+                240.0,
+                UiScaleSettings::default().metrics().control_height,
+            )),
         }
     }
 
@@ -461,6 +474,25 @@ mod tests {
         b.set_enabled(false);
         assert!(!b.mouse_down());
         assert!(!b.focusable());
+    }
+
+    #[test]
+    fn button_size_follows_density_padding() {
+        let d = Button::new(WidgetId(9), "Open");
+        let c = Button::with_density(
+            WidgetId(9),
+            "Open",
+            UiScaleSettings::new(crate::Density::Compact, 100, 100),
+        );
+        let l = Button::with_density(
+            WidgetId(9),
+            "Open",
+            UiScaleSettings::new(crate::Density::Spacious, 150, 100),
+        );
+        assert_eq!(d.layout.intrinsic.height, 36.0);
+        assert!(c.layout.intrinsic.width < d.layout.intrinsic.width);
+        assert!(l.layout.intrinsic.width > d.layout.intrinsic.width);
+        assert!(l.layout.intrinsic.height > d.layout.intrinsic.height);
     }
 
     #[test]

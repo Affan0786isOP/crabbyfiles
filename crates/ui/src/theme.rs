@@ -1,5 +1,6 @@
 //! Design tokens: one polished design system, light and dark.
 
+use crate::density::{Density, UiScaleSettings};
 use foundation::Color;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +44,17 @@ pub struct Theme {
     pub radius_lg: f32,
     pub row_height: f32,
     pub font_size: f32,
+    /// Density/scale tokens (see `density`): button padding,
+    /// control + settings-row heights, icon size, and the
+    /// settings they came from so any surface can re-derive.
+    pub button_pad_x: f32,
+    pub button_pad_y: f32,
+    pub control_height: f32,
+    pub settings_row_height: f32,
+    pub icon_size: f32,
+    pub density: Density,
+    pub ui_scale_pct: u16,
+    pub text_scale_pct: u16,
 }
 
 const fn hex(v: u32) -> Color {
@@ -164,8 +176,16 @@ impl Theme {
             radius_sm: 4.0,
             radius_md: 6.0,
             radius_lg: 8.0,
-            row_height: 36.0,
+            row_height: 40.0,
             font_size: 14.0,
+            button_pad_x: 16.0,
+            button_pad_y: 8.0,
+            control_height: 36.0,
+            settings_row_height: 64.0,
+            icon_size: 20.0,
+            density: Density::Comfortable,
+            ui_scale_pct: 100,
+            text_scale_pct: 100,
         }
     }
 
@@ -255,6 +275,39 @@ impl Theme {
         self.spacing_lg *= spacing_scale;
         self
     }
+
+    /// Apply the shared density/UI-scale/text-scale settings
+    /// (`density::UiScaleSettings`): spacing, row/control
+    /// heights, button padding, icon size and the effective
+    /// body font size all derive from the one model. `base_font`
+    /// is the user's unscaled body size (14 default).
+    pub fn with_density(mut self, settings: UiScaleSettings, base_font: f32) -> Self {
+        let m = settings.metrics();
+        self.spacing_xs = m.spacing_xs;
+        self.spacing_sm = m.spacing_sm;
+        self.spacing_md = m.spacing_md;
+        self.spacing_lg = m.spacing_lg;
+        self.row_height = m.row_height;
+        self.font_size = settings.font_size(base_font);
+        self.button_pad_x = m.button_pad_x;
+        self.button_pad_y = m.button_pad_y;
+        self.control_height = m.control_height;
+        self.settings_row_height = m.settings_row_height;
+        self.icon_size = m.icon_size;
+        self.density = settings.density;
+        self.ui_scale_pct = settings.ui_scale_pct;
+        self.text_scale_pct = settings.text_scale_pct;
+        self
+    }
+
+    /// The density settings this theme was built with.
+    pub fn density_settings(&self) -> UiScaleSettings {
+        UiScaleSettings::new(
+            self.density,
+            self.ui_scale_pct as i64,
+            self.text_scale_pct as i64,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -269,6 +322,21 @@ mod tests {
         assert_eq!(l.row_height, d.row_height);
         assert!(l.accent.is_opaque() && d.accent.is_opaque());
         assert!(!l.is_dark() && d.is_dark());
+    }
+
+    #[test]
+    fn density_settings_drive_theme_metrics() {
+        let t =
+            Theme::light().with_density(UiScaleSettings::new(Density::Spacious, 150, 125), 14.0);
+        assert_eq!(t.button_pad_x, 30.0);
+        assert_eq!(t.control_height, 63.0);
+        assert!((t.font_size - 26.25).abs() < 0.01);
+        assert_eq!(t.density_settings().ui_scale_pct, 150);
+        let d = Theme::dark();
+        assert_eq!(
+            (d.button_pad_x, d.control_height, d.row_height),
+            (16.0, 36.0, 40.0)
+        );
     }
 
     #[test]

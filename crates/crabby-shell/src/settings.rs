@@ -191,6 +191,15 @@ pub struct Settings {
     pub nearby_discoverable: bool,
     pub agent_access: bool,
     pub text_scale_pct: u16,
+    /// Customizable size/density sliders (appearance.* keys,
+    /// shared with suite apps + explorer via crabby-suite-ui).
+    pub ui_scale_pct: u16,
+    pub padding_pct: u16,
+    pub icon_scale_pct: u16,
+    pub radius_pct: u16,
+    pub taskbar_pct: u16,
+    pub sidebar_pct: u16,
+    pub density_preset: String,
     pub high_contrast: bool,
     pub reduce_motion: bool,
     pub large_cursor: bool,
@@ -254,6 +263,13 @@ impl Default for Settings {
             nearby_discoverable: false,
             agent_access: false,
             text_scale_pct: 100,
+            ui_scale_pct: 100,
+            padding_pct: 100,
+            icon_scale_pct: 100,
+            radius_pct: 100,
+            taskbar_pct: 100,
+            sidebar_pct: 100,
+            density_preset: "default".into(),
             high_contrast: false,
             reduce_motion: false,
             large_cursor: false,
@@ -267,8 +283,16 @@ impl Default for Settings {
 pub const THEMES: [&str; 3] = ["light", "dark", "glass"];
 pub const ACCENTS: [&str; 4] = ["orange", "blue", "green", "purple"];
 pub const WALLPAPERS: [&str; 4] = ["deep-sea", "sunset", "forest", "mono"];
-pub const DISPLAY_SCALES: [u16; 3] = [100, 125, 150];
-pub const TEXT_SCALES: [u16; 3] = [100, 115, 130];
+pub const DISPLAY_SCALES: [u16; 6] = [75, 100, 125, 150, 175, 200];
+pub const TEXT_SCALES: [u16; 6] = [80, 100, 115, 130, 160, 225];
+pub const DENSITY_PRESETS: [&str; 5] = ["compact", "default", "spacious", "large", "custom"];
+
+/// Clamp+snap a slider percent to its supported range/step.
+pub fn slider_clamp(v: i64, lo: u16, hi: u16, step: u16) -> u16 {
+    let v = v.clamp(lo as i64, hi as i64);
+    let snapped = ((v - lo as i64 + step as i64 / 2) / step as i64) * step as i64 + lo as i64;
+    snapped.clamp(lo as i64, hi as i64) as u16
+}
 pub const POWER_PLANS: [&str; 3] = ["power-saver", "balanced", "performance"];
 pub const SCREEN_OFF_MINS: [u16; 6] = [0, 1, 5, 10, 15, 30];
 pub const SLEEP_MINS: [u16; 5] = [0, 15, 30, 60, 120];
@@ -377,11 +401,10 @@ impl Settings {
         Self {
             brightness_pct: pct(cfg.get_int("display.brightness_pct"), d.brightness_pct),
             night_light: b("display.night_light", d.night_light),
-            display_scale_pct: pick_int(
-                cfg.get_int("display.scale_pct"),
-                &DISPLAY_SCALES,
-                d.display_scale_pct,
-            ),
+            display_scale_pct: cfg
+                .get_int("display.scale_pct")
+                .map(|v| slider_clamp(v, 75, 200, 5))
+                .unwrap_or(d.display_scale_pct),
             volume_pct: pct(cfg.get_int("sound.volume_pct"), d.volume_pct),
             muted: b("sound.muted", d.muted),
             system_sounds: b("sound.system_sounds", d.system_sounds),
@@ -457,10 +480,39 @@ impl Settings {
             activity_history: b("privacy.activity_history", d.activity_history),
             nearby_discoverable: b("privacy.nearby_discoverable", d.nearby_discoverable),
             agent_access: b("privacy.agent_access", d.agent_access),
-            text_scale_pct: pick_int(
-                cfg.get_int("accessibility.text_scale_pct"),
-                &TEXT_SCALES,
-                d.text_scale_pct,
+            text_scale_pct: cfg
+                .get_int("appearance.text_scale_pct")
+                .or_else(|| cfg.get_int("accessibility.text_scale_pct"))
+                .map(|v| slider_clamp(v, 80, 225, 5))
+                .unwrap_or(d.text_scale_pct),
+            ui_scale_pct: cfg
+                .get_int("appearance.ui_scale_pct")
+                .map(|v| slider_clamp(v, 75, 200, 5))
+                .unwrap_or(d.ui_scale_pct),
+            padding_pct: cfg
+                .get_int("appearance.padding_pct")
+                .map(|v| slider_clamp(v, 60, 160, 5))
+                .unwrap_or(d.padding_pct),
+            icon_scale_pct: cfg
+                .get_int("appearance.icon_scale_pct")
+                .map(|v| slider_clamp(v, 75, 200, 5))
+                .unwrap_or(d.icon_scale_pct),
+            radius_pct: cfg
+                .get_int("appearance.radius_pct")
+                .map(|v| slider_clamp(v, 0, 200, 10))
+                .unwrap_or(d.radius_pct),
+            taskbar_pct: cfg
+                .get_int("appearance.taskbar_pct")
+                .map(|v| slider_clamp(v, 75, 150, 5))
+                .unwrap_or(d.taskbar_pct),
+            sidebar_pct: cfg
+                .get_int("appearance.sidebar_pct")
+                .map(|v| slider_clamp(v, 75, 150, 5))
+                .unwrap_or(d.sidebar_pct),
+            density_preset: pick(
+                cfg.get_string("appearance.density_preset"),
+                &DENSITY_PRESETS,
+                "default",
             ),
             high_contrast: b("accessibility.high_contrast", d.high_contrast),
             reduce_motion: b("accessibility.reduce_motion", d.reduce_motion),
@@ -555,6 +607,23 @@ impl Settings {
         );
         set("privacy.agent_access", ConfigValue::Bool(self.agent_access));
         set("accessibility.text_scale_pct", i(self.text_scale_pct));
+        set("appearance.text_scale_pct", i(self.text_scale_pct));
+        set("appearance.ui_scale_pct", i(self.ui_scale_pct));
+        set("appearance.padding_pct", i(self.padding_pct));
+        set("appearance.icon_scale_pct", i(self.icon_scale_pct));
+        set("appearance.radius_pct", i(self.radius_pct));
+        set("appearance.taskbar_pct", i(self.taskbar_pct));
+        set("appearance.sidebar_pct", i(self.sidebar_pct));
+        set("appearance.density_preset", s(&self.density_preset));
+        // Mirror to Explorer's preset key (shared file).
+        set(
+            "appearance.density",
+            s(match self.density_preset.as_str() {
+                "compact" => "compact",
+                "spacious" | "large" => "spacious",
+                _ => "comfortable",
+            }),
+        );
         set(
             "accessibility.high_contrast",
             ConfigValue::Bool(self.high_contrast),
@@ -606,6 +675,24 @@ impl Settings {
     /// crash mid-save cannot leave a half-written file either.
     pub fn save(&self) -> std::io::Result<()> {
         write_config_merged(&self.to_config())
+    }
+
+    /// Current size/density tokens; also published to suite-ui so
+    /// shared chrome in this process rescales live.
+    pub fn density(&self) -> crabby_suite_ui::UiDensity {
+        crabby_suite_ui::UiDensity {
+            ui_scale_pct: self.ui_scale_pct,
+            text_scale_pct: self.text_scale_pct,
+            padding_pct: self.padding_pct,
+            icon_scale_pct: self.icon_scale_pct,
+            radius_pct: self.radius_pct,
+            taskbar_pct: self.taskbar_pct,
+            sidebar_pct: self.sidebar_pct,
+        }
+        .clamped()
+    }
+    pub fn publish_density(&self) {
+        crabby_suite_ui::set_density(self.density());
     }
 }
 
@@ -1733,6 +1820,19 @@ pub struct Row {
     pub kind: RowKind,
 }
 
+/// Percent slider row (Stepper kind: -/+ buttons + clickable bar).
+fn slider(id: &str, label: &str, desc: &str, value: u16, lo: u16, hi: u16) -> Row {
+    Row {
+        id: id.into(),
+        label: label.into(),
+        desc: desc.into(),
+        kind: RowKind::Stepper {
+            label: format!("{value}%"),
+            frac: (value.saturating_sub(lo)) as f32 / (hi - lo).max(1) as f32,
+        },
+    }
+}
+
 fn info(id: &str, label: &str, desc: &str, value: String) -> Row {
     Row {
         id: id.into(),
@@ -1892,12 +1992,13 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
                         frac: bright as f32 / 100.0,
                     },
                 },
-                choice(
+                slider(
                     "display.scale",
-                    "Scale",
-                    "Stored for next session",
-                    &["100%", "125%", "150%"],
-                    &format!("{}%", s.display_scale_pct),
+                    "Display scale",
+                    "75-200% in 5% steps; stored for the compositor/session",
+                    s.display_scale_pct,
+                    75,
+                    200,
                 ),
                 toggle(
                     "display.night_light",
@@ -2396,6 +2497,61 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
                 &WALLPAPERS,
                 &s.wallpaper,
             ),
+            choice(
+                "personalization.density_preset",
+                "Density",
+                "Compact to Large; sliders fine-tune",
+                &DENSITY_PRESETS,
+                &s.density_preset,
+            ),
+            slider(
+                "personalization.ui_scale",
+                "UI scale",
+                "Everything scales (75-200%)",
+                s.ui_scale_pct,
+                75,
+                200,
+            ),
+            slider(
+                "personalization.padding",
+                "Padding & density",
+                "Button/row/card padding and gaps (60-160%)",
+                s.padding_pct,
+                60,
+                160,
+            ),
+            slider(
+                "personalization.icon_scale",
+                "Icon size",
+                "Desktop, taskbar, sidebar and tile icons (75-200%)",
+                s.icon_scale_pct,
+                75,
+                200,
+            ),
+            slider(
+                "personalization.radius",
+                "Corner radius",
+                "0% square corners to 200% extra-round",
+                s.radius_pct,
+                0,
+                200,
+            ),
+            slider(
+                "personalization.taskbar_size",
+                "Taskbar size",
+                "Taskbar height and its buttons (75-150%)",
+                s.taskbar_pct,
+                75,
+                150,
+            ),
+            slider(
+                "personalization.sidebar_size",
+                "Sidebar width",
+                "Settings and app sidebars (75-150%)",
+                s.sidebar_pct,
+                75,
+                150,
+            ),
             toggle(
                 "personalization.taskbar_clock",
                 "Taskbar clock",
@@ -2741,12 +2897,13 @@ pub fn rows(cat: Category, s: &Settings, snap: &Snapshot) -> Vec<Row> {
             ),
         ],
         Category::Accessibility => vec![
-            choice(
+            slider(
                 "accessibility.text_scale",
                 "Text size",
-                "Applies to Settings text now",
-                &["100%", "115%", "130%"],
-                &format!("{}%", s.text_scale_pct),
+                "80-225% in 5% steps, applies live across Crabby",
+                s.text_scale_pct,
+                80,
+                225,
             ),
             toggle(
                 "accessibility.high_contrast",
@@ -2936,6 +3093,57 @@ pub fn apply(s: &mut Settings, id: &str, action: Action) -> (Effect, String) {
             }
             (Effect::Volume, format!("Volume {}%", s.volume_pct))
         }
+        ("display.scale", Action::Step(d)) => {
+            s.display_scale_pct =
+                slider_clamp(s.display_scale_pct as i64 + d as i64 * 5, 75, 200, 5);
+            (
+                Effect::None,
+                format!("Display scale {}% (stored)", s.display_scale_pct),
+            )
+        }
+        ("accessibility.text_scale", Action::Step(d)) => {
+            s.text_scale_pct = slider_clamp(s.text_scale_pct as i64 + d as i64 * 5, 80, 225, 5);
+            s.publish_density();
+            (Effect::None, format!("Text size {}%", s.text_scale_pct))
+        }
+        ("personalization.ui_scale", Action::Step(d)) => {
+            s.ui_scale_pct = slider_clamp(s.ui_scale_pct as i64 + d as i64 * 5, 75, 200, 5);
+            s.density_preset = s.density().preset_name().into();
+            s.publish_density();
+            (Effect::None, format!("UI scale {}%", s.ui_scale_pct))
+        }
+        ("personalization.padding", Action::Step(d)) => {
+            s.padding_pct = slider_clamp(s.padding_pct as i64 + d as i64 * 5, 60, 160, 5);
+            s.density_preset = s.density().preset_name().into();
+            s.publish_density();
+            (
+                Effect::None,
+                format!("Padding & density {}%", s.padding_pct),
+            )
+        }
+        ("personalization.icon_scale", Action::Step(d)) => {
+            s.icon_scale_pct = slider_clamp(s.icon_scale_pct as i64 + d as i64 * 5, 75, 200, 5);
+            s.density_preset = s.density().preset_name().into();
+            s.publish_density();
+            (Effect::None, format!("Icon size {}%", s.icon_scale_pct))
+        }
+        ("personalization.radius", Action::Step(d)) => {
+            s.radius_pct = slider_clamp(s.radius_pct as i64 + d as i64 * 10, 0, 200, 10);
+            s.publish_density();
+            (Effect::None, format!("Corner radius {}%", s.radius_pct))
+        }
+        ("personalization.taskbar_size", Action::Step(d)) => {
+            s.taskbar_pct = slider_clamp(s.taskbar_pct as i64 + d as i64 * 5, 75, 150, 5);
+            s.density_preset = s.density().preset_name().into();
+            s.publish_density();
+            (Effect::None, format!("Taskbar size {}%", s.taskbar_pct))
+        }
+        ("personalization.sidebar_size", Action::Step(d)) => {
+            s.sidebar_pct = slider_clamp(s.sidebar_pct as i64 + d as i64 * 5, 75, 150, 5);
+            s.density_preset = s.density().preset_name().into();
+            s.publish_density();
+            (Effect::None, format!("Sidebar width {}%", s.sidebar_pct))
+        }
         ("sound.muted", Action::Toggle) => {
             s.muted = !s.muted;
             (
@@ -3105,6 +3313,25 @@ fn apply_choice_index(s: &mut Settings, id: &str, i: usize) -> (Effect, String) 
         }
     };
     match id {
+        "personalization.density_preset" => {
+            if let Some(name) = DENSITY_PRESETS.get(i) {
+                if let Some(d) = crabby_suite_ui::UiDensity::preset(name) {
+                    s.ui_scale_pct = d.ui_scale_pct;
+                    s.text_scale_pct = d.text_scale_pct;
+                    s.padding_pct = d.padding_pct;
+                    s.icon_scale_pct = d.icon_scale_pct;
+                    s.radius_pct = d.radius_pct;
+                    s.taskbar_pct = d.taskbar_pct;
+                    s.sidebar_pct = d.sidebar_pct;
+                    s.density_preset = name.to_string();
+                    s.publish_density();
+                }
+            }
+            (
+                Effect::None,
+                format!("Size & density: {}", title_case(&s.density_preset)),
+            )
+        }
         "display.scale" => {
             if let Some(v) = DISPLAY_SCALES.get(i) {
                 s.display_scale_pct = *v;
@@ -3274,8 +3501,61 @@ pub fn set_stepper_value(s: &mut Settings, id: &str, pct_value: u8) -> Option<Ef
             }
             Some(Effect::Volume)
         }
+        "display.scale" => {
+            s.display_scale_pct = slider_clamp(pct_value as i64, 75, 200, 5);
+            Some(Effect::None)
+        }
+        "accessibility.text_scale" => {
+            s.text_scale_pct = slider_clamp(pct_value as i64, 80, 225, 5);
+            s.publish_density();
+            Some(Effect::None)
+        }
+        "personalization.ui_scale" => {
+            s.ui_scale_pct = slider_clamp(pct_value as i64, 75, 200, 5);
+            s.publish_density();
+            Some(Effect::None)
+        }
+        "personalization.padding" => {
+            s.padding_pct = slider_clamp(pct_value as i64, 60, 160, 5);
+            s.publish_density();
+            Some(Effect::None)
+        }
+        "personalization.icon_scale" => {
+            s.icon_scale_pct = slider_clamp(pct_value as i64, 75, 200, 5);
+            s.publish_density();
+            Some(Effect::None)
+        }
+        "personalization.radius" => {
+            s.radius_pct = slider_clamp(pct_value as i64, 0, 200, 10);
+            s.publish_density();
+            Some(Effect::None)
+        }
+        "personalization.taskbar_size" => {
+            s.taskbar_pct = slider_clamp(pct_value as i64, 75, 150, 5);
+            s.publish_density();
+            Some(Effect::None)
+        }
+        "personalization.sidebar_size" => {
+            s.sidebar_pct = slider_clamp(pct_value as i64, 75, 150, 5);
+            s.publish_density();
+            Some(Effect::None)
+        }
         _ => None,
     }
+}
+
+/// Slider range (lo, hi, step) for a stepper row id, for bar-click
+/// positioning in the shell. Brightness/volume are plain percents.
+pub fn slider_range(id: &str) -> Option<(u16, u16, u16)> {
+    Some(match id {
+        "display.brightness" | "sound.volume" => (0, 100, 5),
+        "display.scale" | "personalization.ui_scale" | "personalization.icon_scale" => (75, 200, 5),
+        "accessibility.text_scale" => (80, 225, 5),
+        "personalization.padding" => (60, 160, 5),
+        "personalization.radius" => (0, 200, 10),
+        "personalization.taskbar_size" | "personalization.sidebar_size" => (75, 150, 5),
+        _ => return None,
+    })
 }
 
 // ---------- confirmation gate for consequential writes ----------
@@ -3473,6 +3753,13 @@ pub fn category_setting_ids(cat: Category) -> &'static [&'static str] {
             "personalization.theme",
             "personalization.accent",
             "personalization.wallpaper",
+            "personalization.density_preset",
+            "personalization.ui_scale",
+            "personalization.padding",
+            "personalization.icon_scale",
+            "personalization.radius",
+            "personalization.taskbar_size",
+            "personalization.sidebar_size",
             "personalization.taskbar_clock",
         ],
         Category::Gaming => &[
@@ -3548,6 +3835,13 @@ pub fn reset_setting(s: &mut Settings, id: &str) -> bool {
         "personalization.theme" => s.theme = d.theme,
         "personalization.accent" => s.accent = d.accent,
         "personalization.wallpaper" => s.wallpaper = d.wallpaper,
+        "personalization.density_preset" => s.density_preset = d.density_preset,
+        "personalization.ui_scale" => s.ui_scale_pct = d.ui_scale_pct,
+        "personalization.padding" => s.padding_pct = d.padding_pct,
+        "personalization.icon_scale" => s.icon_scale_pct = d.icon_scale_pct,
+        "personalization.radius" => s.radius_pct = d.radius_pct,
+        "personalization.taskbar_size" => s.taskbar_pct = d.taskbar_pct,
+        "personalization.sidebar_size" => s.sidebar_pct = d.sidebar_pct,
         "personalization.taskbar_clock" => s.show_taskbar_clock = d.show_taskbar_clock,
         "gaming.game_mode" => s.game_mode = d.game_mode,
         "gaming.fps_overlay" => s.fps_overlay = d.fps_overlay,
@@ -4453,6 +4747,10 @@ mod tests {
         s.default_browser = "firefox".into();
         s.agent_access = true;
         s.time_format = "12h".into();
+        s.density_preset = "spacious".into();
+        s.ui_scale_pct = 125;
+        s.text_scale_pct = 150;
+        s.padding_pct = 130;
         let back = Settings::from_config(&Config::parse(&s.to_config().serialize()).unwrap());
         assert_eq!(back, s);
         // Corrupt / out-of-range values fall back or clamp, never panic.
@@ -4463,7 +4761,7 @@ mod tests {
         let s = Settings::from_config(&bad);
         assert_eq!(s.volume_pct, 100);
         assert_eq!(s.theme, "glass");
-        assert_eq!(s.display_scale_pct, 100);
+        assert_eq!(s.display_scale_pct, 135); // 137 snaps to 5% slider grid
         assert_eq!(s.power_plan, "balanced");
         assert_eq!(s.sleep_min, 30);
         assert_eq!(s.default_browser, "");
@@ -4572,7 +4870,7 @@ mod tests {
         for cat in Category::ALL {
             let r = rows(cat, &s, &snap);
             assert!(
-                (4..=8).contains(&r.len()),
+                (4..=14).contains(&r.len()), // Personalization carries density sliders
                 "{} has {} rows",
                 cat.label(),
                 r.len()

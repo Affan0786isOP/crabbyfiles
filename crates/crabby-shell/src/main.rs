@@ -95,6 +95,7 @@ impl Text {
         }
     }
     fn width(&self, s: &str, size: f32) -> f32 {
+        let size = size * crabby_suite_ui::current_density().text();
         self.font
             .as_ref()
             .map(|f| f.measure(s, size))
@@ -102,6 +103,7 @@ impl Text {
     }
     fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
         let Some(font) = &self.font else { return };
+        let size = size * crabby_suite_ui::current_density().text();
         let k = p.scale();
         let ds = size * k;
         let mut pen = x;
@@ -240,7 +242,38 @@ impl Shell {
         let config = load_config();
         let clipboard =
             ClipboardHistory::load_from(&clipboard_history_path(), config.clipboard_history_max);
-        let settings = Settings::load();
+        let mut settings = Settings::load();
+        // Screenshot-QA env overrides for the size sliders.
+        let env_pct = |k: &str| {
+            std::env::var(k)
+                .ok()
+                .and_then(|v| v.trim().parse::<i64>().ok())
+        };
+        if let Some(v) = env_pct("CRABBY_UI_SCALE") {
+            settings.ui_scale_pct = settings::slider_clamp(v, 75, 200, 5);
+        }
+        if let Some(v) = env_pct("CRABBY_TEXT_SCALE") {
+            settings.text_scale_pct = settings::slider_clamp(v, 80, 225, 5);
+        }
+        if let Some(v) = env_pct("CRABBY_PADDING").or_else(|| env_pct("CRABBY_UI_PADDING")) {
+            settings.padding_pct = settings::slider_clamp(v, 60, 160, 5);
+        }
+        if let Some(v) = env_pct("CRABBY_ICON_SCALE") {
+            settings.icon_scale_pct = settings::slider_clamp(v, 75, 200, 5);
+        }
+        if let Ok(v) = std::env::var("CRABBY_DENSITY_PRESET") {
+            if let Some(d) = crabby_suite_ui::UiDensity::preset(v.trim()) {
+                settings.ui_scale_pct = d.ui_scale_pct;
+                settings.text_scale_pct = d.text_scale_pct;
+                settings.padding_pct = d.padding_pct;
+                settings.icon_scale_pct = d.icon_scale_pct;
+                settings.radius_pct = d.radius_pct;
+                settings.taskbar_pct = d.taskbar_pct;
+                settings.sidebar_pct = d.sidebar_pct;
+                settings.density_preset = v.trim().to_string();
+            }
+        }
+        settings.publish_density();
         let theme = match std::env::var("CRABBY_SHELL_THEME").as_deref() {
             Ok(name @ ("light" | "dark" | "glass")) => theme_for(name),
             _ => theme_for(&settings.theme),
@@ -583,6 +616,7 @@ impl Shell {
         if let Some(cat) = pending.reset_category {
             let n = settings::reset_category(&mut self.settings, cat);
             self.theme = theme_for(&self.settings.theme);
+            self.settings.publish_density();
             self.status = format!("Reset {n} {} setting(s) to defaults", cat.label());
             if let Err(e) = self.settings.save() {
                 self.status = format!("Could not save settings: {e}");
@@ -862,10 +896,18 @@ fn apply_brightness(pct: u8) -> bool {
 
 // ---------- layout ----------
 fn bar_h(shell: &Shell) -> f32 {
-    shell.config.bar_height as f32
+    let d = shell.settings.density();
+    (shell.config.bar_height as f32 * d.ui() * d.taskbar_pct as f32 / 100.0).clamp(36.0, 120.0)
 }
 fn start_rect(h: f32, bh: f32) -> Rect {
-    Rect::new(8.0, h - bh + (bh - 44.0) / 2.0, 104.0, 44.0)
+    let m = crabby_suite_ui::density_metrics();
+    let bh_btn = (bh - 12.0).clamp(32.0, 64.0);
+    Rect::new(
+        m.space_sm,
+        h - bh + (bh - bh_btn) / 2.0,
+        104.0 * crabby_suite_ui::current_density().text(),
+        bh_btn,
+    )
 }
 /// Desktop-surface Widgets card, below the clock block.
 /// `None` when the desktop is too short to hold it clear of
@@ -879,34 +921,53 @@ fn desktop_widgets_rect(w: f32, h: f32, bh: f32) -> Option<Rect> {
 }
 /// Search pill next to Start (opens the Start menu searching).
 fn search_rect(h: f32, bh: f32) -> Rect {
-    Rect::new(118.0, h - bh + (bh - 40.0) / 2.0, 168.0, 40.0)
+    let ui = crabby_suite_ui::current_density().ui();
+    let start = start_rect(h, bh);
+    Rect::new(
+        start.right() + 6.0 * ui,
+        h - bh + (bh - 40.0 * ui) / 2.0,
+        168.0 * ui,
+        40.0 * ui,
+    )
 }
 /// Pinned/running apps: icon buttons with running indicators,
 /// Windows-familiar but Crabby tiles, not text pills.
 fn pinned_rect(i: usize, h: f32, bh: f32) -> Rect {
+    let d = crabby_suite_ui::current_density();
+    let ui = d.ui();
+    let btn = (48.0 * ui * d.icon_scale_pct as f32 / 100.0).clamp(36.0, 84.0);
+    let x0 = search_rect(h, bh).right() + 8.0 * ui;
     Rect::new(
-        294.0 + i as f32 * 54.0,
-        h - bh + (bh - 44.0) / 2.0,
-        48.0,
-        44.0,
+        x0 + i as f32 * (btn + 6.0 * ui),
+        h - bh + (bh - btn * 0.92) / 2.0,
+        btn,
+        btn * 0.92,
     )
 }
 /// Clock/date block at the far right (before show-desktop sliver).
 fn clock_rect(w: f32, h: f32, bh: f32) -> Rect {
-    Rect::new(w - 104.0, h - bh + 4.0, 92.0, bh - 8.0)
+    let ui = crabby_suite_ui::current_density().ui();
+    Rect::new(w - 104.0 * ui, h - bh + 4.0, 92.0 * ui, bh - 8.0)
 }
 /// System-status pill: chevron + wifi + volume + battery icons.
 fn status_rect(w: f32, h: f32, bh: f32) -> Rect {
-    Rect::new(w - 104.0 - 124.0, h - bh + (bh - 40.0) / 2.0, 116.0, 40.0)
+    let ui = crabby_suite_ui::current_density().ui();
+    Rect::new(
+        clock_rect(w, h, bh).x() - 124.0 * ui,
+        h - bh + (bh - 40.0 * ui) / 2.0,
+        116.0 * ui,
+        40.0 * ui,
+    )
 }
 /// Tray icon buttons (notifications, clipboard, calculator,
 /// screenshot), left of the system-status pill.
 fn tray_rect(i: usize, w: f32, h: f32, bh: f32) -> Rect {
+    let ui = crabby_suite_ui::current_density().ui();
     Rect::new(
-        status_rect(w, h, bh).x() - 8.0 - (4 - i) as f32 * 44.0,
-        h - bh + (bh - 40.0) / 2.0,
-        40.0,
-        40.0,
+        status_rect(w, h, bh).x() - 8.0 * ui - (4 - i) as f32 * 44.0 * ui,
+        h - bh + (bh - 40.0 * ui) / 2.0,
+        40.0 * ui,
+        40.0 * ui,
     )
 }
 /// Show-desktop sliver on the extreme right edge.
@@ -924,7 +985,9 @@ const DESKTOP_ICONS: &[(&str, &str)] = &[
     ("Store", "crabby-store"),
 ];
 fn desktop_icon_rect(i: usize) -> Rect {
-    Rect::new(14.0, 18.0 + i as f32 * 98.0, 88.0, 92.0)
+    let d = crabby_suite_ui::current_density();
+    let s = (d.ui() * d.icon_scale_pct as f32 / 100.0).min(1.3);
+    Rect::new(14.0 * s, 18.0 * s + i as f32 * 98.0 * s, 88.0 * s, 92.0 * s)
 }
 /// Start menu: anchored above the taskbar at the left, two-pane.
 fn start_menu_rect(w: f32, h: f32, bh: f32) -> Rect {
@@ -1022,8 +1085,9 @@ fn draw_crab(p: &mut Painter, cx: f32, cy: f32, r: f32, style: &CrabStyle) {
     p.circle(pt(154.0, 86.0), 8.0 * u, Color::rgb(0x18, 0x20, 0x30));
 }
 fn panel_rect(w: f32, h: f32, bh: f32) -> Rect {
-    let pw = (w * 0.74).clamp(560.0, 920.0);
-    let ph = (h - bh - 40.0).clamp(340.0, 648.0);
+    let ui = crabby_suite_ui::current_density().ui();
+    let pw = (w * 0.74 * ui).clamp(560.0, (w - 24.0).max(560.0));
+    let ph = (h - bh - 40.0).clamp(340.0, 648.0 * ui).min(h - bh - 16.0);
     Rect::new((w - pw) / 2.0, (h - bh - ph) / 2.0, pw, ph)
 }
 fn panel_rect_for(shell: &Shell, w: f32, h: f32, bh: f32) -> Rect {
@@ -1727,18 +1791,19 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
             p.border(sr, 11.0, 1.0, Color::WHITE.with_alpha(80));
         }
     }
+    let tf = crabby_suite_ui::current_density().text();
     draw_crab(
         p,
-        sr.x() + 24.0,
+        sr.x() + 24.0 * tf,
         sr.center().y + 2.0,
-        12.0,
+        12.0 * tf,
         &shell.config.crab,
     );
     text.draw(
         p,
-        &text.fit(&shell.config.start_label, 15.0, 52.0),
-        sr.x() + 46.0,
-        sr.center().y + 5.5,
+        &text.fit(&shell.config.start_label, 15.0, sr.width() - 52.0 * tf),
+        sr.x() + 46.0 * tf,
+        sr.center().y + 5.5 * tf,
         15.0,
         if start_on { Color::WHITE } else { tok.text },
     );
@@ -1760,15 +1825,15 @@ fn draw_taskbar(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32, tok
     os::draw_tray_glyph(
         p,
         TrayGlyph::Search,
-        Point::new(qr.x() + 20.0, qr.center().y),
-        9.0,
+        Point::new(qr.x() + 20.0 * tf, qr.center().y),
+        9.0 * tf,
         tok.muted,
     );
     text.draw(
         p,
         "Search",
-        qr.x() + 38.0,
-        qr.center().y + 5.0,
+        qr.x() + 38.0 * tf,
+        qr.center().y + 5.0 * tf,
         14.0,
         tok.muted,
     );
@@ -2604,13 +2669,25 @@ fn draw_start_menu(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) 
     }
 }
 
-fn panel_tab_rect(r: Rect, i: usize) -> Rect {
-    let tab_w = ((r.width() - 430.0) / 4.0).clamp(58.0, 88.0);
+fn panel_body_rect(r: Rect) -> Rect {
+    let m = crabby_suite_ui::density_metrics();
     Rect::new(
-        r.right() - 138.0 - 12.0 - (4 - i) as f32 * (tab_w + 4.0),
-        r.y() + 7.0,
+        r.x() + m.space_xl,
+        r.y() + m.title_h + m.space_sm,
+        r.width() - m.space_xl * 2.0,
+        r.height() - m.title_h - m.space_sm - m.space_lg,
+    )
+}
+fn panel_tab_rect(r: Rect, i: usize) -> Rect {
+    let d = crabby_suite_ui::current_density();
+    let m = crabby_suite_ui::density_metrics();
+    let tab_w = ((r.width() - 430.0 * d.ui()) / 4.0).clamp(58.0, 88.0 * d.text());
+    let tab_h = (m.title_h - 14.0).clamp(26.0, 48.0);
+    Rect::new(
+        r.right() - 138.0 * d.ui() - 12.0 - (4 - i) as f32 * (tab_w + 4.0),
+        r.y() + (m.title_h - tab_h) / 2.0,
         tab_w,
-        30.0,
+        tab_h,
     )
 }
 fn panel_subtitle(view: View) -> &'static str {
@@ -2682,12 +2759,7 @@ fn draw_panel(shell: &Shell, text: &Text, p: &mut Painter, w: f32, h: f32) {
             if on { Color::WHITE } else { pal.muted },
         );
     }
-    let body = Rect::new(
-        r.x() + 24.0,
-        r.y() + 60.0,
-        r.width() - 48.0,
-        r.height() - 84.0,
-    );
+    let body = panel_body_rect(r);
     match shell.view {
         View::Launcher => {
             let search = Rect::new(body.x(), body.y(), body.width(), 42.0);
@@ -3532,38 +3604,46 @@ struct SettingsLayout {
     total: usize,
 }
 impl SettingsLayout {
-    const ROW_H: f32 = 56.0;
-    const GAP: f32 = 8.0;
+    fn row_h() -> f32 {
+        crabby_suite_ui::density_metrics().settings_row_h
+    }
+    fn gap() -> f32 {
+        crabby_suite_ui::density_metrics().card_gap
+    }
     fn new(body: Rect, row_count: usize, scroll: usize) -> Self {
+        let m = crabby_suite_ui::density_metrics();
+        let ui = crabby_suite_ui::current_density().ui();
         // Sixteen categories share the body height.
-        let side_h = (body.height() / Category::ALL.len() as f32 - 4.0).clamp(24.0, 46.0);
+        let side_h = (body.height() / Category::ALL.len() as f32 - 4.0).clamp(24.0, 46.0 * ui);
+        let sidebar_w = m.sidebar_w;
         let sidebar = (0..Category::ALL.len())
             .map(|i| {
                 Rect::new(
                     body.x(),
                     body.y() + i as f32 * (side_h + 4.0),
-                    196.0,
+                    sidebar_w,
                     side_h,
                 )
             })
             .collect();
-        let detail_x = body.x() + 214.0;
+        let detail_x = body.x() + sidebar_w + m.space_lg;
         // Reserve 14px on the right for the scrollbar.
         let detail_w = body.right() - detail_x - 14.0;
-        let search = Rect::new(detail_x, body.y(), detail_w, 40.0);
-        let rows_y = body.y() + 52.0;
+        let search = Rect::new(detail_x, body.y(), detail_w, m.control_h + 6.0);
+        let rows_y = body.y() + search.height() + m.space_md;
         // Footer hint line keeps the bottom 26px.
-        let area_h = (body.bottom() - 26.0 - rows_y).max(Self::ROW_H);
-        let visible = (((area_h + Self::GAP) / (Self::ROW_H + Self::GAP)).floor() as usize).max(1);
+        let area_h = (body.bottom() - 26.0 - rows_y).max(Self::row_h());
+        let visible =
+            (((area_h + Self::gap()) / (Self::row_h() + Self::gap())).floor() as usize).max(1);
         let first = scroll.min(row_count.saturating_sub(visible));
         let shown = visible.min(row_count.saturating_sub(first));
         let rows = (0..shown)
             .map(|i| {
                 Rect::new(
                     detail_x,
-                    rows_y + i as f32 * (Self::ROW_H + Self::GAP),
+                    rows_y + i as f32 * (Self::row_h() + Self::gap()),
                     detail_w,
-                    Self::ROW_H,
+                    Self::row_h(),
                 )
             })
             .collect();
@@ -3578,16 +3658,24 @@ impl SettingsLayout {
         }
     }
     fn toggle_rect(&self, row: Rect) -> Rect {
-        Rect::new(row.right() - 68.0, row.center().y - 14.0, 52.0, 28.0)
+        let ui = crabby_suite_ui::current_density().ui();
+        Rect::new(
+            row.right() - 68.0 * ui,
+            row.center().y - 15.0 * ui,
+            52.0 * ui,
+            30.0 * ui,
+        )
     }
     fn choice_total(row: Rect, n: usize) -> f32 {
-        match n {
+        let tf = crabby_suite_ui::current_density().text();
+        let base = match n {
             0 | 1 => 180.0,
             2 => 260.0,
             3 => (row.width() * 0.52).clamp(240.0, 320.0),
             4 => (row.width() * 0.58).clamp(280.0, 360.0),
             _ => (row.width() * 0.68).clamp(360.0, 440.0),
-        }
+        };
+        (base * tf).min(row.width() * 0.78)
     }
     fn choice_segments(&self, row: Rect, n: usize) -> Vec<Rect> {
         let total = Self::choice_total(row, n);
@@ -3596,20 +3684,48 @@ impl SettingsLayout {
             .map(|i| {
                 Rect::new(
                     row.right() - 16.0 - total + i as f32 * w,
-                    row.center().y - 16.0,
+                    row.center().y - crabby_suite_ui::density_metrics().control_h / 2.0,
                     w - 4.0,
-                    32.0,
+                    crabby_suite_ui::density_metrics().control_h,
                 )
             })
             .collect()
     }
     fn button_rect(&self, row: Rect) -> Rect {
-        Rect::new(row.right() - 166.0, row.center().y - 17.0, 150.0, 34.0)
+        let m = crabby_suite_ui::density_metrics();
+        let ui = crabby_suite_ui::current_density().ui();
+        Rect::new(
+            row.right() - 166.0 * ui,
+            row.center().y - m.control_h / 2.0,
+            150.0 * ui,
+            m.control_h,
+        )
     }
     fn stepper_buttons(&self, row: Rect) -> (Rect, Rect) {
+        let ui = crabby_suite_ui::current_density().ui();
+        let bh = (36.0 * ui).clamp(28.0, 56.0);
         (
-            Rect::new(row.right() - 252.0, row.center().y - 16.0, 36.0, 32.0),
-            Rect::new(row.right() - 52.0, row.center().y - 16.0, 36.0, 32.0),
+            Rect::new(
+                row.right() - 252.0 * ui,
+                row.center().y - bh / 2.0,
+                40.0 * ui,
+                bh,
+            ),
+            Rect::new(
+                row.right() - 56.0 * ui,
+                row.center().y - bh / 2.0,
+                40.0 * ui,
+                bh,
+            ),
+        )
+    }
+    fn slider_bar(&self, row: Rect) -> Rect {
+        let (minus, plus) = self.stepper_buttons(row);
+        Rect::new(
+            minus.right() + 12.0,
+            row.center().y - 5.0,
+            plus.x() - minus.right() - 24.0,
+            10.0,
         )
     }
 }
@@ -3619,7 +3735,7 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
     let s = &shell.settings;
     let fg = shell.theme.text;
     let accent = accent_color(s);
-    let ts = (s.text_scale_pct as f32 / 100.0).clamp(1.0, 1.3);
+    let ts: f32 = 1.0; // Text itself applies ui x text density scaling
     let rows = settings_rows(shell);
     let lay = SettingsLayout::new(body, rows.len(), shell.settings_scroll);
     // Search box (theme-aware card; typing filters every category).
@@ -3866,7 +3982,7 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                         .replace('_', " ");
                     // Shrink long choice labels before truncating.
                     let mut font = if options.len() >= 5 { 11.5 } else { 12.5 };
-                    while font > 10.0 && text.width(&display, font) > seg.width() - 8.0 {
+                    while font > 7.0 && text.width(&display, font) > seg.width() - 8.0 {
                         font -= 0.5;
                     }
                     let label = text.fit(&display, font, seg.width() - 8.0);
@@ -3897,23 +4013,27 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
                         pal.text,
                     );
                 }
-                let bar = Rect::new(
-                    minus.right() + 12.0,
-                    r.center().y - 4.0,
-                    plus.x() - minus.right() - 24.0,
-                    8.0,
-                );
-                p.rounded_rect(bar, 4.0, pal.card_hover);
+                let bar = lay.slider_bar(r);
+                p.rounded_rect(bar, 5.0, pal.card_hover);
                 p.rounded_rect(
-                    Rect::new(bar.x(), bar.y(), bar.width() * frac.clamp(0.0, 1.0), 8.0),
-                    4.0,
+                    Rect::new(
+                        bar.x(),
+                        bar.y(),
+                        bar.width() * frac.clamp(0.0, 1.0),
+                        bar.height(),
+                    ),
+                    5.0,
                     accent,
                 );
+                // Slider knob at the current value.
+                let kx = bar.x() + bar.width() * frac.clamp(0.0, 1.0);
+                p.circle(Point::new(kx, bar.center().y), 9.0, Color::WHITE);
+                p.circle(Point::new(kx, bar.center().y), 6.5, accent);
                 text.draw(
                     p,
                     label,
                     bar.center().x - text.width(label, 13.0) / 2.0,
-                    bar.y() - 8.0,
+                    bar.y() - 10.0,
                     13.0,
                     fg,
                 );
@@ -4028,7 +4148,7 @@ fn draw_settings(shell: &Shell, text: &Text, p: &mut Painter, body: Rect, panel:
     };
     text.draw(
         p,
-        &text.fit(&hint, 12.5, panel.width() - 48.0),
+        &text.fit(&hint, 12.5, (panel.right() - lay.detail_x - 16.0).max(60.0)),
         lay.detail_x,
         panel.bottom() - 14.0,
         12.5,
@@ -4406,12 +4526,7 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
             return;
         }
     }
-    let body = Rect::new(
-        r.x() + 24.0,
-        r.y() + 60.0,
-        r.width() - 48.0,
-        r.height() - 84.0,
-    );
+    let body = panel_body_rect(r);
     match shell.view {
         View::Launcher => {
             for (i, chip) in LauncherFilter::CHIPS.iter().enumerate() {
@@ -4535,6 +4650,31 @@ fn click(shell: &mut Shell, x: f32, y: f32, w: f32, h: f32) {
                             act(shell, Action::Step(-1), None);
                         } else if plus.contains(pt) {
                             act(shell, Action::Step(1), None);
+                        } else if !ext {
+                            // Click/drag position on the slider bar
+                            // sets the value directly (snapped).
+                            let bar = lay.slider_bar(rr);
+                            if bar.contains(pt) {
+                                if let Some((lo, hi, step)) = settings::slider_range(&row.id) {
+                                    let frac = ((pt.x - bar.x()) / bar.width()).clamp(0.0, 1.0);
+                                    let raw = lo as f32 + frac * (hi - lo) as f32;
+                                    let value =
+                                        settings::slider_clamp(raw.round() as i64, lo, hi, step);
+                                    if settings::set_stepper_value(
+                                        &mut shell.settings,
+                                        &row.id,
+                                        value.min(255) as u8,
+                                    )
+                                    .is_some()
+                                    {
+                                        shell.settings.publish_density();
+                                        shell.status = format!("{}: {value}%", row.label);
+                                        if let Err(e) = shell.settings.save() {
+                                            shell.status = format!("Could not save settings: {e}");
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     RowKind::Button { .. } => {
