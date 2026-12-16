@@ -10,10 +10,14 @@
 //! bold (a second strike offset by a fraction of the size),
 //! labelled as such in the GUI — there is no bold face lookup.
 //!
-//! Honest limits: single font (the UI font), no IME/composition
-//! handling beyond the platform's committed text events, no
-//! kerning/shaping beyond per-glyph advances (matching chrome
-//! text), and committed text cannot be re-edited as text.
+//! The family comes from the font picker (`font_picker`):
+//! any installed family the text engine can rasterize, with
+//! the UI font as the default and the embedded face as the
+//! floor. Honest limits: no IME/composition handling beyond
+//! the platform's committed text events, no kerning/shaping
+//! beyond per-glyph advances (matching chrome text), bold is
+//! synthetic (no bold-face lookup), and committed text cannot
+//! be re-edited as text.
 
 use crabby_text::Font;
 
@@ -48,6 +52,10 @@ pub struct TextEntry {
     /// ARGB fill colour (the foreground colour at commit time
     /// is copied in by the GUI before rasterizing).
     pub color: u32,
+    /// Chosen font family (font picker), copied in by the GUI
+    /// at commit time. Empty means the suite UI font — the
+    /// pre-picker behaviour, kept as the default.
+    pub family: String,
 }
 
 impl TextEntry {
@@ -59,6 +67,7 @@ impl TextEntry {
             size: clamp_text_size(size),
             bold,
             color,
+            family: String::new(),
         }
     }
 
@@ -208,6 +217,14 @@ pub fn commit_entry(canvas: &mut Canvas, entry: &TextEntry) -> usize {
         Some(font) => rasterize_entry(canvas, &font, entry),
         None => 0,
     }
+}
+
+/// Commit an entry in a specific face — the font picker's
+/// chosen family, already resolved to a loadable font by
+/// `font_picker::FontCatalog::resolve`. Same rasterizer,
+/// same blending; only the glyphs change.
+pub fn commit_entry_with_font(canvas: &mut Canvas, entry: &TextEntry, font: &Font) -> usize {
+    rasterize_entry(canvas, font, entry)
 }
 
 #[cfg(test)]
@@ -378,6 +395,43 @@ mod tests {
         assert!(doc.flatten().pixels.iter().all(|p| *p == WHITE));
         assert!(history.redo(&mut doc));
         assert!(doc.flatten().pixels.iter().any(|p| *p == INK));
+    }
+
+    #[test]
+    fn chosen_family_changes_committed_glyphs() {
+        // The font picker's promise: committing in a chosen
+        // family paints that family's glyphs, not the UI
+        // font's. Serif vs sans DejaVu must differ visibly.
+        use crate::font_picker::FontCatalog;
+        let mut db = crabby_text::FontDatabase::new();
+        let mut added = 0;
+        for path in [
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf",
+        ] {
+            added += db.add_file(std::path::Path::new(path));
+        }
+        if added < 2 {
+            return; // DejaVu not installed in this environment
+        }
+        let catalog = FontCatalog::from_database(db);
+        let paint_in = |family: &str| {
+            let resolved = catalog.resolve(Some(family)).expect("family resolves");
+            assert!(!resolved.fell_back, "{family} must not fall back");
+            let mut canvas = Canvas::new(480, 160, WHITE);
+            let mut e = entry("Crabby Paint", 56.0, INK);
+            e.family = family.to_string();
+            let touched = commit_entry_with_font(&mut canvas, &e, &resolved.font);
+            assert!(touched > 500, "{family} touched {touched}");
+            canvas.pixels
+        };
+        let sans = paint_in("DejaVu Sans");
+        let serif = paint_in("DejaVu Serif");
+        let differing = sans.iter().zip(&serif).filter(|(a, b)| a != b).count();
+        assert!(
+            differing > 1000,
+            "serif vs sans glyphs differ in {differing} px"
+        );
     }
 
     #[test]
