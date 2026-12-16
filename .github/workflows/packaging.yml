@@ -14,7 +14,13 @@
 # trigger this workflow. That is more than packaging/** --
 # a new src/bin/*.rs or src/main.rs changes the binary catalog,
 # assets/** are the shipped icons, and LICENSE/README/docs are
-# [Files] entries in the .iss. Keep push and pull_request lists
+# [Files] entries in the .iss. docs/DISTRO*.md and
+# crates/crabby-installer/** are here because validate-distro.sh
+# (via test-packaging.py) drift-checks the installer test count
+# and distro current-state prose against that source; without
+# them the drift only surfaced on an unrelated packaging change
+# (found 2026-12-16: doc claimed 38 installer tests, source 48).
+# Keep push and pull_request lists
 # identical (test-packaging.py asserts both).
 name: Packaging
 on:
@@ -33,6 +39,9 @@ on:
       - ".github/workflows/packaging.yml"
       - "tools/signing/**"
       - "docs/INSTALLER_VERIFICATION.md"
+      - "docs/DISTRO.md"
+      - "docs/DISTRO_INSTALLER.md"
+      - "crates/crabby-installer/**"
       - ".github/workflows/distro-iso.yml"
   pull_request:
     paths:
@@ -49,6 +58,9 @@ on:
       - ".github/workflows/packaging.yml"
       - "tools/signing/**"
       - "docs/INSTALLER_VERIFICATION.md"
+      - "docs/DISTRO.md"
+      - "docs/DISTRO_INSTALLER.md"
+      - "crates/crabby-installer/**"
       - ".github/workflows/distro-iso.yml"
   workflow_dispatch:
     inputs:
