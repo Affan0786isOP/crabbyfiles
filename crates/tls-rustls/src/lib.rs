@@ -35,8 +35,10 @@ mod imp;
 
 #[cfg(feature = "prototype")]
 pub use imp::{
-    client_config, client_config_with_versions, connect, provider, roots_from_foundation,
-    roots_from_pem_bundle, server_config_from_pem, system_roots, Error, PrototypeTlsStream, Result,
+    client_config, client_config_with_versions, confidentiality_limit, connect, connect_over,
+    connect_with_timeout, provider, roots_from_foundation, roots_from_pem_bundle,
+    server_config_from_pem, system_roots, Error, PrototypeTlsStream, Result,
+    DEFAULT_HANDSHAKE_TIMEOUT,
 };
 
 /// Re-exported so callers/tests can name protocol versions without

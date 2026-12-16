@@ -64,7 +64,13 @@ jobs:
           # hkdf, aes-gcm, chacha20poly1305, x25519-dalek,
           # ed25519-dalek, curve25519-dalek (ristretto255 for the
           # nearby PAKE; already in the tree as the dalek backend,
-          # so promoting it added no package). Everything else is
+          # so promoting it added no package), aes (block cipher
+          # under our CMAC/CCM; already in the tree as the aes-gcm
+          # backend, no new package), p256 (ECDH only, replacing
+          # our variable-time scalar multiplication; its
+          # elliptic-curve/primefield/primeorder/ff/group tree is
+          # the 2026-12-16 addition, justified in
+          # docs/DEPENDENCY_AUDIT.md). Everything else is
           # their transitive tree:
           # RustCrypto/dalek trait and backend crates, proc-macro
           # support (syn/quote/proc-macro2/unicode-ident), build-time
@@ -78,35 +84,48 @@ jobs:
               ("aead", "0.6.1"),
               ("aes", "0.9.4"),
               ("aes-gcm", "0.11.1"),
+              ("autocfg", "1.5.2"),
+              ("base16ct", "1.0.0"),
               ("block-buffer", "0.12.2"),
               ("cfg-if", "1.0.5"),
               ("chacha20", "0.10.2"),
               ("chacha20poly1305", "0.11.0"),
               ("cipher", "0.5.2"),
               ("cmov", "0.5.4"),
+              ("const-oid", "0.10.3"),
               ("cpubits", "0.1.1"),
               ("cpufeatures", "0.3.2"),
+              ("crypto-bigint", "0.7.12"),
               ("crypto-common", "0.2.2"),
               ("ctr", "0.10.1"),
               ("ctutils", "0.4.9"),
               ("curve25519-dalek", "5.1.0"),
               ("curve25519-dalek-derive", "0.1.1"),
+              ("der", "0.8.3"),
               ("digest", "0.11.3"),
               ("ed25519", "3.0.0"),
               ("ed25519-dalek", "3.0.0"),
+              ("elliptic-curve", "0.14.3"),
+              ("ff", "0.14.0"),
               ("fiat-crypto", "0.3.0"),
               ("ghash", "0.6.0"),
+              ("group", "0.14.0"),
               ("hkdf", "0.13.0"),
               ("hmac", "0.13.0"),
               ("hybrid-array", "0.4.16"),
               ("inout", "0.2.6"),
               ("libc", "0.2.191"),
+              ("num-traits", "0.2.19"),
+              ("p256", "0.14.0"),
               ("poly1305", "0.9.1"),
               ("polyval", "0.7.3"),
+              ("primefield", "0.14.0"),
+              ("primeorder", "0.14.0"),
               ("proc-macro2", "1.0.107"),
               ("quote", "1.0.47"),
               ("rand_core", "0.10.1"),
               ("rustc_version", "0.4.1"),
+              ("sec1", "0.8.1"),
               ("semver", "1.0.28"),
               ("sha2", "0.11.3"),
               ("signature", "3.0.0"),
@@ -115,6 +134,7 @@ jobs:
               ("typenum", "1.20.1"),
               ("unicode-ident", "1.0.27"),
               ("universal-hash", "0.6.1"),
+              ("wnaf", "0.14.1"),
               ("x25519-dalek", "3.0.0"),
               ("zeroize", "1.9.2"),
           }

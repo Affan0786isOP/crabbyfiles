@@ -9,11 +9,10 @@
 //!   dual-run tests there check it against this implementation and
 //!   the NIST vectors. Do not call the GCM functions here from new
 //!   production code.
-//! - AES block encryption, AES-CMAC, and AES-CCM here are still the
-//!   production implementation (re-exported by [`super`]): the
-//!   migration slice adopted no CMAC/CCM crate, and SMB 3.x
-//!   signing/encryption needs them. They remain a known
-//!   non-constant-time, slow path to revisit (see below).
+//! - AES block encryption, AES-CMAC, and AES-CCM here are also
+//!   reference/fallback only: production uses the RustCrypto
+//!   `aes` block cipher under our CMAC/CCM constructions in
+//!   [`super`], dual-run tested against this implementation.
 //!
 //! Only the forward cipher is implemented: GCM/CCM are counter-mode
 //! constructions and CMAC is a CBC-MAC, so decryption also only needs
@@ -468,6 +467,12 @@ pub fn aes_ccm_decrypt(
         return None;
     }
     let (ciphertext, masked_tag) = ciphertext_and_tag.split_at(ciphertext_and_tag.len() - 16);
+    // Same length-field bound as encrypt: refuse rather than
+    // wrap the counter/length encoding on an over-long input.
+    let q = 15 - nonce.len();
+    if q < 8 && ciphertext.len() as u64 >= 1u64 << (8 * q) {
+        return None;
+    }
     let plaintext = ccm_ctr(&aes, nonce, ciphertext);
     let expected = ccm_cbc_mac(&aes, nonce, &plaintext, aad, 16);
     let s0 = aes.encrypt_block(&ccm_counter_block(nonce, 0));

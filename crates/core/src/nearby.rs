@@ -837,6 +837,25 @@ pub fn secret_kind(secret: &str) -> u8 {
     }
 }
 
+/// Reject pairing secrets that would silently weaken the PAKE: an
+/// empty/oversized PIN, or a `ct1_`-prefixed string that is not a
+/// full 128-bit token from [`generate_pairing_token`] (such a
+/// string would skip the PIN stretching on the assumption it is
+/// high-entropy, so a short `ct1_x` must never be accepted as a
+/// token). PINs are not forced to 6 digits here — the guard/UI
+/// generate those — but they must be present and bounded.
+fn validate_pairing_secret(secret: &str) -> Result<()> {
+    if secret_kind(secret) == SECRET_KIND_TOKEN {
+        let hex = &secret[4..];
+        if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(NearbyError::Handshake("malformed pairing token"));
+        }
+    } else if secret.is_empty() || secret.len() > 64 {
+        return Err(NearbyError::Handshake("malformed pairing PIN"));
+    }
+    Ok(())
+}
+
 /// Derive the PAKE password scalar input `w` (64 wide bytes,
 /// reduced mod the group order inside foundation) from the
 /// pairing secret. A 6-digit PIN first gets iterated SHA-256 —
@@ -908,10 +927,34 @@ pub struct PinGuard {
     token: String,
     created: Instant,
     failures: u32,
+    /// Handshakes currently in flight against this guard. They
+    /// count against `max_attempts` from the moment they start
+    /// (see [`PinGuard::begin_attempt`]), so parallel connections
+    /// cannot each get a free guess before any failure is recorded.
+    in_flight: u32,
+    /// Set when the failure budget is spent; only [`PinGuard::rotate`]
+    /// clears it. In particular the PIN does not become usable
+    /// again merely because the lockout interval elapsed or a
+    /// stray success was recorded — rotation is mandatory.
+    exhausted: bool,
+    /// Bumped on every rotation; attempts begun under an older
+    /// generation are refused at completion even if the handshake
+    /// itself succeeded against the old secret.
+    generation: u64,
     locked_until: Option<Instant>,
     ttl: Duration,
     max_attempts: u32,
     lockout: Duration,
+}
+
+/// One reserved handshake attempt against a [`PinGuard`], from
+/// [`PinGuard::begin_attempt`]. Must be handed back to
+/// [`PinGuard::complete_attempt`] exactly once; dropping it
+/// without completing leaks the reservation until rotation, which
+/// fails closed (fewer guesses), never open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PinAttempt {
+    generation: u64,
 }
 
 impl PinGuard {
@@ -940,6 +983,9 @@ impl PinGuard {
             token: generate_pairing_token(),
             created: now,
             failures: 0,
+            in_flight: 0,
+            exhausted: false,
+            generation: 0,
             locked_until: None,
             ttl,
             max_attempts: max_attempts.max(1),
@@ -973,11 +1019,12 @@ impl PinGuard {
         self.is_expired(now) || self.locked_until.is_some_and(|until| now >= until)
     }
 
-    /// Gate one handshake attempt. Callers must still record the
-    /// outcome with [`PinGuard::record_failure`] /
-    /// [`PinGuard::record_success`].
+    /// Gate one handshake attempt without reserving it. Prefer
+    /// [`PinGuard::begin_attempt`], which also counts the attempt
+    /// against the failure budget while it is in flight; this
+    /// check alone is a TOCTOU race under concurrent connections.
     pub fn authorize(&self, now: Instant) -> Result<()> {
-        if self.is_locked(now) {
+        if self.exhausted || self.is_locked(now) {
             return Err(NearbyError::Handshake(
                 "pairing locked after too many failed PIN attempts",
             ));
@@ -988,28 +1035,102 @@ impl PinGuard {
         Ok(())
     }
 
+    /// Reserve one handshake attempt: authorize it and count it
+    /// against the failure budget immediately, so at most
+    /// `max_attempts` guesses (failed + in-flight) can ever be
+    /// made against one PIN/token generation, however many
+    /// connections arrive in parallel. Complete the reservation
+    /// with [`PinGuard::complete_attempt`].
+    pub fn begin_attempt(&mut self, now: Instant) -> Result<PinAttempt> {
+        self.authorize(now)?;
+        if self.failures.saturating_add(self.in_flight) >= self.max_attempts {
+            return Err(NearbyError::Handshake(
+                "pairing locked after too many failed PIN attempts",
+            ));
+        }
+        self.in_flight = self.in_flight.saturating_add(1);
+        Ok(PinAttempt {
+            generation: self.generation,
+        })
+    }
+
+    /// Complete a reserved attempt. A failure spends budget (and
+    /// may trigger lockout/exhaustion); a success clears the
+    /// failure count — but only if the attempt still belongs to
+    /// the current, unexpired generation. A handshake that
+    /// succeeded against a secret that has since rotated or
+    /// expired is reported as an error so the caller drops the
+    /// channel instead of trusting it.
+    pub fn complete_attempt(
+        &mut self,
+        attempt: PinAttempt,
+        succeeded: bool,
+        now: Instant,
+    ) -> Result<()> {
+        self.in_flight = self.in_flight.saturating_sub(1);
+        if attempt.generation != self.generation {
+            return Err(NearbyError::Handshake("pairing PIN rotated"));
+        }
+        if succeeded {
+            if self.is_expired(now) {
+                return Err(NearbyError::Handshake("pairing PIN expired"));
+            }
+            if self.exhausted {
+                return Err(NearbyError::Handshake(
+                    "pairing locked after too many failed PIN attempts",
+                ));
+            }
+            self.failures = 0;
+            Ok(())
+        } else {
+            self.record_failure(now);
+            Ok(())
+        }
+    }
+
+    /// Attempts currently in flight (reserved, not yet completed).
+    pub fn in_flight(&self) -> u32 {
+        self.in_flight
+    }
+
     /// Record a failed handshake; returns true if this failure
     /// triggered the lockout.
     pub fn record_failure(&mut self, now: Instant) -> bool {
         self.failures = self.failures.saturating_add(1);
-        if self.failures >= self.max_attempts && !self.is_locked(now) {
+        if self.failures >= self.max_attempts && !self.exhausted {
+            self.exhausted = true;
             self.locked_until = Some(now + self.lockout);
             return true;
         }
         false
     }
 
+    /// Clear the failure count after a success. Never clears an
+    /// exhausted/locked guard: once the budget is spent, only
+    /// rotation makes pairing usable again.
     pub fn record_success(&mut self) {
-        self.failures = 0;
+        if !self.exhausted {
+            self.failures = 0;
+        }
     }
 
     /// Fresh PIN + token, failure count and lockout cleared.
     pub fn rotate(&mut self, now: Instant) {
+        // Best-effort wipe of the old secrets before dropping them.
+        // SAFETY: wiping to NUL bytes keeps the Strings valid
+        // UTF-8; both are replaced immediately below.
+        wipe(unsafe { self.pin.as_bytes_mut() });
+        wipe(unsafe { self.token.as_bytes_mut() });
         self.pin = generate_pin();
         self.token = generate_pairing_token();
         self.created = now;
         self.failures = 0;
+        self.exhausted = false;
+        self.generation = self.generation.wrapping_add(1);
         self.locked_until = None;
+        // in_flight is deliberately not reset: attempts begun
+        // under the old generation still occupy budget until they
+        // complete (and are then refused by generation check).
     }
 }
 
@@ -1610,11 +1731,17 @@ impl PakeInitiator {
     }
 
     fn start_with_ephemeral(secret: &str, x_wide: [u8; 64]) -> Result<(Self, Vec<u8>)> {
+        validate_pairing_secret(secret)?;
         let w_wide = pake_w_wide(secret);
+        let blind = spake2_m().mul_scalar_wide(&w_wide);
         let share = RistrettoPoint::basepoint()
             .mul_scalar_wide(&x_wide)
-            .add(&spake2_m().mul_scalar_wide(&w_wide));
-        if share.is_identity() {
+            .add(&blind);
+        // Identity share, an identity blind (w == 0), or a share
+        // equal to the blind (x == 0, which would make the shared
+        // element identity and the transcript the only secret)
+        // must never be sent.
+        if share.is_identity() || blind.is_identity() || share == blind {
             return Err(NearbyError::Handshake("PAKE share is identity"));
         }
         let p_a = share.compress();
@@ -1649,6 +1776,12 @@ impl PakeInitiator {
         let peer = RistrettoPoint::decompress(&p_b)
             .filter(|point| !point.is_identity())
             .ok_or(NearbyError::Handshake("invalid PAKE share"))?;
+        // pB == w*N would mean the responder ephemeral is zero;
+        // the shared element would be identity (rejected in
+        // pake_derive), but refuse the degenerate share directly.
+        if peer == spake2_n().mul_scalar_wide(&self.w_wide) {
+            return Err(NearbyError::Handshake("invalid PAKE share"));
+        }
         let shared = peer
             .sub(&spake2_n().mul_scalar_wide(&self.w_wide))
             .mul_scalar_wide(&self.x_wide);
@@ -1705,14 +1838,20 @@ impl PakeResponder {
             return Err(NearbyError::Handshake("pairing secret kind mismatch"));
         }
         let p_a: [u8; 32] = payload[1..].try_into().unwrap();
+        validate_pairing_secret(secret)?;
         let peer = RistrettoPoint::decompress(&p_a)
             .filter(|point| !point.is_identity())
             .ok_or(NearbyError::Handshake("invalid PAKE share"))?;
         let mut w_wide = pake_w_wide(secret);
+        if peer == spake2_m().mul_scalar_wide(&w_wide) {
+            wipe(&mut w_wide);
+            return Err(NearbyError::Handshake("invalid PAKE share"));
+        }
+        let blind = spake2_n().mul_scalar_wide(&w_wide);
         let share = RistrettoPoint::basepoint()
             .mul_scalar_wide(y_wide)
-            .add(&spake2_n().mul_scalar_wide(&w_wide));
-        if share.is_identity() {
+            .add(&blind);
+        if share.is_identity() || blind.is_identity() || share == blind {
             wipe(&mut w_wide);
             return Err(NearbyError::Handshake("PAKE share is identity"));
         }
@@ -2082,26 +2221,63 @@ pub fn responder_handshake_guarded(
     local: &LocalIdentity,
     guard: &Mutex<PinGuard>,
 ) -> Result<SecureChannel> {
-    let secrets: Vec<String> = {
-        let guard = guard.lock().unwrap();
-        if let Err(err) = guard.authorize(Instant::now()) {
-            let _ = write_raw_frame(&mut stream, FRAME_REJECT, &[]);
-            return Err(err);
+    // Reserve the attempt *before* releasing the lock: the
+    // reservation counts against the failure budget while the
+    // handshake runs, so parallel connections cannot each guess
+    // once before any failure is recorded (the previous
+    // authorize-then-record flow allowed exactly that).
+    let (attempt, mut secrets) = {
+        let mut guard = guard.lock().unwrap();
+        match guard.begin_attempt(Instant::now()) {
+            Ok(attempt) => (
+                attempt,
+                vec![guard.pin().to_string(), guard.token().to_string()],
+            ),
+            Err(err) => {
+                let _ = write_raw_frame(&mut stream, FRAME_REJECT, &[]);
+                return Err(err);
+            }
         }
-        vec![guard.pin().to_string(), guard.token().to_string()]
     };
+    // Bound the handshake itself, whatever timeout the caller set
+    // for the transfer phase: a peer that trickles PAKE/Noise
+    // frames must not hold a reserved attempt (or the receiver)
+    // indefinitely. Restored before returning the channel.
+    let prev_read_timeout = stream.read_timeout().ok().flatten();
+    let prev_write_timeout = stream.write_timeout().ok().flatten();
+    let _ = stream.set_read_timeout(Some(HANDSHAKE_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(HANDSHAKE_TIMEOUT));
     let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
-    match responder_handshake_with_secrets(stream, local, &secret_refs) {
-        Ok(channel) => {
-            guard.lock().unwrap().record_success();
+    let result = responder_handshake_with_secrets(stream, local, &secret_refs);
+    for secret in &mut secrets {
+        // SAFETY: wiping to NUL bytes keeps the String valid UTF-8;
+        // it is dropped immediately after.
+        wipe(unsafe { secret.as_bytes_mut() });
+    }
+    let succeeded = result.is_ok();
+    // Completion re-checks generation/expiry/exhaustion: a
+    // handshake that succeeded against a secret that rotated or
+    // expired mid-flight is refused and its channel dropped.
+    let completion = guard
+        .lock()
+        .unwrap()
+        .complete_attempt(attempt, succeeded, Instant::now());
+    match (result, completion) {
+        (Ok(channel), Ok(())) => {
+            let _ = channel.stream.set_read_timeout(prev_read_timeout);
+            let _ = channel.stream.set_write_timeout(prev_write_timeout);
             Ok(channel)
         }
-        Err(err) => {
-            guard.lock().unwrap().record_failure(Instant::now());
-            Err(err)
-        }
+        (Ok(_channel), Err(err)) => Err(err),
+        (Err(err), _) => Err(err),
     }
 }
+
+/// Deadline for one PAKE + Noise handshake in
+/// [`responder_handshake_guarded`]. Generous for LAN RTT plus the
+/// 50k-round PIN stretch on both sides; short enough that a
+/// trickling peer cannot hold a reserved PIN attempt hostage.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 
 fn responder_handshake_inner(
     stream: &mut TcpStream,
@@ -3178,6 +3354,87 @@ mod tests {
             assert!(responder.join().unwrap().is_err());
         }
         assert!(guard.lock().unwrap().is_locked(Instant::now()));
+    }
+
+    #[test]
+    fn pin_guard_reservations_bound_parallel_guesses() {
+        let t0 = Instant::now();
+        let mut guard = PinGuard::at(
+            "123456".into(),
+            t0,
+            Duration::from_secs(600),
+            3,
+            Duration::from_secs(300),
+        );
+        // Three in-flight attempts exhaust the budget: a fourth
+        // parallel guess is refused before any failure is recorded.
+        let a1 = guard.begin_attempt(t0).unwrap();
+        let a2 = guard.begin_attempt(t0).unwrap();
+        let a3 = guard.begin_attempt(t0).unwrap();
+        assert_eq!(guard.in_flight(), 3);
+        assert!(guard.begin_attempt(t0).is_err());
+        // Failures convert reservations into spent budget.
+        guard.complete_attempt(a1, false, t0).unwrap();
+        guard.complete_attempt(a2, false, t0).unwrap();
+        assert!(guard.begin_attempt(t0).is_err());
+        guard.complete_attempt(a3, false, t0).unwrap();
+        assert!(guard.is_locked(t0));
+        // Lockout elapsing does not revive the PIN, and neither
+        // does a stray success record: rotation is mandatory.
+        let t1 = t0 + Duration::from_secs(301);
+        assert!(guard.needs_rotation(t1));
+        assert!(guard.authorize(t1).is_err());
+        guard.record_success();
+        assert!(guard.authorize(t1).is_err());
+        guard.rotate(t1);
+        assert!(guard.authorize(t1).is_ok());
+    }
+
+    #[test]
+    fn pin_guard_rotation_invalidates_in_flight_success() {
+        let t0 = Instant::now();
+        let mut guard = PinGuard::at(
+            "123456".into(),
+            t0,
+            Duration::from_secs(600),
+            5,
+            Duration::from_secs(300),
+        );
+        let attempt = guard.begin_attempt(t0).unwrap();
+        guard.rotate(t0);
+        // Succeeded against the old secret: refused at completion,
+        // and the failure does not count against the new PIN.
+        assert!(guard.complete_attempt(attempt, true, t0).is_err());
+        assert_eq!(guard.failures(), 0);
+        assert_eq!(guard.in_flight(), 0);
+        // Expiry mid-flight likewise refuses a success.
+        let attempt = guard.begin_attempt(t0).unwrap();
+        let t1 = t0 + Duration::from_secs(601);
+        assert!(guard.complete_attempt(attempt, true, t1).is_err());
+    }
+
+    #[test]
+    fn pake_rejects_degenerate_ephemerals_and_malformed_secrets() {
+        // x == 0 / y == 0 ephemerals (share == blind point).
+        assert!(PakeInitiator::start_with_ephemeral("123456", [0u8; 64]).is_err());
+        let x = [7u8; 64];
+        let (_initiator, payload_a) = PakeInitiator::start_with_ephemeral("123456", x).unwrap();
+        assert!(PakeResponder::start_with_ephemeral("123456", &payload_a, [0u8; 64]).is_err());
+        // A peer share equal to w*M (zero-ephemeral initiator) is
+        // refused by the responder, and w*N by the initiator.
+        let w = pake_w_wide("123456");
+        let mut bad_a = vec![SECRET_KIND_PIN];
+        bad_a.extend_from_slice(&spake2_m().mul_scalar_wide(&w).compress());
+        assert!(PakeResponder::start_with_ephemeral("123456", &bad_a, [9u8; 64]).is_err());
+        let (initiator, _payload) = PakeInitiator::start_with_ephemeral("123456", x).unwrap();
+        let mut bad_b = spake2_n().mul_scalar_wide(&w).compress().to_vec();
+        bad_b.extend_from_slice(&[0u8; 32]);
+        assert!(initiator.finish(&bad_b).is_err());
+        // Malformed secrets: short ct1_ token would skip stretching.
+        assert!(PakeInitiator::start("ct1_short").is_err());
+        assert!(PakeInitiator::start("").is_err());
+        assert!(PakeInitiator::start(&"1".repeat(65)).is_err());
+        assert!(PakeResponder::start("ct1_zzzz", &payload_a).is_err());
     }
 
     #[test]

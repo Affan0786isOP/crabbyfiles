@@ -63,6 +63,10 @@ pub enum TlsError {
     BadFinished,
     /// Randomness source unavailable.
     NoRandomness,
+    /// The AEAD confidentiality limit for the current traffic
+    /// key is reached; a KeyUpdate must rotate the key before
+    /// any further record is protected/unprotected with it.
+    KeyUpdateRequired,
 }
 
 impl fmt::Display for TlsError {
@@ -74,6 +78,9 @@ impl fmt::Display for TlsError {
             TlsError::BadRecordMac => write!(f, "record authentication failed"),
             TlsError::BadFinished => write!(f, "Finished verify_data mismatch"),
             TlsError::NoRandomness => write!(f, "no randomness source available"),
+            TlsError::KeyUpdateRequired => {
+                write!(f, "AEAD record limit reached; KeyUpdate required")
+            }
         }
     }
 }
@@ -150,6 +157,20 @@ impl CipherSuite {
         match self {
             Self::Aes128GcmSha256 => 16,
             _ => 32,
+        }
+    }
+
+    /// Maximum records that may be protected with one traffic
+    /// key (RFC 8446 §5.5; draft-irtf-cfrg-aead-limits). For
+    /// AES-GCM this is 2^24 full-size records — reachable in a
+    /// single large download (~256 GiB at 16 KiB records, less
+    /// with small records), so it must be enforced, not assumed
+    /// unreachable. ChaCha20-Poly1305's limit is effectively the
+    /// 64-bit sequence space itself.
+    pub fn confidentiality_limit(self) -> u64 {
+        match self {
+            Self::Aes128GcmSha256 | Self::Aes256GcmSha384 => 1 << 24,
+            Self::ChaCha20Poly1305Sha256 => u64::MAX,
         }
     }
 
@@ -887,6 +908,9 @@ impl RecordProtector {
         plaintext: &[u8],
         padding_zeros: usize,
     ) -> Result<Vec<u8>> {
+        if self.sequence >= self.keys.suite.confidentiality_limit() {
+            return Err(TlsError::KeyUpdateRequired);
+        }
         if plaintext.len() + 1 + padding_zeros > MAX_RECORD_FRAGMENT {
             return Err(TlsError::Malformed("plaintext record too large"));
         }
@@ -905,7 +929,10 @@ impl RecordProtector {
             &inner,
             &header,
         );
-        self.sequence += 1;
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or(TlsError::KeyUpdateRequired)?;
         let mut record = header;
         record.extend_from_slice(&sealed);
         Ok(record)
@@ -946,6 +973,15 @@ impl RecordUnprotector {
     }
 
     pub fn decrypt_record(&mut self, record: &Record, header: &[u8]) -> Result<(u8, Vec<u8>)> {
+        // A peer that never KeyUpdates must not be able to make
+        // us decrypt past the AEAD limit under one key either.
+        // One record of grace past the limit is allowed so a
+        // KeyUpdate sent at the limit can still be received;
+        // the caller must refuse application data beyond the
+        // limit (see tls_client::TlsStream::fill).
+        if self.sequence > self.keys.suite.confidentiality_limit() {
+            return Err(TlsError::KeyUpdateRequired);
+        }
         if record.content_type != content_type::APPLICATION_DATA {
             return Err(TlsError::Malformed("encrypted record outer type"));
         }
@@ -959,7 +995,10 @@ impl RecordUnprotector {
                 header,
             )
             .ok_or(TlsError::BadRecordMac)?;
-        self.sequence += 1;
+        self.sequence = self
+            .sequence
+            .checked_add(1)
+            .ok_or(TlsError::KeyUpdateRequired)?;
         // Strip zero padding; last non-zero byte is the content type.
         let mut end = inner.len();
         while end > 0 && inner[end - 1] == 0 {
@@ -2169,6 +2208,56 @@ mod tests {
         // Oversized announced length is rejected before allocation.
         let huge = [23, 0x03, 0x03, 0xff, 0xff];
         assert!(matches!(decode_record(&huge), Err(TlsError::Malformed(_))));
+    }
+
+    #[test]
+    fn aead_record_limits_enforced() {
+        assert_eq!(
+            CipherSuite::Aes128GcmSha256.confidentiality_limit(),
+            1 << 24
+        );
+        assert_eq!(
+            CipherSuite::Aes256GcmSha384.confidentiality_limit(),
+            1 << 24
+        );
+        assert_eq!(
+            CipherSuite::ChaCha20Poly1305Sha256.confidentiality_limit(),
+            u64::MAX
+        );
+        let suite = CipherSuite::Aes128GcmSha256;
+        let secret = vec![42u8; suite.hash_len()];
+        let limit = suite.confidentiality_limit();
+        // Sender: last record under the key is allowed, the next
+        // is refused until KeyUpdate rotates the key.
+        let mut tx = RecordProtector::new(suite, &secret);
+        tx.sequence = limit - 1;
+        assert!(tx.encrypt(content_type::APPLICATION_DATA, b"x").is_ok());
+        assert_eq!(
+            tx.encrypt(content_type::APPLICATION_DATA, b"x"),
+            Err(TlsError::KeyUpdateRequired)
+        );
+        // Receiver: one grace record past the limit (for a
+        // KeyUpdate sent at the limit), then refusal.
+        let mut tx = RecordProtector::new(suite, &secret);
+        tx.sequence = limit;
+        // Forge the grace record by bypassing the sender limit:
+        // encrypt at limit-1 on a clone, then present it to a
+        // receiver already at the limit... nonce sequences must
+        // match, so instead drive both to the limit together.
+        let mut tx = RecordProtector::new(suite, &secret);
+        let mut rx = RecordUnprotector::new(suite, &secret);
+        tx.sequence = limit - 1;
+        rx.sequence = limit - 1;
+        let record = tx.encrypt(content_type::HANDSHAKE, b"key-update").unwrap();
+        assert!(rx.decrypt(&record).is_ok());
+        assert_eq!(rx.sequence(), limit);
+        // Further records under this key are refused by the
+        // receiver once past the grace record.
+        rx.sequence = limit + 1;
+        let mut tx = RecordProtector::new(suite, &secret);
+        tx.sequence = limit - 1;
+        let record = tx.encrypt(content_type::APPLICATION_DATA, b"x").unwrap();
+        assert_eq!(rx.decrypt(&record), Err(TlsError::KeyUpdateRequired));
     }
 
     #[test]

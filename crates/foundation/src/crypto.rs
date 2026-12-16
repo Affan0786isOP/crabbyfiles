@@ -18,10 +18,11 @@
 //! of this file check this crate-backed API against both the
 //! reference implementation and the RFC/FIPS test vectors.
 //!
-//! AES-GCM lives in [`crate::aes`] (RustCrypto `aes-gcm`); Ed25519 in
-//! [`crate::verify`] (`ed25519-dalek`). P-256, RSA, AES-CMAC/CCM are
-//! still our own code — see docs/DEPENDENCY_AUDIT.md for why and
-//! what is next.
+//! AES-GCM lives in [`crate::aes`] (RustCrypto `aes-gcm`, plus the
+//! `aes` block cipher under our CMAC/CCM constructions); Ed25519 in
+//! [`crate::verify`] (`ed25519-dalek`); P-256 ECDH in
+//! [`crate::p256`] (RustCrypto `p256`). RSA/ECDSA verification
+//! remain our own code — see docs/DEPENDENCY_AUDIT.md.
 
 /// Our own implementation, kept as labeled reference/fallback.
 /// Production code must use the crate-backed functions in this

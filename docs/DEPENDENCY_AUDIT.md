@@ -27,10 +27,12 @@ so there is no build that silently prefers hand-rolled crypto:
 | X25519 | `x25519-dalek =3.0.0` | `static_secrets,precomputed-tables,zeroize` |
 | Ed25519 sign/verify | `ed25519-dalek =3.0.0` | `fast,zeroize`; verification uses `verify_strict` |
 | ristretto255 group (nearby PAKE) | `curve25519-dalek =5.1.0` | Direct dep added for the SPAKE2-style PAKE; already in the tree at this version as the x25519/ed25519 backend, so no new package (lockfile diff is one line under `foundation`). Features `alloc,precomputed-tables,zeroize` — the set already enabled transitively; no `digest`/`rand_core`/`group` |
+| AES block cipher (under our CMAC/CCM) | `aes =0.9.4` | Added 2026-12-16; already in the tree as the `aes-gcm` backend, so no new package. No features; AES-NI where available, fixslicing software otherwise, replacing our non-constant-time S-box implementation in the SMB signing/encryption path. CMAC/CCM constructions remain ours, dual-run tested against the reference |
+| P-256 ECDH (TLS secp256r1) | `p256 =0.14.0` | Added 2026-12-16, feature `ecdh` only (no `getrandom`/`ecdsa`/`pkcs8`/`pem`); replaces our variable-time double-and-add secret scalar multiplication. Brings the RustCrypto elliptic-curve tree (elliptic-curve, primefield, primeorder, ff, group, crypto-bigint, sec1/der/const-oid/base16ct, wnaf, num-traits, autocfg) — the same versions the quarantined rustls prototype already resolved. ECDSA/RSA *verification* remain ours (public-key-only) until step 2 |
 
 - Our own implementations are kept, clearly labeled
   reference/fallback only: `foundation::crypto::reference`,
-  `foundation::aes::reference`, and `verify::*_reference`.
+  `foundation::aes::reference`, `foundation::p256::reference`, and `verify::*_reference`.
   Dual-run tests check the crate-backed API against the reference
   implementation and the RFC/FIPS/NIST vectors for every migrated
   primitive (hashes/HMAC/HKDF over varied lengths and key sizes,
@@ -39,7 +41,7 @@ so there is no build that silently prefers hand-rolled crypto:
   signature equality + rejection cases). The duplicate hand-rolled
   SHA-256 in `crabby-core` was removed; it delegates to
   `foundation::crypto` now.
-- Full tree: 8 direct + 34 transitive = 42 external crates, all
+- Full tree: 10 direct + 46 transitive = 56 external crates, all
   exact-pinned in `Cargo.lock`, all named at exact versions in the
   CI allowlist (`.github/workflows/ci.yml`), with `cargo audit
   --deny warnings` in the same job — replacing the old
@@ -52,12 +54,11 @@ so there is no build that silently prefers hand-rolled crypto:
   loongarch64 CPU-feature detection) — pure-Rust FFI declarations,
   no C compiled. Licenses are MIT/Apache-2.0/BSD-3-Clause class
   (plus Unicode-3.0 for `unicode-ident`).
-- Deliberately **not** migrated in this slice: P-256 ECDH/ECDSA
-  and RSA verify (still ours; `p256`/`rsa` adoption is the next
-  crypto follow-up), AES block cipher + AES-CMAC + AES-CCM (still
-  ours, production for SMB signing/encryption; no CMAC/CCM crate
-  was in this slice — adopting `cmac`/`ccm` or the `aes` block
-  cipher under our constructions is a named follow-up), and TLS
+- Deliberately **not** migrated yet: P-256 ECDSA verify and RSA
+  verify (still ours, public-key-only operations; `rsa` adoption
+  or the step-2 rustls switch removes them), the CMAC/CCM
+  constructions themselves (ours, over the `aes` block cipher;
+  adopting `cmac`/`ccm` crates is a possible follow-up), and TLS
   itself (step 2: rustls + own CryptoProvider glue).
 
 ## Step 2 status (prototype landed 2026-12-14, quarantined)
@@ -69,7 +70,7 @@ Full evaluation: `docs/RUSTLS_PROTOTYPE.md`. Summary:
   by default and everything real is behind the non-default
   `prototype` feature. No shipped crate depends on it; the app
   still uses our TLS 1.3 client, and the main lockfile/allowlist
-  (42 crates) is untouched. Quarantine also keeps rustls's
+  is untouched by the prototype. Quarantine also keeps rustls's
   optional aws-lc-rs/ring lockfile metadata out of the shipped
   tree.
 - Provider chosen for the prototype: **rustls 0.23.48**
@@ -86,8 +87,10 @@ Full evaluation: `docs/RUSTLS_PROTOTYPE.md`. Summary:
   PQ hybrid; watch), graviola/rustls-graviola 0.4.6 (s2n-bignum
   assembler, x86_64/aarch64 + modern CPU features only — breaks
   identical-everywhere; watch).
-- Evidence: 9 hermetic loopback interop tests in CI (TLS 1.2+1.3,
-  RSA+ECDSA, untrusted/wrong-host rejection, suite/group pinning)
+- Evidence: 13 hermetic loopback interop tests in CI (TLS 1.2+1.3,
+  RSA+ECDSA, untrusted/wrong-host rejection, suite/group pinning,
+  AEAD record-limit correction, config hardening, handshake
+  deadline, `connect_over` seam)
   plus manual OpenSSL `s_server` interop in all four
   RSA/ECDSA × TLS 1.2/1.3 combinations. Real public servers not
   yet tested (dev VM egress is proxied); Windows/macOS feature
@@ -103,9 +106,11 @@ Full evaluation: `docs/RUSTLS_PROTOTYPE.md`. Summary:
   `docs/RUSTLS_PROTOTYPE.md`): rustls-rustcrypto is a pre-release
   whose README says do not use in production and the glue is
   unaudited; Windows/macOS native root-store loading missing;
-  no post-quantum hybrid; provider sharp edges
-  (`confidentiality_limit: u64::MAX`, `paste`, second randomness
-  path via getrandom); `crabby-core::net` integration, binary
+  no post-quantum hybrid; provider sharp edges (`paste`
+  unmaintained, second randomness path via getrandom — the
+  `confidentiality_limit: u64::MAX` edge is fixed in our wrapper,
+  which now carries corrected AES-GCM suite limits); caller
+  integration behind the `connect`/`connect_over` seam, binary
   size, and a real-server sweep not done; rustls 0.24 still dev.
 
 Criteria per ADR 0002: pure Rust (no C/C++ FFI, no native build

@@ -107,10 +107,10 @@ pub use nearby::{
     parse_pairing_payload, receive_files, receive_once, receive_once_with_control,
     responder_handshake, responder_handshake_guarded, responder_handshake_with_secrets,
     secret_kind, send_files, send_files_with_control, verify_pin, DeviceIdentity, DnsPacket,
-    FileMeta, LocalIdentity, NearbyError, PairingInfo, PakeInitiator, PakeResponder, PinGuard,
-    SecureChannel, StaticKeypair, TransferControl, TransferHeader, TransferProgress, TransferState,
-    TrustAssessment, TrustStore, TrustedDevice, PIN_LOCKOUT_SECS, PIN_MAX_ATTEMPTS, PIN_TTL_SECS,
-    PROTOCOL_VERSION, SERVICE_TYPE,
+    FileMeta, LocalIdentity, NearbyError, PairingInfo, PakeInitiator, PakeResponder, PinAttempt,
+    PinGuard, SecureChannel, StaticKeypair, TransferControl, TransferHeader, TransferProgress,
+    TransferState, TrustAssessment, TrustStore, TrustedDevice, HANDSHAKE_TIMEOUT, PIN_LOCKOUT_SECS,
+    PIN_MAX_ATTEMPTS, PIN_TTL_SECS, PROTOCOL_VERSION, SERVICE_TYPE,
 };
 pub use opqueue::{
     default_copy_workers, ConflictAnswer, ConflictChoice, JobControl, JobKind, JobOutcome, OpEvent,
