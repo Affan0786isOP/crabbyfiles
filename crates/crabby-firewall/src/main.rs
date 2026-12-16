@@ -578,39 +578,9 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     let mut p = Painter::new(fb);
     p.set_scale(scale);
 
-    if t.is_glass() {
-        p.rounded_rect_gradient(
-            Rect::new(0.0, 0.0, w, h),
-            0.0,
-            Color::rgb(0x1e, 0x3a, 0x5f),
-            Color::rgb(0x10, 0x1e, 0x33),
-        );
-        p.circle(Point::new(w * 0.88, h * 0.10), 170.0, BRAND.with_alpha(30));
-        p.circle(
-            Point::new(w * 0.06, h * 0.92),
-            140.0,
-            Color::rgb(0x4c, 0xc2, 0xff).with_alpha(24),
-        );
-    } else {
-        p.clear(t.background);
-    }
+    suite::draw_background(&mut p, w, h, t.kind, &suite::palette(t.kind));
 
-    // Header: crab mark + title.
-    let cy = 38.0;
-    p.circle(Point::new(44.0, cy), 17.0, BRAND);
-    p.circle(Point::new(38.0, cy - 5.0), 3.2, Color::WHITE);
-    p.circle(Point::new(50.0, cy - 5.0), 3.2, Color::WHITE);
-    p.circle(
-        Point::new(38.0, cy - 5.0),
-        1.5,
-        Color::rgb(0x1b, 0x1b, 0x1b),
-    );
-    p.circle(
-        Point::new(50.0, cy - 5.0),
-        1.5,
-        Color::rgb(0x1b, 0x1b, 0x1b),
-    );
-    text.draw(&mut p, "Crabby Firewall", 72.0, 36.0, 22.0, t.text);
+    // OS header band (shared suite chrome) drawn after subtitle below.
     let findings = crabby_firewall::analysis::analyze_rules(&app.snap.rules);
     let issue_note = if findings.is_empty() {
         String::new()
@@ -631,45 +601,20 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
             issue_note
         )
     };
-    text.draw(
-        &mut p,
-        &text.fit(&sub, 13.0, l.theme_btns[0].x() - 88.0),
-        73.0,
-        58.0,
-        13.0,
-        t.text_muted,
-    );
 
-    // Theme segmented + Refresh.
-    let seg = Rect::new(l.theme_btns[0].x(), l.theme_btns[0].y(), 64.0 * 3.0, 36.0);
-    p.rounded_rect(seg, 10.0, t.control);
-    p.border(seg, 10.0, 1.0, t.border);
-    for (i, (label, kind)) in [
-        ("Light", ThemeKind::Light),
-        ("Dark", ThemeKind::Dark),
-        ("Glass", ThemeKind::Glass),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let r = l.theme_btns[i];
-        if t.kind == *kind {
-            suite::button_surface(
-                &mut p,
-                Rect::new(r.x() + 3.0, r.y() + 3.0, r.width() - 6.0, r.height() - 6.0),
-                suite::Btn::Accent,
-                &suite::palette(t.kind),
-                suite::BtnState::default(),
-            );
-        }
-        let col = if t.kind == *kind {
-            Color::WHITE
-        } else {
-            t.text_muted
-        };
-        text.draw_center(&mut p, label, r.center().x, r.center().y + 5.0, 13.0, col);
-    }
-    button(app, text, &mut p, l.refresh_btn, "Refresh", 0);
+    suite::draw_os_header(
+        &mut p,
+        w,
+        "Crabby Firewall",
+        &sub,
+        t.kind,
+        &suite::palette(t.kind),
+        l.theme_btns,
+        l.refresh_btn,
+        l.refresh_btn.contains(app.hover),
+        &|p, s, x, y, size, c| text.draw(p, s, x, y, size, c),
+        &|s, size| text.width(s, size),
+    );
 
     draw_cards(app, text, &mut p, &l);
 
@@ -983,6 +928,36 @@ fn draw_table(app: &App, text: &Text, p: &mut Painter, l: &Layout, vis: &[&Rule]
             cols.remote_x,
             base,
             13.0,
+            t.text_muted,
+        );
+    }
+    // Summary strip in the unused table space (short rule lists
+    // otherwise leave a large blank panel): direction/profile
+    // counts for the visible rules, pinned to the table foot.
+    let shown = vis.len().min(page);
+    let used_h = 4.0 + shown as f32 * row_h();
+    if l.rows_area.height() - used_h > 36.0 {
+        let inbound = vis
+            .iter()
+            .filter(|r| r.direction.label() == "Inbound")
+            .count();
+        let outbound = vis.len() - inbound;
+        let sy = l.table.bottom() - 46.0;
+        p.line(
+            Point::new(l.table.x() + 12.0, sy - 18.0),
+            Point::new(l.table.right() - 12.0, sy - 18.0),
+            1.0,
+            t.border,
+        );
+        text.draw(
+            p,
+            &format!(
+                "{} inbound  ·  {} outbound  ·  changes ask for root/admin before anything runs",
+                inbound, outbound
+            ),
+            l.table.x() + 16.0,
+            sy,
+            12.5,
             t.text_muted,
         );
     }
