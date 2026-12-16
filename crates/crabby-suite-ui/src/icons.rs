@@ -964,7 +964,33 @@ pub fn draw_app_tile_icon(
     size: f32,
 ) {
     let r = Rect::new(center.x - size / 2.0, center.y - size / 2.0, size, size);
-    p.rounded_rect(r, size * 0.24, chrome::hex(tint));
+    // Layered app-icon tile: soft shadow, gradient tint (lit from
+    // above), hairline rim and top sheen — same material language
+    // as chrome cards/buttons.
+    let base = chrome::hex(tint);
+    p.shadow(
+        r,
+        size * 0.24,
+        Point::new(0.0, size * 0.045),
+        size * 0.14,
+        Color::BLACK.with_alpha(56),
+    );
+    p.rounded_rect_gradient(
+        r,
+        size * 0.24,
+        base.lerp(Color::WHITE, 0.22),
+        base.lerp(Color::BLACK, 0.10),
+    );
+    p.border(r, size * 0.24, 1.0, Color::WHITE.with_alpha(64));
+    p.fill_rect(
+        Rect::new(
+            r.x() + size * 0.24,
+            r.y() + 1.0,
+            (size - size * 0.48).max(0.0),
+            1.0,
+        ),
+        Color::WHITE.with_alpha(110),
+    );
     match initial {
         Some(c) => {
             let s = c.to_uppercase().to_string();
