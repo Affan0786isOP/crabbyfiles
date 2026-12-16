@@ -751,19 +751,41 @@ impl Shell {
                 match effect {
                     Effect::Theme => self.theme = theme_for(&self.settings.theme),
                     Effect::Volume => {
-                        if apply_volume(&self.settings) {
-                            status.push_str(" (applied)");
-                        } else {
-                            status.push_str(" (stored; no wpctl/pactl backend)");
-                        }
+                        status.push_str(&platform_backend_suffix(
+                            "sound.volume",
+                            |platform, caps| {
+                                crabby_shell::settings_backends_platform::plan_volume_for(
+                                    platform,
+                                    caps,
+                                    self.settings.volume_pct,
+                                    self.settings.muted,
+                                )
+                            },
+                        ));
                     }
                     Effect::Brightness => {
-                        if apply_brightness(self.settings.brightness_pct) {
-                            status.push_str(" (applied)");
-                            self.snapshot = settings::snapshot();
+                        let platform = crabby_shell::settings_display::Platform::current();
+                        if platform == crabby_shell::settings_display::Platform::Linux {
+                            status.push_str(
+                                &crabby_shell::settings_backends::apply_brightness(
+                                    std::path::Path::new("/sys/class/backlight"),
+                                    self.settings.brightness_pct,
+                                )
+                                .suffix(),
+                            );
                         } else {
-                            status.push_str(" (stored; backlight not writable)");
+                            status.push_str(&platform_backend_suffix(
+                                "display.brightness",
+                                |platform, caps| {
+                                    crabby_shell::settings_backends_platform::plan_brightness_for(
+                                        platform,
+                                        caps,
+                                        self.settings.brightness_pct,
+                                    )
+                                },
+                            ));
                         }
+                        self.snapshot = settings::snapshot();
                     }
                     Effect::PowerPlan => {
                         if settings::apply_power_plan(&self.settings.power_plan) {
@@ -779,31 +801,36 @@ impl Shell {
                         ));
                         status.push_str(" (notification server updated)");
                     }
+                    // Radio toggles reach here only after the UI
+                    // confirmation dialog (wifi/airplane) or as the
+                    // direct toggle action (bluetooth).
                     Effect::Wifi => {
-                        status.push_str(if run_plan(&quick::wifi_commands(self.settings.wifi)) {
-                            " (applied via nmcli)"
-                        } else {
-                            " (stored; nmcli unavailable)"
-                        });
+                        status.push_str(&settings::wifi_backend_suffix(self.settings.wifi, true));
                     }
                     Effect::Bluetooth => {
-                        status.push_str(
-                            if run_plan(&quick::bluetooth_commands(self.settings.bluetooth_enabled))
-                            {
-                                " (applied)"
-                            } else {
-                                " (stored; nmcli/rfkill unavailable)"
+                        status.push_str(&platform_backend_suffix(
+                            "bluetooth.enabled",
+                            |platform, caps| {
+                                crabby_shell::settings_backends_platform::plan_bluetooth_for(
+                                    platform,
+                                    caps,
+                                    self.settings.bluetooth_enabled,
+                                )
                             },
-                        );
+                        ));
+                        self.snapshot = settings::snapshot();
                     }
                     Effect::Airplane => {
-                        status.push_str(
-                            if run_plan(&quick::airplane_commands(self.settings.airplane_mode)) {
-                                " (applied)"
-                            } else {
-                                " (stored; nmcli/rfkill unavailable)"
+                        status.push_str(&platform_backend_suffix(
+                            "network.airplane",
+                            |platform, caps| {
+                                crabby_shell::settings_backends_platform::plan_airplane_for(
+                                    platform,
+                                    caps,
+                                    self.settings.airplane_mode,
+                                )
                             },
-                        );
+                        ));
                     }
                     Effect::DisplayMode => {
                         if settings::apply_display_mode(&self.snapshot, &self.settings) {
@@ -814,15 +841,6 @@ impl Shell {
                         }
                     }
                     Effect::None => {}
-                }
-                if id == "bluetooth.enabled" {
-                    let args = settings::rfkill_bluetooth_args(self.settings.bluetooth_enabled);
-                    if run_ok(args[0], &args[1..]) {
-                        status.push_str(" (applied via rfkill)");
-                    } else {
-                        status.push_str(" (stored; rfkill unavailable)");
-                    }
-                    self.snapshot = settings::snapshot();
                 }
             }
         }
@@ -841,46 +859,22 @@ impl Shell {
     }
 }
 
-/// Try argv plans in order until one exits successfully.
-fn run_plan(plans: &[Vec<String>]) -> bool {
-    plans.iter().any(|argv| {
-        !argv.is_empty()
-            && run_ok(
-                &argv[0],
-                &argv[1..].iter().map(String::as_str).collect::<Vec<_>>(),
-            )
-    })
-}
-fn run_ok(cmd: &str, args: &[&str]) -> bool {
-    Command::new(cmd)
-        .args(args)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
-}
-fn apply_volume(s: &Settings) -> bool {
-    let pct = format!("{}%", s.volume_pct);
-    let mute = if s.muted { "1" } else { "0" };
-    run_ok("wpctl", &["set-mute", "@DEFAULT_AUDIO_SINK@", mute])
-        && run_ok("wpctl", &["set-volume", "@DEFAULT_AUDIO_SINK@", &pct])
-        || run_ok("pactl", &["set-sink-mute", "@DEFAULT_SINK@", mute])
-            && run_ok("pactl", &["set-sink-volume", "@DEFAULT_SINK@", &pct])
-}
-fn apply_brightness(pct: u8) -> bool {
-    let Ok(rd) = std::fs::read_dir("/sys/class/backlight") else {
-        return false;
-    };
-    for e in rd.flatten() {
-        if let Ok(max) = std::fs::read_to_string(e.path().join("max_brightness")) {
-            if let Ok(max) = max.trim().parse::<u64>() {
-                let v = (max * pct as u64 + 50) / 100;
-                return std::fs::write(e.path().join("brightness"), v.to_string()).is_ok();
-            }
-        }
-    }
-    false
+/// Build + execute a platform backend plan for a Settings effect
+/// and render the honest status suffix (shared with the agent API
+/// path in settings.rs, so GUI and agent writes cannot drift).
+fn platform_backend_suffix(
+    id: &str,
+    build: impl FnOnce(
+        crabby_shell::settings_display::Platform,
+        &crabby_shell::settings_backends_platform::ToolCaps,
+    ) -> crabby_shell::settings_backends::BackendPlan,
+) -> String {
+    let platform = crabby_shell::settings_display::Platform::current();
+    let caps = crabby_shell::settings_backends_platform::ToolCaps::probe(
+        &crabby_shell::settings_backends::path_dirs(),
+    );
+    let plan = build(platform, &caps);
+    settings::backend_plan_suffix(platform, id, &plan, true)
 }
 
 // ---------- layout ----------

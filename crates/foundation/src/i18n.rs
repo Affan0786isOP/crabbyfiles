@@ -143,29 +143,156 @@ impl PluralCategory {
 }
 
 /// CLDR cardinal plural category for `count` in `language`.
-/// Covers en/es/fr/de/ru/ja/ar; unknown languages use the English rule.
+/// Covers the shipped catalog languages plus the common CLDR
+/// families (no-plural, one/other, Slavic few/many, Polish,
+/// Czech/Slovak, Lithuanian, Latvian, Romanian, Hebrew, Hindi,
+/// Italian/Spanish millions); unknown languages use the English
+/// rule. Rules follow CLDR cardinal definitions for integer
+/// counts, with non-integers falling to `other` where CLDR says so.
 pub fn plural_category(language: &str, count: f64) -> PluralCategory {
     use PluralCategory::*;
     let n = count.abs();
     let i = n.trunc() as i64;
     let is_int = (n - i as f64).abs() < f64::EPSILON;
     match language {
-        // Japanese (and other no-plural languages): always other.
-        "ja" | "zh" | "ko" | "vi" | "th" | "id" | "ms" => Other,
-        // French/Portuguese: 0 and 1 are "one".
-        "fr" | "pt" => {
+        // No-plural languages: always other.
+        "ja" | "zh" | "ko" | "vi" | "th" | "id" | "ms" | "lo" | "km" | "my" | "bo" | "dz"
+        | "jv" | "su" | "yo" | "ig" => Other,
+        // French/Portuguese/Hindi: 0 and 1 are "one"
+        // (CLDR hi: i = 0 or n = 1; fr/pt: i = 0,1).
+        "fr" | "pt" | "hi" | "bn" | "gu" | "kn" | "mr" | "pa" | "ta" | "te" | "as" | "or"
+        | "ml" | "am" | "fa" | "zu" | "ak" | "ln" | "mg" | "ti" | "wa" => {
             if i == 0 || i == 1 {
                 One
             } else {
                 Other
             }
         }
-        // Spanish: 1 is one; exact millions are many.
-        "es" => {
+        // Spanish/Italian/Catalan: 1 is one; exact millions are many.
+        "es" | "it" | "ca" => {
             if n == 1.0 {
                 One
             } else if is_int && i != 0 && i % 1_000_000 == 0 {
                 Many
+            } else {
+                Other
+            }
+        }
+        // Polish: one / few (2-4, not 12-14) / many.
+        "pl" => {
+            if !is_int {
+                return Other;
+            }
+            let (mod10, mod100) = (i % 10, i % 100);
+            if i == 1 {
+                One
+            } else if (2..=4).contains(&mod10) && !(12..=14).contains(&mod100) {
+                Few
+            } else if i != 1
+                && ((0..=1).contains(&mod10)
+                    || (5..=9).contains(&mod10)
+                    || (12..=14).contains(&mod100))
+            {
+                Many
+            } else {
+                Other
+            }
+        }
+        // Czech/Slovak: one / few (2-4) / many (non-integers).
+        "cs" | "sk" => {
+            if !is_int {
+                Many
+            } else if i == 1 {
+                One
+            } else if (2..=4).contains(&i) {
+                Few
+            } else {
+                Other
+            }
+        }
+        // Lithuanian: one (ends 1, not 11) / few (ends 2-9, not
+        // 12-19) / many (non-integers).
+        "lt" => {
+            if !is_int {
+                return Many;
+            }
+            let (mod10, mod100) = (i % 10, i % 100);
+            if mod10 == 1 && !(11..=19).contains(&mod100) {
+                One
+            } else if (2..=9).contains(&mod10) && !(11..=19).contains(&mod100) {
+                Few
+            } else {
+                Other
+            }
+        }
+        // Latvian: zero (ends 0 or 11-19) / one (ends 1, not 11).
+        "lv" => {
+            if !is_int {
+                return Other;
+            }
+            let (mod10, mod100) = (i % 10, i % 100);
+            if mod10 == 0 || (11..=19).contains(&mod100) {
+                Zero
+            } else if mod10 == 1 && mod100 != 11 {
+                One
+            } else {
+                Other
+            }
+        }
+        // Romanian/Moldovan: one / few (0 or ends 1-19) / other.
+        "ro" | "mo" => {
+            if !is_int {
+                return Few;
+            }
+            let mod100 = i % 100;
+            if i == 1 {
+                One
+            } else if i == 0 || (1..=19).contains(&mod100) {
+                Few
+            } else {
+                Other
+            }
+        }
+        // Hebrew: one / two / many (multiples of 10 above 10).
+        "he" | "iw" => {
+            if n == 1.0 {
+                One
+            } else if n == 2.0 {
+                Two
+            } else if is_int && i > 10 && i % 10 == 0 {
+                Many
+            } else {
+                Other
+            }
+        }
+        // Slovenian: one / two / few (3-4 endings) / other.
+        "sl" => {
+            if !is_int {
+                return Other;
+            }
+            match i % 100 {
+                1 => One,
+                2 => Two,
+                3 | 4 => Few,
+                _ => Other,
+            }
+        }
+        // Croatian/Serbian/Bosnian: like Russian but non-integers
+        // with a 2-4 fraction digit are few; integers follow ru.
+        "hr" | "sr" | "bs" | "sh" => {
+            if !is_int {
+                let frac10 = ((n * 10.0).round() as i64) % 10;
+                return if (2..=4).contains(&frac10) {
+                    Few
+                } else {
+                    Other
+                };
+            }
+            let (mod10, mod100) = (i % 10, i % 100);
+            if mod10 == 1 && mod100 != 11 {
+                One
+            } else if (2..=4).contains(&mod10) && !(12..=14).contains(&mod100) {
+                Few
             } else {
                 Other
             }
@@ -355,56 +482,91 @@ fn render_template(template: &str, args: &[(&str, &str)]) -> String {
 
 // ---------- Number formatting ----------
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Grouping {
+    /// 1,234,567
+    Western,
+    /// Indian system: 12,34,567 (lakh/crore grouping).
+    Indian,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Digits {
+    Latin,
+    /// Arabic-Indic ٠١٢ (ar).
+    ArabicIndic,
+    /// Extended Arabic-Indic ۰۱۲ (fa, ur, ps).
+    ExtendedArabicIndic,
+}
+
 struct NumberStyle {
     group: &'static str,
     decimal: &'static str,
-    arabic_digits: bool,
+    grouping: Grouping,
+    digits: Digits,
 }
 
 fn number_style(locale: &Locale) -> NumberStyle {
+    use Digits::*;
+    use Grouping::*;
+    let style = |group, decimal, grouping, digits| NumberStyle {
+        group,
+        decimal,
+        grouping,
+        digits,
+    };
     match locale.language.as_str() {
-        "de" | "es" | "it" | "nl" | "pt" => NumberStyle {
-            group: ".",
-            decimal: ",",
-            arabic_digits: false,
-        },
-        "fr" => NumberStyle {
-            group: "\u{202f}",
-            decimal: ",",
-            arabic_digits: false,
-        },
-        "ru" | "uk" | "pl" | "cs" => NumberStyle {
-            group: "\u{00a0}",
-            decimal: ",",
-            arabic_digits: false,
-        },
-        "ar" => NumberStyle {
-            group: "\u{066c}",
-            decimal: "\u{066b}",
-            arabic_digits: true,
-        },
-        // en, ja, zh, ko and everything else: 1,234.56
-        _ => NumberStyle {
-            group: ",",
-            decimal: ".",
-            arabic_digits: false,
-        },
+        "de" | "es" | "it" | "nl" | "pt" | "da" | "id" | "tr" | "vi" | "el" | "hr" | "sr"
+        | "bs" | "sl" | "ro" | "lt" => style(".", ",", Western, Latin),
+        "fr" => style("\u{202f}", ",", Western, Latin),
+        "ru" | "uk" | "pl" | "cs" | "sk" | "sv" | "fi" | "nb" | "nn" | "no" | "et" | "lv"
+        | "hu" | "bg" | "mk" | "be" | "kk" | "uz" => style("\u{00a0}", ",", Western, Latin),
+        "ar" => style("\u{066c}", "\u{066b}", Western, ArabicIndic),
+        "fa" | "ur" | "ps" => style("\u{066c}", "\u{066b}", Western, ExtendedArabicIndic),
+        // Indian numbering system grouping (hi-IN and friends).
+        "hi" | "bn" | "ta" | "te" | "mr" | "gu" | "pa" | "kn" | "ml" | "or" | "as" | "ne" => {
+            style(",", ".", Indian, Latin)
+        }
+        // en, ja, zh, ko, he and everything else: 1,234.56
+        _ => style(",", ".", Western, Latin),
     }
 }
 
-fn shape_digits(s: &str, arabic: bool) -> String {
-    if !arabic {
-        return s.to_string();
-    }
+fn shape_digits(s: &str, digits: Digits) -> String {
+    let base = match digits {
+        Digits::Latin => return s.to_string(),
+        Digits::ArabicIndic => 0x0660,
+        Digits::ExtendedArabicIndic => 0x06F0,
+    };
     s.chars()
         .map(|c| {
             if c.is_ascii_digit() {
-                char::from_u32(0x0660 + (c as u32 - '0' as u32)).unwrap_or(c)
+                char::from_u32(base + (c as u32 - '0' as u32)).unwrap_or(c)
             } else {
                 c
             }
         })
         .collect()
+}
+
+fn group_integer(int_part: &str, style: &NumberStyle) -> String {
+    let mut grouped = String::new();
+    let len = int_part.len();
+    for (idx, c) in int_part.chars().enumerate() {
+        let from_right = len - idx;
+        let boundary = match style.grouping {
+            Grouping::Western => idx > 0 && from_right % 3 == 0,
+            // Last group of 3, then groups of 2: 12,34,567.
+            Grouping::Indian => {
+                idx > 0 && (from_right == 3 || (from_right > 3 && (from_right - 3) % 2 == 0))
+            }
+        };
+        if boundary {
+            grouped.push_str(style.group);
+        }
+        grouped.push(c);
+    }
+    grouped
 }
 
 /// Format with thousands grouping and exactly `decimals` fraction digits,
@@ -426,13 +588,7 @@ pub fn format_number(locale: &Locale, value: f64, decimals: usize) -> String {
         Some((i, f)) => (i.to_string(), Some(f.to_string())),
         None => (rendered, None),
     };
-    let mut grouped = String::new();
-    for (idx, c) in int_part.chars().enumerate() {
-        if idx > 0 && (int_part.len() - idx) % 3 == 0 {
-            grouped.push_str(style.group);
-        }
-        grouped.push(c);
-    }
+    let grouped = group_integer(&int_part, &style);
     let mut out = String::new();
     if negative {
         out.push('-');
@@ -442,7 +598,7 @@ pub fn format_number(locale: &Locale, value: f64, decimals: usize) -> String {
         out.push_str(style.decimal);
         out.push_str(&frac);
     }
-    shape_digits(&out, style.arabic_digits)
+    shape_digits(&out, style.digits)
 }
 
 pub fn format_integer(locale: &Locale, value: i64) -> String {
@@ -555,6 +711,157 @@ const MONTHS_SHORT: &[(&str, [&str; 12])] = &[
             "ديسمبر",
         ],
     ),
+    (
+        "pt",
+        [
+            "jan.", "fev.", "mar.", "abr.", "mai.", "jun.", "jul.", "ago.", "set.", "out.", "nov.",
+            "dez.",
+        ],
+    ),
+    (
+        "it",
+        [
+            "gen", "feb", "mar", "apr", "mag", "giu", "lug", "ago", "set", "ott", "nov", "dic",
+        ],
+    ),
+    (
+        "nl",
+        [
+            "jan", "feb", "mrt", "apr", "mei", "jun", "jul", "aug", "sep", "okt", "nov", "dec",
+        ],
+    ),
+    (
+        "pl",
+        [
+            "sty", "lut", "mar", "kwi", "maj", "cze", "lip", "sie", "wrz", "paź", "lis", "gru",
+        ],
+    ),
+    (
+        "cs",
+        [
+            "led", "úno", "bře", "dub", "kvě", "čvn", "čvc", "srp", "zář", "říj", "lis", "pro",
+        ],
+    ),
+    (
+        "uk",
+        [
+            "січ.",
+            "лют.",
+            "бер.",
+            "квіт.",
+            "трав.",
+            "черв.",
+            "лип.",
+            "серп.",
+            "вер.",
+            "жовт.",
+            "лист.",
+            "груд.",
+        ],
+    ),
+    (
+        "hi",
+        [
+            "जन॰",
+            "फ़र॰",
+            "मार्च",
+            "अप्रैल",
+            "मई",
+            "जून",
+            "जुल॰",
+            "अग॰",
+            "सित॰",
+            "अक्टू॰",
+            "नव॰",
+            "दिस॰",
+        ],
+    ),
+    (
+        "zh",
+        [
+            "1月", "2月", "3月", "4月", "5月", "6月", "7月", "8月", "9月", "10月", "11月", "12月",
+        ],
+    ),
+    (
+        "ko",
+        [
+            "1월", "2월", "3월", "4월", "5월", "6월", "7월", "8월", "9월", "10월", "11월", "12월",
+        ],
+    ),
+    (
+        "tr",
+        [
+            "Oca", "Şub", "Mar", "Nis", "May", "Haz", "Tem", "Ağu", "Eyl", "Eki", "Kas", "Ara",
+        ],
+    ),
+    (
+        "id",
+        [
+            "Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des",
+        ],
+    ),
+    (
+        "sv",
+        [
+            "jan.", "feb.", "mars", "apr.", "maj", "juni", "juli", "aug.", "sep.", "okt.", "nov.",
+            "dec.",
+        ],
+    ),
+    (
+        "da",
+        [
+            "jan.", "feb.", "mar.", "apr.", "maj", "jun.", "jul.", "aug.", "sep.", "okt.", "nov.",
+            "dec.",
+        ],
+    ),
+    (
+        "fi",
+        [
+            "tammi", "helmi", "maalis", "huhti", "touko", "kesä", "heinä", "elo", "syys", "loka",
+            "marras", "joulu",
+        ],
+    ),
+    (
+        "nb",
+        [
+            "jan.", "feb.", "mars", "apr.", "mai", "juni", "juli", "aug.", "sep.", "okt.", "nov.",
+            "des.",
+        ],
+    ),
+    (
+        "el",
+        [
+            "Ιαν", "Φεβ", "Μαρ", "Απρ", "Μάι", "Ιουν", "Ιουλ", "Αυγ", "Σεπ", "Οκτ", "Νοε", "Δεκ",
+        ],
+    ),
+    (
+        "he",
+        [
+            "ינו׳", "פבר׳", "מרץ", "אפר׳", "מאי", "יוני", "יולי", "אוג׳", "ספט׳", "אוק׳", "נוב׳",
+            "דצמ׳",
+        ],
+    ),
+    (
+        "ro",
+        [
+            "ian.", "feb.", "mar.", "apr.", "mai", "iun.", "iul.", "aug.", "sept.", "oct.", "nov.",
+            "dec.",
+        ],
+    ),
+    (
+        "hu",
+        [
+            "jan.", "febr.", "márc.", "ápr.", "máj.", "jún.", "júl.", "aug.", "szept.", "okt.",
+            "nov.", "dec.",
+        ],
+    ),
+    (
+        "vi",
+        [
+            "thg 1", "thg 2", "thg 3", "thg 4", "thg 5", "thg 6", "thg 7", "thg 8", "thg 9",
+            "thg 10", "thg 11", "thg 12",
+        ],
+    ),
 ];
 
 pub fn month_name_short(locale: &Locale, month: u32) -> &'static str {
@@ -565,6 +872,99 @@ pub fn month_name_short(locale: &Locale, month: u32) -> &'static str {
     table.1[((month.max(1).min(12)) - 1) as usize]
 }
 
+/// Short weekday names, Sunday first (matching [`Date::weekday`]).
+const WEEKDAYS_SHORT: &[(&str, [&str; 7])] = &[
+    ("en", ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]),
+    ("de", ["So", "Mo", "Di", "Mi", "Do", "Fr", "Sa"]),
+    ("es", ["dom", "lun", "mar", "mié", "jue", "vie", "sáb"]),
+    (
+        "fr",
+        ["dim.", "lun.", "mar.", "mer.", "jeu.", "ven.", "sam."],
+    ),
+    ("ru", ["вс", "пн", "вт", "ср", "чт", "пт", "сб"]),
+    ("ja", ["日", "月", "火", "水", "木", "金", "土"]),
+    (
+        "ar",
+        [
+            "الأحد",
+            "الاثنين",
+            "الثلاثاء",
+            "الأربعاء",
+            "الخميس",
+            "الجمعة",
+            "السبت",
+        ],
+    ),
+    (
+        "pt",
+        ["dom.", "seg.", "ter.", "qua.", "qui.", "sex.", "sáb."],
+    ),
+    ("it", ["dom", "lun", "mar", "mer", "gio", "ven", "sab"]),
+    ("nl", ["zo", "ma", "di", "wo", "do", "vr", "za"]),
+    (
+        "pl",
+        ["niedz.", "pon.", "wt.", "śr.", "czw.", "pt.", "sob."],
+    ),
+    ("cs", ["ne", "po", "út", "st", "čt", "pá", "so"]),
+    ("uk", ["нд", "пн", "вт", "ср", "чт", "пт", "сб"]),
+    ("hi", ["रवि", "सोम", "मंगल", "बुध", "गुरु", "शुक्र", "शनि"]),
+    (
+        "zh",
+        ["周日", "周一", "周二", "周三", "周四", "周五", "周六"],
+    ),
+    ("ko", ["일", "월", "화", "수", "목", "금", "토"]),
+    ("tr", ["Paz", "Pzt", "Sal", "Çar", "Per", "Cum", "Cmt"]),
+    ("id", ["Min", "Sen", "Sel", "Rab", "Kam", "Jum", "Sab"]),
+    ("sv", ["sön", "mån", "tis", "ons", "tors", "fre", "lör"]),
+    (
+        "da",
+        ["søn.", "man.", "tir.", "ons.", "tor.", "fre.", "lør."],
+    ),
+    ("fi", ["su", "ma", "ti", "ke", "to", "pe", "la"]),
+    (
+        "nb",
+        ["søn.", "man.", "tir.", "ons.", "tor.", "fre.", "lør."],
+    ),
+    ("el", ["Κυρ", "Δευ", "Τρί", "Τετ", "Πέμ", "Παρ", "Σάβ"]),
+    (
+        "he",
+        [
+            "יום א׳",
+            "יום ב׳",
+            "יום ג׳",
+            "יום ד׳",
+            "יום ה׳",
+            "יום ו׳",
+            "שבת",
+        ],
+    ),
+    (
+        "ro",
+        ["dum.", "lun.", "mar.", "mie.", "joi", "vin.", "sâm."],
+    ),
+    ("hu", ["V", "H", "K", "Sze", "Cs", "P", "Szo"]),
+    ("vi", ["CN", "T2", "T3", "T4", "T5", "T6", "T7"]),
+];
+
+/// Short weekday name for `weekday` (0 = Sunday .. 6 = Saturday,
+/// as [`Date::weekday`] returns), in the locale's language with
+/// English fallback.
+pub fn weekday_name_short(locale: &Locale, weekday: u32) -> &'static str {
+    let table = WEEKDAYS_SHORT
+        .iter()
+        .find(|(lang, _)| *lang == locale.language)
+        .unwrap_or(&WEEKDAYS_SHORT[0]);
+    table.1[(weekday % 7) as usize]
+}
+
+/// Languages with baked-in month/weekday names (for pickers and
+/// coverage reporting); everything else falls back to English
+/// names while numbers/dates/plurals still localize where rules
+/// exist.
+pub fn has_date_names(language: &str) -> bool {
+    MONTHS_SHORT.iter().any(|(lang, _)| *lang == language)
+}
+
 /// Short numeric date in the locale's field order:
 /// en-US `12/13/2026`, most of Europe `13.12.2026` / `13/12/2026`,
 /// ja `2026/12/13`.
@@ -572,11 +972,16 @@ pub fn format_date(locale: &Locale, date: Date) -> String {
     let (y, m, d) = (date.year, date.month, date.day);
     let out = match (locale.language.as_str(), locale.region.as_deref()) {
         ("en", Some("US")) | ("en", None) => format!("{m:02}/{d:02}/{y}"),
-        ("ja" | "zh" | "ko", _) => format!("{y}/{m:02}/{d:02}"),
-        ("de" | "ru" | "uk" | "pl" | "cs", _) => format!("{d:02}.{m:02}.{y}"),
+        ("ja" | "zh" | "ko" | "hu" | "lt", _) => format!("{y}/{m:02}/{d:02}"),
+        ("sv" | "fi", _) => format!("{y}-{m:02}-{d:02}"),
+        (
+            "de" | "ru" | "uk" | "pl" | "cs" | "sk" | "tr" | "hr" | "sr" | "bs" | "sl" | "bg"
+            | "mk" | "et" | "lv",
+            _,
+        ) => format!("{d:02}.{m:02}.{y}"),
         _ => format!("{d:02}/{m:02}/{y}"),
     };
-    shape_digits(&out, locale.language == "ar")
+    shape_digits(&out, number_style(locale).digits)
 }
 
 /// Long date with a month name: en-US `Dec 13, 2026`, de `13. Dez 2026`,
@@ -585,11 +990,13 @@ pub fn format_date_long(locale: &Locale, date: Date) -> String {
     let month = month_name_short(locale, date.month);
     let out = match locale.language.as_str() {
         "ja" => format!("{}年{}月{}日", date.year, date.month, date.day),
+        "zh" => format!("{}年{}月{}日", date.year, date.month, date.day),
+        "ko" => format!("{}년 {}월 {}일", date.year, date.month, date.day),
         "en" => format!("{month} {}, {}", date.day, date.year),
         "de" | "ru" | "uk" => format!("{}. {month} {}", date.day, date.year),
         _ => format!("{} {month} {}", date.day, date.year),
     };
-    shape_digits(&out, locale.language == "ar")
+    shape_digits(&out, number_style(locale).digits)
 }
 
 #[cfg(test)]
@@ -737,5 +1144,71 @@ mod tests {
         assert!(!Locale::parse("en-US").is_rtl());
         assert_eq!(Locale::parse("ur").direction(), Direction::Rtl);
         assert_eq!(Locale::parse("de").direction(), Direction::Ltr);
+    }
+    #[test]
+    fn plural_rules_expanded_locales() {
+        use PluralCategory::*;
+        // Polish / Czech / Lithuanian / Latvian / Romanian / Hebrew.
+        assert_eq!(plural_category("pl", 1.0), One);
+        assert_eq!(plural_category("pl", 3.0), Few);
+        assert_eq!(plural_category("pl", 5.0), Many);
+        assert_eq!(plural_category("pl", 12.0), Many);
+        assert_eq!(plural_category("pl", 22.0), Few);
+        assert_eq!(plural_category("cs", 3.0), Few);
+        assert_eq!(plural_category("cs", 1.5), Many);
+        assert_eq!(plural_category("lt", 21.0), One);
+        assert_eq!(plural_category("lt", 11.0), Other);
+        assert_eq!(plural_category("lt", 5.0), Few);
+        assert_eq!(plural_category("lv", 0.0), Zero);
+        assert_eq!(plural_category("lv", 21.0), One);
+        assert_eq!(plural_category("lv", 11.0), Zero);
+        assert_eq!(plural_category("ro", 0.0), Few);
+        assert_eq!(plural_category("ro", 20.0), Other);
+        assert_eq!(plural_category("he", 2.0), Two);
+        assert_eq!(plural_category("he", 20.0), Many);
+        assert_eq!(plural_category("sl", 102.0), Two);
+        assert_eq!(plural_category("hi", 0.0), One);
+        assert_eq!(plural_category("it", 1_000_000.0), Many);
+        assert_eq!(plural_category("zh", 1.0), Other);
+        assert_eq!(plural_category("ko", 2.0), Other);
+        assert_eq!(plural_category("uk", 3.0), Few);
+    }
+
+    #[test]
+    fn number_and_date_expanded_locales() {
+        // Indian grouping: 12,34,567.89
+        assert_eq!(
+            format_number(&Locale::parse("hi-IN"), 1234567.891, 2),
+            "12,34,567.89"
+        );
+        assert_eq!(format_integer(&Locale::parse("hi-IN"), 100000), "1,00,000");
+        assert_eq!(format_integer(&Locale::parse("hi-IN"), 1000), "1,000");
+        // Extended Arabic-Indic digits for fa/ur.
+        assert_eq!(
+            format_number(&Locale::parse("fa-IR"), 1234.5, 1),
+            "\u{06f1}\u{066c}\u{06f2}\u{06f3}\u{06f4}\u{066b}\u{06f5}"
+        );
+        assert_eq!(
+            format_number(&Locale::parse("pt-BR"), 1234567.891, 2),
+            "1.234.567,89"
+        );
+        assert_eq!(
+            format_number(&Locale::parse("pl-PL"), 1234.5, 1),
+            "1\u{00a0}234,5"
+        );
+        let d = Date::new(2026, 12, 13).unwrap(); // Sunday
+        assert_eq!(format_date(&Locale::parse("zh-CN"), d), "2026/12/13");
+        assert_eq!(format_date(&Locale::parse("sv-SE"), d), "2026-12-13");
+        assert_eq!(format_date(&Locale::parse("tr-TR"), d), "13.12.2026");
+        assert_eq!(
+            format_date_long(&Locale::parse("ko-KR"), d),
+            "2026년 12월 13일"
+        );
+        assert_eq!(format_date_long(&Locale::parse("pt-BR"), d), "13 dez. 2026");
+        assert_eq!(weekday_name_short(&Locale::parse("hi-IN"), 0), "रवि");
+        assert_eq!(weekday_name_short(&Locale::parse("zh-CN"), 1), "周一");
+        assert_eq!(weekday_name_short(&Locale::parse("xx"), 6), "Sat");
+        assert!(has_date_names("pt"));
+        assert!(!has_date_names("xx"));
     }
 }

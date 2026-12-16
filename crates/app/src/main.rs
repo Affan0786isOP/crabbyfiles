@@ -125,6 +125,7 @@ mod folder_tools;
 mod gpu_present;
 mod i18n;
 mod i18n_dialogs;
+mod i18n_extra;
 mod icons;
 mod migration;
 mod nearby_net;
