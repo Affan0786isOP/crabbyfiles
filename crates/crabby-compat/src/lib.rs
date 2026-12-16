@@ -24,7 +24,9 @@ pub use detection::{
     classify_windows_binary, detect_runtimes, parse_version_key, BinaryKind, PeArch, ProbeRoots,
     RuntimeInstall, RuntimeKind, RuntimeSource,
 };
-pub use launch::{build_launch_plan, LaunchPlan, LaunchRequest, PlanError, RuntimeChoice};
+pub use launch::{
+    build_launch_plan, CheckStatus, LaunchPlan, LaunchRequest, PlanCheck, PlanError, RuntimeChoice,
+};
 pub use learning::{
     classify_failure, FailureKind, FailureRecord, FailureStore, Recommendation, Suggestion,
 };

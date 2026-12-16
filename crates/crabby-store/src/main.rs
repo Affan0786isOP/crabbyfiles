@@ -1259,6 +1259,76 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
             }
         }
     }
+    // Install/update plan panel: real vs simulated vs blocked,
+    // step by step. No verified remote manifest is configured in
+    // the shipped GUI, so this honestly reports simulated steps.
+    let plan = build_install_plan(entry, &state, None, false);
+    let plan_w = cw - 280.0;
+    let mut step_lines: Vec<Vec<String>> = Vec::new();
+    let mut plan_h = 68.0f32;
+    for st in &plan.steps {
+        let lines = text.wrap(&st.detail, 12.0, plan_w - 44.0, 2);
+        plan_h += 20.0 + lines.len() as f32 * 15.0 + 6.0;
+        step_lines.push(lines);
+    }
+    let plan_rect = Rect::new(cx, y + 16.0, plan_w, plan_h);
+    if plan_rect.origin.y + plan_rect.size.height < h - status_h() - 8.0 {
+        p.rounded_rect(plan_rect, 12.0, theme.dialog_card());
+        p.border(plan_rect, 12.0, 1.0, theme.border);
+        p.rounded_rect(
+            Rect::new(cx, plan_rect.origin.y, 4.0, plan_h),
+            2.0,
+            if plan.simulated_only
+                || plan
+                    .steps
+                    .iter()
+                    .any(|s| s.status == PlanStepStatus::Blocked)
+            {
+                Color::rgb(0xd9, 0x77, 0x06)
+            } else if plan.can_proceed_real
+                || plan.steps.iter().all(|s| s.status == PlanStepStatus::Done)
+            {
+                Color::rgb(0x16, 0xa3, 0x4a)
+            } else {
+                theme.accent
+            },
+        );
+        text.draw(
+            p,
+            "INSTALL PLAN",
+            cx + 16.0,
+            plan_rect.origin.y + 24.0,
+            10.5,
+            theme.text_faint,
+        );
+        text.draw(
+            p,
+            &plan.headline,
+            cx + 16.0,
+            plan_rect.origin.y + 44.0,
+            14.5,
+            theme.text,
+        );
+        let mut py = plan_rect.origin.y + 52.0;
+        for (st, lines) in plan.steps.iter().zip(step_lines.iter()) {
+            py += 20.0;
+            let dot = match st.status {
+                PlanStepStatus::Done => Color::rgb(0x16, 0xa3, 0x4a),
+                PlanStepStatus::Ready | PlanStepStatus::InProgress => theme.accent,
+                PlanStepStatus::Blocked => theme.danger,
+                PlanStepStatus::Simulated => Color::rgb(0xd9, 0x77, 0x06),
+                PlanStepStatus::Pending => theme.text_faint,
+            };
+            p.rounded_rect(Rect::new(cx + 16.0, py - 9.0, 9.0, 9.0), 4.5, dot);
+            text.draw(p, &st.title, cx + 34.0, py, 13.0, theme.text);
+            text.draw_right(p, st.status.label(), cx + plan_w - 16.0, py, 11.5, dot);
+            for line in lines {
+                py += 15.0;
+                text.draw(p, line, cx + 34.0, py, 12.0, theme.text_muted);
+            }
+            py += 6.0;
+        }
+    }
     // facts panel
     let facts = Rect::new(
         cx + cw - 252.0,

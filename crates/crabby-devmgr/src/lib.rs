@@ -25,7 +25,11 @@
 
 use std::collections::BTreeMap;
 
+pub mod diagnosis;
 mod winmac;
+pub use diagnosis::{
+    diagnose, health_summary, Diagnosis, DriverUpdateState, HealthSummary, Severity,
+};
 use std::path::Path;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;

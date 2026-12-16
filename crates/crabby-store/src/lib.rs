@@ -38,6 +38,8 @@ use std::fmt;
 use std::path::Path;
 
 pub mod agent;
+pub mod plan;
+pub use plan::{build_install_plan, InstallPlan, PlanStep, PlanStepStatus};
 pub mod delta;
 pub mod remote;
 
