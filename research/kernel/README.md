@@ -1,15 +1,18 @@
-# Crabby kernel research prototype (UEFI boot + CPU + PCI probe + sched/heap subsets)
+# Crabby kernel research prototype (UEFI boot + CPU + PCI probe + sched/heap + userspace subsets)
 
 **Status: research prototype on an isolated branch
-(`research/kernel-pci-virtio-nvme-sched-heap`, stacked on
+(`research/kernel-userspace-elf-syscall-preempt`, stacked on
+`research/kernel-pci-virtio-nvme-sched-heap` →
 `research/kernel-cpu-irq`, building on the merged
 `research/kernel-uefi-prototype` hello). Not shipped, not in CI,
 not an operating system yet.** This is the P1 bare-metal bring-up
 from the dual-personality OS research: prove the UEFI boot path in
 Rust, own the CPU state firmware used to lend us (GDT/IDT, paging,
 stack, interrupt routing), enumerate the PCI bus and probe
-virtio/NVMe devices, run cooperative kernel tasks on a heap, and
-be explicit about everything that does not exist.
+virtio/NVMe devices, run cooperative kernel tasks on a heap, run
+ring-3 processes from ELF images under a syscall boundary with
+timer preemption, and be explicit about everything that does not
+exist.
 
 It is quarantined from the shipped product exactly like
 `crates/tls-rustls`: its own Cargo workspace, listed in the root
@@ -18,7 +21,7 @@ app depends on it, and the app's lockfile/binary are unchanged.
 
 ## What it does today
 
-One unified UEFI image (`BOOTX64.EFI`, ~105 KiB) that:
+One unified UEFI image (`BOOTX64.EFI`, ~142 KiB) that:
 
 1. Brings up COM1 serial (+ QEMU debugcon) logging first.
 2. Says hello via UEFI ConOut, disables the firmware watchdog.
@@ -48,10 +51,19 @@ One unified UEFI image (`BOOTX64.EFI`, ~105 KiB) that:
    IRQ1 via the IOAPIC, interrupts enabled. Heap arena (256 KiB)
    self-test, then cooperative kernel tasks (idle + alpha/beta/
    gamma on heap stacks, real context switches, priority/RR/
-   aging, yield/sleep/exit) run to completion. It waits for timer
-   ticks plus a decoded key press, renders the summary to the
+   aging, yield/sleep/exit) run to completion. Then userspace:
+   three ring-3 processes loaded from embedded static ELF64
+   images into per-process address spaces — init-a/init-b
+   busy-loop writing one character per timer tick without ever
+   yielding and are preempted into each other by the APIC timer
+   (exit codes 11/22, private counters exact), while rogue
+   faults on a supervisor page and is killed without taking the
+   kernel down. Syscalls are `int 0x80` (exit/write/yield/
+   getpid/uptime/brk, deny-by-default). It waits for timer ticks
+   plus a decoded key press, renders the summary to the
    framebuffer console and serial, prints the smoke markers, and
-   halts. Design detail: `docs/CPU.md`, `docs/SCHED_HEAP.md`.
+   halts. Design detail: `docs/CPU.md`, `docs/SCHED_HEAP.md`,
+   `docs/USERSPACE.md`.
 
 The logic that can be tested without booting lives in
 `crates/crabby-kernel-core` (`no_std`, allocation-free,
@@ -65,8 +77,10 @@ TSS descriptor encoding, page-table construction (identity map,
 parsing, APIC/IOAPIC encodings and timer-calibration math, PS/2
 scancode decoding, PCI enumeration/capability-walk/virtio+NVMe
 probe decode against a synthetic config space, the boundary-tag
-heap allocator, and scheduler policy (RR/priority/aging/sleep).
-**71 unit tests, all passing** (`cargo test` in this directory).
+heap allocator, scheduler policy (RR/priority/aging/sleep/
+preemption contract), ELF64 parsing + load planning, syscall
+dispatch + user-pointer validation, and TSS field offsets.
+**83 unit tests, all passing** (`cargo test` in this directory).
 
 The hardware-touching shell (`crates/crabby-boot-uefi`) contains
 hand-written raw UEFI structs and the only `unsafe` in the
@@ -76,7 +90,8 @@ QEMU/OVMF with virtio-blk + virtio-net + NVMe devices attached,
 injects a key press through the QEMU monitor after the kernel
 prints `CRABBY-KERNEL-IRQ-READY`, and passes only if the serial
 log reaches every marker: `PCI-OK`, `VIRTIO-PROBE-OK`,
-`NVME-PROBE-OK`, `HEAP-OK`, `SCHED-OK`, `CPU-IRQ-OK`, `HELLO-OK`
+`NVME-PROBE-OK`, `HEAP-OK`, `SCHED-OK`, `USER-OK`, `ELF-OK`,
+`SYSCALL-OK`, `PREEMPT-OK`, `CPU-IRQ-OK`, `HELLO-OK`
 (all prefixed `CRABBY-KERNEL-`). The earlier hello rung was **verified
 2026-12-16** (QEMU 8.2.2, OVMF 2024.02, q35, 256 MiB): GOP
 1280x800 BGRX, `ExitBootServices` succeeded, ~205 MiB usable,
@@ -107,7 +122,23 @@ stack canaries intact, heap clean after stack free; full smoke
 PASS including the keyboard IRQ. Two scheduler-shell bugs were
 caught by the smoke before passing (switch deriving `from` from
 already-updated current; idle never declared current) and are
-documented at the fix sites. Real hardware remains untested.
+documented at the fix sites. This rung was **verified
+2026-12-16** (same QEMU/OVMF/q35/TCG): init-a/init-b loaded at
+entry 0x4000b0 in separate roots (isolation software-walk ok),
+hello with correct pids, bad-pointer write `-EFAULT`, unknown
+syscall `-ENOSYS`, `brk` growth touched and verified, then
+40 uptime-paced iterations each interleaved AABB… under timer
+preemption (40+ preemptions), counters exact, exit
+codes 11/22; rogue killed by ring-3 #PF (error 0x7, CR2 0x1000)
+mid-run and the others completed; 79/256 pool frames used;
+keyboard IRQ + all earlier markers still PASS. SMEP/SMAP report
+false on the default qemu64 CPU (CPUID-gated, logged). The first
+userspace boot caught a real bug from the CPU rung: the TSS
+struct placed RSP0 at the naturally-aligned offset 8 instead of
+the hardware offset 4, so the first `int 0x80` died with #SS(0)
+on a shifted, non-canonical kernel stack pointer (IST stacks
+were shifted likewise). Fixed with byte-exact TSS accessors and
+a regression test. Real hardware remains untested.
 
 ## Honest status matrix
 
@@ -124,15 +155,15 @@ documented at the fix sites. Real hardware remains untested.
 | PCI enumeration (ECAM + CF8/CFC) | Implemented + QEMU-verified (bridge recursion, multi-function, BAR sizing/restore, capability walk) |
 | Driver registry (match + capability policy) | Implemented; enumerated devices bound under probe policy (DMA drivers Denied until IOMMU) |
 | Own GDT/TSS/IDT, exception handling | Implemented (all 256 vectors, IST stacks for DF/NMI, int3 + guard-fault self-tests) |
-| Own paging / page tables | Implemented (identity 2 MiB map + high guarded stacks + UC MMIO pages; **not W^X** — identity is RW) |
+| Own paging / page tables | Implemented (identity 2 MiB map + high guarded stacks + UC MMIO pages; identity is RW supervisor — **not W^X** — while user pages are W^X per-process) |
 | Own stack | Implemented (64 KiB kernel stack, guard page, firmware stack abandoned) |
 | APIC timer + PS/2 keyboard IRQ | Implemented (LAPIC periodic ~100 Hz PIT-calibrated; IRQ1 via IOAPIC, set-1 decode) |
-| Scheduler | **Subset**: cooperative kernel tasks, priority/RR/aging, sleep/block/wake, real context switches; **no preemption**, no userspace processes |
+| Scheduler | **Subset**: cooperative kernel tasks (priority/RR/aging, sleep/block/wake) + **preemptive ring-3 processes** (timer-IRQ switch, 2-tick quantum at pri 0); kernel itself not preemptible, one shared kernel stack |
 | Heap allocator | **Subset**: boundary-tag arena allocator (256 KiB), host-tested + boot self-test; no locking, no `GlobalAlloc`/`alloc` yet |
 | SMP / AP bring-up | **Not implemented** |
 | Storage/network drivers | virtio-blk/net + NVMe **probe-only** (identified, registers decoded, never operated; no DMA/IRQ grant) — see `docs/DRIVERS.md` |
 | USB, GPU, audio drivers | **Design only** — see `docs/DRIVERS.md` |
-| Userspace, syscalls, ELF loading | **Not implemented** |
+| Userspace, syscalls, ELF loading | **Subset implemented + QEMU-verified**: static ELF64 loader (W^X, hostile-header validation), per-process CR3, `int 0x80` syscalls (exit/write/yield/getpid/uptime/brk), fault-kill; no fork/exec/signals/IPC/FS, no ASLR, FPU state not saved — see `docs/USERSPACE.md` |
 | Separate kernel image loaded by bootloader | **Not implemented** — unified image; `BootInfo` is already a versioned `repr(C)` ABI so the split does not change the contract |
 | Secure Boot signing | **Not implemented** — unsigned image; will not boot with Secure Boot enforcing |
 | Real-hardware boot | **Not tested** — QEMU/OVMF only (see smoke result above) |
@@ -141,10 +172,12 @@ documented at the fix sites. Real hardware remains untested.
 In one sentence: this proves we can boot our own Rust code via UEFI,
 take the machine from firmware, own the CPU state (paging, IDT,
 stack, interrupt routing), enumerate the PCI bus and identify
-virtio/NVMe devices, and run cooperative kernel tasks on a heap.
-It is still not an operating system: one CPU, no preemption, no
-userspace, no operating storage/network driver — see the matrix
-above and `docs/CPU.md` / `docs/SCHED_HEAP.md` / `docs/DRIVERS.md`.
+virtio/NVMe devices, run cooperative kernel tasks on a heap, and
+run preemptively-scheduled ring-3 ELF processes behind a syscall
+boundary. It is still not an operating system: one CPU, kernel not
+preemptible, no file system/IPC/signals, no operating
+storage/network driver — see the matrix above and `docs/CPU.md` /
+`docs/SCHED_HEAP.md` / `docs/USERSPACE.md` / `docs/DRIVERS.md`.
 
 ## Dependency decision
 
@@ -164,7 +197,7 @@ decision point, not a silent drift.
 
 ```sh
 cd research/kernel
-cargo test                                   # 71 host tests
+cargo test                                   # 83 host tests
 rustup target add x86_64-unknown-uefi        # one-time
 cargo build --release -p crabby-boot-uefi --target x86_64-unknown-uefi
 ./scripts/qemu-smoke.sh                      # needs qemu-system-x86_64 + OVMF + python3
@@ -187,12 +220,13 @@ so `cargo test` for the whole research workspace works anywhere.
 3. **ACPI depth**: FADT in the boot path (MADT/MCFG done); AML
    interpreter decision (port an existing one vs. write) is a
    major fork — see `docs/DRIVERS.md`.
-4. ~~**Heap + kernel threads/scheduler subsets**~~: done in this
-   rung (`docs/SCHED_HEAP.md`). Remaining: buddy frame allocator,
-   preemptive scheduling (IRQ stack, FPU ownership, priority
-   inheritance), guarded task stacks, heap locking/slab/
-   `GlobalAlloc` decision; SMP/AP bring-up; userspace + ELF +
-   syscall surface after that.
+4. ~~**Heap + kernel threads/scheduler subsets**~~ and
+   ~~**Userspace + ELF + syscall + preemption subsets**~~: done
+   (`docs/SCHED_HEAP.md`, `docs/USERSPACE.md`). Remaining: buddy
+   frame allocator with reclaim, per-task kernel stacks +
+   blocking syscalls, FPU/XSAVE ownership, SYSCALL/SYSRET entry,
+   spawn/wait/signals, IPC with capability grants, heap
+   locking/slab/`GlobalAlloc` decision, SMP/AP bring-up.
 5. **Bootloader/kernel split**: load a separate kernel ELF from the
    ESP, verify its signature, hand off the same `BootInfo`.
 6. **Secure Boot**: shim-style signing path is a third-party process

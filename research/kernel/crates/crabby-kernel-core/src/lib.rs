@@ -9,10 +9,11 @@
 //! crate and is only verified by actually booting (QEMU/OVMF smoke
 //! script, see `../../scripts/qemu-smoke.sh`).
 //!
-//! Honest scope: this is a research prototype, not a kernel. There
-//! is no userspace and no syscall surface; the scheduler and heap
-//! are subsets (cooperative switching, boundary-tag allocator —
-//! see `../../docs/SCHED_HEAP.md`), and PCI drivers probe but do
+//! Honest scope: this is a research prototype, not a kernel.
+//! Userspace is a subset (static ELF64, `int 0x80` syscalls,
+//! timer preemption between ring-3 processes — see
+//! `../../docs/USERSPACE.md`); the scheduler and heap are subsets
+//! (see `../../docs/SCHED_HEAP.md`), and PCI drivers probe but do
 //! not operate devices yet. See `../../README.md`.
 
 #![no_std]
@@ -23,11 +24,13 @@ pub mod apic;
 pub mod bootinfo;
 pub mod console;
 pub mod driver;
+pub mod elf;
 pub mod heap;
 pub mod log;
 pub mod memmap;
 pub mod paging;
 pub mod pci;
+pub mod process;
 pub mod ps2;
 pub mod sched;
 pub mod x86;

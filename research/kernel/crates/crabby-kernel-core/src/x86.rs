@@ -28,6 +28,13 @@ pub const VEC_TIMER: u8 = 0x20;
 pub const VEC_KEYBOARD: u8 = 0x21;
 pub const VEC_APIC_ERROR: u8 = 0xFE;
 pub const VEC_SPURIOUS: u8 = 0xFF;
+/// Syscall gate: `int 0x80`, the one IDT entry ring 3 may invoke
+/// (DPL 3). Chosen over SYSCALL/SYSRET for this rung: it reuses the
+/// interrupt-frame path (full register save, TSS stack switch,
+/// IF cleared by the interrupt gate) with zero new entry asm, at
+/// the cost of speed. Migrating to SYSCALL is a documented later
+/// rung (docs/USERSPACE.md) once per-CPU GS state exists.
+pub const VEC_SYSCALL: u8 = 0x80;
 
 /// Encode one 8-byte GDT segment descriptor. In long mode base/limit
 /// are mostly ignored for code/data, but we still encode the
@@ -65,34 +72,63 @@ pub fn gdt_tss_descriptor(base: u64, limit: u32) -> [u64; 2] {
     [low, high]
 }
 
-/// 64-bit Task State Segment. Only `rsp0` (ring-0 stack for future
-/// ring transitions), the IST stacks, and `iomap_base` matter to us;
-/// hardware task switching does not exist in long mode.
+/// 64-bit Task State Segment, as raw bytes with safe accessors.
+///
+/// The hardware layout is *not* naturally aligned: RSP0 lives at
+/// byte offset 4 and IST1 at offset 36 (Intel SDM, TSS format in
+/// 64-bit mode). A naive `#[repr(C)]` struct with `u64` fields
+/// pads RSP0 to offset 8, so the CPU reads a shifted, non-canonical
+/// stack pointer and the first ring transition dies with #SS(0) —
+/// exactly the bug the first userspace boot caught (the IST stacks
+/// were likewise shifted and would have failed on double fault).
+/// Byte-array storage + explicit offsets makes the layout exact
+/// and stays within this crate's `forbid(unsafe_code)`.
 #[derive(Debug, Clone, Copy)]
 #[repr(C)]
 pub struct Tss {
-    pub reserved0: u32,
-    pub rsp: [u64; 3],
-    pub reserved1: u64,
-    pub ist: [u64; 7],
-    pub reserved2: u64,
-    pub reserved3: u16,
-    pub iomap_base: u16,
+    bytes: [u8; 104],
 }
 
 impl Tss {
+    pub const RSP0_OFFSET: usize = 4;
+    pub const IST1_OFFSET: usize = 36;
+    pub const IOMAP_BASE_OFFSET: usize = 102;
+
     pub const fn new() -> Self {
-        Tss {
-            reserved0: 0,
-            rsp: [0; 3],
-            reserved1: 0,
-            ist: [0; 7],
-            reserved2: 0,
-            reserved3: 0,
-            // No I/O permission bitmap: point past the end of the TSS
-            // so every port access from ring 3 (future) faults.
-            iomap_base: core::mem::size_of::<Tss>() as u16,
-        }
+        let mut tss = Tss { bytes: [0; 104] };
+        // No I/O permission bitmap: point past the end of the TSS
+        // so every port access from ring 3 faults.
+        tss.bytes[Self::IOMAP_BASE_OFFSET] = 104;
+        tss
+    }
+
+    fn write_u64(&mut self, offset: usize, value: u64) {
+        self.bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    fn read_u64(&self, offset: usize) -> u64 {
+        u64::from_le_bytes(self.bytes[offset..offset + 8].try_into().unwrap())
+    }
+
+    pub fn set_rsp0(&mut self, value: u64) {
+        self.write_u64(Self::RSP0_OFFSET, value);
+    }
+    pub fn rsp0(&self) -> u64 {
+        self.read_u64(Self::RSP0_OFFSET)
+    }
+    /// IST index is 1-based, matching the IDT gate encoding.
+    pub fn set_ist(&mut self, index: u8, value: u64) {
+        debug_assert!((1..=7).contains(&index));
+        self.write_u64(Self::IST1_OFFSET + (index as usize - 1) * 8, value);
+    }
+    pub fn ist(&self, index: u8) -> u64 {
+        self.read_u64(Self::IST1_OFFSET + (index as usize - 1) * 8)
+    }
+    pub fn iomap_base(&self) -> u16 {
+        u16::from_le_bytes(
+            self.bytes[Self::IOMAP_BASE_OFFSET..Self::IOMAP_BASE_OFFSET + 2]
+                .try_into()
+                .unwrap(),
+        )
     }
 }
 
@@ -142,6 +178,20 @@ impl IdtGate {
             offset_high: (handler >> 32) as u32,
             reserved: 0,
         }
+    }
+
+    /// Interrupt gate callable from ring 3 (type_attr 0xEE: present,
+    /// DPL 3, interrupt gate). Only the syscall vector gets this;
+    /// every other gate stays DPL 0 so user code cannot invoke IRQ
+    /// or exception handlers directly.
+    pub fn interrupt_user(handler: u64, selector: u16, ist: u8) -> Self {
+        let mut gate = Self::interrupt(handler, selector, ist);
+        gate.type_attr = 0xEE;
+        gate
+    }
+
+    pub fn dpl(&self) -> u8 {
+        (self.type_attr >> 5) & 0b11
     }
 
     pub fn handler_addr(&self) -> u64 {
@@ -252,8 +302,8 @@ mod tests {
         assert_eq!(high, 0x7FFF); // base bits 32..64
                                   // 104 bytes of fields, rounded to 112 by 8-byte alignment;
                                   // the descriptor limit uses size_of-1 so this is exact.
-        assert_eq!(core::mem::size_of::<Tss>(), 112);
-        assert_eq!(Tss::new().iomap_base, 112);
+        assert_eq!(core::mem::size_of::<Tss>(), 104);
+        assert_eq!(Tss::new().iomap_base(), 104);
     }
 
     #[test]
@@ -297,5 +347,36 @@ mod tests {
         // User write to present page, instruction fetch.
         let e = decode_page_fault_error(1 | 2 | 4 | 16);
         assert!(e.present && e.write && e.user && e.instruction_fetch);
+    }
+
+    #[test]
+    fn syscall_gate_is_the_only_user_gate() {
+        let g = IdtGate::interrupt_user(0x1234_5000, SEL_KERNEL_CODE, 0);
+        assert_eq!(g.type_attr, 0xEE);
+        assert_eq!(g.dpl(), 3);
+        assert_eq!(g.handler_addr(), 0x1234_5000);
+        assert_eq!(IdtGate::interrupt(0x1000, SEL_KERNEL_CODE, 0).dpl(), 0);
+        assert_eq!(VEC_SYSCALL, 0x80);
+        // User selectors carry RPL 3 over the DPL-3 descriptors.
+        assert_eq!(SEL_USER_CODE, 0x1B);
+        assert_eq!(SEL_USER_DATA, 0x23);
+    }
+
+    #[test]
+    fn tss_field_offsets_match_hardware_layout() {
+        // Regression test for the #SS(0) on first ring transition:
+        // RSP0 must be at byte 4, IST1 at byte 36 — not at the
+        // naturally-aligned offsets a repr(C) u64 struct would use.
+        let mut tss = Tss::new();
+        tss.set_rsp0(0xFFFF_8000_0001_1000);
+        tss.set_ist(IST_DOUBLE_FAULT, 0xFFFF_8000_0002_0000);
+        tss.set_ist(IST_NMI, 0xFFFF_8000_0003_0000);
+        assert_eq!(tss.rsp0(), 0xFFFF_8000_0001_1000);
+        assert_eq!(tss.ist(IST_DOUBLE_FAULT), 0xFFFF_8000_0002_0000);
+        assert_eq!(tss.ist(IST_NMI), 0xFFFF_8000_0003_0000);
+        // Raw bytes: what the CPU actually reads.
+        assert_eq!(&tss.bytes[4..12], &0xFFFF_8000_0001_1000u64.to_le_bytes());
+        assert_eq!(&tss.bytes[36..44], &0xFFFF_8000_0002_0000u64.to_le_bytes());
+        assert_eq!(&tss.bytes[44..52], &0xFFFF_8000_0003_0000u64.to_le_bytes());
     }
 }
