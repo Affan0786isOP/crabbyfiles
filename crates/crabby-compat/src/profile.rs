@@ -275,15 +275,16 @@ pub fn validate_settings(settings: &CompatSettings) -> Vec<String> {
             ));
         }
     }
-    for (k, _) in &settings.env {
-        if k.is_empty()
-            || !k
-                .chars()
-                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
-            || k.starts_with("LD_")
-            || k.starts_with("DYLD_")
-        {
+    for (k, v) in &settings.env {
+        // Same allowlist the launch builder enforces, so a profile
+        // cannot validate clean here and be dropped at plan time
+        // (or vice versa).
+        if !crate::launch::env_key_allowed(k) {
             errors.push(format!("env key {k:?} is not allowed in a profile"));
+        } else if !crate::launch::env_value_allowed(v) {
+            errors.push(format!(
+                "env value for {k} contains NUL/newline or exceeds 4096 bytes"
+            ));
         }
     }
     if let Some((w, h)) = settings.virtual_desktop {
