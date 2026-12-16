@@ -17,6 +17,7 @@ pub mod density;
 pub mod dialog;
 pub mod focus;
 pub mod focus_nav;
+pub mod input_aids;
 pub mod layout;
 pub mod list;
 pub mod menu;
@@ -68,3 +69,6 @@ pub use semantics::{
 };
 
 pub use a11y_wiring::{enrich_semantics, publish_semantics, A11ySurface, FocusRing, NavResult};
+pub use input_aids::{
+    key_code, modifier_for_key, DeliveredKey, InputAids, KeyDownOutcome, KeyUpOutcome,
+};

@@ -410,6 +410,166 @@ impl App {
         self.a11y_started.elapsed().as_millis() as u64
     }
 
+    // ---------- keyboard input aids (sticky / slow / bounce) ----------
+
+    fn modifier_label(m: ui::Modifier) -> &'static str {
+        match m {
+            ui::Modifier::Shift => "Shift",
+            ui::Modifier::Control => "Ctrl",
+            ui::Modifier::Alt => "Alt",
+            ui::Modifier::Super => "Super",
+        }
+    }
+
+    /// Arm the companion-text gate for a delivered key: sticky
+    /// Ctrl/Alt/Super is a shortcut (drop the text the OS still
+    /// emits), sticky Shift alone uppercases it.
+    fn arm_text_gate(&mut self, d: &ui::DeliveredKey) {
+        if d.sticky_shortcut() {
+            self.a11y_drop_text = true;
+        } else if d.sticky_applied[0] {
+            self.a11y_upper_text = true;
+        }
+    }
+
+    /// Every platform key-down goes through the aids first.
+    /// Returns true to quit (same contract as `on_key`).
+    pub(crate) fn on_key_input(
+        &mut self,
+        key: Key,
+        mods: Modifiers,
+        w: f32,
+        h: f32,
+        window: &mut dyn Window,
+    ) -> bool {
+        let now = self.a11y_clock_ms();
+        match self.a11y_surface.process_key_down(key, mods, now) {
+            ui::KeyDownOutcome::Deliver(d) => {
+                self.arm_text_gate(&d);
+                self.on_key(d.key, d.modifiers, w, h, window)
+            }
+            ui::KeyDownOutcome::Pending => {
+                // Slow keys: buffer companion text until the
+                // press matures or is cancelled on release.
+                self.a11y_buffered_text = Some(Vec::new());
+                false
+            }
+            ui::KeyDownOutcome::Suppressed => {
+                if matches!(key, Key::Char(_)) {
+                    self.a11y_drop_text = true;
+                }
+                false
+            }
+            ui::KeyDownOutcome::ModifierDown(_) => false,
+        }
+    }
+
+    /// Key release: completes sticky taps, cancels pending slow
+    /// keys. Returns true when the UI changed (indicator/text).
+    pub(crate) fn on_key_release(&mut self, key: Key) -> bool {
+        let now = self.a11y_clock_ms();
+        match self.a11y_surface.process_key_up(key, now) {
+            ui::KeyUpOutcome::StickyTap(m, state) => {
+                let what = match state {
+                    ui::StickyState::Latched => "latched for the next key",
+                    ui::StickyState::Locked => "locked on",
+                    ui::StickyState::Off => "off",
+                };
+                self.announce(format!("{} {}", Self::modifier_label(m), what), false);
+                true
+            }
+            ui::KeyUpOutcome::PendingCancelled(_) => {
+                self.a11y_buffered_text = None;
+                true
+            }
+            ui::KeyUpOutcome::None => false,
+        }
+    }
+
+    /// Deliver a matured slow key. `Some(quit)` when one fired.
+    pub(crate) fn poll_a11y_input(
+        &mut self,
+        w: f32,
+        h: f32,
+        window: &mut dyn Window,
+    ) -> Option<bool> {
+        let now = self.a11y_clock_ms();
+        let d = self.a11y_surface.poll_input(now)?;
+        let buffered = self.a11y_buffered_text.take().unwrap_or_default();
+        let quit = self.on_key(d.key, d.modifiers, w, h, window);
+        if !d.sticky_shortcut() && !buffered.is_empty() {
+            let text: String = buffered.concat();
+            let text = if d.sticky_applied[0] {
+                text.to_uppercase()
+            } else {
+                text
+            };
+            self.on_text(&text);
+        }
+        Some(quit)
+    }
+
+    /// Companion-text gate (see field docs in main.rs).
+    pub(crate) fn gate_text(&mut self, s: String) -> Option<String> {
+        if let Some(buf) = &mut self.a11y_buffered_text {
+            buf.push(s);
+            return None;
+        }
+        if self.a11y_drop_text {
+            self.a11y_drop_text = false;
+            return None;
+        }
+        if self.a11y_upper_text {
+            self.a11y_upper_text = false;
+            return Some(s.to_uppercase());
+        }
+        Some(s)
+    }
+
+    /// Latched/locked modifier pills at the right end of the
+    /// status bar (left end in RTL): outlined = latched for the
+    /// next key, filled = locked on.
+    pub(crate) fn draw_sticky_indicator(
+        &self,
+        p: &mut Painter,
+        text: &TextRenderer,
+        w: f32,
+        sy: f32,
+        rtl: bool,
+    ) {
+        let t = &self.theme;
+        let mut labels: Vec<(String, bool)> = Vec::new();
+        for m in ui::Modifier::ALL {
+            match self.a11y_surface.sticky_state(m) {
+                ui::StickyState::Latched => {
+                    labels.push((format!("{} latched", Self::modifier_label(m)), false))
+                }
+                ui::StickyState::Locked => {
+                    labels.push((format!("{} locked", Self::modifier_label(m)), true))
+                }
+                ui::StickyState::Off => {}
+            }
+        }
+        let widths: Vec<f32> = labels
+            .iter()
+            .map(|(label, _)| text.width(label, 12.0) + 24.0)
+            .collect();
+        let total: f32 = widths.iter().sum::<f32>() + 8.0 * labels.len().saturating_sub(1) as f32;
+        let mut x = if rtl { 16.0 } else { w - 16.0 - total };
+        for ((label, locked), pw) in labels.iter().zip(widths) {
+            let r = Rect::new(x, sy + 6.0, pw, 22.0);
+            if *locked {
+                p.rounded_rect(r, 11.0, t.accent);
+                text.draw(p, label, x + 12.0, sy + 21.0, 12.0, t.accent_text);
+            } else {
+                p.rounded_rect(r, 11.0, t.control);
+                p.border(r, 11.0, 1.5, t.accent);
+                text.draw(p, label, x + 12.0, sy + 21.0, 12.0, t.text);
+            }
+            x += pw + 8.0;
+        }
+    }
+
     pub(crate) fn scroll_row_into_view(&mut self, vi: usize, w: f32, h: f32) {
         let content_h = (h - content_top() - STATUS_H).max(self.row_h());
         let (y, row_h) = if self.is_grid() && !self.dual {

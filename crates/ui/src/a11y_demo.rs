@@ -470,6 +470,11 @@ pub fn showcase_settings() -> AccessibilitySettings {
         scale: UiScaleSettings::new(Density::Comfortable, 100, 125),
         text_scale_follows_system: false,
         sticky_keys: true,
+        key_filter: crate::a11y_settings::KeyFilter {
+            slow_keys: true,
+            bounce_keys: true,
+            ..Default::default()
+        },
         ..Default::default()
     }
 }
@@ -514,5 +519,196 @@ mod tests {
         let mut p = Painter::new(&mut fb);
         paint_accessibility_settings(&mut p, &text, Theme::dark(), &hc, &system);
         assert_eq!(fb.get_pixel(1200, 780), Color::BLACK);
+    }
+}
+
+/// Paint the keyboard input-aids page (sticky / slow / bounce
+/// keys wired into the real input path) at 1280x800. The live
+/// state panel is driven by an actual [`crate::input_aids::InputAids`]
+/// run: Ctrl tapped once (latched), Shift tapped twice (locked),
+/// painted with the same pill style Explorer's status bar uses.
+pub fn paint_keyboard_aids(
+    p: &mut Painter,
+    text: &DemoText,
+    base: Theme,
+    settings: &AccessibilitySettings,
+    system: &SystemPreferences,
+) {
+    use platform::{Key, Modifiers};
+
+    use crate::a11y_settings::{Modifier, StickyState};
+    use crate::input_aids::InputAids;
+
+    let t = settings.apply_to_theme(base, system);
+    let (w, h) = (1280.0f32, 800.0f32);
+    if t.is_glass() {
+        p.rounded_rect_gradient(
+            Rect::new(0.0, 0.0, w, h),
+            0.0,
+            Color::rgb(0x1b, 0x3a, 0x5f),
+            Color::rgb(0x0b, 0x1a, 0x2e),
+        );
+    } else {
+        p.fill_rect(Rect::new(0.0, 0.0, w, h), t.background);
+    }
+    let title = Rect::new(0.0, 0.0, w, 52.0);
+    if t.is_glass() {
+        p.glass_panel(title, 0.0, t.surface, 18.0);
+    } else {
+        p.fill_rect(title, t.surface);
+    }
+    p.line(Point::new(0.0, 52.0), Point::new(w, 52.0), 1.0, t.border);
+    let crab = Color::rgb(0xf0, 0x64, 0x23);
+    p.circle(Point::new(34.0, 27.0), 11.0, crab);
+    p.circle(Point::new(21.0, 16.0), 5.0, crab);
+    p.circle(Point::new(47.0, 16.0), 5.0, crab);
+    p.circle(Point::new(30.0, 24.0), 2.2, Color::WHITE);
+    p.circle(Point::new(38.0, 24.0), 2.2, Color::WHITE);
+    text.draw_bold(p, "Settings", 58.0, 33.0, 16.0, t.text);
+    text.draw(
+        p,
+        "Accessibility / Keyboard",
+        142.0,
+        33.0,
+        12.5,
+        t.text_muted,
+    );
+
+    let mx = 180.0;
+    let mw = w - mx * 2.0;
+    text.draw_bold(p, "Keyboard input aids", mx, 104.0, 30.0, t.text);
+    text.draw(
+        p,
+        "Sticky, slow and bounce keys apply in Explorer's real input path, not just here.",
+        mx,
+        130.0,
+        13.5,
+        t.text_muted,
+    );
+
+    // Card 1: the three aids.
+    let card1 = Rect::new(mx, 152.0, mw, 232.0);
+    card(p, &t, card1);
+    text.draw_bold(p, "Input aids", mx + 24.0, 186.0, 16.0, t.text);
+    let rows = [
+        (
+            "Sticky keys",
+            "Tap Ctrl, Shift or Alt, then the key. Tap twice to lock, again to release.",
+            settings.sticky_keys,
+        ),
+        (
+            "Slow keys",
+            "Hold a key for 500 ms before it registers; early release discards it.",
+            settings.key_filter.slow_keys,
+        ),
+        (
+            "Bounce keys",
+            "Ignore a repeat of the same key within 500 ms of releasing it.",
+            settings.key_filter.bounce_keys,
+        ),
+    ];
+    for (i, (name, sub, on)) in rows.iter().enumerate() {
+        let y = 200.0 + i as f32 * 58.0;
+        setting_row(p, text, &t, card1, y, name, sub);
+        toggle(p, &t, mx + mw - 84.0, y + 28.0, *on);
+    }
+
+    // Card 2: live sticky state from the real pipeline.
+    let mut aids = InputAids::new();
+    let ctrl = Key::Unknown(0x11);
+    let shift = Key::Unknown(0xA0);
+    aids.key_down(ctrl, Modifiers::NONE, 0, settings);
+    aids.key_up(ctrl, 40, settings);
+    aids.key_down(shift, Modifiers::NONE, 100, settings);
+    aids.key_up(shift, 140, settings);
+    aids.key_down(shift, Modifiers::NONE, 200, settings);
+    aids.key_up(shift, 240, settings);
+    let card2 = Rect::new(mx, 404.0, mw, 168.0);
+    card(p, &t, card2);
+    text.draw_bold(p, "Live state", mx + 24.0, 438.0, 16.0, t.text);
+    text.draw(
+        p,
+        "After tapping Ctrl once and Shift twice. The same pills appear in Explorer's status bar.",
+        mx + 24.0,
+        462.0,
+        12.5,
+        t.text_muted,
+    );
+    let mut x = mx + 24.0;
+    for (m, label) in [
+        (Modifier::Control, "Ctrl"),
+        (Modifier::Shift, "Shift"),
+        (Modifier::Alt, "Alt"),
+        (Modifier::Super, "Super"),
+    ] {
+        let (word, locked) = match aids.sticky_state(m) {
+            StickyState::Latched => ("latched", false),
+            StickyState::Locked => ("locked", true),
+            StickyState::Off => ("off", false),
+        };
+        let pill_label = format!("{label} {word}");
+        let pw = text.width(&pill_label, 13.0) + 28.0;
+        let r = Rect::new(x, 482.0, pw, 30.0);
+        if locked {
+            p.rounded_rect(r, 15.0, t.accent);
+            text.draw(p, &pill_label, x + 14.0, 502.0, 13.0, t.accent_text);
+        } else if word == "latched" {
+            p.rounded_rect(r, 15.0, t.control);
+            p.border(r, 15.0, 1.5, t.accent);
+            text.draw(p, &pill_label, x + 14.0, 502.0, 13.0, t.text);
+        } else {
+            p.rounded_rect(r, 15.0, t.control);
+            p.border(r, 15.0, 1.0, t.border);
+            text.draw(p, &pill_label, x + 14.0, 502.0, 13.0, t.text_muted);
+        }
+        x += pw + 10.0;
+    }
+    text.draw(
+        p,
+        "Next key is delivered as Ctrl+Shift+key; the latch is then consumed, the lock stays.",
+        mx + 24.0,
+        544.0,
+        12.5,
+        t.text_muted,
+    );
+
+    // Card 3: keyboard focus (focus-visible).
+    let card3 = Rect::new(mx, 592.0, mw, 152.0);
+    card(p, &t, card3);
+    text.draw_bold(p, "Keyboard focus", mx + 24.0, 626.0, 16.0, t.text);
+    text.draw(
+        p,
+        "Tab / Shift+Tab, arrows and Alt+letter move focus; the ring shows for keyboard focus, not pointer clicks.",
+        mx + 24.0,
+        650.0,
+        12.5,
+        t.text_muted,
+    );
+    let labels = ["Back", "Search", "Open", "Delete"];
+    let mut bx = mx + 24.0;
+    for label in labels {
+        let bw = text.width(label, 14.0) + t.button_pad_x * 2.0;
+        let btn = Rect::new(bx, 672.0, bw, 40.0);
+        let primary = label == "Open";
+        p.rounded_rect(btn, t.radius_md, if primary { t.accent } else { t.control });
+        p.border(btn, t.radius_md, 1.0, t.border);
+        text.draw_bold(
+            p,
+            label,
+            bx + t.button_pad_x,
+            697.0,
+            14.0,
+            if primary { t.accent_text } else { t.text },
+        );
+        if primary {
+            let fi = settings.focus_indicator;
+            p.border(
+                fi.ring_rect(btn),
+                fi.ring_radius(t.radius_md),
+                fi.thickness,
+                t.accent,
+            );
+        }
+        bx += bw + 16.0;
     }
 }

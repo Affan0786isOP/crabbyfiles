@@ -735,6 +735,14 @@ struct App {
     /// resolution, announcements): see `a11y.rs` wiring.
     a11y_surface: ui::A11ySurface,
     a11y_started: Instant,
+    /// Companion-text gate for the keyboard aids: text buffered
+    /// while a slow key is pending, dropped after a sticky
+    /// shortcut / bounce suppression, uppercased after sticky
+    /// Shift (the OS never saw the modifier, so it still emits
+    /// plain text). See `a11y.rs`.
+    a11y_buffered_text: Option<Vec<String>>,
+    a11y_drop_text: bool,
+    a11y_upper_text: bool,
     index: Option<crabby_core::FileIndex>,
     index_status: String,
     index_rx: Option<std::sync::mpsc::Receiver<IndexMsg>>,
@@ -862,6 +870,9 @@ impl App {
                 },
             ),
             a11y_started: Instant::now(),
+            a11y_buffered_text: None,
+            a11y_drop_text: false,
+            a11y_upper_text: false,
             index: None,
             index_status: String::new(),
             index_rx: None,
@@ -2541,15 +2552,21 @@ impl App {
         } else {
             format!("{}    {}", self.index_status, tab.current.display())
         };
-        let rw = text.width(&right, 12.5);
-        text.draw(
-            p,
-            &right,
-            if rtl { 16.0 } else { w - rw - 16.0 },
-            sy + 22.0,
-            12.5,
-            t.text_muted,
-        );
+        if self.a11y_surface.sticky_any() {
+            // Latched/locked modifiers must be visible, not just
+            // announced: pills take the right end of the bar.
+            self.draw_sticky_indicator(p, text, w, sy, rtl);
+        } else {
+            let rw = text.width(&right, 12.5);
+            text.draw(
+                p,
+                &right,
+                if rtl { 16.0 } else { w - rw - 16.0 },
+                sy + 22.0,
+                12.5,
+                t.text_muted,
+            );
+        }
 
         self.draw_focus_ring(&mut p, w, h);
         self.draw_overlays(&mut p, text, w, h);
@@ -4467,7 +4484,11 @@ fn main() {
         // Coalesce queued events (key repeat / wheel floods) so one
         // redraw serves the whole burst instead of one per event.
         // ~60 fps while hover/menu fades run; idle otherwise.
-        let wait = if app.hover_animating() {
+        let wait = if app.a11y_surface.input_pending() {
+            // A slow key is maturing: poll promptly so delivery
+            // lands near the accept delay, not up to 50 ms late.
+            Duration::from_millis(10)
+        } else if app.hover_animating() {
             Duration::from_millis(16)
         } else {
             Duration::from_millis(50)
@@ -4563,13 +4584,28 @@ fn main() {
                     pressed: true,
                     modifiers,
                 }) => {
-                    if app.on_key(key, modifiers, width as f32, height as f32, &mut *window) {
+                    // Through the keyboard aids (sticky/slow/
+                    // bounce) first; delivery calls on_key.
+                    if app.on_key_input(key, modifiers, width as f32, height as f32, &mut *window) {
                         break 'outer;
                     }
                     dirty = true;
                 }
+                Some(Event::Key {
+                    key,
+                    pressed: false,
+                    ..
+                }) => {
+                    // Releases complete sticky taps and cancel
+                    // pending slow keys.
+                    if app.on_key_release(key) {
+                        dirty = true;
+                    }
+                }
                 Some(Event::Text(s)) => {
-                    app.on_text(&s);
+                    if let Some(s) = app.gate_text(s) {
+                        app.on_text(&s);
+                    }
                     dirty = true;
                 }
                 Some(Event::Preedit(comp)) => {
@@ -4692,6 +4728,11 @@ fn main() {
         }
         if app.tick_hover_animation() {
             dirty = true;
+        }
+        match app.poll_a11y_input(width as f32, height as f32, &mut *window) {
+            Some(true) => break 'outer,
+            Some(false) => dirty = true,
+            None => {}
         }
         if dirty && last_session_save.elapsed() >= Duration::from_secs(1) {
             // Keep the crash-restore snapshot current, throttled:
