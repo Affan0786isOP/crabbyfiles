@@ -6,36 +6,36 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 
 ## Index
 
-- [accessibility-i18n](#accessibilityi18n) — 6 shots. Accessibility themes and internationalization (Arabic, Spanish)
+- [accessibility-i18n](#accessibility-i18n) — 6 shots. Accessibility themes and internationalization (Arabic, Spanish)
 - [apps/browser](#appsbrowser) — 11 shots. Crabby Browser engine, reader and JavaScript pages
-- [apps/image-viewer](#appsimageviewer) — 3 shots. Crabby Image Viewer and EXIF
+- [apps/image-viewer](#appsimage-viewer) — 3 shots. Crabby Image Viewer and EXIF
 - [apps/mail](#appsmail) — 10 shots. Crabby Mail inbox, compose and account setup
 - [apps/media](#appsmedia) — 6 shots. Crabby Media player
-- [apps/task-manager](#appstaskmanager) — 3 shots. Crabby Task Manager
+- [apps/task-manager](#appstask-manager) — 3 shots. Crabby Task Manager
 - [apps/terminal](#appsterminal) — 2 shots. Crabby Terminal
-- [apps/text-editor](#appstexteditor) — 1 shots. Crabby Text Editor
-- [file-explorer/archive](#fileexplorerarchive) — 4 shots. Archive browsing, creation and compression
-- [file-explorer/file-operations](#fileexplorerfileoperations) — 4 shots. Copy/move progress, conflicts, organize and compare
-- [file-explorer/first-run-wizard](#fileexplorerfirstrunwizard) — 4 shots. First-run setup wizard
-- [file-explorer/nearby-sharing](#fileexplorernearbysharing) — 3 shots. Nearby sharing, pairing PIN/QR and incoming transfers
-- [file-explorer/network](#fileexplorernetwork) — 3 shots. Network locations, SMB/WebDAV dialogs and listings
-- [file-explorer/plugins](#fileexplorerplugins) — 3 shots. Plugin loading and execution
-- [file-explorer/properties](#fileexplorerproperties) — 4 shots. File properties: general, details, hashes, permissions
-- [file-explorer/search](#fileexplorersearch) — 3 shots. File search, content search and command palette
-- [file-explorer/tags-collections](#fileexplorertagscollections) — 6 shots. Tags, collections, shelf and pinned items
-- [file-explorer/updates-recovery](#fileexplorerupdatesrecovery) — 3 shots. Update prompts and crash recovery
-- [file-explorer/views-themes](#fileexplorerviewsthemes) — 12 shots. File Explorer views, themes (Light/Dark/Glass), gallery, columns, selection and menus
+- [apps/text-editor](#appstext-editor) — 1 shots. Crabby Text Editor
+- [file-explorer/archive](#file-explorerarchive) — 4 shots. Archive browsing, creation and compression
+- [file-explorer/file-operations](#file-explorerfile-operations) — 4 shots. Copy/move progress, conflicts, organize and compare
+- [file-explorer/first-run-wizard](#file-explorerfirst-run-wizard) — 4 shots. First-run setup wizard
+- [file-explorer/nearby-sharing](#file-explorernearby-sharing) — 3 shots. Nearby sharing, pairing PIN/QR and incoming transfers
+- [file-explorer/network](#file-explorernetwork) — 3 shots. Network locations, SMB/WebDAV dialogs and listings
+- [file-explorer/plugins](#file-explorerplugins) — 3 shots. Plugin loading and execution
+- [file-explorer/properties](#file-explorerproperties) — 4 shots. File properties: general, details, hashes, permissions
+- [file-explorer/search](#file-explorersearch) — 3 shots. File search, content search and command palette
+- [file-explorer/tags-collections](#file-explorertags-collections) — 6 shots. Tags, collections, shelf and pinned items
+- [file-explorer/updates-recovery](#file-explorerupdates-recovery) — 3 shots. Update prompts and crash recovery
+- [file-explorer/views-themes](#file-explorerviews-themes) — 12 shots. File Explorer views, themes (Light/Dark/Glass), gallery, columns, selection and menus
 - [history](#history) — 13 shots. Early development slices and polish iterations, kept for history
-- [qa-contact-sheets](#qacontactsheets) — 3 shots. QA contact sheets grouping many screens
+- [qa-contact-sheets](#qa-contact-sheets) — 3 shots. QA contact sheets grouping many screens
 - [settings](#settings) — 35 shots. Settings / Control Center categories and confirmations
-- [shell/desktop-taskbar](#shelldesktoptaskbar) — 17 shots. Desktop, taskbar, tray, utilities and toasts
+- [shell/desktop-taskbar](#shelldesktop-taskbar) — 17 shots. Desktop, taskbar, tray, utilities and toasts
 - [shell/launcher](#shelllauncher) — 10 shots. Start/launcher (Windows, Linux and Crabby styles) and suite tiles
-- [shell/login-lock](#shellloginlock) — 43 shots. Login greeter and lock screen (preview)
+- [shell/login-lock](#shelllogin-lock) — 43 shots. Login greeter and lock screen (preview)
 - [shell/notifications](#shellnotifications) — 7 shots. Notification center
-- [shell/quick-settings](#shellquicksettings) — 6 shots. Quick Settings panel
+- [shell/quick-settings](#shellquick-settings) — 6 shots. Quick Settings panel
 - [shell/search](#shellsearch) — 3 shots. Shell search overlay
 - [shell/widgets](#shellwidgets) — 28 shots. Desktop widgets board and configuration
-- [shell/window-management](#shellwindowmanagement) — 21 shots. Window tiling, overview, Alt-Tab and snap
+- [shell/window-management](#shellwindow-management) — 21 shots. Window tiling, overview, Alt-Tab and snap
 
 ## accessibility-i18n
 
