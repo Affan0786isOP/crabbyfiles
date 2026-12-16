@@ -459,40 +459,9 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     let mut p = Painter::new(fb);
     p.set_scale(scale);
 
-    // Background.
-    if t.is_glass() {
-        p.rounded_rect_gradient(
-            Rect::new(0.0, 0.0, w, h),
-            0.0,
-            Color::rgb(0x1e, 0x3a, 0x5f),
-            Color::rgb(0x10, 0x1e, 0x33),
-        );
-        p.circle(Point::new(w * 0.88, h * 0.10), 170.0, BRAND.with_alpha(30));
-        p.circle(
-            Point::new(w * 0.06, h * 0.92),
-            140.0,
-            Color::rgb(0x4c, 0xc2, 0xff).with_alpha(24),
-        );
-    } else {
-        p.clear(t.background);
-    }
+    suite::draw_background(&mut p, w, h, t.kind, &suite::palette(t.kind));
 
-    // Header: crab mark + title + subtitle.
-    let cy = 38.0;
-    p.circle(Point::new(44.0, cy), 17.0, BRAND);
-    p.circle(Point::new(38.0, cy - 5.0), 3.2, Color::WHITE);
-    p.circle(Point::new(50.0, cy - 5.0), 3.2, Color::WHITE);
-    p.circle(
-        Point::new(38.0, cy - 5.0),
-        1.5,
-        Color::rgb(0x1b, 0x1b, 0x1b),
-    );
-    p.circle(
-        Point::new(50.0, cy - 5.0),
-        1.5,
-        Color::rgb(0x1b, 0x1b, 0x1b),
-    );
-    text.draw(&mut p, "Crabby Task Manager", 72.0, 36.0, 22.0, t.text);
+    // OS header band (shared suite chrome) drawn after subtitle below.
     let sub = format!(
         "{}  ·  {} processes  ·  {} threads  ·  up {}",
         hostname(),
@@ -500,55 +469,19 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         app.snap.thread_count(),
         human_duration(app.snap.uptime_secs)
     );
-    text.draw(&mut p, &sub, 73.0, 58.0, 13.0, t.text_muted);
 
-    // Theme segmented control + Refresh.
-    let seg = Rect::new(l.theme_btns[0].x(), l.theme_btns[0].y(), 64.0 * 3.0, 36.0);
-    p.rounded_rect(seg, 10.0, t.control);
-    p.border(seg, 10.0, 1.0, t.border);
-    for (i, (label, kind)) in [
-        ("Light", ThemeKind::Light),
-        ("Dark", ThemeKind::Dark),
-        ("Glass", ThemeKind::Glass),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let r = l.theme_btns[i];
-        if t.kind == *kind {
-            suite::button_surface(
-                &mut p,
-                Rect::new(r.x() + 3.0, r.y() + 3.0, r.width() - 6.0, r.height() - 6.0),
-                suite::Btn::Accent,
-                &suite::palette(t.kind),
-                suite::BtnState::default(),
-            );
-        }
-        let col = if t.kind == *kind {
-            Color::WHITE
-        } else {
-            t.text_muted
-        };
-        text.draw_center(&mut p, label, r.center().x, r.center().y + 5.0, 13.0, col);
-    }
-    let rb = l.refresh_btn;
-    suite::button_surface(
+    suite::draw_os_header(
         &mut p,
-        rb,
-        suite::Btn::Normal,
+        w,
+        "Crabby Task Manager",
+        &sub,
+        t.kind,
         &suite::palette(t.kind),
-        suite::BtnState {
-            hover: rb.contains(app.hover),
-            ..Default::default()
-        },
-    );
-    text.draw_center(
-        &mut p,
-        "Refresh",
-        rb.center().x,
-        rb.center().y + 5.0,
-        13.0,
-        t.text,
+        l.theme_btns,
+        l.refresh_btn,
+        l.refresh_btn.contains(app.hover),
+        &|p, s, x, y, size, c| text.draw(p, s, x, y, size, c),
+        &|s, size| text.width(s, size),
     );
 
     draw_cards(app, text, &mut p, &l);
@@ -807,7 +740,7 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         ),
     ];
     for (i, (k, v)) in rows.iter().enumerate() {
-        let y = r.y() + 46.0 + i as f32 * 16.5;
+        let y = r.y() + 43.0 + i as f32 * 15.5;
         text.draw(p, k, r.x() + 16.0, y, 13.0, t.text_muted);
         text.draw_right(p, v, r.right() - 16.0, y, 13.0, t.text);
     }

@@ -1110,6 +1110,153 @@ pub fn draw_statusbar(
     );
 }
 
+/// OS header band for the admin/system suite apps (Firewall,
+/// Services, Event Viewer, Disk Management, Task Manager) whose
+/// layouts predate [`draw_titlebar`]: the same harbor-navy gradient
+/// chrome, gradient crab app tile, white title/subtitle, segmented
+/// Light/Dark/Glass switcher and a ghost Refresh button, fitted to
+/// the apps' existing 68px header geometry and click rects (hit
+/// handling stays in each app, unchanged). Text goes through
+/// closures because those apps carry a local glyph-cache `Text`.
+/// The band is opaque navy in every theme (Glass included: header
+/// text is reading material), with the accent hairline + soft
+/// shadow separating chrome from content, exactly like the
+/// titlebar/status bar pair the newer apps use.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_os_header(
+    p: &mut Painter,
+    w: f32,
+    title: &str,
+    subtitle: &str,
+    kind: ThemeKind,
+    pal: &Pal,
+    theme_btns: [Rect; 3],
+    refresh: Rect,
+    refresh_hover: bool,
+    draw_text: &dyn Fn(&mut Painter, &str, f32, f32, f32, Color),
+    text_width: &dyn Fn(&str, f32) -> f32,
+) {
+    const BAND_H: f32 = 68.0;
+    let (top, bottom) = if kind == ThemeKind::Glass {
+        (hex(0x1b3a5f), hex(0x0b1c30))
+    } else {
+        (pal.chrome_top, pal.chrome_bottom)
+    };
+    p.rounded_rect_gradient(Rect::new(0.0, 0.0, w, BAND_H), 0.0, top, bottom);
+    // Top-light sheen + accent hairline + soft drop shadow.
+    p.fill_rect(Rect::new(0.0, 0.0, w, 1.0), Color::WHITE.with_alpha(36));
+    p.shadow(
+        Rect::new(0.0, BAND_H - 4.0, w, 4.0),
+        0.0,
+        Point::new(0.0, 3.0),
+        6.0,
+        Color::BLACK.with_alpha(38),
+    );
+    p.fill_rect(Rect::new(0.0, BAND_H - 1.0, w, 1.0), CRAB.with_alpha(210));
+    // Crab app tile.
+    let tile = Rect::new(24.0, 14.0, 40.0, 40.0);
+    p.shadow(
+        tile,
+        10.0,
+        Point::new(0.0, 2.0),
+        5.0,
+        Color::BLACK.with_alpha(80),
+    );
+    p.rounded_rect_gradient(tile, 10.0, pal.accent_top, pal.accent);
+    p.border(tile, 10.0, 1.0, Color::WHITE.with_alpha(80));
+    crab_mark(
+        p,
+        Point::new(tile.center().x, tile.center().y + 1.0),
+        11.0,
+        Color::WHITE,
+    );
+    // Title + subtitle, fitted clear of the switcher.
+    let fit = |s: &str, size: f32, max: f32| -> String {
+        if text_width(s, size) <= max {
+            return s.to_string();
+        }
+        let mut out = String::new();
+        for ch in s.chars() {
+            if text_width(&format!("{out}{ch}…"), size) > max {
+                break;
+            }
+            out.push(ch);
+        }
+        format!("{out}…")
+    };
+    let max_w = (theme_btns[0].x() - 88.0).max(80.0);
+    draw_text(p, &fit(title, 20.0, max_w), 76.0, 34.0, 20.0, pal.on_chrome);
+    draw_text(
+        p,
+        &fit(subtitle, 12.5, max_w),
+        77.0,
+        55.0,
+        12.5,
+        pal.on_chrome_muted,
+    );
+    // Segmented theme switcher on a dark track.
+    let seg = Rect::new(
+        theme_btns[0].x(),
+        theme_btns[0].y(),
+        theme_btns[2].right() - theme_btns[0].x(),
+        theme_btns[0].height(),
+    );
+    p.rounded_rect(seg, 10.0, Color::BLACK.with_alpha(56));
+    p.border(seg, 10.0, 1.0, Color::WHITE.with_alpha(52));
+    for (i, (label, k)) in [
+        ("Light", ThemeKind::Light),
+        ("Dark", ThemeKind::Dark),
+        ("Glass", ThemeKind::Glass),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let r = theme_btns[i];
+        let active = kind == *k;
+        if active {
+            let inner = Rect::new(r.x() + 3.0, r.y() + 3.0, r.width() - 6.0, r.height() - 6.0);
+            p.shadow(
+                inner,
+                8.0,
+                Point::new(0.0, 1.5),
+                4.0,
+                Color::BLACK.with_alpha(90),
+            );
+            p.rounded_rect_gradient(inner, 8.0, pal.accent_top, pal.accent);
+            p.border(inner, 8.0, 1.0, Color::WHITE.with_alpha(70));
+        }
+        let tw = text_width(label, 13.0);
+        draw_text(
+            p,
+            label,
+            r.center().x - tw / 2.0,
+            r.center().y + 4.5,
+            13.0,
+            if active {
+                Color::WHITE
+            } else {
+                pal.on_chrome_muted
+            },
+        );
+    }
+    // Ghost Refresh on navy, generous padding kept from layout.
+    p.rounded_rect(
+        refresh,
+        10.0,
+        Color::WHITE.with_alpha(if refresh_hover { 44 } else { 26 }),
+    );
+    p.border(refresh, 10.0, 1.0, Color::WHITE.with_alpha(90));
+    let tw = text_width("Refresh", 13.0);
+    draw_text(
+        p,
+        "Refresh",
+        refresh.center().x - tw / 2.0,
+        refresh.center().y + 4.5,
+        13.0,
+        Color::WHITE,
+    );
+}
+
 #[derive(Clone, Copy, PartialEq)]
 #[allow(dead_code)]
 pub enum Btn {

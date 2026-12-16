@@ -151,20 +151,31 @@ impl Text {
 
 // ---------- vector icons (no emoji, no bitmap assets) ----------
 
-/// Hard-drive glyph: rounded body, platter ring, spindle, actuator arm.
+/// Hard-drive glyph: rounded chassis, centered platter ring with
+/// spindle + actuator arm, activity LEDs along the bottom edge.
+/// (Centered platter: an off-center ring read as a magnifier.)
 fn draw_disk_icon(p: &mut Painter, cx: f32, cy: f32, r: f32, color: Color, bg: Color) {
     let body = Rect::new(cx - r * 1.08, cy - r * 0.80, r * 2.16, r * 1.60);
-    p.rounded_rect(body, r * 0.30, color);
-    p.circle_border(Point::new(cx - r * 0.38, cy), r * 0.50, 2.0, bg);
-    p.circle(Point::new(cx - r * 0.38, cy), r * 0.13, bg);
-    p.line(
-        Point::new(cx - r * 0.38, cy),
-        Point::new(cx + r * 0.28, cy + r * 0.42),
-        2.2,
-        bg,
+    p.rounded_rect_gradient(body, r * 0.30, color.lerp(Color::WHITE, 0.14), color);
+    p.circle_border(Point::new(cx - r * 0.34, cy - r * 0.10), r * 0.42, 2.0, bg);
+    p.circle(Point::new(cx - r * 0.34, cy - r * 0.10), r * 0.11, bg);
+    // Bay slots right of the platter (no diagonal: that read as a
+    // magnifier handle at list size).
+    for i in 0..3 {
+        let ly = cy - r * 0.38 + i as f32 * r * 0.30;
+        p.line(
+            Point::new(cx + r * 0.28, ly),
+            Point::new(cx + r * 0.78, ly),
+            2.0,
+            bg.with_alpha(210),
+        );
+    }
+    p.circle(Point::new(cx - r * 0.72, cy + r * 0.56), r * 0.10, bg);
+    p.circle(
+        Point::new(cx - r * 0.42, cy + r * 0.56),
+        r * 0.10,
+        bg.with_alpha(150),
     );
-    p.circle(Point::new(cx + r * 0.72, cy - r * 0.38), r * 0.11, bg);
-    p.circle(Point::new(cx + r * 0.72, cy + r * 0.38), r * 0.11, bg);
 }
 
 /// Warning triangle with exclamation mark.
@@ -564,26 +575,9 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     p.set_scale(scale);
     let snap = &app.mgr.snapshot;
 
-    if t.is_glass() {
-        p.rounded_rect_gradient(
-            Rect::new(0.0, 0.0, w, h),
-            0.0,
-            Color::rgb(0x1e, 0x3a, 0x5f),
-            Color::rgb(0x10, 0x1e, 0x33),
-        );
-        p.circle(Point::new(w * 0.88, h * 0.10), 170.0, BRAND.with_alpha(30));
-        p.circle(
-            Point::new(w * 0.06, h * 0.92),
-            140.0,
-            Color::rgb(0x4c, 0xc2, 0xff).with_alpha(24),
-        );
-    } else {
-        p.clear(t.background);
-    }
+    suite::draw_background(&mut p, w, h, t.kind, &suite::palette(t.kind));
 
-    // Header: disk mark + title + subtitle.
-    draw_disk_icon(&mut p, 44.0, 38.0, 17.0, BRAND, Color::WHITE);
-    text.draw(&mut p, "Crabby Disk Management", 72.0, 36.0, 22.0, t.text);
+    // OS header band (shared suite chrome) drawn after subtitle below.
     let sub = format!(
         "{} disks  ·  {} partitions  ·  {} mounted volumes  ·  {} total capacity",
         snap.disks.len(),
@@ -591,55 +585,19 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         snap.mounted_volume_count(),
         human_bytes(snap.total_capacity_bytes())
     );
-    text.draw(&mut p, &sub, 73.0, 58.0, 13.0, t.text_muted);
 
-    // Theme segmented control + Refresh.
-    let seg = Rect::new(l.theme_btns[0].x(), l.theme_btns[0].y(), 64.0 * 3.0, 36.0);
-    p.rounded_rect(seg, 10.0, t.control);
-    p.border(seg, 10.0, 1.0, t.border);
-    for (i, (label, kind)) in [
-        ("Light", ThemeKind::Light),
-        ("Dark", ThemeKind::Dark),
-        ("Glass", ThemeKind::Glass),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let r = l.theme_btns[i];
-        if t.kind == *kind {
-            suite::button_surface(
-                &mut p,
-                Rect::new(r.x() + 3.0, r.y() + 3.0, r.width() - 6.0, r.height() - 6.0),
-                suite::Btn::Accent,
-                &suite::palette(t.kind),
-                suite::BtnState::default(),
-            );
-        }
-        let col = if t.kind == *kind {
-            Color::WHITE
-        } else {
-            t.text_muted
-        };
-        text.draw_center(&mut p, label, r.center().x, r.center().y + 5.0, 13.0, col);
-    }
-    let rb = l.refresh_btn;
-    suite::button_surface(
+    suite::draw_os_header(
         &mut p,
-        rb,
-        suite::Btn::Normal,
+        w,
+        "Crabby Disk Management",
+        &sub,
+        t.kind,
         &suite::palette(t.kind),
-        suite::BtnState {
-            hover: rb.contains(app.hover),
-            ..Default::default()
-        },
-    );
-    text.draw_center(
-        &mut p,
-        "Refresh",
-        rb.center().x,
-        rb.center().y + 5.0,
-        13.0,
-        t.text,
+        l.theme_btns,
+        l.refresh_btn,
+        l.refresh_btn.contains(app.hover),
+        &|p, s, x, y, size, c| text.draw(p, s, x, y, size, c),
+        &|s, size| text.width(s, size),
     );
 
     draw_cards(app, text, &mut p, &l);
@@ -832,7 +790,13 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         );
     }
     // Dual sparkline (read orange, write blue), peak-scaled.
-    let g = Rect::new(r.x() + 16.0, r.bottom() - 20.0, r.width() - 32.0, 14.0);
+    let g = Rect::new(r.x() + 16.0, r.bottom() - 22.0, r.width() - 32.0, 10.0);
+    p.line(
+        Point::new(g.x(), g.bottom()),
+        Point::new(g.right(), g.bottom()),
+        1.0,
+        t.border,
+    );
     for (hist, color) in [
         (app.io.read_history.scaled_pct(), BRAND),
         (
@@ -1087,7 +1051,17 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         let is_unalloc = seg.partition.is_none();
         let selected =
             seg.partition.is_some() && app.selected_part.as_deref() == seg.partition.as_deref();
-        p.rounded_rect(r, 8.0, segment_color(i, is_unalloc, t));
+        let seg_col = segment_color(i, is_unalloc, t);
+        p.rounded_rect_gradient(
+            r,
+            8.0,
+            seg_col.lerp(Color::WHITE, 0.16),
+            seg_col.lerp(Color::BLACK, 0.10),
+        );
+        p.fill_rect(
+            Rect::new(r.x() + 8.0, r.y() + 1.0, (r.width() - 16.0).max(0.0), 1.0),
+            Color::WHITE.with_alpha(90),
+        );
         if selected {
             p.border(r, 8.0, 2.5, Color::WHITE);
             p.border(
