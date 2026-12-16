@@ -20,11 +20,13 @@
 //!   parser: fast, predictable, and honest about being lexical.
 
 pub mod agent;
+pub mod outline;
 
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
     SearchMatch as AgentSearchMatch, TabSummary,
 };
+pub use outline::{MinimapKind, MinimapRow, OutlineItem, SymbolKind};
 
 use std::path::{Path, PathBuf};
 

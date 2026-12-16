@@ -10,6 +10,19 @@ headlessly, and `src/main.rs` is presentation + input.
 cargo run -p crabby-text-editor -- [FILE...]
 ```
 
+- **Outline sidebar** (toolbar `Outline`, Ctrl+Shift+O): lexical
+  symbol list — functions/types/impls (Rust), def/class (Python),
+  function/class/interface/arrow consts (JS/TS), Go funcs/types,
+  C/C++ types, shell functions, Markdown headings, TOML/YAML/JSON
+  sections, CSS selectors. Kind badge + line number per row,
+  current symbol highlighted, click to jump, wheel scrolls.
+  Line-shape based, not a parser — labelled as such in the UI.
+- **Minimap strip**: whole-file density bars (code/comment/heading
+  colours), viewport box and caret marker; click or drag to scroll.
+  Model: `src/outline.rs` (`Document::outline`, `minimap_rows`).
+- Themes cycle Light → Dark → Glass (`Theme` button,
+  `CRABBY_EDIT_THEME=light|dark|glass`).
+
 ## Agent API
 
 `src/agent.rs` is a semantic agent facade (suite pattern:
