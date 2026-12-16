@@ -23,6 +23,13 @@ pinned key, installs are refused outright. Library facade
 only, not a network endpoint/MCP server, until a suite agent
 bus with caller authentication exists.
 
+Remote catalog merge, manifest freshness/anti-rollback with an
+offline cache, and signed delta updates (`CRABDLT1` binary
+patches verified end-to-end against the signed manifest, full
+download as fallback) live in `src/lib.rs`, `src/remote.rs`,
+and `src/delta.rs`. Signing procedure: `docs/SIGNING_CEREMONY.md`;
+formats: `docs/UPDATES.md`.
+
 ## Tests
 
 ```sh

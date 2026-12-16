@@ -506,6 +506,7 @@ mod tests {
                 sha256_hex: crate::hex_encode(&foundation::crypto::sha256(ARTIFACT)),
                 url: "https://crabbyfiles.com/releases/crabbyfiles-0.1.4.zip".into(),
                 release_notes: "Bug fixes".into(),
+                deltas: Vec::new(),
             }],
         };
         let signed = SignedManifest::sign(manifest, &SEED).unwrap();

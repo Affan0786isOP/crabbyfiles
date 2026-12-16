@@ -29,7 +29,9 @@ therefore honestly report "not configured". The mechanism is
 complete and tested against local fixtures; it activates when a
 key is pinned and a manifest is published over HTTPS.
 
-Key ceremony (do this on a machine you trust, ideally offline):
+Key ceremony: full runbook in `docs/SIGNING_CEREMONY.md`
+(rehearsal, two-person fingerprint read-back, backup
+verification, rotation and compromise playbooks). Summary:
 
 ```sh
 # Generate the seed. Refuses to overwrite; file is mode 0600 on Unix.

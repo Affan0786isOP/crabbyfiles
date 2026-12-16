@@ -38,13 +38,17 @@ use std::fmt;
 use std::path::Path;
 
 pub mod agent;
+pub mod delta;
 pub mod remote;
 
+pub use delta::{apply_delta, create_delta, inspect_delta, is_worthwhile, DeltaError, DeltaHeader};
 pub use remote::{
-    check_remote_updates, discard_staged, download_and_stage, fetch_bytes, fetch_remote_manifest,
-    install_staged, parse_pubkey_hex, pending_staged, remote_config_from_env, require_secure_url,
-    resolve_remote_config, stage_artifact_bytes, InstalledArtifact, RemoteConfig, RemoteError,
-    StagedInstall, STORE_MANIFEST_URL, STORE_PUBLIC_KEY,
+    accept_fetched_manifest, check_remote_updates, discard_staged, download_and_stage,
+    download_delta_and_stage, fetch_bytes, fetch_remote_manifest, fetch_remote_signed_manifest,
+    install_staged, load_cached_manifest, parse_pubkey_hex, pending_staged, plan_download,
+    remote_config_from_env, require_secure_url, resolve_remote_config, save_cached_manifest,
+    stage_artifact_bytes, CachedManifest, DownloadPlan, InstalledArtifact, RemoteConfig,
+    RemoteError, StagedInstall, STORE_MANIFEST_URL, STORE_PUBLIC_KEY,
 };
 
 // ------------------------------------------------------------------ version
@@ -964,6 +968,36 @@ pub struct ManifestEntry {
     /// file-based distribution. Plain `http://` is refused.
     pub url: String,
     pub release_notes: String,
+    /// Optional binary deltas from earlier versions to this one.
+    /// Each delta is itself size+SHA-256 pinned here (inside the
+    /// signed manifest) and reconstructs exactly this entry's
+    /// artifact or is refused; see [`delta`]. Empty = full download.
+    pub deltas: Vec<DeltaEntry>,
+}
+
+/// One signed delta descriptor: patch `from_version`'s artifact
+/// (identified by hash, not just version) up to the parent entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeltaEntry {
+    pub from_version: Version,
+    /// SHA-256 of the installed artifact this delta applies to.
+    pub from_sha256_hex: String,
+    /// Size + SHA-256 of the delta file itself.
+    pub size_bytes: u64,
+    pub sha256_hex: String,
+    pub url: String,
+}
+
+impl ManifestEntry {
+    /// Delta usable from exactly this installed version+hash, if
+    /// the manifest carries one and it is actually smaller.
+    pub fn delta_for(&self, from: &Version, from_sha256_hex: &str) -> Option<&DeltaEntry> {
+        self.deltas.iter().find(|d| {
+            &d.from_version == from
+                && d.from_sha256_hex.eq_ignore_ascii_case(from_sha256_hex)
+                && delta::is_worthwhile(d.size_bytes, self.size_bytes)
+        })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -999,6 +1033,25 @@ fn invalid<T>(msg: impl Into<String>) -> Result<T, ManifestError> {
 
 fn field_ok(s: &str) -> bool {
     !s.is_empty() && !s.contains(['|', '\n', '\r'])
+}
+
+/// https, loopback http (local fixtures/dev servers only), or a
+/// local relative path. Plain http to any other host is refused
+/// even inside a signed manifest. Relative paths must stay
+/// relative on every OS: no `..`, backslashes, or drive colon.
+fn artifact_url_ok(url: &str) -> bool {
+    field_ok(url)
+        && (url.starts_with("https://")
+            || url.starts_with("http://127.0.0.1")
+            || url.starts_with("http://localhost")
+            || url.starts_with("http://[::1]")
+            || (!url.contains("://")
+                && !url.starts_with('/')
+                && !url.contains('\\')
+                && !url.contains(':')
+                && url
+                    .split('/')
+                    .all(|c| !c.is_empty() && c != "." && c != "..")))
 }
 
 impl Manifest {
@@ -1061,22 +1114,46 @@ impl Manifest {
             // other host is refused even inside a signed manifest.
             // Relative paths must stay relative on every OS: no
             // ".." components, backslashes, or drive colon.
-            let url_ok = e.url.starts_with("https://")
-                || e.url.starts_with("http://127.0.0.1")
-                || e.url.starts_with("http://localhost")
-                || e.url.starts_with("http://[::1]")
-                || (!e.url.contains("://")
-                    && !e.url.starts_with('/')
-                    && !e.url.contains('\\')
-                    && !e.url.contains(':')
-                    && e.url
-                        .split('/')
-                        .all(|c| !c.is_empty() && c != "." && c != ".."));
-            if !url_ok {
+            if !artifact_url_ok(&e.url) {
                 return invalid(format!(
                     "url for {} must be https, loopback http, or a local relative path",
                     e.app_id
                 ));
+            }
+            let mut delta_from = std::collections::BTreeSet::new();
+            for d in &e.deltas {
+                if d.from_version >= e.version {
+                    return invalid(format!(
+                        "delta for {} must come from an older version",
+                        e.app_id
+                    ));
+                }
+                if !delta_from.insert(d.from_version.raw.clone()) {
+                    return invalid(format!("duplicate delta source version for {}", e.app_id));
+                }
+                if d.size_bytes == 0 || d.size_bytes >= e.size_bytes {
+                    return invalid(format!(
+                        "delta for {} is not smaller than the full artifact",
+                        e.app_id
+                    ));
+                }
+                for hash in [&d.from_sha256_hex, &d.sha256_hex] {
+                    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return invalid(format!("bad delta sha256 for {}", e.app_id));
+                    }
+                }
+                if d.from_sha256_hex.eq_ignore_ascii_case(&e.sha256_hex) {
+                    return invalid(format!(
+                        "delta for {} claims the target as its own base",
+                        e.app_id
+                    ));
+                }
+                if !artifact_url_ok(&d.url) {
+                    return invalid(format!(
+                        "delta url for {} must be https, loopback http, or a local relative path",
+                        e.app_id
+                    ));
+                }
             }
             if e.release_notes.contains(['|', '\n', '\r']) {
                 return invalid(format!(
@@ -1107,6 +1184,19 @@ impl Manifest {
                 e.url,
                 e.release_notes
             ));
+            let mut deltas: Vec<&DeltaEntry> = e.deltas.iter().collect();
+            deltas.sort_by(|a, b| a.from_version.cmp(&b.from_version));
+            for d in deltas {
+                out.push_str(&format!(
+                    "delta: {}|{}|{}|{}|{}|{}\n",
+                    e.app_id,
+                    d.from_version.raw,
+                    d.from_sha256_hex.to_lowercase(),
+                    d.size_bytes,
+                    d.sha256_hex.to_lowercase(),
+                    d.url
+                ));
+            }
         }
         out.into_bytes()
     }
@@ -1188,7 +1278,8 @@ impl SignedManifest {
         }
         let mut channel = None;
         let mut generated_at = None;
-        let mut entries = Vec::new();
+        let mut entries: Vec<ManifestEntry> = Vec::new();
+        let mut pending_deltas: Vec<(String, DeltaEntry)> = Vec::new();
         let mut signature = None;
         for line in lines {
             if line.is_empty() {
@@ -1215,7 +1306,29 @@ impl SignedManifest {
                     sha256_hex: f[3].to_lowercase(),
                     url: f[4].to_string(),
                     release_notes: f[5].to_string(),
+                    deltas: Vec::new(),
                 });
+            } else if let Some(v) = line.strip_prefix("delta: ") {
+                let f: Vec<&str> = v.split('|').collect();
+                if f.len() != 6 {
+                    return invalid(format!("delta line needs 6 fields: {line:?}"));
+                }
+                let from_version = Version::parse(f[1]).ok_or_else(|| {
+                    ManifestError::Invalid(format!("bad delta from-version {:?}", f[1]))
+                })?;
+                let size_bytes: u64 = f[3]
+                    .parse()
+                    .map_err(|_| ManifestError::Invalid(format!("bad delta size {:?}", f[3])))?;
+                pending_deltas.push((
+                    f[0].to_string(),
+                    DeltaEntry {
+                        from_version,
+                        from_sha256_hex: f[2].to_lowercase(),
+                        size_bytes,
+                        sha256_hex: f[4].to_lowercase(),
+                        url: f[5].to_string(),
+                    },
+                ));
             } else if let Some(v) = line.strip_prefix("signature: ") {
                 let bytes = hex_decode(v.trim())
                     .ok_or_else(|| ManifestError::Invalid("signature is not hex".into()))?;
@@ -1226,6 +1339,12 @@ impl SignedManifest {
             } else {
                 return invalid(format!("unknown manifest line: {line:?}"));
             }
+        }
+        for (app_id, delta) in pending_deltas {
+            let Some(entry) = entries.iter_mut().find(|e| e.app_id == app_id) else {
+                return invalid(format!("delta for unknown app {app_id}"));
+            };
+            entry.deltas.push(delta);
         }
         let manifest = Manifest {
             channel: channel.ok_or_else(|| ManifestError::Invalid("missing channel".into()))?,
@@ -1281,8 +1400,24 @@ pub struct UpdateOffer {
     pub app_id: String,
     pub installed: Version,
     pub available: Version,
+    /// Full artifact size.
     pub size_bytes: u64,
     pub release_notes: String,
+    /// Smallest signed delta from the installed version, when the
+    /// manifest carries one. The installed artifact's hash is
+    /// still checked against the descriptor before use, and any
+    /// mismatch falls back to the full download.
+    pub delta_size_bytes: Option<u64>,
+}
+
+impl UpdateOffer {
+    /// Bytes the user actually downloads if the delta applies.
+    pub fn download_size_bytes(&self) -> u64 {
+        self.delta_size_bytes.unwrap_or(self.size_bytes)
+    }
+    pub fn savings_bytes(&self) -> u64 {
+        self.size_bytes.saturating_sub(self.download_size_bytes())
+    }
 }
 
 /// Compare installed versions against a verified manifest. Only
@@ -1300,6 +1435,13 @@ pub fn check_updates(installed: &[(String, Version)], manifest: &Manifest) -> Ve
                     available: entry.version.clone(),
                     size_bytes: entry.size_bytes,
                     release_notes: entry.release_notes.clone(),
+                    delta_size_bytes: entry
+                        .deltas
+                        .iter()
+                        .filter(|d| &d.from_version == version)
+                        .map(|d| d.size_bytes)
+                        .filter(|n| delta::is_worthwhile(*n, entry.size_bytes))
+                        .min(),
                 });
             }
         }
@@ -1329,6 +1471,208 @@ pub fn apply_update_offers(store: &mut Store, offers: &[UpdateOffer], known_ids:
             let _ = store.apply(id, StoreEvent::UpdateCleared);
         }
     }
+}
+
+// ------------------------------------------------------- remote catalog
+
+/// Merge a *signature-verified* manifest into the local catalog:
+/// known apps take the manifest's version, exact artifact size and
+/// release note; apps the local catalog does not know are added
+/// with only what the manifest actually states (no invented
+/// publisher, license, or marketing copy). Planned apps that a
+/// signed manifest lists become available — a signed artifact
+/// existing is stronger evidence than the local roadmap label.
+/// The caller must verify the signature first
+/// (`remote::fetch_remote_manifest` / `SignedManifest::verify`);
+/// this function trusts its input by design and says so in the
+/// resulting `source_label`.
+pub fn merge_remote_catalog(base: &Catalog, manifest: &Manifest, source_label: &str) -> Catalog {
+    let mut apps = base.apps.clone();
+    for entry in &manifest.entries {
+        let note = (!entry.release_notes.trim().is_empty()).then(|| ReleaseNote {
+            version: entry.version.raw.clone(),
+            date: manifest
+                .generated_at
+                .get(..10)
+                .unwrap_or_default()
+                .to_string(),
+            highlights: vec![entry.release_notes.clone()],
+        });
+        if let Some(app) = apps.iter_mut().find(|a| a.id == entry.app_id) {
+            let newer = app.version.as_ref().is_none_or(|v| entry.version >= *v);
+            if newer {
+                app.version = Some(entry.version.clone());
+                app.size_bytes = Some(entry.size_bytes);
+                if app.availability == Availability::Planned {
+                    app.availability = Availability::Available;
+                }
+                if let Some(note) = note {
+                    if !app.release_notes.iter().any(|n| n.version == note.version) {
+                        app.release_notes.insert(0, note);
+                    }
+                }
+            }
+        } else {
+            let short = entry.app_id.rsplit('.').next().unwrap_or(&entry.app_id);
+            let name = short
+                .split(['-', '_'])
+                .filter(|w| !w.is_empty())
+                .map(|w| {
+                    let mut c = w.chars();
+                    match c.next() {
+                        Some(first) => first.to_uppercase().collect::<String>() + c.as_str(),
+                        None => String::new(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            apps.push(AppEntry {
+                id: entry.app_id.clone(),
+                name: if name.is_empty() { entry.app_id.clone() } else { name },
+                tagline: "Listed in the signed remote manifest".into(),
+                description: "This app appears in the signature-verified remote manifest, but the local catalog has no description for it yet. Only the version, size, and release note from the manifest are shown.".into(),
+                category: Category::Suite,
+                version: Some(entry.version.clone()),
+                size_bytes: Some(entry.size_bytes),
+                publisher: "Not stated in manifest".into(),
+                license: "Not stated in manifest".into(),
+                availability: Availability::Available,
+                platforms: vec![],
+                release_notes: note.into_iter().collect(),
+            });
+        }
+    }
+    Catalog {
+        apps,
+        source_label: format!(
+            "{source_label} · channel={} generated-at={} (Ed25519 verified)",
+            manifest.channel, manifest.generated_at
+        ),
+    }
+}
+
+/// Epoch seconds for a validated `YYYY-MM-DDTHH:MM:SSZ` stamp
+/// (Howard Hinnant's days-from-civil; no date dependency).
+pub fn generated_at_epoch(generated_at: &str) -> Option<i64> {
+    let b = generated_at.as_bytes();
+    if b.len() != 20 || b[19] != b'Z' {
+        return None;
+    }
+    let num = |from: usize, to: usize| generated_at.get(from..to)?.parse::<i64>().ok();
+    let (y, m, d) = (num(0, 4)?, num(5, 7)?, num(8, 10)?);
+    let (hh, mm, ss) = (num(11, 13)?, num(14, 16)?, num(17, 19)?);
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) || hh > 23 || mm > 59 || ss > 60 {
+        return None;
+    }
+    let y_adj = if m <= 2 { y - 1 } else { y };
+    let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+    let yoe = y_adj - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hh * 3600 + mm * 60 + ss)
+}
+
+/// How a verified manifest stands against the clock and the last
+/// manifest this device accepted. Signature validity is separate:
+/// a replayed *old* signed manifest verifies perfectly, which is
+/// exactly why rollback is checked here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManifestFreshness {
+    Fresh {
+        age_secs: i64,
+    },
+    /// Older than the caller's max age: usable offline, labeled.
+    Stale {
+        age_secs: i64,
+    },
+    /// Dated implausibly far ahead of this device's clock.
+    FromFuture {
+        ahead_secs: i64,
+    },
+    /// Older than a manifest already accepted on this device.
+    Rollback {
+        last_seen_generated_at_epoch: i64,
+    },
+}
+
+impl ManifestFreshness {
+    /// Fresh and stale manifests may be used (stale must be
+    /// labeled); future-dated and rollback manifests may not.
+    pub fn acceptable(self) -> bool {
+        matches!(
+            self,
+            ManifestFreshness::Fresh { .. } | ManifestFreshness::Stale { .. }
+        )
+    }
+    pub fn label(self) -> String {
+        match self {
+            ManifestFreshness::Fresh { .. } => "fresh".into(),
+            ManifestFreshness::Stale { age_secs } => {
+                format!("stale ({} day(s) old)", age_secs.max(0) / 86_400)
+            }
+            ManifestFreshness::FromFuture { ahead_secs } => {
+                format!("dated {}s ahead of this device's clock", ahead_secs)
+            }
+            ManifestFreshness::Rollback { .. } => {
+                "older than the last manifest accepted on this device (rollback refused)".into()
+            }
+        }
+    }
+}
+
+/// Clock-skew allowance for `generated-at` (signing machine vs
+/// this device). Beyond it, something is wrong with a clock or
+/// the manifest, and updates pause rather than guess.
+pub const MAX_MANIFEST_CLOCK_SKEW_SECS: i64 = 3600;
+/// Default staleness horizon for the cached catalog.
+pub const DEFAULT_MANIFEST_MAX_AGE_SECS: i64 = 30 * 86_400;
+
+pub fn assess_manifest_freshness(
+    manifest: &Manifest,
+    now_epoch: i64,
+    last_seen_generated_at_epoch: Option<i64>,
+    max_age_secs: i64,
+) -> ManifestFreshness {
+    let Some(generated) = generated_at_epoch(&manifest.generated_at) else {
+        // validate() rejects malformed stamps before this is
+        // reachable with a verified manifest; treat as rollback-
+        // class refusal rather than trusting it.
+        return ManifestFreshness::Rollback {
+            last_seen_generated_at_epoch: last_seen_generated_at_epoch.unwrap_or(0),
+        };
+    };
+    if let Some(last) = last_seen_generated_at_epoch {
+        if generated < last {
+            return ManifestFreshness::Rollback {
+                last_seen_generated_at_epoch: last,
+            };
+        }
+    }
+    let age = now_epoch - generated;
+    if age < -MAX_MANIFEST_CLOCK_SKEW_SECS {
+        ManifestFreshness::FromFuture { ahead_secs: -age }
+    } else if age > max_age_secs {
+        ManifestFreshness::Stale { age_secs: age }
+    } else {
+        ManifestFreshness::Fresh {
+            age_secs: age.max(0),
+        }
+    }
+}
+
+/// Human-checkable fingerprint of a signing public key, for the
+/// ceremony's two-person read-back (docs/SIGNING_CEREMONY.md):
+/// SHA-256 of the raw key, grouped in fours. The fingerprint
+/// identifies the key; it is not itself a credential.
+pub fn key_fingerprint(public_key: &[u8; 32]) -> String {
+    let hex = hex_encode(&foundation::crypto::sha256(public_key));
+    hex.as_bytes()
+        .chunks(4)
+        .map(|c| std::str::from_utf8(c).unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 // ------------------------------------------------------------------ helpers
@@ -1633,6 +1977,7 @@ mod tests {
                     sha256_hex: hex_encode(&foundation::crypto::sha256(artifact)),
                     url: "artifacts/crabbyfiles-0.1.4.zip".into(),
                     release_notes: "Bug fixes".into(),
+                    deltas: Vec::new(),
                 },
                 ManifestEntry {
                     app_id: "com.crabbyfiles.terminal".into(),
@@ -1641,6 +1986,7 @@ mod tests {
                     sha256_hex: "a".repeat(64),
                     url: "artifacts/crabby-terminal.zip".into(),
                     release_notes: String::new(),
+                    deltas: Vec::new(),
                 },
             ],
         }
@@ -1765,5 +2111,127 @@ mod tests {
         assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
         assert!(png.windows(4).any(|w| w == b"IHDR"));
         assert!(png.windows(4).any(|w| w == b"IEND"));
+    }
+    #[test]
+    fn delta_descriptor_roundtrips_and_tamper_breaks_signature() {
+        let pubkey = foundation::verify::ed25519_public_key(&TEST_SEED);
+        let mut m = demo_manifest();
+        m.entries[0].size_bytes = 100_000;
+        m.entries[0].deltas.push(DeltaEntry {
+            from_version: v("0.1.3"),
+            from_sha256_hex: "c".repeat(64),
+            size_bytes: 4_096,
+            sha256_hex: "d".repeat(64),
+            url: "artifacts/crabbyfiles-0.1.3-to-0.1.4.crabdlt".into(),
+        });
+        let signed = SignedManifest::sign(m.clone(), &TEST_SEED).unwrap();
+        let parsed = SignedManifest::parse(&signed.to_text()).unwrap();
+        assert_eq!(parsed.manifest, m);
+        parsed.verify(&pubkey).unwrap();
+        // Rewriting the delta URL after signing breaks verification.
+        let tampered = signed.to_text().replace("0.1.3-to-0.1.4", "evil");
+        let parsed = SignedManifest::parse(&tampered).unwrap();
+        assert_eq!(parsed.verify(&pubkey), Err(ManifestError::BadSignature));
+        // Delta validation: not-smaller, same-version, http, dup.
+        for mutate in [
+            |m: &mut Manifest| m.entries[0].deltas[0].size_bytes = 100_000,
+            |m: &mut Manifest| m.entries[0].deltas[0].from_version = v("0.1.4"),
+            |m: &mut Manifest| m.entries[0].deltas[0].url = "http://example.invalid/d".into(),
+            |m: &mut Manifest| {
+                let d = m.entries[0].deltas[0].clone();
+                m.entries[0].deltas.push(d);
+            },
+        ] {
+            let mut bad = m.clone();
+            mutate(&mut bad);
+            assert!(SignedManifest::sign(bad, &TEST_SEED).is_err());
+        }
+        // Offer surfaces the delta size; download size follows it.
+        let installed = vec![("com.crabbyfiles.files".to_string(), v("0.1.3"))];
+        let offers = check_updates(&installed, &m);
+        assert_eq!(offers[0].delta_size_bytes, Some(4_096));
+        assert_eq!(offers[0].download_size_bytes(), 4_096);
+        assert_eq!(offers[0].savings_bytes(), 100_000 - 4_096);
+        // delta_for demands the exact installed hash.
+        let entry = &m.entries[0];
+        assert!(entry.delta_for(&v("0.1.3"), &"c".repeat(64)).is_some());
+        assert!(entry.delta_for(&v("0.1.3"), &"e".repeat(64)).is_none());
+        assert!(entry.delta_for(&v("0.1.2"), &"c".repeat(64)).is_none());
+    }
+
+    #[test]
+    fn remote_catalog_merge_updates_known_and_labels_unknown() {
+        let mut m = demo_manifest();
+        m.entries.push(ManifestEntry {
+            app_id: "com.crabbyfiles.new-tool".into(),
+            version: v("1.0.0"),
+            size_bytes: 777,
+            sha256_hex: "f".repeat(64),
+            url: "artifacts/new-tool.zip".into(),
+            release_notes: "First signed release".into(),
+            deltas: Vec::new(),
+        });
+        // Planned local app listed in a signed manifest.
+        m.entries.push(ManifestEntry {
+            app_id: "com.crabbyfiles.text-editor".into(),
+            version: v("0.2.0"),
+            size_bytes: 555,
+            sha256_hex: "a".repeat(64),
+            url: "artifacts/editor.zip".into(),
+            release_notes: String::new(),
+            deltas: Vec::new(),
+        });
+        let merged = merge_remote_catalog(&builtin_catalog(), &m, "Remote store manifest");
+        let files = merged.get("com.crabbyfiles.files").unwrap();
+        assert_eq!(files.version, Some(v("0.1.4")));
+        assert_eq!(files.size_bytes, Some(31));
+        assert_eq!(
+            files.release_notes[0].highlights,
+            vec!["Bug fixes".to_string()]
+        );
+        let editor = merged.get("com.crabbyfiles.text-editor").unwrap();
+        assert_eq!(editor.availability, Availability::Available);
+        let unknown = merged.get("com.crabbyfiles.new-tool").unwrap();
+        assert_eq!(unknown.name, "New Tool");
+        assert_eq!(unknown.publisher, "Not stated in manifest");
+        assert_eq!(unknown.license, "Not stated in manifest");
+        assert!(merged.source_label.contains("Ed25519 verified"));
+        // An older manifest never downgrades the local catalog.
+        let mut old = demo_manifest();
+        old.entries[0].version = v("0.1.0");
+        let merged = merge_remote_catalog(&builtin_catalog(), &old, "Remote");
+        assert_eq!(
+            merged.get("com.crabbyfiles.files").unwrap().version,
+            Some(v("0.1.3"))
+        );
+    }
+
+    #[test]
+    fn manifest_freshness_rollback_future_and_stale() {
+        assert_eq!(generated_at_epoch("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            generated_at_epoch("2026-12-15T00:00:00Z"),
+            Some(1_797_292_800)
+        );
+        assert_eq!(generated_at_epoch("not-a-date"), None);
+        let m = demo_manifest(); // generated 2026-12-15
+        let gen = generated_at_epoch(&m.generated_at).unwrap();
+        assert!(matches!(
+            assess_manifest_freshness(&m, gen + 60, None, 86_400),
+            ManifestFreshness::Fresh { .. }
+        ));
+        let stale = assess_manifest_freshness(&m, gen + 40 * 86_400, None, 30 * 86_400);
+        assert!(matches!(stale, ManifestFreshness::Stale { .. }) && stale.acceptable());
+        let future = assess_manifest_freshness(&m, gen - 86_400, None, 86_400);
+        assert!(matches!(future, ManifestFreshness::FromFuture { .. }) && !future.acceptable());
+        // Replay of an older signed manifest: signature is fine,
+        // freshness is not.
+        let rollback = assess_manifest_freshness(&m, gen + 60, Some(gen + 3600), 86_400);
+        assert!(matches!(rollback, ManifestFreshness::Rollback { .. }) && !rollback.acceptable());
+        // Fingerprint is stable and grouped for read-back.
+        let fp = key_fingerprint(&[1u8; 32]);
+        assert_eq!(fp.len(), 64 + 15);
+        assert_eq!(fp, key_fingerprint(&[1u8; 32]));
+        assert_ne!(fp, key_fingerprint(&[2u8; 32]));
     }
 }
