@@ -45,11 +45,13 @@ pub struct OfficeApp {
     pub ribbon_tab: usize,
     pub doc: Document,
     pub sheet: Sheet,
-    /// Further worksheets from an imported workbook. Sheets is
-    /// still a single-sheet surface, so these are retained in
-    /// memory (and counted in the status line) but not shown
-    /// or saved yet — see GAPS.md.
-    pub extra_sheets: Vec<Sheet>,
+    /// Other worksheets of the workbook, each with its original
+    /// tab index. The bottom sheet tabs switch the active sheet
+    /// in place (edits are kept); Save/Export write the active
+    /// sheet only, which the status line states honestly.
+    pub extra_sheets: Vec<(usize, Sheet)>,
+    /// Tab index of the active sheet within the workbook.
+    pub sheet_index: usize,
     pub deck: Deck,
     pub hover: Point,
     pub hits: Hits,
@@ -71,6 +73,20 @@ pub struct OfficeApp {
     /// Last open failure, shown as an in-window error state
     /// instead of exiting; the current document is untouched.
     pub open_error: Option<String>,
+    /// Unsaved edits on the current surface. New/Open ask before
+    /// discarding instead of silently losing work.
+    pub dirty: bool,
+    /// Pending destructive action awaiting the unsaved-changes
+    /// confirmation ("new" or "open").
+    pub pending_confirm: Option<&'static str>,
+    /// Writer Find prompt buffer (`Some` while it is up); Enter
+    /// cycles matches, Esc closes.
+    pub find_prompt: Option<String>,
+    find_cursor: usize,
+    /// Slides: typing goes to speaker notes while focused.
+    pub notes_focus: bool,
+    /// Sheets Sort direction toggles per click.
+    sort_ascending: bool,
 }
 
 impl OfficeApp {
@@ -90,6 +106,7 @@ impl OfficeApp {
                 Sheet::default()
             },
             extra_sheets: Vec::new(),
+            sheet_index: 0,
             deck: if demo { Deck::demo() } else { Deck::default() },
             hover: Point::new(-10.0, -10.0),
             hits: Hits::default(),
@@ -106,6 +123,12 @@ impl OfficeApp {
             source_name: None,
             open_prompt: None,
             open_error: None,
+            dirty: false,
+            pending_confirm: None,
+            find_prompt: None,
+            find_cursor: 0,
+            notes_focus: false,
+            sort_ascending: false,
         }
     }
 
@@ -124,7 +147,12 @@ impl OfficeApp {
             ImportedOffice::Sheets { mut sheets, report } => {
                 let active = report.active_sheet.min(sheets.len().saturating_sub(1));
                 self.sheet = sheets.remove(active);
-                self.extra_sheets = sheets;
+                self.sheet_index = active;
+                self.extra_sheets = sheets
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, sh)| (if i >= active { i + 1 } else { i }, sh))
+                    .collect();
                 self.mode = AppMode::Sheets;
                 self.sheet_edit = None;
             }
@@ -135,6 +163,8 @@ impl OfficeApp {
             }
         }
         self.demo = false;
+        self.dirty = false;
+        self.notes_focus = false;
         self.source_name = Some(source_name.to_string());
         self.open_error = None;
         self.open_prompt = None;
@@ -142,9 +172,9 @@ impl OfficeApp {
             format!("{source_name}: {summary}")
         } else {
             format!(
-                "{source_name}: {summary} {} more sheet(s) imported but not shown \
-                 (single-sheet surface).",
-                self.extra_sheets.len()
+                "{source_name}: {summary} {} sheet(s) on the bottom tabs; \
+                 Save/Export write the active sheet.",
+                self.extra_sheets.len() + 1
             )
         };
     }
@@ -158,6 +188,19 @@ impl OfficeApp {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.display().to_string());
+        // Crabby own formats and plain interchange formats open
+        // directly into their surface (round-trip with Save /
+        // Export); OOXML/ODF goes through the read-only importer.
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(
+            ext.as_str(),
+            "crabdoc" | "crabsheet" | "crabdeck" | "md" | "markdown" | "txt" | "csv"
+        ) {
+            return self.open_text_format(path, &name, &ext);
+        }
         match import_path(path) {
             Ok(imported) => {
                 self.load_imported(imported, &name);
@@ -172,13 +215,160 @@ impl OfficeApp {
         }
     }
 
+    fn open_text_format(&mut self, path: &std::path::Path, name: &str, ext: &str) -> bool {
+        let fail = |app: &mut Self, e: String| {
+            app.open_prompt = None;
+            app.status = format!("Could not open {name}. Current document unchanged.");
+            app.open_error = Some(format!("{name}: {e}"));
+            false
+        };
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) => return fail(self, e.to_string()),
+        };
+        let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name);
+        match ext {
+            "crabdoc" => match Document::from_own_format(&text) {
+                Ok(doc) => {
+                    self.doc = doc;
+                    self.mode = AppMode::Writer;
+                    self.writer_block = 0;
+                }
+                Err(e) => return fail(self, e),
+            },
+            "crabsheet" => match Sheet::from_own_format(&text) {
+                Ok(sheet) => {
+                    self.sheet = sheet;
+                    self.extra_sheets.clear();
+                    self.sheet_index = 0;
+                    self.mode = AppMode::Sheets;
+                }
+                Err(e) => return fail(self, e),
+            },
+            "crabdeck" => match Deck::from_own_format(&text) {
+                Ok(deck) => {
+                    self.deck = deck;
+                    self.mode = AppMode::Slides;
+                    self.selected_shape = None;
+                }
+                Err(e) => return fail(self, e),
+            },
+            "md" | "markdown" => {
+                self.doc = Document::from_markdown(stem, &text);
+                self.mode = AppMode::Writer;
+                self.writer_block = 0;
+            }
+            "txt" => {
+                self.doc = Document::from_plain_text(stem, &text);
+                self.mode = AppMode::Writer;
+                self.writer_block = 0;
+            }
+            "csv" => {
+                self.sheet = Sheet::from_csv(stem, &text);
+                self.extra_sheets.clear();
+                self.sheet_index = 0;
+                self.mode = AppMode::Sheets;
+            }
+            _ => return fail(self, "unsupported format".into()),
+        }
+        self.demo = false;
+        self.dirty = false;
+        self.notes_focus = false;
+        self.source_name = Some(name.to_string());
+        self.open_error = None;
+        self.open_prompt = None;
+        self.sheet_edit = None;
+        self.status = format!("Opened {name} into {}.", self.mode.name());
+        true
+    }
+
+    /// Switch the active worksheet by tab index, keeping edits
+    /// on every sheet. Returns false for an unknown tab.
+    pub fn switch_sheet(&mut self, index: usize) -> bool {
+        if index == self.sheet_index {
+            return true;
+        }
+        let Some(pos) = self.extra_sheets.iter().position(|(i, _)| *i == index) else {
+            return false;
+        };
+        let (_, target) = self.extra_sheets.remove(pos);
+        let old = std::mem::replace(&mut self.sheet, target);
+        self.extra_sheets.push((self.sheet_index, old));
+        self.extra_sheets.sort_by_key(|(i, _)| *i);
+        self.sheet_index = index;
+        self.sheet_edit = None;
+        self.status = format!(
+            "Sheet {} of {}: {}. Save/Export write this sheet.",
+            index + 1,
+            self.extra_sheets.len() + 1,
+            self.sheet.name
+        );
+        true
+    }
+
+    pub fn add_sheet(&mut self) {
+        let index = self
+            .extra_sheets
+            .iter()
+            .map(|(i, _)| *i)
+            .chain([self.sheet_index])
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let old = std::mem::replace(&mut self.sheet, Sheet::new(format!("Sheet{}", index + 1)));
+        self.extra_sheets.push((self.sheet_index, old));
+        self.extra_sheets.sort_by_key(|(i, _)| *i);
+        self.sheet_index = index;
+        self.sheet_edit = None;
+        self.status = format!("Added {}.", self.sheet.name);
+    }
+
+    /// Save button / Ctrl+S: really write the Crabby format file
+    /// (the imported Office source is never overwritten).
+    pub fn save_to_disk(&mut self) {
+        let (name, payload) = self.save_payload();
+        let result = std::fs::write(&name, payload);
+        if result.is_ok() {
+            self.dirty = false;
+        }
+        self.status = match result {
+            Ok(()) => format!(
+                "Saved {name} in the working directory.{}",
+                if self.mode == AppMode::Sheets && !self.extra_sheets.is_empty() {
+                    " Active sheet only; other tabs are not in this file."
+                } else {
+                    ""
+                }
+            ),
+            Err(e) => format!("Save failed: {e}"),
+        };
+    }
+
+    /// Interchange export payload: Writer Markdown, Sheets CSV,
+    /// Slides outline text (all engine serializers).
+    pub fn export_payload(&self) -> (String, String) {
+        let (name, _) = self.save_payload();
+        let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&name);
+        match self.mode {
+            AppMode::Writer => (format!("{stem}.md"), self.doc.to_markdown()),
+            AppMode::Sheets => (format!("{stem}.csv"), self.sheet.to_csv()),
+            AppMode::Slides => (format!("{stem}-outline.txt"), self.deck.outline()),
+        }
+    }
+
+    pub fn export_to_disk(&mut self) {
+        let (name, payload) = self.export_payload();
+        self.status = match std::fs::write(&name, payload) {
+            Ok(()) => format!("Exported {name} in the working directory."),
+            Err(e) => format!("Export failed: {e}"),
+        };
+    }
+
     /// File > Open / Ctrl+O: raise the in-window path prompt.
     pub fn begin_open(&mut self) {
         self.open_error = None;
         self.open_prompt = Some(String::new());
-        self.status =
-            "Type a path to a .docx/.xlsx/.pptx/.odt/.ods/.odp file, Enter to open, Esc to cancel."
-                .into();
+        self.status = "Type a path (.docx/.xlsx/.pptx/.odt/.ods/.odp import, or .crabdoc/.crabsheet/.crabdeck/.md/.txt/.csv), Enter to open, Esc to cancel.".into();
     }
 
     /// Confirm the Open prompt (Enter while it is up).
@@ -196,19 +386,99 @@ impl OfficeApp {
 
     /// Esc: cancel the Open prompt or dismiss the error state.
     pub fn escape(&mut self) {
-        if self.open_prompt.take().is_some() {
+        if self.pending_confirm.take().is_some() {
+            self.status = "Cancelled. Your edits are untouched.".into();
+        } else if self.find_prompt.take().is_some() {
+            self.status = "Find closed.".into();
+        } else if self.notes_focus {
+            self.notes_focus = false;
+            self.status = "Speaker notes saved to the slide.".into();
+        } else if self.open_prompt.take().is_some() {
             self.status = "Open cancelled.".into();
         } else if self.open_error.take().is_some() {
             self.status = "Dismissed. Current document unchanged.".into();
         }
     }
 
-    pub fn title(&self) -> String {
+    /// Ctrl+F / Find button: in-window Find prompt (Writer).
+    pub fn begin_find(&mut self) {
+        if self.mode != AppMode::Writer {
+            self.status = "Find works in Writer; switch apps with the top-left tabs.".into();
+            return;
+        }
+        self.open_error = None;
+        self.find_prompt = Some(String::new());
+        self.find_cursor = 0;
+        self.status = "Find: type text, Enter jumps to the next match, Esc closes.".into();
+    }
+
+    /// Enter in the Find prompt: jump to the next match, cycling.
+    pub fn confirm_find(&mut self) {
+        let Some(needle) = self.find_prompt.clone() else {
+            return;
+        };
+        if needle.trim().is_empty() {
+            self.status = "Find: type something first.".into();
+            return;
+        }
+        let hits = self.doc.find(&needle);
+        if hits.is_empty() {
+            self.status = format!("Find: no matches for \"{needle}\".");
+            return;
+        }
+        let idx = self.find_cursor % hits.len();
+        self.writer_block = hits[idx].0;
+        self.find_cursor = idx + 1;
+        self.status = format!(
+            "Match {} of {} for \"{needle}\" (Enter for next, Esc to close).",
+            idx + 1,
+            hits.len()
+        );
+    }
+
+    /// Guard a destructive action ("new"/"open") behind the
+    /// unsaved-changes confirmation when there are edits.
+    fn guarded(&mut self, what: &'static str) -> bool {
+        if self.dirty {
+            self.pending_confirm = Some(what);
+            self.status = "Unsaved changes. Save first, discard them, or cancel.".into();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn do_new(&mut self) {
         match self.mode {
+            AppMode::Writer => {
+                self.doc = Document::default();
+                self.writer_block = 0;
+            }
+            AppMode::Sheets => {
+                self.sheet = Sheet::default();
+                self.extra_sheets.clear();
+                self.sheet_index = 0;
+            }
+            AppMode::Slides => {
+                self.deck = Deck::default();
+                self.selected_shape = None;
+            }
+        }
+        self.demo = false;
+        self.dirty = false;
+        self.notes_focus = false;
+        self.source_name = None;
+        self.status = format!("New blank {} document.", self.mode.name());
+    }
+
+    pub fn title(&self) -> String {
+        let dot = if self.dirty { " \u{2022}" } else { "" };
+        let base = match self.mode {
             AppMode::Writer => format!("Crabby Writer — {}", self.doc.title),
             AppMode::Sheets => format!("Crabby Sheets — {}", self.sheet.name),
             AppMode::Slides => format!("Crabby Slides — {}", self.deck.title),
-        }
+        };
+        format!("{base}{dot}")
     }
     fn subtitle(&self) -> &'static str {
         match self.mode {
@@ -265,6 +535,7 @@ impl OfficeApp {
                 if i < self.deck.slides.len() {
                     self.deck.current = i;
                     self.selected_shape = None;
+                    self.notes_focus = false;
                     self.status = format!(
                         "Slide {} of {} — {}",
                         i + 1,
@@ -288,6 +559,7 @@ impl OfficeApp {
                     .writer_block
                     .min(self.doc.blocks.len().saturating_sub(1));
                 if self.doc.set_para_style(block, style) {
+                    self.dirty = true;
                     self.status = format!("Applied {} style", style.name());
                 }
             }
@@ -300,12 +572,79 @@ impl OfficeApp {
             }
             return;
         }
+        if let Some(n) = id.strip_prefix("sheet-tab:") {
+            if let Ok(i) = n.parse::<usize>() {
+                self.switch_sheet(i);
+            }
+            return;
+        }
+        if let Some(n) = id.strip_prefix("layout:") {
+            if let Some(layout) = Layout::ALL.iter().find(|l| l.name() == n) {
+                if self.deck.apply_layout(*layout) {
+                    self.dirty = true;
+                    self.selected_shape = None;
+                    self.status = format!(
+                        "Applied {} layout. Title, body, notes and shapes kept.",
+                        layout.name()
+                    );
+                } else {
+                    self.status = format!("Already the {} layout.", layout.name());
+                }
+            }
+            return;
+        }
+        if let Some(name) = id.strip_prefix("fn:") {
+            // Function chip: start/extend the cell edit with the call.
+            let edit = self
+                .sheet_edit
+                .get_or_insert_with(|| self.sheet.input(self.sheet.selected).to_string());
+            if edit.is_empty() {
+                *edit = format!("={name}(");
+            } else if edit.starts_with('=') {
+                edit.push_str(&format!("{name}("));
+            } else {
+                *edit = format!("={name}({edit}");
+            }
+            self.status = format!("{name}: finish the formula, Enter commits.");
+            return;
+        }
+        if id == "notes" {
+            self.notes_focus = true;
+            self.selected_shape = None;
+            self.status = "Editing speaker notes. Type to append, Esc when done.".into();
+            return;
+        }
         if let Some(action) = id.strip_prefix("act:") {
             self.action(action);
         }
     }
 
     fn action(&mut self, action: &str) {
+        let was_dirty = self.dirty;
+        // Everything except navigation/prompts/save/export edits
+        // the document and must arm the unsaved-changes guard.
+        if !matches!(
+            action,
+            "open"
+                | "open-confirm"
+                | "open-cancel"
+                | "dismiss-error"
+                | "save"
+                | "export"
+                | "find"
+                | "find-confirm"
+                | "find-close"
+                | "from-start"
+                | "recalc"
+                | "sheet-next"
+                | "sheet-prev"
+                | "confirm-cancel"
+                | "confirm-save"
+                | "confirm-discard"
+                | "new"
+        ) {
+            self.dirty = true;
+        }
         match (self.mode, action) {
             (_, "undo") => {
                 let done = match self.mode {
@@ -331,15 +670,19 @@ impl OfficeApp {
                     "Nothing to redo.".into()
                 };
             }
-            (AppMode::Writer, "bold") | (AppMode::Writer, "italic") => {
+            (AppMode::Writer, "bold")
+            | (AppMode::Writer, "italic")
+            | (AppMode::Writer, "underline")
+            | (AppMode::Writer, "strike") => {
                 let block = self
                     .writer_block
                     .min(self.doc.blocks.len().saturating_sub(1));
                 let len = self.doc.para(block).map(|p| p.char_len()).unwrap_or(0);
-                let done = if action == "bold" {
-                    self.doc.toggle_bold(block, 0, len)
-                } else {
-                    self.doc.toggle_italic(block, 0, len)
+                let done = match action {
+                    "bold" => self.doc.toggle_bold(block, 0, len),
+                    "italic" => self.doc.toggle_italic(block, 0, len),
+                    "underline" => self.doc.toggle_underline(block, 0, len),
+                    _ => self.doc.toggle_strike(block, 0, len),
                 };
                 self.status = if done {
                     format!("Toggled {action} on the current paragraph.")
@@ -386,18 +729,48 @@ impl OfficeApp {
                 self.writer_block = at;
                 self.status = "Inserted a Heading 2.".into();
             }
-            (AppMode::Writer, "find") => {
-                let hits = self.doc.find("Crabby");
-                self.status = format!("Find: {} match(es) for \"Crabby\".", hits.len());
-            }
+            (_, "find") => self.begin_find(),
+            (_, "find-confirm") => self.confirm_find(),
+            (_, "find-close") => self.escape(),
             (AppMode::Sheets, "sum") => {
+                // AutoSum the contiguous numeric run directly above
+                // the selection (or to its left), never including
+                // the target cell itself: the old =SUM(D1:D8) in D8
+                // was a self-reference cycle.
                 let sel = self.sheet.selected;
-                let formula = format!(
-                    "=SUM({}1:{}{})",
-                    CellAddr::col_letters(sel.col),
-                    CellAddr::col_letters(sel.col),
-                    sel.row.max(1)
-                );
+                let numeric = |a: CellAddr| matches!(self.sheet.value(a), CellValue::Number(_));
+                let mut top = sel.row;
+                while top > 0 && numeric(CellAddr::new(sel.col, top - 1)) {
+                    top -= 1;
+                }
+                let formula = if top < sel.row {
+                    format!(
+                        "=SUM({}{}:{}{})",
+                        CellAddr::col_letters(sel.col),
+                        top + 1,
+                        CellAddr::col_letters(sel.col),
+                        sel.row
+                    )
+                } else {
+                    let mut left = sel.col;
+                    while left > 0 && numeric(CellAddr::new(left - 1, sel.row)) {
+                        left -= 1;
+                    }
+                    if left < sel.col {
+                        format!(
+                            "=SUM({}{}:{}{})",
+                            CellAddr::col_letters(left),
+                            sel.row + 1,
+                            CellAddr::col_letters(sel.col - 1),
+                            sel.row + 1
+                        )
+                    } else {
+                        self.status =
+                            "AutoSum: no numbers directly above or left of this cell.".into();
+                        self.dirty = was_dirty;
+                        return;
+                    }
+                };
                 self.sheet.set(sel, formula.clone());
                 self.status = format!("{} {formula} = {}", sel.name(), self.sheet.display(sel));
             }
@@ -406,10 +779,52 @@ impl OfficeApp {
                 self.sheet.insert_row(row);
                 self.status = format!("Inserted a row at {}. Formula refs shifted.", row + 1);
             }
+            (AppMode::Sheets, "delete-row") => {
+                let row = self.sheet.selected.row;
+                self.sheet.delete_row(row);
+                self.status = format!(
+                    "Deleted row {}. Formula refs shifted; refs to it show #REF!.",
+                    row + 1
+                );
+            }
+            (AppMode::Sheets, "delete-col") => {
+                let col = self.sheet.selected.col;
+                self.sheet.delete_col(col);
+                self.status = format!(
+                    "Deleted column {}. Formula refs shifted; refs to it show #REF!.",
+                    CellAddr::col_letters(col)
+                );
+            }
+            (AppMode::Sheets, "clear-cell") => {
+                let sel = self.sheet.selected;
+                self.sheet.set(sel, "");
+                self.sheet_edit = None;
+                self.status = format!("Cleared {}.", sel.name());
+            }
             (AppMode::Sheets, "sort") => {
-                if let Some((_, max_row)) = self.sheet.used_range() {
-                    self.sheet.sort_rows(1, max_row.min(7), 3, false);
-                    self.status = "Sorted data rows by line total, descending.".into();
+                // Sort the used range below its header row by the
+                // selected column (evaluated values); direction
+                // toggles per click. No demo-specific range.
+                match self.sheet.used_range() {
+                    Some((_, max_row)) if max_row >= 2 => {
+                        let col = self.sheet.selected.col;
+                        self.sort_ascending = !self.sort_ascending;
+                        self.sheet.sort_rows(1, max_row, col, self.sort_ascending);
+                        self.status = format!(
+                            "Sorted rows 2..{} by column {}, {} (header kept). Undo reverts.",
+                            max_row + 1,
+                            CellAddr::col_letters(col),
+                            if self.sort_ascending {
+                                "ascending"
+                            } else {
+                                "descending"
+                            }
+                        );
+                    }
+                    _ => {
+                        self.dirty = was_dirty;
+                        self.status = "Sort: need a header row plus data rows.".into();
+                    }
                 }
             }
             (AppMode::Sheets, "recalc") => {
@@ -487,20 +902,80 @@ impl OfficeApp {
                     None => self.status = "Click a shape on the slide first.".into(),
                 }
             }
+            (AppMode::Slides, "delete-shape") => match self.selected_shape {
+                Some(id) if self.deck.delete_shape(id) => {
+                    self.selected_shape = None;
+                    self.status = "Deleted the selected shape. Undo reverts.".into();
+                }
+                _ => self.status = "Click a shape first, then Delete shape.".into(),
+            },
+            (AppMode::Slides, "slide-earlier") | (AppMode::Slides, "slide-later") => {
+                let cur = self.deck.current;
+                let to = if action == "slide-earlier" {
+                    cur.checked_sub(1)
+                } else if cur + 1 < self.deck.slides.len() {
+                    Some(cur + 1)
+                } else {
+                    None
+                };
+                match to {
+                    Some(to) if self.deck.move_slide(cur, to) => {
+                        self.status =
+                            format!("Moved to slide {} of {}.", to + 1, self.deck.slides.len());
+                    }
+                    _ => self.status = "Slide is already at that end of the deck.".into(),
+                }
+            }
             (AppMode::Slides, "from-start") => {
                 self.deck.current = 0;
                 self.status = "Back to slide 1. Arrow keys move through the deck.".into();
             }
-            (_, "open") => self.begin_open(),
+            (_, "open") => {
+                if !self.guarded("open") {
+                    self.begin_open();
+                }
+            }
+            (_, "confirm-cancel") => self.escape(),
+            (_, "confirm-discard") => {
+                let what = self.pending_confirm.take();
+                self.dirty = false;
+                match what {
+                    Some("new") => self.do_new(),
+                    Some("open") => self.begin_open(),
+                    _ => {}
+                }
+            }
+            (_, "confirm-save") => {
+                let what = self.pending_confirm.take();
+                self.save_to_disk();
+                if self.dirty {
+                    // Save failed: keep the document and say so.
+                    self.pending_confirm = what;
+                } else {
+                    match what {
+                        Some("new") => self.do_new(),
+                        Some("open") => self.begin_open(),
+                        _ => {}
+                    }
+                }
+            }
             (_, "open-confirm") => self.confirm_open(),
             (_, "open-cancel") | (_, "dismiss-error") => self.escape(),
-            (_, "save") => {
-                self.status = match &self.source_name {
-                    Some(src) => format!(
-                        "Use Ctrl+S to save a Crabby format copy. {src} itself is never overwritten (import is read-only)."
-                    ),
-                    None => "Use Ctrl+S in the window to save the Crabby format file.".into(),
-                };
+            (_, "save") => self.save_to_disk(),
+            (_, "export") => self.export_to_disk(),
+            (_, "new") => {
+                if !self.guarded("new") {
+                    self.do_new();
+                }
+            }
+            (_, "sheet-add") => self.add_sheet(),
+            (_, "sheet-next") => {
+                let total = self.extra_sheets.len() + 1;
+                self.switch_sheet((self.sheet_index + 1) % total);
+            }
+            (_, "sheet-prev") => {
+                let total = self.extra_sheets.len() + 1;
+                self.switch_sheet((self.sheet_index + total - 1) % total);
             }
             _ => {
                 self.status = format!("{action} is not wired for {} yet.", self.mode.name());
@@ -522,6 +997,24 @@ impl OfficeApp {
             buf.push_str(s);
             return;
         }
+        if let Some(buf) = &mut self.find_prompt {
+            buf.push_str(s);
+            self.find_cursor = 0;
+            return;
+        }
+        if self.mode == AppMode::Slides && self.notes_focus {
+            let cur = self.deck.current;
+            let notes = self
+                .deck
+                .slide()
+                .map(|sl| sl.notes.clone())
+                .unwrap_or_default();
+            if self.deck.set_notes(cur, format!("{notes}{s}")) {
+                self.dirty = true;
+            }
+            return;
+        }
+        self.dirty = true;
         match self.mode {
             AppMode::Writer => {
                 let block = self
@@ -559,6 +1052,24 @@ impl OfficeApp {
             buf.pop();
             return;
         }
+        if let Some(buf) = &mut self.find_prompt {
+            buf.pop();
+            self.find_cursor = 0;
+            return;
+        }
+        if self.mode == AppMode::Slides && self.notes_focus {
+            let cur = self.deck.current;
+            let mut notes = self
+                .deck
+                .slide()
+                .map(|sl| sl.notes.clone())
+                .unwrap_or_default();
+            if notes.pop().is_some() && self.deck.set_notes(cur, notes) {
+                self.dirty = true;
+            }
+            return;
+        }
+        self.dirty = true;
         match self.mode {
             AppMode::Writer => {
                 let block = self
@@ -601,6 +1112,25 @@ impl OfficeApp {
             self.confirm_open();
             return;
         }
+        if self.find_prompt.is_some() {
+            self.confirm_find();
+            return;
+        }
+        if self.mode == AppMode::Slides && self.notes_focus {
+            let cur = self.deck.current;
+            let notes = self
+                .deck
+                .slide()
+                .map(|sl| sl.notes.clone())
+                .unwrap_or_default();
+            if self.deck.set_notes(cur, format!("{notes}\n")) {
+                self.dirty = true;
+            }
+            return;
+        }
+        if self.mode != AppMode::Slides {
+            self.dirty = true;
+        }
         match self.mode {
             AppMode::Writer => {
                 let block = self
@@ -617,7 +1147,7 @@ impl OfficeApp {
                     self.sheet.set(sel, edit);
                     self.status = format!("{} = {}", sel.name(), self.sheet.display(sel));
                 }
-                self.sheet.selected.row += 1;
+                self.sheet.selected.row = (self.sheet.selected.row + 1).min(999);
             }
             AppMode::Slides => {
                 let next = (self.deck.current + 1).min(self.deck.slides.len().saturating_sub(1));
@@ -630,8 +1160,9 @@ impl OfficeApp {
         match self.mode {
             AppMode::Sheets => {
                 self.sheet_edit = None;
-                self.sheet.selected.col = (self.sheet.selected.col as i32 + dx).clamp(0, 25) as u32;
-                self.sheet.selected.row = (self.sheet.selected.row as i32 + dy).clamp(0, 99) as u32;
+                self.sheet.selected.col = (self.sheet.selected.col as i32 + dx).clamp(0, 51) as u32;
+                self.sheet.selected.row =
+                    (self.sheet.selected.row as i32 + dy).clamp(0, 999) as u32;
                 let sel = self.sheet.selected;
                 self.status = format!("{}  {}", sel.name(), self.sheet.display(sel));
             }
@@ -644,6 +1175,57 @@ impl OfficeApp {
                 let cur = self.writer_block as i32 + dy;
                 self.writer_block =
                     cur.clamp(0, self.doc.blocks.len().saturating_sub(1) as i32) as usize;
+            }
+        }
+    }
+
+    /// Delete key: clear the cell / delete the shape. In Writer
+    /// it removes the last character of the current paragraph
+    /// (append-oriented editing; there is no caret selection yet).
+    pub fn delete_key(&mut self) {
+        match self.mode {
+            AppMode::Sheets => self.action("clear-cell"),
+            AppMode::Slides => {
+                if self.notes_focus {
+                    self.backspace();
+                } else {
+                    self.action("delete-shape");
+                }
+            }
+            AppMode::Writer => self.backspace(),
+        }
+    }
+
+    /// Home/End: first/last block, column, or slide.
+    pub fn home_end(&mut self, end: bool) {
+        match self.mode {
+            AppMode::Writer => {
+                self.writer_block = if end {
+                    self.doc.blocks.len().saturating_sub(1)
+                } else {
+                    0
+                };
+            }
+            AppMode::Sheets => {
+                self.sheet_edit = None;
+                if end {
+                    if let Some((max_col, _)) = self.sheet.used_range() {
+                        self.sheet.selected.col = max_col;
+                    }
+                } else {
+                    self.sheet.selected.col = 0;
+                }
+                let sel = self.sheet.selected;
+                self.status = format!("{}  {}", sel.name(), self.sheet.display(sel));
+            }
+            AppMode::Slides => {
+                self.deck.current = if end {
+                    self.deck.slides.len().saturating_sub(1)
+                } else {
+                    0
+                };
+                self.selected_shape = None;
+                self.notes_focus = false;
             }
         }
     }
@@ -727,14 +1309,17 @@ const fn b(id: &'static str, label: &'static str, glyph: &'static str) -> Ribbon
 fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
     // Tab 0 File, 1 Home, 2 Insert, 3 Layout/Formulas, 4 Review/View.
     // Every button maps to a real action in `OfficeApp::action`
-    // (File > Open is the in-window path prompt; Save explains
-    // Ctrl+S rather than faking a native dialog.)
+    // (File > Open is the in-window path prompt; Save/Export
+    // really write Crabby/interchange files to the working
+    // directory; there is no native file dialog yet.)
     match (mode, tab) {
         (_, 0) => vec![RibbonGroup {
             label: "File",
             buttons: vec![
+                b("act:new", "New", "plus"),
                 b("act:open", "Open", "open"),
                 b("act:save", "Save", "save"),
+                b("act:export", "Export", "export"),
                 b("act:undo", "Undo", "undo"),
                 b("act:redo", "Redo", "redo"),
             ],
@@ -746,7 +1331,12 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
             },
             RibbonGroup {
                 label: "Font",
-                buttons: vec![b("act:bold", "Bold", "B"), b("act:italic", "Italic", "I")],
+                buttons: vec![
+                    b("act:bold", "Bold", "B"),
+                    b("act:italic", "Italic", "I"),
+                    b("act:underline", "Underline", "U"),
+                    b("act:strike", "Strike", "S"),
+                ],
             },
             RibbonGroup {
                 label: "Paragraph",
@@ -811,6 +1401,8 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                 label: "Cells",
                 buttons: vec![
                     b("act:insert-row", "Insert row", "row"),
+                    b("act:delete-row", "Delete row", "trash"),
+                    b("act:delete-col", "Delete col", "trash"),
                     b("act:sort", "Sort", "sort"),
                 ],
             },
@@ -868,6 +1460,9 @@ fn ribbon_groups(mode: AppMode, tab: usize) -> Vec<RibbonGroup> {
                 buttons: vec![
                     b("act:forward", "Forward", "up"),
                     b("act:back", "Backward", "down"),
+                    b("act:delete-shape", "Del shape", "trash"),
+                    b("act:slide-earlier", "Earlier", "left"),
+                    b("act:slide-later", "Later", "right"),
                 ],
             },
             RibbonGroup {
@@ -917,7 +1512,7 @@ fn ribbon_tabs(mode: AppMode) -> [&'static str; 5] {
 /// Small drawn glyph centred at (cx, cy) inside a ~22px box.
 fn glyph(p: &mut Painter, text: &Text, kind: &str, cx: f32, cy: f32, ink: Color) {
     match kind {
-        "B" | "I" | "$" | "%" | "," => {
+        "B" | "I" | "U" | "S" | "$" | "%" | "," => {
             text.draw_center(p, kind, cx, cy + 6.0, 17.0, ink, true);
         }
         "undo" | "redo" => {
@@ -968,6 +1563,36 @@ fn glyph(p: &mut Painter, text: &Text, kind: &str, cx: f32, cy: f32, ink: Color)
                     Point::new(cx + 4.5, cy - 3.0),
                 ],
                 CRAB,
+            );
+        }
+        "export" => {
+            // Tray with an up arrow (drawn, not a glyph font).
+            p.line(Point::new(cx, cy + 3.0), Point::new(cx, cy - 9.0), 2.2, ink);
+            p.polygon(
+                &[
+                    Point::new(cx, cy - 12.0),
+                    Point::new(cx - 5.0, cy - 5.0),
+                    Point::new(cx + 5.0, cy - 5.0),
+                ],
+                ink,
+            );
+            p.line(
+                Point::new(cx - 10.0, cy + 4.0),
+                Point::new(cx - 10.0, cy + 10.0),
+                2.2,
+                ink,
+            );
+            p.line(
+                Point::new(cx + 10.0, cy + 4.0),
+                Point::new(cx + 10.0, cy + 10.0),
+                2.2,
+                ink,
+            );
+            p.line(
+                Point::new(cx - 10.0, cy + 10.0),
+                Point::new(cx + 10.0, cy + 10.0),
+                2.2,
+                ink,
             );
         }
         "save" => {
@@ -1173,6 +1798,23 @@ fn glyph(p: &mut Painter, text: &Text, kind: &str, cx: f32, cy: f32, ink: Color)
                     Point::new(cx, cy + dir * 10.0),
                     Point::new(cx - 6.0, cy + dir * 2.0),
                     Point::new(cx + 6.0, cy + dir * 2.0),
+                ],
+                CRAB,
+            );
+        }
+        "left" | "right" => {
+            let dir = if kind == "left" { -1.0 } else { 1.0 };
+            p.border(
+                Rect::new(cx - dir * 2.0 - 4.0, cy - 10.0, 9.0, 20.0),
+                2.0,
+                1.5,
+                ink.with_alpha(140),
+            );
+            p.polygon(
+                &[
+                    Point::new(cx + dir * 10.0, cy),
+                    Point::new(cx + dir * 2.0, cy - 6.0),
+                    Point::new(cx + dir * 2.0, cy + 6.0),
                 ],
                 CRAB,
             );
@@ -1468,6 +2110,66 @@ fn draw_writer(
     let page_w = area.width() - nav_w - insp_w - gap * 2.0;
     let insp_x = page_x + page_w + gap;
 
+    // Document metrics mirroring the page layout below, so the
+    // page count, thumbnails, scrollbar and scroll offset are
+    // computed from the real document instead of illustrated.
+    let margin0 = 54.0;
+    let text_w0 = page_w - margin0 * 2.0;
+    let page_h = area.height() - 34.0;
+    let avail_h = (page_h - 126.0).max(80.0);
+    let block_heights: Vec<f32> = app
+        .doc
+        .blocks
+        .iter()
+        .enumerate()
+        .map(|(bi, block)| match block {
+            Block::Para(para) => {
+                let (base_pt, _) = para.style.defaults();
+                let indent = match para.list {
+                    ListKind::None => 0.0,
+                    _ => 26.0 + para.level as f32 * 18.0,
+                };
+                let quote = if para.style == ParaStyle::Quote {
+                    18.0
+                } else {
+                    0.0
+                };
+                let lines = wrap_runs(text, &para.runs, base_pt, text_w0 - indent - quote).len();
+                let space_before = if bi > 0 {
+                    match para.style {
+                        ParaStyle::Heading1 => 16.0,
+                        ParaStyle::Heading2 => 14.0,
+                        ParaStyle::Heading3 => 11.0,
+                        _ => 0.0,
+                    }
+                } else {
+                    0.0
+                };
+                space_before
+                    + lines as f32 * base_pt * 1.28 * 1.24
+                    + para.space_after_pt * 0.55
+                    + if para.style == ParaStyle::Title {
+                        10.0
+                    } else {
+                        0.0
+                    }
+            }
+            Block::Table(table) => table.rows() as f32 * 26.0 + 14.0,
+        })
+        .collect();
+    let total_h: f32 = block_heights.iter().sum();
+    let pages = ((total_h / avail_h).ceil() as usize).max(1);
+    let cur_block = app.writer_block.min(block_heights.len().saturating_sub(1));
+    let cur_top: f32 = block_heights[..cur_block].iter().sum();
+    let cur_bottom = cur_top + block_heights.get(cur_block).copied().unwrap_or(0.0);
+    let current_page = ((cur_top / avail_h) as usize).min(pages - 1);
+    // Scroll only enough to keep the current paragraph visible.
+    let scroll_offset = if cur_bottom <= avail_h {
+        0.0
+    } else {
+        (cur_bottom - avail_h).min((total_h - avail_h).max(0.0))
+    };
+
     // Navigation pane.
     let nav = Rect::new(area.x(), area.y(), nav_w, area.height());
     chrome::card(p, nav, pal, glass);
@@ -1504,16 +2206,30 @@ fn draw_writer(
             break;
         }
     }
-    // Page thumbnails.
+    // Page thumbnails for the pages around the current one;
+    // clicking jumps to that page's first block.
     let thumb_y = nav.bottom() - 138.0;
-    text.draw_bold(p, "Pages", nav.x() + 16.0, thumb_y, 12.0, pal.muted);
-    for i in 0..2 {
+    text.draw_bold(
+        p,
+        &format!("Pages ({pages})"),
+        nav.x() + 16.0,
+        thumb_y,
+        12.0,
+        pal.muted,
+    );
+    let first_page = current_page.min(pages.saturating_sub(2));
+    for slot in 0..2usize {
+        let page_no = first_page + slot;
+        if page_no >= pages {
+            break;
+        }
         let r = Rect::new(
-            nav.x() + 16.0 + i as f32 * 92.0,
+            nav.x() + 16.0 + slot as f32 * 92.0,
             thumb_y + 12.0,
             80.0,
             104.0,
         );
+        let active = page_no == current_page;
         p.shadow(
             r,
             6.0,
@@ -1525,37 +2241,53 @@ fn draw_writer(
         p.border(
             r,
             6.0,
-            if i == 0 { 1.8 } else { 1.0 },
-            if i == 0 { CRAB } else { pal.border },
+            if active { 1.8 } else { 1.0 },
+            if active {
+                CRAB
+            } else if r.contains(app.hover) {
+                pal.border_strong
+            } else {
+                pal.border
+            },
         );
-        for li in 0..7 {
-            let lw = if li == 0 {
-                44.0
-            } else if li % 3 == 2 {
-                38.0
-            } else {
-                58.0
-            };
-            let col = if li == 0 {
-                CRAB.with_alpha(180)
-            } else {
-                pal.faint.with_alpha(140)
-            };
-            p.rounded_rect(
-                Rect::new(r.x() + 11.0, r.y() + 14.0 + li as f32 * 11.0, lw, 4.5),
-                2.0,
-                col,
-            );
+        // Mini lines from the actual blocks on this page.
+        let mut acc = 0.0f32;
+        let mut first_block = app.doc.blocks.len().saturating_sub(1);
+        let mut li = 0usize;
+        for (bi, block) in app.doc.blocks.iter().enumerate() {
+            let hgt = block_heights.get(bi).copied().unwrap_or(0.0);
+            if acc + hgt > page_no as f32 * avail_h && acc < (page_no + 1) as f32 * avail_h {
+                if li == 0 {
+                    first_block = bi;
+                }
+                if li < 7 {
+                    let len = block.plain_text().chars().count();
+                    let lw = (18.0 + (len % 40) as f32).min(58.0);
+                    let col = if li == 0 {
+                        CRAB.with_alpha(180)
+                    } else {
+                        pal.faint.with_alpha(140)
+                    };
+                    p.rounded_rect(
+                        Rect::new(r.x() + 11.0, r.y() + 14.0 + li as f32 * 11.0, lw, 4.5),
+                        2.0,
+                        col,
+                    );
+                    li += 1;
+                }
+            }
+            acc += hgt;
         }
         text.draw_center(
             p,
-            &format!("{}", i + 1),
+            &format!("{}", page_no + 1),
             r.center().x,
             r.bottom() - 7.0,
             10.5,
             pal.muted,
-            false,
+            active,
         );
+        app.hits.push(r, format!("nav:{first_block}"));
     }
 
     // Ruler above the page.
@@ -1642,7 +2374,7 @@ fn draw_writer(
     );
     text.draw_center(
         p,
-        "Page 1 of 2",
+        &format!("Page {} of {}", current_page + 1, pages),
         page.center().x,
         page.bottom() - 16.0,
         10.5,
@@ -1658,7 +2390,7 @@ fn draw_writer(
     ));
     let text_x = page.x() + margin;
     let text_w = page_w - margin * 2.0;
-    let mut y = page.y() + 76.0;
+    let mut y = page.y() + 76.0 - scroll_offset;
     let blocks = app.doc.blocks.clone();
     for (bi, block) in blocks.iter().enumerate() {
         if y > page.bottom() - 50.0 {
@@ -1857,8 +2589,16 @@ fn draw_writer(
             page.height() - 28.0,
         ),
         pal,
-        0.62,
-        0.0,
+        if total_h > 0.0 {
+            avail_h / total_h
+        } else {
+            1.0
+        },
+        if total_h > avail_h {
+            scroll_offset / (total_h - avail_h)
+        } else {
+            0.0
+        },
         true,
     );
 
@@ -2057,10 +2797,19 @@ fn draw_sheets(
     let col_head_h = 30.0;
     let cols = 6u32;
     let rows = 15u32;
+    // Viewport follows the selection so imported sheets wider or
+    // taller than A1:F15 stay reachable by keyboard.
+    let first_col = sel.col.saturating_sub(cols - 1).min(sel.col);
+    let first_col = if sel.col < cols { 0 } else { first_col };
+    let first_row = if sel.row < rows - 1 {
+        0
+    } else {
+        sel.row - (rows - 2)
+    };
     let avail_w = grid_w - row_head_w - 12.0;
-    let raw_total: f32 = (0..cols).map(|c| app.sheet.col_width(c)).sum();
+    let raw_total: f32 = (0..cols).map(|c| app.sheet.col_width(first_col + c)).sum();
     let col_ws: Vec<f32> = (0..cols)
-        .map(|c| app.sheet.col_width(c) / raw_total * avail_w)
+        .map(|c| app.sheet.col_width(first_col + c) / raw_total * avail_w)
         .collect();
     let row_h = ((grid.height() - col_head_h - 38.0) / rows as f32).max(24.0);
 
@@ -2078,8 +2827,9 @@ fn draw_sheets(
     let mut cx = grid.x() + 6.0 + row_head_w;
     let mut col_xs = Vec::new();
     for c in 0..cols {
+        let col = first_col + c;
         let r = Rect::new(cx, grid.y() + 6.0, col_ws[c as usize], col_head_h);
-        let active = c == sel.col;
+        let active = col == sel.col;
         p.fill_rect(r, if active { pal.accent_soft } else { pal.chip });
         p.border(r, 0.0, 1.0, pal.border);
         if active {
@@ -2087,7 +2837,7 @@ fn draw_sheets(
         }
         text.draw_center(
             p,
-            &CellAddr::col_letters(c),
+            &CellAddr::col_letters(col),
             r.center().x,
             r.center().y + 4.5,
             12.5,
@@ -2099,8 +2849,9 @@ fn draw_sheets(
     }
 
     // Rows.
-    for row in 0..rows {
-        let ry = grid.y() + 6.0 + col_head_h + row as f32 * row_h;
+    for vis_row in 0..rows {
+        let row = first_row + vis_row;
+        let ry = grid.y() + 6.0 + col_head_h + vis_row as f32 * row_h;
         if ry + row_h > grid.bottom() - 34.0 {
             break;
         }
@@ -2131,9 +2882,15 @@ fn draw_sheets(
             active_row,
         );
 
-        for col in 0..cols {
+        for vis_col in 0..cols {
+            let col = first_col + vis_col;
             let addr = CellAddr::new(col, row);
-            let r = Rect::new(col_xs[col as usize], ry, col_ws[col as usize], row_h);
+            let r = Rect::new(
+                col_xs[vis_col as usize],
+                ry,
+                col_ws[vis_col as usize],
+                row_h,
+            );
             let fmt = app.sheet.format(addr);
             let value = app.sheet.value(addr);
             if let Some(fill) = fmt.fill {
@@ -2197,50 +2954,74 @@ fn draw_sheets(
         }
     }
 
-    // Sheet tabs.
-    let tabs_y = grid.bottom() - 32.0;
-    p.fill_rect(
-        Rect::new(grid.x() + 8.0, tabs_y - 4.0, grid.width() - 16.0, 1.0),
-        pal.border,
-    );
-    let tab = Rect::new(
-        grid.x() + 14.0,
-        tabs_y,
-        text.width(&app.sheet.name, 12.5) + 34.0,
-        24.0,
-    );
-    p.rounded_rect(tab, 7.0, pal.accent_soft);
-    p.border(tab, 7.0, 1.0, CRAB.with_alpha(130));
-    p.circle(Point::new(tab.x() + 12.0, tab.center().y), 3.0, CRAB);
-    text.draw_bold(
-        p,
-        &app.sheet.name,
-        tab.x() + 21.0,
-        tab.center().y + 4.5,
-        12.5,
-        pal.ink,
-    );
-    let plus = Rect::new(tab.right() + 8.0, tabs_y, 28.0, 24.0);
-    p.rounded_rect(plus, 7.0, pal.chip);
-    p.border(plus, 7.0, 1.0, pal.border);
-    text.draw_center(
-        p,
-        "+",
-        plus.center().x,
-        plus.center().y + 5.0,
-        15.0,
-        pal.muted,
-        true,
-    );
+    // Export hint at the grid's bottom right (sheet tabs proper
+    // are drawn just below).
     text.draw_right(
         p,
         "CSV + .crabsheet export",
         grid.right() - 16.0,
-        tabs_y + 16.0,
+        grid.bottom() - 16.0,
         11.0,
         pal.faint,
         false,
     );
+
+    // Sheet tabs along the grid bottom (density-token height):
+    // every imported worksheet is reachable and editable here.
+    {
+        let tab_h = crabby_suite_ui::density_metrics()
+            .control_h
+            .clamp(26.0, 32.0);
+        let ty = grid.bottom() - tab_h - 4.0;
+        let mut tx = grid.x() + 10.0;
+        let mut tabs: Vec<(usize, String)> = app
+            .extra_sheets
+            .iter()
+            .map(|(i, sh)| (*i, sh.name.clone()))
+            .collect();
+        tabs.push((app.sheet_index, app.sheet.name.clone()));
+        tabs.sort_by_key(|(i, _)| *i);
+        for (index, name) in tabs {
+            let label = text.fit(&name, 12.0, 130.0);
+            let tw = (text.width(&label, 12.0) + 28.0).min(158.0);
+            if tx + tw > grid.right() - 46.0 {
+                break;
+            }
+            let r = Rect::new(tx, ty, tw, tab_h);
+            let active = index == app.sheet_index;
+            p.rounded_rect(r, 8.0, if active { pal.accent_soft } else { pal.chip });
+            p.border(
+                r,
+                8.0,
+                if active { 1.6 } else { 1.0 },
+                if active { CRAB } else { pal.border },
+            );
+            text.draw_center(
+                p,
+                &label,
+                r.center().x,
+                r.center().y + 4.5,
+                12.0,
+                if active { pal.ink } else { pal.muted },
+                active,
+            );
+            app.hits.push(r, format!("sheet-tab:{index}"));
+            tx += tw + 6.0;
+        }
+        let add = Rect::new(tx, ty, 36.0, tab_h);
+        p.rounded_rect(add, 8.0, pal.chip);
+        p.border(add, 8.0, 1.0, pal.border);
+        text.draw_center(
+            p,
+            "+",
+            add.center().x,
+            add.center().y + 5.0,
+            16.0,
+            pal.ink,
+            true,
+        );
+        app.hits.push(add, "act:sheet-add");
+    }
 
     // Inspector: chart + stats + functions.
     let insp = Rect::new(
@@ -2355,7 +3136,7 @@ fn draw_sheets(
     let fn_y = ty + 16.0;
     chrome::heading(text, p, "Functions", insp.x() + 16.0, fn_y, pal);
     let fns = [
-        "SUM", "AVERAGE", "IF", "IFERROR", "INDEX", "ROUND", "COUNT", "MAX", "CONCAT", "LEFT",
+        "SUM", "AVERAGE", "IF", "COUNTIF", "VLOOKUP", "MEDIAN", "INDEX", "ROUND", "COUNT", "MAX",
     ];
     let mut fx = insp.x() + 16.0;
     let mut fy = fn_y + 14.0;
@@ -2366,8 +3147,17 @@ fn draw_sheets(
             fy += 32.0;
         }
         let r = Rect::new(fx, fy, w, 24.0);
-        p.rounded_rect(r, 12.0, pal.chip);
+        p.rounded_rect(
+            r,
+            12.0,
+            if r.contains(app.hover) {
+                pal.hover
+            } else {
+                pal.chip
+            },
+        );
         p.border(r, 12.0, 1.0, pal.border);
+        app.hits.push(r, format!("fn:{name}"));
         text.draw_center(
             p,
             name,
@@ -2641,7 +3431,14 @@ fn draw_slides(
     let thumb_h = thumb_w * 9.0 / 16.0;
     let mut ty = rail.y() + 48.0;
     let slides = app.deck.slides.clone();
-    for (i, slide) in slides.iter().enumerate() {
+    // Rail window follows the current slide in long decks.
+    let visible = (((rail.height() - 60.0) / (thumb_h + 14.0)) as usize).max(1);
+    let first_slide = app
+        .deck
+        .current
+        .saturating_sub(visible - 1)
+        .min(slides.len().saturating_sub(visible));
+    for (i, slide) in slides.iter().enumerate().skip(first_slide) {
         if ty + thumb_h > rail.bottom() - 12.0 {
             break;
         }
@@ -2715,6 +3512,10 @@ fn draw_slides(
             area.bottom() - canvas.bottom() - 14.0,
         );
         chrome::card(p, notes, pal, glass);
+        if app.notes_focus {
+            p.border(notes, 12.0, 1.8, CRAB);
+        }
+        app.hits.push(notes, "notes");
         chrome::heading(
             text,
             p,
@@ -2737,7 +3538,7 @@ fn draw_slides(
             false,
         );
         let note_text = if slide.notes.trim().is_empty() {
-            "No notes for this slide yet.".to_string()
+            "Click here to add speaker notes.".to_string()
         } else {
             slide.notes.clone()
         };
@@ -2853,6 +3654,10 @@ fn draw_slides(
             pal.muted,
             active,
         );
+        if !active && r.contains(app.hover) {
+            p.border(r, 10.0, 1.6, pal.border_strong);
+        }
+        app.hits.push(r, format!("layout:{}", layout.name()));
     }
     let shapes_y = ly + 3.0 * 74.0 + 18.0;
     chrome::heading(
@@ -2920,7 +3725,11 @@ fn draw_open_overlay(
     pal: &Pal,
     glass: bool,
 ) {
-    if app.open_prompt.is_none() && app.open_error.is_none() {
+    if app.open_prompt.is_none()
+        && app.open_error.is_none()
+        && app.find_prompt.is_none()
+        && app.pending_confirm.is_none()
+    {
         return;
     }
     // Dim the document behind the card (opaque card in Glass too,
@@ -2932,9 +3741,95 @@ fn draw_open_overlay(
     let card_w = 560.0f32.min(w - 48.0);
     let card = Rect::new((w - card_w) / 2.0, h * 0.30, card_w, 208.0);
     chrome::card(p, card, pal, glass);
+    if glass {
+        // Modal text must not sit on translucent glass with the
+        // document ghosting through: opaque paper fill + border.
+        p.rounded_rect(card, 12.0, pal.paper);
+        p.border(card, 12.0, 1.2, pal.border_strong);
+    }
     let x = card.x() + 24.0;
     let inner_w = card_w - 48.0;
-    if let Some(buf) = app.open_prompt.clone() {
+    if let Some(what) = app.pending_confirm {
+        chrome::heading(text, p, "Unsaved changes", x, card.y() + 34.0, pal);
+        let msg = format!(
+            "This {} document has edits that are not saved. {} would discard them. Save writes the Crabby format file in the working directory.",
+            app.mode.name(),
+            if what == "new" {
+                "Starting a new document"
+            } else {
+                "Opening another file"
+            }
+        );
+        for (i, line) in text.wrap(&msg, 12.5, inner_w, 4).iter().enumerate() {
+            text.draw(
+                p,
+                line,
+                x,
+                card.y() + 62.0 + i as f32 * 17.0,
+                12.5,
+                pal.muted,
+            );
+        }
+        draw_overlay_buttons(
+            app,
+            text,
+            p,
+            card,
+            pal,
+            &[
+                ("act:confirm-cancel", "Cancel"),
+                ("act:confirm-discard", "Discard"),
+                ("act:confirm-save", "Save first"),
+            ],
+        );
+    } else if let Some(buf) = app.find_prompt.clone() {
+        chrome::heading(text, p, "Find in document", x, card.y() + 34.0, pal);
+        for (i, line) in text
+            .wrap(
+                "Case-insensitive search over paragraphs. Enter jumps to the next match and scrolls it into view; Esc closes.",
+                12.5,
+                inner_w,
+                3,
+            )
+            .iter()
+            .enumerate()
+        {
+            text.draw(p, line, x, card.y() + 58.0 + i as f32 * 17.0, 12.5, pal.muted);
+        }
+        let field = Rect::new(x, card.y() + 116.0, inner_w, 38.0);
+        p.rounded_rect(field, 9.0, pal.field);
+        p.border(field, 9.0, 1.2, pal.accent);
+        let shown = if buf.is_empty() {
+            "Text to find".to_string()
+        } else {
+            buf.clone()
+        };
+        text.draw(
+            p,
+            &text.fit(&shown, 13.0, inner_w - 36.0),
+            field.x() + 14.0,
+            field.center().y + 4.5,
+            13.0,
+            if buf.is_empty() { pal.faint } else { pal.ink },
+        );
+        if !buf.is_empty() {
+            let caret_x = field.x() + 16.0 + text.width(&shown, 13.0);
+            if caret_x < field.right() - 8.0 {
+                p.fill_rect(Rect::new(caret_x, field.y() + 9.0, 2.0, 20.0), CRAB);
+            }
+        }
+        draw_overlay_buttons(
+            app,
+            text,
+            p,
+            card,
+            pal,
+            &[
+                ("act:find-close", "Close"),
+                ("act:find-confirm", "Find next"),
+            ],
+        );
+    } else if let Some(buf) = app.open_prompt.clone() {
         chrome::heading(text, p, "Open document", x, card.y() + 34.0, pal);
         for (i, line) in text
             .wrap(
@@ -3106,26 +4001,30 @@ pub fn draw(app: &mut OfficeApp, text: &Text, fb: &mut Framebuffer, w: f32, h: f
         AppMode::Sheets => draw_sheets(app, text, &mut p, area, &pal, glass),
         AppMode::Slides => draw_slides(app, text, &mut p, area, &pal, glass),
     }
-    let right = match app.mode {
-        AppMode::Writer => format!(
-            "{} words  ·  Ctrl+O open  ·  Ctrl+S save",
-            app.doc.word_count()
-        ),
-        AppMode::Sheets => {
-            let sel = app.sheet.selected;
-            format!(
-                "{} = {}  ·  Enter commits",
-                sel.name(),
-                app.sheet.display(sel)
-            )
+    let right = format!(
+        "{}{}",
+        if app.dirty { "Unsaved \u{2022}  " } else { "" },
+        match app.mode {
+            AppMode::Writer => format!(
+                "{} words  ·  Ctrl+O open  ·  Ctrl+S save",
+                app.doc.word_count()
+            ),
+            AppMode::Sheets => {
+                let sel = app.sheet.selected;
+                format!(
+                    "{} = {}  ·  Enter commits",
+                    sel.name(),
+                    app.sheet.display(sel)
+                )
+            }
+            AppMode::Slides => format!(
+                "Slide {} of {}  ·  {} words",
+                app.deck.current + 1,
+                app.deck.slides.len(),
+                app.deck.word_count()
+            ),
         }
-        AppMode::Slides => format!(
-            "Slide {} of {}  ·  {} words",
-            app.deck.current + 1,
-            app.deck.slides.len(),
-            app.deck.word_count()
-        ),
-    };
+    );
     draw_open_overlay(app, text, &mut p, w, h, &pal, glass);
     let status = app.status.clone();
     chrome::draw_statusbar(text, &mut p, w, h, &status, &right, app.kind, &pal);
@@ -3160,9 +4059,13 @@ mod tests {
         assert_eq!(app.doc.blocks.len(), before);
 
         app.activate("app:sheets");
-        app.activate("cell:A9");
+        // AutoSum below the numeric D column: contiguous run only,
+        // never a self-reference.
+        app.activate("cell:D9");
         app.activate("act:sum");
-        assert!(app.sheet.is_formula(CellAddr::parse("A9").unwrap()));
+        let d9 = CellAddr::parse("D9").unwrap();
+        assert_eq!(app.sheet.input(d9), "=SUM(D2:D8)");
+        assert_ne!(app.sheet.display(d9), "#CYCLE!");
 
         app.activate("app:slides");
         let slides = app.deck.slides.len();
@@ -3270,5 +4173,165 @@ mod tests {
         app.escape();
         assert!(app.open_prompt.is_none());
         assert_eq!(app.doc.word_count(), before);
+    }
+}
+
+#[cfg(test)]
+mod gui_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn sheet_tabs_switch_and_export_payloads() {
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, true);
+        app.add_sheet();
+        assert_eq!(app.sheet_index, 1);
+        assert_eq!(app.extra_sheets.len(), 1);
+        assert!(app.switch_sheet(0));
+        assert_eq!(app.sheet.name, "Harbor Budget");
+        assert!(!app.switch_sheet(99));
+        let (name, csv) = app.export_payload();
+        assert!(name.ends_with(".csv"), "{name}");
+        assert!(!csv.is_empty());
+        app.mode = AppMode::Writer;
+        let (name, md) = app.export_payload();
+        assert!(name.ends_with(".md"), "{name}");
+        assert!(!md.is_empty());
+        app.mode = AppMode::Slides;
+        let (name, outline) = app.export_payload();
+        assert!(name.ends_with("-outline.txt"), "{name}");
+        assert!(!outline.is_empty());
+    }
+
+    #[test]
+    fn unsaved_changes_guard_new_and_open() {
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Writer, true);
+        let words = app.doc.word_count();
+        app.type_text(" extra");
+        assert!(app.dirty);
+        assert!(app.title().ends_with('\u{2022}'));
+        app.activate("act:new");
+        assert_eq!(app.pending_confirm, Some("new"));
+        assert!(app.doc.word_count() > words, "not discarded yet");
+        app.activate("act:confirm-cancel");
+        assert!(app.pending_confirm.is_none());
+        assert!(app.dirty);
+        app.activate("act:open");
+        assert_eq!(app.pending_confirm, Some("open"));
+        app.activate("act:confirm-discard");
+        assert!(app.open_prompt.is_some(), "discard proceeds to Open");
+        app.escape();
+        // Save clears the guard.
+        app.activate("act:save");
+        assert!(!app.dirty);
+        let (name, _) = app.save_payload();
+        let _ = std::fs::remove_file(&name);
+        app.activate("act:new");
+        assert!(app.pending_confirm.is_none());
+        assert_eq!(app.doc.word_count(), 0, "blank document");
+    }
+
+    #[test]
+    fn find_prompt_cycles_matches() {
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Writer, true);
+        app.activate("act:find");
+        assert!(app.find_prompt.is_some());
+        app.type_text("Crabby");
+        app.enter();
+        let first = app.writer_block;
+        assert!(app.status.contains("Match 1 of"), "{}", app.status);
+        app.enter();
+        assert!(app.status.contains("Match 2 of"), "{}", app.status);
+        assert_ne!(app.writer_block, first);
+        app.escape();
+        assert!(app.find_prompt.is_none());
+        // No-match is honest, not a silent no-op.
+        app.activate("act:find");
+        app.type_text("zzz-no-such-text");
+        app.enter();
+        assert!(app.status.contains("no matches"), "{}", app.status);
+    }
+
+    #[test]
+    fn layout_cards_function_chips_and_notes_are_wired() {
+        let mut app = OfficeApp::new(ThemeKind::Dark, AppMode::Slides, true);
+        app.activate("layout:Two Column");
+        assert_eq!(app.deck.slide().unwrap().layout, Layout::TwoColumn);
+        assert!(app.dirty);
+        // Notes click-to-edit.
+        app.activate("notes");
+        assert!(app.notes_focus);
+        let before = app.deck.slide().unwrap().notes.clone();
+        app.type_text(" Remember this.");
+        assert!(app.deck.slide().unwrap().notes.starts_with(&before));
+        assert!(app.deck.slide().unwrap().notes.contains("Remember this."));
+        app.escape();
+        assert!(!app.notes_focus);
+        // Delete shape + move slide.
+        app.activate("act:ellipse");
+        let id = app.selected_shape.unwrap();
+        app.delete_key();
+        assert!(app.selected_shape.is_none());
+        assert!(!app
+            .deck
+            .slide()
+            .unwrap()
+            .shapes
+            .iter()
+            .any(|sh| sh.id == id));
+        let cur = app.deck.current;
+        app.activate("act:slide-later");
+        assert_eq!(app.deck.current, cur + 1);
+
+        let mut app = OfficeApp::new(ThemeKind::Dark, AppMode::Sheets, true);
+        app.activate("cell:F2");
+        app.activate("fn:VLOOKUP");
+        assert_eq!(app.sheet_edit.as_deref(), Some("=VLOOKUP("));
+        app.type_text("\"Design polish\",A2:D7,4,FALSE)");
+        app.enter();
+        assert_eq!(app.sheet.display(CellAddr::parse("F2").unwrap()), "1140");
+        // Delete key clears, delete-row shifts.
+        app.activate("cell:F2");
+        app.delete_key();
+        assert_eq!(app.sheet.display(CellAddr::parse("F2").unwrap()), "");
+        app.activate("cell:A2");
+        app.activate("act:delete-row");
+        assert_eq!(
+            app.sheet.display(CellAddr::parse("A2").unwrap()),
+            "Formula engine"
+        );
+    }
+
+    #[test]
+    fn sort_action_uses_selected_column_and_toggles() {
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, false);
+        app.sheet = Sheet::from_csv("t", "item,total\na,=1+2\nb,=9+1\nc,=2+2\n");
+        app.activate("cell:B2");
+        app.activate("act:sort");
+        // First click ascending by evaluated totals: a(3), c(4), b(10).
+        assert_eq!(app.sheet.display(CellAddr::parse("A2").unwrap()), "a");
+        assert_eq!(app.sheet.display(CellAddr::parse("A4").unwrap()), "b");
+        app.activate("act:sort");
+        assert_eq!(app.sheet.display(CellAddr::parse("A2").unwrap()), "b");
+        assert!(app.status.contains("descending"), "{}", app.status);
+    }
+
+    #[test]
+    fn open_text_formats_round_trip() {
+        let dir = std::env::temp_dir().join("crabby-office-gui-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let md = dir.join("notes.md");
+        std::fs::write(&md, "# Title\n\nHello Crabby\n").unwrap();
+        let mut app = OfficeApp::new(ThemeKind::Light, AppMode::Sheets, true);
+        assert!(app.open_path(&md));
+        assert_eq!(app.mode, AppMode::Writer);
+        let csv = dir.join("data.csv");
+        std::fs::write(&csv, "a,b\n1,2\n").unwrap();
+        assert!(app.open_path(&csv));
+        assert_eq!(app.mode, AppMode::Sheets);
+        // Save really writes (working dir), status says so.
+        app.activate("act:save");
+        assert!(app.status.starts_with("Saved"), "{}", app.status);
+        let (name, _) = app.save_payload();
+        let _ = std::fs::remove_file(&name);
     }
 }

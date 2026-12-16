@@ -30,6 +30,23 @@ isolated from the explorer so it can ship and be tested on its own.
 - **Drag-and-drop** photos or a folder onto the window,
   **Ctrl+V** pastes a clipboard image, **Ctrl+C** copies the
   current file path.
+- **Albums + library curation** (`A`): smart albums (all,
+  favorites, top rated, folder, month) plus user albums, with a
+  search/filter/sort control bar (text, favorites-only, minimum
+  stars, tag, newest/oldest/name/largest/rating) whose Results
+  open as a sorted grid. The Info panel carries a Library card:
+  favorite toggle (`V` anywhere), star rating, tag entry and
+  add-to-album; New Album seeds from the current photo.
+  Curation persists in `.crabby-library` in the photo folder
+  (demo curation is in-memory and labelled).
+- **Non-destructive editor** (`E`): crop aspect presets,
+  flip/rotate/straighten, nine adjustment sliders, histogram
+  with clipping, auto-enhance, convolution filters, labeled
+  undo/redo, before/after compare, and export through the
+  edit -> filter -> resize pipeline as PNG (default, shared
+  suite-ui encoder), PPM or BMP with size cap and resampler
+  choice. Edits persist in `<photo>.crabbyedit`; the original
+  is never modified. No JPEG encoder is claimed.
 
 ![Gallery](screenshot-crabby-image-viewer-gallery.png)
 ![EXIF panel](screenshot-crabby-image-viewer-exif.png)
@@ -54,23 +71,29 @@ crabby-image-viewer --list folder       # print gallery order and exit
 Headless screenshot QA (same pattern as crabby-shell):
 
 ```sh
-crabby-image-viewer --demo --render out.ppm --view viewer|gallery|exif|zoom
+crabby-image-viewer --demo --render out.ppm --view viewer|gallery|albums|library|edit|exif|zoom
 # or: CRABBY_IMAGE_RENDER=out.ppm CRABBY_IMAGE_VIEW=exif crabby-image-viewer --demo
 ```
 
 ## Structure
 
-The library half is window-free and unit-tested (15 tests):
-`gallery` (discovery, natural sort, navigation), `view`
-(zoom/pan/rotate transform + bilinear blitter), `exif` (container
-parsing, hostile-input safe). The binary is only chrome and input.
+The library half is window-free and unit-tested: `gallery`
+(discovery, natural sort, navigation), `view` (zoom/pan/rotate
+transform + bilinear blitter), `exif` (container parsing,
+hostile-input safe), `edit` (non-destructive stack, histogram,
+PNG/PPM/BMP export), `filters` (convolution, resampling, export
+pipeline), `library` (albums, search, curation sidecar) and
+`agent` (permissioned facade). The binary is chrome and input,
+with GUI-wiring tests driving the same click/key paths.
 
 ## Known limits
 
 - Thumbnails decode the full image then scale down; very large
   folders of huge photos will feel it in the grid. A scaled-decode
   path is future work.
-- Rotation is view-only; it never rewrites the file.
-- No editing, delete, or file operations — that stays in CrabbyFiles.
+- Rotation is view-only; it never rewrites the file. Editor
+  export writes a new copy; there is no delete/rename.
+- JPEG export, AVIF/HEIC/TIFF decode and scaled thumbnail
+  decode are not claimed.
 - Windows/macOS use the same platform layer as the explorer but
   have not had a real-hardware pass for this binary yet.

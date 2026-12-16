@@ -18,6 +18,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use chrome::{Btn, Hits, Pal, Text, CRAB};
+use crabby_clock::dst::{business_overlap, cities_by_offset, next_transition};
 use crabby_clock::model::{
     Alarm, CountdownTimer, FocusPhase, FocusSession, Stopwatch, TimerState, TIMER_PRESETS,
     WORLD_CITIES,
@@ -27,8 +28,8 @@ use crabby_clock::time::{
     format_remaining, format_time, OffsetSource,
 };
 use crabby_clock::{
-    day_part, effective_offset, encode_png_argb, load_store, relative_day_label, save_store,
-    DayPart,
+    day_part, effective_offset, encode_png_argb, load_store, missed_alarms, relative_day_label,
+    save_store, DayPart,
 };
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
@@ -83,6 +84,10 @@ struct App {
     offset_min: i32,
     offset_source: OffsetSource,
     hour12: bool,
+    /// Selected world-clock city (index into WORLD_CITIES).
+    selected_city: usize,
+    /// World list sorted west-to-east by effective offset.
+    sort_by_offset: bool,
     stopwatch: Stopwatch,
     timers: Vec<CountdownTimer>,
     alarms: Vec<Alarm>,
@@ -130,6 +135,8 @@ impl App {
             offset_min,
             offset_source,
             hour12: true,
+            selected_city: 9,
+            sort_by_offset: false,
             stopwatch: Stopwatch::new(),
             timers: Vec::new(),
             alarms: Vec::new(),
@@ -163,13 +170,40 @@ impl App {
                         .max()
                         .unwrap_or(0)
                         + 1;
+                    let missed = missed_alarms(
+                        &store.alarms,
+                        store.last_seen_unix,
+                        app.time.now_unix(),
+                        app.offset_min,
+                    );
+                    let missed_note = if missed.is_empty() {
+                        None
+                    } else {
+                        let first = missed[0];
+                        app.ringing = Some(first.id);
+                        Some(if missed.len() == 1 {
+                            format!(
+                                "Missed alarm while Crabby Clock was closed: {} ({}).",
+                                first.label,
+                                first.time_label()
+                            )
+                        } else {
+                            format!(
+                                "Missed {} alarms while closed, first: {} ({}).",
+                                missed.len(),
+                                first.label,
+                                first.time_label()
+                            )
+                        })
+                    };
                     app.alarms = store.alarms;
                     app.timers = store.timers;
                     if let Some(focus) = store.focus {
                         app.focus = focus;
                     }
-                    app.status =
-                        format!("Alarms, timers and focus loaded from {}.", path.display());
+                    app.status = missed_note.unwrap_or_else(|| {
+                        format!("Alarms, timers and focus loaded from {}.", path.display())
+                    });
                 }
                 Err(_) => {
                     app.status =
@@ -289,7 +323,27 @@ impl App {
             }
             return;
         }
+        if let Some(n) = id.strip_prefix("city:") {
+            if let Ok(i) = n.parse::<usize>() {
+                if i < WORLD_CITIES.len() {
+                    self.selected_city = i;
+                    self.status = format!(
+                        "{} selected. DST detail under the local clock.",
+                        WORLD_CITIES[i].name
+                    );
+                }
+            }
+            return;
+        }
         match id {
+            "sort-offset" => {
+                self.sort_by_offset = !self.sort_by_offset;
+                self.status = if self.sort_by_offset {
+                    "World clock sorted west to east by effective offset.".into()
+                } else {
+                    "World clock in curated order.".into()
+                };
+            }
             "hour12" => {
                 self.hour12 = !self.hour12;
                 self.status = if self.hour12 {
@@ -457,6 +511,19 @@ impl App {
                         TimerState::Running => t.pause(now_ms),
                         _ => t.start(now_ms),
                     }
+                }
+            }
+            "extend" => {
+                if let Some(t) = self.timers.iter_mut().find(|t| t.id == tid) {
+                    let remaining = t.extend(now_ms, 60_000);
+                    self.status = format!(
+                        "{} extended by 1 min ({} left).",
+                        t.label,
+                        format_duration_ms(remaining, false)
+                    );
+                }
+                if self.finished_timer == Some(tid) {
+                    self.finished_timer = None;
                 }
             }
             "reset" => {
@@ -886,6 +953,64 @@ fn draw_clock_tab(
             true,
         );
     }
+    // Selected-city DST detail (engine dst module): next
+    // transition + today's 9-17 business overlap with local.
+    {
+        let city = &WORLD_CITIES[app.selected_city.min(WORLD_CITIES.len() - 1)];
+        let dy = y + radius * 2.0 + 180.0;
+        if dy + 24.0 < y + h - 54.0 {
+            let dst_line = match next_transition(city, now) {
+                Some((when, to_dst)) => {
+                    let civil = civil_from_unix(when, effective_offset(city, when).0);
+                    format!(
+                        "{}: {} {} on {} (in {})",
+                        city.name,
+                        if to_dst { "DST starts" } else { "DST ends" },
+                        format_time(&civil, app.hour12, false),
+                        format_date_long(&civil),
+                        format_remaining(when - now)
+                    )
+                }
+                None => format!("{}: no DST rule for this city", city.name),
+            };
+            text.draw_center(
+                p,
+                &text.fit(&dst_line, 12.0, left_w - 28.0),
+                x + left_w / 2.0,
+                dy,
+                12.0,
+                pal.muted,
+                false,
+            );
+            // Business overlap needs a local-city proxy: use the
+            // selected city against itself is meaningless, so pair
+            // it with the first city at the local offset if any.
+            let local_city = WORLD_CITIES
+                .iter()
+                .find(|c| effective_offset(c, now).0 == app.offset_min && c.name != city.name);
+            let overlap_line = match local_city {
+                Some(local) => match business_overlap(&[local, city], now, 9, 17) {
+                    Some((a, b)) => format!(
+                        "9-17 overlap with {}: {}-{} local",
+                        local.name,
+                        format_time(&civil_from_unix(a, app.offset_min), app.hour12, false),
+                        format_time(&civil_from_unix(b, app.offset_min), app.hour12, false)
+                    ),
+                    None => format!("No 9-17 overlap with {} today", local.name),
+                },
+                None => "No listed city at the local offset for overlap".to_string(),
+            };
+            text.draw_center(
+                p,
+                &text.fit(&overlap_line, 12.0, left_w - 28.0),
+                x + left_w / 2.0,
+                dy + 22.0,
+                12.0,
+                pal.muted,
+                false,
+            );
+        }
+    }
     let toggle = Rect::new(x + left_w / 2.0 - 62.0, y + h - 52.0, 124.0, 34.0);
     chrome::button(
         text,
@@ -906,20 +1031,62 @@ fn draw_clock_tab(
     text.draw_right(
         p,
         "DST rules applied; not a full tz database",
-        x + w,
+        x + w - 118.0,
         y + 18.0,
         12.0,
         pal.faint,
         false,
     );
+    let sort_r = Rect::new(
+        x + w - 108.0,
+        y - 2.0,
+        108.0,
+        crabby_suite_ui::density_metrics()
+            .control_h
+            .clamp(26.0, 32.0),
+    );
+    chrome::button(
+        text,
+        p,
+        sort_r,
+        if app.sort_by_offset {
+            "Curated"
+        } else {
+            "Sort W-E"
+        },
+        Btn::Normal,
+        pal,
+        sort_r.contains(app.hover),
+        12.0,
+    );
+    app.hits.push(sort_r, "sort-offset");
     let cols = 2;
     let rows = (WORLD_CITIES.len() + cols - 1) / cols;
     let gap = 10.0;
     let cw = (ww - gap) / cols as f32;
     let chh = ((h - 34.0) / rows as f32 - gap).min(74.0);
-    for (i, city) in WORLD_CITIES.iter().enumerate() {
-        let col = i % cols;
-        let row = i / cols;
+    let ordered: Vec<(usize, &crabby_clock::model::WorldCity)> = if app.sort_by_offset {
+        let refs: Vec<&crabby_clock::model::WorldCity> = WORLD_CITIES.iter().collect();
+        cities_by_offset(&refs, now)
+            .into_iter()
+            .map(|c| {
+                (
+                    WORLD_CITIES
+                        .iter()
+                        .position(|x| x.name == c.name)
+                        .unwrap_or(0),
+                    c,
+                )
+            })
+            .collect()
+    } else {
+        WORLD_CITIES.iter().enumerate().collect()
+    };
+    for (slot, (i, city)) in ordered.iter().enumerate() {
+        let i = *i;
+        let city = *city;
+        let col = slot % cols;
+        let row = slot / cols;
         let r = Rect::new(
             wx + col as f32 * (cw + gap),
             y + 32.0 + row as f32 * (chh + gap),
@@ -927,6 +1094,10 @@ fn draw_clock_tab(
             chh,
         );
         chrome::card(p, r, pal, glass);
+        if i == app.selected_city {
+            p.border(r, 12.0, 1.8, CRAB);
+        }
+        app.hits.push(r, format!("city:{i}"));
         let (offset_min, is_dst) = effective_offset(city, now);
         let civil = civil_from_unix(now, offset_min);
         day_part_icon(
@@ -1191,7 +1362,7 @@ fn draw_timer_tab(
     chrome::heading(text, p, "Quick timers", x, y + 18.0, pal);
     let mut cx = x;
     for (i, (label, _)) in TIMER_PRESETS.iter().enumerate() {
-        let bw = text.width(label, 13.5) + 30.0;
+        let bw = text.width(label, 13.5) + 44.0;
         let r = Rect::new(cx, y + 30.0, bw, 36.0);
         chrome::button(
             text,
@@ -1211,7 +1382,7 @@ fn draw_timer_tab(
     text.draw(p, "Custom:", x, cy + 24.0, 14.0, pal.muted);
     let mut cx = x + 76.0;
     for (label, step) in [("-10", -10), ("-1", -1), ("+1", 1), ("+10", 10)] {
-        let r = Rect::new(cx, cy, 52.0, 36.0);
+        let r = Rect::new(cx, cy, 60.0, 36.0);
         chrome::button(
             text,
             p,
@@ -1223,7 +1394,7 @@ fn draw_timer_tab(
             13.5,
         );
         app.hits.push(r, format!("custom-step:{step}"));
-        cx += 60.0;
+        cx += 68.0;
     }
     let value = format!("{} min", app.custom_minutes);
     text.draw_bold(p, &value, cx + 6.0, cy + 24.0, 16.0, pal.ink);
@@ -1323,7 +1494,7 @@ fn draw_timer_tab(
                 CRAB,
             );
         }
-        let bw = (cw - 32.0 - 16.0) / 3.0;
+        let bw = (cw - 32.0 - 24.0) / 4.0;
         let by = r.y() + chh - 48.0;
         let toggle_label = match timer.state {
             TimerState::Running => "Pause",
@@ -1333,6 +1504,7 @@ fn draw_timer_tab(
         };
         for (j, (label, action, style)) in [
             (toggle_label, "toggle", Btn::Accent),
+            ("+1 min", "extend", Btn::Normal),
             ("Reset", "reset", Btn::Normal),
             ("Delete", "delete", Btn::Danger),
         ]
@@ -2079,4 +2251,29 @@ fn main() {
         }
     }
     app.persist();
+}
+
+#[cfg(test)]
+mod gui_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn city_selection_and_sort_toggle() {
+        let mut app = App::new(
+            ThemeKind::Light,
+            true,
+            -300,
+            OffsetSource::Explicit,
+            None,
+            None,
+        );
+        app.activate("city:6");
+        assert_eq!(app.selected_city, 6);
+        assert!(app.status.contains("New York"), "{}", app.status);
+        app.activate("sort-offset");
+        assert!(app.sort_by_offset);
+        // Engine DST detail for the selected city resolves.
+        let city = &WORLD_CITIES[app.selected_city];
+        assert!(next_transition(city, DEMO_NOW_UNIX).is_some());
+    }
 }

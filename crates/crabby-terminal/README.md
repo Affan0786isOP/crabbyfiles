@@ -37,6 +37,22 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
   streams without yanking the view
 - Ctrl+Shift+L cycles Light/Dark/Glass chrome (the pane stays a
   dark terminal surface in every theme, like Windows Terminal)
+- **Selection + clipboard** (`src/selection.rs`): drag to select
+  (stream selection over scrollback + live screen, highlight in
+  the pane), double-click selects a word/path/flag, Ctrl+Shift+C
+  copies to the OS clipboard, Ctrl+Shift+V pastes. Paste is
+  sanitized — control characters (incl. ESC) are stripped and
+  newlines become Enter, with a status-bar warning when a
+  multi-line paste will run command lines; bracketed paste is
+  not tracked by the grid yet, so this safe plain paste is the
+  honest behaviour. A plain click only focuses the pane.
+- **Ctrl+click opens links**: http/https in the browser, e-mail
+  as mailto:, file paths with the OS default app (relative paths
+  resolved against the pane's cwd; missing files report in the
+  status bar instead of failing silently). Other schemes are
+  refused.
+- Ctrl+= / Ctrl+- / Ctrl+0 zoom the terminal font (9–28pt);
+  grid, panes and selection follow.
 - **Link detection** (`src/links.rs`): URLs (incl. bare `www.`),
   e-mail addresses and file paths with `:line:col` (compiler
   errors, Windows drive paths) are underlined in the pane; the
@@ -87,9 +103,12 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
   CRABBY_TERMINAL_RENDER=out.ppm`). Not yet run on real Windows or
   a real Mac; PowerShell tab verified only in its not-installed
   state on this Linux VM (no `pwsh` here).
-- Not yet: text selection/copy-paste, settings UI,
-  packaging/installer entry. Link clicking (open in browser/
-  editor) is not wired yet — detection/underline/count only.
+- Not yet: settings UI (font zoom is keyboard-only and not
+  persisted), block/rectangular selection, bracketed paste,
+  packaging/installer entry. Selection uses absolute line
+  coordinates: if scrollback trims at its cap while a selection
+  is held, the highlight can shift — typing or switching tabs
+  clears it.
 
 ## Agent API
 

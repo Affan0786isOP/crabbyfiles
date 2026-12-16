@@ -140,15 +140,33 @@ Real today:
   the jar, and clear-on-exit empties cookies/cache at close.
 - **Forms** (`src/forms.rs`): forms and controls collected from
   the DOM in document order (text-like/hidden/checkbox/radio/
-  submit/textarea/select/button), HTML successful-controls rules
-  (disabled, unnamed, unchecked, non-submitter buttons excluded;
-  fieldset[disabled] with the first-legend exception), editable
-  values, required/email/url/number validation, and real
-  submission: GET mutates the action query, POST encodes
-  urlencoded / text/plain / multipart, through the engine fetch
-  with cookies, cache invalidation, and redirect method
-  rewriting (303 and 301/302 turn POST into GET, 307/308 keep
-  the body). File/image inputs are labeled and not submitted.
+  submit/textarea/select/button), `form=` association (controls
+  outside the form element, overriding the ancestor form),
+  HTML successful-controls rules (disabled, unnamed, unchecked,
+  non-submitter buttons excluded; fieldset[disabled] with the
+  first-legend exception, in the widget layer too), editable
+  values, constraint validation (required incl. radio groups,
+  email/url/number/date/time shapes, `pattern`, length,
+  `min`/`max`/`step`; `novalidate`/`formnovalidate` bypass),
+  submitter overrides (`formaction`/`formmethod`/`formenctype`),
+  and real submission through the shell: GET mutates the action
+  query, POST encodes urlencoded / text/plain / multipart,
+  through the engine fetch with cookies, cache invalidation,
+  and redirect method rewriting (303 and 301/302 turn POST into
+  GET, 307/308 keep the body). Select widgets submit option
+  values, not labels; hidden fields submit. **Pickers**
+  (`src/pickers.rs` + shell): select opens a real dropdown
+  (every option visible, disabled ones unchoosable, keyboard
+  navigation, multiple-select toggles with Done), color opens
+  a palette + hex-entry picker normalizing to `#rrggbb`, and
+  file opens Crabby's own in-window file dialog (real
+  directory listing, `accept` filtering for extensions and
+  common media types, hidden files excluded, 16 MiB cap).
+  A chosen file submits as a real multipart file part (name,
+  content type, bytes); other enctypes send the file name,
+  and required-file validation is enforced. One file per pick
+  even for `multiple` (labeled in the dialog); image inputs
+  remain labeled and unsubmitted.
 - Privacy settings (tracking protection levels, third-party
   cookies -- enforced, Do Not Track, HTTPS-only, clear-on-exit,
   search engine) with config-string roundtrip, and clear-data
@@ -164,15 +182,15 @@ webfonts need Brotli and `local()` faces are unresolved
 (`WEBFONTS.md`); service workers are designed but not wired
 (`SERVICE_WORKER.md`); SVG is a static subset (no
 text/filters); flex/grid are subsets (no baseline alignment,
-grid areas/named lines, or true min-content sizing --
-shrink-to-fit is estimated); floats/positioning are subsets
+named grid lines, flex column wrap, or true min-content
+sizing -- shrink-to-fit is estimated); floats/positioning are subsets
 (floats as block-container children, sticky without a scroll
 offset, fixed boxes scroll with the document, percentage
 relative top/bottom against container width, no transforms;
 dynamic pseudo-classes like `:hover` never match a static
 render and pseudo-elements generate no boxes); `#fragment`
-links scroll to their anchor; the file/color pickers are not
-wired (labeled in the status bar, nothing is sent); form
+links scroll to their anchor; the file picker chooses one
+file per pick and hides dotfiles; form
 controls are interactive widgets and GET/POST (urlencoded)
 forms submit through the backend (cookies/cache apply);
 same-site checks use the last two host labels (no Public
@@ -188,8 +206,9 @@ privacy settings, session tabs and theme in `profile.txt` under
 the per-user data dir (`CRABBY_BROWSER_PROFILE` overrides;
 `%APPDATA%\CrabbyBrowser`, `~/Library/Application
 Support/CrabbyBrowser`, `$XDG_DATA_HOME/crabby-browser`).
-Saves are atomic (tmp + fsync + rename, `.bak` kept); corrupt
-lines are skipped and counted. `--render`/`--demo` never touch
+Saves are atomic (tmp + fsync + rename, `.bak` kept), throttled
+during interaction and immediate on close (clear-on-exit applies
+only at close); corrupt lines are skipped and counted. `--render`/`--demo` never touch
 the profile, so screenshot QA stays deterministic.
 
 ## Run

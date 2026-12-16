@@ -11,7 +11,7 @@
 //! - [`playlist`]: playlists and recently-played history.
 //! - [`player`]: queue, shuffle (deterministic), repeat, seek,
 //!   history-aware previous, volume/mute, end-of-track rules.
-//! - [`subtitles`]: sidecar discovery, SRT/WebVTT cue parsing,
+//! - [`subtitles`]: sidecar discovery, SRT/WebVTT/ASS cue parsing,
 //!   language/forced/HI flags, track selection.
 //! - [`decoder`] / [`flac`] / [`mp3`] / [`ogg`] / [`vorbis`] /
 //!   [`opus`]: pure-Rust decoding. WAV/PCM (incl. IMA/MS
@@ -46,7 +46,8 @@
 //! Motion JPEG and raw (RGB/YUV) frames decode to images, and a
 //! decodable audio track (PCM/ADPCM/MP3) plays through the same
 //! engine. Inter-frame codecs (H.264 etc.) are indexed only and
-//! say so. The demo catalog keeps [`player::StubOutput`]; real
+//! say so. Session state (playlists, recent, queue/position, volume,
+//! shuffle/repeat) persists locally via [`persist`]. The demo catalog keeps [`player::StubOutput`]; real
 //! folders use the engine. The binary (`src/main.rs`) renders the library +
 //! now-playing UI (with decoded waveform) over the demo catalog,
 //! or a real folder when given paths. `--probe <file>` decodes a
@@ -66,6 +67,7 @@ pub mod mp3_synth;
 pub mod ogg;
 pub mod opus;
 pub mod output;
+pub mod persist;
 pub mod player;
 pub mod playlist;
 pub mod resample;
@@ -94,6 +96,10 @@ pub use ogg::{
 };
 pub use opus::{parse_opus_head, parse_opus_packet, OpusHead, OpusMode, OpusPacket};
 pub use output::{Engine, EngineOutput, NullSink, PcmSink, PipeSink, ResamplingSink};
+pub use persist::{
+    apply as apply_media_state, capture as capture_media_state, default_state_path,
+    load as load_media_state, save as save_media_state, MediaState, RestoreReport,
+};
 pub use player::{AudioOutput, OutputBackend, PlaybackState, Player, RepeatMode, StubOutput};
 pub use playlist::{Playlist, RecentlyPlayed};
 pub use resample::Resampler;
@@ -102,7 +108,10 @@ pub use smart::{
     SmartPlaylist, SmartSort, StatsMap, TrackStats,
 };
 pub use subtitles::{Cue, CueSheet, SubtitleFormat, SubtitleSelection, SubtitleTrack};
-pub use track::{classify_extension, classify_path, format_duration, MediaKind, Track};
+pub use track::{
+    classify_extension, classify_path, extract_cover_art, format_duration, CoverArt, MediaKind,
+    Track,
+};
 pub use video::{
     looks_like_video_container, open_video, probe_video, VideoAudioInfo, VideoDecoder, VideoInfo,
 };

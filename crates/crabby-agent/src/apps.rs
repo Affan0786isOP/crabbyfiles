@@ -47,6 +47,24 @@ fn desc(
     }
 }
 
+/// Sensitive variant: excluded from `readonly`, audit detail
+/// redacted. Clipboard contents are personal data even when an
+/// entry is not flagged sensitive (the flag only controls the
+/// facade's own masking); listing/reading them must not be a
+/// `readonly` capability while the shell clipboard verbs are
+/// sensitive.
+fn desc_sensitive(
+    app: &str,
+    name: &str,
+    description: &str,
+    input_schema: Json,
+) -> ActionDescriptor {
+    ActionDescriptor {
+        sensitive: true,
+        ..desc(app, name, description, false, false, input_schema)
+    }
+}
+
 // ---------------------------------------------------------------- files
 
 /// CrabbyFiles file actions over `crabby_core::agent`. The
@@ -1075,20 +1093,16 @@ impl SemanticApp for ClipboardApp {
     }
     fn descriptors(&self) -> Vec<ActionDescriptor> {
         vec![
-            desc(
+            desc_sensitive(
                 "clipboard",
                 "list",
                 "List/search history (sensitive entries masked)",
-                false,
-                false,
                 schema(&[("query", "string", false)]),
             ),
-            desc(
+            desc_sensitive(
                 "clipboard",
                 "get",
                 "Read one entry; sensitive needs the host's sensitive grant",
-                false,
-                false,
                 schema(&[("id", "integer", true)]),
             ),
             desc(

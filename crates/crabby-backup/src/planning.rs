@@ -3,8 +3,8 @@
 //! why" layer above [`Schedule::next_after`] and
 //! [`Retention::prune_candidates`].
 //!
-//! Scheduling is still a model, not a daemon (see the crate header):
-//! nothing here runs a backup. What it adds is the decision logic a
+//! This module is the decision logic; [`crate::daemon`] runs
+//! the due jobs. What it adds is the decision logic a
 //! daemon or the UI needs — is this job due, how many runs were
 //! missed while the machine was off, and what catch-up means —
 //! computed from the job's schedule and its last *successful* run

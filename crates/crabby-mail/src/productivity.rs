@@ -84,7 +84,7 @@ pub struct SnoozedMessage {
 
 /// Local snooze queue. Snoozing an already-snoozed message moves
 /// its deadline; waking returns ids in deadline order.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SnoozeQueue {
     items: Vec<SnoozedMessage>,
 }
@@ -195,6 +195,20 @@ impl SavedSearch {
 
     pub fn count(&self, store: &MailStore) -> usize {
         store.search(&self.query).len()
+    }
+
+    /// Results excluding messages snoozed past `now_unix`
+    /// (hidden until they wake).
+    pub fn results_at<'a>(&self, store: &'a MailStore, now_unix: i64) -> Vec<&'a Message> {
+        store
+            .search(&self.query)
+            .into_iter()
+            .filter(|m| !store.snoozed.is_snoozed(&m.id, now_unix))
+            .collect()
+    }
+
+    pub fn count_at(&self, store: &MailStore, now_unix: i64) -> usize {
+        self.results_at(store, now_unix).len()
     }
 
     /// The built-in smart folders every mailbox gets. They are

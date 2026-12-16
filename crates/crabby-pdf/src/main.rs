@@ -6,13 +6,18 @@
 //! Usage: crabby-pdf [file.pdf] [--theme light|dark|glass]
 //! No file opens the generated sample document. Drag and drop
 //! a PDF onto the window to open it.
-//! Keys: PageUp/PageDown/arrows navigate, Ctrl+F search,
+//! Keys: PageUp/PageDown/arrows navigate, Ctrl+F search
+//! (Aa case / W whole-word toggles in the search bar),
 //! Ctrl+plus/minus/0 zoom, Ctrl+P print setup, Ctrl+S save
 //! annotations sidecar, Ctrl+B bake annotations into a copy of
-//! the PDF (<name>.annotated.pdf, original untouched), R rotate.
+//! the PDF (<name>.annotated.pdf, original untouched),
+//! Ctrl+Z / Ctrl+Y annotation undo/redo, R rotate. The sidebar
+//! Document tools card wires Forms (fill + XFDF export), text
+//! and notes export, rotate and undo/redo.
 //! QA hooks: CRABBY_PDF_RENDER=/path/out.ppm renders headless
-//! and exits; CRABBY_PDF_DEMO=1 seeds a highlight + note and
-//! opens search; CRABBY_PDF_THEME=light|dark|glass.
+//! and exits; CRABBY_PDF_DEMO=1 seeds annotations, fills the
+//! sample form and opens search; CRABBY_PDF_DIALOG=forms|print|open
+//! opens a dialog; CRABBY_PDF_THEME=light|dark|glass.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -23,9 +28,9 @@ use crabby_pdf::annotations::{sidecar_path, AnnotationKind};
 use crabby_pdf::print::{ColorMode, Duplex, PageRange, PaperSize};
 use crabby_pdf::recent::default_recent_path;
 use crabby_pdf::{
-    bake_annotations, breadcrumb, outline_rows, section_progress, AnnotationStore, BakeMode,
-    Document, HighlightColor, PageRect, PrintSettings, RecentFiles, SearchOptions, SearchSession,
-    ViewState, ZoomMode,
+    atomic_write, bake_annotations, breadcrumb, outline_rows, section_progress, AnnotationStore,
+    BakeMode, Document, EditHistory, FieldKind, HighlightColor, PageRect, PrintSettings,
+    RecentFiles, SearchOptions, SearchSession, ViewState, ZoomMode, MAX_PDF_BYTES,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
@@ -147,6 +152,19 @@ enum Dialog {
     Print,
     Note(u64),
     OpenRecent,
+    Forms,
+}
+
+/// Sidebar Document-tools actions (backend features that have
+/// no room on the toolbar: forms, exports, rotate, undo/redo).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ToolAction {
+    Forms,
+    ExportText,
+    ExportNotes,
+    Rotate,
+    Undo,
+    Redo,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -173,6 +191,9 @@ struct App {
     view: ViewState,
     annotations: AnnotationStore,
     annotations_dirty: bool,
+    history: EditHistory,
+    search_options: SearchOptions,
+    form_selected: usize,
     recent: RecentFiles,
     search: SearchSession,
     search_open: bool,
@@ -209,6 +230,9 @@ impl App {
             doc,
             annotations: AnnotationStore::new(),
             annotations_dirty: false,
+            history: EditHistory::new(),
+            search_options: SearchOptions::default(),
+            form_selected: 0,
             recent: RecentFiles::load(&default_recent_path()),
             search: SearchSession::default(),
             search_open: false,
@@ -258,6 +282,8 @@ impl App {
         self.search.clear();
         self.search_query.clear();
         self.annotations_dirty = false;
+        self.history = EditHistory::new();
+        self.form_selected = 0;
         self.sidebar_scroll = 0.0;
         if self.status.is_empty() {
             self.status = self.doc.summary();
@@ -324,8 +350,14 @@ impl App {
             self.status = "No annotations to bake yet.".into();
             return;
         }
-        let result = std::fs::read(&path)
+        let result = std::fs::metadata(&path)
             .map_err(|e| e.to_string())
+            .and_then(|meta| {
+                if meta.len() > MAX_PDF_BYTES {
+                    return Err("PDF exceeds the in-memory limit".to_string());
+                }
+                std::fs::read(&path).map_err(|e| e.to_string())
+            })
             .and_then(|bytes| {
                 bake_annotations(&bytes, &self.annotations, BakeMode::Append)
                     .map_err(|e| e.to_string())
@@ -336,7 +368,9 @@ impl App {
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "document".into());
                 let out = path.with_file_name(format!("{stem}.annotated.pdf"));
-                std::fs::write(&out, &baked).map_err(|e| e.to_string())?;
+                // Atomic write: a planted symlink at the output
+                // path is replaced, never followed.
+                atomic_write(&out, &baked).map_err(|e| e.to_string())?;
                 Ok(out)
             });
         self.status = match result {
@@ -351,10 +385,100 @@ impl App {
         };
     }
 
+    /// Record pre-edit annotation state for undo. Called before
+    /// every GUI mutation (highlight, note add/edit/delete).
+    fn checkpoint(&mut self) {
+        self.history.checkpoint(&self.annotations);
+    }
+
+    fn undo_annotations(&mut self) {
+        if let Some(prev) = self.history.undo(&self.annotations) {
+            self.annotations = prev;
+            self.annotations_dirty = true;
+            self.status = "Annotation edit undone (Ctrl+S writes the sidecar)".into();
+        } else {
+            self.status = "Nothing to undo.".into();
+        }
+    }
+
+    fn redo_annotations(&mut self) {
+        if let Some(next) = self.history.redo(&self.annotations) {
+            self.annotations = next;
+            self.annotations_dirty = true;
+            self.status = "Annotation edit redone (Ctrl+S writes the sidecar)".into();
+        } else {
+            self.status = "Nothing to redo.".into();
+        }
+    }
+
+    /// Export destination next to the PDF (or the working
+    /// directory for the sample document).
+    fn export_path(&self, suffix: &str) -> PathBuf {
+        match &self.doc.path {
+            Some(path) => {
+                let stem = path
+                    .file_stem()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "document".into());
+                path.with_file_name(format!("{stem}{suffix}"))
+            }
+            None => std::env::current_dir()
+                .unwrap_or_else(|_| PathBuf::from("."))
+                .join(format!("crabby-pdf-sample{suffix}")),
+        }
+    }
+
+    fn export_text(&mut self) {
+        let out = self.export_path(".txt");
+        let body = self.doc.export_text();
+        self.status = match atomic_write(&out, body.as_bytes()) {
+            Ok(()) => format!(
+                "Exported text from {} page(s) to {}",
+                self.doc.searchable_pages(),
+                out.display()
+            ),
+            Err(e) => format!("Text export failed: {e}"),
+        };
+    }
+
+    fn export_notes(&mut self) {
+        if self.annotations.items.is_empty() {
+            self.status = "No annotations to export yet.".into();
+            return;
+        }
+        let out = self.export_path(".notes.md");
+        let body = self.annotations.export_markdown(&self.doc.title);
+        self.status = match atomic_write(&out, body.as_bytes()) {
+            Ok(()) => format!(
+                "Exported {} annotation(s) to {}",
+                self.annotations.items.len(),
+                out.display()
+            ),
+            Err(e) => format!("Notes export failed: {e}"),
+        };
+    }
+
+    fn export_xfdf(&mut self) {
+        let missing = self.doc.form.missing_required();
+        let out = self.export_path(".xfdf");
+        let body = self.doc.form.export_xfdf();
+        self.status = match atomic_write(&out, body.as_bytes()) {
+            Ok(()) if missing.is_empty() => {
+                format!("Exported form values to {}", out.display())
+            }
+            Ok(()) => format!(
+                "Exported form values to {} - still missing required: {}",
+                out.display(),
+                missing.join(", ")
+            ),
+            Err(e) => format!("XFDF export failed: {e}"),
+        };
+    }
+
     fn run_search(&mut self) {
         let texts: Vec<String> = self.doc.page_texts().to_vec();
         self.search
-            .run(&texts, &self.search_query, SearchOptions::default());
+            .run(&texts, &self.search_query, self.search_options);
         if let Some(hit) = self.search.current_hit() {
             let page = hit.page;
             self.goto_page(page);
@@ -422,6 +546,10 @@ impl App {
             now_unix(),
         );
         self.annotations_dirty = false;
+        // Fill the sample AcroForm through the validated model.
+        let _ = self.doc.form.set_value("full_name", "Sample User");
+        let _ = self.doc.form.set_value("agree", "Yes");
+        let _ = self.doc.form.set_value("color", "blue");
         self.search_open = true;
         self.search_query = "crabby".into();
         self.run_search();
@@ -531,6 +659,71 @@ fn sidebar_tabs() -> [(Rect, SidebarTab, &'static str); 3] {
             "Notes",
         ),
     ]
+}
+
+/// Document-tools card pinned to the sidebar bottom: Forms,
+/// exports, rotate, undo/redo in a 2x3 grid.
+fn sidebar_tools(h: f32, app: &App) -> Vec<(Rect, ToolAction, String, bool, bool)> {
+    // (rect, action, label, enabled, active)
+    let card_y = h - status_h() - 136.0;
+    let bw = (SIDEBAR_W - 32.0) / 2.0;
+    let items: [(ToolAction, String, bool, bool); 6] = [
+        (
+            ToolAction::Forms,
+            if app.doc.has_form() {
+                format!("Forms ({})", app.doc.form.fields.len())
+            } else {
+                "Forms".into()
+            },
+            true,
+            app.dialog == Dialog::Forms,
+        ),
+        (ToolAction::ExportText, "Export text".into(), true, false),
+        (
+            ToolAction::ExportNotes,
+            "Notes .md".into(),
+            !app.annotations.items.is_empty(),
+            false,
+        ),
+        (
+            ToolAction::Rotate,
+            format!("Rotate {}°", app.view.rotation),
+            true,
+            false,
+        ),
+        (
+            ToolAction::Undo,
+            "Undo".into(),
+            app.history.can_undo(),
+            false,
+        ),
+        (
+            ToolAction::Redo,
+            "Redo".into(),
+            app.history.can_redo(),
+            false,
+        ),
+    ];
+    items
+        .into_iter()
+        .enumerate()
+        .map(|(i, (action, label, enabled, active))| {
+            let col = (i % 2) as f32;
+            let row = (i / 2) as f32;
+            (
+                Rect::new(
+                    12.0 + col * (bw + 8.0),
+                    card_y + 26.0 + row * 34.0,
+                    bw,
+                    30.0,
+                ),
+                action,
+                label,
+                enabled,
+                active,
+            )
+        })
+        .collect()
 }
 
 fn canvas_rect(w: f32, h: f32) -> Rect {
@@ -794,6 +987,7 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
         Dialog::Print => draw_print_dialog(app, text, &mut p, w, h),
         Dialog::Note(id) => draw_note_dialog(app, text, &mut p, w, h, *id),
         Dialog::OpenRecent => draw_recent_dialog(app, text, &mut p, w, h),
+        Dialog::Forms => draw_forms_dialog(app, text, &mut p, w, h),
         Dialog::None => {}
     }
 }
@@ -829,7 +1023,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
         }
     }
     let top = toolbar_h() + 50.0;
-    let bottom = h - status_h() - 8.0;
+    let bottom = h - status_h() - 144.0;
     p.push_clip(Rect::new(0.0, top, SIDEBAR_W, bottom - top));
     match app.tab {
         SidebarTab::Outline => {
@@ -969,6 +1163,48 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
         }
     }
     p.pop_clip();
+
+    // Document tools card (always visible, every tab).
+    let card = Rect::new(8.0, h - status_h() - 136.0, SIDEBAR_W - 16.0, 128.0);
+    p.rounded_rect(card, 10.0, t.control);
+    p.border(card, 10.0, 1.0, t.border);
+    p.fill_rect(
+        Rect::new(card.x(), card.y() + 10.0, 3.0, card.height() - 20.0),
+        CRAB,
+    );
+    text.draw(
+        p,
+        "DOCUMENT TOOLS",
+        card.x() + 14.0,
+        card.y() + 20.0,
+        11.0,
+        t.text_faint,
+    );
+    for (rect, _action, label, enabled, active) in sidebar_tools(h, app) {
+        // Sidebar buttons sit on the surface, not navy chrome:
+        // disabled ink from the toolbar helper would vanish in
+        // Light, so dim with the theme's faint ink instead.
+        let pal = suite::palette(t.kind);
+        let style = if !enabled {
+            suite::Btn::Disabled
+        } else if active {
+            suite::Btn::Accent
+        } else {
+            suite::Btn::Normal
+        };
+        let (color, _) = suite::button_surface(
+            p,
+            rect,
+            style,
+            &pal,
+            suite::BtnState {
+                hover: rect.contains(app.hover) && enabled,
+                ..Default::default()
+            },
+        );
+        let color = if enabled { color } else { t.text_faint };
+        text.draw_centered(p, &label, rect, 12.5, color);
+    }
 }
 
 fn wrap_text(
@@ -1146,7 +1382,22 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32, _dark:
 }
 
 fn search_bar_rect(w: f32) -> Rect {
-    Rect::new(w - 452.0, toolbar_h() + 12.0, 436.0, 44.0)
+    Rect::new(w - 536.0, toolbar_h() + 12.0, 520.0, 44.0)
+}
+
+/// Search-bar buttons: Aa (case), W (whole word), prev, next, close.
+fn search_bar_buttons(w: f32) -> [Rect; 5] {
+    let rect = search_bar_rect(w);
+    let mut out = [Rect::new(0.0, 0.0, 0.0, 0.0); 5];
+    for (i, b) in out.iter_mut().enumerate() {
+        *b = Rect::new(
+            rect.right() - 188.0 + i as f32 * 38.0,
+            rect.y() + 7.0,
+            34.0,
+            30.0,
+        );
+    }
+    out
 }
 
 fn draw_search_bar(app: &App, text: &Text, p: &mut Painter, w: f32) {
@@ -1162,7 +1413,7 @@ fn draw_search_bar(app: &App, text: &Text, p: &mut Painter, w: f32) {
     // Opaque even in Glass: search text must stay readable.
     p.rounded_rect(rect, 10.0, t.dialog_surface());
     p.border(rect, 10.0, 1.0, t.border);
-    let field = Rect::new(rect.x() + 10.0, rect.y() + 7.0, 210.0, 30.0);
+    let field = Rect::new(rect.x() + 10.0, rect.y() + 7.0, 200.0, 30.0);
     p.rounded_rect(field, 6.0, t.control);
     p.border(field, 6.0, 1.0, CRAB);
     let shown = if app.search_query.is_empty() {
@@ -1192,14 +1443,16 @@ fn draw_search_bar(app: &App, text: &Text, p: &mut Painter, w: f32) {
         12.5,
         t.text_muted,
     );
-    for (i, label) in ["<", ">", "x"].iter().enumerate() {
-        let b = Rect::new(
-            rect.right() - 112.0 + i as f32 * 36.0,
-            rect.y() + 7.0,
-            30.0,
-            30.0,
-        );
-        button(p, text, t, b, label, true, false, app.hover);
+    let labels = ["Aa", "W", "<", ">", "x"];
+    let actives = [
+        app.search_options.case_sensitive,
+        app.search_options.whole_word,
+        false,
+        false,
+        false,
+    ];
+    for (i, b) in search_bar_buttons(w).iter().enumerate() {
+        button(p, text, t, *b, labels[i], true, actives[i], app.hover);
     }
 }
 
@@ -1429,6 +1682,264 @@ fn draw_recent_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     button(p, text, &t, close, "Close", true, false, app.hover);
 }
 
+fn forms_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
+    let rows = app.doc.form.fields.len().min(7) as f32;
+    let dh = (228.0 + rows * 44.0).clamp(320.0, 480.0);
+    Rect::new((w - 560.0) / 2.0, (h - dh) / 2.0, 560.0, dh)
+}
+
+/// Visible form-field rows: (field index, row rect). At most 7
+/// rows; the selected field is kept in view by windowing.
+fn form_rows(app: &App, w: f32, h: f32) -> Vec<(usize, Rect)> {
+    let rect = forms_dialog_rect(app, w, h);
+    let total = app.doc.form.fields.len();
+    let start = if app.form_selected >= 7 {
+        app.form_selected - 6
+    } else {
+        0
+    };
+    (start..total.min(start + 7))
+        .enumerate()
+        .map(|(vi, idx)| {
+            (
+                idx,
+                Rect::new(
+                    rect.x() + 22.0,
+                    rect.y() + 104.0 + vi as f32 * 44.0,
+                    rect.width() - 44.0,
+                    38.0,
+                ),
+            )
+        })
+        .collect()
+}
+
+fn draw_forms_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let t = app.theme.clone();
+    let frame = forms_dialog_rect(app, w, h);
+    let rect = dialog_frame(
+        app,
+        text,
+        p,
+        w,
+        h,
+        frame.width(),
+        frame.height(),
+        "Form fields",
+    );
+    let x = rect.x() + 22.0;
+    let form = &app.doc.form;
+    let intro = if form.has_xfa {
+        "This document uses XFA forms, which Crabby PDF detects but does not fill yet."
+    } else if form.fields.is_empty() {
+        "This document has no fillable AcroForm fields."
+    } else {
+        "Click a field, then type. Checkboxes and choices cycle on click. Values export as XFDF for other readers; the PDF itself is not rewritten."
+    };
+    wrap_text(
+        text,
+        p,
+        intro,
+        x,
+        rect.y() + 62.0,
+        rect.width() - 44.0,
+        12.0,
+        t.text_muted,
+    );
+    for (idx, row) in form_rows(app, w, h) {
+        let field = &form.fields[idx];
+        let selected = idx == app.form_selected;
+        if selected {
+            p.rounded_rect(row, 8.0, t.surface_selected);
+            p.border(row, 8.0, 1.5, CRAB);
+        } else if row.contains(app.hover) {
+            p.rounded_rect(row, 8.0, t.surface_hover);
+        }
+        let kind = match field.kind {
+            FieldKind::Text => "Text",
+            FieldKind::Button => "Checkbox",
+            FieldKind::Choice => "Choice",
+            FieldKind::PushButton => "Button",
+            FieldKind::Signature => "Signature",
+            FieldKind::Unknown => "Field",
+        };
+        let mut label = field.label();
+        if field.required {
+            label.push_str(" *");
+        }
+        let label = text.fit(&label, 13.0, 190.0);
+        text.draw(
+            p,
+            &label,
+            row.x() + 12.0,
+            row.center().y + 5.0,
+            13.0,
+            t.text,
+        );
+        // Value box.
+        let value_box = Rect::new(row.right() - 252.0, row.y() + 4.0, 180.0, 30.0);
+        p.rounded_rect(value_box, 6.0, t.control);
+        p.border(value_box, 6.0, 1.0, if selected { CRAB } else { t.border });
+        let raw = field.value.as_text();
+        let shown = if field.password && !raw.is_empty() {
+            "*".repeat(raw.chars().count().min(24))
+        } else if raw.is_empty() {
+            match field.kind {
+                FieldKind::Button => "Off".to_string(),
+                FieldKind::Signature => "Not signed".to_string(),
+                FieldKind::PushButton => "-".to_string(),
+                _ => "Empty".to_string(),
+            }
+        } else {
+            raw.clone()
+        };
+        let shown = if selected && field.kind == FieldKind::Text {
+            format!("{shown}|")
+        } else {
+            shown
+        };
+        let color = if raw.is_empty() { t.text_faint } else { t.text };
+        text.draw(
+            p,
+            &text.fit(&shown, 12.5, value_box.width() - 16.0),
+            value_box.x() + 8.0,
+            value_box.center().y + 5.0,
+            12.5,
+            color,
+        );
+        text.draw(
+            p,
+            kind,
+            row.right() - 62.0,
+            row.center().y + 5.0,
+            11.5,
+            t.text_faint,
+        );
+    }
+    if form.fields.len() > 7 {
+        text.draw(
+            p,
+            &format!(
+                "Field {} of {} - Tab moves to the next",
+                app.form_selected + 1,
+                form.fields.len()
+            ),
+            x,
+            rect.bottom() - 66.0,
+            11.5,
+            t.text_faint,
+        );
+    }
+    let missing = form.missing_required();
+    if !missing.is_empty() {
+        text.draw(
+            p,
+            &text.fit(
+                &format!("Required still empty: {}", missing.join(", ")),
+                12.0,
+                rect.width() - 44.0,
+            ),
+            x,
+            rect.bottom() - 66.0,
+            12.0,
+            t.danger,
+        );
+    }
+    let reset = Rect::new(x, rect.bottom() - 52.0, 96.0, 36.0);
+    let close = Rect::new(rect.right() - 222.0, rect.bottom() - 52.0, 96.0, 36.0);
+    let export = Rect::new(rect.right() - 118.0, rect.bottom() - 52.0, 104.0, 36.0);
+    button(
+        p,
+        text,
+        &t,
+        reset,
+        "Reset",
+        !form.fields.is_empty(),
+        false,
+        app.hover,
+    );
+    button(p, text, &t, close, "Close", true, false, app.hover);
+    p.rounded_rect(export, 7.0, CRAB);
+    text.draw_centered(p, "Export XFDF", export, 13.0, Color::WHITE);
+}
+
+fn forms_dialog_click(app: &mut App, pt: Point, w: f32, h: f32) {
+    let rect = forms_dialog_rect(app, w, h);
+    let reset = Rect::new(rect.x() + 22.0, rect.bottom() - 52.0, 96.0, 36.0);
+    let close = Rect::new(rect.right() - 222.0, rect.bottom() - 52.0, 96.0, 36.0);
+    let export = Rect::new(rect.right() - 118.0, rect.bottom() - 52.0, 104.0, 36.0);
+    if close.contains(pt) {
+        app.dialog = Dialog::None;
+        return;
+    }
+    if reset.contains(pt) {
+        app.doc.form.reset();
+        app.status = "Form reset to default values.".into();
+        return;
+    }
+    if export.contains(pt) {
+        app.export_xfdf();
+        return;
+    }
+    for (idx, row) in form_rows(app, w, h) {
+        if !row.contains(pt) {
+            continue;
+        }
+        app.form_selected = idx;
+        let field = app.doc.form.fields[idx].clone();
+        match field.kind {
+            FieldKind::Button => {
+                let cur = field.value.as_text();
+                let next = if cur.is_empty() || cur.eq_ignore_ascii_case("off") {
+                    "Yes"
+                } else {
+                    "Off"
+                };
+                match app.doc.form.set_value(&field.name, next) {
+                    Ok(()) => {
+                        app.status = format!("{}: {next}", field.label());
+                    }
+                    Err(e) => app.status = e.to_string(),
+                }
+            }
+            FieldKind::Choice => {
+                if field.options.is_empty() {
+                    app.status = format!("{} has no options to choose from.", field.label());
+                } else {
+                    let cur = field.value.as_text();
+                    let pos = field.options.iter().position(|o| *o == cur);
+                    let next = match pos {
+                        Some(i) if i + 1 < field.options.len() => field.options[i + 1].clone(),
+                        Some(_) => String::new(),
+                        None => field.options[0].clone(),
+                    };
+                    match app.doc.form.set_value(&field.name, &next) {
+                        Ok(()) => {
+                            app.status = if next.is_empty() {
+                                format!("{} cleared", field.label())
+                            } else {
+                                format!("{}: {next}", field.label())
+                            };
+                        }
+                        Err(e) => app.status = e.to_string(),
+                    }
+                }
+            }
+            FieldKind::Signature => {
+                app.status =
+                    "Signature fields are shown for reference; signing is not supported yet."
+                        .into();
+            }
+            FieldKind::PushButton => {
+                app.status =
+                    "Push buttons run document actions, which Crabby PDF does not execute.".into();
+            }
+            _ => {}
+        }
+        return;
+    }
+}
+
 // ---------- interaction ----------
 fn handle_action(app: &mut App, action: Action, w: f32, h: f32) {
     let canvas = canvas_rect(w, h);
@@ -1495,11 +2006,13 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             let save = Rect::new(rect.right() - 118.0, rect.bottom() - 52.0, 96.0, 36.0);
             if save.contains(pt) {
                 let draft = app.note_draft.clone();
+                app.checkpoint();
                 app.annotations.update_note_text(id, draft);
                 app.annotations_dirty = true;
                 app.dialog = Dialog::None;
                 app.status = "Note saved (Ctrl+S writes the sidecar)".into();
             } else if delete.contains(pt) {
+                app.checkpoint();
                 app.annotations.remove(id);
                 app.annotations_dirty = true;
                 app.dialog = Dialog::None;
@@ -1536,6 +2049,10 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             }
             return;
         }
+        Dialog::Forms => {
+            forms_dialog_click(app, pt, w, h);
+            return;
+        }
         Dialog::None => {}
     }
 
@@ -1554,23 +2071,43 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     }
     if app.search_open {
         let rect = search_bar_rect(w);
-        for i in 0..3 {
-            let b = Rect::new(
-                rect.right() - 112.0 + i as f32 * 36.0,
-                rect.y() + 7.0,
-                30.0,
-                30.0,
-            );
+        for (i, b) in search_bar_buttons(w).iter().enumerate() {
             if b.contains(pt) {
                 match i {
-                    0 => app.search_step(false),
-                    1 => app.search_step(true),
+                    0 => {
+                        app.search_options.case_sensitive = !app.search_options.case_sensitive;
+                        app.run_search();
+                    }
+                    1 => {
+                        app.search_options.whole_word = !app.search_options.whole_word;
+                        app.run_search();
+                    }
+                    2 => app.search_step(false),
+                    3 => app.search_step(true),
                     _ => app.search_open = false,
                 }
                 return;
             }
         }
         if rect.contains(pt) {
+            return;
+        }
+    }
+    // Document tools card.
+    for (rect, action, _, enabled, _) in sidebar_tools(h, app) {
+        if enabled && rect.contains(pt) {
+            match action {
+                ToolAction::Forms => app.dialog = Dialog::Forms,
+                ToolAction::ExportText => app.export_text(),
+                ToolAction::ExportNotes => app.export_notes(),
+                ToolAction::Rotate => {
+                    app.view.rotate_clockwise();
+                    app.page_cache = None;
+                    app.status = format!("View rotated to {} degrees", app.view.rotation);
+                }
+                ToolAction::Undo => app.undo_annotations(),
+                ToolAction::Redo => app.redo_annotations(),
+            }
             return;
         }
     }
@@ -1587,6 +2124,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         let (px, py) = unrotate_point(rx, ry, pw, ph, app.view.rotation);
         match app.tool {
             Tool::Note => {
+                app.checkpoint();
                 let id = app.annotations.add_note(
                     app.view.page,
                     (px.clamp(0.0, pw), py.clamp(0.0, ph)),
@@ -1759,6 +2297,7 @@ fn mouse_up(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             y2.clamp(0.0, ph),
         );
         if rect.w > 4.0 && rect.h > 4.0 {
+            app.checkpoint();
             app.annotations.add_highlight(
                 app.view.page,
                 vec![rect],
@@ -1814,6 +2353,15 @@ fn main() {
     }
     if std::env::var_os("CRABBY_PDF_DEMO").is_some() {
         app.seed_demo();
+    }
+    match std::env::var("CRABBY_PDF_DIALOG").as_deref() {
+        Ok("forms") => {
+            app.dialog = Dialog::Forms;
+            app.search_open = false;
+        }
+        Ok("print") => app.dialog = Dialog::Print,
+        Ok("open") => app.dialog = Dialog::OpenRecent,
+        _ => {}
     }
     if let Ok(page) = std::env::var("CRABBY_PDF_PAGE") {
         if let Ok(n) = page.parse::<usize>() {
@@ -1944,6 +2492,16 @@ fn main() {
                             app.print.range = PageRange::Custom(app.print_range_text.clone());
                         }
                     }
+                    Dialog::Forms => {
+                        if let Some(field) = app.doc.form.fields.get(app.form_selected).cloned() {
+                            if field.kind == FieldKind::Text {
+                                let next = format!("{}{}", field.value.as_text(), s);
+                                if let Err(e) = app.doc.form.set_value(&field.name, &next) {
+                                    app.status = e.to_string();
+                                }
+                            }
+                        }
+                    }
                     Dialog::None if app.search_open => {
                         app.search_query.push_str(&s);
                         app.run_search();
@@ -1989,6 +2547,7 @@ fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, w: f32, h: f32) 
                 Key::Escape => app.dialog = Dialog::None,
                 Key::Enter => {
                     let draft = app.note_draft.clone();
+                    app.checkpoint();
                     app.annotations.update_note_text(id, draft);
                     app.annotations_dirty = true;
                     app.dialog = Dialog::None;
@@ -2019,6 +2578,31 @@ fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, w: f32, h: f32) 
             }
             return;
         }
+        Dialog::Forms => {
+            let count = app.doc.form.fields.len();
+            match key {
+                Key::Escape => app.dialog = Dialog::None,
+                Key::Tab | Key::Down if count > 0 => {
+                    app.form_selected = (app.form_selected + 1) % count;
+                }
+                Key::Up if count > 0 => {
+                    app.form_selected = (app.form_selected + count - 1) % count;
+                }
+                Key::Backspace => {
+                    if let Some(field) = app.doc.form.fields.get(app.form_selected).cloned() {
+                        if field.kind == FieldKind::Text {
+                            let mut value = field.value.as_text();
+                            value.pop();
+                            if let Err(e) = app.doc.form.set_value(&field.name, &value) {
+                                app.status = e.to_string();
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
         Dialog::None => {}
     }
 
@@ -2031,6 +2615,9 @@ fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, w: f32, h: f32) 
             Key::Char(c) if c.eq_ignore_ascii_case(&'p') => app.dialog = Dialog::Print,
             Key::Char(c) if c.eq_ignore_ascii_case(&'s') => app.save_annotations(),
             Key::Char(c) if c.eq_ignore_ascii_case(&'b') => app.bake_annotations(),
+            Key::Char(c) if c.eq_ignore_ascii_case(&'z') && shift => app.redo_annotations(),
+            Key::Char(c) if c.eq_ignore_ascii_case(&'z') => app.undo_annotations(),
+            Key::Char(c) if c.eq_ignore_ascii_case(&'y') => app.redo_annotations(),
             Key::Char('+') | Key::Char('=') => handle_action(app, Action::ZoomIn, w, h),
             Key::Char('-') => handle_action(app, Action::ZoomOut, w, h),
             Key::Char('0') => app.view.zoom = ZoomMode::ActualSize,
@@ -2081,5 +2668,87 @@ fn handle_key(app: &mut App, key: Key, ctrl: bool, shift: bool, w: f32, h: f32) 
             app.search_open = false;
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod gui_wiring_tests {
+    use super::*;
+
+    fn app() -> App {
+        App::new(suite::theme_for(ThemeKind::Light), Document::sample())
+    }
+
+    #[test]
+    fn document_tools_cover_forms_exports_rotate_undo() {
+        let mut app = app();
+        let labels: Vec<String> = sidebar_tools(800.0, &app)
+            .iter()
+            .map(|(_, _, label, _, _)| label.clone())
+            .collect();
+        assert!(
+            labels.iter().any(|l| l.starts_with("Forms (3)")),
+            "{labels:?}"
+        );
+        assert!(labels.iter().any(|l| l == "Export text"));
+        assert!(labels.iter().any(|l| l == "Undo"));
+        // Undo/redo round-trip through the GUI model.
+        app.checkpoint();
+        app.annotations.add_note(0, (10.0, 10.0), "hi".into(), 0);
+        assert_eq!(app.annotations.items.len(), 1);
+        app.undo_annotations();
+        assert!(app.annotations.items.is_empty());
+        app.redo_annotations();
+        assert_eq!(app.annotations.items.len(), 1);
+    }
+
+    #[test]
+    fn forms_dialog_rows_and_fill() {
+        let mut app = app();
+        assert_eq!(app.doc.form.fields.len(), 3);
+        assert_eq!(form_rows(&app, 1280.0, 800.0).len(), 3);
+        // Clicking the checkbox row toggles it via the model.
+        let rows = form_rows(&app, 1280.0, 800.0);
+        let agree = rows
+            .iter()
+            .find(|(idx, _)| app.doc.form.fields[*idx].name == "agree")
+            .map(|(_, r)| *r)
+            .unwrap();
+        forms_dialog_click(
+            &mut app,
+            Point::new(agree.center().x, agree.center().y),
+            1280.0,
+            800.0,
+        );
+        assert_eq!(app.doc.form.field("agree").unwrap().value.as_text(), "Yes");
+        // Choice cycles green -> blue.
+        let rows = form_rows(&app, 1280.0, 800.0);
+        let color = rows
+            .iter()
+            .find(|(idx, _)| app.doc.form.fields[*idx].name == "color")
+            .map(|(_, r)| *r)
+            .unwrap();
+        forms_dialog_click(
+            &mut app,
+            Point::new(color.center().x, color.center().y),
+            1280.0,
+            800.0,
+        );
+        assert_eq!(app.doc.form.field("color").unwrap().value.as_text(), "blue");
+    }
+
+    #[test]
+    fn search_options_reach_the_session() {
+        let mut app = app();
+        app.search_query = "CRABBY".into();
+        app.search_options = SearchOptions {
+            case_sensitive: true,
+            whole_word: false,
+        };
+        app.run_search();
+        let sensitive = app.search.hits.len();
+        app.search_options.case_sensitive = false;
+        app.run_search();
+        assert!(app.search.hits.len() > sensitive);
     }
 }

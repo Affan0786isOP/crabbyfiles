@@ -58,6 +58,7 @@ pub mod gzip;
 pub mod js;
 pub mod library;
 pub mod netstate;
+pub mod pickers;
 pub mod print;
 pub mod profile;
 pub mod regex;
@@ -85,8 +86,8 @@ pub use engine::{
     set_document_cookie, AlignItems, AttrOp, AttrSelector, Clear, Combinator, ControlHit,
     ControlKind, CssColor, Display, Document, FetchError, Fetched, FlexDirection, FloatSide,
     FormInfo, FormState, HttpRequest, Justify, Layout, LinkHit, MediaEnv, MediaQuery,
-    MediaQueryList, Offset, Paint, Position, PseudoClass, Selector, SimpleSelector, StyleRule,
-    StyleSheet, TrackSize, MAX_IMAGE_BYTES,
+    MediaQueryList, Offset, Paint, Position, PseudoClass, SelectOptionHit, Selector,
+    SimpleSelector, StyleRule, StyleSheet, TrackSize, MAX_IMAGE_BYTES,
 };
 pub use forms::{
     encode_multipart, encode_text_plain, encode_urlencoded, submit_form,
@@ -99,6 +100,10 @@ pub use library::{
     Download, DownloadState, Downloads, History, HistoryEntry,
 };
 pub use netstate::{CacheLookup, Cookie, CookieContext, CookieJar, HttpCache, NetState, SameSite};
+pub use pickers::{
+    accept_matches, dropdown_scroll, first_enabled, list_dir, mime_for_ext, next_enabled,
+    normalize_hex, picker_start_dir, FileEntry as PickerFileEntry, COLOR_PALETTE, MAX_UPLOAD_BYTES,
+};
 pub use png::encode_png_argb;
 pub use print::{
     paginate, parse_page_range, render_pdf, wrap_text, Margins, Orientation, PageSize, PdfOutput,

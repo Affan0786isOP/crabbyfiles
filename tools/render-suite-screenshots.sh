@@ -40,6 +40,7 @@ mail:CRABBY_MAIL
 media:CRABBY_MEDIA
 notes:CRABBY_NOTES
 notifications:CRABBY_NOTIFICATIONS
+office:CRABBY_OFFICE
 paint:CRABBY_PAINT
 pdf:CRABBY_PDF
 quicksettings:CRABBY_QS

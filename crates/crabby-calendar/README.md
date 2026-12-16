@@ -17,12 +17,20 @@ cargo run --manifest-path crates/crabby-calendar/Cargo.toml -- --once
 cargo run --manifest-path crates/crabby-calendar/Cargo.toml -- --export-ics out.ics
 ```
 
-Without `--ics`/`--store` it opens clearly-labelled demo data
-(badge in the header) anchored to `--date` (default today, UTC).
-With `--store PATH` calendars and events persist to that local
-file (atomic save on every create/delete/visibility change; a
-missing file starts a fresh store with one Personal calendar).
-`--ics` and `--store` are mutually exclusive for now.
+By default it opens your persistent local store
+(`CRABBY_CAL_DATA_DIR`, else the per-OS app data dir:
+`%APPDATA%\CrabbyCalendar`, `~/Library/Application
+Support/CrabbyCalendar`, `$XDG_DATA_HOME/crabby-calendar` or
+`~/.local/share/crabby-calendar`) and autosaves every change;
+a first run creates it with one Personal calendar. `--demo`
+opens clearly-labelled sample data (badge in the header)
+anchored to `--date` (default today, UTC); `--render` also
+uses demo data unless `--store`/`--ics` is given, so
+screenshots never show your events. `--store PATH` uses that
+file instead. `--ics` alone imports in memory (labelled);
+`--ics` with `--store` merges the import into the store,
+de-duplicated by UID, and persists it. `--week-start mon|sun`
+sets the first day of week (also a sidebar toggle, persisted).
 
 ## Core (`src/lib.rs`, pure std)
 
@@ -61,27 +69,52 @@ missing file starts a fresh store with one Personal calendar).
   EXDATE/RDATE, reminders, attendees, status and timezone kind
   (named zones round-trip; legacy `named` records re-resolve
   against the embedded tz table on load).
+- `caldav_sync` — live CalDAV sync: HTTPS transport over the
+  foundation TLS 1.3 client (plain HTTP refused except
+  loopback test servers), discovery (principal -> home-set ->
+  calendar list), full-listing plan/apply with conditional
+  PUT/DELETE, calendar-multiget downloads, content-hash
+  local-edit detection, conflict recording for explicit
+  Keep mine / Keep server / Keep both resolution, response
+  caps, same-origin redirects, password scrubbed from errors.
 - `demo` — labelled sample data; `png` — headless screenshot writer.
 - `exceptions` — detach/cancel/restore a single recurring occurrence
   (EXDATE + standalone edited copy, atomic validation, reminders/
   attendees/timezone preserved); recurrence summary in the sidebar.
   No persisted series-to-detached linkage field yet.
 
+## GUI wiring
+
+- Event detail dialog: Edit (series fields; recurrence,
+  attendees, location, notes and exceptions are preserved,
+  exceptions shift with a moved start), Delete series, and
+  for recurring events Cancel occurrence / Detach & edit /
+  Restore excluded, all persisted.
+- Reminder delivery: due reminders surface in a banner with
+  Snooze 10 min / Dismiss; delivery state persists in the
+  store file. This is in-app only — no OS notifications yet.
+- CalDAV: the sidebar Sync card opens configuration (server
+  URL, username, local calendar) and Sync now runs one round
+  on a background thread. The password is held for the
+  session only (or `CRABBY_CALDAV_PASSWORD`) and never
+  written to disk; server/username/discovered collection,
+  ETags, hashes and conflicts persist in the store file.
+  Header and sidebar always show the honest sync state
+  (local only / configured / synced / error / conflicts).
+
 ## Not yet (honest stubs)
 
-- Demo and `--ics` sessions are in-memory only (use `--store` to
-  persist, `--export-ics` to export); importing ICS *into* a store
-  is not wired yet. CalDAV: the protocol layer (`src/caldav.rs`:
-  discovery, calendar-query/sync-collection/multiget REPORTs,
-  conditional PUT/DELETE, multistatus parsing, sync planner with
-  conflict detection) is implemented and unit-tested; the HTTPS
-  transport + credential vault wiring is the host's next step, so
-  no live server sync is claimed yet. No Google sync, no invitations
-  sending, no OS notifications for reminders (the delivery engine
-  decides what is due; posting is the host's job), no full IANA
-  database (embedded common-zone rules only), no event editing beyond
-  create/delete-series, week start fixed to Monday in the GUI
-  (the view models accept any start day).
+- CalDAV sync is one configured calendar, full-listing each
+  round (no sync-token incremental round yet), Basic auth
+  only (app passwords; no OAuth), and conflicts resolve in
+  the CalDAV dialog rather than a dedicated merge UI. No
+  Google/iCloud-specific flows, no invitation sending (the
+  ICS invitation document can be built, nothing sends it),
+  no OS notifications for reminders, no full IANA database
+  (embedded common-zone rules only). Event editing covers
+  title/date/start/duration/calendar/reminder; location,
+  notes, attendees and recurrence editing are not in the
+  form yet (existing values are preserved on save).
 
 ## Agent API
 

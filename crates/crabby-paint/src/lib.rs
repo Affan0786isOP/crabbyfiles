@@ -9,7 +9,9 @@
 //! is a drawing window on the shared Crabby UI engine.
 //!
 //! Layer masks, 12 blend modes, brush dynamics (pressure/velocity/
-//! taper/stabilizer) and gradient fills live in `document`/`paint_ops`.
+//! taper/stabilizer) and gradient fills live in `document`/`paint_ops`;
+//! the layered `.crabbypaint` project format lives in `project`
+//! (PNG/BMP export still flattens, honestly labelled in the GUI).
 //! Honest limits: no text tool, adjustments are
 //! destructive (undoable), PNG export uses the shared suite-ui
 //! encoder (filtered, compressed), and the agent API is a
@@ -19,6 +21,7 @@ pub mod agent;
 pub mod canvas;
 pub mod document;
 pub mod paint_ops;
+pub mod project;
 pub use crabby_suite_ui::png;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry, CanvasInfo};
@@ -32,6 +35,7 @@ pub use paint_ops::{
     StrokePoint,
 };
 pub use png::{encode_png_argb, encode_png_rgba};
+pub use project::{decode_project, encode_project, is_project, PROJECT_EXTENSION};
 
 /// Wall-clock Unix seconds for audit entries.
 pub fn now_unix() -> i64 {

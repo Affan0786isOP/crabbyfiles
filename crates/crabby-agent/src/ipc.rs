@@ -203,7 +203,7 @@ pub fn read_token(dir: &std::path::Path) -> std::io::Result<String> {
 mod unix {
     use super::*;
     use crate::json::MAX_JSON_BYTES;
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufReader, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::{Path, PathBuf};
@@ -230,8 +230,30 @@ mod unix {
             let listener = UnixListener::bind(&socket_path)?;
             std::fs::set_permissions(&socket_path, std::fs::Permissions::from_mode(0o600))?;
             let token = generate_token()?;
-            std::fs::write(&token_path, &token)?;
-            std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600))?;
+            // Atomic 0600 creation, never following a planted
+            // symlink: refuse a symlink/non-file token path,
+            // remove a stale regular file, then create_new with
+            // the final mode (no write-then-chmod window where
+            // the token sits at default permissions). Mirrors
+            // the Windows pipe server's token handling.
+            if let Ok(meta) = std::fs::symlink_metadata(&token_path) {
+                if meta.file_type().is_symlink() || !meta.is_file() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "token path exists and is not a regular file; refusing",
+                    ));
+                }
+                std::fs::remove_file(&token_path)?;
+            }
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .mode(0o600)
+                    .open(&token_path)?;
+                file.write_all(token.as_bytes())?;
+            }
             Ok(IpcServer {
                 listener,
                 socket_path,
@@ -320,7 +342,10 @@ mod unix {
         writer.flush()?;
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
-        reader.read_line(&mut line)?;
+        // Bounded like the server frame: a hostile/broken
+        // server must not stream unbounded data into the client.
+        let mut limited = std::io::Read::take(&mut reader, (MAX_JSON_BYTES + 2) as u64);
+        std::io::BufRead::read_line(&mut limited, &mut line)?;
         Json::parse(line.trim())
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
     }

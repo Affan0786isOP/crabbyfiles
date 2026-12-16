@@ -168,10 +168,21 @@ struct App {
     real_downloading: HashSet<String>,
     cancel_download: Arc<AtomicBool>,
     checking: bool,
+    /// Update channel policy (engine channels module).
+    channel: Channel,
+    channel_dialog: bool,
+    /// Persisted real state (installed/history/channel/anti-
+    /// rollback clock). Preview seed state is never written here.
+    state: StoreState,
+    /// True once a state file exists (loaded or saved by us).
+    persisted: bool,
+    /// State file present but malformed: refuse to overwrite it.
+    state_blocked: bool,
+    home: PathBuf,
 }
 
 enum RemoteMsg {
-    Checked(Result<(Manifest, Vec<UpdateOffer>), String>),
+    Checked(Result<(Manifest, Vec<UpdateOffer>, ManifestFreshness), String>),
     Progress(String, u64, u64),
     Downloaded(String, Result<String, String>),
 }
@@ -187,42 +198,78 @@ fn store_home() -> PathBuf {
 
 impl App {
     fn new(theme: Theme) -> Self {
+        Self::with_home(theme, store_home())
+    }
+
+    fn with_home(theme: Theme, home: PathBuf) -> Self {
         let catalog = builtin_catalog();
         let mut store = Store::new();
-        // Preview seed state so every lifecycle chip is visible and
-        // honest-labeled in the footer; not read from disk.
-        let v = |s: &str| Version::parse(s).unwrap();
-        store.set_installed("com.crabbyfiles.files", v("0.1.3"));
-        store.set_installed("com.crabbyfiles.task-manager", v("0.1.2"));
-        let _ = store.apply(
-            "com.crabbyfiles.task-manager",
-            StoreEvent::UpdateFound {
-                available: v("0.1.3"),
-            },
-        );
-        store.set_installed("com.crabbyfiles.shell", v("0.1.3"));
-        store.set_installed("com.crabbyfiles.store", v("0.1.0"));
-        let _ = store.apply(
-            "com.crabbyfiles.terminal",
-            StoreEvent::RequestInstall {
-                target: v("0.1.3"),
-                total_bytes: DEMO_TOTAL,
-            },
-        );
-        let _ = store.apply("com.crabbyfiles.terminal", StoreEvent::DownloadStarted);
-        let _ = store.apply(
-            "com.crabbyfiles.terminal",
-            StoreEvent::DownloadProgressed {
-                downloaded: DEMO_TOTAL * 62 / 100,
-            },
-        );
+        let (state, persisted, state_blocked, state_note) = match load_state(&home) {
+            Ok(Some(state)) => {
+                for (id, version) in &state.installed {
+                    store.set_installed(id, version.clone());
+                }
+                let note = format!(
+                    "Installed state loaded from {}",
+                    state_path(&home).display()
+                );
+                (state, true, false, Some(note))
+            }
+            Ok(None) => {
+                // Preview seed state so every lifecycle chip is
+                // visible and honest-labeled in the footer; not
+                // read from disk and never persisted as real.
+                let v = |s: &str| Version::parse(s).unwrap();
+                store.set_installed("com.crabbyfiles.files", v("0.1.3"));
+                store.set_installed("com.crabbyfiles.task-manager", v("0.1.2"));
+                let _ = store.apply(
+                    "com.crabbyfiles.task-manager",
+                    StoreEvent::UpdateFound {
+                        available: v("0.1.3"),
+                    },
+                );
+                store.set_installed("com.crabbyfiles.shell", v("0.1.3"));
+                store.set_installed("com.crabbyfiles.store", v("0.1.0"));
+                let _ = store.apply(
+                    "com.crabbyfiles.terminal",
+                    StoreEvent::RequestInstall {
+                        target: v("0.1.3"),
+                        total_bytes: DEMO_TOTAL,
+                    },
+                );
+                let _ = store.apply("com.crabbyfiles.terminal", StoreEvent::DownloadStarted);
+                let _ = store.apply(
+                    "com.crabbyfiles.terminal",
+                    StoreEvent::DownloadProgressed {
+                        downloaded: DEMO_TOTAL * 62 / 100,
+                    },
+                );
+                (StoreState::default(), false, false, None)
+            }
+            Err(e) => (
+                StoreState::default(),
+                false,
+                true,
+                Some(format!(
+                    "Store state file is malformed and will not be overwritten: {e}"
+                )),
+            ),
+        };
+        let channel = state.channel.clone();
         let remote_config = remote_config_from_env().ok().flatten();
-        let status = match &remote_config {
+        let status = match (&state_note, &remote_config) {
+            (Some(note), _) if state_blocked => note.clone(),
+            (Some(_), None) if persisted => format!(
+                "Installed state loaded ({} channel) - simulated downloads until a verified remote manifest is configured - no purchases, no telemetry",
+                channel.name()
+            ),
+            _ => match &remote_config {
             Some(cfg) => format!(
                 "{} · Check for updates fetches over HTTPS · no purchases, no telemetry",
                 cfg.source_label
             ),
             None => "Local catalog · simulated downloads (no remote store configured) · no purchases, no telemetry".into(),
+            },
         };
         Self {
             theme,
@@ -241,6 +288,35 @@ impl App {
             real_downloading: HashSet::new(),
             cancel_download: Arc::new(AtomicBool::new(false)),
             checking: false,
+            channel,
+            channel_dialog: false,
+            state,
+            persisted,
+            state_blocked,
+            home,
+        }
+    }
+
+    /// Save real state. Simulated/preview transitions never call
+    /// this; only verified installs, real uninstalls, accepted
+    /// manifests and channel changes do.
+    fn persist(&mut self) {
+        if self.state_blocked {
+            self.status = "Store state file is malformed; refusing to overwrite it.".into();
+            return;
+        }
+        self.state.channel = self.channel.clone();
+        match save_state(&self.home.clone(), &self.state) {
+            Ok(_) => self.persisted = true,
+            Err(e) => self.status = format!("Could not save store state: {e}"),
+        }
+    }
+
+    fn set_channel(&mut self, channel: Channel) {
+        self.channel = channel;
+        self.status = format!("Update channel policy: {}", self.channel.name());
+        if self.persisted {
+            self.persist();
         }
     }
 
@@ -374,12 +450,11 @@ impl App {
                                 &mut progress,
                             ),
                         }
-                        .and_then(|staged| {
+                        .and_then(|_staged| {
                             install_staged(
                                 &home.join("stage"),
                                 &home.join("install"),
-                                &staged.app_id,
-                                &staged.version,
+                                &manifest_entry,
                             )
                             .map(|i| i.installed_path.display().to_string())
                         })
@@ -423,14 +498,43 @@ impl App {
     }
 
     fn uninstall(&mut self, app_id: &str) {
+        let version = self.store.state(app_id).installed_version().cloned();
         if self
             .store
             .apply(app_id, StoreEvent::RequestUninstall)
             .is_ok()
         {
             let _ = self.store.apply(app_id, StoreEvent::UninstallFinished);
-            if let Some(e) = self.catalog.get(app_id) {
-                self.status = format!("Uninstalled {} (preview state only)", e.name);
+            let name = self
+                .catalog
+                .get(app_id)
+                .map(|e| e.name.clone())
+                .unwrap_or_else(|| app_id.to_string());
+            // Real artifact on disk? Remove exactly that version
+            // directory and drop the persisted record. Preview
+            // state has no artifact and stays labeled as such.
+            let removed = version
+                .as_ref()
+                .map(|v| uninstall_artifact(&self.home.join("install"), app_id, v));
+            match removed {
+                Some(Ok(true)) => {
+                    self.state.record_uninstall(app_id);
+                    self.persist();
+                    self.status = format!("Uninstalled {name} (verified artifact removed)");
+                }
+                Some(Ok(false)) | None => {
+                    if self.state.installed.contains_key(app_id) {
+                        self.state.record_uninstall(app_id);
+                        self.persist();
+                        self.status =
+                            format!("Uninstalled {name} (record removed; no artifact was on disk)");
+                    } else {
+                        self.status = format!("Uninstalled {name} (preview state only)");
+                    }
+                }
+                Some(Err(e)) => {
+                    self.status = format!("Uninstall of {name} refused: {e}");
+                }
             }
         }
     }
@@ -438,6 +542,117 @@ impl App {
     /// Fetch the configured remote manifest on a worker thread.
     /// With no config this is an honest no-op status, never a
     /// pretend check.
+    /// Channel dialog lines: switch assessment, offer policy
+    /// evaluation and rollback refusal, all engine-computed.
+    /// Honest state: with no verified remote manifest, offers
+    /// and rollback cannot be promised.
+    fn channel_lines(&self) -> Vec<String> {
+        let mut lines = vec![format!("Current channel: {}", self.channel.name())];
+        let installed = self.store.installed();
+        if let Some((id, version)) = installed.first() {
+            for target in [Channel::Stable, Channel::Beta, Channel::Nightly] {
+                if target == self.channel {
+                    continue;
+                }
+                let verdict = assess_channel_switch(&self.channel, &target, version, None);
+                lines.push(format!(
+                    "Switch to {}: {}",
+                    target.name(),
+                    match verdict {
+                        ChannelSwitch::NoChange => "no change".to_string(),
+                        ChannelSwitch::MoreFrequent =>
+                            "more frequent builds; offers may appear".to_string(),
+                        ChannelSwitch::Seamless => "seamless".to_string(),
+                        ChannelSwitch::WaitForCatchUp { .. } =>
+                            "wait for the channel to catch up (never downgrade)".to_string(),
+                        ChannelSwitch::UnknownTarget =>
+                            "target latest unknown until a verified manifest is fetched"
+                                .to_string(),
+                    }
+                ));
+            }
+            lines.push(format!(
+                "Assessed against {id} v{version} (first installed)."
+            ));
+        }
+        match &self.remote_manifest {
+            Some(manifest) => {
+                let installed_vec: Vec<(String, Version)> = installed
+                    .iter()
+                    .map(|(id, v)| ((*id).clone(), (*v).clone()))
+                    .collect();
+                let offers = check_updates(&installed_vec, manifest);
+                let policy = UpdatePolicy {
+                    channel: self.channel.clone(),
+                    ..Default::default()
+                };
+                let evaluated =
+                    evaluate_offers(&offers, &Channel::parse(&manifest.channel), &policy, 0);
+                if evaluated.is_empty() {
+                    lines.push("Policy: no offers in the verified manifest.".into());
+                }
+                for (offer, decision) in evaluated.iter().take(4) {
+                    lines.push(format!(
+                        "{} v{}: {}",
+                        offer.app_id,
+                        offer.available,
+                        decision.label()
+                    ));
+                }
+            }
+            None => lines
+                .push("No verified remote manifest yet: offer policy cannot be evaluated.".into()),
+        }
+        // Rollback: only a known-good older version from real
+        // history, only when a signature-verified manifest lists
+        // that exact version, and only after explicit confirmation
+        // + data-risk acknowledgement (neither is collected here,
+        // so the planner's refusal is shown verbatim).
+        let rollback_app = installed
+            .iter()
+            .find(|(id, _)| self.state.rollback_target(id).is_some())
+            .or_else(|| installed.first());
+        match rollback_app {
+            Some((id, version)) => match self.state.rollback_target(id) {
+                Some(target) => match &self.remote_manifest {
+                    Some(manifest) => {
+                        match plan_rollback(
+                            id,
+                            version,
+                            &target,
+                            manifest,
+                            true,
+                            &self.channel,
+                            false,
+                            false,
+                        ) {
+                            Ok(plan) => lines.push(format!(
+                                "Rollback {} v{} -> v{}: {}",
+                                id,
+                                plan.from,
+                                plan.to,
+                                plan.steps.first().cloned().unwrap_or_default()
+                            )),
+                            Err(refusal) => {
+                                lines.push(format!("Rollback: {}", refusal.label()))
+                            }
+                        }
+                    }
+                    None => lines.push(format!(
+                        "Rollback: v{target} is known-good, but no signature-verified manifest lists it yet; refusing unsigned rollback."
+                    )),
+                },
+                None => lines.push(
+                    "Rollback: no known-good earlier version recorded in real install history."
+                        .into(),
+                ),
+            },
+            None => lines.push("Rollback: nothing installed.".into()),
+        }
+        lines.push("Click channel buttons below to switch policy channel.".into());
+        lines
+    }
+
     fn start_check(&mut self) {
         let Some(config) = self.remote_config.clone() else {
             self.status =
@@ -449,7 +664,7 @@ impl App {
             return;
         }
         self.checking = true;
-        self.status = format!("Checking {} …", config.manifest_url);
+        self.status = format!("Checking {} ...", config.manifest_url);
         let installed: Vec<(String, Version)> = self
             .store
             .installed()
@@ -458,19 +673,41 @@ impl App {
             .collect();
         let (tx, rx) = mpsc::channel();
         self.remote_rx = Some(rx);
+        let home = self.home.clone();
+        let channel = self.channel.clone();
+        let last_seen = self.state.last_seen_manifest_epoch;
         std::thread::spawn(move || {
             let client = crabby_core::net::HttpClient::default();
-            let result =
-                check_remote_updates(&client, &config, &installed).map_err(|e| e.to_string());
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            // Same gated path as the CLI: signature, channel,
+            // freshness and anti-rollback (cache + persisted
+            // clock) all pass before any offer is shown.
+            let result = check_remote_updates_gated(
+                &client,
+                &config,
+                &installed,
+                &home.join("cache"),
+                &channel,
+                last_seen,
+                now,
+            )
+            .map_err(|e| e.to_string());
             let _ = tx.send(RemoteMsg::Checked(result));
         });
     }
 
     fn poll_remote(&mut self) {
-        let Some(rx) = &self.remote_rx else { return };
-        while let Ok(msg) = rx.try_recv() {
+        // Drain first: handling a message mutates self (persist).
+        let msgs: Vec<RemoteMsg> = match &self.remote_rx {
+            Some(rx) => rx.try_iter().collect(),
+            None => return,
+        };
+        for msg in msgs {
             match msg {
-                RemoteMsg::Checked(Ok((manifest, offers))) => {
+                RemoteMsg::Checked(Ok((manifest, offers, freshness))) => {
                     self.checking = false;
                     let known: Vec<String> =
                         self.catalog.apps.iter().map(|a| a.id.clone()).collect();
@@ -480,12 +717,20 @@ impl App {
                     // values; unknown apps appear honestly labeled.
                     self.catalog =
                         merge_remote_catalog(&self.catalog, &manifest, "Remote store catalog");
+                    if let Some(epoch) = generated_at_epoch(&manifest.generated_at) {
+                        self.state.note_accepted_manifest(epoch);
+                        self.persist();
+                    }
                     self.status = if offers.is_empty() {
-                        "Up to date (remote manifest verified)".into()
+                        format!(
+                            "Up to date (manifest signature verified, {})",
+                            freshness.label()
+                        )
                     } else {
                         format!(
-                            "{} update(s) available (remote manifest verified)",
-                            offers.len()
+                            "{} update(s) available (manifest signature verified, {})",
+                            offers.len(),
+                            freshness.label()
                         )
                     };
                     self.remote_manifest = Some(manifest);
@@ -505,10 +750,28 @@ impl App {
                         Ok(path) => {
                             // Bytes were SHA-256 verified before
                             // staging and re-verified on install;
-                            // walk the state machine to match.
+                            // walk the state machine to match and
+                            // persist the real install + history.
+                            let target = match self.store.state(&id) {
+                                InstallState::Downloading { target, .. }
+                                | InstallState::Installing { target, .. } => Some(target),
+                                _ => self
+                                    .remote_manifest
+                                    .as_ref()
+                                    .and_then(|m| m.entry(&id))
+                                    .map(|e| e.version.clone()),
+                            };
                             let _ = self.store.apply(&id, StoreEvent::DownloadFinished);
                             let _ = self.store.apply(&id, StoreEvent::VerificationPassed);
                             let _ = self.store.apply(&id, StoreEvent::InstallFinished);
+                            if let Some(version) = target {
+                                let now = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_secs() as i64)
+                                    .unwrap_or(0);
+                                self.state.record_install(&id, version, now);
+                                self.persist();
+                            }
                             self.status = format!("Installed verified artifact at {path}");
                         }
                         Err(e) => {
@@ -659,6 +922,7 @@ struct Layout {
     detail_action: Option<Rect>,
     detail_uninstall: Option<Rect>,
     check_updates: Option<Rect>,
+    channel_btn: Option<Rect>,
 }
 
 fn layout(app: &App, w: f32, h: f32) -> Layout {
@@ -678,6 +942,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
     let mut detail_action = None;
     let mut detail_uninstall = None;
     let mut check_updates = None;
+    let mut channel_btn = None;
     let cx = NAV_W + 20.0;
     let cw = w - cx - 20.0;
     if app.view == View::Detail {
@@ -704,6 +969,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         // Updates / Library: full-width rows.
         if app.view == View::Updates {
             check_updates = Some(Rect::new(cx + cw - 176.0, top_h() + 12.0, 176.0, 34.0));
+            channel_btn = Some(Rect::new(cx + cw - 364.0, top_h() + 12.0, 176.0, 34.0));
         }
         let top = top_h() + 14.0 + 44.0;
         for (i, entry) in app.visible().iter().enumerate() {
@@ -724,6 +990,7 @@ fn layout(app: &App, w: f32, h: f32) -> Layout {
         detail_action,
         detail_uninstall,
         check_updates,
+        channel_btn,
     }
 }
 
@@ -941,6 +1208,94 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         12.0,
         theme.text_faint,
     );
+    if app.channel_dialog {
+        draw_channel_dialog(app, text, &mut p, w, h);
+    }
+}
+
+fn channel_dialog_rect(app: &App, w: f32, h: f32) -> Rect {
+    let lines = app.channel_lines();
+    let dw = (w - 160.0).min(680.0);
+    let dh = (138.0 + lines.len() as f32 * 25.0).min(h - 100.0);
+    Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh)
+}
+
+fn channel_buttons(app: &App, w: f32, h: f32) -> Vec<(Channel, Rect)> {
+    let d = channel_dialog_rect(app, w, h);
+    [Channel::Stable, Channel::Beta, Channel::Nightly]
+        .into_iter()
+        .enumerate()
+        .map(|(i, ch)| {
+            (
+                ch,
+                Rect::new(
+                    d.x() + 24.0 + i as f32 * 128.0,
+                    d.bottom() - 56.0,
+                    116.0,
+                    36.0,
+                ),
+            )
+        })
+        .collect()
+}
+
+fn draw_channel_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let theme = &app.theme;
+    let pal = suite::palette(theme.kind);
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let d = channel_dialog_rect(app, w, h);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    p.rounded_rect(d, 16.0, pal.paper);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        "Update channel",
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        theme.text,
+    );
+    text.draw_right(
+        p,
+        "Esc to close",
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        theme.text_muted,
+    );
+    let mut ly = d.y() + 78.0;
+    for line in app.channel_lines() {
+        if ly > d.bottom() - 76.0 {
+            break;
+        }
+        text.draw(
+            p,
+            &text.wrap(&line, 13.0, d.width() - 48.0, 1).join(""),
+            d.x() + 24.0,
+            ly,
+            13.0,
+            theme.text,
+        );
+        ly += 25.0;
+    }
+    for (ch, r) in channel_buttons(app, w, h) {
+        draw_button(p, text, theme, r, ch.name(), ch == app.channel, app.hover);
+    }
+    draw_button(
+        p,
+        text,
+        theme,
+        Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0),
+        "Close",
+        false,
+        app.hover,
+    );
 }
 
 fn draw_home(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw: f32) {
@@ -1096,6 +1451,17 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, cw:
                 "Check for updates"
             },
             true,
+            app.hover,
+        );
+    }
+    if let Some(btn) = lay.channel_btn {
+        draw_button(
+            p,
+            text,
+            theme,
+            btn,
+            &format!("Channel: {}...", app.channel.name()),
+            false,
             app.hover,
         );
     }
@@ -1260,9 +1626,14 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
         }
     }
     // Install/update plan panel: real vs simulated vs blocked,
-    // step by step. No verified remote manifest is configured in
-    // the shipped GUI, so this honestly reports simulated steps.
-    let plan = build_install_plan(entry, &state, None, false);
+    // step by step. A manifest entry is only present after the
+    // gated check verified its signature, so passing it here is
+    // honest; without one the plan reports simulated steps.
+    let manifest_entry = app
+        .remote_manifest
+        .as_ref()
+        .and_then(|m| m.entry(&entry.id));
+    let plan = build_install_plan(entry, &state, manifest_entry, manifest_entry.is_some());
     let plan_w = cw - 280.0;
     let mut step_lines: Vec<Vec<String>> = Vec::new();
     let mut plan_h = 68.0f32;
@@ -1361,6 +1732,21 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, lay: &Layout, cx: f32, c
 fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     let lay = layout(app, w, h);
     let pt = Point::new(x, y);
+    if app.channel_dialog {
+        let d = channel_dialog_rect(app, w, h);
+        for (ch, r) in channel_buttons(app, w, h) {
+            if r.contains(pt) {
+                app.set_channel(ch);
+                return;
+            }
+        }
+        if Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0).contains(pt)
+            || !d.contains(pt)
+        {
+            app.channel_dialog = false;
+        }
+        return;
+    }
     for (view, rect) in &lay.nav_items {
         if rect.contains(pt) {
             app.view = *view;
@@ -1396,6 +1782,14 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             return;
         }
     }
+    if let Some(btn) = lay.channel_btn {
+        if btn.contains(pt) {
+            app.channel_dialog = true;
+            app.status =
+                "Update channel: switch assessment and rollback policy. Esc closes.".into();
+            return;
+        }
+    }
     for (id, card, btn) in &lay.cards {
         if btn.contains(pt) {
             app.primary_action(id);
@@ -1425,6 +1819,7 @@ Usage:
   crabby-store --download <app-id> (--manifest-url <https-url> | --manifest-file <path>)
                --pubkey <64 hex> --stage-dir <dir> [--base-dir <dir>] [--install-dir <dir>]
   crabby-store --install-staged <app-id> --version <v> --stage-dir <dir> --install-dir <dir>
+               --manifest-file <signed manifest> --pubkey <64 hex>
   crabby-store --write-test-manifest <path>          (test key only)
   crabby-store --generate-signing-key <seed-file>    (offline; refuses overwrite)
   crabby-store --pubkey-from-seed-file <seed-file>
@@ -1469,7 +1864,17 @@ fn demo_manifest() -> Manifest {
 
 fn print_once() {
     let app = App::new(suite::theme_for(ThemeKind::Light));
-    println!("Crabby Store — {}", app.catalog.source_label);
+    println!("Crabby Store - {}", app.catalog.source_label);
+    println!(
+        "{}",
+        if app.persisted {
+            "Installed state: loaded from the persisted store state file"
+        } else if app.state_blocked {
+            "Installed state: state file malformed (not overwritten); no installed apps claimed"
+        } else {
+            "Installed state: preview seed only (no persisted state file yet)"
+        }
+    );
     for entry in &app.catalog.apps {
         let state = app.store.state(&entry.id);
         println!(
@@ -1480,7 +1885,7 @@ fn print_once() {
             entry.tagline
         );
     }
-    println!("Free (MIT) · no purchases · no telemetry · no remote store configured (downloads simulated in GUI)");
+    println!("Free (MIT) - no purchases - no telemetry - downloads simulated in GUI until a verified remote manifest is configured");
 }
 
 // ------------------------------------------------------------- remote CLI
@@ -1492,13 +1897,12 @@ fn arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
 }
 
 fn installed_set(args: &[String]) -> Result<Vec<(String, Version)>, String> {
-    let app = App::new(suite::theme_for(ThemeKind::Light));
-    let mut installed: Vec<(String, Version)> = app
-        .store
-        .installed()
-        .into_iter()
-        .map(|(id, v)| (id.clone(), v.clone()))
-        .collect();
+    // Real persisted installs only; the GUI preview seed is never
+    // presented to the update checker as an installed set.
+    let mut installed: Vec<(String, Version)> = match load_state(&store_home())? {
+        Some(state) => state.installed.into_iter().collect(),
+        None => Vec::new(),
+    };
     let mut i = 0;
     while i < args.len() {
         if args[i] == "--installed" {
@@ -1577,13 +1981,32 @@ fn run_cli(args: &[String]) -> Option<i32> {
             };
             println!("{}: {}", config.source_label, config.manifest_url);
             let client = crabby_core::net::HttpClient::default();
-            let (manifest, offers) = check_remote_updates(&client, &config, &installed_set(args)?)
-                .map_err(|e| e.to_string())?;
+            let home = store_home();
+            let mut state = load_state(&home)?.unwrap_or_default();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let (manifest, offers, freshness) = check_remote_updates_gated(
+                &client,
+                &config,
+                &installed_set(args)?,
+                &home.join("cache"),
+                &state.channel.clone(),
+                state.last_seen_manifest_epoch,
+                now,
+            )
+            .map_err(|e| e.to_string())?;
+            if let Some(epoch) = generated_at_epoch(&manifest.generated_at) {
+                state.note_accepted_manifest(epoch);
+                save_state(&home, &state)?;
+            }
             println!(
-                "manifest OK: channel={} generated-at={} entries={} (Ed25519 verified)",
+                "manifest OK: channel={} generated-at={} entries={} (Ed25519 verified, {})",
                 manifest.channel,
                 manifest.generated_at,
-                manifest.entries.len()
+                manifest.entries.len(),
+                freshness.label()
             );
             print_offers(&offers);
             return Ok(());
@@ -1700,8 +2123,7 @@ fn run_cli(args: &[String]) -> Option<i32> {
                     let installed = install_staged(
                         std::path::Path::new(stage_dir),
                         std::path::Path::new(install_dir),
-                        &staged.app_id,
-                        &staged.version,
+                        &entry,
                     )
                     .map_err(|e| e.to_string())?;
                     println!(
@@ -1734,8 +2156,7 @@ fn run_cli(args: &[String]) -> Option<i32> {
                 let installed = install_staged(
                     std::path::Path::new(stage_dir),
                     std::path::Path::new(install_dir),
-                    &staged.app_id,
-                    &staged.version,
+                    &entry,
                 )
                 .map_err(|e| e.to_string())?;
                 println!(
@@ -1754,11 +2175,26 @@ fn run_cli(args: &[String]) -> Option<i32> {
             let stage_dir = arg_value(args, "--stage-dir").ok_or("--stage-dir is required")?;
             let install_dir =
                 arg_value(args, "--install-dir").ok_or("--install-dir is required")?;
+            // The staged marker is unsigned: installing from it
+            // alone would trust whoever wrote the stage dir.
+            // Require the signed manifest and verify the stage
+            // against its entry.
+            let manifest_path = arg_value(args, "--manifest-file").ok_or(
+                "--manifest-file <signed manifest> is required (staged marker alone is not trusted)",
+            )?;
+            let pubkey_hex = arg_value(args, "--pubkey").ok_or("--pubkey <64 hex> is required")?;
+            let pubkey = parse_pubkey_hex(pubkey_hex).map_err(|e| e.to_string())?;
+            let manifest = load_signed_manifest_file(std::path::Path::new(manifest_path), &pubkey)
+                .map_err(|e| e.to_string())?;
+            let entry = manifest
+                .entry(app_id)
+                .filter(|e| e.version == version)
+                .ok_or("signed manifest has no entry for that app/version")?
+                .clone();
             let installed = install_staged(
                 std::path::Path::new(stage_dir),
                 std::path::Path::new(install_dir),
-                app_id,
-                &version,
+                &entry,
             )
             .map_err(|e| e.to_string())?;
             println!(
@@ -1971,6 +2407,7 @@ fn main() {
                     Some("updates") => View::Updates,
                     Some("library") => View::Library,
                     Some("detail") => View::Detail,
+                    Some("channel") => View::Updates,
                     other => {
                         eprintln!("crabby-store: unknown view {other:?}");
                         std::process::exit(2);
@@ -2026,13 +2463,7 @@ fn main() {
                             manifest.generated_at,
                             manifest.entries.len()
                         );
-                        let app = App::new(suite::theme_for(ThemeKind::Light));
-                        let installed: Vec<(String, Version)> = app
-                            .store
-                            .installed()
-                            .into_iter()
-                            .map(|(id, v)| (id.clone(), v.clone()))
-                            .collect();
+                        let installed = installed_set(&args).unwrap_or_default();
                         let offers = check_updates(&installed, &manifest);
                         if offers.is_empty() {
                             println!("no updates for installed apps");
@@ -2070,6 +2501,9 @@ fn main() {
     };
     let mut app = App::new(theme);
     app.view = start_view;
+    if args.iter().any(|a| a == "channel") {
+        app.channel_dialog = true;
+    }
     let text = Text::load();
 
     if let Some(path) = render {
@@ -2120,7 +2554,9 @@ fn main() {
                 key, pressed: true, ..
             }) => match key {
                 Key::Escape => {
-                    if app.view == View::Detail {
+                    if app.channel_dialog {
+                        app.channel_dialog = false;
+                    } else if app.view == View::Detail {
                         app.view = View::Home;
                     } else {
                         app.query.clear();
@@ -2143,5 +2579,67 @@ fn main() {
             draw(&app, &text, &mut fb, w as f32, h as f32, scale);
             window.present(fb.pixels(), pw, ph);
         }
+    }
+}
+
+#[cfg(test)]
+mod gui_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn channel_lines_assess_switch_and_refuse_unverified_rollback() {
+        let app = App::new(suite::theme_for(ThemeKind::Light));
+        let lines = app.channel_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("Current channel: stable")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("Switch to beta")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("Rollback:") && l.contains("no known-good")),
+            "{lines:?}"
+        );
+    }
+    #[test]
+    fn persisted_state_loads_and_preview_is_never_saved() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-store-gui-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // No state file: preview seed, not persisted.
+        let mut app = App::with_home(suite::theme_for(ThemeKind::Light), dir.clone());
+        assert!(!app.persisted);
+        app.set_channel(Channel::Beta);
+        assert!(
+            !state_path(&dir).exists(),
+            "preview channel must not create state"
+        );
+        // Real state: installed + channel load, channel persists.
+        let mut state = StoreState::default();
+        state.record_install(
+            "com.crabbyfiles.files",
+            Version::parse("0.1.3").unwrap(),
+            100,
+        );
+        save_state(&dir, &state).unwrap();
+        let mut app = App::with_home(suite::theme_for(ThemeKind::Light), dir.clone());
+        assert!(app.persisted);
+        assert_eq!(
+            app.store
+                .state("com.crabbyfiles.files")
+                .installed_version()
+                .map(|v| v.raw.as_str()),
+            Some("0.1.3")
+        );
+        app.set_channel(Channel::Nightly);
+        assert_eq!(load_state(&dir).unwrap().unwrap().channel, Channel::Nightly);
+        // Uninstall removes the persisted record.
+        app.uninstall("com.crabbyfiles.files");
+        assert!(load_state(&dir).unwrap().unwrap().installed.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

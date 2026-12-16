@@ -5,7 +5,11 @@
 //! Open a photo and its whole folder becomes the gallery: filmstrip
 //! + grid, wheel zoom to cursor, drag pan, double-click fit/100%,
 //! rotate, animated GIF playback, EXIF info panel, slideshow,
-//! drag-and-drop and clipboard paste.
+//! drag-and-drop and clipboard paste. Albums surface searches /
+//! sorts / filters the photo library (favorites, star ratings,
+//! tags, user albums); curation persists in a `.crabby-library`
+//! text sidecar next to the photos (demo curation is in-memory
+//! and labelled as such).
 //!
 //! Usage:
 //!   crabby-image-viewer [photo-or-folder ...]
@@ -26,7 +30,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crabby_image_viewer::edit::{
     auto_enhance, AspectPreset, CropRect, EditHistory, EditStack, ExportFormat, Histogram,
 };
-use crabby_image_viewer::library::{AlbumKind, PhotoEntry, PhotoLibrary};
+use crabby_image_viewer::filters::{apply_filter, render_export, Filter, Resample};
+use crabby_image_viewer::library::{AlbumKind, PhotoEntry, PhotoLibrary, PhotoQuery, PhotoSort};
 use crabby_image_viewer::{
     apply_orientation, blit_fit, blit_transformed, fit_scale, format_name, human_bytes,
     parse_exif_fields, parse_orientation, scan_gallery, synthetic_photo, Rotation, ViewTransform,
@@ -176,7 +181,16 @@ struct App {
     albums_open: bool,
     compare_before: bool,
     history: EditHistory,
-    preview_cache: Option<(usize, EditStack, Image)>,
+    /// Spatial filter applied after the edit stack (preview +
+    /// export share it via `filters::render_export`).
+    filter: Filter,
+    export_format: ExportFormat,
+    /// Long-edge cap for export; 0 = full size.
+    export_max_dim: u32,
+    resample: Resample,
+    /// Keyboard-focused slider row in the Edit panel (Tab).
+    edit_focus: usize,
+    preview_cache: Option<(usize, EditStack, Filter, Image)>,
     album_filter: Option<Vec<usize>>,
     album_title: String,
     edit_drag: Option<(usize, EditStack)>,
@@ -190,6 +204,24 @@ struct App {
     thumbs: HashMap<usize, Option<Image>>,
     status: String,
     last_vp: Rect,
+    /// Persistent photo-library model over `items` (favorites /
+    /// ratings / tags / user albums). `lib_index_of[id - 1]` is
+    /// the item index for a library photo id.
+    library: PhotoLibrary,
+    lib_index_of: Vec<usize>,
+    /// Sidecar path for curation (folder/.crabby-library);
+    /// `None` for the demo gallery (in-memory only).
+    library_path: Option<PathBuf>,
+    // Albums search/filter state (library::PhotoQuery facets).
+    search_text: String,
+    search_focus: bool,
+    fav_only: bool,
+    min_rating: u8,
+    tag_filter: Option<String>,
+    sort: PhotoSort,
+    // Info-panel curation: tag entry field.
+    tag_text: String,
+    tag_focus: bool,
 }
 
 impl App {
@@ -214,6 +246,11 @@ impl App {
             albums_open: false,
             compare_before: false,
             history: EditHistory::default(),
+            filter: Filter::None,
+            export_format: ExportFormat::Png,
+            export_max_dim: 0,
+            resample: Resample::Bicubic,
+            edit_focus: 0,
             preview_cache: None,
             album_filter: None,
             album_title: String::new(),
@@ -228,6 +265,17 @@ impl App {
             thumbs: HashMap::new(),
             status: String::new(),
             last_vp: Rect::new(0.0, top_h(), 1180.0, 600.0),
+            library: PhotoLibrary::new(),
+            lib_index_of: Vec::new(),
+            library_path: None,
+            search_text: String::new(),
+            search_focus: false,
+            fav_only: false,
+            min_rating: 0,
+            tag_filter: None,
+            sort: PhotoSort::NewestFirst,
+            tag_text: String::new(),
+            tag_focus: false,
         }
     }
 
@@ -246,6 +294,20 @@ impl App {
         self.index = index.min(self.items.len().saturating_sub(1));
         self.thumbs.clear();
         self.grid = false;
+        self.library_path = self
+            .items
+            .first()
+            .and_then(|i| i.path.as_ref())
+            .and_then(|p| p.parent().map(|d| d.join(".crabby-library")));
+        self.rebuild_library();
+        if let Some(path) = self.library_path.clone() {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                let applied = self.library.apply_sidecar(&text);
+                if applied > 0 {
+                    self.status = format!("Library curation loaded ({applied} photos)");
+                }
+            }
+        }
         self.load_current();
     }
 
@@ -269,6 +331,16 @@ impl App {
             .collect();
         self.index = 2;
         self.thumbs.clear();
+        self.library_path = None;
+        self.rebuild_library();
+        // A seeded user album so the Albums surface shows the
+        // curated kind next to the smart groupings.
+        self.library.create_album("Keepers");
+        for i in [0usize, 2] {
+            if let Some(id) = self.lib_id_of(i) {
+                self.library.add_to_album("Keepers", id);
+            }
+        }
         self.load_current();
     }
 
@@ -283,6 +355,7 @@ impl App {
         self.fields.clear();
         self.error = None;
         self.history = EditHistory::default();
+        self.filter = Filter::None;
         self.preview_cache = None;
         self.compare_before = false;
         self.transform = ViewTransform::default();
@@ -524,11 +597,13 @@ impl App {
 }
 
 impl App {
-    /// Build the photo-library model over the current items.
-    /// Returns the library plus item-index per photo id order.
-    /// Demo items carry labeled demo folders/ratings/tags; real
-    /// items use their folder and file mtime.
-    fn photo_library(&self) -> (PhotoLibrary, Vec<usize>) {
+    /// (Re)build the persistent photo-library model over the
+    /// current items. Demo items carry labelled demo folders /
+    /// ratings / tags; real items use folder, mtime and file
+    /// size. Existing curation for the same path is preserved
+    /// across rebuilds (e.g. extra paths joining the gallery).
+    fn rebuild_library(&mut self) {
+        let previous = std::mem::take(&mut self.library);
         let mut lib = PhotoLibrary::new();
         let mut index_of = Vec::new();
         let demo_folders = ["Coast", "Alps", "Coast", "Lagoon", "Desert", "Alps"];
@@ -561,6 +636,14 @@ impl App {
                 entry.width = 1600;
                 entry.height = 1067;
                 entry.size_bytes = 2_800_000 + (i as u64) * 430_000;
+            } else if let Some(path) = &item.path {
+                entry.size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            }
+            // Preserve curation from the previous model.
+            if let Some(old) = previous.photos().iter().find(|p| p.path == entry.path) {
+                entry.favorite = old.favorite;
+                entry.rating = old.rating;
+                entry.tags = old.tags.clone();
             }
             let id = lib.insert(entry);
             if index_of.len() < id as usize {
@@ -568,7 +651,241 @@ impl App {
             }
             index_of[(id - 1) as usize] = i;
         }
-        (lib, index_of)
+        // Carry user albums over by member path.
+        for album in previous.user_albums() {
+            lib.create_album(&album.name);
+            for old_id in &album.photo_ids {
+                if let Some(old) = previous.get(*old_id) {
+                    if let Some(id) = lib
+                        .photos()
+                        .iter()
+                        .find(|p| p.path == old.path)
+                        .map(|p| p.id)
+                    {
+                        lib.add_to_album(&album.name, id);
+                    }
+                }
+            }
+        }
+        self.library = lib;
+        self.lib_index_of = index_of;
+    }
+
+    fn lib_id_of(&self, item_index: usize) -> Option<u64> {
+        self.lib_index_of
+            .iter()
+            .position(|i| *i == item_index)
+            .map(|pos| pos as u64 + 1)
+    }
+
+    fn current_entry(&self) -> Option<&PhotoEntry> {
+        self.lib_id_of(self.index)
+            .and_then(|id| self.library.get(id))
+    }
+
+    /// Persist curation to the sidecar (real galleries only;
+    /// demo curation stays in memory and says so in the status).
+    fn persist_library(&mut self) {
+        match &self.library_path {
+            Some(path) => {
+                if let Err(e) = std::fs::write(path, self.library.to_sidecar()) {
+                    self.status = format!("Library sidecar not saved: {e}");
+                }
+            }
+            None => {
+                self.status = format!("{} (demo: not saved to disk)", self.status);
+            }
+        }
+    }
+
+    fn query(&self) -> PhotoQuery {
+        PhotoQuery {
+            text: self.search_text.clone(),
+            favorites_only: self.fav_only,
+            min_rating: self.min_rating,
+            tag: self.tag_filter.clone(),
+            sort: self.sort,
+        }
+    }
+
+    fn query_active(&self) -> bool {
+        !self.search_text.trim().is_empty()
+            || self.fav_only
+            || self.min_rating > 0
+            || self.tag_filter.is_some()
+    }
+
+    /// Item indices matching the Albums search/filter, in the
+    /// chosen sort order (library::PhotoLibrary::search).
+    fn search_results(&self) -> Vec<usize> {
+        self.library
+            .search(&self.query())
+            .iter()
+            .filter_map(|p| self.lib_index_of.get((p.id - 1) as usize).copied())
+            .collect()
+    }
+
+    fn sort_label(sort: PhotoSort) -> &'static str {
+        match sort {
+            PhotoSort::NewestFirst => "Newest",
+            PhotoSort::OldestFirst => "Oldest",
+            PhotoSort::Name => "Name",
+            PhotoSort::LargestFirst => "Largest",
+            PhotoSort::Rating => "Rating",
+        }
+    }
+
+    fn cycle_sort(&mut self) {
+        self.sort = match self.sort {
+            PhotoSort::NewestFirst => PhotoSort::OldestFirst,
+            PhotoSort::OldestFirst => PhotoSort::Name,
+            PhotoSort::Name => PhotoSort::LargestFirst,
+            PhotoSort::LargestFirst => PhotoSort::Rating,
+            PhotoSort::Rating => PhotoSort::NewestFirst,
+        };
+        self.status = format!("Sort: {}", Self::sort_label(self.sort));
+    }
+
+    /// Open the current search/filter as a grid (album_filter
+    /// carries the result order, so sorting is visible).
+    fn open_search_results(&mut self) {
+        let results = self.search_results();
+        let mut parts = Vec::new();
+        if !self.search_text.trim().is_empty() {
+            parts.push(format!("\u{201c}{}\u{201d}", self.search_text.trim()));
+        }
+        if self.fav_only {
+            parts.push("Favorites".into());
+        }
+        if self.min_rating > 0 {
+            parts.push(format!("{}+ stars", self.min_rating));
+        }
+        if let Some(tag) = &self.tag_filter {
+            parts.push(format!("#{tag}"));
+        }
+        self.album_title = if parts.is_empty() {
+            format!("All photos \u{b7} {}", Self::sort_label(self.sort))
+        } else {
+            format!(
+                "{} \u{b7} {} results",
+                parts.join(" \u{b7} "),
+                results.len()
+            )
+        };
+        if let Some(first) = results.first() {
+            self.goto(*first);
+        }
+        self.album_filter = Some(results);
+        self.albums_open = false;
+        self.grid = true;
+        self.grid_scroll = 0.0;
+        self.search_focus = false;
+    }
+
+    fn toggle_favorite(&mut self) {
+        let Some(id) = self.lib_id_of(self.index) else {
+            return;
+        };
+        let now = !self.library.get(id).map(|p| p.favorite).unwrap_or(false);
+        self.library.set_favorite(id, now);
+        let name = self.current().map(|i| i.name.clone()).unwrap_or_default();
+        self.status = if now {
+            format!("{name} added to Favorites")
+        } else {
+            format!("{name} removed from Favorites")
+        };
+        self.persist_library();
+    }
+
+    fn set_current_rating(&mut self, rating: u8) {
+        let Some(id) = self.lib_id_of(self.index) else {
+            return;
+        };
+        // Clicking the current rating again clears it.
+        let current = self.library.get(id).map(|p| p.rating).unwrap_or(0);
+        let next = if current == rating { 0 } else { rating };
+        self.library.set_rating(id, next);
+        self.status = if next == 0 {
+            "Rating cleared".into()
+        } else {
+            format!("Rated {next} star{}", if next == 1 { "" } else { "s" })
+        };
+        self.persist_library();
+    }
+
+    fn add_current_tag(&mut self) {
+        let tag = self.tag_text.trim().to_string();
+        if tag.is_empty() {
+            return;
+        }
+        let Some(id) = self.lib_id_of(self.index) else {
+            return;
+        };
+        if self.library.add_tag(id, &tag) {
+            self.status = format!("Tagged #{tag}");
+            self.persist_library();
+        } else {
+            self.status = format!("Already tagged #{tag}");
+        }
+        self.tag_text.clear();
+    }
+
+    /// Add the current photo to a user album, cycling through
+    /// them on repeated clicks; creates "Keepers" when none
+    /// exist yet so the action is never a dead end.
+    fn add_current_to_album(&mut self) {
+        let Some(id) = self.lib_id_of(self.index) else {
+            return;
+        };
+        if self.library.user_albums().is_empty() {
+            self.library.create_album("Keepers");
+        }
+        let names: Vec<String> = self
+            .library
+            .user_albums()
+            .iter()
+            .map(|a| a.name.clone())
+            .collect();
+        // First album not already containing the photo.
+        let target = names
+            .iter()
+            .find(|name| {
+                !self
+                    .library
+                    .user_albums()
+                    .iter()
+                    .find(|a| &a.name == *name)
+                    .map(|a| a.photo_ids.contains(&id))
+                    .unwrap_or(false)
+            })
+            .cloned();
+        match target {
+            Some(name) => {
+                self.library.add_to_album(&name, id);
+                self.status = format!("Added to album \u{201c}{name}\u{201d}");
+                self.persist_library();
+            }
+            None => {
+                self.status = "Already in every album (Albums: New Album adds one)".into();
+            }
+        }
+    }
+
+    fn new_album(&mut self) {
+        let mut n = self.library.user_albums().len() + 1;
+        loop {
+            let name = format!("Album {n}");
+            if self.library.create_album(&name) {
+                // Seed with the current photo so the card has a cover.
+                if let Some(id) = self.lib_id_of(self.index) {
+                    self.library.add_to_album(&name, id);
+                }
+                self.status = format!("Created album \u{201c}{name}\u{201d} with current photo");
+                self.persist_library();
+                return;
+            }
+            n += 1;
+        }
     }
 
     fn display_indices(&self) -> Vec<usize> {
@@ -582,8 +899,8 @@ impl App {
     /// per (item, stack) so slider drags stay fluid.
     fn edited_preview(&mut self) -> Option<Image> {
         let stack = self.history.current();
-        if let Some((idx, cached_stack, img)) = &self.preview_cache {
-            if *idx == self.index && *cached_stack == stack {
+        if let Some((idx, cached_stack, cached_filter, img)) = &self.preview_cache {
+            if *idx == self.index && *cached_stack == stack && *cached_filter == self.filter {
                 return Some(img.clone());
             }
         }
@@ -596,21 +913,30 @@ impl App {
         } else {
             src.clone()
         };
-        let rendered = stack.render(&small);
-        self.preview_cache = Some((self.index, stack, rendered.clone()));
+        let rendered = apply_filter(&stack.render(&small), self.filter);
+        self.preview_cache = Some((self.index, stack, self.filter, rendered.clone()));
         Some(rendered)
     }
 
-    /// Export the full-resolution edited image as PPM next to the
-    /// original (demo: current directory) and persist the sidecar.
+    /// Export through the real pipeline (edit stack -> filter ->
+    /// resize-to-fit -> encode) next to the original (demo:
+    /// current directory) and persist the sidecar. Formats are
+    /// PNG (shared suite-ui encoder) / PPM / BMP; there is no
+    /// JPEG encoder and the panel says so instead of faking one.
     fn export_edited(&mut self) {
         let Some(src) = self.image.clone() else {
             self.status = "Nothing to export".into();
             return;
         };
         let stack = self.history.current();
-        let rendered = stack.render(&src);
-        let bytes = ExportFormat::Ppm.encode(&rendered);
+        let (bytes, out_w, out_h) = render_export(
+            &stack,
+            &src,
+            self.filter,
+            self.export_max_dim,
+            self.resample,
+            self.export_format,
+        );
         let item = self.current().cloned();
         let out_path = match item.as_ref().and_then(|i| i.path.clone()) {
             Some(path) => {
@@ -618,9 +944,12 @@ impl App {
                     .file_stem()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_else(|| "photo".into());
-                path.with_file_name(format!("{stem}-edited.ppm"))
+                path.with_file_name(format!("{stem}-edited.{}", self.export_format.extension()))
             }
-            None => PathBuf::from("crabby-edited-demo.ppm"),
+            None => PathBuf::from(format!(
+                "crabby-edited-demo.{}",
+                self.export_format.extension()
+            )),
         };
         match std::fs::write(&out_path, bytes) {
             Ok(()) => {
@@ -629,9 +958,9 @@ impl App {
                     let _ = std::fs::write(&sidecar, stack.to_sidecar());
                 }
                 self.status = format!(
-                    "Exported {}x{} to {}",
-                    rendered.width,
-                    rendered.height,
+                    "Exported {out_w}x{out_h} {} (filter: {}) to {}",
+                    self.export_format.extension().to_uppercase(),
+                    self.filter.label(),
                     out_path.display()
                 );
             }
@@ -1117,6 +1446,16 @@ fn draw_filmstrip(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f
         if thumb.is_none() {
             text.centered(&mut p, "?", r, 18.0, Color::WHITE.with_alpha(120));
         }
+        if app
+            .lib_id_of(i)
+            .and_then(|id| app.library.get(id))
+            .map(|e| e.favorite)
+            .unwrap_or(false)
+        {
+            let c = Point::new(r.right() - 11.0, r.y() + 11.0);
+            p.circle(c, 5.5, ACCENT);
+            p.circle_border(c, 5.5, 1.4, Color::WHITE);
+        }
         if i == app.index {
             p.border(r, 8.0, 2.5, ACCENT);
         } else if r.contains(app.hover) {
@@ -1191,6 +1530,32 @@ fn draw_grid(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, s
         } else if r.contains(app.hover) {
             p.border(r, 10.0, 1.5, theme.border);
         }
+        // Library overlay: favorite dot + star rating pill.
+        if let Some(entry) = app.lib_id_of(i).and_then(|id| app.library.get(id).cloned()) {
+            if entry.favorite {
+                let c = Point::new(img_rect.right() - 14.0, img_rect.y() + 14.0);
+                p.circle(c, 7.0, ACCENT);
+                p.circle_border(c, 7.0, 1.6, Color::WHITE);
+            }
+            if entry.rating > 0 {
+                let pill = Rect::new(img_rect.x() + 8.0, img_rect.y() + 8.0, 46.0, 22.0);
+                p.rounded_rect(pill, 11.0, Color::BLACK.with_alpha(165));
+                draw_star(
+                    &mut p,
+                    Point::new(pill.x() + 14.0, pill.center().y),
+                    7.0,
+                    ACCENT,
+                );
+                text.draw(
+                    &mut p,
+                    &entry.rating.to_string(),
+                    pill.x() + 26.0,
+                    pill.center().y + 4.5,
+                    12.0,
+                    Color::WHITE,
+                );
+            }
+        }
         let label = text.fit(&name, 12.0, r.width() - 12.0);
         text.draw(
             &mut p,
@@ -1213,20 +1578,174 @@ fn album_card_rect(area: Rect, i: usize) -> Rect {
     };
     let gap = 14.0;
     let cw = (area.width() - gap * (cols as f32 + 1.0)) / cols as f32;
-    let ch = 140.0;
+    let ch = 122.0;
     Rect::new(
         area.x() + gap + (i % cols) as f32 * (cw + gap),
-        area.y() + 78.0 + (i / cols) as f32 * (ch + gap),
+        area.y() + 124.0 + (i / cols) as f32 * (ch + gap),
         cw,
         ch,
     )
 }
 
+/// Albums search/filter controls, shared by drawing and input.
+/// Wires `library::PhotoQuery` (text, favorites, min rating,
+/// tag, sort) plus user-album creation into the GUI.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AlbumCtl {
+    Search,
+    Favorites,
+    Rating,
+    Tag,
+    Sort,
+    Results,
+    NewAlbum,
+    Clear,
+}
+
+fn album_controls(app: &App, area: Rect) -> Vec<(Rect, AlbumCtl, String, bool)> {
+    let y = area.y() + 78.0;
+    let h = 36.0;
+    let mut x = area.x() + 20.0;
+    let mut out = Vec::new();
+    let mut push = |out: &mut Vec<(Rect, AlbumCtl, String, bool)>,
+                    w: f32,
+                    ctl: AlbumCtl,
+                    label: String,
+                    active: bool| {
+        out.push((Rect::new(x, y, w, h), ctl, label, active));
+        x += w + 8.0;
+    };
+    push(
+        &mut out,
+        292.0,
+        AlbumCtl::Search,
+        String::new(),
+        app.search_focus,
+    );
+    push(
+        &mut out,
+        104.0,
+        AlbumCtl::Favorites,
+        "Favorites".into(),
+        app.fav_only,
+    );
+    push(
+        &mut out,
+        96.0,
+        AlbumCtl::Rating,
+        if app.min_rating == 0 {
+            "Any rating".into()
+        } else {
+            format!("{}+ stars", app.min_rating)
+        },
+        app.min_rating > 0,
+    );
+    push(
+        &mut out,
+        128.0,
+        AlbumCtl::Tag,
+        match &app.tag_filter {
+            Some(tag) => format!("#{tag}"),
+            None => "All tags".into(),
+        },
+        app.tag_filter.is_some(),
+    );
+    push(
+        &mut out,
+        118.0,
+        AlbumCtl::Sort,
+        format!("Sort: {}", App::sort_label(app.sort)),
+        false,
+    );
+    push(
+        &mut out,
+        122.0,
+        AlbumCtl::Results,
+        format!("Results ({})", app.search_results().len()),
+        app.query_active(),
+    );
+    push(
+        &mut out,
+        104.0,
+        AlbumCtl::NewAlbum,
+        "New Album".into(),
+        false,
+    );
+    push(&mut out, 64.0, AlbumCtl::Clear, "Clear".into(), false);
+    out
+}
+
+fn album_control_click(app: &mut App, ctl: AlbumCtl) {
+    match ctl {
+        AlbumCtl::Search => {
+            app.search_focus = true;
+            app.tag_focus = false;
+        }
+        AlbumCtl::Favorites => {
+            app.fav_only = !app.fav_only;
+            app.status = if app.fav_only {
+                "Showing favorites only".into()
+            } else {
+                "Showing all photos".into()
+            };
+        }
+        AlbumCtl::Rating => {
+            app.min_rating = (app.min_rating + 1) % 6;
+            app.status = if app.min_rating == 0 {
+                "Any rating".into()
+            } else {
+                format!("{}+ stars only", app.min_rating)
+            };
+        }
+        AlbumCtl::Tag => {
+            let tags: Vec<String> = app.library.tags().into_iter().map(|(t, _)| t).collect();
+            app.tag_filter = match &app.tag_filter {
+                None => tags.first().cloned(),
+                Some(current) => {
+                    let pos = tags.iter().position(|t| t == current);
+                    match pos {
+                        Some(i) if i + 1 < tags.len() => Some(tags[i + 1].clone()),
+                        _ => None,
+                    }
+                }
+            };
+            app.status = match &app.tag_filter {
+                Some(tag) => format!("Tag filter: #{tag}"),
+                None => "All tags".into(),
+            };
+        }
+        AlbumCtl::Sort => app.cycle_sort(),
+        AlbumCtl::Results => app.open_search_results(),
+        AlbumCtl::NewAlbum => app.new_album(),
+        AlbumCtl::Clear => {
+            app.search_text.clear();
+            app.fav_only = false;
+            app.min_rating = 0;
+            app.tag_filter = None;
+            app.status = "Search and filters cleared".into();
+        }
+    }
+}
+
+/// Drawn star (never a glyph/emoji), filled or muted.
+fn draw_star(p: &mut Painter, center: Point, r: f32, color: Color) {
+    let mut pts = Vec::with_capacity(10);
+    for i in 0..10 {
+        let rad = if i % 2 == 0 { r } else { r * 0.45 };
+        let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::TAU / 10.0;
+        pts.push(Point::new(
+            center.x + a.cos() * rad,
+            center.y + a.sin() * rad,
+        ));
+    }
+    p.polygon(&pts, color);
+}
+
 fn draw_albums(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
     let theme = app.theme;
     let area = Rect::new(0.0, top_h(), w - right_w(app), h - top_h() - status_h());
-    let (lib, index_of) = app.photo_library();
-    let albums = lib.albums();
+    let albums = app.library.albums();
+    let index_of = app.lib_index_of.clone();
     {
         let mut p = Painter::new(fb);
         p.set_scale(scale);
@@ -1239,12 +1758,88 @@ fn draw_albums(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32,
             },
         );
         text.draw(&mut p, "Albums", 20.0, area.y() + 40.0, 26.0, theme.text);
-        let (count, bytes, favorites) = lib.totals();
-        let sub = format!(
-            "{count} photos · {} · {favorites} favorites",
-            human_bytes(bytes)
+        let (count, bytes, favorites) = app.library.totals();
+        let mut sub = format!(
+            "{count} photos · {} · {favorites} favorites · {} albums",
+            human_bytes(bytes),
+            albums.len()
         );
+        if app.query_active() {
+            sub.push_str(&format!(
+                " · {} match the search/filter",
+                app.search_results().len()
+            ));
+        }
+        if app.library_path.is_none() {
+            sub.push_str(" · demo curation is in-memory");
+        }
         text.draw(&mut p, &sub, 20.0, area.y() + 64.0, 13.0, theme.text_muted);
+        // Search / filter control bar.
+        for (r, ctl, label, active) in album_controls(app, area) {
+            if ctl == AlbumCtl::Search {
+                p.rounded_rect(r, 9.0, theme.surface);
+                p.border(
+                    r,
+                    9.0,
+                    if app.search_focus { 1.8 } else { 1.0 },
+                    if app.search_focus {
+                        ACCENT
+                    } else {
+                        theme.border
+                    },
+                );
+                let shown = if app.search_text.is_empty() {
+                    "Search name, folder or tag".to_string()
+                } else {
+                    app.search_text.clone()
+                };
+                let shown = text.fit(&shown, 13.0, r.width() - 28.0);
+                text.draw(
+                    &mut p,
+                    &shown,
+                    r.x() + 12.0,
+                    r.center().y + 4.5,
+                    13.0,
+                    if app.search_text.is_empty() {
+                        theme.text_faint
+                    } else {
+                        theme.text
+                    },
+                );
+                if app.search_focus {
+                    let cx = r.x() + 14.0 + text.width(&shown, 13.0);
+                    p.line(
+                        Point::new(cx, r.y() + 9.0),
+                        Point::new(cx, r.bottom() - 9.0),
+                        1.6,
+                        ACCENT,
+                    );
+                }
+            } else {
+                let style = if active {
+                    suite::Btn::Accent
+                } else {
+                    suite::Btn::Normal
+                };
+                suite::button_surface(
+                    &mut p,
+                    r,
+                    style,
+                    &suite::palette(theme.kind),
+                    suite::BtnState {
+                        hover: r.contains(app.hover),
+                        ..Default::default()
+                    },
+                );
+                text.centered(
+                    &mut p,
+                    &label,
+                    r,
+                    12.5,
+                    if active { Color::WHITE } else { theme.text },
+                );
+            }
+        }
     }
     // Collect covers first (mutable thumb cache), then paint.
     let mut cards: Vec<(Rect, String, String, AlbumKind, Option<Image>)> = Vec::new();
@@ -1332,8 +1927,10 @@ fn edit_layout(w: f32, h: f32) -> EditLayout {
     let top = top_h();
     EditLayout {
         panel: Rect::new(w - EDIT_W, top, EDIT_W, h - status_h() - top),
-        sliders_top: top + 196.0,
-        slider_row_h: 32.0,
+        sliders_top: top + 136.0,
+        // Density-token row height, clamped so filters + export
+        // options still fit the panel at large densities.
+        slider_row_h: crabby_suite_ui::density_metrics().row_h.clamp(24.0, 27.0),
     }
 }
 
@@ -1347,6 +1944,25 @@ fn edit_slider_track(layout: &EditLayout, i: usize) -> Rect {
     )
 }
 
+/// Filter chips in the Edit panel (engine `filters::Filter`).
+const FILTERS: [(Filter, &str); 9] = [
+    (Filter::None, "None"),
+    (Filter::GaussianBlur { sigma: 2.0 }, "Blur"),
+    (
+        Filter::Sharpen {
+            amount: 1.2,
+            sigma: 1.0,
+        },
+        "Sharpen",
+    ),
+    (Filter::EdgeDetect, "Edge"),
+    (Filter::Emboss, "Emboss"),
+    (Filter::Median3, "Median"),
+    (Filter::Pixelate { block: 12 }, "Pixelate"),
+    (Filter::Posterize { levels: 5 }, "Posterize"),
+    (Filter::Invert, "Invert"),
+];
+
 #[derive(Clone, Copy, PartialEq)]
 enum EditBtn {
     Undo,
@@ -1358,9 +1974,13 @@ enum EditBtn {
     Compare,
     Export,
     Aspect(usize),
+    Filter(usize),
+    Format,
+    MaxDim,
+    ResampleKind,
 }
 
-fn edit_buttons(layout: &EditLayout) -> Vec<(Rect, EditBtn, String)> {
+fn edit_buttons(app: &App, layout: &EditLayout) -> Vec<(Rect, EditBtn, String)> {
     let x = layout.panel.x() + 16.0;
     let inner = layout.panel.width() - 32.0;
     let y = layout.sliders_top + 10.0 * layout.slider_row_h + 8.0;
@@ -1412,10 +2032,54 @@ fn edit_buttons(layout: &EditLayout) -> Vec<(Rect, EditBtn, String)> {
             label.to_string(),
         ));
     }
+    // Filter chips (3x3).
+    for (i, (_, label)) in FILTERS.iter().enumerate() {
+        let col = i % 3;
+        let row = i / 3;
+        out.push((
+            Rect::new(
+                x + col as f32 * (inner / 3.0),
+                y + 126.0 + row as f32 * 32.0,
+                inner / 3.0 - 6.0,
+                28.0,
+            ),
+            EditBtn::Filter(i),
+            label.to_string(),
+        ));
+    }
+    // Export options: format / size cap / resampler (cycle).
+    let size_label = if app.export_max_dim == 0 {
+        "Full size".to_string()
+    } else {
+        format!("Max {}px", app.export_max_dim)
+    };
+    let options = [
+        (
+            EditBtn::Format,
+            app.export_format.extension().to_uppercase(),
+        ),
+        (EditBtn::MaxDim, size_label),
+        (EditBtn::ResampleKind, app.resample.label().to_string()),
+    ];
+    for (i, (btn, label)) in options.into_iter().enumerate() {
+        out.push((
+            Rect::new(
+                x + i as f32 * (inner / 3.0),
+                y + 228.0,
+                inner / 3.0 - 6.0,
+                30.0,
+            ),
+            btn,
+            label,
+        ));
+    }
     out.push((
-        Rect::new(x, y + 122.0, inner, 38.0),
+        Rect::new(x, y + 264.0, inner, 36.0),
         EditBtn::Export,
-        "Export edited copy (PPM)".to_string(),
+        format!(
+            "Export edited copy ({})",
+            app.export_format.extension().to_uppercase()
+        ),
     ));
     out
 }
@@ -1459,7 +2123,7 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
     text.draw(p, &state, x, panel.y() + 54.0, 12.0, theme.text_muted);
 
     // Histogram of the edited preview.
-    let hist_rect = Rect::new(x, panel.y() + 66.0, panel.width() - 32.0, 92.0);
+    let hist_rect = Rect::new(x, panel.y() + 60.0, panel.width() - 32.0, 66.0);
     p.rounded_rect(hist_rect, 10.0, Color::rgb(0x14, 0x16, 0x1c));
     if let Some(preview) = app.edited_preview() {
         let hist = Histogram::compute(&preview);
@@ -1501,6 +2165,18 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
             ("Straighten", stack.straighten_deg, -15.0, 15.0)
         };
         let row_y = layout.sliders_top + i as f32 * layout.slider_row_h;
+        if i == app.edit_focus {
+            p.rounded_rect(
+                Rect::new(
+                    x - 6.0,
+                    row_y - 3.0,
+                    panel.width() - 20.0,
+                    layout.slider_row_h,
+                ),
+                7.0,
+                ACCENT.with_alpha(28),
+            );
+        }
         text.draw(p, label, x, row_y + 14.0, 12.5, theme.text);
         let track = edit_slider_track(&layout, i);
         let frac = ((value - min) / (max - min)).clamp(0.0, 1.0);
@@ -1561,14 +2237,25 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
         );
     }
 
+    // Filter heading above the chips.
+    text.draw(
+        p,
+        &format!("Filter · {}", app.filter.label()),
+        x,
+        layout.sliders_top + 10.0 * layout.slider_row_h + 8.0 + 122.0,
+        12.0,
+        theme.text_muted,
+    );
     // Buttons.
-    for (r, btn, label) in edit_buttons(&layout) {
+    for (r, btn, label) in edit_buttons(app, &layout) {
         let enabled = match btn {
             EditBtn::Undo => app.history.can_undo(),
             EditBtn::Redo => app.history.can_redo(),
             _ => true,
         };
-        let accent = btn == EditBtn::Export || (btn == EditBtn::Compare && app.compare_before);
+        let accent = btn == EditBtn::Export
+            || (btn == EditBtn::Compare && app.compare_before)
+            || matches!(btn, EditBtn::Filter(i) if FILTERS[i].0 == app.filter);
         let style = if accent {
             suite::Btn::Accent
         } else {
@@ -1593,7 +2280,7 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
         };
         text.centered(p, &label, r, 12.5, color);
     }
-    let crop_label = if stack.crop.is_full() {
+    let _crop_label = if stack.crop.is_full() {
         "Crop: full frame".to_string()
     } else {
         let (ow, oh) = app
@@ -1603,14 +2290,214 @@ fn draw_edit_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32) 
             .unwrap_or((0, 0));
         format!("Crop output: {ow} × {oh} px")
     };
+}
+
+/// Info-panel Library curation card layout (favorite, stars,
+/// tag entry, add-to-album), shared by drawing and input.
+struct CurationLayout {
+    card: Rect,
+    favorite: Rect,
+    stars: [Rect; 5],
+    tag_field: Rect,
+    tag_add: Rect,
+    album: Rect,
+}
+
+fn curation_layout(panel: Rect, bottom: f32) -> CurationLayout {
+    let card = Rect::new(
+        panel.x() + 14.0,
+        bottom - 192.0,
+        panel.width() - 28.0,
+        178.0,
+    );
+    let x = card.x() + 14.0;
+    let inner = card.width() - 28.0;
+    CurationLayout {
+        card,
+        favorite: Rect::new(x, card.y() + 36.0, 118.0, 34.0),
+        stars: std::array::from_fn(|i| {
+            Rect::new(x + 128.0 + i as f32 * 26.0, card.y() + 36.0, 24.0, 34.0)
+        }),
+        tag_field: Rect::new(x, card.y() + 94.0, inner - 66.0, 34.0),
+        tag_add: Rect::new(x + inner - 58.0, card.y() + 94.0, 58.0, 34.0),
+        album: Rect::new(x, card.y() + 136.0, inner, 34.0),
+    }
+}
+
+fn draw_curation(app: &App, text: &Text, p: &mut Painter, panel: Rect, bottom: f32) {
+    let theme = app.theme;
+    let layout = curation_layout(panel, bottom);
+    let card = layout.card;
+    p.rounded_rect(
+        card,
+        12.0,
+        if theme.is_glass() {
+            Color::WHITE.with_alpha(22)
+        } else {
+            theme.control
+        },
+    );
+    p.border(card, 12.0, 1.0, theme.border);
     text.draw(
         p,
-        &crop_label,
-        x,
-        layout.sliders_top + 10.0 * layout.slider_row_h + 8.0 + 178.0,
+        "Library",
+        card.x() + 14.0,
+        card.y() + 24.0,
+        14.0,
+        theme.text,
+    );
+    let entry = app.current_entry();
+    let favorite = entry.map(|e| e.favorite).unwrap_or(false);
+    let rating = entry.map(|e| e.rating).unwrap_or(0);
+    let tags = entry.map(|e| e.tags.clone()).unwrap_or_default();
+    // Favorite toggle.
+    let style = if favorite {
+        suite::Btn::Accent
+    } else {
+        suite::Btn::Normal
+    };
+    suite::button_surface(
+        p,
+        layout.favorite,
+        style,
+        &suite::palette(theme.kind),
+        suite::BtnState {
+            hover: layout.favorite.contains(app.hover),
+            ..Default::default()
+        },
+    );
+    text.centered(
+        p,
+        if favorite { "Favorited" } else { "Favorite" },
+        layout.favorite,
+        12.5,
+        if favorite { Color::WHITE } else { theme.text },
+    );
+    // Star rating (drawn stars; click again to clear).
+    for (i, r) in layout.stars.iter().enumerate() {
+        let filled = (i as u8) < rating;
+        draw_star(
+            p,
+            r.center(),
+            10.0,
+            if filled {
+                ACCENT
+            } else {
+                theme.text_faint.with_alpha(120)
+            },
+        );
+    }
+    let tag_line = if tags.is_empty() {
+        "No tags yet".to_string()
+    } else {
+        tags.iter()
+            .map(|t| format!("#{t}"))
+            .collect::<Vec<_>>()
+            .join("  ")
+    };
+    let tag_line = text.fit(&tag_line, 12.0, card.width() - 28.0);
+    text.draw(
+        p,
+        &tag_line,
+        card.x() + 14.0,
+        card.y() + 86.0,
         12.0,
         theme.text_muted,
     );
+    // Tag entry field + Add.
+    let field = layout.tag_field;
+    p.rounded_rect(field, 9.0, theme.surface);
+    p.border(
+        field,
+        9.0,
+        if app.tag_focus { 1.8 } else { 1.0 },
+        if app.tag_focus { ACCENT } else { theme.border },
+    );
+    let shown = if app.tag_text.is_empty() {
+        "Add a tag".to_string()
+    } else {
+        app.tag_text.clone()
+    };
+    let shown = text.fit(&shown, 12.5, field.width() - 24.0);
+    text.draw(
+        p,
+        &shown,
+        field.x() + 10.0,
+        field.center().y + 4.5,
+        12.5,
+        if app.tag_text.is_empty() {
+            theme.text_faint
+        } else {
+            theme.text
+        },
+    );
+    if app.tag_focus {
+        let cx = field.x() + 12.0 + text.width(&shown, 12.5);
+        p.line(
+            Point::new(cx, field.y() + 8.0),
+            Point::new(cx, field.bottom() - 8.0),
+            1.6,
+            ACCENT,
+        );
+    }
+    suite::button_surface(
+        p,
+        layout.tag_add,
+        suite::Btn::Normal,
+        &suite::palette(theme.kind),
+        suite::BtnState {
+            hover: layout.tag_add.contains(app.hover),
+            ..Default::default()
+        },
+    );
+    text.centered(p, "Add", layout.tag_add, 12.5, theme.text);
+    // Add to a user album.
+    suite::button_surface(
+        p,
+        layout.album,
+        suite::Btn::Normal,
+        &suite::palette(theme.kind),
+        suite::BtnState {
+            hover: layout.album.contains(app.hover),
+            ..Default::default()
+        },
+    );
+    let album_label = if app.library.user_albums().is_empty() {
+        "Add to album (creates Keepers)".to_string()
+    } else {
+        format!(
+            "Add to album ({} album{})",
+            app.library.user_albums().len(),
+            if app.library.user_albums().len() == 1 {
+                ""
+            } else {
+                "s"
+            }
+        )
+    };
+    text.centered(p, &album_label, layout.album, 12.5, theme.text);
+}
+
+fn curation_click(app: &mut App, pt: Point, w: f32, h: f32) -> bool {
+    let top = if app.chrome { top_h() } else { 0.0 };
+    let bottom = if app.chrome { h - status_h() } else { h };
+    let panel = Rect::new(w - INFO_W, top, INFO_W, bottom - top);
+    let layout = curation_layout(panel, bottom);
+    if layout.favorite.contains(pt) {
+        app.toggle_favorite();
+    } else if let Some(i) = layout.stars.iter().position(|r| r.contains(pt)) {
+        app.set_current_rating(i as u8 + 1);
+    } else if layout.tag_field.contains(pt) {
+        app.tag_focus = true;
+        app.search_focus = false;
+    } else if layout.tag_add.contains(pt) {
+        app.add_current_tag();
+    } else if layout.album.contains(pt) {
+        app.add_current_to_album();
+    } else {
+        return false;
+    }
+    true
 }
 
 fn draw_info(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
@@ -1667,11 +2554,10 @@ fn draw_info(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             13.0,
             theme.text_muted,
         );
-        return;
     }
     let mut y = top + 88.0;
     for (label, value) in rows {
-        if y > bottom - 16.0 {
+        if y > bottom - 212.0 {
             break;
         }
         text.draw(p, &label, panel.x() + 18.0, y, 12.5, theme.text_faint);
@@ -1686,6 +2572,7 @@ fn draw_info(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             theme.border.with_alpha(90),
         );
     }
+    draw_curation(app, text, p, panel, bottom);
 }
 
 fn draw_status(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
@@ -1723,11 +2610,11 @@ fn draw_status(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     } else if app.edit_open {
         "Drag sliders · Ctrl+Z undo · Ctrl+Y redo · E close editor".into()
     } else if app.albums_open {
-        "Click an album to open it · A back to viewer".into()
+        "Search/filter above · Results opens the grid · click an album · A back".into()
     } else if app.grid {
         "Click to select · double-click or Enter to open · G back to viewer".into()
     } else {
-        "Scroll zoom · drag pan · double-click fit/100% · arrow keys navigate · I info · G gallery"
+        "Scroll zoom · drag pan · double-click fit/100% · arrows navigate · I info · V favorite · G gallery"
             .into()
     };
     let hint = text.fit(&hint, 12.5, w * 0.44);
@@ -1784,8 +2671,16 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     }
     if app.albums_open {
         let area = Rect::new(0.0, top_h(), w - right_w(app), h - top_h() - status_h());
-        let (lib, index_of) = app.photo_library();
-        for (i, album) in lib.albums().iter().enumerate() {
+        for (r, ctl, _, _) in album_controls(app, area) {
+            if r.contains(pt) {
+                album_control_click(app, ctl);
+                return;
+            }
+        }
+        app.search_focus = false;
+        let albums = app.library.albums();
+        let index_of = app.lib_index_of.clone();
+        for (i, album) in albums.iter().enumerate() {
             if album_card_rect(area, i).contains(pt) {
                 let indices: Vec<usize> = album
                     .photo_ids
@@ -1807,6 +2702,12 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     }
     if app.edit_open && x >= w - EDIT_W {
         edit_panel_click(app, pt, w, h);
+        return;
+    }
+    if app.info && x >= w - INFO_W {
+        if !curation_click(app, pt, w, h) {
+            app.tag_focus = false;
+        }
         return;
     }
     if app.grid {
@@ -1886,6 +2787,24 @@ fn edit_slider_label(index: usize) -> &'static str {
     }
 }
 
+/// Keyboard slider adjustment (Tab focuses, arrows nudge).
+fn edit_slider_nudge(app: &mut App, dir: f32) {
+    let i = app.edit_focus.min(9);
+    let stack = app.history.current();
+    let sliders = stack.adj.sliders();
+    let (value, min, max) = if i < 9 {
+        let (_, v, lo, hi) = sliders[i];
+        (v, lo, hi)
+    } else {
+        (stack.straighten_deg, -15.0, 15.0)
+    };
+    let frac = ((value - min) / (max - min) + dir * 0.04).clamp(0.0, 1.0);
+    let start = app.history.current();
+    edit_slider_value(app, i, frac);
+    app.history.commit_from(edit_slider_label(i), start);
+    app.status = format!("{} (Tab focus, arrows adjust)", edit_slider_label(i));
+}
+
 fn edit_panel_click(app: &mut App, pt: Point, w: f32, h: f32) {
     let layout = edit_layout(w, h);
     for i in 0..10 {
@@ -1904,7 +2823,7 @@ fn edit_panel_click(app: &mut App, pt: Point, w: f32, h: f32) {
             return;
         }
     }
-    for (r, btn, _) in edit_buttons(&layout) {
+    for (r, btn, _) in edit_buttons(app, &layout) {
         if !r.contains(pt) {
             continue;
         }
@@ -1933,8 +2852,10 @@ fn edit_panel_click(app: &mut App, pt: Point, w: f32, h: f32) {
                 }
             }
             EditBtn::Reset => {
-                if app.history.reset() {
-                    app.status = "Edits reset".into();
+                let had_filter = !app.filter.is_none();
+                app.filter = Filter::None;
+                if app.history.reset() || had_filter {
+                    app.status = "Edits and filter reset".into();
                     app.preview_cache = None;
                 }
             }
@@ -1952,6 +2873,43 @@ fn edit_panel_click(app: &mut App, pt: Point, w: f32, h: f32) {
             }
             EditBtn::Compare => app.compare_before = !app.compare_before,
             EditBtn::Export => app.export_edited(),
+            EditBtn::Filter(i) => {
+                app.filter = FILTERS[i].0;
+                app.preview_cache = None;
+                app.status = format!(
+                    "Filter: {} (preview + export; original untouched)",
+                    app.filter.label()
+                );
+            }
+            EditBtn::Format => {
+                app.export_format = app.export_format.next();
+                app.status = format!(
+                    "Export format {} (PNG/PPM/BMP; no JPEG encoder)",
+                    app.export_format.extension().to_uppercase()
+                );
+            }
+            EditBtn::MaxDim => {
+                app.export_max_dim = match app.export_max_dim {
+                    0 => 2048,
+                    2048 => 1024,
+                    1024 => 640,
+                    _ => 0,
+                };
+                app.status = if app.export_max_dim == 0 {
+                    "Export at full size".into()
+                } else {
+                    format!("Export capped at {}px long edge", app.export_max_dim)
+                };
+            }
+            EditBtn::ResampleKind => {
+                app.resample = match app.resample {
+                    Resample::Bicubic => Resample::AreaAverage,
+                    Resample::AreaAverage => Resample::Bilinear,
+                    Resample::Bilinear => Resample::Nearest,
+                    Resample::Nearest => Resample::Bicubic,
+                };
+                app.status = format!("Resampler: {}", app.resample.label());
+            }
             EditBtn::Aspect(i) => {
                 if let Some(img) = &app.image {
                     let preset = AspectPreset::ALL[i];
@@ -1974,6 +2932,47 @@ fn edit_panel_click(app: &mut App, pt: Point, w: f32, h: f32) {
 
 fn key(app: &mut App, key: Key, ctrl: bool, vp: Rect) -> bool {
     // Returns true to quit.
+    // Text fields (Albums search, Info tag entry) capture typing
+    // before any single-letter shortcut can fire.
+    if !ctrl && (app.search_focus || app.tag_focus) {
+        let field = if app.search_focus {
+            &mut app.search_text
+        } else {
+            &mut app.tag_text
+        };
+        match key {
+            Key::Char(c) if !c.is_control() => {
+                if field.len() < 80 {
+                    field.push(c);
+                }
+                return false;
+            }
+            Key::Space => {
+                if field.len() < 80 {
+                    field.push(' ');
+                }
+                return false;
+            }
+            Key::Backspace => {
+                field.pop();
+                return false;
+            }
+            Key::Enter => {
+                if app.search_focus {
+                    app.open_search_results();
+                } else {
+                    app.add_current_tag();
+                }
+                return false;
+            }
+            Key::Escape => {
+                app.search_focus = false;
+                app.tag_focus = false;
+                return false;
+            }
+            _ => return false,
+        }
+    }
     match key {
         Key::Escape => {
             if app.edit_open {
@@ -1988,6 +2987,9 @@ fn key(app: &mut App, key: Key, ctrl: bool, vp: Rect) -> bool {
                 app.info = false;
             }
         }
+        Key::Tab if app.edit_open => app.edit_focus = (app.edit_focus + 1) % 10,
+        Key::Left if app.edit_open => edit_slider_nudge(app, -1.0),
+        Key::Right if app.edit_open => edit_slider_nudge(app, 1.0),
         Key::Left => app.step(-1),
         Key::Right => app.step(1),
         Key::Home => app.goto(0),
@@ -2013,8 +3015,18 @@ fn key(app: &mut App, key: Key, ctrl: bool, vp: Rect) -> bool {
             'a' => app.do_action(Action::Albums, vp),
             'e' => app.do_action(Action::Edit, vp),
             'i' => app.do_action(Action::Info, vp),
+            'v' => app.toggle_favorite(),
             'r' => app.do_action(Action::Rotate, vp),
             't' => app.do_action(Action::Theme, vp),
+            'f' if app.edit_open => {
+                let cur = FILTERS
+                    .iter()
+                    .position(|(f, _)| *f == app.filter)
+                    .unwrap_or(0);
+                app.filter = FILTERS[(cur + 1) % FILTERS.len()].0;
+                app.preview_cache = None;
+                app.status = format!("Filter: {}", app.filter.label());
+            }
             'f' => app.chrome = !app.chrome,
             '+' | '=' => app.zoom_by(vp, vp.center(), 1.25),
             '-' | '_' => app.zoom_by(vp, vp.center(), 1.0 / 1.25),
@@ -2078,7 +3090,7 @@ fn parse_args() -> Args {
             "--list" => args.list = it.next().map(PathBuf::from),
             "--help" | "-h" => {
                 println!(
-                    "Crabby Image Viewer\n\nUsage: crabby-image-viewer [photo-or-folder ...]\n       crabby-image-viewer --demo\n       crabby-image-viewer --info photo.jpg\n       crabby-image-viewer --list folder\n\nKeys: scroll zoom, drag pan, double-click fit/100%, arrows navigate,\nG gallery, I EXIF info, R rotate, F immersive, T theme, Space slideshow,\n0 fit, 1 actual size, Ctrl+V paste image, Ctrl+C copy path."
+                    "Crabby Image Viewer\n\nUsage: crabby-image-viewer [photo-or-folder ...]\n       crabby-image-viewer --demo\n       crabby-image-viewer --info photo.jpg\n       crabby-image-viewer --list folder\n\nKeys: scroll zoom, drag pan, double-click fit/100%, arrows navigate,\nG gallery, A albums (search/filter), I info + library curation, V favorite,\nR rotate, F immersive, T theme, Space slideshow,\n0 fit, 1 actual size, Ctrl+V paste image, Ctrl+C copy path."
                 );
                 std::process::exit(0);
             }
@@ -2143,6 +3155,7 @@ fn main() {
             app.open_paths(paths, index);
         }
         // Extra explicit paths join the gallery too.
+        let mut joined = false;
         for extra in args.paths.iter().skip(1) {
             if extra.is_file() && !app.items.iter().any(|i| i.path.as_ref() == Some(extra)) {
                 app.items.push(Item {
@@ -2153,12 +3166,25 @@ fn main() {
                     path: Some(extra.clone()),
                     demo: None,
                 });
+                joined = true;
             }
+        }
+        if joined {
+            app.rebuild_library();
         }
     }
     match args.view.as_str() {
         "gallery" | "grid" => app.grid = true,
         "albums" => app.albums_open = true,
+        "library" => {
+            // Albums search/filter surface with a live query:
+            // demo "coast" tag, 4+ stars, sorted by rating.
+            app.albums_open = true;
+            app.search_text = "coast".into();
+            app.min_rating = 4;
+            app.sort = PhotoSort::Rating;
+            app.status = "Library search: coast, 4+ stars, sorted by rating".into();
+        }
         "edit" => {
             app.edit_open = true;
             // A representative edit so screenshots show the real
@@ -2174,7 +3200,13 @@ fn main() {
             stack.adj.vignette = 0.35;
             stack.straighten_deg = -1.5;
             app.history.apply("Crop 3:2", stack);
-            app.status = "Non-destructive edit · original untouched".into();
+            app.filter = Filter::Sharpen {
+                amount: 1.2,
+                sigma: 1.0,
+            };
+            app.export_format = ExportFormat::Png;
+            app.export_max_dim = 2048;
+            app.status = "Non-destructive edit + Sharpen filter · original untouched".into();
         }
         "exif" | "info" => app.info = true,
         "zoom" => {
@@ -2413,6 +3445,8 @@ fn main() {
                             app.fit_mode = true;
                             app.fit_pending = true;
                             app.grid = false;
+                            app.library_path = None;
+                            app.rebuild_library();
                             app.status = "Pasted image".into();
                         }
                         Err(e) => {
@@ -2449,5 +3483,103 @@ fn main() {
             draw(&mut app, &text, &mut fb, w as f32, h as f32, scale);
             window.present(fb.pixels(), pw, ph);
         }
+    }
+}
+
+#[cfg(test)]
+mod gui_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn filter_and_export_options_drive_pipeline() {
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        app.open_demo();
+        app.edit_open = true;
+        // Filter chip click path (same code as mouse).
+        let layout = edit_layout(1280.0, 800.0);
+        let (rect, _, _) = edit_buttons(&app, &layout)
+            .into_iter()
+            .find(|(_, b, _)| *b == EditBtn::Filter(8))
+            .unwrap();
+        edit_panel_click(&mut app, rect.center(), 1280.0, 800.0);
+        assert_eq!(app.filter, Filter::Invert);
+        assert!(app.edited_preview().is_some());
+        // Format / size / resample cycle honestly.
+        for btn in [EditBtn::Format, EditBtn::MaxDim, EditBtn::ResampleKind] {
+            let layout = edit_layout(1280.0, 800.0);
+            let (rect, _, _) = edit_buttons(&app, &layout)
+                .into_iter()
+                .find(|(_, b, _)| *b == btn)
+                .unwrap();
+            edit_panel_click(&mut app, rect.center(), 1280.0, 800.0);
+        }
+        assert_eq!(app.export_format, ExportFormat::Ppm);
+        assert_eq!(app.export_max_dim, 2048);
+        // Keyboard: Tab focus + arrow nudge changes a slider.
+        let before = app.history.current().adj.exposure_ev;
+        key(
+            &mut app,
+            Key::Right,
+            false,
+            Rect::new(0.0, 0.0, 900.0, 700.0),
+        );
+        assert!(app.history.current().adj.exposure_ev > before);
+    }
+
+    #[test]
+    fn library_search_curation_and_albums_drive_the_model() {
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        app.open_demo();
+        // Seeded user album + smart albums coexist.
+        assert!(app
+            .library
+            .user_albums()
+            .iter()
+            .any(|a| a.name == "Keepers" && a.photo_ids.len() == 2));
+        // Search/filter through the Albums controls (same code
+        // as mouse): "coast" + 4+ stars, sorted by rating.
+        app.albums_open = true;
+        let area = Rect::new(0.0, top_h(), 1280.0, 700.0);
+        for (r, ctl, _, _) in album_controls(&app, area) {
+            if ctl == AlbumCtl::Search {
+                click(&mut app, r.center().x, r.center().y, 1280.0, 800.0);
+            }
+        }
+        assert!(app.search_focus);
+        for c in "coast".chars() {
+            key(&mut app, Key::Char(c), false, area);
+        }
+        assert_eq!(app.search_text, "coast");
+        album_control_click(&mut app, AlbumCtl::Rating);
+        album_control_click(&mut app, AlbumCtl::Rating);
+        album_control_click(&mut app, AlbumCtl::Rating);
+        album_control_click(&mut app, AlbumCtl::Rating);
+        assert_eq!(app.min_rating, 4);
+        // dusk-coast (5) and crab-sunset (5) carry the coast tag.
+        assert_eq!(app.search_results().len(), 2);
+        key(&mut app, Key::Enter, false, area);
+        assert!(app.grid && !app.albums_open);
+        assert_eq!(app.display_indices().len(), 2);
+        // Curation through the Info card helpers.
+        app.info = true;
+        let was_favorite = app.current_entry().unwrap().favorite;
+        app.toggle_favorite();
+        assert_eq!(app.current_entry().unwrap().favorite, !was_favorite);
+        assert!(app.status.contains("demo: not saved"));
+        app.set_current_rating(3);
+        assert_eq!(app.current_entry().unwrap().rating, 3);
+        app.tag_text = "keeper".into();
+        app.add_current_tag();
+        assert!(app
+            .current_entry()
+            .unwrap()
+            .tags
+            .iter()
+            .any(|t| t == "keeper"));
+        app.new_album();
+        assert_eq!(app.library.user_albums().len(), 2);
+        // Sidecar carries the curation for real galleries.
+        let sidecar = app.library.to_sidecar();
+        assert!(sidecar.contains("keeper"));
     }
 }

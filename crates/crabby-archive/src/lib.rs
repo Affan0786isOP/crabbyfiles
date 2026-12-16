@@ -53,6 +53,23 @@ pub use probe::{probe_archive, ArchiveProbe};
 
 pub type Result<T> = std::result::Result<T, ArchiveError>;
 
+/// Hard cap on an archive opened from disk or bytes. Entries are
+/// decoded from the retained bytes, so an unbounded read of a
+/// planted multi-GB file is a memory DoS before any format
+/// validation runs. Larger archives are refused with a clear
+/// message instead of OOM-killing the app (streaming large
+/// archives is a documented follow-up, not a silent promise).
+pub const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+/// Cap on entries listed at open (matches core's extraction
+/// entry budget): a hostile central directory cannot force an
+/// unbounded listing allocation.
+pub const MAX_LISTED_ENTRIES: usize = 100_000;
+/// Create-queue expansion caps: the writer holds items in
+/// memory, so queueing a whole disk must fail loudly, not OOM.
+pub const MAX_CREATE_ITEMS: usize = 100_000;
+pub const MAX_CREATE_BYTES: u64 = 512 * 1024 * 1024;
+pub const MAX_CREATE_DEPTH: usize = 32;
+
 /// Whether an entry is password-protected, as far as we can tell
 /// without a password. `Unknown` is used where the format can hide
 /// encryption behind data we do not parse (never silently `No`).
@@ -264,7 +281,26 @@ pub struct ArchiveDoc {
 
 impl ArchiveDoc {
     pub fn open_path(path: &Path) -> Result<Self> {
-        let data = fs::read(path)?;
+        // Bounded read (metadata first, then a `take` cap so a
+        // growing file or device node cannot exhaust memory).
+        use std::io::Read as _;
+        let meta = fs::metadata(path)?;
+        if meta.is_file() && meta.len() > MAX_ARCHIVE_BYTES {
+            return Err(ArchiveError::LimitExceeded(format!(
+                "archive is {} - larger than the {} in-memory limit",
+                format_size(meta.len()),
+                format_size(MAX_ARCHIVE_BYTES)
+            )));
+        }
+        let file = fs::File::open(path)?;
+        let mut data = Vec::new();
+        file.take(MAX_ARCHIVE_BYTES + 1).read_to_end(&mut data)?;
+        if data.len() as u64 > MAX_ARCHIVE_BYTES {
+            return Err(ArchiveError::LimitExceeded(format!(
+                "archive exceeds the {} in-memory limit",
+                format_size(MAX_ARCHIVE_BYTES)
+            )));
+        }
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -275,9 +311,20 @@ impl ArchiveDoc {
     }
 
     pub fn open_bytes(display_name: String, data: Vec<u8>) -> Result<Self> {
+        if data.len() as u64 > MAX_ARCHIVE_BYTES {
+            return Err(ArchiveError::LimitExceeded(format!(
+                "archive exceeds the {} in-memory limit",
+                format_size(MAX_ARCHIVE_BYTES)
+            )));
+        }
         let format =
             detect_format(&data).ok_or(ArchiveError::Unsupported("unrecognized archive format"))?;
         let entries = build_entries(format, &data)?;
+        if entries.len() > MAX_LISTED_ENTRIES {
+            return Err(ArchiveError::LimitExceeded(format!(
+                "more than {MAX_LISTED_ENTRIES} entries; refusing possible decompression bomb"
+            )));
+        }
         let probe = probe_archive(&display_name, &data);
         Ok(Self {
             path: None,
@@ -391,13 +438,93 @@ impl ArchiveDoc {
                 "password-protected entry (decryption not supported yet)",
             ));
         }
-        read_archive_entry(&self.data, index)
+        if entry.is_link {
+            return Err(ArchiveError::UnsafePath(format!(
+                "{} (link entry)",
+                entry.name
+            )));
+        }
+        // Decompression-bomb budget on the declared sizes before
+        // any bytes are inflated into memory. (Core's decoders
+        // additionally cap while inflating.)
+        ExtractionBudget::default().check_single(entry.size, entry.packed_size)?;
+        let bytes = read_archive_entry(&self.data, index)?;
+        if bytes.len() as u64 != entry.size {
+            return Err(ArchiveError::Invalid(
+                "decoded entry size does not match the listing",
+            ));
+        }
+        Ok(bytes)
+    }
+
+    /// Bounded text preview of one entry for the GUI: decodes
+    /// through [`ArchiveDoc::read_entry`] (so every containment
+    /// and budget check applies), then classifies the first
+    /// `max_bytes`. Binary entries are reported as binary with
+    /// a hex head, never lossy-rendered as if they were text.
+    pub fn preview_entry(&self, index: usize, max_bytes: usize) -> Result<EntryPreview> {
+        let entry = self
+            .entries
+            .get(index)
+            .ok_or(ArchiveError::Invalid("archive entry index"))?;
+        if entry.is_dir {
+            return Ok(EntryPreview::Directory);
+        }
+        let bytes = self.read_entry(index)?;
+        let head = &bytes[..bytes.len().min(max_bytes)];
+        let truncated = bytes.len() > head.len();
+        // Text = valid UTF-8 with no NUL/control bytes (tab and
+        // newlines allowed). A multi-byte char split at the cap
+        // is trimmed, not misclassified as binary.
+        let text_head = match std::str::from_utf8(head) {
+            Ok(t) => Some(t),
+            Err(e) if e.valid_up_to() > 0 && truncated => {
+                std::str::from_utf8(&head[..e.valid_up_to()]).ok()
+            }
+            Err(_) => None,
+        };
+        let is_text = text_head.is_some_and(|t| {
+            !t.chars()
+                .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        });
+        if is_text {
+            Ok(EntryPreview::Text {
+                text: text_head.unwrap_or_default().to_string(),
+                truncated,
+                total_bytes: bytes.len() as u64,
+            })
+        } else {
+            let hex = head[..head.len().min(256)]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            Ok(EntryPreview::Binary {
+                hex_head: hex,
+                total_bytes: bytes.len() as u64,
+            })
+        }
     }
 
     /// Integrity-test every file entry: fully decode it (ZIP/7z CRC
     /// checks run inside core) and compare decoded length with the
     /// listed size. Encrypted entries are reported, not decoded.
     pub fn test_integrity(&self) -> IntegrityReport {
+        // Whole-archive bomb budget first: testing must never
+        // inflate more than extraction would be allowed to
+        // write. Entries past the budget are reported FAILED
+        // with the limit, not decoded.
+        let mut budget = ExtractionBudget::default();
+        let mut budget_error: Option<String> = None;
+        for entry in &self.entries {
+            if entry.is_dir || entry.encryption.is_encrypted() || entry.is_link {
+                continue;
+            }
+            if let Err(e) = budget.check_entry(entry.size, entry.packed_size) {
+                budget_error = Some(e.to_string());
+                break;
+            }
+        }
         let mut results = Vec::new();
         for entry in &self.entries {
             let status = if entry.is_dir {
@@ -406,6 +533,8 @@ impl ArchiveDoc {
                 EntryStatus::EncryptedSkipped
             } else if entry.is_link {
                 EntryStatus::LinkSkipped
+            } else if let Some(e) = &budget_error {
+                EntryStatus::Failed(format!("not tested: {e}"))
             } else {
                 match read_archive_entry(&self.data, entry.index) {
                     Ok(bytes) if bytes.len() as u64 == entry.size => EntryStatus::Ok,
@@ -508,6 +637,30 @@ impl ArchiveDoc {
                 ));
             }
         }
+        // Verify pass: decode every file entry (CRC checks run
+        // inside core) and confirm the decoded length matches
+        // the listing *before* writing anything, so a corrupt
+        // or size-lying entry aborts the whole extraction
+        // unwritten instead of leaving a partial tree. Decoded
+        // bytes are discarded here and re-decoded on write, so
+        // memory stays bounded by the largest single entry.
+        // (I/O errors during the write pass itself can still
+        // leave earlier files in place; that is reported, not
+        // hidden.)
+        for (entry, path) in &plan {
+            if entry.is_dir {
+                continue;
+            }
+            if path.exists() && overwrite == Overwrite::Skip {
+                continue;
+            }
+            let bytes = read_archive_entry(&self.data, entry.index)?;
+            if bytes.len() as u64 != entry.size {
+                return Err(ArchiveError::Invalid(
+                    "decoded entry size does not match the listing",
+                ));
+            }
+        }
         let mut report = ExtractReport::default();
         for (entry, path) in plan {
             if entry.is_dir {
@@ -519,6 +672,11 @@ impl ArchiveDoc {
                 continue;
             }
             let bytes = read_archive_entry(&self.data, entry.index)?;
+            if bytes.len() as u64 != entry.size {
+                return Err(ArchiveError::Invalid(
+                    "decoded entry size does not match the listing",
+                ));
+            }
             let written = write_contained_file(&dest, &entry.name, &bytes)?;
             report.bytes_written += bytes.len() as u64;
             report.written.push(written);
@@ -601,6 +759,21 @@ impl IntegrityReport {
         }
         s
     }
+}
+
+/// Result of [`ArchiveDoc::preview_entry`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EntryPreview {
+    Directory,
+    Text {
+        text: String,
+        truncated: bool,
+        total_bytes: u64,
+    },
+    Binary {
+        hex_head: String,
+        total_bytes: u64,
+    },
 }
 
 fn build_entries(format: ArchiveFormat, data: &[u8]) -> Result<Vec<EntryView>> {
@@ -926,6 +1099,10 @@ pub enum QueueState {
     Ready,
     Missing,
     Duplicate,
+    /// Symlinks are never followed into a new archive (the
+    /// target could be anywhere); shown in the queue so the
+    /// user sees why it will not be included.
+    Symlink,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -955,7 +1132,11 @@ impl DropQueue {
             if self.items.iter().any(|i| &i.path == path) {
                 continue;
             }
-            let meta = fs::metadata(path).ok();
+            // symlink_metadata, not metadata: a queued symlink
+            // must be marked, not silently followed (its target
+            // may live outside what the user meant to share).
+            let meta = fs::symlink_metadata(path).ok();
+            let is_symlink = meta.as_ref().is_some_and(|m| m.file_type().is_symlink());
             let archive_name = path
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -971,6 +1152,8 @@ impl DropQueue {
                 size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
                 state: if meta.is_none() {
                     QueueState::Missing
+                } else if is_symlink {
+                    QueueState::Symlink
                 } else if duplicate_name {
                     QueueState::Duplicate
                 } else {
@@ -985,6 +1168,18 @@ impl DropQueue {
     pub fn remove(&mut self, index: usize) -> bool {
         if index < self.items.len() {
             self.items.remove(index);
+            // Removing the first of two same-name items promotes
+            // the duplicate back to Ready; without this it stayed
+            // excluded forever with no way to fix it in the GUI.
+            let mut seen: Vec<String> = Vec::new();
+            for item in &mut self.items {
+                if item.state == QueueState::Duplicate && !seen.contains(&item.archive_name) {
+                    item.state = QueueState::Ready;
+                }
+                if item.state == QueueState::Ready {
+                    seen.push(item.archive_name.clone());
+                }
+            }
             true
         } else {
             false
@@ -1017,8 +1212,16 @@ impl DropQueue {
     pub fn expand(&self) -> Result<(Vec<CreateItem>, Vec<String>)> {
         let mut out = Vec::new();
         let mut warnings = Vec::new();
+        let mut total_bytes: u64 = 0;
         for item in self.items.iter().filter(|i| i.state == QueueState::Ready) {
-            expand_path(&item.path, &item.archive_name, &mut out, &mut warnings)?;
+            expand_path(
+                &item.path,
+                &item.archive_name,
+                0,
+                &mut total_bytes,
+                &mut out,
+                &mut warnings,
+            )?;
         }
         Ok((out, warnings))
     }
@@ -1036,7 +1239,13 @@ impl DropQueue {
             .write(true)
             .create_new(true)
             .open(out_path)?;
-        file.write_all(&bytes)?;
+        // A failed write must not leave a truncated archive
+        // that looks like a finished one.
+        if let Err(e) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(out_path);
+            return Err(e.into());
+        }
         Ok((bytes.len() as u64, warnings))
     }
 }
@@ -1044,9 +1253,21 @@ impl DropQueue {
 fn expand_path(
     path: &Path,
     archive_name: &str,
+    depth: usize,
+    total_bytes: &mut u64,
     out: &mut Vec<CreateItem>,
     warnings: &mut Vec<String>,
 ) -> Result<()> {
+    if depth > MAX_CREATE_DEPTH {
+        return Err(ArchiveError::LimitExceeded(format!(
+            "folder nesting deeper than {MAX_CREATE_DEPTH} levels"
+        )));
+    }
+    if out.len() >= MAX_CREATE_ITEMS {
+        return Err(ArchiveError::LimitExceeded(format!(
+            "more than {MAX_CREATE_ITEMS} items queued for one archive"
+        )));
+    }
     let meta = fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() {
         warnings.push(format!("skipped symlink: {}", path.display()));
@@ -1067,16 +1288,75 @@ fn expand_path(
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            expand_path(&child, &format!("{archive_name}/{name}"), out, warnings)?;
+            expand_path(
+                &child,
+                &format!("{archive_name}/{name}"),
+                depth + 1,
+                total_bytes,
+                out,
+                warnings,
+            )?;
         }
     } else {
+        // Bounded, no-follow read: check the declared size
+        // against the create budget first, then read through a
+        // cap. On Unix O_NOFOLLOW closes the race where the
+        // file is swapped for a symlink after the metadata
+        // check above.
+        *total_bytes = total_bytes
+            .checked_add(meta.len())
+            .ok_or_else(|| ArchiveError::LimitExceeded("queued size overflow".to_string()))?;
+        if *total_bytes > MAX_CREATE_BYTES {
+            return Err(ArchiveError::LimitExceeded(format!(
+                "queued files exceed the {} in-memory create limit",
+                format_size(MAX_CREATE_BYTES)
+            )));
+        }
+        use std::io::Read as _;
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.custom_flags(libc_o_nofollow());
+        }
+        let file = opts.open(path)?;
+        let mut data = Vec::new();
+        file.take(meta.len() + 1).read_to_end(&mut data)?;
+        if data.len() as u64 > meta.len() {
+            return Err(ArchiveError::Invalid("file grew while queueing; try again"));
+        }
         out.push(CreateItem {
             archive_name: archive_name.to_string(),
-            data: fs::read(path)?,
+            data,
             is_dir: false,
         });
     }
     Ok(())
+}
+
+/// `O_NOFOLLOW` without a libc dependency (pure-Rust policy):
+/// Linux 0400000, macOS/BSD 0x0100.
+#[cfg(unix)]
+fn libc_o_nofollow() -> i32 {
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    {
+        0x0100
+    }
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )))]
+    {
+        0o400000
+    }
 }
 
 /// True when a dropped/picked path looks like an archive we can open
@@ -1551,5 +1831,97 @@ mod agent_audit_tests {
         assert!(summary.contains("LZMA2 (2)"), "{summary}");
         assert!(summary.contains("2 solid"), "{summary}");
         assert!(!doc.has_encrypted());
+    }
+
+    #[test]
+    fn preview_classifies_text_binary_and_dir() {
+        let doc = sample_archive();
+        let dir_idx = doc.entries.iter().position(|e| e.is_dir).unwrap();
+        assert_eq!(
+            doc.preview_entry(dir_idx, 1024).unwrap(),
+            EntryPreview::Directory
+        );
+        let txt_idx = doc
+            .entries
+            .iter()
+            .position(|e| e.name.ends_with("readme.txt"))
+            .unwrap();
+        match doc.preview_entry(txt_idx, 32).unwrap() {
+            EntryPreview::Text {
+                text,
+                truncated,
+                total_bytes,
+            } => {
+                assert!(text.contains("Crabby Archive sample"));
+                assert!(truncated);
+                assert!(total_bytes > 32);
+            }
+            other => panic!("expected text preview, got {other:?}"),
+        }
+        let bin = doc_with(&[("blob.bin", &[0u8, 1, 2, 0xff, 0xfe][..])]);
+        match bin.preview_entry(0, 1024).unwrap() {
+            EntryPreview::Binary {
+                hex_head,
+                total_bytes,
+            } => {
+                assert!(hex_head.starts_with("00 01 02 ff fe"), "{hex_head}");
+                assert_eq!(total_bytes, 5);
+            }
+            other => panic!("expected binary preview, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extract_size_lying_entry_writes_nothing() {
+        // Second entry's listing lies about its decoded size:
+        // the verify pass must abort before the first (good)
+        // entry is written.
+        let dir = tempdir("size-lying");
+        let dest = dir.join("out");
+        let mut doc = doc_with(&[("good.txt", b"good"), ("bad.txt", b"bad")]);
+        doc.entries[1].size += 1;
+        assert!(doc.extract_all(&dest, Overwrite::Replace).is_err());
+        assert!(!dest.join("good.txt").exists());
+        assert!(!dest.join("bad.txt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn integrity_test_refuses_bomb_budget_without_decoding() {
+        let mut doc = doc_with(&[("bomb.bin", b"tiny")]);
+        doc.entries[0].size = 500 * 1024 * 1024;
+        doc.entries[0].packed_size = Some(1024);
+        let report = doc.test_integrity();
+        assert_eq!(report.ok_count(), 0);
+        assert!(report.summary().contains("FAILED"), "{}", report.summary());
+        // read_entry applies the same budget.
+        assert!(doc.read_entry(0).is_err());
+    }
+
+    #[test]
+    fn queue_duplicate_promoted_on_remove_and_symlink_marked() {
+        let dir = tempdir("queue-promote");
+        let a = dir.join("a");
+        let b = dir.join("b");
+        fs::create_dir_all(&a).unwrap();
+        fs::create_dir_all(&b).unwrap();
+        fs::write(a.join("same.txt"), b"one").unwrap();
+        fs::write(b.join("same.txt"), b"two").unwrap();
+        let mut queue = DropQueue::new();
+        queue.add_paths(&[a.join("same.txt"), b.join("same.txt")]);
+        assert_eq!(queue.items[0].state, QueueState::Ready);
+        assert_eq!(queue.items[1].state, QueueState::Duplicate);
+        assert!(queue.remove(0));
+        assert_eq!(queue.items[0].state, QueueState::Ready);
+        assert_eq!(queue.ready_count(), 1);
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.txt");
+            std::os::unix::fs::symlink(a.join("same.txt"), &link).unwrap();
+            queue.add_paths(&[link]);
+            assert_eq!(queue.items.last().unwrap().state, QueueState::Symlink);
+            assert_eq!(queue.ready_count(), 1, "symlink never counts as ready");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

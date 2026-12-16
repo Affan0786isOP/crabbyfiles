@@ -14,9 +14,13 @@
 //! Keyboard: typing edits the current surface, Enter commits /
 //! new paragraph / next slide, arrows move selection,
 //! Ctrl+O opens the in-window path prompt (read-only import),
-//! Ctrl+Z undo, Ctrl+Y redo, Ctrl+S saves the Crabby format
-//! file for the current surface into the working directory,
-//! Tab cycles Writer -> Sheets -> Slides, Esc cancels/dismisses.
+//! Ctrl+N new (asks before discarding unsaved edits), Ctrl+F
+//! Find in Writer, Ctrl+B/I/U bold/italic/underline,
+//! Ctrl+Z undo, Ctrl+Y / Ctrl+Shift+Z redo, Ctrl+S saves the
+//! Crabby format file for the current surface into the working
+//! directory, Delete clears a cell / deletes a shape, Home/End
+//! jump to the ends, Tab cycles Writer -> Sheets -> Slides,
+//! Esc cancels/dismisses.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -40,6 +44,9 @@ struct Args {
     /// `--open-prompt [initial]`: start with the in-window Open
     /// prompt up (screenshot QA / keyboard-first launch).
     open_prompt: Option<String>,
+    /// `--find-prompt[=<initial>]`: start with Writer Find up
+    /// (screenshot QA / keyboard-first launch).
+    find_prompt: Option<String>,
     render: Option<String>,
     help: bool,
 }
@@ -56,6 +63,7 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
         open: None,
         extra_files: Vec::new(),
         open_prompt: None,
+        find_prompt: None,
         render: None,
         help: false,
     };
@@ -89,6 +97,9 @@ fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
             "--render" => a.render = Some(value("--render", inline, &mut it)?),
             "--open-prompt" => {
                 a.open_prompt = Some(inline.unwrap_or_default());
+            }
+            "--find-prompt" => {
+                a.find_prompt = Some(inline.unwrap_or_default());
             }
             other if !other.starts_with('-') => {
                 // Positional file: how .desktop %F / file-manager
@@ -133,9 +144,11 @@ Usage: crabby-office [--app writer|sheets|slides]
   --help          This text
 
 Keyboard: typing edits, Enter commits, arrows move selection,
-Ctrl+Z/Y undo/redo, Ctrl+S saves the Crabby format file,
-Tab cycles the three apps. Honest limits: Office import is
-read-only and partial — see crates/crabby-office/GAPS.md.
+Ctrl+O open, Ctrl+N new (unsaved edits ask first), Ctrl+F find
+(Writer), Ctrl+B/I/U formatting, Ctrl+Z/Y undo/redo, Ctrl+S
+saves the Crabby format file, Delete clears/deletes, Home/End
+jump, Tab cycles the three apps. Honest limits: Office import
+is read-only and partial — see crates/crabby-office/GAPS.md.
 ";
 
 fn main() {
@@ -196,9 +209,41 @@ fn main() {
             );
         }
     }
+    // Screenshot QA: CRABBY_OFFICE_RIBBON=0..4 selects a ribbon
+    // tab; Sheets demo render shows two worksheet tabs.
+    if let Ok(v) = std::env::var("CRABBY_OFFICE_RIBBON") {
+        if let Ok(i) = v.parse::<usize>() {
+            app.ribbon_tab = i.min(4);
+        }
+    }
+    if render.is_some() && demo && app.mode == crabby_office::ui::AppMode::Sheets {
+        app.add_sheet();
+        app.switch_sheet(0);
+        app.status =
+            "Demo workbook: two sheets on the bottom tabs; Save/Export write the active sheet."
+                .into();
+    }
     if let Some(initial) = &args.open_prompt {
         app.begin_open();
         app.open_prompt = Some(initial.clone());
+    }
+    if let Some(initial) = &args.find_prompt {
+        app.mode = AppMode::Writer;
+        app.begin_find();
+        app.find_prompt = Some(initial.clone());
+        if !initial.is_empty() {
+            app.confirm_find();
+        }
+    }
+    // Screenshot QA: CRABBY_OFFICE_QA=unsaved shows the
+    // unsaved-changes confirmation over an edited demo document.
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("sheet2") {
+        // Screenshot QA: second worksheet tab active.
+        app.switch_sheet(1);
+    }
+    if std::env::var("CRABBY_OFFICE_QA").as_deref() == Ok("unsaved") {
+        app.type_text(" (edited)");
+        app.activate("act:new");
     }
     let text = Text::load();
 
@@ -231,6 +276,7 @@ fn main() {
     };
     let (mut w, mut h) = window.size();
     let mut dirty = true;
+    let mut shown_title = String::new();
     loop {
         match window.next_event(Duration::from_millis(120)) {
             Some(Event::Close) => break,
@@ -266,24 +312,44 @@ fn main() {
                     PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'o') => {
                         app.activate("act:open")
                     }
+                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'n') => {
+                        app.activate("act:new")
+                    }
+                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'f') => {
+                        app.activate("act:find")
+                    }
+                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'b') => {
+                        app.activate("act:bold")
+                    }
+                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'i') => {
+                        app.activate("act:italic")
+                    }
+                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'u') => {
+                        app.activate("act:underline")
+                    }
                     PKey::Escape => app.escape(),
+                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'z') && modifiers.shift => {
+                        app.activate("act:redo")
+                    }
                     PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'z') => {
                         app.activate("act:undo")
                     }
                     PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'y') => {
                         app.activate("act:redo")
                     }
-                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'s') => {
-                        let (name, payload) = app.save_payload();
-                        match std::fs::write(&name, payload) {
-                            Ok(()) => {
-                                app.status = format!("Saved {name} in the working directory.")
-                            }
-                            Err(e) => app.status = format!("Save failed: {e}"),
-                        }
+                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'s') => app.save_to_disk(),
+                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'e') => {
+                        app.export_to_disk()
                     }
+                    PKey::PageDown if primary => app.activate("act:sheet-next"),
+                    PKey::PageUp if primary => app.activate("act:sheet-prev"),
                     PKey::Enter => app.enter(),
                     PKey::Backspace => app.backspace(),
+                    PKey::Delete => app.delete_key(),
+                    PKey::Home => app.home_end(false),
+                    PKey::End => app.home_end(true),
+                    PKey::PageDown => app.move_selection(0, 1),
+                    PKey::PageUp => app.move_selection(0, -1),
                     PKey::Tab => {
                         app.mode = match app.mode {
                             AppMode::Writer => AppMode::Sheets,
@@ -303,6 +369,11 @@ fn main() {
             _ => {}
         }
         if dirty {
+            let title = app.title();
+            if title != shown_title {
+                window.set_title(&title);
+                shown_title = title;
+            }
             let scale = window.scale_factor();
             let (pw, ph) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
             let mut fb = Framebuffer::new(pw.max(1), ph.max(1));

@@ -14,6 +14,18 @@
 //! folder arguments the catalog is built-in demo data (stub
 //! output) and the title bar labels it "Demo data".
 //!
+//! Real folders restore the previous session (playlists, recently
+//! played, queue + position, volume/mute, shuffle/repeat) from a
+//! local state file (`persist`, `--state PATH` /
+//! `CRABBY_MEDIA_STATE`, `--no-state` disables) and never autoplay
+//! on launch: the restored queue starts paused. The action chips
+//! under the view title play / queue-next / add to playlist /
+//! create playlists; the list scrolls (wheel, PageUp/PageDown);
+//! search is click-to-focus (Ctrl+F), Space toggles playback only
+//! when search is not focused, M mutes, and the CC pill cycles
+//! subtitle tracks. `--help` lists usage; unknown options are an
+//! error instead of being scanned as folders.
+//!
 //! Usage: crabby-media [folder ...]   (scan real folders)
 //!        crabby-media --probe <file> [--resample <hz>] [--dump-pcm <f>]
 //!        [--dump-frame <f.ppm>] (decode headlessly, print stats)
@@ -34,6 +46,7 @@ use crabby_media::analysis::{
     WaveBucket,
 };
 use crabby_media::demo::demo_library;
+use crabby_media::persist;
 use crabby_media::smart::{
     presets as smart_presets, stats_from_recent, SmartPlaylist, StatsMap, TrackStats,
 };
@@ -194,6 +207,13 @@ struct App {
     spec_label: String,
     demo: bool,
     status: String,
+    /// First visible row index (wheel / PageUp / PageDown).
+    scroll: usize,
+    playlist_selected: usize,
+    search_focus: bool,
+    /// Local session state file (real folders only).
+    state_path: Option<PathBuf>,
+    state_dirty_since: Option<Instant>,
     last_click: Option<(u64, Instant)>,
     /// Open video decoder for the current track, cached by id.
     video_dec: RefCell<Option<(u64, VideoDecoder)>>,
@@ -202,6 +222,9 @@ struct App {
     video_frame: RefCell<Option<(u64, usize, render::image::Image, String)>>,
     /// Parsed subtitle cue sheet for the current track.
     cue_sheet: RefCell<Option<(u64, usize, CueSheet)>>,
+    /// Decoded cover art for the current track, cached by id
+    /// (None image = track has no decodable art).
+    cover_img: RefCell<Option<(u64, Option<render::image::Image>)>>,
 }
 
 fn now_secs() -> u64 {
@@ -212,7 +235,7 @@ fn now_secs() -> u64 {
 }
 
 impl App {
-    fn new(view: View, kind: ThemeKind, folders: &[PathBuf]) -> Self {
+    fn new(view: View, kind: ThemeKind, folders: &[PathBuf], state_path: Option<PathBuf>) -> Self {
         let (library, playlists, demo, status) = if folders.is_empty() {
             let (lib, playlists) = demo_library();
             (lib, playlists, true, "Demo catalog loaded".to_string())
@@ -252,10 +275,16 @@ impl App {
             selected: None,
             demo,
             status,
+            scroll: 0,
+            playlist_selected: 0,
+            search_focus: false,
+            state_path: if demo { None } else { state_path },
+            state_dirty_since: None,
             last_click: None,
             video_dec: RefCell::new(None),
             video_frame: RefCell::new(None),
             cue_sheet: RefCell::new(None),
+            cover_img: RefCell::new(None),
         };
         // Start on the first playlist (or first tracks) so the
         // now-playing bar and queue show real model state.
@@ -294,17 +323,162 @@ impl App {
                 );
             }
         }
-        if !queue.is_empty() {
-            app.player
-                .play_queue(&app.library, queue, 0, &mut app.recent, now_secs());
-            // Screenshot-friendly position; harmless in live use.
-            if app.demo {
+        if app.demo {
+            if !queue.is_empty() {
+                app.player
+                    .play_queue(&app.library, queue, 0, &mut app.recent, now_secs());
+                // Screenshot-friendly position; harmless in live use.
                 app.player.seek(&app.library, 134.0);
+                app.selected = app.player.current_id();
+            }
+        } else {
+            // Real folders: restore the saved session when present
+            // and never autoplay on launch.
+            let mut restored = false;
+            if let Some(path) = app.state_path.clone() {
+                if path.exists() {
+                    match persist::load(&path) {
+                        Ok(state) => {
+                            let report = persist::apply(
+                                &state,
+                                &app.library,
+                                &mut app.playlists,
+                                &mut app.recent,
+                                &mut app.player,
+                            );
+                            let dropped = report.playlist_tracks_dropped
+                                + report.recent_dropped
+                                + report.queue_dropped;
+                            app.status = format!(
+                                "{} - session restored ({} playlists{}), paused",
+                                app.status,
+                                report.playlists,
+                                if dropped > 0 {
+                                    format!(", {dropped} missing files dropped")
+                                } else {
+                                    String::new()
+                                }
+                            );
+                            restored = true;
+                        }
+                        Err(e) => {
+                            app.status = format!("{} - saved session unreadable: {e}", app.status);
+                        }
+                    }
+                }
+            }
+            if !restored && !queue.is_empty() {
+                let first = queue.first().copied();
+                app.player.restore_queue(queue, first);
             }
             app.selected = app.player.current_id();
         }
         app.refresh_analysis();
         app
+    }
+
+    /// Mark session state for a debounced save (real folders only).
+    fn mark_state_dirty(&mut self) {
+        if self.state_path.is_some() {
+            self.state_dirty_since = Some(Instant::now());
+        }
+    }
+
+    fn save_state_now(&mut self) {
+        self.state_dirty_since = None;
+        if let Some(path) = &self.state_path {
+            let state =
+                persist::capture(&self.library, &self.playlists, &self.recent, &self.player);
+            if let Err(e) = persist::save(&state, path) {
+                self.status = format!("Session save failed: {e}");
+            }
+        }
+    }
+
+    fn state_tick(&mut self) {
+        if let Some(since) = self.state_dirty_since {
+            if since.elapsed() >= Duration::from_millis(800) {
+                self.save_state_now();
+            }
+        }
+    }
+
+    fn selected_playlist(&mut self) -> usize {
+        if self.playlists.is_empty() {
+            self.playlists.push(Playlist::new("My Playlist"));
+        }
+        self.playlist_selected = self.playlist_selected.min(self.playlists.len() - 1);
+        self.playlist_selected
+    }
+
+    /// Action chips under the view title. Indices match
+    /// `action_labels`.
+    fn action(&mut self, i: usize) {
+        match i {
+            0 => {
+                if let Some(id) = self.selected {
+                    self.play_track(id);
+                } else {
+                    self.status = "Select a track first.".into();
+                }
+            }
+            1 => {
+                if let Some(id) = self.selected {
+                    self.player.enqueue(id, true);
+                    self.status = format!(
+                        "Play next: {}",
+                        self.library.get(id).map(|t| t.title.as_str()).unwrap_or("")
+                    );
+                    self.mark_state_dirty();
+                }
+            }
+            2 if self.view == View::Playlists => {
+                if let Some(id) = self.selected {
+                    let idx = self.selected_playlist();
+                    let removed = self.playlists[idx].remove_all(id);
+                    self.status = if removed > 0 {
+                        format!("Removed from {}", self.playlists[idx].name)
+                    } else {
+                        "Track is not in this playlist.".into()
+                    };
+                    self.mark_state_dirty();
+                }
+            }
+            2 => {
+                if let Some(id) = self.selected {
+                    let idx = self.selected_playlist();
+                    if self.playlists[idx].add(id, false) {
+                        self.status = format!(
+                            "Added to {} ({} tracks)",
+                            self.playlists[idx].name,
+                            self.playlists[idx].track_ids.len()
+                        );
+                    } else {
+                        self.status = format!("Already in {}", self.playlists[idx].name);
+                    }
+                    self.mark_state_dirty();
+                } else {
+                    self.status = "Select a track first.".into();
+                }
+            }
+            3 => {
+                let n = self.playlists.len() + 1;
+                self.playlists.push(Playlist::new(format!("Playlist {n}")));
+                self.playlist_selected = self.playlists.len() - 1;
+                self.view = View::Playlists;
+                self.scroll = 0;
+                self.status =
+                    "Playlist created - use Add to playlist from any view to fill it.".into();
+                self.mark_state_dirty();
+            }
+            4 if self.view == View::Playlists && !self.playlists.is_empty() => {
+                self.playlist_selected = (self.playlist_selected + 1) % self.playlists.len();
+                self.scroll = 0;
+                self.selected = self.visible().first().map(|t| t.id);
+                self.status = format!("Playlist: {}", self.playlists[self.playlist_selected].name);
+            }
+            _ => {}
+        }
     }
 
     fn stats(&self) -> StatsMap {
@@ -380,7 +554,10 @@ impl App {
                 .collect(),
             View::Playlists => self
                 .playlists
-                .first()
+                .get(
+                    self.playlist_selected
+                        .min(self.playlists.len().saturating_sub(1)),
+                )
                 .map(|pl| {
                     pl.track_ids
                         .iter()
@@ -521,6 +698,7 @@ impl App {
                 "Playing: {}",
                 self.library.get(id).map(|t| t.title.as_str()).unwrap_or("")
             );
+            self.mark_state_dirty();
         }
     }
 }
@@ -530,9 +708,15 @@ impl App {
 fn title_h() -> f32 {
     52.0 / 56.0 * crabby_suite_ui::density_metrics().title_h
 }
-const SIDE_W: f32 = 216.0;
+fn side_w() -> f32 {
+    216.0 * crabby_suite_ui::density_metrics().sidebar_w / 232.0
+}
 const RIGHT_W: f32 = 264.0;
 const NOW_H: f32 = 118.0;
+/// Density-scaled nav row height (34px at 100%).
+fn nav_row_h() -> f32 {
+    34.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
+}
 /// Density-scaled (was const 42.0 at 100%).
 fn row_h() -> f32 {
     42.0 / 40.0 * crabby_suite_ui::density_metrics().row_h
@@ -551,25 +735,60 @@ fn main_rect(w: f32, h: f32) -> Rect {
     } else {
         0.0
     };
-    Rect::new(SIDE_W, title_h(), w - SIDE_W - right, h - title_h() - NOW_H)
+    Rect::new(
+        side_w(),
+        title_h(),
+        w - side_w() - right,
+        h - title_h() - NOW_H,
+    )
 }
 fn rows_top(h: f32) -> f32 {
     let _ = h;
-    title_h() + 104.0
+    title_h() + 138.0
+}
+
+/// Action chip labels for the current view (see `App::action`).
+fn action_labels(view: View) -> &'static [&'static str] {
+    if view == View::Playlists {
+        &[
+            "Play",
+            "Play next",
+            "Remove",
+            "New playlist",
+            "Next playlist",
+        ]
+    } else {
+        &["Play", "Play next", "Add to playlist", "New playlist"]
+    }
+}
+fn action_chip_rect(main: Rect, i: usize) -> Rect {
+    let widths = [76.0f32, 104.0, 148.0, 128.0, 132.0];
+    let mut x = main.x() + 24.0;
+    for w in &widths[..i] {
+        x += w + 8.0;
+    }
+    Rect::new(
+        x,
+        main.y() + 78.0,
+        widths[i],
+        crabby_suite_ui::density_metrics().control_h * 0.82,
+    )
 }
 fn nav_rect(i: usize) -> Rect {
     Rect::new(
         12.0,
-        title_h() + 56.0 + i as f32 * 40.0,
-        SIDE_W - 24.0,
-        34.0,
+        title_h() + 56.0 + i as f32 * (nav_row_h() + 6.0),
+        side_w() - 24.0,
+        nav_row_h(),
     )
 }
 fn theme_seg_rect(w: f32, i: usize) -> Rect {
-    Rect::new(w - 252.0 + i as f32 * 76.0, 10.0, 70.0, 32.0)
+    let h = crabby_suite_ui::density_metrics().control_h * 0.9;
+    Rect::new(w - 252.0 + i as f32 * 76.0, (title_h() - h) / 2.0, 70.0, h)
 }
 fn search_rect(w: f32) -> Rect {
-    Rect::new(w - 252.0 - 268.0, 10.0, 252.0, 32.0)
+    let h = crabby_suite_ui::density_metrics().control_h * 0.9;
+    Rect::new(w - 252.0 - 268.0, (title_h() - h) / 2.0, 252.0, h)
 }
 fn transport_cx(w: f32) -> f32 {
     w / 2.0 + 30.0
@@ -906,7 +1125,16 @@ fn draw_titlebar(app: &App, text: &Text, p: &mut Painter, w: f32) {
     // Search field
     let sr = search_rect(w);
     p.rounded_rect(sr, 8.0, Color::WHITE.with_alpha(24));
-    p.border(sr, 8.0, 1.0, Color::WHITE.with_alpha(52));
+    p.border(
+        sr,
+        8.0,
+        if app.search_focus { 2.0 } else { 1.0 },
+        if app.search_focus {
+            CRAB
+        } else {
+            Color::WHITE.with_alpha(52)
+        },
+    );
     // magnifier
     p.circle_border(
         Point::new(sr.x() + 16.0, sr.y() + 15.0),
@@ -923,9 +1151,13 @@ fn draw_titlebar(app: &App, text: &Text, p: &mut Painter, w: f32) {
     if app.query.is_empty() {
         text.draw(
             p,
-            "Search title, artist, album",
+            if app.search_focus {
+                "Type to search - Esc clears"
+            } else {
+                "Search title, artist, album (Ctrl+F)"
+            },
             sr.x() + 34.0,
-            sr.y() + 21.0,
+            sr.center().y + 4.5,
             13.0,
             Color::WHITE.with_alpha(95),
         );
@@ -934,7 +1166,7 @@ fn draw_titlebar(app: &App, text: &Text, p: &mut Painter, w: f32) {
             p,
             &app.query,
             sr.x() + 34.0,
-            sr.y() + 21.0,
+            sr.center().y + 4.5,
             13.0,
             sr.width() - 42.0,
             Color::WHITE,
@@ -979,7 +1211,7 @@ fn draw_titlebar(app: &App, text: &Text, p: &mut Painter, w: f32) {
 }
 
 fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, h: f32, glass: bool) {
-    let side = Rect::new(0.0, title_h(), SIDE_W, h - title_h() - NOW_H);
+    let side = Rect::new(0.0, title_h(), side_w(), h - title_h() - NOW_H);
     if glass {
         p.glass_panel(side, 0.0, NAVY.with_alpha(165), 6.0);
     } else {
@@ -1038,13 +1270,13 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, h: f32, glass: bool) {
     }
 
     // Honest stub card at the sidebar foot.
-    let card = Rect::new(12.0, h - NOW_H - 118.0, SIDE_W - 24.0, 106.0);
+    let card = Rect::new(12.0, h - NOW_H - 118.0, side_w() - 24.0, 106.0);
     p.rounded_rect(card, 10.0, Color::WHITE.with_alpha(18));
     p.border(card, 10.0, 1.0, Color::WHITE.with_alpha(44));
     pill(
         p,
         text,
-        "P1 PREVIEW",
+        "PURE RUST",
         card.x() + 12.0,
         card.y() + 12.0,
         CRAB,
@@ -1107,7 +1339,10 @@ fn draw_main(
     }
     let visible = app.visible();
     let subtitle = if app.view == View::Playlists {
-        match app.playlists.first() {
+        match app.playlists.get(
+            app.playlist_selected
+                .min(app.playlists.len().saturating_sub(1)),
+        ) {
             Some(pl) => {
                 let (secs, unknown) = pl.total_duration(&app.library);
                 format!(
@@ -1143,8 +1378,30 @@ fn draw_main(
         muted,
     );
 
+    // Action chips (Play / Play next / playlist actions).
+    for (i, label) in action_labels(app.view).iter().enumerate() {
+        let r = action_chip_rect(main, i);
+        if r.right() > main.right() - 16.0 {
+            break;
+        }
+        let primary = i == 0;
+        p.rounded_rect(r, 8.0, if primary { CRAB } else { NAVY.with_alpha(28) });
+        if !primary {
+            p.border(r, 8.0, 1.0, line_c);
+        }
+        let tw = text.width(label, 12.5);
+        text.draw(
+            p,
+            label,
+            r.center().x - tw / 2.0,
+            r.center().y + 4.5,
+            12.5,
+            if primary { Color::WHITE } else { ink },
+        );
+    }
+
     // Column header
-    let head_y = main.y() + 92.0;
+    let head_y = main.y() + 126.0;
     let col_title = x + 34.0;
     let col_artist = main.x() + main.width() * 0.46;
     let col_album = main.x() + main.width() * 0.68;
@@ -1181,7 +1438,8 @@ fn draw_main(
     let current = app.player.current_id();
     let top = rows_top(0.0);
     let max_rows = (((main.bottom() - panel_h - top) / row_h()).floor() as usize).max(1);
-    for (i, track) in visible.iter().take(max_rows).enumerate() {
+    let scroll = app.scroll.min(visible.len().saturating_sub(1));
+    for (i, track) in visible.iter().skip(scroll).take(max_rows).enumerate() {
         let ry = top + i as f32 * row_h();
         let row = Rect::new(main.x() + 12.0, ry, main.width() - 24.0, row_h() - 4.0);
         let is_current = current == Some(track.id);
@@ -1272,12 +1530,40 @@ fn draw_main(
         text.draw(p, "Nothing here yet.", x, top + 32.0, 14.0, muted);
         text.draw(
             p,
-            "Add a folder: crabby-media ~/Music",
+            if app.view == View::Playlists {
+                "Add tracks with Add to playlist from any view."
+            } else if app.query.is_empty() {
+                "Add a folder: crabby-media ~/Music"
+            } else {
+                "No matches - Esc clears the search."
+            },
             x,
             top + 56.0,
             13.0,
             muted,
         );
+    }
+    // Scrollbar + position label when the list overflows.
+    if visible.len() > max_rows {
+        let track_rect = Rect::new(
+            main.right() - 10.0,
+            top,
+            4.0,
+            (main.bottom() - panel_h - top).max(20.0),
+        );
+        p.rounded_rect(track_rect, 2.0, line_c);
+        let thumb_h = (track_rect.height() * max_rows as f32 / visible.len() as f32).max(24.0);
+        let thumb_y = track_rect.y()
+            + (track_rect.height() - thumb_h) * scroll as f32
+                / (visible.len() - max_rows).max(1) as f32;
+        p.rounded_rect(Rect::new(track_rect.x(), thumb_y, 4.0, thumb_h), 2.0, CRAB);
+        let label = format!(
+            "{}-{} of {}",
+            scroll + 1,
+            (scroll + max_rows).min(visible.len()),
+            visible.len()
+        );
+        text.draw_right(p, &label, main.right() - 24.0, main.y() + 66.0, 12.0, muted);
     }
     if panel_h > 0.0 {
         draw_video_panel(app, text, p, main, panel_h, video, video_gap);
@@ -1538,7 +1824,7 @@ fn draw_smart(
     let rows_area_bottom = main.bottom() - spec_h - 16.0;
     let max_rows = (((rows_area_bottom - (list_top + 12.0)) / 34.0).floor() as usize).max(1);
     let current = app.player.current_id();
-    for (i, track) in visible.iter().take(max_rows).enumerate() {
+    for (i, track) in visible.iter().skip(app.scroll).take(max_rows).enumerate() {
         let ry = list_top + 12.0 + i as f32 * 34.0;
         let row = Rect::new(main.x() + 12.0, ry, main.width() - 24.0, 30.0);
         suite::list_row(
@@ -1690,7 +1976,7 @@ fn draw_smart(
     } else {
         text.draw(
             p,
-            "Play a decodable track (WAV/FLAC/Vorbis) to analyze its PCM.",
+            "Play a decodable track (WAV/FLAC/Vorbis/MP3) to analyze its PCM.",
             plot.x(),
             plot.center().y,
             12.5,
@@ -1829,7 +2115,13 @@ fn draw_right(
                 "CC",
                 x + 6.0,
                 y + 5.0,
-                if active { CRAB } else { NAVY },
+                if active {
+                    CRAB
+                } else if app.theme.kind == ThemeKind::Light {
+                    NAVY
+                } else {
+                    Color::WHITE.with_alpha(38)
+                },
                 Color::WHITE,
             );
             text.draw_fit(p, &sub.label, x + 48.0, y + 20.0, 13.0, inner_w - 56.0, ink);
@@ -1893,12 +2185,45 @@ fn draw_nowbar(
     };
 
     let current = app.player.current(&app.library).cloned();
-    // Album art tile (generated gradient + glyph; no fake cover art)
+    // Album art tile: real embedded/folder cover when the
+    // track has one (decoded, center-cropped square), else a
+    // generated gradient + glyph (never a fake cover).
     let art = Rect::new(20.0, h - NOW_H + 17.0, 84.0, 84.0);
-    p.rounded_rect_gradient(art, 10.0, NAVY, CRAB);
-    match current.as_ref().map(|t| t.kind) {
-        Some(MediaKind::Video) => icon_film(p, art.x() + 42.0, art.y() + 42.0, 22.0, Color::WHITE),
-        _ => icon_note(p, art.x() + 42.0, art.y() + 42.0, 22.0, Color::WHITE),
+    let cover = current.as_ref().and_then(|t| {
+        let mut cache = app.cover_img.borrow_mut();
+        if cache.as_ref().map(|(id, _)| *id) != Some(t.id) {
+            let img = t.cover.as_ref().and_then(|art| {
+                render::decode_image(&art.bytes).ok().map(|img| {
+                    let side = img.width.min(img.height).max(1);
+                    let x0 = (img.width - side) / 2;
+                    let y0 = (img.height - side) / 2;
+                    let mut pixels = Vec::with_capacity((side * side) as usize);
+                    for yy in 0..side {
+                        for xx in 0..side {
+                            pixels.push(img.pixel(x0 + xx, y0 + yy));
+                        }
+                    }
+                    render::image::Image::new(side, side, pixels).thumbnail(168, 168)
+                })
+            });
+            *cache = Some((t.id, img));
+        }
+        cache.as_ref().and_then(|(_, img)| img.clone())
+    });
+    match cover {
+        Some(img) => {
+            p.rounded_rect(art, 10.0, NAVY);
+            p.image_rect(&img, art);
+        }
+        None => {
+            p.rounded_rect_gradient(art, 10.0, NAVY, CRAB);
+            match current.as_ref().map(|t| t.kind) {
+                Some(MediaKind::Video) => {
+                    icon_film(p, art.x() + 42.0, art.y() + 42.0, 22.0, Color::WHITE)
+                }
+                _ => icon_note(p, art.x() + 42.0, art.y() + 42.0, 22.0, Color::WHITE),
+            }
+        }
     }
     let (title, artist) = match &current {
         Some(t) => (t.title.clone(), t.display_artist().to_string()),
@@ -2021,7 +2346,19 @@ fn draw_nowbar(
         Some(t) if !t.subtitles.is_empty() => app.player.subtitles.label(&t.subtitles),
         _ => "Subtitles: none for this track".to_string(),
     };
-    pill(p, text, "CC", rx, h - NOW_H + 22.0, NAVY, Color::WHITE);
+    pill(
+        p,
+        text,
+        "CC",
+        rx,
+        h - NOW_H + 22.0,
+        if dark || glass {
+            Color::WHITE.with_alpha(38)
+        } else {
+            NAVY
+        },
+        Color::WHITE,
+    );
     text.draw_fit(
         p,
         &sub_label,
@@ -2089,10 +2426,27 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         View::Recent,
         View::Smart,
     ];
+    if search_rect(w).contains(pt) {
+        app.search_focus = true;
+        return;
+    }
+    app.search_focus = false;
     for (i, view) in views.iter().enumerate() {
         if nav_rect(i).contains(pt) {
             app.view = *view;
+            app.scroll = 0;
             return;
+        }
+    }
+    // Action chips (not drawn in Smart view, which has cards).
+    if app.view != View::Smart {
+        let main = main_rect(w, h);
+        for i in 0..action_labels(app.view).len() {
+            let r = action_chip_rect(main, i);
+            if r.right() <= main.right() - 16.0 && r.contains(pt) {
+                app.action(i);
+                return;
+            }
         }
     }
     // Transport
@@ -2117,6 +2471,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     if near(cx - 128.0, cy, 24.0) {
         let on = !app.player.shuffle;
         app.player.set_shuffle(on);
+        app.mark_state_dirty();
         app.status = if on {
             "Shuffle on".into()
         } else {
@@ -2127,6 +2482,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     if near(cx + 128.0, cy, 24.0) {
         app.player.repeat = app.player.repeat.cycle();
         app.status = app.player.repeat.label().into();
+        app.mark_state_dirty();
         return;
     }
     let prog = progress_rect(w, h);
@@ -2138,14 +2494,46 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         {
             let frac = ((x - prog.x()) / prog.width()).clamp(0.0, 1.0) as f64;
             app.player.seek(&app.library, duration * frac);
+            app.mark_state_dirty();
         }
         return;
     }
-    // Volume bar
+    // Volume bar + mute toggle on the speaker icon.
     let vol = Rect::new(w - 300.0 + 40.0, h - NOW_H + 54.0, 120.0, 24.0);
     if vol.contains(pt) {
         app.player
             .set_volume(((x - vol.x()) / vol.width()).clamp(0.0, 1.0));
+        app.mark_state_dirty();
+        return;
+    }
+    if Rect::new(w - 300.0, h - NOW_H + 52.0, 36.0, 28.0).contains(pt) {
+        app.player.toggle_mute();
+        app.status = if app.player.muted {
+            "Muted".into()
+        } else {
+            "Sound on".into()
+        };
+        app.mark_state_dirty();
+        return;
+    }
+    // CC pill cycles subtitle tracks for the current item.
+    if Rect::new(w - 300.0, h - NOW_H + 18.0, 150.0, 28.0).contains(pt) {
+        let count = app
+            .player
+            .current(&app.library)
+            .map(|t| t.subtitles.len())
+            .unwrap_or(0);
+        if count == 0 {
+            app.status = "No subtitle tracks for the current item.".into();
+        } else {
+            app.player.subtitles.cycle(count);
+            let label = app
+                .player
+                .current(&app.library)
+                .map(|t| app.player.subtitles.label(&t.subtitles))
+                .unwrap_or_default();
+            app.status = label;
+        }
         return;
     }
     // Smart playlist cards + rows.
@@ -2160,7 +2548,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         }
         let list_top = main.y() + 78.0 + 2.0 * 86.0 + 14.0;
         if main.contains(pt) && y >= list_top + 12.0 {
-            let idx = ((y - (list_top + 12.0)) / 34.0) as usize;
+            let idx = app.scroll + ((y - (list_top + 12.0)) / 34.0) as usize;
             let visible = app.visible();
             if let Some(track) = visible.get(idx) {
                 let id = track.id;
@@ -2180,7 +2568,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     // Rows: click selects, second click on same row plays.
     let main = main_rect(w, h);
     if main.contains(pt) && y >= rows_top(h) {
-        let idx = ((y - rows_top(h)) / row_h()) as usize;
+        let idx = app.scroll + ((y - rows_top(h)) / row_h()) as usize;
         let visible = app.visible();
         if let Some(track) = visible.get(idx) {
             let id = track.id;
@@ -2209,7 +2597,14 @@ fn probe(
     // Video containers probe as video first (frames + audio
     // track), so an AVI/MP4 reports its codec honestly instead
     // of only its sound.
-    if let Ok(head) = std::fs::read(path).map(|b| b.into_iter().take(16).collect::<Vec<u8>>()) {
+    let head = std::fs::File::open(path).and_then(|mut f| {
+        use std::io::Read;
+        let mut buf = vec![0u8; 16];
+        let n = f.read(&mut buf)?;
+        buf.truncate(n);
+        Ok(buf)
+    });
+    if let Ok(head) = head {
         if crabby_media::looks_like_video_container(&head) {
             if let Ok(dec) = open_video(path) {
                 let info = dec.info();
@@ -2246,6 +2641,10 @@ fn probe(
                             .as_deref()
                             .unwrap_or("frame decoding not implemented")
                     );
+                    return 0;
+                }
+                if info.frame_count == 0 {
+                    println!("indexed only: container has no video frames");
                     return 0;
                 }
                 // Decode first/middle/last frames as a sanity check.
@@ -2406,8 +2805,34 @@ fn probe(
     }
 }
 
+const HELP: &str = "\
+Crabby Media - music/video library and player on the Crabby engine
+
+Usage: crabby-media [folder ...] [--state PATH] [--no-state]
+       crabby-media --probe <file> [--resample <hz>] [--dump-pcm <f>]
+                    [--dump-frame <f.ppm>]
+
+  folder ...      Scan these folders (default: labeled demo catalog)
+  --state <path>  Session state file: playlists, recent, queue and
+                  position, volume, shuffle/repeat (default:
+                  $CRABBY_MEDIA_STATE or ~/.local/share/crabby-media)
+  --no-state      Do not load or save session state
+  --probe <file>  Decode headlessly and print codec/duration/stats
+  --help          This text
+
+In the window: click a row, double-click plays; action chips play,
+queue next, and manage playlists; wheel/PageUp/PageDown scroll;
+Ctrl+F search (Esc clears), Space play/pause when not searching,
+Left/Right seek 10s, M mute, CC pill cycles subtitles. Real
+folders restore the last session paused - never autoplay.
+";
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print!("{HELP}");
+        return;
+    }
     if args.first().map(|a| a == "--probe").unwrap_or(false) {
         match args.get(1) {
             Some(file) => {
@@ -2456,8 +2881,30 @@ fn main() {
         Ok("glass") => ThemeKind::Glass,
         _ => ThemeKind::Light,
     };
-    let folders: Vec<PathBuf> = args.iter().map(PathBuf::from).collect();
-    let mut app = App::new(view, kind, &folders);
+    let mut folders: Vec<PathBuf> = Vec::new();
+    let mut state_path: Option<PathBuf> = persist::default_state_path();
+    let mut it = args.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--no-state" => state_path = None,
+            "--state" => match it.next() {
+                Some(path) => state_path = Some(PathBuf::from(path)),
+                None => {
+                    eprintln!("crabby-media: --state needs a path (try --help)");
+                    std::process::exit(2);
+                }
+            },
+            other if other.starts_with("--state=") => {
+                state_path = Some(PathBuf::from(&other["--state=".len()..]));
+            }
+            other if other.starts_with('-') => {
+                eprintln!("crabby-media: unknown option {other:?} (try --help)");
+                std::process::exit(2);
+            }
+            other => folders.push(PathBuf::from(other)),
+        }
+    }
+    let mut app = App::new(view, kind, &folders, state_path);
     let text = Text::load();
 
     if let Ok(path) = std::env::var("CRABBY_MEDIA_RENDER") {
@@ -2492,6 +2939,11 @@ fn main() {
                 (px & 0xff) as u8,
             ]);
         }
+        if let Some(parent) = PathBuf::from(&path).parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
         std::fs::write(&path, ppm).expect("write render");
         println!("rendered {path} ({})", app.status);
         return;
@@ -2520,7 +2972,9 @@ fn main() {
             .tick(&app.library, dt, &mut app.recent, now_secs())
         {
             app.selected = app.player.current_id();
+            app.mark_state_dirty();
         }
+        app.state_tick();
         match event {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
@@ -2533,27 +2987,67 @@ fn main() {
                 button: MouseButton::Left,
                 ..
             }) => click(&mut app, x as f32, y as f32, w as f32, h as f32),
+            Some(Event::Wheel { delta_y, .. }) => {
+                let len = app.visible().len();
+                if delta_y > 0.0 {
+                    app.scroll = (app.scroll + 3).min(len.saturating_sub(1));
+                } else if delta_y < 0.0 {
+                    app.scroll = app.scroll.saturating_sub(3);
+                }
+            }
             Some(Event::Text(s)) => {
-                for ch in s.chars() {
-                    if ch == ' ' && app.query.is_empty() {
-                        app.player.toggle(&app.library, &mut app.recent, now_secs());
-                    } else if !ch.is_control() {
-                        app.query.push(ch);
+                if app.search_focus {
+                    for ch in s.chars() {
+                        if !ch.is_control() {
+                            app.query.push(ch);
+                            app.scroll = 0;
+                        }
                     }
                 }
             }
             Some(Event::Key {
-                key, pressed: true, ..
+                key,
+                pressed: true,
+                modifiers,
             }) => match key {
-                Key::Escape => app.query.clear(),
-                Key::Backspace => {
+                Key::Char(c) if modifiers.primary() && c.eq_ignore_ascii_case(&'f') => {
+                    app.search_focus = true;
+                }
+                Key::Escape => {
+                    app.query.clear();
+                    app.search_focus = false;
+                    app.scroll = 0;
+                }
+                Key::Backspace if app.search_focus => {
                     app.query.pop();
+                    app.scroll = 0;
                 }
-                Key::Space if app.query.is_empty() => {
-                    app.player.toggle(&app.library, &mut app.recent, now_secs())
+                Key::Space if !app.search_focus => {
+                    app.player.toggle(&app.library, &mut app.recent, now_secs());
+                    app.mark_state_dirty();
                 }
-                Key::Left => app.player.seek_by(&app.library, -10.0),
-                Key::Right => app.player.seek_by(&app.library, 10.0),
+                Key::Char(c) if !app.search_focus && c.eq_ignore_ascii_case(&'m') => {
+                    app.player.toggle_mute();
+                    app.status = if app.player.muted {
+                        "Muted".into()
+                    } else {
+                        "Sound on".into()
+                    };
+                    app.mark_state_dirty();
+                }
+                Key::Left if !app.search_focus => {
+                    app.player.seek_by(&app.library, -10.0);
+                    app.mark_state_dirty();
+                }
+                Key::Right if !app.search_focus => {
+                    app.player.seek_by(&app.library, 10.0);
+                    app.mark_state_dirty();
+                }
+                Key::PageDown => {
+                    let len = app.visible().len();
+                    app.scroll = (app.scroll + 10).min(len.saturating_sub(1));
+                }
+                Key::PageUp => app.scroll = app.scroll.saturating_sub(10),
                 Key::Enter => {
                     if let Some(id) = app.selected {
                         app.play_track(id);
@@ -2572,6 +3066,11 @@ fn main() {
                             pos.saturating_sub(1)
                         };
                         app.selected = Some(visible[next].id);
+                        if next < app.scroll {
+                            app.scroll = next;
+                        } else if next >= app.scroll + 8 {
+                            app.scroll = next - 7;
+                        }
                     }
                 }
                 _ => {}
@@ -2584,4 +3083,5 @@ fn main() {
         draw(&app, &text, &mut fb, w as f32, h as f32, scale);
         window.present(fb.pixels(), pw, ph);
     }
+    app.save_state_now();
 }

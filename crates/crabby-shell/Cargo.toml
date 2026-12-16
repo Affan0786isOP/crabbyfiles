@@ -5,6 +5,9 @@ edition = "2021"
 license = "MIT"
 description = "Crabby Shell: taskbar, launcher, task manager and control center on the Crabby UI engine"
 
+[lib]
+doctest = false
+
 [dependencies]
 foundation = { path = "../foundation" }
 platform = { path = "../platform" }

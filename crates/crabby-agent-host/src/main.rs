@@ -110,6 +110,16 @@ impl App {
         let Some(request) = self.requests.get(self.selected).cloned() else {
             return;
         };
+        if approve && !request.approvable() {
+            // Never approve arguments the panel cannot show in
+            // full (truncated or below the fold). Deny remains
+            // available; the token simply stays unapproved.
+            self.status = format!(
+                "Approval unavailable for {}: arguments are too long to verify in full here. Deny it, or decide via host policy.",
+                request.action_id
+            );
+            return;
+        }
         if self.demo {
             self.requests.remove(self.selected);
             self.status = format!(
@@ -622,7 +632,7 @@ fn draw_detail(
     if shown_chars + lines.len() < request.arguments.chars().count() {
         text.draw(
             p,
-            "[more argument text below the fold - deny if you cannot verify it]",
+            "[more argument text below the fold - approval unavailable, deny or use host policy]",
             x + 32.0,
             cy + box_h - 10.0,
             11.5,
@@ -646,18 +656,29 @@ fn draw_detail(
         deny_r.contains(app.hover),
         15.0,
     );
+    let approvable = request.approvable();
     chrome::button(
         text,
         p,
         approve_r,
-        "Approve  (A)",
-        Btn::Accent,
+        if approvable {
+            "Approve  (A)"
+        } else {
+            "Approve unavailable - args too long"
+        },
+        if approvable {
+            Btn::Accent
+        } else {
+            Btn::Disabled
+        },
         pal,
-        approve_r.contains(app.hover),
+        approvable && approve_r.contains(app.hover),
         15.0,
     );
     app.hits.push(deny_r, "deny");
-    app.hits.push(approve_r, "approve");
+    if approvable {
+        app.hits.push(approve_r, "approve");
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

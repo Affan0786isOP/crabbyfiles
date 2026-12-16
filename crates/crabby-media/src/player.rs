@@ -314,6 +314,15 @@ impl Player {
         self.current_id().and_then(|id| library.get(id))
     }
 
+    /// Whole queue in play order (current first when restored),
+    /// for session persistence.
+    pub fn queue_in_play_order(&self) -> Vec<u64> {
+        self.order
+            .iter()
+            .filter_map(|qi| self.queue.get(*qi).copied())
+            .collect()
+    }
+
     /// Upcoming ids in play order (after the cursor), for "Up next".
     pub fn up_next(&self, limit: usize) -> Vec<u64> {
         let Some(cursor) = self.cursor else {

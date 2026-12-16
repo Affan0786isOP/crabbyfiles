@@ -2,11 +2,13 @@
 //! platform/render/text/theme crates, no frameworks, no new
 //! dependencies, no emojis).
 //!
-//! The job list is clearly labeled demo data. "Run demo backup"
-//! performs a real incremental backup (see `crabby_backup::run_backup`)
-//! of sample files created under the system temp folder, and
-//! Verify / Restore plan then operate on that real snapshot. Nothing
-//! outside the temp folder is read or written by this P1 build.
+//! With a jobs file (`--jobs`, `$CRABBY_BACKUP_JOBS`, or
+//! `~/.config/crabby/backup-jobs.txt`; create one with
+//! `--add-job`) the window shows real jobs and Back up / Verify /
+//! Restore / Health act on the selected job's real snapshots and
+//! history log. Without one, the job list is clearly labeled demo
+//! data and "Run demo backup" performs a real incremental backup
+//! of sample files under the system temp folder only.
 //!
 //!   crabby-backup [--theme light|dark|glass]
 //!   crabby-backup --render out.png   (headless screenshot)
@@ -151,13 +153,84 @@ fn palette(kind: ThemeKind) -> Palette {
 }
 
 // ---------- app state ----------
+
+/// One row/detail view, built either from a real persisted job
+/// (snapshots + history on disk) or from labeled demo data.
+struct JobView {
+    job: BackupJob,
+    status: String,
+    last_run: String,
+    last_snapshot: String,
+    files: usize,
+    size_bytes: u64,
+    diff: Diff,
+}
+
+fn demo_views() -> Vec<JobView> {
+    demo_jobs()
+        .into_iter()
+        .map(|d| JobView {
+            job: d.job,
+            status: d.status.to_string(),
+            last_run: d.last_run.to_string(),
+            last_snapshot: d.last_snapshot.to_string(),
+            files: d.files,
+            size_bytes: d.size_bytes,
+            diff: d.diff,
+        })
+        .collect()
+}
+
+fn real_view(job: BackupJob) -> JobView {
+    let snapshots = list_snapshots(&job);
+    let history = load_history(&job.job_dir());
+    let last = snapshots.last();
+    let verified = last.is_some_and(|snap| {
+        history
+            .iter()
+            .any(|e| e.event == HistoryEvent::Verified && e.snapshot_id == snap.id)
+    });
+    let status = if !job.enabled {
+        "Disabled".to_string()
+    } else if verified {
+        "Verified OK".to_string()
+    } else {
+        let last_success = last_success_from_history(&history, &job.id);
+        assess_job(&job, last_success, now_unix(), 3600).label()
+    };
+    let diff = match (snapshots.len(), last) {
+        (n, Some(snap)) if n >= 2 => {
+            diff_against(Some(&snapshots[n - 2].manifest), &snap.manifest.files)
+        }
+        (_, Some(snap)) => diff_against(None, &snap.manifest.files),
+        _ => Diff::default(),
+    };
+    JobView {
+        last_run: last
+            .map(|snap| format_unix(snap.manifest.created_unix)[..16].to_string())
+            .unwrap_or_else(|| "Never".into()),
+        last_snapshot: last
+            .map(|snap| snap.id.clone())
+            .unwrap_or_else(|| "none yet".into()),
+        files: last.map(|snap| snap.manifest.files.len()).unwrap_or(0),
+        size_bytes: last.map(|snap| snap.manifest.total_bytes()).unwrap_or(0),
+        job,
+        status,
+        diff,
+    }
+}
+
 struct App {
     pal: Palette,
-    jobs: Vec<DemoJob>,
+    jobs: Vec<JobView>,
+    /// True when `jobs` came from a persisted jobs file.
+    real: bool,
+    jobs_path: Option<PathBuf>,
     selected: usize,
     hover: Point,
     status: String,
     dialog: bool,
+    health_dialog: bool,
     policy: ConflictPolicy,
     /// Real demo snapshot (temp folder), once the user runs one.
     demo_snapshot: Option<PathBuf>,
@@ -165,17 +238,121 @@ struct App {
 }
 
 impl App {
-    fn new(kind: ThemeKind) -> Self {
+    fn with_jobs_path(kind: ThemeKind, jobs_path: Option<PathBuf>) -> Self {
+        let mut real = false;
+        let mut jobs = demo_views();
+        let mut status =
+            "Demo jobs shown. Run demo backup writes only to your temp folder.".to_string();
+        if let Some(path) = &jobs_path {
+            if path.is_file() {
+                match load_jobs_file(path) {
+                    Ok(loaded) if !loaded.is_empty() => {
+                        jobs = loaded.into_iter().map(real_view).collect();
+                        real = true;
+                        status = format!(
+                            "Real jobs from {}. Back up, Verify and Restore act on the selected job.",
+                            path.display()
+                        );
+                    }
+                    Ok(_) => {
+                        status = format!(
+                            "Jobs file {} is empty; demo jobs shown. Add one with --add-job.",
+                            path.display()
+                        );
+                    }
+                    Err(e) => {
+                        // Fail closed and say so: never silently
+                        // fall back as if the file did not exist.
+                        status = format!(
+                            "Jobs file {} could not be loaded ({e}); demo jobs shown, nothing real will run.",
+                            path.display()
+                        );
+                    }
+                }
+            }
+        }
         Self {
             pal: palette(kind),
-            jobs: demo_jobs(),
+            jobs,
+            real,
+            jobs_path,
             selected: 0,
             hover: Point::new(-100.0, -100.0),
-            status: "Demo jobs shown. Run demo backup writes only to your temp folder.".into(),
+            status,
             dialog: false,
+            health_dialog: false,
             policy: ConflictPolicy::KeepBoth,
             demo_snapshot: None,
             demo_summary: None,
+        }
+    }
+
+    fn selected_job(&self) -> BackupJob {
+        self.jobs[self.selected.min(self.jobs.len() - 1)]
+            .job
+            .clone()
+    }
+
+    fn refresh_real(&mut self) {
+        if !self.real {
+            return;
+        }
+        let selected_id = self.selected_job().id;
+        let Some(path) = self.jobs_path.clone() else {
+            return;
+        };
+        if let Ok(loaded) = load_jobs_file(&path) {
+            if !loaded.is_empty() {
+                self.jobs = loaded.into_iter().map(real_view).collect();
+                self.selected = self
+                    .jobs
+                    .iter()
+                    .position(|j| j.job.id == selected_id)
+                    .unwrap_or(0);
+            }
+        }
+    }
+
+    /// Latest snapshot dir for the selected job (real mode) or
+    /// the demo snapshot (demo mode).
+    fn active_snapshot(&self) -> Option<PathBuf> {
+        if self.real {
+            list_snapshots(&self.selected_job())
+                .last()
+                .map(|s| s.dir.clone())
+        } else {
+            self.demo_snapshot.clone()
+        }
+    }
+
+    fn restore_target(&self) -> PathBuf {
+        if self.real {
+            let job = self.selected_job();
+            job.destination.join(format!("{}-restore", job.id))
+        } else {
+            Self::demo_root().join("restore")
+        }
+    }
+
+    fn run_backup_action(&mut self) {
+        if !self.real {
+            self.run_demo_backup();
+            return;
+        }
+        let job = self.selected_job();
+        match run_backup(&job, now_unix()) {
+            Ok(report) => {
+                self.status = format!(
+                    "Snapshot {} for {}: {} copied, {} hard-linked ({})",
+                    report.snapshot_id,
+                    job.name,
+                    report.copied_files,
+                    report.hardlinked_files,
+                    report.diff.summary()
+                );
+                self.refresh_real();
+            }
+            Err(e) => self.status = format!("Backup of {} failed: {e}", job.name),
         }
     }
 
@@ -187,6 +364,10 @@ impl App {
     /// Each run edits one sample file, so run 2+ copies only that
     /// file and hard-links the rest - the incremental path, live.
     fn run_demo_backup(&mut self) {
+        self.run_demo_backup_at(now_unix());
+    }
+
+    fn run_demo_backup_at(&mut self, now: u64) {
         let root = Self::demo_root();
         let src = root.join("documents");
         let setup = (|| -> std::io::Result<()> {
@@ -197,7 +378,7 @@ impl App {
                 std::fs::write(src.join("reports/q2.txt"), "quarter two\n")?;
             } else {
                 let mut notes = std::fs::read_to_string(src.join("notes.txt"))?;
-                notes.push_str(&format!("edited at {}\n", format_unix(now_unix())));
+                notes.push_str(&format!("edited at {}\n", format_unix(now)));
                 std::fs::write(src.join("notes.txt"), notes)?;
             }
             Ok(())
@@ -207,7 +388,7 @@ impl App {
             return;
         }
         let job = BackupJob::new("Documents", vec![src], root.join("backups"));
-        match run_backup(&job, now_unix()) {
+        match run_backup(&job, now) {
             Ok(report) => {
                 self.status = format!(
                     "Real demo snapshot {}: {} copied, {} hard-linked ({})",
@@ -228,12 +409,34 @@ impl App {
         }
     }
 
-    fn verify_demo(&mut self) {
-        match &self.demo_snapshot {
-            None => self.status = "Run demo backup first, then Verify checks that snapshot.".into(),
-            Some(dir) => match verify_snapshot(dir) {
+    fn verify_action(&mut self) {
+        match self.active_snapshot() {
+            None => {
+                self.status = if self.real {
+                    "No snapshot yet for this job. Back up now first, then Verify.".into()
+                } else {
+                    "Run demo backup first, then Verify checks that snapshot.".into()
+                }
+            }
+            Some(dir) => match verify_snapshot(&dir) {
                 Ok(r) => {
                     self.status = format!("Verify {}: {}", r.snapshot_id, r.summary());
+                    if self.real && r.is_healthy() {
+                        let job = self.selected_job();
+                        let _ = append_history(
+                            &job.job_dir(),
+                            &HistoryEntry {
+                                unix: now_unix(),
+                                job_id: job.id.clone(),
+                                event: HistoryEvent::Verified,
+                                snapshot_id: r.snapshot_id.clone(),
+                                files: r.ok,
+                                bytes: 0,
+                                message: r.summary(),
+                            },
+                        );
+                        self.refresh_real();
+                    }
                 }
                 Err(e) => self.status = format!("Verify failed: {e}"),
             },
@@ -241,11 +444,17 @@ impl App {
     }
 
     fn restore_plan_summary(&self) -> String {
-        match &self.demo_snapshot {
-            None => "No demo snapshot yet. Run demo backup first; the plan is then computed against a temp restore folder.".into(),
+        match self.active_snapshot() {
+            None => {
+                if self.real {
+                    "No snapshot yet for this job. Back up now first; the restore plan is then computed against the restore folder shown here.".into()
+                } else {
+                    "No demo snapshot yet. Run demo backup first; the plan is then computed against a temp restore folder.".into()
+                }
+            }
             Some(dir) => {
-                let target = Self::demo_root().join("restore");
-                match plan_restore(dir, &target, self.policy) {
+                let target = self.restore_target();
+                match plan_restore(&dir, &target, self.policy) {
                     Ok(plan) => format!(
                         "Snapshot {} -> {} : {} ({} to write)",
                         plan.snapshot_id,
@@ -259,12 +468,100 @@ impl App {
         }
     }
 
-    fn execute_demo_restore(&mut self) {
-        let Some(dir) = self.demo_snapshot.clone() else {
-            self.status = "Run demo backup first.".into();
+    fn demo_job() -> BackupJob {
+        let root = Self::demo_root();
+        BackupJob::new(
+            "Documents",
+            vec![root.join("documents")],
+            root.join("backups"),
+        )
+    }
+
+    /// Health dialog lines: chain integrity, snapshot compare,
+    /// GFS retention plan and due assessment (engine modules).
+    fn health_lines(&self) -> Vec<String> {
+        let job = if self.real {
+            self.selected_job()
+        } else {
+            Self::demo_job()
+        };
+        let snapshots = list_snapshots(&job);
+        if snapshots.is_empty() {
+            return if self.real {
+                vec![
+                    format!("No snapshots yet for {}.", job.name),
+                    "Back up now (twice for a compare), then reopen Health.".into(),
+                    format!("Snapshots will land in {}.", job.snapshots_dir().display()),
+                ]
+            } else {
+                vec![
+                    "No demo snapshots yet.".into(),
+                    "Run demo backup (twice for a compare), then reopen Health.".into(),
+                    "Nothing outside the temp folder is read.".into(),
+                ]
+            };
+        }
+        let mut lines = vec![format!(
+            "{} snapshot(s) for {} in {}",
+            snapshots.len(),
+            job.name,
+            job.snapshots_dir().display()
+        )];
+        let chain = integrity::verify_chain(&job);
+        lines.push(format!("Chain: {}", chain.summary()));
+        for issue in chain.issues.iter().take(3) {
+            lines.push(format!("Issue {}: {}", issue.snapshot_id, issue.detail));
+        }
+        for warning in chain.warnings.iter().take(2) {
+            lines.push(format!(
+                "Warning {}: {}",
+                warning.snapshot_id, warning.detail
+            ));
+        }
+        if snapshots.len() >= 2 {
+            let a = &snapshots[snapshots.len() - 2];
+            let b = &snapshots[snapshots.len() - 1];
+            match compare_snapshots(&a.dir, &b.dir) {
+                Ok(diff) => lines.push(format!("Compare: {}", diff.summary())),
+                Err(e) => lines.push(format!("Compare failed: {e}")),
+            }
+        } else {
+            lines.push(
+                if self.real {
+                    "Compare needs two snapshots; back up again."
+                } else {
+                    "Compare needs two snapshots; run demo backup again."
+                }
+                .into(),
+            );
+        }
+        let stamps: Vec<(String, u64)> = snapshots
+            .iter()
+            .map(|s| (s.id.clone(), s.manifest.created_unix))
+            .collect();
+        let decisions = plan_gfs_retention(&stamps, &GfsPolicy::default(), now_unix());
+        let keep = decisions.iter().filter(|d| d.keep).count();
+        lines.push(format!(
+            "Retention (GFS default): keep {keep}, prune {} (plan only, nothing deleted)",
+            decisions.len() - keep
+        ));
+        let last = snapshots.last().map(|s| s.manifest.created_unix);
+        let due = assess_job(&job, last, now_unix(), 3600);
+        lines.push(format!("Schedule: {:?}", due.state));
+        lines.push("Encrypted exports (.crabenc) are inspected, never decrypted here.".into());
+        lines
+    }
+
+    fn execute_restore_action(&mut self) {
+        let Some(dir) = self.active_snapshot() else {
+            self.status = if self.real {
+                "No snapshot to restore yet.".into()
+            } else {
+                "Run demo backup first.".into()
+            };
             return;
         };
-        let target = Self::demo_root().join("restore");
+        let target = self.restore_target();
         match plan_restore(&dir, &target, self.policy).and_then(|p| execute_restore(&p)) {
             Ok(r) => {
                 self.status = format!(
@@ -293,12 +590,13 @@ struct Layout {
     verify_btn: Rect,
     restore_btn: Rect,
     backup_btn: Rect,
+    health_btn: Rect,
 }
 fn layout(w: f32, _h: f32, job_count: usize) -> Layout {
     let margin = 24.0;
     let theme_x = w - margin - 188.0 - 12.0 - 192.0;
     let jobs_panel = Rect::new(margin, 92.0, 300.0, 452.0);
-    let job_rows = (0..job_count)
+    let job_rows = (0..job_count.min(3))
         .map(|i| Rect::new(margin + 12.0, 138.0 + i as f32 * 122.0, 276.0, 112.0))
         .collect();
     let detail = Rect::new(340.0, 92.0, w - 340.0 - margin, 300.0);
@@ -315,7 +613,8 @@ fn layout(w: f32, _h: f32, job_count: usize) -> Layout {
         history: Rect::new(340.0, 452.0, w - 340.0 - margin, 244.0),
         backup_btn: Rect::new(340.0, 404.0, 200.0, 36.0),
         verify_btn: Rect::new(552.0, 404.0, 190.0, 36.0),
-        restore_btn: Rect::new(754.0, 404.0, 210.0, 36.0),
+        restore_btn: Rect::new(754.0, 404.0, 196.0, 36.0),
+        health_btn: Rect::new(962.0, 404.0, 194.0, 36.0),
     }
 }
 fn dialog_rect(w: f32, h: f32) -> Rect {
@@ -416,7 +715,11 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         l.theme_btns,
         l.theme_btns[0].x(),
         Some((
-            "Run demo backup",
+            if app.real {
+                "Back up now"
+            } else {
+                "Run demo backup"
+            },
             l.run_btn,
             l.run_btn.contains(app.hover),
             true,
@@ -430,7 +733,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         &mut p,
         77.0 + text.width(sub, 12.5) + 12.0,
         42.0,
-        "DEMO DATA",
+        if app.real { "REAL JOBS" } else { "DEMO DATA" },
         CRAB.with_alpha(72),
         Color::rgb(0xff, 0xb3, 0x8a),
     );
@@ -438,19 +741,28 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     draw_jobs(app, text, &mut p, &l);
     draw_detail(app, text, &mut p, &l);
 
-    button(app, text, &mut p, l.backup_btn, "Back up now (demo)", false);
+    button(
+        app,
+        text,
+        &mut p,
+        l.backup_btn,
+        if app.real {
+            "Back up now"
+        } else {
+            "Back up now (demo)"
+        },
+        false,
+    );
     button(app, text, &mut p, l.verify_btn, "Verify snapshot", false);
     button(app, text, &mut p, l.restore_btn, "Restore plan...", false);
-    if let Some(summary) = &app.demo_summary {
-        text.draw_right(
-            &mut p,
-            &text.fit(&format!("Demo snapshot: {summary}"), 12.5, w - 976.0),
-            w - 24.0,
-            427.0,
-            12.5,
-            pal.muted,
-        );
-    }
+    button(
+        app,
+        text,
+        &mut p,
+        l.health_btn,
+        "Health / compare...",
+        false,
+    );
 
     draw_history(app, text, &mut p, &l);
 
@@ -475,6 +787,9 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     if app.dialog {
         draw_dialog(app, text, &mut p, w, h);
     }
+    if app.health_dialog {
+        draw_health_dialog(app, text, &mut p, w, h);
+    }
 }
 
 fn draw_jobs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
@@ -483,13 +798,17 @@ fn draw_jobs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw(p, "BACKUP JOBS", 40.0, 120.0, 12.0, pal.faint);
     text.draw_right(
         p,
-        "3 jobs",
+        &format!(
+            "{} job{}",
+            app.jobs.len(),
+            if app.jobs.len() == 1 { "" } else { "s" }
+        ),
         l.jobs_panel.right() - 16.0,
         120.0,
         12.0,
         pal.faint,
     );
-    for (i, demo) in app.jobs.iter().enumerate() {
+    for (i, demo) in app.jobs.iter().take(3).enumerate() {
         let r = l.job_rows[i];
         suite::list_row(
             p,
@@ -502,7 +821,7 @@ fn draw_jobs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         p.circle(
             Point::new(x + 5.0, r.y() + 24.0),
             5.0,
-            if demo.status == "Verified OK" {
+            if demo.status == "Verified OK" || demo.status == "Up to date" {
                 GREEN
             } else {
                 CRAB
@@ -511,7 +830,7 @@ fn draw_jobs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         text.draw(p, &demo.job.name, x + 18.0, r.y() + 30.0, 16.0, pal.text);
         text.draw_right(
             p,
-            demo.last_run,
+            &demo.last_run,
             r.right() - 14.0,
             r.y() + 30.0,
             11.5,
@@ -543,9 +862,14 @@ fn draw_jobs(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             pal.muted,
         );
     }
+    let jobs_hint = match (&app.jobs_path, app.real) {
+        (Some(path), true) => format!("Jobs file: {}", path.display()),
+        (Some(_), false) => "Add a real job: crabby-backup --add-job <name> ...".to_string(),
+        (None, _) => "Add a job: crabby-backup --add-job <name> ...".to_string(),
+    };
     text.draw(
         p,
-        "+ New job - editor lands after P1",
+        &text.fit(&jobs_hint, 12.5, l.jobs_panel.width() - 32.0),
         40.0,
         l.jobs_panel.bottom() - 18.0,
         12.5,
@@ -582,7 +906,7 @@ fn draw_detail(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         p,
         x + name_w + 14.0,
         r.y() + 18.0,
-        demo.status,
+        &demo.status,
         GREEN.with_alpha(36),
         if pal.kind == ThemeKind::Light {
             Color::rgb(0x14, 0x5e, 0x3a)
@@ -696,7 +1020,7 @@ fn draw_history(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     text.draw(p, "HISTORY", r.x() + 20.0, r.y() + 32.0, 12.0, pal.faint);
     text.draw_right(
         p,
-        "demo log",
+        if app.real { "history.log" } else { "demo log" },
         r.right() - 20.0,
         r.y() + 32.0,
         12.0,
@@ -708,7 +1032,38 @@ fn draw_history(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         1.0,
         pal.border,
     );
-    for (i, (when, job, event)) in demo_history().iter().enumerate() {
+    let history_rows: Vec<(String, String, String)> = if app.real {
+        let job = app.selected_job();
+        let mut entries = load_history(&job.job_dir());
+        entries.reverse();
+        entries
+            .into_iter()
+            .take(6)
+            .map(|e| {
+                (
+                    format_unix(e.unix),
+                    job.name.clone(),
+                    format!("{} - {}", e.event.label(), e.message),
+                )
+            })
+            .collect()
+    } else {
+        demo_history()
+            .into_iter()
+            .map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string()))
+            .collect()
+    };
+    if history_rows.is_empty() {
+        text.draw(
+            p,
+            "No history yet. Back up now writes the first entry.",
+            r.x() + 20.0,
+            r.y() + 72.0,
+            13.0,
+            pal.muted,
+        );
+    }
+    for (i, (when, job, event)) in history_rows.iter().enumerate() {
         let y = r.y() + 72.0 + i as f32 * 31.0;
         if i % 2 == 0 {
             p.rounded_rect(
@@ -844,14 +1199,87 @@ fn draw_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             190.0,
             36.0,
         ),
-        "Restore to temp folder",
+        if app.real {
+            "Restore to folder"
+        } else {
+            "Restore to temp folder"
+        },
         true,
+    );
+}
+
+fn draw_health_dialog(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let pal = &app.pal;
+    p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
+    let lines = app.health_lines();
+    let dw = (w - 160.0).min(680.0);
+    let dh = (118.0 + lines.len() as f32 * 25.0).min(h - 100.0);
+    let d = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
+    p.shadow(
+        d,
+        16.0,
+        Point::new(0.0, 10.0),
+        24.0,
+        Color::BLACK.with_alpha(120),
+    );
+    p.rounded_rect(d, 16.0, pal.dialog);
+    p.border(d, 16.0, 1.0, pal.border);
+    text.draw(
+        p,
+        "Backup health",
+        d.x() + 24.0,
+        d.y() + 42.0,
+        19.0,
+        pal.text,
+    );
+    text.draw_right(
+        p,
+        "Esc to close",
+        d.right() - 24.0,
+        d.y() + 42.0,
+        12.0,
+        pal.muted,
+    );
+    let mut ly = d.y() + 78.0;
+    for line in &lines {
+        if ly > d.bottom() - 64.0 {
+            break;
+        }
+        text.draw(
+            p,
+            &text.fit(line, 13.0, dw - 48.0),
+            d.x() + 24.0,
+            ly,
+            13.0,
+            pal.text,
+        );
+        ly += 25.0;
+    }
+    button(
+        app,
+        text,
+        p,
+        Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0),
+        "Close",
+        false,
     );
 }
 
 // ---------- input ----------
 fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     let pt = Point::new(x, y);
+    if app.health_dialog {
+        let lines = app.health_lines();
+        let dw = (w - 160.0).min(680.0);
+        let dh = (118.0 + lines.len() as f32 * 25.0).min(h - 100.0);
+        let d = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
+        if Rect::new(d.right() - 134.0, d.bottom() - 56.0, 110.0, 36.0).contains(pt)
+            || !d.contains(pt)
+        {
+            app.health_dialog = false;
+        }
+        return;
+    }
     if app.dialog {
         let d = dialog_rect(w, h);
         let policies = [
@@ -871,7 +1299,7 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             return;
         }
         if Rect::new(d.right() - 336.0, d.bottom() - 56.0, 190.0, 36.0).contains(pt) {
-            app.execute_demo_restore();
+            app.execute_restore_action();
             return;
         }
         if !d.contains(pt) {
@@ -890,15 +1318,20 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         }
     }
     if l.run_btn.contains(pt) || l.backup_btn.contains(pt) {
-        app.run_demo_backup();
+        app.run_backup_action();
         return;
     }
     if l.verify_btn.contains(pt) {
-        app.verify_demo();
+        app.verify_action();
         return;
     }
     if l.restore_btn.contains(pt) {
         app.dialog = true;
+        return;
+    }
+    if l.health_btn.contains(pt) {
+        app.health_dialog = true;
+        app.status = "Health: chain, compare and retention plan. Esc closes.".into();
         return;
     }
     for (i, row) in l.job_rows.iter().enumerate() {
@@ -909,9 +1342,20 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     }
 }
 
-fn print_once() {
-    println!("Crabby Backup - demo jobs (no files read or written)");
-    for demo in demo_jobs() {
+fn print_once(jobs_path: Option<PathBuf>) {
+    let app = App::with_jobs_path(ThemeKind::Light, jobs_path);
+    if app.real {
+        println!(
+            "Crabby Backup - real jobs from {}",
+            app.jobs_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        );
+    } else {
+        println!("Crabby Backup - demo jobs (no jobs file; no files read or written)");
+    }
+    for demo in &app.jobs {
         println!(
             "{:<12} {:<28} {} files  {}  last {}  [{}]",
             demo.job.name,
@@ -936,8 +1380,127 @@ fn main() {
         print!("{HELP}");
         return;
     }
+    let jobs_path = args
+        .jobs
+        .as_ref()
+        .map(PathBuf::from)
+        .or_else(default_jobs_path);
+    if let Some(name) = &args.add_job {
+        let Some(path) = &jobs_path else {
+            eprintln!("crabby-backup: no jobs file location known; pass --jobs <path>");
+            std::process::exit(2);
+        };
+        if args.sources.is_empty() || args.destination.is_none() {
+            eprintln!("crabby-backup: --add-job needs at least one --source and a --destination");
+            std::process::exit(2);
+        }
+        let mut jobs = if path.is_file() {
+            match load_jobs_file(path) {
+                Ok(jobs) => jobs,
+                Err(e) => {
+                    eprintln!(
+                        "crabby-backup: cannot load jobs file {}: {e}",
+                        path.display()
+                    );
+                    std::process::exit(2);
+                }
+            }
+        } else {
+            Vec::new()
+        };
+        let job = BackupJob::new(
+            name.clone(),
+            args.sources.iter().map(PathBuf::from).collect(),
+            PathBuf::from(args.destination.as_ref().unwrap()),
+        );
+        if jobs.iter().any(|j| j.id == job.id) {
+            eprintln!("crabby-backup: a job with id {:?} already exists", job.id);
+            std::process::exit(2);
+        }
+        if let Err(e) = job.validate() {
+            eprintln!("crabby-backup: {e}");
+            std::process::exit(2);
+        }
+        jobs.push(job.clone());
+        match save_jobs_file(path, &jobs) {
+            Ok(()) => println!(
+                "added job {:?} ({}) to {}",
+                job.name,
+                job.id,
+                path.display()
+            ),
+            Err(e) => {
+                eprintln!("crabby-backup: cannot save jobs file: {e}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if let Some(id) = &args.run_job {
+        let Some(path) = &jobs_path else {
+            eprintln!("crabby-backup: no jobs file location known; pass --jobs <path>");
+            std::process::exit(2);
+        };
+        let jobs = match load_jobs_file(path) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                eprintln!(
+                    "crabby-backup: cannot load jobs file {}: {e}",
+                    path.display()
+                );
+                std::process::exit(2);
+            }
+        };
+        let Some(job) = jobs.iter().find(|j| &j.id == id) else {
+            eprintln!("crabby-backup: no job with id {id:?} in {}", path.display());
+            std::process::exit(2);
+        };
+        match run_backup(job, now_unix()) {
+            Ok(report) => println!(
+                "{}: snapshot {} ({} copied, {} hard-linked; {})",
+                job.id,
+                report.snapshot_id,
+                report.copied_files,
+                report.hardlinked_files,
+                report.diff.summary()
+            ),
+            Err(e) => {
+                eprintln!("crabby-backup: backup of {} failed: {e}", job.id);
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if args.once {
-        print_once();
+        print_once(jobs_path);
+        return;
+    }
+    if let Some(jobs_path) = &args.daemon_once {
+        let jobs = match load_jobs_file(std::path::Path::new(jobs_path)) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                eprintln!("crabby-backup: cannot load jobs file {jobs_path}: {e}");
+                std::process::exit(2);
+            }
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let policy = if args.skip_missed {
+            CatchUpPolicy::SkipMissed
+        } else {
+            CatchUpPolicy::RunOnceNow
+        };
+        let reports = run_due_jobs(&jobs, now, policy);
+        let mut failed = false;
+        for report in &reports {
+            println!("{}", report.label());
+            failed |= matches!(report.outcome, JobOutcome::Failed { .. });
+        }
+        if failed {
+            std::process::exit(1);
+        }
         return;
     }
     let kind = match args
@@ -953,7 +1516,7 @@ fn main() {
         ThemeChoice::Dark => ThemeKind::Dark,
         ThemeChoice::Glass => ThemeKind::Glass,
     };
-    let mut app = App::new(kind);
+    let mut app = App::with_jobs_path(kind, jobs_path);
     let text = Text::load();
 
     if let Some(path) = args
@@ -961,6 +1524,26 @@ fn main() {
         .clone()
         .or_else(|| std::env::var("CRABBY_BACKUP_RENDER").ok())
     {
+        if app.real {
+            // Real-jobs screenshot: main view over the persisted
+            // jobs/snapshots/history exactly as loaded.
+            if std::env::var_os("CRABBY_BACKUP_RENDER_HEALTH").is_some() {
+                app.health_dialog = true;
+            }
+        } else {
+            // Screenshot QA: two real demo snapshots (temp folder)
+            // so Health shows a real compare/chain/retention plan.
+            // An hour apart so the parent chain is sound (two
+            // runs in one second read as parent-not-older).
+            let last = list_snapshots(&App::demo_job())
+                .last()
+                .map(|s| s.manifest.created_unix)
+                .unwrap_or(0);
+            let base = now_unix().max(last + 3600);
+            app.run_demo_backup_at(base);
+            app.run_demo_backup_at(base + 3600);
+            app.health_dialog = true;
+        }
         let (w, h) = (1180u32, 760u32);
         let mut fb = Framebuffer::new(w, h);
         draw(&app, &text, &mut fb, w as f32, h as f32, 1.0);
@@ -1002,14 +1585,19 @@ fn main() {
                 key, pressed: true, ..
             }) => match key {
                 Key::Escape => {
-                    if app.dialog {
+                    if app.health_dialog {
+                        app.health_dialog = false;
+                    } else if app.dialog {
                         app.dialog = false;
                     } else {
                         break;
                     }
                 }
+                Key::Char(c) if c.eq_ignore_ascii_case(&'h') => {
+                    app.health_dialog = !app.health_dialog;
+                }
                 Key::Down => {
-                    app.selected = (app.selected + 1).min(app.jobs.len() - 1);
+                    app.selected = (app.selected + 1).min(app.jobs.len().min(3) - 1);
                 }
                 Key::Up => {
                     app.selected = app.selected.saturating_sub(1);
@@ -1025,5 +1613,51 @@ fn main() {
             draw(&app, &text, &mut fb, w as f32, h as f32, scale);
             window.present(fb.pixels(), pw, ph);
         }
+    }
+}
+
+#[cfg(test)]
+mod gui_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn health_lines_are_honest_without_snapshots_or_real_with_them() {
+        let app = App::with_jobs_path(ThemeKind::Light, None);
+        let lines = app.health_lines();
+        assert!(!lines.is_empty());
+        // Either the honest empty state or real chain/compare
+        // lines from demo snapshots in the temp folder.
+        assert!(
+            lines[0].contains("No demo snapshots")
+                || lines[0].contains("snapshot(s) for Documents"),
+            "{lines:?}"
+        );
+    }
+    #[test]
+    fn real_jobs_file_drives_gui_state_and_actions() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-backup-gui-real-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let src = dir.join("docs");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), "alpha").unwrap();
+        let job = BackupJob::new("Docs", vec![src], dir.join("backups"));
+        let jobs_path = dir.join("jobs.txt");
+        save_jobs_file(&jobs_path, std::slice::from_ref(&job)).unwrap();
+        let mut app = App::with_jobs_path(ThemeKind::Light, Some(jobs_path));
+        assert!(app.real);
+        assert_eq!(app.jobs.len(), 1);
+        assert_eq!(app.jobs[0].files, 0);
+        app.run_backup_action();
+        assert!(app.status.contains("Snapshot"), "{}", app.status);
+        assert_eq!(app.jobs[0].files, 1);
+        app.verify_action();
+        assert!(app.status.contains("Verify"), "{}", app.status);
+        assert_eq!(app.jobs[0].status, "Verified OK");
+        assert!(app.health_lines()[0].contains("1 snapshot(s) for Docs"));
+        assert!(app.restore_plan_summary().contains("docs-restore"));
+        app.execute_restore_action();
+        assert!(dir.join("backups/docs-restore/0-docs/a.txt").is_file());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -5,8 +5,11 @@
 //! dependencies, no emojis: icons are drawn vector shapes).
 //!
 //!   crabby-calculator [--theme light|dark|glass] [--demo]
+//!                     [--store PATH]
 //!   crabby-calculator --render out.png   (headless screenshot)
-//! Env equivalents: CRABBY_CALCULATOR_THEME / _RENDER.
+//! Env equivalents: CRABBY_CALCULATOR_THEME / _RENDER / _STORE.
+//! With --store, the history tape, memory register and angle
+//! mode persist across runs (demo/render never write).
 //!
 //! Keyboard: digits and operators type into the expression,
 //! Enter evaluates, Backspace deletes a token, Esc clears,
@@ -18,11 +21,15 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use chrome::{Btn, Hits, Pal, Text, CRAB};
-use crabby_calculator::analysis::{breakdown_between, loan, parse_dataset, summarize, Date};
+use crabby_calculator::analysis::{
+    breakdown_between, geometric_mean, histogram, linear_regression, loan, outliers, parse_dataset,
+    percentile_rank, summarize, z_score, Date,
+};
 use crabby_calculator::convert::{convert, Base, BitOp, WordSize, CATEGORIES};
 use crabby_calculator::engine::format_number;
 use crabby_calculator::engine::{evaluate_with_x, AngleMode};
-use crabby_calculator::graph::analysis_summary;
+use crabby_calculator::graph::{analysis_summary, derivative, integrate};
+use crabby_calculator::persist::{load_into, save};
 use crabby_calculator::{encode_png_argb, Calculator, Key};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
@@ -46,6 +53,7 @@ struct App {
     hits: Hits,
     status: String,
     demo: bool,
+    store_path: Option<PathBuf>,
     pending_copy: Option<String>,
     want_paste: bool,
     // Units tab
@@ -75,7 +83,11 @@ struct App {
 
 impl App {
     fn new(kind: ThemeKind, demo: bool) -> Self {
-        Self {
+        Self::with_store(kind, demo, None)
+    }
+
+    fn with_store(kind: ThemeKind, demo: bool, store_path: Option<PathBuf>) -> Self {
+        let mut app = Self {
             kind,
             calc: if demo {
                 Calculator::demo()
@@ -104,7 +116,7 @@ impl App {
             prog_entry: String::new(),
             graph_expr: "sin(x) + x/4".into(),
             graph_range: 10.0,
-            stats_text: "2, 4, 4, 4, 5, 5, 7, 9".into(),
+            stats_text: "2, 4, 4, 4, 5, 5, 7, 9, 42".into(),
             focus_stats: false,
             date_a: Date::new(2026, 12, 15).unwrap(),
             date_b: Date::new(2027, 12, 25).unwrap(),
@@ -112,6 +124,35 @@ impl App {
             loan_principal: 200_000.0,
             loan_rate: 6.0,
             loan_years: 30,
+            store_path,
+        };
+        if !demo {
+            if let Some(path) = &app.store_path {
+                match load_into(&mut app.calc, path) {
+                    Ok(()) => {
+                        app.status = format!(
+                            "History and memory loaded from {}. Enter evaluates.",
+                            path.display()
+                        );
+                    }
+                    Err(_) => {
+                        app.status =
+                            "Type an expression or use the keypad. History will be saved.".into();
+                    }
+                }
+            }
+        }
+        app
+    }
+
+    fn persist(&mut self) {
+        if self.demo {
+            return;
+        }
+        if let Some(path) = &self.store_path {
+            if let Err(e) = save(&self.calc, path) {
+                self.status = format!("Could not save history: {e}");
+            }
         }
     }
 
@@ -150,6 +191,7 @@ impl App {
         }
         if id == "hist-clear" {
             self.calc.clear_history();
+            self.persist();
             self.status = "History cleared.".into();
             return;
         }
@@ -413,6 +455,9 @@ impl App {
             _ => return,
         };
         self.calc.press(key);
+        if matches!(name, "eq" | "mc" | "madd" | "msub" | "ms" | "angle") {
+            self.persist();
+        }
         if let Some(err) = self.calc.error() {
             self.status = err.to_string();
         } else if name == "angle" {
@@ -724,7 +769,7 @@ const SCI_KEYS: [[KeyDef; 4]; 6] = [
         ("(", "lp", Btn::Op),
         (")", "rp", Btn::Op),
         ("mod", "mod", Btn::Op),
-        ("sqrt", "sqrt", Btn::Op),
+        ("cbrt", "cbrt", Btn::Op),
     ],
     [
         ("sinh", "sinh", Btn::Op),
@@ -1508,6 +1553,26 @@ fn draw_graph_tab(
         let summary = analysis_summary(&app.graph_expr, -range, range);
         let shown = text.fit(&summary, 13.0, plot.width() - 28.0);
         text.draw(p, &shown, plot.x() + 14.0, plot.y() + 24.0, 13.0, pal.muted);
+        // Derivative at 0 + definite integral over the visible
+        // range (numeric, engine graph module); honest n/a when
+        // the expression is not finite there.
+        let deriv = derivative(&app.graph_expr, 0.0)
+            .map(|v| format_number((v * 1e6).round() / 1e6))
+            .unwrap_or_else(|| "n/a".into());
+        let integral = integrate(&app.graph_expr, -range, range)
+            .map(|v| format_number((v * 1e6).round() / 1e6))
+            .unwrap_or_else(|| "n/a".into());
+        text.draw(
+            p,
+            &format!(
+                "f'(0) = {deriv}  ·  integral over [{}, {}] = {integral}",
+                -range, range
+            ),
+            plot.x() + 14.0,
+            plot.y() + 46.0,
+            13.0,
+            pal.muted,
+        );
     }
 }
 
@@ -1691,10 +1756,12 @@ fn draw_date_stats_tab(
         px += bw + 8.0;
     }
     let mut sy = y + 178.0;
-    match parse_dataset(&app.stats_text)
-        .and_then(|v| summarize(&v).ok_or_else(|| "no usable numbers".to_string()))
-    {
-        Ok(s) => {
+    match parse_dataset(&app.stats_text).and_then(|v| {
+        summarize(&v)
+            .map(|s| (v, s))
+            .ok_or_else(|| "no usable numbers".to_string())
+    }) {
+        Ok((values, s)) => {
             let modes = if s.modes.is_empty() {
                 "none".to_string()
             } else {
@@ -1704,7 +1771,7 @@ fn draw_date_stats_tab(
                     .collect::<Vec<_>>()
                     .join(", ")
             };
-            let rows: [(&str, String); 11] = [
+            let rows: Vec<(&str, String)> = vec![
                 ("Count", format!("{}", s.count)),
                 ("Sum", format_number(s.sum)),
                 ("Mean", format_number(s.mean)),
@@ -1727,16 +1794,90 @@ fn draw_date_stats_tab(
                     format!("{} / {}", format_number(s.q1), format_number(s.q3)),
                 ),
                 ("IQR", format_number(s.iqr)),
+                (
+                    "Geometric mean",
+                    geometric_mean(&values)
+                        .map(format_number)
+                        .unwrap_or_else(|| "n/a (needs positives)".into()),
+                ),
+                ("Outliers (1.5 IQR)", {
+                    let o = outliers(&values);
+                    if o.is_empty() {
+                        "none".into()
+                    } else {
+                        o.iter()
+                            .map(|v| format_number(*v))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    }
+                }),
+                ("Trend vs index (regression)", {
+                    let xs: Vec<f64> = (0..values.len()).map(|i| i as f64).collect();
+                    match linear_regression(&xs, &values) {
+                        Some(r) => format!(
+                            "y = {}x {} {} (r = {})",
+                            format_number((r.slope * 1000.0).round() / 1000.0),
+                            if r.intercept < 0.0 { "-" } else { "+" },
+                            format_number((r.intercept.abs() * 1000.0).round() / 1000.0),
+                            format_number((r.r * 1000.0).round() / 1000.0)
+                        ),
+                        None => "n/a".into(),
+                    }
+                }),
+                (
+                    "Max percentile / z",
+                    format!(
+                        "{} / {}",
+                        percentile_rank(&values, s.max)
+                            .map(|v| format!("{v:.0}%"))
+                            .unwrap_or_else(|| "n/a".into()),
+                        z_score(&values, s.max)
+                            .map(|v| format_number((v * 100.0).round() / 100.0))
+                            .unwrap_or_else(|| "n/a".into())
+                    ),
+                ),
             ];
             for (label, value) in rows {
                 text.draw(p, label, rx + 18.0, sy, 13.5, pal.muted);
                 text.draw_right(p, &value, rx + col_w - 18.0, sy, 14.5, pal.ink, true);
-                sy += 30.0;
+                sy += 25.0;
                 p.line(
-                    Point::new(rx + 18.0, sy - 8.0),
-                    Point::new(rx + col_w - 18.0, sy - 8.0),
+                    Point::new(rx + 18.0, sy - 6.0),
+                    Point::new(rx + col_w - 18.0, sy - 6.0),
                     1.0,
                     pal.border.with_alpha(110),
+                );
+            }
+            // Freedman-Diaconis histogram (engine bins).
+            let bins = histogram(&values);
+            if !bins.is_empty() && sy + 64.0 < y + h {
+                text.draw(p, "Histogram", rx + 18.0, sy + 14.0, 12.5, pal.muted);
+                let max_count = bins.iter().map(|b| b.count).max().unwrap_or(1) as f32;
+                let bw = (col_w - 36.0) / bins.len() as f32;
+                for (i, bin) in bins.iter().enumerate() {
+                    let bh = 34.0 * bin.count as f32 / max_count;
+                    p.rounded_rect(
+                        Rect::new(
+                            rx + 18.0 + i as f32 * bw + 1.0,
+                            sy + 56.0 - bh,
+                            (bw - 2.0).max(2.0),
+                            bh.max(2.0),
+                        ),
+                        3.0,
+                        CRAB.with_alpha(200),
+                    );
+                }
+                text.draw(
+                    p,
+                    &format!(
+                        "{} to {}",
+                        format_number(bins.first().unwrap().lo),
+                        format_number(bins.last().unwrap().hi)
+                    ),
+                    rx + 18.0,
+                    sy + 72.0,
+                    11.5,
+                    pal.faint,
                 );
             }
         }
@@ -1826,6 +1967,7 @@ struct Args {
     demo: bool,
     help: bool,
     tab: Option<usize>,
+    store: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -1835,6 +1977,7 @@ fn parse_args() -> Result<Args, String> {
         demo: false,
         help: false,
         tab: None,
+        store: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -1860,6 +2003,7 @@ fn parse_args() -> Result<Args, String> {
                 );
             }
             "--render" => a.render = Some(value(&mut it, "--render")?),
+            "--store" => a.store = Some(PathBuf::from(value(&mut it, "--store")?)),
             "--tab" => {
                 let v = value(&mut it, "--tab")?;
                 a.tab = Some(match v.to_ascii_lowercase().as_str() {
@@ -1883,11 +2027,14 @@ Crabby Calculator — standard, scientific, units, programmer,
 graphing, and date/statistics modes
 
 Usage: crabby-calculator [--theme light|dark|glass] [--demo]
-                         [--render out.png]
+                         [--store PATH] [--render out.png]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
                    env CRABBY_CALCULATOR_THEME works too)
   --demo           Seeded history/memory, labelled DEMO DATA
+  --store <path>   Persist history tape, memory and angle mode
+                   (env CRABBY_CALCULATOR_STORE too; demo and
+                   render modes never write the store)
   --tab <name>     Start on standard|scientific|units|programmer|graphing|date
   --render <path>  Render one frame headlessly to a PNG and exit
                    (demo state; env CRABBY_CALCULATOR_RENDER too)
@@ -1926,7 +2073,14 @@ fn main() {
         .clone()
         .or_else(|| std::env::var("CRABBY_CALCULATOR_RENDER").ok());
     let demo = args.demo || render.is_some();
-    let mut app = App::new(kind, demo);
+    let store = if demo {
+        None
+    } else {
+        args.store
+            .clone()
+            .or_else(|| std::env::var_os("CRABBY_CALCULATOR_STORE").map(PathBuf::from))
+    };
+    let mut app = App::with_store(kind, demo, store);
     if let Some(tab) = args.tab {
         app.tab = tab;
     }
@@ -2041,7 +2195,10 @@ fn main() {
                     PKey::Enter => match app.tab {
                         3 => app.prog_equals(),
                         2 | 4 | 5 => {}
-                        _ => app.calc.press(Key::Equals),
+                        _ => {
+                            app.calc.press(Key::Equals);
+                            app.persist();
+                        }
                     },
                     PKey::Escape => match app.tab {
                         2 => app.unit_value = "0".into(),
@@ -2087,5 +2244,42 @@ fn main() {
             window.present(fb.pixels(), pw, ph);
             dirty = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod gui_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn stats_dataset_has_outlier_for_analysis_rows() {
+        let app = App::new(ThemeKind::Light, true);
+        let values = parse_dataset(&app.stats_text).unwrap();
+        assert_eq!(outliers(&values), vec![42.0]);
+        assert!(geometric_mean(&values).is_some());
+        assert!(histogram(&values).len() > 1);
+        assert!(derivative("x^2", 0.0).unwrap().abs() < 0.001);
+    }
+
+    #[test]
+    fn store_persists_history_and_demo_never_writes() {
+        let dir = std::env::temp_dir().join(format!("crabby-calc-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("calc.store");
+        let _ = std::fs::remove_file(&path);
+        let mut app = App::with_store(ThemeKind::Light, false, Some(path.clone()));
+        app.calc.set_expression("6*7");
+        app.press_named("eq");
+        assert!(path.exists(), "equals writes the store");
+        let back = App::with_store(ThemeKind::Light, false, Some(path.clone()));
+        assert_eq!(back.calc.history.len(), 1);
+        assert_eq!(back.calc.history[0].result, 42.0);
+        // Demo with a store path must not touch it.
+        let demo_path = dir.join("demo.store");
+        let _ = std::fs::remove_file(&demo_path);
+        let mut demo = App::with_store(ThemeKind::Light, true, Some(demo_path.clone()));
+        demo.press_named("eq");
+        assert!(!demo_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

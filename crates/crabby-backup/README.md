@@ -1,4 +1,4 @@
-# Crabby Backup (P1)
+# Crabby Backup
 
 Local snapshot backup on the Crabby UI engine (own platform / render /
 text / theme crates, pure Rust, no C, no frameworks, no webview).
@@ -41,7 +41,7 @@ temp directories:
   themselves stay plain (hard-link incrementals); encryption is the
   export layer. No recovery key; PBKDF2 is not memory-hard (Argon2
   needs the ADR 0002 dependency process first).
-- **History log**- **Compare + selective restore** (`src/compare.rs`) — diff any two
+- **Compare + selective restore** (`src/compare.rs`) — diff any two
   snapshot manifests (added/changed/deleted/unchanged, per-source
   grouping; manifest-deep, Verify is the re-hash check) and plan a
   subset restore by exact paths or source prefixes with a
@@ -56,8 +56,17 @@ temp directories:
   offered). `plan_gfs_retention` thins snapshots by
   daily/weekly/monthly buckets plus keep-last, with a reason per
   kept snapshot; the newest and future-dated snapshots are never
-  pruned. Pure planning only — still no daemon, and pruning still
-  goes through the existing apply step.
+  pruned. Pruning still goes through the existing apply step and
+  never runs implicitly.
+- **Daemon tick + persisted jobs** (`src/daemon.rs`) — strict
+  line-format jobs file (parse fails closed on any malformed
+  line), atomic save, per-job lock file, run-due-once for a host
+  scheduler (`--daemon-once`). Not an installed OS service.
+- **Tamper-evident chain** (`src/integrity.rs`) — each manifest
+  records the SHA-256 of its parent manifest's canonical text;
+  rewriting or splicing/rolling back a parent snapshot breaks
+  the child's link and `verify_chain` reports it. This is not a
+  signature: a writer who rewrites every manifest defeats it.
 - **History log** — append-only `history.log` per job (backup /
   failed / verified / restored / pruned).
 - **Retention pruning** — pure decision function plus an apply step
@@ -75,35 +84,52 @@ Snapshot layout:
 
 ## GUI
 
-`src/main.rs` shows clearly labeled **demo jobs** (Documents / Photos /
-Projects) with job detail, last-diff stats and a demo history log.
-"Run demo backup" performs a *real* incremental backup of sample files
-under the system temp folder (`crabby-backup-demo/`); Verify and the
-Restore-plan dialog (opaque, four conflict policies) then operate on
-that real snapshot. Nothing outside the temp folder is touched.
+With a jobs file present the window shows **real jobs**: job rows,
+detail, last-diff stats and history come from the persisted jobs,
+their snapshots and `history.log` on disk, and Back up now /
+Verify / Restore plan / Health act on the selected job. Restore
+writes to `<destination>/<job-id>-restore` (shown in the plan
+dialog before anything is written). Create a job with:
 
 ```sh
-cargo run --manifest-path crates/crabby-backup/Cargo.toml -- --theme light
-cargo run --manifest-path crates/crabby-backup/Cargo.toml -- --render out.png
-cargo run --manifest-path crates/crabby-backup/Cargo.toml -- --once
-cargo test --manifest-path crates/crabby-backup/Cargo.toml
+crabby-backup --add-job Documents --source ~/Documents --destination /media/backup/crabby
+# jobs file: $CRABBY_BACKUP_JOBS, else ~/.config/crabby/backup-jobs.txt
+# (--jobs <path> overrides; the file is plain text and editable)
+crabby-backup --daemon-once ~/.config/crabby/backup-jobs.txt  # host scheduler tick
+```
+
+Without a jobs file the window shows clearly labeled **demo jobs**
+(Documents / Photos / Projects); "Run demo backup" performs a real
+incremental backup of sample files under the system temp folder
+(`crabby-backup-demo/`) and Verify / Restore / Health operate on
+that snapshot. A malformed jobs file is reported in the status
+line and demo mode is labeled; it is never silently ignored.
+
+```sh
+cargo run -p crabby-backup -- --theme light
+cargo run -p crabby-backup -- --render out.png
+cargo run -p crabby-backup -- --once
+cargo test -p crabby-backup
 ```
 
 ## Honest limits / not yet
 
-- This crate is **not yet a workspace member** (own `[workspace]` table
-  so parallel suite work does not touch the root `Cargo.toml`/lockfile).
-  Integration = drop that table, add to root members.
-- Scheduling is a model only — no daemon, no OS scheduler registration,
-  times are UTC (no timezone conversion yet).
-- No job editor / folder picker, no persisted job list,
-  compression, deduplication beyond hard-links, network destinations,
-  or progress/cancel UI. Backups run synchronously.
-- Hard-links need source snapshots on one filesystem; cross-device
+- No OS scheduler registration or installed service: a host
+  (shell service, cron, Task Scheduler) must call
+  `--daemon-once` periodically. Schedule times are UTC.
+- No in-window job editor or folder picker yet: jobs are created
+  with `--add-job` or by editing the jobs file. The window shows
+  the first three jobs (no paging yet).
+- No compression, deduplication beyond hard-links, network
+  destinations, or progress/cancel UI. Backups run synchronously
+  on the UI thread.
+- Manifests are unsigned (digest-chained, see above); snapshot
+  folders are plain, encryption is the `.crabenc` export layer.
+- Hard-links need snapshots on one filesystem; cross-device
   destinations fall back to copying unchanged files (reported).
 - Empty directories are not recorded in the manifest.
-- Screenshot PNGs use stored (uncompressed) zlib blocks: correct but
-  ~2.6 MB at 1180x760.
+- Screenshot PNGs use stored (uncompressed) zlib blocks: correct
+  but ~2.6 MB at 1180x760 before palette quantization.
 
 ## Agent API
 

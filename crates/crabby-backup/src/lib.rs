@@ -40,11 +40,16 @@
 //!   honest limit: a manifest has no signature, so someone who can
 //!   rewrite both a file and its manifest entry defeats local
 //!   verification; this catches corruption and partial tampering,
-//!   not a fully privileged attacker.
+//!   not a fully privileged attacker. Each manifest does record
+//!   the SHA-256 of its parent manifest's canonical text, so
+//!   rewriting or splicing an older snapshot breaks the chain
+//!   link its child recorded (tamper-evident, not tamper-proof).
 //!
-//! Scheduling here is a model ([`Schedule::next_after`]), not a
-//! daemon: nothing runs in the background yet. That integration
-//! (OS scheduler / Crabby Shell service) is deliberately out of P1.
+//! Scheduling decisions live in [`planning`]; [`daemon`] is the
+//! run-due-once tick a host scheduler (Crabby Shell service, OS
+//! scheduler, or `crabby-backup --daemon-once <jobs-file>`)
+//! invokes periodically. It is not an installed OS service by
+//! itself, and retention is never run implicitly.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -62,9 +67,14 @@ pub use encryption::{
     is_encrypted_file, EncryptedHeader,
 };
 pub mod compare;
+pub mod daemon;
 pub use compare::{
     compare_manifests, compare_snapshots, estimate_plan, plan_selective_restore, RestoreEstimate,
     RestoreSelection, SnapshotDiff,
+};
+pub use daemon::{
+    default_jobs_path, load_jobs_file, parse_jobs_file, run_due_jobs, save_jobs_file,
+    serialize_jobs_file, JobOutcome, JobTickReport,
 };
 pub mod integrity;
 pub mod planning;
@@ -406,6 +416,12 @@ pub struct SnapshotManifest {
     pub job_name: String,
     pub created_unix: u64,
     pub parent_id: Option<String>,
+    /// SHA-256 of the parent manifest's canonical text. This is a
+    /// tamper-evident chain link, not a signature: rewriting a
+    /// parent manifest (e.g. to bless tampered bytes, or splicing
+    /// in an older snapshot) breaks the child's recorded digest.
+    /// `None` on the first snapshot and on legacy manifests.
+    pub parent_manifest_sha256: Option<String>,
     /// Display labels of the sources, in job order.
     pub sources: Vec<String>,
     pub files: Vec<FileEntry>,
@@ -414,6 +430,10 @@ pub struct SnapshotManifest {
 impl SnapshotManifest {
     pub fn total_bytes(&self) -> u64 {
         self.files.iter().map(|f| f.size).sum()
+    }
+    /// SHA-256 of this manifest's canonical text form.
+    pub fn digest(&self) -> String {
+        hex(&foundation::crypto::sha256(self.to_text().as_bytes()))
     }
     pub fn get(&self, rel_path: &str) -> Option<&FileEntry> {
         self.files.iter().find(|f| f.rel_path == rel_path)
@@ -435,6 +455,9 @@ impl SnapshotManifest {
             "parent\t{}\n",
             escape(self.parent_id.as_deref().unwrap_or("-"))
         ));
+        if let Some(digest) = &self.parent_manifest_sha256 {
+            s.push_str(&format!("parent-manifest-sha256\t{digest}\n"));
+        }
         for src in &self.sources {
             s.push_str(&format!("source\t{}\n", escape(src)));
         }
@@ -462,6 +485,7 @@ impl SnapshotManifest {
             job_name: String::new(),
             created_unix: 0,
             parent_id: None,
+            parent_manifest_sha256: None,
             sources: Vec::new(),
             files: Vec::new(),
         };
@@ -474,7 +498,12 @@ impl SnapshotManifest {
                 |what: &str| BackupError::Invalid(format!("manifest line {}: {what}", lineno + 1));
             if matches!(
                 parts[0],
-                "crabby-backup-manifest" | "snapshot" | "job" | "created" | "parent"
+                "crabby-backup-manifest"
+                    | "snapshot"
+                    | "job"
+                    | "created"
+                    | "parent"
+                    | "parent-manifest-sha256"
             ) {
                 if seen_singletons.contains(&parts[0]) {
                     return Err(bad(&format!("duplicate {} record", parts[0])));
@@ -507,6 +536,13 @@ impl SnapshotManifest {
                 "parent" => {
                     let v = unescape(parts.get(1).copied().unwrap_or("-"));
                     m.parent_id = if v == "-" { None } else { Some(v) };
+                }
+                "parent-manifest-sha256" => {
+                    let v = parts.get(1).copied().unwrap_or("");
+                    if !is_sha256_hex(v) {
+                        return Err(bad("parent-manifest-sha256 is not 64 hex digits"));
+                    }
+                    m.parent_manifest_sha256 = Some(v.to_ascii_lowercase());
                 }
                 "source" => m
                     .sources
@@ -1009,6 +1045,7 @@ pub fn run_backup(job: &BackupJob, now_unix: u64) -> Result<RunReport> {
         job_name: job.name.clone(),
         created_unix: now_unix,
         parent_id: previous.as_ref().map(|p| p.id.clone()),
+        parent_manifest_sha256: previous.as_ref().map(|p| p.manifest.digest()),
         sources: job
             .sources
             .iter()
@@ -1712,6 +1749,21 @@ pub struct Args {
     pub render: Option<String>,
     pub once: bool,
     pub help: bool,
+    /// `--daemon-once <jobs-file>`: run due jobs once, exit.
+    pub daemon_once: Option<String>,
+    /// `--skip-missed`: overdue jobs wait for next occurrence.
+    pub skip_missed: bool,
+    /// `--jobs <path>`: jobs file for the GUI / `--once`
+    /// (default: [`default_jobs_path`]).
+    pub jobs: Option<String>,
+    /// `--add-job <name>`: create a job in the jobs file and exit.
+    pub add_job: Option<String>,
+    /// `--source <path>` (repeatable, with `--add-job`).
+    pub sources: Vec<String>,
+    /// `--destination <path>` (with `--add-job`).
+    pub destination: Option<String>,
+    /// `--run-job <id>`: back up one job from the jobs file now.
+    pub run_job: Option<String>,
 }
 
 pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
@@ -1729,6 +1781,42 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
         match arg.as_str() {
             "--help" | "-h" => a.help = true,
             "--once" => a.once = true,
+            "--skip-missed" => a.skip_missed = true,
+            "--jobs" => {
+                a.jobs =
+                    Some(it.next().ok_or_else(|| {
+                        BackupError::Invalid("--jobs needs a jobs file path".into())
+                    })?);
+            }
+            "--add-job" => {
+                a.add_job =
+                    Some(it.next().ok_or_else(|| {
+                        BackupError::Invalid("--add-job needs a job name".into())
+                    })?);
+            }
+            "--source" => {
+                a.sources.push(
+                    it.next()
+                        .ok_or_else(|| BackupError::Invalid("--source needs a path".into()))?,
+                );
+            }
+            "--run-job" => {
+                a.run_job = Some(
+                    it.next()
+                        .ok_or_else(|| BackupError::Invalid("--run-job needs a job id".into()))?,
+                );
+            }
+            "--destination" => {
+                a.destination =
+                    Some(it.next().ok_or_else(|| {
+                        BackupError::Invalid("--destination needs a path".into())
+                    })?);
+            }
+            "--daemon-once" => {
+                a.daemon_once = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--daemon-once needs a jobs file path".into())
+                })?);
+            }
             "--theme" => {
                 let v = it
                     .next()
@@ -1772,12 +1860,28 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
   --render <path>  Render one frame headlessly to a PNG and exit
                    (env CRABBY_BACKUP_RENDER works too)
   --once           Print the demo job list to stdout and exit
+  --daemon-once <jobs-file>
+                   Run every due job from the jobs file once and
+                   exit (for OS scheduler / shell service ticks;
+                   retention is never run implicitly)
+  --skip-missed    With --daemon-once: overdue jobs wait for
+                   their next occurrence instead of catching up
+  --jobs <path>    Jobs file for the window / --once
+                   (default: $CRABBY_BACKUP_JOBS or
+                   ~/.config/crabby/backup-jobs.txt)
+  --add-job <name> --source <path> [--source <path>...]
+                   --destination <path>
+                   Create a job in the jobs file and exit;
+                   the window then shows and runs real jobs
+  --run-job <id>   Back up one job from the jobs file now
   --help           This text
 
-The window shows clearly-labeled demo jobs. 'Run demo backup'
-performs a real incremental backup of sample files in your temp
-folder, so the copy/verify/restore-plan paths are exercised for
-real without touching your documents.
+With a jobs file present the window shows your real jobs and
+Back up / Verify / Restore / Health act on them. Without one it
+shows clearly-labeled demo jobs; 'Run demo backup' performs a
+real incremental backup of sample files in your temp folder, so
+the copy/verify/restore-plan paths are exercised for real
+without touching your documents.
 ";
 
 fn crc32(data: &[u8]) -> u32 {
@@ -1965,6 +2069,7 @@ mod tests {
             job_name: "My\tDocuments %100".into(),
             created_unix: 1_765_000_000,
             parent_id: Some("20261214-020000".into()),
+            parent_manifest_sha256: None,
             sources: vec!["/home/x/Documents".into()],
             files: vec![FileEntry {
                 rel_path: "0-documents/a b.txt".into(),
@@ -2177,6 +2282,7 @@ mod tests {
             job_name: "J".into(),
             created_unix: 0,
             parent_id: None,
+            parent_manifest_sha256: None,
             sources: vec![],
             files: vec![entry("a", "1"), entry("b", "2"), entry("c", "3")],
         };

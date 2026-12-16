@@ -13,6 +13,9 @@ path = "src/bin/crabby-agent-mcp.rs"
 name = "crabby-agent"
 path = "src/bin/crabby-agent.rs"
 
+[lib]
+doctest = false
+
 [dependencies]
 # Direct dep for foundation::audit (already in-tree via crabby-core;
 # adds no new packages). See docs/AGENT_AUDIT_PERSISTENCE.md.

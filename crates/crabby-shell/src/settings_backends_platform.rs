@@ -233,6 +233,44 @@ pub fn stored_reason(platform: Platform, id: &str) -> Option<&'static str> {
         (Platform::MacOs, "printers.duplex") | (Platform::MacOs, "printers.color") => {
             Some("needs lpoptions (CUPS); preference stored")
         }
+        (Platform::MacOs, "power.lid_action") => {
+            Some("macOS has no stock lid-close-action CLI; preference stored")
+        }
+        (Platform::Windows, "power.lid_action") => {
+            Some("needs powercfg, and lock-on-lid-close has no powercfg value; preference stored")
+        }
+        (Platform::Windows, "accounts.lock_after")
+        | (Platform::Windows, "accounts.require_password_on_wake") => {
+            Some("no stock lock-policy CLI on Windows; preference stored")
+        }
+        (Platform::Windows, "privacy.location") | (Platform::MacOs, "privacy.location") => {
+            Some("no stock location-services CLI on this OS; preference stored")
+        }
+        (Platform::Windows, "accessibility.reduce_motion")
+        | (Platform::Windows, "accessibility.large_cursor")
+        | (Platform::MacOs, "accessibility.large_cursor")
+        | (Platform::Windows, "accessibility.sticky_keys")
+        | (Platform::MacOs, "accessibility.sticky_keys")
+        | (Platform::Windows, "accessibility.screen_reader")
+        | (Platform::MacOs, "accessibility.screen_reader") => {
+            Some("no stock CLI sets this accessibility option exactly; preference stored")
+        }
+        (
+            Platform::Linux,
+            "power.lid_action"
+            | "accounts.lock_after"
+            | "accounts.require_password_on_wake"
+            | "privacy.location"
+            | "accessibility.reduce_motion"
+            | "accessibility.large_cursor"
+            | "accessibility.sticky_keys"
+            | "accessibility.screen_reader",
+        ) => Some("needs gsettings (GNOME session settings); preference stored"),
+        (Platform::MacOs, "accounts.lock_after")
+        | (Platform::MacOs, "accounts.require_password_on_wake")
+        | (Platform::MacOs, "accessibility.reduce_motion") => {
+            Some("needs the defaults tool; preference stored")
+        }
         (Platform::Other, _) => Some("no backend for this platform; preference stored"),
         _ => None,
     }
@@ -1606,6 +1644,299 @@ pub fn plan_system_sounds_for(platform: Platform, caps: &ToolCaps, on: bool) -> 
     )
 }
 
+/// One GNOME gsettings write set as a confirmation-gated plan
+/// (empty alternatives when gsettings is absent, so the caller
+/// reports stored-only with [`stored_reason`]).
+fn gsettings_plan(
+    id: &'static str,
+    label: String,
+    caps: &ToolCaps,
+    steps: Vec<Vec<String>>,
+) -> BackendPlan {
+    let alts = if caps.linux.gsettings {
+        vec![("gsettings", steps)]
+    } else {
+        Vec::new()
+    };
+    plan(id, label, alts, true)
+}
+
+fn gset(schema: &str, key: &str, value: &str) -> Vec<String> {
+    argv(&["gsettings", "set", schema, key, value])
+}
+
+/// Lid-close action. Linux: GNOME power plugin (AC + battery).
+/// Windows: powercfg LIDACTION (0 nothing, 1 sleep, 2 hibernate;
+/// "lock" has no powercfg value and stays stored). macOS: no stock
+/// CLI. Unknown actions are refused, never guessed.
+pub fn plan_lid_action_for(
+    platform: Platform,
+    caps: &ToolCaps,
+    action: &str,
+) -> Result<BackendPlan, String> {
+    let (gnome, win) = match action {
+        "sleep" => ("suspend", Some("1")),
+        "lock" => ("blank", None),
+        "hibernate" => ("hibernate", Some("2")),
+        "nothing" => ("nothing", Some("0")),
+        other => return Err(format!("unknown lid action: {other}")),
+    };
+    let label = format!("Lid close: {action}");
+    Ok(match platform {
+        Platform::Linux => {
+            let base = "org.gnome.settings-daemon.plugins.power";
+            gsettings_plan(
+                "power.lid_action",
+                label,
+                caps,
+                vec![
+                    gset(base, "lid-close-ac-action", gnome),
+                    gset(base, "lid-close-battery-action", gnome),
+                ],
+            )
+        }
+        Platform::Windows => {
+            let alts = match (caps.powercfg, win) {
+                (true, Some(v)) => vec![(
+                    "powercfg",
+                    vec![
+                        argv(&[
+                            "powercfg",
+                            "/SETACVALUEINDEX",
+                            "SCHEME_CURRENT",
+                            "SUB_BUTTONS",
+                            "LIDACTION",
+                            v,
+                        ]),
+                        argv(&[
+                            "powercfg",
+                            "/SETDCVALUEINDEX",
+                            "SCHEME_CURRENT",
+                            "SUB_BUTTONS",
+                            "LIDACTION",
+                            v,
+                        ]),
+                        argv(&["powercfg", "/SETACTIVE", "SCHEME_CURRENT"]),
+                    ],
+                )],
+                _ => Vec::new(),
+            };
+            plan("power.lid_action", label, alts, true)
+        }
+        _ => plan("power.lid_action", label, Vec::new(), true),
+    })
+}
+
+/// Lock-screen delay in minutes (0 = never lock automatically).
+/// Linux: GNOME screensaver lock-enabled + lock-delay (seconds
+/// after the screensaver activates). macOS: askForPassword +
+/// askForPasswordDelay. Windows: stored-only.
+pub fn plan_lock_after_for(platform: Platform, caps: &ToolCaps, minutes: u32) -> BackendPlan {
+    let minutes = minutes.min(24 * 60);
+    let secs = (minutes * 60).to_string();
+    let label = if minutes == 0 {
+        "Lock screen: never".to_string()
+    } else {
+        format!("Lock screen after {minutes} min")
+    };
+    match platform {
+        Platform::Linux => gsettings_plan(
+            "accounts.lock_after",
+            label,
+            caps,
+            vec![
+                gset(
+                    "org.gnome.desktop.screensaver",
+                    "lock-enabled",
+                    bool_word(minutes > 0),
+                ),
+                gset(
+                    "org.gnome.desktop.screensaver",
+                    "lock-delay",
+                    &format!("uint32 {secs}"),
+                ),
+            ],
+        ),
+        Platform::MacOs => {
+            let alts = if caps.defaults {
+                vec![(
+                    "defaults",
+                    vec![
+                        argv(&[
+                            "defaults",
+                            "write",
+                            "com.apple.screensaver",
+                            "askForPassword",
+                            "-int",
+                            if minutes > 0 { "1" } else { "0" },
+                        ]),
+                        argv(&[
+                            "defaults",
+                            "write",
+                            "com.apple.screensaver",
+                            "askForPasswordDelay",
+                            "-int",
+                            &secs,
+                        ]),
+                    ],
+                )]
+            } else {
+                Vec::new()
+            };
+            plan("accounts.lock_after", label, alts, true)
+        }
+        _ => plan("accounts.lock_after", label, Vec::new(), true),
+    }
+}
+
+/// Require password on wake: GNOME screensaver lock-enabled /
+/// macOS askForPassword. Windows: stored-only.
+pub fn plan_require_password_for(platform: Platform, caps: &ToolCaps, on: bool) -> BackendPlan {
+    let label = format!("Require password on wake {}", if on { "on" } else { "off" });
+    match platform {
+        Platform::Linux => gsettings_plan(
+            "accounts.require_password_on_wake",
+            label,
+            caps,
+            vec![gset(
+                "org.gnome.desktop.screensaver",
+                "lock-enabled",
+                bool_word(on),
+            )],
+        ),
+        Platform::MacOs => {
+            let alts = if caps.defaults {
+                vec![(
+                    "defaults",
+                    vec![argv(&[
+                        "defaults",
+                        "write",
+                        "com.apple.screensaver",
+                        "askForPassword",
+                        "-int",
+                        if on { "1" } else { "0" },
+                    ])],
+                )]
+            } else {
+                Vec::new()
+            };
+            plan("accounts.require_password_on_wake", label, alts, true)
+        }
+        _ => plan("accounts.require_password_on_wake", label, Vec::new(), true),
+    }
+}
+
+/// Location services master switch: GNOME location schema on
+/// Linux; no stock CLI on Windows/macOS.
+pub fn plan_location_for(platform: Platform, caps: &ToolCaps, on: bool) -> BackendPlan {
+    let label = format!("Location access {}", if on { "on" } else { "off" });
+    if platform == Platform::Linux {
+        gsettings_plan(
+            "privacy.location",
+            label,
+            caps,
+            vec![gset("org.gnome.system.location", "enabled", bool_word(on))],
+        )
+    } else {
+        plan("privacy.location", label, Vec::new(), true)
+    }
+}
+
+/// Reduce motion: GNOME interface animations (inverse) on Linux,
+/// macOS universal-access reduceMotion; Windows stored-only.
+pub fn plan_reduce_motion_for(platform: Platform, caps: &ToolCaps, on: bool) -> BackendPlan {
+    let label = format!("Reduce motion {}", if on { "on" } else { "off" });
+    match platform {
+        Platform::Linux => gsettings_plan(
+            "accessibility.reduce_motion",
+            label,
+            caps,
+            vec![gset(
+                "org.gnome.desktop.interface",
+                "enable-animations",
+                bool_word(!on),
+            )],
+        ),
+        Platform::MacOs => {
+            let alts = if caps.defaults {
+                vec![(
+                    "defaults",
+                    vec![argv(&[
+                        "defaults",
+                        "write",
+                        "com.apple.universalaccess",
+                        "reduceMotion",
+                        "-bool",
+                        bool_word(on),
+                    ])],
+                )]
+            } else {
+                Vec::new()
+            };
+            plan("accessibility.reduce_motion", label, alts, true)
+        }
+        _ => plan("accessibility.reduce_motion", label, Vec::new(), true),
+    }
+}
+
+/// Large cursor: GNOME cursor-size 48 vs the 24 default.
+pub fn plan_large_cursor_for(platform: Platform, caps: &ToolCaps, on: bool) -> BackendPlan {
+    let label = format!("Large cursor {}", if on { "on" } else { "off" });
+    if platform == Platform::Linux {
+        gsettings_plan(
+            "accessibility.large_cursor",
+            label,
+            caps,
+            vec![gset(
+                "org.gnome.desktop.interface",
+                "cursor-size",
+                if on { "48" } else { "24" },
+            )],
+        )
+    } else {
+        plan("accessibility.large_cursor", label, Vec::new(), true)
+    }
+}
+
+/// Sticky keys: GNOME a11y keyboard schema.
+pub fn plan_sticky_keys_for(platform: Platform, caps: &ToolCaps, on: bool) -> BackendPlan {
+    let label = format!("Sticky keys {}", if on { "on" } else { "off" });
+    if platform == Platform::Linux {
+        gsettings_plan(
+            "accessibility.sticky_keys",
+            label,
+            caps,
+            vec![gset(
+                "org.gnome.desktop.a11y.keyboard",
+                "stickykeys-enable",
+                bool_word(on),
+            )],
+        )
+    } else {
+        plan("accessibility.sticky_keys", label, Vec::new(), true)
+    }
+}
+
+/// Screen reader: GNOME a11y applications schema (the session
+/// starts/stops the configured reader, e.g. Orca).
+pub fn plan_screen_reader_for(platform: Platform, caps: &ToolCaps, on: bool) -> BackendPlan {
+    let label = format!("Screen reader {}", if on { "on" } else { "off" });
+    if platform == Platform::Linux {
+        gsettings_plan(
+            "accessibility.screen_reader",
+            label,
+            caps,
+            vec![gset(
+                "org.gnome.desktop.a11y.applications",
+                "screen-reader-enabled",
+                bool_word(on),
+            )],
+        )
+    } else {
+        plan("accessibility.screen_reader", label, Vec::new(), true)
+    }
+}
+
 /// Parse `nmcli -t -f NAME,TYPE connection show --active` and
 /// return the first non-loopback connection name. nmcli escapes
 /// `:` and `\` inside fields with a backslash in terse mode.
@@ -2202,6 +2533,54 @@ mod tests {
         assert_eq!(normalize_locale_tag("pt-br"), "pt-br");
         let loc = plan_locale_for(Platform::Linux, &caps, "es").unwrap();
         assert!(loc.alternatives[0].1[0].contains(&"LANG=es_ES.UTF-8".to_string()));
+        // Lid / lock / location / a11y rows bound 2026-12-16.
+        let lid = plan_lid_action_for(Platform::Linux, &caps, "sleep").unwrap();
+        assert!(lid.confirmation_required);
+        assert_eq!(lid.alternatives[0].1.len(), 2);
+        assert!(lid.alternatives[0].1[0].contains(&"suspend".to_string()));
+        let lid_win = plan_lid_action_for(Platform::Windows, &caps, "hibernate").unwrap();
+        assert_eq!(lid_win.alternatives[0].1.len(), 3);
+        // Lock has no powercfg value: stored, with the reason.
+        assert!(plan_lid_action_for(Platform::Windows, &caps, "lock")
+            .unwrap()
+            .alternatives
+            .is_empty());
+        assert!(stored_reason(Platform::Windows, "power.lid_action").is_some());
+        assert!(plan_lid_action_for(Platform::Linux, &caps, "explode").is_err());
+        let lock = plan_lock_after_for(Platform::Linux, &caps, 15);
+        assert!(lock.alternatives[0].1[1].contains(&"uint32 900".to_string()));
+        let never = plan_lock_after_for(Platform::MacOs, &caps, 0);
+        assert!(never.alternatives[0].1[0].contains(&"0".to_string()));
+        assert!(plan_lock_after_for(Platform::Windows, &caps, 5)
+            .alternatives
+            .is_empty());
+        assert!(!plan_require_password_for(Platform::MacOs, &caps, true)
+            .alternatives
+            .is_empty());
+        assert!(!plan_location_for(Platform::Linux, &caps, false)
+            .alternatives
+            .is_empty());
+        assert!(plan_location_for(Platform::MacOs, &caps, true)
+            .alternatives
+            .is_empty());
+        // Reduce motion inverts enable-animations.
+        let rm = plan_reduce_motion_for(Platform::Linux, &caps, true);
+        assert!(rm.alternatives[0].1[0].contains(&"false".to_string()));
+        assert!(!plan_reduce_motion_for(Platform::MacOs, &caps, true)
+            .alternatives
+            .is_empty());
+        let cur = plan_large_cursor_for(Platform::Linux, &caps, true);
+        assert!(cur.alternatives[0].1[0].contains(&"48".to_string()));
+        assert!(!plan_sticky_keys_for(Platform::Linux, &caps, true)
+            .alternatives
+            .is_empty());
+        assert!(!plan_screen_reader_for(Platform::Linux, &caps, true)
+            .alternatives
+            .is_empty());
+        assert!(plan_screen_reader_for(Platform::Windows, &caps, true)
+            .alternatives
+            .is_empty());
+        assert!(stored_reason(Platform::Linux, "accessibility.sticky_keys").is_some());
         // Unconfirmed execution refuses and runs nothing.
         let runner = MockRunner::new();
         let out = execute_plan(&runner, &sleep, false);

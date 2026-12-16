@@ -8,22 +8,33 @@
 //!   crabby-paint --render out.png   (headless screenshot)
 //! Env equivalents: CRABBY_PAINT_THEME / _RENDER.
 //!
-//! Layers with opacity/blend modes, rectangular selection with
-//! copy/cut/paste/crop, spray, gradient and shape tools.
-//! Honest limits, labelled in the window: no text tool, no
-//! layer masks, adjustments are destructive (undoable), PNG
-//! export flattens layers via the shared suite-ui encoder.
+//! Layers with opacity/blend modes and paintable layer masks,
+//! rectangular selection with copy/cut/paste/crop, spray,
+//! linear/radial gradient and shape tools. The Brush panel
+//! (toolbar / D) wires paint_ops brush dynamics (opacity,
+//! velocity thinning, taper, stabilizer, spacing) plus fill
+//! tolerance and gradient angle into the live stroke path.
+//! Save Project writes a layered `.crabbypaint` file that
+//! reopens with layers/masks/blend intact.
+//! Honest limits, labelled in the window: no text tool,
+//! adjustments are destructive (undoable), PNG/BMP
+//! export flattens layers via the shared suite-ui encoder,
+//! mouse pressure is 1.0 (no stylus pressure from platform).
 
 use crabby_suite_ui::chrome;
 
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrome::{Btn, Hits, Pal, Text, CRAB};
 use crabby_paint::canvas::{decode_to_canvas, demo_artwork, encode_bmp, harmonies, Canvas};
 use crabby_paint::document::{DocHistory, Document, Selection};
 use crabby_paint::encode_png_argb;
+use crabby_paint::paint_ops::{
+    gradient_fill, stroke_dynamic, BrushDynamics, GradientKind, Stabilizer, StrokePoint,
+};
 use crabby_paint::png::encode_png_rgba;
+use crabby_paint::project::{decode_project, encode_project, is_project, PROJECT_EXTENSION};
 use foundation::{Color, Point, Rect};
 use platform::{create_window, Event, Key as PKey, MouseButton, WindowConfig};
 use render::{Framebuffer, Painter};
@@ -160,6 +171,10 @@ struct App {
     recent: Vec<u32>,
     brush_radius: f32,
     soft_brush: bool,
+    /// Mask painting: `None` paints pixels; `Some(0)` brush
+    /// strokes hide, `Some(255)` strokes reveal (layer mask).
+    mask_paint: Option<u8>,
+    gradient_radial: bool,
     fill_shapes: bool,
     zoom: f32, // multiplier on fit scale
     path: String,
@@ -176,6 +191,18 @@ struct App {
     // Last drawn canvas destination, for pointer mapping.
     canvas_dest: Rect,
     canvas_scale: f32,
+    /// Brush dynamics panel (paint_ops) + live stroke state.
+    dynamics_open: bool,
+    dynamics: BrushDynamics,
+    stabilizer_smoothing: f32,
+    fill_tolerance: u8,
+    gradient_angle: f32,
+    dyn_slider_rects: Vec<(Rect, usize)>,
+    stroke_snapshot: Option<Canvas>,
+    stroke_points: Vec<StrokePoint>,
+    stroke_stabilizer: Stabilizer,
+    stroke_last_time: Option<Instant>,
+    stroke_raw_last: Option<(f32, f32)>,
 }
 
 impl App {
@@ -202,6 +229,8 @@ impl App {
             recent: Vec::new(),
             brush_radius: 7.0,
             soft_brush: true,
+            mask_paint: None,
+            gradient_radial: false,
             fill_shapes: false,
             zoom: 1.0,
             path: "crabby-paint.png".into(),
@@ -216,6 +245,17 @@ impl App {
             cursor_canvas: None,
             canvas_dest: Rect::ZERO,
             canvas_scale: 1.0,
+            dynamics_open: false,
+            dynamics: BrushDynamics::default(),
+            stabilizer_smoothing: 0.0,
+            fill_tolerance: 24,
+            gradient_angle: 0.0,
+            dyn_slider_rects: Vec::new(),
+            stroke_snapshot: None,
+            stroke_points: Vec::new(),
+            stroke_stabilizer: Stabilizer::new(0.0),
+            stroke_last_time: None,
+            stroke_raw_last: None,
         };
         if demo {
             app.doc = Document::from_canvas(demo_artwork(), "Background");
@@ -232,9 +272,16 @@ impl App {
             ] {
                 layer.line_shape(x0, y0, x1, y1, 7.0, 0xfff7_c948);
             }
+            // Seed a real layer mask on Highlights: soft hide
+            // stamps fade the star's lower-left, proving masks
+            // composite (Mask panel on the right edits it).
+            app.doc.layers[1].add_mask(255);
+            for (mx, my) in [(806.0, 262.0), (830.0, 248.0), (852.0, 262.0)] {
+                app.doc.layers[1].paint_mask_stamp(mx, my, 34.0, 0, 0.85);
+            }
             app.selection = Some(Selection::from_corners(388, 468, 604, 606));
             app.status =
-                "Demo artwork on two layers; selection around the crab. Pick a tool and draw."
+                "Demo: two layers, Highlights carries a layer mask (Mask panel, M cycles paint-hide/reveal)."
                     .into();
         }
         app.refresh();
@@ -262,7 +309,164 @@ impl App {
         ))
     }
 
+    /// True when any dynamics control differs from the plain
+    /// fixed brush, so Brush/Pencil take the stroke_dynamic path.
+    fn dynamics_active(&self) -> bool {
+        let d = &self.dynamics;
+        d.opacity < 0.999
+            || d.velocity_thinning > 0.001
+            || d.taper_in > 0.001
+            || d.taper_out > 0.001
+            || self.stabilizer_smoothing > 0.001
+    }
+
+    fn apply_dynamics_preset(&mut self, name: &str) {
+        let mut d = BrushDynamics::default();
+        match name {
+            "ink" => {
+                d.velocity_thinning = 0.7;
+                d.taper_in = 0.18;
+                d.taper_out = 0.25;
+                d.spacing = 0.18;
+                self.stabilizer_smoothing = 0.45;
+            }
+            "marker" => {
+                d.opacity = 0.55;
+                d.velocity_thinning = 0.25;
+                d.spacing = 0.35;
+                self.stabilizer_smoothing = 0.2;
+            }
+            "calligraphy" => {
+                d.velocity_thinning = 0.9;
+                d.taper_in = 0.3;
+                d.taper_out = 0.4;
+                d.spacing = 0.12;
+                self.stabilizer_smoothing = 0.65;
+            }
+            _ => {
+                self.stabilizer_smoothing = 0.0;
+            }
+        }
+        self.dynamics = d;
+        self.status = format!(
+            "Brush preset: {} (velocity/taper/stabilizer live; mouse pressure 1.0)",
+            match name {
+                "ink" => "Ink",
+                "marker" => "Marker",
+                "calligraphy" => "Calligraphy",
+                _ => "Plain",
+            }
+        );
+    }
+
+    /// Slider rows of the Brush panel: (label, value, min, max).
+    fn dynamics_sliders(&self) -> [(&'static str, f32, f32, f32); 8] {
+        [
+            ("Opacity", self.dynamics.opacity, 0.05, 1.0),
+            ("Velocity thin", self.dynamics.velocity_thinning, 0.0, 1.0),
+            ("Taper in", self.dynamics.taper_in, 0.0, 0.5),
+            ("Taper out", self.dynamics.taper_out, 0.0, 0.5),
+            ("Stabilizer", self.stabilizer_smoothing, 0.0, 0.9),
+            ("Spacing", self.dynamics.spacing, 0.05, 0.8),
+            ("Fill tolerance", self.fill_tolerance as f32, 0.0, 96.0),
+            ("Gradient angle", self.gradient_angle, 0.0, 360.0),
+        ]
+    }
+
+    fn set_dynamics_slider(&mut self, index: usize, frac: f32) {
+        let (_, _, min, max) = self.dynamics_sliders()[index];
+        let value = min + frac.clamp(0.0, 1.0) * (max - min);
+        match index {
+            0 => self.dynamics.opacity = value,
+            1 => self.dynamics.velocity_thinning = value,
+            2 => self.dynamics.taper_in = value,
+            3 => self.dynamics.taper_out = value,
+            4 => self.stabilizer_smoothing = value,
+            5 => self.dynamics.spacing = value,
+            6 => self.fill_tolerance = value.round() as u8,
+            _ => self.gradient_angle = value,
+        }
+        let (label, shown, _, _) = self.dynamics_sliders()[index];
+        self.status = if index >= 6 {
+            format!("{label}: {shown:.0}")
+        } else {
+            format!("{label}: {:.0}%", shown * 100.0)
+        };
+    }
+
+    /// Re-render the in-progress dynamic stroke from its snapshot
+    /// so taper/velocity see the whole arc, not one segment.
+    fn render_dynamic_stroke(&mut self) {
+        let Some(snapshot) = self.stroke_snapshot.clone() else {
+            return;
+        };
+        let mut dynamics = self.dynamics;
+        dynamics.radius = if self.tool == Tool::Pencil {
+            1.6
+        } else {
+            self.brush_radius
+        };
+        dynamics.hardness = if self.soft_brush { 0.25 } else { 0.95 };
+        let color = self.color;
+        let points = self.stroke_points.clone();
+        let canvas = self.doc.active_canvas_mut();
+        *canvas = snapshot;
+        stroke_dynamic(canvas, &points, color, dynamics);
+        self.refresh();
+    }
+
+    fn begin_dynamic_stroke(&mut self, cx: f32, cy: f32) {
+        self.stroke_snapshot = Some(self.doc.active_canvas().clone());
+        self.stroke_stabilizer = Stabilizer::new(self.stabilizer_smoothing);
+        let (sx, sy) = self.stroke_stabilizer.push(cx, cy);
+        self.stroke_points = vec![StrokePoint::new(sx, sy)];
+        self.stroke_last_time = Some(Instant::now());
+        self.stroke_raw_last = Some((cx, cy));
+        self.render_dynamic_stroke();
+    }
+
+    fn extend_dynamic_stroke(&mut self, cx: f32, cy: f32) {
+        let now = Instant::now();
+        let dt = self
+            .stroke_last_time
+            .map(|t| now.duration_since(t).as_secs_f32() * 1000.0)
+            .unwrap_or(0.0);
+        self.stroke_last_time = Some(now);
+        self.stroke_raw_last = Some((cx, cy));
+        let (sx, sy) = self.stroke_stabilizer.push(cx, cy);
+        self.stroke_points
+            .push(StrokePoint::with_pressure(sx, sy, 1.0, dt));
+        self.render_dynamic_stroke();
+    }
+
+    fn finish_dynamic_stroke(&mut self) {
+        if self.stroke_snapshot.is_none() {
+            return;
+        }
+        if let Some((cx, cy)) = self.stroke_raw_last {
+            for (sx, sy) in self.stroke_stabilizer.finish(cx, cy) {
+                self.stroke_points.push(StrokePoint::new(sx, sy));
+            }
+            self.render_dynamic_stroke();
+        }
+        self.stroke_snapshot = None;
+        self.stroke_points.clear();
+        self.stroke_last_time = None;
+        self.stroke_raw_last = None;
+    }
+
     fn pointer_down(&mut self, pt: Point) {
+        // Brush panel sliders sit over the canvas: they win.
+        if self.dynamics_open {
+            for (rect, index) in self.dyn_slider_rects.clone() {
+                let hit = Rect::new(rect.x() - 6.0, rect.y() - 10.0, rect.width() + 12.0, 26.0);
+                if hit.contains(pt) {
+                    let frac = (pt.x - rect.x()) / rect.width();
+                    self.set_dynamics_slider(index, frac);
+                    return;
+                }
+            }
+        }
         if let Some((cx, cy)) = self.to_canvas(pt) {
             self.focus_path = false;
             self.focus_hex = false;
@@ -276,10 +480,12 @@ impl App {
                 Tool::Fill => {
                     self.history.push(&self.doc);
                     let color = self.color;
-                    let changed = self
-                        .doc
-                        .active_canvas_mut()
-                        .flood_fill(cx as i32, cy as i32, color, 24);
+                    let changed = self.doc.active_canvas_mut().flood_fill(
+                        cx as i32,
+                        cy as i32,
+                        color,
+                        self.fill_tolerance,
+                    );
                     self.refresh();
                     self.status = format!("Filled {changed} pixels on the active layer.");
                 }
@@ -287,8 +493,15 @@ impl App {
                     self.history.push(&self.doc);
                     self.drawing = true;
                     self.last_point = Some((cx, cy));
-                    self.stamp_at(cx, cy);
-                    self.refresh();
+                    if self.mask_paint.is_none()
+                        && matches!(self.tool, Tool::Pencil | Tool::Brush)
+                        && self.dynamics_active()
+                    {
+                        self.begin_dynamic_stroke(cx, cy);
+                    } else {
+                        self.stamp_at(cx, cy);
+                        self.refresh();
+                    }
                 }
                 Tool::Line
                 | Tool::Rect
@@ -314,6 +527,13 @@ impl App {
     }
 
     fn stamp_at(&mut self, cx: f32, cy: f32) {
+        if let Some(value) = self.mask_paint {
+            let radius = self.brush_radius;
+            self.doc
+                .active_layer_mut()
+                .paint_mask_stamp(cx, cy, radius, value, 0.55);
+            return;
+        }
         let (tool, color, radius, soft) =
             (self.tool, self.color, self.brush_radius, self.soft_brush);
         let on_background = self.doc.active == 0;
@@ -360,6 +580,31 @@ impl App {
             .clamp(0.0, self.doc.width as f32 - 1.0);
         let cy = ((pt.y - self.canvas_dest.y()) / self.canvas_scale)
             .clamp(0.0, self.doc.height as f32 - 1.0);
+        if self.mask_paint.is_some()
+            && matches!(self.tool, Tool::Pencil | Tool::Brush | Tool::Eraser)
+        {
+            // Interpolate mask stamps along the stroke.
+            if let Some((lx, ly)) = self.last_point {
+                let steps = (((cx - lx).powi(2) + (cy - ly).powi(2)).sqrt()
+                    / (self.brush_radius * 0.4).max(1.0))
+                .ceil()
+                .clamp(1.0, 64.0) as i32;
+                for i in 1..=steps {
+                    let t = i as f32 / steps as f32;
+                    self.stamp_at(lx + (cx - lx) * t, ly + (cy - ly) * t);
+                }
+            } else {
+                self.stamp_at(cx, cy);
+            }
+            self.refresh();
+            self.last_point = Some((cx, cy));
+            return;
+        }
+        if self.stroke_snapshot.is_some() {
+            self.extend_dynamic_stroke(cx, cy);
+            self.last_point = Some((cx, cy));
+            return;
+        }
         match self.tool {
             Tool::Pencil | Tool::Brush | Tool::Spray | Tool::Eraser => {
                 if let Some((lx, ly)) = self.last_point {
@@ -405,6 +650,7 @@ impl App {
     }
 
     fn pointer_up(&mut self) {
+        self.finish_dynamic_stroke();
         if self.drawing && self.tool.is_shape() {
             if let (Some((sx, sy)), Some((ex, ey))) = (self.shape_start, self.shape_end) {
                 if self.tool == Tool::Select {
@@ -438,9 +684,18 @@ impl App {
                         Tool::Star => c.star_shape(
                             sx as i32, sy as i32, ex as i32, ey as i32, width, color, filled,
                         ),
-                        Tool::Gradient => c.gradient_rect(
-                            sx as i32, sy as i32, ex as i32, ey as i32, color, color2, false,
-                        ),
+                        Tool::Gradient => {
+                            let sel =
+                                Selection::from_corners(sx as i32, sy as i32, ex as i32, ey as i32);
+                            let kind = if self.gradient_radial {
+                                GradientKind::Radial
+                            } else {
+                                GradientKind::Linear {
+                                    angle_deg: self.gradient_angle,
+                                }
+                            };
+                            gradient_fill(c, Some(sel), &[(0.0, color), (1.0, color2)], kind);
+                        }
                         _ => {}
                     }
                     self.refresh();
@@ -469,7 +724,9 @@ impl App {
         if let Some(n) = id.strip_prefix("tool:") {
             if let Ok(i) = n.parse::<usize>() {
                 if let Some(tool) = TOOLS.get(i) {
+                    let was_gradient = self.tool == Tool::Gradient;
                     self.tool = *tool;
+                    let _ = was_gradient;
                     self.status = match tool {
                         Tool::Eraser => {
                             "Eraser: transparency on upper layers, background colour on Background."
@@ -477,7 +734,16 @@ impl App {
                         }
                         Tool::Fill => "Fill: click a region to flood-fill it.".into(),
                         Tool::Gradient => {
-                            "Gradient: drag a box; primary colour blends to secondary.".into()
+                            if was_gradient {
+                                self.gradient_radial = !self.gradient_radial;
+                            }
+                            if self.gradient_radial {
+                                "Radial gradient: drag a box; click Gradient again for linear."
+                                    .into()
+                            } else {
+                                "Linear gradient: drag a box; click Gradient again for radial."
+                                    .into()
+                            }
                         }
                         Tool::Select => {
                             "Select: drag a rectangle, then copy, cut, paste, crop or delete."
@@ -526,6 +792,14 @@ impl App {
             return;
         }
         match id {
+            "gradient-kind" => {
+                self.gradient_radial = !self.gradient_radial;
+                self.status = if self.gradient_radial {
+                    "Gradient kind: radial (Gradient tool drag).".into()
+                } else {
+                    "Gradient kind: linear (Gradient tool drag).".into()
+                };
+            }
             "soft-toggle" => {
                 self.soft_brush = !self.soft_brush;
                 self.status = if self.soft_brush {
@@ -603,6 +877,19 @@ impl App {
                 self.selection = None;
                 self.status = "Selection cleared.".into();
             }
+            "dynamics" => {
+                self.dynamics_open = !self.dynamics_open;
+                self.status = if self.dynamics_open {
+                    "Brush panel: dynamics, fill tolerance, gradient angle (D closes)".into()
+                } else {
+                    "Brush panel closed".into()
+                };
+            }
+            "dyn-preset:plain" => self.apply_dynamics_preset("plain"),
+            "dyn-preset:ink" => self.apply_dynamics_preset("ink"),
+            "dyn-preset:marker" => self.apply_dynamics_preset("marker"),
+            "dyn-preset:calligraphy" => self.apply_dynamics_preset("calligraphy"),
+            "save-project" => self.save_project(),
             "open" => self.open_path(),
             "save-png" => self.save_path("png"),
             "save-bmp" => self.save_path("bmp"),
@@ -717,6 +1004,67 @@ impl App {
                     self.status = "Nothing below to merge into.".into();
                 }
             }
+            "mask-add" => {
+                self.history.push(&self.doc);
+                self.doc.active_layer_mut().add_mask(255);
+                self.refresh();
+                self.status = format!(
+                    "Reveal-all mask added to {}. Paint mask: Hide to fade areas out.",
+                    self.doc.active_layer().name
+                );
+            }
+            "mask-invert" => {
+                self.history.push(&self.doc);
+                if self.doc.active_layer_mut().invert_mask() {
+                    self.refresh();
+                    self.status = "Mask inverted (undoable).".into();
+                } else {
+                    self.status = "No mask on the active layer to invert. Add one first.".into();
+                }
+            }
+            "mask-apply" => {
+                self.history.push(&self.doc);
+                if self.doc.apply_active_mask() {
+                    self.mask_paint = None;
+                    self.refresh();
+                    self.status = "Mask applied into layer alpha and removed (undoable).".into();
+                } else {
+                    self.status = "No mask on the active layer to apply.".into();
+                }
+            }
+            "mask-remove" => {
+                self.history.push(&self.doc);
+                if self.doc.active_layer_mut().remove_mask() {
+                    self.mask_paint = None;
+                    self.refresh();
+                    self.status = "Mask removed; layer fully shown (undoable).".into();
+                } else {
+                    self.status = "No mask on the active layer to remove.".into();
+                }
+            }
+            "mask-paint" => {
+                self.mask_paint = match self.mask_paint {
+                    None => Some(0),
+                    Some(0) => Some(255),
+                    _ => None,
+                };
+                if self.mask_paint.is_some() && !self.doc.active_layer().has_mask() {
+                    self.history.push(&self.doc);
+                    self.doc.active_layer_mut().add_mask(255);
+                }
+                self.status = match self.mask_paint {
+                    Some(0) => {
+                        "Paint mask: Hide. Brush strokes fade the active layer out (M cycles)."
+                            .into()
+                    }
+                    Some(_) => {
+                        "Paint mask: Reveal. Brush strokes bring the active layer back (M cycles)."
+                            .into()
+                    }
+                    None => "Paint mask off. Brush paints pixels again.".into(),
+                };
+                self.refresh();
+            }
             "opacity-down" | "opacity-up" => {
                 let delta = if action == "opacity-up" { 0.1 } else { -0.1 };
                 let layer = self.doc.active_layer_mut();
@@ -813,9 +1161,47 @@ impl App {
         }
     }
 
+    fn save_project(&mut self) {
+        let mut path = PathBuf::from(self.path.trim());
+        path.set_extension(PROJECT_EXTENSION);
+        let bytes = encode_project(&self.doc);
+        match std::fs::write(&path, &bytes) {
+            Ok(()) => {
+                self.path = path.display().to_string();
+                self.status = format!(
+                    "Saved project {} ({} layers, masks/blend preserved, {} KB)",
+                    path.display(),
+                    self.doc.layers.len(),
+                    bytes.len() / 1024
+                );
+            }
+            Err(e) => {
+                self.status = format!("Save project failed: cannot write {}: {e}", path.display())
+            }
+        }
+    }
+
     fn open_path(&mut self) {
         let path = PathBuf::from(self.path.trim());
         match std::fs::read(&path) {
+            Ok(bytes) if is_project(&bytes) => match decode_project(&bytes) {
+                Ok(doc) => {
+                    self.history.push(&self.doc);
+                    self.status = format!(
+                        "Opened project {} ({} x {}, {} layers)",
+                        path.display(),
+                        doc.width,
+                        doc.height,
+                        doc.layers.len()
+                    );
+                    self.doc = doc;
+                    self.selection = None;
+                    self.mask_paint = None;
+                    self.refresh();
+                    self.zoom = 1.0;
+                }
+                Err(e) => self.status = format!("Open project failed: {e}"),
+            },
             Ok(bytes) => match decode_to_canvas(&bytes) {
                 Ok(canvas) => {
                     self.history.push(&self.doc);
@@ -1350,12 +1736,18 @@ fn draw(app: &mut App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale:
             .map(|(x, y)| format!("  ·  {x}, {y}"))
             .unwrap_or_default();
         let right = format!(
-            "{}  ·  {}  ·  #{:06x}{}",
+            "{}  ·  {}{}  ·  #{:06x}{}",
             app.tool.label(),
             app.doc.active_layer().name,
+            match app.mask_paint {
+                Some(0) => " · mask Hide",
+                Some(_) => " · mask Reveal",
+                None => "",
+            },
             app.color & 0xffffff,
             cursor
         );
+        draw_dynamics_panel(app, text, &mut p, canvas_area, &pal, glass);
         chrome::draw_statusbar(
             text,
             &mut p,
@@ -1434,22 +1826,143 @@ fn small_button(
     );
 }
 
+/// Brush dynamics panel: overlay card over the canvas wiring
+/// paint_ops (opacity / velocity thinning / taper / stabilizer /
+/// spacing) plus fill tolerance and gradient angle. Sliders are
+/// click-to-set; preset chips set coherent combinations.
+fn draw_dynamics_panel(
+    app: &mut App,
+    text: &Text,
+    p: &mut Painter,
+    canvas_area: Rect,
+    pal: &Pal,
+    glass: bool,
+) {
+    app.dyn_slider_rects.clear();
+    if !app.dynamics_open {
+        return;
+    }
+    let w = 308.0;
+    let h: f32 = 452.0;
+    let panel = Rect::new(
+        canvas_area.x() + canvas_area.width() - w - 12.0,
+        canvas_area.y() + 12.0,
+        w,
+        h.min(canvas_area.height() - 56.0),
+    );
+    p.shadow(
+        panel,
+        14.0,
+        Point::new(0.0, 4.0),
+        16.0,
+        Color::BLACK.with_alpha(70),
+    );
+    chrome::card(p, panel, pal, glass);
+    p.border(panel, 14.0, 1.0, pal.border);
+    chrome::heading(
+        text,
+        p,
+        "Brush dynamics",
+        panel.x() + 16.0,
+        panel.y() + 28.0,
+        pal,
+    );
+    text.draw(
+        p,
+        "Applies to Brush and Pencil strokes",
+        panel.x() + 16.0,
+        panel.y() + 48.0,
+        11.5,
+        pal.muted,
+    );
+    // Preset chips.
+    let presets: [(&str, &str); 4] = [
+        ("Plain", "dyn-preset:plain"),
+        ("Ink", "dyn-preset:ink"),
+        ("Marker", "dyn-preset:marker"),
+        ("Calligraphy", "dyn-preset:calligraphy"),
+    ];
+    let mut px = panel.x() + 16.0;
+    for (label, id) in presets {
+        let bw = text.width(label, 11.5) + 22.0;
+        let r = Rect::new(px, panel.y() + 58.0, bw, 28.0);
+        small_button(text, p, r, label, Btn::Normal, pal, r.contains(app.hover));
+        app.hits.push(r, id);
+        px += bw + 6.0;
+    }
+    // Sliders.
+    let sliders = app.dynamics_sliders();
+    for (i, (label, value, min, max)) in sliders.iter().enumerate() {
+        let row_y = panel.y() + 102.0 + i as f32 * 38.0;
+        text.draw(p, label, panel.x() + 16.0, row_y + 4.0, 12.0, pal.ink);
+        let shown = if i >= 6 {
+            format!("{value:.0}")
+        } else if i == 5 {
+            format!("{:.0}%", value * 100.0)
+        } else {
+            format!("{:.0}%", value * 100.0)
+        };
+        text.draw_right(
+            p,
+            &shown,
+            panel.x() + panel.width() - 16.0,
+            row_y + 4.0,
+            12.0,
+            pal.muted,
+            false,
+        );
+        let track = Rect::new(panel.x() + 16.0, row_y + 12.0, panel.width() - 32.0, 6.0);
+        let frac = ((value - min) / (max - min)).clamp(0.0, 1.0);
+        p.rounded_rect(track, 3.0, pal.border.with_alpha(150));
+        if frac > 0.01 {
+            p.rounded_rect(
+                Rect::new(track.x(), track.y(), track.width() * frac, track.height()),
+                3.0,
+                CRAB,
+            );
+        }
+        let knob_x = (track.x() + track.width() * frac).clamp(track.x() + 8.0, track.right() - 8.0);
+        p.circle(Point::new(knob_x, track.center().y), 8.0, Color::WHITE);
+        p.circle_border(Point::new(knob_x, track.center().y), 8.0, 1.6, CRAB);
+        app.dyn_slider_rects.push((track, i));
+    }
+    let note_y = panel.y() + 102.0 + 8.0 * 38.0 + 8.0;
+    text.draw(
+        p,
+        "Mouse pressure is 1.0; velocity, taper",
+        panel.x() + 16.0,
+        note_y,
+        11.0,
+        pal.faint,
+    );
+    text.draw(
+        p,
+        "and stabilizer are live. D closes.",
+        panel.x() + 16.0,
+        note_y + 16.0,
+        11.0,
+        pal.faint,
+    );
+}
+
 fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, y: f32, w: f32, pal: &Pal) {
     // Ribbon-style groups: File | Edit. Image adjustments live in
     // the right panel so labels never truncate here. Button width
     // is text + 36 (chrome pads 16px per side) — the old +24
     // clipped every label to "N...", "O...", "S...".
-    let buttons: [(&str, &str, Btn); 6] = [
+    let buttons: [(&str, &str, Btn); 8] = [
         ("New", "new", Btn::Normal),
         ("Open", "open", Btn::Normal),
         ("Save PNG", "save-png", Btn::Accent),
         ("Save BMP", "save-bmp", Btn::Normal),
+        ("Save Project", "save-project", Btn::Normal),
+        ("Brush", "dynamics", Btn::Normal),
         ("Undo", "undo", Btn::Normal),
         ("Redo", "redo", Btn::Normal),
     ];
     let mut x = 16.0;
     for (i, (label, id, style)) in buttons.iter().enumerate() {
-        if i == 4 {
+        if i == 6 {
             // Group separator.
             p.line(
                 Point::new(x + 2.0, y + 6.0),
@@ -1464,6 +1977,7 @@ fn draw_toolbar(app: &mut App, text: &Text, p: &mut Painter, y: f32, w: f32, pal
         let style = match *id {
             "undo" if !app.history.can_undo() => Btn::Disabled,
             "redo" if !app.history.can_redo() => Btn::Disabled,
+            "dynamics" if app.dynamics_open => Btn::Selected,
             _ => *style,
         };
         chrome::button(text, p, r, label, style, pal, r.contains(app.hover), 13.5);
@@ -1636,14 +2150,14 @@ fn draw_palette(
     chrome::card(p, panel, pal, glass);
     chrome::heading(text, p, "Colour", x + 16.0, y + 28.0, pal);
     // Primary / secondary swatches (gradient ends) + swap.
-    let swatch = Rect::new(x + 16.0, y + 38.0, 52.0, 38.0);
+    let swatch = Rect::new(x + 16.0, y + 36.0, 52.0, 30.0);
     p.rounded_rect(swatch, 9.0, Color::from_argb_u32(app.color));
     p.border(swatch, 9.0, 1.6, CRAB);
-    let swatch2 = Rect::new(x + 76.0, y + 38.0, 52.0, 38.0);
+    let swatch2 = Rect::new(x + 76.0, y + 36.0, 52.0, 30.0);
     p.rounded_rect(swatch2, 9.0, Color::from_argb_u32(app.color2));
     p.border(swatch2, 9.0, 1.0, pal.border);
     app.hits.push(swatch2, "set-secondary");
-    let swap = Rect::new(x + 136.0, y + 38.0, w - 152.0, 38.0);
+    let swap = Rect::new(x + 136.0, y + 36.0, w - 152.0, 30.0);
     chrome::button(
         text,
         p,
@@ -1659,12 +2173,12 @@ fn draw_palette(
         p,
         "Primary / secondary",
         x + 16.0,
-        y + 92.0,
+        y + 80.0,
         11.0,
         pal.faint,
     );
     // Hex field.
-    let field = Rect::new(x + 16.0, y + 100.0, w - 32.0, 34.0);
+    let field = Rect::new(x + 16.0, y + 86.0, w - 32.0, 30.0);
     p.rounded_rect(field, 9.0, pal.field);
     p.border(
         field,
@@ -1677,12 +2191,12 @@ fn draw_palette(
     } else {
         format!("#{:06x}", app.color & 0xffffff)
     };
-    text.draw(p, &shown, field.x() + 12.0, y + 122.0, 14.5, pal.ink);
+    text.draw(p, &shown, field.x() + 12.0, y + 106.0, 14.5, pal.ink);
     text.draw_right(
         p,
         "click to type",
         x + w - 28.0,
-        y + 122.0,
+        y + 106.0,
         11.0,
         pal.faint,
         false,
@@ -1692,15 +2206,15 @@ fn draw_palette(
     // Palette grid.
     let cols = 6;
     let cell = (w - 32.0 - (cols as f32 - 1.0) * 7.0) / cols as f32;
-    let gy = y + 140.0;
+    let gy = y + 122.0;
     for (i, color) in PALETTE.iter().enumerate() {
         let col = i % cols;
         let row = i / cols;
         let r = Rect::new(
             x + 16.0 + col as f32 * (cell + 7.0),
-            gy + row as f32 * 28.0,
+            gy + row as f32 * 22.0,
             cell,
-            24.0,
+            19.0,
         );
         p.rounded_rect(r, 7.0, Color::from_argb_u32(*color));
         if *color == app.color {
@@ -1710,7 +2224,7 @@ fn draw_palette(
         }
         app.hits.push(r, format!("color:{i}"));
     }
-    let mut cy = gy + 5.0 * 28.0 + 2.0;
+    let mut cy = gy + 5.0 * 22.0 + 2.0;
     // Harmonies of the current colour.
     text.draw(p, "Harmonies", x + 16.0, cy + 12.0, 12.0, pal.muted);
     for (i, color) in harmonies(app.color).iter().enumerate() {
@@ -1719,7 +2233,7 @@ fn draw_palette(
         p.border(r, 6.0, 1.0, pal.border);
         app.hits.push(r, format!("harmony:{i}"));
     }
-    cy += 32.0;
+    cy += 26.0;
     // Recent colours.
     text.draw(p, "Recent", x + 16.0, cy + 12.0, 12.0, pal.muted);
     if app.recent.is_empty() {
@@ -1742,7 +2256,7 @@ fn draw_palette(
             app.hits.push(r, format!("recent:{i}"));
         }
     }
-    cy += 34.0;
+    cy += 26.0;
 
     // Layers (top layer first).
     chrome::heading(text, p, "Layers", x + 16.0, cy + 14.0, pal);
@@ -1756,16 +2270,16 @@ fn draw_palette(
     ];
     let bw = (w - 32.0 - 5.0 * 6.0) / 6.0;
     for (i, (label, id)) in layer_btns.iter().enumerate() {
-        let r = Rect::new(x + 16.0 + i as f32 * (bw + 6.0), cy + 22.0, bw, 28.0);
+        let r = Rect::new(x + 16.0 + i as f32 * (bw + 6.0), cy + 20.0, bw, 26.0);
         small_button(text, p, r, label, Btn::Normal, pal, r.contains(app.hover));
         app.hits.push(r, *id);
     }
-    cy += 58.0;
+    cy += 50.0;
     let max_rows = 4usize;
     let total = app.doc.layers.len();
     for (row, idx) in (0..total).rev().take(max_rows).enumerate() {
         let layer = &app.doc.layers[idx];
-        let r = Rect::new(x + 16.0, cy + row as f32 * 38.0, w - 32.0, 34.0);
+        let r = Rect::new(x + 16.0, cy + row as f32 * 33.0, w - 32.0, 30.0);
         let active = idx == app.doc.active;
         if active {
             p.rounded_rect(r, 9.0, pal.card_sel);
@@ -1788,24 +2302,33 @@ fn draw_palette(
                 pal.faint,
             );
         }
+        let meta = format!(
+            "{}%{}{}",
+            (layer.opacity * 100.0).round() as i32,
+            if layer.blend == crabby_paint::BlendMode::Normal {
+                String::new()
+            } else {
+                format!(" {}", layer.blend.label())
+            },
+            if layer.has_mask() { " · mask" } else { "" }
+        );
         text.draw(
             p,
-            &text.fit(&layer.name, 13.0, w - 150.0),
+            &text.fit(
+                &layer.name,
+                13.0,
+                (w - 72.0 - text.width(&meta, 11.5)).max(36.0),
+            ),
             r.x() + 38.0,
-            r.y() + 24.0,
+            r.y() + 21.0,
             13.0,
             if active { pal.ink } else { pal.muted },
-        );
-        let meta = format!(
-            "{}% {}",
-            (layer.opacity * 100.0).round() as i32,
-            layer.blend.label()
         );
         text.draw_right(
             p,
             &meta,
             r.x() + r.width() - 10.0,
-            r.y() + 24.0,
+            r.y() + 21.0,
             11.5,
             pal.muted,
             false,
@@ -1813,7 +2336,7 @@ fn draw_palette(
         app.hits.push(eye, format!("layer:eye:{idx}"));
         app.hits.push(r, format!("layer:select:{idx}"));
     }
-    cy += max_rows.min(total) as f32 * 38.0 + 2.0;
+    cy += max_rows.min(total) as f32 * 33.0 + 2.0;
     if total > max_rows {
         text.draw(
             p,
@@ -1825,26 +2348,95 @@ fn draw_palette(
         );
         cy += 20.0;
     }
-    // Opacity + blend for the active layer.
+    // Opacity + blend for the active layer. Row height follows
+    // the shared density tokens (clamped so the panel still fits).
+    let row_h = crabby_suite_ui::density_metrics()
+        .control_h
+        .clamp(26.0, 28.0);
     let third = (w - 32.0 - 16.0) / 3.0;
+    let blend_label = app.doc.active_layer().blend.label();
     for (i, (label, id)) in [
-        ("Opacity -", "layer:opacity-down"),
-        ("Opacity +", "layer:opacity-up"),
-        ("Blend", "layer:blend"),
+        ("Opacity -".to_string(), "layer:opacity-down".to_string()),
+        ("Opacity +".to_string(), "layer:opacity-up".to_string()),
+        (
+            blend_label.to_string(),
+            format!("layer:blend:{}", app.doc.active),
+        ),
     ]
     .iter()
     .enumerate()
     {
-        let r = Rect::new(x + 16.0 + i as f32 * (third + 8.0), cy, third, 30.0);
-        let id = if *id == "layer:blend" {
-            format!("layer:blend:{}", app.doc.active)
-        } else {
-            id.to_string()
-        };
+        let r = Rect::new(x + 16.0 + i as f32 * (third + 8.0), cy, third, row_h);
         small_button(text, p, r, label, Btn::Normal, pal, r.contains(app.hover));
-        app.hits.push(r, id);
+        app.hits.push(r, id.clone());
     }
-    cy += 38.0;
+    cy += row_h + 8.0;
+    // Layer mask panel: real mask engine (add/invert/apply/
+    // remove + paint hide/reveal). Disabled states are honest:
+    // invert/apply/remove need a mask on the active layer.
+    let has_mask = app.doc.active_layer().has_mask();
+    text.draw(
+        p,
+        if has_mask {
+            "Mask: on active layer"
+        } else {
+            "Mask: none on active layer"
+        },
+        x + 16.0,
+        cy + 12.0,
+        12.0,
+        pal.muted,
+    );
+    cy += 14.0;
+    let paint_label = match app.mask_paint {
+        None => "Paint: off",
+        Some(0) => "Paint: Hide",
+        Some(_) => "Paint: Reveal",
+    };
+    let mask_btns: [(&str, &str, bool, bool); 6] = [
+        (
+            paint_label,
+            "layer:mask-paint",
+            true,
+            app.mask_paint.is_some(),
+        ),
+        ("Add", "layer:mask-add", true, false),
+        ("Invert", "layer:mask-invert", has_mask, false),
+        ("Apply", "layer:mask-apply", has_mask, false),
+        ("Remove", "layer:mask-remove", has_mask, false),
+        (
+            if app.gradient_radial {
+                "Radial"
+            } else {
+                "Linear"
+            },
+            "gradient-kind",
+            true,
+            app.gradient_radial,
+        ),
+    ];
+    for (i, (label, id, enabled, selected)) in mask_btns.iter().enumerate() {
+        let col = i % 3;
+        let row = i / 3;
+        let r = Rect::new(
+            x + 16.0 + col as f32 * (third + 8.0),
+            cy + row as f32 * (row_h + 6.0),
+            third,
+            row_h,
+        );
+        let style = if !enabled {
+            Btn::Disabled
+        } else if *selected {
+            Btn::Selected
+        } else {
+            Btn::Normal
+        };
+        small_button(text, p, r, label, style, pal, r.contains(app.hover));
+        if *enabled {
+            app.hits.push(r, *id);
+        }
+    }
+    cy += 2.0 * (row_h + 6.0) + 2.0;
 
     // Adjustments (active layer) + whole-document transforms.
     if cy + 112.0 < y + h {
@@ -1870,7 +2462,7 @@ fn draw_palette(
             let cell_w = (w - 32.0 - 18.0) / 4.0;
             let r = Rect::new(
                 x + 16.0 + col as f32 * (cell_w + 6.0),
-                cy + row as f32 * 34.0,
+                cy + row as f32 * 32.0,
                 cell_w,
                 30.0,
             );
@@ -1888,6 +2480,7 @@ struct Args {
     demo: bool,
     help: bool,
     open: Option<String>,
+    view: String,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -1897,6 +2490,7 @@ fn parse_args() -> Result<Args, String> {
         demo: false,
         help: false,
         open: None,
+        view: std::env::var("CRABBY_PAINT_VIEW").unwrap_or_default(),
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -1923,6 +2517,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--render" => a.render = Some(value(&mut it, "--render")?),
             "--open" => a.open = Some(value(&mut it, "--open")?),
+            "--view" => a.view = value(&mut it, "--view")?,
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
@@ -1933,7 +2528,7 @@ const HELP: &str = "\
 Crabby Paint — lightweight raster drawing
 
 Usage: crabby-paint [--theme light|dark|glass] [--demo]
-                    [--open PATH] [--render out.png]
+                    [--open PATH] [--view dynamics] [--render out.png]
 
   --theme <name>   Start in Light, Dark or Glass (default: light;
                    env CRABBY_PAINT_THEME works too)
@@ -1946,10 +2541,15 @@ Usage: crabby-paint [--theme light|dark|glass] [--demo]
 
 Tools: pencil, brush, spray, eraser, fill, gradient, line,
 rectangle, rounded, ellipse, triangle, star, select, picker.
-Layers with opacity/blend/merge; selection copy/cut/paste/crop.
+Layers with opacity/blend/merge and paintable masks (M cycles
+paint-hide/reveal/off); selection copy/cut/paste/crop.
+Brush panel (D): dynamics presets/sliders, fill tolerance,
+gradient angle. Save Project writes layered .crabbypaint;
+Open reads it back (or PNG/JPEG/GIF/WebP/BMP images).
 Ctrl+Z undo, Ctrl+Y redo, Ctrl+S save PNG, [ ] brush size.
-Honest limits: no text tool, no layer masks, adjustments are
-destructive (undoable), PNG/BMP export flattens layers.
+Honest limits: no text tool, adjustments are
+destructive (undoable), PNG/BMP export flattens layers,
+mouse pressure is 1.0.
 ";
 
 fn main() {
@@ -1979,6 +2579,32 @@ fn main() {
         .or_else(|| std::env::var("CRABBY_PAINT_RENDER").ok());
     let demo = (args.demo || render.is_some()) && args.open.is_none();
     let mut app = App::new(kind, demo);
+    if args.view == "dynamics" {
+        // Brush panel open with the Ink preset and a real dynamic
+        // stroke on the demo Highlights layer, so screenshots
+        // show the panel and its effect together.
+        app.dynamics_open = true;
+        app.apply_dynamics_preset("ink");
+        app.brush_radius = 13.0;
+        let points: Vec<StrokePoint> = (0..=40)
+            .map(|i| {
+                let t = i as f32 / 40.0;
+                StrokePoint::with_pressure(
+                    120.0 + t * 560.0,
+                    520.0 - (t * std::f32::consts::PI).sin() * 130.0,
+                    1.0,
+                    16.0,
+                )
+            })
+            .collect();
+        let mut dynamics = app.dynamics;
+        dynamics.radius = app.brush_radius;
+        dynamics.hardness = 0.4;
+        stroke_dynamic(app.doc.active_canvas_mut(), &points, 0xff1d_4e89, dynamics);
+        app.refresh();
+        app.status =
+            "Brush dynamics: Ink preset stroke (velocity thin + taper + stabilizer)".into();
+    }
     if let Some(open) = &args.open {
         app.path = open.clone();
         app.open_path();
@@ -2113,6 +2739,14 @@ fn main() {
                             'r' => Some(Tool::Rect),
                             'o' => Some(Tool::Ellipse),
                             'i' => Some(Tool::Picker),
+                            'm' => {
+                                app.activate("layer:mask-paint");
+                                None
+                            }
+                            'd' => {
+                                app.activate("dynamics");
+                                None
+                            }
                             _ => None,
                         };
                         if let Some(tool) = tool {
@@ -2134,5 +2768,107 @@ fn main() {
             window.present(fb.pixels(), pw, ph);
             dirty = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod gui_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn mask_panel_actions_drive_the_mask_engine() {
+        let mut app = App::new(ThemeKind::Light, false);
+        app.activate("layer:add");
+        // Honest unavailable state before a mask exists.
+        app.activate("layer:mask-invert");
+        assert!(app.status.contains("No mask"), "{}", app.status);
+        app.activate("layer:mask-add");
+        assert!(app.doc.active_layer().has_mask());
+        // Paint-hide stamps really hide pixels in the composite.
+        app.activate("layer:mask-paint");
+        assert_eq!(app.mask_paint, Some(0));
+        app.doc.active_canvas_mut().clear(0xfff0_6423);
+        app.stamp_at(100.0, 100.0);
+        app.refresh();
+        let px = app.canvas.get(100, 100).unwrap();
+        // Composite over the white background: hidden orange
+        // fades toward white (green channel rises well past 0x64).
+        assert!((px >> 8) & 0xff > 0xa0, "mask hide faded pixel: {px:08x}");
+        // Cycle to reveal, then off.
+        app.activate("layer:mask-paint");
+        assert_eq!(app.mask_paint, Some(255));
+        app.activate("layer:mask-paint");
+        assert_eq!(app.mask_paint, None);
+        // Invert + apply bake and drop the mask.
+        app.activate("layer:mask-invert");
+        assert_eq!(app.doc.active_layer().mask_at(400, 400), 0);
+        app.activate("layer:mask-apply");
+        assert!(!app.doc.active_layer().has_mask());
+        app.activate("layer:mask-remove");
+        assert!(app.status.contains("No mask"), "{}", app.status);
+    }
+
+    #[test]
+    fn blend_button_cycles_and_gradient_kind_toggles() {
+        let mut app = App::new(ThemeKind::Dark, true);
+        let before = app.doc.active_layer().blend.label();
+        app.activate(&format!("layer:blend:{}", app.doc.active));
+        assert_ne!(app.doc.active_layer().blend.label(), before);
+        assert!(app.status.contains("blend"), "{}", app.status);
+        assert!(!app.gradient_radial);
+        app.activate("gradient-kind");
+        assert!(app.gradient_radial);
+        // Demo seeds a mask on Highlights.
+        assert!(app.doc.layers[1].has_mask());
+    }
+
+    #[test]
+    fn dynamics_panel_and_stroke_drive_paint_ops() {
+        let mut app = App::new(ThemeKind::Light, false);
+        assert!(!app.dynamics_active());
+        app.activate("dynamics");
+        assert!(app.dynamics_open);
+        app.activate("dyn-preset:ink");
+        assert!(app.dynamics_active());
+        assert!(app.dynamics.velocity_thinning > 0.5);
+        // Slider click path (same setter the panel uses).
+        app.set_dynamics_slider(6, 0.5);
+        assert_eq!(app.fill_tolerance, 48);
+        app.set_dynamics_slider(7, 0.25);
+        assert!((app.gradient_angle - 90.0).abs() < 0.01);
+        // A dynamic stroke really paints, tapered at the ends.
+        app.canvas_dest = Rect::new(0.0, 0.0, 960.0, 640.0);
+        app.canvas_scale = 1.0;
+        app.brush_radius = 12.0;
+        app.pointer_down(Point::new(100.0, 320.0));
+        for i in 1..=20 {
+            app.pointer_move(Point::new(100.0 + i as f32 * 20.0, 320.0));
+        }
+        app.pointer_up();
+        let mid = app.canvas.get(300, 320).unwrap();
+        assert_ne!(mid & 0xffffff, 0xffffff, "stroke painted: {mid:08x}");
+        assert!(app.stroke_snapshot.is_none());
+    }
+
+    #[test]
+    fn project_save_and_open_round_trip_through_app() {
+        let mut app = App::new(ThemeKind::Dark, true);
+        let dir = std::env::current_dir()
+            .unwrap()
+            .join("target/crabby-paint-project-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        app.path = dir.join("roundtrip.png").display().to_string();
+        app.activate("save-project");
+        assert!(app.path.ends_with(".crabbypaint"), "{}", app.path);
+        assert!(app.status.contains("layers"), "{}", app.status);
+        let layers_before = app.doc.layers.len();
+        // Wipe and reopen: layers + mask come back.
+        app.activate("new");
+        assert_eq!(app.doc.layers.len(), 1);
+        app.open_path();
+        assert_eq!(app.doc.layers.len(), layers_before);
+        assert!(app.doc.layers[1].has_mask());
+        assert!(app.status.contains("Opened project"), "{}", app.status);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

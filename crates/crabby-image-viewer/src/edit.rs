@@ -5,9 +5,9 @@
 //! or export), [`EditHistory`] gives labeled undo/redo, and the
 //! stack round-trips through a small versioned text sidecar
 //! (`photo.jpg.crabbyedit`) so edits survive restarts while the
-//! original file is never modified. Export writes PPM or BMP
-//! (formats this crate can encode honestly in pure Rust today;
-//! JPEG/PNG encoding is not claimed).
+//! original file is never modified. Export writes PNG (the
+//! shared crabby-suite-ui encoder, same as Crabby Paint), PPM or
+//! BMP; JPEG encoding is not claimed.
 //!
 //! Pipeline order is fixed and documented so previews and exports
 //! agree pixel-for-pixel: crop -> quarter-turn/flips -> straighten
@@ -720,13 +720,26 @@ pub fn auto_enhance(img: &Image) -> Adjustments {
 /// Export formats this crate encodes itself, in pure Rust.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExportFormat {
+    Png,
     Ppm,
     Bmp,
 }
 
 impl ExportFormat {
+    /// Cycle order for the editor's format chip.
+    pub fn next(self) -> ExportFormat {
+        match self {
+            ExportFormat::Png => ExportFormat::Ppm,
+            ExportFormat::Ppm => ExportFormat::Bmp,
+            ExportFormat::Bmp => ExportFormat::Png,
+        }
+    }
+}
+
+impl ExportFormat {
     pub fn extension(self) -> &'static str {
         match self {
+            ExportFormat::Png => "png",
             ExportFormat::Ppm => "ppm",
             ExportFormat::Bmp => "bmp",
         }
@@ -734,6 +747,9 @@ impl ExportFormat {
 
     pub fn encode(self, img: &Image) -> Vec<u8> {
         match self {
+            ExportFormat::Png => {
+                crabby_suite_ui::png::encode_png_rgba(&img.pixels, img.width, img.height)
+            }
             ExportFormat::Ppm => encode_ppm(img),
             ExportFormat::Bmp => encode_bmp(img),
         }
@@ -972,5 +988,14 @@ mod tests {
         let declared = u32::from_le_bytes(bmp[2..6].try_into().unwrap()) as usize;
         assert_eq!(declared, bmp.len());
         assert_eq!(bmp.len(), 54 + 24 * 3); // rows padded 21 -> 24
+                                            // PNG via the shared suite-ui encoder, decodable by the
+                                            // engine decoder back to the same pixels.
+        let png = ExportFormat::Png.encode(&src);
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G']));
+        let back = render::decode_image(&png).unwrap();
+        assert_eq!((back.width, back.height), (7, 3));
+        assert_eq!(back.pixels, src.pixels);
+        assert_eq!(ExportFormat::Png.next(), ExportFormat::Ppm);
+        assert_eq!(ExportFormat::Bmp.next(), ExportFormat::Png);
     }
 }

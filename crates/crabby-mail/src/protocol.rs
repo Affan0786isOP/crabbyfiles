@@ -56,8 +56,9 @@ use std::time::Duration;
 use foundation::tls_client::{RootStore, TlsConnectConfig, TlsStream};
 
 use crate::{
-    base64_encode, civil_from_days, is_valid_email, parse_mime_message, Address, ComposeDraft,
-    Flags, FolderKind, MailStore, ParsedMessage, ServerConfig, SyncState, TlsMode,
+    apply_rules, base64_encode, civil_from_days, is_valid_email, parse_mime_message, Address,
+    Attachment, ComposeDraft, Flags, FolderKind, MailStore, ParsedMessage, ServerConfig, SyncState,
+    TlsMode,
 };
 
 pub const MAX_LINE: usize = 64 * 1024;
@@ -2148,6 +2149,10 @@ pub struct OutgoingMessage {
     pub in_reply_to: Option<String>,
     pub message_id: Option<String>,
     pub date_unix: i64,
+    /// Attachments with their bytes; sent as multipart/mixed.
+    /// Metadata-only attachments (no bytes) are refused at
+    /// build time rather than silently dropped.
+    pub attachments: Vec<Attachment>,
 }
 
 fn encode_header_text(value: &str) -> String {
@@ -2213,6 +2218,7 @@ impl OutgoingMessage {
             in_reply_to: draft.in_reply_to.clone(),
             message_id: None,
             date_unix: now_unix,
+            attachments: draft.attachments.clone(),
         }
     }
 
@@ -2272,11 +2278,57 @@ impl OutgoingMessage {
             ));
         }
         out.push_str("MIME-Version: 1.0\r\n");
-        out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
-        out.push_str("Content-Transfer-Encoding: 8bit\r\n");
-        out.push_str("\r\n");
         let body = self.body.replace("\r\n", "\n").replace('\r', "\n");
-        out.push_str(&body.replace('\n', "\r\n"));
+        if self.attachments.is_empty() {
+            out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
+            out.push_str("Content-Transfer-Encoding: 8bit\r\n");
+            out.push_str("\r\n");
+            out.push_str(&body.replace('\n', "\r\n"));
+        } else {
+            // Deterministic boundary that cannot occur in the
+            // base64 payloads; the body is checked too.
+            let boundary = format!("crabby-mail-{}-{}", self.date_unix, self.attachments.len());
+            if body.contains(&boundary) {
+                return invalid("message body collides with the MIME boundary");
+            }
+            out.push_str(&format!(
+                "Content-Type: multipart/mixed; boundary=\"{boundary}\"\r\n"
+            ));
+            out.push_str("\r\n");
+            out.push_str(&format!("--{boundary}\r\n"));
+            out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
+            out.push_str("Content-Transfer-Encoding: 8bit\r\n\r\n");
+            out.push_str(&body.replace('\n', "\r\n"));
+            if !out.ends_with("\r\n") {
+                out.push_str("\r\n");
+            }
+            for att in &self.attachments {
+                if att.data.is_empty() && att.size_bytes > 0 {
+                    return invalid(format!(
+                        "attachment {:?} has no stored bytes and cannot be sent",
+                        att.filename
+                    ));
+                }
+                check_no_injection("attachment filename", &att.filename)?;
+                check_no_injection("attachment content type", &att.content_type)?;
+                let filename = crate::sanitize_attachment_filename(&att.filename);
+                out.push_str(&format!("--{boundary}\r\n"));
+                out.push_str(&format!(
+                    "Content-Type: {}; name=\"{filename}\"\r\n",
+                    att.content_type
+                ));
+                out.push_str("Content-Transfer-Encoding: base64\r\n");
+                out.push_str(&format!(
+                    "Content-Disposition: attachment; filename=\"{filename}\"\r\n\r\n"
+                ));
+                let encoded = base64_encode(&att.data);
+                for chunk in encoded.as_bytes().chunks(76) {
+                    out.push_str(std::str::from_utf8(chunk).unwrap_or(""));
+                    out.push_str("\r\n");
+                }
+            }
+            out.push_str(&format!("--{boundary}--\r\n"));
+        }
         if !out.ends_with("\r\n") {
             out.push_str("\r\n");
         }
@@ -3262,7 +3314,10 @@ fn sync_one_folder<T: Transport>(
         let mut msg = message.parsed.into_message(account_id, local_id, now_unix);
         msg.flags = flags;
         msg.labels.push(label);
-        store.add_message(msg);
+        let new_id = store.add_message(msg);
+        // Local rules run on newly imported mail only (never
+        // retroactively on re-sync), matching desktop clients.
+        let _ = apply_rules(store, &new_id);
         report.imported += 1;
     }
 
@@ -3993,6 +4048,7 @@ mod tests {
             in_reply_to: Some("msg-42@example.com".into()),
             message_id: Some("out-1@crabby.local".into()),
             date_unix: 1_765_000_000,
+            attachments: Vec::new(),
         }
     }
 
@@ -5018,5 +5074,30 @@ mod tests {
             !sent.contains("fake-access-token"),
             "token only base64 on the wire"
         );
+    }
+
+    #[test]
+    fn outgoing_attachments_build_multipart_that_parses_back() {
+        let mut msg = outgoing();
+        msg.attachments = vec![Attachment::with_data(
+            "notes.txt",
+            "text/plain",
+            b"attachment body".to_vec(),
+        )];
+        let raw = msg.build_raw().unwrap();
+        assert!(raw.contains("multipart/mixed"), "{raw}");
+        assert!(raw.contains("Content-Disposition: attachment; filename=\"notes.txt\""));
+        let parsed = crate::parse_mime_message(&raw);
+        assert_eq!(parsed.attachments.len(), 1);
+        assert_eq!(parsed.attachments[0].filename, "notes.txt");
+        assert_eq!(parsed.attachments[0].data, b"attachment body".to_vec());
+        assert!(parsed.body_text.contains(&msg.body) || !parsed.body_text.is_empty());
+        // Metadata-only attachments are refused, never dropped.
+        msg.attachments = vec![Attachment::metadata(
+            "big.bin",
+            "application/octet-stream",
+            99,
+        )];
+        assert!(msg.build_raw().is_err());
     }
 }

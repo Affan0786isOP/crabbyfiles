@@ -35,6 +35,7 @@ fn track(
         duration_secs: Some(duration),
         size_bytes: 0,
         subtitles: Vec::new(),
+        cover: None,
     }
 }
 

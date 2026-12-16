@@ -3,6 +3,37 @@
 Run top to bottom for every release. Nothing ships with an unchecked box
 unless the exception is written next to it.
 
+## v0.2.0 status snapshot (2026-12-16, visual/release QA prep)
+
+Prepared, not published: no tag, no GitHub release, no spending.
+Latest published release is still v0.1.3; everything below stays
+unsigned/pre-release until the publish steps are done for real.
+
+- [x] Version 0.2.0 consistent across all 51 crate manifests
+      (50 workspace + quarantined tls-rustls), root `Cargo.lock`,
+      Inno `.iss`, macOS `Info.plist`, AUR, Nix —
+      `packaging/check-suite-catalog.py` green and now checks
+      every crate manifest (`crabby-office` 0.1.3 slip fixed).
+- [x] Screenshots: 772 PNGs in `screenshots/`, index recounted
+      against disk, sha256 audit = no exact duplicates, no blank
+      frames; Light/Dark/Glass for explorer, suite apps (36 via
+      `tools/render-suite-screenshots.sh`), shell and Settings.
+- [x] Draft release notes current and honest
+      (`docs/releases/v0.2.0-draft-notes.md`): unsigned
+      everywhere, macOS arm64-only/unnotarized, real-hardware
+      verification owed (Windows, real Mac, Wayland compositor,
+      LAN nearby sharing, real SMB/WebDAV/mail servers).
+- [ ] Full `cargo test --workspace` + fmt/clippy + budgets on
+      the actual release commit (2,878 tests expected: 2,876 on
+      `main` 788fa4f + 2 new suite-ui tests, suite-ui verified
+      31/31 in this prep; workspace rerun still owed).
+- [ ] ISCC compile + silent-install smoke, clean Windows 10/11
+      install/upgrade/uninstall, real-Mac smoke (see sections
+      below; none claimed from headless/CI evidence).
+- [ ] Code signing decision (Authenticode/Developer ID not
+      purchased; publishing unsigned is Roshan's call), then
+      tag/assets/SHA256SUMS/winget/AUR in that order.
+
 ## Version & docs
 - [ ] Bump version in every `crates/*/Cargo.toml` (and both
       lockfiles, incl. `crates/tls-rustls/Cargo.lock`),

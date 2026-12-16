@@ -50,7 +50,20 @@ pub(crate) struct UpdateUi {
 
 impl UpdateUi {
     pub(crate) fn new() -> Self {
-        let staged = crabby_core::pending_staged(&settings::update_stage_dir());
+        // Only a stage that re-verifies against the pinned key
+        // (signed envelope persisted beside the artifact,
+        // newer than the running version, this platform) is
+        // shown as pending; an unsigned/forged stage is
+        // discarded by the core check, never offered.
+        let staged = update_key().and_then(|key| {
+            let current = crabby_core::Version::parse(env!("CARGO_PKG_VERSION"))?;
+            crabby_core::pending_staged(
+                &settings::update_stage_dir(),
+                &key,
+                &current,
+                &current_platform_id(),
+            )
+        });
         Self {
             status: match &staged {
                 Some(s) => crate::i18n::tf("update.downloaded", &[("version", &s.version)]),
@@ -118,6 +131,40 @@ pub(crate) fn configured_with(settings_url: &str) -> Option<(String, [u8; 32])> 
 
 fn configured() -> Option<(String, [u8; 32])> {
     configured_with("")
+}
+
+/// The update signing key alone (no URL required): pinned key
+/// wins; debug builds may use the env key. Used to re-verify a
+/// staged update at startup/restart, where no manifest fetch
+/// is involved. `None` (the shipped state) means no staged
+/// update can ever apply.
+fn update_key() -> Option<[u8; 32]> {
+    if let Some(key) = UPDATE_PUBLIC_KEY {
+        return Some(key);
+    }
+    if !cfg!(debug_assertions) {
+        return None;
+    }
+    std::env::var("CRABBY_UPDATE_PUBKEY")
+        .ok()
+        .and_then(|hex| update_hex_decode(&hex))
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+}
+
+fn apply_staged_verified(
+    stage_dir: &std::path::Path,
+    exe: &std::path::Path,
+) -> Result<Option<String>, crabby_core::UpdateError> {
+    let Some(key) = update_key() else {
+        // No pinned key: a staged update cannot re-verify, so
+        // it must not apply (discard rather than retry forever).
+        crabby_core::discard_staged(stage_dir);
+        return Ok(None);
+    };
+    let Some(current) = crabby_core::Version::parse(env!("CARGO_PKG_VERSION")) else {
+        return Ok(None);
+    };
+    crabby_core::apply_staged_update(stage_dir, exe, &key, &current, &current_platform_id())
 }
 
 impl App {
@@ -243,7 +290,7 @@ impl App {
                 return;
             }
         };
-        match crabby_core::apply_staged_update(&stage_dir, &exe) {
+        match apply_staged_verified(&stage_dir, &exe) {
             Ok(Some(version)) => {
                 self.update.staged_version = None;
                 self.update.restart_prompt = false;
@@ -466,7 +513,7 @@ pub(crate) fn apply_staged_at_startup() -> Option<String> {
     if std::env::var_os("CRABBY_UPDATE_APPLIED").is_some() {
         return None;
     }
-    match crabby_core::apply_staged_update(&settings::update_stage_dir(), &exe) {
+    match apply_staged_verified(&settings::update_stage_dir(), &exe) {
         Ok(Some(version)) => {
             eprintln!("crabbyfiles: applied staged update {version}, restarting");
             reexec(&exe);

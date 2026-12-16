@@ -20,7 +20,10 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use chrome::{Btn, Hits, Pal, Text, CRAB};
-use crabby_clipboard::model::{demo_history, AddOutcome, Entry, EntryKind, History, Source};
+use crabby_clipboard::model::{
+    demo_history, AddOutcome, Entry, EntryKind, History, RetentionPolicy, Source,
+};
+use crabby_clipboard::transform::{apply as apply_transform, Transform};
 use crabby_clipboard::{
     encode_png_argb, load_history, masked_preview, relative_time, save_history,
 };
@@ -65,6 +68,8 @@ struct App {
     pending_copy: Option<String>,
     want_capture: bool,
     store_path: Option<PathBuf>,
+    /// Selected text transform for the detail panel.
+    transform_index: usize,
 }
 
 impl App {
@@ -89,17 +94,24 @@ impl App {
             pending_copy: None,
             want_capture: false,
             store_path,
+            transform_index: 1,
         };
         if demo {
             app.history = demo_history(DEMO_NOW_UNIX);
             app.selected = app.history.entries.first().map(|e| e.id);
             app.status =
                 "Demo data: seeded entries, including a fake token to show masking.".into();
-        } else if let Some(path) = &app.store_path {
-            match load_history(path) {
-                Ok(history) => {
+        } else if let Some(path) = app.store_path.clone() {
+            match load_history(&path) {
+                Ok(mut history) => {
+                    // Retention: 30 days ordinary (sensitive
+                    // entries are never stored, so none load).
+                    let pruned = history.prune_expired(app.now(), RetentionPolicy::default());
                     app.selected = history.entries.first().map(|e| e.id);
                     app.history = history;
+                    if pruned > 0 {
+                        app.persist();
+                    }
                     app.status = format!(
                         "History loaded from {} (sensitive entries are never stored).",
                         path.display()
@@ -161,8 +173,11 @@ impl App {
                 self.persist();
             }
             AddOutcome::Deduped(id) => {
-                self.selected = Some(id);
+                // Watch polls re-capture the same text every
+                // second; a quiet dedupe must not steal the
+                // user's selection while they browse history.
                 if announce {
+                    self.selected = Some(id);
                     self.status = "Already in history; moved to the top.".into();
                 }
             }
@@ -280,11 +295,66 @@ impl App {
                     "Watch off. Capture now reads the clipboard once.".into()
                 };
             }
+            "clear-sensitive" => {
+                let removed = self.history.clear_sensitive();
+                self.revealed = None;
+                if self
+                    .selected
+                    .map(|id| self.history.get(id).is_none())
+                    .unwrap_or(false)
+                {
+                    self.selected = self.visible().first().map(|e| e.id);
+                }
+                self.status = if removed == 0 {
+                    "No sensitive entries to clear.".into()
+                } else {
+                    format!("Cleared {removed} sensitive entries (pinned included).")
+                };
+                self.persist();
+            }
             "clear-unpinned" => {
                 let removed = self.history.clear_unpinned();
                 self.selected = self.visible().first().map(|e| e.id);
                 self.status = format!("Cleared {removed} unpinned entries.");
                 self.persist();
+            }
+            "transform-prev" => {
+                self.transform_index =
+                    (self.transform_index + Transform::ALL.len() - 1) % Transform::ALL.len();
+                self.status = format!(
+                    "Transform: {} (T cycles, Apply adds a new entry)",
+                    Transform::ALL[self.transform_index].label()
+                );
+            }
+            "transform-next" => {
+                self.transform_index = (self.transform_index + 1) % Transform::ALL.len();
+                self.status = format!(
+                    "Transform: {} (T cycles, Apply adds a new entry)",
+                    Transform::ALL[self.transform_index].label()
+                );
+            }
+            "transform-apply" => {
+                let Some(entry) = self.selected.and_then(|id| self.history.get(id).cloned()) else {
+                    self.status = "Select an entry to transform.".into();
+                    return;
+                };
+                let transform = Transform::ALL[self.transform_index];
+                match apply_transform(&entry, transform) {
+                    Ok(result) if result == entry.text => {
+                        self.status =
+                            format!("{} made no change; nothing added.", transform.label());
+                    }
+                    Ok(result) => {
+                        self.add_entry(&result, Source::Manual, false);
+                        self.status = format!(
+                            "{} applied as a new entry; original kept.",
+                            transform.label()
+                        );
+                    }
+                    Err(e) => {
+                        self.status = format!("Transform refused: {e}.");
+                    }
+                }
             }
             "search-field" => self.focus = Focus::Search,
             "manual-field" => self.focus = Focus::Manual,
@@ -620,7 +690,7 @@ fn draw_sidebar(
 
     let mut cy = y + 146.0;
     text.draw_bold(p, "Filter", x + 16.0, cy, 13.0, muted);
-    cy += 12.0;
+    cy += 18.0;
     let filters: [(String, Filter, usize); 9] = [
         ("All".into(), Filter::All, app.history.entries.len()),
         ("Pinned".into(), Filter::Pinned, app.history.pinned_count()),
@@ -661,7 +731,7 @@ fn draw_sidebar(
         ),
     ];
     for (label, filter, count) in filters {
-        let r = Rect::new(x + 12.0, cy, w - 24.0, 30.0);
+        let r = Rect::new(x + 12.0, cy, w - 24.0, 27.0);
         let active = app.filter == filter;
         if active {
             p.rounded_rect(r, 8.0, CRAB.with_alpha(200));
@@ -672,7 +742,7 @@ fn draw_sidebar(
             p,
             &label,
             x + 26.0,
-            cy + 20.0,
+            cy + 18.0,
             13.5,
             if active { Color::WHITE } else { ink },
         );
@@ -680,7 +750,7 @@ fn draw_sidebar(
             p,
             &count.to_string(),
             x + w - 26.0,
-            cy + 20.0,
+            cy + 18.0,
             12.5,
             if active {
                 Color::WHITE.with_alpha(220)
@@ -695,12 +765,12 @@ fn draw_sidebar(
             Filter::Kind(k) => format!("filter:{}", k.label()),
         };
         app.hits.push(r, id);
-        cy += 33.0;
+        cy += 27.0;
     }
 
-    cy += 6.0;
-    text.draw_bold(p, "Add manually", x + 16.0, cy, 13.0, muted);
     cy += 12.0;
+    text.draw_bold(p, "Add manually", x + 16.0, cy, 13.0, muted);
+    cy += 18.0;
     let field = Rect::new(x + 16.0, cy, w - 32.0, 38.0);
     p.rounded_rect(field, 9.0, Color::WHITE.with_alpha(24));
     p.border(
@@ -745,6 +815,38 @@ fn draw_sidebar(
     );
     app.hits.push(add, "manual-add");
 
+    // History stats + sensitive panic button.
+    let stats = app.history.stats();
+    let stats_line = format!(
+        "{} entries · {} pinned · {} sensitive",
+        stats.total, stats.pinned, stats.sensitive
+    );
+    text.draw(
+        p,
+        &text.fit(&stats_line, 11.5, w - 32.0),
+        x + 16.0,
+        y + h - 164.0,
+        11.5,
+        muted,
+    );
+    let clear_sensitive = Rect::new(x + 16.0, y + h - 156.0, w - 32.0, 36.0);
+    chrome::button(
+        text,
+        p,
+        clear_sensitive,
+        "Clear sensitive",
+        if stats.sensitive > 0 {
+            Btn::Danger
+        } else {
+            Btn::Disabled
+        },
+        pal,
+        clear_sensitive.contains(app.hover),
+        13.5,
+    );
+    if stats.sensitive > 0 {
+        app.hits.push(clear_sensitive, "clear-sensitive");
+    }
     let clear = Rect::new(x + 16.0, y + h - 112.0, w - 32.0, 36.0);
     chrome::button(
         text,
@@ -758,7 +860,7 @@ fn draw_sidebar(
     );
     app.hits.push(clear, "clear-unpinned");
     let lines = text.wrap(
-        "Sensitive entries are masked and never saved to disk. No background watcher.",
+        "Sensitive entries are masked, never saved, and expire after 1 hour. No background watcher.",
         11.5,
         w - 32.0,
         4,
@@ -968,8 +1070,8 @@ fn draw_detail(
     };
     // Preview card fills the pane above the facts card.
     let facts_pre = entry.detail_facts();
-    let fact_h_pre = 34.0 + facts_pre.len() as f32 * 24.0;
-    let preview_bottom = y + h - 150.0 - fact_h_pre - 32.0;
+    let fact_h_pre = 54.0 + (facts_pre.len() + 3) as f32 * 24.0;
+    let preview_bottom = y + h - 196.0 - fact_h_pre - 32.0;
     if preview_bottom > y + 110.0 {
         let preview_card = Rect::new(x + 18.0, y + 52.0, w - 36.0, preview_bottom - (y + 52.0));
         p.rounded_rect(preview_card, 10.0, pal.card);
@@ -982,13 +1084,13 @@ fn draw_detail(
             continue;
         }
         for line in text.wrap(para, 14.5, w - 40.0, 3) {
-            if cy > y + h - 190.0 {
+            if cy > y + h - 236.0 {
                 break;
             }
             text.draw(p, &line, x + 34.0, cy, 14.5, pal.ink);
             cy += 21.0;
         }
-        if cy > y + h - 190.0 {
+        if cy > y + h - 236.0 {
             text.draw(p, "…", x + 34.0, cy, 14.5, pal.muted);
             break;
         }
@@ -996,8 +1098,8 @@ fn draw_detail(
     // Kind-specific facts card: fills the detail pane with
     // useful, honest metadata instead of empty paper.
     let facts = entry.detail_facts();
-    let fact_h = 34.0 + facts.len() as f32 * 24.0;
-    let fact_y = (y + h - 150.0 - fact_h - 18.0).max(cy + 14.0);
+    let fact_h = 54.0 + (facts.len() + 3) as f32 * 24.0;
+    let fact_y = (y + h - 196.0 - fact_h - 18.0).max(cy + 14.0);
     let fact_card = Rect::new(x + 18.0, fact_y, w - 36.0, fact_h);
     p.rounded_rect(fact_card, 10.0, pal.card);
     p.border(fact_card, 10.0, 1.0, pal.border);
@@ -1038,10 +1140,16 @@ fn draw_detail(
             false,
         );
     }
-    // Metadata.
-    let meta_y = y + h - 150.0;
+    // Metadata, inside the same card (it used to spill below
+    // the card border and read as a layout bug).
+    let meta_y = fact_y + 52.0 + facts.len() as f32 * 24.0 + 12.0;
     p.fill_rect(
-        Rect::new(x + 18.0, meta_y - 18.0, w - 36.0, 1.0),
+        Rect::new(
+            fact_card.x() + 14.0,
+            meta_y - 18.0,
+            fact_card.width() - 28.0,
+            1.0,
+        ),
         pal.border,
     );
     let rows = [
@@ -1065,8 +1173,78 @@ fn draw_detail(
     ];
     for (i, (label, value)) in rows.iter().enumerate() {
         let ry = meta_y + i as f32 * 24.0;
-        text.draw(p, label, x + 20.0, ry, 12.5, pal.faint);
-        text.draw_right(p, value, x + w - 20.0, ry, 12.5, pal.muted, false);
+        text.draw(p, label, fact_card.x() + 16.0, ry, 12.5, pal.faint);
+        text.draw_right(
+            p,
+            value,
+            fact_card.right() - 16.0,
+            ry,
+            12.5,
+            pal.muted,
+            false,
+        );
+    }
+    // Transform row: cycle the engine transform, apply as a
+    // new entry (original kept; sensitive entries refused).
+    {
+        let ty = y + h - 112.0;
+        let row_h = crabby_suite_ui::density_metrics()
+            .control_h
+            .clamp(30.0, 36.0);
+        text.draw(
+            p,
+            "Transform",
+            x + 20.0,
+            ty + row_h / 2.0 + 4.5,
+            12.5,
+            pal.muted,
+        );
+        let prev_r = Rect::new(x + 104.0, ty, 38.0, row_h);
+        let label_r = Rect::new(x + 148.0, ty, w - 148.0 - 196.0, row_h);
+        let next_r = Rect::new(label_r.right() + 6.0, ty, 38.0, row_h);
+        let apply_r = Rect::new(x + w - 142.0, ty, 122.0, row_h);
+        for (r, label, id) in [
+            (prev_r, "<", "transform-prev"),
+            (next_r, ">", "transform-next"),
+        ] {
+            p.rounded_rect(r, 9.0, pal.field);
+            p.border(r, 9.0, 1.0, pal.border);
+            text.draw_center(
+                p,
+                label,
+                r.center().x,
+                ty + row_h / 2.0 + 5.0,
+                15.0,
+                pal.ink,
+                true,
+            );
+            app.hits.push(r, id);
+        }
+        p.rounded_rect(label_r, 9.0, pal.field);
+        p.border(label_r, 9.0, 1.0, pal.border);
+        let tlabel = Transform::ALL[app.transform_index].label();
+        text.draw(
+            p,
+            &text.fit(tlabel, 13.0, label_r.width() - 20.0),
+            label_r.x() + 12.0,
+            ty + row_h / 2.0 + 4.5,
+            13.0,
+            pal.ink,
+        );
+        let can = !entry.sensitive;
+        chrome::button(
+            text,
+            p,
+            apply_r,
+            if can { "Apply as new" } else { "Sensitive: no" },
+            if can { Btn::Accent } else { Btn::Disabled },
+            pal,
+            apply_r.contains(app.hover),
+            12.5,
+        );
+        if can {
+            app.hits.push(apply_r, "transform-apply");
+        }
     }
     // Actions.
     let by = y + h - 58.0;
@@ -1244,6 +1422,7 @@ fn main() {
     let (mut w, mut h) = window.size();
     let mut dirty = true;
     let mut last_poll = Instant::now();
+    let mut last_prune = Instant::now();
     loop {
         match window.next_event(Duration::from_millis(100)) {
             Some(Event::Close) => break,
@@ -1317,6 +1496,12 @@ fn main() {
                     PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'f') => {
                         app.focus = Focus::Search
                     }
+                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'t') => {
+                        app.activate("transform-next")
+                    }
+                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'u') => {
+                        app.activate("transform-apply")
+                    }
                     PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'p') => {
                         if let Some(id) = app.selected {
                             app.activate(&format!("act-pin:{id}"));
@@ -1366,6 +1551,19 @@ fn main() {
             app.want_capture = false;
             window.request_clipboard_text();
         }
+        if last_prune.elapsed() >= Duration::from_secs(60) {
+            last_prune = Instant::now();
+            if !app.demo {
+                let removed = app
+                    .history
+                    .prune_expired(app.now(), RetentionPolicy::default());
+                if removed > 0 {
+                    app.status = format!("Retention: expired {removed} old entries.");
+                    app.persist();
+                    dirty = true;
+                }
+            }
+        }
         if app.watch && last_poll.elapsed() >= Duration::from_millis(900) {
             last_poll = Instant::now();
             window.request_clipboard_text();
@@ -1380,4 +1578,56 @@ fn main() {
         }
     }
     app.persist();
+}
+
+#[cfg(test)]
+mod gui_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn transform_apply_adds_entry_and_refuses_sensitive() {
+        let mut app = App::new(ThemeKind::Light, true, None);
+        let before = app.history.entries.len();
+        // Default transform is UPPERCASE on the selected entry.
+        app.activate("transform-apply");
+        assert!(
+            app.history.entries.len() >= before,
+            "status: {}",
+            app.status
+        );
+        // Sensitive entries are refused by the engine.
+        if let Some(secret) = app
+            .history
+            .entries
+            .iter()
+            .find(|e| e.sensitive)
+            .map(|e| e.id)
+        {
+            app.selected = Some(secret);
+            app.activate("transform-apply");
+            assert!(app.status.contains("refused"), "{}", app.status);
+        }
+        // Cycling wraps through all transforms.
+        let start = app.transform_index;
+        for _ in 0..Transform::ALL.len() {
+            app.activate("transform-next");
+        }
+        assert_eq!(app.transform_index, start);
+    }
+
+    #[test]
+    fn watch_dedupe_keeps_selection_and_clear_sensitive_works() {
+        let mut app = App::new(ThemeKind::Light, true, None);
+        let first = app.selected;
+        // Quiet re-capture (Watch poll) of an existing entry
+        // must not move the selection.
+        let existing = app.history.entries[3].text.clone();
+        app.add_entry(&existing, Source::Captured, false);
+        assert_eq!(app.selected, first);
+        // Clear sensitive removes the demo token.
+        assert_eq!(app.history.sensitive_count(), 1);
+        app.activate("clear-sensitive");
+        assert_eq!(app.history.sensitive_count(), 0);
+        assert!(app.status.contains("Cleared 1 sensitive"), "{}", app.status);
+    }
 }

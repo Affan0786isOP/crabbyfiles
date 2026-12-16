@@ -45,6 +45,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crabby_core::net::{HttpClient, Url};
 
+use crate::channels::Channel;
 use crate::{
     assess_manifest_freshness, check_updates, delta, generated_at_epoch, hex_decode, hex_encode,
     DeltaEntry, DownloadProgress, Manifest, ManifestEntry, ManifestError, ManifestFreshness,
@@ -551,15 +552,30 @@ pub fn discard_staged(stage_root: &Path, app_id: &str, version: &Version) -> Res
 
 /// Move a verified staged artifact into the install root,
 /// re-hashing before and after. Does not execute anything.
+///
+/// `entry` must come from a signature-verified manifest: the
+/// staged marker is unsigned, so trusting its hash alone
+/// would let anyone who can write the stage directory plant
+/// an arbitrary artifact plus a self-consistent marker and
+/// have it installed. The marker's app/version/SHA-256/size
+/// must match the signed entry exactly.
 pub fn install_staged(
     stage_root: &Path,
     install_root: &Path,
-    app_id: &str,
-    version: &Version,
+    entry: &ManifestEntry,
 ) -> Result<InstalledArtifact> {
+    let app_id = entry.app_id.as_str();
+    let version = &entry.version;
     let staged = pending_staged(stage_root, app_id, version)?.ok_or_else(|| {
         RemoteError::Invalid(format!("no staged install for {app_id} v{version}"))
     })?;
+    if staged.sha256_hex != entry.sha256_hex.to_ascii_lowercase()
+        || staged.size_bytes != entry.size_bytes
+    {
+        return invalid(
+            "staged artifact does not match the verified manifest entry; refusing install",
+        );
+    }
     let dest_dir = {
         safe_component(app_id)?;
         safe_component(&version.raw)?;
@@ -855,6 +871,106 @@ pub fn accept_fetched_manifest(
         .ok_or_else(|| RemoteError::Invalid("manifest generated-at unparseable".into()))
 }
 
+/// Gate a signature-verified fetched manifest before anything in
+/// it is trusted: channel acceptance, freshness, and
+/// anti-rollback against both the cached manifest and the
+/// persisted last-seen epoch. Pure, so the refusal paths are
+/// unit-testable without a network. Returns the freshness verdict
+/// (stale is acceptable but must be labeled by the caller).
+pub fn gate_fetched_manifest(
+    fetched: &Manifest,
+    cached: Option<&Manifest>,
+    last_seen_epoch: Option<i64>,
+    channel: &Channel,
+    now_epoch: i64,
+) -> Result<ManifestFreshness> {
+    let manifest_channel = Channel::parse(&fetched.channel);
+    if !channel.accepts(&manifest_channel) {
+        return invalid(format!(
+            "manifest is for the {} channel; this device is on {} (refusing)",
+            manifest_channel.name(),
+            channel.name()
+        ));
+    }
+    // accept_fetched_manifest covers rollback-vs-cache and
+    // future-dating; the persisted clock additionally covers a
+    // cache that was deleted to try to replay an old manifest.
+    accept_fetched_manifest(fetched, cached, now_epoch)?;
+    let generated = generated_at_epoch(&fetched.generated_at)
+        .ok_or_else(|| RemoteError::Invalid("manifest generated-at unparseable".into()))?;
+    if let Some(last) = last_seen_epoch {
+        if generated < last {
+            return invalid(
+                "remote manifest is older than the last manifest accepted on this device (rollback refused)",
+            );
+        }
+    }
+    Ok(assess_manifest_freshness(
+        fetched,
+        now_epoch,
+        last_seen_epoch,
+        DEFAULT_MANIFEST_MAX_AGE_SECS,
+    ))
+}
+
+/// The one update-check path GUI and CLI share: fetch + verify
+/// signature, gate on channel/freshness/anti-rollback against the
+/// on-disk cache and the persisted clock, cache the exact signed
+/// bytes, then compute offers. Nothing is offered from a manifest
+/// that failed any gate, and a failed check leaves the previous
+/// cache untouched.
+pub fn check_remote_updates_gated(
+    client: &HttpClient,
+    config: &RemoteConfig,
+    installed: &[(String, Version)],
+    cache_dir: &Path,
+    channel: &Channel,
+    last_seen_epoch: Option<i64>,
+    now_epoch: i64,
+) -> Result<(Manifest, Vec<UpdateOffer>, ManifestFreshness)> {
+    let signed = fetch_remote_signed_manifest(client, &config.manifest_url, &config.public_key)?;
+    let cached = load_cached_manifest(cache_dir, &config.public_key, now_epoch, last_seen_epoch)?;
+    let freshness = gate_fetched_manifest(
+        &signed.manifest,
+        cached.as_ref().map(|c| &c.manifest),
+        last_seen_epoch,
+        channel,
+        now_epoch,
+    )?;
+    save_cached_manifest(cache_dir, &signed)?;
+    let offers = check_updates(installed, &signed.manifest);
+    Ok((signed.manifest, offers, freshness))
+}
+
+/// Remove a real installed artifact (`<install>/<app>/<version>/`).
+/// Returns `false` when nothing was there (preview state only).
+/// Refuses symlinked directories and unsafe components, and only
+/// ever removes the artifact + marker this module wrote.
+pub fn uninstall_artifact(install_root: &Path, app_id: &str, version: &Version) -> Result<bool> {
+    safe_component(app_id)?;
+    safe_component(&version.raw)?;
+    let dir = install_root.join(app_id).join(&version.raw);
+    let Ok(meta) = fs::symlink_metadata(&dir) else {
+        return Ok(false);
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return invalid(format!(
+            "refusing to uninstall through non-directory {}",
+            dir.display()
+        ));
+    }
+    let mut removed = false;
+    for name in ["artifact.bin", "installed.txt"] {
+        match fs::remove_file(dir.join(name)) {
+            Ok(()) => removed = true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    let _ = fs::remove_dir(&dir);
+    Ok(removed)
+}
+
 // -------------------------------------------------------------------- tests
 
 #[cfg(test)]
@@ -1080,8 +1196,49 @@ mod tests {
                 .unwrap(),
             staged
         );
-        let installed_artifact =
-            install_staged(&stage_root, &install_root, &staged.app_id, &staged.version).unwrap();
+        // Adversarial: a planted artifact + self-consistent
+        // unsigned marker must not install against the signed
+        // entry (marker hash alone is not trust).
+        {
+            let evil = b"\x7fELFplanted-store-artifact".to_vec();
+            fs::write(&staged.staged_path, &evil).unwrap();
+            fs::write(
+                staged.stage_dir.join("staged.txt"),
+                marker_text(
+                    &staged.app_id,
+                    &staged.version,
+                    &crate::hex_encode(&foundation::crypto::sha256(&evil)),
+                    evil.len() as u64,
+                    "planted",
+                ),
+            )
+            .unwrap();
+            assert!(install_staged(
+                &stage_root,
+                &install_root,
+                manifest.entry("com.crabbyfiles.files").unwrap()
+            )
+            .is_err());
+            // Restore the genuine stage for the install below.
+            fs::write(&staged.staged_path, &artifact).unwrap();
+            fs::write(
+                staged.stage_dir.join("staged.txt"),
+                marker_text(
+                    &staged.app_id,
+                    &staged.version,
+                    &staged.sha256_hex,
+                    staged.size_bytes,
+                    "fixture",
+                ),
+            )
+            .unwrap();
+        }
+        let installed_artifact = install_staged(
+            &stage_root,
+            &install_root,
+            manifest.entry("com.crabbyfiles.files").unwrap(),
+        )
+        .unwrap();
         assert_eq!(
             fs::read(&installed_artifact.installed_path).unwrap(),
             artifact
@@ -1340,6 +1497,51 @@ mod tests {
         let path = dir.join(CACHE_FILE);
         fs::write(&path, signed.to_text().replace("0.1.4", "9.9.9")).unwrap();
         assert!(load_cached_manifest(&dir, &pubkey(), gen + 60, None).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn gate_refuses_wrong_channel_and_replay_after_cache_deletion() {
+        let manifest = Manifest {
+            channel: "stable".into(),
+            generated_at: "2026-12-15T00:00:00Z".into(),
+            entries: vec![entry_for("artifacts/a.bin".into(), b"artifact")],
+        };
+        let gen = generated_at_epoch(&manifest.generated_at).unwrap();
+        // Stable device, stable manifest, no history: fresh.
+        assert!(matches!(
+            gate_fetched_manifest(&manifest, None, None, &Channel::Stable, gen + 60).unwrap(),
+            ManifestFreshness::Fresh { .. }
+        ));
+        // Beta device also accepts the more-stable manifest.
+        assert!(gate_fetched_manifest(&manifest, None, None, &Channel::Beta, gen + 60).is_ok());
+        // Stable device refuses a nightly manifest outright.
+        let mut nightly = manifest.clone();
+        nightly.channel = "nightly".into();
+        assert!(gate_fetched_manifest(&nightly, None, None, &Channel::Stable, gen + 60).is_err());
+        // Replay after cache deletion: persisted clock still refuses.
+        assert!(gate_fetched_manifest(
+            &manifest,
+            None,
+            Some(gen + 3600),
+            &Channel::Stable,
+            gen + 7200
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn uninstall_removes_only_the_installed_artifact() {
+        let dir = temp_dir("uninstall");
+        let entry = entry_for("artifacts/a.bin".into(), b"artifact");
+        stage_artifact_bytes(&entry, b"artifact", &dir.join("stage"), "test").unwrap();
+        let installed = install_staged(&dir.join("stage"), &dir.join("install"), &entry).unwrap();
+        assert!(installed.installed_path.is_file());
+        assert!(uninstall_artifact(&dir.join("install"), &entry.app_id, &entry.version).unwrap());
+        assert!(!installed.installed_path.exists());
+        // Second uninstall: nothing there, reported as such.
+        assert!(!uninstall_artifact(&dir.join("install"), &entry.app_id, &entry.version).unwrap());
+        // Unsafe components never reach the filesystem.
+        assert!(uninstall_artifact(&dir.join("install"), "../escape", &entry.version).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }

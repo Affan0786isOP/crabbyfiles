@@ -25,8 +25,9 @@ pub use dst::{
     next_transition, resolve_local, rule_for_city, DstRule, LocalResolution,
 };
 pub use model::{
-    day_part, parse_duration, relative_day_label, search_cities, Alarm, CountdownTimer, DayPart,
-    FocusPhase, FocusSession, Lap, Stopwatch, TimerState, WorldCity, TIMER_PRESETS, WORLD_CITIES,
+    day_part, missed_alarms, parse_duration, relative_day_label, search_cities, Alarm,
+    CountdownTimer, DayPart, FocusPhase, FocusSession, Lap, Stopwatch, TimerState, WorldCity,
+    TIMER_PRESETS, WORLD_CITIES,
 };
 pub use persist::{
     deserialize_alarms, deserialize_store, load_alarms, load_store, save_alarms, save_store,

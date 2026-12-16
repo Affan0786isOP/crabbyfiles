@@ -97,6 +97,20 @@ fn verb(name: &'static str, mutates: bool, props: &[(&str, &str, bool)]) -> Verb
     }
 }
 
+/// Mutates facade state without itself being destructive
+/// (e.g. `backup.plan_restore` stores the pending plan a later
+/// verb executes): excluded from `readonly` like any mutation,
+/// but no confirmation of its own — the executing verb is
+/// confirmation-gated and its plan names this state.
+fn stateful(name: &'static str, props: &[(&str, &str, bool)]) -> Verb {
+    Verb {
+        name,
+        mutates: true,
+        force_confirmation: false,
+        schema: schema(props),
+    }
+}
+
 fn destructive(name: &'static str, props: &[(&str, &str, bool)]) -> Verb {
     Verb {
         name,
@@ -207,17 +221,41 @@ fn is_unavailable(app: &str, name: &str) -> bool {
 /// Sensitive reads: excluded from `readonly`, audit detail
 /// redacted, and facade-gated default-off via [`P1Options`].
 fn is_sensitive(app: &str, name: &str) -> bool {
+    // Includes the metadata-list verbs that would otherwise
+    // launder a sensitive read into a `readonly` one: tab /
+    // bookmark / download URLs (history by another name), mail
+    // subjects and addresses, calendar titles and locations,
+    // note titles, archive entry names, backup source /
+    // destination paths and history messages, PDF title /
+    // author / summary, and media titles. The facades still
+    // gate bodies/snippets/excerpts behind their own opt-ins;
+    // this classification keeps the metadata itself out of
+    // `readonly` and out of audit detail.
     matches!(
         (app, name),
-        ("browser", "search_history" | "top_sites")
-            | ("mail", "read_message" | "search_messages")
+        (
+            "browser",
+            "search_history" | "top_sites" | "list_tabs" | "list_bookmarks" | "list_downloads"
+        ) | ("mail", "read_message" | "search_messages" | "list_messages")
             | (
                 "calendar",
-                "get_event" | "export_ics" | "search_events" | "send_invitation"
+                "get_event"
+                    | "export_ics"
+                    | "search_events"
+                    | "send_invitation"
+                    | "occurrences_between"
             )
-            | ("notes", "read_note" | "search_notes" | "export_notes")
-            | ("pdf", "page_text" | "search")
-            | ("archive", "read_entry")
+            | (
+                "notes",
+                "read_note" | "search_notes" | "export_notes" | "list_notes"
+            )
+            | ("pdf", "page_text" | "search" | "info")
+            | ("archive", "read_entry" | "list" | "test_integrity")
+            | (
+                "backup",
+                "list_jobs" | "list_snapshots" | "history" | "verify" | "plan_restore"
+            )
+            | ("media", "search" | "player_info")
     )
 }
 
@@ -3555,9 +3593,8 @@ impl SemanticApp for BackupApp {
                     false,
                     &[("job_id", "string", true), ("snapshot_id", "string", true)],
                 ),
-                verb(
+                stateful(
                     "plan_restore",
-                    false,
                     &[
                         ("job_id", "string", true),
                         ("snapshot_id", "string", true),
@@ -3589,6 +3626,31 @@ impl SemanticApp for BackupApp {
                 ),
             ],
         )
+    }
+    fn plan(&mut self, action: &str, _args: &Json) -> Result<String, BusError> {
+        // `execute_restore*` takes no arguments: the plan text
+        // is the only thing binding approval to the pending
+        // restore, so it names the exact snapshot, target,
+        // policy, conflicts and bytes. The host re-plans at
+        // execute time, so swapping the pending plan after
+        // approval is a plan mismatch, not a laundering path.
+        Ok(match action {
+            "execute_restore" | "execute_restore_overwrite" => {
+                match self.api.pending_restore_summary() {
+                    Some(p) => format!(
+                        "Restore snapshot {} -> {} (policy {:?}, {} conflict(s), {} writable bytes): {}",
+                        p.snapshot_id,
+                        p.target_root.display(),
+                        p.policy,
+                        p.conflicts,
+                        p.writable_bytes,
+                        p.summary
+                    ),
+                    None => "Restore: no pending plan (execute will refuse)".to_string(),
+                }
+            }
+            other => format!("backup.{other}"),
+        })
     }
     fn call(
         &mut self,
@@ -3747,10 +3809,24 @@ impl SemanticApp for BackupApp {
                     ]),
                 )
             }
-            // Both verbs run the pending plan; the facade itself
-            // refuses an Overwrite-policy plan without
-            // can_overwrite, whichever verb was granted.
+            // Verb separation is enforced here, not just by the
+            // facade's can_overwrite flag: an Overwrite-policy
+            // pending plan runs only through
+            // `execute_restore_overwrite`, so a grant for the
+            // plain verb cannot launder an overwrite restore
+            // (the host's --allow-overwrite opt-in is a second
+            // gate, not a substitute for the verb grant).
             "execute_restore" | "execute_restore_overwrite" => {
+                let pending = self.api.pending_restore_summary();
+                let is_overwrite = pending
+                    .as_ref()
+                    .is_some_and(|p| p.policy == crabby_backup::ConflictPolicy::Overwrite);
+                if is_overwrite && action != "execute_restore_overwrite" {
+                    return Err(BusError::PermissionDenied {
+                        reason: "pending restore plan uses Overwrite policy;                                  it requires the backup.execute_restore_overwrite grant"
+                            .into(),
+                    });
+                }
                 let report = self.api.execute_restore(confirmed, now).map_err(classify)?;
                 ok_mutated(
                     Json::obj(vec![
@@ -3881,6 +3957,54 @@ impl SemanticApp for StoreApp {
             vec![],
         )
     }
+    fn plan(&mut self, action: &str, args: &Json) -> Result<String, BusError> {
+        // Approver-exact plans for the stateful store verbs:
+        // `load_manifest` names the verified manifest identity
+        // (channel, generated_at, digest), not just a path
+        // whose contents could be swapped after approval;
+        // `install` names the accepted manifest and entry
+        // (version, size, SHA-256) the artifact must match.
+        // The host re-plans at execute time, so a swapped
+        // manifest file or a different accepted manifest is a
+        // plan mismatch.
+        Ok(match action {
+            "load_manifest" => {
+                let path = PathBuf::from(arg_str(args, "path")?);
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                match self.api.preview_manifest(&path, now) {
+                    Ok(m) => format!(
+                        "Load signed store manifest {} (channel {}, generated {}, {} entries, sha256 {})",
+                        path.display(),
+                        m.channel,
+                        m.generated_at,
+                        m.entries,
+                        m.digest_hex
+                    ),
+                    Err(e) => format!(
+                        "Load signed store manifest {} (will refuse: {e})",
+                        path.display()
+                    ),
+                }
+            }
+            "install" => {
+                let app_id = arg_str(args, "app_id")?;
+                match (self.api.verified_manifest_summary(), self.api.verified_entry(app_id)) {
+                    (Some(m), Some(entry)) => format!(
+                        "Install {app_id} {} ({} bytes, sha256 {}) from accepted manifest channel {} generated {} sha256 {}",
+                        entry.version, entry.size_bytes, entry.sha256_hex, m.channel,
+                        m.generated_at, m.digest_hex
+                    ),
+                    _ => format!(
+                        "Install {app_id} (no verified manifest entry; execute will refuse)"
+                    ),
+                }
+            }
+            other => format!("store.{other}"),
+        })
+    }
     fn call(
         &mut self,
         action: &str,
@@ -3952,7 +4076,16 @@ impl SemanticApp for StoreApp {
                 )
             }
             "install" => {
-                let artifact = hex_decode(arg_str(args, "artifact_hex")?)?;
+                // Bound before decoding: an unbounded hex string
+                // is a memory-amplification vector, and no
+                // manifest entry can exceed the store size cap.
+                let artifact_hex = arg_str(args, "artifact_hex")?;
+                if artifact_hex.len() > 2 * 512 * 1024 * 1024 {
+                    return Err(BusError::InvalidInput {
+                        reason: "artifact_hex exceeds the maximum artifact size".into(),
+                    });
+                }
+                let artifact = hex_decode(artifact_hex)?;
                 let app_id = arg_str(args, "app_id")?.to_string();
                 let state = self
                     .api

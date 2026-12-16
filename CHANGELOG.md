@@ -7,6 +7,108 @@ version (currently 0.2.0, pre-release; packaging prep on
 
 ## [Unreleased]
 
+### Added / Fixed (core-suite depth-first integration, 2026-12-16)
+- **Nine core-app finish branches integrated into main**: Explorer
+  type-ahead + Browser select/color/file pickers; Mail + Calendar
+  finish (live CalDAV, persistent store, reminder banner); Notes +
+  Media quality; PDF forms/search + Archive preview; Backup real
+  jobs + Store persisted library; Office find/unsaved-changes;
+  Terminal selection + Editor crash recovery; Image Viewer library
+  curation + Paint dynamics/layered projects; Task Manager
+  performance/resource views + Calculator/Clock/Clipboard finish.
+- **Evidence**: `cargo fmt --check` clean; `cargo test --workspace`
+  2,987 passed, 0 failed, 5 ignored on the integration VM (not
+  real-Windows/Mac proof). Screenshots 823 to 904 (81 new
+  Light/Dark/Glass shots), index regenerated against disk, sha256
+  audit finds no exact duplicates and no blank frames among new shots.
+
+### Added / Fixed (Image Viewer + Paint release finish, 2026-12-16)
+- **Image Viewer library GUI**: Albums surface gained the
+  search/filter/sort control bar (text, favorites, minimum
+  stars, tag, five sorts; Results opens a sorted grid) and the
+  Info panel a Library curation card (favorite, star rating,
+  tag entry, add-to-album, New Album). Curation persists in a
+  versioned `.crabby-library` sidecar (tolerant of stale paths);
+  demo curation is in-memory and labelled. Grid/filmstrip show
+  favorite/rating overlays.
+- **Image Viewer PNG export**: the editor now exports PNG by
+  default via the shared `crabby-suite-ui` encoder (PPM/BMP
+  still selectable); the old "no PNG encoder" claim is gone.
+  JPEG encode remains unclaimed.
+- **Paint layered projects**: new `.crabbypaint` v1 format
+  (layers, masks, opacity, blend, active layer; caps + bounds
+  checks + checksum, corrupt files rejected) with Save Project
+  in the toolbar and magic-detected Open. PNG/BMP export still
+  flattens, labelled in the window.
+- **Paint Brush dynamics panel** (toolbar / `D`): presets
+  (Plain/Ink/Marker/Calligraphy) plus opacity, velocity
+  thinning, taper in/out, stabilizer and spacing sliders wired
+  into the live Brush/Pencil stroke path (`paint_ops`), with
+  fill tolerance and gradient angle controls. Mouse pressure
+  is 1.0 — no stylus pressure is claimed.
+- **Screenshots**: canonical Viewer/Paint Light/Dark/Glass
+  recaptured (Viewer canonical was pre-navy-chrome), plus
+  `viewer-library-*`, `viewer-exif-*` (curation card),
+  `viewer-edit-filter-*` (PNG export) and `paint-dynamics-*`.
+
+### Added / Fixed (Backup + Store finish, 2026-12-16)
+- **Crabby Backup real jobs in the GUI**: with a jobs file present
+  (`--jobs`, `$CRABBY_BACKUP_JOBS`, or
+  `~/.config/crabby/backup-jobs.txt`) the window shows persisted
+  jobs with real snapshot/history state and Back up / Verify /
+  Restore / Health act on the selected job; without one it stays
+  clearly labeled demo. `--add-job` creates a job, `--run-job`
+  backs one up now, jobs files serialize/save atomically, and a
+  malformed jobs file is surfaced instead of silently ignored.
+- **Backup tamper-evident chain**: each manifest records the
+  SHA-256 of its parent manifest; rewriting or splicing/rolling
+  back a parent snapshot breaks the child's link in
+  `verify_chain` (not a signature, and labeled as such). Fixed a
+  chain-analysis overflow panic on out-of-order parents.
+- **Crabby Store persisted state**: real installs, version
+  history with known-good rollback targets, channel and the
+  anti-rollback clock persist in `store-state.txt` (strict,
+  atomic; malformed files are never reset/overwritten). Preview
+  seed state is never persisted.
+- **Store gated update check**: GUI and `--check-updates` share
+  one path - Ed25519 signature, channel acceptance, freshness
+  and anti-rollback against cache + persisted clock - before
+  offers are shown; verified installs record history, uninstall
+  removes the real artifact, and rollback planning uses real
+  known-good history plus a verified manifest listing the exact
+  target (confirmation/data-risk refusal shown honestly).
+- **Screenshots**: +6 Light/Dark/Glass (Backup real jobs, Store
+  persisted library), canonical Backup health / Store channel
+  recaptured; 829 PNGs on disk, sha256 audit finds no duplicates.
+
+### Added / Fixed (visual QA + v0.2 release prep, 2026-12-16)
+- **Shared-chrome truncation fixes** (`crabby-suite-ui`):
+  `Text::fit` could overflow its box by one glyph and returned an
+  ellipsis wider than tiny boxes; `wrap` let single long words
+  (paths/URLs/hashes) overflow and dropped lines unmarked; the
+  titlebar reserved a fixed 220px instead of the real
+  Light/Dark/Glass switcher width (density sliders could slide
+  titles underneath it); the status bar never fitted its right
+  message; OS-header fitting forced an 80px minimum that could
+  overlap the switcher; dialog titles are now fitted. +2 tests.
+- **Version consistency**: `crabby-office` was still 0.1.3 while
+  every other crate was 0.2.0; bumped (manifest + `Cargo.lock`)
+  and `packaging/check-suite-catalog.py` now checks every crate
+  manifest, not just packaging strings.
+- **Screenshots**: audited all 773 (sha256: no exact duplicates;
+  one all-black shell capture removed); Office was missing from
+  `tools/render-suite-screenshots.sh`, now added (36 apps) with
+  canonical `apps/office/office-{light,dark,glass}.png` rendered;
+  archive/calculator/notes recaptured after the chrome fixes
+  (the three `morning6-archive-*.png` shots that became exact
+  duplicates of the canonical archive shots were removed).
+  Gallery 773 -> 772, index recounted against disk.
+- **Release docs**: draft v0.2.0 notes refreshed (stale
+  mail-stubbed / branch / count claims corrected, honest
+  unsigned/pre-release/real-hardware-owed limits kept);
+  `docs/RELEASE_CHECKLIST.md` gained a v0.2.0 status snapshot.
+  Nothing tagged, published or spent.
+
 ### Added / Fixed (morning6 integration, 2026-12-16)
 - **App-install execution engine** (`crabby-installer --app-install` /
   `--app-uninstall`): staged copy with rollback journal and uninstall

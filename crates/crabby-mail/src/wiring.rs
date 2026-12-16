@@ -422,6 +422,58 @@ impl SessionVault {
     }
 }
 
+impl SessionVault {
+    /// Apply the user's "Remember in OS keychain" choice.
+    /// Remembering stores the held credential; *not*
+    /// remembering deletes any previously stored entries for
+    /// this email (password and every provider's refresh
+    /// token), so opting out or switching auth method cannot
+    /// leave a stale credential that the next launch silently
+    /// loads. Returns a status-note suffix.
+    pub fn apply_keychain_choice(
+        &mut self,
+        store: &dyn SecretStore,
+        email: &str,
+        remember: bool,
+    ) -> Result<String, String> {
+        if remember {
+            self.remember_in_keychain(store, email)?;
+            Ok(match self.kind {
+                CredentialSourceKind::OAuth => " - refresh token in OS keychain".to_string(),
+                _ => " - remembered in OS keychain".to_string(),
+            })
+        } else {
+            Self::forget_all_in_keychain(store, email)?;
+            match &mut self.credential {
+                Some(VaultCredential::OAuth(cred)) => {
+                    cred.refresh_in_keychain = false;
+                    self.kind = CredentialSourceKind::OAuthSession;
+                }
+                Some(VaultCredential::Password(_)) => {
+                    if self.kind == CredentialSourceKind::Keychain {
+                        self.kind = CredentialSourceKind::Session;
+                    }
+                }
+                None => {}
+            }
+            Ok(String::new())
+        }
+    }
+
+    /// Delete the password entry and every provider's OAuth
+    /// refresh-token entry for an email (account removed,
+    /// email changed, or remember opted out).
+    pub fn forget_all_in_keychain(store: &dyn SecretStore, email: &str) -> Result<(), String> {
+        Self::forget_in_keychain(store, email, None)?;
+        for provider in crate::oauth::PROVIDERS {
+            store
+                .delete(KEYCHAIN_SERVICE, &oauth_refresh_key(email, provider.id))
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+}
+
 fn wipe(value: &mut String) {
     // Best-effort overwrite of the live buffer.
     let bytes = unsafe { value.as_bytes_mut() };
@@ -811,7 +863,10 @@ impl SyncPhase {
             SyncPhase::NotConfigured => "No account connected",
             SyncPhase::Ready => "Account configured - not synced yet",
             SyncPhase::Connecting => "Syncing (IMAP + Outbox)...",
-            SyncPhase::Connected => "Connected via IMAP/SMTP over TLS",
+            // The cycle's connections close when it finishes
+            // (IDLE is a separate watcher with its own label),
+            // so this must not claim a live connection.
+            SyncPhase::Connected => "Last sync succeeded (IMAP/SMTP over TLS)",
             SyncPhase::Offline => "Offline - queued mail will retry",
             SyncPhase::Failed => "Sync failed - mail stays queued",
         }
@@ -2021,6 +2076,7 @@ mod tests {
             in_reply_to: None,
             message_id: Some("q-1@example.com".into()),
             date_unix: NOW,
+            attachments: Vec::new(),
         };
         let mut entry = QueuedMessage::new("q1", &acc, "d1", &outgoing, NOW).unwrap();
         entry.next_attempt_unix = NOW + 300;
@@ -2336,7 +2392,7 @@ mod tests {
             SyncState::Connected
         );
         let line = session.status_line(NOW);
-        assert!(line.contains("Connected via IMAP/SMTP"), "{line}");
+        assert!(line.contains("Last sync succeeded"), "{line}");
         assert!(line.contains("sent 1"), "{line}");
         assert!(line.contains("filed 1 in server Sent"), "{line}");
         assert!(!store.serialize().contains(FAKE_PASSWORD));
@@ -2465,6 +2521,44 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("sign in again"), "{err}");
         assert!(!vault.has_credential());
+    }
+
+    #[test]
+    fn keychain_opt_out_deletes_stored_entries() {
+        let keychain = crate::MemorySecretStore::new();
+        let mut vault = SessionVault::empty();
+        vault.set_session(FAKE_PASSWORD.into());
+        vault
+            .apply_keychain_choice(&keychain, "demo@example.com", true)
+            .unwrap();
+        assert_eq!(vault.kind(), CredentialSourceKind::Keychain);
+        // A stale OAuth entry from a previous auth method.
+        keychain
+            .set(
+                crate::KEYCHAIN_SERVICE,
+                &crate::oauth_refresh_key("demo@example.com", "google"),
+                "refresh-old",
+            )
+            .unwrap();
+        // Opting out removes both and downgrades the label.
+        vault
+            .apply_keychain_choice(&keychain, "demo@example.com", false)
+            .unwrap();
+        assert_eq!(vault.kind(), CredentialSourceKind::Session);
+        assert!(keychain
+            .get(
+                crate::KEYCHAIN_SERVICE,
+                &crate::password_key("demo@example.com")
+            )
+            .unwrap()
+            .is_none());
+        assert!(keychain
+            .get(
+                crate::KEYCHAIN_SERVICE,
+                &crate::oauth_refresh_key("demo@example.com", "google")
+            )
+            .unwrap()
+            .is_none());
     }
 
     #[test]

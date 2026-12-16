@@ -159,15 +159,29 @@ pub fn sample_pdf() -> Vec<u8> {
                 "Crabby PDF is part of the Crabby suite, next to"
             ),
             (56.0, 500.0, 13.0, "CrabbyFiles, Terminal and Task Manager."),
+            (
+                56.0,
+                460.0,
+                13.0,
+                "This sample also carries a small form: open"
+            ),
+            (
+                56.0,
+                440.0,
+                13.0,
+                "Document tools, then Forms, to fill it in and"
+            ),
+            (56.0, 420.0, 13.0, "export the values as XFDF."),
         ])
     );
 
     // Objects: 1 catalog, 2 pages, 3-5 page dicts, 6-8 contents,
-    // 9 font, 10 info, 11 outlines root, 12-14 outline items.
+    // 9 font, 10 info, 11 outlines root, 12-14 outline items,
+    // 15 AcroForm, 16-18 form fields, 19-20 widget annotations.
     let objects: Vec<String> = vec![
-        "<< /Type /Catalog /Pages 2 0 R /Outlines 11 0 R /PageMode /UseOutlines >>".into(),
+        "<< /Type /Catalog /Pages 2 0 R /Outlines 11 0 R /PageMode /UseOutlines /AcroForm 15 0 R >>".into(),
         "<< /Type /Pages /Kids [3 0 R 4 0 R 5 0 R] /Count 3 >>".into(),
-        page_dict(6),
+        page_dict_with_widgets(6),
         page_dict(7),
         page_dict(8),
         stream(&page1),
@@ -180,6 +194,15 @@ pub fn sample_pdf() -> Vec<u8> {
         "<< /Title (Welcome) /Parent 11 0 R /Next 13 0 R /Dest [3 0 R /XYZ 0 792 0] >>".into(),
         "<< /Title (Search and annotations) /Parent 11 0 R /Prev 12 0 R /Next 14 0 R /Dest [4 0 R /XYZ 0 792 0] >>".into(),
         "<< /Title (Print and recent files) /Parent 11 0 R /Prev 13 0 R /Dest [5 0 R /XYZ 0 792 0] >>".into(),
+        // AcroForm: a required text field, a checkbox and a
+        // choice, so the Forms dialog has real fields to fill
+        // on first run (values export as XFDF/FDF).
+        "<< /Fields [16 0 R 17 0 R 18 0 R] /NeedAppearances true >>".into(),
+        "<< /FT /Tx /T (full_name) /TU (Your full name) /Ff 2 /MaxLen 60 /Kids [19 0 R] >>".into(),
+        "<< /FT /Btn /T (agree) /TU (I agree) /V /Off /Kids [20 0 R] >>".into(),
+        "<< /FT /Ch /T (color) /TU (Favourite colour) /Opt [(red) (green) (blue)] /V (green) >>".into(),
+        "<< /Type /Annot /Subtype /Widget /Rect [56 300 320 324] /Parent 16 0 R >>".into(),
+        "<< /Type /Annot /Subtype /Widget /Rect [56 264 74 282] /Parent 17 0 R >>".into(),
     ];
 
     let mut pdf = String::from("%PDF-1.4\n");
@@ -199,6 +222,14 @@ pub fn sample_pdf() -> Vec<u8> {
         objects.len() + 1
     ));
     pdf.into_bytes()
+}
+
+fn page_dict_with_widgets(contents: u32) -> String {
+    format!(
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+         /Resources << /Font << /F1 9 0 R >> >> /Contents {contents} 0 R \
+         /Annots [19 0 R 20 0 R] >>"
+    )
 }
 
 fn page_dict(contents: u32) -> String {

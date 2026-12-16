@@ -57,6 +57,30 @@ cargo test --manifest-path crates/crabby-mail/Cargo.toml
 - HTML-only mail renders as safe extracted text (script/style
   dropped, tags stripped, links keep visible text only, images
   and remote content never loaded), labelled in the reading pane.
+- Productivity panel (sidebar button or Ctrl+K), fully wired:
+  smart folders open as saved searches across all folders,
+  snooze hides the selected message locally until its deadline
+  (persisted, wakes automatically, Wake-all in the panel),
+  reply templates open a prefilled reply, rules toggle in the
+  sidebar, run on the Inbox on demand, and apply automatically
+  to newly imported IMAP mail. Queueing holds the message for
+  a 10-second undo-send window (Undo / Send now banner; the
+  draft is saved locally first, so closing the app inside the
+  window leaves a draft, never a half-sent message), and new
+  mail/replies carry a `-- ` signature from the account.
+- Attachments carry their bytes (up to 10 MiB stored locally;
+  larger parts stay metadata-only and are labelled as such):
+  click a reading-pane attachment card to save it to
+  `~/Downloads` (`CRABBY_MAIL_DOWNLOAD_DIR` overrides) with a
+  sanitized, de-duplicated filename. Compose has To/Cc/Bcc,
+  an attach-by-path field with removable chips, and sends
+  real `multipart/mixed`; metadata-only attachments are
+  refused at queue time rather than silently dropped.
+- Reading-pane actions include Mark read/unread (Ctrl+U),
+  Edit draft in Drafts, Archive/To Inbox, and permanent
+  Delete in Trash behind a two-click confirmation.
+- Charset decoding covers UTF-8, ISO-8859-1/-15,
+  Windows-1252 and UTF-16 in bodies and encoded-words.
 
 ## Network: IMAP / SMTP
 
@@ -97,13 +121,16 @@ client (implicit TLS and STARTTLS; no downgrade path):
   mail into a real one, and saving never claims Connected.
 - **Credentials**: the password is held in memory for the
   session, read once from `CRABBY_MAIL_PASSWORD` at startup, or
-  stored in the OS keychain when the user opts in with
+  stored in the OS keychain only when the user opts in with
   "Remember in OS keychain" (`src/keychain.rs`: Secret Service /
   Windows Credential Manager / macOS Keychain, no file
-  fallback). It is never written to `mailbox.json` or logged,
-  and the dialog labels the source. OAuth accounts keep the
-  refresh token in the keychain and the access token in memory,
-  refreshed before each cycle.
+  fallback). Opting out, changing the account email, or
+  switching auth method deletes previously stored entries, so a
+  stale credential is never silently loaded next launch. It is
+  never written to `mailbox.json` or logged, and the dialog
+  labels the source. OAuth refresh tokens follow the same
+  opt-in; access tokens stay in memory, refreshed before each
+  cycle.
 - **Sync now / Ctrl+R / queueing a message** runs one cycle on a
   background thread: multi-folder IMAP sync, then SMTP drain of
   due Outbox entries (manual sync also requeues failed entries).
@@ -147,8 +174,11 @@ interop test.
   `foundation::tls_client`).
 - HTML bodies are not rendered as HTML; HTML-only mail shows
   safe extracted text (no remote content, links not actionable).
-- Charset handling is UTF-8 lossy (plus Latin-1 encoded-words);
-  full transcoding is future work.
+- Charsets beyond UTF-8/ASCII, ISO-8859-1/-15, Windows-1252
+  and UTF-16 (e.g. Shift-JIS) fall back to lossy UTF-8.
+- Attachment bodies over 10 MiB are metadata-only locally;
+  there is no on-demand re-fetch of a single part yet, and
+  no file-picker dialog (attach is by typed path).
 - Date labels in the core are UTC; local-timezone rendering is a
   platform-layer follow-up.
 

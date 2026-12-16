@@ -86,7 +86,15 @@ trusted without the pinned key.
 1. Check (manual button, palette "Check for Updates", or the
    opt-in startup check) → dialog with version, size, notes.
 2. Download → verified → staged at `<data>/updates/staged.bin`
-   with a `staged.json` marker.
+   with a `staged.json` marker **and the signed manifest
+   envelope** (`manifest.json`). The marker alone is never
+   trusted: at startup/restart the envelope is re-verified
+   against the pinned key, the version must be newer than the
+   running one (anti-downgrade), the artifact must match this
+   platform, and the marker must match the signed artifact
+   exactly. A planted binary+marker pair, a tampered envelope,
+   or a legacy unsigned stage is discarded, never applied.
+   With no key configured, no staged update can apply.
 3. "Restart now", or the next launch: the running executable is
    renamed to `<exe>.old` (allowed while running on Windows and
    Linux), the staged file moves into place, and the process

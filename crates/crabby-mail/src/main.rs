@@ -201,8 +201,11 @@ enum Filter {
 
 struct ComposeState {
     draft: ComposeDraft,
-    /// 0 = To, 1 = Cc, 2 = Subject, 3 = Body.
+    /// 0 = To, 1 = Cc, 2 = Bcc, 3 = Subject, 4 = Body,
+    /// 5 = attach-a-file path.
     field: usize,
+    attach_path: String,
+    note: String,
 }
 
 struct SetupState {
@@ -241,6 +244,14 @@ struct App {
     compose: Option<ComposeState>,
     setup: Option<SetupState>,
     smart_open: bool,
+    /// Active smart folder (saved search across all folders).
+    smart_filter: Option<SavedSearch>,
+    /// Undo-send window: drafts held before Outbox queueing.
+    undo_queue: UndoSendQueue,
+    pending_sends: Vec<ComposeDraft>,
+    /// Message id armed for permanent deletion (second click
+    /// in Trash confirms).
+    confirm_delete: Option<String>,
     session: SyncSession,
     vault: SessionVault,
     /// Background sync worker result: updated store + outcome +
@@ -313,6 +324,10 @@ impl App {
             compose: None,
             setup: None,
             smart_open: false,
+            smart_filter: None,
+            undo_queue: UndoSendQueue::new(),
+            pending_sends: Vec::new(),
+            confirm_delete: None,
             session: SyncSession::default(),
             vault,
             sync_rx: None,
@@ -343,7 +358,10 @@ impl App {
         self.setup = Some(SetupState {
             form,
             field: 1,
-            remember_keychain: self.vault.kind() == CredentialSourceKind::Keychain,
+            remember_keychain: matches!(
+                self.vault.kind(),
+                CredentialSourceKind::Keychain | CredentialSourceKind::OAuth
+            ),
         });
         self.search_focused = false;
     }
@@ -363,10 +381,11 @@ impl App {
     /// password never reaches the JSON store; saving alone does
     /// not claim Connected.
     fn save_setup(&mut self, sync_after: bool) {
+        let existing = self.account_id.clone();
+        let previous_email = self.account().map(|a| a.email.clone());
         let Some(state) = &mut self.setup else {
             return;
         };
-        let existing = self.account_id.clone();
         let remember_keychain = state.remember_keychain;
         match state.form.apply(
             &mut self.store,
@@ -381,17 +400,38 @@ impl App {
                     self.vault.set_session(password);
                 }
                 let mut keychain_note = String::new();
-                if remember_keychain && self.persist && self.vault.has_credential() {
+                if self.persist {
                     let email = self.account().map(|a| a.email.clone()).unwrap_or_default();
-                    match self
-                        .vault
-                        .remember_in_keychain(&SystemSecretStore::new(), &email)
-                    {
-                        Ok(()) => {
-                            keychain_note = " - remembered in OS keychain".into();
+                    // Email changed: the old address's stored
+                    // credential must not linger.
+                    if let Some(prev) = &previous_email {
+                        if !prev.eq_ignore_ascii_case(&email) {
+                            let _ = SessionVault::forget_all_in_keychain(
+                                &SystemSecretStore::new(),
+                                prev,
+                            );
                         }
-                        Err(e) => {
-                            keychain_note = format!(" - keychain unavailable, session only ({e})");
+                    }
+                    if remember_keychain && !self.vault.has_credential() {
+                        keychain_note =
+                            " - nothing to remember yet (enter a password first)".into();
+                    } else {
+                        // Opting out deletes previously stored
+                        // entries; it used to leave them for the
+                        // next launch to silently load.
+                        match self.vault.apply_keychain_choice(
+                            &SystemSecretStore::new(),
+                            &email,
+                            remember_keychain,
+                        ) {
+                            Ok(note) => keychain_note = note,
+                            Err(e) => {
+                                keychain_note = if remember_keychain {
+                                    format!(" - keychain unavailable, session only ({e})")
+                                } else {
+                                    format!(" - could not remove keychain entry ({e})")
+                                };
+                            }
                         }
                     }
                 }
@@ -668,6 +708,12 @@ impl App {
                 self.oauth_rx = None;
                 self.oauth_cancel = None;
                 let existing = self.account_id.clone();
+                let previous_email = self.account().map(|a| a.email.clone());
+                let remember_keychain = self
+                    .setup
+                    .as_ref()
+                    .map(|state| state.remember_keychain)
+                    .unwrap_or(false);
                 match apply_oauth_account(
                     &mut self.store,
                     Some(&existing),
@@ -678,18 +724,32 @@ impl App {
                     Ok(account_id) => {
                         self.account_id = account_id;
                         self.vault.set_oauth(provider, client_id, tokens, false);
-                        let note;
-                        match self
-                            .vault
-                            .remember_in_keychain(&SystemSecretStore::new(), &email)
-                        {
-                            Ok(()) => note = " - refresh token in OS keychain".into(),
-                            Err(e) => {
-                                note = format!(
-                                    " - keychain unavailable, sign-in held for this session ({e})"
-                                )
+                        // Only store the refresh token when the
+                        // user opted in; this used to always
+                        // write it to the keychain.
+                        let note = if self.persist {
+                            if let Some(prev) = &previous_email {
+                                if !prev.eq_ignore_ascii_case(&email) {
+                                    let _ = SessionVault::forget_all_in_keychain(
+                                        &SystemSecretStore::new(),
+                                        prev,
+                                    );
+                                }
                             }
-                        }
+                            match self.vault.apply_keychain_choice(
+                                &SystemSecretStore::new(),
+                                &email,
+                                remember_keychain,
+                            ) {
+                                Ok(note) if !note.is_empty() => note,
+                                Ok(_) => " - sign-in held for this session only".to_string(),
+                                Err(e) => format!(
+                                    " - keychain unavailable, sign-in held for this session ({e})"
+                                ),
+                            }
+                        } else {
+                            String::new()
+                        };
                         self.setup = None;
                         self.folder_id = self
                             .store
@@ -802,15 +862,40 @@ impl App {
     }
 
     fn visible_ids(&self) -> Vec<String> {
-        self.store
-            .search(&SearchQuery {
-                text: self.query.clone(),
+        let now = now_unix();
+        let base: Vec<&Message> = match &self.smart_filter {
+            Some(search) => search.results_at(&self.store, now),
+            None => self.store.search(&SearchQuery {
                 folder_id: Some(self.folder_id.clone()),
-                unread_only: self.filter == Filter::Unread,
-                flagged_only: self.filter == Filter::Flagged,
                 ..SearchQuery::default()
+            }),
+        };
+        let tokens: Vec<String> = self
+            .query
+            .to_ascii_lowercase()
+            .split_whitespace()
+            .map(str::to_string)
+            .collect();
+        base.into_iter()
+            .filter(|m| !self.store.is_snoozed(&m.id, now))
+            .filter(|m| match self.filter {
+                Filter::All => true,
+                Filter::Unread => m.is_unread(),
+                Filter::Flagged => m.flags.flagged,
             })
-            .iter()
+            .filter(|m| {
+                tokens.is_empty() || {
+                    let hay = format!(
+                        "{} {} {} {}",
+                        m.subject,
+                        m.from.display(),
+                        m.from.email,
+                        m.body_text
+                    )
+                    .to_ascii_lowercase();
+                    tokens.iter().all(|t| hay.contains(t.as_str()))
+                }
+            })
             .map(|m| m.id.clone())
             .collect()
     }
@@ -821,14 +906,213 @@ impl App {
 
     fn select_folder(&mut self, folder_id: &str) {
         self.folder_id = folder_id.to_string();
+        self.smart_filter = None;
+        self.confirm_delete = None;
         self.filter = Filter::All;
         self.query.clear();
         self.search_focused = false;
-        self.selected = self
+        self.selected = self.visible_ids().first().cloned();
+    }
+
+    fn apply_smart_filter(&mut self, search: SavedSearch) {
+        self.status = format!(
+            "Smart folder: {} (local saved search, snoozed mail hidden)",
+            search.name
+        );
+        self.smart_filter = Some(search);
+        self.filter = Filter::All;
+        self.query.clear();
+        self.smart_open = false;
+        self.selected = self.visible_ids().first().cloned();
+    }
+
+    fn snooze_selected(&mut self, preset: SnoozePreset) {
+        let Some(id) = self.selected.clone() else {
+            self.status = "Select a message to snooze first".into();
+            return;
+        };
+        let now = now_unix();
+        let until = snooze_until(preset, now, 0);
+        self.store.snoozed.snooze(&id, until);
+        self.smart_open = false;
+        self.selected = self.visible_ids().first().cloned();
+        self.status = format!(
+            "Snoozed until {} UTC - hidden locally, wakes automatically",
+            format_date_label(until, now)
+        );
+        self.save();
+    }
+
+    fn wake_all_snoozed(&mut self) {
+        let n = self.store.snoozed.len();
+        for item in self.store.snoozed.pending().to_vec() {
+            self.store.snoozed.unsnooze(&item.message_id);
+        }
+        self.status = if n == 0 {
+            "Nothing is snoozed".into()
+        } else {
+            format!("Woke {n} snoozed message(s)")
+        };
+        self.selected = self.visible_ids().first().cloned();
+        self.save();
+    }
+
+    fn run_rules_now(&mut self) {
+        let (touched, log) = run_rules_on_inbox(&mut self.store, &self.account_id.clone());
+        self.status = if touched == 0 {
+            "Rules ran on the Inbox - nothing matched".into()
+        } else {
+            format!(
+                "Rules touched {touched} message(s): {}",
+                log.into_iter().take(2).collect::<Vec<_>>().join("; ")
+            )
+        };
+        self.selected = self.visible_ids().first().cloned();
+        self.save();
+    }
+
+    fn toggle_rule(&mut self, index: usize) {
+        if let Some(rule) = self.store.rules.get_mut(index) {
+            rule.enabled = !rule.enabled;
+            self.status = format!(
+                "Rule \"{}\" {} - applies to new mail and Run rules",
+                rule.name,
+                if rule.enabled { "enabled" } else { "disabled" }
+            );
+            self.save();
+        }
+    }
+
+    /// Wake snoozed mail and commit undo-send drafts whose
+    /// window closed. Deferred while a sync cycle runs, so the
+    /// store swap on completion cannot lose either change.
+    fn poll_productivity(&mut self) -> bool {
+        if self.is_syncing() {
+            return false;
+        }
+        let now = now_unix();
+        let mut changed = false;
+        let woken = self.store.wake_snoozed(now);
+        if !woken.is_empty() {
+            self.status = format!("Snoozed mail is back ({} message(s))", woken.len());
+            self.save();
+            changed = true;
+        }
+        for draft_id in self.undo_queue.drain_committed(now) {
+            if let Some(pos) = self.pending_sends.iter().position(|d| d.id == draft_id) {
+                let draft = self.pending_sends.remove(pos);
+                self.queue_draft_now(draft);
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn undo_pending_send(&mut self) {
+        let Some(draft) = self.pending_sends.last().cloned() else {
+            return;
+        };
+        if self.undo_queue.cancel(&draft.id, now_unix()) {
+            self.pending_sends.retain(|d| d.id != draft.id);
+            self.status = "Send undone - draft reopened, nothing was queued".into();
+            self.open_compose(draft, 4);
+        } else {
+            self.status = "Too late to undo - the message already queued".into();
+        }
+    }
+
+    fn send_pending_now(&mut self) {
+        let Some(draft) = self.pending_sends.last().cloned() else {
+            return;
+        };
+        let _ = self.undo_queue.cancel(&draft.id, now_unix());
+        self.pending_sends.retain(|d| d.id != draft.id);
+        self.queue_draft_now(draft);
+    }
+
+    fn toggle_read_selected(&mut self) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        let read = self
             .store
-            .folder_messages(folder_id)
-            .first()
-            .map(|m| m.id.clone());
+            .message(&id)
+            .map(|m| m.flags.read)
+            .unwrap_or(true);
+        self.store.mark_read(&id, !read);
+        self.status = if read {
+            "Marked unread".into()
+        } else {
+            "Marked read".into()
+        };
+        self.save();
+    }
+
+    fn edit_selected_draft(&mut self) {
+        let Some(msg) = self.selected_message().cloned() else {
+            return;
+        };
+        let draft_id = msg.id.strip_prefix("draft-msg-").map(str::to_string);
+        if let Some(draft) = draft_id
+            .as_ref()
+            .and_then(|id| self.store.drafts.iter().find(|d| &d.id == id).cloned())
+        {
+            self.open_compose(draft, 4);
+            return;
+        }
+        // Demo / imported draft message without a stored draft:
+        // rebuild an editable draft from the message itself.
+        let mut draft = ComposeDraft::new(
+            &format!("draft-{}", now_unix()),
+            &self.account_id,
+            now_unix(),
+        );
+        draft.to = msg.to.iter().map(|a| a.email.clone()).collect();
+        draft.cc = msg.cc.iter().map(|a| a.email.clone()).collect();
+        draft.bcc = msg.bcc.iter().map(|a| a.email.clone()).collect();
+        draft.subject = msg.subject.clone();
+        draft.body = msg.body_text.clone();
+        draft.attachments = msg.attachments.clone();
+        self.open_compose(draft, 4);
+    }
+
+    fn save_attachment(&mut self, index: usize) {
+        let Some(msg) = self.selected_message().cloned() else {
+            return;
+        };
+        let Some(att) = msg.attachments.get(index) else {
+            return;
+        };
+        if !att.has_data() {
+            self.status = format!(
+                "{} is metadata only ({} not stored locally) - re-sync cannot fetch it yet",
+                att.filename,
+                att.size_label()
+            );
+            return;
+        }
+        let dir = std::env::var("CRABBY_MAIL_DOWNLOAD_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| {
+                std::env::var("HOME")
+                    .map(|h| std::path::PathBuf::from(h).join("Downloads"))
+                    .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            });
+        let name = sanitize_attachment_filename(&att.filename);
+        let (stem, ext) = match name.rsplit_once('.') {
+            Some((a, b)) if !a.is_empty() => (a.to_string(), format!(".{b}")),
+            _ => (name.clone(), String::new()),
+        };
+        let mut path = dir.join(&name);
+        let mut n = 1;
+        while path.exists() {
+            path = dir.join(format!("{stem} ({n}){ext}"));
+            n += 1;
+        }
+        match std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &att.data)) {
+            Ok(()) => self.status = format!("Saved attachment to {}", path.display()),
+            Err(e) => self.status = format!("Could not save attachment: {e}"),
+        }
     }
 
     fn select_message(&mut self, id: &str, mark_read: bool) {
@@ -864,10 +1148,18 @@ impl App {
             .map(|m| m.subject_display().to_string())
             .unwrap_or_default();
         if self.store.trash_message(&id) {
+            self.confirm_delete = None;
             self.status = format!("Moved to Trash: {subject}");
             self.selected = self.visible_ids().first().cloned();
             self.save();
+        } else if self.confirm_delete.as_deref() != Some(id.as_str()) {
+            // Already in Trash: permanent deletion needs a
+            // second, confirming click.
+            self.confirm_delete = Some(id);
+            self.status = format!("Delete permanently? Click Delete again to confirm: {subject}");
         } else if self.store.delete_permanently(&id) {
+            self.confirm_delete = None;
+            self.store.snoozed.unsnooze(&id);
             self.status = format!("Deleted permanently: {subject}");
             self.selected = self.visible_ids().first().cloned();
             self.save();
@@ -878,13 +1170,27 @@ impl App {
         let Some(id) = self.selected.clone() else {
             return;
         };
-        if let Some(archive) = self
+        let in_archive = self
             .store
-            .system_folder(&self.account_id, FolderKind::Archive)
+            .message(&id)
+            .map(|m| self.store.folder(&m.folder_id).map(|f| f.kind) == Some(FolderKind::Archive))
+            .unwrap_or(false);
+        let target_kind = if in_archive {
+            FolderKind::Inbox
+        } else {
+            FolderKind::Archive
+        };
+        if let Some(target) = self
+            .store
+            .system_folder(&self.account_id, target_kind)
             .map(|f| f.id.clone())
         {
-            if self.store.move_message(&id, &archive) {
-                self.status = "Archived".into();
+            if self.store.move_message(&id, &target) {
+                self.status = if in_archive {
+                    "Moved back to Inbox".into()
+                } else {
+                    "Archived".into()
+                };
                 self.selected = self.visible_ids().first().cloned();
                 self.save();
             }
@@ -892,14 +1198,61 @@ impl App {
     }
 
     fn open_compose(&mut self, draft: ComposeDraft, field: usize) {
-        self.compose = Some(ComposeState { draft, field });
+        self.compose = Some(ComposeState {
+            draft,
+            field,
+            attach_path: String::new(),
+            note: String::new(),
+        });
+        self.smart_open = false;
         self.search_focused = false;
+    }
+
+    fn signature(&self) -> Signature {
+        match self.account() {
+            Some(a) => Signature::new("Default", &format!("{}\n{}", a.display_name, a.email)),
+            None => Signature::default(),
+        }
     }
 
     fn new_mail(&mut self) {
         let id = format!("draft-{}", now_unix());
-        let draft = ComposeDraft::new(&id, &self.account_id, now_unix());
+        let mut draft = ComposeDraft::new(&id, &self.account_id, now_unix());
+        draft.body = format!("\n\n{}", self.signature().apply(""));
         self.open_compose(draft, 0);
+    }
+
+    fn reply_with_template(&mut self, template: &ReplyTemplate) {
+        let Some(msg) = self.selected_message().cloned() else {
+            self.status = "Select a message to reply to first".into();
+            return;
+        };
+        let my_name = self
+            .account()
+            .map(|a| a.display_name.clone())
+            .unwrap_or_default();
+        let sender = msg
+            .from
+            .name
+            .clone()
+            .unwrap_or_else(|| msg.from.email.clone());
+        let rendered = template.render(&sender, &msg.subject, &my_name);
+        let mut draft = ComposeDraft::new(
+            &format!("draft-{}", now_unix()),
+            &self.account_id,
+            now_unix(),
+        );
+        draft.to = vec![msg.from.email.clone()];
+        draft.subject = format!("Re: {}", normalize_subject(&msg.subject));
+        draft.in_reply_to = msg.message_id_header.clone();
+        draft.body = self.signature().apply(&rendered.text);
+        self.open_compose(draft, 4);
+        if !rendered.unknown_placeholders.is_empty() {
+            self.status = format!(
+                "Template has unknown placeholders: {}",
+                rendered.unknown_placeholders.join(", ")
+            );
+        }
     }
 
     fn reply(&mut self, forward: bool) {
@@ -920,12 +1273,13 @@ impl App {
             draft.in_reply_to = msg.message_id_header.clone();
         }
         draft.body = format!(
-            "\n\n----- Original message -----\nFrom: {}\nSubject: {}\n\n{}",
+            "\n\n{}\n\n----- Original message -----\nFrom: {}\nSubject: {}\n\n{}",
+            self.signature().apply(""),
             msg.from.full(),
             msg.subject,
-            msg.body_text
+            msg.display_body()
         );
-        self.open_compose(draft, if forward { 0 } else { 3 });
+        self.open_compose(draft, if forward { 0 } else { 4 });
     }
 
     fn from_address(&self) -> Address {
@@ -974,65 +1328,138 @@ impl App {
         }
     }
 
+    /// Queue button: validate, persist as a draft, then hold
+    /// for the undo-send window before it joins the Outbox.
+    /// Closing the app inside the window leaves a saved draft,
+    /// never a half-sent message.
     fn queue_compose(&mut self) {
         let Some(state) = &self.compose else { return };
         match state.draft.queue_outbox(now_unix()) {
-            Ok(entry) => {
-                let draft = state.draft.clone();
-                self.compose = None;
-                // Persistent offline queue entry (envelope + raw
-                // message, never credentials): drained by SMTP
-                // when an account is connected.
-                let outgoing = OutgoingMessage::from_draft(&draft, self.from_address(), now_unix());
-                match QueuedMessage::new(
-                    &format!("queue-{}", draft.id),
-                    &self.account_id,
-                    &draft.id,
-                    &outgoing,
-                    now_unix(),
-                ) {
-                    Ok(queued) => {
-                        self.store.outbox_queue.retain(|q| q.id != queued.id);
-                        self.store.outbox_queue.push(queued);
-                    }
-                    Err(e) => {
-                        self.status = format!("Cannot queue: {e}");
-                        return;
-                    }
-                }
-                // Materialize into the Outbox as a queued message.
-                if let Some(outbox) = self
-                    .store
-                    .system_folder(&self.account_id, FolderKind::Outbox)
-                    .map(|f| f.id.clone())
+            Ok(_entry) => {
+                // Refuse metadata-only attachments up front so
+                // the undo banner never promises a send that
+                // cannot be built.
+                if let Some(att) = state
+                    .draft
+                    .attachments
+                    .iter()
+                    .find(|a| a.data.is_empty() && a.size_bytes > 0)
                 {
-                    let mut msg = draft.to_message(&outbox, self.from_address(), now_unix());
-                    msg.id = format!("outbox-{}", draft.id);
-                    msg.flags.draft = false;
-                    self.store.messages.retain(|m| m.id != msg.id);
-                    self.store.messages.push(msg);
-                    self.select_folder(&outbox);
-                    self.selected = Some(format!("outbox-{}", draft.id));
+                    self.status = format!(
+                        "Cannot queue: attachment {:?} has no stored bytes",
+                        att.filename
+                    );
+                    return;
                 }
-                self.store.drafts.retain(|d| d.id != draft.id);
-                self.refresh_session();
+                let mut draft = state.draft.clone();
+                draft.mark_saved(now_unix());
+                self.compose = None;
+                self.upsert_draft(draft.clone());
+                self.undo_queue.queue(&draft.id, now_unix());
+                self.pending_sends.retain(|d| d.id != draft.id);
+                self.pending_sends.push(draft);
                 self.save();
-                if account_is_configured(self.account()) && self.vault.has_credential() {
-                    // Wired send path: queue first (offline-safe),
-                    // then drain through SMTP in the sync cycle.
-                    self.status = "Queued in Outbox - sending via SMTP...".into();
-                    self.start_sync();
-                } else if account_is_configured(self.account()) {
-                    self.status =
-                        "Queued in Outbox - enter the session password via Account to send.".into();
-                } else {
-                    self.status =
-                        "Queued in Outbox - configure an account via Account to send.".into();
-                }
-                let _ = entry;
+                self.status = format!(
+                    "Sending in {UNDO_SEND_WINDOW_SECS}s - Undo is available (draft saved locally)"
+                );
             }
             Err(errors) => {
                 self.status = format!("Cannot queue: {}", errors.join("; "));
+            }
+        }
+    }
+
+    /// Commit a draft to the persistent Outbox queue (after
+    /// the undo window, or Send now).
+    fn queue_draft_now(&mut self, draft: ComposeDraft) {
+        let outgoing = OutgoingMessage::from_draft(&draft, self.from_address(), now_unix());
+        match QueuedMessage::new(
+            &format!("queue-{}", draft.id),
+            &self.account_id,
+            &draft.id,
+            &outgoing,
+            now_unix(),
+        ) {
+            Ok(queued) => {
+                self.store.outbox_queue.retain(|q| q.id != queued.id);
+                self.store.outbox_queue.push(queued);
+            }
+            Err(e) => {
+                self.status = format!("Cannot queue: {e}");
+                return;
+            }
+        }
+        if let Some(outbox) = self
+            .store
+            .system_folder(&self.account_id, FolderKind::Outbox)
+            .map(|f| f.id.clone())
+        {
+            let mut msg = draft.to_message(&outbox, self.from_address(), now_unix());
+            msg.id = format!("outbox-{}", draft.id);
+            msg.flags.draft = false;
+            self.store.messages.retain(|m| m.id != msg.id);
+            self.store.messages.push(msg);
+            self.select_folder(&outbox);
+            self.selected = Some(format!("outbox-{}", draft.id));
+        }
+        self.store.drafts.retain(|d| d.id != draft.id);
+        self.refresh_session();
+        self.save();
+        if account_is_configured(self.account()) && self.vault.has_credential() {
+            self.status = "Queued in Outbox - sending via SMTP...".into();
+            self.start_sync();
+        } else if account_is_configured(self.account()) {
+            self.status =
+                "Queued in Outbox - enter the session password via Account to send.".into();
+        } else {
+            self.status = "Queued in Outbox - configure an account via Account to send.".into();
+        }
+    }
+
+    /// Attach the file named in the compose attach-path field.
+    fn attach_from_path(&mut self) {
+        let Some(state) = &mut self.compose else {
+            return;
+        };
+        let raw = state.attach_path.trim().to_string();
+        if raw.is_empty() {
+            state.note = "Type a file path, then Attach.".into();
+            return;
+        }
+        let path = if let Some(rest) = raw.strip_prefix("~/") {
+            std::env::var("HOME")
+                .map(|h| std::path::PathBuf::from(h).join(rest))
+                .unwrap_or_else(|_| std::path::PathBuf::from(&raw))
+        } else {
+            std::path::PathBuf::from(&raw)
+        };
+        let total: usize = state.draft.attachments.iter().map(|a| a.data.len()).sum();
+        match std::fs::read(&path) {
+            Ok(bytes) if total + bytes.len() > MAX_STORED_ATTACHMENT_BYTES => {
+                state.note = format!(
+                    "Attachments would exceed {} - not attached.",
+                    human_bytes(MAX_STORED_ATTACHMENT_BYTES as u64)
+                );
+            }
+            Ok(bytes) => {
+                let filename = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "attachment".into());
+                let size = human_bytes(bytes.len() as u64);
+                state.draft.attachments.push(Attachment::with_data(
+                    &filename,
+                    guess_content_type(&filename),
+                    bytes,
+                ));
+                state.draft.revision += 1;
+                state.draft.dirty = true;
+                state.draft.updated_unix = now_unix();
+                state.attach_path.clear();
+                state.note = format!("Attached {filename} ({size}). Click a chip to remove it.");
+            }
+            Err(e) => {
+                state.note = format!("Could not attach {}: {e}", path.display());
             }
         }
     }
@@ -1143,17 +1570,62 @@ fn message_rows(app: &App, l: &Layout) -> Vec<(String, Rect)> {
         .collect()
 }
 
-/// Reading-pane action buttons: Reply, Forward, Flag, Archive, Trash.
-fn action_rects(l: &Layout) -> [Rect; 5] {
-    let widths = [86.0, 102.0, 78.0, 98.0, 84.0];
+/// Reading-pane actions: Reply, Forward, Flag, Archive,
+/// Trash/Delete, and Mark read/unread (Edit draft in Drafts).
+fn action_rects(l: &Layout) -> [Rect; 6] {
+    let widths = [82.0, 98.0, 74.0, 94.0, 80.0, 104.0];
     let mut x = l.reading.x() + 28.0;
     let y = l.reading.y() + 168.0;
-    let mut out = [Rect::new(0.0, 0.0, 0.0, 0.0); 5];
+    let mut out = [Rect::new(0.0, 0.0, 0.0, 0.0); 6];
     for (i, w) in widths.iter().enumerate() {
         out[i] = Rect::new(x, y, *w, 34.0);
-        x += w + 10.0;
+        x += w + 8.0;
     }
     out
+}
+
+fn rules_card_rect(app: &App, l: &Layout) -> Option<Rect> {
+    let top = l.sidebar.y() + 122.0 + folder_rows(app, l).len() as f32 * 40.0 + 16.0;
+    let card = Rect::new(
+        l.sidebar.x() + 14.0,
+        top,
+        l.sidebar.width() - 28.0,
+        34.0 + app.store.rules.len() as f32 * 24.0,
+    );
+    (card.bottom() < l.sidebar.bottom() - 140.0).then_some(card)
+}
+
+fn smart_btn_rect(app: &App, l: &Layout) -> Rect {
+    let y = match rules_card_rect(app, l) {
+        Some(card) => card.bottom() + 12.0,
+        None => l.sidebar.bottom() - 132.0,
+    };
+    Rect::new(l.sidebar.x() + 14.0, y, l.sidebar.width() - 28.0, 40.0)
+}
+
+fn attachment_rects(app: &App, l: &Layout) -> Vec<Rect> {
+    let Some(msg) = app.selected_message() else {
+        return Vec::new();
+    };
+    let x = l.reading.x() + 28.0;
+    let content_w = l.reading.width() - 56.0;
+    let mut ay = l.reading.bottom() - 20.0 - msg.attachments.len() as f32 * 58.0;
+    msg.attachments
+        .iter()
+        .map(|_| {
+            let r = Rect::new(x, ay, content_w.min(420.0), 50.0);
+            ay += 58.0;
+            r
+        })
+        .collect()
+}
+
+/// Undo-send banner: (card, undo button, send-now button).
+fn undo_banner_rects(w: f32, h: f32) -> (Rect, Rect, Rect) {
+    let card = Rect::new(w / 2.0 - 260.0, h - footer_h() - 68.0, 520.0, 54.0);
+    let send = Rect::new(card.right() - 16.0 - 104.0, card.y() + 10.0, 104.0, 34.0);
+    let undo = Rect::new(send.x() - 10.0 - 84.0, card.y() + 10.0, 84.0, 34.0);
+    (card, undo, send)
 }
 
 fn compose_card(w: f32, h: f32) -> Rect {
@@ -1162,20 +1634,22 @@ fn compose_card(w: f32, h: f32) -> Rect {
     Rect::new((w - cw) / 2.0, (h - ch) / 2.0, cw, ch)
 }
 
-/// Compose field rects: To, Cc, Subject, Body + footer buttons
-/// (Discard, Save draft, Queue to Outbox).
-fn compose_rects(card: Rect) -> ([Rect; 4], [Rect; 3]) {
+/// Compose fields: To, Cc, Bcc, Subject, Body, attach path.
+/// Buttons: Discard, Save draft, Queue, Attach.
+fn compose_rects(card: Rect, attachment_count: usize) -> ([Rect; 6], [Rect; 4]) {
     let x = card.x() + 28.0;
     let w = card.width() - 56.0;
-    let to = Rect::new(x, card.y() + 78.0, w, 40.0);
-    let cc = Rect::new(x, card.y() + 128.0, w, 40.0);
-    let subject = Rect::new(x, card.y() + 178.0, w, 40.0);
-    let body = Rect::new(
-        x,
-        card.y() + 230.0,
-        w,
-        (card.bottom() - 76.0) - (card.y() + 230.0),
-    );
+    let row = |dy: f32| Rect::new(x, card.y() + dy, w, 38.0);
+    let chips_h = if attachment_count > 0 { 36.0 } else { 0.0 };
+    let body_y = card.y() + 322.0 + chips_h;
+    let fields = [
+        row(74.0),
+        row(120.0),
+        row(166.0),
+        row(212.0),
+        Rect::new(x, body_y, w, (card.bottom() - 76.0) - body_y),
+        Rect::new(x, card.y() + 266.0, w - 116.0, 38.0),
+    ];
     let queue = Rect::new(
         card.right() - 28.0 - 168.0,
         card.bottom() - 60.0,
@@ -1184,7 +1658,70 @@ fn compose_rects(card: Rect) -> ([Rect; 4], [Rect; 3]) {
     );
     let save = Rect::new(queue.x() - 12.0 - 118.0, card.bottom() - 60.0, 118.0, 38.0);
     let discard = Rect::new(x, card.bottom() - 60.0, 104.0, 38.0);
-    ([to, cc, subject, body], [discard, save, queue])
+    let attach = Rect::new(x + w - 104.0, card.y() + 266.0, 104.0, 38.0);
+    (fields, [discard, save, queue, attach])
+}
+
+fn compose_chip_rects(card: Rect, count: usize) -> Vec<Rect> {
+    let x = card.x() + 28.0;
+    let w = card.width() - 56.0;
+    let chip_w = if count == 0 {
+        0.0
+    } else {
+        (w - (count as f32 - 1.0) * 8.0) / count as f32
+    };
+    (0..count)
+        .map(|i| {
+            Rect::new(
+                x + i as f32 * (chip_w + 8.0),
+                card.y() + 314.0,
+                chip_w,
+                30.0,
+            )
+        })
+        .collect()
+}
+
+/// Smart panel geometry shared by draw + click.
+fn smart_card(w: f32, h: f32) -> Rect {
+    Rect::new((w - 760.0) / 2.0, (h - 560.0) / 2.0, 760.0, 560.0)
+}
+fn smart_folder_rects(card: Rect) -> Vec<Rect> {
+    (0..SavedSearch::builtins().len())
+        .map(|i| {
+            Rect::new(
+                card.x() + 28.0,
+                card.y() + 126.0 + i as f32 * 62.0,
+                330.0,
+                54.0,
+            )
+        })
+        .collect()
+}
+fn snooze_rects(card: Rect) -> Vec<Rect> {
+    (0..SnoozePreset::all().len())
+        .map(|i| {
+            Rect::new(
+                card.x() + 392.0,
+                card.y() + 126.0 + i as f32 * 50.0,
+                340.0,
+                42.0,
+            )
+        })
+        .collect()
+}
+fn template_rects(card: Rect) -> Vec<Rect> {
+    let tpl_y = card.y() + 126.0 + 3.0 * 50.0 + 26.0 + 14.0 + 58.0 + 26.0;
+    (0..ReplyTemplate::builtins().len())
+        .map(|i| Rect::new(card.x() + 392.0, tpl_y + 8.0 + i as f32 * 30.0, 340.0, 28.0))
+        .collect()
+}
+fn smart_footer_rects(card: Rect) -> (Rect, Rect) {
+    // (run rules, wake snoozed)
+    (
+        Rect::new(card.x() + 28.0, card.bottom() - 64.0, 330.0, 38.0),
+        Rect::new(card.x() + 392.0, card.bottom() - 64.0, 340.0, 38.0),
+    )
 }
 
 // ---------- vector icons (drawn shapes, no emoji, no icon font) ----------
@@ -1508,6 +2045,9 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     draw_reading(app, text, &mut p, &l, now);
     draw_footer(app, text, &mut p, &l);
 
+    if !app.pending_sends.is_empty() && app.compose.is_none() {
+        draw_undo_banner(app, text, &mut p, w, h);
+    }
     if app.compose.is_some() {
         draw_compose(app, text, &mut p, w, h);
     }
@@ -1773,7 +2313,7 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 label_col,
             );
         }
-        let unread = app.store.unread_count(&folder_id);
+        let unread = app.store.unread_count_at(&folder_id, now_unix());
         if unread > 0 {
             let label = unread.to_string();
             let w = text.width(&label, 11.5) + 14.0;
@@ -1787,7 +2327,12 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 Color::WHITE,
             );
         } else {
-            let total = app.store.folder_messages(&folder_id).len();
+            let total = app
+                .store
+                .folder_messages(&folder_id)
+                .iter()
+                .filter(|m| !app.store.is_snoozed(&m.id, now_unix()))
+                .count();
             if total > 0 {
                 text.draw_right(
                     p,
@@ -1801,20 +2346,13 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
         }
     }
 
-    // Rules card under the folder list (showcases the rules model).
-    let rules_top = l.sidebar.y() + 122.0 + folder_rows(app, l).len() as f32 * 40.0 + 16.0;
-    let rules_card = Rect::new(
-        l.sidebar.x() + 14.0,
-        rules_top,
-        l.sidebar.width() - 28.0,
-        34.0 + app.store.rules.len() as f32 * 24.0,
-    );
-    if rules_card.bottom() < l.sidebar.bottom() - 92.0 {
+    // Rules card under the folder list; rows toggle rules.
+    if let Some(rules_card) = rules_card_rect(app, l) {
         p.rounded_rect(rules_card, 12.0, Color::WHITE.with_alpha(10));
         p.border(rules_card, 12.0, 1.0, Color::WHITE.with_alpha(28));
         text.draw(
             p,
-            "RULES",
+            "RULES - CLICK TO TOGGLE",
             rules_card.x() + 14.0,
             rules_card.y() + 22.0,
             11.0,
@@ -1840,6 +2378,42 @@ fn draw_sidebar(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 NAVY_TEXT,
             );
         }
+    }
+
+    // Smart folders & snooze entry point (Ctrl+K).
+    let smart_btn = smart_btn_rect(app, l);
+    p.rounded_rect(
+        smart_btn,
+        11.0,
+        if smart_btn.contains(app.hover) {
+            Color::WHITE.with_alpha(30)
+        } else {
+            Color::WHITE.with_alpha(16)
+        },
+    );
+    p.border(smart_btn, 11.0, 1.0, Color::WHITE.with_alpha(36));
+    p.circle(
+        Point::new(smart_btn.x() + 20.0, smart_btn.center().y),
+        5.0,
+        BRAND,
+    );
+    text.draw_bold(
+        p,
+        "Smart folders & snooze",
+        smart_btn.x() + 34.0,
+        smart_btn.center().y + 5.0,
+        13.0,
+        NAVY_TEXT,
+    );
+    if !app.store.snoozed.is_empty() {
+        text.draw_right(
+            p,
+            &format!("{} snoozed", app.store.snoozed.len()),
+            smart_btn.right() - 12.0,
+            smart_btn.center().y + 4.5,
+            11.5,
+            NAVY_MUTED,
+        );
     }
 
     // Rules + store summary pinned to the bottom of the pane.
@@ -1889,13 +2463,36 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout, now: i64) {
         t.border,
     );
 
-    let folder_name = app
-        .store
-        .folder(&app.folder_id)
-        .map(|f| f.name.clone())
-        .unwrap_or_default();
-    let total = app.store.folder_messages(&app.folder_id).len();
-    let unread = app.store.unread_count(&app.folder_id);
+    let folder_name = match &app.smart_filter {
+        Some(search) => search.name.clone(),
+        None => app
+            .store
+            .folder(&app.folder_id)
+            .map(|f| f.name.clone())
+            .unwrap_or_default(),
+    };
+    let visible = app.visible_ids();
+    let total = match &app.smart_filter {
+        Some(_) => visible.len(),
+        None => app
+            .store
+            .folder_messages(&app.folder_id)
+            .iter()
+            .filter(|m| !app.store.is_snoozed(&m.id, now))
+            .count(),
+    };
+    let unread = match &app.smart_filter {
+        Some(_) => visible
+            .iter()
+            .filter(|id| {
+                app.store
+                    .message(id)
+                    .map(|m| m.is_unread())
+                    .unwrap_or(false)
+            })
+            .count(),
+        None => app.store.unread_count_at(&app.folder_id, now),
+    };
     text.draw_bold(
         p,
         &folder_name,
@@ -1904,7 +2501,9 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout, now: i64) {
         21.0,
         t.text,
     );
-    let sub = if unread > 0 {
+    let sub = if app.smart_filter.is_some() {
+        format!("{total} messages across all folders - click a folder to clear")
+    } else if unread > 0 {
         format!("{total} messages - {unread} unread")
     } else {
         format!("{total} messages")
@@ -1925,13 +2524,15 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout, now: i64) {
             Filter::Unread => ("Unread", unread),
             Filter::Flagged => (
                 "Flagged",
-                app.store
-                    .search(&SearchQuery {
-                        folder_id: Some(app.folder_id.clone()),
-                        flagged_only: true,
-                        ..SearchQuery::default()
+                visible
+                    .iter()
+                    .filter(|id| {
+                        app.store
+                            .message(id)
+                            .map(|m| m.flags.flagged)
+                            .unwrap_or(false)
                     })
-                    .len(),
+                    .count(),
             ),
         };
         let on = app.filter == filter;
@@ -1964,7 +2565,9 @@ fn draw_list(app: &App, text: &Text, p: &mut Painter, l: &Layout, now: i64) {
         let cx = l.list.center().x;
         let cy = l.list.y() + 220.0;
         icon_envelope(p, cx, cy, t.text_faint);
-        let (title, sub) = if !app.query.is_empty() {
+        let (title, sub) = if app.smart_filter.is_some() {
+            ("Nothing matches", "This smart folder is empty right now.")
+        } else if !app.query.is_empty() {
             ("No matches", "Try a different search.")
         } else if app.filter != Filter::All {
             ("Nothing here", "No messages match this filter.")
@@ -2189,7 +2792,31 @@ fn draw_reading(app: &App, text: &Text, p: &mut Painter, l: &Layout, _now: i64) 
 
     // Actions.
     let actions = action_rects(l);
-    let labels = ["Reply", "Forward", "Flag", "Archive", "Trash"];
+    let in_trash = app.store.folder(&msg.folder_id).map(|f| f.kind) == Some(FolderKind::Trash);
+    let in_drafts = app.store.folder(&msg.folder_id).map(|f| f.kind) == Some(FolderKind::Drafts);
+    let in_archive = app.store.folder(&msg.folder_id).map(|f| f.kind) == Some(FolderKind::Archive);
+    let labels = [
+        "Reply",
+        "Forward",
+        "Flag",
+        if in_archive { "To Inbox" } else { "Archive" },
+        if in_trash {
+            if app.confirm_delete.as_deref() == Some(msg.id.as_str()) {
+                "Confirm?"
+            } else {
+                "Delete"
+            }
+        } else {
+            "Trash"
+        },
+        if in_drafts {
+            "Edit draft"
+        } else if msg.flags.read {
+            "Mark unread"
+        } else {
+            "Mark read"
+        },
+    ];
     for (i, r) in actions.iter().enumerate() {
         let danger = i == 4;
         let fill = if r.contains(app.hover) {
@@ -2213,7 +2840,8 @@ fn draw_reading(app: &App, text: &Text, p: &mut Painter, l: &Layout, _now: i64) 
                 msg.flags.flagged,
             ),
             3 => icon_archive(p, icon_cx, icon_cy, col),
-            _ => icon_trash(p, icon_cx, icon_cy, col),
+            4 => icon_trash(p, icon_cx, icon_cy, col),
+            _ => icon_envelope(p, icon_cx, icon_cy, col),
         }
         text.draw(p, labels[i], r.x() + 36.0, r.center().y + 5.0, 13.5, col);
     }
@@ -2291,11 +2919,9 @@ fn draw_reading(app: &App, text: &Text, p: &mut Painter, l: &Layout, _now: i64) 
         ly += 21.0;
     }
 
-    // Attachments pinned above the pane bottom.
+    // Attachments pinned above the pane bottom; click saves.
     if !msg.attachments.is_empty() {
-        let mut ay = l.reading.bottom() - 20.0 - msg.attachments.len() as f32 * 58.0;
-        for att in &msg.attachments {
-            let card = Rect::new(x, ay, content_w.min(420.0), 50.0);
+        for (att, card) in msg.attachments.iter().zip(attachment_rects(app, l)) {
             p.rounded_rect(card, 10.0, t.control);
             p.border(card, 10.0, 1.0, t.border);
             // Document glyph.
@@ -2327,13 +2953,21 @@ fn draw_reading(app: &App, text: &Text, p: &mut Painter, l: &Layout, _now: i64) 
             );
             text.draw(
                 p,
-                &format!("{} - {}", att.content_type, att.size_label()),
+                &format!(
+                    "{} - {} - {}",
+                    att.content_type,
+                    att.size_label(),
+                    if att.has_data() {
+                        "click to save"
+                    } else {
+                        "metadata only"
+                    }
+                ),
                 card.x() + 48.0,
                 card.y() + 40.0,
                 12.0,
                 t.text_muted,
             );
-            ay += 58.0;
         }
     }
 }
@@ -2379,7 +3013,7 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     let unread: usize = app
         .display_folders()
         .iter()
-        .map(|f| app.store.unread_count(&f.id))
+        .map(|f| app.store.unread_count_at(&f.id, now))
         .sum();
     let right = format!(
         "{} messages - {} unread - {} drafts",
@@ -2397,12 +3031,64 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
 }
 
+fn draw_undo_banner(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
+    let (card, undo, send) = undo_banner_rects(w, h);
+    p.shadow(
+        card,
+        14.0,
+        Point::new(0.0, 8.0),
+        22.0,
+        Color::BLACK.with_alpha(120),
+    );
+    p.rounded_rect(card, 14.0, NAVY);
+    p.border(card, 14.0, 1.0, Color::WHITE.with_alpha(48));
+    let left = app
+        .pending_sends
+        .last()
+        .and_then(|d| app.undo_queue.seconds_left(&d.id, now_unix()))
+        .unwrap_or(0);
+    text.draw_bold(
+        p,
+        &format!("Sending in {left}s"),
+        card.x() + 20.0,
+        card.center().y - 2.0,
+        14.5,
+        NAVY_TEXT,
+    );
+    text.draw(
+        p,
+        "Not queued yet - undo reopens the draft.",
+        card.x() + 20.0,
+        card.center().y + 16.0,
+        12.0,
+        NAVY_MUTED,
+    );
+    for (r, label, accent) in [(undo, "Undo", false), (send, "Send now", true)] {
+        p.rounded_rect(
+            r,
+            9.0,
+            if accent {
+                BRAND
+            } else {
+                Color::WHITE.with_alpha(28)
+            },
+        );
+        p.border(r, 9.0, 1.0, Color::WHITE.with_alpha(48));
+        text.draw_center(
+            p,
+            label,
+            r.center().x,
+            r.center().y + 5.0,
+            13.0,
+            Color::WHITE,
+        );
+    }
+}
+
 fn draw_compose(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let t = &app.theme;
     let Some(state) = &app.compose else { return };
     let draft = &state.draft;
-    // Dim backdrop; the card itself is opaque in every theme,
-    // including Glass (dialog overlays never show content through).
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
     let card = compose_card(w, h);
     p.shadow(
@@ -2434,21 +3120,25 @@ fn draw_compose(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         if draft.dirty { BRAND } else { t.text_muted },
     );
 
-    let (fields, buttons) = compose_rects(card);
+    let (fields, buttons) = compose_rects(card, draft.attachments.len());
     let values = [
         draft.to.join(", "),
         draft.cc.join(", "),
+        draft.bcc.join(", "),
         draft.subject.clone(),
         draft.body.clone(),
+        state.attach_path.clone(),
     ];
-    let labels = ["To", "Cc", "Subject", ""];
+    let labels = ["To", "Cc", "Bcc", "Subject", "", "Attach"];
     let placeholders = [
         "name@example.com",
         "Optional",
+        "Hidden recipients (envelope only)",
         "Subject",
         "Write your message...",
+        "Path to a file, then Attach",
     ];
-    for i in 0..4 {
+    for i in 0..6 {
         let r = fields[i];
         let focused = state.field == i;
         p.rounded_rect(r, 10.0, t.dialog_card());
@@ -2458,7 +3148,7 @@ fn draw_compose(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             if focused { 1.6 } else { 1.0 },
             if focused { BRAND } else { t.border },
         );
-        if i < 3 {
+        if i != 4 {
             text.draw(
                 p,
                 labels[i],
@@ -2478,7 +3168,19 @@ fn draw_compose(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                     t.text_faint,
                 );
             } else {
-                let shown = text.fit(&values[i], 14.0, r.right() - 16.0 - vx);
+                let shown = if text.width(&values[i], 14.0) > r.right() - 16.0 - vx {
+                    let tail: String = values[i]
+                        .chars()
+                        .rev()
+                        .take(64)
+                        .collect::<String>()
+                        .chars()
+                        .rev()
+                        .collect();
+                    format!("...{}", text.fit(&tail, 14.0, r.right() - 16.0 - vx - 24.0))
+                } else {
+                    values[i].clone()
+                };
                 text.draw(p, &shown, vx, r.center().y + 5.0, 14.0, t.text);
                 if focused {
                     let cx = vx + text.width(&shown, 14.0) + 2.0;
@@ -2491,7 +3193,6 @@ fn draw_compose(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
                 }
             }
         } else {
-            // Body, top-aligned, wrapped, clipped to the field.
             p.push_clip(Rect::new(
                 r.x() + 4.0,
                 r.y() + 4.0,
@@ -2523,16 +3224,33 @@ fn draw_compose(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         }
     }
 
-    // Honest send state + validation, left of the buttons.
+    for (att, chip) in draft
+        .attachments
+        .iter()
+        .zip(compose_chip_rects(card, draft.attachments.len()))
+    {
+        p.rounded_rect(chip, 8.0, t.control);
+        p.border(chip, 8.0, 1.0, t.border);
+        icon_clip(p, chip.x() + 16.0, chip.center().y, BRAND);
+        text.draw(
+            p,
+            &text.fit(
+                &format!("{} ({})  x", att.filename, att.size_label()),
+                12.5,
+                chip.width() - 36.0,
+            ),
+            chip.x() + 30.0,
+            chip.center().y + 4.5,
+            12.5,
+            t.text,
+        );
+    }
+
     let errors = draft.validate();
-    let note = if errors.is_empty() {
-        if account_is_configured(app.account()) && app.vault.has_credential() {
-            "Queues in Outbox, then sends via SMTP.".to_string()
-        } else if account_is_configured(app.account()) {
-            "Queues in Outbox until the session password is entered.".to_string()
-        } else {
-            "Queues in Outbox until an account is configured.".to_string()
-        }
+    let note = if !state.note.is_empty() {
+        state.note.clone()
+    } else if errors.is_empty() {
+        format!("Queues after a {UNDO_SEND_WINDOW_SECS}s undo window, then sends via SMTP.")
     } else {
         format!("To queue: {}", errors.join("; "))
     };
@@ -2568,6 +3286,15 @@ fn draw_compose(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         buttons[2],
         "Queue to Outbox",
         suite::Btn::Accent,
+        app.hover,
+        app.theme.kind,
+    );
+    button(
+        text,
+        p,
+        buttons[3],
+        "Attach",
+        suite::Btn::Normal,
         app.hover,
         app.theme.kind,
     );
@@ -2667,7 +3394,7 @@ fn setup_field_mut<'a>(form: &'a mut AccountSetupForm, field: usize) -> &'a mut 
 fn draw_smart_panel(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     let t = &app.theme;
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(110));
-    let card = Rect::new((w - 760.0) / 2.0, (h - 516.0) / 2.0, 760.0, 516.0);
+    let card = smart_card(w, h);
     p.shadow(
         card,
         16.0,
@@ -2677,7 +3404,6 @@ fn draw_smart_panel(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     );
     p.rounded_rect(card, 16.0, t.dialog_surface());
     p.border(card, 16.0, 1.0, t.border);
-    // Navy identity band, clipped to the card top.
     p.push_clip(Rect::new(card.x(), card.y(), card.width(), 78.0));
     p.rounded_rect(
         Rect::new(card.x(), card.y(), card.width(), 96.0),
@@ -2715,13 +3441,36 @@ fn draw_smart_panel(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         NAVY_MUTED,
     );
 
-    // Left column: smart folders with live counts.
     let lx = card.x() + 28.0;
-    text.draw(p, "SMART FOLDERS", lx, card.y() + 112.0, 11.0, BRAND);
-    for (i, search) in SavedSearch::builtins().iter().enumerate() {
-        let row = Rect::new(lx, card.y() + 126.0 + i as f32 * 62.0, 330.0, 54.0);
-        p.rounded_rect(row, 11.0, t.dialog_card());
-        p.border(row, 11.0, 1.0, t.border);
+    text.draw(
+        p,
+        "SMART FOLDERS - CLICK TO OPEN",
+        lx,
+        card.y() + 112.0,
+        11.0,
+        BRAND,
+    );
+    for (search, row) in SavedSearch::builtins().iter().zip(smart_folder_rects(card)) {
+        let active = app
+            .smart_filter
+            .as_ref()
+            .map(|f| f.name == search.name)
+            .unwrap_or(false);
+        p.rounded_rect(
+            row,
+            11.0,
+            if row.contains(app.hover) || active {
+                t.control_hover
+            } else {
+                t.dialog_card()
+            },
+        );
+        p.border(
+            row,
+            11.0,
+            if active { 1.6 } else { 1.0 },
+            if active { BRAND } else { t.border },
+        );
         p.circle(Point::new(row.x() + 24.0, row.center().y), 5.0, BRAND);
         text.draw_bold(
             p,
@@ -2740,8 +3489,7 @@ fn draw_smart_panel(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             12.0,
             t.text_muted,
         );
-        // Count pill.
-        let count = search.count(&app.store).to_string();
+        let count = search.count_at(&app.store, now_unix()).to_string();
         let pill = Rect::new(row.right() - 56.0, row.center().y - 14.0, 40.0, 28.0);
         p.rounded_rect(pill, 14.0, NAVY);
         text.draw_center(
@@ -2769,14 +3517,61 @@ fn draw_smart_panel(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         12.5,
         t.text_muted,
     );
+    let rules_y = card.y() + 126.0 + 3.0 * 62.0 + 64.0;
+    text.draw(p, "RULES", lx, rules_y, 11.0, BRAND);
+    for (i, rule) in app.store.rules.iter().take(3).enumerate() {
+        let y = rules_y + 24.0 + i as f32 * 24.0;
+        p.circle(
+            Point::new(lx + 5.0, y - 4.0),
+            3.5,
+            if rule.enabled {
+                Color::rgb(0x22, 0xc5, 0x5e)
+            } else {
+                t.text_faint
+            },
+        );
+        text.draw(
+            p,
+            &text.fit(&rule.name, 13.0, 300.0),
+            lx + 18.0,
+            y,
+            13.0,
+            t.text,
+        );
+    }
+    text.draw(
+        p,
+        "Toggle rules in the sidebar; new mail is filtered on import.",
+        lx,
+        rules_y + 24.0 + 3.0 * 24.0 + 6.0,
+        12.0,
+        t.text_muted,
+    );
 
-    // Right column: snooze presets + undo-send + templates.
     let rx = card.x() + 392.0;
-    text.draw(p, "SNOOZE THIS MESSAGE", rx, card.y() + 112.0, 11.0, BRAND);
+    let selected_label = app
+        .selected_message()
+        .map(|m| text.fit(m.subject_display(), 12.0, 300.0))
+        .unwrap_or_else(|| "no message selected".into());
+    text.draw(
+        p,
+        &format!("SNOOZE: {selected_label}"),
+        rx,
+        card.y() + 112.0,
+        11.0,
+        BRAND,
+    );
     let now = now_unix();
-    for (i, preset) in SnoozePreset::all().iter().enumerate() {
-        let row = Rect::new(rx, card.y() + 126.0 + i as f32 * 50.0, 340.0, 42.0);
-        p.rounded_rect(row, 10.0, t.dialog_card());
+    for (preset, row) in SnoozePreset::all().iter().zip(snooze_rects(card)) {
+        p.rounded_rect(
+            row,
+            10.0,
+            if row.contains(app.hover) {
+                t.control_hover
+            } else {
+                t.dialog_card()
+            },
+        );
         p.border(row, 10.0, 1.0, t.border);
         text.draw_bold(
             p,
@@ -2787,10 +3582,9 @@ fn draw_smart_panel(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             t.text,
         );
         let until = snooze_until(*preset, now, 0);
-        let when = format_date_label(until, now);
         text.draw_right(
             p,
-            &when,
+            &format!("{} UTC", format_date_label(until, now)),
             row.right() - 16.0,
             row.center().y + 5.0,
             12.5,
@@ -2803,7 +3597,7 @@ fn draw_smart_panel(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
     p.rounded_rect(undo, 11.0, NAVY);
     text.draw_bold(
         p,
-        &format!("{} seconds to take it back", UNDO_SEND_WINDOW_SECS),
+        &format!("{UNDO_SEND_WINDOW_SECS} seconds to take it back"),
         undo.x() + 16.0,
         undo.y() + 24.0,
         13.5,
@@ -2818,19 +3612,40 @@ fn draw_smart_panel(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
         NAVY_MUTED,
     );
     let tpl_y = undo.bottom() + 26.0;
-    text.draw(p, "REPLY TEMPLATES", rx, tpl_y, 11.0, BRAND);
-    for (i, tpl) in ReplyTemplate::builtins().iter().enumerate() {
-        let y = tpl_y + 24.0 + i as f32 * 24.0;
-        p.circle(Point::new(rx + 5.0, y - 4.0), 3.5, BRAND);
-        text.draw(p, &tpl.name, rx + 18.0, y, 13.0, t.text);
-    }
     text.draw(
         p,
-        "Signatures append once, with the -- separator.",
-        lx,
-        card.bottom() - 28.0,
-        12.5,
-        t.text_muted,
+        "REPLY TEMPLATES - CLICK TO REPLY",
+        rx,
+        tpl_y,
+        11.0,
+        BRAND,
+    );
+    for (tpl, row) in ReplyTemplate::builtins().iter().zip(template_rects(card)) {
+        if row.contains(app.hover) {
+            p.rounded_rect(row, 8.0, t.control_hover);
+        }
+        p.circle(Point::new(rx + 5.0, row.center().y), 3.5, BRAND);
+        text.draw(p, &tpl.name, rx + 18.0, row.center().y + 4.5, 13.0, t.text);
+    }
+
+    let (run_rules, wake) = smart_footer_rects(card);
+    button(
+        text,
+        p,
+        run_rules,
+        "Run rules on Inbox now",
+        suite::Btn::Normal,
+        app.hover,
+        app.theme.kind,
+    );
+    button(
+        text,
+        p,
+        wake,
+        &format!("Wake snoozed ({})", app.store.snoozed.len()),
+        suite::Btn::Normal,
+        app.hover,
+        app.theme.kind,
     );
 }
 
@@ -2936,23 +3751,6 @@ fn draw_setup(app: &App, text: &Text, p: &mut Painter, w: f32, h: f32) {
             }
         }
     }
-    // Section captions above the server rows.
-    text.draw_bold(
-        p,
-        "Incoming (IMAP)",
-        fields[2].x() + 2.0,
-        fields[2].y() - 30.0,
-        12.5,
-        t.text,
-    );
-    text.draw_bold(
-        p,
-        "Outgoing (SMTP)",
-        fields[5].x() + 2.0,
-        fields[5].y() - 30.0,
-        12.5,
-        t.text,
-    );
     for (i, r) in tls_btns.iter().enumerate() {
         let tls = if i == 0 { form.imap_tls } else { form.smtp_tls };
         button(
@@ -3158,9 +3956,76 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         return;
     }
 
+    if app.smart_open {
+        let card = smart_card(w, h);
+        for (search, r) in SavedSearch::builtins()
+            .into_iter()
+            .zip(smart_folder_rects(card))
+        {
+            if r.contains(pt) {
+                app.apply_smart_filter(search);
+                return;
+            }
+        }
+        for (preset, r) in SnoozePreset::all().iter().zip(snooze_rects(card)) {
+            if r.contains(pt) {
+                app.snooze_selected(*preset);
+                return;
+            }
+        }
+        for (tpl, r) in ReplyTemplate::builtins().iter().zip(template_rects(card)) {
+            if r.contains(pt) {
+                app.reply_with_template(tpl);
+                return;
+            }
+        }
+        let (run_rules, wake) = smart_footer_rects(card);
+        if run_rules.contains(pt) {
+            app.run_rules_now();
+            return;
+        }
+        if wake.contains(pt) {
+            app.wake_all_snoozed();
+            return;
+        }
+        if !card.contains(pt) {
+            app.smart_open = false;
+        }
+        return;
+    }
+
+    if !app.pending_sends.is_empty() && app.compose.is_none() {
+        let (_card, undo, send) = undo_banner_rects(w, h);
+        if undo.contains(pt) {
+            app.undo_pending_send();
+            return;
+        }
+        if send.contains(pt) {
+            app.send_pending_now();
+            return;
+        }
+    }
+
     if app.compose.is_some() {
         let card = compose_card(w, h);
-        let (fields, buttons) = compose_rects(card);
+        let count = app
+            .compose
+            .as_ref()
+            .map(|c| c.draft.attachments.len())
+            .unwrap_or(0);
+        let (fields, buttons) = compose_rects(card, count);
+        for (i, r) in compose_chip_rects(card, count).iter().enumerate() {
+            if r.contains(pt) {
+                if let Some(state) = &mut app.compose {
+                    if i < state.draft.attachments.len() {
+                        let removed = state.draft.attachments.remove(i);
+                        state.note = format!("Removed {}.", removed.filename);
+                        state.draft.dirty = true;
+                    }
+                }
+                return;
+            }
+        }
         for (i, r) in fields.iter().enumerate() {
             if r.contains(pt) {
                 if let Some(state) = &mut app.compose {
@@ -3176,6 +4041,8 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
             app.save_draft_and_close();
         } else if buttons[2].contains(pt) {
             app.queue_compose();
+        } else if buttons[3].contains(pt) {
+            app.attach_from_path();
         }
         return;
     }
@@ -3211,6 +4078,24 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     }
     app.search_focused = false;
 
+    if smart_btn_rect(app, &l).contains(pt) {
+        app.smart_open = true;
+        return;
+    }
+    if let Some(card) = rules_card_rect(app, &l) {
+        for i in 0..app.store.rules.len() {
+            let row = Rect::new(
+                card.x() + 8.0,
+                card.y() + 30.0 + i as f32 * 24.0,
+                card.width() - 16.0,
+                24.0,
+            );
+            if row.contains(pt) {
+                app.toggle_rule(i);
+                return;
+            }
+        }
+    }
     for (folder_id, r) in folder_rows(app, &l) {
         if r.contains(pt) {
             app.select_folder(&folder_id);
@@ -3249,8 +4134,28 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                         }
                     }
                     3 => app.archive_selected(),
-                    _ => app.trash_selected(),
+                    4 => app.trash_selected(),
+                    _ => {
+                        let in_drafts = app
+                            .selected_message()
+                            .map(|m| {
+                                app.store.folder(&m.folder_id).map(|f| f.kind)
+                                    == Some(FolderKind::Drafts)
+                            })
+                            .unwrap_or(false);
+                        if in_drafts {
+                            app.edit_selected_draft();
+                        } else {
+                            app.toggle_read_selected();
+                        }
+                    }
                 }
+                return;
+            }
+        }
+        for (i, r) in attachment_rects(app, &l).iter().enumerate() {
+            if r.contains(pt) {
+                app.save_attachment(i);
                 return;
             }
         }
@@ -3287,6 +4192,12 @@ fn handle_text(app: &mut App, s: &str) {
         }
     } else if app.compose.is_some() {
         let field = app.compose.as_ref().unwrap().field;
+        if field == 5 {
+            if let Some(state) = &mut app.compose {
+                state.attach_path.push_str(s);
+            }
+            return;
+        }
         compose_edit(app, |d| match field {
             0 => {
                 let mut v = d.to.join(", ");
@@ -3298,7 +4209,12 @@ fn handle_text(app: &mut App, s: &str) {
                 v.push_str(s);
                 d.cc = vec![v];
             }
-            2 => d.subject.push_str(s),
+            2 => {
+                let mut v = d.bcc.join(", ");
+                v.push_str(s);
+                d.bcc = vec![v];
+            }
+            3 => d.subject.push_str(s),
             _ => d.body.push_str(s),
         });
     } else {
@@ -3316,6 +4232,12 @@ fn handle_backspace(app: &mut App) {
         }
     } else if app.compose.is_some() {
         let field = app.compose.as_ref().unwrap().field;
+        if field == 5 {
+            if let Some(state) = &mut app.compose {
+                state.attach_path.pop();
+            }
+            return;
+        }
         compose_edit(app, |d| match field {
             0 => {
                 let mut v = d.to.join(", ");
@@ -3328,6 +4250,11 @@ fn handle_backspace(app: &mut App) {
                 d.cc = if v.is_empty() { Vec::new() } else { vec![v] };
             }
             2 => {
+                let mut v = d.bcc.join(", ");
+                v.pop();
+                d.bcc = if v.is_empty() { Vec::new() } else { vec![v] };
+            }
+            3 => {
                 d.subject.pop();
             }
             _ => {
@@ -3445,7 +4372,7 @@ fn main() {
             draft.subject = "Re: Crabby suite design review".into();
             draft.body = "Hi Maya,\n\nThe revised spacing spec works. The navy folder pane, paper message list and opaque reading pane give the suite a clear identity, and compose stays readable as an opaque card in Glass.\n\nI will lock these tokens for the remaining suite apps.\n\nThanks,\nDemo User".into();
             draft.mark_saved(now_unix());
-            app.open_compose(draft, 3);
+            app.open_compose(draft, 4);
         }
         render_png(&mut app, &text, &path);
         return;
@@ -3502,7 +4429,12 @@ fn main() {
     };
     let (mut w, mut h) = window.size();
     loop {
-        let mut dirty = app.poll_sync() || app.poll_idle() || app.poll_oauth() || app.is_syncing();
+        let mut dirty = app.poll_sync()
+            || app.poll_idle()
+            || app.poll_oauth()
+            || app.poll_productivity()
+            || app.is_syncing()
+            || !app.pending_sends.is_empty();
         match window.next_event(Duration::from_millis(250)) {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
@@ -3548,7 +4480,7 @@ fn main() {
                     if let Some(state) = &mut app.setup {
                         state.field = (state.field + 1) % 9;
                     } else if let Some(state) = &mut app.compose {
-                        state.field = (state.field + 1) % 4;
+                        state.field = (state.field + 1) % 6;
                     }
                 }
                 Key::Enter => {
@@ -3556,10 +4488,12 @@ fn main() {
                         app.save_setup(true);
                     } else if app.compose.is_some() {
                         let field = app.compose.as_ref().unwrap().field;
-                        if field == 3 {
+                        if field == 4 {
                             handle_text(&mut app, "\n");
+                        } else if field == 5 {
+                            app.attach_from_path();
                         } else if let Some(state) = &mut app.compose {
-                            state.field = (state.field + 1) % 4;
+                            state.field = (state.field + 1) % 6;
                         }
                     }
                 }
@@ -3578,6 +4512,16 @@ fn main() {
                     if modifiers.primary() && app.compose.is_none() && app.setup.is_none() =>
                 {
                     app.start_sync();
+                }
+                Key::Char('k')
+                    if modifiers.primary() && app.compose.is_none() && app.setup.is_none() =>
+                {
+                    app.smart_open = !app.smart_open;
+                }
+                Key::Char('u')
+                    if modifiers.primary() && app.compose.is_none() && app.setup.is_none() =>
+                {
+                    app.toggle_read_selected();
                 }
                 _ => dirty = false,
             },

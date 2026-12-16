@@ -81,7 +81,21 @@ cargo run -p crabby-agent --bin crabby-agent-mcp -- --help
   are stripped and ignored, so an agent cannot self-approve,
   spoof identity, or widen grants. Replay, expiry, plan
   substitution, and wrong-session presentation are distinct
-  audited errors. See [AGENT_MCP_HOST.md](AGENT_MCP_HOST.md).
+  audited errors. At execute time the host also **re-plans**
+  the stored action/arguments against current state and
+  requires the exact approved plan text: stateful facades
+  (a pending backup restore, a loaded store manifest, a
+  canonical path behind a symlink) cannot be swapped after
+  approval and spent under the old approval — a changed or
+  no-longer-valid plan is `confirmation_plan_mismatch` and
+  consumes the token. `backup.execute_restore*` plans name
+  the exact snapshot/target/policy/conflicts/bytes, and an
+  Overwrite-policy plan runs only through
+  `backup.execute_restore_overwrite`, never the plain verb.
+  `store.load_manifest`/`store.install` plans name the
+  verified manifest identity (channel, generated-at, digest)
+  and entry version/size/SHA-256. See
+  [AGENT_MCP_HOST.md](AGENT_MCP_HOST.md).
 - **Host-confirmation-only (destructive).** Terminal
   open/run/close, `task_manager.kill_process` and
   `task_manager.suspend_process`, editor
@@ -194,7 +208,15 @@ unavailable carry `[unavailable: <reason>]`, are listed
 calling one returns `not_available` and is audited. Sensitive
 reads (history, mail/note bodies, calendar details, PDF text,
 archive contents, and searches over them) are flagged
-`sensitive`, excluded from `readonly`, and audit-redacted. That includes
+`sensitive`, excluded from `readonly`, and audit-redacted.
+Metadata lists that would launder those reads are sensitive
+too: tab/bookmark/download URLs, clipboard list/get, mail
+subjects/addresses, calendar occurrence titles/locations,
+note titles, archive entry names, backup job paths/history/
+verify/plan, PDF info, settings values (`settings.list`),
+notification titles/bodies, and window titles.
+`backup.plan_restore` is additionally mutating (it stores the
+pending plan), so it is never a `readonly` call. That includes
 `browser.start_download`, `browser.set_privacy_settings`,
 `mail.delete_permanently`, `mail.sync_account`, and
 `notes.purge_note` — there is
@@ -271,10 +293,11 @@ verbs (`devmgr.perform`, `diskmgr.execute`,
 `services.request_action`, firewall rule changes, app launch,
 wm close) are host-confirmation-only. Clipboard/log/settings/
 audit reads are `sensitive` (excluded from `readonly`,
-audit-redacted). There is deliberately **no** lock/login
-adapter and the agent crate does not depend on the lock/login
-crates: no `lock.*`/`login.*` action, unlock, or credential
-verb exists in this registry.
+audit-redacted). Auth/login/lock register **status reads
+only**; every credential/unlock/sign-in/control verb is
+listed `available: false`, host-confirmation-only for audit
+classification, and never grantable — not even by `*`. There
+is no usable lock/login verb in this registry.
 
 ## Live app hosting and the GUI approval window
 
@@ -299,8 +322,12 @@ result, not an error: the mutation already happened and its
 undo token stays valid. Apps with no store of their own stay
 session-only and are labelled as such at startup:
 calculator, paint, terminal, text editor, image viewer,
-media, pdf, archive, backup, store, shell, notifications,
-search, quicksettings, widgets, wm. Files always operate on
+media, pdf, archive, store, shell, notifications,
+search, quicksettings, widgets, wm. Backup jobs load from
+`backup-jobs.txt` in the live dir (or `CRABBY_BACKUP_JOBS`) —
+the same strict jobs file `crabby-backup --daemon-once`
+reads; absent means empty/session-only, malformed refuses
+startup. Files always operate on
 the real filesystem under granted roots.
 
 `crabby-agent-host` is the GUI form: the same host options,
@@ -308,7 +335,11 @@ live hosting on by default (`--no-live` opts out), MCP stdio
 on a side thread, and a native approval window (own UI
 engine; Light/Dark/Glass) where confirmation-gated mutations
 wait with their exact plan and arguments for a human
-Approve/Deny. See [AGENT_MCP_HOST.md](AGENT_MCP_HOST.md).
+Approve/Deny. Approval is disabled when the arguments cannot
+be shown in full in the panel (truncated or over the
+fully-visible budget): nobody approves what they cannot
+inspect; Deny stays available. See
+[AGENT_MCP_HOST.md](AGENT_MCP_HOST.md).
 
 ## Host options (all binaries)
 

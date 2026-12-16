@@ -58,7 +58,7 @@ pub fn serialize_history(history: &History) -> (String, usize) {
     out.push('\n');
     let mut withheld = 0;
     for e in &history.entries {
-        if e.sensitive {
+        if e.sensitive || looks_sensitive(&e.text) {
             withheld += 1;
             continue;
         }
@@ -125,8 +125,21 @@ pub fn deserialize_history(text: &str) -> Result<History, String> {
 
 pub fn save_history(history: &History, path: &Path) -> Result<usize, String> {
     let (text, withheld) = serialize_history(history);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+    }
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    // The store is plain text: owner-only on Unix, set before
+    // the rename so the visible file is never world-readable.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
     std::fs::rename(&tmp, path).map_err(|e| format!("cannot rename to {}: {e}", path.display()))?;
     Ok(withheld)
 }
@@ -161,6 +174,24 @@ mod tests {
             .iter()
             .any(|e| e.text.contains("line two\ttabbed")));
         assert_eq!(back.pinned_count(), 1);
+        // Defense in depth: an entry whose sensitive flag was
+        // lost (legacy/hand-edited) is still withheld, because
+        // serialisation re-detects instead of trusting the flag.
+        let mut rogue = History::default();
+        rogue.insert_entry(Entry {
+            id: 99,
+            text: ["sk", "-1234567890abcdef1234567890"].concat(),
+            kind: crate::model::EntryKind::Text,
+            pinned: false,
+            created_unix: 500,
+            source: Source::Captured,
+            sensitive: false,
+            copy_count: 0,
+        });
+        assert!(rogue.entries[0].sensitive, "insert re-detects");
+        let (rogue_text, rogue_withheld) = serialize_history(&rogue);
+        assert_eq!(rogue_withheld, 1);
+        assert!(!rogue_text.contains("1234567890abcdef"));
         assert!(deserialize_history("nope").is_err());
         assert!(deserialize_history("crabby-clipboard-history 1\nentry x 1 0 0 hi").is_err());
     }

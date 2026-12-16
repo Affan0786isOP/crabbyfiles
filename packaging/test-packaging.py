@@ -251,7 +251,13 @@ def test_workflow_wiring():
                 ".github/workflows/packaging.yml",
                 ".github/workflows/distro-iso.yml",
                 "tools/signing/**",
-                "docs/INSTALLER_VERIFICATION.md"]
+                "docs/INSTALLER_VERIFICATION.md",
+                # validate-distro.sh drift-checks these docs
+                # against crabby-installer source (test count);
+                # both sides must trigger the workflow or drift
+                # hides until an unrelated packaging change.
+                "docs/DISTRO.md", "docs/DISTRO_INSTALLER.md",
+                "crates/crabby-installer/**"]
     for path in required:
         check(f'"{path}"' in wf, f"packaging path filter covers {path}")
     check("validate-iss.py" in wf and

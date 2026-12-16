@@ -1357,6 +1357,38 @@ impl Host {
                 }
             }
         }
+        // State-swap guard: re-plan the stored action/arguments
+        // against current state and require the exact plan the
+        // human approved. Several facades are stateful across
+        // calls (a pending backup restore plan, a loaded store
+        // manifest, an editor tab index, a canonical file path
+        // behind a symlink): without this, an agent could get
+        // approval for one object, swap the underlying state
+        // with an ungated call, then spend the token on a
+        // different object whose arguments look identical
+        // (`backup.execute_restore` takes no arguments at all).
+        // Adapters whose plan names the state they will touch
+        // (backup/store/files/settings/…) are bound by this;
+        // a plan that no longer validates, or validates to a
+        // different plan, is a plan mismatch and does not
+        // consume the token.
+        {
+            let stored_action = self.pending[pos].action_id.clone();
+            let stored_arguments = self.pending[pos].arguments.clone();
+            let approved_plan = self.pending[pos].plan.clone();
+            match self
+                .registry
+                .plan(&actor, &stored_action, &stored_arguments, now_unix)
+            {
+                Ok(replanned) if replanned.plan == approved_plan => {}
+                _ => {
+                    self.pending[pos].consumed = true;
+                    let err = HostError::ConfirmationPlanMismatch;
+                    self.audit_denial(&actor, action_id, &err, now_unix);
+                    return Err(err);
+                }
+            }
+        }
         // Mutation quota charged once binding checks pass,
         // before the token is consumed: an over-quota execute
         // leaves the token live for a later (still in-TTL)

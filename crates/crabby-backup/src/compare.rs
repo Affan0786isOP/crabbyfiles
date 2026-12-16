@@ -274,6 +274,7 @@ mod tests {
             job_name: "Documents".into(),
             created_unix: 0,
             parent_id: None,
+            parent_manifest_sha256: None,
             sources: vec![],
             files: files
                 .iter()

@@ -8,19 +8,27 @@
 //!
 //! Usage: crabby-archive [--theme light|dark|glass] [ARCHIVE]
 //! Drop an archive on the window to open it; drop other files to
-//! queue them for a new archive. Keys: E extract all, T test.
+//! queue them for a new archive. Filter box + Sort cycle the
+//! listing, Preview shows a bounded text/hex preview of the
+//! selected entry, the overwrite mode (skip/replace/fail) is
+//! explicit, Ctrl+click multi-selects, queue rows have a remove
+//! control. Keys: E extract all, T test, I inspect, P preview,
+//! arrows move selection, Ctrl+F focuses the filter.
 //! QA hooks: CRABBY_ARCHIVE_RENDER=/path/out.ppm renders headless
-//! and exits; CRABBY_ARCHIVE_DEMO=1 loads the labeled sample
-//! archive, queues two sample files, and runs the integrity test.
+//! and exits; CRABBY_ARCHIVE_DEMO=1 loads the labeled sample,
+//! queues two sample files, and runs the integrity test;
+//! CRABBY_ARCHIVE_DIALOG=preview|inspect, CRABBY_ARCHIVE_FILTER=text,
+//! CRABBY_ARCHIVE_SORT=name|size|modified.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use crabby_archive::analysis::preflight_create;
 use crabby_archive::{
     analyze_listing, format_label, format_size, looks_like_archive, sample_archive, ArchiveDoc,
-    CreateSpec, DropQueue, Overwrite, QueueState, SortKey,
+    CreateSpec, DropQueue, EntryPreview, EntryView, Overwrite, QueueState, SortKey,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
@@ -132,13 +140,21 @@ struct App {
     theme: Theme,
     doc: ArchiveDoc,
     is_sample: bool,
-    selected: Option<usize>,
+    /// Selected entry indices (into `doc.entries`); Ctrl+click
+    /// toggles membership for multi-extract.
+    selected: Vec<usize>,
     scroll: usize,
     hover: Point,
     drag_over: bool,
     queue: DropQueue,
     spec: CreateSpec,
     status: String,
+    inspect: bool,
+    filter: String,
+    filter_focused: bool,
+    sort: SortKey,
+    overwrite: Overwrite,
+    preview: Option<(String, Vec<String>)>,
 }
 
 impl App {
@@ -147,13 +163,19 @@ impl App {
             theme,
             doc: sample_archive(),
             is_sample: true,
-            selected: Some(1),
+            selected: vec![1],
             scroll: 0,
             hover: Point::new(-100.0, -100.0),
             drag_over: false,
             queue: DropQueue::new(),
             spec: CreateSpec::default(),
             status: "Sample archive shown. Drop a real archive to open it, or drop files to queue a new one.".into(),
+            inspect: false,
+            filter: String::new(),
+            filter_focused: false,
+            sort: SortKey::ArchiveOrder,
+            overwrite: Overwrite::Skip,
+            preview: None,
         }
     }
     fn open(&mut self, path: PathBuf) {
@@ -162,8 +184,9 @@ impl App {
                 self.status = format!("Opened {} — {}", doc.display_name, doc.listing_summary());
                 self.doc = doc;
                 self.is_sample = false;
-                self.selected = None;
+                self.selected.clear();
                 self.scroll = 0;
+                self.preview = None;
             }
             Err(e) => self.status = format!("Could not open {}: {e}", path.display()),
         }
@@ -198,15 +221,13 @@ impl App {
     fn extract(&mut self, only_selected: bool) {
         let dest = self.extract_dest();
         let result = if only_selected {
-            match self.selected {
-                Some(i) => self.doc.extract(&[i], &dest, Overwrite::Skip),
-                None => {
-                    self.status = "Select an entry first, or use Extract All.".into();
-                    return;
-                }
+            if self.selected.is_empty() {
+                self.status = "Select an entry first, or use Extract All.".into();
+                return;
             }
+            self.doc.extract(&self.selected, &dest, self.overwrite)
         } else {
-            self.doc.extract_all(&dest, Overwrite::Skip)
+            self.doc.extract_all(&dest, self.overwrite)
         };
         self.status = match result {
             Ok(r) => format!(
@@ -275,6 +296,166 @@ impl App {
             self.queue.ready_count()
         );
     }
+    fn visible(&self) -> Vec<EntryView> {
+        self.doc.visible_entries(&self.filter, self.sort)
+    }
+
+    fn sort_label(&self) -> &'static str {
+        match self.sort {
+            SortKey::ArchiveOrder => "Archive order",
+            SortKey::Name => "Name",
+            SortKey::SizeDesc => "Largest first",
+            SortKey::SizeAsc => "Smallest first",
+            SortKey::ModifiedDesc => "Newest first",
+        }
+    }
+
+    fn cycle_sort(&mut self) {
+        self.sort = match self.sort {
+            SortKey::ArchiveOrder => SortKey::Name,
+            SortKey::Name => SortKey::SizeDesc,
+            SortKey::SizeDesc => SortKey::SizeAsc,
+            SortKey::SizeAsc => SortKey::ModifiedDesc,
+            SortKey::ModifiedDesc => SortKey::ArchiveOrder,
+        };
+        self.scroll = 0;
+        self.status = format!("Sorted by {}.", self.sort_label());
+    }
+
+    fn overwrite_label(&self) -> &'static str {
+        match self.overwrite {
+            Overwrite::Skip => "Skip existing",
+            Overwrite::Replace => "Replace existing",
+            Overwrite::Fail => "Fail if exists",
+        }
+    }
+
+    fn cycle_overwrite(&mut self) {
+        self.overwrite = match self.overwrite {
+            Overwrite::Skip => Overwrite::Replace,
+            Overwrite::Replace => Overwrite::Fail,
+            Overwrite::Fail => Overwrite::Skip,
+        };
+        self.status = format!("Extract will: {}.", self.overwrite_label());
+    }
+
+    /// Bounded preview of the (first) selected entry. Text is
+    /// line-wrapped by the dialog; binary shows a hex head and
+    /// says so; encrypted/link entries surface the refusal.
+    fn open_preview(&mut self) {
+        let Some(&index) = self.selected.first() else {
+            self.status = "Select an entry first, then Preview.".into();
+            return;
+        };
+        let name = self.doc.entries[index].name.clone();
+        let lines = match self.doc.preview_entry(index, 64 * 1024) {
+            Ok(EntryPreview::Directory) => {
+                vec!["Directory entry - nothing to preview.".to_string()]
+            }
+            Ok(EntryPreview::Text {
+                text,
+                truncated,
+                total_bytes,
+            }) => {
+                let mut lines: Vec<String> = text.lines().take(20).map(|l| l.to_string()).collect();
+                if lines.is_empty() {
+                    lines.push("(empty file)".into());
+                }
+                if truncated || text.lines().count() > 20 {
+                    lines.push(format!(
+                        "... preview truncated ({} total)",
+                        format_size(total_bytes)
+                    ));
+                }
+                lines
+            }
+            Ok(EntryPreview::Binary {
+                hex_head,
+                total_bytes,
+            }) => vec![
+                format!("Binary entry ({}). First bytes:", format_size(total_bytes)),
+                hex_head,
+            ],
+            Err(e) => vec![format!("Preview unavailable: {e}")],
+        };
+        self.preview = Some((name, lines));
+    }
+
+    /// Inspect dialog lines: structural probe + listing health
+    /// + create-queue preflight, all engine-computed.
+    fn inspect_lines(&self) -> Vec<String> {
+        let mut lines = vec![
+            format!("Archive: {}", self.doc.display_name),
+            format!(
+                "Format: {} · {}",
+                format_label(self.doc.format),
+                format_size(self.doc.archive_size)
+            ),
+            format!("Entries: {}", self.doc.entries.len()),
+        ];
+        let probe = &self.doc.probe;
+        if let Some(z) = &probe.zip {
+            lines.push(format!(
+                "ZIP: {} entries in central directory{}",
+                z.entries_total,
+                if z.zip64 { " · ZIP64" } else { "" }
+            ));
+            if z.multi_disk {
+                lines.push("Multi-disk archive: other volumes are required.".into());
+            }
+            if let Some(n) = z.encrypted_entries {
+                lines.push(format!("Encrypted entries: {n} (decryption not supported)"));
+            }
+        }
+        if let Some(t) = &probe.tar {
+            lines.push(format!(
+                "TAR {}: {} headers, {} bad checksums{}",
+                t.variant.label(),
+                t.headers_scanned,
+                t.bad_checksums,
+                if t.truncated { " · truncated" } else { "" }
+            ));
+        }
+        if let Some(g) = &probe.gzip {
+            lines.push(format!(
+                "Gzip header: {}",
+                g.original_name
+                    .clone()
+                    .unwrap_or_else(|| "no original name".into())
+            ));
+        }
+        if let Some(split) = &probe.split {
+            lines.push(format!(
+                "Split volume: {} ({})",
+                split.base_name, split.scheme
+            ));
+        }
+        if probe.needs_other_volumes() {
+            lines.push("This file alone cannot be extracted.".into());
+        }
+        for w in &probe.warnings {
+            lines.push(format!("Warning: {w}"));
+        }
+        let health = analyze_listing(&self.doc.entries);
+        lines.push(format!("Listing health: {}", health.summary()));
+        for (name, size) in health.largest.iter().take(3) {
+            lines.push(format!("Largest: {name} ({})", format_size(*size)));
+        }
+        match self.queue.expand() {
+            Ok((items, warnings)) => {
+                let pf = preflight_create(&items);
+                lines.push(format!("Create queue preflight: {}", pf.summary()));
+                for w in warnings.iter().take(3) {
+                    lines.push(format!("Queue warning: {w}"));
+                }
+            }
+            Err(e) => lines.push(format!("Create queue preflight unavailable: {e}")),
+        }
+        if self.is_sample {
+            lines.push("Sample archive: probe values are illustrative.".into());
+        }
+        lines
+    }
     fn cycle_theme(&mut self) {
         self.theme = match self.theme.kind {
             ThemeKind::Light => suite::theme_for(ThemeKind::Dark),
@@ -297,6 +478,7 @@ enum Btn {
     ExtractAll,
     ExtractSelected,
     Test,
+    Inspect,
     Format,
     Level,
     Create,
@@ -330,7 +512,8 @@ fn buttons(w: f32, app: &App) -> Vec<(Btn, Rect, String, bool)> {
         0.0,
         &mut out,
     );
-    push(Btn::Test, "Test".into(), 64.0, false, 14.0, &mut out);
+    push(Btn::Test, "Test".into(), 64.0, false, 0.0, &mut out);
+    push(Btn::Inspect, "Inspect".into(), 84.0, false, 14.0, &mut out);
     push(
         Btn::Format,
         format!("Format: {}", app.spec.format.label()),
@@ -342,7 +525,7 @@ fn buttons(w: f32, app: &App) -> Vec<(Btn, Rect, String, bool)> {
     push(
         Btn::Level,
         format!("Level: {}", app.spec.level.label()),
-        196.0,
+        168.0,
         false,
         0.0,
         &mut out,
@@ -375,10 +558,38 @@ fn buttons(w: f32, app: &App) -> Vec<(Btn, Rect, String, bool)> {
 fn table_rect(w: f32, h: f32) -> Rect {
     Rect::new(
         SIDE_W + 14.0,
-        title_h() + cmd_h() + 12.0,
+        title_h() + cmd_h() + 58.0,
         (w - SIDE_W - 28.0).max(200.0),
-        (h - title_h() - cmd_h() - status_h() - 24.0).max(120.0),
+        (h - title_h() - cmd_h() - status_h() - 70.0).max(120.0),
     )
+}
+
+/// Listing controls row above the table: filter field, Sort,
+/// Preview, overwrite mode. (filter, sort, preview, overwrite)
+fn listing_controls(w: f32) -> (Rect, Rect, Rect, Rect) {
+    let x = SIDE_W + 14.0;
+    let y = title_h() + cmd_h() + 12.0;
+    let table_w = (w - SIDE_W - 28.0).max(200.0);
+    let filter = Rect::new(x, y, (table_w - 560.0).max(160.0), 34.0);
+    let sort = Rect::new(filter.right() + 8.0, y, 196.0, 34.0);
+    let preview = Rect::new(sort.right() + 8.0, y, 104.0, 34.0);
+    let overwrite = Rect::new(preview.right() + 8.0, y, 220.0, 34.0);
+    (filter, sort, preview, overwrite)
+}
+
+/// Sidebar geometry shared by draw + click (queue row remove).
+fn sidebar_rect(h: f32) -> Rect {
+    Rect::new(
+        14.0,
+        title_h() + cmd_h() + 12.0,
+        SIDE_W - 14.0,
+        h - title_h() - cmd_h() - status_h() - 24.0,
+    )
+}
+
+/// Baseline y of the first create-queue row in the sidebar.
+fn queue_first_baseline(h: f32) -> f32 {
+    sidebar_rect(h).y() + 216.0
 }
 
 // ---------- drawing ----------
@@ -469,12 +680,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     }
 
     // Sidebar: archive info + create queue.
-    let side = Rect::new(
-        14.0,
-        title_h() + cmd_h() + 12.0,
-        SIDE_W - 14.0,
-        h - title_h() - cmd_h() - status_h() - 24.0,
-    );
+    let side = sidebar_rect(h);
     if t.is_glass() {
         p.glass_panel(side, 12.0, t.surface, 18.0);
     } else {
@@ -542,15 +748,29 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
                 QueueState::Ready => ("Ready", t.text_muted),
                 QueueState::Missing => ("Missing", t.danger),
                 QueueState::Duplicate => ("Duplicate name", t.danger),
+                QueueState::Symlink => ("Symlink skipped", t.danger),
             };
             if item.is_dir {
                 draw_folder(&mut p, sx, sy - 13.0);
             } else {
                 draw_file(&mut p, sx, sy - 14.0, t);
             }
-            let name = text.fit(&item.archive_name, 12.5, side.width() - 130.0);
+            let name = text.fit(&item.archive_name, 12.5, side.width() - 150.0);
             text.draw(&mut p, &name, sx + 28.0, sy, 12.5, t.text);
-            text.draw_right(&mut p, mark, side.right() - 16.0, sy, 11.5, color);
+            text.draw_right(&mut p, mark, side.right() - 38.0, sy, 11.5, color);
+            // Remove control for this queue row.
+            let remove = Rect::new(side.right() - 32.0, sy - 16.0, 20.0, 20.0);
+            if remove.contains(app.hover) {
+                p.rounded_rect(remove, 5.0, t.surface_hover);
+            }
+            text.draw(
+                &mut p,
+                "x",
+                remove.x() + 6.0,
+                remove.center().y + 4.0,
+                12.0,
+                t.text_muted,
+            );
             sy += 24.0;
         }
         if app.queue.items.len() > 9 {
@@ -630,6 +850,72 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         );
     }
 
+    // Listing controls: filter / sort / preview / overwrite.
+    {
+        let (filter, sort_b, preview_b, overwrite_b) = listing_controls(w);
+        p.rounded_rect(filter, 8.0, t.content);
+        p.border(
+            filter,
+            8.0,
+            if app.filter_focused { 1.5 } else { 1.0 },
+            if app.filter_focused { CRAB } else { t.border },
+        );
+        let shown = if app.filter.is_empty() {
+            "Filter entries (Ctrl+F)".to_string()
+        } else {
+            format!("{}|", app.filter)
+        };
+        let color = if app.filter.is_empty() {
+            t.text_faint
+        } else {
+            t.text
+        };
+        text.draw(
+            &mut p,
+            &text.fit(&shown, 13.0, filter.width() - 20.0),
+            filter.x() + 12.0,
+            filter.center().y + 5.0,
+            13.0,
+            color,
+        );
+        let controls: [(Rect, String, bool); 3] = [
+            (sort_b, format!("Sort: {}", app.sort_label()), false),
+            (preview_b, "Preview".into(), !app.selected.is_empty()),
+            (
+                overwrite_b,
+                format!("Extract: {}", app.overwrite_label()),
+                false,
+            ),
+        ];
+        for (r, label, active) in controls {
+            let style = if active {
+                suite::Btn::Accent
+            } else {
+                suite::Btn::Normal
+            };
+            let (fg, _) = suite::button_surface(
+                &mut p,
+                r,
+                style,
+                &pal,
+                suite::BtnState {
+                    hover: r.contains(app.hover),
+                    ..Default::default()
+                },
+            );
+            let label = text.fit(&label, 12.5, r.width() - 14.0);
+            let lw = text.width(&label, 12.5);
+            text.draw(
+                &mut p,
+                &label,
+                r.center().x - lw / 2.0,
+                r.center().y + 4.5,
+                12.5,
+                fg,
+            );
+        }
+    }
+
     // Contents table.
     let table = table_rect(w, h);
     if t.is_glass() {
@@ -674,7 +960,17 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         t.border,
     );
 
-    let entries = app.doc.visible_entries("", SortKey::ArchiveOrder);
+    let entries = app.visible();
+    if entries.is_empty() {
+        text.draw(
+            &mut p,
+            &format!("No entries match filter {:?}.", app.filter),
+            tx,
+            table.y() + 72.0,
+            13.0,
+            t.text_muted,
+        );
+    }
     let visible = ((table.height() - 48.0) / row_h()).floor().max(1.0) as usize;
     let start = app.scroll.min(entries.len().saturating_sub(1));
     for (vi, entry) in entries.iter().skip(start).take(visible).enumerate() {
@@ -685,7 +981,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
             row,
             &suite::palette(t.kind),
             row.contains(app.hover),
-            app.selected == Some(entry.index),
+            app.selected.contains(&entry.index),
         );
         let base = ry + 21.0;
         if entry.is_dir {
@@ -763,6 +1059,104 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         p.border(Rect::new(4.0, 4.0, w - 8.0, h - 8.0), 12.0, 2.5, CRAB);
     }
 
+    if app.inspect {
+        // Opaque dialog over a dim backdrop (Glass included).
+        p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(120));
+        let dw = (w - 160.0).min(640.0);
+        let lines = app.inspect_lines();
+        let dh = (92.0 + lines.len() as f32 * 24.0).min(h - 120.0);
+        let d = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
+        p.shadow(
+            d,
+            16.0,
+            Point::new(0.0, 6.0),
+            18.0,
+            Color::BLACK.with_alpha(70),
+        );
+        p.rounded_rect(d, 16.0, pal.paper);
+        p.border(d, 16.0, 1.0, pal.border);
+        text.draw(
+            &mut p,
+            "Inspect archive",
+            d.x() + 24.0,
+            d.y() + 38.0,
+            19.0,
+            pal.ink,
+        );
+        text.draw_right(
+            &mut p,
+            "Esc to close",
+            d.right() - 24.0,
+            d.y() + 38.0,
+            12.0,
+            pal.muted,
+        );
+        let mut ly = d.y() + 72.0;
+        for line in &lines {
+            if ly > d.bottom() - 20.0 {
+                break;
+            }
+            text.draw(
+                &mut p,
+                &text.fit(line, 13.0, dw - 48.0),
+                d.x() + 24.0,
+                ly,
+                13.0,
+                pal.ink,
+            );
+            ly += 24.0;
+        }
+    }
+
+    if let Some((name, lines)) = &app.preview {
+        // Opaque preview dialog (Glass included).
+        p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(120));
+        let dw = (w - 160.0).min(760.0);
+        let dh = (120.0 + lines.len() as f32 * 20.0).min(h - 120.0);
+        let d = Rect::new((w - dw) / 2.0, (h - dh) / 2.0, dw, dh);
+        p.shadow(
+            d,
+            16.0,
+            Point::new(0.0, 6.0),
+            18.0,
+            Color::BLACK.with_alpha(70),
+        );
+        p.rounded_rect(d, 16.0, pal.paper);
+        p.border(d, 16.0, 1.0, pal.border);
+        p.fill_rect(Rect::new(d.x(), d.y(), d.width(), 4.0), CRAB);
+        text.draw(
+            &mut p,
+            &text.fit(&format!("Preview: {name}"), 17.0, dw - 160.0),
+            d.x() + 24.0,
+            d.y() + 38.0,
+            17.0,
+            pal.ink,
+        );
+        text.draw_right(
+            &mut p,
+            "Esc to close",
+            d.right() - 24.0,
+            d.y() + 38.0,
+            12.0,
+            pal.muted,
+        );
+        let mut ly = d.y() + 70.0;
+        for line in lines {
+            if ly > d.bottom() - 18.0 {
+                break;
+            }
+            text.draw(
+                &mut p,
+                &text.fit(line, 12.5, dw - 48.0),
+                d.x() + 24.0,
+                ly,
+                12.5,
+                pal.ink,
+            );
+            ly += 20.0;
+        }
+    }
+
     // Status bar: navy chrome matching the title band.
     let pal = suite::palette(t.kind);
     p.rounded_rect_gradient(
@@ -779,7 +1173,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     text.draw(&mut p, &status, 14.0, h - 10.0, 12.0, pal.on_chrome);
     text.draw_right(
         &mut p,
-        "E extract  ·  T test  ·  drop archive to open, files to queue",
+        "E extract  ·  T test  ·  I inspect  ·  P preview  ·  Ctrl+F filter  ·  drop archive/files",
         w - 14.0,
         h - 10.0,
         12.0,
@@ -787,14 +1181,63 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     );
 }
 
-fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
+fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32, ctrl: bool) {
     let pt = Point::new(x, y);
+    if app.preview.is_some() {
+        app.preview = None;
+        return;
+    }
+    if app.inspect {
+        app.inspect = false;
+        return;
+    }
+    // Listing controls.
+    {
+        let (filter, sort_b, preview_b, overwrite_b) = listing_controls(w);
+        if filter.contains(pt) {
+            app.filter_focused = true;
+            return;
+        }
+        app.filter_focused = false;
+        if sort_b.contains(pt) {
+            app.cycle_sort();
+            return;
+        }
+        if preview_b.contains(pt) {
+            app.open_preview();
+            return;
+        }
+        if overwrite_b.contains(pt) {
+            app.cycle_overwrite();
+            return;
+        }
+    }
+    // Queue row remove controls.
+    {
+        let side = sidebar_rect(h);
+        let first = queue_first_baseline(h);
+        for i in 0..app.queue.items.len().min(9) {
+            let baseline = first + i as f32 * 24.0;
+            let remove = Rect::new(side.right() - 32.0, baseline - 16.0, 20.0, 20.0);
+            if remove.contains(pt) {
+                let name = app.queue.items[i].archive_name.clone();
+                app.queue.remove(i);
+                app.status = format!("Removed {name} from the create queue.");
+                return;
+            }
+        }
+    }
     for (id, r, _, _) in buttons(w, app) {
         if r.contains(pt) {
             match id {
                 Btn::ExtractAll => app.extract(false),
                 Btn::ExtractSelected => app.extract(true),
                 Btn::Test => app.test(),
+                Btn::Inspect => {
+                    app.inspect = true;
+                    app.status =
+                        "Inspect: probe, listing health and create preflight. Esc closes.".into();
+                }
                 Btn::Format => {
                     app.spec.format = app.spec.format.next();
                     app.status = format!("New archives will be {}.", app.spec.format.label());
@@ -816,9 +1259,17 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
     let table = table_rect(w, h);
     if table.contains(pt) && y > table.y() + 42.0 {
         let vi = ((y - table.y() - 42.0) / row_h()).floor() as usize;
-        let entries = app.doc.visible_entries("", SortKey::ArchiveOrder);
+        let entries = app.visible();
         if let Some(entry) = entries.get(app.scroll + vi) {
-            app.selected = Some(entry.index);
+            if ctrl {
+                if let Some(pos) = app.selected.iter().position(|i| *i == entry.index) {
+                    app.selected.remove(pos);
+                } else {
+                    app.selected.push(entry.index);
+                }
+            } else {
+                app.selected = vec![entry.index];
+            }
             app.status = format!(
                 "{} — {} · {}{}{}",
                 entry.name,
@@ -835,6 +1286,9 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
                     ""
                 }
             );
+            if app.selected.len() > 1 {
+                app.status = format!("{} entries selected for extraction.", app.selected.len());
+            }
         }
     }
 }
@@ -878,6 +1332,16 @@ fn main() {
     if let Some(path) = path {
         app.open(path);
     }
+    if let Ok(filter) = std::env::var("CRABBY_ARCHIVE_FILTER") {
+        app.filter = filter;
+        app.filter_focused = true;
+    }
+    match std::env::var("CRABBY_ARCHIVE_SORT").as_deref() {
+        Ok("name") => app.sort = SortKey::Name,
+        Ok("size") => app.sort = SortKey::SizeDesc,
+        Ok("modified") => app.sort = SortKey::ModifiedDesc,
+        _ => {}
+    }
     if std::env::var_os("CRABBY_ARCHIVE_DEMO").is_some() {
         // Screenshot QA: labeled sample + real queued files + test.
         let demo_dir = std::env::temp_dir().join("crabby-archive-demo");
@@ -888,10 +1352,19 @@ fn main() {
         let _ = std::fs::write(&b, "file,bytes\nbeach.jpg,204800\n");
         app.queue.add_paths(&[a, b]);
         app.test();
+        app.inspect = true;
         app.status = format!(
             "{}  ·  Sample archive; drop a real archive to open it.",
             app.status
         );
+    }
+    match std::env::var("CRABBY_ARCHIVE_DIALOG").as_deref() {
+        Ok("preview") => {
+            app.inspect = false;
+            app.open_preview();
+        }
+        Ok("inspect") => app.inspect = true,
+        _ => {}
     }
 
     if let Ok(path) = std::env::var("CRABBY_ARCHIVE_RENDER") {
@@ -941,9 +1414,23 @@ fn main() {
                 x,
                 y,
                 button: MouseButton::Left,
-                ..
+                modifiers,
             }) => {
-                click(&mut app, x as f32, y as f32, w as f32, h as f32);
+                click(
+                    &mut app,
+                    x as f32,
+                    y as f32,
+                    w as f32,
+                    h as f32,
+                    modifiers.ctrl,
+                );
+                dirty = true;
+            }
+            Some(Event::Text(s)) => {
+                if app.filter_focused && app.preview.is_none() && !app.inspect {
+                    app.filter.push_str(&s);
+                    app.scroll = 0;
+                }
                 dirty = true;
             }
             Some(Event::Wheel { delta_y, .. }) => {
@@ -968,16 +1455,63 @@ fn main() {
                 dirty = true;
             }
             Some(Event::Key {
-                key, pressed: true, ..
+                key,
+                pressed: true,
+                modifiers,
             }) => {
-                if let Key::Char(c) = key {
-                    match c.to_ascii_lowercase() {
-                        'e' => app.extract(false),
-                        't' => app.test(),
-                        _ => {}
+                match key {
+                    Key::Escape if app.preview.is_some() => app.preview = None,
+                    Key::Escape if app.inspect => app.inspect = false,
+                    Key::Escape if app.filter_focused => {
+                        app.filter_focused = false;
+                        app.filter.clear();
+                        app.scroll = 0;
                     }
-                    dirty = true;
+                    Key::Backspace if app.filter_focused => {
+                        app.filter.pop();
+                        app.scroll = 0;
+                    }
+                    Key::Down | Key::Up
+                        if !app.filter_focused && app.preview.is_none() && !app.inspect =>
+                    {
+                        let entries = app.visible();
+                        if !entries.is_empty() {
+                            let cur = app
+                                .selected
+                                .first()
+                                .and_then(|sel| entries.iter().position(|e| e.index == *sel))
+                                .unwrap_or(0);
+                            let next = if key == Key::Down {
+                                (cur + 1).min(entries.len() - 1)
+                            } else {
+                                cur.saturating_sub(1)
+                            };
+                            app.selected = vec![entries[next].index];
+                            if next < app.scroll {
+                                app.scroll = next;
+                            } else if next >= app.scroll + 12 {
+                                app.scroll = next - 11;
+                            }
+                            app.status = format!(
+                                "{} — {}",
+                                entries[next].name,
+                                format_size(entries[next].size)
+                            );
+                        }
+                    }
+                    Key::Char(c) if modifiers.ctrl && c.eq_ignore_ascii_case(&'f') => {
+                        app.filter_focused = true;
+                    }
+                    Key::Char(c) if !app.filter_focused => match c.to_ascii_lowercase() {
+                        'e' if !app.inspect && app.preview.is_none() => app.extract(false),
+                        't' if !app.inspect && app.preview.is_none() => app.test(),
+                        'i' if app.preview.is_none() => app.inspect = !app.inspect,
+                        'p' if !app.inspect => app.open_preview(),
+                        _ => {}
+                    },
+                    _ => {}
                 }
+                dirty = true;
             }
             _ => {}
         }
@@ -989,5 +1523,49 @@ fn main() {
             window.present(fb.pixels(), pw, ph);
             dirty = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod gui_wiring_tests {
+    use super::*;
+
+    #[test]
+    fn inspect_lines_cover_probe_health_and_preflight() {
+        let app = App::new(suite::theme_for(ThemeKind::Light));
+        let lines = app.inspect_lines();
+        assert!(
+            lines.iter().any(|l| l.contains("Listing health")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("Create queue preflight")),
+            "{lines:?}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("Sample archive")),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn filter_sort_preview_and_overwrite_wiring() {
+        let mut app = App::new(suite::theme_for(ThemeKind::Light));
+        app.filter = "readme".into();
+        let visible = app.visible();
+        assert_eq!(visible.len(), 1);
+        assert!(visible[0].name.ends_with("readme.txt"));
+        app.filter.clear();
+        app.cycle_sort();
+        assert_eq!(app.sort, SortKey::Name);
+        let names: Vec<String> = app.visible().iter().map(|e| e.name.clone()).collect();
+        assert!(names[0].ends_with('/'), "dirs first: {names:?}");
+        app.cycle_overwrite();
+        assert_eq!(app.overwrite, Overwrite::Replace);
+        app.selected = vec![visible[0].index];
+        app.open_preview();
+        let (name, lines) = app.preview.clone().unwrap();
+        assert!(name.ends_with("readme.txt"));
+        assert!(lines.iter().any(|l| l.contains("Crabby Archive sample")));
     }
 }

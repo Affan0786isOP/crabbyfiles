@@ -252,6 +252,57 @@ impl App {
         }
     }
 
+    /// Suspend (SIGSTOP) or resume (SIGCONT) the selection,
+    /// depending on its current state. No confirmation: both
+    /// are reversible, unlike End task.
+    fn toggle_suspend(&mut self) {
+        let Some(row) = self.selected_row() else {
+            self.status = "Select a process first".into();
+            return;
+        };
+        let (pid, stopped) = (row.proc.pid, matches!(row.proc.state, 'T' | 't'));
+        let signal = if stopped {
+            KillSignal::Cont
+        } else {
+            KillSignal::Stop
+        };
+        self.status = match kill_process(pid, signal) {
+            Ok(_) => format!(
+                "{} pid {pid}.",
+                if stopped { "Resumed" } else { "Suspended" }
+            ),
+            Err(e) => e,
+        };
+        self.refresh(1.0);
+    }
+
+    /// Step the selection's nice value by `delta` (negative
+    /// raises priority). The OS enforces privilege; failures
+    /// are reported, never hidden.
+    fn step_priority(&mut self, delta: i32) {
+        let Some(pid) = self.selected else {
+            self.status = "Select a process first".into();
+            return;
+        };
+        let Some(current) = process_nice(pid) else {
+            self.status = format!("Priority of pid {pid} is unavailable on this platform.");
+            return;
+        };
+        let target = (current + delta).clamp(-20, 19);
+        if target == current {
+            self.status = format!("pid {pid} is already at nice {current}.");
+            return;
+        }
+        self.status = match set_priority(pid, target) {
+            Ok(_) => format!(
+                "pid {pid} priority {} (nice {current} -> {target}).",
+                priority_label(target)
+            ),
+            Err(e) => e,
+        };
+        self.refresh(1.0);
+    }
+
     fn set_sort(&mut self, key: SortKey) {
         if self.sort == key {
             self.descending = !self.descending;
@@ -274,6 +325,9 @@ struct Layout {
     table: Rect,
     header: Rect,
     rows_area: Rect,
+    suspend_btn: Rect,
+    prio_down_btn: Rect,
+    prio_up_btn: Rect,
     end_btn: Rect,
     force_btn: Rect,
     footer: Rect,
@@ -323,6 +377,24 @@ fn layout(w: f32, h: f32) -> Layout {
         150.0,
         38.0,
     );
+    let prio_up_btn = Rect::new(
+        end_btn.x() - 12.0 - 104.0,
+        footer.bottom() - 42.0,
+        104.0,
+        38.0,
+    );
+    let prio_down_btn = Rect::new(
+        prio_up_btn.x() - 8.0 - 104.0,
+        footer.bottom() - 42.0,
+        104.0,
+        38.0,
+    );
+    let suspend_btn = Rect::new(
+        prio_down_btn.x() - 12.0 - 118.0,
+        footer.bottom() - 42.0,
+        118.0,
+        38.0,
+    );
     Layout {
         theme_btns,
         refresh_btn,
@@ -332,6 +404,9 @@ fn layout(w: f32, h: f32) -> Layout {
         table,
         header,
         rows_area,
+        suspend_btn,
+        prio_down_btn,
+        prio_up_btn,
         end_btn,
         force_btn,
         footer,
@@ -1403,11 +1478,19 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     // Selected process detail line.
     let detail = match app.selected_row() {
         Some(r) => format!(
-            "{}  ·  pid {}  ·  {}  ·  {} threads  ·  {} RSS{}{}  ·  {}",
+            "{}  ·  pid {} (parent {})  ·  {}  ·  {} {}  ·  {} {}  ·  {} RSS{}{}  ·  {}",
             r.proc.name,
             r.proc.pid,
+            r.proc.ppid,
             r.proc.state_label(),
             r.proc.threads,
+            if r.proc.threads == 1 { "thread" } else { "threads" },
+            descendant_count(&app.rows, r.proc.pid),
+            if descendant_count(&app.rows, r.proc.pid) == 1 {
+                "child"
+            } else {
+                "children"
+            },
             human_kb(r.proc.rss_kb),
             if r.proc.swap_kb > 0 {
                 format!("  ·  {} swap", human_kb(r.proc.swap_kb))
@@ -1436,13 +1519,13 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
     // Status / hint line (left of the buttons).
     let hint = if app.status.is_empty() {
-        "Tabs: Processes / Performance / Resource Monitor (F6) · type to search · click a column to sort · F5 refresh · updates every second".to_string()
+        "F6 tabs · type to search · F5 refresh · buttons act on the selection".to_string()
     } else {
         app.status.clone()
     };
     text.draw(
         p,
-        &text.fit(&hint, 13.0, l.end_btn.x() - f.x() - 16.0),
+        &text.fit(&hint, 13.0, (l.suspend_btn.x() - f.x() - 16.0).max(80.0)),
         f.x(),
         f.bottom() - 18.0,
         13.0,
@@ -1454,6 +1537,41 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     );
 
     let has_sel = app.selected.is_some();
+    // Suspend/Resume + priority steppers (reversible actions,
+    // neutral styling; End/Force stay danger).
+    let stopped = app
+        .selected_row()
+        .map(|r| matches!(r.proc.state, 'T' | 't'))
+        .unwrap_or(false);
+    let nice = app.selected.and_then(process_nice);
+    let neutral = |p: &mut Painter, r: Rect, label: &str, enabled: bool| {
+        p.rounded_rect(
+            r,
+            10.0,
+            if enabled && r.contains(app.hover) {
+                t.control_hover
+            } else {
+                t.control
+            },
+        );
+        p.border(r, 10.0, 1.0, t.border);
+        text.draw_center(
+            p,
+            label,
+            r.center().x,
+            r.center().y + 5.0,
+            13.5,
+            if enabled { t.text } else { t.text_faint },
+        );
+    };
+    neutral(
+        p,
+        l.suspend_btn,
+        if stopped { "Resume" } else { "Suspend" },
+        has_sel,
+    );
+    neutral(p, l.prio_down_btn, "Priority -", has_sel && nice.is_some());
+    neutral(p, l.prio_up_btn, "Priority +", has_sel && nice.is_some());
     let end_armed = matches!(app.confirm, Some((_, KillSignal::Term)));
     let force_armed = matches!(app.confirm, Some((_, KillSignal::Kill)));
     // End task (filled danger).
@@ -1542,6 +1660,18 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32) {
         }
     }
     if app.tab != TabChoice::Processes {
+        return;
+    }
+    if l.suspend_btn.contains(pt) {
+        app.toggle_suspend();
+        return;
+    }
+    if l.prio_down_btn.contains(pt) {
+        app.step_priority(5);
+        return;
+    }
+    if l.prio_up_btn.contains(pt) {
+        app.step_priority(-5);
         return;
     }
     if l.end_btn.contains(pt) {
