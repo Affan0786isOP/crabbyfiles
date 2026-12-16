@@ -7,9 +7,9 @@
 //!
 //! - [`document`] — open model (file/bytes/sample), metadata,
 //!   thumbnails, page rendering delegation
-//! - [`scan`] — outline/bookmarks, Info metadata and page-text
-//!   extraction for uncompressed-object PDFs (honest scope in
-//!   the module docs; rendering itself handles far more)
+//! - [`scan`] — xref tables/streams + object streams,
+//!   outline/bookmarks, Info metadata and page-text extraction
+//!   (honest scope in the module docs)
 //! - [`cmap`] — ToUnicode CMap parsing so CID-keyed subset
 //!   fonts extract/search as real Unicode
 //! - [`view`] — page navigation, zoom/fit ladder, rotation
@@ -33,8 +33,9 @@
 //! - [`print`] — print settings + page-range parsing + full
 //!   job planning (odd/even, reverse, collation, booklet
 //!   imposition, N-up; spooler is a later platform slice)
-//! - [`sample`] — generated 3-page sample PDF for first run,
-//!   tests and screenshot QA
+//! - [`sample`] — generated sample PDFs (plain 3-page and
+//!   object-stream/xref-stream) for first run, tests and
+//!   screenshot QA
 //! - [`json`] — own minimal JSON for the sidecar files
 
 pub mod agent;

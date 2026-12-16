@@ -29,7 +29,9 @@ Export text, Notes .md, Rotate, Undo and Redo.
 QA hooks: `CRABBY_PDF_RENDER=/path/out.ppm` renders headless and
 exits, `CRABBY_PDF_DEMO=1` seeds annotations, fills the sample
 form and opens search, `CRABBY_PDF_DIALOG=forms|print|open`,
-`CRABBY_PDF_THEME=light|dark|glass`, `CRABBY_PDF_PAGE=n`.
+`CRABBY_PDF_THEME=light|dark|glass`, `CRABBY_PDF_PAGE=n`,
+`CRABBY_PDF_SAMPLE=objstm` opens the object-stream/xref-stream
+sample instead of the plain one.
 
 ## What works (P1)
 
@@ -86,10 +88,15 @@ form and opens search, `CRABBY_PDF_DIALOG=forms|print|open`,
 
 ## Honest limits
 
-- Outline/metadata/text scanning reads uncompressed indirect
-  objects. PDFs hiding catalog/outline/page objects in object
-  streams still render fully, but may show no outline and no
-  searchable text (the UI says so instead of faking it).
+- Outline/metadata/text/form scanning resolves xref tables and
+  xref streams (`/W`, entry types 0/1/2, `/Index`, `/Prev`,
+  hybrid `/XRefStm`) plus FlateDecode object streams (PNG/TIFF
+  predictors), so compressed catalog/outline/page/form objects
+  are visible to search, forms, bake and signing. Encrypted or
+  corrupt xref/object streams surface an honest scan error
+  instead of a fake empty outline/form; only FlateDecode is
+  decoded for xref/object streams (another filter there is an
+  error, not a silent skip).
 - Fonts without a ToUnicode CMap fall back to WinAnsi-ish byte
   decoding (clean for standard fonts, approximate otherwise),
   and text inside Form XObjects (`Do`) is not extracted yet.
@@ -101,8 +108,7 @@ form and opens search, `CRABBY_PDF_DIALOG=forms|print|open`,
 - Print is a validated setup model; OS spooler output (GDI/CUPS/
   macOS) is a later platform slice.
 - No signatures or text editing; form filling is model + XFDF/FDF
-  hand-off until appearance-stream write-back lands. Form field
-  objects hidden in object streams are reported, not guessed.
+  hand-off until appearance-stream write-back lands.
 
 ## Layout
 
@@ -112,7 +118,7 @@ form and opens search, `CRABBY_PDF_DIALOG=forms|print|open`,
 - `src/view.rs` — navigation, zoom/fit, rotation
 - `src/search.rs`, `src/annotations.rs`, `src/recent.rs`,
   `src/print.rs` — feature models, all unit-tested
-- `src/sample.rs` — generated sample PDF
+- `src/sample.rs` — generated sample PDFs (plain + object-stream)
 - `src/outline_nav.rs` — outline breadcrumb/section spans/progress,
   next/prev section, outline search, collapse visibility, search-hit
   grouping by page and snippet highlight segments (results list

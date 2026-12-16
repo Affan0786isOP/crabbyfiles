@@ -17,7 +17,9 @@
 //! QA hooks: CRABBY_PDF_RENDER=/path/out.ppm renders headless
 //! and exits; CRABBY_PDF_DEMO=1 seeds annotations, fills the
 //! sample form and opens search; CRABBY_PDF_DIALOG=forms|print|open
-//! opens a dialog; CRABBY_PDF_THEME=light|dark|glass.
+//! opens a dialog; CRABBY_PDF_THEME=light|dark|glass;
+//! CRABBY_PDF_SAMPLE=objstm opens the object-stream/xref-stream
+//! sample instead of the plain one.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -1033,7 +1035,7 @@ fn draw_sidebar(app: &mut App, text: &Text, p: &mut Painter, h: f32) {
                 let msg = if app.doc.scan_complete() {
                     "This document has no outline."
                 } else {
-                    "Outline is stored in compressed objects; rendering still works, bookmarks unavailable in P1."
+                    "Outline unavailable: the document structure could not be fully read (see status). Rendering still works."
                 };
                 wrap_text(
                     text,
@@ -2345,6 +2347,12 @@ fn main() {
     let (file, theme) = parse_args();
     let text = Text::load();
     let mut app = App::new(theme, Document::sample());
+    if file.is_none() && std::env::var("CRABBY_PDF_SAMPLE").as_deref() == Ok("objstm") {
+        match Document::open_bytes(&crabby_pdf::sample::compressed_sample_pdf()) {
+            Ok(doc) => app.open_document(doc),
+            Err(e) => app.status = format!("compressed sample failed to open: {e}"),
+        }
+    }
     match file {
         Some(path) => app.open_path(path),
         None => {

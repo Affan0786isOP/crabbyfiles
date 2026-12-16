@@ -1,10 +1,11 @@
 //! AcroForm fields: parse, inspect, fill (validated), and export /
 //! import values as XFDF and FDF.
 //!
-//! Honest scope, same as [`crate::scan`]: field dictionaries in
-//! *uncompressed* indirect objects. Forms whose field objects live
-//! in object streams render in the viewer but are reported as
-//! [`FormError::NoVisibleFields`] here rather than guessed at.
+//! Field dictionaries resolve through [`crate::scan`]'s object
+//! map, so fields inside FlateDecode object streams behind an
+//! xref stream parse exactly like uncompressed ones. Encrypted
+//! or structurally corrupt files surface the scan error rather
+//! than a fake empty form.
 //! XFA forms are detected (`/XFA`) and reported, not filled.
 //! Writing filled values back into the PDF bytes is a later slice
 //! (it needs appearance-stream regeneration to look right in other
@@ -16,7 +17,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use crate::annotations::PageRect;
-use crate::scan::{decode_pdf_string, scan};
+use crate::scan::{decode_pdf_string, object_set, scan};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FormError(pub String);
@@ -372,39 +373,6 @@ fn pdf_string(s: &str) -> String {
 
 // ------------------------------------------------------------- parsing
 
-/// Uncompressed indirect objects: num -> dict text.
-fn parse_objects(data: &[u8]) -> BTreeMap<u32, String> {
-    let text = String::from_utf8_lossy(data);
-    let mut objects = BTreeMap::new();
-    let mut i = 0;
-    while i < text.len() {
-        let Some(rel) = text[i..].find(" obj") else {
-            break;
-        };
-        let obj_at = i + rel;
-        let head = &text[..obj_at];
-        let mut parts = head.rsplitn(3, |c: char| c.is_whitespace());
-        let gen = parts.next().unwrap_or("");
-        let num = parts.next().unwrap_or("");
-        let (Ok(num), Ok(_)) = (num.parse::<u32>(), gen.parse::<u32>()) else {
-            i = obj_at + 4;
-            continue;
-        };
-        let body_start = obj_at + 4;
-        let Some(end_rel) = text[body_start..].find("endobj") else {
-            break;
-        };
-        let body = &text[body_start..body_start + end_rel];
-        let dict = match body.find("stream") {
-            Some(s) if body[..s].contains(">>") => &body[..s],
-            _ => body,
-        };
-        objects.insert(num, dict.trim().to_string());
-        i = body_start + end_rel + 6;
-    }
-    objects
-}
-
 /// Value text after `/Key` in a dict (up to the next `/Key` at the
 /// same nesting, or `>>`). Deliberately small: field dicts are
 /// shallow, and nested dicts only appear in /DA-adjacent keys we
@@ -641,14 +609,15 @@ fn parse_value(raw: &str, kind: FieldKind) -> FieldValue {
 }
 
 /// Parse the AcroForm of a PDF. `Ok` with zero fields means the
-/// document genuinely has no form; object-stream-hidden fields
-/// surface as an error only when an `/AcroForm` exists but no
-/// field objects are visible.
+/// document genuinely has no form. An encrypted/corrupt file,
+/// or an `/AcroForm` whose field objects cannot be resolved,
+/// is an error — never a fake empty form.
 pub fn parse_form(data: &[u8]) -> Result<Form> {
     if !data.starts_with(b"%PDF-") {
         return err("not a PDF file");
     }
-    let objects = parse_objects(data);
+    let set = object_set(data);
+    let objects = &set.dicts;
     let scanned = scan(data);
     // Widget ref -> page index, via each page's /Annots.
     let mut widget_page: BTreeMap<u32, usize> = BTreeMap::new();
@@ -661,20 +630,28 @@ pub fn parse_form(data: &[u8]) -> Result<Form> {
             }
         }
     }
-    // Find the catalog's /AcroForm (inline dict or ref).
+    // Find the catalog's /AcroForm (inline dict or ref). The
+    // trailer /Root catalog wins; a /Type /Catalog scan is the
+    // fallback for broken trailers.
+    let catalog = set.root.and_then(|r| objects.get(&r)).or_else(|| {
+        objects
+            .values()
+            .find(|dict| dict.contains("/Type /Catalog") || dict.contains("/Type/Catalog"))
+    });
     let mut acro: Option<String> = None;
-    for dict in objects.values() {
-        if dict.contains("/Type /Catalog") || dict.contains("/Type/Catalog") {
-            if let Some(value) = dict_value(dict, "AcroForm") {
-                if let Some(r) = parse_refs(value).first() {
-                    acro = objects.get(r).cloned();
-                } else if value.contains("<<") {
-                    acro = Some(value.to_string());
-                }
+    if let Some(dict) = catalog {
+        if let Some(value) = dict_value(dict, "AcroForm") {
+            if let Some(r) = parse_refs(value).first() {
+                acro = objects.get(r).cloned();
+            } else if value.contains("<<") {
+                acro = Some(value.to_string());
             }
         }
     }
     let Some(acro) = acro else {
+        if let Some(error) = &set.error {
+            return err(error.clone());
+        }
         return Ok(Form::default());
     };
     let mut form = Form {
@@ -687,10 +664,19 @@ pub fn parse_form(data: &[u8]) -> Result<Form> {
         .map(parse_refs)
         .unwrap_or_default();
     if roots.is_empty() && !form.has_xfa {
-        return err("AcroForm present but no visible field objects (object streams?)");
+        return err(match &set.error {
+            Some(error) => format!("AcroForm present but its fields are unreadable: {error}"),
+            None => "AcroForm present but no field objects".to_string(),
+        });
     }
     for root in roots {
-        collect_field(root, "", None, 0, &objects, &widget_page, &mut form.fields);
+        collect_field(root, "", None, 0, objects, &widget_page, &mut form.fields);
+    }
+    if form.fields.is_empty() && !form.has_xfa {
+        return err(match &set.error {
+            Some(error) => format!("AcroForm fields are unreadable: {error}"),
+            None => "AcroForm field objects could not be resolved".to_string(),
+        });
     }
     Ok(form)
 }
@@ -865,6 +851,43 @@ mod tests {
             "<< /Type /Annot /Subtype /Widget /Rect [72 660 90 678] /Parent 6 0 R >>",
             "<< /FT /Tx /T (city) /V (Bethlehem) /Ff 4096 >>",
         ])
+    }
+
+    #[test]
+    fn parses_field_inside_object_stream() {
+        // Catalog, AcroForm, field and widget are all in the
+        // ObjStm behind an xref stream.
+        let form = parse_form(&crate::sample::compressed_sample_pdf()).unwrap();
+        assert!(form.need_appearances);
+        let field = form.field("full_name").expect("ObjStm field visible");
+        assert_eq!(field.kind, FieldKind::Text);
+        assert!(field.required);
+        assert_eq!(field.value, FieldValue::Text("Ada Lovelace".into()));
+        assert_eq!(field.tooltip.as_deref(), Some("Your full name"));
+        assert_eq!(field.widgets.len(), 1);
+        assert_eq!(field.widgets[0].0, 0);
+    }
+
+    #[test]
+    fn corrupt_or_encrypted_form_is_an_error_not_empty() {
+        let pdf = crate::sample::compressed_sample_pdf();
+        let text = String::from_utf8_lossy(&pdf).into_owned();
+        // Encrypted: /Encrypt in the xref stream dict.
+        let at = text.find("/Root 1 0 R").unwrap();
+        let mut encrypted = pdf[..at].to_vec();
+        encrypted.extend_from_slice(b"/Encrypt 99 0 R ");
+        encrypted.extend_from_slice(&pdf[at..]);
+        let e = parse_form(&encrypted).unwrap_err();
+        assert!(e.0.contains("encrypted"), "{e}");
+        // Corrupt ObjStm payload.
+        let mut corrupt = pdf.clone();
+        let dict_at = text.find("/Type /ObjStm").unwrap();
+        let stream_at = text[dict_at..].find("stream\n").unwrap() + dict_at + 7;
+        for i in 0..16 {
+            corrupt[stream_at + 4 + i] ^= 0xff;
+        }
+        let e = parse_form(&corrupt).unwrap_err();
+        assert!(e.0.contains("object stream 15"), "{e}");
     }
 
     #[test]
