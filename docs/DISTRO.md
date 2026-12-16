@@ -15,7 +15,7 @@ tree (catalog count, installer test count, hook/probe/harness
 markers, workflow, package list).
 
 - Debian trixie live-build profile shipping the full suite:
-  `packaging/suite-apps.tsv` is the single catalog, 39 binaries,
+  `packaging/suite-apps.tsv` is the single catalog, 40 binaries,
   staged by `stage-suite.sh` with generated desktop entries;
   LightDM autologins the live user into the Crabby xsessions
   entry, Openbox is the WM underneath, Crabby Shell is the

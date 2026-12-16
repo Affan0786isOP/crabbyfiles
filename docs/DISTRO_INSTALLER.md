@@ -8,7 +8,7 @@ before any real install are at the bottom; until they pass,
 
 <!-- current-state:start -->
 Current state: the catalog (`packaging/suite-apps.tsv`) holds
-39 binaries including `crabby-installer`; the persistence
+40 binaries including `crabby-installer`; the persistence
 three-boot QEMU harness
 (`packaging/distro/qemu-persistence-test.sh`) is implemented
 with validator-tested guest probe and fixture image, but a
@@ -84,7 +84,7 @@ Catalog: `packaging/suite-apps.tsv` row `installer`
 the ISO ship it; the live session adds a visible
 "Install Crabby Linux (prototype)" entry
 (`crabby-installer-live.desktop`). The catalog currently holds
-39 binaries in total.
+40 binaries in total.
 
 ## Generated config bundle and deep validation (overnight6)
 
@@ -208,7 +208,7 @@ Light/Dark/Glass for partitions and Light for every step:
   persistence defaults/conf checker/typed confirmation/refusals,
   first-boot once-per-home/opt-out/settings generation.
 - `packaging/distro/validate-distro.sh` — catalog exact-set
-  (39 binaries), installer NoDisplay + live entry, first-boot
+  (40 binaries), installer NoDisplay + live entry, first-boot
   preference/fallback/once/opt-out, GRUB/isolinux persistent
   entry idempotence and default-entry isolation over the
   checked-in menu fixtures, persistence checker over good/bad

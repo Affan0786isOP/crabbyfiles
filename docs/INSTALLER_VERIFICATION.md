@@ -22,7 +22,7 @@ python3 tools/signing/test_generate_winget.py
 python3 packaging/test-packaging.py
 ```
 
-- `check-suite-catalog.py`: `packaging/suite-apps.tsv` (39 rows)
+- `check-suite-catalog.py`: `packaging/suite-apps.tsv` (40 rows)
   agrees with the workspace binary crates, the `.iss`
   components/files/icons/deselect sweep, the Linux suite
   `.desktop` files, and every repeated version string.
