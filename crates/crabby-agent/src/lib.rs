@@ -5,20 +5,29 @@
 //! deny-by-default grants, confirmation prompts, dry-run
 //! plans, an audit log, and undo ids — exposed to agents via
 //! MCP over stdio ([`mcp`]) and to local processes via an
-//! authenticated Unix-socket IPC ([`ipc`]). No network
-//! listener exists in this crate.
+//! authenticated Unix-socket IPC ([`ipc`]). Both transports go
+//! through the host gate ([`host`]): host-owned sessions,
+//! transport-derived actor identity, and single-use,
+//! plan-bound confirmation tokens the agent cannot
+//! self-approve. No network listener exists in this crate.
 //!
-//! See `docs/AGENT_BUS.md` for the operator/agent guide.
+//! See `docs/AGENT_BUS.md` for the operator/agent guide and
+//! `docs/AGENT_MCP_HOST.md` for the host security model.
 
 pub mod apps;
 pub mod bus;
+pub mod host;
 pub mod ipc;
 pub mod json;
 pub mod mcp;
 
 pub use bus::{
-    ActionDescriptor, AuditEntry, AuditOutcome, BusError, CallOptions, Prompt, Registry,
-    SemanticApp,
+    ActionDescriptor, AuditEntry, AuditOutcome, BusError, CallOptions, PlannedAction, Prompt,
+    Registry, SemanticApp,
+};
+pub use host::{
+    ApprovalDecision, ApprovalRequest, ApprovalStatus, ConfirmationToken, Host, HostError,
+    PendingPlan, PendingSummary, RequestOutcome, SessionId,
 };
 pub use json::Json;
 
@@ -36,7 +45,20 @@ pub struct HostOptions {
     pub allow_content_search: bool,
     /// Grant patterns: `readonly`, `files.*`, `files.list`, `*`.
     pub grants: Vec<String>,
+    /// Deprecated for agent transports: caller-asserted
+    /// confirmation is never honored behind the host gate.
+    /// Kept only for in-process CLI/demo registry use.
     pub trust_client_confirmation: bool,
+    /// Host pre-approval policy: the host approver approves
+    /// every planned confirmation-gated mutation in the
+    /// session. This is a host decision made at launch, not
+    /// something an agent can request; tokens stay single-use
+    /// and plan-bound. Appropriate only when the operator
+    /// accepts unattended mutations within the grants.
+    pub preapprove_confirmations: bool,
+    /// Confirmation token lifetime in seconds (clamped by the
+    /// host gate). `None` uses the default.
+    pub confirmation_ttl_secs: Option<i64>,
     pub audit_file: Option<PathBuf>,
     pub trash_dir: Option<PathBuf>,
     pub export_root: Option<PathBuf>,
@@ -68,6 +90,14 @@ impl HostOptions {
                 "--allow-trash" => opts.allow_trash = true,
                 "--allow-content-search" => opts.allow_content_search = true,
                 "--trust-client-confirmation" => opts.trust_client_confirmation = true,
+                "--preapprove-confirmations" => opts.preapprove_confirmations = true,
+                "--confirmation-ttl" => {
+                    opts.confirmation_ttl_secs = Some(
+                        value(&opts)?
+                            .parse()
+                            .map_err(|_| "--confirmation-ttl requires seconds".to_string())?,
+                    )
+                }
                 "--audit-file" => opts.audit_file = Some(value(&opts)?.into()),
                 "--trash-dir" => opts.trash_dir = Some(value(&opts)?.into()),
                 "--export-root" => opts.export_root = Some(value(&opts)?.into()),
@@ -118,6 +148,29 @@ impl HostOptions {
         }
         Ok(registry)
     }
+
+    /// Build the host gate transports must use: registry plus
+    /// session/token policy. Client-confirmation trust is
+    /// disabled by the gate regardless of host options;
+    /// `--preapprove-confirmations` installs a host approver
+    /// that approves every planned mutation.
+    pub fn build_host(&self) -> Result<Host, BusError> {
+        let mut host = Host::new(self.build_registry()?);
+        if let Some(ttl) = self.confirmation_ttl_secs {
+            host.set_confirmation_ttl(ttl);
+        }
+        if self.preapprove_confirmations {
+            host.set_approver(Box::new(|_| ApprovalDecision::Approve));
+        }
+        Ok(host)
+    }
+
+    /// Open the transport session for these options: actor and
+    /// grants come from the host's launch flags, never from
+    /// agent input.
+    pub fn open_session(&self, host: &mut Host) -> Result<SessionId, HostError> {
+        host.open_session(self.actor.clone(), self.grants.clone())
+    }
 }
 
 pub fn usage() -> &'static str {
@@ -129,7 +182,9 @@ pub fn usage() -> &'static str {
      \x20 --allow-all          grant every action (confirmation still applies)\n\
      \x20 --allow-trash        enable files.trash (needs a read-write root)\n\
      \x20 --allow-content-search  enable content: search phrases\n\
-     \x20 --trust-client-confirmation  honor client _confirmed:true\n\
+     \x20 --preapprove-confirmations  host approves every planned mutation (unattended; tokens stay single-use)\n\
+     \x20 --confirmation-ttl SECS  confirmation token lifetime (default 120)\n\
+     \x20 --trust-client-confirmation  deprecated: ignored by MCP/IPC host gate (in-process CLI only)\n\
      \x20 --audit-file FILE    append audit JSON lines\n\
      \x20 --trash-dir DIR      agent trash directory\n\
      \x20 --export-root DIR    confine paint.export here (default: first --root-rw)\n\

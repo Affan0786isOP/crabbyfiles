@@ -1,0 +1,1031 @@
+//! Host-owned sessions and single-use confirmation tokens.
+//!
+//! This is the security gate every agent-facing transport
+//! (MCP stdio, local IPC) must go through. It exists because
+//! the layer below it — [`Registry::call`] and the per-app
+//! facades — takes `actor`, grants, and a `confirmed: bool`
+//! from its caller. That is fine for in-process host code
+//! (the CLI, the demo) and fatal if a transport forwards
+//! agent-supplied fields into it: an agent that can write
+//! `_confirmed: true`, `actor: "admin"`, or
+//! `permissions: ["*"]` into its own tool arguments would be
+//! approving and authorizing itself.
+//!
+//! The model here removes every agent-writable security field:
+//!
+//! - **Sessions are host-owned.** The host opens a session with
+//!   an actor label and grant patterns; both live in private
+//!   fields. The transport binds one session per connection
+//!   (stdio process, IPC server) and the agent cannot name,
+//!   switch, or widen it — session/actor/permission fields in
+//!   tool arguments are stripped before planning or hashing.
+//!   Effective grants are the intersection of the registry's
+//!   grants and the session's grants.
+//! - **Confirmation is a two-step, host-approved token.**
+//!   Requesting a confirmation-gated mutation validates and
+//!   plans it, then returns the plan plus a random single-use
+//!   token bound to the plan hash, the session, the actor, the
+//!   exact action and arguments, and an expiry (default
+//!   [`DEFAULT_CONFIRMATION_TTL_SECS`]). Only the token's
+//!   SHA-256 hash is kept in memory.
+//! - **Issuance is not approval.** A freshly issued token is
+//!   `Pending` and cannot execute anything. It becomes
+//!   executable only through a host-side decision the agent
+//!   channel cannot reach: the approver callback the host
+//!   installs ([`Host::set_approver`], e.g. a GUI prompt or an
+//!   explicit host pre-approval policy), or a later host call
+//!   to [`Host::approve`]. There is deliberately no tool, IPC
+//!   action, or argument that maps to approval. Presenting the
+//!   token early is rejected without consuming it, so an agent
+//!   can execute once the human has approved.
+//! - **Execution consumes.** [`Host::execute`] re-checks the
+//!   session binding, expiry, approval state, and plan hash
+//!   against the presented action/arguments, then consumes the
+//!   token *before* running the stored action with the stored
+//!   arguments. Replay, expiry, plan substitution, and
+//!   wrong-session presentation are distinct audited errors.
+//!
+//! See `docs/AGENT_MCP_HOST.md` for the threat model and the
+//! remaining wiring (GUI approval prompt, Windows named pipe).
+
+use crate::bus::{ActionDescriptor, AuditOutcome, BusError, CallOptions, Registry};
+use crate::json::Json;
+
+/// Default lifetime of a confirmation token, in seconds.
+pub const DEFAULT_CONFIRMATION_TTL_SECS: i64 = 120;
+/// Bounds for a host-configured token lifetime.
+pub const MIN_CONFIRMATION_TTL_SECS: i64 = 5;
+pub const MAX_CONFIRMATION_TTL_SECS: i64 = 600;
+/// Cap on simultaneously live (unexpired, unconsumed) tokens,
+/// so a requesting agent cannot grow host memory without
+/// bound. Expired records are swept before this is enforced.
+pub const MAX_PENDING_CONFIRMATIONS: usize = 64;
+
+/// Argument keys that assert identity, authority, or approval.
+/// Stripped from every agent request before planning, hashing,
+/// or dispatch, on every transport: an agent writing these is
+/// at best confused and at worst attempting self-approval, and
+/// neither may influence the outcome. None of the suite's
+/// action schemas use these names for real arguments.
+pub const RESERVED_ARGUMENT_KEYS: &[&str] = &[
+    "_confirmed",
+    "confirmed",
+    "_approved",
+    "approved",
+    "actor",
+    "_actor",
+    "permissions",
+    "_permissions",
+    "grants",
+    "_grants",
+    "session",
+    "session_id",
+    "_session_id",
+    "_dry_run",
+    "dry_run",
+    "_confirmation_token",
+    "confirmation_token",
+];
+
+/// Remove reserved keys from an arguments object (non-objects
+/// pass through untouched; the app layer rejects them).
+pub fn strip_reserved_arguments(args: &Json) -> Json {
+    match args {
+        Json::Obj(map) => Json::Obj(
+            map.iter()
+                .filter(|(key, _)| !RESERVED_ARGUMENT_KEYS.contains(&key.as_str()))
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Opaque host-issued session identifier. The agent never
+/// presents it — the transport holds it — so it is an audit
+/// and binding label, not a credential.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct SessionId(String);
+
+impl SessionId {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for SessionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::fmt::Debug for SessionId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SessionId({})", self.0)
+    }
+}
+
+/// A single-use confirmation token, returned to the agent with
+/// the plan it is bound to. The token alone authorizes
+/// nothing: execution additionally requires host approval of
+/// that exact plan, in the same session, before expiry.
+/// `Debug` is redacted so tokens do not leak into logs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ConfirmationToken(String);
+
+impl ConfirmationToken {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for ConfirmationToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ConfirmationToken(<redacted>)")
+    }
+}
+
+/// Host decision for one planned mutation, returned by the
+/// approver callback. `Defer` leaves the token pending for a
+/// later [`Host::approve`] / [`Host::deny`] host call (the
+/// asynchronous GUI prompt shape).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalDecision {
+    Approve,
+    Deny,
+    Defer,
+}
+
+/// Approval state of an issued confirmation token.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ApprovalStatus {
+    Pending,
+    Approved,
+    Denied,
+}
+
+impl ApprovalStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            ApprovalStatus::Pending => "pending",
+            ApprovalStatus::Approved => "approved",
+            ApprovalStatus::Denied => "denied",
+        }
+    }
+}
+
+/// What the host approver is asked to decide. Everything here
+/// is host-derived (session, actor) or host-validated (plan);
+/// `arguments` are the agent's, already stripped of reserved
+/// keys, shown so the human approves exactly what will run.
+/// `token` is the handle for a deferred decision: an approver
+/// returning [`ApprovalDecision::Defer`] (async GUI prompt)
+/// keeps it and later calls [`Host::approve`]/[`Host::deny`].
+#[derive(Clone, Debug)]
+pub struct ApprovalRequest {
+    pub token: ConfirmationToken,
+    pub session_id: SessionId,
+    pub actor: String,
+    pub action_id: String,
+    pub description: String,
+    pub plan: String,
+    pub plan_hash: String,
+    pub arguments: Json,
+    pub expires_at: i64,
+}
+
+/// A planned mutation awaiting (or carrying) host approval.
+/// Returned to the agent by the transport; executing it
+/// requires presenting `token` back through the same session
+/// after host approval.
+#[derive(Clone, Debug)]
+pub struct PendingPlan {
+    pub action_id: String,
+    pub plan: String,
+    pub plan_hash: String,
+    pub token: ConfirmationToken,
+    pub expires_at: i64,
+    pub status: ApprovalStatus,
+}
+
+/// Host-side view of one live confirmation, for an approval
+/// UI listing what is waiting. No token: only its hash is
+/// stored, so a listing cannot re-issue it — approval uses
+/// the token captured by the approver callback at request
+/// time.
+#[derive(Clone)]
+pub struct PendingSummary {
+    pub session_id: SessionId,
+    pub actor: String,
+    pub action_id: String,
+    pub plan: String,
+    pub plan_hash: String,
+    pub expires_at: i64,
+    pub status: ApprovalStatus,
+}
+
+impl std::fmt::Debug for PendingSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingSummary")
+            .field("session_id", &self.session_id)
+            .field("actor", &self.actor)
+            .field("action_id", &self.action_id)
+            .field("plan", &self.plan)
+            .field("plan_hash", &self.plan_hash)
+            .field("expires_at", &self.expires_at)
+            .field("status", &self.status)
+            .finish()
+    }
+}
+
+/// Outcome of one agent request through the host gate.
+#[derive(Debug)]
+pub enum RequestOutcome {
+    /// Ran immediately (read-only or ungated action).
+    Completed(Json),
+    /// Plan only; nothing executed, no token issued, the
+    /// approver was not consulted.
+    DryRun {
+        action_id: String,
+        plan: String,
+        mutates: bool,
+        requires_confirmation: bool,
+    },
+    /// Confirmation-gated mutation planned; execute by
+    /// presenting the token after host approval.
+    Confirmation(PendingPlan),
+}
+
+impl RequestOutcome {
+    /// Transport-neutral rendering: `(is_error, structured)`.
+    /// A pending confirmation is an error the agent must not
+    /// retry blindly (`needs_confirmation`, token attached); an
+    /// approved-but-unexecuted plan is a success-shaped step
+    /// (`approved_pending_execution`) telling the agent to
+    /// re-present the token; a denial is a terminal error and
+    /// the dead token is not exposed.
+    pub fn to_json(&self) -> (bool, Json) {
+        match self {
+            RequestOutcome::Completed(result) => (false, result.clone()),
+            RequestOutcome::DryRun {
+                action_id,
+                plan,
+                mutates,
+                requires_confirmation,
+            } => (
+                false,
+                Json::obj(vec![
+                    ("dry_run", Json::Bool(true)),
+                    ("action", Json::s(action_id)),
+                    ("plan", Json::s(plan)),
+                    ("mutates", Json::Bool(*mutates)),
+                    ("requires_confirmation", Json::Bool(*requires_confirmation)),
+                ]),
+            ),
+            RequestOutcome::Confirmation(pending) => match pending.status {
+                ApprovalStatus::Denied => (
+                    true,
+                    Json::obj(vec![
+                        ("code", Json::s("confirmation_denied")),
+                        (
+                            "message",
+                            Json::s(format!(
+                                "host denied confirmation for {}: {}",
+                                pending.action_id, pending.plan
+                            )),
+                        ),
+                        ("action", Json::s(&pending.action_id)),
+                        ("plan", Json::s(&pending.plan)),
+                        ("plan_hash", Json::s(&pending.plan_hash)),
+                        ("status", Json::s("denied")),
+                    ]),
+                ),
+                ApprovalStatus::Pending | ApprovalStatus::Approved => {
+                    let approved = pending.status == ApprovalStatus::Approved;
+                    (
+                        !approved,
+                        Json::obj(vec![
+                            (
+                                "code",
+                                Json::s(if approved {
+                                    "approved_pending_execution"
+                                } else {
+                                    "needs_confirmation"
+                                }),
+                            ),
+                            (
+                                "message",
+                                Json::s(if approved {
+                                    "host approved this exact plan; re-call with \
+                                     _confirmation_token to execute it once"
+                                } else {
+                                    "host approval required for this exact plan; \
+                                     after approval, re-call with \
+                                     _confirmation_token before it expires"
+                                }),
+                            ),
+                            ("action", Json::s(&pending.action_id)),
+                            ("plan", Json::s(&pending.plan)),
+                            ("plan_hash", Json::s(&pending.plan_hash)),
+                            ("confirmation_token", Json::s(pending.token.as_str())),
+                            ("expires_at", Json::Num(pending.expires_at as f64)),
+                            ("status", Json::s(pending.status.label())),
+                        ]),
+                    )
+                }
+            },
+        }
+    }
+}
+
+/// Failure at the host gate. `code()` values are stable for
+/// transports; confirmation failures are deliberately
+/// distinct so an agent (and an auditor) can tell replay,
+/// expiry, substitution, and wrong-session apart.
+#[derive(Debug)]
+pub enum HostError {
+    Bus(BusError),
+    UnknownSession,
+    SessionRevoked,
+    ConfirmationUnknown,
+    ConfirmationReplayed,
+    ConfirmationExpired,
+    ConfirmationPlanMismatch,
+    ConfirmationWrongSession,
+    ConfirmationNotApproved { plan: String },
+    ConfirmationDenied,
+    TooManyPending,
+    RandomnessUnavailable,
+}
+
+impl HostError {
+    pub fn code(&self) -> &'static str {
+        match self {
+            HostError::Bus(e) => e.code(),
+            HostError::UnknownSession => "unknown_session",
+            HostError::SessionRevoked => "session_revoked",
+            HostError::ConfirmationUnknown => "confirmation_unknown",
+            HostError::ConfirmationReplayed => "confirmation_replayed",
+            HostError::ConfirmationExpired => "confirmation_expired",
+            HostError::ConfirmationPlanMismatch => "confirmation_plan_mismatch",
+            HostError::ConfirmationWrongSession => "confirmation_wrong_session",
+            HostError::ConfirmationNotApproved { .. } => "needs_confirmation",
+            HostError::ConfirmationDenied => "confirmation_denied",
+            HostError::TooManyPending => "too_many_pending_confirmations",
+            HostError::RandomnessUnavailable => "randomness_unavailable",
+        }
+    }
+
+    pub fn is_denial(&self) -> bool {
+        match self {
+            HostError::Bus(e) => e.is_denial(),
+            HostError::RandomnessUnavailable => false,
+            _ => true,
+        }
+    }
+
+    pub fn to_json(&self) -> Json {
+        let mut pairs = vec![
+            ("code", Json::s(self.code())),
+            ("message", Json::s(self.to_string())),
+        ];
+        if let HostError::ConfirmationNotApproved { plan } = self {
+            pairs.push(("plan", Json::s(plan)));
+        }
+        Json::obj(pairs)
+    }
+}
+
+impl std::fmt::Display for HostError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HostError::Bus(e) => write!(f, "{e}"),
+            HostError::UnknownSession => write!(f, "unknown host session"),
+            HostError::SessionRevoked => write!(f, "host session revoked"),
+            HostError::ConfirmationUnknown => {
+                write!(f, "unknown confirmation token")
+            }
+            HostError::ConfirmationReplayed => {
+                write!(f, "confirmation token was already used")
+            }
+            HostError::ConfirmationExpired => {
+                write!(f, "confirmation token expired; request a new plan")
+            }
+            HostError::ConfirmationPlanMismatch => write!(
+                f,
+                "confirmation token is bound to a different action or arguments"
+            ),
+            HostError::ConfirmationWrongSession => {
+                write!(f, "confirmation token belongs to a different session")
+            }
+            HostError::ConfirmationNotApproved { plan } => {
+                write!(f, "host approval required: {plan}")
+            }
+            HostError::ConfirmationDenied => {
+                write!(f, "host denied this confirmation")
+            }
+            HostError::TooManyPending => write!(
+                f,
+                "too many pending confirmations; approve, deny, or let some expire"
+            ),
+            HostError::RandomnessUnavailable => {
+                write!(f, "OS randomness unavailable; refusing to issue a token")
+            }
+        }
+    }
+}
+impl std::error::Error for HostError {}
+
+impl From<BusError> for HostError {
+    fn from(e: BusError) -> HostError {
+        HostError::Bus(e)
+    }
+}
+
+/// One host-owned session. Actor and grants are private and
+/// immutable for the session's life; changing either means
+/// revoking and opening a new session, which also invalidates
+/// its pending tokens.
+struct Session {
+    id: SessionId,
+    actor: String,
+    grants: Vec<String>,
+    revoked: bool,
+}
+
+/// Stored confirmation. Only the token hash is kept; the
+/// action and arguments are the exact values that were
+/// planned and approved, and execution runs these, not
+/// whatever the agent re-presents.
+struct Pending {
+    token_hash: String,
+    session_id: SessionId,
+    actor: String,
+    action_id: String,
+    arguments: Json,
+    plan: String,
+    plan_hash: String,
+    expires_at: i64,
+    status: ApprovalStatus,
+    consumed: bool,
+}
+
+/// The host gate: one registry, host-owned sessions, pending
+/// confirmation tokens, and the host approver. Not `Sync` —
+/// serialize transports through one instance so audit order
+/// and token state stay coherent.
+pub struct Host {
+    registry: Registry,
+    sessions: Vec<Session>,
+    pending: Vec<Pending>,
+    approver: Option<Box<dyn FnMut(&ApprovalRequest) -> ApprovalDecision>>,
+    ttl_secs: i64,
+}
+
+impl Host {
+    /// Wrap a registry. Client-confirmation trust is
+    /// force-disabled: behind this gate, no caller assertion
+    /// can approve a mutation, whatever the registry was
+    /// configured with for in-process use.
+    pub fn new(mut registry: Registry) -> Host {
+        registry.set_trust_client_confirmation(false);
+        Host {
+            registry,
+            sessions: Vec::new(),
+            pending: Vec::new(),
+            approver: None,
+            ttl_secs: DEFAULT_CONFIRMATION_TTL_SECS,
+        }
+    }
+
+    /// The wrapped registry (audit log, descriptors). Host
+    /// code only; never hand this to a transport.
+    pub fn registry(&self) -> &Registry {
+        &self.registry
+    }
+
+    /// Mutable registry access for crate-internal transport
+    /// bookkeeping (auditing unauthenticated requests). Not
+    /// public: handing a transport the registry would let it
+    /// bypass this gate.
+    pub(crate) fn registry_mut(&mut self) -> &mut Registry {
+        &mut self.registry
+    }
+
+    /// Set the confirmation token lifetime, clamped to
+    /// [`MIN_CONFIRMATION_TTL_SECS`]..=[`MAX_CONFIRMATION_TTL_SECS`].
+    pub fn set_confirmation_ttl(&mut self, secs: i64) {
+        self.ttl_secs = secs.clamp(MIN_CONFIRMATION_TTL_SECS, MAX_CONFIRMATION_TTL_SECS);
+    }
+
+    pub fn confirmation_ttl(&self) -> i64 {
+        self.ttl_secs
+    }
+
+    /// Install the host approver, consulted synchronously when
+    /// a confirmation-gated mutation is planned. This is the
+    /// GUI prompt / operator policy hook; it is host code and
+    /// unreachable from the agent channel. Without an approver,
+    /// tokens stay pending until [`Host::approve`].
+    pub fn set_approver(&mut self, approver: Box<dyn FnMut(&ApprovalRequest) -> ApprovalDecision>) {
+        self.approver = Some(approver);
+    }
+
+    /// Open a session with a host-chosen actor label and grant
+    /// patterns (`files.list`, `clock.*`, `readonly`, `*`).
+    /// Grants intersect with the registry's; an empty grant
+    /// list can only read the `bus.actions`/`bus.audit` meta
+    /// actions.
+    pub fn open_session(
+        &mut self,
+        actor: impl Into<String>,
+        grants: Vec<String>,
+    ) -> Result<SessionId, HostError> {
+        let id = SessionId(format!("sess_{}", random_hex(16)?));
+        self.sessions.push(Session {
+            id: id.clone(),
+            actor: actor.into(),
+            grants,
+            revoked: false,
+        });
+        Ok(id)
+    }
+
+    /// Revoke a session and drop its pending tokens. Later
+    /// requests on it are refused and audited.
+    pub fn revoke_session(&mut self, session: &SessionId) {
+        if let Some(found) = self.sessions.iter_mut().find(|s| &s.id == session) {
+            found.revoked = true;
+        }
+        self.pending.retain(|p| &p.session_id != session);
+    }
+
+    /// Transport-derived actor for a session, for audit and
+    /// display. Never taken from agent input.
+    pub fn session_actor(&self, session: &SessionId) -> Option<&str> {
+        self.sessions
+            .iter()
+            .find(|s| &s.id == session)
+            .map(|s| s.actor.as_str())
+    }
+
+    /// Descriptors annotated with *effective* grant state for
+    /// this session (registry grants ∩ session grants). For
+    /// `bus.undo` the annotation is conservative: execution is
+    /// gated on the original action's grant at request time.
+    pub fn descriptors(&self, session: &SessionId) -> Vec<(ActionDescriptor, bool, String)> {
+        let grants = self
+            .sessions
+            .iter()
+            .find(|s| &s.id == session && !s.revoked)
+            .map(|s| s.grants.clone())
+            .unwrap_or_default();
+        self.registry
+            .descriptors()
+            .into_iter()
+            .map(|(desc, registry_allowed, reason)| {
+                let session_allowed = is_meta_read(&desc.id) || grants_allow(&grants, &desc);
+                let allowed = registry_allowed && session_allowed;
+                let reason = if allowed {
+                    reason
+                } else if !session_allowed {
+                    "not granted to this session (deny by default)".to_string()
+                } else {
+                    reason
+                };
+                (desc, allowed, reason)
+            })
+            .collect()
+    }
+
+    fn session(&self, session: &SessionId) -> Result<&Session, HostError> {
+        match self.sessions.iter().find(|s| &s.id == session) {
+            None => Err(HostError::UnknownSession),
+            Some(found) if found.revoked => Err(HostError::SessionRevoked),
+            Some(found) => Ok(found),
+        }
+    }
+
+    fn audit_denial(&mut self, actor: &str, action_id: &str, err: &HostError, now_unix: i64) {
+        self.registry.record_host_event(
+            actor,
+            action_id,
+            AuditOutcome::Denied,
+            err.to_string(),
+            now_unix,
+        );
+    }
+
+    /// One agent request. Reserved argument keys are stripped;
+    /// identity and grants come from the session alone.
+    /// Confirmation-gated mutations return a plan + token and
+    /// execute nothing; everything else runs (or plans, when
+    /// `dry_run`) immediately.
+    pub fn request(
+        &mut self,
+        session: &SessionId,
+        action_id: &str,
+        arguments: &Json,
+        dry_run: bool,
+        now_unix: i64,
+    ) -> Result<RequestOutcome, HostError> {
+        let (actor, grants) = match self.session(session) {
+            Ok(found) => (found.actor.clone(), found.grants.clone()),
+            Err(e) => {
+                self.audit_denial("unknown-session", action_id, &e, now_unix);
+                return Err(e);
+            }
+        };
+        let arguments = strip_reserved_arguments(arguments);
+
+        // Meta reads are always available to a live session;
+        // they expose grant state and the audit trail, nothing
+        // else. A dry-run of them plans instead of reading.
+        if is_meta_read(action_id) && !dry_run {
+            let result = self.registry.call(
+                &actor,
+                action_id,
+                &arguments,
+                CallOptions::default(),
+                now_unix,
+            )?;
+            return Ok(RequestOutcome::Completed(result));
+        }
+
+        // Descriptor first, so a session without the grant is
+        // denied before any plan text is produced. `bus.undo`
+        // has no static effective descriptor; its grant check
+        // happens against the original action during planning.
+        let descriptor = self
+            .registry
+            .descriptors()
+            .into_iter()
+            .find(|(desc, _, _)| desc.id == action_id)
+            .map(|(desc, _, _)| desc);
+        let Some(descriptor) = descriptor else {
+            let err = HostError::Bus(BusError::UnknownAction {
+                id: action_id.to_string(),
+            });
+            self.audit_denial(&actor, action_id, &err, now_unix);
+            return Err(err);
+        };
+        if action_id != "bus.undo"
+            && !is_meta_read(action_id)
+            && !grants_allow(&grants, &descriptor)
+        {
+            let err = HostError::Bus(BusError::PermissionDenied {
+                reason: format!("{action_id} is not granted to this session"),
+            });
+            self.audit_denial(&actor, action_id, &err, now_unix);
+            return Err(err);
+        }
+
+        if !descriptor.requires_confirmation && !dry_run {
+            // Ungated action: registry re-checks its own grants.
+            // `confirmed` is never forwarded from the agent.
+            let result = self.registry.call(
+                &actor,
+                action_id,
+                &arguments,
+                CallOptions::default(),
+                now_unix,
+            )?;
+            return Ok(RequestOutcome::Completed(result));
+        }
+
+        // Gated mutation (or any dry-run): validate + plan.
+        // Planning is registry-grant-checked and audited.
+        let planned = self
+            .registry
+            .plan(&actor, action_id, &arguments, now_unix)?;
+        if action_id == "bus.undo" && !grants_allow(&grants, &planned.descriptor) {
+            let err = HostError::Bus(BusError::PermissionDenied {
+                reason: format!(
+                    "undo of {} is not granted to this session",
+                    planned.descriptor.id
+                ),
+            });
+            self.audit_denial(&actor, action_id, &err, now_unix);
+            return Err(err);
+        }
+        if dry_run {
+            return Ok(RequestOutcome::DryRun {
+                action_id: action_id.to_string(),
+                plan: planned.plan,
+                mutates: planned.descriptor.mutates,
+                requires_confirmation: planned.descriptor.requires_confirmation,
+            });
+        }
+
+        self.sweep_expired(now_unix);
+        if self.pending.iter().filter(|p| !p.consumed).count() >= MAX_PENDING_CONFIRMATIONS {
+            let err = HostError::TooManyPending;
+            self.audit_denial(&actor, action_id, &err, now_unix);
+            return Err(err);
+        }
+
+        let token = ConfirmationToken(format!("ct_{}", random_hex(32)?));
+        let expires_at = now_unix.saturating_add(self.ttl_secs);
+        let plan_hash = plan_hash(session, &actor, action_id, &arguments, &planned.plan);
+        let mut status = ApprovalStatus::Pending;
+        if let Some(approver) = &mut self.approver {
+            status = match approver(&ApprovalRequest {
+                token: token.clone(),
+                session_id: session.clone(),
+                actor: actor.clone(),
+                action_id: action_id.to_string(),
+                description: planned.descriptor.description.clone(),
+                plan: planned.plan.clone(),
+                plan_hash: plan_hash.clone(),
+                arguments: arguments.clone(),
+                expires_at,
+            }) {
+                ApprovalDecision::Approve => ApprovalStatus::Approved,
+                ApprovalDecision::Deny => ApprovalStatus::Denied,
+                ApprovalDecision::Defer => ApprovalStatus::Pending,
+            };
+            self.registry.record_host_event(
+                &actor,
+                action_id,
+                match status {
+                    ApprovalStatus::Approved => AuditOutcome::Approved,
+                    ApprovalStatus::Denied => AuditOutcome::Denied,
+                    ApprovalStatus::Pending => AuditOutcome::DryRun,
+                },
+                format!(
+                    "host approver decision {} for plan {}",
+                    status.label(),
+                    &plan_hash[..12]
+                ),
+                now_unix,
+            );
+        }
+        self.pending.push(Pending {
+            token_hash: token_hash(&token.0),
+            session_id: session.clone(),
+            actor,
+            action_id: action_id.to_string(),
+            arguments,
+            plan: planned.plan.clone(),
+            plan_hash: plan_hash.clone(),
+            expires_at,
+            status,
+            consumed: false,
+        });
+        Ok(RequestOutcome::Confirmation(PendingPlan {
+            action_id: action_id.to_string(),
+            plan: planned.plan,
+            plan_hash,
+            token,
+            expires_at,
+            status,
+        }))
+    }
+
+    /// Execute a previously planned mutation by presenting its
+    /// confirmation token, in the same session, with the same
+    /// action and arguments that were approved. The token is
+    /// consumed before execution, so a failed execution cannot
+    /// be replayed either; re-request and re-approve instead.
+    pub fn execute(
+        &mut self,
+        session: &SessionId,
+        token: &str,
+        action_id: &str,
+        arguments: &Json,
+        now_unix: i64,
+    ) -> Result<Json, HostError> {
+        let (actor, grants) = match self.session(session) {
+            Ok(found) => (found.actor.clone(), found.grants.clone()),
+            Err(e) => {
+                self.audit_denial("unknown-session", action_id, &e, now_unix);
+                return Err(e);
+            }
+        };
+        let arguments = strip_reserved_arguments(arguments);
+        let presented_hash = token_hash(token);
+        let Some(pos) = self
+            .pending
+            .iter()
+            .position(|p| constant_time_eq(p.token_hash.as_bytes(), presented_hash.as_bytes()))
+        else {
+            let err = HostError::ConfirmationUnknown;
+            self.audit_denial(&actor, action_id, &err, now_unix);
+            return Err(err);
+        };
+
+        // Binding checks first; none of these consume the
+        // token, so the legitimate holder can still execute
+        // after a typo, an early attempt, or a foreign
+        // session's probe.
+        let pending = &self.pending[pos];
+        let rejection = if pending.session_id != *session {
+            Some(HostError::ConfirmationWrongSession)
+        } else if pending.consumed {
+            Some(HostError::ConfirmationReplayed)
+        } else if now_unix > pending.expires_at {
+            Some(HostError::ConfirmationExpired)
+        } else if pending.status == ApprovalStatus::Denied {
+            Some(HostError::ConfirmationDenied)
+        } else if plan_hash(session, &actor, action_id, &arguments, &pending.plan)
+            != pending.plan_hash
+        {
+            Some(HostError::ConfirmationPlanMismatch)
+        } else if pending.status != ApprovalStatus::Approved {
+            Some(HostError::ConfirmationNotApproved {
+                plan: pending.plan.clone(),
+            })
+        } else {
+            None
+        };
+        if let Some(err) = rejection {
+            let expired = matches!(err, HostError::ConfirmationExpired);
+            self.audit_denial(&actor, action_id, &err, now_unix);
+            if expired {
+                self.pending.remove(pos);
+            }
+            return Err(err);
+        }
+
+        // Session grants are immutable, but re-check anyway:
+        // approval must not outlive authorization. For
+        // `bus.undo` the stored descriptor check already ran at
+        // request time against the original action; the
+        // registry re-checks its grant during execution.
+        if action_id != "bus.undo" {
+            let descriptor = self
+                .registry
+                .descriptors()
+                .into_iter()
+                .find(|(desc, _, _)| desc.id == action_id)
+                .map(|(desc, _, _)| desc);
+            if let Some(descriptor) = descriptor {
+                if !grants_allow(&grants, &descriptor) {
+                    let err = HostError::Bus(BusError::PermissionDenied {
+                        reason: format!("{action_id} is not granted to this session"),
+                    });
+                    self.audit_denial(&actor, action_id, &err, now_unix);
+                    return Err(err);
+                }
+            }
+        }
+
+        let pending = &mut self.pending[pos];
+        pending.consumed = true;
+        let stored_action = pending.action_id.clone();
+        let stored_arguments = pending.arguments.clone();
+        let stored_actor = pending.actor.clone();
+        self.registry
+            .call_approved(&stored_actor, &stored_action, &stored_arguments, now_unix)
+            .map_err(HostError::Bus)
+    }
+
+    /// Host-side approval of a pending token. This is the
+    /// asynchronous counterpart to the approver callback (GUI
+    /// prompt). It is host API only: no transport maps any
+    /// agent message to it, and the agent presenting the token
+    /// to [`Host::execute`] cannot reach it.
+    pub fn approve(&mut self, token: &str, now_unix: i64) -> Result<(), HostError> {
+        self.decide(token, ApprovalStatus::Approved, now_unix)
+    }
+
+    /// Host-side denial. Denying an approved-but-unexecuted
+    /// token revokes the approval.
+    pub fn deny(&mut self, token: &str, now_unix: i64) -> Result<(), HostError> {
+        self.decide(token, ApprovalStatus::Denied, now_unix)
+    }
+
+    fn decide(
+        &mut self,
+        token: &str,
+        status: ApprovalStatus,
+        now_unix: i64,
+    ) -> Result<(), HostError> {
+        let presented_hash = token_hash(token);
+        let Some(pos) = self
+            .pending
+            .iter()
+            .position(|p| constant_time_eq(p.token_hash.as_bytes(), presented_hash.as_bytes()))
+        else {
+            return Err(HostError::ConfirmationUnknown);
+        };
+        let pending = &self.pending[pos];
+        if pending.consumed {
+            return Err(HostError::ConfirmationReplayed);
+        }
+        if now_unix > pending.expires_at {
+            self.pending.remove(pos);
+            return Err(HostError::ConfirmationExpired);
+        }
+        let pending = &mut self.pending[pos];
+        pending.status = status;
+        let (actor, action_id, plan_hash) = (
+            pending.actor.clone(),
+            pending.action_id.clone(),
+            pending.plan_hash.clone(),
+        );
+        self.registry.record_host_event(
+            &actor,
+            &action_id,
+            match status {
+                ApprovalStatus::Approved => AuditOutcome::Approved,
+                ApprovalStatus::Denied => AuditOutcome::Denied,
+                ApprovalStatus::Pending => AuditOutcome::DryRun,
+            },
+            format!(
+                "host {} confirmation for plan {}",
+                status.label(),
+                &plan_hash[..12]
+            ),
+            now_unix,
+        );
+        Ok(())
+    }
+
+    /// Live confirmations, for a host approval UI.
+    pub fn pending(&mut self, now_unix: i64) -> Vec<PendingSummary> {
+        self.sweep_expired(now_unix);
+        self.pending
+            .iter()
+            .filter(|p| !p.consumed)
+            .map(|p| PendingSummary {
+                session_id: p.session_id.clone(),
+                actor: p.actor.clone(),
+                action_id: p.action_id.clone(),
+                plan: p.plan.clone(),
+                plan_hash: p.plan_hash.clone(),
+                expires_at: p.expires_at,
+                status: p.status,
+            })
+            .collect()
+    }
+
+    fn sweep_expired(&mut self, now_unix: i64) {
+        self.pending.retain(|p| now_unix <= p.expires_at);
+    }
+}
+
+fn is_meta_read(action_id: &str) -> bool {
+    matches!(action_id, "bus.actions" | "bus.audit")
+}
+
+/// Session grant patterns, same grammar as registry grants.
+fn grants_allow(grants: &[String], desc: &ActionDescriptor) -> bool {
+    grants.iter().any(|g| {
+        g == "*"
+            || g == &desc.id
+            || (g == "readonly" && !desc.mutates)
+            || g.strip_suffix(".*").is_some_and(|app| app == desc.app)
+    })
+}
+
+/// SHA-256 over length-prefixed fields, so no field-boundary
+/// ambiguity can make two different plans hash alike. The
+/// arguments are the canonical (sorted-key) JSON encoding,
+/// already stripped of reserved keys.
+fn plan_hash(
+    session: &SessionId,
+    actor: &str,
+    action_id: &str,
+    arguments: &Json,
+    plan: &str,
+) -> String {
+    let mut hasher = crabby_core::Sha256::new();
+    hasher.update(b"crabby-agent/confirmation-plan/v1");
+    for field in [
+        session.as_str(),
+        actor,
+        action_id,
+        &arguments.to_string_compact(),
+        plan,
+    ] {
+        hasher.update(&(field.len() as u64).to_be_bytes());
+        hasher.update(field.as_bytes());
+    }
+    crabby_core::sha256::to_hex(&hasher.finalize())
+}
+
+fn token_hash(token: &str) -> String {
+    crabby_core::sha256_hex(token.as_bytes())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+/// Random hex from the OS RNG (foundation's audited path:
+/// `/dev/urandom` on Unix, `BCryptGenRandom` on Windows).
+/// Failure is fatal to issuance — never fall back to a
+/// predictable token.
+fn random_hex(bytes: usize) -> Result<String, HostError> {
+    let mut buf = vec![0u8; bytes];
+    foundation::tls::fill_random(&mut buf).map_err(|_| HostError::RandomnessUnavailable)?;
+    Ok(crabby_core::sha256::to_hex(&buf))
+}

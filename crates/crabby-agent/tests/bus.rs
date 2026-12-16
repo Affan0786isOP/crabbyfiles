@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use crabby_agent::bus::CallOptions;
-use crabby_agent::{ipc, mcp, HostOptions, Json, Registry};
+use crabby_agent::{ipc, mcp, Host, HostOptions, Json, Registry, SessionId};
 
 fn temp_workspace(name: &str) -> PathBuf {
     let base =
@@ -27,6 +27,24 @@ fn registry(base: &PathBuf, grants: &[&str]) -> Registry {
         ..Default::default()
     };
     opts.build_registry().unwrap()
+}
+
+fn host(base: &PathBuf, grants: &[&str]) -> (Host, SessionId) {
+    // Same options as `registry` (including the deprecated
+    // trust flag): the host gate must ignore caller-asserted
+    // confirmation regardless.
+    let opts = HostOptions {
+        read_write_roots: vec![base.join("workspace")],
+        allow_trash: true,
+        grants: grants.iter().map(|g| g.to_string()).collect(),
+        trust_client_confirmation: true,
+        trash_dir: Some(base.join("trash")),
+        actor: "test".into(),
+        ..Default::default()
+    };
+    let mut host = opts.build_host().unwrap();
+    let session = opts.open_session(&mut host).unwrap();
+    (host, session)
 }
 
 fn args(pairs: Vec<(&str, Json)>) -> Json {
@@ -331,12 +349,12 @@ fn suite_actions_and_registry_listing() {
 #[test]
 fn mcp_dispatch() {
     let base = temp_workspace("mcp");
-    let mut reg = registry(&base, &["readonly"]);
+    let (mut host, session) = host(&base, &["readonly"]);
     let init = Json::parse(
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#,
     )
     .unwrap();
-    let reply = mcp::handle_message(&mut reg, "mcp", &init, 100).unwrap();
+    let reply = mcp::handle_message(&mut host, &session, &init, 100).unwrap();
     assert_eq!(
         reply
             .get("result")
@@ -348,10 +366,10 @@ fn mcp_dispatch() {
     );
     // Notification: no reply.
     let note = Json::parse(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).unwrap();
-    assert!(mcp::handle_message(&mut reg, "mcp", &note, 100).is_none());
+    assert!(mcp::handle_message(&mut host, &session, &note, 100).is_none());
 
     let list = Json::parse(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
-    let reply = mcp::handle_message(&mut reg, "mcp", &list, 100).unwrap();
+    let reply = mcp::handle_message(&mut host, &session, &list, 100).unwrap();
     let tools = reply
         .get("result")
         .unwrap()
@@ -368,7 +386,7 @@ fn mcp_dispatch() {
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"calculator__evaluate","arguments":{"expression":"6*7"}}}"#,
     )
     .unwrap();
-    let reply = mcp::handle_message(&mut reg, "mcp", &call, 100).unwrap();
+    let reply = mcp::handle_message(&mut host, &session, &call, 100).unwrap();
     let result = reply.get("result").unwrap();
     assert_eq!(result.get("isError").and_then(Json::as_bool), Some(false));
     assert_eq!(
@@ -384,7 +402,7 @@ fn mcp_dispatch() {
         r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"files__trash","arguments":{"path":"/tmp/x","_confirmed":true}}}"#,
     )
     .unwrap();
-    let reply = mcp::handle_message(&mut reg, "mcp", &denied, 100).unwrap();
+    let reply = mcp::handle_message(&mut host, &session, &denied, 100).unwrap();
     let result = reply.get("result").unwrap();
     assert_eq!(result.get("isError").and_then(Json::as_bool), Some(true));
     assert_eq!(
@@ -401,15 +419,15 @@ fn mcp_dispatch() {
 #[test]
 fn ipc_requires_token() {
     let base = temp_workspace("ipc");
-    let mut reg = registry(&base, &["readonly"]);
+    let (mut host, session) = host(&base, &["readonly"]);
     let bad = ipc::request_json(
         "wrong-token",
-        "ipc",
         "calculator.evaluate",
         args(vec![("expression", Json::s("1+1"))]),
-        CallOptions::default(),
+        false,
+        None,
     );
-    let reply = ipc::handle_request(&mut reg, "right-token", &bad, 100);
+    let reply = ipc::handle_request(&mut host, &session, "right-token", &bad, 100);
     assert_eq!(reply.get("ok").and_then(Json::as_bool), Some(false));
     assert_eq!(
         reply
@@ -420,16 +438,19 @@ fn ipc_requires_token() {
         Some("unauthenticated")
     );
     // Refusal audited.
-    assert_eq!(reg.audit_log().last().unwrap().outcome.label(), "denied");
+    assert_eq!(
+        host.registry().audit_log().last().unwrap().outcome.label(),
+        "denied"
+    );
 
     let good = ipc::request_json(
         "right-token",
-        "ipc",
         "calculator.evaluate",
         args(vec![("expression", Json::s("1+1"))]),
-        CallOptions::default(),
+        false,
+        None,
     );
-    let reply = ipc::handle_request(&mut reg, "right-token", &good, 101);
+    let reply = ipc::handle_request(&mut host, &session, "right-token", &good, 101);
     assert_eq!(reply.get("ok").and_then(Json::as_bool), Some(true));
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -454,20 +475,20 @@ fn ipc_socket_round_trip_and_permissions() {
         & 0o777;
     assert_eq!(token_mode, 0o600);
 
-    let mut reg = registry(&base, &["readonly"]);
+    let (mut host, session) = host(&base, &["readonly"]);
     let socket = server.socket_path().to_path_buf();
     let token = server.token().to_string();
     let client = std::thread::spawn(move || {
         let req = ipc::request_json(
             &token,
-            "ipc-test",
             "calculator.evaluate",
             args(vec![("expression", Json::s("3*3"))]),
-            CallOptions::default(),
+            false,
+            None,
         );
         ipc::client_call(&socket, &req).unwrap()
     });
-    server.serve(&mut reg, Some(1), &|| 100).unwrap();
+    server.serve(&mut host, &session, Some(1), &|| 100).unwrap();
     let reply = client.join().unwrap();
     assert_eq!(reply.get("ok").and_then(Json::as_bool), Some(true));
     assert_eq!(
