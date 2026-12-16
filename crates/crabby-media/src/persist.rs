@@ -159,7 +159,7 @@ pub fn apply(
         .collect();
     if !queue.is_empty() {
         let current = state.current.as_deref().and_then(id_of);
-        player.restore_queue(queue, current);
+        player.restore_queue(library, queue, current);
         // restore_queue pauses at 0; seek keeps it paused. Only
         // restore the position when the saved current track itself
         // survived, never onto a different track.
