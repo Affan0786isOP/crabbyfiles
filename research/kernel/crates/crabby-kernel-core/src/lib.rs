@@ -10,16 +10,22 @@
 //! script, see `../../scripts/qemu-smoke.sh`).
 //!
 //! Honest scope: this is a research prototype, not a kernel. There is
-//! no scheduler, no paging of our own, no IDT/GDT, no userspace, no
-//! syscall surface. See `../../README.md` for the status matrix.
+//! no scheduler, no userspace, no syscall surface.
+//! (Own GDT/IDT/paging/stack and APIC/PS2 interrupts landed in
+//! the kernel-cpu-irq rung; their encodings live in x86/paging/
+//! apic/ps2 here.) See `../../README.md` for the status matrix.
 
 #![no_std]
 #![forbid(unsafe_code)]
 
 pub mod acpi;
+pub mod apic;
 pub mod bootinfo;
 pub mod console;
 pub mod driver;
 pub mod log;
 pub mod memmap;
+pub mod paging;
 pub mod pci;
+pub mod ps2;
+pub mod x86;
