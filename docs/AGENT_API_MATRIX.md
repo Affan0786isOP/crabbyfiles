@@ -190,3 +190,29 @@ permanent delete, shell strings/keystroke injection,
 kill-by-name/all, settings/privacy changes, downloads/sync/
 send with no transport, pixels/memory reads) or lack
 machinery (priority, wallpaper, clipboard copy, image edit).
+
+## Update: morning6 live facades round 2 (2026-12-16)
+
+Four more formerly unavailable verbs are wired to real facade
+state: **311 actions (280 available, 31 unavailable)** per
+`crabby-agent facade-audit`. `task_manager.set_priority`
+(nice value via `renice`, exact pid+name, kill capability,
+host-confirmation-only, undo restores the previous nice where
+readable), `image_viewer.edit_image` (non-destructive
+`.crabbyedit` sidecar patch, original never modified,
+write-root confined, host-confirmation-only, undo restores
+the previous sidecar and refuses if it changed since),
+`image_viewer.copy_to_clipboard` (image path text into the
+clipboard history shared with the clipboard adapter,
+host-confirmation-only, undo deletes the entry; listed
+unavailable when the host wires no shared clipboard), and
+`calendar.send_invitation` (prepares the iTIP
+`METHOD:REQUEST` invitation ICS in-band with `sent: false` —
+no transport or organizer identity, details opt-in, always
+confirms, sensitive). Remaining unavailable verbs are
+deliberate boundaries (credential/unlock/sign-in, permanent
+delete, shell strings/keystroke injection, kill-by-name/all,
+start-process in task manager, settings/privacy changes,
+downloads/sync/send with no transport, pixels/memory reads)
+or lack machinery (wallpaper presets only, terminal/editor
+settings not held by their facades).

@@ -200,7 +200,6 @@ fn is_unavailable(app: &str, name: &str) -> bool {
                 "mail",
                 "send_message" | "delete_permanently" | "sync_account"
             )
-            | ("calendar", "send_invitation")
             | ("notes", "purge_note")
     )
 }
@@ -212,7 +211,10 @@ fn is_sensitive(app: &str, name: &str) -> bool {
         (app, name),
         ("browser", "search_history" | "top_sites")
             | ("mail", "read_message" | "search_messages")
-            | ("calendar", "get_event" | "export_ics" | "search_events")
+            | (
+                "calendar",
+                "get_event" | "export_ics" | "search_events" | "send_invitation"
+            )
             | ("notes", "read_note" | "search_notes" | "export_notes")
             | ("pdf", "page_text" | "search")
             | ("archive", "read_entry")
@@ -1546,7 +1548,10 @@ impl SemanticApp for CalendarApp {
                     "import_ics",
                     &[("calendar_id", "string", true), ("ics", "string", true)],
                 ),
-                destructive("send_invitation", &[("id", "string", false)]),
+                destructive(
+                    "send_invitation",
+                    &[("id", "string", true), ("dtstamp_unix", "integer", false)],
+                ),
             ],
             vec![],
         )
@@ -1766,11 +1771,29 @@ impl SemanticApp for CalendarApp {
                     )
                 }
             }
-            "send_invitation" => Err(unavailable(
-                "calendar",
-                action,
-                "no invitation machinery exists",
-            )),
+            "send_invitation" => {
+                let id = arg_str(args, "id")?.to_string();
+                let dtstamp = opt_i64(args, "dtstamp_unix")
+                    .map(crabby_calendar::DateTime::from_epoch_seconds_utc)
+                    .unwrap_or_else(|| crabby_calendar::DateTime::from_epoch_seconds_utc(now));
+                let inv = self
+                    .api
+                    .send_invitation(&id, dtstamp, confirmed, now)
+                    .map_err(classify)?;
+                // Nothing was sent and no state changed; the
+                // invitation ICS is returned in-band for the
+                // host/user to send. Sensitive: attendees + ICS.
+                ok_mutated(
+                    Json::obj(vec![
+                        ("event_id", Json::s(&inv.event_id)),
+                        ("attendees", strs_json(&inv.attendees)),
+                        ("ics", Json::s(&inv.ics)),
+                        ("sent", Json::Bool(inv.sent)),
+                        ("warnings", strs_json(&inv.warnings)),
+                    ]),
+                    "invitation prepared in-band only; nothing was sent, nothing to undo",
+                )
+            }
             other => Err(BusError::UnknownAction {
                 id: format!("calendar.{other}"),
             }),

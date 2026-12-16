@@ -5,6 +5,7 @@
 //!   crabby-office [--app writer|sheets|slides]
 //!                 [--theme light|dark|glass] [--demo]
 //!                 [--open file.docx|.xlsx|.pptx|.odt|.ods|.odp]
+//!                 [file.docx|...]  (positional, as .desktop %F passes)
 //!   crabby-office --app sheets --render out.png  (headless)
 //! Env equivalents: CRABBY_OFFICE_APP / _THEME / _RENDER / _OPEN.
 //! `--open` imports an Office file read-only (see
@@ -12,14 +13,14 @@
 //!
 //! Keyboard: typing edits the current surface, Enter commits /
 //! new paragraph / next slide, arrows move selection,
+//! Ctrl+O opens the in-window path prompt (read-only import),
 //! Ctrl+Z undo, Ctrl+Y redo, Ctrl+S saves the Crabby format
 //! file for the current surface into the working directory,
-//! Tab cycles Writer -> Sheets -> Slides.
+//! Tab cycles Writer -> Sheets -> Slides, Esc cancels/dismisses.
 
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crabby_office::import::import_path;
 use crabby_office::ui::{draw, AppMode, OfficeApp};
 use crabby_suite_ui::chrome::{self, Text};
 use foundation::Point;
@@ -32,36 +33,72 @@ struct Args {
     theme: Option<ThemeKind>,
     demo: bool,
     open: Option<String>,
+    /// Extra positional files beyond the first (desktop %F can
+    /// pass several); only the first is opened, the rest are
+    /// named in the status line rather than silently dropped.
+    extra_files: Vec<String>,
+    /// `--open-prompt [initial]`: start with the in-window Open
+    /// prompt up (screenshot QA / keyboard-first launch).
+    open_prompt: Option<String>,
     render: Option<String>,
     help: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
+    parse_argv(std::env::args().skip(1).collect())
+}
+
+fn parse_argv(argv: Vec<String>) -> Result<Args, String> {
     let mut a = Args {
         app: None,
         theme: None,
         demo: false,
         open: None,
+        extra_files: Vec::new(),
+        open_prompt: None,
         render: None,
         help: false,
     };
-    let mut it = std::env::args().skip(1);
+    let mut it = argv.into_iter().peekable();
     while let Some(arg) = it.next() {
-        let mut value = |flag: &str| it.next().ok_or_else(|| format!("{flag} needs a value"));
-        match arg.as_str() {
+        // Accept --flag=value as well as --flag value.
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f.to_string(), Some(v.to_string())),
+            _ => (arg.clone(), None),
+        };
+        let value = |flag: &str,
+                     inline: Option<String>,
+                     it: &mut std::iter::Peekable<std::vec::IntoIter<String>>| {
+            inline
+                .or_else(|| it.next())
+                .ok_or_else(|| format!("{flag} needs a value"))
+        };
+        match flag.as_str() {
             "--help" | "-h" => a.help = true,
             "--demo" => a.demo = true,
             "--app" => {
-                let v = value("--app")?;
+                let v = value("--app", inline, &mut it)?;
                 a.app = Some(AppMode::from_str(&v).ok_or_else(|| format!("unknown app {v:?}"))?);
             }
             "--theme" => {
-                let v = value("--theme")?;
+                let v = value("--theme", inline, &mut it)?;
                 a.theme =
                     Some(chrome::theme_from_str(&v).ok_or_else(|| format!("unknown theme {v:?}"))?);
             }
-            "--open" => a.open = Some(value("--open")?),
-            "--render" => a.render = Some(value("--render")?),
+            "--open" => a.open = Some(value("--open", inline, &mut it)?),
+            "--render" => a.render = Some(value("--render", inline, &mut it)?),
+            "--open-prompt" => {
+                a.open_prompt = Some(inline.unwrap_or_default());
+            }
+            other if !other.starts_with('-') => {
+                // Positional file: how .desktop %F / file-manager
+                // "Open with" launches us.
+                if a.open.is_none() {
+                    a.open = Some(other.to_string());
+                } else {
+                    a.extra_files.push(other.to_string());
+                }
+            }
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
@@ -73,7 +110,7 @@ Crabby Office — Writer, Sheets and Slides
 
 Usage: crabby-office [--app writer|sheets|slides]
                      [--theme light|dark|glass] [--demo]
-                     [--open <file>] [--render out.png]
+                     [--open <file>] [--render out.png] [file]
 
   --app <name>    Start on writer|sheets|slides (default writer;
                   env CRABBY_OFFICE_APP works too)
@@ -82,9 +119,15 @@ Usage: crabby-office [--app writer|sheets|slides]
   --demo          Seeded demo documents, labelled DEMO DATA
   --open <file>   Import a .docx/.xlsx/.pptx/.odt/.ods/.odp file
                   read-only into its surface (env
-                  CRABBY_OFFICE_OPEN too); unsupported features
-                  are listed in the status line. Saving still
-                  writes the Crabby format file.
+                  CRABBY_OFFICE_OPEN too; a positional file
+                  argument works the same, as .desktop %F
+                  passes). Unsupported features are listed in
+                  the status line and a failed import shows an
+                  in-window error. Saving still writes the
+                  Crabby format file. Ctrl+O opens in-window.
+  --open-prompt[=<initial>]
+                  Start with the in-window Open prompt up,
+                  optionally prefilled (screenshot QA)
   --render <path> Render one frame headlessly to a PNG and exit
                   (demo state; env CRABBY_OFFICE_RENDER too)
   --help          This text
@@ -137,19 +180,25 @@ fn main() {
     let demo = open.is_none() && (args.demo || render.is_some());
     let mut app = OfficeApp::new(kind, mode, demo);
     if let Some(path) = &open {
-        match import_path(std::path::Path::new(path)) {
-            Ok(imported) => {
-                let name = std::path::Path::new(path)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.clone());
-                app.load_imported(imported, &name);
+        // A failed import is an in-window error state over an
+        // untouched document, not a silent exit: the user who
+        // double-clicked the file sees why it did not open.
+        if !app.open_path(std::path::Path::new(path)) {
+            if let Some(err) = &app.open_error {
+                eprintln!("crabby-office: cannot open {err}");
             }
-            Err(e) => {
-                eprintln!("crabby-office: cannot open {path}: {e}");
-                std::process::exit(1);
-            }
+        } else if !args.extra_files.is_empty() {
+            app.status = format!(
+                "{} ({} more file(s) passed but not opened: {})",
+                app.status,
+                args.extra_files.len(),
+                args.extra_files.join(", ")
+            );
         }
+    }
+    if let Some(initial) = &args.open_prompt {
+        app.begin_open();
+        app.open_prompt = Some(initial.clone());
     }
     let text = Text::load();
 
@@ -214,6 +263,10 @@ fn main() {
             }) => {
                 let primary = modifiers.primary();
                 match key {
+                    PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'o') => {
+                        app.activate("act:open")
+                    }
+                    PKey::Escape => app.escape(),
                     PKey::Char(c) if primary && c.eq_ignore_ascii_case(&'z') => {
                         app.activate("act:undo")
                     }
@@ -257,5 +310,35 @@ fn main() {
             window.present(fb.pixels(), pw, ph);
             dirty = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn positional_file_is_open_target() {
+        // How packaging/linux/suite/crabby-office.desktop (%F)
+        // and file-manager "Open with" launch the app.
+        let a = parse_argv(argv(&["/home/user/report.docx"])).unwrap();
+        assert_eq!(a.open.as_deref(), Some("/home/user/report.docx"));
+        assert!(a.extra_files.is_empty());
+        let a = parse_argv(argv(&["one.odt", "two.docx"])).unwrap();
+        assert_eq!(a.open.as_deref(), Some("one.odt"));
+        assert_eq!(a.extra_files, ["two.docx"]);
+    }
+
+    #[test]
+    fn flag_equals_and_unknown_flag() {
+        let a = parse_argv(argv(&["--open=book.xlsx", "--theme=dark"])).unwrap();
+        assert_eq!(a.open.as_deref(), Some("book.xlsx"));
+        assert_eq!(a.theme, Some(ThemeKind::Dark));
+        assert!(parse_argv(argv(&["--bogus"])).is_err());
+        assert!(parse_argv(argv(&["--open"])).is_err());
     }
 }

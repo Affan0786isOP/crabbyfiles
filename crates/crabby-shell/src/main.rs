@@ -1800,6 +1800,14 @@ fn draw_suite_icon(p: &mut Painter, icon: SuiteIcon, c: Point, r: f32, fg: Color
             line(p, 8.0, -3.0, 11.0, 0.0);
             line(p, 8.0, 3.0, 11.0, 0.0);
         }
+        SuiteIcon::Office => {
+            // Briefcase: handle, body, clasp and a centre seam.
+            rect(p, -5.0, -11.0, 10.0, 5.0);
+            rect(p, -12.0, -6.0, 24.0, 16.0);
+            line(p, -12.0, 0.0, -3.0, 0.0);
+            line(p, 3.0, 0.0, 12.0, 0.0);
+            rect(p, -3.0, -2.5, 6.0, 5.0);
+        }
         SuiteIcon::Generic => {
             p.circle_border(c, 10.5 * u, w, fg);
             p.circle(c, 2.2 * u, fg);

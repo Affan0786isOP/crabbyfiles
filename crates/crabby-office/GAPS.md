@@ -61,8 +61,15 @@ What does **not** exist — no compatibility is claimed:
 - **No OOXML/ODF writing**: import is read-only; `.docx` /
   `.xlsx` / `.pptx` / `.odt` / `.ods` / `.odp` cannot be saved.
   Ctrl+S writes the Crabby own format into the working
-  directory; there is no file dialog yet (opening is via
-  `--open`). Legacy OLE binaries (`.doc`/`.xls`/`.ppt`) and
+  directory (stem taken from the imported file name). There
+  is no native file dialog yet: opening is via `--open`, a
+  positional file argument (`.desktop %F`), or the in-window
+  File > Open / Ctrl+O path prompt; a failed import shows an
+  in-window error state and leaves the document untouched.
+  Crabby Office is registered in the shell `SUITE_APPS`
+  launcher registry, the launcher catalog, the shared suite
+  icons and the Store catalog, matching
+  `packaging/suite-apps.tsv`. Legacy OLE binaries (`.doc`/`.xls`/`.ppt`) and
   password-encrypted documents are refused, not opened.
   Import fidelity is partial by design (see the warning list
   above): theme colours/fonts, exact layout/pagination,

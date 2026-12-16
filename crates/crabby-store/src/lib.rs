@@ -406,6 +406,16 @@ pub fn builtin_catalog() -> Catalog {
             Availability::Planned,
             vec![],
         ),
+        entry(
+            "com.crabbyfiles.office",
+            "Crabby Office",
+            "Writer, Sheets and Slides with read-only Office import",
+            "Documents, spreadsheets and presentations on the Crabby UI engine. Imports .docx/.xlsx/.pptx and .odt/.ods/.odp read-only (unsupported features are reported, macros never run); saving writes the Crabby own formats, there is no OOXML/ODF writing yet.",
+            Category::Productivity,
+            Some("0.1.3"),
+            Availability::Preview,
+            vec![],
+        ),
     ];
     Catalog {
         apps,
@@ -1810,6 +1820,9 @@ mod tests {
         // No invented prices/sizes anywhere; everything MIT/free.
         assert!(cat.apps.iter().all(|a| a.license.contains("MIT")));
         assert_eq!(cat.search("terminal", None).len(), 1);
+        let office = cat.get("com.crabbyfiles.office").unwrap();
+        assert_eq!(office.availability, Availability::Preview);
+        assert!(office.description.contains("read-only"));
         assert_eq!(cat.search("", Some(Category::System)).len(), 2);
         assert!(cat.search("nonexistent-xyz", None).is_empty());
     }

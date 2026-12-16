@@ -27,7 +27,12 @@
 //!   before the OS is asked. `suspend_process` (SIGSTOP) shares
 //!   the same grant, confirmation and exact pid+name check;
 //!   resuming (SIGCONT) is its undo, not a separate verb.
-//!   There is no kill-by-name, kill-all or priority verb.
+//!   `set_priority` (nice value, via `renice`) shares the same
+//!   grant, confirmation and exact pid+name check; the previous
+//!   nice value is captured where readable so the host can undo
+//!   (restoring a lower nice value may need privilege the OS
+//!   will refuse honestly). There is no kill-by-name or
+//!   kill-all verb.
 //! - Audit details carry pid, process name and signal. Command
 //!   lines are never written to the audit.
 //!
@@ -138,6 +143,20 @@ pub struct ProcessSummary {
 
 type Killer = Box<dyn FnMut(u32, KillSignal) -> Result<String, String> + Send>;
 
+/// Priority backend: returns `(previous_nice, message)`.
+/// Previous nice is `None` when it cannot be read (non-Linux,
+/// unreadable `/proc`), in which case no undo is offered.
+type Renicer = Box<dyn FnMut(u32, i32) -> Result<(Option<i32>, String), String> + Send>;
+
+/// Result of one `set_priority` call.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PriorityChange {
+    pub pid: u32,
+    pub nice: i32,
+    pub previous_nice: Option<i32>,
+    pub message: String,
+}
+
 pub struct AgentApi {
     pub snapshot: SystemSnapshot,
     pub permissions: AgentPermissions,
@@ -147,6 +166,7 @@ pub struct AgentApi {
     /// Re-sample immediately before a kill (live facades).
     resample_before_kill: bool,
     killer: Killer,
+    renicer: Renicer,
     audit: Vec<AuditEntry>,
 }
 
@@ -164,6 +184,10 @@ impl AgentApi {
             self_pid: std::process::id(),
             resample_before_kill: false,
             killer: Box::new(crate::kill_process),
+            renicer: Box::new(|pid, nice| {
+                let previous = crate::process_nice(pid);
+                crate::set_priority(pid, nice).map(|msg| (previous, msg))
+            }),
             audit: Vec::new(),
         }
     }
@@ -181,6 +205,14 @@ impl AgentApi {
     /// before it is called.
     pub fn with_killer(mut self, killer: Killer) -> Self {
         self.killer = killer;
+        self
+    }
+
+    /// Override the priority backend (tests, host policy). The
+    /// permission, confirmation and pid+name gates still run
+    /// before it is called.
+    pub fn with_renicer(mut self, renicer: Renicer) -> Self {
+        self.renicer = renicer;
         self
     }
 
@@ -462,14 +494,14 @@ impl AgentApi {
                 "Suspend one process by exact pid+name (SIGSTOP; undo resumes with SIGCONT)",
                 p.can_kill,
                 true,
-                kill_reason,
+                kill_reason.clone(),
             ),
             info(
                 "set_priority",
-                "Change process priority/nice",
-                false,
-                false,
-                "not available to agents: no priority machinery in this app".into(),
+                "Set one process's nice value by exact pid+name (undo restores the previous nice where readable)",
+                p.can_kill,
+                true,
+                kill_reason,
             ),
             info(
                 "start_process",
@@ -672,6 +704,114 @@ impl AgentApi {
             Err(e) => Err(refuse(
                 self,
                 format!("{action} of pid {pid} {expected_name:?} failed"),
+                e,
+            )),
+        }
+    }
+
+    /// Set one process's nice value (-20..=19). Same gate as
+    /// [`Self::kill_process`]: `can_kill`, explicit confirmation
+    /// on every call, exact `(pid, expected_name)` in the latest
+    /// snapshot (re-sampled first on a live facade). PID 0/1,
+    /// kernel threads and this process are refused. The
+    /// previous nice value is returned when readable so the
+    /// host can offer undo; restoring a lower nice value may
+    /// be refused by the OS without privilege.
+    pub fn set_priority(
+        &mut self,
+        pid: u32,
+        expected_name: &str,
+        nice: i32,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<PriorityChange, String> {
+        let refuse = |api: &mut Self, detail: String, err: String| {
+            api.log(now, "set_priority", detail, false, "no state changed");
+            err
+        };
+        if !self.permissions.can_kill {
+            return Err(refuse(
+                self,
+                format!("refused set_priority of pid {pid}: no kill permission"),
+                "permission denied: agent may not signal or renice processes".into(),
+            ));
+        }
+        if !confirmed {
+            return Err(refuse(
+                self,
+                format!("refused set_priority of pid {pid}: confirmation required"),
+                "confirmation required for this action".into(),
+            ));
+        }
+        if !(-20..=19).contains(&nice) {
+            return Err(refuse(
+                self,
+                format!("refused set_priority of pid {pid}: nice {nice} out of range"),
+                format!("nice value {nice} out of range -20..=19"),
+            ));
+        }
+        if self.resample_before_kill {
+            self.snapshot = sample_system();
+            self.rows = self.tracker.update(&self.snapshot, 1.0);
+        }
+        if let Err(e) = kill_guard(pid, self.self_pid) {
+            return Err(refuse(
+                self,
+                format!("refused set_priority of pid {pid}: {e}"),
+                e,
+            ));
+        }
+        let Some(row) = self.rows.iter().find(|r| r.proc.pid == pid) else {
+            return Err(refuse(
+                self,
+                format!("refused set_priority of pid {pid}: not in latest snapshot"),
+                format!("no process with pid {pid} in the latest snapshot; refresh and retry"),
+            ));
+        };
+        if row.proc.name != expected_name {
+            return Err(refuse(
+                self,
+                format!("refused set_priority of pid {pid}: name mismatch"),
+                format!("pid {pid} does not have the expected name; refresh and retry"),
+            ));
+        }
+        if row.proc.ppid == 0 {
+            return Err(refuse(
+                self,
+                format!("refused set_priority of pid {pid} {expected_name:?}: kernel thread"),
+                format!("refusing to renice pid {pid} (kernel thread)"),
+            ));
+        }
+        match (self.renicer)(pid, nice) {
+            Ok((previous_nice, message)) => {
+                let undo_note = match previous_nice {
+                    Some(prev) => {
+                        format!("set nice back to {prev} to undo (may need privilege)")
+                    }
+                    None => "previous nice unknown; no undo".to_string(),
+                };
+                self.log(
+                    now,
+                    "set_priority",
+                    format!(
+                        "set pid {pid} {expected_name:?} nice to {nice} (was {})",
+                        previous_nice
+                            .map(|n| n.to_string())
+                            .unwrap_or_else(|| "unknown".into())
+                    ),
+                    true,
+                    &undo_note,
+                );
+                Ok(PriorityChange {
+                    pid,
+                    nice,
+                    previous_nice,
+                    message,
+                })
+            }
+            Err(e) => Err(refuse(
+                self,
+                format!("set_priority of pid {pid} {expected_name:?} failed"),
                 e,
             )),
         }
@@ -895,5 +1035,56 @@ mod tests {
         assert!(denied
             .suspend_process(4242, "crabbyfiles", true, now)
             .is_err());
+    }
+
+    #[test]
+    fn set_priority_shares_kill_gate_and_captures_previous_nice() {
+        use std::sync::Mutex;
+        let calls: std::sync::Arc<Mutex<Vec<(u32, i32)>>> =
+            std::sync::Arc::new(Mutex::new(Vec::new()));
+        let recorded = std::sync::Arc::clone(&calls);
+        let perms = AgentPermissions {
+            can_kill: true,
+            require_confirmation: false, // renice must still confirm
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(snapshot(), perms)
+            .with_self_pid(7777)
+            .with_renicer(Box::new(move |pid, nice| {
+                recorded.lock().unwrap().push((pid, nice));
+                Ok((Some(0), format!("reniced {pid} to {nice}")))
+            }));
+        let now = 1_700_000_100;
+        // No confirmation, wrong name, unknown pid, pid 1, kernel
+        // thread, out-of-range nice: refused, backend never runs.
+        assert!(api
+            .set_priority(4242, "crabbyfiles", 5, false, now)
+            .is_err());
+        assert!(api.set_priority(4242, "bash", 5, true, now).is_err());
+        assert!(api.set_priority(5555, "ghost", 5, true, now).is_err());
+        assert!(api.set_priority(1, "init", 5, true, now).is_err());
+        assert!(api.set_priority(99, "kthreadd", 5, true, now).is_err());
+        assert!(api
+            .set_priority(4242, "crabbyfiles", 20, true, now)
+            .is_err());
+        assert!(api
+            .set_priority(4242, "crabbyfiles", -21, true, now)
+            .is_err());
+        assert!(calls.lock().unwrap().is_empty());
+        let change = api.set_priority(4242, "crabbyfiles", 5, true, now).unwrap();
+        assert_eq!(change.previous_nice, Some(0));
+        assert_eq!(change.nice, 5);
+        assert_eq!(*calls.lock().unwrap(), vec![(4242, 5)]);
+        // Without can_kill the verb refuses even confirmed.
+        let mut ro = AgentApi::new(snapshot(), AgentPermissions::default());
+        assert!(ro.set_priority(4242, "crabbyfiles", 5, true, now).is_err());
+        let find = |api: &AgentApi| {
+            api.actions()
+                .into_iter()
+                .find(|a| a.name == "set_priority")
+                .unwrap()
+        };
+        assert!(find(&api).allowed && find(&api).requires_confirmation);
+        assert!(!find(&ro).allowed);
     }
 }

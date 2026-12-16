@@ -12,10 +12,20 @@
 //!   crabby-installer --check-persistence [persistence.conf]
 //!   crabby-installer --first-boot-plan
 //!   crabby-installer --config-bundle
+//!   crabby-installer --app-install --source PAYLOAD_DIR
+//!                    [--dest DIR] [/VERYSILENT] [/TYPE=compact]
+//!                    [/COMPONENTS=core,apps\\terminal]
+//!                    [/TASKS=desktopicon,folderassoc] [/DRYRUN]
+//!   crabby-installer --app-uninstall --dest DIR [/VERYSILENT]
+//!                    [/FORCE] [/DRYRUN]
 //!
-//! PROTOTYPE, DRY-RUN ONLY: this program never opens, partitions,
-//! formats or writes a disk. Demo disks/requirements are labelled
-//! as demo data in the window.
+//! The distro installer is a dry-run prototype: it never opens,
+//! partitions, formats or writes a disk. --app-install is the
+//! separate app-install engine (app_install module): it really
+//! copies the suite payload into --dest with a rollback journal
+//! and uninstall manifest; registry/.lnk writes are plan-only.
+//! PAYLOAD_DIR is a staged flat payload: suite binaries plus
+//! LICENSE, README.md and docs/ (as the Inno [Files] list).
 
 use crabby_suite_ui::chrome;
 use std::path::PathBuf;
@@ -1007,7 +1017,7 @@ fn draw_installer(
             }
             // Deep validation + bootloader panel (configgen).
             {
-                let panel = Rect::new(x, y + 6.0, cw, 62.0);
+                let panel = Rect::new(x, y + 6.0, cw, 84.0);
                 p.rounded_rect(panel, 12.0, pal.surface1);
                 match crabby_installer::build_config_bundle(&app.state) {
                     Ok(bundle) => {
@@ -1024,6 +1034,36 @@ fn draw_installer(
                             pal.ink,
                         );
                         text.draw(p, &text.fit(&format!("Bootloader: {}  -  {} warning(s), placeholder UUIDs replaced after format", bundle.bootloader.label(), bundle.report.warnings().len()), 12.0, cw - 32.0), x + 16.0, y + 52.0, 12.0, pal.muted);
+                        // Digest-sealed install manifest (manifest.rs):
+                        // any later choice change changes this digest,
+                        // and preflight still refuses real execution.
+                        match crabby_installer::build_manifest(&app.state) {
+                            Ok(m) => {
+                                let gates = crabby_installer::evaluate_preflight(
+                                    &m,
+                                    &crabby_installer::PreflightFacts::default(),
+                                )
+                                .len();
+                                text.draw(p, &text.fit(&format!("Install manifest sha256:{}...  -  {} destructive job(s), real install refused ({} preflight gate(s) unmet)", m.short_digest(), m.destructive_jobs, gates), 12.0, cw - 32.0), x + 16.0, y + 72.0, 12.0, pal.muted);
+                            }
+                            Err(errors) => {
+                                text.draw(
+                                    p,
+                                    &text.fit(
+                                        &format!(
+                                            "Install manifest: not sealed - {}",
+                                            errors.first().cloned().unwrap_or_default()
+                                        ),
+                                        12.0,
+                                        cw - 32.0,
+                                    ),
+                                    x + 16.0,
+                                    y + 72.0,
+                                    12.0,
+                                    pal.danger,
+                                );
+                            }
+                        }
                     }
                     Err(report) => {
                         p.border(panel, 12.0, 1.2, pal.danger);
@@ -1050,7 +1090,7 @@ fn draw_installer(
                         }
                     }
                 }
-                y += 74.0;
+                y += 96.0;
             }
             if app.state.mode == PartitionMode::EraseDisk {
                 let disk = app
@@ -1931,6 +1971,8 @@ struct Args {
     check_persistence: Option<Option<String>>,
     first_boot_plan: bool,
     config_bundle: bool,
+    install_manifest: bool,
+    preflight: bool,
     help: bool,
 }
 
@@ -1947,6 +1989,8 @@ fn parse_args() -> Result<Args, String> {
         check_persistence: None,
         first_boot_plan: false,
         config_bundle: false,
+        install_manifest: false,
+        preflight: false,
         help: false,
     };
     let mut it = std::env::args().skip(1);
@@ -1960,6 +2004,8 @@ fn parse_args() -> Result<Args, String> {
             "--persistence-plan" => a.persistence_plan = true,
             "--first-boot-plan" => a.first_boot_plan = true,
             "--config-bundle" | "--bootloader-config" => a.config_bundle = true,
+            "--install-manifest" => a.install_manifest = true,
+            "--preflight" => a.preflight = true,
             "--check-persistence" => {
                 // Optional file argument: peek by trying to read
                 // the next arg only if it does not look like a flag.
@@ -2005,16 +2051,145 @@ Usage: crabby-installer [--theme light|dark|glass] [--step <step>]
        crabby-installer --check-persistence [persistence.conf]
        crabby-installer --first-boot-plan
        crabby-installer --config-bundle   (generated config + bootloader, dry run)
+       crabby-installer --app-install --source PAYLOAD_DIR [--dest DIR]
+                        [/VERYSILENT] [/TYPE=full|compact|custom]
+                        [/COMPONENTS=core,apps\\terminal,shell]
+                        [/TASKS=desktopicon,folderassoc] [/DRYRUN]
+       crabby-installer --app-uninstall --dest DIR [/VERYSILENT] [/FORCE] [/DRYRUN]
+       crabby-installer --install-manifest [--json]  (digest-sealed plan, dry run)
+       crabby-installer --preflight       (why real install refuses, gate by gate)
 
 Steps: welcome location keyboard partitions users summary install finished
 First-boot steps: welcome appearance defaults privacy updates done
 Env: CRABBY_INSTALLER_THEME / _RENDER / _STEP
 
-PROTOTYPE, DRY-RUN ONLY: never opens, partitions, formats or
-writes a disk. Demo disks/requirements are labelled in the UI.
+Distro installer: dry-run only, never opens/partitions/formats
+or writes a disk. --app-install really installs the suite into
+--dest (rollback journal + uninstall manifest; registry/.lnk
+plan-only, see docs/INSTALLER_VERIFICATION.md).
 ";
 
+/// Headless app install/uninstall (app_install engine). Returns
+/// the process exit code: 0 ok, 1 install/uninstall failure,
+/// 2 usage error (Inno-style: silent failures are still nonzero).
+fn run_app_install_cli(args: &[String]) -> i32 {
+    use crabby_installer::app_install::{
+        install, uninstall, AppManifest, InstallRequest, SilentOptions, TargetOs,
+    };
+    let uninstall_mode = args
+        .first()
+        .map(|a| a == "--app-uninstall")
+        .unwrap_or(false);
+    let mut source: Option<PathBuf> = None;
+    let mut dest: Option<PathBuf> = None;
+    let mut switches: Vec<String> = Vec::new();
+    let mut it = args.iter().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--source" => match it.next() {
+                Some(v) => source = Some(PathBuf::from(v)),
+                None => {
+                    eprintln!("crabby-installer: --source needs a directory");
+                    return 2;
+                }
+            },
+            "--dest" => match it.next() {
+                Some(v) => dest = Some(PathBuf::from(v)),
+                None => {
+                    eprintln!("crabby-installer: --dest needs a directory");
+                    return 2;
+                }
+            },
+            other => switches.push(other.to_string()),
+        }
+    }
+    let options = match SilentOptions::parse(&switches) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("crabby-installer: {e}");
+            return 2;
+        }
+    };
+    let dest = dest.or_else(|| options.dir.clone());
+    if uninstall_mode {
+        let Some(dest) = dest else {
+            eprintln!("crabby-installer: --app-uninstall needs --dest DIR");
+            return 2;
+        };
+        return match uninstall(&dest, options.force, options.dry_run) {
+            Ok(report) => {
+                if !options.very_silent {
+                    println!(
+                        "{} {} file(s) from {}",
+                        if options.dry_run {
+                            "would remove"
+                        } else {
+                            "removed"
+                        },
+                        report.removed.len(),
+                        dest.display()
+                    );
+                    for (path, why) in &report.kept {
+                        println!("kept {} ({why})", path.display());
+                    }
+                    for line in &report.planned_reversals {
+                        println!("[planned, not applied] reverse: {line}");
+                    }
+                }
+                0
+            }
+            Err(e) => {
+                eprintln!("crabby-installer: uninstall failed: {e}");
+                1
+            }
+        };
+    }
+    let (Some(source), Some(dest)) = (source, dest) else {
+        eprintln!(
+            "crabby-installer: --app-install needs --source PAYLOAD_DIR and --dest DIR (or /DIR=)"
+        );
+        return 2;
+    };
+    let manifest = match AppManifest::from_catalog(TargetOs::host()) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("crabby-installer: {e}");
+            return 1;
+        }
+    };
+    let mut req = InstallRequest::new(source, dest, options.clone());
+    if cfg!(target_os = "linux") {
+        if let Some(home) = std::env::var_os("HOME") {
+            req.shortcuts_dir = Some(PathBuf::from(home).join(".local/share/applications"));
+        }
+    }
+    match install(&manifest, &req) {
+        Ok(report) => {
+            if !options.very_silent {
+                for line in report.lines() {
+                    println!("{line}");
+                }
+                if let Some(path) = &report.manifest_path {
+                    println!("uninstall manifest: {}", path.display());
+                }
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("crabby-installer: {e}");
+            1
+        }
+    }
+}
+
 fn main() {
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(
+        raw.first().map(|a| a.as_str()),
+        Some("--app-install" | "--app-uninstall")
+    ) {
+        std::process::exit(run_app_install_cli(&raw));
+    }
     platform::enable_dpi_awareness();
     let args = match parse_args() {
         Ok(a) => a,
@@ -2102,6 +2277,38 @@ fn main() {
             Err(report) => {
                 for issue in report.errors() {
                     eprintln!("ERROR [{}] {}", issue.code, issue.message);
+                }
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+    if args.install_manifest || args.preflight {
+        let mut state = InstallerState::demo();
+        state.erase_acknowledged = true;
+        match crabby_installer::build_manifest(&state) {
+            Ok(manifest) => {
+                if args.preflight {
+                    println!(
+                        "Preflight for {} (manifest sha256:{}...): real installation REFUSED",
+                        manifest.disk_device,
+                        manifest.short_digest()
+                    );
+                    for refusal in crabby_installer::evaluate_preflight(
+                        &manifest,
+                        &crabby_installer::PreflightFacts::default(),
+                    ) {
+                        println!("  [{}] {}", refusal.code, refusal.message);
+                    }
+                } else if args.json {
+                    print!("{}", manifest.render_json());
+                } else {
+                    print!("{}", manifest.render_text());
+                }
+            }
+            Err(errors) => {
+                for e in &errors {
+                    eprintln!("ERROR {e}");
                 }
                 std::process::exit(1);
             }

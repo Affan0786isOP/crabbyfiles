@@ -656,39 +656,8 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     let mut p = Painter::new(fb);
     p.set_scale(scale);
 
-    if t.is_glass() {
-        p.rounded_rect_gradient(
-            Rect::new(0.0, 0.0, w, h),
-            0.0,
-            Color::rgb(0x1e, 0x3a, 0x5f),
-            Color::rgb(0x10, 0x1e, 0x33),
-        );
-        p.circle(Point::new(w * 0.88, h * 0.10), 170.0, BRAND.with_alpha(30));
-        p.circle(
-            Point::new(w * 0.06, h * 0.92),
-            140.0,
-            Color::rgb(0x4c, 0xc2, 0xff).with_alpha(24),
-        );
-    } else {
-        p.clear(t.background);
-    }
+    suite::draw_background(&mut p, w, h, t.kind, &suite::palette(t.kind));
 
-    // Header: crab mark + title + summary.
-    let cy = 38.0;
-    p.circle(Point::new(44.0, cy), 17.0, BRAND);
-    p.circle(Point::new(38.0, cy - 5.0), 3.2, Color::WHITE);
-    p.circle(Point::new(50.0, cy - 5.0), 3.2, Color::WHITE);
-    p.circle(
-        Point::new(38.0, cy - 5.0),
-        1.5,
-        Color::rgb(0x1b, 0x1b, 0x1b),
-    );
-    p.circle(
-        Point::new(50.0, cy - 5.0),
-        1.5,
-        Color::rgb(0x1b, 0x1b, 0x1b),
-    );
-    text.draw(&mut p, "Crabby Device Manager", 72.0, 36.0, 22.0, t.text);
     let devices = app.mgr.devices();
     let working = devices
         .iter()
@@ -710,37 +679,21 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         disabled,
         app.permission.label()
     );
-    text.draw(&mut p, &sub, 73.0, 58.0, 13.0, t.text_muted);
-
-    // Theme segmented control.
-    let seg = Rect::new(l.theme_btns[0].x(), l.theme_btns[0].y(), 64.0 * 3.0, 36.0);
-    p.rounded_rect(seg, 10.0, t.control);
-    p.border(seg, 10.0, 1.0, t.border);
-    for (i, (label, kind)) in [
-        ("Light", ThemeKind::Light),
-        ("Dark", ThemeKind::Dark),
-        ("Glass", ThemeKind::Glass),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let r = l.theme_btns[i];
-        if t.kind == *kind {
-            suite::button_surface(
-                &mut p,
-                Rect::new(r.x() + 3.0, r.y() + 3.0, r.width() - 6.0, r.height() - 6.0),
-                suite::Btn::Accent,
-                &suite::palette(t.kind),
-                suite::BtnState::default(),
-            );
-        }
-        let col = if t.kind == *kind {
-            Color::WHITE
-        } else {
-            t.text_muted
-        };
-        text.draw_center(&mut p, label, r.center().x, r.center().y + 5.0, 13.0, col);
-    }
+    // Navy OS header band (shared suite chrome); Refresh/Scan stay
+    // in the toolbar row below, so the band carries no action.
+    suite::draw_os_header_ex(
+        &mut p,
+        w,
+        "Crabby Device Manager",
+        &sub,
+        t.kind,
+        &suite::palette(t.kind),
+        l.theme_btns,
+        l.theme_btns[0].x(),
+        None,
+        &|p, s, x, y, size, c| text.draw(p, s, x, y, size, c),
+        &|s, size| text.width(s, size),
+    );
 
     // Search + actions.
     let s = l.search;

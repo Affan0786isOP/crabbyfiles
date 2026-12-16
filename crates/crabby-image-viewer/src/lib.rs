@@ -30,7 +30,7 @@ pub mod view;
 
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
-    ExifReport, ImageSummary, ViewState,
+    EditOutcome, ExifReport, ImageSummary, ViewState,
 };
 pub use edit::{
     auto_enhance, encode_bmp, encode_ppm, Adjustments, AspectPreset, CropRect, EditHistory,

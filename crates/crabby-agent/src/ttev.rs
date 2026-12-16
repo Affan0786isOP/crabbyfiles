@@ -43,6 +43,12 @@
 //! over that state instead of `register_suite`.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+/// Clipboard history shared between the clipboard adapter and
+/// the image viewer's `copy_to_clipboard`, so a copied image
+/// path lands in the same history `clipboard.list` reads.
+pub type SharedClipboardHistory = Arc<Mutex<crabby_clipboard::History>>;
 
 use crate::bus::{
     arg_str, arg_u64, classify, opt_bool, opt_str, opt_u64, schema, ActionDescriptor, BusError,
@@ -67,6 +73,12 @@ pub struct SuiteCapabilities {
     pub read_roots: Vec<PathBuf>,
     /// Roots editor-save-as / terminal cwd may write/run in.
     pub write_roots: Vec<PathBuf>,
+    /// Shared clipboard history for `image_viewer.copy_to_clipboard`;
+    /// `None` lists that verb unavailable in this host.
+    pub clipboard: Option<SharedClipboardHistory>,
+    /// Persist the shared clipboard history here after a copy
+    /// (live hosting); `None` = session-only.
+    pub clipboard_store: Option<PathBuf>,
 }
 
 struct Spec {
@@ -157,8 +169,29 @@ fn no_undo(app: &str) -> BusError {
 fn arg_usize(args: &Json, key: &str) -> Result<usize, BusError> {
     Ok(arg_u64(args, key)? as usize)
 }
+fn arg_i64(args: &Json, key: &str) -> Result<i64, BusError> {
+    args.get(key)
+        .and_then(Json::as_i64)
+        .ok_or_else(|| BusError::InvalidInput {
+            reason: format!("missing integer argument {key:?}"),
+        })
+}
 fn opt_usize(args: &Json, key: &str) -> Option<usize> {
     opt_u64(args, key).map(|n| n as usize)
+}
+
+/// Optional finite number argument; a present non-number or
+/// non-finite value is an input error, never silently ignored.
+fn opt_f32(args: &Json, key: &str) -> Result<Option<f32>, BusError> {
+    match args.get(key) {
+        None => Ok(None),
+        Some(v) => match v.as_f64() {
+            Some(n) if n.is_finite() => Ok(Some(n as f32)),
+            _ => Err(BusError::InvalidInput {
+                reason: format!("argument {key:?} must be a finite number"),
+            }),
+        },
+    }
 }
 
 /// Canonicalize `path` and require it inside a canonical root.
@@ -605,6 +638,11 @@ impl SemanticApp for TaskManagerApp {
                 ("pid", "integer", true),
                 ("expected_name", "string", true),
             ]))),
+            "set_priority" => Some(destructive(schema(&[
+                ("pid", "integer", true),
+                ("expected_name", "string", true),
+                ("nice", "integer", true),
+            ]))),
             _ => None,
         })
     }
@@ -623,6 +661,12 @@ impl SemanticApp for TaskManagerApp {
                 "Suspend pid {} ({:?}) with SIGSTOP; exact pid+name rechecked, undo resumes with SIGCONT",
                 arg_u64(args, "pid")?,
                 arg_str(args, "expected_name")?
+            ),
+            "set_priority" => format!(
+                "Set pid {} ({:?}) nice to {}; exact pid+name rechecked, undo restores the previous nice where readable",
+                arg_u64(args, "pid")?,
+                arg_str(args, "expected_name")?,
+                arg_i64(args, "nice")?
             ),
             "read_cmdline" => format!("Read command line of pid {}", arg_u64(args, "pid")?),
             other => format!("task_manager.{other}"),
@@ -768,6 +812,47 @@ impl SemanticApp for TaskManagerApp {
                     ]),
                 )
             }
+            "set_priority" => {
+                let pid = arg_u64(args, "pid")? as u32;
+                let name = arg_str(args, "expected_name")?.to_string();
+                let nice = arg_i64(args, "nice")?;
+                let nice = i32::try_from(nice).map_err(|_| BusError::InvalidInput {
+                    reason: format!("nice value {nice} out of range -20..=19"),
+                })?;
+                let change = self
+                    .api
+                    .set_priority(pid, &name, nice, confirmed, now)
+                    .map_err(classify)?;
+                let result = Json::obj(vec![
+                    ("pid", Json::Num(pid as f64)),
+                    ("nice", Json::Num(change.nice as f64)),
+                    (
+                        "previous_nice",
+                        change
+                            .previous_nice
+                            .map(|n| Json::Num(n as f64))
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("message", Json::s(&change.message)),
+                ]);
+                match change.previous_nice {
+                    Some(previous) => undoable(
+                        result,
+                        format!("Restore pid {pid} ({name:?}) nice to {previous}"),
+                        Json::obj(vec![
+                            ("op", Json::s("set_priority")),
+                            ("pid", Json::Num(pid as f64)),
+                            ("expected_name", Json::s(name)),
+                            ("nice", Json::Num(previous as f64)),
+                        ]),
+                    ),
+                    None => Ok(CallOutcome::mutated(
+                        result,
+                        None,
+                        Some("previous nice value unreadable; no undo token".into()),
+                    )),
+                }
+            }
             other => Err(BusError::UnknownAction {
                 id: format!("task_manager.{other}"),
             }),
@@ -785,6 +870,20 @@ impl SemanticApp for TaskManagerApp {
                 Ok(Json::obj(vec![
                     ("pid", Json::Num(pid as f64)),
                     ("message", Json::s(msg)),
+                ]))
+            }
+            Some("set_priority") => {
+                let pid = arg_u64(&token.payload, "pid")? as u32;
+                let name = arg_str(&token.payload, "expected_name")?;
+                let nice = arg_i64(&token.payload, "nice")? as i32;
+                let change = self
+                    .api
+                    .set_priority(pid, name, nice, true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![
+                    ("pid", Json::Num(pid as f64)),
+                    ("nice", Json::Num(change.nice as f64)),
+                    ("message", Json::s(&change.message)),
                 ]))
             }
             _ => Err(no_undo("task_manager")),
@@ -1477,6 +1576,9 @@ pub struct ImageViewerApp {
     write_roots: Vec<PathBuf>,
     /// Gallery path currently open, for undo tokens.
     gallery: Option<PathBuf>,
+    /// Shared clipboard history for `copy_to_clipboard`.
+    clipboard: Option<SharedClipboardHistory>,
+    clipboard_store: Option<PathBuf>,
 }
 
 impl ImageViewerApp {
@@ -1492,6 +1594,8 @@ impl ImageViewerApp {
             read_roots: caps.read_roots.clone(),
             write_roots: caps.write_roots.clone(),
             gallery: None,
+            clipboard: caps.clipboard.clone(),
+            clipboard_store: caps.clipboard_store.clone(),
         }
     }
 
@@ -1541,6 +1645,7 @@ impl SemanticApp for ImageViewerApp {
             .iter()
             .map(|a| (a.name, a.description, a.requires_confirmation))
             .collect();
+        let has_clipboard = self.clipboard.is_some();
         descriptors("image_viewer", actions, &|name| match name {
             "list_images" => Some(read(schema(&[("limit", "integer", false)]))),
             "view_state" => Some(read(schema(&[]))),
@@ -1555,6 +1660,32 @@ impl SemanticApp for ImageViewerApp {
                 ("index", "integer", false),
                 ("new_name", "string", true),
             ]))),
+            "edit_image" => Some(destructive(schema(&[
+                ("index", "integer", false),
+                ("crop_x", "number", false),
+                ("crop_y", "number", false),
+                ("crop_w", "number", false),
+                ("crop_h", "number", false),
+                ("quarter_turns", "integer", false),
+                ("flip_h", "boolean", false),
+                ("flip_v", "boolean", false),
+                ("straighten_deg", "number", false),
+                ("exposure_ev", "number", false),
+                ("brightness", "number", false),
+                ("contrast", "number", false),
+                ("highlights", "number", false),
+                ("shadows", "number", false),
+                ("saturation", "number", false),
+                ("temperature", "number", false),
+                ("tint", "number", false),
+                ("vignette", "number", false),
+                ("reset", "boolean", false),
+            ]))),
+            // Without a host-wired shared clipboard history the
+            // verb is honestly unavailable in this host.
+            "copy_to_clipboard" if has_clipboard => {
+                Some(destructive(schema(&[("index", "integer", false)])))
+            }
             _ => None,
         })
     }
@@ -1571,6 +1702,18 @@ impl SemanticApp for ImageViewerApp {
                     .map(|i| i.to_string())
                     .unwrap_or_else(|| "current".into()),
                 arg_str(args, "new_name")?
+            ),
+            "edit_image" => format!(
+                "Apply non-destructive edit to image {} (writes only its .crabbyedit sidecar; original untouched, undo restores the previous sidecar)",
+                opt_usize(args, "index")
+                    .map(|i| i.to_string())
+                    .unwrap_or_else(|| "current".into())
+            ),
+            "copy_to_clipboard" => format!(
+                "Copy path of image {} to the clipboard history",
+                opt_usize(args, "index")
+                    .map(|i| i.to_string())
+                    .unwrap_or_else(|| "current".into())
             ),
             other => format!("image_viewer.{other}"),
         })
@@ -1801,6 +1944,176 @@ impl SemanticApp for ImageViewerApp {
                     ]),
                 )
             }
+            "edit_image" => {
+                let index = match opt_usize(args, "index") {
+                    Some(index) => index,
+                    None => self.api.view_state().map_err(classify)?.index,
+                };
+                let current = self
+                    .api
+                    .list_images(usize::MAX)
+                    .map_err(classify)?
+                    .into_iter()
+                    .find(|i| i.index == index)
+                    .map(|i| i.path)
+                    .ok_or_else(|| BusError::NotFound {
+                        reason: format!("no image with index {index}"),
+                    })?;
+                confine_existing(Path::new(&current), &self.write_roots, "viewer edit")?;
+                // Patch semantics: provided fields replace the
+                // current sidecar stack's, absent fields keep it;
+                // `reset: true` starts from identity.
+                let mut stack = if opt_bool(args, "reset", false) {
+                    crabby_image_viewer::EditStack::default()
+                } else {
+                    self.api.current_edit(index).map_err(classify)?
+                };
+                if let Some(v) = opt_f32(args, "crop_x")? {
+                    stack.crop.x = v;
+                }
+                if let Some(v) = opt_f32(args, "crop_y")? {
+                    stack.crop.y = v;
+                }
+                if let Some(v) = opt_f32(args, "crop_w")? {
+                    stack.crop.w = v;
+                }
+                if let Some(v) = opt_f32(args, "crop_h")? {
+                    stack.crop.h = v;
+                }
+                if let Some(v) = opt_u64(args, "quarter_turns") {
+                    stack.quarter_turns = (v % 4) as u8;
+                }
+                if args.get("flip_h").is_some() {
+                    stack.flip_h = opt_bool(args, "flip_h", false);
+                }
+                if args.get("flip_v").is_some() {
+                    stack.flip_v = opt_bool(args, "flip_v", false);
+                }
+                if let Some(v) = opt_f32(args, "straighten_deg")? {
+                    stack.straighten_deg = v;
+                }
+                if let Some(v) = opt_f32(args, "exposure_ev")? {
+                    stack.adj.exposure_ev = v;
+                }
+                if let Some(v) = opt_f32(args, "brightness")? {
+                    stack.adj.brightness = v;
+                }
+                if let Some(v) = opt_f32(args, "contrast")? {
+                    stack.adj.contrast = v;
+                }
+                if let Some(v) = opt_f32(args, "highlights")? {
+                    stack.adj.highlights = v;
+                }
+                if let Some(v) = opt_f32(args, "shadows")? {
+                    stack.adj.shadows = v;
+                }
+                if let Some(v) = opt_f32(args, "saturation")? {
+                    stack.adj.saturation = v;
+                }
+                if let Some(v) = opt_f32(args, "temperature")? {
+                    stack.adj.temperature = v;
+                }
+                if let Some(v) = opt_f32(args, "tint")? {
+                    stack.adj.tint = v;
+                }
+                if let Some(v) = opt_f32(args, "vignette")? {
+                    stack.adj.vignette = v;
+                }
+                let outcome = self
+                    .api
+                    .edit_image(index, stack, confirmed, now)
+                    .map_err(classify)?;
+                let applied = outcome.stack;
+                undoable(
+                    Json::obj(vec![
+                        ("index", Json::Num(index as f64)),
+                        ("path", Json::s(outcome.path.to_string_lossy())),
+                        ("sidecar", Json::s(outcome.sidecar.to_string_lossy())),
+                        ("identity", Json::Bool(applied.is_identity())),
+                        ("quarter_turns", Json::Num(applied.quarter_turns as f64)),
+                        ("flip_h", Json::Bool(applied.flip_h)),
+                        ("flip_v", Json::Bool(applied.flip_v)),
+                        ("brightness", Json::Num(applied.adj.brightness as f64)),
+                        ("contrast", Json::Num(applied.adj.contrast as f64)),
+                        ("saturation", Json::Num(applied.adj.saturation as f64)),
+                    ]),
+                    format!("Restore previous edit sidecar of image {index}"),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_edit")),
+                        ("index", Json::Num(index as f64)),
+                        ("expected_path", Json::s(outcome.path.to_string_lossy())),
+                        (
+                            "expected_sidecar",
+                            outcome
+                                .applied_sidecar
+                                .as_ref()
+                                .map(Json::s)
+                                .unwrap_or(Json::Null),
+                        ),
+                        (
+                            "previous_sidecar",
+                            outcome
+                                .previous_sidecar
+                                .as_ref()
+                                .map(Json::s)
+                                .unwrap_or(Json::Null),
+                        ),
+                    ]),
+                )
+            }
+            "copy_to_clipboard" => {
+                let Some(clipboard) = self.clipboard.clone() else {
+                    return Err(BusError::Unavailable {
+                        id: "image_viewer.copy_to_clipboard".into(),
+                        reason: "no shared clipboard history wired by the host".into(),
+                    });
+                };
+                let index = match opt_usize(args, "index") {
+                    Some(index) => index,
+                    None => self.api.view_state().map_err(classify)?.index,
+                };
+                let path = self
+                    .api
+                    .copy_path_to_clipboard(index, confirmed, now)
+                    .map_err(classify)?;
+                let outcome = {
+                    let mut history = clipboard.lock().map_err(|_| BusError::Failed {
+                        reason: "clipboard history lock poisoned".into(),
+                    })?;
+                    history.add(&path, crabby_clipboard::Source::Agent, now)
+                };
+                match outcome {
+                    crabby_clipboard::AddOutcome::Added(id) => undoable(
+                        Json::obj(vec![
+                            ("index", Json::Num(index as f64)),
+                            ("clipboard_id", Json::Num(id as f64)),
+                            ("path", Json::s(&path)),
+                        ]),
+                        format!("Delete clipboard entry {id}"),
+                        Json::obj(vec![
+                            ("op", Json::s("delete_clipboard_entry")),
+                            ("id", Json::Num(id as f64)),
+                            ("expected_text", Json::s(path)),
+                        ]),
+                    ),
+                    crabby_clipboard::AddOutcome::Deduped(id) => Ok(CallOutcome::mutated(
+                        Json::obj(vec![
+                            ("index", Json::Num(index as f64)),
+                            ("clipboard_id", Json::Num(id as f64)),
+                            ("path", Json::s(&path)),
+                            ("deduped", Json::Bool(true)),
+                        ]),
+                        None,
+                        Some(
+                            "path already in clipboard history (moved to front); no undo token"
+                                .into(),
+                        ),
+                    )),
+                    crabby_clipboard::AddOutcome::Rejected(reason) => {
+                        Err(BusError::Failed { reason })
+                    }
+                }
+            }
             other => Err(BusError::UnknownAction {
                 id: format!("image_viewer.{other}"),
             }),
@@ -1877,7 +2190,87 @@ impl SemanticApp for ImageViewerApp {
                     ("path", Json::s(new.to_string_lossy())),
                 ]))
             }
+            Some("restore_edit") => {
+                let index = arg_usize(&token.payload, "index")?;
+                let expected_path = arg_str(&token.payload, "expected_path")?;
+                let current = self
+                    .api
+                    .list_images(usize::MAX)
+                    .map_err(classify)?
+                    .into_iter()
+                    .find(|i| i.index == index)
+                    .map(|i| i.path);
+                if current.as_deref() != Some(expected_path) {
+                    return Err(BusError::Failed {
+                        reason: format!(
+                            "image {index} no longer points at the edited file; refusing to restore a different file's sidecar"
+                        ),
+                    });
+                }
+                confine_existing(
+                    Path::new(expected_path),
+                    &self.write_roots,
+                    "viewer edit undo",
+                )?;
+                self.api
+                    .restore_edit(
+                        index,
+                        token.payload.get("expected_sidecar").and_then(Json::as_str),
+                        token.payload.get("previous_sidecar").and_then(Json::as_str),
+                        true,
+                        now,
+                    )
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![
+                    ("index", Json::Num(index as f64)),
+                    ("path", Json::s(expected_path)),
+                ]))
+            }
+            Some("delete_clipboard_entry") => {
+                let Some(clipboard) = self.clipboard.clone() else {
+                    return Err(BusError::Unavailable {
+                        id: "image_viewer.copy_to_clipboard".into(),
+                        reason: "no shared clipboard history wired by the host".into(),
+                    });
+                };
+                let id = arg_u64(&token.payload, "id")?;
+                let expected = arg_str(&token.payload, "expected_text")?;
+                let mut history = clipboard.lock().map_err(|_| BusError::Failed {
+                    reason: "clipboard history lock poisoned".into(),
+                })?;
+                match history.get(id) {
+                    Some(entry) if entry.text == expected => {
+                        history.delete(id);
+                        Ok(Json::obj(vec![("deleted", Json::Num(id as f64))]))
+                    }
+                    Some(_) => Err(BusError::Failed {
+                        reason: format!(
+                            "clipboard entry {id} changed since the copy; refusing to delete it"
+                        ),
+                    }),
+                    None => Ok(Json::obj(vec![("deleted", Json::Num(id as f64))])),
+                }
+            }
             _ => Err(no_undo("image_viewer")),
+        }
+    }
+    fn persist(&mut self) -> Result<(), String> {
+        // Live hosting: a copied path must survive restart in
+        // the same store the clipboard adapter persists.
+        match (&self.clipboard, &self.clipboard_store) {
+            (Some(clipboard), Some(path)) => {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("create {}: {e}", parent.display()))?;
+                    }
+                }
+                let history = clipboard
+                    .lock()
+                    .map_err(|_| "clipboard history lock poisoned".to_string())?;
+                crabby_clipboard::save_history(&history, path).map(|_| ())
+            }
+            _ => Ok(()),
         }
     }
 }

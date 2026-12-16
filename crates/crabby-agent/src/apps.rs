@@ -994,6 +994,10 @@ impl SemanticApp for ClockApp {
 pub struct ClipboardApp {
     api: crabby_clipboard::AgentApi,
     store: Option<PathBuf>,
+    /// History shared with `image_viewer.copy_to_clipboard`;
+    /// synced in before and out after every call/undo so both
+    /// adapters always see the same entries.
+    shared: Option<crate::ttev::SharedClipboardHistory>,
 }
 
 impl ClipboardApp {
@@ -1002,6 +1006,7 @@ impl ClipboardApp {
     pub fn new(history: crabby_clipboard::History, can_read_sensitive: bool) -> ClipboardApp {
         ClipboardApp {
             store: None,
+            shared: None,
             api: crabby_clipboard::AgentApi::new(
                 history,
                 crabby_clipboard::AgentPermissions {
@@ -1023,6 +1028,33 @@ impl ClipboardApp {
     pub fn with_store(mut self, path: PathBuf) -> ClipboardApp {
         self.store = Some(path);
         self
+    }
+
+    /// Share the history with the image viewer's
+    /// `copy_to_clipboard` (see `ttev::SharedClipboardHistory`).
+    /// The shared history wins at wiring time.
+    pub fn with_shared(mut self, shared: crate::ttev::SharedClipboardHistory) -> ClipboardApp {
+        if let Ok(history) = shared.lock() {
+            self.api.history = history.clone();
+        }
+        self.shared = Some(shared);
+        self
+    }
+
+    fn sync_in(&mut self) {
+        if let Some(shared) = &self.shared {
+            if let Ok(history) = shared.lock() {
+                self.api.history = history.clone();
+            }
+        }
+    }
+
+    fn sync_out(&mut self) {
+        if let Some(shared) = &self.shared {
+            if let Ok(mut history) = shared.lock() {
+                *history = self.api.history.clone();
+            }
+        }
     }
 }
 
@@ -1086,6 +1118,42 @@ impl SemanticApp for ClipboardApp {
         ]
     }
     fn call(
+        &mut self,
+        action: &str,
+        args: &Json,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<CallOutcome, BusError> {
+        self.sync_in();
+        let result = self.call_inner(action, args, confirmed, now);
+        self.sync_out();
+        result
+    }
+    fn persist(&mut self) -> Result<(), String> {
+        self.sync_in();
+        match &self.store {
+            None => Ok(()),
+            Some(path) => {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("create {}: {e}", parent.display()))?;
+                    }
+                }
+                crabby_clipboard::save_history(&self.api.history, path).map(|_| ())
+            }
+        }
+    }
+    fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
+        self.sync_in();
+        let result = self.undo_inner(token, now);
+        self.sync_out();
+        result
+    }
+}
+
+impl ClipboardApp {
+    fn call_inner(
         &mut self,
         action: &str,
         args: &Json,
@@ -1188,21 +1256,7 @@ impl SemanticApp for ClipboardApp {
             }),
         }
     }
-    fn persist(&mut self) -> Result<(), String> {
-        match &self.store {
-            None => Ok(()),
-            Some(path) => {
-                if let Some(parent) = path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        std::fs::create_dir_all(parent)
-                            .map_err(|e| format!("create {}: {e}", parent.display()))?;
-                    }
-                }
-                crabby_clipboard::save_history(&self.api.history, path).map(|_| ())
-            }
-        }
-    }
-    fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
+    fn undo_inner(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
         match token.payload.get("op").and_then(Json::as_str) {
             Some("delete") => {
                 let id = arg_u64(&token.payload, "id")?;
@@ -1478,15 +1532,23 @@ pub fn register_suite(
         crabby_calculator::Calculator::new(),
     )));
     registry.register(Box::new(ClockApp::new(Vec::new(), Vec::new(), 0)));
-    registry.register(Box::new(ClipboardApp::new(
-        crabby_clipboard::History::new(200),
-        false,
-    )));
+    // One clipboard history shared by the clipboard adapter and
+    // the image viewer's copy_to_clipboard. A host-provided
+    // shared history (options.ttev.clipboard) wins.
+    let shared_clipboard = options.ttev.clipboard.clone().unwrap_or_else(|| {
+        std::sync::Arc::new(std::sync::Mutex::new(crabby_clipboard::History::new(200)))
+    });
+    registry.register(Box::new(
+        ClipboardApp::new(crabby_clipboard::History::new(200), false)
+            .with_shared(shared_clipboard.clone()),
+    ));
     registry.register(Box::new(PaintApp::new(
         crabby_paint::Canvas::new(800, 600, 0xFFFF_FFFF),
         options.export_root,
     )));
-    crate::ttev::register_ttev(registry, &options.ttev);
+    let mut ttev = options.ttev.clone();
+    ttev.clipboard = Some(shared_clipboard);
+    crate::ttev::register_ttev(registry, &ttev);
     crate::apps_p1::register_p1(registry, &options.p1);
     crate::shell_apps::register_shell_suite(registry, &options.actor);
     match options.auth_status {

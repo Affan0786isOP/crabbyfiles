@@ -24,13 +24,17 @@
 //! bulk state replacement and never touches the filesystem.
 //! Creating an event never overwrites an existing one: ids are
 //! allocated here and collisions are refused, unlike the raw
-//! store insert-or-replace. Invitations are never sent (no
-//! such machinery exists) and attendees cannot be set through
-//! this API. Library facade only, not a network service or
+//! store insert-or-replace. `send_invitation` builds the
+//! iTIP `METHOD:REQUEST` invitation ICS for an event's
+//! attendees and returns it in-band, explicitly `sent: false`
+//! — there is no mail transport or organizer identity here,
+//! so nothing is ever actually sent by this facade, and
+//! attendees cannot be set through this API. Library facade
+//! only, not a network service or
 //! MCP endpoint; see README.
 
 use crate::datetime::DateTime;
-use crate::ics::{parse_ics, write_ics};
+use crate::ics::{parse_ics, write_ics, write_invitation_ics};
 use crate::model::{Calendar, CalendarStore, Event, Occurrence};
 
 /// Cap on rows returned by one read.
@@ -94,6 +98,18 @@ pub struct EventSummary {
     pub all_day: bool,
     pub recurring: bool,
     pub recurrence: Option<String>,
+}
+
+/// A prepared event invitation. `sent` is always `false`:
+/// this facade has no transport and no organizer identity, so
+/// the ICS is returned for the host/user to send themselves.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Invitation {
+    pub event_id: String,
+    pub attendees: Vec<String>,
+    pub ics: String,
+    pub sent: bool,
+    pub warnings: Vec<String>,
 }
 
 pub struct AgentApi {
@@ -318,6 +334,90 @@ impl AgentApi {
         Ok(ics)
     }
 
+    /// Prepare an invitation for one event: builds the iTIP
+    /// `METHOD:REQUEST` ICS with the event's attendees and
+    /// returns it in-band with `sent: false`. Nothing is sent
+    /// (no transport, no organizer identity in this facade);
+    /// the host/user sends it themselves. Needs both the
+    /// details grant (attendee addresses) and control, and
+    /// always confirms. Audit carries the event id and
+    /// attendee count, never addresses.
+    pub fn send_invitation(
+        &mut self,
+        id: &str,
+        dtstamp_utc: DateTime,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<Invitation, String> {
+        let refuse = |api: &mut Self, detail: String, err: String| {
+            api.log(now, "send_invitation", detail, false, "no state changed");
+            err
+        };
+        if !self.permissions.can_read_details {
+            return Err(refuse(
+                self,
+                format!("refused invitation for {id}: no details permission"),
+                "permission denied: agent may not read attendee addresses".into(),
+            ));
+        }
+        if !self.permissions.can_control {
+            return Err(refuse(
+                self,
+                format!("refused invitation for {id}: read-only"),
+                "permission denied: agent has read-only access".into(),
+            ));
+        }
+        if !confirmed {
+            return Err(refuse(
+                self,
+                format!("refused invitation for {id}: confirmation required"),
+                "confirmation required for this action".into(),
+            ));
+        }
+        let Some(event) = self.store.event(id).cloned() else {
+            return Err(refuse(
+                self,
+                format!("no event {id}"),
+                format!("no event with id {id}"),
+            ));
+        };
+        if event.attendees.is_empty() {
+            return Err(refuse(
+                self,
+                format!("refused invitation for {id}: no attendees"),
+                format!("event {id} has no attendees to invite"),
+            ));
+        }
+        let Some(calendar) = self.store.calendar(&event.calendar_id).cloned() else {
+            return Err(refuse(
+                self,
+                format!("no calendar {} for event {id}", event.calendar_id),
+                format!("no calendar with id {}", event.calendar_id),
+            ));
+        };
+        let ics = write_invitation_ics(&calendar, &event, dtstamp_utc);
+        self.log(
+            now,
+            "send_invitation",
+            format!(
+                "prepared invitation ICS for {id} ({} attendee(s), not sent)",
+                event.attendees.len()
+            ),
+            true,
+            "nothing was sent; nothing to undo",
+        );
+        Ok(Invitation {
+            event_id: event.id.clone(),
+            attendees: event.attendees.clone(),
+            ics,
+            sent: false,
+            warnings: vec![
+                "not sent: no mail transport in this facade; send the ICS yourself".into(),
+                "no ORGANIZER identity configured; add one before sending".into(),
+            ],
+        })
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -419,10 +519,14 @@ impl AgentApi {
             ),
             info(
                 "send_invitation",
-                "Send event invitations",
-                false,
-                false,
-                "not implemented: no invitation machinery exists".into(),
+                "Prepare an invitation ICS (METHOD:REQUEST) for an event's attendees; returned in-band, never sent (no transport)",
+                p.can_read_details && p.can_control,
+                true,
+                if p.can_read_details && p.can_control {
+                    "allowed with explicit confirmation on every call; result is sent=false".into()
+                } else {
+                    "permission denied: needs details and control grants".into()
+                },
             ),
         ]
     }
@@ -896,7 +1000,7 @@ mod tests {
         assert!(!find("get_event").allowed);
         assert!(find("delete_event").requires_confirmation);
         assert!(!find("import_ics").allowed);
-        assert!(!find("send_invitation").allowed);
+        assert!(!find("send_invitation").allowed && find("send_invitation").requires_confirmation);
     }
 
     #[test]
@@ -932,5 +1036,48 @@ mod tests {
         assert!(again.is_empty());
         assert_eq!(skipped, 2);
         assert_eq!(api.store.events.len(), before + 2);
+    }
+
+    #[test]
+    fn send_invitation_prepares_ics_never_sends() {
+        let perms = AgentPermissions {
+            can_read: true,
+            can_read_details: true,
+            can_control: true,
+            require_confirmation: false, // invitation must still confirm
+        };
+        let mut api = demo_api(perms);
+        let now = 1_700_000_100;
+        // Give the first event attendees (facade cannot set them).
+        let id = api.store.events[0].id.clone();
+        api.store.events[0].attendees = vec!["sam@example.com".into()];
+        assert!(api
+            .send_invitation(&id, at(2026, 12, 15, 0, 0), false, now)
+            .is_err());
+        assert!(api
+            .send_invitation("ghost", at(2026, 12, 15, 0, 0), true, now)
+            .is_err());
+        let inv = api
+            .send_invitation(&id, at(2026, 12, 15, 0, 0), true, now)
+            .unwrap();
+        assert!(!inv.sent);
+        assert_eq!(inv.attendees, vec!["sam@example.com".to_string()]);
+        assert!(inv.ics.contains("METHOD:REQUEST"), "{}", inv.ics);
+        assert!(inv.ics.contains("ATTENDEE"));
+        assert!(inv.warnings.iter().any(|w| w.contains("not sent")));
+        // Audit carries counts, never attendee addresses.
+        assert!(api
+            .audit()
+            .iter()
+            .all(|e| !e.detail.contains("sam@example.com")));
+        // No attendees -> refused; missing grants -> refused.
+        let bare = api.store.events[1].id.clone();
+        assert!(api
+            .send_invitation(&bare, at(2026, 12, 15, 0, 0), true, now)
+            .is_err());
+        let mut denied = demo_api(AgentPermissions::default());
+        assert!(denied
+            .send_invitation(&id, at(2026, 12, 15, 0, 0), true, now)
+            .is_err());
     }
 }

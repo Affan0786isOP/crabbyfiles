@@ -461,7 +461,11 @@ fn unavailable_and_gated_verbs_refuse_even_when_granted() {
         ("mail.send_message", obj(vec![("draft_id", Json::s("d1"))])),
         // Queueing needs the separate host opt-in.
         ("mail.queue_draft", obj(vec![("draft_id", Json::s("d1"))])),
-        ("calendar.send_invitation", obj(vec![])),
+        // Invitation prep needs the calendar-details opt-in.
+        (
+            "calendar.send_invitation",
+            obj(vec![("id", Json::s("evt-1"))]),
+        ),
         ("notes.purge_note", obj(vec![("id", Json::Num(1.0))])),
         // Export needs the notes-body host opt-in (off here).
         ("notes.export_notes", obj(vec![])),
@@ -504,7 +508,6 @@ fn unavailable_and_gated_verbs_refuse_even_when_granted() {
                 | "browser.set_privacy_settings"
                 | "mail.delete_permanently"
                 | "mail.sync_account"
-                | "calendar.send_invitation"
                 | "notes.purge_note"
                 | "mail.send_message"
         ) {
@@ -711,4 +714,47 @@ fn import_ics_and_export_notes_flow_with_undo_and_gates() {
     )
     .unwrap();
     assert!(found.get("events").unwrap().as_arr().unwrap().is_empty());
+}
+
+#[test]
+fn send_invitation_prepares_ics_in_band_never_sends() {
+    let mut store = crabby_calendar::CalendarStore::new();
+    store.add_calendar(crabby_calendar::Calendar::new("work", "Work", "#1E3A5F"));
+    let start =
+        crabby_calendar::DateTime::at(crabby_calendar::Date::new(2026, 12, 20).unwrap(), 9, 0);
+    let end =
+        crabby_calendar::DateTime::at(crabby_calendar::Date::new(2026, 12, 20).unwrap(), 10, 0);
+    let mut event = crabby_calendar::Event::new("evt-1", "work", "Sync", start, end);
+    event.attendees = vec!["sam@example.com".into()];
+    store.events.push(event);
+    let mut registry = Registry::new();
+    registry.register(Box::new(CalendarApp::new(store, true)));
+    registry.grant("calendar.send_invitation");
+    registry.set_trust_client_confirmation(true);
+    let result = call(
+        &mut registry,
+        "calendar.send_invitation",
+        obj(vec![("id", Json::s("evt-1"))]),
+    )
+    .unwrap();
+    assert_eq!(result.get("sent").and_then(Json::as_bool), Some(false));
+    let ics = result.get("ics").and_then(Json::as_str).unwrap();
+    assert!(ics.contains("METHOD:REQUEST"), "{ics}");
+    assert!(ics.contains("sam@example.com"), "{ics}");
+    // Sensitive + confirmation-gated descriptor.
+    let (desc, allowed, _) = registry
+        .descriptors()
+        .into_iter()
+        .find(|(d, _, _)| d.id == "calendar.send_invitation")
+        .unwrap();
+    assert!(desc.available && desc.sensitive && desc.requires_confirmation);
+    assert!(allowed);
+    // Unknown event is a typed refusal, not a fake send.
+    let err = call(
+        &mut registry,
+        "calendar.send_invitation",
+        obj(vec![("id", Json::s("ghost"))]),
+    )
+    .unwrap_err();
+    assert_eq!(err.code(), "failed");
 }

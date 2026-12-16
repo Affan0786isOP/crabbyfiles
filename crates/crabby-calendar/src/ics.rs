@@ -731,10 +731,36 @@ fn time_prop(name: &str, wall: DateTime, event: &Event) -> String {
 /// Serialise one calendar + its events to an ICS document.
 /// `dtstamp` is written as each event's DTSTAMP (pass "now" in UTC).
 pub fn write_ics(calendar: &Calendar, events: &[Event], dtstamp_utc: DateTime) -> String {
+    write_ics_method(calendar, events, dtstamp_utc, None)
+}
+
+/// Serialise one event as an iTIP invitation (`METHOD:REQUEST`)
+/// with its attendees. This only *builds* the invitation
+/// document; nothing is sent — there is no mail transport in
+/// this crate, and no ORGANIZER identity is configured, so a
+/// sender must add one before actually sending.
+pub fn write_invitation_ics(calendar: &Calendar, event: &Event, dtstamp_utc: DateTime) -> String {
+    write_ics_method(
+        calendar,
+        std::slice::from_ref(event),
+        dtstamp_utc,
+        Some("REQUEST"),
+    )
+}
+
+fn write_ics_method(
+    calendar: &Calendar,
+    events: &[Event],
+    dtstamp_utc: DateTime,
+    method: Option<&str>,
+) -> String {
     let mut out = String::new();
     push_prop(&mut out, "BEGIN:VCALENDAR".into());
     push_prop(&mut out, "VERSION:2.0".into());
     push_prop(&mut out, "PRODID:-//Crabby Calendar//EN".into());
+    if let Some(method) = method {
+        push_prop(&mut out, format!("METHOD:{method}"));
+    }
     push_prop(
         &mut out,
         format!("X-WR-CALNAME:{}", escape_text(&calendar.name)),

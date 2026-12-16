@@ -16,15 +16,15 @@ page deep-link, a collection view, or an explicit
 
 ## 1. Coverage (generated from the catalogue, not hand-counted)
 
-60 classic applets catalogued across the 8 classic categories:
+61 applets catalogued (60 classic + 1 Crabby-native) across the 8 classic categories:
 
 | Status | Count | Meaning |
 |---|---:|---|
 | Available | 8 | Sibling binary crate exists in the workspace |
-| Partial | 8 | Equivalent covers part of the classic applet |
+| Partial | 9 | Equivalent covers part of the classic applet |
 | Model only | 27 | `settings_*.rs` pure model exists; rendered UI / system wiring pending |
 | Not implemented | 17 | Honest gap, reason carried in the mapping |
-| **Mapped total** | **43 / 60 = 71.6%** | Available alone is 13.3% — do not quote 71.6% as "done" |
+| **Mapped total** | **44 / 61 = 72.1%** | Available alone is 13.1% — do not quote 72.1% as "done" |
 
 `coverage()` / `coverage_in(category)` compute this in code;
 `validate_catalogue()` (unique ids/names, allowlisted targets,
@@ -38,7 +38,7 @@ silently drift from the code.
 
 ### System and Security
 
-_total=21 avail=6 partial=3 model=5 gap=7_
+_total=22 avail=6 partial=4 model=5 gap=7_
 
 | Applet | Classic ref | Status | Crabby equivalent | Admin |
 |---|---|---|---|---|
@@ -49,6 +49,7 @@ _total=21 avail=6 partial=3 model=5 gap=7_
 | Computer Management | `compmgmt.msc` | Model only (UI wiring pending) | Control Panel collection: admin | yes |
 | Defragment and Optimize Drives | `dfrgui.exe` | Not implemented | not implemented: no trim/defrag scheduling model; storage overview is in Settings > Storage | yes |
 | Disk Cleanup | `cleanmgr.exe` | Model only (UI wiring pending) | Settings > storage#cleanup | no |
+| Install Crabby Linux | `none (Crabby native)` | Partial | crabby-installer (dry-run prototype: digest-sealed manifest, real disk writes refused) | yes |
 | Event Viewer | `eventvwr.msc` | Available | crabby-eventviewer | no |
 | Group Policy Editor | `gpedit.msc` | Not implemented | not implemented: no policy engine by design; preferences are plain local config files | yes |
 | Performance Monitor | `perfmon.msc` | Partial | crabby-task-manager | no |

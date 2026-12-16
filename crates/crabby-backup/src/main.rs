@@ -26,7 +26,6 @@ use render::{Framebuffer, Painter};
 use ui::ThemeKind;
 
 const CRAB: Color = Color::rgb(0xf0, 0x64, 0x23);
-const NAVY: Color = Color::rgb(0x12, 0x22, 0x38);
 const GREEN: Color = Color::rgb(0x1e, 0x9e, 0x63);
 
 // ---------- text (same glyph-cache approach as the explorer/shell) ----------
@@ -122,7 +121,6 @@ impl Text {
 #[derive(Clone, Copy)]
 struct Palette {
     kind: ThemeKind,
-    bg: Color,
     panel: Color,
     panel_alt: Color,
     border: Color,
@@ -137,11 +135,6 @@ fn palette(kind: ThemeKind) -> Palette {
     let pal = suite::palette(kind);
     Palette {
         kind,
-        bg: if kind == ThemeKind::Glass {
-            pal.bg_bottom
-        } else {
-            pal.bg
-        },
         panel: if kind == ThemeKind::Glass {
             pal.paper.with_alpha(208)
         } else {
@@ -409,96 +402,38 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     let mut p = Painter::new(fb);
     p.set_scale(scale);
 
-    if pal.kind == ThemeKind::Glass {
-        p.rounded_rect_gradient(
-            Rect::new(0.0, 0.0, w, h),
-            0.0,
-            Color::rgb(0x1e, 0x3a, 0x5f),
-            Color::rgb(0x10, 0x1e, 0x33),
-        );
-        p.circle(Point::new(w * 0.9, h * 0.08), 170.0, CRAB.with_alpha(28));
-        p.circle(
-            Point::new(w * 0.05, h * 0.95),
-            150.0,
-            Color::rgb(0x4c, 0xc2, 0xff).with_alpha(22),
-        );
-    } else {
-        p.clear(pal.bg);
-    }
+    suite::draw_background(&mut p, w, h, pal.kind, &suite::palette(pal.kind));
 
-    // Header: crab mark, title, subtitle, demo pill.
-    let cy = 38.0;
-    p.circle(Point::new(44.0, cy), 18.0, CRAB);
-    p.circle(Point::new(37.0, cy - 5.0), 3.4, Color::WHITE);
-    p.circle(Point::new(51.0, cy - 5.0), 3.4, Color::WHITE);
-    p.circle(Point::new(37.0, cy - 5.0), 1.6, NAVY);
-    p.circle(Point::new(51.0, cy - 5.0), 1.6, NAVY);
-    p.line(
-        Point::new(30.0, cy + 10.0),
-        Point::new(20.0, cy + 16.0),
-        3.0,
-        CRAB,
-    );
-    p.line(
-        Point::new(58.0, cy + 10.0),
-        Point::new(68.0, cy + 16.0),
-        3.0,
-        CRAB,
-    );
-    text.draw(&mut p, "Crabby Backup", 76.0, 37.0, 23.0, pal.text);
+    // Navy OS header band (shared suite chrome); click rects unchanged.
     let sub = "Local snapshots - incremental, verified, restorable, encrypted exports";
-    text.draw(&mut p, sub, 77.0, 60.0, 13.0, pal.muted);
+    suite::draw_os_header_ex(
+        &mut p,
+        w,
+        "Crabby Backup",
+        sub,
+        pal.kind,
+        &suite::palette(pal.kind),
+        l.theme_btns,
+        l.theme_btns[0].x(),
+        Some((
+            "Run demo backup",
+            l.run_btn,
+            l.run_btn.contains(app.hover),
+            true,
+        )),
+        &|p, s, x, y, size, c| text.draw(p, s, x, y, size, c),
+        &|s, size| text.width(s, size),
+    );
     pill(
         app,
         text,
         &mut p,
-        77.0 + text.width(sub, 13.0) + 12.0,
-        45.0,
+        77.0 + text.width(sub, 12.5) + 12.0,
+        42.0,
         "DEMO DATA",
-        CRAB.with_alpha(38),
-        if pal.kind == ThemeKind::Light {
-            Color::rgb(0xb0, 0x44, 0x12)
-        } else {
-            Color::rgb(0xff, 0xb3, 0x8a)
-        },
+        CRAB.with_alpha(72),
+        Color::rgb(0xff, 0xb3, 0x8a),
     );
-
-    // Theme segmented control + primary action.
-    let seg = Rect::new(l.theme_btns[0].x(), 20.0, 192.0, 36.0);
-    p.rounded_rect(seg, 10.0, pal.panel);
-    p.border(seg, 10.0, 1.0, pal.border);
-    for (i, (label, kind)) in [
-        ("Light", ThemeKind::Light),
-        ("Dark", ThemeKind::Dark),
-        ("Glass", ThemeKind::Glass),
-    ]
-    .iter()
-    .enumerate()
-    {
-        let r = l.theme_btns[i];
-        if pal.kind == *kind {
-            suite::button_surface(
-                &mut p,
-                Rect::new(r.x() + 3.0, r.y() + 3.0, r.width() - 6.0, r.height() - 6.0),
-                suite::Btn::Accent,
-                &suite::palette(pal.kind),
-                suite::BtnState::default(),
-            );
-        }
-        text.draw_center(
-            &mut p,
-            label,
-            r.center().x,
-            r.center().y + 5.0,
-            13.0,
-            if pal.kind == *kind {
-                Color::WHITE
-            } else {
-                pal.muted
-            },
-        );
-    }
-    button(app, text, &mut p, l.run_btn, "Run demo backup", true);
 
     draw_jobs(app, text, &mut p, &l);
     draw_detail(app, text, &mut p, &l);
