@@ -19,7 +19,10 @@ pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
     ExifReport, ImageSummary, ViewState,
 };
-pub use exif::{format_name, human_bytes, parse_exif_fields};
+pub use exif::{
+    apply_orientation, format_name, human_bytes, orientation_label, parse_exif_fields,
+    parse_orientation,
+};
 pub use gallery::{is_image_path, scan_gallery, Gallery};
 pub use view::{blit_fit, blit_transformed, fit_scale, Rotation, ViewTransform};
 

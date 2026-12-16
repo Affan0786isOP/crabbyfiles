@@ -30,6 +30,13 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
 - Ctrl+Shift+T new tab · Ctrl+Shift+W close tab · Ctrl+Tab /
   Ctrl+Shift+Tab cycle · Alt+1..9 jump · click tab / × to switch/close
 - Shift+PageUp/Down and mouse wheel scroll scrollback (2,000 lines)
+- Ctrl+Shift+F find in scrollback + live screen: smart-case
+  (lowercase query = case-insensitive), all matches highlighted,
+  current match in Crabby orange, Enter/Shift+Enter/F3 step with
+  wrap, `n of m` count, Esc closes; matches refresh as output
+  streams without yanking the view
+- Ctrl+Shift+L cycles Light/Dark/Glass chrome (the pane stays a
+  dark terminal surface in every theme, like Windows Terminal)
 - Real PTY per tab: `forkpty` on Linux/macOS, ConPTY on Windows
   (10 1809+; older Windows reports honestly). Background tabs keep
   draining output. ANSI/VT: SGR 256/RGB, cursor/erase, scroll
@@ -50,7 +57,7 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
   CRABBY_TERMINAL_RENDER=out.ppm`). Not yet run on real Windows or
   a real Mac; PowerShell tab verified only in its not-installed
   state on this Linux VM (no `pwsh` here).
-- Not yet: text selection/copy-paste, split panes, find, settings,
+- Not yet: text selection/copy-paste, split panes, settings,
   packaging/installer entry.
 
 ## Agent API

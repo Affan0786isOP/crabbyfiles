@@ -40,6 +40,7 @@ fn item(
         action,
         preview,
         sensitive: false,
+        rank_hint: None,
     }
 }
 
@@ -680,22 +681,7 @@ impl FilesProvider {
     /// Default live roots: home plus the usual document
     /// folders when they exist (subset, not a full-disk index).
     pub fn scan_home(now_unix: i64) -> Self {
-        let home = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from);
-        let mut roots = Vec::new();
-        if let Some(home) = home {
-            for sub in ["Documents", "Downloads", "Desktop"] {
-                let p = home.join(sub);
-                if p.is_dir() {
-                    roots.push(p);
-                }
-            }
-            if roots.is_empty() {
-                roots.push(home);
-            }
-        }
-        Self::scan(&roots, 3, 4000, now_unix)
+        Self::scan(&home_document_roots(), 3, 4000, now_unix)
     }
 
     pub fn demo(now_unix: i64) -> Self {
@@ -864,6 +850,27 @@ pub fn demo_providers(now_unix: i64) -> Vec<Box<dyn Provider>> {
     ]
 }
 
+/// Default live file roots: home `Documents`/`Downloads`/
+/// `Desktop` when they exist, else home itself, else none.
+pub fn home_document_roots() -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    let mut roots = Vec::new();
+    if let Some(home) = home {
+        for sub in ["Documents", "Downloads", "Desktop"] {
+            let p = home.join(sub);
+            if p.is_dir() {
+                roots.push(p);
+            }
+        }
+        if roots.is_empty() {
+            roots.push(home);
+        }
+    }
+    roots
+}
+
 /// Live providers: real bounded home scan for files;
 /// clipboard honestly not wired; catalogs as labelled.
 pub fn live_providers(now_unix: i64, scan_root: Option<PathBuf>) -> Vec<Box<dyn Provider>> {
@@ -879,6 +886,37 @@ pub fn live_providers(now_unix: i64, scan_root: Option<PathBuf>) -> Vec<Box<dyn 
         Box::new(CalculatorProvider),
         Box::new(ClipboardProvider::not_wired()),
     ]
+}
+
+/// Live providers with the persistent CrabbyFiles index for
+/// files (operator + content search, ranked; see
+/// `crate::file_search`). With `cache_path`, the index is
+/// loaded and incrementally updated instead of re-crawled.
+/// Indexing is synchronous here; progress/cancellation are
+/// available on `IndexedFilesProvider` directly.
+pub fn live_providers_indexed(
+    scan_root: Option<PathBuf>,
+    cache_path: Option<PathBuf>,
+) -> Result<Vec<Box<dyn Provider>>, crabby_core::IndexError> {
+    let roots = match scan_root {
+        Some(root) => vec![root],
+        None => home_document_roots(),
+    };
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let files = match cache_path {
+        Some(cache) => {
+            crate::file_search::IndexedFilesProvider::open_or_build(roots, cache, &|_| {}, &cancel)?
+        }
+        None => crate::file_search::IndexedFilesProvider::build(roots, &|_| {}, &cancel)?,
+    };
+    Ok(vec![
+        Box::new(AppsProvider),
+        Box::new(files),
+        Box::new(SettingsProvider),
+        Box::new(ActionsProvider),
+        Box::new(CalculatorProvider),
+        Box::new(ClipboardProvider::not_wired()),
+    ])
 }
 
 #[cfg(test)]

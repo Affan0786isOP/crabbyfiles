@@ -72,22 +72,147 @@ impl DiskKind {
     }
 }
 
-/// Drive health. Honest placeholder: SMART / NVMe health logs are
-/// not read yet, so this is `Unknown` with the reason, never a
-/// fabricated "Healthy".
+/// Real kernel health *signals* read from sysfs. This is explicitly
+/// NOT a SMART / NVMe health-log verdict: it is the device state the
+/// kernel reports (`device/state` for SCSI, `/sys/class/nvme/*/state`
+/// for NVMe controllers), firmware/transport when sysfs exposes
+/// them, and the block layer's completed-I/O counters
+/// (`/sys/block/<dev>/stat`). A device can be failing SMART while
+/// these look fine, so nothing here ever claims "Healthy".
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HealthSignals {
+    /// Kernel device/controller state, e.g. `running` (SCSI) or
+    /// `live` (NVMe). `None` when sysfs exposes no state file
+    /// (virtio, loop, device-mapper).
+    pub device_state: Option<String>,
+    /// NVMe firmware revision (`firmware_rev`), when present.
+    pub firmware: Option<String>,
+    /// NVMe transport (`pcie`, `rdma`, `tcp`, ...), when present.
+    pub transport: Option<String>,
+    /// Completed reads/writes and in-flight I/Os from the block
+    /// layer stat file. `None` when that file is unreadable.
+    pub reads_completed: Option<u64>,
+    pub writes_completed: Option<u64>,
+    pub io_in_progress: Option<u64>,
+}
+
+impl HealthSignals {
+    /// Why this device needs attention, when the kernel state says
+    /// so. Normal states (`running`, `live`) return `None`; states
+    /// like `offline`, `blocked`, `dead` or `deleting` are real
+    /// kernel-reported trouble, not a guess.
+    pub fn attention(&self) -> Option<String> {
+        let state = self.device_state.as_deref()?;
+        match state {
+            "running" | "live" | "new" => None,
+            other => Some(format!("kernel reports device state \"{other}\"")),
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.device_state.is_none()
+            && self.firmware.is_none()
+            && self.transport.is_none()
+            && self.reads_completed.is_none()
+    }
+    /// One-line summary, always labelled as signals, not SMART.
+    pub fn summary(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(s) = &self.device_state {
+            parts.push(format!("state {s}"));
+        }
+        if let Some(f) = &self.firmware {
+            parts.push(format!("firmware {f}"));
+        }
+        if let Some(t) = &self.transport {
+            parts.push(format!("transport {t}"));
+        }
+        if let (Some(r), Some(w)) = (self.reads_completed, self.writes_completed) {
+            parts.push(format!("{r} reads / {w} writes completed"));
+        }
+        if let Some(n) = self.io_in_progress {
+            if n > 0 {
+                parts.push(format!("{n} I/O in flight"));
+            }
+        }
+        if parts.is_empty() {
+            "no kernel signals readable".into()
+        } else {
+            parts.join(", ")
+        }
+    }
+}
+
+/// Parse `/sys/block/<dev>/stat`: whitespace counters
+/// (reads completed, reads merged, sectors read, ms reading,
+/// writes completed, writes merged, sectors written, ms writing,
+/// I/Os in progress, ...). Returns (reads, writes, in_progress).
+pub fn parse_block_stat(text: &str) -> Option<(u64, u64, u64)> {
+    let f: Vec<u64> = text
+        .split_whitespace()
+        .map(|v| v.parse().ok())
+        .collect::<Option<Vec<u64>>>()?;
+    if f.len() < 9 {
+        return None;
+    }
+    Some((f[0], f[4], f[8]))
+}
+
+/// Assemble health signals from the raw sysfs strings the sampler
+/// read. Pure, so the attention logic is fixture-tested.
+pub fn health_signals_from_parts(
+    device_state: Option<String>,
+    firmware: Option<String>,
+    transport: Option<String>,
+    block_stat: Option<&str>,
+) -> HealthSignals {
+    let (reads_completed, writes_completed, io_in_progress) = match block_stat {
+        Some(text) => match parse_block_stat(text) {
+            Some((r, w, n)) => (Some(r), Some(w), Some(n)),
+            None => (None, None, None),
+        },
+        None => (None, None, None),
+    };
+    HealthSignals {
+        device_state,
+        firmware,
+        transport,
+        reads_completed,
+        writes_completed,
+        io_in_progress,
+    }
+}
+
+/// Drive health. There is deliberately no "Healthy" variant: SMART /
+/// NVMe health logs are not read (they need privileged ioctls), so
+/// the best this tool can honestly show is real kernel signals
+/// ([`Health::Signals`]) or `Unknown` with the reason.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Health {
     Unknown(String),
+    Signals(HealthSignals),
 }
 
 impl Health {
     pub fn label(&self) -> String {
         match self {
             Health::Unknown(why) => format!("Health unknown ({why})"),
+            Health::Signals(s) => match s.attention() {
+                Some(why) => format!(
+                    "Needs attention: {why} (kernel signals; SMART/NVMe health log not read)"
+                ),
+                None => format!("Kernel signals only, no SMART verdict: {}", s.summary()),
+            },
         }
     }
     pub fn short_label(&self) -> &'static str {
-        "Unknown"
+        match self {
+            Health::Unknown(_) => "Unknown",
+            Health::Signals(s) if s.attention().is_some() => "Attention",
+            Health::Signals(_) => "Signals only",
+        }
+    }
+    pub fn needs_attention(&self) -> bool {
+        matches!(self, Health::Signals(s) if s.attention().is_some())
     }
 }
 
@@ -607,6 +732,8 @@ pub struct RawDevice {
     pub removable: bool,
     pub read_only: bool,
     pub rotational: Option<bool>,
+    /// Kernel health signals from sysfs, when any were readable.
+    pub health_signals: Option<HealthSignals>,
     pub partitions: Vec<RawPartition>,
 }
 
@@ -706,7 +833,12 @@ pub fn assemble_snapshot(
                 .unwrap_or_default(),
             filesystem: own.and_then(|m| m.first()).map(|v| v.filesystem.clone()),
             usage: own.and_then(|m| m.first()).and_then(|v| v.usage),
-            health: Health::Unknown("SMART/NVMe health logs are not read yet".into()),
+            health: match dev.health_signals {
+                Some(sig) if !sig.is_empty() => Health::Signals(sig),
+                _ => Health::Unknown(
+                    "no kernel health signals readable; SMART/NVMe health logs are not read".into(),
+                ),
+            },
         });
     }
     disks.sort_by(|a, b| {
@@ -857,8 +989,44 @@ fn read_sysfs_device(name: &str) -> RawDevice {
             .and_then(|s| parse_sysfs_bool(&s))
             .unwrap_or(false),
         rotational: read("queue/rotational").and_then(|s| parse_sysfs_bool(&s)),
+        health_signals: Some(read_health_signals(name, &read)),
         partitions,
     }
+}
+
+/// Kernel health signals for one block device: SCSI `device/state`,
+/// NVMe controller state/firmware/transport from
+/// `/sys/class/nvme/nvme<N>/`, and block-layer I/O counters.
+/// Read-only sysfs; missing files simply leave fields `None`.
+#[cfg(target_os = "linux")]
+fn read_health_signals(name: &str, read: &dyn Fn(&str) -> Option<String>) -> HealthSignals {
+    let mut state = read("device/state").and_then(|s| clean_sysfs_string(&s));
+    let mut firmware = None;
+    let mut transport = None;
+    // nvme0n1 -> controller nvme0 (namespaces share the controller).
+    if let Some(ctrl) = nvme_controller_name(name) {
+        let cread = |rel: &str| {
+            std::fs::read_to_string(format!("/sys/class/nvme/{ctrl}/{rel}"))
+                .ok()
+                .and_then(|s| clean_sysfs_string(&s))
+        };
+        if state.is_none() {
+            state = cread("state");
+        }
+        firmware = cread("firmware_rev");
+        transport = cread("transport");
+    }
+    health_signals_from_parts(state, firmware, transport, read("stat").as_deref())
+}
+
+/// `nvme0n1` -> `nvme0`; anything else -> `None`.
+pub fn nvme_controller_name(name: &str) -> Option<String> {
+    let rest = name.strip_prefix("nvme")?;
+    let digits: usize = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits == 0 || !rest[digits..].starts_with('n') {
+        return None;
+    }
+    Some(format!("nvme{}", &rest[..digits]))
 }
 
 /// Reverse map kernel name -> label/uuid from /dev/disk/by-<kind>
@@ -2553,6 +2721,41 @@ mod tests {
     }
 
     #[test]
+    fn health_signals_parse_and_attention() {
+        // Real /sys/block/<dev>/stat shape (17 counters).
+        let stat =
+            "  309721 0 5820128 473032 254679 0 4807104 900000 3 1200000 1700000 0 0 0 0 0 0";
+        assert_eq!(parse_block_stat(stat), Some((309721, 254679, 3)));
+        assert_eq!(parse_block_stat("1 2 3"), None);
+        assert_eq!(parse_block_stat("a b c d e f g h i"), None);
+
+        let ok = health_signals_from_parts(
+            Some("live".into()),
+            Some("2B2QEXM7".into()),
+            Some("pcie".into()),
+            Some(stat),
+        );
+        assert!(ok.attention().is_none());
+        let label = Health::Signals(ok).label();
+        assert!(label.contains("no SMART verdict"), "{label}");
+        assert!(label.contains("firmware 2B2QEXM7"), "{label}");
+        assert!(!label.contains("Healthy"), "{label}");
+
+        // Kernel-reported trouble is surfaced, not smoothed over.
+        for state in ["offline", "blocked", "dead", "deleting"] {
+            let sig = health_signals_from_parts(Some(state.into()), None, None, None);
+            let h = Health::Signals(sig);
+            assert!(h.needs_attention(), "{state}");
+            assert_eq!(h.short_label(), "Attention");
+            assert!(h.label().contains(state), "{}", h.label());
+        }
+        assert_eq!(nvme_controller_name("nvme0n1"), Some("nvme0".into()));
+        assert_eq!(nvme_controller_name("nvme12n3p1"), Some("nvme12".into()));
+        assert_eq!(nvme_controller_name("sda"), None);
+        assert_eq!(nvme_controller_name("nvmen1"), None);
+    }
+
+    #[test]
     fn png_encoder_roundtrip() {
         let mut px = vec![0xff16_2c47u32; 200 * 120];
         for (i, p) in px.iter_mut().enumerate() {
@@ -2577,7 +2780,12 @@ mod tests {
         let usage = statvfs_usage("/").expect("statvfs /");
         assert!(usage.total_bytes > 0);
         assert!(usage.available_bytes <= usage.total_bytes);
-        // Health is an honest placeholder, never fabricated.
-        assert!(matches!(snap.disks[0].health, Health::Unknown(_)));
+        // Health is kernel signals or honest Unknown, never a
+        // fabricated SMART verdict (there is no such variant).
+        assert!(matches!(
+            snap.disks[0].health,
+            Health::Unknown(_) | Health::Signals(_)
+        ));
+        assert!(!snap.disks[0].health.label().contains("Healthy"));
     }
 }

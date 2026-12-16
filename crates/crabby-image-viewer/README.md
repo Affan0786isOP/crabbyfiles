@@ -3,7 +3,9 @@
 Standalone photo viewer on the Crabby UI engine (own
 platform/render/text/theme crates, pure Rust, no frameworks,
 no webview). Gallery/filmstrip, zoom/pan/rotate, EXIF info
-panel, slideshow. The library half is window-free and
+panel, slideshow. EXIF orientation (all 8 values, incl. mirrored)
+is applied to the displayed image and thumbnails — portrait phone
+photos show upright; the file itself is never rewritten. The library half is window-free and
 unit-tested (`gallery`, `view`, `exif` modules).
 
 ```sh

@@ -8,6 +8,8 @@
 //! writes. Defensive throughout: hostile or truncated input yields
 //! the fields that did parse, never a panic or an unbounded alloc.
 
+use render::Image;
+
 /// Ordered label/value pairs for display.
 pub type Fields = Vec<(String, String)>;
 
@@ -282,6 +284,77 @@ fn trim_num(v: f64) -> String {
     }
 }
 
+/// EXIF orientation (tag 0x0112), 1..=8, if present and valid.
+/// Phone cameras store the sensor frame plus this tag instead of
+/// rotating pixels, so a viewer that ignores it shows most
+/// portrait photos sideways.
+pub fn parse_orientation(data: &[u8]) -> Option<u16> {
+    let blob = tiff_blob(data)?;
+    let le = match blob.get(0..2) {
+        Some(b"II") => true,
+        Some(b"MM") => false,
+        _ => return None,
+    };
+    let t = Tiff { data: blob, le };
+    if t.u16(2) != Some(42) {
+        return None;
+    }
+    let ifd0 = t.u32(4)? as usize;
+    for (tag, ty, count, e) in t.entries(ifd0) {
+        if tag == 0x0112 {
+            return t
+                .long(e, ty, count)
+                .map(|v| v as u16)
+                .filter(|v| (1..=8).contains(v));
+        }
+    }
+    None
+}
+
+/// Human label for an orientation value, for the info panel.
+pub fn orientation_label(v: u16) -> &'static str {
+    match v {
+        1 => "Normal",
+        2 => "Mirrored horizontally",
+        3 => "Rotated 180\u{b0}",
+        4 => "Mirrored vertically",
+        5 => "Mirrored + rotated 270\u{b0}",
+        6 => "Rotated 90\u{b0} CW",
+        7 => "Mirrored + rotated 90\u{b0}",
+        8 => "Rotated 90\u{b0} CCW",
+        _ => "Unknown",
+    }
+}
+
+/// Apply EXIF orientation to decoded pixels, returning the image
+/// as it should be displayed. Orientations 5-8 swap width/height.
+/// The file itself is never modified. Invalid/1 returns `img`.
+pub fn apply_orientation(img: Image, orientation: u16) -> Image {
+    if !(2..=8).contains(&orientation) || img.width == 0 || img.height == 0 {
+        return img;
+    }
+    let (w, h) = (img.width as usize, img.height as usize);
+    let (ow, oh) = if orientation >= 5 { (h, w) } else { (w, h) };
+    let mut out = vec![0u32; ow * oh];
+    for y in 0..oh {
+        for x in 0..ow {
+            // Source coordinate for destination (x, y), per the
+            // EXIF spec's row/column placement definitions.
+            let (sx, sy) = match orientation {
+                2 => (w - 1 - x, y),         // mirror horizontal
+                3 => (w - 1 - x, h - 1 - y), // rotate 180
+                4 => (x, h - 1 - y),         // mirror vertical
+                5 => (y, x),                 // transpose
+                6 => (y, h - 1 - x),         // rotate 90 CW
+                7 => (w - 1 - y, h - 1 - x), // transverse
+                _ => (w - 1 - y, x),         // 8: rotate 90 CCW
+            };
+            out[y * ow + x] = img.pixels[sy * w + sx];
+        }
+    }
+    Image::new(ow as u32, oh as u32, out)
+}
+
 /// Parse EXIF from any supported container. Empty when none present.
 pub fn parse_exif_fields(data: &[u8]) -> Fields {
     let mut fields = Fields::new();
@@ -320,7 +393,11 @@ pub fn parse_exif_fields(data: &[u8]) -> Fields {
             ),
             0x0112 => {
                 if let Some(v) = t.long(e, ty, count) {
-                    push(&mut fields, "Orientation", v.to_string());
+                    push(
+                        &mut fields,
+                        "Orientation",
+                        format!("{v} ({})", orientation_label(v as u16)),
+                    );
                 }
             }
             0x0131 => push(
@@ -577,6 +654,53 @@ mod tests {
         assert_eq!(get("ISO"), Some("400"));
         assert_eq!(get("Focal length"), Some("50 mm"));
         assert_eq!(get("Lens"), Some("CC-1"));
+    }
+
+    #[test]
+    fn orientation_all_eight() {
+        // 3x2 source, pixels labelled by position:
+        //   1 2 3
+        //   4 5 6
+        let src = || Image::new(3, 2, vec![1, 2, 3, 4, 5, 6]);
+        let cases: [(u16, u32, u32, &[u32]); 8] = [
+            (1, 3, 2, &[1, 2, 3, 4, 5, 6]),
+            (2, 3, 2, &[3, 2, 1, 6, 5, 4]),
+            (3, 3, 2, &[6, 5, 4, 3, 2, 1]),
+            (4, 3, 2, &[4, 5, 6, 1, 2, 3]),
+            (5, 2, 3, &[1, 4, 2, 5, 3, 6]),
+            (6, 2, 3, &[4, 1, 5, 2, 6, 3]),
+            (7, 2, 3, &[6, 3, 5, 2, 4, 1]),
+            (8, 2, 3, &[3, 6, 2, 5, 1, 4]),
+        ];
+        for (o, w, h, px) in cases {
+            let img = apply_orientation(src(), o);
+            assert_eq!((img.width, img.height), (w, h), "orientation {o} dims");
+            assert_eq!(img.pixels, px, "orientation {o} pixels");
+        }
+        // Invalid values are a no-op, never a panic.
+        assert_eq!(apply_orientation(src(), 0).pixels, vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(apply_orientation(src(), 9).pixels, vec![1, 2, 3, 4, 5, 6]);
+    }
+
+    #[test]
+    fn orientation_parsed_from_tiff() {
+        // Minimal little-endian TIFF, IFD0 with only Orientation=6.
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+        tiff.extend_from_slice(&3u16.to_le_bytes()); // SHORT
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&6u16.to_le_bytes());
+        tiff.extend_from_slice(&0u16.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(parse_orientation(&tiff), Some(6));
+        assert_eq!(parse_orientation(b"nope"), None);
+        for cut in 0..tiff.len() {
+            let _ = parse_orientation(&tiff[..cut]); // never panics
+        }
     }
 
     #[test]

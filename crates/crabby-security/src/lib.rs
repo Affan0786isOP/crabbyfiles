@@ -118,10 +118,11 @@ pub enum Category {
     AppPermissions,
     AgentApi,
     MalwareScan,
+    KernelHardening,
 }
 
 impl Category {
-    pub const ALL: [Category; 7] = [
+    pub const ALL: [Category; 8] = [
         Category::Firewall,
         Category::Updates,
         Category::DiskEncryption,
@@ -129,6 +130,7 @@ impl Category {
         Category::AppPermissions,
         Category::AgentApi,
         Category::MalwareScan,
+        Category::KernelHardening,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -139,6 +141,7 @@ impl Category {
             Category::AppPermissions => "App permissions",
             Category::AgentApi => "Agent API access",
             Category::MalwareScan => "Malware scanning",
+            Category::KernelHardening => "Kernel hardening",
         }
     }
     pub fn id(self) -> &'static str {
@@ -150,6 +153,7 @@ impl Category {
             Category::AppPermissions => "app-permissions",
             Category::AgentApi => "agent-api",
             Category::MalwareScan => "malware-scan",
+            Category::KernelHardening => "kernel-hardening",
         }
     }
     /// Relative weight in the overall score.
@@ -162,6 +166,7 @@ impl Category {
             Category::AppPermissions => 1.5,
             Category::AgentApi => 1.5,
             Category::MalwareScan => 2.0,
+            Category::KernelHardening => 2.0,
         }
     }
 }
@@ -847,6 +852,141 @@ fn probe_malware_scan(engine: &ScanEngine) -> Check {
     }
 }
 
+/// Kernel hardening from real `/proc/sys` + `/sys/kernel/security`
+/// readouts (Linux). Aggregated into one check so the overview
+/// stays readable; the detail lists every value actually read and
+/// names the weak ones. Anything unreadable is simply not counted
+/// — if nothing could be read the check is `Unknown`, never
+/// upgraded to Protected. `read` is injectable for fixture tests;
+/// production passes a filesystem reader rooted at `/`.
+pub fn kernel_hardening_check(read: &dyn Fn(&str) -> Option<String>) -> Check {
+    // (path, label, is-strong predicate on the parsed integer)
+    let int_checks: [(&str, &str, &dyn Fn(i64) -> bool); 5] = [
+        ("proc/sys/kernel/randomize_va_space", "ASLR", &|v| v >= 2),
+        ("proc/sys/kernel/kptr_restrict", "kptr hidden", &|v| v >= 1),
+        ("proc/sys/kernel/dmesg_restrict", "dmesg restricted", &|v| {
+            v >= 1
+        }),
+        (
+            "proc/sys/kernel/unprivileged_bpf_disabled",
+            "unpriv. BPF off",
+            &|v| v >= 1,
+        ),
+        ("proc/sys/kernel/yama/ptrace_scope", "ptrace scoped", &|v| {
+            v >= 1
+        }),
+    ];
+    let mut verified: Vec<String> = Vec::new();
+    let mut weak: Vec<String> = Vec::new();
+    let mut aslr_off = false;
+    for (path, label, strong) in int_checks {
+        if let Some(raw) = read(path) {
+            if let Ok(v) = raw.trim().parse::<i64>() {
+                if strong(v) {
+                    verified.push(format!("{label} ({v})"));
+                } else {
+                    if label == "ASLR" && v == 0 {
+                        aslr_off = true;
+                    }
+                    weak.push(format!("{label} is {v}"));
+                }
+            }
+        }
+    }
+    // Kernel lockdown mode: "none [integrity] confidentiality".
+    if let Some(raw) = read("sys/kernel/security/lockdown") {
+        if let Some(mode) = raw
+            .split_whitespace()
+            .find_map(|w| w.strip_prefix('[').and_then(|w| w.strip_suffix(']')))
+        {
+            if mode == "none" {
+                weak.push("kernel lockdown is off (none)".into());
+            } else {
+                verified.push(format!("lockdown {mode}"));
+            }
+        }
+    }
+    // Active LSMs, e.g. "lockdown,capability,landlock,yama,apparmor".
+    if let Some(raw) = read("sys/kernel/security/lsm") {
+        let lsms: Vec<&str> = raw.trim().split(',').filter(|x| !x.is_empty()).collect();
+        if lsms
+            .iter()
+            .any(|m| matches!(*m, "apparmor" | "selinux" | "smack" | "tomoyo"))
+        {
+            verified.push(format!("LSM {}", lsms.join("+")));
+        } else if !lsms.is_empty() {
+            weak.push(format!("no MAC LSM active ({})", lsms.join("+")));
+        }
+    }
+    let evidence = "/proc/sys/kernel/*, /sys/kernel/security/{lockdown,lsm}";
+    if verified.is_empty() && weak.is_empty() {
+        return Check::new(
+            "kernel-hardening",
+            Category::KernelHardening,
+            "Kernel hardening",
+            Status::Unknown,
+            "No kernel hardening settings could be read on this system, so none are claimed.",
+            evidence,
+            None,
+        );
+    }
+    let (status, detail, recommendation) = if aslr_off {
+        (
+            Status::AtRisk,
+            format!(
+                "Address-space randomization is OFF. Weak: {}. Verified: {}.",
+                weak.join("; "),
+                verified.join(", ")
+            ),
+            Some("Set kernel.randomize_va_space=2 (sysctl) and reboot.".into()),
+        )
+    } else if !weak.is_empty() {
+        (
+            Status::Attention,
+            format!(
+                "Weak: {}. Verified: {}.",
+                weak.join("; "),
+                if verified.is_empty() {
+                    "none".into()
+                } else {
+                    verified.join(", ")
+                }
+            ),
+            Some("Review the weak sysctls above; most distros ship stronger defaults.".into()),
+        )
+    } else {
+        (Status::Protected, format!("{}.", verified.join(", ")), None)
+    };
+    Check::new(
+        "kernel-hardening",
+        Category::KernelHardening,
+        "Kernel hardening",
+        status,
+        detail,
+        evidence,
+        recommendation,
+    )
+}
+
+fn probe_kernel_hardening() -> Check {
+    #[cfg(target_os = "linux")]
+    {
+        kernel_hardening_check(&|rel| std::fs::read_to_string(format!("/{rel}")).ok())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Check::new(
+            "kernel-hardening",
+            Category::KernelHardening,
+            "Kernel hardening",
+            Status::NotAvailable,
+            "Kernel sysctl/LSM readouts are Linux-only in this build; nothing is claimed for this platform.",
+            "no probe for this platform",
+            None,
+        )
+    }
+}
+
 /// Run every probe. Read-only; safe to call on refresh.
 /// Windows reports Defender state instead of the ClamAV check (the
 /// file-scan engine is still ClamAV when installed); macOS adds SIP
@@ -860,6 +1000,7 @@ pub fn probe_all(policy: &AgentPolicy, engine: &ScanEngine) -> ProtectionReport 
         probe_account(),
         probe_app_permissions(),
         probe_agent_api(policy),
+        probe_kernel_hardening(),
     ];
     #[cfg(windows)]
     {
@@ -2705,6 +2846,53 @@ mod tests {
     }
 
     #[test]
+    fn kernel_hardening_from_fixture_readouts() {
+        use std::collections::HashMap;
+        let strong: HashMap<&str, &str> = [
+            ("proc/sys/kernel/randomize_va_space", "2\n"),
+            ("proc/sys/kernel/kptr_restrict", "1\n"),
+            ("proc/sys/kernel/dmesg_restrict", "1\n"),
+            ("proc/sys/kernel/unprivileged_bpf_disabled", "2\n"),
+            ("proc/sys/kernel/yama/ptrace_scope", "1\n"),
+            (
+                "sys/kernel/security/lockdown",
+                "none [integrity] confidentiality\n",
+            ),
+            (
+                "sys/kernel/security/lsm",
+                "lockdown,capability,landlock,yama,apparmor\n",
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let c = kernel_hardening_check(&|rel| strong.get(rel).map(|v| v.to_string()));
+        assert_eq!(c.status, Status::Protected, "{}", c.detail);
+        assert!(c.detail.contains("ASLR (2)"), "{}", c.detail);
+        assert!(c.detail.contains("lockdown integrity"), "{}", c.detail);
+
+        // ASLR off is at-risk even if the rest is fine.
+        let c = kernel_hardening_check(&|rel| match rel {
+            "proc/sys/kernel/randomize_va_space" => Some("0".into()),
+            "proc/sys/kernel/kptr_restrict" => Some("1".into()),
+            _ => None,
+        });
+        assert_eq!(c.status, Status::AtRisk, "{}", c.detail);
+
+        // One weak knob among verified ones needs attention.
+        let c = kernel_hardening_check(&|rel| match rel {
+            "proc/sys/kernel/randomize_va_space" => Some("2".into()),
+            "proc/sys/kernel/yama/ptrace_scope" => Some("0".into()),
+            _ => None,
+        });
+        assert_eq!(c.status, Status::Attention, "{}", c.detail);
+        assert!(c.detail.contains("ptrace scoped is 0"), "{}", c.detail);
+
+        // Nothing readable: unknown, never protected.
+        let c = kernel_hardening_check(&|_| None);
+        assert_eq!(c.status, Status::Unknown);
+    }
+
+    #[test]
     fn png_signature_and_ihdr() {
         let png = encode_png_argb(&[0xffff_0000, 0xff00_ff00, 0xff00_00ff, 0xff12_3456], 2, 2);
         assert_eq!(&png[..8], &[137, 80, 78, 71, 13, 10, 26, 10]);
@@ -2739,14 +2927,14 @@ mod tests {
         // Whatever this machine is, the report must be complete and
         // every check must name its evidence.
         let report = probe_all(&AgentPolicy::new(), &ScanEngine::Unavailable);
-        // 6 base + malware; macOS adds FileVault/Gatekeeper,
-        // Linux adds SSH/sudo/PATH depth probes.
+        // 7 base (incl. kernel hardening) + malware; macOS adds
+        // FileVault/Gatekeeper, Linux adds SSH/sudo/PATH depth probes.
         #[cfg(target_os = "macos")]
-        assert_eq!(report.checks.len(), 9);
+        assert_eq!(report.checks.len(), 10);
         #[cfg(target_os = "linux")]
-        assert_eq!(report.checks.len(), 11);
+        assert_eq!(report.checks.len(), 12);
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-        assert_eq!(report.checks.len(), 7);
+        assert_eq!(report.checks.len(), 8);
         for c in &report.checks {
             assert!(!c.evidence.is_empty(), "{} has no evidence", c.id);
             assert!(!c.detail.is_empty());

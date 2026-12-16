@@ -24,8 +24,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crabby_image_viewer::{
-    blit_fit, blit_transformed, fit_scale, format_name, human_bytes, parse_exif_fields,
-    scan_gallery, synthetic_photo, Rotation, ViewTransform,
+    apply_orientation, blit_fit, blit_transformed, fit_scale, format_name, human_bytes,
+    parse_exif_fields, parse_orientation, scan_gallery, synthetic_photo, Rotation, ViewTransform,
 };
 use crabby_suite_ui::chrome as suite;
 use crabby_text::{AlphaBitmap, Font};
@@ -315,7 +315,17 @@ impl App {
             }
         }
         match decode_image(&data) {
-            Ok(img) => self.image = Some(img),
+            Ok(img) => {
+                // Honour EXIF orientation: cameras store the
+                // sensor frame + a tag, so without this most
+                // portrait phone photos display sideways. The
+                // file is never rewritten.
+                let img = match parse_orientation(&data) {
+                    Some(o) if o != 1 => apply_orientation(img, o),
+                    _ => img,
+                };
+                self.image = Some(img);
+            }
             Err(e) => {
                 self.error = Some(format!(
                     "Could not decode {} ({e}). Supported: PNG, JPEG, GIF, WebP, BMP, PPM/PGM.",
@@ -351,7 +361,13 @@ impl App {
                     Some(synthetic_photo(seed, 384, 256))
                 } else {
                     let data = std::fs::read(item.path.as_ref()?).ok()?;
-                    decode_image(&data).ok().map(|img| img.thumbnail(256, 192))
+                    decode_image(&data).ok().map(|img| {
+                        let img = match parse_orientation(&data) {
+                            Some(o) if o != 1 => apply_orientation(img, o),
+                            _ => img,
+                        };
+                        img.thumbnail(256, 192)
+                    })
                 }
             });
             self.thumbs.insert(i, thumb);
@@ -1482,6 +1498,10 @@ fn main() {
                     app.fields = parse_exif_fields(&bytes);
                     match decode_image(&bytes) {
                         Ok(img) => {
+                            let img = match parse_orientation(&bytes) {
+                                Some(o) if o != 1 => apply_orientation(img, o),
+                                _ => img,
+                            };
                             app.items = vec![Item {
                                 name: "Pasted image".into(),
                                 path: None,

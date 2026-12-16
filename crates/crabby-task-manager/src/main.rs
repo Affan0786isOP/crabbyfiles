@@ -752,9 +752,24 @@ fn draw_cards(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
             ),
         ),
         ("Threads", app.snap.thread_count().to_string()),
+        (
+            "Stall (PSI)",
+            if app.snap.pressure.any() {
+                let f =
+                    |v: Option<f32>| v.map(|x| format!("{x:.0}%")).unwrap_or_else(|| "-".into());
+                format!(
+                    "cpu {} mem {} io {}",
+                    f(app.snap.pressure.cpu_some_avg10),
+                    f(app.snap.pressure.memory_some_avg10),
+                    f(app.snap.pressure.io_some_avg10)
+                )
+            } else {
+                "unavailable".to_string()
+            },
+        ),
     ];
     for (i, (k, v)) in rows.iter().enumerate() {
-        let y = r.y() + 50.0 + i as f32 * 19.0;
+        let y = r.y() + 46.0 + i as f32 * 16.5;
         text.draw(p, k, r.x() + 16.0, y, 13.0, t.text_muted);
         text.draw_right(p, v, r.right() - 16.0, y, 13.0, t.text);
     }
@@ -1004,7 +1019,7 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
     // Selected process detail line.
     let detail = match app.selected_row() {
         Some(r) => format!(
-            "{}  ·  pid {}  ·  {}  ·  {} threads  ·  {} RSS{}  ·  {}",
+            "{}  ·  pid {}  ·  {}  ·  {} threads  ·  {} RSS{}{}  ·  {}",
             r.proc.name,
             r.proc.pid,
             r.proc.state_label(),
@@ -1014,6 +1029,14 @@ fn draw_footer(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 format!("  ·  {} swap", human_kb(r.proc.swap_kb))
             } else {
                 String::new()
+            },
+            match (r.proc.io_read_bytes, r.proc.io_write_bytes, r.proc.fd_count) {
+                (Some(rd), Some(wr), Some(fd)) => format!(
+                    "  ·  io {} read / {} written  ·  {fd} fds",
+                    human_bytes(rd),
+                    human_bytes(wr)
+                ),
+                _ => format!("  ·  io/fds unavailable"),
             },
             r.proc.cmdline
         ),
