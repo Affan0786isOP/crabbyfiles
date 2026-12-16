@@ -6,6 +6,25 @@ version (currently 0.1.3, pre-release).
 
 ## [Unreleased]
 
+### Added
+- **Crabby Agent Host GUI approval window** (`crabby-agent-host`):
+  native Light/Dark/Glass window hosting MCP stdio with live
+  suite-app state by default; confirmation-gated agent mutations
+  wait in the window with exact plan/arguments for human
+  Approve/Deny (single-use plan-bound tokens unchanged).
+- **MCP live app hosting** (`--live` / `--live-dir` on the agent
+  binaries): real clock/clipboard/browser/mail/calendar/notes
+  stores and settings merge-save, persisted after every mutation
+  and undo; corrupt stores refuse startup; session-only apps are
+  labelled honestly.
+- **Undo tokens across the suite facades**: `bus.undo` now covers
+  browser, mail, calendar, notes, media, pdf, archive, backup,
+  store install, shell/notifications, launcher, widgets, wm,
+  search, quick settings, devmgr, diskmgr, event viewer,
+  services, terminal/editor/viewer, calculator and clock, with
+  previous-value capture and moved-on-state refusals; irreversible
+  actions state why in the result note.
+
 ### Security
 - **Nearby sharing protocol v3: PAKE pairing.** The 6-digit PIN
   (and QR token) now run through a SPAKE2-style PAKE over

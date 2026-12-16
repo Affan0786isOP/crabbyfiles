@@ -556,14 +556,15 @@ struct Pending {
 }
 
 /// The host gate: one registry, host-owned sessions, pending
-/// confirmation tokens, and the host approver. Not `Sync` —
-/// serialize transports through one instance so audit order
-/// and token state stay coherent.
+/// confirmation tokens, and the host approver. Serialize
+/// transports through one instance (see `live::SharedHost`
+/// for the GUI + MCP-thread shape) so audit order and token
+/// state stay coherent.
 pub struct Host {
     registry: Registry,
     sessions: Vec<Session>,
     pending: Vec<Pending>,
-    approver: Option<Box<dyn FnMut(&ApprovalRequest) -> ApprovalDecision>>,
+    approver: Option<Box<dyn FnMut(&ApprovalRequest) -> ApprovalDecision + Send>>,
     ttl_secs: i64,
 }
 
@@ -612,7 +613,10 @@ impl Host {
     /// GUI prompt / operator policy hook; it is host code and
     /// unreachable from the agent channel. Without an approver,
     /// tokens stay pending until [`Host::approve`].
-    pub fn set_approver(&mut self, approver: Box<dyn FnMut(&ApprovalRequest) -> ApprovalDecision>) {
+    pub fn set_approver(
+        &mut self,
+        approver: Box<dyn FnMut(&ApprovalRequest) -> ApprovalDecision + Send>,
+    ) {
         self.approver = Some(approver);
     }
 

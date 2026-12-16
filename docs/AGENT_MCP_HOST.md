@@ -134,8 +134,25 @@ available to a live session (grant state and audit trail only).
   as the plan (escaped; oversized arguments are denied rather
   than approved truncated); the client then presents the
   token to execute the approved plan once.
-- **Embedded host (suite GUI):** install an approver that
-  shows the plan in a native prompt, or defer and call
+- **GUI approval window (`crabby-agent-host`):** the shipped
+  suite window. It owns one host, serves MCP stdio on a side
+  thread (`live::SharedHost`: one mutex-guarded host plus an
+  approval inbox), and installs a deferring approver: gated
+  mutations land in the window's pending queue with the exact
+  actor, action, description, plan, arguments, plan hash and
+  expiry countdown. Approve/Deny buttons (or A/D keys; Enter
+  deliberately does nothing) call the host-side
+  `approve`/`deny`; the agent still re-presents its token to
+  execute once. Agent-influenced text is sanitized before
+  rendering (controls/bidi shown as visible escapes) and
+  oversized arguments are labelled truncated, never silently
+  cut. `--preapprove-confirmations` is refused in this binary:
+  with a window attached, the human is the approver. Live
+  suite-app hosting is on by default here (`--no-live` opts
+  out); see AGENT_BUS.md. Screenshots:
+  `screenshots/apps/agent-host/` (Light/Dark/Glass, demo data).
+- **Embedded host (other suite GUI):** install an approver
+  that shows the plan in a native prompt, or defer and call
   `approve`/`deny` from the UI. `Host::pending` lists live
   confirmations for display (plan, actor, description,
   exact arguments, expiry; never the
@@ -144,12 +161,6 @@ available to a live session (grant state and audit trail only).
 
 ## What remains
 
-- **GUI approval prompt wiring:** the approver hook and
-  deferred approve/deny API exist; no suite window renders the
-  prompt yet. Until then the stdio binary offers only the
-  pending-expire default and explicit pre-approval.
-  `Host::pending` summaries carry the description and exact
-  arguments for that UI (redacted in `Debug` output).
 - **Windows named pipe IPC:** implemented with the same host
   session binding as the Unix socket, a current-user-only
   DACL, first-instance creation, and no TCP fallback; CI's

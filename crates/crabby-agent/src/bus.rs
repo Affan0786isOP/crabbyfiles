@@ -146,6 +146,18 @@ impl CallOutcome {
     pub fn mutated(result: Json, undo: Option<UndoToken>, note: Option<String>) -> CallOutcome {
         CallOutcome { result, undo, note }
     }
+
+    /// Append a persistence warning without losing the result
+    /// or undo token: the mutation already happened in the
+    /// live app, so reporting a plain error would invite a
+    /// duplicate retry. The note states the failure plainly.
+    pub fn with_persist_warning(mut self, warning: String) -> CallOutcome {
+        self.note = Some(match self.note {
+            Some(note) => format!("{note}; WARNING: {warning}"),
+            None => format!("WARNING: {warning}"),
+        });
+        self
+    }
 }
 
 /// Opaque per-app undo payload, interpreted only by its app.
@@ -156,7 +168,7 @@ pub struct UndoToken {
 }
 
 /// One suite app plugged into the bus.
-pub trait SemanticApp {
+pub trait SemanticApp: Send {
     fn app_id(&self) -> &'static str;
     fn descriptors(&self) -> Vec<ActionDescriptor>;
     /// Validate + describe a call without executing it. Default:
@@ -175,6 +187,17 @@ pub trait SemanticApp {
     ) -> Result<CallOutcome, BusError>;
     /// Reverse a mutation previously returned as an undo token.
     fn undo(&mut self, token: &UndoToken, now_unix: i64) -> Result<Json, BusError>;
+    /// Persist live app state after a successful mutation or
+    /// undo. Default: session-only app, nothing to save. Live
+    /// adapters (see `crate::live`) override this to write
+    /// their store file; the registry calls it only after a
+    /// mutating action succeeds, and a failure is reported as
+    /// a warning on the result (the mutation already happened
+    /// in memory, so a plain error would invite a duplicate
+    /// retry and lose the undo token).
+    fn persist(&mut self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -392,10 +415,10 @@ struct UndoRecord {
 /// The unified registry. One per host process; not `Sync` —
 /// serialize calls (transports do) so audit/undo stay coherent.
 pub struct Registry {
-    apps: Vec<Box<dyn SemanticApp>>,
+    apps: Vec<Box<dyn SemanticApp + Send>>,
     grants: Vec<String>,
     trust_client_confirmation: bool,
-    prompt: Option<Box<dyn FnMut(&Prompt) -> bool>>,
+    prompt: Option<Box<dyn FnMut(&Prompt) -> bool + Send>>,
     /// In-memory ring of this session's entries (oldest dropped
     /// past the cap); the persistent log is the complete trail.
     audit: Vec<AuditEntry>,
@@ -432,7 +455,7 @@ impl Registry {
         }
     }
 
-    pub fn register(&mut self, app: Box<dyn SemanticApp>) {
+    pub fn register(&mut self, app: Box<dyn SemanticApp + Send>) {
         self.apps.push(app);
     }
 
@@ -459,7 +482,7 @@ impl Registry {
     /// Host permission prompt, invoked server-side for
     /// confirmation-gated mutations the client did not (or may
     /// not) confirm. Returning false denies the call.
-    pub fn set_prompt(&mut self, prompt: Box<dyn FnMut(&Prompt) -> bool>) {
+    pub fn set_prompt(&mut self, prompt: Box<dyn FnMut(&Prompt) -> bool + Send>) {
         self.prompt = Some(prompt);
     }
 
@@ -1069,6 +1092,17 @@ impl Registry {
 
         match self.apps[app_idx].call(&desc.name, args, confirmed, now_unix) {
             Ok(outcome) => {
+                let outcome = if desc.mutates {
+                    match self.apps[app_idx].persist() {
+                        Ok(()) => outcome,
+                        Err(e) => outcome.with_persist_warning(format!(
+                            "mutation applied in the live {} app but persisting it failed: {e}",
+                            desc.app
+                        )),
+                    }
+                } else {
+                    outcome
+                };
                 let mut result = outcome.result;
                 let mut undo_id = None;
                 if let Some(token) = outcome.undo {
@@ -1230,6 +1264,16 @@ impl Registry {
         match self.apps[app_idx].undo(&token, now_unix) {
             Ok(mut result) => {
                 self.undos[pos].used = true;
+                if let Err(e) = self.apps[app_idx].persist() {
+                    if let Json::Obj(map) = &mut result {
+                        map.insert(
+                            "persist_warning".into(),
+                            Json::s(format!(
+                                "undo applied in the live {app_id} app but persisting it failed: {e}"
+                            )),
+                        );
+                    }
+                }
                 if let Json::Obj(map) = &mut result {
                     map.insert("undone".into(), Json::s(undo_id));
                     map.insert("action".into(), Json::s(&original));

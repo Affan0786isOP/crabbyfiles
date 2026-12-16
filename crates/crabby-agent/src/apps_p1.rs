@@ -305,10 +305,35 @@ fn ok_mutated(result: Json, note: &str) -> Result<CallOutcome, BusError> {
     Ok(CallOutcome::mutated(result, None, Some(note.to_string())))
 }
 
+/// Mutation with a real bus undo token (`bus.undo` reverses it
+/// through the app's `undo`), replacing note-only undo stories
+/// wherever an exact inverse or snapshot exists.
+fn ok_undoable(result: Json, description: String, payload: Json) -> Result<CallOutcome, BusError> {
+    Ok(CallOutcome::mutated(
+        result,
+        Some(UndoToken {
+            description,
+            payload,
+        }),
+        None,
+    ))
+}
+
+fn ensure_parent(path: &std::path::Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("create {}: {e}", parent.display()))?;
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- browser
 
 pub struct BrowserApp {
     api: crabby_browser::AgentApi,
+    store: Option<PathBuf>,
 }
 
 impl BrowserApp {
@@ -321,6 +346,7 @@ impl BrowserApp {
         allow_history: bool,
     ) -> BrowserApp {
         BrowserApp {
+            store: None,
             api: crabby_browser::AgentApi::new(
                 session,
                 history,
@@ -351,6 +377,15 @@ impl BrowserApp {
                 )
             })
             .collect()
+    }
+
+    /// Live hosting: persist the browser profile (history,
+    /// bookmarks, downloads, privacy, session) to this profile
+    /// directory after every mutation/undo — the same
+    /// `profile.txt` Crabby Browser itself loads.
+    pub fn with_profile_dir(mut self, dir: PathBuf) -> BrowserApp {
+        self.store = Some(dir);
+        self
     }
 }
 
@@ -525,9 +560,13 @@ impl SemanticApp for BrowserApp {
                     .api
                     .open_tab(arg_str(args, "input")?, confirmed, now)
                     .map_err(classify)?;
-                ok_mutated(
+                ok_undoable(
                     Json::obj(vec![("tab", tab_json(&tab))]),
-                    "close the tab to undo",
+                    format!("Close tab {} ({})", tab.id, tab.url),
+                    Json::obj(vec![
+                        ("op", Json::s("close_tab_id")),
+                        ("id", Json::Num(tab.id as f64)),
+                    ]),
                 )
             }
             "navigate_active" => {
@@ -535,45 +574,103 @@ impl SemanticApp for BrowserApp {
                     .api
                     .navigate_active(arg_str(args, "input")?, confirmed, now)
                     .map_err(classify)?;
-                ok_mutated(
+                ok_undoable(
                     Json::obj(vec![("tab", tab_json(&tab))]),
-                    "navigation is recorded, not rendered (no web engine yet)",
+                    format!("Go back in tab {} from {}", tab.id, tab.url),
+                    Json::obj(vec![
+                        ("op", Json::s("go_back")),
+                        ("id", Json::Num(tab.id as f64)),
+                        ("url", Json::s(&tab.url)),
+                    ]),
                 )
             }
             "close_tab" => {
-                let url = self
+                let index = arg_u64(args, "index")? as usize;
+                let closing = self
                     .api
-                    .close_tab(arg_u64(args, "index")? as usize, confirmed, now)
+                    .session
+                    .tabs()
+                    .get(index)
+                    .map(|t| (t.current.url.clone(), t.title().to_string()));
+                let title = self
+                    .api
+                    .close_tab(index, confirmed, now)
                     .map_err(classify)?;
-                ok_mutated(
-                    Json::obj(vec![("closed_url", Json::s(url))]),
-                    "reopen the URL to undo",
+                let (url, _) = closing.unwrap_or_default();
+                ok_undoable(
+                    Json::obj(vec![
+                        ("closed_title", Json::s(&title)),
+                        ("closed_url", Json::s(url)),
+                    ]),
+                    format!("Restore closed tab {title:?}"),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_closed")),
+                        ("title", Json::s(title)),
+                    ]),
                 )
             }
             "add_bookmark" => {
+                let url = arg_str(args, "url")?.to_string();
+                let previous = self
+                    .api
+                    .bookmarks
+                    .items()
+                    .iter()
+                    .find(|b| b.url == url)
+                    .map(|b| (b.title.clone(), b.folder.clone()));
                 let added = self
                     .api
                     .add_bookmark(
                         arg_str(args, "title")?,
-                        arg_str(args, "url")?,
+                        &url,
                         opt_str(args, "folder").unwrap_or(""),
                         confirmed,
                         now,
                     )
                     .map_err(classify)?;
-                ok_mutated(
+                let payload = match previous {
+                    Some((title, folder)) => Json::obj(vec![
+                        ("op", Json::s("restore_bookmark")),
+                        ("title", Json::s(title)),
+                        ("url", Json::s(&url)),
+                        ("folder", Json::s(folder)),
+                    ]),
+                    None => Json::obj(vec![
+                        ("op", Json::s("remove_bookmark_url")),
+                        ("url", Json::s(&url)),
+                    ]),
+                };
+                ok_undoable(
                     Json::obj(vec![("added", Json::Bool(added))]),
-                    "remove the bookmark to undo",
+                    format!("Undo bookmark change for {url}"),
+                    payload,
                 )
             }
             "remove_bookmark" => {
+                let id = arg_u64(args, "id")?;
+                let snapshot = self
+                    .api
+                    .bookmarks
+                    .items()
+                    .iter()
+                    .find(|b| b.id == id)
+                    .map(|b| (b.title.clone(), b.url.clone(), b.folder.clone()));
                 self.api
-                    .remove_bookmark(arg_u64(args, "id")?, confirmed, now)
+                    .remove_bookmark(id, confirmed, now)
                     .map_err(classify)?;
-                ok_mutated(
-                    Json::obj(vec![]),
-                    "bookmark removal is not undoable via the bus",
-                )
+                match snapshot {
+                    Some((title, url, folder)) => ok_undoable(
+                        Json::obj(vec![]),
+                        format!("Re-add bookmark {title:?} ({url})"),
+                        Json::obj(vec![
+                            ("op", Json::s("restore_bookmark")),
+                            ("title", Json::s(title)),
+                            ("url", Json::s(url)),
+                            ("folder", Json::s(folder)),
+                        ]),
+                    ),
+                    None => ok_mutated(Json::obj(vec![]), "bookmark was already gone"),
+                }
             }
             "cancel_download" => {
                 self.api
@@ -585,10 +682,35 @@ impl SemanticApp for BrowserApp {
                 )
             }
             "remove_history_entry" => {
+                let url = arg_str(args, "url")?.to_string();
+                let snapshot = self
+                    .api
+                    .history
+                    .entries()
+                    .iter()
+                    .position(|e| e.url == url)
+                    .map(|i| {
+                        let e = &self.api.history.entries()[i];
+                        (i, e.title.clone(), e.last_visited, e.visit_count)
+                    });
                 self.api
-                    .remove_history_entry(arg_str(args, "url")?, confirmed, now)
+                    .remove_history_entry(&url, confirmed, now)
                     .map_err(classify)?;
-                ok_mutated(Json::obj(vec![]), "erased history cannot be restored")
+                match snapshot {
+                    Some((index, title, last_visited, visit_count)) => ok_undoable(
+                        Json::obj(vec![]),
+                        format!("Restore history entry {url}"),
+                        Json::obj(vec![
+                            ("op", Json::s("restore_history_entry")),
+                            ("index", Json::Num(index as f64)),
+                            ("url", Json::s(url)),
+                            ("title", Json::s(title)),
+                            ("last_visited", Json::Num(last_visited as f64)),
+                            ("visit_count", Json::Num(visit_count as f64)),
+                        ]),
+                    ),
+                    None => ok_mutated(Json::obj(vec![]), "no such history entry"),
+                }
             }
             "clear_data" => {
                 let selection = crabby_browser::ClearSelection {
@@ -632,10 +754,143 @@ impl SemanticApp for BrowserApp {
             }),
         }
     }
-    fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
-        Err(BusError::Failed {
-            reason: "browser actions return no bus undo tokens".into(),
-        })
+    fn persist(&mut self) -> Result<(), String> {
+        match &self.store {
+            None => Ok(()),
+            Some(dir) => crabby_browser::Profile {
+                history: self.api.history.clone(),
+                bookmarks: self.api.bookmarks.clone(),
+                downloads: self.api.downloads.clone(),
+                privacy: self.api.privacy.clone(),
+                session: Some(self.api.session.clone()),
+                theme: None,
+                skipped_lines: 0,
+            }
+            .save_to(dir)
+            .map_err(|e| format!("save browser profile {}: {e}", dir.display())),
+        }
+    }
+    fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
+        let payload = &token.payload;
+        let str_arg = |key: &str| {
+            payload
+                .get(key)
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .to_string()
+        };
+        match payload.get("op").and_then(Json::as_str) {
+            Some("close_tab_id") => {
+                let id = arg_u64(payload, "id")?;
+                let index = self
+                    .api
+                    .session
+                    .tabs()
+                    .iter()
+                    .position(|t| t.id == id)
+                    .ok_or_else(|| BusError::Failed {
+                        reason: format!("tab {id} is already closed"),
+                    })?;
+                let title = self.api.close_tab(index, true, now).map_err(classify)?;
+                Ok(Json::obj(vec![("closed_title", Json::s(title))]))
+            }
+            Some("go_back") => {
+                let id = arg_u64(payload, "id")?;
+                let url = str_arg("url");
+                let tab = self
+                    .api
+                    .session
+                    .tabs()
+                    .iter()
+                    .position(|t| t.id == id)
+                    .ok_or_else(|| BusError::Failed {
+                        reason: format!("tab {id} no longer exists"),
+                    })?;
+                if self.api.session.tabs()[tab].current.url != url {
+                    return Err(BusError::Failed {
+                        reason: "tab has navigated since; undo would revert the wrong page".into(),
+                    });
+                }
+                self.api.session.activate(tab);
+                let back = self
+                    .api
+                    .session
+                    .active_mut()
+                    .go_back()
+                    .map(|e| e.url.clone())
+                    .ok_or_else(|| BusError::Failed {
+                        reason: "no back entry to return to".into(),
+                    })?;
+                Ok(Json::obj(vec![("url", Json::s(back))]))
+            }
+            Some("restore_closed") => {
+                let title = str_arg("title");
+                if self.api.session.recently_closed_titles().first() != Some(&title) {
+                    return Err(BusError::Failed {
+                        reason: "a different tab was closed since; restore it first".into(),
+                    });
+                }
+                let index = self
+                    .api
+                    .session
+                    .restore_closed()
+                    .ok_or_else(|| BusError::Failed {
+                        reason: "no closed tab to restore".into(),
+                    })?;
+                Ok(Json::obj(vec![("index", Json::Num(index as f64))]))
+            }
+            Some("remove_bookmark_url") => {
+                let url = str_arg("url");
+                let id = self
+                    .api
+                    .bookmarks
+                    .items()
+                    .iter()
+                    .find(|b| b.url == url)
+                    .map(|b| b.id)
+                    .ok_or_else(|| BusError::Failed {
+                        reason: format!("bookmark {url} is already gone"),
+                    })?;
+                self.api.remove_bookmark(id, true, now).map_err(classify)?;
+                Ok(Json::obj(vec![("removed_url", Json::s(url))]))
+            }
+            Some("restore_bookmark") => {
+                self.api
+                    .add_bookmark(
+                        &str_arg("title"),
+                        &str_arg("url"),
+                        &str_arg("folder"),
+                        true,
+                        now,
+                    )
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![("url", Json::s(str_arg("url")))]))
+            }
+            Some("restore_history_entry") => {
+                let url = str_arg("url");
+                if self.api.history.entries().iter().any(|e| e.url == url) {
+                    return Err(BusError::Failed {
+                        reason: format!("history entry {url} already exists"),
+                    });
+                }
+                let mut entries = self.api.history.entries().to_vec();
+                let index = (arg_u64(payload, "index")? as usize).min(entries.len());
+                entries.insert(
+                    index,
+                    crabby_browser::HistoryEntry {
+                        url: url.clone(),
+                        title: str_arg("title"),
+                        last_visited: arg_u64(payload, "last_visited")?,
+                        visit_count: arg_u64(payload, "visit_count")? as u32,
+                    },
+                );
+                self.api.history.restore(entries);
+                Ok(Json::obj(vec![("url", Json::s(url))]))
+            }
+            _ => Err(BusError::Failed {
+                reason: "unknown browser undo token".into(),
+            }),
+        }
     }
 }
 
@@ -643,11 +898,13 @@ impl SemanticApp for BrowserApp {
 
 pub struct MailApp {
     api: crabby_mail::AgentApi,
+    store: Option<PathBuf>,
 }
 
 impl MailApp {
     pub fn new(store: crabby_mail::MailStore, allow_body: bool, allow_queue: bool) -> MailApp {
         MailApp {
+            store: None,
             api: crabby_mail::AgentApi::new(
                 store,
                 crabby_mail::AgentPermissions {
@@ -674,6 +931,15 @@ impl MailApp {
                 )
             })
             .collect()
+    }
+}
+
+impl MailApp {
+    /// Live hosting: persist this app's store to `path` after
+    /// every mutation/undo (the GUI app's own store format).
+    pub fn with_store(mut self, path: PathBuf) -> MailApp {
+        self.store = Some(path);
+        self
     }
 }
 
@@ -847,17 +1113,23 @@ impl SemanticApp for MailApp {
             "mark_read" => {
                 let id = arg_str(args, "id")?.to_string();
                 let read = opt_bool(args, "read", true);
+                let previous = self
+                    .api
+                    .store
+                    .message(&id)
+                    .map(|m| m.flags.read)
+                    .unwrap_or(!read);
                 self.api
                     .mark_read(&id, read, confirmed, now)
                     .map_err(classify)?;
                 Ok(CallOutcome::mutated(
                     Json::obj(vec![("id", Json::s(&id)), ("read", Json::Bool(read))]),
                     Some(UndoToken {
-                        description: format!("Restore read={} on {id}", !read),
+                        description: format!("Restore read={previous} on {id}"),
                         payload: Json::obj(vec![
                             ("op", Json::s("mark_read")),
                             ("id", Json::s(id)),
-                            ("read", Json::Bool(!read)),
+                            ("read", Json::Bool(previous)),
                         ]),
                     }),
                     None,
@@ -866,40 +1138,68 @@ impl SemanticApp for MailApp {
             "set_flagged" => {
                 let id = arg_str(args, "id")?.to_string();
                 let flagged = opt_bool(args, "flagged", true);
+                let previous = self
+                    .api
+                    .store
+                    .message(&id)
+                    .map(|m| m.flags.flagged)
+                    .unwrap_or(!flagged);
                 self.api
                     .set_flagged(&id, flagged, confirmed, now)
                     .map_err(classify)?;
                 Ok(CallOutcome::mutated(
                     Json::obj(vec![("id", Json::s(&id)), ("flagged", Json::Bool(flagged))]),
                     Some(UndoToken {
-                        description: format!("Restore flagged={} on {id}", !flagged),
+                        description: format!("Restore flagged={previous} on {id}"),
                         payload: Json::obj(vec![
                             ("op", Json::s("set_flagged")),
                             ("id", Json::s(id)),
-                            ("flagged", Json::Bool(!flagged)),
+                            ("flagged", Json::Bool(previous)),
                         ]),
                     }),
                     None,
                 ))
             }
             "move_message" => {
+                let id = arg_str(args, "id")?.to_string();
+                let from = self
+                    .api
+                    .store
+                    .message(&id)
+                    .map(|m| m.folder_id.clone())
+                    .unwrap_or_default();
                 self.api
-                    .move_message(
-                        arg_str(args, "id")?,
-                        arg_str(args, "folder_id")?,
-                        confirmed,
-                        now,
-                    )
+                    .move_message(&id, arg_str(args, "folder_id")?, confirmed, now)
                     .map_err(classify)?;
-                ok_mutated(Json::obj(vec![]), "move the message back to undo")
+                ok_undoable(
+                    Json::obj(vec![]),
+                    format!("Move message {id} back to {from}"),
+                    Json::obj(vec![
+                        ("op", Json::s("move_back")),
+                        ("id", Json::s(id)),
+                        ("folder_id", Json::s(from)),
+                    ]),
+                )
             }
             "trash_message" => {
+                let id = arg_str(args, "id")?.to_string();
+                let from = self
+                    .api
+                    .store
+                    .message(&id)
+                    .map(|m| m.folder_id.clone())
+                    .unwrap_or_default();
                 self.api
-                    .trash_message(arg_str(args, "id")?, confirmed, now)
+                    .trash_message(&id, confirmed, now)
                     .map_err(classify)?;
-                ok_mutated(
+                ok_undoable(
                     Json::obj(vec![]),
-                    "trashed mail is recoverable in the GUI; agents have no permanent-delete verb",
+                    format!("Restore message {id} from Trash to {from}"),
+                    Json::obj(vec![
+                        ("op", Json::s("move_back")),
+                        ("id", Json::s(id)),
+                        ("folder_id", Json::s(from)),
+                    ]),
                 )
             }
             "create_draft" => {
@@ -914,24 +1214,54 @@ impl SemanticApp for MailApp {
                         now,
                     )
                     .map_err(classify)?;
-                ok_mutated(
-                    Json::obj(vec![("draft_id", Json::s(id))]),
-                    "trash the draft to undo; nothing was sent",
+                ok_undoable(
+                    Json::obj(vec![("draft_id", Json::s(&id))]),
+                    format!("Discard draft {id} (nothing was sent)"),
+                    Json::obj(vec![("op", Json::s("discard_draft")), ("id", Json::s(id))]),
                 )
             }
             "queue_draft" => {
+                let draft_id = arg_str(args, "draft_id")?.to_string();
+                let snapshot = self
+                    .api
+                    .store
+                    .drafts
+                    .iter()
+                    .find(|d| d.id == draft_id)
+                    .map(|d| {
+                        (
+                            d.account_id.clone(),
+                            d.to.clone(),
+                            d.subject.clone(),
+                            d.body.clone(),
+                        )
+                    });
                 let entry = self
                     .api
-                    .queue_draft(arg_str(args, "draft_id")?, confirmed, now)
+                    .queue_draft(&draft_id, confirmed, now)
                     .map_err(classify)?;
-                ok_mutated(
-                    Json::obj(vec![
-                        ("draft_id", Json::s(&entry.draft_id)),
-                        ("queued_unix", Json::Num(entry.queued_unix as f64)),
-                        ("state", Json::s(format!("{:?}", entry.state))),
-                    ]),
-                    "queued to the Outbox only; this facade never sends",
-                )
+                let result = Json::obj(vec![
+                    ("draft_id", Json::s(&entry.draft_id)),
+                    ("queued_unix", Json::Num(entry.queued_unix as f64)),
+                    ("state", Json::s(format!("{:?}", entry.state))),
+                ]);
+                match snapshot {
+                    Some((account_id, to, subject, body)) => ok_undoable(
+                        result,
+                        format!("Unqueue draft {draft_id} back to Drafts (never sent)"),
+                        Json::obj(vec![
+                            ("op", Json::s("unqueue_draft")),
+                            ("id", Json::s(draft_id)),
+                            ("account_id", Json::s(account_id)),
+                            ("to", strs_json(&to)),
+                            ("subject", Json::s(subject)),
+                            ("body", Json::s(body)),
+                        ]),
+                    ),
+                    None => {
+                        ok_mutated(result, "queued to the Outbox only; this facade never sends")
+                    }
+                }
             }
             // Always refuses in the facade (no SMTP transport);
             // dispatch anyway so the refusal is facade-audited.
@@ -954,6 +1284,18 @@ impl SemanticApp for MailApp {
             other => Err(BusError::UnknownAction {
                 id: format!("mail.{other}"),
             }),
+        }
+    }
+    fn persist(&mut self) -> Result<(), String> {
+        match &self.store {
+            None => Ok(()),
+            Some(path) => {
+                ensure_parent(path)?;
+                self.api
+                    .store
+                    .save_to_path(path)
+                    .map_err(|e| format!("save mail store {}: {e}", path.display()))
+            }
         }
     }
     fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
@@ -990,6 +1332,66 @@ impl SemanticApp for MailApp {
                     ("flagged", Json::Bool(flagged)),
                 ]))
             }
+            Some("move_back") => {
+                let folder_id = token
+                    .payload
+                    .get("folder_id")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if !self.api.store.move_message(&id, &folder_id) {
+                    return Err(BusError::Failed {
+                        reason: format!("cannot move {id} back to {folder_id}"),
+                    });
+                }
+                Ok(Json::obj(vec![
+                    ("id", Json::s(id)),
+                    ("folder_id", Json::s(folder_id)),
+                ]))
+            }
+            Some("discard_draft") => {
+                let before = self.api.store.drafts.len();
+                self.api.store.drafts.retain(|d| d.id != id);
+                self.api.store.messages.retain(|m| m.id != id);
+                if self.api.store.drafts.len() == before {
+                    return Err(BusError::Failed {
+                        reason: format!("draft {id} is already gone"),
+                    });
+                }
+                Ok(Json::obj(vec![("discarded_draft", Json::s(id))]))
+            }
+            Some("unqueue_draft") => {
+                self.api.outbox.retain(|e| e.draft_id != id);
+                let outbox_id = format!("outbox-{id}");
+                self.api.store.messages.retain(|m| m.id != outbox_id);
+                let account_id = token
+                    .payload
+                    .get("account_id")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let to = str_arr(&token.payload, "to").unwrap_or_default();
+                let subject = token
+                    .payload
+                    .get("subject")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let body = token
+                    .payload
+                    .get("body")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let new_id = self
+                    .api
+                    .create_draft(&account_id, to, &subject, &body, true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![
+                    ("unqueued_draft", Json::s(id)),
+                    ("draft_id", Json::s(new_id)),
+                ]))
+            }
             _ => Err(BusError::Failed {
                 reason: "unknown mail undo token".into(),
             }),
@@ -1001,11 +1403,19 @@ impl SemanticApp for MailApp {
 
 pub struct CalendarApp {
     api: crabby_calendar::AgentApi,
+    store: Option<PathBuf>,
+    /// Event snapshots for update/delete undo, keyed by the
+    /// token payload. Bounded: oldest snapshots drop first.
+    undo_events: Vec<(u64, crabby_calendar::Event)>,
+    next_undo_key: u64,
 }
 
 impl CalendarApp {
     pub fn new(store: crabby_calendar::CalendarStore, allow_details: bool) -> CalendarApp {
         CalendarApp {
+            store: None,
+            undo_events: Vec::new(),
+            next_undo_key: 1,
             api: crabby_calendar::AgentApi::new(
                 store,
                 crabby_calendar::AgentPermissions {
@@ -1031,6 +1441,25 @@ impl CalendarApp {
                 )
             })
             .collect()
+    }
+}
+
+impl CalendarApp {
+    /// Live hosting: persist this app's store to `path` after
+    /// every mutation/undo (the GUI app's own store format).
+    pub fn with_store(mut self, path: PathBuf) -> CalendarApp {
+        self.store = Some(path);
+        self
+    }
+
+    fn stash_event(&mut self, event: crabby_calendar::Event) -> u64 {
+        let key = self.next_undo_key;
+        self.next_undo_key += 1;
+        self.undo_events.push((key, event));
+        if self.undo_events.len() > 64 {
+            self.undo_events.remove(0);
+        }
+        key
     }
 }
 
@@ -1239,15 +1668,18 @@ impl SemanticApp for CalendarApp {
                         now,
                     )
                     .map_err(classify)?;
-                ok_mutated(
-                    Json::obj(vec![("id", Json::s(id))]),
-                    "delete the event to undo",
+                ok_undoable(
+                    Json::obj(vec![("id", Json::s(&id))]),
+                    format!("Delete created event {id}"),
+                    Json::obj(vec![("op", Json::s("delete_event")), ("id", Json::s(id))]),
                 )
             }
             "update_event" => {
+                let id = arg_str(args, "id")?.to_string();
+                let snapshot = self.api.store.event(&id).cloned();
                 self.api
                     .update_event(
-                        arg_str(args, "id")?,
+                        &id,
                         opt_str(args, "title"),
                         opt_str(args, "location"),
                         opt_str(args, "description"),
@@ -1259,19 +1691,42 @@ impl SemanticApp for CalendarApp {
                         now,
                     )
                     .map_err(classify)?;
-                ok_mutated(
-                    Json::obj(vec![]),
-                    "event updates are not undoable via the bus",
-                )
+                match snapshot {
+                    Some(event) => {
+                        let key = self.stash_event(event);
+                        ok_undoable(
+                            Json::obj(vec![]),
+                            format!("Restore event {id} to before the update"),
+                            Json::obj(vec![
+                                ("op", Json::s("restore_event")),
+                                ("key", Json::Num(key as f64)),
+                            ]),
+                        )
+                    }
+                    None => ok_mutated(Json::obj(vec![]), "event was not found to snapshot"),
+                }
             }
             "delete_event" => {
+                let id = arg_str(args, "id")?.to_string();
+                let snapshot = self.api.store.event(&id).cloned();
                 self.api
-                    .delete_event(arg_str(args, "id")?, confirmed, now)
+                    .delete_event(&id, confirmed, now)
                     .map_err(classify)?;
-                ok_mutated(
-                    Json::obj(vec![]),
-                    "a deleted event series cannot be restored via the bus",
-                )
+                match snapshot {
+                    Some(event) => {
+                        let title = event.title.clone();
+                        let key = self.stash_event(event);
+                        ok_undoable(
+                            Json::obj(vec![]),
+                            format!("Restore deleted event {title:?} ({id})"),
+                            Json::obj(vec![
+                                ("op", Json::s("restore_event")),
+                                ("key", Json::Num(key as f64)),
+                            ]),
+                        )
+                    }
+                    None => ok_mutated(Json::obj(vec![]), "event was not found to snapshot"),
+                }
             }
             "import_ics" => Err(unavailable(
                 "calendar",
@@ -1288,10 +1743,47 @@ impl SemanticApp for CalendarApp {
             }),
         }
     }
-    fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
-        Err(BusError::Failed {
-            reason: "calendar actions return no bus undo tokens".into(),
-        })
+    fn persist(&mut self) -> Result<(), String> {
+        match &self.store {
+            None => Ok(()),
+            Some(path) => crabby_calendar::save_store(&self.api.store, path)
+                .map_err(|e| format!("save calendar store {}: {e}", path.display())),
+        }
+    }
+    fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
+        match token.payload.get("op").and_then(Json::as_str) {
+            Some("delete_event") => {
+                let id = token
+                    .payload
+                    .get("id")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                self.api.delete_event(&id, true, now).map_err(classify)?;
+                Ok(Json::obj(vec![("deleted", Json::s(id))]))
+            }
+            Some("restore_event") => {
+                let key = arg_u64(&token.payload, "key")?;
+                let pos = self
+                    .undo_events
+                    .iter()
+                    .position(|(k, _)| *k == key)
+                    .ok_or_else(|| BusError::Failed {
+                        reason: "event snapshot expired (too many later mutations)".into(),
+                    })?;
+                let (_, event) = self.undo_events.remove(pos);
+                let id = event.id.clone();
+                if let Some(existing) = self.api.store.events.iter_mut().find(|e| e.id == id) {
+                    *existing = event;
+                } else {
+                    self.api.store.events.push(event);
+                }
+                Ok(Json::obj(vec![("restored", Json::s(id))]))
+            }
+            _ => Err(BusError::Failed {
+                reason: "unknown calendar undo token".into(),
+            }),
+        }
     }
 }
 
@@ -1299,11 +1791,13 @@ impl SemanticApp for CalendarApp {
 
 pub struct NotesApp {
     api: crabby_notes::AgentApi,
+    store: Option<PathBuf>,
 }
 
 impl NotesApp {
     pub fn new(store: crabby_notes::Store, allow_body: bool) -> NotesApp {
         NotesApp {
+            store: None,
             api: crabby_notes::AgentApi::new(
                 store,
                 crabby_notes::AgentPermissions {
@@ -1329,6 +1823,15 @@ impl NotesApp {
                 )
             })
             .collect()
+    }
+}
+
+impl NotesApp {
+    /// Live hosting: persist this app's store to `path` after
+    /// every mutation/undo (the GUI app's own store format).
+    pub fn with_store(mut self, path: PathBuf) -> NotesApp {
+        self.store = Some(path);
+        self
     }
 }
 
@@ -1519,41 +2022,115 @@ impl SemanticApp for NotesApp {
                         now,
                     )
                     .map_err(classify)?;
-                ok_mutated(
+                ok_undoable(
                     Json::obj(vec![("id", Json::Num(id as f64))]),
-                    "trash the note to undo",
+                    format!("Trash created note {id}"),
+                    Json::obj(vec![
+                        ("op", Json::s("trash_note")),
+                        ("id", Json::Num(id as f64)),
+                    ]),
                 )
             }
             "update_note" => {
+                let id = arg_u64(args, "id")?;
+                let previous = self
+                    .api
+                    .store
+                    .notes
+                    .iter()
+                    .find(|n| n.id == id)
+                    .map(|n| (n.title.clone(), n.body.clone()));
                 self.api
                     .update_note(
-                        arg_u64(args, "id")?,
+                        id,
                         opt_str(args, "title"),
                         opt_str(args, "body"),
                         confirmed,
                         now,
                     )
                     .map_err(classify)?;
-                ok_mutated(
-                    Json::obj(vec![]),
-                    "note updates are not undoable via the bus",
-                )
+                match previous {
+                    Some((title, body)) => ok_undoable(
+                        Json::obj(vec![]),
+                        format!("Restore note {id} to before the update"),
+                        Json::obj(vec![
+                            ("op", Json::s("update_note")),
+                            ("id", Json::Num(id as f64)),
+                            ("title", Json::s(title)),
+                            ("body", Json::s(body)),
+                        ]),
+                    ),
+                    None => ok_mutated(Json::obj(vec![]), "note was not found to snapshot"),
+                }
             }
             "add_tag" => {
+                let id = arg_u64(args, "id")?;
+                let tag = arg_str(args, "tag")?.to_string();
+                let existed = self
+                    .api
+                    .store
+                    .notes
+                    .iter()
+                    .find(|n| n.id == id)
+                    .is_some_and(|n| n.tags.iter().any(|t| t == &tag));
                 self.api
-                    .add_tag(arg_u64(args, "id")?, arg_str(args, "tag")?, confirmed, now)
+                    .add_tag(id, &tag, confirmed, now)
                     .map_err(classify)?;
-                ok_mutated(Json::obj(vec![]), "remove the tag to undo")
+                if existed {
+                    ok_mutated(
+                        Json::obj(vec![]),
+                        "tag was already present; nothing changed",
+                    )
+                } else {
+                    ok_undoable(
+                        Json::obj(vec![]),
+                        format!("Remove tag {tag:?} from note {id}"),
+                        Json::obj(vec![
+                            ("op", Json::s("remove_tag")),
+                            ("id", Json::Num(id as f64)),
+                            ("tag", Json::s(tag)),
+                        ]),
+                    )
+                }
             }
             "remove_tag" => {
+                let id = arg_u64(args, "id")?;
+                let tag = arg_str(args, "tag")?.to_string();
+                let existed = self
+                    .api
+                    .store
+                    .notes
+                    .iter()
+                    .find(|n| n.id == id)
+                    .is_some_and(|n| n.tags.iter().any(|t| t == &tag));
                 self.api
-                    .remove_tag(arg_u64(args, "id")?, arg_str(args, "tag")?, confirmed, now)
+                    .remove_tag(id, &tag, confirmed, now)
                     .map_err(classify)?;
-                ok_mutated(Json::obj(vec![]), "add the tag back to undo")
+                if existed {
+                    ok_undoable(
+                        Json::obj(vec![]),
+                        format!("Add tag {tag:?} back to note {id}"),
+                        Json::obj(vec![
+                            ("op", Json::s("add_tag")),
+                            ("id", Json::Num(id as f64)),
+                            ("tag", Json::s(tag)),
+                        ]),
+                    )
+                } else {
+                    ok_mutated(Json::obj(vec![]), "tag was not present; nothing changed")
+                }
             }
             "set_pinned" => {
                 let id = arg_u64(args, "id")?;
                 let pinned = opt_bool(args, "pinned", true);
+                let previous = self
+                    .api
+                    .store
+                    .notes
+                    .iter()
+                    .find(|n| n.id == id)
+                    .map(|n| n.pinned)
+                    .unwrap_or(!pinned);
                 self.api
                     .set_pinned(id, pinned, confirmed, now)
                     .map_err(classify)?;
@@ -1563,11 +2140,11 @@ impl SemanticApp for NotesApp {
                         ("pinned", Json::Bool(pinned)),
                     ]),
                     Some(UndoToken {
-                        description: format!("Restore pinned={} on note {id}", !pinned),
+                        description: format!("Restore pinned={previous} on note {id}"),
                         payload: Json::obj(vec![
                             ("op", Json::s("set_pinned")),
                             ("id", Json::Num(id as f64)),
-                            ("value", Json::Bool(!pinned)),
+                            ("value", Json::Bool(previous)),
                         ]),
                     }),
                     None,
@@ -1576,6 +2153,14 @@ impl SemanticApp for NotesApp {
             "set_archived" => {
                 let id = arg_u64(args, "id")?;
                 let archived = opt_bool(args, "archived", true);
+                let previous = self
+                    .api
+                    .store
+                    .notes
+                    .iter()
+                    .find(|n| n.id == id)
+                    .map(|n| n.archived)
+                    .unwrap_or(!archived);
                 self.api
                     .set_archived(id, archived, confirmed, now)
                     .map_err(classify)?;
@@ -1585,11 +2170,11 @@ impl SemanticApp for NotesApp {
                         ("archived", Json::Bool(archived)),
                     ]),
                     Some(UndoToken {
-                        description: format!("Restore archived={} on note {id}", !archived),
+                        description: format!("Restore archived={previous} on note {id}"),
                         payload: Json::obj(vec![
                             ("op", Json::s("set_archived")),
                             ("id", Json::Num(id as f64)),
-                            ("value", Json::Bool(!archived)),
+                            ("value", Json::Bool(previous)),
                         ]),
                     }),
                     None,
@@ -1632,16 +2217,39 @@ impl SemanticApp for NotesApp {
                     .api
                     .create_notebook(arg_str(args, "name")?, confirmed, now)
                     .map_err(classify)?;
-                ok_mutated(
+                ok_undoable(
                     Json::obj(vec![("id", Json::Num(id as f64))]),
-                    "notebooks cannot be deleted via the bus",
+                    format!("Delete created notebook {id} (only while empty)"),
+                    Json::obj(vec![
+                        ("op", Json::s("delete_notebook")),
+                        ("id", Json::Num(id as f64)),
+                    ]),
                 )
             }
             "rename_notebook" => {
+                let id = arg_u64(args, "id")?;
+                let previous = self
+                    .api
+                    .store
+                    .notebooks
+                    .iter()
+                    .find(|n| n.id == id)
+                    .map(|n| n.name.clone());
                 self.api
-                    .rename_notebook(arg_u64(args, "id")?, arg_str(args, "name")?, confirmed, now)
+                    .rename_notebook(id, arg_str(args, "name")?, confirmed, now)
                     .map_err(classify)?;
-                ok_mutated(Json::obj(vec![]), "rename back to undo")
+                match previous {
+                    Some(name) => ok_undoable(
+                        Json::obj(vec![]),
+                        format!("Rename notebook {id} back to {name:?}"),
+                        Json::obj(vec![
+                            ("op", Json::s("rename_notebook")),
+                            ("id", Json::Num(id as f64)),
+                            ("name", Json::s(name)),
+                        ]),
+                    ),
+                    None => ok_mutated(Json::obj(vec![]), "notebook was not found to snapshot"),
+                }
             }
             "purge_note" => Err(unavailable(
                 "notes",
@@ -1656,6 +2264,13 @@ impl SemanticApp for NotesApp {
             other => Err(BusError::UnknownAction {
                 id: format!("notes.{other}"),
             }),
+        }
+    }
+    fn persist(&mut self) -> Result<(), String> {
+        match &self.store {
+            None => Ok(()),
+            Some(path) => crabby_notes::save_store(&self.api.store, path)
+                .map_err(|e| format!("save notes store {}: {e}", path.display())),
         }
     }
     fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
@@ -1682,6 +2297,59 @@ impl SemanticApp for NotesApp {
             Some("trash_note") => {
                 self.api.trash_note(id, true, now).map_err(classify)?;
             }
+            Some("update_note") => {
+                let title = token.payload.get("title").and_then(Json::as_str);
+                let body = token.payload.get("body").and_then(Json::as_str);
+                self.api
+                    .update_note(id, title, body, true, now)
+                    .map_err(classify)?;
+            }
+            Some("add_tag") => {
+                let tag = token
+                    .payload
+                    .get("tag")
+                    .and_then(Json::as_str)
+                    .unwrap_or("");
+                self.api.add_tag(id, tag, true, now).map_err(classify)?;
+            }
+            Some("remove_tag") => {
+                let tag = token
+                    .payload
+                    .get("tag")
+                    .and_then(Json::as_str)
+                    .unwrap_or("");
+                self.api.remove_tag(id, tag, true, now).map_err(classify)?;
+            }
+            Some("rename_notebook") => {
+                let name = token
+                    .payload
+                    .get("name")
+                    .and_then(Json::as_str)
+                    .unwrap_or("");
+                self.api
+                    .rename_notebook(id, name, true, now)
+                    .map_err(classify)?;
+            }
+            Some("delete_notebook") => {
+                if self
+                    .api
+                    .store
+                    .notes
+                    .iter()
+                    .any(|n| n.notebook_id == Some(id))
+                {
+                    return Err(BusError::Failed {
+                        reason: format!("notebook {id} is no longer empty; not deleting it"),
+                    });
+                }
+                let before = self.api.store.notebooks.len();
+                self.api.store.notebooks.retain(|n| n.id != id);
+                if self.api.store.notebooks.len() == before {
+                    return Err(BusError::Failed {
+                        reason: format!("notebook {id} is already gone"),
+                    });
+                }
+            }
             _ => {
                 return Err(BusError::Failed {
                     reason: "unknown notes undo token".into(),
@@ -1696,11 +2364,16 @@ impl SemanticApp for NotesApp {
 
 pub struct MediaApp {
     api: crabby_media::AgentApi,
+    /// Removed-track snapshots for remove_from_library undo.
+    undo_tracks: Vec<(u64, crabby_media::Track)>,
+    next_undo_key: u64,
 }
 
 impl MediaApp {
     pub fn new(library: crabby_media::Library, allow_scan: bool) -> MediaApp {
         MediaApp {
+            undo_tracks: Vec::new(),
+            next_undo_key: 1,
             api: crabby_media::AgentApi::new(
                 library,
                 crabby_media::AgentPermissions {
@@ -1807,14 +2480,48 @@ impl SemanticApp for MediaApp {
                 ]))
             }
             "play" => {
+                let previous_queue = self.api.player.queue.clone();
+                let previous_current = self.api.player.current_id();
                 self.api.play(arg_u64(args, "id")?, now).map_err(classify)?;
-                ok_mutated(Json::obj(vec![]), "pause to undo")
+                ok_undoable(
+                    Json::obj(vec![]),
+                    "Restore the previous queue (paused)".into(),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_queue")),
+                        (
+                            "queue",
+                            Json::Arr(
+                                previous_queue
+                                    .iter()
+                                    .map(|i| Json::Num(*i as f64))
+                                    .collect(),
+                            ),
+                        ),
+                        (
+                            "current_id",
+                            previous_current
+                                .map(|i| Json::Num(i as f64))
+                                .unwrap_or(Json::Null),
+                        ),
+                    ]),
+                )
             }
             "pause" => {
+                let was_playing = self.api.player.state == crabby_media::PlaybackState::Playing;
                 self.api.pause(now).map_err(classify)?;
-                ok_mutated(Json::obj(vec![]), "play to undo")
+                if was_playing {
+                    ok_undoable(
+                        Json::obj(vec![]),
+                        "Resume playback".into(),
+                        Json::obj(vec![("op", Json::s("resume"))]),
+                    )
+                } else {
+                    ok_mutated(Json::obj(vec![]), "was not playing; nothing changed")
+                }
             }
             "enqueue" => {
+                let previous_queue = self.api.player.queue.clone();
+                let previous_current = self.api.player.current_id();
                 self.api
                     .enqueue(
                         arg_u64(args, "id")?,
@@ -1822,30 +2529,118 @@ impl SemanticApp for MediaApp {
                         now,
                     )
                     .map_err(classify)?;
-                ok_mutated(Json::obj(vec![]), "clear the queue to undo")
+                ok_undoable(
+                    Json::obj(vec![]),
+                    "Remove the enqueued track (restore previous queue, paused)".into(),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_queue")),
+                        (
+                            "queue",
+                            Json::Arr(
+                                previous_queue
+                                    .iter()
+                                    .map(|i| Json::Num(*i as f64))
+                                    .collect(),
+                            ),
+                        ),
+                        (
+                            "current_id",
+                            previous_current
+                                .map(|i| Json::Num(i as f64))
+                                .unwrap_or(Json::Null),
+                        ),
+                    ]),
+                )
             }
             "clear_queue" => {
+                let previous_queue = self.api.player.queue.clone();
+                let previous_current = self.api.player.current_id();
                 self.api.clear_queue(confirmed, now).map_err(classify)?;
-                ok_mutated(Json::obj(vec![]), "a cleared queue cannot be restored")
+                ok_undoable(
+                    Json::obj(vec![]),
+                    format!(
+                        "Restore cleared queue ({} track(s), paused)",
+                        previous_queue.len()
+                    ),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_queue")),
+                        (
+                            "queue",
+                            Json::Arr(
+                                previous_queue
+                                    .iter()
+                                    .map(|i| Json::Num(*i as f64))
+                                    .collect(),
+                            ),
+                        ),
+                        (
+                            "current_id",
+                            previous_current
+                                .map(|i| Json::Num(i as f64))
+                                .unwrap_or(Json::Null),
+                        ),
+                    ]),
+                )
             }
             "clear_playlist" => {
+                let name = arg_str(args, "name")?.to_string();
+                let snapshot = self
+                    .api
+                    .playlists
+                    .iter()
+                    .find(|p| p.name == name)
+                    .map(|p| p.track_ids.clone());
                 let removed = self
                     .api
-                    .clear_playlist(arg_str(args, "name")?, confirmed, now)
+                    .clear_playlist(&name, confirmed, now)
                     .map_err(classify)?;
-                ok_mutated(
-                    Json::obj(vec![("removed", Json::Num(removed as f64))]),
-                    "a cleared playlist cannot be restored via the bus",
-                )
+                match snapshot {
+                    Some(track_ids) => ok_undoable(
+                        Json::obj(vec![("removed", Json::Num(removed as f64))]),
+                        format!("Restore playlist {name:?} ({} track(s))", track_ids.len()),
+                        Json::obj(vec![
+                            ("op", Json::s("restore_playlist")),
+                            ("name", Json::s(name)),
+                            (
+                                "track_ids",
+                                Json::Arr(track_ids.iter().map(|i| Json::Num(*i as f64)).collect()),
+                            ),
+                        ]),
+                    ),
+                    None => ok_mutated(
+                        Json::obj(vec![("removed", Json::Num(removed as f64))]),
+                        "playlist was not found to snapshot",
+                    ),
+                }
             }
             "remove_from_library" => {
+                let id = arg_u64(args, "id")?;
+                let snapshot = self.api.library.get(id).cloned();
                 self.api
-                    .remove_from_library(arg_u64(args, "id")?, confirmed, now)
+                    .remove_from_library(id, confirmed, now)
                     .map_err(classify)?;
-                ok_mutated(
-                    Json::obj(vec![]),
-                    "catalog entry dropped; the file is untouched, rescan to restore",
-                )
+                match snapshot {
+                    Some(track) => {
+                        let key = self.next_undo_key;
+                        self.next_undo_key += 1;
+                        self.undo_tracks.push((key, track));
+                        if self.undo_tracks.len() > 64 {
+                            self.undo_tracks.remove(0);
+                        }
+                        ok_undoable(
+                            Json::obj(vec![]),
+                            format!("Restore track {id} to the library (file was untouched)"),
+                            Json::obj(vec![
+                                ("op", Json::s("restore_track")),
+                                ("key", Json::Num(key as f64)),
+                            ]),
+                        )
+                    }
+                    None => ok_mutated(
+                        Json::obj(vec![]),
+                        "catalog entry dropped; the file is untouched",
+                    ),
+                }
             }
             "scan" => {
                 let roots: Vec<PathBuf> = str_arr(args, "roots")?
@@ -1873,10 +2668,73 @@ impl SemanticApp for MediaApp {
             }),
         }
     }
-    fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
-        Err(BusError::Failed {
-            reason: "media actions return no bus undo tokens".into(),
-        })
+    fn undo(&mut self, token: &UndoToken, _now: i64) -> Result<Json, BusError> {
+        match token.payload.get("op").and_then(Json::as_str) {
+            Some("restore_queue") => {
+                let queue: Vec<u64> = opt_u64_arr(&token.payload, "queue")
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|i| i as u64)
+                    .collect();
+                let current = token.payload.get("current_id").and_then(Json::as_u64);
+                let len = queue.len();
+                self.api.player.restore_queue(queue, current);
+                Ok(Json::obj(vec![("queue_len", Json::Num(len as f64))]))
+            }
+            Some("resume") => {
+                self.api.player.resume();
+                Ok(Json::obj(vec![("state", Json::s("playing"))]))
+            }
+            Some("restore_playlist") => {
+                let name = token
+                    .payload
+                    .get("name")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let track_ids: Vec<u64> = opt_u64_arr(&token.payload, "track_ids")
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|i| i as u64)
+                    .collect();
+                let playlist = self
+                    .api
+                    .playlists
+                    .iter_mut()
+                    .find(|p| p.name == name)
+                    .ok_or_else(|| BusError::Failed {
+                        reason: format!("playlist {name:?} no longer exists"),
+                    })?;
+                playlist.track_ids = track_ids;
+                Ok(Json::obj(vec![("name", Json::s(name))]))
+            }
+            Some("restore_track") => {
+                let key = arg_u64(&token.payload, "key")?;
+                let pos = self
+                    .undo_tracks
+                    .iter()
+                    .position(|(k, _)| *k == key)
+                    .ok_or_else(|| BusError::Failed {
+                        reason: "track snapshot expired (too many later mutations)".into(),
+                    })?;
+                let (_, track) = self.undo_tracks.remove(pos);
+                if self.api.library.get(track.id).is_some() {
+                    return Err(BusError::Failed {
+                        reason: format!("track {} is already in the library", track.id),
+                    });
+                }
+                // Library::insert assigns a fresh id; report it
+                // rather than pretending the old id came back.
+                let new_id = self.api.library.insert(track);
+                Ok(Json::obj(vec![(
+                    "restored_track",
+                    Json::Num(new_id as f64),
+                )]))
+            }
+            _ => Err(BusError::Failed {
+                reason: "unknown media undo token".into(),
+            }),
+        }
     }
 }
 
@@ -1884,6 +2742,9 @@ impl SemanticApp for MediaApp {
 
 pub struct PdfApp {
     api: crabby_pdf::AgentApi,
+    /// Annotation snapshots for remove/clear undo.
+    undo_annotations: Vec<(u64, Vec<crabby_pdf::Annotation>)>,
+    next_undo_key: u64,
 }
 
 impl PdfApp {
@@ -1894,6 +2755,8 @@ impl PdfApp {
         allow_text: bool,
     ) -> PdfApp {
         PdfApp {
+            undo_annotations: Vec::new(),
+            next_undo_key: 1,
             api: crabby_pdf::AgentApi::new(
                 document,
                 annotations,
@@ -1921,6 +2784,18 @@ impl PdfApp {
                 )
             })
             .collect()
+    }
+}
+
+impl PdfApp {
+    fn stash_annotations(&mut self, items: Vec<crabby_pdf::Annotation>) -> u64 {
+        let key = self.next_undo_key;
+        self.next_undo_key += 1;
+        self.undo_annotations.push((key, items));
+        if self.undo_annotations.len() > 64 {
+            self.undo_annotations.remove(0);
+        }
+        key
     }
 }
 
@@ -2010,19 +2885,31 @@ impl SemanticApp for PdfApp {
                 ok_read(Json::obj(vec![("text", Json::s(text))]))
             }
             "goto_page" => {
+                let previous = self.api.view.page;
                 self.api
                     .goto_page(arg_u64(args, "page")? as usize, now)
                     .map_err(classify)?;
-                ok_mutated(Json::obj(vec![]), "navigate back to undo")
+                ok_undoable(
+                    Json::obj(vec![]),
+                    format!("Return to page {previous}"),
+                    Json::obj(vec![
+                        ("op", Json::s("goto_page")),
+                        ("page", Json::Num(previous as f64)),
+                    ]),
+                )
             }
             "add_note" => {
                 let id = self
                     .api
                     .add_note(arg_u64(args, "page")? as usize, arg_str(args, "text")?, now)
                     .map_err(classify)?;
-                ok_mutated(
+                ok_undoable(
                     Json::obj(vec![("id", Json::Num(id as f64))]),
-                    "remove the annotation to undo",
+                    format!("Remove annotation {id}"),
+                    Json::obj(vec![
+                        ("op", Json::s("remove_annotation")),
+                        ("id", Json::Num(id as f64)),
+                    ]),
                 )
             }
             "add_highlight" => {
@@ -2044,28 +2931,57 @@ impl SemanticApp for PdfApp {
                     .api
                     .add_highlight(arg_u64(args, "page")? as usize, rect, now)
                     .map_err(classify)?;
-                ok_mutated(
+                ok_undoable(
                     Json::obj(vec![("id", Json::Num(id as f64))]),
-                    "remove the annotation to undo",
+                    format!("Remove annotation {id}"),
+                    Json::obj(vec![
+                        ("op", Json::s("remove_annotation")),
+                        ("id", Json::Num(id as f64)),
+                    ]),
                 )
             }
             "remove_annotation" => {
+                let id = arg_u64(args, "id")?;
+                let snapshot = self
+                    .api
+                    .annotations
+                    .items
+                    .iter()
+                    .find(|a| a.id == id)
+                    .cloned()
+                    .map(|a| vec![a]);
                 self.api
-                    .remove_annotation(arg_u64(args, "id")?, confirmed, now)
+                    .remove_annotation(id, confirmed, now)
                     .map_err(classify)?;
-                ok_mutated(
-                    Json::obj(vec![]),
-                    "a removed annotation cannot be restored via the bus",
-                )
+                match snapshot {
+                    Some(items) => {
+                        let key = self.stash_annotations(items);
+                        ok_undoable(
+                            Json::obj(vec![]),
+                            format!("Restore annotation {id}"),
+                            Json::obj(vec![
+                                ("op", Json::s("restore_annotations")),
+                                ("key", Json::Num(key as f64)),
+                            ]),
+                        )
+                    }
+                    None => ok_mutated(Json::obj(vec![]), "annotation was not found to snapshot"),
+                }
             }
             "clear_annotations" => {
+                let snapshot = self.api.annotations.items.clone();
                 let removed = self
                     .api
                     .clear_annotations(confirmed, now)
                     .map_err(classify)?;
-                ok_mutated(
+                let key = self.stash_annotations(snapshot);
+                ok_undoable(
                     Json::obj(vec![("removed", Json::Num(removed as f64))]),
-                    "cleared annotations cannot be restored via the bus",
+                    format!("Restore {removed} cleared annotation(s)"),
+                    Json::obj(vec![
+                        ("op", Json::s("restore_annotations")),
+                        ("key", Json::Num(key as f64)),
+                    ]),
                 )
             }
             "save_annotations" => {
@@ -2083,10 +2999,43 @@ impl SemanticApp for PdfApp {
             }),
         }
     }
-    fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
-        Err(BusError::Failed {
-            reason: "pdf actions return no bus undo tokens".into(),
-        })
+    fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
+        match token.payload.get("op").and_then(Json::as_str) {
+            Some("goto_page") => {
+                let page = arg_u64(&token.payload, "page")? as usize;
+                self.api.goto_page(page, now).map_err(classify)?;
+                Ok(Json::obj(vec![("page", Json::Num(page as f64))]))
+            }
+            Some("remove_annotation") => {
+                let id = arg_u64(&token.payload, "id")?;
+                self.api
+                    .remove_annotation(id, true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![("removed", Json::Num(id as f64))]))
+            }
+            Some("restore_annotations") => {
+                let key = arg_u64(&token.payload, "key")?;
+                let pos = self
+                    .undo_annotations
+                    .iter()
+                    .position(|(k, _)| *k == key)
+                    .ok_or_else(|| BusError::Failed {
+                        reason: "annotation snapshot expired (too many later mutations)".into(),
+                    })?;
+                let (_, items) = self.undo_annotations.remove(pos);
+                let mut restored = 0;
+                for item in items {
+                    if !self.api.annotations.items.iter().any(|a| a.id == item.id) {
+                        self.api.annotations.items.push(item);
+                        restored += 1;
+                    }
+                }
+                Ok(Json::obj(vec![("restored", Json::Num(restored as f64))]))
+            }
+            _ => Err(BusError::Failed {
+                reason: "unknown pdf undo token".into(),
+            }),
+        }
     }
 }
 
@@ -2264,14 +3213,30 @@ impl SemanticApp for ArchiveApp {
                     .api
                     .extract(indices.as_deref(), &dest, overwrite, confirmed, now)
                     .map_err(classify)?;
-                ok_mutated(
-                    Json::obj(vec![
-                        ("written", paths_json(&report.written)),
-                        ("skipped", paths_json(&report.skipped)),
-                        ("bytes_written", Json::Num(report.bytes_written as f64)),
-                    ]),
-                    "delete the extracted files to undo; replaced files cannot be restored",
-                )
+                let result = Json::obj(vec![
+                    ("written", paths_json(&report.written)),
+                    ("skipped", paths_json(&report.skipped)),
+                    ("bytes_written", Json::Num(report.bytes_written as f64)),
+                ]);
+                if action == "extract_replace" {
+                    // Replaced files' old contents are gone;
+                    // deleting the replacements would not be an
+                    // undo, so no token is issued.
+                    ok_mutated(
+                        result,
+                        "replaced files cannot be restored; no undo token for extract_replace",
+                    )
+                } else {
+                    ok_undoable(
+                        result,
+                        format!("Delete {} extracted file(s)", report.written.len()),
+                        Json::obj(vec![
+                            ("op", Json::s("delete_extracted")),
+                            ("dest", Json::s(dest.to_string_lossy())),
+                            ("written", paths_json(&report.written)),
+                        ]),
+                    )
+                }
             }
             "create_archive" => {
                 let format = match opt_str(args, "format").unwrap_or("zip") {
@@ -2302,6 +3267,7 @@ impl SemanticApp for ArchiveApp {
                     .map(PathBuf::from)
                     .collect();
                 let out = PathBuf::from(arg_str(args, "out")?);
+                let existed_before = out.exists();
                 let bytes = self
                     .api
                     .create_archive(
@@ -2312,23 +3278,85 @@ impl SemanticApp for ArchiveApp {
                         now,
                     )
                     .map_err(classify)?;
-                ok_mutated(
-                    Json::obj(vec![
-                        ("out", Json::s(out.to_string_lossy())),
-                        ("bytes", Json::Num(bytes as f64)),
-                    ]),
-                    "delete the created archive to undo",
-                )
+                let result = Json::obj(vec![
+                    ("out", Json::s(out.to_string_lossy())),
+                    ("bytes", Json::Num(bytes as f64)),
+                ]);
+                if existed_before {
+                    ok_mutated(
+                        result,
+                        "archive replaced an existing file; its old contents cannot be restored",
+                    )
+                } else {
+                    ok_undoable(
+                        result,
+                        format!("Delete created archive {}", out.display()),
+                        Json::obj(vec![
+                            ("op", Json::s("delete_created_archive")),
+                            ("out", Json::s(out.to_string_lossy())),
+                        ]),
+                    )
+                }
             }
             other => Err(BusError::UnknownAction {
                 id: format!("archive.{other}"),
             }),
         }
     }
-    fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
-        Err(BusError::Failed {
-            reason: "archive actions return no bus undo tokens".into(),
-        })
+    fn undo(&mut self, token: &UndoToken, _now: i64) -> Result<Json, BusError> {
+        match token.payload.get("op").and_then(Json::as_str) {
+            Some("delete_extracted") => {
+                let dest = PathBuf::from(
+                    token
+                        .payload
+                        .get("dest")
+                        .and_then(Json::as_str)
+                        .unwrap_or(""),
+                );
+                let written = str_arr(&token.payload, "written").unwrap_or_default();
+                let mut deleted = 0;
+                for path in &written {
+                    let path = PathBuf::from(path);
+                    // Only delete files the extract itself wrote
+                    // under its destination: a tampered token
+                    // must not become a general delete verb.
+                    if !path.starts_with(&dest) || path == dest {
+                        return Err(BusError::Failed {
+                            reason: format!(
+                                "refusing to delete {} outside extract destination {}",
+                                path.display(),
+                                dest.display()
+                            ),
+                        });
+                    }
+                    if path.is_file() {
+                        std::fs::remove_file(&path).map_err(|e| BusError::Failed {
+                            reason: format!("delete {}: {e}", path.display()),
+                        })?;
+                        deleted += 1;
+                    }
+                }
+                Ok(Json::obj(vec![("deleted", Json::Num(deleted as f64))]))
+            }
+            Some("delete_created_archive") => {
+                let out = PathBuf::from(
+                    token
+                        .payload
+                        .get("out")
+                        .and_then(Json::as_str)
+                        .unwrap_or(""),
+                );
+                if out.is_file() {
+                    std::fs::remove_file(&out).map_err(|e| BusError::Failed {
+                        reason: format!("delete {}: {e}", out.display()),
+                    })?;
+                }
+                Ok(Json::obj(vec![("deleted", Json::s(out.to_string_lossy()))]))
+            }
+            _ => Err(BusError::Failed {
+                reason: "unknown archive undo token".into(),
+            }),
+        }
     }
 }
 
@@ -2548,7 +3576,7 @@ impl SemanticApp for BackupApp {
                     .api
                     .run_backup(arg_str(args, "job_id")?, confirmed, now)
                     .map_err(classify)?;
-                ok_mutated(
+                ok_undoable(
                     Json::obj(vec![
                         ("snapshot_id", Json::s(&report.snapshot_id)),
                         (
@@ -2570,7 +3598,15 @@ impl SemanticApp for BackupApp {
                             Json::Num(report.skipped_excluded as f64),
                         ),
                     ]),
-                    "the snapshot stays until retention prunes it",
+                    format!("Delete backup snapshot {}", report.snapshot_id),
+                    Json::obj(vec![
+                        ("op", Json::s("delete_snapshot")),
+                        ("snapshot_id", Json::s(&report.snapshot_id)),
+                        (
+                            "snapshot_dir",
+                            Json::s(report.snapshot_dir.to_string_lossy()),
+                        ),
+                    ]),
                 )
             }
             // Both verbs run the pending plan; the facade itself
@@ -2604,10 +3640,47 @@ impl SemanticApp for BackupApp {
             }),
         }
     }
-    fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
-        Err(BusError::Failed {
-            reason: "backup actions return no bus undo tokens".into(),
-        })
+    fn undo(&mut self, token: &UndoToken, _now: i64) -> Result<Json, BusError> {
+        match token.payload.get("op").and_then(Json::as_str) {
+            Some("delete_snapshot") => {
+                let snapshot_id = token
+                    .payload
+                    .get("snapshot_id")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let dir = PathBuf::from(
+                    token
+                        .payload
+                        .get("snapshot_dir")
+                        .and_then(Json::as_str)
+                        .unwrap_or(""),
+                );
+                // Guard: only a directory whose name carries the
+                // snapshot id this token was issued for.
+                let name_ok = dir
+                    .file_name()
+                    .map(|n| n.to_string_lossy().contains(&snapshot_id))
+                    .unwrap_or(false);
+                if snapshot_id.is_empty() || !name_ok {
+                    return Err(BusError::Failed {
+                        reason: format!(
+                            "refusing to delete {}: not the snapshot directory for {snapshot_id}",
+                            dir.display()
+                        ),
+                    });
+                }
+                if dir.is_dir() {
+                    std::fs::remove_dir_all(&dir).map_err(|e| BusError::Failed {
+                        reason: format!("delete snapshot {}: {e}", dir.display()),
+                    })?;
+                }
+                Ok(Json::obj(vec![("deleted_snapshot", Json::s(snapshot_id))]))
+            }
+            _ => Err(BusError::Failed {
+                reason: "unknown backup undo token".into(),
+            }),
+        }
     }
 }
 
@@ -2742,13 +3815,18 @@ impl SemanticApp for StoreApp {
             }
             "install" => {
                 let artifact = hex_decode(arg_str(args, "artifact_hex")?)?;
+                let app_id = arg_str(args, "app_id")?.to_string();
                 let state = self
                     .api
-                    .install(arg_str(args, "app_id")?, &artifact, confirmed, now)
+                    .install(&app_id, &artifact, confirmed, now)
                     .map_err(classify)?;
-                ok_mutated(
+                ok_undoable(
                     Json::obj(vec![("state", Json::s(state.chip_label()))]),
-                    "uninstall to undo; install required a verified signed manifest",
+                    format!("Uninstall {app_id}"),
+                    Json::obj(vec![
+                        ("op", Json::s("uninstall")),
+                        ("app_id", Json::s(app_id)),
+                    ]),
                 )
             }
             "uninstall" => {
@@ -2766,10 +3844,25 @@ impl SemanticApp for StoreApp {
             }),
         }
     }
-    fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
-        Err(BusError::Failed {
-            reason: "store actions return no bus undo tokens".into(),
-        })
+    fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
+        match token.payload.get("op").and_then(Json::as_str) {
+            Some("uninstall") => {
+                let app_id = token
+                    .payload
+                    .get("app_id")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let state = self.api.uninstall(&app_id, true, now).map_err(classify)?;
+                Ok(Json::obj(vec![
+                    ("app_id", Json::s(app_id)),
+                    ("state", Json::s(state.chip_label())),
+                ]))
+            }
+            _ => Err(BusError::Failed {
+                reason: "unknown store undo token".into(),
+            }),
+        }
     }
 }
 

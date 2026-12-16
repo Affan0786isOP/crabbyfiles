@@ -129,7 +129,7 @@ pub struct ProcessSummary {
     pub cmdline: String,
 }
 
-type Killer = Box<dyn FnMut(u32, KillSignal) -> Result<String, String>>;
+type Killer = Box<dyn FnMut(u32, KillSignal) -> Result<String, String> + Send>;
 
 pub struct AgentApi {
     pub snapshot: SystemSnapshot,

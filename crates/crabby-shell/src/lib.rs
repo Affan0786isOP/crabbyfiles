@@ -859,6 +859,21 @@ impl NotificationCenter {
     pub fn clear(&mut self) {
         self.items.clear();
     }
+    /// Restore previously dismissed/cleared notifications
+    /// (agent undo): items whose id is not currently live are
+    /// re-inserted in snapshot order; live items are untouched.
+    /// Returns how many came back.
+    pub fn restore_items(&mut self, snapshot: Vec<Notification>) -> usize {
+        let mut restored = 0;
+        for item in snapshot.into_iter().rev() {
+            if !self.items.iter().any(|n| n.id == item.id) {
+                self.next_id = self.next_id.max(item.id + 1);
+                self.items.insert(0, item);
+                restored += 1;
+            }
+        }
+        restored
+    }
     /// Insert or atomically replace (freedesktop replaces_id): an
     /// existing id is updated in place and moved to front, keeping
     /// its read state only if the content is unchanged. Returns

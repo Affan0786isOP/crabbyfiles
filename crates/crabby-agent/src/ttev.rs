@@ -136,6 +136,17 @@ fn descriptors(
         .collect()
 }
 
+fn undoable(result: Json, description: String, payload: Json) -> Result<CallOutcome, BusError> {
+    Ok(CallOutcome::mutated(
+        result,
+        Some(UndoToken {
+            description,
+            payload,
+        }),
+        None,
+    ))
+}
+
 fn no_undo(app: &str) -> BusError {
     BusError::Failed {
         reason: format!("{app} actions are not undoable through the bus"),
@@ -363,14 +374,29 @@ impl SemanticApp for TerminalApp {
             }
             "activate_tab" => {
                 let index = arg_usize(args, "index")?;
+                let previous = self
+                    .api
+                    .list_tabs()
+                    .ok()
+                    .and_then(|tabs| tabs.iter().find(|t| t.active).map(|t| t.index));
                 self.api
                     .activate_tab(index, confirmed, now)
                     .map_err(classify)?;
-                Ok(CallOutcome::mutated(
-                    Json::obj(vec![("index", Json::Num(index as f64))]),
-                    None,
-                    Some("activate another tab to undo".into()),
-                ))
+                match previous {
+                    Some(previous) => undoable(
+                        Json::obj(vec![("index", Json::Num(index as f64))]),
+                        format!("Activate terminal tab {previous}"),
+                        Json::obj(vec![
+                            ("op", Json::s("activate_tab")),
+                            ("index", Json::Num(previous as f64)),
+                        ]),
+                    ),
+                    None => Ok(CallOutcome::mutated(
+                        Json::obj(vec![("index", Json::Num(index as f64))]),
+                        None,
+                        Some("no previously active tab to restore".into()),
+                    )),
+                }
             }
             "scroll_tab" => {
                 let index = arg_usize(args, "index")?;
@@ -382,11 +408,15 @@ impl SemanticApp for TerminalApp {
                 self.api
                     .scroll_tab(index, lines, confirmed, now)
                     .map_err(classify)?;
-                Ok(CallOutcome::mutated(
+                undoable(
                     Json::obj(vec![("index", Json::Num(index as f64))]),
-                    None,
-                    Some("scroll back to undo".into()),
-                ))
+                    format!("Scroll terminal tab {index} back"),
+                    Json::obj(vec![
+                        ("op", Json::s("scroll_tab")),
+                        ("index", Json::Num(index as f64)),
+                        ("lines", Json::Num((-lines) as f64)),
+                    ]),
+                )
             }
             "close_tab" => {
                 let index = arg_usize(args, "index")?;
@@ -415,14 +445,17 @@ impl SemanticApp for TerminalApp {
                     .api
                     .open_tab(kind, Some(&cwd), confirmed, now)
                     .map_err(classify)?;
-                Ok(CallOutcome::mutated(
+                undoable(
                     Json::obj(vec![
                         ("index", Json::Num(index as f64)),
                         ("installed", Json::Bool(installed)),
                     ]),
-                    None,
-                    Some("close the tab to undo".into()),
-                ))
+                    format!("Close terminal tab {index}"),
+                    Json::obj(vec![
+                        ("op", Json::s("close_tab")),
+                        ("index", Json::Num(index as f64)),
+                    ]),
+                )
             }
             "run_argv" => {
                 let program = arg_str(args, "program")?.to_string();
@@ -432,19 +465,48 @@ impl SemanticApp for TerminalApp {
                     .api
                     .run_argv(&program, &argv, Some(&cwd), confirmed, now)
                     .map_err(classify)?;
-                Ok(CallOutcome::mutated(
+                undoable(
                     Json::obj(vec![("index", Json::Num(index as f64))]),
-                    None,
-                    Some("close the tab to stop it; program effects are not undoable".into()),
-                ))
+                    format!(
+                        "Close terminal tab {index} (stops the program; its effects are not undone)"
+                    ),
+                    Json::obj(vec![
+                        ("op", Json::s("close_tab")),
+                        ("index", Json::Num(index as f64)),
+                    ]),
+                )
             }
             other => Err(BusError::UnknownAction {
                 id: format!("terminal.{other}"),
             }),
         }
     }
-    fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
-        Err(no_undo("terminal"))
+    fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
+        match token.payload.get("op").and_then(Json::as_str) {
+            Some("activate_tab") => {
+                let index = arg_usize(&token.payload, "index")?;
+                self.api.activate_tab(index, true, now).map_err(classify)?;
+                Ok(Json::obj(vec![("index", Json::Num(index as f64))]))
+            }
+            Some("scroll_tab") => {
+                let index = arg_usize(&token.payload, "index")?;
+                let lines = token
+                    .payload
+                    .get("lines")
+                    .and_then(Json::as_i64)
+                    .unwrap_or(0) as isize;
+                self.api
+                    .scroll_tab(index, lines, true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![("index", Json::Num(index as f64))]))
+            }
+            Some("close_tab") => {
+                let index = arg_usize(&token.payload, "index")?;
+                self.api.close_tab(index, true, now).map_err(classify)?;
+                Ok(Json::obj(vec![("closed", Json::Num(index as f64))]))
+            }
+            _ => Err(no_undo("terminal")),
+        }
     }
 }
 
@@ -666,6 +728,10 @@ pub struct TextEditorApp {
     api: crabby_text_editor::AgentApi,
     read_roots: Vec<PathBuf>,
     write_roots: Vec<PathBuf>,
+    /// Previous file contents captured before save/save-as,
+    /// keyed for undo tokens. Bounded; large files get no token.
+    undo_files: Vec<(u64, PathBuf, Option<Vec<u8>>)>,
+    next_undo_key: u64,
 }
 
 impl TextEditorApp {
@@ -683,7 +749,27 @@ impl TextEditorApp {
             ),
             read_roots: caps.read_roots.clone(),
             write_roots: caps.write_roots.clone(),
+            undo_files: Vec::new(),
+            next_undo_key: 1,
         }
+    }
+
+    fn stash_file(&mut self, path: PathBuf, previous: Option<Vec<u8>>) -> u64 {
+        let key = self.next_undo_key;
+        self.next_undo_key += 1;
+        self.undo_files.push((key, path, previous));
+        if self.undo_files.len() > 16 {
+            self.undo_files.remove(0);
+        }
+        key
+    }
+
+    fn tab_state(&self, tab: usize) -> Option<(usize, bool, Option<String>)> {
+        self.api.list_tabs().ok().and_then(|tabs| {
+            tabs.iter()
+                .find(|t| t.index == tab)
+                .map(|t| (t.char_count, t.dirty, t.path.clone()))
+        })
     }
 }
 
@@ -855,22 +941,40 @@ impl SemanticApp for TextEditorApp {
             }
             "new_tab" => {
                 let index = self.api.new_tab(confirmed, now).map_err(classify)?;
-                Ok(CallOutcome::mutated(
+                undoable(
                     Json::obj(vec![("index", Json::Num(index as f64))]),
-                    None,
-                    Some("close the tab to undo".into()),
-                ))
+                    format!("Close editor tab {index}"),
+                    Json::obj(vec![
+                        ("op", Json::s("close_tab")),
+                        ("tab", Json::Num(index as f64)),
+                    ]),
+                )
             }
             "activate_tab" => {
                 let tab = arg_usize(args, "tab")?;
+                let previous = self
+                    .api
+                    .list_tabs()
+                    .ok()
+                    .and_then(|tabs| tabs.iter().find(|t| t.active).map(|t| t.index));
                 self.api
                     .activate_tab(tab, confirmed, now)
                     .map_err(classify)?;
-                Ok(CallOutcome::mutated(
-                    Json::obj(vec![("tab", Json::Num(tab as f64))]),
-                    None,
-                    None,
-                ))
+                match previous {
+                    Some(previous) => undoable(
+                        Json::obj(vec![("tab", Json::Num(tab as f64))]),
+                        format!("Activate editor tab {previous}"),
+                        Json::obj(vec![
+                            ("op", Json::s("activate_tab")),
+                            ("tab", Json::Num(previous as f64)),
+                        ]),
+                    ),
+                    None => Ok(CallOutcome::mutated(
+                        Json::obj(vec![("tab", Json::Num(tab as f64))]),
+                        None,
+                        Some("no previously active tab to restore".into()),
+                    )),
+                }
             }
             "insert_text" => {
                 let tab = arg_usize(args, "tab")?;
@@ -883,11 +987,19 @@ impl SemanticApp for TextEditorApp {
                         now,
                     )
                     .map_err(classify)?;
-                Ok(CallOutcome::mutated(
+                let expected = self.tab_state(tab).map(|(chars, _, _)| chars);
+                undoable(
                     Json::obj(vec![("tab", Json::Num(tab as f64))]),
-                    None,
-                    Some("undoable via text_editor.undo".into()),
-                ))
+                    format!("Undo insert in editor tab {tab}"),
+                    Json::obj(vec![
+                        ("op", Json::s("editor_undo")),
+                        ("tab", Json::Num(tab as f64)),
+                        (
+                            "expected_chars",
+                            expected.map(|c| Json::Num(c as f64)).unwrap_or(Json::Null),
+                        ),
+                    ]),
+                )
             }
             "replace_all" => {
                 let tab = arg_usize(args, "tab")?;
@@ -903,14 +1015,32 @@ impl SemanticApp for TextEditorApp {
                         now,
                     )
                     .map_err(classify)?;
-                Ok(CallOutcome::mutated(
+                if count == 0 {
+                    return Ok(CallOutcome::mutated(
+                        Json::obj(vec![
+                            ("tab", Json::Num(tab as f64)),
+                            ("replaced", Json::Num(0.0)),
+                        ]),
+                        None,
+                        Some("nothing matched; nothing to undo".into()),
+                    ));
+                }
+                let expected = self.tab_state(tab).map(|(chars, _, _)| chars);
+                undoable(
                     Json::obj(vec![
                         ("tab", Json::Num(tab as f64)),
                         ("replaced", Json::Num(count as f64)),
                     ]),
-                    None,
-                    Some("undoable via text_editor.undo".into()),
-                ))
+                    format!("Undo replace-all in editor tab {tab}"),
+                    Json::obj(vec![
+                        ("op", Json::s("editor_undo")),
+                        ("tab", Json::Num(tab as f64)),
+                        (
+                            "expected_chars",
+                            expected.map(|c| Json::Num(c as f64)).unwrap_or(Json::Null),
+                        ),
+                    ]),
+                )
             }
             "undo" | "redo" => {
                 let tab = arg_usize(args, "tab")?;
@@ -920,25 +1050,67 @@ impl SemanticApp for TextEditorApp {
                     self.api.redo(tab, confirmed, now)
                 }
                 .map_err(classify)?;
-                Ok(CallOutcome::mutated(
-                    Json::obj(vec![
-                        ("tab", Json::Num(tab as f64)),
-                        ("done", Json::Bool(done)),
-                    ]),
-                    None,
-                    None,
-                ))
+                if done {
+                    let expected = self.tab_state(tab).map(|(chars, _, _)| chars);
+                    undoable(
+                        Json::obj(vec![
+                            ("tab", Json::Num(tab as f64)),
+                            ("done", Json::Bool(true)),
+                        ]),
+                        format!(
+                            "{} editor tab {tab}",
+                            if action == "undo" { "Redo" } else { "Undo" }
+                        ),
+                        Json::obj(vec![
+                            (
+                                "op",
+                                Json::s(if action == "undo" {
+                                    "editor_redo"
+                                } else {
+                                    "editor_undo"
+                                }),
+                            ),
+                            ("tab", Json::Num(tab as f64)),
+                            (
+                                "expected_chars",
+                                expected.map(|c| Json::Num(c as f64)).unwrap_or(Json::Null),
+                            ),
+                        ]),
+                    )
+                } else {
+                    Ok(CallOutcome::mutated(
+                        Json::obj(vec![
+                            ("tab", Json::Num(tab as f64)),
+                            ("done", Json::Bool(false)),
+                        ]),
+                        None,
+                        Some("nothing to undo/redo".into()),
+                    ))
+                }
             }
             "close_tab" => {
                 let tab = arg_usize(args, "tab")?;
+                let before = self.tab_state(tab);
                 self.api
                     .close_tab(tab, opt_bool(args, "discard_dirty", false), confirmed, now)
                     .map_err(classify)?;
-                Ok(CallOutcome::mutated(
-                    Json::obj(vec![("closed", Json::Num(tab as f64))]),
-                    None,
-                    Some("discarded changes cannot be recovered".into()),
-                ))
+                match before {
+                    Some((_, false, Some(path))) => undoable(
+                        Json::obj(vec![("closed", Json::Num(tab as f64))]),
+                        format!("Reopen {}", basename(&path)),
+                        Json::obj(vec![("op", Json::s("open_path")), ("path", Json::s(path))]),
+                    ),
+                    Some((_, true, _)) => Ok(CallOutcome::mutated(
+                        Json::obj(vec![("closed", Json::Num(tab as f64))]),
+                        None,
+                        Some("discarded dirty changes cannot be recovered".into()),
+                    )),
+                    _ => Ok(CallOutcome::mutated(
+                        Json::obj(vec![("closed", Json::Num(tab as f64))]),
+                        None,
+                        Some("untitled tab; nothing to reopen".into()),
+                    )),
+                }
             }
             "open_path" => {
                 let path = confine_existing(
@@ -950,20 +1122,47 @@ impl SemanticApp for TextEditorApp {
                     .api
                     .open_path(&path, confirmed, now)
                     .map_err(classify)?;
-                Ok(CallOutcome::mutated(
+                undoable(
                     Json::obj(vec![("index", Json::Num(index as f64))]),
-                    None,
-                    Some("close the tab to undo".into()),
-                ))
+                    format!("Close editor tab {index}"),
+                    Json::obj(vec![
+                        ("op", Json::s("close_tab")),
+                        ("tab", Json::Num(index as f64)),
+                    ]),
+                )
             }
             "save" => {
                 let tab = arg_usize(args, "tab")?;
+                let previous_path = self
+                    .tab_state(tab)
+                    .and_then(|(_, _, path)| path)
+                    .map(PathBuf::from);
+                let previous = previous_path
+                    .as_ref()
+                    .and_then(|p| std::fs::read(p).ok())
+                    .filter(|bytes| bytes.len() <= 4 * 1024 * 1024);
                 let path = self.api.save(tab, confirmed, now).map_err(classify)?;
-                Ok(CallOutcome::mutated(
-                    Json::obj(vec![("path", Json::s(path.to_string_lossy()))]),
-                    None,
-                    Some("previous file contents are not kept".into()),
-                ))
+                match previous {
+                    Some(bytes) => {
+                        let key = self.stash_file(path.clone(), Some(bytes));
+                        undoable(
+                            Json::obj(vec![("path", Json::s(path.to_string_lossy()))]),
+                            format!(
+                                "Restore previous contents of {}",
+                                basename(&path.to_string_lossy())
+                            ),
+                            Json::obj(vec![
+                                ("op", Json::s("restore_file")),
+                                ("key", Json::Num(key as f64)),
+                            ]),
+                        )
+                    }
+                    None => Ok(CallOutcome::mutated(
+                        Json::obj(vec![("path", Json::s(path.to_string_lossy()))]),
+                        None,
+                        Some("previous contents not captured (new or over 4 MiB); no undo".into()),
+                    )),
+                }
             }
             "save_as" => {
                 let tab = arg_usize(args, "tab")?;
@@ -972,23 +1171,134 @@ impl SemanticApp for TextEditorApp {
                     &self.write_roots,
                     "editor save-as",
                 )?;
+                let existed = path.exists();
+                let previous = if existed {
+                    std::fs::read(&path)
+                        .ok()
+                        .filter(|bytes| bytes.len() <= 4 * 1024 * 1024)
+                        .map(Some)
+                } else {
+                    Some(None)
+                };
                 let saved = self
                     .api
                     .save_as(tab, &path, confirmed, now)
                     .map_err(classify)?;
-                Ok(CallOutcome::mutated(
-                    Json::obj(vec![("path", Json::s(saved.to_string_lossy()))]),
-                    None,
-                    Some("previous file contents are not kept".into()),
-                ))
+                match previous {
+                    Some(previous) => {
+                        let key = self.stash_file(saved.clone(), previous);
+                        undoable(
+                            Json::obj(vec![("path", Json::s(saved.to_string_lossy()))]),
+                            format!(
+                                "Restore {} to its state before save-as (tab path stays)",
+                                basename(&saved.to_string_lossy())
+                            ),
+                            Json::obj(vec![
+                                ("op", Json::s("restore_file")),
+                                ("key", Json::Num(key as f64)),
+                            ]),
+                        )
+                    }
+                    None => Ok(CallOutcome::mutated(
+                        Json::obj(vec![("path", Json::s(saved.to_string_lossy()))]),
+                        None,
+                        Some("previous contents over 4 MiB; no undo".into()),
+                    )),
+                }
             }
             other => Err(BusError::UnknownAction {
                 id: format!("text_editor.{other}"),
             }),
         }
     }
-    fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
-        Err(no_undo("text_editor"))
+    fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
+        match token.payload.get("op").and_then(Json::as_str) {
+            Some("close_tab") => {
+                let tab = arg_usize(&token.payload, "tab")?;
+                // Only close while clean: edits since the token
+                // was issued must not be discarded by undo.
+                if let Some((_, true, _)) = self.tab_state(tab) {
+                    return Err(BusError::Failed {
+                        reason: format!(
+                            "editor tab {tab} has unsaved edits; refusing to close it via undo"
+                        ),
+                    });
+                }
+                self.api
+                    .close_tab(tab, false, true, now)
+                    .map_err(classify)?;
+                Ok(Json::obj(vec![("closed", Json::Num(tab as f64))]))
+            }
+            Some("activate_tab") => {
+                let tab = arg_usize(&token.payload, "tab")?;
+                self.api.activate_tab(tab, true, now).map_err(classify)?;
+                Ok(Json::obj(vec![("tab", Json::Num(tab as f64))]))
+            }
+            Some("editor_undo") | Some("editor_redo") => {
+                let tab = arg_usize(&token.payload, "tab")?;
+                if let Some(expected) = token.payload.get("expected_chars").and_then(Json::as_f64) {
+                    let current = self.tab_state(tab).map(|(chars, _, _)| chars);
+                    if current != Some(expected as usize) {
+                        return Err(BusError::Failed {
+                            reason: format!(
+                                "editor tab {tab} changed since this token was issued; refusing to undo a different edit"
+                            ),
+                        });
+                    }
+                }
+                let done = if token.payload.get("op").and_then(Json::as_str) == Some("editor_undo")
+                {
+                    self.api.undo(tab, true, now)
+                } else {
+                    self.api.redo(tab, true, now)
+                }
+                .map_err(classify)?;
+                Ok(Json::obj(vec![("done", Json::Bool(done))]))
+            }
+            Some("open_path") => {
+                let raw = token
+                    .payload
+                    .get("path")
+                    .and_then(Json::as_str)
+                    .unwrap_or("");
+                let path = confine_existing(Path::new(raw), &self.read_roots, "editor reopen")?;
+                let index = self.api.open_path(&path, true, now).map_err(classify)?;
+                Ok(Json::obj(vec![("index", Json::Num(index as f64))]))
+            }
+            Some("restore_file") => {
+                let key = arg_usize(&token.payload, "key")? as u64;
+                let pos = self
+                    .undo_files
+                    .iter()
+                    .position(|(k, _, _)| *k == key)
+                    .ok_or_else(|| BusError::Failed {
+                        reason: "saved-file snapshot expired (too many later saves)".into(),
+                    })?;
+                let (_, path, previous) = self.undo_files.remove(pos);
+                // The path came from a confined save; re-confine
+                // before writing.
+                let parent = confine_existing(
+                    path.parent().unwrap_or_else(|| Path::new(".")),
+                    &self.write_roots,
+                    "editor undo restore",
+                )?;
+                let target = parent.join(path.file_name().ok_or_else(|| BusError::Failed {
+                    reason: "snapshot path has no file name".into(),
+                })?);
+                match previous {
+                    Some(bytes) => {
+                        std::fs::write(&target, bytes).map_err(|e| BusError::Failed {
+                            reason: format!("restore {}: {e}", target.display()),
+                        })?
+                    }
+                    None => {
+                        let _ = std::fs::remove_file(&target);
+                    }
+                }
+                Ok(Json::obj(vec![("path", Json::s(target.to_string_lossy()))]))
+            }
+            _ => Err(no_undo("text_editor")),
+        }
     }
 }
 
@@ -997,6 +1307,8 @@ impl SemanticApp for TextEditorApp {
 pub struct ImageViewerApp {
     api: crabby_image_viewer::AgentApi,
     read_roots: Vec<PathBuf>,
+    /// Gallery path currently open, for undo tokens.
+    gallery: Option<PathBuf>,
 }
 
 impl ImageViewerApp {
@@ -1010,7 +1322,30 @@ impl ImageViewerApp {
                 require_confirmation: true,
             }),
             read_roots: caps.read_roots.clone(),
+            gallery: None,
         }
+    }
+
+    fn previous_view(&self) -> Option<crabby_image_viewer::ViewState> {
+        self.api.view_state().ok()
+    }
+
+    fn view_token(
+        &self,
+        previous: Option<crabby_image_viewer::ViewState>,
+        what: &str,
+    ) -> Option<UndoToken> {
+        previous.map(|v| UndoToken {
+            description: format!("Restore viewer {what}"),
+            payload: Json::obj(vec![
+                ("op", Json::s("restore_view")),
+                ("index", Json::Num(v.index as f64)),
+                ("scale", Json::Num(v.scale as f64)),
+                ("rotation_degrees", Json::Num(v.rotation_degrees as f64)),
+                ("fit_mode", Json::Bool(v.fit_mode)),
+                ("slideshow", Json::Bool(v.slideshow)),
+            ]),
+        })
     }
 }
 
@@ -1126,6 +1461,7 @@ impl SemanticApp for ImageViewerApp {
                 ])))
             }
             "next_image" | "previous_image" => {
+                let previous = self.previous_view();
                 let moved = if action == "next_image" {
                     self.api.next_image(confirmed, now)
                 } else {
@@ -1134,27 +1470,33 @@ impl SemanticApp for ImageViewerApp {
                 .map_err(classify)?;
                 Ok(CallOutcome::mutated(
                     Json::obj(vec![("moved", Json::Bool(moved))]),
-                    None,
+                    if moved {
+                        self.view_token(previous, "position")
+                    } else {
+                        None
+                    },
                     None,
                 ))
             }
             "select_image" => {
                 let index = arg_usize(args, "index")?;
+                let previous = self.previous_view();
                 self.api
                     .select_image(index, confirmed, now)
                     .map_err(classify)?;
                 Ok(CallOutcome::mutated(
                     Json::obj(vec![("index", Json::Num(index as f64))]),
-                    None,
+                    self.view_token(previous, "position"),
                     None,
                 ))
             }
             "rotate_view" => {
+                let previous = self.previous_view();
                 let degrees = self.api.rotate_view(confirmed, now).map_err(classify)?;
                 Ok(CallOutcome::mutated(
                     Json::obj(vec![("rotation_degrees", Json::Num(degrees as f64))]),
+                    self.view_token(previous, "rotation"),
                     None,
-                    Some("view-only rotation; the file is never written".into()),
                 ))
             }
             "set_scale" => {
@@ -1163,13 +1505,14 @@ impl SemanticApp for ImageViewerApp {
                         reason: "missing number argument \"scale\"".into(),
                     }
                 })? as f32;
+                let previous = self.previous_view();
                 let applied = self
                     .api
                     .set_scale(scale, confirmed, now)
                     .map_err(classify)?;
                 Ok(CallOutcome::mutated(
                     Json::obj(vec![("scale", Json::Num(applied as f64))]),
-                    None,
+                    self.view_token(previous, "scale"),
                     None,
                 ))
             }
@@ -1179,12 +1522,13 @@ impl SemanticApp for ImageViewerApp {
                         reason: "missing boolean argument \"fit\"".into(),
                     }
                 })?;
+                let previous = self.previous_view();
                 self.api
                     .set_fit_mode(fit, confirmed, now)
                     .map_err(classify)?;
                 Ok(CallOutcome::mutated(
                     Json::obj(vec![("fit_mode", Json::Bool(fit))]),
-                    None,
+                    self.view_token(previous, "fit mode"),
                     None,
                 ))
             }
@@ -1194,12 +1538,13 @@ impl SemanticApp for ImageViewerApp {
                         reason: "missing boolean argument \"on\"".into(),
                     }
                 })?;
+                let previous = self.previous_view();
                 self.api
                     .set_slideshow(on, confirmed, now)
                     .map_err(classify)?;
                 Ok(CallOutcome::mutated(
                     Json::obj(vec![("slideshow", Json::Bool(on))]),
-                    None,
+                    self.view_token(previous, "slideshow"),
                     None,
                 ))
             }
@@ -1209,26 +1554,85 @@ impl SemanticApp for ImageViewerApp {
                     &self.read_roots,
                     "viewer open-gallery",
                 )?;
+                let previous_gallery = self.gallery.clone();
                 let (total, index) = self
                     .api
                     .open_gallery(&path, confirmed, now)
                     .map_err(classify)?;
-                Ok(CallOutcome::mutated(
-                    Json::obj(vec![
-                        ("total", Json::Num(total as f64)),
-                        ("index", Json::Num(index as f64)),
-                    ]),
-                    None,
-                    Some("open the previous gallery to undo".into()),
-                ))
+                self.gallery = Some(path);
+                match previous_gallery {
+                    Some(previous) => undoable(
+                        Json::obj(vec![
+                            ("total", Json::Num(total as f64)),
+                            ("index", Json::Num(index as f64)),
+                        ]),
+                        format!("Reopen gallery {}", basename(&previous.to_string_lossy())),
+                        Json::obj(vec![
+                            ("op", Json::s("open_gallery")),
+                            ("path", Json::s(previous.to_string_lossy())),
+                        ]),
+                    ),
+                    None => Ok(CallOutcome::mutated(
+                        Json::obj(vec![
+                            ("total", Json::Num(total as f64)),
+                            ("index", Json::Num(index as f64)),
+                        ]),
+                        None,
+                        Some("no previous gallery to restore".into()),
+                    )),
+                }
             }
             other => Err(BusError::UnknownAction {
                 id: format!("image_viewer.{other}"),
             }),
         }
     }
-    fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
-        Err(no_undo("image_viewer"))
+    fn undo(&mut self, token: &UndoToken, now: i64) -> Result<Json, BusError> {
+        match token.payload.get("op").and_then(Json::as_str) {
+            Some("restore_view") => {
+                // Restore in an order that lands exactly: select,
+                // rotate until matching, scale, fit, slideshow.
+                let index = arg_usize(&token.payload, "index")?;
+                let _ = self.api.select_image(index, true, now);
+                let want_rotation = token
+                    .payload
+                    .get("rotation_degrees")
+                    .and_then(Json::as_f64)
+                    .unwrap_or(0.0) as u16;
+                for _ in 0..4 {
+                    let current = self.api.view_state().map_err(classify)?.rotation_degrees;
+                    if current == want_rotation {
+                        break;
+                    }
+                    self.api.rotate_view(true, now).map_err(classify)?;
+                }
+                if let Some(scale) = token.payload.get("scale").and_then(Json::as_f64) {
+                    let _ = self.api.set_scale(scale as f32, true, now);
+                }
+                if let Some(fit) = token.payload.get("fit_mode").and_then(Json::as_bool) {
+                    let _ = self.api.set_fit_mode(fit, true, now);
+                }
+                if let Some(on) = token.payload.get("slideshow").and_then(Json::as_bool) {
+                    let _ = self.api.set_slideshow(on, true, now);
+                }
+                Ok(view_json(&self.api.view_state().map_err(classify)?))
+            }
+            Some("open_gallery") => {
+                let raw = token
+                    .payload
+                    .get("path")
+                    .and_then(Json::as_str)
+                    .unwrap_or("");
+                let path = confine_existing(Path::new(raw), &self.read_roots, "viewer reopen")?;
+                let (total, index) = self.api.open_gallery(&path, true, now).map_err(classify)?;
+                self.gallery = Some(path);
+                Ok(Json::obj(vec![
+                    ("total", Json::Num(total as f64)),
+                    ("index", Json::Num(index as f64)),
+                ]))
+            }
+            _ => Err(no_undo("image_viewer")),
+        }
     }
 }
 
