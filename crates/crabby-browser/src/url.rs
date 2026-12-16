@@ -311,10 +311,41 @@ pub fn parse_absolute(raw: &str) -> Option<ParsedUrl> {
         Some((a, q)) => (a, Some(q.replace(' ', "+"))),
         None => (before_frag, None),
     };
+    // Windows file URLs: file://C:\path, file://C:/path and
+    // file:///C:/path all mean the local drive path. Normalize
+    // backslashes first so authority/path splitting works.
+    let file_rest;
+    let before_query = if scheme == "file" {
+        file_rest = before_query.replace('\\', "/");
+        &file_rest
+    } else {
+        before_query
+    };
     let (authority, path) = match before_query.find('/') {
         Some(i) => (&before_query[..i], &before_query[i..]),
         None => (before_query, "/"),
     };
+    if scheme == "file" {
+        let drive = authority.len() == 2
+            && authority.as_bytes()[0].is_ascii_alphabetic()
+            && authority.as_bytes()[1] == b':';
+        let (host, path) = if drive {
+            (String::new(), format!("/{authority}{path}"))
+        } else {
+            (authority.to_ascii_lowercase(), path.to_string())
+        };
+        if host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return None;
+        }
+        return Some(ParsedUrl {
+            scheme,
+            host,
+            port: None,
+            path: normalize_path(&path),
+            query: query.filter(|q| !q.is_empty()),
+            fragment: fragment.filter(|f| !f.is_empty()),
+        });
+    }
     // Strip any userinfo; we never store credentials in history.
     let authority = authority.rsplit('@').next().unwrap_or(authority);
     let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
@@ -584,6 +615,21 @@ mod tests {
             web("/home/user/my page.html").display(),
             "file:///home/user/my%20page.html"
         );
+    }
+
+    #[test]
+    fn windows_file_urls_parse_as_local_drive_paths() {
+        for raw in [
+            "file://C:\\Users\\test\\page.html",
+            "file://C:/Users/test/page.html",
+            "file:///C:/Users/test/page.html",
+        ] {
+            let u = parse_absolute(raw).unwrap_or_else(|| panic!("{raw}"));
+            assert_eq!(u.host, "", "{raw}");
+            assert_eq!(u.path, "/C:/Users/test/page.html", "{raw}");
+        }
+        let remote = parse_absolute("file://evil.example/etc/passwd").unwrap();
+        assert_eq!(remote.host, "evil.example");
     }
 
     #[test]
