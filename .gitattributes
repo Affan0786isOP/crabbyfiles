@@ -1,0 +1,22 @@
+# Pin line endings so a Windows checkout (core.autocrlf=true on
+# GitHub windows runners) cannot turn text files into CRLF.
+# CRLF checkouts have already bitten us: the crabby-shell
+# packaged_desktop_files_match_registry test special-cases
+# "\r\n" when comparing checked-in .desktop files, and any
+# other exact-match read of a repo file (fixtures, catalogs,
+# generated entries) would fail on Windows only. Everything
+# in this repo is authored with LF; PowerShell, Inno Setup
+# (.iss) and winget YAML all accept LF.
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.opus binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary
+*.elf binary

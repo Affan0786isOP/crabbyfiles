@@ -169,7 +169,7 @@ font (DejaVu/Noto).
 ## Suite app catalog
 
 `packaging/suite-apps.tsv` is the single list of suite apps
-(39 rows: CrabbyFiles core, 14 everyday apps, 15 system tools,
+(40 rows: CrabbyFiles core, 15 everyday apps, 15 system tools,
 and the 9-row shell layer — Crabby Shell plus its launcher,
 notifications, quick settings, search, widgets, window
 management, lock and login surfaces, which install as
