@@ -81,6 +81,7 @@ fn main() -> ExitCode {
                 i += 1;
             }
             let mut req = LaunchRequest::new(program, kind, prefix);
+            req.program_arch = arch;
             req.choice = choice;
             let installs = detect_runtimes(&roots);
             match build_launch_plan(&req, &installs, None) {
@@ -92,6 +93,12 @@ fn main() -> ExitCode {
                     println!("argv (dry run, not executed): {:?}", plan.argv);
                     for (k, v) in &plan.env {
                         println!("  env {k}={v}");
+                    }
+                    for c in &plan.checks {
+                        println!("  check [{}] {}: {}", c.status.label(), c.label, c.detail);
+                    }
+                    if plan.is_blocked() {
+                        println!("  BLOCKED: preflight found a blocking problem");
                     }
                     for w in &plan.warnings {
                         println!("  warning: {w}");

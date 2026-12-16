@@ -23,6 +23,8 @@ pub enum FailureKind {
     PrefixCorrupt,
     RuntimeMissing,
     Timeout,
+    PermissionDenied,
+    DiskFull,
     Crash,
     Unknown,
 }
@@ -36,6 +38,8 @@ impl FailureKind {
             Self::PrefixCorrupt => "corrupt Wine prefix",
             Self::RuntimeMissing => "runtime not installed",
             Self::Timeout => "timeout / hang",
+            Self::PermissionDenied => "permission denied",
+            Self::DiskFull => "disk full",
             Self::Crash => "crash",
             Self::Unknown => "unknown failure",
         }
@@ -48,6 +52,8 @@ impl FailureKind {
             Self::PrefixCorrupt => "prefix",
             Self::RuntimeMissing => "runtime-missing",
             Self::Timeout => "timeout",
+            Self::PermissionDenied => "permission",
+            Self::DiskFull => "disk-full",
             Self::Crash => "crash",
             Self::Unknown => "unknown",
         }
@@ -60,6 +66,8 @@ impl FailureKind {
             "prefix" => Self::PrefixCorrupt,
             "runtime-missing" => Self::RuntimeMissing,
             "timeout" => Self::Timeout,
+            "permission" => Self::PermissionDenied,
+            "disk-full" => Self::DiskFull,
             "crash" => Self::Crash,
             "unknown" => Self::Unknown,
             _ => return None,
@@ -119,6 +127,18 @@ pub fn classify_failure(exit_code: Option<i32>, stderr_tail: &str) -> FailureKin
     }
     if has(&["command not found", "no such file"]) && has(&["proton", "wine"]) {
         return FailureKind::RuntimeMissing;
+    }
+    if has(&["no space left", "disk full", "not enough space", "enospc"]) {
+        return FailureKind::DiskFull;
+    }
+    if has(&[
+        "permission denied",
+        "access denied",
+        "operation not permitted",
+        "eacces",
+    ]) && !has(&["access violation"])
+    {
+        return FailureKind::PermissionDenied;
     }
     if exit_code == Some(124) || has(&["timed out", "timeout expired"]) {
         return FailureKind::Timeout;
@@ -285,6 +305,29 @@ impl FailureStore {
         counts.into_iter().max_by_key(|e| e.1).map(|e| e.0)
     }
 
+    /// Most common normalized stderr signature for this pair, with
+    /// its count, so reasons can cite the actual recurring error.
+    pub fn dominant_signature(
+        &self,
+        program: &std::path::Path,
+        runtime_id: &str,
+    ) -> Option<(String, u32)> {
+        let key = program_key(program);
+        let mut counts: Vec<(String, u32)> = Vec::new();
+        for r in self
+            .records
+            .iter()
+            .filter(|r| r.program == key && r.runtime_id == runtime_id && !r.signature.is_empty())
+        {
+            if let Some(e) = counts.iter_mut().find(|(sig, _)| *sig == r.signature) {
+                e.1 += 1;
+            } else {
+                counts.push((r.signature.clone(), 1));
+            }
+        }
+        counts.into_iter().max_by_key(|e| e.1)
+    }
+
     /// Score = 3*successes - 2*failures. A runtime with
     /// [`AVOID_AFTER`] same-kind failures and no success is avoided
     /// outright while any alternative exists.
@@ -393,6 +436,21 @@ impl FailureStore {
                 FailureKind::PrefixCorrupt => {
                     Some("Back up saves, delete the prefix, and let the runtime recreate it.")
                 }
+                FailureKind::PermissionDenied => Some(
+                    "Check prefix ownership/permissions; do not run Wine/Proton as root, \
+                     which creates root-owned prefix files.",
+                ),
+                FailureKind::DiskFull => Some(
+                    "Free disk space for the prefix/compatdata, then retry; \
+                     shader caches and prefixes grow to gigabytes.",
+                ),
+                FailureKind::RuntimeMissing => {
+                    Some("Reinstall or re-detect the runtime; its executable was not found.")
+                }
+                FailureKind::Crash => Some(
+                    "Try the other runtime family (Proton vs Wine) and record whether \
+                     the crash signature changes.",
+                ),
                 FailureKind::Timeout => Some(
                     "First launch can compile shaders for minutes; retry once \
                      before changing runtimes.",
@@ -612,5 +670,41 @@ mod tests {
             store.record_failure(prog, "wine:wine", Some(1), "odd", i as i64);
         }
         assert_eq!(store.records().len(), MAX_RECORDS);
+    }
+    #[test]
+    fn permission_and_disk_full_classify_and_persist() {
+        assert_eq!(
+            classify_failure(Some(1), "wine: Permission denied creating prefix"),
+            FailureKind::PermissionDenied
+        );
+        // Access violation is a crash, not a permission problem.
+        assert_eq!(
+            classify_failure(Some(1), "unhandled exception: access violation"),
+            FailureKind::Crash
+        );
+        assert_eq!(
+            classify_failure(Some(1), "write failed: No space left on device"),
+            FailureKind::DiskFull
+        );
+        let prog = Path::new("Game.exe");
+        let mut store = FailureStore::new();
+        store.record_failure(prog, "wine:wine", Some(1), "Permission denied", 7);
+        let (back, skipped) = FailureStore::parse(&store.to_text());
+        assert_eq!(skipped, 0);
+        assert_eq!(back.records()[0].kind, FailureKind::PermissionDenied);
+    }
+
+    #[test]
+    fn dominant_signature_groups_recurring_error() {
+        let prog = Path::new("Game.exe");
+        let mut store = FailureStore::new();
+        for i in 0..3 {
+            store.record_failure(prog, "wine:wine", Some(1), "Library A.dll not found", i);
+        }
+        store.record_failure(prog, "wine:wine", Some(1), "something else entirely", 9);
+        let (sig, n) = store.dominant_signature(prog, "wine:wine").unwrap();
+        assert_eq!(n, 3);
+        assert!(sig.contains("not found"), "{sig}");
+        assert!(store.dominant_signature(prog, "proton:P").is_none());
     }
 }
