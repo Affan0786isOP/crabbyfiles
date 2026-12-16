@@ -365,10 +365,81 @@ pub fn looks_sensitive(text: &str) -> bool {
             return true;
         }
     }
-    // Authorization headers and bearer tokens.
+    // Authorization headers and bearer/basic credentials.
     let lower_early = t.to_ascii_lowercase();
-    if lower_early.contains("bearer ") && t.len() > 24 {
+    if (lower_early.contains("bearer ") || lower_early.contains("basic ")) && t.len() > 24 {
         return true;
+    }
+    // URLs and connection strings with an embedded password:
+    // scheme://user:password@host (the password is the secret,
+    // even when the rest looks like an ordinary link). A bare
+    // user@host (no colon in the userinfo) is not masked.
+    if let Some((_, rest)) = t.split_once("://") {
+        if let Some((userinfo, _host)) = rest.split_once('@') {
+            if let Some((user, password)) = userinfo.split_once(':') {
+                if !user.is_empty() && password.len() >= 3 {
+                    return true;
+                }
+            }
+        }
+    }
+    // Cloud / connection-string key assignments.
+    for name in [
+        "accountkey=",
+        "sharedaccesskey=",
+        "sharedaccesssignature=",
+        "client_secret",
+        "private_key",
+        "aws_secret_access_key",
+        "refresh_token",
+        "access_token",
+    ] {
+        if lower_early.contains(name) {
+            return true;
+        }
+    }
+    // Long hex keys (64-char hex secrets, session ids). A
+    // 40-char git SHA stays visible; 48+ hex chars with both
+    // digits and a-f letters is key-shaped, not prose.
+    if t.len() >= 48
+        && t.bytes().all(|b| b.is_ascii_hexdigit())
+        && t.bytes().any(|b| b.is_ascii_digit())
+        && t.bytes().any(|b| b.is_ascii_alphabetic())
+    {
+        return true;
+    }
+    // Long base64/base64url blobs mixing cases and digits
+    // (AWS-style secret keys, session tokens). Padding or a
+    // +/ character is required so long camelCase identifiers
+    // and URLs are not masked.
+    if t.len() >= 40
+        && !t.contains(char::is_whitespace)
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=' | b'-' | b'_'))
+        && t.bytes().any(|b| matches!(b, b'+' | b'/' | b'='))
+        && t.bytes().any(|b| b.is_ascii_lowercase())
+        && t.bytes().any(|b| b.is_ascii_uppercase())
+        && t.bytes().any(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    // US SSN shape 123-45-6789 (never a valid area/group/serial
+    // of all zeroes; those are placeholders in docs).
+    {
+        let b = t.as_bytes();
+        if b.len() == 11
+            && b[3] == b'-'
+            && b[6] == b'-'
+            && b.iter()
+                .enumerate()
+                .all(|(i, c)| i == 3 || i == 6 || c.is_ascii_digit())
+            && &t[0..3] != "000"
+            && &t[4..6] != "00"
+            && &t[7..11] != "0000"
+            && &t[0..3] != "666"
+        {
+            return true;
+        }
     }
     // JWT: three base64url segments, header starts with eyJ.
     if t.starts_with("eyJ") && t.matches('.').count() == 2 && !t.contains(char::is_whitespace) {
@@ -495,7 +566,10 @@ impl History {
     }
 
     /// Insert a fully-formed entry (persistence/demo load).
-    pub fn insert_entry(&mut self, entry: Entry) {
+    pub fn insert_entry(&mut self, mut entry: Entry) {
+        // Never trust a stored flag: re-detect so a hand-edited
+        // or legacy store cannot smuggle a secret in unmasked.
+        entry.sensitive = entry.sensitive || looks_sensitive(&entry.text);
         self.next_id = self.next_id.max(entry.id + 1);
         self.entries.push(entry);
         self.entries.sort_by_key(|e| -e.created_unix);
@@ -540,6 +614,23 @@ impl History {
         let n = self.entries.len();
         self.entries.clear();
         n
+    }
+
+    /// Remove every sensitive entry (pinned or not): the
+    /// "panic button" for secrets copied by mistake. Returns
+    /// how many were removed.
+    pub fn clear_sensitive(&mut self) -> usize {
+        let before = self.entries.len();
+        self.entries
+            .retain(|e| !e.sensitive && !looks_sensitive(&e.text));
+        before - self.entries.len()
+    }
+
+    pub fn sensitive_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| e.sensitive || looks_sensitive(&e.text))
+            .count()
     }
 
     pub fn record_copy(&mut self, id: u64) {
@@ -991,6 +1082,52 @@ mod tests {
         assert!(!entry.preview().contains("ghp_"));
         // Search cannot probe sensitive contents.
         assert!(h.search("ghp_1234").is_empty());
+    }
+
+    #[test]
+    fn sensitive_detection_covers_credentials_and_keys() {
+        // Embedded-password URLs / connection strings.
+        assert!(looks_sensitive(
+            "postgres://app:s3cretpw@db.example.com:5432/prod"
+        ));
+        assert!(looks_sensitive("https://user:hunter2@example.com/private"));
+        assert!(!looks_sensitive("https://user@example.com/profile"));
+        assert!(!looks_sensitive("https://crabbyfiles.com/creators"));
+        // Basic auth + cloud key assignments.
+        assert!(looks_sensitive("Authorization: Basic dXNlcjpwYXNzd29yZA=="));
+        assert!(looks_sensitive(
+            "AccountKey=abc123def456;EndpointSuffix=core.windows.net"
+        ));
+        assert!(looks_sensitive(
+            "aws_secret_access_key = wJalrXUtnFEMI/K7MDENG"
+        ));
+        // Long hex / base64 keys; git SHA and identifiers stay visible.
+        assert!(looks_sensitive(
+            "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+        ));
+        assert!(!looks_sensitive("da39a3ee5e6b4b0d3255bfef95601890afd80709"));
+        assert!(looks_sensitive("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"));
+        assert!(!looks_sensitive(
+            "CrabbyClipboardHistoryRetentionPolicyManager"
+        ));
+        // SSN shape, with doc placeholders exempt.
+        assert!(looks_sensitive("078-05-1120"));
+        assert!(!looks_sensitive("000-00-0000"));
+        assert!(!looks_sensitive("2026-12-16"));
+    }
+
+    #[test]
+    fn clear_sensitive_removes_even_pinned_secrets() {
+        let mut h = History::new(50);
+        h.add("ordinary note", Source::Manual, 10);
+        let secret = ["ghp", "_1234567890abcdef"].concat();
+        if let AddOutcome::Added(id) = h.add(&secret, Source::Captured, 20) {
+            h.set_pin(id, true);
+        }
+        assert_eq!(h.sensitive_count(), 1);
+        assert_eq!(h.clear_sensitive(), 1);
+        assert_eq!(h.entries.len(), 1);
+        assert_eq!(h.sensitive_count(), 0);
     }
 
     #[test]

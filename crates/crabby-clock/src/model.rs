@@ -309,7 +309,10 @@ impl Alarm {
         // Walk candidate days covering the window.
         let local_from = from_unix + offset_min as i64 * 60;
         let first_day = local_from.div_euclid(86_400) - 1;
-        for ahead in 0..4 {
+        // Cover the whole window (missed-alarm checks span the
+        // time the app was closed), capped at a month.
+        let days = ((to_unix - from_unix) / 86_400 + 3).clamp(4, 34);
+        for ahead in 0..days {
             let day = first_day + ahead;
             if self.repeats() && !self.days[weekday_from_days(day) as usize] {
                 continue;
@@ -340,6 +343,27 @@ impl Alarm {
     pub fn time_label(&self) -> String {
         format!("{:02}:{:02}", self.hour, self.minute)
     }
+}
+
+/// Alarms that fired while the app was closed: enabled alarms
+/// whose trigger fell in `(last_seen, now]`. The window is
+/// capped at 24 hours so returning after a holiday reports
+/// yesterday's misses, not a week of daily repeats. Each
+/// alarm appears at most once.
+pub fn missed_alarms<'a>(
+    alarms: &'a [Alarm],
+    last_seen_unix: i64,
+    now_unix: i64,
+    offset_min: i32,
+) -> Vec<&'a Alarm> {
+    if last_seen_unix <= 0 || now_unix <= last_seen_unix {
+        return Vec::new();
+    }
+    let from = last_seen_unix.max(now_unix - 86_400);
+    alarms
+        .iter()
+        .filter(|a| a.triggered_between(from, now_unix, offset_min))
+        .collect()
 }
 
 // ---------- world clock ----------
@@ -1000,6 +1024,42 @@ mod tests {
         assert!(!a.triggered_between(from + 3600, from + 3720, -300));
         a.enabled = false;
         assert!(!a.triggered_between(from, from + 120, -300));
+    }
+
+    #[test]
+    fn missed_alarms_while_closed() {
+        let mut wake = Alarm::new(1, "Wake", 7, 30);
+        wake.days = [true; 7];
+        let mut off = Alarm::new(2, "Off", 7, 45);
+        off.days = [true; 7];
+        off.enabled = false;
+        let alarms = vec![wake, off];
+        let at = |hour: u32, minute: u32, day: u32| {
+            crate::time::unix_from_civil(
+                &crate::time::Civil {
+                    year: 2026,
+                    month: 12,
+                    day,
+                    hour,
+                    minute,
+                    second: 0,
+                    weekday: 2,
+                },
+                -300,
+            )
+        };
+        // Closed 07:00 -> 09:00: the 07:30 alarm was missed,
+        // the disabled one was not.
+        let missed = missed_alarms(&alarms, at(7, 0, 15), at(9, 0, 15), -300);
+        assert_eq!(missed.len(), 1);
+        assert_eq!(missed[0].label, "Wake");
+        // Closed for three days: still reported once (24 h cap).
+        let missed = missed_alarms(&alarms, at(7, 0, 12), at(9, 0, 15), -300);
+        assert_eq!(missed.len(), 1);
+        // Legacy store (no seen stamp) reports nothing.
+        assert!(missed_alarms(&alarms, 0, at(9, 0, 15), -300).is_empty());
+        // Nothing fired in a short window after the alarm.
+        assert!(missed_alarms(&alarms, at(8, 0, 15), at(9, 0, 15), -300).is_empty());
     }
 
     #[test]

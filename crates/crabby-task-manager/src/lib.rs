@@ -614,6 +614,43 @@ pub fn filter_rows<'a>(rows: &'a [ProcRow], query: &str) -> Vec<&'a ProcRow> {
         .collect()
 }
 
+// ---------- process tree / priority ----------
+
+/// Direct children of `pid` in this snapshot.
+pub fn children_of<'a>(rows: &'a [ProcRow], pid: u32) -> Vec<&'a ProcRow> {
+    rows.iter().filter(|r| r.proc.ppid == pid).collect()
+}
+
+/// All descendants of `pid` (children, grandchildren, ...).
+/// Cycle-safe: a corrupt ppid loop cannot spin forever.
+pub fn descendant_count(rows: &[ProcRow], pid: u32) -> usize {
+    let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut stack = vec![pid];
+    seen.insert(pid);
+    let mut count = 0;
+    while let Some(parent) = stack.pop() {
+        for row in rows.iter().filter(|r| r.proc.ppid == parent) {
+            if seen.insert(row.proc.pid) {
+                count += 1;
+                stack.push(row.proc.pid);
+            }
+        }
+    }
+    count
+}
+
+/// Windows-style priority class for a nice value, for display
+/// next to the raw number (nice -20..=19, lower is higher).
+pub fn priority_label(nice: i32) -> &'static str {
+    match nice {
+        i32::MIN..=-15 => "Realtime-ish",
+        -14..=-5 => "High",
+        -4..=4 => "Normal",
+        5..=14 => "Low",
+        _ => "Idle",
+    }
+}
+
 // ---------- kill ----------
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1299,6 +1336,38 @@ mod tests {
         assert_eq!(filter_rows(&rows, "2").len(), 1);
         assert_eq!(filter_rows(&rows, "").len(), 3);
         assert_eq!(filter_rows(&rows, "zzz").len(), 0);
+    }
+
+    #[test]
+    fn tree_and_priority_helpers() {
+        let row = |pid: u32, ppid: u32| ProcRow {
+            proc: ProcInfo {
+                pid,
+                ppid,
+                ..Default::default()
+            },
+            cpu_pct: 0.0,
+        };
+        let rows = vec![
+            row(1, 0),
+            row(10, 1),
+            row(11, 10),
+            row(12, 10),
+            row(13, 11),
+            row(20, 1),
+        ];
+        assert_eq!(children_of(&rows, 10).len(), 2);
+        assert_eq!(descendant_count(&rows, 10), 3);
+        assert_eq!(descendant_count(&rows, 1), 5);
+        assert_eq!(descendant_count(&rows, 99), 0);
+        // ppid cycle cannot hang.
+        let cyclic = vec![row(1, 2), row(2, 1)];
+        assert_eq!(descendant_count(&cyclic, 1), 1);
+        assert_eq!(priority_label(-20), "Realtime-ish");
+        assert_eq!(priority_label(-5), "High");
+        assert_eq!(priority_label(0), "Normal");
+        assert_eq!(priority_label(10), "Low");
+        assert_eq!(priority_label(19), "Idle");
     }
 
     #[test]

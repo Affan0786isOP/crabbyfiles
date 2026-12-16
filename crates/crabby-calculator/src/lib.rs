@@ -21,6 +21,7 @@ pub mod calc;
 pub mod convert;
 pub mod engine;
 pub mod graph;
+pub mod persist;
 pub use crabby_suite_ui::png;
 
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry};
@@ -35,6 +36,7 @@ pub use graph::{
     analysis_summary, derivative, find_extrema, find_roots, integrate, sample_series, value_table,
     Extremum, ExtremumKind, Sample,
 };
+pub use persist::{deserialize_into, load_into, save as save_store, serialize as serialize_store};
 pub use png::{encode_png_argb, encode_png_rgba};
 
 /// Wall-clock Unix seconds for audit entries.
