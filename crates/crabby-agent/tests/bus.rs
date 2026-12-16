@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use crabby_agent::bus::CallOptions;
-use crabby_agent::{ipc, mcp, HostOptions, Json, Registry};
+use crabby_agent::{ipc, mcp, Host, HostOptions, Json, Registry, SessionId};
 
 fn temp_workspace(name: &str) -> PathBuf {
     let base =
@@ -27,6 +27,24 @@ fn registry(base: &PathBuf, grants: &[&str]) -> Registry {
         ..Default::default()
     };
     opts.build_registry().unwrap()
+}
+
+fn host(base: &PathBuf, grants: &[&str]) -> (Host, SessionId) {
+    // Same options as `registry` (including the deprecated
+    // trust flag): the host gate must ignore caller-asserted
+    // confirmation regardless.
+    let opts = HostOptions {
+        read_write_roots: vec![base.join("workspace")],
+        allow_trash: true,
+        grants: grants.iter().map(|g| g.to_string()).collect(),
+        trust_client_confirmation: true,
+        trash_dir: Some(base.join("trash")),
+        actor: "test".into(),
+        ..Default::default()
+    };
+    let mut host = opts.build_host().unwrap();
+    let session = opts.open_session(&mut host).unwrap();
+    (host, session)
 }
 
 fn args(pairs: Vec<(&str, Json)>) -> Json {
@@ -275,8 +293,20 @@ fn suite_actions_and_registry_listing() {
         )
         .unwrap();
     let list = actions.get("actions").unwrap().as_arr().unwrap();
-    // files 9 + calculator 6 + clock 7 + clipboard 5 + paint 5 + bus 3
-    assert_eq!(list.len(), 35);
+    // files 9 + calculator 6 + clock 7 + clipboard 5 + paint 5
+    // + terminal 12 + task_manager 12 + text_editor 19
+    // + image_viewer 17 + P1 apps 94 (browser 16, mail 13,
+    // calendar 10, notes 16, media 9, pdf 9, archive 6,
+    // backup 9, store 6)
+    // + shell 12 + settings 7 + devmgr 4 + diskmgr 4 + eventviewer 6
+    // + services 4 + firewall 6 + security 5 + recovery 5
+    // + notifications 10 + search 4 + quicksettings 8 + launcher 5
+    // + widgets 8 + wm 11 (no lock/login actions exist) + bus 3
+    assert_eq!(list.len(), 288);
+    assert!(list.iter().all(|a| {
+        let id = a.get("id").and_then(Json::as_str).unwrap_or("");
+        !id.starts_with("lock.") && !id.starts_with("login.") && !id.contains("unlock")
+    }));
     assert!(list.iter().any(|a| {
         a.get("id").and_then(Json::as_str) == Some("files.trash")
             && a.get("allowed").and_then(Json::as_bool) == Some(false)
@@ -331,12 +361,12 @@ fn suite_actions_and_registry_listing() {
 #[test]
 fn mcp_dispatch() {
     let base = temp_workspace("mcp");
-    let mut reg = registry(&base, &["readonly"]);
+    let (mut host, session) = host(&base, &["readonly"]);
     let init = Json::parse(
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}"#,
     )
     .unwrap();
-    let reply = mcp::handle_message(&mut reg, "mcp", &init, 100).unwrap();
+    let reply = mcp::handle_message(&mut host, &session, &init, 100).unwrap();
     assert_eq!(
         reply
             .get("result")
@@ -348,10 +378,10 @@ fn mcp_dispatch() {
     );
     // Notification: no reply.
     let note = Json::parse(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).unwrap();
-    assert!(mcp::handle_message(&mut reg, "mcp", &note, 100).is_none());
+    assert!(mcp::handle_message(&mut host, &session, &note, 100).is_none());
 
     let list = Json::parse(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
-    let reply = mcp::handle_message(&mut reg, "mcp", &list, 100).unwrap();
+    let reply = mcp::handle_message(&mut host, &session, &list, 100).unwrap();
     let tools = reply
         .get("result")
         .unwrap()
@@ -368,7 +398,7 @@ fn mcp_dispatch() {
         r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"calculator__evaluate","arguments":{"expression":"6*7"}}}"#,
     )
     .unwrap();
-    let reply = mcp::handle_message(&mut reg, "mcp", &call, 100).unwrap();
+    let reply = mcp::handle_message(&mut host, &session, &call, 100).unwrap();
     let result = reply.get("result").unwrap();
     assert_eq!(result.get("isError").and_then(Json::as_bool), Some(false));
     assert_eq!(
@@ -384,7 +414,7 @@ fn mcp_dispatch() {
         r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"files__trash","arguments":{"path":"/tmp/x","_confirmed":true}}}"#,
     )
     .unwrap();
-    let reply = mcp::handle_message(&mut reg, "mcp", &denied, 100).unwrap();
+    let reply = mcp::handle_message(&mut host, &session, &denied, 100).unwrap();
     let result = reply.get("result").unwrap();
     assert_eq!(result.get("isError").and_then(Json::as_bool), Some(true));
     assert_eq!(
@@ -401,15 +431,15 @@ fn mcp_dispatch() {
 #[test]
 fn ipc_requires_token() {
     let base = temp_workspace("ipc");
-    let mut reg = registry(&base, &["readonly"]);
+    let (mut host, session) = host(&base, &["readonly"]);
     let bad = ipc::request_json(
         "wrong-token",
-        "ipc",
         "calculator.evaluate",
         args(vec![("expression", Json::s("1+1"))]),
-        CallOptions::default(),
+        false,
+        None,
     );
-    let reply = ipc::handle_request(&mut reg, "right-token", &bad, 100);
+    let reply = ipc::handle_request(&mut host, &session, "right-token", &bad, 100);
     assert_eq!(reply.get("ok").and_then(Json::as_bool), Some(false));
     assert_eq!(
         reply
@@ -420,16 +450,19 @@ fn ipc_requires_token() {
         Some("unauthenticated")
     );
     // Refusal audited.
-    assert_eq!(reg.audit_log().last().unwrap().outcome.label(), "denied");
+    assert_eq!(
+        host.registry().audit_log().last().unwrap().outcome.label(),
+        "denied"
+    );
 
     let good = ipc::request_json(
         "right-token",
-        "ipc",
         "calculator.evaluate",
         args(vec![("expression", Json::s("1+1"))]),
-        CallOptions::default(),
+        false,
+        None,
     );
-    let reply = ipc::handle_request(&mut reg, "right-token", &good, 101);
+    let reply = ipc::handle_request(&mut host, &session, "right-token", &good, 101);
     assert_eq!(reply.get("ok").and_then(Json::as_bool), Some(true));
     let _ = std::fs::remove_dir_all(&base);
 }
@@ -454,20 +487,20 @@ fn ipc_socket_round_trip_and_permissions() {
         & 0o777;
     assert_eq!(token_mode, 0o600);
 
-    let mut reg = registry(&base, &["readonly"]);
+    let (mut host, session) = host(&base, &["readonly"]);
     let socket = server.socket_path().to_path_buf();
     let token = server.token().to_string();
     let client = std::thread::spawn(move || {
         let req = ipc::request_json(
             &token,
-            "ipc-test",
             "calculator.evaluate",
             args(vec![("expression", Json::s("3*3"))]),
-            CallOptions::default(),
+            false,
+            None,
         );
         ipc::client_call(&socket, &req).unwrap()
     });
-    server.serve(&mut reg, Some(1), &|| 100).unwrap();
+    server.serve(&mut host, &session, Some(1), &|| 100).unwrap();
     let reply = client.join().unwrap();
     assert_eq!(reply.get("ok").and_then(Json::as_bool), Some(true));
     assert_eq!(
@@ -480,5 +513,76 @@ fn ipc_socket_round_trip_and_permissions() {
     );
     drop(server);
     assert!(!dir.join("crabby-agent.sock").exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn persistent_audit_survives_registry_rebuild_and_detects_truncation() {
+    let base = temp_workspace("audit-persist");
+    let audit_file = base.join("audit.jsonl");
+    let root = base.join("workspace");
+    {
+        let mut reg = registry(&base, &["readonly"]);
+        reg.set_audit_file(&audit_file).unwrap();
+        reg.call(
+            "test",
+            "files.list",
+            &args(vec![("path", Json::s(root.to_string_lossy()))]),
+            CallOptions::default(),
+            100,
+        )
+        .unwrap();
+        // Denied (not granted) attempts persist too.
+        let _ = reg.call(
+            "test",
+            "files.trash",
+            &args(vec![(
+                "path",
+                Json::s(root.join("docs/report.txt").to_string_lossy()),
+            )]),
+            CallOptions::default(),
+            101,
+        );
+        assert_eq!(reg.audit_head().unwrap().seq, 2);
+        assert!(reg.audit_log().iter().all(|e| e.hash.is_some()));
+        assert!(reg.audit_sink_error().is_none());
+    }
+    {
+        // Rebuilt registry: sequence continues from the verified
+        // tail instead of resetting to 1.
+        let mut reg = registry(&base, &["readonly"]);
+        reg.set_audit_file(&audit_file).unwrap();
+        reg.call(
+            "test",
+            "files.list",
+            &args(vec![("path", Json::s(root.to_string_lossy()))]),
+            CallOptions::default(),
+            102,
+        )
+        .unwrap();
+        assert_eq!(reg.audit_log().last().unwrap().seq, 3);
+        // bus.audit exposes the chain hash.
+        let reply = reg
+            .call(
+                "test",
+                "bus.audit",
+                &args(vec![]),
+                CallOptions::default(),
+                103,
+            )
+            .unwrap();
+        let entries = reply.get("entries").unwrap();
+        let Json::Arr(entries) = entries else {
+            panic!("entries not an array: {entries:?}");
+        };
+        assert!(entries[0].get("hash").and_then(Json::as_str).is_some());
+    }
+    // Truncate the tail: the anchor refuses the next open.
+    let text = std::fs::read_to_string(&audit_file).unwrap();
+    let first = text.lines().next().unwrap().to_string();
+    std::fs::write(&audit_file, format!("{first}\n")).unwrap();
+    let mut reg = registry(&base, &["readonly"]);
+    let err = reg.set_audit_file(&audit_file).unwrap_err();
+    assert!(err.to_string().contains("truncated"), "err: {err}");
     let _ = std::fs::remove_dir_all(&base);
 }

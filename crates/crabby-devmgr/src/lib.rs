@@ -1055,22 +1055,10 @@ fn enumerate_dmi(sys: &Path, out: &mut Vec<Device>) {
 
 // ---------- semantic agent API: actions, permissions, audit, undo ----------
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Permission {
-    ReadOnly,
-    Operator,
-    Admin,
-}
-
-impl Permission {
-    pub fn label(self) -> &'static str {
-        match self {
-            Permission::ReadOnly => "read-only",
-            Permission::Operator => "operator",
-            Permission::Admin => "administrator",
-        }
-    }
-}
+/// Shared suite permission level (crabby-agent-types) under the
+/// historical name. Device actions use ReadOnly < Operator < Admin;
+/// the shared `Deny`/`ReadWrite` levels simply order around them.
+pub type Permission = crabby_agent_types::PermissionLevel;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -1196,6 +1184,42 @@ pub struct AuditEntry {
     pub device_id: Option<String>,
     pub device_name: Option<String>,
     pub result: Result<String, String>,
+}
+
+impl AuditEntry {
+    /// Project onto the shared audit shape for suite-wide trails.
+    pub fn to_shared(&self, at_unix: i64) -> crabby_agent_types::AuditEntry {
+        let (ok, detail) = match &self.result {
+            Ok(m) => (true, m.clone()),
+            Err(m) => (false, m.clone()),
+        };
+        let mut entry =
+            crabby_agent_types::AuditEntry::new(at_unix, self.action.label(), detail, ok, "");
+        entry.seq = self.seq;
+        entry.actor = self.actor.clone();
+        entry.target = self.device_id.clone().unwrap_or_default();
+        entry
+    }
+}
+
+impl From<ActionError> for crabby_agent_types::AgentError {
+    fn from(e: ActionError) -> Self {
+        use crabby_agent_types::AgentError as E;
+        match e {
+            ActionError::NotFound(id) => E::NotFound {
+                path: std::path::PathBuf::from(id),
+            },
+            ActionError::PermissionDenied { needed, have } => E::PermissionDenied {
+                reason: format!("needs {}, actor has {}", needed.label(), have.label()),
+            },
+            ActionError::ConfirmationRequired(a) => E::ConfirmationRequired {
+                action: a.label().to_string(),
+            },
+            ActionError::NotApplicable(m) => E::InvalidInput { reason: m },
+            ActionError::NotImplemented(m) => E::NotImplemented { reason: m },
+            ActionError::Failed(m) => E::Io { reason: m },
+        }
+    }
 }
 
 /// Executes an already-authorized, already-confirmed action. The real

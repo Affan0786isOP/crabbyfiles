@@ -1,0 +1,3263 @@
+//! Adapters for the shell, Settings, the seven system tools
+//! (devmgr/diskmgr/eventviewer/services/firewall/security/
+//! recovery) and the shell-adjacent apps (notifications, search,
+//! quicksettings, launcher, widgets, wm).
+//!
+//! Security stance, same as [`crate::apps`]: the bus gate
+//! (deny-by-default grants + host confirmation) is the deciding
+//! layer, so facades are constructed with control allowed and
+//! confirmation required, and the bus-resolved `confirmed` flag
+//! is passed through. Capability restrictions the bus cannot
+//! express stay off in the adapter and are described honestly in
+//! the descriptor: shell sensitive-clipboard/screenshot, search
+//! clipboard, launcher discovered-app launch, wm close, and
+//! Settings writes while Privacy > Agent access is off.
+//!
+//! Agent arguments never carry authority: `actor`,
+//! `permissions`, `confirmed` (or the transport's `_confirmed` /
+//! `_dry_run`) inside `args` are rejected, not ignored. Actor and
+//! confirmation are resolved by the host/transport only.
+//!
+//! Sealed facades stay sealed: firewall requests return a plan
+//! and execute nothing, recovery execute/restore/reset/write are
+//! not registered at all, diskmgr destructive kinds are refused
+//! by the facade, eventviewer system-log clearing always
+//! refuses, and there is deliberately **no** lock/login adapter:
+//! no `lock.*` or `login.*` action (in particular no unlock or
+//! login verb) exists in this registry.
+//!
+//! State honesty: system tools read the live machine where their
+//! facade does (device/service/disk/firewall/event/security/
+//! recovery discovery). Shell-adjacent adapters hold in-process
+//! state (empty/default unless the host constructs the adapter
+//! with live state via `new`); mutations then affect that state
+//! only, which each descriptor says.
+
+use std::collections::BTreeSet;
+
+use crate::bus::{
+    arg_str, arg_u64, classify, opt_bool, opt_str, opt_u64, schema, ActionDescriptor, BusError,
+    CallOutcome, Registry, SemanticApp, UndoToken,
+};
+use crate::json::Json;
+
+fn desc(
+    app: &str,
+    name: &str,
+    description: &str,
+    mutates: bool,
+    requires_confirmation: bool,
+    input_schema: Json,
+) -> ActionDescriptor {
+    ActionDescriptor {
+        id: format!("{app}.{name}"),
+        app: app.to_string(),
+        name: name.to_string(),
+        description: description.to_string(),
+        mutates,
+        requires_confirmation,
+        available: !is_unavailable(app, name),
+        sensitive: is_sensitive(app, name),
+        host_confirmation_only: is_host_confirmation_only(app, name),
+        input_schema,
+    }
+}
+
+/// Verbs that always refuse: listed, never grantable.
+fn is_unavailable(app: &str, name: &str) -> bool {
+    matches!((app, name), ("eventviewer", "clear_system_logs"))
+}
+
+/// Sensitive reads: excluded from `readonly`, audit-redacted.
+/// (Notification listing stays readonly by design, as in the
+/// shell facade; clipboard/log/settings/audit contents do not.)
+fn is_sensitive(app: &str, name: &str) -> bool {
+    matches!(
+        (app, name),
+        (
+            "shell",
+            "get_clipboard" | "list_clipboard" | "request_screenshot"
+        ) | ("search", "search")
+            | ("eventviewer", "load" | "query" | "export")
+            | ("settings", "get" | "audit")
+            | ("security", "audit")
+            | ("devmgr", "audit")
+    )
+}
+
+/// Destructive system verbs: confirmation must come from the
+/// host (token flow on transports; in-process prompt), never a
+/// client-asserted confirmation.
+fn is_host_confirmation_only(app: &str, name: &str) -> bool {
+    matches!(
+        (app, name),
+        ("devmgr", "perform")
+            | ("diskmgr", "execute")
+            | ("services", "request_action")
+            | ("firewall", "create_rule" | "delete_rule" | "set_enabled")
+            | ("shell", "launch_app")
+            | ("launcher", "launch")
+            | ("wm", "close")
+    )
+}
+
+/// Reject authority-carrying keys in agent arguments.
+fn guard_args(args: &Json) -> Result<(), BusError> {
+    for key in [
+        "actor",
+        "permissions",
+        "confirmed",
+        "_confirmed",
+        "_dry_run",
+    ] {
+        if args.get(key).is_some() {
+            return Err(BusError::InvalidInput {
+                reason: format!(
+                    "argument {key:?} is not accepted: actor, permissions and \
+                     confirmation are resolved by the host, never by the agent"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn err(e: String) -> BusError {
+    classify(e)
+}
+
+fn read(result: Json) -> Result<CallOutcome, BusError> {
+    Ok(CallOutcome::read(result))
+}
+
+fn mutated(result: Json, note: &str) -> Result<CallOutcome, BusError> {
+    Ok(CallOutcome::mutated(result, None, Some(note.to_string())))
+}
+
+fn no_undo(app: &str) -> Result<Json, BusError> {
+    Err(BusError::Failed {
+        reason: format!("{app} mutations have no agent undo; see the action's undo note"),
+    })
+}
+
+fn unknown(app: &str, action: &str) -> BusError {
+    BusError::UnknownAction {
+        id: format!("{app}.{action}"),
+    }
+}
+
+/// Descriptor from a facade `actions()` entry: name/description/
+/// confirmation come from the facade so the registry cannot
+/// drift; `mutates` and the argument schema are added here, and
+/// a host-gated action says so in its description.
+fn facade_desc(
+    app: &str,
+    name: &str,
+    description: &str,
+    allowed: bool,
+    reason: &str,
+    requires_confirmation: bool,
+    mutates: bool,
+    input_schema: Json,
+) -> ActionDescriptor {
+    // Catalog `allowed` is permission state in this host
+    // configuration, not intrinsic availability (see desc()).
+    let description = if allowed {
+        description.to_string()
+    } else {
+        format!("{description} [host-gated in this configuration: {reason}]")
+    };
+    desc(
+        app,
+        name,
+        &description,
+        mutates,
+        requires_confirmation,
+        input_schema,
+    )
+}
+
+fn strings(items: &[String]) -> Json {
+    Json::Arr(items.iter().map(Json::s).collect())
+}
+
+// ---------------------------------------------------------------- shell
+
+pub struct ShellApp {
+    api: crabby_shell::agent::AgentApi,
+}
+
+impl ShellApp {
+    pub fn new(api: crabby_shell::agent::AgentApi) -> ShellApp {
+        ShellApp { api }
+    }
+
+    /// Empty in-process shell state; sensitive clipboard reads
+    /// and screenshots stay off (separate permissions the bus
+    /// cannot express).
+    pub fn empty() -> ShellApp {
+        ShellApp::new(crabby_shell::agent::AgentApi::new(
+            crabby_shell::NotificationCenter::default(),
+            crabby_shell::ClipboardHistory::new(200),
+            Vec::new(),
+            crabby_shell::agent::AgentPermissions {
+                can_read: true,
+                can_read_sensitive: false,
+                can_control: true,
+                can_screenshot: false,
+                require_confirmation: true,
+            },
+        ))
+    }
+}
+
+impl SemanticApp for ShellApp {
+    fn app_id(&self) -> &'static str {
+        "shell"
+    }
+
+    fn descriptors(&self) -> Vec<ActionDescriptor> {
+        let mut out: Vec<ActionDescriptor> = self
+            .api
+            .actions()
+            .iter()
+            .map(|a| {
+                let (mutates, input) = match a.name {
+                    "list_notifications" | "list_apps" => (false, schema(&[])),
+                    "list_clipboard" => (false, schema(&[("query", "string", false)])),
+                    "get_clipboard" => (false, schema(&[("index", "integer", true)])),
+                    "evaluate" => (false, schema(&[("expr", "string", true)])),
+                    "push_notification" => (
+                        true,
+                        schema(&[
+                            ("title", "string", true),
+                            ("body", "string", false),
+                            ("urgency", "string", false),
+                        ]),
+                    ),
+                    "dismiss_notification" | "activate_notification_action" => (
+                        true,
+                        schema(&[("id", "integer", true), ("action_id", "string", false)]),
+                    ),
+                    "clear_clipboard" | "request_screenshot" => (true, schema(&[])),
+                    "launch_app" => (true, schema(&[("name", "string", true)])),
+                    _ => (true, schema(&[])),
+                };
+                facade_desc(
+                    "shell",
+                    a.name,
+                    a.description,
+                    a.allowed,
+                    &a.reason,
+                    a.requires_confirmation,
+                    mutates,
+                    input,
+                )
+            })
+            .collect();
+        out.push(desc(
+            "shell",
+            "clear_notifications",
+            "Clear all shell notifications (adapter-local state until the host attaches live shell state)",
+            true,
+            true,
+            schema(&[]),
+        ));
+        out
+    }
+
+    fn call(
+        &mut self,
+        action: &str,
+        args: &Json,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<CallOutcome, BusError> {
+        guard_args(args)?;
+        match action {
+            "list_notifications" => {
+                let items = self.api.list_notifications().map_err(err)?;
+                read(Json::obj(vec![(
+                    "notifications",
+                    Json::Arr(
+                        items
+                            .iter()
+                            .map(|n| {
+                                Json::obj(vec![
+                                    ("id", Json::Num(n.id as f64)),
+                                    ("app", Json::s(&n.app)),
+                                    ("title", Json::s(&n.title)),
+                                    ("body", Json::s(&n.body)),
+                                    ("urgency", Json::s(n.urgency)),
+                                    ("read", Json::Bool(n.read)),
+                                    (
+                                        "actions",
+                                        Json::Arr(
+                                            n.actions.iter().map(|a| Json::s(&a.id)).collect(),
+                                        ),
+                                    ),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )]))
+            }
+            "push_notification" => {
+                let urgency = match opt_str(args, "urgency").unwrap_or("normal") {
+                    "low" => crabby_shell::Urgency::Low,
+                    "critical" => crabby_shell::Urgency::Critical,
+                    _ => crabby_shell::Urgency::Normal,
+                };
+                let id = self
+                    .api
+                    .push_notification(
+                        arg_str(args, "title")?,
+                        opt_str(args, "body").unwrap_or(""),
+                        urgency,
+                        Vec::new(),
+                        now,
+                    )
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![("id", Json::Num(id as f64))]),
+                    "dismiss the notification to undo",
+                )
+            }
+            "dismiss_notification" => {
+                self.api
+                    .dismiss_notification(arg_u64(args, "id")?, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("dismissed", Json::Bool(true))]), "no undo")
+            }
+            "clear_notifications" => {
+                let n = self.api.clear_notifications(confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("cleared", Json::Num(n as f64))]), "no undo")
+            }
+            "activate_notification_action" => {
+                let label = self
+                    .api
+                    .activate_notification_action(
+                        arg_u64(args, "id")?,
+                        arg_str(args, "action_id")?,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![("activated", Json::s(label))]),
+                    "host dispatches the action id; effect cannot be undone here",
+                )
+            }
+            "list_clipboard" => {
+                let items = self
+                    .api
+                    .list_clipboard(opt_str(args, "query").unwrap_or(""))
+                    .map_err(err)?;
+                read(Json::obj(vec![(
+                    "entries",
+                    Json::Arr(
+                        items
+                            .iter()
+                            .map(|c| {
+                                Json::obj(vec![
+                                    ("index", Json::Num(c.index as f64)),
+                                    ("preview", Json::s(&c.preview)),
+                                    ("sensitive", Json::Bool(c.sensitive)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )]))
+            }
+            "get_clipboard" => {
+                let text = self
+                    .api
+                    .get_clipboard(arg_u64(args, "index")? as usize, now)
+                    .map_err(err)?;
+                read(Json::obj(vec![("text", Json::s(text))]))
+            }
+            "clear_clipboard" => {
+                let n = self.api.clear_clipboard(confirmed, now).map_err(err)?;
+                mutated(Json::obj(vec![("cleared", Json::Num(n as f64))]), "no undo")
+            }
+            "list_apps" => {
+                let apps = self.api.list_apps().map_err(err)?;
+                read(Json::obj(vec![(
+                    "apps",
+                    Json::Arr(
+                        apps.iter()
+                            .map(|a| {
+                                Json::obj(vec![
+                                    ("name", Json::s(&a.name)),
+                                    ("comment", Json::s(&a.comment)),
+                                    ("categories", Json::s(&a.categories)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )]))
+            }
+            "launch_app" => {
+                // Returns argv for the host to spawn; the adapter
+                // itself spawns nothing, and argv is not returned
+                // to the agent (it can carry private paths).
+                let argv = self
+                    .api
+                    .launch_app(arg_str(args, "name")?, confirmed, now)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("launch_planned", Json::Bool(true)),
+                        ("argv_len", Json::Num(argv.len() as f64)),
+                    ]),
+                    "host spawns the planned argv; nothing spawned by the adapter",
+                )
+            }
+            "evaluate" => {
+                let value = self
+                    .api
+                    .evaluate(arg_str(args, "expr")?, now)
+                    .map_err(err)?;
+                read(Json::obj(vec![("value", Json::Num(value))]))
+            }
+            "request_screenshot" => {
+                let grant = self.api.request_screenshot(confirmed, now).map_err(err)?;
+                mutated(
+                    Json::obj(vec![(
+                        "screenshot_dir",
+                        Json::s(grant.dir.to_string_lossy()),
+                    )]),
+                    "single-use host capture grant; no image returned to the agent",
+                )
+            }
+            other => Err(unknown("shell", other)),
+        }
+    }
+
+    fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
+        no_undo("shell")
+    }
+}
+
+// ------------------------------------------------------------- settings
+
+pub struct SettingsApp {
+    api: crabby_shell::settings::AgentApi,
+}
+
+impl SettingsApp {
+    pub fn new(mut api: crabby_shell::settings::AgentApi) -> SettingsApp {
+        // The bus host does not apply system writes (rfkill,
+        // mimeapps, autostart) or persist on the agent's behalf;
+        // sets land in the adapter's settings model only.
+        api.apply_system_writes = false;
+        SettingsApp { api }
+    }
+
+    /// Live stored settings + system snapshot. Writes still
+    /// refuse until the user enables Privacy > Agent access.
+    pub fn live() -> SettingsApp {
+        SettingsApp::new(crabby_shell::settings::AgentApi::new(
+            crabby_shell::settings::Settings::load(),
+            crabby_shell::settings::snapshot(),
+            crabby_shell::settings::AgentPermissions {
+                can_read: true,
+                can_write: true,
+                require_confirmation: true,
+            },
+        ))
+    }
+}
+
+fn setting_json(d: &crabby_shell::settings::SettingDescriptor) -> Json {
+    Json::obj(vec![
+        ("id", Json::s(&d.id)),
+        ("category", Json::s(d.category)),
+        ("label", Json::s(&d.label)),
+        ("description", Json::s(&d.description)),
+        ("kind", Json::s(d.kind)),
+        ("value", Json::s(&d.value)),
+        ("options", strings(&d.options)),
+        ("writable", Json::Bool(d.writable)),
+        ("requires_confirmation", Json::Bool(d.requires_confirmation)),
+        ("sensitive", Json::Bool(d.sensitive)),
+    ])
+}
+
+impl SemanticApp for SettingsApp {
+    fn app_id(&self) -> &'static str {
+        "settings"
+    }
+
+    fn descriptors(&self) -> Vec<ActionDescriptor> {
+        vec![
+            desc("settings", "list", "List settings (16 categories) with sensitive classification; secret values are never returned", false, false, schema(&[("category", "string", false)])),
+            desc("settings", "get", "Get one setting by id; unknown id is an explicit error", false, false, schema(&[("id", "string", true)])),
+            desc("settings", "plan_set", "Plan a set without mutating; sensitive keys are flagged", false, false, schema(&[("id", "string", true), ("value", "string", true)])),
+            desc("settings", "set", "Set one setting in the adapter model (host persists/applies); refuses while Privacy > Agent access is off; sensitive keys always need host confirmation", true, true, schema(&[("id", "string", true), ("value", "string", true)])),
+            desc("settings", "plan_reset", "Plan a reset (id, category:Name, or all) without mutating", false, false, schema(&[("target", "string", false)])),
+            desc("settings", "reset", "Reset one setting, a category, or all; sensitive/category/all resets need host confirmation", true, true, schema(&[("target", "string", false)])),
+            desc("settings", "audit", "Recent settings agent audit entries, including denials", false, false, schema(&[])),
+        ]
+    }
+
+    fn plan(&mut self, action: &str, args: &Json) -> Result<String, BusError> {
+        guard_args(args)?;
+        match action {
+            "set" => self
+                .api
+                .plan_set(arg_str(args, "id")?, arg_str(args, "value")?)
+                .map_err(err),
+            "reset" => self.api.plan_reset(opt_str(args, "target")).map_err(err),
+            other => Ok(format!("settings.{other}")),
+        }
+    }
+
+    fn call(
+        &mut self,
+        action: &str,
+        args: &Json,
+        confirmed: bool,
+        _now: i64,
+    ) -> Result<CallOutcome, BusError> {
+        guard_args(args)?;
+        match action {
+            "list" => {
+                let items = self.api.list(opt_str(args, "category")).map_err(err)?;
+                read(Json::obj(vec![
+                    (
+                        "categories",
+                        strings(
+                            &self
+                                .api
+                                .categories()
+                                .iter()
+                                .map(|c| c.to_string())
+                                .collect::<Vec<_>>(),
+                        ),
+                    ),
+                    (
+                        "settings",
+                        Json::Arr(items.iter().map(setting_json).collect()),
+                    ),
+                ]))
+            }
+            "get" => {
+                let d = self.api.get(arg_str(args, "id")?).map_err(err)?;
+                read(setting_json(&d))
+            }
+            "plan_set" => {
+                let plan = self
+                    .api
+                    .plan_set(arg_str(args, "id")?, arg_str(args, "value")?)
+                    .map_err(err)?;
+                read(Json::obj(vec![("plan", Json::s(plan))]))
+            }
+            "set" => {
+                let id = arg_str(args, "id")?.to_string();
+                let previous = self.api.get(&id).map(|d| d.value).unwrap_or_default();
+                let (effect, status) = self
+                    .api
+                    .set(&id, arg_str(args, "value")?, confirmed)
+                    .map_err(err)?;
+                let undo = UndoToken {
+                    description: format!("restore {id} to {previous:?}"),
+                    payload: Json::obj(vec![("id", Json::s(&id)), ("previous", Json::s(previous))]),
+                };
+                Ok(CallOutcome::mutated(
+                    Json::obj(vec![
+                        ("status", Json::s(status)),
+                        ("effect", Json::s(format!("{effect:?}"))),
+                    ]),
+                    Some(undo),
+                    None,
+                ))
+            }
+            "plan_reset" => {
+                let plan = self.api.plan_reset(opt_str(args, "target")).map_err(err)?;
+                read(Json::obj(vec![("plan", Json::s(plan))]))
+            }
+            "reset" => {
+                let status = self
+                    .api
+                    .reset(opt_str(args, "target"), confirmed)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![("status", Json::s(status))]),
+                    "no undo for reset",
+                )
+            }
+            "audit" => read(Json::obj(vec![(
+                "entries",
+                Json::Arr(
+                    self.api
+                        .audit()
+                        .iter()
+                        .map(|a| {
+                            Json::obj(vec![
+                                ("action", Json::s(&a.action)),
+                                ("id", Json::s(&a.id)),
+                                ("detail", Json::s(&a.detail)),
+                                ("ok", Json::Bool(a.ok)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            )])),
+            other => Err(unknown("settings", other)),
+        }
+    }
+
+    fn undo(&mut self, token: &UndoToken, _now: i64) -> Result<Json, BusError> {
+        let id = token.payload.get("id").and_then(Json::as_str).unwrap_or("");
+        let previous = token
+            .payload
+            .get("previous")
+            .and_then(Json::as_str)
+            .unwrap_or("");
+        // Bus undo already re-confirmed when the original needed
+        // it, so the restore may pass confirmed=true.
+        let (_, status) = self.api.set(id, previous, true).map_err(err)?;
+        Ok(Json::obj(vec![("status", Json::s(status))]))
+    }
+}
+
+// -------------------------------------------------------- notifications
+
+pub struct NotificationsApp {
+    api: crabby_notifications::agent::AgentApi,
+}
+
+impl NotificationsApp {
+    pub fn new(api: crabby_notifications::agent::AgentApi) -> NotificationsApp {
+        NotificationsApp { api }
+    }
+    pub fn empty() -> NotificationsApp {
+        NotificationsApp::new(crabby_notifications::agent::AgentApi::new(
+            crabby_notifications::model::Center::default(),
+            crabby_notifications::agent::AgentPermissions {
+                can_read: true,
+                can_dismiss: true,
+                can_snooze: true,
+                can_invoke_actions: true,
+                can_manage_focus: true,
+                can_manage_permissions: true,
+                require_confirmation: true,
+            },
+        ))
+    }
+}
+
+fn notification_json(n: &crabby_notifications::model::Notification) -> Json {
+    Json::obj(vec![
+        ("id", Json::Num(n.id as f64)),
+        ("app_id", Json::s(&n.app_id)),
+        ("app_name", Json::s(&n.app_name)),
+        ("title", Json::s(&n.title)),
+        (
+            "body",
+            Json::s(n.body.chars().take(200).collect::<String>()),
+        ),
+        ("urgency", Json::s(format!("{:?}", n.urgency))),
+        ("read", Json::Bool(n.read)),
+        (
+            "actions",
+            Json::Arr(n.actions.iter().map(|a| Json::s(&a.id)).collect()),
+        ),
+    ])
+}
+
+impl SemanticApp for NotificationsApp {
+    fn app_id(&self) -> &'static str {
+        "notifications"
+    }
+    fn descriptors(&self) -> Vec<ActionDescriptor> {
+        let mut out: Vec<ActionDescriptor> = self
+            .api
+            .actions()
+            .iter()
+            .map(|a| {
+                let (mutates, input) = match a.name {
+                    "list" | "summary" | "history" => (false, schema(&[])),
+                    "dismiss" => (true, schema(&[("id", "integer", true)])),
+                    "snooze" => (
+                        true,
+                        schema(&[("id", "integer", true), ("minutes", "integer", true)]),
+                    ),
+                    "invoke_action" => (
+                        true,
+                        schema(&[("id", "integer", true), ("action_id", "string", true)]),
+                    ),
+                    "clear_all" => (true, schema(&[("include_critical", "boolean", false)])),
+                    "set_focus" => (true, schema(&[("mode", "string", true)])),
+                    "set_app_permission" => (
+                        true,
+                        schema(&[
+                            ("app_id", "string", true),
+                            ("app_name", "string", false),
+                            ("field", "string", true),
+                            ("value", "boolean", true),
+                        ]),
+                    ),
+                    _ => (true, schema(&[])),
+                };
+                facade_desc(
+                    "notifications",
+                    a.name,
+                    a.description,
+                    a.allowed,
+                    &a.reason,
+                    a.requires_confirmation,
+                    mutates,
+                    input,
+                )
+            })
+            .collect();
+        out.push(desc(
+            "notifications",
+            "search",
+            "Search live notifications (adapter-local state until the host attaches the live center)",
+            false,
+            false,
+            schema(&[("query", "string", true)]),
+        ));
+        out
+    }
+    fn call(
+        &mut self,
+        action: &str,
+        args: &Json,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<CallOutcome, BusError> {
+        guard_args(args)?;
+        match action {
+            "list" => {
+                let items: Vec<Json> = self
+                    .api
+                    .list(now)
+                    .map_err(err)?
+                    .iter()
+                    .map(notification_json)
+                    .collect();
+                read(Json::obj(vec![("notifications", Json::Arr(items))]))
+            }
+            "search" => {
+                let items: Vec<Json> = self
+                    .api
+                    .search(arg_str(args, "query")?, now)
+                    .map_err(err)?
+                    .iter()
+                    .map(|n| notification_json(n))
+                    .collect();
+                read(Json::obj(vec![("notifications", Json::Arr(items))]))
+            }
+            "summary" => {
+                let s = self.api.summary(now).map_err(err)?;
+                read(Json::obj(vec![
+                    ("live", Json::Num(s.live as f64)),
+                    ("unread", Json::Num(s.unread as f64)),
+                    ("snoozed", Json::Num(s.snoozed as f64)),
+                    ("critical", Json::Num(s.critical as f64)),
+                    ("history", Json::Num(s.history as f64)),
+                    ("focus", Json::s(s.focus.label())),
+                ]))
+            }
+            "history" => {
+                let n = self.api.history(now).map_err(err)?.len();
+                read(Json::obj(vec![("history_count", Json::Num(n as f64))]))
+            }
+            "dismiss" => {
+                let ok = self.api.dismiss(arg_u64(args, "id")?, now).map_err(err)?;
+                mutated(
+                    Json::obj(vec![("dismissed", Json::Bool(ok))]),
+                    "closed item is in history",
+                )
+            }
+            "snooze" => {
+                let until = self
+                    .api
+                    .snooze(
+                        arg_u64(args, "id")?,
+                        opt_u64(args, "minutes").unwrap_or(15) as i64,
+                        now,
+                    )
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![("snoozed_until_unix", Json::Num(until as f64))]),
+                    "wakes automatically",
+                )
+            }
+            "invoke_action" => {
+                let label = self
+                    .api
+                    .invoke_action(
+                        arg_u64(args, "id")?,
+                        arg_str(args, "action_id")?,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![("invoked", Json::s(label))]),
+                    "app-side effect cannot be undone here",
+                )
+            }
+            "clear_all" => {
+                let n = self
+                    .api
+                    .clear_all(opt_bool(args, "include_critical", false), confirmed, now)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![("cleared", Json::Num(n as f64))]),
+                    "closed items are in history",
+                )
+            }
+            "set_focus" => {
+                let mode = match arg_str(args, "mode")? {
+                    "off" => crabby_notifications::model::FocusMode::Off,
+                    "do_not_disturb" | "dnd" => {
+                        crabby_notifications::model::FocusMode::DoNotDisturb
+                    }
+                    "focus" => crabby_notifications::model::FocusMode::Focus,
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!("unknown focus mode {other:?} (off|dnd|focus)"),
+                        })
+                    }
+                };
+                self.api.set_focus(mode, now).map_err(err)?;
+                mutated(
+                    Json::obj(vec![("focus", Json::s(mode.label()))]),
+                    "set focus back to off",
+                )
+            }
+            "set_app_permission" => {
+                self.api
+                    .set_app_permission(
+                        arg_str(args, "app_id")?,
+                        opt_str(args, "app_name").unwrap_or(""),
+                        arg_str(args, "field")?,
+                        opt_bool(args, "value", false),
+                        confirmed,
+                        now,
+                    )
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![("updated", Json::Bool(true))]),
+                    "toggle the same field back",
+                )
+            }
+            other => Err(unknown("notifications", other)),
+        }
+    }
+    fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
+        no_undo("notifications")
+    }
+}
+
+// --------------------------------------------------------------- search
+
+pub struct SearchApp {
+    api: crabby_search::agent::AgentApi,
+}
+
+impl SearchApp {
+    pub fn new(api: crabby_search::agent::AgentApi) -> SearchApp {
+        SearchApp { api }
+    }
+    /// No providers attached: query honestly returns nothing
+    /// until the host constructs the adapter with live providers.
+    /// Clipboard results stay withheld (separate permission).
+    pub fn empty() -> SearchApp {
+        SearchApp::new(crabby_search::agent::AgentApi::new(
+            crabby_search::model::Engine::new(Vec::new()),
+            crabby_search::agent::AgentPermissions {
+                can_query: true,
+                can_execute: true,
+                can_read_clipboard: false,
+                can_read_sensitive: false,
+                require_confirmation: true,
+            },
+        ))
+    }
+}
+
+impl SemanticApp for SearchApp {
+    fn app_id(&self) -> &'static str {
+        "search"
+    }
+    fn descriptors(&self) -> Vec<ActionDescriptor> {
+        let mut out: Vec<ActionDescriptor> = self
+            .api
+            .actions()
+            .iter()
+            .map(|a| {
+                let (mutates, input) = match a.name {
+                    "query" => (
+                        false,
+                        schema(&[("text", "string", true), ("limit", "integer", false)]),
+                    ),
+                    "execute" => (true, schema(&[("id", "string", true)])),
+                    _ => (true, schema(&[])),
+                };
+                facade_desc(
+                    "search",
+                    a.name,
+                    a.description,
+                    a.allowed,
+                    &a.reason,
+                    a.requires_confirmation,
+                    mutates,
+                    input,
+                )
+            })
+            .collect();
+        out.push(desc(
+            "search",
+            "providers",
+            "List search providers with honest source status (empty until the host attaches providers)",
+            false,
+            false,
+            schema(&[]),
+        ));
+        out
+    }
+    fn call(
+        &mut self,
+        action: &str,
+        args: &Json,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<CallOutcome, BusError> {
+        guard_args(args)?;
+        match action {
+            "query" => {
+                let results = self
+                    .api
+                    .query(
+                        arg_str(args, "text")?,
+                        opt_u64(args, "limit").unwrap_or(20) as usize,
+                        now,
+                    )
+                    .map_err(err)?;
+                read(Json::obj(vec![(
+                    "results",
+                    Json::Arr(
+                        results
+                            .iter()
+                            .map(|r| {
+                                Json::obj(vec![
+                                    ("id", Json::s(&r.id)),
+                                    ("title", Json::s(&r.title)),
+                                    ("subtitle", Json::s(&r.subtitle)),
+                                    ("category", Json::s(&r.category)),
+                                    ("provider", Json::s(&r.provider)),
+                                    ("status", Json::s(&r.status)),
+                                    ("verb", Json::s(&r.verb)),
+                                    ("wired", Json::Bool(r.wired)),
+                                    ("destructive", Json::Bool(r.destructive)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )]))
+            }
+            "providers" => read(Json::obj(vec![(
+                "providers",
+                Json::Arr(
+                    self.api
+                        .providers()
+                        .iter()
+                        .map(|(label, status, note)| {
+                            Json::obj(vec![
+                                ("label", Json::s(label)),
+                                ("status", Json::s(status)),
+                                ("note", Json::s(note)),
+                            ])
+                        })
+                        .collect(),
+                ),
+            )])),
+            "execute" => {
+                let exec = self
+                    .api
+                    .execute(arg_str(args, "id")?, confirmed, now)
+                    .map_err(err)?;
+                let undo = exec.undoable.then(|| UndoToken {
+                    description: format!("undo search execution {}", exec.id),
+                    payload: Json::obj(vec![]),
+                });
+                Ok(CallOutcome::mutated(
+                    Json::obj(vec![
+                        ("id", Json::s(&exec.id)),
+                        ("wired", Json::Bool(exec.wired)),
+                        ("message", Json::s(&exec.message)),
+                        (
+                            "copy_text",
+                            exec.copy_text.as_deref().map(Json::s).unwrap_or(Json::Null),
+                        ),
+                        (
+                            "theme",
+                            exec.theme.as_deref().map(Json::s).unwrap_or(Json::Null),
+                        ),
+                    ]),
+                    undo,
+                    None,
+                ))
+            }
+            "undo" => {
+                let message = self.api.undo(now).map_err(err)?;
+                mutated(Json::obj(vec![("message", Json::s(message))]), "no redo")
+            }
+            other => Err(unknown("search", other)),
+        }
+    }
+    fn undo(&mut self, _token: &UndoToken, now: i64) -> Result<Json, BusError> {
+        let message = self.api.undo(now).map_err(err)?;
+        Ok(Json::obj(vec![("message", Json::s(message))]))
+    }
+}
+
+// -------------------------------------------------------- quicksettings
+
+pub struct QuickSettingsApp {
+    api: crabby_quicksettings::agent::AgentApi,
+}
+
+impl QuickSettingsApp {
+    pub fn new(api: crabby_quicksettings::agent::AgentApi) -> QuickSettingsApp {
+        QuickSettingsApp { api }
+    }
+    pub fn empty() -> QuickSettingsApp {
+        QuickSettingsApp::new(crabby_quicksettings::agent::AgentApi::new(
+            crabby_quicksettings::model::QuickState::default(),
+            crabby_quicksettings::tray::TrayRegistry::new(),
+            crabby_quicksettings::agent::AgentPermissions {
+                can_read: true,
+                can_control: true,
+                require_confirmation: true,
+            },
+        ))
+    }
+}
+
+impl SemanticApp for QuickSettingsApp {
+    fn app_id(&self) -> &'static str {
+        "quicksettings"
+    }
+    fn descriptors(&self) -> Vec<ActionDescriptor> {
+        self.api
+            .actions()
+            .iter()
+            .map(|a| {
+                let (mutates, input) = match a.name {
+                    "get_state" | "tray_list" => (false, schema(&[])),
+                    "plan_change" => (
+                        false,
+                        schema(&[
+                            ("kind", "string", true),
+                            ("id", "string", false),
+                            ("value", "integer", false),
+                            ("on", "boolean", false),
+                        ]),
+                    ),
+                    "set_toggle" => (
+                        true,
+                        schema(&[("id", "string", true), ("on", "boolean", true)]),
+                    ),
+                    "set_slider" => (
+                        true,
+                        schema(&[("id", "string", true), ("value", "integer", true)]),
+                    ),
+                    "set_muted" => (true, schema(&[("muted", "boolean", true)])),
+                    "set_power_profile" => (true, schema(&[("id", "string", true)])),
+                    _ => (true, schema(&[])),
+                };
+                facade_desc(
+                    "quicksettings",
+                    a.name,
+                    a.description,
+                    a.allowed,
+                    &a.reason,
+                    a.requires_confirmation,
+                    mutates,
+                    input,
+                )
+            })
+            .collect()
+    }
+    fn call(
+        &mut self,
+        action: &str,
+        args: &Json,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<CallOutcome, BusError> {
+        guard_args(args)?;
+        use crabby_quicksettings::model::{Change, Slider, Toggle};
+        match action {
+            "get_state" => {
+                let s = self.api.get_state().map_err(err)?;
+                read(Json::obj(vec![
+                    ("wifi", Json::Bool(s.wifi)),
+                    ("bluetooth", Json::Bool(s.bluetooth)),
+                    ("airplane", Json::Bool(s.airplane)),
+                    ("dnd", Json::Bool(s.dnd)),
+                    ("night_light", Json::Bool(s.night_light)),
+                    ("dark_mode", Json::Bool(s.dark_mode)),
+                    ("brightness", Json::Num(s.brightness as f64)),
+                    ("volume", Json::Num(s.volume as f64)),
+                    ("muted", Json::Bool(s.muted)),
+                    ("power_profile", Json::s(s.power_profile)),
+                    (
+                        "battery_percent",
+                        s.battery_percent
+                            .map(|v| Json::Num(v as f64))
+                            .unwrap_or(Json::Null),
+                    ),
+                    ("tray_items", Json::Num(s.tray_items as f64)),
+                    ("tray_attention", Json::Num(s.tray_attention as f64)),
+                ]))
+            }
+            "plan_change" => {
+                let change = match arg_str(args, "kind")? {
+                    "toggle" => Change::Toggle(
+                        Toggle::from_id(arg_str(args, "id")?).ok_or_else(|| {
+                            BusError::InvalidInput {
+                                reason: "unknown toggle id".into(),
+                            }
+                        })?,
+                        opt_bool(args, "on", false),
+                    ),
+                    "slider" => Change::Slider(
+                        Slider::from_id(arg_str(args, "id")?).ok_or_else(|| {
+                            BusError::InvalidInput {
+                                reason: "unknown slider id".into(),
+                            }
+                        })?,
+                        opt_u64(args, "value").unwrap_or(0).min(100) as u8,
+                    ),
+                    "muted" => Change::Muted(opt_bool(args, "on", false)),
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!("unknown change kind {other:?} (toggle|slider|muted)"),
+                        })
+                    }
+                };
+                let plan = self.api.plan_change(change).map_err(err)?;
+                read(match plan {
+                    Some(p) => Json::obj(vec![
+                        ("title", Json::s(&p.title)),
+                        ("summary", Json::s(&p.summary)),
+                        ("steps", strings(&p.steps)),
+                        ("command", Json::s(&p.command)),
+                    ]),
+                    None => Json::obj(vec![("plan", Json::Null), ("noop", Json::Bool(true))]),
+                })
+            }
+            "set_toggle" => {
+                let message = self
+                    .api
+                    .set_toggle(
+                        now,
+                        arg_str(args, "id")?,
+                        opt_bool(args, "on", false),
+                        confirmed,
+                    )
+                    .map_err(err)?;
+                Ok(CallOutcome::mutated(
+                    Json::obj(vec![("message", Json::s(message))]),
+                    Some(UndoToken {
+                        description: "undo quick settings change".into(),
+                        payload: Json::obj(vec![]),
+                    }),
+                    None,
+                ))
+            }
+            "set_slider" => {
+                let message = self
+                    .api
+                    .set_slider(
+                        now,
+                        arg_str(args, "id")?,
+                        opt_u64(args, "value").unwrap_or(0) as i32,
+                        confirmed,
+                    )
+                    .map_err(err)?;
+                Ok(CallOutcome::mutated(
+                    Json::obj(vec![("message", Json::s(message))]),
+                    Some(UndoToken {
+                        description: "undo quick settings change".into(),
+                        payload: Json::obj(vec![]),
+                    }),
+                    None,
+                ))
+            }
+            "set_muted" => {
+                let message = self
+                    .api
+                    .set_muted(now, opt_bool(args, "muted", false), confirmed)
+                    .map_err(err)?;
+                Ok(CallOutcome::mutated(
+                    Json::obj(vec![("message", Json::s(message))]),
+                    Some(UndoToken {
+                        description: "undo quick settings change".into(),
+                        payload: Json::obj(vec![]),
+                    }),
+                    None,
+                ))
+            }
+            "set_power_profile" => {
+                let message = self
+                    .api
+                    .set_power_profile(now, arg_str(args, "id")?, confirmed)
+                    .map_err(err)?;
+                Ok(CallOutcome::mutated(
+                    Json::obj(vec![("message", Json::s(message))]),
+                    Some(UndoToken {
+                        description: "undo quick settings change".into(),
+                        payload: Json::obj(vec![]),
+                    }),
+                    None,
+                ))
+            }
+            "tray_list" => {
+                let items = self.api.tray_list().map_err(err)?;
+                read(Json::obj(vec![(
+                    "items",
+                    Json::Arr(
+                        items
+                            .iter()
+                            .map(|t| {
+                                Json::obj(vec![
+                                    ("app_id", Json::s(&t.app_id)),
+                                    ("title", Json::s(&t.title)),
+                                    ("icon_name", Json::s(&t.icon_name)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )]))
+            }
+            "undo" => {
+                let message = self.api.undo(now).map_err(err)?;
+                mutated(Json::obj(vec![("message", Json::s(message))]), "no redo")
+            }
+            other => Err(unknown("quicksettings", other)),
+        }
+    }
+    fn undo(&mut self, _token: &UndoToken, now: i64) -> Result<Json, BusError> {
+        let message = self.api.undo(now).map_err(err)?;
+        Ok(Json::obj(vec![("message", Json::s(message))]))
+    }
+}
+
+// ------------------------------------------------------------- launcher
+
+pub struct LauncherApp {
+    api: crabby_launcher::agent::AgentApi,
+}
+
+impl LauncherApp {
+    pub fn new(api: crabby_launcher::agent::AgentApi) -> LauncherApp {
+        LauncherApp { api }
+    }
+    /// Suite catalog registry. Launch returns a plan only and
+    /// spawns nothing; discovered (non-suite) apps cannot launch.
+    pub fn suite() -> LauncherApp {
+        LauncherApp::new(crabby_launcher::agent::AgentApi::new(
+            crabby_launcher::registry::Registry::with_suite(),
+            crabby_launcher::agent::AgentPermissions {
+                can_read: true,
+                can_launch: true,
+                can_launch_discovered: false,
+                can_pin: true,
+                require_confirmation: true,
+            },
+        ))
+    }
+}
+
+fn launcher_entry_json(e: &crabby_launcher::registry::AppEntry) -> Json {
+    // No argv: it can carry private paths/arguments.
+    Json::obj(vec![
+        ("id", Json::s(&e.id)),
+        ("name", Json::s(&e.name)),
+        ("description", Json::s(&e.description)),
+        ("category", Json::s(e.category.label())),
+    ])
+}
+
+impl SemanticApp for LauncherApp {
+    fn app_id(&self) -> &'static str {
+        "launcher"
+    }
+    fn descriptors(&self) -> Vec<ActionDescriptor> {
+        self.api
+            .actions()
+            .iter()
+            .map(|a| {
+                let (mutates, input) = match a.name {
+                    "list_apps" => (false, schema(&[("category", "string", false)])),
+                    "search" => (
+                        false,
+                        schema(&[("query", "string", true), ("category", "string", false)]),
+                    ),
+                    "pinned_recent_frequent" => (false, schema(&[("limit", "integer", false)])),
+                    "launch" => (true, schema(&[("app_id", "string", true)])),
+                    "set_pinned" => (
+                        true,
+                        schema(&[("app_id", "string", true), ("pinned", "boolean", true)]),
+                    ),
+                    _ => (true, schema(&[])),
+                };
+                facade_desc(
+                    "launcher",
+                    a.name,
+                    a.description,
+                    a.allowed,
+                    &a.reason,
+                    a.requires_confirmation,
+                    mutates,
+                    input,
+                )
+            })
+            .collect()
+    }
+    fn call(
+        &mut self,
+        action: &str,
+        args: &Json,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<CallOutcome, BusError> {
+        guard_args(args)?;
+        let category = match opt_str(args, "category") {
+            Some(name) => Some(
+                crabby_launcher::registry::Category::from_label(name).ok_or_else(|| {
+                    BusError::InvalidInput {
+                        reason: format!("unknown category {name:?}"),
+                    }
+                })?,
+            ),
+            None => None,
+        };
+        match action {
+            "list_apps" => {
+                let apps: Vec<Json> = self
+                    .api
+                    .list_apps(category)
+                    .map_err(err)?
+                    .iter()
+                    .map(|e| launcher_entry_json(e))
+                    .collect();
+                read(Json::obj(vec![("apps", Json::Arr(apps))]))
+            }
+            "search" => {
+                let apps: Vec<Json> = self
+                    .api
+                    .search(arg_str(args, "query")?, category)
+                    .map_err(err)?
+                    .iter()
+                    .map(|e| launcher_entry_json(e))
+                    .collect();
+                read(Json::obj(vec![("apps", Json::Arr(apps))]))
+            }
+            "pinned_recent_frequent" => {
+                let limit = opt_u64(args, "limit").unwrap_or(10) as usize;
+                let section = |items: Vec<&crabby_launcher::registry::AppEntry>| {
+                    Json::Arr(items.iter().map(|e| launcher_entry_json(e)).collect())
+                };
+                read(Json::obj(vec![
+                    ("pinned", section(self.api.pinned().map_err(err)?)),
+                    ("recent", section(self.api.recent(limit).map_err(err)?)),
+                    ("frequent", section(self.api.frequent(limit).map_err(err)?)),
+                ]))
+            }
+            "launch" => {
+                let plan = self
+                    .api
+                    .launch(arg_str(args, "app_id")?, &[], confirmed, now)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![
+                        ("app_id", Json::s(&plan.app_id)),
+                        ("app_name", Json::s(&plan.app_name)),
+                        ("launch_planned", Json::Bool(true)),
+                        ("needs_terminal", Json::Bool(plan.needs_terminal)),
+                    ]),
+                    "plan only; the host spawns, the adapter spawns nothing",
+                )
+            }
+            "set_pinned" => {
+                self.api
+                    .set_pinned(
+                        arg_str(args, "app_id")?,
+                        opt_bool(args, "pinned", false),
+                        confirmed,
+                        now,
+                    )
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![("updated", Json::Bool(true))]),
+                    "pin/unpin the same app to undo",
+                )
+            }
+            other => Err(unknown("launcher", other)),
+        }
+    }
+    fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
+        no_undo("launcher")
+    }
+}
+
+// -------------------------------------------------------------- widgets
+
+pub struct WidgetsApp {
+    api: crabby_widgets::agent::AgentApi,
+}
+
+impl WidgetsApp {
+    pub fn new(api: crabby_widgets::agent::AgentApi) -> WidgetsApp {
+        WidgetsApp { api }
+    }
+    pub fn empty() -> WidgetsApp {
+        WidgetsApp::new(crabby_widgets::agent::AgentApi::new(
+            crabby_widgets::model::Board::new(),
+            crabby_widgets::agent::AgentPermissions {
+                can_read: true,
+                can_control: true,
+                require_confirmation: true,
+            },
+        ))
+    }
+}
+
+fn widget_json(w: &crabby_widgets::model::WidgetInstance) -> Json {
+    Json::obj(vec![
+        ("id", Json::Num(w.id as f64)),
+        ("kind", Json::s(w.kind.id())),
+        ("size", Json::s(w.size.id())),
+        ("title", Json::s(w.display_title())),
+        ("data_source", Json::s(w.kind.data_source())),
+    ])
+}
+
+impl SemanticApp for WidgetsApp {
+    fn app_id(&self) -> &'static str {
+        "widgets"
+    }
+    fn descriptors(&self) -> Vec<ActionDescriptor> {
+        self.api
+            .actions()
+            .iter()
+            .map(|a| {
+                let (mutates, input) = match a.name {
+                    "list_widgets" | "list_catalog" => (false, schema(&[])),
+                    "get_widget" | "remove_widget" => (
+                        a.name == "remove_widget",
+                        schema(&[("id", "integer", true)]),
+                    ),
+                    "add_widget" => (true, schema(&[("kind", "string", true)])),
+                    "move_widget" => (
+                        true,
+                        schema(&[("id", "integer", true), ("index", "integer", true)]),
+                    ),
+                    "resize_widget" => (
+                        true,
+                        schema(&[("id", "integer", true), ("size", "string", true)]),
+                    ),
+                    "configure_widget" => (
+                        true,
+                        schema(&[
+                            ("id", "integer", true),
+                            ("title", "string", false),
+                            ("location", "string", false),
+                            ("note", "string", false),
+                            ("hour12", "boolean", false),
+                            ("show_seconds", "boolean", false),
+                            ("units_celsius", "boolean", false),
+                        ]),
+                    ),
+                    _ => (true, schema(&[])),
+                };
+                facade_desc(
+                    "widgets",
+                    a.name,
+                    a.description,
+                    a.allowed,
+                    &a.reason,
+                    a.requires_confirmation,
+                    mutates,
+                    input,
+                )
+            })
+            .collect()
+    }
+    fn call(
+        &mut self,
+        action: &str,
+        args: &Json,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<CallOutcome, BusError> {
+        guard_args(args)?;
+        match action {
+            "list_widgets" => {
+                let items: Vec<Json> = self
+                    .api
+                    .list_widgets(now)
+                    .map_err(err)?
+                    .iter()
+                    .map(widget_json)
+                    .collect();
+                read(Json::obj(vec![("widgets", Json::Arr(items))]))
+            }
+            "get_widget" => {
+                let w = self
+                    .api
+                    .get_widget(arg_u64(args, "id")?, now)
+                    .map_err(err)?;
+                read(widget_json(&w))
+            }
+            "list_catalog" => {
+                let items = self.api.list_catalog(now).map_err(err)?;
+                read(Json::obj(vec![(
+                    "catalog",
+                    Json::Arr(
+                        items
+                            .iter()
+                            .map(|(kind, title, source)| {
+                                Json::obj(vec![
+                                    ("kind", Json::s(kind.id())),
+                                    ("title", Json::s(*title)),
+                                    ("data_source", Json::s(*source)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )]))
+            }
+            "add_widget" => {
+                let kind = crabby_widgets::model::WidgetKind::from_id(arg_str(args, "kind")?)
+                    .ok_or_else(|| BusError::InvalidInput {
+                        reason: "unknown widget kind".into(),
+                    })?;
+                let id = self.api.add_widget(kind, confirmed, now).map_err(err)?;
+                mutated(
+                    Json::obj(vec![("id", Json::Num(id as f64))]),
+                    "remove the widget to undo",
+                )
+            }
+            "remove_widget" => {
+                self.api
+                    .remove_widget(arg_u64(args, "id")?, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("removed", Json::Bool(true))]), "no undo")
+            }
+            "move_widget" => {
+                let index = self
+                    .api
+                    .move_widget(
+                        arg_u64(args, "id")?,
+                        opt_u64(args, "index").unwrap_or(0) as usize,
+                        confirmed,
+                        now,
+                    )
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![("index", Json::Num(index as f64))]),
+                    "move it back to undo",
+                )
+            }
+            "resize_widget" => {
+                let size = crabby_widgets::model::WidgetSize::from_id(arg_str(args, "size")?)
+                    .ok_or_else(|| BusError::InvalidInput {
+                        reason: "unknown widget size (small|medium|large|wide)".into(),
+                    })?;
+                self.api
+                    .resize_widget(arg_u64(args, "id")?, size, confirmed, now)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![("resized", Json::Bool(true))]),
+                    "resize back to undo",
+                )
+            }
+            "configure_widget" => {
+                let patch = crabby_widgets::agent::ConfigPatch {
+                    title: opt_str(args, "title").map(str::to_string),
+                    hour12: args.get("hour12").and_then(Json::as_bool),
+                    show_seconds: args.get("show_seconds").and_then(Json::as_bool),
+                    location: opt_str(args, "location").map(str::to_string),
+                    units_celsius: args.get("units_celsius").and_then(Json::as_bool),
+                    note: opt_str(args, "note").map(str::to_string),
+                    todos: None,
+                };
+                self.api
+                    .configure_widget(arg_u64(args, "id")?, patch, confirmed, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("configured", Json::Bool(true))]), "no undo")
+            }
+            other => Err(unknown("widgets", other)),
+        }
+    }
+    fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
+        no_undo("widgets")
+    }
+}
+
+// ------------------------------------------------------------------- wm
+
+pub struct WmApp {
+    api: crabby_wm::agent::AgentApi,
+}
+
+impl WmApp {
+    pub fn new(api: crabby_wm::agent::AgentApi) -> WmApp {
+        WmApp { api }
+    }
+    /// Model WM (one workspace/monitor, no windows). Close stays
+    /// off: it is a separate permission the host must enable by
+    /// constructing the adapter with `can_close: true`.
+    pub fn empty() -> WmApp {
+        WmApp::new(crabby_wm::agent::AgentApi::new(
+            crabby_wm::model::Wm::new(),
+            crabby_wm::agent::AgentPermissions {
+                can_read: true,
+                can_control: true,
+                can_close: false,
+            },
+        ))
+    }
+}
+
+impl SemanticApp for WmApp {
+    fn app_id(&self) -> &'static str {
+        "wm"
+    }
+    fn descriptors(&self) -> Vec<ActionDescriptor> {
+        self.api
+            .actions()
+            .iter()
+            .map(|a| {
+                let (mutates, input) = match a.name {
+                    "list_windows" | "list_workspaces" | "list_monitors" => (false, schema(&[])),
+                    "focus" | "close" => (true, schema(&[("id", "integer", true)])),
+                    "switch_workspace" => (
+                        true,
+                        schema(&[("monitor", "integer", true), ("workspace", "integer", true)]),
+                    ),
+                    "move_to_workspace" => (
+                        true,
+                        schema(&[("id", "integer", true), ("workspace", "integer", true)]),
+                    ),
+                    "move_to_monitor" => (
+                        true,
+                        schema(&[("id", "integer", true), ("monitor", "integer", true)]),
+                    ),
+                    "tile" => (
+                        true,
+                        schema(&[("workspace", "integer", true), ("layout", "string", true)]),
+                    ),
+                    "snap" => (
+                        true,
+                        schema(&[("id", "integer", true), ("zone", "string", true)]),
+                    ),
+                    "set_state" => (
+                        true,
+                        schema(&[("id", "integer", true), ("state", "string", true)]),
+                    ),
+                    _ => (true, schema(&[])),
+                };
+                // Control verbs mutate; require host confirmation
+                // at the bus even where the facade does not.
+                facade_desc(
+                    "wm",
+                    a.name,
+                    a.description,
+                    a.allowed,
+                    &a.reason,
+                    a.requires_confirmation || mutates,
+                    mutates,
+                    input,
+                )
+            })
+            .collect()
+    }
+    fn call(
+        &mut self,
+        action: &str,
+        args: &Json,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<CallOutcome, BusError> {
+        guard_args(args)?;
+        match action {
+            "list_windows" => {
+                let items = self.api.list_windows().map_err(err)?;
+                read(Json::obj(vec![(
+                    "windows",
+                    Json::Arr(
+                        items
+                            .iter()
+                            .map(|w| {
+                                Json::obj(vec![
+                                    ("id", Json::Num(w.id as f64)),
+                                    ("title", Json::s(&w.title)),
+                                    ("app", Json::s(&w.app)),
+                                    ("workspace", Json::Num(w.workspace as f64)),
+                                    ("monitor", Json::Num(w.monitor as f64)),
+                                    ("state", Json::s(&w.state)),
+                                    ("focused", Json::Bool(w.focused)),
+                                    ("visible", Json::Bool(w.visible)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )]))
+            }
+            "list_workspaces" => {
+                let items = self.api.list_workspaces().map_err(err)?;
+                read(Json::obj(vec![(
+                    "workspaces",
+                    Json::Arr(
+                        items
+                            .iter()
+                            .map(|w| {
+                                Json::obj(vec![
+                                    ("id", Json::Num(w.id as f64)),
+                                    ("name", Json::s(&w.name)),
+                                    ("layout", Json::s(&w.layout)),
+                                    ("window_count", Json::Num(w.window_count as f64)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )]))
+            }
+            "list_monitors" => {
+                let items = self.api.list_monitors().map_err(err)?;
+                read(Json::obj(vec![(
+                    "monitors",
+                    Json::Arr(
+                        items
+                            .iter()
+                            .map(|m| {
+                                Json::obj(vec![
+                                    ("id", Json::Num(m.id as f64)),
+                                    ("name", Json::s(&m.name)),
+                                    ("primary", Json::Bool(m.primary)),
+                                    ("workspace", Json::Num(m.workspace as f64)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )]))
+            }
+            "focus" => {
+                self.api.focus(arg_u64(args, "id")?, now).map_err(err)?;
+                mutated(
+                    Json::obj(vec![("focused", Json::Bool(true))]),
+                    "focus another window",
+                )
+            }
+            "switch_workspace" => {
+                self.api
+                    .switch_workspace(arg_u64(args, "monitor")?, arg_u64(args, "workspace")?, now)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![("switched", Json::Bool(true))]),
+                    "switch back",
+                )
+            }
+            "move_to_workspace" => {
+                self.api
+                    .move_to_workspace(arg_u64(args, "id")?, arg_u64(args, "workspace")?, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("moved", Json::Bool(true))]), "move it back")
+            }
+            "move_to_monitor" => {
+                self.api
+                    .move_to_monitor(arg_u64(args, "id")?, arg_u64(args, "monitor")?, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("moved", Json::Bool(true))]), "move it back")
+            }
+            "tile" => {
+                let layout = crabby_wm::model::LayoutKind::from_label(arg_str(args, "layout")?)
+                    .ok_or_else(|| BusError::InvalidInput {
+                        reason: "unknown layout (BSP|grid|master-stack|floating)".into(),
+                    })?;
+                self.api
+                    .tile(arg_u64(args, "workspace")?, layout, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("tiled", Json::Bool(true))]), "tile back")
+            }
+            "snap" => {
+                let zone_name = arg_str(args, "zone")?;
+                let zone = crabby_wm::model::SnapZone::ALL
+                    .into_iter()
+                    .find(|z| {
+                        z.label().eq_ignore_ascii_case(zone_name)
+                            || format!("{z:?}").eq_ignore_ascii_case(zone_name)
+                    })
+                    .ok_or_else(|| BusError::InvalidInput {
+                        reason: format!("unknown snap zone {zone_name:?}"),
+                    })?;
+                self.api
+                    .snap(arg_u64(args, "id")?, zone, now)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("snapped", Json::Bool(true))]), "snap back")
+            }
+            "set_state" => {
+                let state = match arg_str(args, "state")?.to_ascii_lowercase().as_str() {
+                    "normal" | "restore" => crabby_wm::model::WindowState::Normal,
+                    "minimized" | "minimize" => crabby_wm::model::WindowState::Minimized,
+                    "maximized" | "maximize" => crabby_wm::model::WindowState::Maximized,
+                    "fullscreen" => crabby_wm::model::WindowState::Fullscreen,
+                    other => {
+                        return Err(BusError::InvalidInput {
+                            reason: format!("unknown window state {other:?}"),
+                        })
+                    }
+                };
+                self.api
+                    .set_state(arg_u64(args, "id")?, state, now)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![("state", Json::s(state.label()))]),
+                    "set state back",
+                )
+            }
+            "close" => {
+                self.api
+                    .close(arg_u64(args, "id")?, confirmed, now)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![("closed", Json::Bool(true))]),
+                    "no undo; no kill verb exists",
+                )
+            }
+            other => Err(unknown("wm", other)),
+        }
+    }
+    fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
+        no_undo("wm")
+    }
+}
+
+// -------------------------------------------------------------- devmgr
+
+pub struct DevmgrApp {
+    manager: crabby_devmgr::DeviceManager,
+    actor: String,
+}
+
+impl DevmgrApp {
+    pub fn new(manager: crabby_devmgr::DeviceManager, actor: &str) -> DevmgrApp {
+        DevmgrApp {
+            manager,
+            actor: actor.to_string(),
+        }
+    }
+    pub fn system(actor: &str) -> DevmgrApp {
+        DevmgrApp::new(crabby_devmgr::DeviceManager::system(), actor)
+    }
+}
+
+fn device_json(d: &crabby_devmgr::Device) -> Json {
+    // No sysfs_path: control paths are not agent data.
+    Json::obj(vec![
+        ("id", Json::s(&d.id)),
+        ("name", Json::s(&d.name)),
+        ("category", Json::s(d.category.label())),
+        ("status", Json::s(d.status.label())),
+        ("bus", Json::s(&d.bus)),
+        ("location", Json::s(&d.location)),
+        (
+            "driver",
+            d.driver.as_deref().map(Json::s).unwrap_or(Json::Null),
+        ),
+    ])
+}
+
+fn devmgr_action(name: &str) -> Result<crabby_devmgr::Action, BusError> {
+    use crabby_devmgr::Action;
+    Ok(match name {
+        "enable" => Action::Enable,
+        "disable" => Action::Disable,
+        "uninstall" => Action::Uninstall,
+        "update_driver" => Action::UpdateDriver,
+        "rescan" => Action::Rescan,
+        other => {
+            return Err(BusError::InvalidInput {
+                reason: format!("unknown device action {other:?}"),
+            })
+        }
+    })
+}
+
+impl SemanticApp for DevmgrApp {
+    fn app_id(&self) -> &'static str {
+        "devmgr"
+    }
+    fn descriptors(&self) -> Vec<ActionDescriptor> {
+        vec![
+            desc("devmgr", "list", "List enumerated devices (live enumeration)", false, false, schema(&[("query", "string", false)])),
+            desc("devmgr", "get", "Get one device by id", false, false, schema(&[("id", "string", true)])),
+            desc("devmgr", "perform", "Enable/disable/uninstall/update_driver/rescan; operator/admin permission is granted by the bus grant plus host confirmation, update_driver is not implemented in the facade", true, true, schema(&[("action", "string", true), ("id", "string", false)])),
+            desc("devmgr", "audit", "Device action audit log, including denials", false, false, schema(&[])),
+        ]
+    }
+    fn plan(&mut self, action: &str, args: &Json) -> Result<String, BusError> {
+        guard_args(args)?;
+        if action == "perform" {
+            let act = devmgr_action(arg_str(args, "action")?)?;
+            return Ok(format!(
+                "{} {} (needs {} permission)",
+                act.label(),
+                opt_str(args, "id").unwrap_or("(global)"),
+                act.required_permission().label()
+            ));
+        }
+        Ok(format!("devmgr.{action}"))
+    }
+    fn call(
+        &mut self,
+        action: &str,
+        args: &Json,
+        confirmed: bool,
+        _now: i64,
+    ) -> Result<CallOutcome, BusError> {
+        guard_args(args)?;
+        match action {
+            "list" => {
+                let query = opt_str(args, "query").unwrap_or("");
+                let devices: Vec<Json> = self
+                    .manager
+                    .search(query)
+                    .iter()
+                    .map(|d| device_json(d))
+                    .collect();
+                read(Json::obj(vec![("devices", Json::Arr(devices))]))
+            }
+            "get" => {
+                let id = arg_str(args, "id")?;
+                let device = self
+                    .manager
+                    .get_device(id)
+                    .ok_or_else(|| BusError::NotFound {
+                        reason: format!("no device with id {id:?}"),
+                    })?;
+                read(device_json(device))
+            }
+            "perform" => {
+                let act = devmgr_action(arg_str(args, "action")?)?;
+                // Bus grant + host confirmation is the operator/
+                // admin authorization; without confirmation the
+                // facade sees read-only and refuses.
+                let permission = if confirmed {
+                    act.required_permission()
+                } else {
+                    crabby_devmgr::Permission::ReadOnly
+                };
+                let outcome = self
+                    .manager
+                    .perform_action(
+                        &self.actor.clone(),
+                        permission,
+                        opt_str(args, "id"),
+                        act,
+                        confirmed,
+                    )
+                    .map_err(|e| err(e.to_string()))?;
+                let undo = outcome.undoable.then(|| UndoToken {
+                    description: format!("undo {}", act.label()),
+                    payload: Json::obj(vec![]),
+                });
+                Ok(CallOutcome::mutated(
+                    Json::obj(vec![
+                        ("message", Json::s(&outcome.message)),
+                        ("undoable", Json::Bool(outcome.undoable)),
+                    ]),
+                    undo,
+                    None,
+                ))
+            }
+            "audit" => read(Json::obj(vec![(
+                "entries",
+                Json::Arr(
+                    self.manager
+                        .audit_log()
+                        .iter()
+                        .map(|a| {
+                            Json::obj(vec![
+                                ("seq", Json::Num(a.seq as f64)),
+                                ("actor", Json::s(&a.actor)),
+                                ("action", Json::s(a.action.label())),
+                                (
+                                    "device_id",
+                                    a.device_id.as_deref().map(Json::s).unwrap_or(Json::Null),
+                                ),
+                                (
+                                    "result",
+                                    Json::s(match &a.result {
+                                        Ok(m) => m.clone(),
+                                        Err(m) => m.clone(),
+                                    }),
+                                ),
+                                ("ok", Json::Bool(a.result.is_ok())),
+                            ])
+                        })
+                        .collect(),
+                ),
+            )])),
+            other => Err(unknown("devmgr", other)),
+        }
+    }
+    fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
+        let outcome = self
+            .manager
+            .undo_last(&self.actor.clone(), crabby_devmgr::Permission::Admin)
+            .map_err(|e| err(e.to_string()))?;
+        Ok(Json::obj(vec![("message", Json::s(&outcome.message))]))
+    }
+}
+
+// ------------------------------------------------------------- diskmgr
+
+pub struct DiskmgrApp {
+    manager: crabby_diskmgr::DiskManager,
+    actor: String,
+}
+
+impl DiskmgrApp {
+    pub fn new(manager: crabby_diskmgr::DiskManager, actor: &str) -> DiskmgrApp {
+        DiskmgrApp {
+            manager,
+            actor: actor.to_string(),
+        }
+    }
+    pub fn live(actor: &str) -> DiskmgrApp {
+        DiskmgrApp::new(crabby_diskmgr::DiskManager::new(), actor)
+    }
+}
+
+fn diskmgr_kind(name: &str) -> Result<crabby_diskmgr::ActionKind, BusError> {
+    use crabby_diskmgr::ActionKind;
+    Ok(match name {
+        "refresh" => ActionKind::Refresh,
+        "mount" => ActionKind::Mount,
+        "unmount" => ActionKind::Unmount,
+        "check_filesystem" => ActionKind::CheckFilesystem,
+        "change_label" => ActionKind::ChangeLabel,
+        "format" => ActionKind::Format,
+        "create_partition" => ActionKind::CreatePartition,
+        "delete_partition" => ActionKind::DeletePartition,
+        "resize_partition" => ActionKind::ResizePartition,
+        other => {
+            return Err(BusError::InvalidInput {
+                reason: format!("unknown disk action {other:?}"),
+            })
+        }
+    })
+}
+
+impl SemanticApp for DiskmgrApp {
+    fn app_id(&self) -> &'static str {
+        "diskmgr"
+    }
+    fn descriptors(&self) -> Vec<ActionDescriptor> {
+        vec![
+            desc("diskmgr", "list", "List disks and volumes from the live snapshot", false, false, schema(&[])),
+            desc("diskmgr", "actions_for", "Actions for a disk/partition/mount id with permission and risk", false, false, schema(&[("id", "string", true)])),
+            desc("diskmgr", "plan", "Plan a disk action without executing; destructive kinds are disabled in the facade", false, false, schema(&[("kind", "string", true), ("id", "string", true)])),
+            desc("diskmgr", "execute", "Execute mount/unmount/refresh; destructive kinds always refuse (disabled, typed confirmation is never taken from agent args)", true, true, schema(&[("kind", "string", true), ("id", "string", true)])),
+        ]
+    }
+    fn plan(&mut self, action: &str, args: &Json) -> Result<String, BusError> {
+        guard_args(args)?;
+        if action == "execute" || action == "plan" {
+            let kind = diskmgr_kind(arg_str(args, "kind")?)?;
+            let mut req =
+                crabby_diskmgr::ActionRequest::new(kind, arg_str(args, "id")?, &self.actor);
+            req.confirmed = true;
+            req.dry_run = true;
+            return self
+                .manager
+                .plan(&req)
+                .map(|p| p.summary)
+                .map_err(|e| err(e.to_string()));
+        }
+        Ok(format!("diskmgr.{action}"))
+    }
+    fn call(
+        &mut self,
+        action: &str,
+        args: &Json,
+        confirmed: bool,
+        _now: i64,
+    ) -> Result<CallOutcome, BusError> {
+        guard_args(args)?;
+        match action {
+            "list" => read(Json::obj(vec![
+                (
+                    "disks",
+                    Json::Arr(
+                        self.manager
+                            .list_disks()
+                            .iter()
+                            .map(|d| {
+                                Json::obj(vec![
+                                    ("name", Json::s(&d.name)),
+                                    ("size_bytes", Json::Num(d.size_bytes as f64)),
+                                    ("removable", Json::Bool(d.removable)),
+                                    ("read_only", Json::Bool(d.read_only)),
+                                    (
+                                        "partitions",
+                                        Json::Arr(
+                                            d.partitions.iter().map(|p| Json::s(&p.name)).collect(),
+                                        ),
+                                    ),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+                (
+                    "volumes",
+                    Json::Arr(
+                        self.manager
+                            .list_volumes()
+                            .iter()
+                            .map(|v| {
+                                Json::obj(vec![
+                                    ("source", Json::s(&v.source)),
+                                    ("mount_point", Json::s(&v.mount_point)),
+                                    ("filesystem", Json::s(&v.filesystem)),
+                                    ("read_only", Json::Bool(v.read_only)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+            ])),
+            "actions_for" => {
+                let actions = self
+                    .manager
+                    .actions_for(arg_str(args, "id")?)
+                    .map_err(|e| err(e.to_string()))?;
+                read(Json::obj(vec![(
+                    "actions",
+                    Json::Arr(
+                        actions
+                            .iter()
+                            .map(|a| {
+                                Json::obj(vec![
+                                    ("kind", Json::s(a.kind.id())),
+                                    ("target_id", Json::s(&a.target_id)),
+                                    ("risk", Json::s(a.risk.label())),
+                                    ("permission", Json::s(a.permission.label())),
+                                    (
+                                        "requires_typed_confirmation",
+                                        Json::Bool(a.requires_typed_confirmation),
+                                    ),
+                                    ("explanation", Json::s(&a.explanation)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )]))
+            }
+            "plan" => {
+                let summary = self.plan("plan", args)?;
+                read(Json::obj(vec![("plan", Json::s(summary))]))
+            }
+            "execute" => {
+                let kind = diskmgr_kind(arg_str(args, "kind")?)?;
+                let mut req =
+                    crabby_diskmgr::ActionRequest::new(kind, arg_str(args, "id")?, &self.actor);
+                req.confirmed = confirmed;
+                // typed_confirmation stays None: it is never taken
+                // from agent arguments, so destructive kinds keep
+                // refusing exactly as the facade intends.
+                let message = self.manager.execute(&req).map_err(|e| err(e.to_string()))?;
+                mutated(
+                    Json::obj(vec![("message", Json::s(message))]),
+                    "mount/unmount are each other's inverse",
+                )
+            }
+            other => Err(unknown("diskmgr", other)),
+        }
+    }
+    fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
+        no_undo("diskmgr")
+    }
+}
+
+// ---------------------------------------------------------- eventviewer
+
+pub struct EventViewerApp {
+    api: crabby_eventviewer::AgentApi,
+}
+
+impl EventViewerApp {
+    pub fn new(api: crabby_eventviewer::AgentApi) -> EventViewerApp {
+        EventViewerApp { api }
+    }
+    pub fn live() -> EventViewerApp {
+        use crabby_eventviewer::Permission;
+        EventViewerApp::new(crabby_eventviewer::AgentApi::new(vec![
+            Permission::ReadLogs,
+            Permission::ExportLogs,
+            Permission::ClearView,
+            // Grantable in name only: the facade always refuses.
+            Permission::ClearSystemLogs,
+        ]))
+    }
+}
+
+impl SemanticApp for EventViewerApp {
+    fn app_id(&self) -> &'static str {
+        "eventviewer"
+    }
+    fn descriptors(&self) -> Vec<ActionDescriptor> {
+        vec![
+            desc(
+                "eventviewer",
+                "list_sources",
+                "List discovered log sources with availability",
+                false,
+                false,
+                schema(&[]),
+            ),
+            desc(
+                "eventviewer",
+                "load",
+                "Load one source into the view",
+                true,
+                true,
+                schema(&[("source_id", "string", true), ("limit", "integer", false)]),
+            ),
+            desc(
+                "eventviewer",
+                "query",
+                "Query loaded events",
+                false,
+                false,
+                schema(&[("query", "string", false), ("limit", "integer", false)]),
+            ),
+            desc(
+                "eventviewer",
+                "export",
+                "Export loaded events as text/csv/json",
+                false,
+                false,
+                schema(&[("format", "string", false), ("query", "string", false)]),
+            ),
+            desc(
+                "eventviewer",
+                "clear_view",
+                "Clear the in-memory view (never system logs)",
+                true,
+                true,
+                schema(&[]),
+            ),
+            desc(
+                "eventviewer",
+                "clear_system_logs",
+                "Clear system logs [unavailable: always refused by the facade gate]",
+                true,
+                true,
+                schema(&[("source_id", "string", true)]),
+            ),
+        ]
+    }
+    fn call(
+        &mut self,
+        action: &str,
+        args: &Json,
+        confirmed: bool,
+        _now: i64,
+    ) -> Result<CallOutcome, BusError> {
+        guard_args(args)?;
+        let filter = crabby_eventviewer::Filter {
+            query: opt_str(args, "query").unwrap_or("").to_string(),
+            ..Default::default()
+        };
+        match action {
+            "list_sources" => {
+                let sources = self.api.list_sources().map_err(err)?;
+                read(Json::obj(vec![(
+                    "sources",
+                    Json::Arr(
+                        sources
+                            .iter()
+                            .map(|s| {
+                                Json::obj(vec![
+                                    ("id", Json::s(&s.id)),
+                                    ("label", Json::s(&s.label)),
+                                    ("available", Json::Bool(s.available)),
+                                    ("note", Json::s(&s.note)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )]))
+            }
+            "load" => {
+                let n = self
+                    .api
+                    .load(
+                        arg_str(args, "source_id")?,
+                        opt_u64(args, "limit").unwrap_or(1000) as usize,
+                    )
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![("loaded", Json::Num(n as f64))]),
+                    "load another source or clear the view",
+                )
+            }
+            "query" => {
+                let events = self
+                    .api
+                    .query(&filter, opt_u64(args, "limit").unwrap_or(100) as usize)
+                    .map_err(err)?;
+                read(Json::obj(vec![(
+                    "events",
+                    Json::Arr(
+                        events
+                            .iter()
+                            .map(|e| {
+                                Json::obj(vec![
+                                    ("id", Json::Num(e.id as f64)),
+                                    ("time", Json::s(&e.time)),
+                                    ("level", Json::s(e.level.label())),
+                                    ("source", Json::s(&e.source)),
+                                    ("provider", Json::s(&e.provider)),
+                                    (
+                                        "message",
+                                        Json::s(e.message.chars().take(500).collect::<String>()),
+                                    ),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )]))
+            }
+            "export" => {
+                let format = crabby_eventviewer::ExportFormat::parse(
+                    opt_str(args, "format").unwrap_or("text"),
+                )
+                .ok_or_else(|| BusError::InvalidInput {
+                    reason: "unknown export format (text|csv|json)".into(),
+                })?;
+                let text = self.api.export(format, &filter).map_err(err)?;
+                read(Json::obj(vec![("export", Json::s(text))]))
+            }
+            "clear_view" => {
+                let n = self.api.clear_view(confirmed).map_err(err)?;
+                mutated(
+                    Json::obj(vec![("cleared", Json::Num(n as f64))]),
+                    "reload the source",
+                )
+            }
+            "clear_system_logs" => {
+                self.api
+                    .clear_system_logs(arg_str(args, "source_id")?, confirmed)
+                    .map_err(err)?;
+                mutated(Json::obj(vec![("cleared", Json::Bool(true))]), "no undo")
+            }
+            other => Err(unknown("eventviewer", other)),
+        }
+    }
+    fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
+        no_undo("eventviewer")
+    }
+}
+
+// ------------------------------------------------------------- services
+
+pub struct ServicesApp {
+    api: crabby_services::AgentApi,
+}
+
+impl ServicesApp {
+    pub fn new(api: crabby_services::AgentApi) -> ServicesApp {
+        ServicesApp { api }
+    }
+    pub fn live() -> ServicesApp {
+        ServicesApp::new(crabby_services::AgentApi::from_discovery(
+            crabby_services::discover(),
+            crabby_services::AgentPermissions {
+                can_read: true,
+                can_control: true,
+                require_confirmation: true,
+            },
+        ))
+    }
+}
+
+fn service_json(s: &crabby_services::Service) -> Json {
+    Json::obj(vec![
+        ("id", Json::s(&s.id)),
+        ("name", Json::s(&s.name)),
+        ("description", Json::s(&s.description)),
+        ("state", Json::s(s.state.label())),
+        ("startup", Json::s(s.startup.label())),
+        (
+            "main_pid",
+            s.main_pid
+                .map(|p| Json::Num(p as f64))
+                .unwrap_or(Json::Null),
+        ),
+    ])
+}
+
+impl SemanticApp for ServicesApp {
+    fn app_id(&self) -> &'static str {
+        "services"
+    }
+    fn descriptors(&self) -> Vec<ActionDescriptor> {
+        vec![
+            desc("services", "list", "List discovered services", false, false, schema(&[("query", "string", false)])),
+            desc("services", "get", "Get one service by id or name", false, false, schema(&[("id", "string", true)])),
+            desc("services", "actions_for", "Per-action availability, command preview and undo note for a service", false, false, schema(&[("id", "string", true)])),
+            desc("services", "request_action", "Start/stop/restart/enable/disable a service (system services usually need privilege; the facade reports it)", true, true, schema(&[("id", "string", true), ("action", "string", true)])),
+        ]
+    }
+    fn plan(&mut self, action: &str, args: &Json) -> Result<String, BusError> {
+        guard_args(args)?;
+        if action == "request_action" {
+            let id = arg_str(args, "id")?;
+            let verb = arg_str(args, "action")?;
+            let descriptors = self.api.actions_for(id).map_err(err)?;
+            if let Some(d) = descriptors.iter().find(|d| d.action.verb() == verb) {
+                return Ok(format!(
+                    "{} {}: {} ({})",
+                    verb,
+                    id,
+                    d.command,
+                    if d.allowed { "allowed" } else { &d.reason }
+                ));
+            }
+            return Err(BusError::InvalidInput {
+                reason: format!("unknown service action {verb:?}"),
+            });
+        }
+        Ok(format!("services.{action}"))
+    }
+    fn call(
+        &mut self,
+        action: &str,
+        args: &Json,
+        confirmed: bool,
+        _now: i64,
+    ) -> Result<CallOutcome, BusError> {
+        guard_args(args)?;
+        match action {
+            "list" => {
+                let services = self
+                    .api
+                    .list(
+                        opt_str(args, "query").unwrap_or(""),
+                        crabby_services::StateFilter::All,
+                    )
+                    .map_err(err)?;
+                read(Json::obj(vec![(
+                    "services",
+                    Json::Arr(services.iter().map(service_json).collect()),
+                )]))
+            }
+            "get" => {
+                let service = self.api.get(arg_str(args, "id")?).map_err(err)?;
+                read(service_json(&service))
+            }
+            "actions_for" => {
+                let actions = self.api.actions_for(arg_str(args, "id")?).map_err(err)?;
+                read(Json::obj(vec![(
+                    "actions",
+                    Json::Arr(
+                        actions
+                            .iter()
+                            .map(|a| {
+                                Json::obj(vec![
+                                    ("action", Json::s(a.action.verb())),
+                                    ("allowed", Json::Bool(a.allowed)),
+                                    ("reason", Json::s(&a.reason)),
+                                    ("requires_confirmation", Json::Bool(a.requires_confirmation)),
+                                    ("requires_privilege", Json::Bool(a.requires_privilege)),
+                                    ("command", Json::s(&a.command)),
+                                    ("undo_note", Json::s(&a.undo_note)),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                )]))
+            }
+            "request_action" => {
+                let verb = arg_str(args, "action")?;
+                let act = crabby_services::Action::ALL
+                    .into_iter()
+                    .find(|a| a.verb() == verb)
+                    .ok_or_else(|| BusError::InvalidInput {
+                        reason: format!("unknown service action {verb:?}"),
+                    })?;
+                let message = self
+                    .api
+                    .request_action(arg_str(args, "id")?, act, confirmed)
+                    .map_err(err)?;
+                mutated(
+                    Json::obj(vec![("message", Json::s(message))]),
+                    act.undo_note(arg_str(args, "id")?).as_str(),
+                )
+            }
+            other => Err(unknown("services", other)),
+        }
+    }
+    fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
+        no_undo("services")
+    }
+}
+
+// ------------------------------------------------------------- firewall
+
+pub struct FirewallApp {
+    session: crabby_firewall::AgentSession,
+    snapshot: crabby_firewall::Snapshot,
+}
+
+impl FirewallApp {
+    pub fn new(
+        session: crabby_firewall::AgentSession,
+        snapshot: crabby_firewall::Snapshot,
+    ) -> FirewallApp {
+        FirewallApp { session, snapshot }
+    }
+    /// Live snapshot; requests are plan-only and execute nothing.
+    pub fn live(actor: &str) -> FirewallApp {
+        use crabby_firewall::Permission;
+        FirewallApp::new(
+            crabby_firewall::AgentSession::new(
+                actor,
+                [
+                    Permission::Read,
+                    Permission::CreateRule,
+                    Permission::DeleteRule,
+                    Permission::ToggleFirewall,
+                ],
+            ),
+            crabby_firewall::detect_snapshot(),
+        )
+    }
+}
+
+fn planned_json(plan: &crabby_firewall::PlannedCommand) -> Json {
+    Json::obj(vec![
+        ("planned_not_executed", Json::Bool(true)),
+        ("summary", Json::s(plan.summary())),
+        ("command", Json::s(plan.display())),
+        ("requires_privilege", Json::Bool(plan.requires_privilege())),
+        ("destructive", Json::Bool(plan.destructive())),
+        ("warnings", strings(plan.warnings())),
+    ])
+}
+
+impl SemanticApp for FirewallApp {
+    fn app_id(&self) -> &'static str {
+        "firewall"
+    }
+    fn descriptors(&self) -> Vec<ActionDescriptor> {
+        self.session
+            .actions()
+            .iter()
+            .map(|a| {
+                let name = a.id.strip_prefix("firewall.").unwrap_or(a.id);
+                let (mutates, input) = match name {
+                    "list_rules" => (false, schema(&[("query", "string", false)])),
+                    "get_rule" => (false, schema(&[("id", "string", true)])),
+                    "status" => (false, schema(&[])),
+                    "create_rule" => (
+                        true,
+                        schema(&[
+                            ("name", "string", true),
+                            ("action", "string", false),
+                            ("direction", "string", false),
+                            ("protocol", "string", false),
+                            ("port", "integer", true),
+                        ]),
+                    ),
+                    "delete_rule" => (true, schema(&[("id", "string", true)])),
+                    "set_enabled" => (true, schema(&[("enabled", "boolean", true)])),
+                    _ => (true, schema(&[])),
+                };
+                let description = if mutates {
+                    format!(
+                        "{} (plan only: returns the sealed plan, executes nothing)",
+                        a.label
+                    )
+                } else {
+                    a.label.to_string()
+                };
+                desc(
+                    "firewall",
+                    name,
+                    &description,
+                    mutates,
+                    a.needs_confirmation,
+                    input,
+                )
+            })
+            .collect()
+    }
+    fn call(
+        &mut self,
+        action: &str,
+        args: &Json,
+        confirmed: bool,
+        _now: i64,
+    ) -> Result<CallOutcome, BusError> {
+        guard_args(args)?;
+        match action {
+            "list_rules" => {
+                let rules: Vec<Json> = self
+                    .session
+                    .list_rules(&self.snapshot, opt_str(args, "query").unwrap_or(""))
+                    .map_err(err)?
+                    .iter()
+                    .map(|r| {
+                        Json::obj(vec![
+                            ("id", Json::s(&r.id)),
+                            ("name", Json::s(&r.name)),
+                            ("enabled", Json::Bool(r.enabled)),
+                            ("action", Json::s(r.action.label())),
+                            ("direction", Json::s(r.direction.label())),
+                            ("protocol", Json::s(r.protocol.label())),
+                        ])
+                    })
+                    .collect();
+                read(Json::obj(vec![("rules", Json::Arr(rules))]))
+            }
+            "get_rule" => {
+                let id = arg_str(args, "id")?.to_string();
+                let rule = self
+                    .session
+                    .get_rule(&self.snapshot, &id)
+                    .map_err(err)?
+                    .ok_or_else(|| BusError::NotFound {
+                        reason: format!("no rule with id {id:?}"),
+                    })?;
+                read(Json::obj(vec![
+                    ("id", Json::s(&rule.id)),
+                    ("name", Json::s(&rule.name)),
+                    ("enabled", Json::Bool(rule.enabled)),
+                    ("action", Json::s(rule.action.label())),
+                    ("direction", Json::s(rule.direction.label())),
+                    ("protocol", Json::s(rule.protocol.label())),
+                ]))
+            }
+            "status" => {
+                let status = self.session.status(&self.snapshot).map_err(err)?.clone();
+                read(Json::obj(vec![
+                    ("backend", Json::s(status.backend.label())),
+                    ("available", Json::Bool(status.available)),
+                    (
+                        "enabled",
+                        status.enabled.map(Json::Bool).unwrap_or(Json::Null),
+                    ),
+                    ("detail", Json::s(&status.detail)),
+                    ("privileged", Json::Bool(status.privileged)),
+                ]))
+            }
+            "create_rule" => {
+                let port = arg_u64(args, "port")?.min(65535) as u16;
+                let rule = crabby_firewall::Rule::new_port(
+                    arg_str(args, "name")?,
+                    match opt_str(args, "action").unwrap_or("allow") {
+                        "block" => crabby_firewall::Action::Block,
+                        _ => crabby_firewall::Action::Allow,
+                    },
+                    match opt_str(args, "direction").unwrap_or("inbound") {
+                        "outbound" => crabby_firewall::Direction::Outbound,
+                        _ => crabby_firewall::Direction::Inbound,
+                    },
+                    match opt_str(args, "protocol").unwrap_or("tcp") {
+                        "udp" => crabby_firewall::Protocol::Udp,
+                        _ => crabby_firewall::Protocol::Tcp,
+                    },
+                    (port, port),
+                    crabby_firewall::Profile::All,
+                    self.snapshot.status.backend,
+                );
+                let plan = self
+                    .session
+                    .request_create(&self.snapshot, &rule, confirmed)
+                    .map_err(err)?;
+                mutated(
+                    planned_json(&plan),
+                    "plan only; nothing executed, nothing to undo",
+                )
+            }
+            "delete_rule" => {
+                let plan = self
+                    .session
+                    .request_delete(&self.snapshot, arg_str(args, "id")?, confirmed)
+                    .map_err(err)?;
+                mutated(
+                    planned_json(&plan),
+                    "plan only; nothing executed, nothing to undo",
+                )
+            }
+            "set_enabled" => {
+                let plan = self
+                    .session
+                    .request_set_enabled(
+                        &self.snapshot,
+                        opt_bool(args, "enabled", false),
+                        confirmed,
+                    )
+                    .map_err(err)?;
+                mutated(
+                    planned_json(&plan),
+                    "plan only; nothing executed, nothing to undo",
+                )
+            }
+            other => Err(unknown("firewall", other)),
+        }
+    }
+    fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
+        no_undo("firewall")
+    }
+}
+
+// ------------------------------------------------------------- security
+
+pub struct SecurityApp {
+    policy: crabby_security::AgentPolicy,
+    agent_api_enabled: bool,
+    report: crabby_security::ProtectionReport,
+    engine: crabby_security::ScanEngine,
+    audit: crabby_security::AuditLog,
+    actor: String,
+}
+
+impl SecurityApp {
+    pub fn new(
+        policy: crabby_security::AgentPolicy,
+        agent_api_enabled: bool,
+        report: crabby_security::ProtectionReport,
+        engine: crabby_security::ScanEngine,
+        actor: &str,
+    ) -> SecurityApp {
+        SecurityApp {
+            policy,
+            agent_api_enabled,
+            report,
+            engine,
+            audit: crabby_security::AuditLog::new(),
+            actor: actor.to_string(),
+        }
+    }
+    /// Deny-by-default policy, agent API disabled: catalog and
+    /// decisions are readable, status/checks refuse until the
+    /// user grants scopes in the security center. Write scopes
+    /// in the catalog have no dispatch and are not registered
+    /// as callable mutations.
+    pub fn live(actor: &str) -> SecurityApp {
+        let policy = crabby_security::AgentPolicy::new();
+        let engine = crabby_security::detect_scan_engine();
+        let report = crabby_security::probe_all(&policy, &engine);
+        SecurityApp::new(policy, false, report, engine, actor)
+    }
+
+    fn authorize(&mut self, action_id: &str) -> Result<(), BusError> {
+        let decision = self.policy.authorize(
+            action_id,
+            self.agent_api_enabled,
+            &self.actor.clone(),
+            "-",
+            &mut self.audit,
+        );
+        match decision {
+            crabby_security::Decision::Allow => Ok(()),
+            crabby_security::Decision::NeedsConfirmation(reason) => {
+                Err(BusError::NeedsConfirmation { plan: Some(reason) })
+            }
+            crabby_security::Decision::Deny(reason) => Err(BusError::PermissionDenied { reason }),
+        }
+    }
+}
+
+impl SemanticApp for SecurityApp {
+    fn app_id(&self) -> &'static str {
+        "security"
+    }
+    fn descriptors(&self) -> Vec<ActionDescriptor> {
+        vec![
+            desc("security", "actions", "Security action catalog with live scope decisions (write scopes have no agent dispatch)", false, false, schema(&[])),
+            desc("security", "evaluate", "Evaluate one scope decision without executing anything", false, false, schema(&[("scope", "string", true)])),
+            desc("security", "status", "Protection status; refuses until the read-status scope is granted and the agent API is enabled", false, false, schema(&[])),
+            desc("security", "checks", "Security checks; refuses until the list-checks scope is granted and the agent API is enabled", false, false, schema(&[])),
+            desc("security", "audit", "Hash-chained security audit tail for decisions made through this adapter", false, false, schema(&[("limit", "integer", false)])),
+        ]
+    }
+    fn call(
+        &mut self,
+        action: &str,
+        args: &Json,
+        _confirmed: bool,
+        _now: i64,
+    ) -> Result<CallOutcome, BusError> {
+        guard_args(args)?;
+        match action {
+            "actions" => {
+                let text = crabby_security::api_list_actions(&self.policy, self.agent_api_enabled);
+                read(Json::parse(&text).map_err(|e| BusError::Failed { reason: e })?)
+            }
+            "evaluate" => {
+                let scope_id = arg_str(args, "scope")?;
+                let scope = crabby_security::AgentScope::from_id(scope_id).ok_or_else(|| {
+                    BusError::InvalidInput {
+                        reason: format!("unknown security scope {scope_id:?}"),
+                    }
+                })?;
+                let decision = self.policy.evaluate(scope, self.agent_api_enabled);
+                read(Json::obj(vec![
+                    ("scope", Json::s(scope.id())),
+                    ("decision", Json::s(decision.label())),
+                    ("reason", Json::s(decision.reason())),
+                    ("delegable", Json::Bool(scope.delegable())),
+                ]))
+            }
+            "status" => {
+                self.authorize("security.status")?;
+                let text = crabby_security::api_status(&self.report, &self.policy, &self.engine);
+                read(Json::parse(&text).map_err(|e| BusError::Failed { reason: e })?)
+            }
+            "checks" => {
+                self.authorize("security.checks.list")?;
+                let text = crabby_security::api_list_checks(&self.report);
+                read(Json::parse(&text).map_err(|e| BusError::Failed { reason: e })?)
+            }
+            "audit" => {
+                let text = crabby_security::api_audit_tail(
+                    &self.audit,
+                    opt_u64(args, "limit").unwrap_or(20) as usize,
+                );
+                read(Json::parse(&text).map_err(|e| BusError::Failed { reason: e })?)
+            }
+            other => Err(unknown("security", other)),
+        }
+    }
+    fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
+        no_undo("security")
+    }
+}
+
+// ------------------------------------------------------------- recovery
+
+pub struct RecoveryApp {
+    state: crabby_recovery::RecoveryState,
+    audit: crabby_recovery::AuditLog,
+}
+
+impl RecoveryApp {
+    pub fn new(state: crabby_recovery::RecoveryState) -> RecoveryApp {
+        RecoveryApp {
+            state,
+            audit: crabby_recovery::AuditLog::new(),
+        }
+    }
+    pub fn live() -> RecoveryApp {
+        RecoveryApp::new(crabby_recovery::scan_system())
+    }
+
+    fn dispatch(&mut self, action: &str, target: &str, label: &str) -> Result<Json, BusError> {
+        let permissions: BTreeSet<crabby_recovery::Permission> = [
+            crabby_recovery::Permission::Read,
+            crabby_recovery::Permission::Plan,
+        ]
+        .into_iter()
+        .collect();
+        let mut req = crabby_recovery::AgentRequest::new(action);
+        req.target = target.to_string();
+        req.label = label.to_string();
+        // admin_acknowledged / typed_phrase are never taken from
+        // agent args, so plan gates report honestly.
+        let response = crabby_recovery::agent_dispatch(
+            &self.state,
+            crabby_recovery::Actor::Agent,
+            &permissions,
+            &req,
+            &mut self.audit,
+        );
+        if response.ok || response.code == "planned_not_executed" {
+            Ok(Json::obj(vec![
+                ("ok", Json::Bool(response.ok)),
+                ("code", Json::s(&response.code)),
+                ("message", Json::s(&response.message)),
+                ("sample_data", Json::Bool(self.state.sample_data)),
+                (
+                    "data",
+                    Json::parse(&response.data.to_string()).unwrap_or(Json::Null),
+                ),
+            ]))
+        } else {
+            Err(classify(format!("{}: {}", response.code, response.message)))
+        }
+    }
+}
+
+impl SemanticApp for RecoveryApp {
+    fn app_id(&self) -> &'static str {
+        "recovery"
+    }
+    fn descriptors(&self) -> Vec<ActionDescriptor> {
+        // Execute/restore/reset/write-drive are deliberately not
+        // registered: the facade disables them unconditionally.
+        vec![
+            desc("recovery", "summary", "Recovery summary from the live scan", false, false, schema(&[])),
+            desc("recovery", "list", "Providers, restore points, boot and reset options", false, false, schema(&[])),
+            desc("recovery", "get", "Get one recovery object by id (provider:/boot:/reset:/backup:/point)", false, false, schema(&[("id", "string", true)])),
+            desc("recovery", "plan_create", "Plan restore-point creation (plan only; execution is disabled, admin ack/typed phrase never taken from agent args)", true, true, schema(&[("provider_id", "string", true), ("label", "string", false)])),
+            desc("recovery", "plan_drive", "Plan a recovery drive (plan only; writing is disabled)", true, true, schema(&[("label", "string", false)])),
+        ]
+    }
+    fn call(
+        &mut self,
+        action: &str,
+        args: &Json,
+        _confirmed: bool,
+        _now: i64,
+    ) -> Result<CallOutcome, BusError> {
+        guard_args(args)?;
+        match action {
+            "summary" => read(self.dispatch("recovery.summary", "", "")?),
+            "list" => read(self.dispatch("recovery.list", "", "")?),
+            "get" => read(self.dispatch("recovery.get", arg_str(args, "id")?, "")?),
+            "plan_create" => {
+                let result = self.dispatch(
+                    "recovery.plan_create",
+                    arg_str(args, "provider_id")?,
+                    opt_str(args, "label").unwrap_or(""),
+                )?;
+                mutated(result, "plan only; nothing executed, nothing to undo")
+            }
+            "plan_drive" => {
+                let result = self.dispatch(
+                    "recovery.plan_drive",
+                    "",
+                    opt_str(args, "label").unwrap_or(""),
+                )?;
+                mutated(result, "plan only; nothing executed, nothing to undo")
+            }
+            other => Err(unknown("recovery", other)),
+        }
+    }
+    fn undo(&mut self, _token: &UndoToken, _now: i64) -> Result<Json, BusError> {
+        no_undo("recovery")
+    }
+}
+
+// ---------------------------------------------------------- registration
+
+/// Register shell, settings, the seven system tools and the
+/// shell-adjacent apps. Grants are *not* added here: the
+/// registry stays deny-by-default until the host grants.
+pub fn register_shell_suite(registry: &mut Registry, actor: &str) {
+    registry.register(Box::new(ShellApp::empty()));
+    registry.register(Box::new(SettingsApp::live()));
+    registry.register(Box::new(DevmgrApp::system(actor)));
+    registry.register(Box::new(DiskmgrApp::live(actor)));
+    registry.register(Box::new(EventViewerApp::live()));
+    registry.register(Box::new(ServicesApp::live()));
+    registry.register(Box::new(FirewallApp::live(actor)));
+    registry.register(Box::new(SecurityApp::live(actor)));
+    registry.register(Box::new(RecoveryApp::live()));
+    registry.register(Box::new(NotificationsApp::empty()));
+    registry.register(Box::new(SearchApp::empty()));
+    registry.register(Box::new(QuickSettingsApp::empty()));
+    registry.register(Box::new(LauncherApp::suite()));
+    registry.register(Box::new(WidgetsApp::empty()));
+    registry.register(Box::new(WmApp::empty()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::CallOptions;
+
+    fn registry_with(grant: &str) -> Registry {
+        let mut registry = Registry::new();
+        // Hermetic adapters: no live discovery in unit tests.
+        registry.register(Box::new(ShellApp::empty()));
+        let mut settings = crabby_shell::settings::Settings::default();
+        settings.agent_access = true;
+        registry.register(Box::new(SettingsApp::new(
+            crabby_shell::settings::AgentApi::new(
+                settings,
+                crabby_shell::settings::Snapshot::default(),
+                crabby_shell::settings::AgentPermissions {
+                    can_read: true,
+                    can_write: true,
+                    require_confirmation: true,
+                },
+            ),
+        )));
+        registry.register(Box::new(NotificationsApp::empty()));
+        registry.register(Box::new(SearchApp::empty()));
+        registry.register(Box::new(QuickSettingsApp::empty()));
+        registry.register(Box::new(LauncherApp::suite()));
+        registry.register(Box::new(WidgetsApp::empty()));
+        registry.register(Box::new(WmApp::empty()));
+        registry.register(Box::new(RecoveryApp::new(crabby_recovery::sample_state(
+            1_700_000_000,
+        ))));
+        registry.grant(grant);
+        registry
+    }
+
+    #[test]
+    fn registry_dispatch_smoke_and_deny_by_default() {
+        // Deny by default: nothing granted, reads refuse.
+        let mut denied = registry_with("");
+        let err = denied
+            .call(
+                "agent",
+                "settings.list",
+                &Json::obj(vec![]),
+                CallOptions::default(),
+                1,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), "permission_denied");
+
+        let mut registry = registry_with("readonly");
+        for (action, args) in [
+            ("shell.list_notifications", Json::obj(vec![])),
+            ("settings.list", Json::obj(vec![])),
+            ("notifications.summary", Json::obj(vec![])),
+            ("search.providers", Json::obj(vec![])),
+            ("quicksettings.get_state", Json::obj(vec![])),
+            ("launcher.list_apps", Json::obj(vec![])),
+            ("widgets.list_catalog", Json::obj(vec![])),
+            ("wm.list_workspaces", Json::obj(vec![])),
+            ("recovery.summary", Json::obj(vec![])),
+        ] {
+            let result = registry
+                .call("agent", action, &args, CallOptions::default(), 1)
+                .unwrap_or_else(|e| panic!("{action}: {e}"));
+            assert!(matches!(result, Json::Obj(_)), "{action}");
+        }
+        // Mutations are not covered by the readonly grant.
+        let err = registry
+            .call(
+                "agent",
+                "widgets.add_widget",
+                &Json::obj(vec![("kind", Json::s("clock"))]),
+                CallOptions::default(),
+                1,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), "permission_denied");
+        assert!(registry
+            .audit_log()
+            .iter()
+            .any(|a| a.action_id == "widgets.add_widget"));
+    }
+
+    #[test]
+    fn settings_sensitive_gate_through_registry() {
+        let mut registry = registry_with("settings.*");
+        // Plan is readable and flags the sensitive key.
+        let plan = registry
+            .call(
+                "agent",
+                "settings.plan_set",
+                &Json::obj(vec![
+                    ("id", Json::s("privacy.camera")),
+                    ("value", Json::s("on")),
+                ]),
+                CallOptions::default(),
+                1,
+            )
+            .unwrap();
+        assert!(plan.to_string_compact().contains("sensitive"));
+        // Granted but unconfirmed: host confirmation still gates.
+        let err = registry
+            .call(
+                "agent",
+                "settings.set",
+                &Json::obj(vec![
+                    ("id", Json::s("privacy.camera")),
+                    ("value", Json::s("on")),
+                ]),
+                CallOptions::default(),
+                1,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), "needs_confirmation");
+        // Agent-supplied authority in args is rejected outright.
+        for key in ["actor", "permissions", "confirmed"] {
+            let err = registry
+                .call(
+                    "agent",
+                    "settings.set",
+                    &Json::obj(vec![
+                        ("id", Json::s("privacy.camera")),
+                        ("value", Json::s("on")),
+                        (key, Json::Bool(true)),
+                    ]),
+                    CallOptions::default(),
+                    1,
+                )
+                .unwrap_err();
+            assert_eq!(err.code(), "invalid_input", "{key}");
+        }
+        // Unknown id is explicit.
+        let err = registry
+            .call(
+                "agent",
+                "settings.get",
+                &Json::obj(vec![("id", Json::s("no.such.id"))]),
+                CallOptions::default(),
+                1,
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("no such setting"), "{err}");
+        // Host-confirmed (trusted client confirmation) lands.
+        registry.set_trust_client_confirmation(true);
+        registry
+            .call(
+                "agent",
+                "settings.set",
+                &Json::obj(vec![
+                    ("id", Json::s("privacy.camera")),
+                    ("value", Json::s("on")),
+                ]),
+                CallOptions {
+                    dry_run: false,
+                    confirmed: true,
+                },
+                1,
+            )
+            .unwrap();
+        let got = registry
+            .call(
+                "agent",
+                "settings.get",
+                &Json::obj(vec![("id", Json::s("privacy.camera"))]),
+                CallOptions::default(),
+                1,
+            )
+            .unwrap();
+        assert!(got.to_string_compact().contains("\"sensitive\":true"));
+        assert!(got.to_string_compact().contains("\"value\":\"on\""));
+    }
+
+    #[test]
+    fn no_lock_or_login_verb_anywhere() {
+        let registry = registry_with("*");
+        let ids: Vec<String> = registry
+            .descriptors()
+            .iter()
+            .map(|(d, _, _)| d.id.clone())
+            .collect();
+        for id in &ids {
+            let lower = id.to_ascii_lowercase();
+            assert!(
+                !lower.starts_with("lock.") && !lower.starts_with("login."),
+                "lock/login must not be registered: {id}"
+            );
+            for verb in ["unlock", "login", "submit_credential", "switch_user"] {
+                assert!(
+                    !lower.contains(verb),
+                    "forbidden verb {verb} in registered action {id}"
+                );
+            }
+            // Recovery execute/restore/reset/write stay unregistered.
+            for verb in [
+                "recovery.execute",
+                "recovery.restore",
+                "recovery.reset",
+                "recovery.write",
+            ] {
+                assert!(
+                    !lower.starts_with(verb),
+                    "sealed recovery verb registered: {id}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn schemas_carry_no_authority_keys() {
+        let registry = registry_with("*");
+        for (desc, _, _) in registry.descriptors() {
+            let schema = desc.input_schema.to_string_compact();
+            for key in ["\"actor\"", "\"permissions\"", "\"confirmed\""] {
+                assert!(
+                    !schema.contains(key),
+                    "{} schema must not carry {key}",
+                    desc.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn denied_and_unavailable_paths_are_honest() {
+        let mut registry = registry_with("*");
+        registry.set_trust_client_confirmation(true);
+        let confirmed = CallOptions {
+            dry_run: false,
+            confirmed: true,
+        };
+        // Screenshot permission is off in the adapter.
+        let err = registry
+            .call(
+                "agent",
+                "shell.request_screenshot",
+                &Json::obj(vec![]),
+                confirmed,
+                1,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), "permission_denied");
+        // Wm close is host-confirmation-only: trusted client
+        // confirmation does not approve it (and the adapter
+        // permission is off besides).
+        let err = registry
+            .call(
+                "agent",
+                "wm.close",
+                &Json::obj(vec![("id", Json::Num(1.0))]),
+                confirmed,
+                1,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), "needs_confirmation");
+        // Unknown action is typed, not a panic.
+        let err = registry
+            .call(
+                "agent",
+                "settings.explode",
+                &Json::obj(vec![]),
+                confirmed,
+                1,
+            )
+            .unwrap_err();
+        assert_eq!(err.code(), "unknown_action");
+        // Widget mutation round-trip through the bus.
+        let added = registry
+            .call(
+                "agent",
+                "widgets.add_widget",
+                &Json::obj(vec![("kind", Json::s("clock"))]),
+                confirmed,
+                1,
+            )
+            .unwrap();
+        assert!(added.to_string_compact().contains("\"id\":1"));
+    }
+}

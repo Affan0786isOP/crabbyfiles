@@ -3,7 +3,7 @@ name = "crabby-agent"
 version = "0.1.3"
 edition = "2021"
 license = "MIT"
-description = "Crabby suite semantic action bus: unified registry, MCP (stdio JSON-RPC) adapter, and permission-gated local IPC. Pure Rust, no external dependencies."
+description = "Crabby suite semantic action bus: unified registry, host-owned sessions with single-use confirmation tokens, MCP (stdio JSON-RPC) adapter, and permission-gated local IPC. Pure Rust; internal crates only."
 
 [[bin]]
 name = "crabby-agent-mcp"
@@ -14,8 +14,38 @@ name = "crabby-agent"
 path = "src/bin/crabby-agent.rs"
 
 [dependencies]
+# Direct dep for foundation::audit (already in-tree via crabby-core;
+# adds no new packages). See docs/AGENT_AUDIT_PERSISTENCE.md.
+foundation = { path = "../foundation" }
 crabby-core = { path = "../core" }
 crabby-calculator = { path = "../crabby-calculator" }
 crabby-clock = { path = "../crabby-clock" }
 crabby-clipboard = { path = "../crabby-clipboard" }
 crabby-paint = { path = "../crabby-paint" }
+crabby-terminal = { path = "../crabby-terminal" }
+crabby-task-manager = { path = "../crabby-task-manager" }
+crabby-text-editor = { path = "../crabby-text-editor" }
+crabby-image-viewer = { path = "../crabby-image-viewer" }
+crabby-browser = { path = "../crabby-browser" }
+crabby-mail = { path = "../crabby-mail" }
+crabby-calendar = { path = "../crabby-calendar" }
+crabby-notes = { path = "../crabby-notes" }
+crabby-media = { path = "../crabby-media" }
+crabby-pdf = { path = "../crabby-pdf" }
+crabby-archive = { path = "../crabby-archive" }
+crabby-backup = { path = "../crabby-backup" }
+crabby-store = { path = "../crabby-store" }
+crabby-shell = { path = "../crabby-shell" }
+crabby-devmgr = { path = "../crabby-devmgr" }
+crabby-diskmgr = { path = "../crabby-diskmgr" }
+crabby-eventviewer = { path = "../crabby-eventviewer" }
+crabby-services = { path = "../crabby-services" }
+crabby-firewall = { path = "../crabby-firewall" }
+crabby-security = { path = "../crabby-security" }
+crabby-recovery = { path = "../crabby-recovery" }
+crabby-notifications = { path = "../crabby-notifications" }
+crabby-search = { path = "../crabby-search" }
+crabby-quicksettings = { path = "../crabby-quicksettings" }
+crabby-launcher = { path = "../crabby-launcher" }
+crabby-widgets = { path = "../crabby-widgets" }
+crabby-wm = { path = "../crabby-wm" }
