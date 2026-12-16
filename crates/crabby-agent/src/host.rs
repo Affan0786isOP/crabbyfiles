@@ -669,6 +669,14 @@ impl Host {
             self.audit_denial(&actor, action_id, &err, now_unix);
             return Err(err);
         };
+        if !descriptor.available {
+            let err = HostError::Bus(BusError::Unavailable {
+                id: descriptor.id.clone(),
+                reason: descriptor.description.clone(),
+            });
+            self.audit_denial(&actor, action_id, &err, now_unix);
+            return Err(err);
+        }
         if action_id != "bus.undo"
             && !is_meta_read(action_id)
             && !grants_allow(&grants, &descriptor)
@@ -971,10 +979,17 @@ fn is_meta_read(action_id: &str) -> bool {
 
 /// Session grant patterns, same grammar as registry grants.
 fn grants_allow(grants: &[String], desc: &ActionDescriptor) -> bool {
+    // Same semantics as Registry::is_granted: unavailable verbs
+    // are never grantable and `readonly` excludes sensitive
+    // reads, so a wide registry grant cannot widen a narrow
+    // session grant (or vice versa).
+    if !desc.available {
+        return false;
+    }
     grants.iter().any(|g| {
         g == "*"
             || g == &desc.id
-            || (g == "readonly" && !desc.mutates)
+            || (g == "readonly" && !desc.mutates && !desc.sensitive)
             || g.strip_suffix(".*").is_some_and(|app| app == desc.app)
     })
 }

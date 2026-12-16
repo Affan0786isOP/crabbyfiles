@@ -324,6 +324,58 @@ fn session_grants_intersect_registry_grants() {
 }
 
 #[test]
+fn session_readonly_excludes_sensitive_and_unavailable_never_grantable() {
+    let base = temp_workspace("sensitive-session");
+    // Registry wide open; session readonly must still exclude
+    // sensitive reads.
+    let (mut host, _session) = host_with(&base, &["*"]);
+    let readonly = host
+        .open_session("reader", vec!["readonly".to_string()])
+        .unwrap();
+    let err = host
+        .request(
+            &readonly,
+            "mail.read_message",
+            &Json::obj(vec![("id", Json::s("m1"))]),
+            false,
+            7_000,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "permission_denied");
+    let descriptors = host.descriptors(&readonly);
+    let sensitive = descriptors
+        .iter()
+        .find(|(d, _, _)| d.id == "mail.read_message")
+        .unwrap();
+    assert!(sensitive.0.sensitive && !sensitive.1);
+    // Unavailable verbs are never grantable, even session `*`
+    // over registry `*`.
+    let wide = host.open_session("wide", vec!["*".to_string()]).unwrap();
+    let err = host
+        .request(
+            &wide,
+            "terminal.send_input",
+            &Json::obj(vec![]),
+            false,
+            7_001,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "not_available");
+    let descriptors = host.descriptors(&wide);
+    let unavailable = descriptors
+        .iter()
+        .find(|(d, _, _)| d.id == "terminal.send_input")
+        .unwrap();
+    assert!(!unavailable.0.available && !unavailable.1);
+    // No lock/login verb exists to grant.
+    assert!(descriptors.iter().all(|(d, _, _)| {
+        !d.id.starts_with("lock.") && !d.id.starts_with("login.") && !d.id.contains("unlock")
+    }));
+    assert_eq!(descriptors.len(), 288);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn approver_callback_approve_deny_and_dry_run() {
     let base = temp_workspace("approver");
     let (mut host, session) = host_with(&base, &["clock.*"]);
