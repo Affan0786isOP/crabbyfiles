@@ -18,6 +18,7 @@ pub mod agent;
 pub mod discover;
 pub mod launch;
 pub mod persist;
+pub mod ranking;
 pub use crabby_suite_ui::png;
 pub mod registry;
 
@@ -33,6 +34,9 @@ pub use launch::{
 };
 pub use persist::{load_prefs, save_prefs, LauncherPrefs, StartStyle};
 pub use png::{encode_png_argb, encode_png_rgba};
+pub use ranking::{
+    acronym, frecency_boost, frecency_score, fuzzy_subsequence_score, within_one_edit,
+};
 pub use registry::{
     known_suite_slugs, slugify, suite_entries, AppEntry, AppSource, Category, IconGlyph, Registry,
     Usage, DEFAULT_PINNED,

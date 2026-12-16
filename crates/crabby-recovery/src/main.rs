@@ -1291,12 +1291,34 @@ fn draw_points(app: &App, text: &Text, p: &mut Painter, l: &Layout) {
                 p,
                 &format!("{}  ·  {}", point.id, point.description),
                 detail.x() + 16.0,
-                detail.y() + 52.0,
+                detail.y() + 50.0,
                 12.5,
                 detail.width() - 32.0,
-                2,
+                1,
                 t.text_muted,
             );
+            // Retention proposal for this point (planning only:
+            // this build never deletes a restore point).
+            let decisions =
+                plan_retention(&app.state.points, &RetentionPolicy::default(), now_unix());
+            if let Some(d) = decisions.iter().find(|d| d.point_id == point.id) {
+                text.draw(
+                    p,
+                    &text.fit(
+                        &format!(
+                            "Retention plan: {} - {} (proposal only, nothing is deleted)",
+                            if d.keep { "keep" } else { "prune candidate" },
+                            d.reason
+                        ),
+                        12.0,
+                        detail.width() - 32.0,
+                    ),
+                    detail.x() + 16.0,
+                    detail.y() + 70.0,
+                    12.0,
+                    t.text_faint,
+                );
+            }
         }
         None => {
             text.draw(

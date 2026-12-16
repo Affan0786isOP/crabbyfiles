@@ -501,6 +501,146 @@ impl QuickState {
     }
 }
 
+impl QuickState {
+    /// Radio state saved when airplane mode turned on (persisted so
+    /// turning airplane off after a restart restores it too).
+    pub fn saved_radios(&self) -> Option<(bool, bool)> {
+        self.saved_radios
+    }
+    pub fn set_saved_radios(&mut self, saved: Option<(bool, bool)>) {
+        self.saved_radios = saved;
+    }
+    /// Raw setters for the persistence loader only: they bypass
+    /// plan/confirm because restoring your own saved settings is
+    /// not a new system change. Invariants are repaired after load.
+    pub fn set_persisted_toggle(&mut self, t: Toggle, on: bool) {
+        self.set_raw(t, on);
+    }
+    pub fn set_persisted_slider(&mut self, s: Slider, v: u8) {
+        match s {
+            Slider::Brightness => self.brightness = s.clamp(v as i32),
+            Slider::Volume => self.volume = s.clamp(v as i32),
+        }
+    }
+
+    /// Enforce cross-toggle invariants, returning repair notes.
+    /// The one hard invariant: airplane mode on means both radios
+    /// off (their pre-airplane state is remembered for restore).
+    pub fn repair_invariants(&mut self) -> Vec<String> {
+        let mut notes = Vec::new();
+        if self.airplane && (self.wifi || self.bluetooth) {
+            if self.saved_radios.is_none() {
+                self.saved_radios = Some((self.wifi, self.bluetooth));
+            }
+            self.wifi = false;
+            self.bluetooth = false;
+            notes.push(
+                "Airplane mode was on with radios enabled; radios turned off                  (previous radio state remembered)"
+                    .into(),
+            );
+        }
+        if !self.airplane && self.saved_radios.is_some() {
+            // Saved radios only mean something while airplane is on.
+            self.saved_radios = None;
+        }
+        let b = Slider::Brightness.clamp(self.brightness as i32);
+        if b != self.brightness {
+            self.brightness = b;
+            notes.push("Brightness clamped to the allowed range".into());
+        }
+        let v = Slider::Volume.clamp(self.volume as i32);
+        if v != self.volume {
+            self.volume = v;
+            notes.push("Volume clamped to the allowed range".into());
+        }
+        notes
+    }
+
+    /// True when a radio toggle is currently blocked by airplane
+    /// mode (the tile should render disabled-with-reason, and
+    /// turning it on is the gesture that exits airplane mode).
+    pub fn radio_blocked(&self, t: Toggle) -> bool {
+        self.airplane && matches!(t, Toggle::Wifi | Toggle::Bluetooth)
+    }
+
+    /// Detail line for a toggle tile that reflects interdependencies
+    /// and is honest about the stub executor for system toggles.
+    pub fn effective_detail(&self, t: Toggle) -> String {
+        if self.radio_blocked(t) {
+            return "Off (airplane mode)".into();
+        }
+        let base = t.detail(self.get(t));
+        if t.is_system() {
+            format!("{base} (model only, stub backend)")
+        } else {
+            base.to_string()
+        }
+    }
+
+    /// Keyboard step for a slider (e.g. +/- keys, scroll wheel):
+    /// returns the change to plan, or None at the limit. Stepping
+    /// volume up from muted unmutes via the normal apply path.
+    pub fn step_slider(&self, s: Slider, delta: i32) -> Option<Change> {
+        let next = s.clamp(self.slider(s) as i32 + delta);
+        if next == self.slider(s) && !(s == Slider::Volume && self.muted && delta > 0) {
+            None
+        } else {
+            Some(Change::Slider(s, next))
+        }
+    }
+
+    /// Power-profile suggestion from battery state. Suggestion
+    /// only: the model never switches profiles on its own, and the
+    /// UI must present this as a recommendation, not an action
+    /// already taken. None when no battery readout exists (desktop
+    /// / VM) or the current profile already fits.
+    pub fn suggested_power_profile(&self) -> Option<(PowerProfile, &'static str)> {
+        let battery = self.battery.as_ref()?;
+        if !battery.plugged && battery.percent <= 20 {
+            if self.power_profile != PowerProfile::PowerSaver {
+                return Some((
+                    PowerProfile::PowerSaver,
+                    "Battery is low and unplugged; power saver extends runtime",
+                ));
+            }
+            return None;
+        }
+        if battery.plugged && self.power_profile == PowerProfile::PowerSaver {
+            return Some((
+                PowerProfile::Balanced,
+                "Plugged in; balanced restores full responsiveness",
+            ));
+        }
+        None
+    }
+
+    /// One-line status summary for the panel header / tray tooltip.
+    pub fn summary_line(&self) -> String {
+        let mut parts = Vec::new();
+        if self.airplane {
+            parts.push("Airplane mode".to_string());
+        } else {
+            parts.push(if self.wifi { "Wi-Fi on" } else { "Wi-Fi off" }.to_string());
+            if self.bluetooth {
+                parts.push("Bluetooth on".to_string());
+            }
+        }
+        if self.dnd {
+            parts.push("Do Not Disturb".to_string());
+        }
+        parts.push(format!("Brightness {}%", self.brightness));
+        parts.push(if self.muted {
+            "Muted".to_string()
+        } else {
+            format!("Volume {}%", self.volume)
+        });
+        if let Some(b) = &self.battery {
+            parts.push(b.label());
+        }
+        parts.join(" - ")
+    }
+}
+
 // ---------- calendar flyout date math (proleptic Gregorian) ----------
 
 pub const MONTHS: [&str; 12] = [
@@ -771,5 +911,69 @@ mod tests {
         );
         assert_eq!(c.time_label(true), "5:05 PM");
         assert_eq!(c.date_long(), "Tuesday, December 15 2026");
+    }
+    #[test]
+    fn interdependencies_detail_step_and_suggestion() {
+        let mut state = QuickState::default();
+        state.apply(&Change::Toggle(Toggle::Bluetooth, true));
+        state.apply(&Change::Toggle(Toggle::Airplane, true));
+        assert!(state.radio_blocked(Toggle::Wifi));
+        assert_eq!(state.effective_detail(Toggle::Wifi), "Off (airplane mode)");
+        assert!(state.effective_detail(Toggle::Airplane).contains("stub"));
+        assert_eq!(state.effective_detail(Toggle::NightLight), "Warm tint off");
+        assert!(state.summary_line().contains("Airplane mode"));
+
+        // Slider stepping clamps and reports no-op at the limit.
+        state.brightness = 98;
+        assert_eq!(
+            state.step_slider(Slider::Brightness, 10),
+            Some(Change::Slider(Slider::Brightness, 100))
+        );
+        state.brightness = 100;
+        assert_eq!(state.step_slider(Slider::Brightness, 10), None);
+        // Stepping volume up while muted is a real change (unmute).
+        state.muted = true;
+        state.volume = 100;
+        assert_eq!(
+            state.step_slider(Slider::Volume, 5),
+            Some(Change::Slider(Slider::Volume, 100))
+        );
+
+        // Battery-driven suggestion is advisory and state-aware.
+        assert_eq!(state.suggested_power_profile(), None); // no battery readout
+        state.battery = Some(Battery {
+            percent: 12,
+            charging: false,
+            plugged: false,
+            minutes_left: Some(40),
+            source: "test".into(),
+        });
+        let (profile, why) = state.suggested_power_profile().unwrap();
+        assert_eq!(profile, PowerProfile::PowerSaver);
+        assert!(why.contains("low"));
+        state.apply(&Change::PowerProfile(PowerProfile::PowerSaver));
+        assert_eq!(state.suggested_power_profile(), None);
+        state.battery.as_mut().unwrap().plugged = true;
+        assert_eq!(
+            state.suggested_power_profile().unwrap().0,
+            PowerProfile::Balanced
+        );
+    }
+
+    #[test]
+    fn repair_invariants_fixes_airplane_and_sliders() {
+        let mut state = QuickState {
+            airplane: true,
+            wifi: true,
+            brightness: 0,
+            ..QuickState::default()
+        };
+        let notes = state.repair_invariants();
+        assert_eq!(notes.len(), 2, "{notes:?}");
+        assert!(!state.wifi);
+        assert_eq!(state.saved_radios(), Some((true, false)));
+        assert_eq!(state.brightness, Slider::Brightness.floor());
+        // Clean state repairs nothing.
+        assert!(QuickState::default().repair_invariants().is_empty());
     }
 }

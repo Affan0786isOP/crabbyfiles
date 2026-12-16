@@ -25,6 +25,7 @@ use std::time::Duration;
 
 use chrome::{Btn, Hits, Pal, Text, CRAB, STATUS_H, TITLE_H};
 use crabby_quicksettings::model::{Change, MutationPlan};
+use crabby_quicksettings::persist::{load_state, save_state};
 use crabby_quicksettings::{
     add_months, civil_from_unix, demo_registry, discover_offset_min, encode_png_argb, month_grid,
     now_unix, probe_linux, Battery, PowerProfile, QuickState, Readout, Slider, Toggle,
@@ -896,7 +897,7 @@ fn draw_quick(
         );
         text.draw(p, s.label(), x + 62.0, ry + 5.0, 13.0, pal.muted);
         let track_w = if *s == Slider::Volume {
-            left_w - 62.0 - 168.0
+            left_w - 62.0 - 196.0
         } else {
             left_w - 62.0 - 92.0
         };
@@ -918,7 +919,7 @@ fn draw_quick(
         };
         text.draw_bold(p, &label, track.right() + 16.0, ry + 18.0, 15.0, pal.ink);
         if *s == Slider::Volume {
-            let br = Rect::new(left_w + x - 78.0, ry - 2.0, 62.0, 30.0);
+            let br = Rect::new(left_w + x - 100.0, ry - 2.0, 86.0, 32.0);
             chrome::button(
                 text,
                 p,
@@ -1960,6 +1961,7 @@ struct Args {
     demo: bool,
     help: bool,
     view: Option<String>,
+    store: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -1969,6 +1971,7 @@ fn parse_args() -> Result<Args, String> {
         demo: false,
         help: false,
         view: None,
+        store: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -1995,6 +1998,7 @@ fn parse_args() -> Result<Args, String> {
             }
             "--render" => a.render = Some(value(&mut it, "--render")?),
             "--view" => a.view = Some(value(&mut it, "--view")?),
+            "--store" => a.store = Some(value(&mut it, "--store")?),
             other => return Err(format!("unknown argument {other:?} (try --help)")),
         }
     }
@@ -2013,6 +2017,9 @@ Usage: crabby-quicksettings [--theme light|dark|glass] [--demo]
   --demo           Seeded demo toggles, battery, tray and clock (labelled)
   --view <name>    Start on a tab/state: quick, tray, calendar,
                    confirm (plan dialog), overflow (tray flyout)
+  --store <path>   Persist toggles/sliders/profile to this file
+                   (loaded at start, saved after each change;
+                   env CRABBY_QS_STORE too; ignored in demo)
   --render <path>  Render one frame headlessly to a PNG and exit
                    (demo state; env CRABBY_QS_RENDER too)
   --help           This text
@@ -2054,6 +2061,39 @@ fn main() {
         .or_else(|| std::env::var("CRABBY_QS_RENDER").ok());
     let demo = args.demo || render.is_some();
     let mut app = App::new(kind, demo);
+    // Persistence: restore saved toggles/sliders/profile in live
+    // mode. Battery stays the live probe readout (never restored
+    // from disk), and demo/render state is never persisted.
+    let store_path: Option<PathBuf> = args
+        .store
+        .clone()
+        .or_else(|| std::env::var("CRABBY_QS_STORE").ok())
+        .map(PathBuf::from);
+    if !demo {
+        if let Some(path) = &store_path {
+            match load_state(path) {
+                Ok((saved, repairs)) => {
+                    let battery = app.state.battery.take();
+                    app.state = saved;
+                    app.state.battery = battery;
+                    if repairs.is_empty() {
+                        app.status =
+                            format!("Restored saved quick settings from {}.", path.display());
+                    } else {
+                        app.status = format!(
+                            "Restored saved settings with repairs: {}",
+                            repairs.join("; ")
+                        );
+                    }
+                }
+                Err(e) => {
+                    app.status = format!(
+                        "No saved quick settings loaded ({e}); starting from live readouts."
+                    );
+                }
+            }
+        }
+    }
     match args.view.as_deref() {
         None | Some("quick") => {}
         Some("tray") => app.tab = 1,
@@ -2102,9 +2142,21 @@ fn main() {
     };
     let (mut w, mut h) = window.size();
     let mut dirty = true;
+    let persist = |app: &App| {
+        if !demo {
+            if let Some(path) = &store_path {
+                if let Err(e) = save_state(&app.state, path) {
+                    eprintln!("crabby-quicksettings: could not save settings: {e}");
+                }
+            }
+        }
+    };
     loop {
         match window.next_event(Duration::from_millis(250)) {
-            Some(Event::Close) => break,
+            Some(Event::Close) => {
+                persist(&app);
+                break;
+            }
             Some(Event::Resize { width, height }) => {
                 w = width;
                 h = height;
@@ -2122,6 +2174,7 @@ fn main() {
                 ..
             }) => {
                 app.click(Point::new(x as f32, y as f32));
+                persist(&app);
                 dirty = true;
             }
             Some(Event::MouseUp {
@@ -2129,6 +2182,7 @@ fn main() {
                 ..
             }) => {
                 app.end_drag();
+                persist(&app);
                 dirty = true;
             }
             Some(Event::Key {

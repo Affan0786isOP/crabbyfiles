@@ -644,11 +644,22 @@ fn sections(app: &App) -> Vec<Section> {
 }
 
 fn draw_section_chips(app: &mut App, text: &Text, p: &mut Painter, w: f32, y: f32, pal: &Pal) {
+    // Reserve room for the right-aligned app count so chips never
+    // slide underneath it (categories beyond the fold stay in the
+    // sidebar, which lists them all).
+    let count = format!(
+        "{} apps \u{b7} {}",
+        app.registry.apps.len(),
+        app.discovered_note
+    );
+    let chips_right = w - 16.0 - text.width(&count, 12.0) - 18.0;
     let mut cx = 16.0;
     for section in sections(app) {
         let label = section.label();
-        let bw = text.width(&label, 12.5) + 24.0;
-        if cx + bw > w - 16.0 {
+        // Generous padding: the shared button fits its label
+        // inside density padding, so size chips to text + 44.
+        let bw = text.width(&label, 12.5) + 44.0;
+        if cx + bw > chips_right {
             break;
         }
         let r = Rect::new(cx, y, bw, 32.0);
@@ -666,7 +677,6 @@ fn draw_section_chips(app: &mut App, text: &Text, p: &mut Painter, w: f32, y: f3
         app.hits.push(r, section.id());
         cx += bw + 7.0;
     }
-    let count = format!("{} apps · {}", app.registry.apps.len(), app.discovered_note);
     text.draw_right(p, &count, w - 16.0, y + 21.0, 12.0, pal.faint, false);
 }
 
@@ -973,14 +983,26 @@ fn draw_windows_home(
     chrome::heading(text, p, "Recommended", x + 18.0, rec_y, pal);
     text.draw_right(
         p,
-        "Recent and frequent",
+        "By frecency (recent + frequent)",
         x + left_w - 18.0,
         rec_y,
         12.0,
         pal.faint,
         false,
     );
-    let recent: Vec<AppEntry> = app.registry.recent(4).into_iter().cloned().collect();
+    // Recommended is frecency-ranked (frequency x recency decay),
+    // excluding pinned apps; falls back to plain recency when the
+    // user has only ever launched pinned apps.
+    let now = if app.demo { DEMO_NOW_UNIX } else { now_unix() };
+    let mut recent: Vec<AppEntry> = app
+        .registry
+        .suggested(4, now)
+        .into_iter()
+        .cloned()
+        .collect();
+    if recent.is_empty() {
+        recent = app.registry.recent(4).into_iter().cloned().collect();
+    }
     if recent.is_empty() {
         text.draw(
             p,
@@ -1362,15 +1384,15 @@ fn draw_detail(
     };
     text.draw_right(
         p,
-        &text.fit(&cmd, 12.0, 260.0),
-        w - 16.0 - 252.0,
+        &text.fit(&cmd, 12.0, 240.0),
+        w - 16.0 - 278.0,
         y + 40.0,
         12.0,
         pal.faint,
         false,
     );
     let pinned = app.registry.is_pinned(&entry.id);
-    let pin_r = Rect::new(w - 16.0 - 240.0, y + 14.0, 108.0, 38.0);
+    let pin_r = Rect::new(w - 16.0 - 266.0, y + 14.0, 124.0, 38.0);
     chrome::button(
         text,
         p,
@@ -1382,7 +1404,7 @@ fn draw_detail(
         13.0,
     );
     app.hits.push(pin_r, "pin-toggle");
-    let launch_r = Rect::new(w - 16.0 - 122.0, y + 14.0, 106.0, 38.0);
+    let launch_r = Rect::new(w - 16.0 - 134.0, y + 14.0, 134.0, 38.0);
     chrome::button(
         text,
         p,
