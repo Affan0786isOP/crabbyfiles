@@ -5,6 +5,8 @@
 //! the platform dependency is for the D-Bus codec the AT-SPI
 //! bridge payloads are built with.
 
+pub mod a11y_demo;
+pub mod a11y_settings;
 pub mod accessibility;
 pub mod animation;
 pub mod atspi;
@@ -13,12 +15,14 @@ pub mod atspi_server;
 pub mod density;
 pub mod dialog;
 pub mod focus;
+pub mod focus_nav;
 pub mod layout;
 pub mod list;
 pub mod menu;
 pub mod ns_accessibility;
 pub mod plugin;
 pub mod plugin_wasm;
+pub mod semantics;
 pub mod tabs;
 pub mod theme;
 pub mod uia;
@@ -46,3 +50,17 @@ pub use plugin_wasm::{
 pub use tabs::{Tab, TabBar};
 pub use theme::{Theme, ThemeKind};
 pub use widgets::{Button, ButtonState, Label, Node, TextField, Widget};
+
+pub use a11y_settings::{
+    AccessibilitySettings, ContrastMode, FocusIndicator, HighContrastTheme, KeyFilter,
+    KeyFilterState, Modifier, Preference, SettingsChange, StickyKeys, StickyState,
+    SystemPreferences, TextSizePreset,
+};
+pub use focus_nav::{
+    FocusChange, FocusEntry, FocusModality, FocusReason, FocusRegistry, GroupId, NavDirection,
+    NavKey, NavOutcome, ScopeId,
+};
+pub use semantics::{
+    accessible_description, accessible_name, audit_tree, reading_order, visual_order, Announcement,
+    AnnouncementQueue, Current, Orientation, SemanticIssue, SemanticNode, Severity,
+};

@@ -27,6 +27,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod depth;
+pub mod totp;
+pub mod vault;
 mod winmac;
 pub use depth::{
     check_from_path_entries, check_from_ssh_key_perms, check_from_sshd_config, check_from_sudoers,
@@ -2319,7 +2321,7 @@ hashes and quarantines files, and runs ClamAV only if installed.
 
 USAGE:
   crabby-security [--theme light|dark|glass]
-  crabby-security --render out.png [--theme ...] [--page overview|scan|privacy|agent]
+  crabby-security --render out.png [--theme ...] [--page overview|scan|privacy|agent|vault]
   crabby-security --once            text report, then exit
   crabby-security --json            semantic API status+checks JSON, then exit
   crabby-security --hash FILE       SHA-256 of FILE, then exit
@@ -2343,9 +2345,9 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> Result<Args, Strin
             "--page" => {
                 let v = it
                     .next()
-                    .ok_or("--page needs overview|scan|privacy|agent")?;
+                    .ok_or("--page needs overview|scan|privacy|agent|vault")?;
                 match v.as_str() {
-                    "overview" | "scan" | "privacy" | "agent" => out.page = Some(v),
+                    "overview" | "scan" | "privacy" | "agent" | "vault" => out.page = Some(v),
                     _ => return Err(format!("unknown page {v}")),
                 }
             }

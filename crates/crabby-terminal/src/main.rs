@@ -12,12 +12,15 @@
 //!       Ctrl+Shift+F find in scrollback (Enter/Shift+Enter step,
 //!       Esc closes) · Ctrl+Shift+L cycle Light/Dark/Glass theme ·
 //!       Shift+PageUp/Down scrollback · wheel scrolls.
+//!       Alt+Shift+= split right · Alt+Shift+- split down ·
+//!       Alt+arrows switch pane · Ctrl+Shift+X close pane ·
+//!       Shift+PageUp/Down scrollback · wheel scrolls pane under cursor.
 //! QA hooks: CRABBY_TERMINAL_RENDER=/path/out.ppm renders headless;
 //! CRABBY_TERMINAL_THEME=light|dark|glass picks the chrome theme
 //! and exits; CRABBY_TERMINAL_DEMO=1 first opens bash + PowerShell
 //! tabs and runs a demo command in the active one;
-//! CRABBY_TERMINAL_THEME=light|dark|glass and
-//! CRABBY_TERMINAL_FIND=<query> seed theme/find for screenshots.
+//! CRABBY_TERMINAL_FIND=<query> seeds find for screenshots;
+//! CRABBY_TERMINAL_SPLIT=right|down also opens a split pane.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -25,6 +28,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crabby_suite_ui::chrome as suite;
+use crabby_terminal::panes::{PaneFocus, SplitLayout, SplitOrientation};
 use crabby_terminal::profiles::{resolve_current, Os, ProfileKind};
 use crabby_terminal::search::{find_matches, first_at_or_after, step, SearchMatch};
 use crabby_terminal::session::TabSession;
@@ -149,6 +153,10 @@ const ACCENT: Color = Color::rgb(0xf0, 0x64, 0x23);
 struct App {
     theme: Theme,
     tabs: TabSet<TabSession>,
+    /// Optional second pane (own PTY session) beside/below the
+    /// active tab. Two panes max — see panes.rs for the model.
+    split: Option<(SplitLayout, TabSession)>,
+    dragging_divider: bool,
     cwd: PathBuf,
     hover: Point,
     blink_on: bool,
@@ -169,6 +177,8 @@ impl App {
                 _ => ThemeKind::Dark,
             }),
             tabs: TabSet::new(),
+            split: None,
+            dragging_divider: false,
             cwd,
             hover: Point::new(-100.0, -100.0),
             blink_on: true,
@@ -241,7 +251,41 @@ impl App {
             ThemeKind::Light => Theme::dark(),
         };
     }
-    fn poll_all(&mut self, cols: usize, rows: usize) -> bool {
+    /// Open (or re-orient) the split pane. The new pane runs the
+    /// same profile as the active tab, in the same directory, and
+    /// takes focus. Toggling the same orientation closes it.
+    fn toggle_split(&mut self, orientation: SplitOrientation, cols: usize, rows: usize) {
+        match &mut self.split {
+            Some((layout, _)) if layout.orientation == orientation => {
+                self.split = None;
+            }
+            Some((layout, _)) => {
+                layout.orientation = orientation;
+                layout.focus = PaneFocus::Secondary;
+            }
+            None => {
+                let kind = self
+                    .tabs
+                    .active()
+                    .map(|t| t.kind)
+                    .unwrap_or_else(|| ProfileKind::default_for(Os::current()));
+                let session = TabSession::spawn(kind, resolve_current(kind), &self.cwd, cols, rows);
+                self.split = Some((SplitLayout::new(orientation), session));
+            }
+        }
+    }
+    fn close_split(&mut self) {
+        self.split = None;
+        self.dragging_divider = false;
+    }
+    /// Session that receives typed input / keys.
+    fn focused_mut(&mut self) -> Option<&mut TabSession> {
+        match &mut self.split {
+            Some((layout, session)) if layout.focus == PaneFocus::Secondary => Some(session),
+            _ => self.tabs.active_mut(),
+        }
+    }
+    fn poll_all(&mut self, primary: (usize, usize), secondary: Option<(usize, usize)>) -> bool {
         let mut dirty = false;
         if self.find_open && self.find_tab != self.tabs.active_index() {
             self.find_tab = self.tabs.active_index();
@@ -252,15 +296,17 @@ impl App {
         let active = self.tabs.active_index();
         for (i, tab) in self.tabs.iter_mut().enumerate() {
             if i == active {
-                dirty |= tab.poll(cols, rows);
+                dirty |= tab.poll(primary.0, primary.1);
             } else {
-                // Drain at its last size so output is not lost.
                 let (c, r) = (tab.cols(), tab.rows());
                 tab.poll(c, r);
             }
         }
         if dirty && self.find_open && !self.find_query.is_empty() {
             self.refresh_find(false);
+        }
+        if let (Some((_, session)), Some((c, r))) = (&mut self.split, secondary) {
+            dirty |= session.poll(c, r);
         }
         if self.last_blink.elapsed() > Duration::from_millis(530) {
             self.last_blink = Instant::now();
@@ -273,7 +319,7 @@ impl App {
 
 // ---------- layout ----------
 fn tab_width(w: f32, count: usize) -> f32 {
-    let avail = (w - 360.0).max(200.0);
+    let avail = (w - 580.0).max(200.0);
     (avail / count.max(1) as f32).clamp(120.0, 220.0)
 }
 fn tab_rect(i: usize, w: f32, count: usize) -> Rect {
@@ -323,11 +369,40 @@ fn find_layout(w: f32) -> (Rect, Rect, Rect, Rect) {
     (card, btn(0.0), btn(1.0), btn(2.0))
 }
 
+fn split_rect(i: usize, w: f32) -> Rect {
+    // Split buttons sit left of the profile launchers.
+    Rect::new(w - 472.0 + i as f32 * 110.0, 8.0, 104.0, 32.0)
+}
+const PANE_HEADER_H: f32 = 28.0;
+fn body_area(w: f32, h: f32) -> Rect {
+    Rect::new(0.0, tab_bar_h(), w, (h - tab_bar_h() - status_h()).max(0.0))
+}
 fn grid_size(text: &Text, w: f32, h: f32) -> (usize, usize) {
+    grid_size_in(text, body_area(w, h), false)
+}
+fn grid_size_in(text: &Text, rect: Rect, header: bool) -> (usize, usize) {
     let cell_w = text.mono_cell_w(FONT_SIZE);
-    let cols = (((w - 24.0) / cell_w).floor() as usize).max(10);
-    let rows = (((h - tab_bar_h() - status_h() - 12.0) / CELL_H).floor() as usize).max(3);
+    let cols = (((rect.width() - 24.0) / cell_w).floor() as usize).max(10);
+    let head = if header { PANE_HEADER_H } else { 0.0 };
+    let rows = (((rect.height() - head - 12.0) / CELL_H).floor() as usize).max(3);
     (cols, rows)
+}
+/// (primary cols/rows, secondary cols/rows when split).
+fn pane_sizes(text: &Text, app: &App, w: f32, h: f32) -> ((usize, usize), Option<(usize, usize)>) {
+    let area = body_area(w, h);
+    match &app.split {
+        Some((layout, _)) => {
+            let (primary, secondary, _) = layout.rects(area);
+            (
+                grid_size_in(text, primary, true),
+                Some(grid_size_in(text, secondary, true)),
+            )
+        }
+        None => (grid_size_in(text, area, false), None),
+    }
+}
+fn pane_close_rect(rect: Rect) -> Rect {
+    Rect::new(rect.right() - 34.0, rect.y() + 4.0, 26.0, 20.0)
 }
 
 fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32) {
@@ -416,7 +491,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     }
     // New-tab (+ = default profile) and profile launchers.
     let nr = new_tab_rect(w, count);
-    if nr.right() < w - 262.0 {
+    if nr.right() < w - 482.0 {
         suite::button_surface(
             &mut p,
             nr,
@@ -434,6 +509,37 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
             nr.center().y + 6.0,
             18.0,
             t.text,
+        );
+    }
+    for (i, orientation) in [SplitOrientation::SideBySide, SplitOrientation::Stacked]
+        .iter()
+        .enumerate()
+    {
+        let r = split_rect(i, w);
+        let active_split = matches!(&app.split, Some((l, _)) if l.orientation == *orientation);
+        suite::button_surface(
+            &mut p,
+            r,
+            if active_split {
+                suite::Btn::Accent
+            } else {
+                suite::Btn::Normal
+            },
+            &suite::palette(t.kind),
+            suite::BtnState {
+                hover: r.contains(app.hover),
+                focused: active_split,
+                ..Default::default()
+            },
+        );
+        let label = orientation.label();
+        text.draw(
+            &mut p,
+            label,
+            r.center().x - text.width(label, 13.0) / 2.0,
+            r.center().y + 4.5,
+            13.0,
+            if active_split { Color::WHITE } else { t.text },
         );
     }
     for (i, kind) in ProfileKind::all().iter().enumerate() {
@@ -470,122 +576,55 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
             color,
         );
     }
-    // Active grid.
+    // Body: one pane, or two split panes with headers + divider.
+    let area = body_area(w, h);
     if let Some(tab) = app.tabs.active() {
-        let cell_w = text.mono_cell_w(FONT_SIZE);
-        let origin_x = 12.0;
-        let origin_y = tab_bar_h() + 6.0;
-        p.push_clip(Rect::new(0.0, tab_bar_h(), w, h - tab_bar_h() - status_h()));
-        for row in 0..tab.rows() {
-            let Some(line) = tab.visible_line(tab.scroll_offset, row) else {
-                continue;
-            };
-            let y = origin_y + row as f32 * CELL_H;
-            // Find highlights under the glyphs.
-            if app.find_open {
-                let abs_line = tab.top_line() + row;
-                for (mi, m) in app.find_matches.iter().enumerate() {
-                    if m.line != abs_line {
-                        continue;
-                    }
-                    let hx = origin_x + m.col as f32 * cell_w;
-                    let current = app.find_current == Some(mi);
-                    p.rounded_rect(
-                        Rect::new(hx - 1.0, y + 1.0, m.len as f32 * cell_w + 2.0, CELL_H - 2.0),
-                        3.0,
-                        if current {
-                            Color::rgb(0xf0, 0x64, 0x23)
-                        } else {
-                            Color::rgba(0xf2, 0xc9, 0x4c, 110)
-                        },
-                    );
+        match &app.split {
+            Some((layout, secondary)) => {
+                let (primary_rect, secondary_rect, divider) = layout.rects(area);
+                draw_pane(
+                    &mut p,
+                    app,
+                    text,
+                    tab,
+                    primary_rect,
+                    layout.focus == PaneFocus::Primary,
+                    true,
+                    "Pane 1",
+                    false,
+                    true,
+                );
+                draw_pane(
+                    &mut p,
+                    app,
+                    text,
+                    secondary,
+                    secondary_rect,
+                    layout.focus == PaneFocus::Secondary,
+                    true,
+                    "Pane 2",
+                    true,
+                    false,
+                );
+                // Divider with grip dots.
+                p.fill_rect(
+                    divider,
+                    if app.dragging_divider || divider.contains(app.hover) {
+                        ACCENT
+                    } else {
+                        Color::rgb(0x2d, 0x3a, 0x4d)
+                    },
+                );
+                for i in -1..=1 {
+                    let c = divider.center();
+                    let pt = match layout.orientation {
+                        SplitOrientation::SideBySide => Point::new(c.x, c.y + i as f32 * 14.0),
+                        SplitOrientation::Stacked => Point::new(c.x + i as f32 * 14.0, c.y),
+                    };
+                    p.circle(pt, 2.0, Color::rgb(0xc9, 0xd6, 0xe6));
                 }
             }
-            for (col, cell) in line.iter().enumerate() {
-                let x = origin_x + col as f32 * cell_w;
-                if x > w - 12.0 {
-                    break;
-                }
-                if cell.bg.a != 0 {
-                    p.fill_rect(Rect::new(x, y, cell_w + 0.5, CELL_H), cell.bg);
-                }
-                if cell.ch != ' ' {
-                    let mut buf = [0u8; 4];
-                    let s = cell.ch.encode_utf8(&mut buf);
-                    let on_current = app.find_open
-                        && app
-                            .find_current
-                            .and_then(|i| app.find_matches.get(i))
-                            .is_some_and(|m| {
-                                m.line == tab.top_line() + row
-                                    && col >= m.col
-                                    && col < m.col + m.len
-                            });
-                    let fg = if on_current { Color::WHITE } else { cell.fg };
-                    text.draw_mono(&mut p, s, x, y + CELL_H - 4.0, FONT_SIZE, fg);
-                    if cell.bold {
-                        text.draw_mono(&mut p, s, x + 0.7, y + CELL_H - 4.0, FONT_SIZE, fg);
-                    }
-                }
-            }
-        }
-        if app.blink_on && tab.scroll_offset == 0 && tab.cursor().2 && !tab.exited {
-            let x = origin_x + tab.cursor().0 as f32 * cell_w;
-            let y = origin_y + tab.cursor().1 as f32 * CELL_H;
-            p.fill_rect(
-                Rect::new(x, y, cell_w, CELL_H),
-                Color::rgba(214, 222, 235, 200),
-            );
-            if let Some(cell) = tab
-                .visible_line(0, tab.cursor().1)
-                .and_then(|l| l.get(tab.cursor().0).copied())
-            {
-                if cell.ch != ' ' {
-                    let mut buf = [0u8; 4];
-                    text.draw_mono(
-                        &mut p,
-                        cell.ch.encode_utf8(&mut buf),
-                        x,
-                        y + CELL_H - 4.0,
-                        FONT_SIZE,
-                        BODY_BG,
-                    );
-                }
-            }
-        }
-        p.pop_clip();
-        // Scrollbar + scrollback badge.
-        let total = tab.scrollback_len() + tab.rows();
-        if total > tab.rows() {
-            let track_h = h - tab_bar_h() - status_h() - 12.0;
-            let thumb_h = (track_h * tab.rows() as f32 / total as f32).max(24.0);
-            let frac = 1.0 - tab.scroll_offset as f32 / tab.scrollback_len().max(1) as f32;
-            let thumb_y = tab_bar_h() + 6.0 + (track_h - thumb_h) * frac;
-            p.rounded_rect(
-                Rect::new(w - 8.0, thumb_y, 4.0, thumb_h),
-                2.0,
-                Color::rgba(171, 178, 191, 130),
-            );
-        }
-        if tab.scroll_offset > 0 {
-            let label = format!(
-                "{} lines back — Shift+PageDown to return",
-                tab.scroll_offset
-            );
-            let tw = text.width(&label, 11.5);
-            p.rounded_rect(
-                Rect::new(w - tw - 36.0, tab_bar_h() + 8.0, tw + 20.0, 22.0),
-                6.0,
-                t.surface_selected,
-            );
-            text.draw(
-                &mut p,
-                &label,
-                w - tw - 26.0,
-                tab_bar_h() + 23.0,
-                11.5,
-                t.text,
-            );
+            None => draw_pane(&mut p, app, text, tab, area, true, false, "", false, true),
         }
         // Find card (Windows Terminal style, top-right).
         if app.find_open {
@@ -667,7 +706,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
                 );
             }
         }
-        // Status bar: navy chrome.
+        // Status bar: navy chrome, focused pane's session.
         suite::panel_gradient(
             &mut p,
             Rect::new(0.0, h - status_h(), w, status_h()),
@@ -679,7 +718,26 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
             Rect::new(0.0, h - status_h(), w, 1.0),
             suite::palette(t.kind).accent,
         );
-        let status = text.fit(&tab.status, 12.0, (w - 430.0).max(80.0));
+        let (status_text, cols, rows, focus_label) = match &app.split {
+            Some((layout, secondary)) if layout.focus == PaneFocus::Secondary => (
+                secondary.status.clone(),
+                secondary.cols(),
+                secondary.rows(),
+                " · pane 2 focused",
+            ),
+            Some(_) => (
+                tab.status.clone(),
+                tab.cols(),
+                tab.rows(),
+                " · pane 1 focused",
+            ),
+            None => (tab.status.clone(), tab.cols(), tab.rows(), ""),
+        };
+        let status = text.fit(
+            &format!("{status_text}{focus_label}"),
+            12.0,
+            (w - 560.0).max(80.0),
+        );
         text.draw(
             &mut p,
             &status,
@@ -688,11 +746,15 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
             12.0,
             Color::rgb(0xc9, 0xd6, 0xe6),
         );
-        let right = format!(
-            "{}\u{d7}{} \u{b7} Ctrl+Shift+F find \u{b7} Ctrl+Shift+T new tab \u{b7} Ctrl+Shift+L theme",
-            tab.cols(),
-            tab.rows()
-        );
+        let right = if app.split.is_some() {
+            format!(
+                "{cols}\u{d7}{rows} \u{b7} Alt+arrows switch pane \u{b7} Ctrl+Shift+F find \u{b7} Ctrl+Shift+X close pane"
+            )
+        } else {
+            format!(
+                "{cols}\u{d7}{rows} \u{b7} Ctrl+Shift+F find \u{b7} Alt+Shift+= split \u{b7} Ctrl+Shift+L theme"
+            )
+        };
         let rw = text.width(&right, 12.0);
         text.draw(
             &mut p,
@@ -705,7 +767,220 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     }
 }
 
-fn click(app: &mut App, x: f32, y: f32, w: f32, cols: usize, rows: usize) -> bool {
+/// One terminal pane: optional header strip (split mode), VT grid,
+/// cursor (focused pane only), scrollbar and scrollback badge.
+#[allow(clippy::too_many_arguments)]
+fn draw_pane(
+    p: &mut Painter,
+    app: &App,
+    text: &Text,
+    tab: &TabSession,
+    rect: Rect,
+    focused: bool,
+    header: bool,
+    label: &str,
+    closable: bool,
+    show_find: bool,
+) {
+    let t = &app.theme;
+    let head = if header { PANE_HEADER_H } else { 0.0 };
+    if header {
+        let hr = Rect::new(rect.x(), rect.y(), rect.width(), PANE_HEADER_H);
+        p.fill_rect(
+            hr,
+            if focused {
+                Color::rgb(0x1c, 0x27, 0x3a)
+            } else {
+                Color::rgb(0x13, 0x1a, 0x26)
+            },
+        );
+        if focused {
+            p.fill_rect(
+                Rect::new(hr.x(), hr.bottom() - 2.0, hr.width(), 2.0),
+                ACCENT,
+            );
+        }
+        let dot = match tab.kind {
+            ProfileKind::PowerShell => ACCENT,
+            ProfileKind::Bash => Color::rgb(0x3f, 0xb9, 0x50),
+        };
+        if tab.exited {
+            p.circle_border(
+                Point::new(hr.x() + 16.0, hr.center().y),
+                4.5,
+                1.5,
+                dot.with_alpha(140),
+            );
+        } else {
+            p.circle(Point::new(hr.x() + 16.0, hr.center().y), 4.5, dot);
+        }
+        let title = format!("{label} · {} — {}", tab.kind.label(), tab.title());
+        let shown = text.fit(
+            &title,
+            12.5,
+            (hr.width() - if closable { 84.0 } else { 44.0 }).max(40.0),
+        );
+        text.draw(
+            p,
+            &shown,
+            hr.x() + 28.0,
+            hr.center().y + 4.5,
+            12.5,
+            if focused {
+                Color::rgb(0xe6, 0xed, 0xf3)
+            } else {
+                Color::rgb(0x8d, 0x9f, 0xb5)
+            },
+        );
+        if closable {
+            let cr = pane_close_rect(rect);
+            if cr.contains(app.hover) {
+                p.rounded_rect(cr, 5.0, t.surface_hover);
+            }
+            text.draw(
+                p,
+                "×",
+                cr.center().x - 4.0,
+                cr.center().y + 5.0,
+                15.0,
+                Color::rgb(0x9d, 0xb0, 0xc6),
+            );
+        }
+    }
+    let cell_w = text.mono_cell_w(FONT_SIZE);
+    let origin_x = rect.x() + 12.0;
+    let origin_y = rect.y() + head + 6.0;
+    p.push_clip(Rect::new(
+        rect.x(),
+        rect.y() + head,
+        rect.width(),
+        rect.height() - head,
+    ));
+    for row in 0..tab.rows() {
+        let Some(line) = tab.visible_line(tab.scroll_offset, row) else {
+            continue;
+        };
+        let y = origin_y + row as f32 * CELL_H;
+        if y > rect.bottom() {
+            break;
+        }
+        // Find highlights under the glyphs (primary pane only;
+        // matches are computed against the active tab).
+        if show_find && app.find_open {
+            let abs_line = tab.top_line() + row;
+            for (mi, m) in app.find_matches.iter().enumerate() {
+                if m.line != abs_line {
+                    continue;
+                }
+                let hx = origin_x + m.col as f32 * cell_w;
+                if hx > rect.right() - 12.0 {
+                    continue;
+                }
+                let current = app.find_current == Some(mi);
+                p.rounded_rect(
+                    Rect::new(hx - 1.0, y + 1.0, m.len as f32 * cell_w + 2.0, CELL_H - 2.0),
+                    3.0,
+                    if current {
+                        Color::rgb(0xf0, 0x64, 0x23)
+                    } else {
+                        Color::rgba(0xf2, 0xc9, 0x4c, 110)
+                    },
+                );
+            }
+        }
+        for (col, cell) in line.iter().enumerate() {
+            let x = origin_x + col as f32 * cell_w;
+            if x > rect.right() - 12.0 {
+                break;
+            }
+            if cell.bg.a != 0 {
+                p.fill_rect(Rect::new(x, y, cell_w + 0.5, CELL_H), cell.bg);
+            }
+            if cell.ch != ' ' {
+                let mut buf = [0u8; 4];
+                let s = cell.ch.encode_utf8(&mut buf);
+                let on_current = show_find
+                    && app.find_open
+                    && app
+                        .find_current
+                        .and_then(|i| app.find_matches.get(i))
+                        .is_some_and(|m| {
+                            m.line == tab.top_line() + row && col >= m.col && col < m.col + m.len
+                        });
+                let fg = if on_current { Color::WHITE } else { cell.fg };
+                text.draw_mono(p, s, x, y + CELL_H - 4.0, FONT_SIZE, fg);
+                if cell.bold {
+                    text.draw_mono(p, s, x + 0.7, y + CELL_H - 4.0, FONT_SIZE, fg);
+                }
+            }
+        }
+    }
+    if focused && app.blink_on && tab.scroll_offset == 0 && tab.cursor().2 && !tab.exited {
+        let x = origin_x + tab.cursor().0 as f32 * cell_w;
+        let y = origin_y + tab.cursor().1 as f32 * CELL_H;
+        p.fill_rect(
+            Rect::new(x, y, cell_w, CELL_H),
+            Color::rgba(214, 222, 235, 200),
+        );
+        if let Some(cell) = tab
+            .visible_line(0, tab.cursor().1)
+            .and_then(|l| l.get(tab.cursor().0).copied())
+        {
+            if cell.ch != ' ' {
+                let mut buf = [0u8; 4];
+                text.draw_mono(
+                    p,
+                    cell.ch.encode_utf8(&mut buf),
+                    x,
+                    y + CELL_H - 4.0,
+                    FONT_SIZE,
+                    BODY_BG,
+                );
+            }
+        }
+    }
+    p.pop_clip();
+    if header && !focused {
+        // Dim the unfocused pane so focus is unambiguous.
+        p.fill_rect(
+            Rect::new(
+                rect.x(),
+                rect.y() + head,
+                rect.width(),
+                rect.height() - head,
+            ),
+            Color::BLACK.with_alpha(52),
+        );
+    }
+    let total = tab.scrollback_len() + tab.rows();
+    if total > tab.rows() {
+        let track_h = rect.height() - head - 12.0;
+        let thumb_h = (track_h * tab.rows() as f32 / total as f32).max(24.0);
+        let frac = 1.0 - tab.scroll_offset as f32 / tab.scrollback_len().max(1) as f32;
+        let thumb_y = rect.y() + head + 6.0 + (track_h - thumb_h) * frac;
+        p.rounded_rect(
+            Rect::new(rect.right() - 8.0, thumb_y, 4.0, thumb_h),
+            2.0,
+            Color::rgba(171, 178, 191, 130),
+        );
+    }
+    if tab.scroll_offset > 0 {
+        let label = format!(
+            "{} lines back — Shift+PageDown to return",
+            tab.scroll_offset
+        );
+        let tw = text.width(&label, 11.5);
+        let bx = (rect.right() - tw - 36.0).max(rect.x() + 8.0);
+        p.rounded_rect(
+            Rect::new(bx, rect.y() + head + 8.0, tw + 20.0, 22.0),
+            6.0,
+            t.surface_selected,
+        );
+        text.draw(p, &label, bx + 10.0, rect.y() + head + 23.0, 11.5, t.text);
+    }
+}
+
+fn click(app: &mut App, x: f32, y: f32, w: f32, h: f32, cols: usize, rows: usize) -> bool {
     let pt = Point::new(x, y);
     if app.find_open {
         let (card, prev, next, close) = find_layout(w);
@@ -732,17 +1007,47 @@ fn click(app: &mut App, x: f32, y: f32, w: f32, cols: usize, rows: usize) -> boo
         }
         if tab_rect(i, w, count).contains(pt) {
             app.tabs.activate(i);
+            if let Some((layout, _)) = &mut app.split {
+                layout.focus = PaneFocus::Primary;
+            }
             return true;
         }
     }
-    if new_tab_rect(w, count).contains(pt) {
+    if new_tab_rect(w, count).contains(pt) && new_tab_rect(w, count).right() < w - 482.0 {
         app.open_tab(ProfileKind::default_for(Os::current()), cols, rows);
         return true;
+    }
+    for (i, orientation) in [SplitOrientation::SideBySide, SplitOrientation::Stacked]
+        .iter()
+        .enumerate()
+    {
+        if split_rect(i, w).contains(pt) {
+            app.toggle_split(*orientation, cols, rows);
+            return true;
+        }
     }
     for (i, kind) in ProfileKind::all().iter().enumerate() {
         if profile_rect(i, w).contains(pt) {
             app.open_tab(*kind, cols, rows);
             return true;
+        }
+    }
+    // Body: divider drag, pane close, pane focus.
+    let area = body_area(w, h);
+    if let Some((layout, _)) = &app.split {
+        let (_, secondary_rect, _) = layout.rects(area);
+        if pane_close_rect(secondary_rect).contains(pt) {
+            app.close_split();
+            return true;
+        }
+        if layout.divider_contains(area, pt) {
+            app.dragging_divider = true;
+            return true;
+        }
+        if let Some(focus) = layout.pane_at(area, pt) {
+            if let Some((layout, _)) = &mut app.split {
+                layout.focus = focus;
+            }
         }
     }
     true
@@ -787,12 +1092,7 @@ fn main() {
     let (w0, h0) = (1100u32, 700u32);
     let (cols, rows) = grid_size(&text, w0 as f32, h0 as f32);
     let mut app = App::new(cwd, profile);
-    app.theme = match std::env::var("CRABBY_TERMINAL_THEME").as_deref() {
-        Ok("light") => Theme::light(),
-        Ok("glass") => Theme::glass(),
-        _ => Theme::dark(),
-    };
-    app.poll_all(cols, rows);
+    app.poll_all((cols, rows), None);
 
     if std::env::var_os("CRABBY_TERMINAL_DEMO").is_some() {
         // Screenshot QA: both profiles as tabs, real command output
@@ -807,7 +1107,7 @@ fn main() {
         // interleaves with startup output.
         let warm = Instant::now() + Duration::from_millis(700);
         while Instant::now() < warm {
-            app.poll_all(cols, rows);
+            app.poll_all((cols, rows), None);
             std::thread::sleep(Duration::from_millis(30));
         }
         if let Some(tab) = app.tabs.active_mut() {
@@ -822,7 +1122,39 @@ fn main() {
         }
         let deadline = Instant::now() + Duration::from_millis(1500);
         while Instant::now() < deadline {
-            app.poll_all(cols, rows);
+            app.poll_all((cols, rows), None);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        app.blink_on = true;
+    }
+    // Split-pane QA/demo: CRABBY_TERMINAL_SPLIT=right|down opens the
+    // second pane (same profile) and runs a distinct command there.
+    if let Ok(mode) = std::env::var("CRABBY_TERMINAL_SPLIT") {
+        let orientation = if mode == "down" {
+            SplitOrientation::Stacked
+        } else {
+            SplitOrientation::SideBySide
+        };
+        app.toggle_split(orientation, cols, rows);
+        let (primary, secondary) = pane_sizes(&text, &app, 1280.0, 800.0);
+        let warm = Instant::now() + Duration::from_millis(700);
+        while Instant::now() < warm {
+            app.poll_all(primary, secondary);
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        if let Some((_, session)) = &mut app.split {
+            match session.kind {
+                ProfileKind::Bash => session.send_text(
+                    "clear; printf '\\033[1;36mpane 2\\033[0m - split session, own PTY\\n'; echo focus: Alt+arrows, resize: drag divider\r",
+                ),
+                ProfileKind::PowerShell => session.send_text(
+                    "Write-Host 'pane 2 - split session, own PTY' -ForegroundColor Cyan; Write-Host 'focus: Alt+arrows, resize: drag divider'\r",
+                ),
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < deadline {
+            app.poll_all(primary, secondary);
             std::thread::sleep(Duration::from_millis(30));
         }
         app.blink_on = true;
@@ -835,8 +1167,8 @@ fn main() {
 
     if let Ok(path) = std::env::var("CRABBY_TERMINAL_RENDER") {
         let (w, h) = (1280u32, 800u32);
-        let (cols, rows) = grid_size(&text, w as f32, h as f32);
-        app.poll_all(cols, rows);
+        let (primary, secondary) = pane_sizes(&text, &app, w as f32, h as f32);
+        app.poll_all(primary, secondary);
         let mut fb = Framebuffer::new(w, h);
         draw(&app, &text, &mut fb, w as f32, h as f32, 1.0);
         let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
@@ -867,7 +1199,8 @@ fn main() {
     let (mut w, mut h) = window.size();
     loop {
         let (cols, rows) = grid_size(&text, w as f32, h as f32);
-        let mut dirty = app.poll_all(cols, rows);
+        let (primary, secondary) = pane_sizes(&text, &app, w as f32, h as f32);
+        let mut dirty = app.poll_all(primary, secondary);
         match window.next_event(Duration::from_millis(50)) {
             Some(Event::Close) => break,
             Some(Event::Resize { width, height }) => {
@@ -877,6 +1210,16 @@ fn main() {
             }
             Some(Event::MouseMove { x, y, .. }) => {
                 app.hover = Point::new(x as f32, y as f32);
+                if app.dragging_divider {
+                    let area = body_area(w as f32, h as f32);
+                    if let Some((layout, _)) = &mut app.split {
+                        layout.drag_to(area, app.hover);
+                    }
+                }
+                dirty = true;
+            }
+            Some(Event::MouseUp { .. }) => {
+                app.dragging_divider = false;
                 dirty = true;
             }
             Some(Event::MouseDown {
@@ -885,14 +1228,29 @@ fn main() {
                 button: MouseButton::Left,
                 ..
             }) => {
-                if !click(&mut app, x as f32, y as f32, w as f32, cols, rows) {
+                if !click(&mut app, x as f32, y as f32, w as f32, h as f32, cols, rows) {
                     break;
                 }
                 dirty = true;
             }
-            Some(Event::Wheel { delta_y, .. }) => {
-                if let Some(tab) = app.tabs.active_mut() {
-                    tab.scroll_by(delta_y.round() as isize);
+            Some(Event::Wheel { x, y, delta_y, .. }) => {
+                // Scroll the pane under the cursor when split.
+                let area = body_area(w as f32, h as f32);
+                let under = app
+                    .split
+                    .as_ref()
+                    .and_then(|(layout, _)| layout.pane_at(area, Point::new(x as f32, y as f32)));
+                match under {
+                    Some(PaneFocus::Secondary) => {
+                        if let Some((_, session)) = &mut app.split {
+                            session.scroll_by(delta_y.round() as isize);
+                        }
+                    }
+                    _ => {
+                        if let Some(tab) = app.tabs.active_mut() {
+                            tab.scroll_by(delta_y.round() as isize);
+                        }
+                    }
                 }
                 dirty = true;
             }
@@ -903,7 +1261,7 @@ fn main() {
                         app.find_query.push_str(&clean);
                         app.refresh_find(true);
                     }
-                } else if let Some(tab) = app.tabs.active_mut() {
+                } else if let Some(tab) = app.focused_mut() {
                     tab.send_text(&s);
                 }
                 dirty = true;
@@ -959,11 +1317,25 @@ fn main() {
                         Key::Tab if modifiers.ctrl => {
                             app.tabs.cycle(if modifiers.shift { -1 } else { 1 });
                         }
+                        Key::Char(c) if modifiers.alt && modifiers.shift && (c == '=' || c == '+') => {
+                            app.toggle_split(SplitOrientation::SideBySide, cols, rows);
+                        }
+                        Key::Char(c) if modifiers.alt && modifiers.shift && (c == '-' || c == '_') => {
+                            app.toggle_split(SplitOrientation::Stacked, cols, rows);
+                        }
+                        Key::Char(c) if shortcut && c.eq_ignore_ascii_case(&'x') => {
+                            app.close_split();
+                        }
+                        Key::Left | Key::Right | Key::Up | Key::Down if modifiers.alt => {
+                            if let Some((layout, _)) = &mut app.split {
+                                layout.focus = layout.focus.toggled();
+                            }
+                        }
                         Key::Char(c) if modifiers.alt && c.is_ascii_digit() && c != '0' => {
                             app.tabs.activate(c as usize - '1' as usize);
                         }
                         _ => {
-                            if let Some(tab) = app.tabs.active_mut() {
+                            if let Some(tab) = app.focused_mut() {
                                 tab.send_key(key, modifiers);
                             }
                         }

@@ -37,6 +37,13 @@ cargo run -p crabby-terminal -- [--profile powershell|bash] [--cwd DIR]
   streams without yanking the view
 - Ctrl+Shift+L cycles Light/Dark/Glass chrome (the pane stays a
   dark terminal surface in every theme, like Windows Terminal)
+- **Split panes** (two panes max, honest scope): `Split right` /
+  `Split down` buttons or Alt+Shift+= / Alt+Shift+-; the second
+  pane is its own PTY session in the active tab's profile. Click a
+  pane or Alt+arrows to focus (unfocused pane dims, cursor only in
+  the focused pane), drag the divider to resize (20–80% clamp),
+  wheel scrolls the pane under the cursor, × in the pane header or
+  Ctrl+Shift+X closes the pane. Layout model: `src/panes.rs`.
 - Real PTY per tab: `forkpty` on Linux/macOS, ConPTY on Windows
   (10 1809+; older Windows reports honestly). Background tabs keep
   draining output. ANSI/VT: SGR 256/RGB, cursor/erase, scroll

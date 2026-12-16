@@ -127,6 +127,21 @@ impl History {
 
 // ---------------- bookmarks ----------------
 
+/// Day bucket label for the history manager ("Today",
+/// "Yesterday", "Earlier"). UTC days; the shell has no local
+/// timezone source yet, and the label says so nowhere false --
+/// buckets are by UTC calendar day.
+pub fn history_day_label(last_visited: u64, now: u64) -> &'static str {
+    let day = |t: u64| t / 86_400;
+    if day(last_visited) >= day(now) {
+        "Today"
+    } else if day(last_visited) + 1 == day(now) {
+        "Yesterday"
+    } else {
+        "Earlier"
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bookmark {
     pub id: u64,
@@ -197,6 +212,24 @@ impl Bookmarks {
         self.items.len() != before
     }
 
+    pub fn rename(&mut self, id: u64, title: &str) -> bool {
+        match self.items.iter_mut().find(|b| b.id == id) {
+            Some(b) if !title.trim().is_empty() => {
+                b.title = title.trim().to_string();
+                true
+            }
+            _ => false,
+        }
+    }
+    pub fn set_folder(&mut self, id: u64, folder: &str) -> bool {
+        match self.items.iter_mut().find(|b| b.id == id) {
+            Some(b) => {
+                b.folder = folder.trim().to_string();
+                true
+            }
+            _ => false,
+        }
+    }
     pub fn items(&self) -> &[Bookmark] {
         &self.items
     }
@@ -229,6 +262,7 @@ impl Bookmarks {
                 q.is_empty()
                     || b.url.to_lowercase().contains(&q)
                     || b.title.to_lowercase().contains(&q)
+                    || b.folder.to_lowercase().contains(&q)
             })
             .collect()
     }
@@ -554,6 +588,17 @@ impl Downloads {
     }
 
     /// Remove finished entries from the list (files untouched).
+    pub fn search(&self, query: &str) -> Vec<&Download> {
+        let q = query.trim().to_lowercase();
+        self.items
+            .iter()
+            .filter(|d| {
+                q.is_empty()
+                    || d.filename.to_lowercase().contains(&q)
+                    || d.source_url.to_lowercase().contains(&q)
+            })
+            .collect()
+    }
     pub fn clear_finished(&mut self) -> usize {
         let before = self.items.len();
         self.items.retain(|d| !d.state.is_finished());
@@ -661,5 +706,27 @@ mod tests {
         assert_eq!(human_bytes(512), "512 B");
         assert_eq!(human_bytes(1536), "1.5 KB");
         assert_eq!(human_bytes(5 * 1024 * 1024), "5.0 MB");
+    }
+
+    #[test]
+    fn manager_search_rename_and_day_labels() {
+        let mut d = Downloads::new();
+        d.start("https://example.com/files/Field-Guide.pdf", Some(10), 1);
+        d.start("https://example.com/app.zip", Some(10), 2);
+        assert_eq!(d.search("field").len(), 1);
+        assert_eq!(d.search("EXAMPLE").len(), 2);
+        assert_eq!(d.search("").len(), 2);
+        let mut b = Bookmarks::new();
+        b.add("Old", "https://example.com/", "", 1);
+        let id = b.items()[0].id;
+        assert!(b.rename(id, "New name"));
+        assert!(b.set_folder(id, "Reading"));
+        assert_eq!(b.items()[0].title, "New name");
+        assert_eq!(b.folders(), vec!["Reading".to_string()]);
+        assert!(!b.rename(999, "x"));
+        let now = 86_400 * 100 + 3600;
+        assert_eq!(history_day_label(now, now), "Today");
+        assert_eq!(history_day_label(now - 86_400, now), "Yesterday");
+        assert_eq!(history_day_label(now - 86_400 * 9, now), "Earlier");
     }
 }

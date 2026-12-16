@@ -284,3 +284,87 @@ a control boundary.
   operable by keyboard, and therefore by AT action invocation.
 - No silent advertising: only claim interfaces/patterns that actually
   answer correctly.
+
+## Update 2026-12-16 (overnight6, accessibility-input slice)
+
+Additive models landed in `crates/ui` (no existing widget was
+restyled or changed; `lib.rs` only gained module declarations
+and re-exports). **None of this is wired into the app/shell
+yet** — the models are tested and screenshot-proven headlessly
+on the VM, and wiring them into Explorer/Settings is the next
+slice. Nothing here is real-AT, real-Windows or real-Mac proof.
+
+- **Focus order / keyboard navigation registry**
+  (`crates/ui/src/focus_nav.rs`): tab order with positive
+  `tab_index` priority and `tab_index < 0` arrow/programmatic-
+  only entries, disabled/hidden skipping, modal scope stack
+  with trap + focus restore (AT focus cannot escape a modal),
+  roving-tabindex groups (one Tab stop, arrows/Home/End/
+  PageUp/PageDown inside, active member remembered), spatial
+  arrow navigation for grids (primary-axis gap + perpendicular
+  penalty + alignment bonus, RTL mirroring), Alt+letter access
+  keys cycling duplicates, focus-visible modality (ring after
+  keyboard/AT focus, not after pointer), vanished-focus repair,
+  and `from_a11y_tree` so keyboard order, AT order and the
+  semantics tree share one source. The old flat `FocusManager`
+  remains for existing callers.
+- **Semantics model** (`crates/ui/src/semantics.rs`): rich node
+  above `A11yNode` — description/help distinct from value,
+  heading levels, labelled-by/described-by, pos-in-set/set-size,
+  tree level, orientation, required/invalid+error, busy,
+  aria-current, hidden/presentational, shortcut, placeholder.
+  Converts down to `A11yNode` for today's bridges (description
+  folds into the value/Description channel, hidden pruned) and
+  lifts snapshots back up. Includes ARIA-style accessible
+  name/description computation, document + visual (row-grouped,
+  RTL-aware) reading order, an announcement queue (polite
+  coalescing/expiry, assertive pre-emption, bounded), and
+  `audit_tree`, a lint pass (unnamed interactive, duplicate
+  action_id, dangling relations, placeholder-as-label, nested
+  interactive, heading skips, structural parent rules, range /
+  set-position / validity sanity) so surfaces can fail unit
+  tests instead of screen-reader users. This closes the
+  "model gaps" item above at the model level; bridges still
+  need to expose the new fields natively (AT-SPI relations,
+  UIA HelpText/HeadingLevel, NSAccessibility help) before AT
+  sees them.
+- **Settings model** (`crates/ui/src/a11y_settings.rs`): one
+  `AccessibilitySettings` object — high contrast (four
+  Windows-family palettes: Night Sky, Aquatic, Desert, Dusk;
+  every text token clears WCAG AAA 7:1 on every surface and
+  borders clear 4.5:1, enforced by test; fully opaque),
+  reduced motion and reduced transparency as
+  `System | On | Off` preferences resolved against host
+  `SystemPreferences` (explicit choice beats the system),
+  text-size presets over the existing 80-225% scale with
+  system-following, focus-indicator thickness/offset/
+  always-visible with ring geometry, underline-links, cursor
+  scale, minimum target size that grows with text scale, and
+  keyboard input aids: sticky keys (latch/lock/release state
+  machine), slow keys + bounce keys time filters, mouse-keys
+  settings. `apply_to_theme` composes density/text metrics,
+  reduced transparency (Glass opaque-ified) and high contrast
+  in that order. Persistence is forgiving `key=value` text
+  (unknown keys ignored, values clamped); `diff` reports what
+  changed so surfaces repaint/relayout only as needed.
+- **Demo surface + screenshots**
+  (`crates/ui/src/a11y_demo.rs`,
+  `crates/ui/examples/a11y_demo_shots.rs`): a Settings >
+  Accessibility page (nav rail, Vision card with palette
+  swatches and text-size slider, Motion/transparency card,
+  Keyboard card with numbered Tab-order preview and focus
+  ring) painted headlessly from the real theme/settings
+  tokens. Screenshots: `screenshots/accessibility-i18n/
+  a11y-settings-{light,dark,glass,high-contrast}.png`
+  (1280x800, VM-rendered, visually inspected). Regenerate with
+  `cargo run -p ui --example a11y_demo_shots --
+  screenshots/accessibility-i18n`.
+
+Honest gaps after this slice: the app still builds its tree
+with `A11yNode` directly and does not run `audit_tree` in CI;
+the focus registry is not yet the app's traversal engine;
+settings are not persisted by the shell or sampled from the
+host OS (`SystemPreferences` has no platform filler yet);
+sticky/slow/bounce keys are models without an input-path hook;
+and the top ranked gap is unchanged — no verification with
+Orca/Narrator/VoiceOver anywhere.

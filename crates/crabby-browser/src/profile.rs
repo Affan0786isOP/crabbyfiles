@@ -25,8 +25,8 @@ use std::path::{Path, PathBuf};
 use crate::library::{
     Bookmark, Bookmarks, Download, DownloadState, Downloads, History, HistoryEntry,
 };
-use crate::session::Session;
-use crate::tools::PrivacySettings;
+use crate::session::{Session, SiteZoom};
+use crate::tools::{PrivacySettings, ReaderPrefs};
 
 pub const PROFILE_FILE: &str = "profile.txt";
 /// Env override for the profile directory (tests, portable runs).
@@ -40,6 +40,8 @@ pub struct Profile {
     pub privacy: PrivacySettings,
     pub session: Option<Session>,
     pub theme: Option<String>,
+    pub reader_prefs: ReaderPrefs,
+    pub site_zoom: SiteZoom,
     /// Lines skipped as corrupt/unknown during load.
     pub skipped_lines: usize,
 }
@@ -170,6 +172,13 @@ impl Profile {
                 d.started
             ));
         }
+        out.push_str(&format!(
+            "reader\t{}\n",
+            escape(&self.reader_prefs.to_config_string())
+        ));
+        for (host, zoom) in self.site_zoom.entries() {
+            out.push_str(&format!("sitezoom\t{}\t{zoom:.2}\n", escape(host)));
+        }
         if let Some(session) = &self.session {
             out.push_str("session-begin\n");
             out.push_str(&session.serialize());
@@ -265,6 +274,20 @@ impl Profile {
                     });
                     true
                 }
+                "reader" if fields.len() == 2 => {
+                    profile.reader_prefs = ReaderPrefs::from_config_string(&unescape(fields[1]));
+                    true
+                }
+                "sitezoom" if fields.len() == 3 => match fields[2].parse::<f32>() {
+                    Ok(z) if (0.25..=5.0).contains(&z) => {
+                        let host = unescape(fields[1]);
+                        let mut entries: Vec<(String, f32)> = profile.site_zoom.entries().to_vec();
+                        entries.push((host, z));
+                        profile.site_zoom.restore(entries);
+                        true
+                    }
+                    _ => false,
+                },
                 "session-begin" => {
                     session_block = Some(String::new());
                     true
@@ -344,6 +367,12 @@ mod tests {
             privacy: PrivacySettings::default(),
             session: Some(session),
             theme: Some("dark".into()),
+            reader_prefs: ReaderPrefs::from_config_string("font=18;width=760;theme=sepia"),
+            site_zoom: {
+                let mut z = SiteZoom::new();
+                z.set("https://example.com/", 1.5);
+                z
+            },
             skipped_lines: 0,
         }
     }
@@ -365,6 +394,8 @@ mod tests {
         assert_eq!(session.tabs().len(), 2);
         assert_eq!(session.active().current.url, "https://example.com/");
         assert_eq!(restored.skipped_lines, 0);
+        assert_eq!(restored.reader_prefs.font_px, 18.0);
+        assert_eq!(restored.site_zoom.get("https://example.com/x"), Some(1.5));
     }
 
     #[test]
