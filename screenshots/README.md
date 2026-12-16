@@ -2,7 +2,7 @@
 
 Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during development, organized by OS function so anyone can review the current state of each surface. Light, Dark and Glass theme variants are included where they were captured.
 
-**671 screenshots.** Suite app shots were re-rendered for the v0.2.0 packaging prep (35 apps x Light/Dark/Glass via `tools/render-suite-screenshots.sh`, now including agent-host and the installer prototype); unchanged renders are byte-identical. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size. The overnight2-6 staging queue brought the gallery from 426 to 632 (231 shots added across rounds 2-6; 25 older same-name suite renders were replaced by the newer round-3 renders when loose shots were filed into their app folders). One pre-existing exact duplicate remains (`apps/text-editor/text-editor-dark.png` == `text-editor-glass.png`, identical since before the queue — the Glass render needs a recapture).
+**674 screenshots.** Suite app shots were re-rendered for the v0.2.0 packaging prep (35 apps x Light/Dark/Glass via `tools/render-suite-screenshots.sh`, now including agent-host and the installer prototype); unchanged renders are byte-identical. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size. The overnight2-6 staging queue brought the gallery from 426 to 632 (231 shots added across rounds 2-6; 25 older same-name suite renders were replaced by the newer round-3 renders when loose shots were filed into their app folders). One pre-existing exact duplicate remains (`apps/text-editor/text-editor-dark.png` == `text-editor-glass.png`, identical since before the queue — the Glass render needs a recapture).
 
 ## Index
 
@@ -26,7 +26,7 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 - [apps/lock](#appslock) — 3 shots. Crabby Lock screen
 - [apps/login](#appslogin) — 3 shots. Crabby Login greeter
 - [apps/mail](#appsmail) — 13 shots. Crabby Mail inbox, compose and account setup
-- [apps/media](#appsmedia) — 16 shots. Crabby Media player
+- [apps/media](#appsmedia) — 19 shots. Crabby Media player
 - [apps/notes](#appsnotes) — 6 shots. Crabby Notes
 - [apps/notifications](#appsnotifications) — 6 shots. Crabby Notifications center
 - [apps/office](#appsoffice) — 9 shots. Apps Office screenshots (Light/Dark/Glass where captured)
@@ -703,6 +703,16 @@ Crabby Media player. Suite polish round 2: `media-light/dark/glass.png` regenera
 
 ### real2-nowbar.png
 <img src="apps/media/real2-nowbar.png" width="720" alt="real2-nowbar.png">
+
+### video-dark.png
+<img src="apps/media/video-dark.png" width="720" alt="video-dark.png">
+
+### video-glass.png
+<img src="apps/media/video-glass.png" width="720" alt="video-glass.png">
+
+### video-light.png
+<img src="apps/media/video-light.png" width="720" alt="video-light.png">
+
 
 ## apps/notes
 
