@@ -74,8 +74,10 @@ fn is_unavailable(app: &str, name: &str) -> bool {
 fn is_sensitive(app: &str, name: &str) -> bool {
     matches!(
         (app, name),
-        ("shell", "get_clipboard" | "list_clipboard" | "request_screenshot")
-            | ("search", "search")
+        (
+            "shell",
+            "get_clipboard" | "list_clipboard" | "request_screenshot"
+        ) | ("search", "search")
             | ("eventviewer", "load" | "query" | "export")
             | ("settings", "get" | "audit")
             | ("security", "audit")

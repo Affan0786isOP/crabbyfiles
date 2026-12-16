@@ -608,5 +608,9 @@ fn mcp_tools_one_to_one_and_authority_args_stripped() {
         .unwrap_or("");
     assert_eq!(code, "needs_confirmation");
     // Audit records the host-side actor, not the asserted one.
-    assert!(host.registry().audit_log().iter().all(|e| e.actor == "test-agent"));
+    assert!(host
+        .registry()
+        .audit_log()
+        .iter()
+        .all(|e| e.actor == "test-agent"));
 }

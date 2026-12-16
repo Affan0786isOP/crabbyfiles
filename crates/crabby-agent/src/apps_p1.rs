@@ -196,7 +196,10 @@ fn is_unavailable(app: &str, name: &str) -> bool {
     matches!(
         (app, name),
         ("browser", "start_download" | "set_privacy_settings")
-            | ("mail", "send_message" | "delete_permanently" | "sync_account")
+            | (
+                "mail",
+                "send_message" | "delete_permanently" | "sync_account"
+            )
             | ("calendar", "import_ics" | "send_invitation")
             | ("notes", "purge_note" | "export_notes")
     )

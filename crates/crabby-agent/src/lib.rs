@@ -28,6 +28,7 @@ pub mod mcp;
 pub mod shell_apps;
 pub mod ttev;
 
+pub use apps::SuiteHostOptions;
 pub use bus::{
     ActionDescriptor, AuditEntry, AuditOutcome, BusError, CallOptions, PlannedAction, Prompt,
     Registry, SemanticApp,
@@ -36,7 +37,6 @@ pub use host::{
     ApprovalDecision, ApprovalRequest, ApprovalStatus, ConfirmationToken, Host, HostError,
     PendingPlan, PendingSummary, RequestOutcome, SessionId,
 };
-pub use apps::SuiteHostOptions;
 pub use json::Json;
 
 use std::path::PathBuf;
