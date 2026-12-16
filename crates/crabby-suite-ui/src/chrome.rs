@@ -1626,6 +1626,13 @@ mod tests {
 
     #[test]
     fn button_padding_increased_and_density_aware() {
+        // Global density is process-wide: hold the shared test
+        // lock so a parallel test cannot reset the preset
+        // mid-assertion (Nix flake failure, round 8 CI).
+        let _guard = crate::density::TEST_DENSITY_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::density::set_current(crate::UiDensity::default());
         let text = Text::load();
         let d = UiScaleSettings::default();
         let w = button_width(&text, "Save", 14.0, d);
@@ -1653,7 +1660,17 @@ mod tests {
             &mut hits,
         );
         assert!(h > 36.0, "large preset tab height {h}");
-        assert!(chip(&text, &mut p, "Ready", 10.0, 90.0, &pal) > 60.0);
+        // Font-independent: chip is label width plus 1.5x the
+        // (large-preset) button padding. An absolute threshold
+        // flakes with whichever font the sandbox provides.
+        let chip_w = chip(&text, &mut p, "Ready", 10.0, 90.0, &pal);
+        let pad = crate::density::metrics().button_pad_x;
+        let label_w = text.width("Ready", type_scale::CAPTION);
+        assert!(
+            (chip_w - label_w - pad * 1.5).abs() < 0.01,
+            "chip {chip_w} != label {label_w} + 1.5*{pad}"
+        );
+        assert!(pad > 16.0, "large preset padding {pad}");
         crate::density::set_current(crate::UiDensity::default());
     }
 
