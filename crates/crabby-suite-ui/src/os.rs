@@ -370,9 +370,10 @@ pub fn draw_acrylic(p: &mut Painter, r: Rect, radius: f32, tok: &OsTokens, stron
 /// Elevated card with layered shadow, stroke and hover/selected
 /// states. Returns nothing; caller registers hits.
 pub fn draw_card(p: &mut Painter, r: Rect, tok: &OsTokens, hover: bool, selected: bool) {
+    let rad = crate::density::metrics().radius_lg;
     p.shadow(
         r,
-        RADIUS_LG,
+        rad,
         Point::new(0.0, 3.0),
         10.0,
         tok.shadow.with_alpha(tok.shadow.a / 2),
@@ -387,14 +388,14 @@ pub fn draw_card(p: &mut Painter, r: Rect, tok: &OsTokens, hover: bool, selected
     // Translucent fills (Glass) need the acrylic path to read as
     // material; opaque fills paint directly.
     if fill.a < 250 {
-        p.glass_panel(r, RADIUS_LG, tok.surface1, 7.0);
-        p.rounded_rect(r, RADIUS_LG, fill);
+        p.glass_panel(r, rad, tok.surface1, 7.0);
+        p.rounded_rect(r, rad, fill);
     } else {
-        p.rounded_rect(r, RADIUS_LG, fill);
+        p.rounded_rect(r, rad, fill);
     }
     p.border(
         r,
-        RADIUS_LG,
+        rad,
         if selected { 1.6 } else { 1.0 },
         if selected { tok.accent } else { tok.stroke },
     );
@@ -425,8 +426,8 @@ pub enum WindowButton {
 /// Caption-button rects for a window: three 46px targets flush to
 /// the top-right, inside the title bar.
 pub fn window_button_rects(win: Rect) -> [(WindowButton, Rect); 3] {
-    let bw = 46.0;
-    let bh = WINDOW_TITLE_H.min(win.height());
+    let bw = 46.0 * crate::density::current().ui();
+    let bh = crate::density::metrics().title_h.min(win.height());
     let x = win.right() - bw * 3.0;
     [
         (WindowButton::Minimize, Rect::new(x, win.y(), bw, bh)),
@@ -455,7 +456,9 @@ pub fn draw_window_chrome(
     focused: bool,
     hover: Point,
 ) -> Rect {
-    let radius = RADIUS_XL;
+    let m = crate::density::metrics();
+    let radius = m.radius_xl;
+    let title_h = m.title_h;
     // Layered shadow: tight contact + wide ambient.
     p.shadow(
         win,
@@ -486,7 +489,7 @@ pub fn draw_window_chrome(
         p.rounded_rect(win, radius, tok.surface1);
     }
     // Title bar band: subtle elevation + accent hairline when focused.
-    let title_bar = Rect::new(win.x(), win.y(), win.width(), WINDOW_TITLE_H);
+    let title_bar = Rect::new(win.x(), win.y(), win.width(), title_h);
     p.push_clip(win);
     if tok.kind == ThemeKind::Glass {
         // Translucent elevation only; never force alpha opaque
@@ -502,12 +505,17 @@ pub fn draw_window_chrome(
         );
     }
     p.fill_rect(
-        Rect::new(win.x(), win.y() + WINDOW_TITLE_H - 1.0, win.width(), 1.0),
+        Rect::new(win.x(), win.y() + title_h - 1.0, win.width(), 1.0),
         tok.stroke,
     );
     if focused {
         p.fill_rect(
-            Rect::new(win.x() + 18.0, win.y() + WINDOW_TITLE_H - 2.0, 56.0, 2.0),
+            Rect::new(
+                win.x() + m.space_lg,
+                win.y() + title_h - 2.0,
+                56.0 * crate::density::current().ui(),
+                2.0,
+            ),
             tok.accent,
         );
     }
@@ -523,23 +531,36 @@ pub fn draw_window_chrome(
         },
     );
     // App tile with the crab mark + title/subtitle.
-    let tile = Rect::new(win.x() + 14.0, win.y() + 8.0, 28.0, 28.0);
-    p.rounded_rect(tile, 8.0, tok.accent);
-    p.border(tile, 8.0, 1.0, Color::WHITE.with_alpha(70));
+    let tile_s = m.icon_lg;
+    let tile = Rect::new(
+        win.x() + m.space_lg,
+        win.y() + (title_h - tile_s) / 2.0,
+        tile_s,
+        tile_s,
+    );
+    p.rounded_rect(tile, m.radius_md, tok.accent);
+    p.border(tile, m.radius_md, 1.0, Color::WHITE.with_alpha(70));
     crab_mark(
         p,
         Point::new(tile.center().x, tile.center().y + 1.0),
-        8.5,
+        tile_s * 0.30,
         Color::WHITE,
     );
     let ink = if focused { tok.text } else { tok.faint };
     let sub_ink = if focused { tok.muted } else { tok.faint };
-    let max_w = (win.width() - 210.0).max(80.0);
+    let max_w = (win.width() - 210.0 * crate::density::current().ui()).max(80.0);
     text.draw_bold(
         p,
         &text.fit(title, TYPE_BODY_LG, max_w),
-        win.x() + 52.0,
-        win.y() + if subtitle.is_empty() { 29.0 } else { 24.0 },
+        tile.right() + m.space_md,
+        win.y()
+            + if subtitle.is_empty() {
+                title_h / 2.0
+                    + text.width("x", TYPE_BODY_LG) * 0.0
+                    + 6.0 * crate::density::current().text()
+            } else {
+                title_h / 2.0 - 2.0
+            },
         TYPE_BODY_LG,
         ink,
     );
@@ -547,8 +568,8 @@ pub fn draw_window_chrome(
         text.draw(
             p,
             &text.fit(subtitle, TYPE_CAPTION, max_w),
-            win.x() + 52.0,
-            win.y() + 38.0,
+            tile.right() + m.space_md,
+            win.y() + title_h / 2.0 + 14.0 * crate::density::current().text(),
             TYPE_CAPTION,
             sub_ink,
         );
@@ -556,9 +577,9 @@ pub fn draw_window_chrome(
     draw_window_buttons(p, win, tok, focused, hover);
     Rect::new(
         win.x(),
-        win.y() + WINDOW_TITLE_H,
+        win.y() + title_h,
         win.width(),
-        (win.height() - WINDOW_TITLE_H).max(0.0),
+        (win.height() - title_h).max(0.0),
     )
 }
 
@@ -931,7 +952,7 @@ mod tests {
             let content = draw_window_chrome(
                 &text, &mut p, win, "Settings", "System", &tok, true, close_c,
             );
-            assert_eq!(content.y(), win.y() + WINDOW_TITLE_H);
+            assert_eq!(content.y(), win.y() + crate::density::metrics().title_h);
         }
         // Close hover paints danger red near the button corner.
         let px = Color::from_argb_u32(fb.pixels()[48 * 680 + 612]);

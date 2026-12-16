@@ -23,13 +23,23 @@
 //! vector shapes).
 
 pub mod chrome;
+pub mod density;
 pub mod icons;
 pub mod os;
 pub mod png;
 
 pub use chrome::{
-    palette, theme_from_str, theme_name, Btn, Hits, Pal, Text, CRAB, NAVY, STATUS_H, TITLE_H,
+    palette, status_h, theme_from_str, theme_name, title_h, Btn, Hits, Pal, Text, CRAB, NAVY,
+    STATUS_H, TITLE_H,
+};
+pub use density::{
+    current as current_density, metrics as density_metrics, set_current as set_density, Metrics,
+    UiDensity,
+};
+pub use density::{
+    load_and_publish as load_and_publish_density, load_shared as load_density_settings,
 };
 pub use icons::{draw_app_tile_icon, draw_glyph, svg_icon, IconGlyph, SuiteIcon, SUITE_ICONS};
 pub use os::{default_tokens, tokens, OsTokens};
 pub use png::{encode_png_argb, encode_png_rgba};
+pub use ui::{Density, DensityMetrics, UiScaleSettings};

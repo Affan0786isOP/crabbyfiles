@@ -1068,6 +1068,54 @@ const STRINGS: &[(&str, [&str; 7])] = &[
         ],
     ),
     (
+        "settings.ui_scale",
+        [
+            "UI scale",
+            "Escala de la interfaz",
+            "Échelle de l'interface",
+            "UI-Skalierung",
+            "Масштаб интерфейса",
+            "UIスケール",
+            "مقياس الواجهة",
+        ],
+    ),
+    (
+        "settings.ui_scale_sub",
+        [
+            "Everything, 75-200%",
+            "Todo, 75-200 %",
+            "Tout, 75-200 %",
+            "Alles, 75-200 %",
+            "Всё, 75-200 %",
+            "全体、75-200%",
+            "كل شيء، 75-200٪",
+        ],
+    ),
+    (
+        "settings.text_scale",
+        [
+            "Text size",
+            "Tamaño del texto",
+            "Taille du texte",
+            "Textgröße",
+            "Размер текста",
+            "テキストサイズ",
+            "حجم النص",
+        ],
+    ),
+    (
+        "settings.text_scale_sub",
+        [
+            "Text only, 80-225%",
+            "Solo texto, 80-225 %",
+            "Texte seul, 80-225 %",
+            "Nur Text, 80-225 %",
+            "Только текст, 80-225 %",
+            "テキストのみ、80-225%",
+            "النص فقط، 80-225٪",
+        ],
+    ),
+    (
         "settings.preview_pane",
         [
             "Preview pane",

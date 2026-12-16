@@ -10,6 +10,7 @@ pub mod animation;
 pub mod atspi;
 #[cfg(unix)]
 pub mod atspi_server;
+pub mod density;
 pub mod dialog;
 pub mod focus;
 pub mod layout;
@@ -28,6 +29,7 @@ pub use accessibility::{
     A11yCommand, A11yNode, A11yShared, A11yState, A11yTreeBuilder, RangeValue, Role, SelectMode,
 };
 pub use animation::{Easing, HoverFade, HoverMap, Spring, Tween};
+pub use density::{Density, DensityMetrics, UiScaleSettings};
 pub use dialog::{Dialog, DialogButton, DialogKey, DialogOutcome, DialogStack};
 pub use focus::{FocusManager, WidgetId};
 pub use layout::{Direction, Edges, LayoutNode};

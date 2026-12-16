@@ -953,7 +953,7 @@ impl App {
         self.theme.row_height
     }
     pub(crate) fn cell_h(&self) -> f32 {
-        self.settings.density.metrics().1
+        self.settings.density_settings().metrics().grid_cell_height
     }
     /// Push the reduce-motion preference into the hover animator
     /// and any open menu (Settings toggle / palette command).

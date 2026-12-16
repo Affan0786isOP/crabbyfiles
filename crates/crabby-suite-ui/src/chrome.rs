@@ -16,13 +16,21 @@ use std::collections::HashMap;
 use crabby_text::{AlphaBitmap, Font};
 use foundation::{Color, Point, Rect};
 use render::Painter;
-use ui::ThemeKind;
+use ui::{ThemeKind, UiScaleSettings};
 
 pub const CRAB: Color = Color::rgb(0xf0, 0x64, 0x23);
 #[allow(dead_code)]
 pub const NAVY: Color = Color::rgb(0x10, 0x24, 0x3e);
-pub const TITLE_H: f32 = 54.0;
-pub const STATUS_H: f32 = 30.0;
+pub const TITLE_H: f32 = 56.0;
+pub const STATUS_H: f32 = 32.0;
+/// Density-scaled title-bar height (layout code should use this,
+/// not the 100% [`TITLE_H`] constant).
+pub fn title_h() -> f32 {
+    crate::density::metrics().title_h
+}
+pub fn status_h() -> f32 {
+    crate::density::metrics().status_h
+}
 
 pub fn hex(v: u32) -> Color {
     Color::from_argb_u32(0xff00_0000 | v)
@@ -53,6 +61,14 @@ pub struct Text {
 
 impl Text {
     pub fn load() -> Self {
+        // Every suite app loads chrome text at startup: publish
+        // the shared density/scale/text settings once so shared
+        // chrome honours Shell/Explorer Settings without each
+        // app wiring it up. (Shell publishes explicitly on change.)
+        static DENSITY_ONCE: std::sync::Once = std::sync::Once::new();
+        DENSITY_ONCE.call_once(|| {
+            crate::density::load_and_publish();
+        });
         Self {
             font: crabby_text::load_ui_font(),
             cache: RefCell::new(HashMap::new()),
@@ -63,10 +79,15 @@ impl Text {
         self.font.is_some()
     }
     pub fn width(&self, s: &str, size: f32) -> f32 {
+        let size = size * crate::density::current().text();
         self.font
             .as_ref()
             .map(|f| f.measure(s, size))
             .unwrap_or(s.len() as f32 * size * 0.55)
+    }
+    /// Effective (density-scaled) size for a nominal text size.
+    pub fn scaled(&self, size: f32) -> f32 {
+        size * crate::density::current().text()
     }
     pub fn draw(&self, p: &mut Painter, s: &str, x: f32, baseline: f32, size: f32, color: Color) {
         self.draw_styled(p, s, x, baseline, size, color, false);
@@ -121,6 +142,7 @@ impl Text {
         bold: bool,
     ) {
         let Some(font) = &self.font else { return };
+        let size = size * crate::density::current().text();
         let k = p.scale();
         let ds = size * k;
         let mut pen = x;
@@ -418,22 +440,23 @@ pub fn panel(p: &mut Painter, r: Rect, fill: Color, glass: bool) {
 }
 
 pub fn card(p: &mut Painter, r: Rect, pal: &Pal, glass: bool) {
+    let rad = crate::density::metrics().radius_lg;
     if glass {
-        p.glass_panel(r, 10.0, pal.card, 7.0);
-        p.border(r, 10.0, 1.0, pal.border);
+        p.glass_panel(r, rad, pal.card, 7.0);
+        p.border(r, rad, 1.0, pal.border);
     } else {
         p.shadow(
             r,
-            12.0,
+            rad,
             Point::new(0.0, 3.0),
             10.0,
             Color::BLACK.with_alpha(30),
         );
-        p.rounded_rect(r, 12.0, pal.card);
-        p.border(r, 12.0, 1.0, pal.border);
+        p.rounded_rect(r, rad, pal.card);
+        p.border(r, rad, 1.0, pal.border);
         p.line(
-            Point::new(r.x() + 12.0, r.y() + 1.0),
-            Point::new(r.right() - 12.0, r.y() + 1.0),
+            Point::new(r.x() + rad, r.y() + 1.0),
+            Point::new(r.right() - rad, r.y() + 1.0),
             1.0,
             Color::WHITE.with_alpha(90),
         );
@@ -512,17 +535,19 @@ pub fn draw_titlebar(
     hits: &mut Hits,
 ) {
     let glass = kind == ThemeKind::Glass;
+    let m = crate::density::metrics();
+    let th = m.title_h;
     if glass {
-        panel(p, Rect::new(0.0, 0.0, w, TITLE_H), pal.chrome, glass);
+        panel(p, Rect::new(0.0, 0.0, w, th), pal.chrome, glass);
     } else {
         p.rounded_rect_gradient(
-            Rect::new(0.0, 0.0, w, TITLE_H),
+            Rect::new(0.0, 0.0, w, th),
             0.0,
             pal.chrome.lerp(Color::WHITE, 0.10),
             pal.chrome,
         );
     }
-    p.fill_rect(Rect::new(0.0, TITLE_H - 2.0, w, 2.0), CRAB);
+    p.fill_rect(Rect::new(0.0, th - 2.0, w, 2.0), CRAB);
     p.line(
         Point::new(0.0, 1.0),
         Point::new(w, 1.0),
@@ -530,7 +555,8 @@ pub fn draw_titlebar(
         Color::WHITE.with_alpha(64),
     );
     // App tile: accent squircle with the crab mark, like the shell.
-    let tile = Rect::new(14.0, TITLE_H / 2.0 - 16.0, 32.0, 32.0);
+    let tile_s = m.icon_tile * 0.82;
+    let tile = Rect::new(m.space_lg, th / 2.0 - tile_s / 2.0, tile_s, tile_s);
     p.shadow(
         tile,
         9.0,
@@ -538,38 +564,48 @@ pub fn draw_titlebar(
         6.0,
         Color::BLACK.with_alpha(70),
     );
-    p.rounded_rect(tile, 9.0, CRAB);
-    p.border(tile, 9.0, 1.0, Color::WHITE.with_alpha(80));
+    p.rounded_rect(tile, m.radius_md, CRAB);
+    p.border(tile, m.radius_md, 1.0, Color::WHITE.with_alpha(80));
     crab_mark(
         p,
         Point::new(tile.center().x, tile.center().y + 1.0),
-        9.5,
+        tile_s * 0.30,
         Color::WHITE,
     );
-    text.draw_bold(p, title, 58.0, 26.0, 17.0, pal.on_chrome);
-    text.draw(p, subtitle, 58.0, 44.0, 11.5, pal.on_chrome_muted);
+    let tx = tile.right() + m.space_md;
+    text.draw_bold(p, title, tx, th / 2.0 - 2.0, 17.0, pal.on_chrome);
+    text.draw(
+        p,
+        subtitle,
+        tx,
+        th / 2.0 + 16.0 * crate::density::current().text(),
+        11.5,
+        pal.on_chrome_muted,
+    );
     // Theme switcher.
     let labels = [
         ("Light", ThemeKind::Light),
         ("Dark", ThemeKind::Dark),
         ("Glass", ThemeKind::Glass),
     ];
-    let bw = 62.0;
-    let mut x = w - 14.0 - bw * 3.0 - 8.0;
+    let bw = (62.0 * crate::density::current().ui())
+        .max(text.width("Glass", 12.5) + m.button_pad_x * 1.4);
+    let bh = m.control_h * 0.86;
+    let mut x = w - m.space_lg - bw * 3.0 - m.space_sm;
     for (label, k) in labels {
-        let r = Rect::new(x, 13.0, bw, 28.0);
+        let r = Rect::new(x, (th - bh) / 2.0, bw, bh);
         let active = k == kind;
         if active {
-            p.rounded_rect(r, 7.0, CRAB);
+            p.rounded_rect(r, m.radius_sm + 1.0, CRAB);
         } else {
-            p.rounded_rect(r, 7.0, Color::WHITE.with_alpha(22));
-            p.border(r, 7.0, 1.0, Color::WHITE.with_alpha(45));
+            p.rounded_rect(r, m.radius_sm + 1.0, Color::WHITE.with_alpha(22));
+            p.border(r, m.radius_sm + 1.0, 1.0, Color::WHITE.with_alpha(45));
         }
         text.draw_center(
             p,
             label,
             x + bw / 2.0,
-            31.5,
+            r.center().y + text.scaled(12.5) * 0.36,
             12.5,
             if active {
                 Color::WHITE
@@ -579,7 +615,7 @@ pub fn draw_titlebar(
             active,
         );
         hits.push(r, format!("theme:{}", label.to_ascii_lowercase()));
-        x += bw + 4.0;
+        x += bw + m.space_xs;
     }
 }
 
@@ -599,22 +635,25 @@ pub fn draw_statusbar(
     } else {
         pal.chrome
     };
-    p.fill_rect(Rect::new(0.0, h - STATUS_H, w, STATUS_H), bg);
+    let m = crate::density::metrics();
+    let sh = m.status_h;
+    p.fill_rect(Rect::new(0.0, h - sh, w, sh), bg);
     let right_w = text.width(right, 12.0);
-    let left_fit = text.fit(left, 12.0, (w - right_w - 44.0).max(60.0));
+    let left_fit = text.fit(left, 12.0, (w - right_w - m.space_xl * 2.0).max(60.0));
+    let baseline = h - sh / 2.0 + text.scaled(12.0) * 0.36;
     text.draw(
         p,
         &left_fit,
-        14.0,
-        h - 10.0,
+        m.space_lg,
+        baseline,
         12.0,
         Color::WHITE.with_alpha(220),
     );
     text.draw_right(
         p,
         right,
-        w - 14.0,
-        h - 10.0,
+        w - m.space_lg,
+        baseline,
         12.0,
         Color::WHITE.with_alpha(165),
         false,
@@ -634,7 +673,15 @@ pub enum Btn {
     Disabled,
 }
 
+/// Width a button needs for `label` at `size` under `settings`:
+/// text plus `button_pad_x` on both sides (16px/side default,
+/// up from the old 5px label clip).
+pub fn button_width(text: &Text, label: &str, size: f32, settings: UiScaleSettings) -> f32 {
+    text.width(label, size) + settings.metrics().button_pad_x * 2.0
+}
+
 /// A rounded button; returns nothing, caller registers the hit.
+/// Label is fitted inside the density button padding.
 pub fn button(
     text: &Text,
     p: &mut Painter,
@@ -644,6 +691,31 @@ pub fn button(
     pal: &Pal,
     hover: bool,
     size: f32,
+) {
+    button_with_density(
+        text,
+        p,
+        r,
+        label,
+        style,
+        pal,
+        hover,
+        size,
+        UiScaleSettings::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn button_with_density(
+    text: &Text,
+    p: &mut Painter,
+    r: Rect,
+    label: &str,
+    style: Btn,
+    pal: &Pal,
+    hover: bool,
+    size: f32,
+    settings: UiScaleSettings,
 ) {
     let (fill, ink, bold) = match style {
         Btn::Normal => (if hover { pal.card_sel } else { pal.key }, pal.ink, false),
@@ -658,40 +730,50 @@ pub fn button(
         Btn::Selected => (pal.card_sel, pal.ink, true),
         Btn::Disabled => (pal.key.with_alpha(120), pal.faint, false),
     };
+    let m = crate::density::metrics();
     if style != Btn::Ghost {
         if hover && style != Btn::Disabled {
             p.shadow(
                 r,
-                8.0,
+                m.radius_md,
                 Point::new(0.0, 2.0),
                 6.0,
                 Color::BLACK.with_alpha(36),
             );
         }
-        p.rounded_rect(r, 8.0, fill);
+        p.rounded_rect(r, m.radius_md, fill);
         if matches!(style, Btn::Accent) {
             p.line(
-                Point::new(r.x() + 8.0, r.y() + 1.0),
-                Point::new(r.right() - 8.0, r.y() + 1.0),
+                Point::new(r.x() + m.radius_md, r.y() + 1.0),
+                Point::new(r.right() - m.radius_md, r.y() + 1.0),
                 1.0,
                 Color::WHITE.with_alpha(110),
             );
         }
         if matches!(style, Btn::Normal | Btn::Selected | Btn::Op) {
-            p.border(r, 8.0, 1.0, pal.border);
+            p.border(r, m.radius_md, 1.0, pal.border);
         }
         if style == Btn::Selected {
-            p.border(r, 8.0, 1.6, CRAB);
+            p.border(r, m.radius_md, 1.6, CRAB);
         }
     } else if hover {
-        p.rounded_rect(r, 8.0, pal.chip);
+        p.rounded_rect(r, m.radius_md, pal.chip);
     }
-    let label = text.fit(label, size, r.width() - 10.0);
+    // Generous horizontal padding (density slider): labels are
+    // fitted inside button_pad_x on both sides, never edge-to-edge.
+    // Explicit settings win; the default (plain `button`) follows
+    // the process-global density sliders.
+    let pad_x = if settings == UiScaleSettings::default() {
+        m.button_pad_x
+    } else {
+        settings.metrics().button_pad_x
+    };
+    let label = text.fit(label, size, (r.width() - pad_x * 2.0).max(8.0));
     text.draw_center(
         p,
         &label,
         r.x() + r.width() / 2.0,
-        r.y() + r.height() / 2.0 + size * 0.36,
+        r.y() + r.height() / 2.0 + text.scaled(size) * 0.36,
         size,
         ink,
         bold,
@@ -700,9 +782,17 @@ pub fn button(
 
 #[allow(dead_code)]
 pub fn chip(text: &Text, p: &mut Painter, label: &str, x: f32, y: f32, pal: &Pal) -> f32 {
-    let w = text.width(label, 11.5) + 18.0;
-    p.rounded_rect(Rect::new(x, y, w, 22.0), 11.0, pal.chip);
-    text.draw(p, label, x + 9.0, y + 15.5, 11.5, pal.muted);
+    let m = crate::density::metrics();
+    let w = text.width(label, 11.5) + m.button_pad_x * 1.5;
+    p.rounded_rect(Rect::new(x, y, w, m.chip_h), m.chip_h / 2.0, pal.chip);
+    text.draw(
+        p,
+        label,
+        x + m.button_pad_x * 0.75,
+        y + m.chip_h / 2.0 + text.scaled(11.5) * 0.36,
+        11.5,
+        pal.muted,
+    );
     w
 }
 
@@ -719,37 +809,48 @@ pub fn tab_strip(
     hover: Point,
     hits: &mut Hits,
 ) -> f32 {
+    let m = crate::density::metrics();
     let mut cx = x;
     for (i, label) in tabs.iter().enumerate() {
-        let w = text.width(label, 13.5) + 30.0;
-        let r = Rect::new(cx, y, w, 34.0);
+        let w = text.width(label, 13.5) + m.button_pad_x * 2.0;
+        let r = Rect::new(cx, y, w, m.tab_h);
         let is_active = i == active;
         if is_active {
-            p.rounded_rect(r, 9.0, pal.card);
-            p.border(r, 9.0, 1.0, pal.border);
-            p.fill_rect(Rect::new(cx + 10.0, y + 31.0, w - 20.0, 3.0), CRAB);
+            p.rounded_rect(r, m.radius_md, pal.card);
+            p.border(r, m.radius_md, 1.0, pal.border);
+            p.fill_rect(
+                Rect::new(
+                    cx + m.space_md,
+                    y + m.tab_h - 3.0,
+                    w - m.space_md * 2.0,
+                    3.0,
+                ),
+                CRAB,
+            );
         } else if r.contains(hover) {
-            p.rounded_rect(r, 9.0, pal.chip);
+            p.rounded_rect(r, m.radius_md, pal.chip);
         }
         text.draw_center(
             p,
             label,
             cx + w / 2.0,
-            y + 22.0,
+            y + m.tab_h / 2.0 + text.scaled(13.5) * 0.36,
             13.5,
             if is_active { pal.ink } else { pal.muted },
             is_active,
         );
         hits.push(r, format!("tab:{i}"));
-        cx += w + 6.0;
+        cx += w + m.space_sm;
     }
-    34.0
+    m.tab_h
 }
 
 /// Section heading inside a card.
 pub fn heading(text: &Text, p: &mut Painter, label: &str, x: f32, y: f32, pal: &Pal) {
-    p.fill_rect(Rect::new(x, y - 11.0, 4.0, 15.0), CRAB);
-    text.draw_bold(p, label, x + 12.0, y, 13.5, pal.ink);
+    let m = crate::density::metrics();
+    let s = text.scaled(13.5);
+    p.fill_rect(Rect::new(x, y - s * 0.82, 4.0, s * 1.12), CRAB);
+    text.draw_bold(p, label, x + m.space_md, y, 13.5, pal.ink);
 }
 
 /// Tone for [`status_pill`].
@@ -764,7 +865,7 @@ pub enum PillTone {
     Danger,
 }
 
-/// A status pill at (`x`, `y`), 22px tall; returns its width so
+/// A status pill at (`x`, `y`), 24px tall; returns its width so
 /// callers can chain pills left to right. `Neutral` renders
 /// exactly like [`chip`]; `Accent` matches the demo-data badge
 /// Clipboard drew inline before this extraction.
@@ -780,11 +881,20 @@ pub fn status_pill(
     match tone {
         PillTone::Neutral => chip(text, p, label, x, y, pal),
         PillTone::Accent => {
-            let w = text.width(label, 11.0) + 18.0;
-            let r = Rect::new(x, y, w, 22.0);
-            p.rounded_rect(r, 11.0, CRAB.with_alpha(36));
-            p.border(r, 11.0, 1.0, CRAB.with_alpha(140));
-            text.draw_center(p, label, x + w / 2.0, y + 15.0, 11.0, CRAB, true);
+            let m = crate::density::metrics();
+            let w = text.width(label, 11.0) + m.button_pad_x * 1.5;
+            let r = Rect::new(x, y, w, m.chip_h);
+            p.rounded_rect(r, m.chip_h / 2.0, CRAB.with_alpha(36));
+            p.border(r, m.chip_h / 2.0, 1.0, CRAB.with_alpha(140));
+            text.draw_center(
+                p,
+                label,
+                x + w / 2.0,
+                y + m.chip_h / 2.0 + text.scaled(11.0) * 0.36,
+                11.0,
+                CRAB,
+                true,
+            );
             w
         }
         PillTone::Good | PillTone::Warn | PillTone::Danger => {
@@ -793,11 +903,20 @@ pub fn status_pill(
                 PillTone::Warn => pal.warn,
                 _ => pal.danger,
             };
-            let w = text.width(label, 11.0) + 18.0;
-            let r = Rect::new(x, y, w, 22.0);
-            p.rounded_rect(r, 11.0, ink.with_alpha(30));
-            p.border(r, 11.0, 1.0, ink.with_alpha(130));
-            text.draw_center(p, label, x + w / 2.0, y + 15.0, 11.0, ink, true);
+            let m = crate::density::metrics();
+            let w = text.width(label, 11.0) + m.button_pad_x * 1.5;
+            let r = Rect::new(x, y, w, m.chip_h);
+            p.rounded_rect(r, m.chip_h / 2.0, ink.with_alpha(30));
+            p.border(r, m.chip_h / 2.0, 1.0, ink.with_alpha(130));
+            text.draw_center(
+                p,
+                label,
+                x + w / 2.0,
+                y + m.chip_h / 2.0 + text.scaled(11.0) * 0.36,
+                11.0,
+                ink,
+                true,
+            );
             w
         }
     }
@@ -819,19 +938,20 @@ pub fn search_bar(
     pal: &Pal,
     text_inset: f32,
 ) {
-    p.rounded_rect(r, 10.0, pal.field);
+    let m = crate::density::metrics();
+    p.rounded_rect(r, m.radius_md, pal.field);
     p.border(
         r,
-        10.0,
+        m.radius_md,
         if focused { 1.8 } else { 1.0 },
         if focused { CRAB } else { pal.border },
     );
     let shown = if query.is_empty() { placeholder } else { query };
     text.draw(
         p,
-        &text.fit(shown, 14.5, r.width() - text_inset - 24.0),
+        &text.fit(shown, 14.5, r.width() - text_inset - m.button_pad_x),
         r.x() + text_inset,
-        r.y() + r.height() / 2.0 + 6.0,
+        r.y() + r.height() / 2.0 + text.scaled(14.5) * 0.36,
         14.5,
         if query.is_empty() { pal.faint } else { pal.ink },
     );
@@ -863,24 +983,36 @@ pub fn draw_dialog(
     pal: &Pal,
 ) -> Rect {
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::BLACK.with_alpha(120));
+    let m = crate::density::metrics();
     let d = dialog_rect(w, h, dw, dh);
     p.shadow(
         d,
-        16.0,
+        m.radius_xl,
         Point::new(0.0, 6.0),
         18.0,
         Color::BLACK.with_alpha(70),
     );
-    p.rounded_rect(d, 16.0, pal.paper);
-    p.border(d, 16.0, 1.0, pal.border);
-    heading(text, p, title, d.x() + 22.0, d.y() + 36.0, pal);
-    let lines = text.wrap(body, 13.5, d.width() - 44.0, 8);
+    p.rounded_rect(d, m.radius_xl, pal.paper);
+    p.border(d, m.radius_xl, 1.0, pal.border);
+    heading(
+        text,
+        p,
+        title,
+        d.x() + m.card_pad,
+        d.y() + m.card_pad + text.scaled(13.5),
+        pal,
+    );
+    let lines = text.wrap(body, 13.5, d.width() - m.card_pad * 2.0, 8);
     for (i, line) in lines.iter().enumerate() {
         text.draw(
             p,
             line,
-            d.x() + 22.0,
-            d.y() + 64.0 + i as f32 * 20.0,
+            d.x() + m.card_pad,
+            d.y()
+                + m.card_pad
+                + text.scaled(13.5)
+                + m.space_lg
+                + i as f32 * text.scaled(13.5) * 1.45,
             13.5,
             pal.muted,
         );
@@ -943,6 +1075,39 @@ mod tests {
         assert_eq!(hits.hit(Point::new(10.0, 90.0)), Some("card-partly"));
         assert_eq!(hits.hit(Point::new(10.0, 110.0)), None);
         assert_eq!(hits.hit(Point::new(10.0, 310.0)), None);
+    }
+
+    #[test]
+    fn button_padding_increased_and_density_aware() {
+        let text = Text::load();
+        let d = UiScaleSettings::default();
+        let w = button_width(&text, "Save", 14.0, d);
+        // 16px padding each side (was a 5px label clip).
+        assert!((w - text.width("Save", 14.0) - 32.0).abs() < 0.01);
+        let compact = UiScaleSettings::new(ui::Density::Compact, 100, 100);
+        let spacious = UiScaleSettings::new(ui::Density::Spacious, 150, 100);
+        assert!(button_width(&text, "Save", 14.0, compact) < w);
+        assert!(button_width(&text, "Save", 14.0, spacious) > w);
+        // Chip/tab geometry follows the global density sliders.
+        let pal = palette(ThemeKind::Light);
+        let mut fb = Framebuffer::new(640, 200);
+        let mut p = Painter::new(&mut fb);
+        let mut hits = Hits::default();
+        crate::density::set_current(crate::UiDensity::preset("large").unwrap());
+        let h = tab_strip(
+            &text,
+            &mut p,
+            10.0,
+            10.0,
+            &["Files", "Settings"],
+            0,
+            &pal,
+            Point::new(-1.0, -1.0),
+            &mut hits,
+        );
+        assert!(h > 36.0, "large preset tab height {h}");
+        assert!(chip(&text, &mut p, "Ready", 10.0, 90.0, &pal) > 60.0);
+        crate::density::set_current(crate::UiDensity::default());
     }
 
     #[test]

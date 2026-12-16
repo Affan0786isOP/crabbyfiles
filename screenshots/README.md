@@ -2,7 +2,7 @@
 
 Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during development, organized by OS function so anyone can review the current state of each surface. Light, Dark and Glass theme variants are included where they were captured.
 
-**277 screenshots, 22.3 MiB total.** Exact duplicates were removed by content hash. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size.
+**301 screenshots.** Exact duplicates were removed by content hash. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size.
 
 ## Index
 
@@ -14,6 +14,7 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 - [apps/task-manager](#appstask-manager) — 3 shots. Crabby Task Manager
 - [apps/terminal](#appsterminal) — 2 shots. Crabby Terminal
 - [apps/text-editor](#appstext-editor) — 1 shots. Crabby Text Editor
+- [density](#density) — 24 shots. Size/density presets (Compact/Default/Spacious/Large) x Light/Dark/Glass, desktop + Settings sliders
 - [file-explorer/archive](#file-explorerarchive) — 4 shots. Archive browsing, creation and compression
 - [file-explorer/file-operations](#file-explorerfile-operations) — 4 shots. Copy/move progress, conflicts, organize and compare
 - [file-explorer/first-run-wizard](#file-explorerfirst-run-wizard) — 4 shots. First-run setup wizard
@@ -987,3 +988,55 @@ Window tiling, overview, Alt-Tab and snap
 
 ### wm-tiling-light.png
 <img src="shell/window-management/wm-tiling-light.png" width="720" alt="wm-tiling-light.png">
+
+## density
+
+Size & density customization QA: Compact / Default / Spacious / Large presets in Light, Dark and Glass, desktop and Settings (Personalization sliders). See `docs/UI_DENSITY.md`. Regenerate with `tools/render-density-screenshots.sh`.
+
+![density/dark/compact-desktop.png](density/dark/compact-desktop.png)
+
+![density/dark/compact-settings.png](density/dark/compact-settings.png)
+
+![density/dark/default-desktop.png](density/dark/default-desktop.png)
+
+![density/dark/default-settings.png](density/dark/default-settings.png)
+
+![density/dark/large-desktop.png](density/dark/large-desktop.png)
+
+![density/dark/large-settings.png](density/dark/large-settings.png)
+
+![density/dark/spacious-desktop.png](density/dark/spacious-desktop.png)
+
+![density/dark/spacious-settings.png](density/dark/spacious-settings.png)
+
+![density/glass/compact-desktop.png](density/glass/compact-desktop.png)
+
+![density/glass/compact-settings.png](density/glass/compact-settings.png)
+
+![density/glass/default-desktop.png](density/glass/default-desktop.png)
+
+![density/glass/default-settings.png](density/glass/default-settings.png)
+
+![density/glass/large-desktop.png](density/glass/large-desktop.png)
+
+![density/glass/large-settings.png](density/glass/large-settings.png)
+
+![density/glass/spacious-desktop.png](density/glass/spacious-desktop.png)
+
+![density/glass/spacious-settings.png](density/glass/spacious-settings.png)
+
+![density/light/compact-desktop.png](density/light/compact-desktop.png)
+
+![density/light/compact-settings.png](density/light/compact-settings.png)
+
+![density/light/default-desktop.png](density/light/default-desktop.png)
+
+![density/light/default-settings.png](density/light/default-settings.png)
+
+![density/light/large-desktop.png](density/light/large-desktop.png)
+
+![density/light/large-settings.png](density/light/large-settings.png)
+
+![density/light/spacious-desktop.png](density/light/spacious-desktop.png)
+
+![density/light/spacious-settings.png](density/light/spacious-settings.png)
