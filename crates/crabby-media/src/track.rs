@@ -5,7 +5,9 @@
 //! Duration is the one field those parsers do not surface, so this
 //! module adds small, defensive, spec-based duration readers of its
 //! own: ID3 `TLEN`, FLAC STREAMINFO (total samples / sample rate),
-//! WAV RIFF (`data` size / byte rate), and MP4/MOV `mvhd`
+//! WAV RIFF (`data` size / byte rate), Ogg final granule (via
+//! [`crate::ogg`], which also supplies Vorbis-comment/OpusTags
+//! tags), and MP4/MOV `mvhd`
 //! (duration / timescale). Truncated or hostile input yields `None`,
 //! never a panic.
 
@@ -115,9 +117,39 @@ impl Track {
     }
 
     /// Overlay ID3v2 / FLAC-Vorbis fields (via crabby-core preview
-    /// parsers) onto filename-derived defaults. Empty tag fields
-    /// never clobber a filename value.
+    /// parsers) or Ogg Vorbis-comment/OpusTags fields (via
+    /// [`crate::ogg`]) onto filename-derived defaults. Empty tag
+    /// fields never clobber a filename value.
     pub fn apply_tags(&mut self, head: &[u8]) {
+        if head.starts_with(b"OggS") {
+            if let Some(info) = crate::ogg::probe_ogg_head(head) {
+                let set = |slot: &mut String, keys: &[&str]| {
+                    for key in keys {
+                        if let Some(v) = info.tag(key) {
+                            if !v.is_empty() {
+                                *slot = v.to_string();
+                                return;
+                            }
+                        }
+                    }
+                };
+                set(&mut self.title, &["TITLE"]);
+                set(&mut self.artist, &["ARTIST", "ALBUMARTIST"]);
+                set(&mut self.album, &["ALBUM"]);
+                set(&mut self.genre, &["GENRE"]);
+                if let Some(v) = info.tag("DATE").or_else(|| info.tag("YEAR")) {
+                    self.year = v.get(..4).and_then(|y| y.parse().ok()).or(self.year);
+                }
+                if let Some(v) = info.tag("TRACKNUMBER") {
+                    self.track_no = v
+                        .split('/')
+                        .next()
+                        .and_then(|n| n.trim().parse().ok())
+                        .or(self.track_no);
+                }
+            }
+            return;
+        }
         let meta = if head.starts_with(b"ID3") {
             crabby_core::preview::parse_id3v2(head)
         } else if head.starts_with(b"fLaC") {
@@ -244,6 +276,11 @@ pub fn duration_from_bytes(data: &[u8], path: &Path) -> Option<f64> {
     }
     if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WAVE".as_slice()) {
         return wav_duration(data);
+    }
+    if data.starts_with(b"OggS") {
+        // Granule duration, only when EOS is inside the window
+        // (a truncated head must not under-report track length).
+        return crate::ogg::probe_ogg_head(data).and_then(|info| info.duration_secs);
     }
     let ext = path
         .extension()
@@ -517,6 +554,41 @@ mod tests {
         mp4.extend_from_slice(&72000u32.to_be_bytes());
         assert_eq!(mp4_duration(&mp4), Some(120.0));
         assert_eq!(mp4_duration(b"junk"), None);
+    }
+
+    #[test]
+    fn ogg_tags_and_duration_from_head() {
+        use crate::ogg::test_fixtures::*;
+        let id = vorbis_id(2, 44_100);
+        let mut comment = b"\x03vorbis".to_vec();
+        comment.extend(comment_body(
+            "crabby-test",
+            &[
+                ("TITLE", "Ogg Title"),
+                ("ARTIST", "Ogg Artist"),
+                ("ALBUM", "Ogg Album"),
+                ("DATE", "2024-05-01"),
+                ("TRACKNUMBER", "7/12"),
+            ],
+            true,
+        ));
+        let mut data = packet_page(7, 0, BOS, 0, &[&id]);
+        data.extend(packet_page(7, 1, 0, 0, &[&comment]));
+        data.extend(packet_page(7, 2, EOS, 132_300, &[&[0u8; 10]]));
+
+        let mut track =
+            Track::from_path(1, PathBuf::from("unknown.ogg"), data.len() as u64).unwrap();
+        track.apply_tags(&data);
+        assert_eq!(track.title, "Ogg Title");
+        assert_eq!(track.artist, "Ogg Artist");
+        assert_eq!(track.album, "Ogg Album");
+        assert_eq!(track.year, Some(2024));
+        assert_eq!(track.track_no, Some(7));
+        assert_eq!(
+            duration_from_bytes(&data, &track.path),
+            Some(3.0),
+            "132300 frames at 44.1 kHz"
+        );
     }
 
     #[test]

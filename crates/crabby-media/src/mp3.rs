@@ -296,6 +296,9 @@ impl Decoder for Mp3Index {
         self.position = frame.min(self.total_samples);
         Ok(())
     }
+    fn decodable(&self) -> bool {
+        false
+    }
     fn read_frames(&mut self, _out: &mut Vec<f32>, _max: usize) -> DecodeResult<usize> {
         Err(DecodeError::Unsupported(
             "MP3 is frame-indexed (duration/seek map) but PCM synthesis is not implemented yet"

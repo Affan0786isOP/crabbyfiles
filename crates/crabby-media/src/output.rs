@@ -1045,8 +1045,8 @@ fn engine_loop(rx: mpsc::Receiver<Command>, shared: Arc<Shared>, mut factory: Si
                             *shared.codec.lock().unwrap() = dec.codec_name().to_string();
                             // Waveform from real decoded peaks, on
                             // its own thread so playback starts
-                            // immediately; MP3 (not synthesized)
-                            // yields None honestly. Generation
+                            // immediately; index-only codecs (MP3,
+                            // Ogg Vorbis/Opus) yield None honestly. Generation
                             // guard drops stale results on track
                             // switch.
                             let generation =
