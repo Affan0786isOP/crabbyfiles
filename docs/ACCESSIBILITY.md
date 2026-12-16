@@ -198,6 +198,60 @@ run on those OSes. Nothing in this document should be read as
   politeness (status changes are not announced). Range values and
   text caret/selection ranges now exist on `A11yNode`.
 
+## Wiring (2026-12-16, morning3/a11y-wiring)
+
+The overnight6 model pieces (focus registry, semantics, AAA
+high-contrast palettes, reduced motion/text scaling) are now
+wired into the surfaces instead of sitting beside them:
+
+- **Shared controller** (`crates/ui/src/a11y_wiring.rs`,
+  `A11ySurface`): one object per surface owning the focus
+  registry, accessibility settings resolution, announcements
+  and sticky/slow/bounce key aids. Entries re-sync per layout
+  with focus preserved by stable `action_id`; the ring honours
+  modality (suppressed after pointer focus) and the user's
+  focus-indicator preference; themes/durations resolve through
+  it so high contrast, reduced transparency, reduced motion
+  and text scale cannot be forgotten per-surface.
+  `publish_semantics` enriches (set position, current markers,
+  orientation), audits, and converts the rich tree; set
+  position/current/shortcut/heading/level/required now fold
+  into the bridge description channel instead of being dropped.
+- **Explorer** (`crates/app/src/a11y.rs`): Tab/Shift+Tab route
+  through the registry (tabs and sidebar places are roving
+  groups — one Tab stop each, arrows move inside; the file
+  list keeps its roving row), Alt+letter access keys focus
+  controls (Alt+N new tab, Alt+B back, Alt+F forward, Alt+U
+  up, Alt+R refresh, Alt+D address, Alt+E search, Alt+H show
+  hidden, Alt+S settings), arrows on non-list controls move
+  focus spatially/groupwise instead of moving the file
+  selection, pointer clicks record pointer modality, and the
+  focus ring uses the Settings focus-highlight thickness/
+  always-visible preference. Settings > Accessibility > High
+  contrast now actually applies (Desert for light themes,
+  Night Sky for dark/glass, AAA, opaque) live, as do focus
+  highlight and large pointer. The published tree goes through
+  the semantics layer (set position/current/shortcuts reach
+  AT), the status bar is a polite live region, and navigation
+  queues a live-region announcement.
+- **Suite UI** (`crates/crabby-suite-ui/src/a11y.rs`,
+  `SuiteA11y`): the click-hit registry is the single source
+  for pointer, keyboard and AT. `Hits::push_semantic` carries
+  label/role/state/access-key/group/shortcut; `SuiteA11y`
+  syncs hits into focus entries + a semantics tree, routes
+  Tab/arrows/Home/End/PageUp/PageDown/Alt+letter/Enter/Space,
+  paints the modality-aware ring, and resolves palette/theme
+  with high contrast (AAA, opaque), reduced transparency,
+  reduced motion and text scale from the shared settings file
+  (`SuiteA11y::load`). Suite apps still have to adopt
+  `push_semantic` + key routing per app — the shared path
+  exists and is tested, per-app adoption is the remaining
+  work, and plain `push` controls are flagged by the audit.
+
+Still owed, unchanged: **no verification with a real screen
+reader** (Orca/Accerciser, Narrator, VoiceOver). Nothing here
+claims it.
+
 ## Ranked gaps (2026-12-15, after bridges slice)
 
 1. **No real-AT verification anywhere.** Orca/Accerciser, Narrator,

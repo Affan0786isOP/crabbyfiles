@@ -633,11 +633,21 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
     app.settings.dual = false;
     app.view = ViewMode::List;
     app.settings.theme_pref = match theme_name {
-        "dark" => crate::settings::ThemePref::Dark,
+        "dark" | "high-contrast" => crate::settings::ThemePref::Dark,
         "glass" => crate::settings::ThemePref::Glass,
         _ => crate::settings::ThemePref::Light,
     };
+    // Accessibility screenshot variants: deterministic settings
+    // regardless of the persisted record.
+    app.settings.high_contrast = theme_name == "high-contrast";
+    app.settings.focus_highlight = theme_name == "high-contrast";
+    app.settings.reduce_motion = true;
+    if theme_name == "large-text" {
+        app.settings.text_scale_pct = 150;
+    }
     app.theme = app.settings.theme();
+    app.sync_a11y_surface();
+    app.apply_reduce_motion();
     // Reload the main pane after the dual reset above (a persisted
     // dual setting may have loaded pane B instead) and clear the
     // stale "dual pane on" status.
@@ -761,6 +771,16 @@ pub(crate) fn render_scene(out: &Path, scene: &str, theme_name: &str) -> bool {
                 session,
                 crash_log: None,
             });
+        }
+        "a11y-focus" => {
+            // Keyboard focus on the search field via its Alt+E
+            // access key, first row selected: the focus ring,
+            // selection and status bar are the shot.
+            if let Some(first) = app.visible_entry(0).cloned() {
+                app.tab().selected = HashSet::from([first.path]);
+            }
+            app.handle_access_key('e', w, h);
+            app.tab().status = "Keyboard focus: Search (Alt+E)".to_string();
         }
         _ => return false,
     }

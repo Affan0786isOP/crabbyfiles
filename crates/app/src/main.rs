@@ -731,6 +731,10 @@ struct App {
     nearby_send_label: String,
     nearby_net: NearbyNet,
     kb_focus: Option<FocusTarget>,
+    /// Shared accessibility controller (focus registry, settings
+    /// resolution, announcements): see `a11y.rs` wiring.
+    a11y_surface: ui::A11ySurface,
+    a11y_started: Instant,
     index: Option<crabby_core::FileIndex>,
     index_status: String,
     index_rx: Option<std::sync::mpsc::Receiver<IndexMsg>>,
@@ -850,6 +854,14 @@ impl App {
             nearby_send_label: String::new(),
             nearby_net: NearbyNet::new(&settings.device_name, settings.visibility.announces()),
             kb_focus: None,
+            a11y_surface: ui::A11ySurface::new(
+                settings.a11y_settings(),
+                ui::SystemPreferences {
+                    reduced_motion: settings::system_reduce_motion(),
+                    ..Default::default()
+                },
+            ),
+            a11y_started: Instant::now(),
             index: None,
             index_status: String::new(),
             index_rx: None,
@@ -1264,6 +1276,11 @@ impl App {
         self.reload();
         self.sync_address();
         self.focus = Focus::None;
+        // Live-region announcement: screen readers speak the new
+        // folder instead of leaving the user to guess where
+        // navigation landed.
+        let here = self.tab_ref().current.display().to_string();
+        self.announce(here, false);
     }
 
     fn go_history(&mut self, delta: isize) {
@@ -3595,6 +3612,36 @@ impl App {
             self.cycle_focus(!mods.shift, w, h);
             return false;
         }
+        // Alt+letter access keys (Alt+D address, Alt+E search,
+        // Alt+B back, ...): focus the mnemonic control. Text
+        // fields keep Alt for the IME/OS, so only when no field
+        // is being edited.
+        if mods.alt && !mods.primary() && self.focus == Focus::None {
+            if let Key::Char(c) = key {
+                if self.handle_access_key(c, w, h) {
+                    return false;
+                }
+            }
+        }
+        // Arrows on a non-list control move keyboard focus
+        // (roving tabs/places, spatial toolbar/sidebar) instead
+        // of moving the file selection underneath it.
+        if self.focus == Focus::None
+            && matches!(self.kb_focus, Some(t) if !matches!(t, FocusTarget::Row(_)))
+        {
+            let dir = match key {
+                Key::Left => Some(ui::NavDirection::Left),
+                Key::Right => Some(ui::NavDirection::Right),
+                Key::Up => Some(ui::NavDirection::Up),
+                Key::Down => Some(ui::NavDirection::Down),
+                _ => None,
+            };
+            if let Some(dir) = dir {
+                if self.handle_focus_arrow(dir, w, h) {
+                    return false;
+                }
+            }
+        }
         // Global shortcuts
         if let Some(shortcut) = tab_shortcut(key, mods) {
             match shortcut {
@@ -4371,6 +4418,12 @@ fn main() {
             "{}",
             a11y::format_a11y_dump(&app.build_a11y_tree(width as f32, height as f32))
         );
+        for issue in app.audit_a11y_tree(width as f32, height as f32) {
+            println!(
+                "a11y-audit {:?} {} {}: {}",
+                issue.severity, issue.code, issue.path, issue.message
+            );
+        }
     }
     let mut fb = Framebuffer::new(phys.0, phys.1);
     let mut gpu_present = gpu_present::GpuPresent::new();
@@ -4423,6 +4476,7 @@ fn main() {
                     button,
                     modifiers,
                 }) => {
+                    let kb_before = app.kb_focus;
                     app.on_mouse_down(
                         x,
                         y,
@@ -4433,6 +4487,15 @@ fn main() {
                         &text,
                         &mut *window,
                     );
+                    // Focus followed the pointer: record the
+                    // modality so the ring stays hidden until
+                    // keyboard/AT focus (focus-visible), unless
+                    // the user enabled the persistent highlight.
+                    if button == MouseButton::Left && app.kb_focus != kb_before {
+                        if let Some(target) = app.kb_focus {
+                            app.note_pointer_focus(target, width as f32, height as f32);
+                        }
+                    }
                     dirty = true;
                 }
                 Some(Event::MouseMove { x, y, .. }) => {
