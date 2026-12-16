@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""Prose-vs-code drift checker for the distro docs.
+
+The dated sections of docs/DISTRO.md are a build log: counts and
+claims there were true when written and are not re-checked.
+What must never drift is the *current-state* prose a reader
+acts on today:
+
+- the `<!-- current-state:start -->` blocks in docs/DISTRO.md
+  and docs/DISTRO_INSTALLER.md,
+- packaging/distro/README.md and packaging/distro/PERSISTENCE.md
+  (current-state documents end to end),
+- the header comment of packaging/distro/build-iso.sh.
+
+Checked against the tree, not against other prose:
+
+- every "<n> binaries" claim in those surfaces equals the
+  packaging/suite-apps.tsv catalog count;
+- the crabby-installer "<n> tests" claim equals the #[test]
+  count in crates/crabby-installer/src/;
+- no stale claim survives in a current surface (installer "not
+  in prototype", CI "not added yet", "GRUB splash unthemed",
+  persistence "design only", Firefox shipped, ...);
+- required honest claims are present and backed by files:
+  installer dry-run, persistence setup refused with no --yes,
+  opt-in LUKS persistent entry, QEMU persistence harness +
+  fixtures exist and are named in the docs, LUKS QEMU and
+  real-USB proof still owed, manual-only CI with the
+  persistence boot test behind an explicit dispatch input;
+- mechanism strings agree across hook/probe/harness/docs
+  (persistence-encryption=luks, the CRABBY_PERSIST_* markers,
+  first-boot-done), and the package list really carries
+  live-boot and really omits xterm/firefox.
+
+Usage: check-doc-drift.py [--root DIR] [--self-test]
+--self-test copies the checked surfaces to a temp tree, proves
+the clean tree passes and that a mutated binary count and a
+reintroduced stale claim are both caught.
+Exit 1 with one line per drift.
+"""
+import pathlib
+import re
+import shutil
+import sys
+import tempfile
+
+CURRENT_BLOCK = re.compile(
+    r"<!-- current-state:start -->(.*?)<!-- current-state:end -->", re.S)
+
+STALE = [
+    "not in prototype",
+    "not added yet",
+    "no installer",
+    "grub splash unthemed",
+    "design only",
+    "not enabled in the iso",
+    "ci-distro-iso.yml.draft",
+    "firefox esr (optional",
+    "when the crabby shell layer exists",
+    "tint2",
+]
+
+# (file, required substrings, case-insensitive)
+REQUIRED = [
+    ("packaging/distro/README.md",
+     ["dry-run", "qemu-persistence-test.sh", "fixtures",
+      "persistence setup is refused", "not a public distro"]),
+    ("packaging/distro/PERSISTENCE.md",
+     ["/home/crabby union", "persistence-encryption=luks",
+      "qemu-persistence-test.sh", "fixtures/persistence",
+      "no `--yes`", "real usb", "not implemented"]),
+    ("docs/DISTRO.md",
+     ["dry-run", "qemu-persistence-test.sh", "current state"]),
+    ("docs/DISTRO_INSTALLER.md",
+     ["dry-run only", "qemu-persistence-test.sh", "execute_real"]),
+]
+
+
+def read(root, rel):
+    path = root / rel
+    return path.read_text() if path.is_file() else None
+
+
+def current_surfaces(root):
+    """(name, text) for every prose surface that must be current."""
+    surfaces = []
+    for rel in ("docs/DISTRO.md", "docs/DISTRO_INSTALLER.md"):
+        text = read(root, rel)
+        if text is None:
+            surfaces.append((rel, None))
+            continue
+        blocks = CURRENT_BLOCK.findall(text)
+        surfaces.append((rel + " [current-state block]",
+                         "\n".join(blocks) if blocks else None))
+    for rel in ("packaging/distro/README.md",
+                "packaging/distro/PERSISTENCE.md"):
+        surfaces.append((rel, read(root, rel)))
+    build = read(root, "packaging/distro/build-iso.sh")
+    header = None
+    if build is not None:
+        header = "\n".join(l for l in build.splitlines()
+                           if l.startswith("#"))
+    surfaces.append(("packaging/distro/build-iso.sh [header]", header))
+    return surfaces
+
+
+def check(root):
+    problems = []
+
+    def fail(msg):
+        problems.append(msg)
+
+    # --- ground truth from the tree ---
+    catalog = read(root, "packaging/suite-apps.tsv")
+    if catalog is None:
+        return ["packaging/suite-apps.tsv missing"]
+    binaries = sum(1 for line in catalog.splitlines()
+                   if line.strip() and not line.startswith("#")
+                   and not line.startswith("id\t"))
+    installer_tests = 0
+    src = root / "crates/crabby-installer/src"
+    if src.is_dir():
+        for rs in src.glob("*.rs"):
+            installer_tests += rs.read_text().count("#[test]")
+
+    surfaces = current_surfaces(root)
+    for name, text in surfaces:
+        if text is None:
+            fail(f"{name}: missing file or current-state block")
+            continue
+        for claim in re.findall(r"(\d+) binaries", text):
+            if int(claim) != binaries:
+                fail(f"{name}: claims {claim} binaries, "
+                     f"catalog has {binaries}")
+        lowered = " ".join(text.lower().split())
+        for stale in STALE:
+            if stale in lowered:
+                fail(f"{name}: stale claim {stale!r} in current prose")
+
+    # At least one surface must state the count, so deleting the
+    # claim cannot silently pass.
+    if not any(text and f"{binaries} binaries" in text
+               for _, text in surfaces):
+        fail(f"no current surface states the catalog count "
+             f"({binaries} binaries)")
+
+    # Installer test count claim (whole doc: its Tests section
+    # is current-state prose even outside the block).
+    installer_doc = read(root, "docs/DISTRO_INSTALLER.md") or ""
+    claims = re.findall(r"cargo test -p crabby-installer` — (\d+) tests",
+                        installer_doc)
+    if not claims:
+        fail("docs/DISTRO_INSTALLER.md: no installer test-count claim")
+    elif int(claims[0]) != installer_tests:
+        fail(f"docs/DISTRO_INSTALLER.md: claims {claims[0]} installer "
+             f"tests, source has {installer_tests} #[test]")
+
+    for rel, needles in REQUIRED:
+        text = read(root, rel)
+        if text is None:
+            fail(f"{rel}: missing")
+            continue
+        lowered = " ".join(text.lower().split())
+        for needle in needles:
+            if needle.lower() not in lowered:
+                fail(f"{rel}: required claim missing: {needle!r}")
+
+    # --- claims backed by files / mechanism strings ---
+    hook = read(root, "packaging/distro/live-build/config/hooks/normal/"
+                      "0910-crabby-boot-menu.hook.binary") or ""
+    if "persistence persistence-encryption=luks" not in hook:
+        fail("boot-menu hook no longer derives the LUKS persistent entry "
+             "the docs describe")
+    probe = read(root, "packaging/distro/live-build/config/includes.chroot"
+                       "/usr/local/bin/crabby-boot-smoke") or ""
+    harness = read(root, "packaging/distro/qemu-persistence-test.sh")
+    if harness is None:
+        fail("packaging/distro/qemu-persistence-test.sh missing "
+             "(docs name it as the persistence QEMU harness)")
+        harness = ""
+    for marker in ("CRABBY_PERSIST_WRITE_OK", "CRABBY_PERSIST_CHECK_OK",
+                   "CRABBY_PERSIST_ABSENT_OK", "CRABBY_PERSIST_FAIL"):
+        if marker not in probe:
+            fail(f"guest probe does not emit {marker}")
+        if marker not in harness:
+            fail(f"QEMU persistence harness does not assert {marker}")
+    if "first-boot-done" not in probe:
+        fail("guest probe no longer checks the first-boot-done marker")
+    for rel in ("packaging/distro/fixtures/persistence/persistence.conf",
+                "packaging/distro/fixtures/boot-menu/grub.cfg",
+                "packaging/distro/fixtures/boot-menu/isolinux-live.cfg",
+                "packaging/distro/check-persistence.py"):
+        if read(root, rel) is None:
+            fail(f"{rel} missing (docs/validator reference it)")
+    fixture = read(root, "packaging/distro/fixtures/persistence/"
+                         "persistence.conf")
+    if fixture is not None and fixture != "/home/crabby union\n":
+        fail("persistence fixture conf is not exactly the home-only line")
+
+    workflow = read(root, ".github/workflows/distro-iso.yml") or ""
+    if "workflow_dispatch" not in workflow:
+        fail("distro-iso.yml is no longer manual-dispatch (docs say it is)")
+    if "qemu-boot-test.sh" not in workflow:
+        fail("distro-iso.yml no longer QEMU-boot-tests (docs say it does)")
+    if "qemu-persistence-test.sh" in workflow \
+            and "run_persistence" not in workflow:
+        fail("persistence QEMU test runs in CI without the explicit "
+             "run_persistence dispatch input the docs promise")
+
+    packages = read(root, "packaging/distro/live-build/config/"
+                          "package-lists/crabby.list.chroot") or ""
+    pkg_lines = {l.strip() for l in packages.splitlines()
+                 if l.strip() and not l.startswith("#")}
+    if "live-boot" not in pkg_lines:
+        fail("package list lost live-boot (persistence mechanism)")
+    for banned in ("xterm", "firefox", "firefox-esr"):
+        if banned in pkg_lines:
+            fail(f"package list ships {banned} (docs say it does not)")
+
+    build = read(root, "packaging/distro/build-iso.sh") or ""
+    bootappend = re.search(r'--bootappend-live "([^"]*)"', build)
+    if bootappend and ("persistence" in bootappend.group(1)
+                       or "crabby.smoke" in bootappend.group(1)):
+        fail("default bootappend carries persistence/smoke "
+             "(docs promise opt-in only)")
+
+    return problems
+
+
+SELF_TEST_FILES = [
+    "packaging/suite-apps.tsv",
+    "docs/DISTRO.md",
+    "docs/DISTRO_INSTALLER.md",
+    "packaging/distro/README.md",
+    "packaging/distro/PERSISTENCE.md",
+    "packaging/distro/build-iso.sh",
+    "packaging/distro/qemu-persistence-test.sh",
+    "packaging/distro/check-persistence.py",
+    "packaging/distro/fixtures/persistence/persistence.conf",
+    "packaging/distro/fixtures/boot-menu/grub.cfg",
+    "packaging/distro/fixtures/boot-menu/isolinux-live.cfg",
+    "packaging/distro/live-build/config/hooks/normal/"
+    "0910-crabby-boot-menu.hook.binary",
+    "packaging/distro/live-build/config/includes.chroot"
+    "/usr/local/bin/crabby-boot-smoke",
+    "packaging/distro/live-build/config/package-lists/crabby.list.chroot",
+    ".github/workflows/distro-iso.yml",
+]
+
+
+def self_test(root):
+    with tempfile.TemporaryDirectory() as tmp:
+        tree = pathlib.Path(tmp)
+        for rel in SELF_TEST_FILES:
+            dest = tree / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(root / rel, dest)
+        src = tree / "crates/crabby-installer/src"
+        src.mkdir(parents=True)
+        for rs in (root / "crates/crabby-installer/src").glob("*.rs"):
+            shutil.copyfile(rs, src / rs.name)
+
+        clean = check(tree)
+        assert not clean, f"self-test clean tree drifted: {clean}"
+
+        readme = tree / "packaging/distro/README.md"
+        original = readme.read_text()
+        mutated = re.sub(r"\d+ binaries", "999 binaries", original, count=1)
+        assert mutated != original, "self-test found no count to mutate"
+        readme.write_text(mutated)
+        caught = check(tree)
+        assert any("999 binaries" in p for p in caught), \
+            f"self-test missed a wrong binary count: {caught}"
+
+        readme.write_text(original + "\nInstaller: not in prototype.\n")
+        caught = check(tree)
+        assert any("stale claim" in p for p in caught), \
+            f"self-test missed a stale claim: {caught}"
+    print("doc-drift self-test: clean tree passes, wrong count "
+          "and stale claim both caught")
+    return 0
+
+
+def main():
+    args = sys.argv[1:]
+    root = pathlib.Path(__file__).resolve().parents[2]
+    if "--root" in args:
+        root = pathlib.Path(args[args.index("--root") + 1])
+    if "--self-test" in args:
+        return self_test(root)
+    problems = check(root)
+    for problem in problems:
+        print(f"FAIL: doc drift: {problem}")
+    if problems:
+        return 1
+    print("doc drift: current-state prose matches catalog, tests, "
+          "hook, probe, harness, workflow and package list")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

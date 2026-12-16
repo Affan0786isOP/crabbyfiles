@@ -15,11 +15,20 @@
 #    idempotently on a fixture tree and stays a no-op without it
 #  - boot-smoke unit/script gated on crabby.smoke=1 only; the
 #    normal bootappend never carries smoke/persistence flags
-#  - persistence design checker accepts the template and rejects
-#    full-root/bind/outside-home confs; opt-in persistent boot
-#    entry (LUKS, home-only) is added by the boot-menu hook while
-#    the default entry stays non-persistent; the setup wrapper
-#    refuses the destructive step (dry-run prototype)
+#  - persistence design checker accepts the fixture conf and
+#    rejects the bad fixtures (full-root/bind/outside-home/
+#    duplicate/malformed/empty/traversal); opt-in persistent
+#    boot entry (LUKS, home-only) is added by the boot-menu hook
+#    over checked-in menu fixtures while the default entry stays
+#    non-persistent; the setup wrapper refuses the destructive
+#    step (dry-run prototype); the guest persistence probe
+#    (write/check/absent) is fixture-tested against a temp home
+#    and the QEMU persistence harness builds+verifies its
+#    labelled ext4 fixture image in --dry-run (no ISO boot here)
+#  - prose drift: check-doc-drift.py proves the current-state
+#    docs match the catalog count, installer test count, hook,
+#    probe/harness markers, workflow and package list, and its
+#    --self-test proves a wrong count / stale claim is caught
 #  - installer prototype ships in the catalog (NoDisplay) with a
 #    visible live-session "Install Crabby Linux" entry; the
 #    first-boot hook prefers crabby-installer --first-boot and
@@ -134,7 +143,12 @@ for f in \
   "$CFG/includes.chroot/usr/local/bin/crabby-boot-smoke" \
   "$CFG/includes.chroot/etc/systemd/system/crabby-boot-smoke.service" \
   "$DISTRO/qemu-boot-test.sh" \
+  "$DISTRO/qemu-persistence-test.sh" \
   "$DISTRO/check-persistence.py" \
+  "$DISTRO/check-doc-drift.py" \
+  "$DISTRO/fixtures/persistence/persistence.conf" \
+  "$DISTRO/fixtures/boot-menu/grub.cfg" \
+  "$DISTRO/fixtures/boot-menu/isolinux-live.cfg" \
   "$DISTRO/PERSISTENCE.md" \
   "$CFG/package-lists/crabby.list.chroot"; do
   [ -f "$f" ] || err "missing $f"
@@ -168,7 +182,7 @@ grep -q 'prototype' \
 
 # --- shell syntax ---
 for f in "$DISTRO/build-iso.sh" "$DISTRO/validate-distro.sh" "$DISTRO/stage-suite.sh" \
-         "$DISTRO/qemu-boot-test.sh" \
+         "$DISTRO/qemu-boot-test.sh" "$DISTRO/qemu-persistence-test.sh" \
          "$CFG/includes.chroot/usr/local/bin/crabby-boot-smoke" \
          "$CFG/includes.chroot/etc/skel/.config/openbox/autostart" \
          "$CFG/includes.chroot/usr/local/bin/crabby-first-boot" \
@@ -288,9 +302,8 @@ GRUB_TMP=$(mktemp -d)
 mkdir -p "$GRUB_TMP/boot/grub/themes/crabby" "$GRUB_TMP/isolinux"
 cp "$CFG/includes.binary/boot/grub/themes/crabby/theme.txt" \
    "$GRUB_TMP/boot/grub/themes/crabby/"
-printf 'set timeout=5\nmenuentry "Debian GNU/Linux live" {\n  linux /live/vmlinuz boot=live components hostname=crabby username=crabby\n  initrd /live/initrd.img\n}\n' \
-  > "$GRUB_TMP/boot/grub/grub.cfg"
-printf 'menu title Debian\nlabel live\n  kernel /live/vmlinuz\n  append boot=live components hostname=crabby username=crabby\n' > "$GRUB_TMP/isolinux/live.cfg"
+cp "$DISTRO/fixtures/boot-menu/grub.cfg" "$GRUB_TMP/boot/grub/grub.cfg"
+cp "$DISTRO/fixtures/boot-menu/isolinux-live.cfg" "$GRUB_TMP/isolinux/live.cfg"
 (cd "$GRUB_TMP" && sh "$CFG/hooks/normal/0910-crabby-boot-menu.hook.binary" \
   && sh "$CFG/hooks/normal/0910-crabby-boot-menu.hook.binary")
 grep -qx 'set theme=/boot/grub/themes/crabby/theme.txt' "$GRUB_TMP/boot/grub/grub.cfg" \
@@ -351,31 +364,97 @@ if grep -Eq 'bootappend-live.*persistence' "$DISTRO/build-iso.sh"; then
 fi
 echo "boot smoke: gated on crabby.smoke=1, enabled, normal boot untouched"
 
-# --- persistence design checker (read-only) ---
+# --- persistence checker over checked-in fixtures (read-only) ---
 python3 "$DISTRO/check-persistence.py" >/dev/null \
   || err "persistence template rejected by its own checker"
-PERSIST_TMP=$(mktemp -d)
-printf '/ union\n' > "$PERSIST_TMP/root.conf"
-printf '/home/crabby bind\n' > "$PERSIST_TMP/bind.conf"
-printf '/etc union\n' > "$PERSIST_TMP/etc.conf"
-printf '/home/crabby union\n' > "$PERSIST_TMP/good.conf"
-for bad in root bind etc; do
-  if python3 "$DISTRO/check-persistence.py" "$PERSIST_TMP/$bad.conf" >/dev/null 2>&1; then
-    err "persistence checker accepted $bad.conf"
+python3 "$DISTRO/check-persistence.py" \
+  "$DISTRO/fixtures/persistence/persistence.conf" >/dev/null \
+  || err "persistence checker rejected the fixture home-only conf"
+for bad in root-union bind outside-home duplicate malformed empty traversal; do
+  if python3 "$DISTRO/check-persistence.py" \
+      "$DISTRO/fixtures/persistence/$bad.conf" >/dev/null 2>&1; then
+    err "persistence checker accepted fixtures/persistence/$bad.conf"
   fi
 done
-python3 "$DISTRO/check-persistence.py" "$PERSIST_TMP/good.conf" >/dev/null \
-  || err "persistence checker rejected the home-only conf"
-rm -rf "$PERSIST_TMP"
-grep -q 'design only' "$DISTRO/PERSISTENCE.md" \
-  || err "PERSISTENCE.md must state it is design only (not enabled)"
+grep -q 'setup still refused' "$DISTRO/PERSISTENCE.md" \
+  || err "PERSISTENCE.md must state destructive setup is still refused"
 PERSIST_SETUP="$CFG/includes.chroot/usr/local/bin/crabby-persistence-setup"
 sh "$PERSIST_SETUP" --plan | grep -q 'REFUSED' \
   || err "persistence setup wrapper does not refuse the destructive step"
 if sh "$PERSIST_SETUP" --yes >/dev/null 2>&1; then
   err "persistence setup wrapper accepted --yes (must not exist)"
 fi
-echo "persistence: home-only template ok, root/bind/outside-home rejected, setup refused (dry-run)"
+echo "persistence: fixture conf ok, 7 bad fixtures rejected, setup refused (dry-run)"
+
+# --- guest persistence probe (fixture home, no poweroff) ---
+# Exercises the exact script the QEMU harness drives in-guest:
+# absent on a fresh home, write, check with the same token, and
+# the three refusal shapes (wrong token, persistence param on
+# the absent boot, missing persistence param on write). The
+# smoke flag alone must never enable persistence.
+PROBE_TMP=$(mktemp -d)
+mkdir -p "$PROBE_TMP/home"
+probe() { # cmdline -> stdout marker
+  printf '%s\n' "$1" > "$PROBE_TMP/cmdline"
+  CRABBY_SMOKE_CMDLINE_FILE="$PROBE_TMP/cmdline" \
+  CRABBY_PERSIST_HOME="$PROBE_TMP/home" \
+  CRABBY_SMOKE_SERIAL="$PROBE_TMP/serial" \
+  CRABBY_SMOKE_NO_POWEROFF=1 \
+    sh "$CFG/includes.chroot/usr/local/bin/crabby-boot-smoke" 2>/dev/null
+}
+BASE="boot=live components hostname=crabby username=crabby crabby.smoke=1"
+[ "$(probe "$BASE crabby.persistprobe=absent crabby.persisttoken=tok-1")" \
+    = "CRABBY_PERSIST_ABSENT_OK" ] \
+  || err "probe absent on fresh home did not report ABSENT_OK"
+[ "$(probe "$BASE crabby.persistprobe=write crabby.persisttoken=tok-1 persistence persistence-encryption=none")" \
+    = "CRABBY_PERSIST_WRITE_OK" ] \
+  || err "probe write did not report WRITE_OK"
+[ "$(cat "$PROBE_TMP/home/.crabby-persistence-probe")" = "tok-1" ] \
+  || err "probe write left no token marker in home"
+[ -e "$PROBE_TMP/home/.config/crabby/first-boot-done" ] \
+  || err "probe write left no first-boot-done marker"
+[ "$(probe "$BASE crabby.persistprobe=check crabby.persisttoken=tok-1 persistence persistence-encryption=none")" \
+    = "CRABBY_PERSIST_CHECK_OK" ] \
+  || err "probe check did not report CHECK_OK"
+case "$(probe "$BASE crabby.persistprobe=check crabby.persisttoken=wrong persistence")" in
+  CRABBY_PERSIST_FAIL:*) ;;
+  *) err "probe check accepted a wrong token" ;;
+esac
+case "$(probe "$BASE crabby.persistprobe=absent crabby.persisttoken=tok-1 persistence")" in
+  CRABBY_PERSIST_FAIL:*) ;;
+  *) err "probe absent accepted the persistence param" ;;
+esac
+case "$(probe "$BASE crabby.persistprobe=write crabby.persisttoken=tok-1")" in
+  CRABBY_PERSIST_FAIL:*) ;;
+  *) err "probe write accepted a boot without the persistence param" ;;
+esac
+rm -rf "$PROBE_TMP"
+echo "persistence probe: absent/write/check ok, wrong-token and param misuse refused"
+
+# --- QEMU persistence harness: dry-run image construction ---
+# Proves the labelled ext4 fixture image builds and reads back
+# (label + conf) without root; it does NOT prove a built ISO
+# persists -- that is the harness's three-boot run, manual/CI
+# opt-in (see PERSISTENCE.md). LUKS mode must refuse, not fake.
+HARNESS_TMP=$(mktemp -d)
+if sh "$DISTRO/qemu-persistence-test.sh" --dry-run "$HARNESS_TMP" \
+    > "$HARNESS_TMP/dry-run.log" 2>&1; then
+  grep -q 'DRY-RUN OK' "$HARNESS_TMP/dry-run.log" \
+    || err "persistence harness dry-run did not report DRY-RUN OK"
+  [ -s "$HARNESS_TMP/persistence.img" ] \
+    || err "persistence harness dry-run built no image"
+else
+  err "persistence harness --dry-run failed: $(cat "$HARNESS_TMP/dry-run.log")"
+fi
+if sh "$DISTRO/qemu-persistence-test.sh" --luks >/dev/null 2>&1; then
+  err "persistence harness --luks succeeded (LUKS test is not implemented)"
+fi
+rm -rf "$HARNESS_TMP"
+echo "persistence harness: dry-run image ok, --luks refuses (not implemented)"
+
+# --- prose drift (current-state docs vs tree) ---
+python3 "$DISTRO/check-doc-drift.py" || FAIL=1
+python3 "$DISTRO/check-doc-drift.py" --self-test || FAIL=1
 
 if [ "$FAIL" != 0 ]; then echo "validate-distro: FAILED" >&2; exit 1; fi
 echo "validate-distro: OK"
