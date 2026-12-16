@@ -1,7 +1,8 @@
 //! Local persistence and markdown import/export.
 //!
 //! The store file is a small line-oriented text format
-//! (`crabby-notes-store v1`): one record per line, tab-separated
+//! (`crabby-notes-store v2`; v1 files without revision records
+//! still load): one record per line, tab-separated
 //! fields, backslash escaping for tabs/newlines/backslashes inside
 //! field values. It is diff-friendly, needs no dependencies, and
 //! loads strictly: unknown versions, malformed lines, duplicate
@@ -18,7 +19,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use crate::model::{normalize_tag, Attachment, Id, Note, Notebook, Store};
+use crate::model::{normalize_tag, Attachment, Id, Note, NoteRevision, Notebook, Store};
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -81,7 +82,8 @@ fn unescape(s: &str) -> Result<String> {
     Ok(out)
 }
 
-const HEADER: &str = "crabby-notes-store\tv1";
+const HEADER: &str = "crabby-notes-store\tv2";
+const HEADER_V1: &str = "crabby-notes-store\tv1";
 
 pub fn serialize_store(store: &Store) -> String {
     let mut out = String::new();
@@ -112,6 +114,13 @@ pub fn serialize_store(store: &Store) -> String {
             escape(&note.title),
         ));
         out.push_str(&format!("body\t{}\t{}\n", note.id, escape(&note.body)));
+        // v2: one record per tag (tags may contain commas, which the
+        // v1 comma-joined field above cannot represent exactly; the
+        // joined field is kept only so the file stays skimmable and
+        // is ignored when reading v2).
+        for tag in &note.tags {
+            out.push_str(&format!("note-tag\t{}\t{}\n", note.id, escape(tag)));
+        }
         for att in &note.attachments {
             out.push_str(&format!(
                 "attachment\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
@@ -123,6 +132,25 @@ pub fn serialize_store(store: &Store) -> String {
                 escape(&att.file_name),
                 escape(&att.relative_path),
             ));
+        }
+    }
+    for revision in &store.revisions {
+        out.push_str(&format!(
+            "revision\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            revision.id,
+            revision.note_id,
+            revision.saved_at,
+            revision
+                .notebook_id
+                .map(|i| i.to_string())
+                .unwrap_or_else(|| "-".into()),
+            escape(&revision.title),
+            escape(&revision.body),
+        ));
+        // One record per tag: tags may contain commas, so a joined
+        // field would not round-trip exactly.
+        for tag in &revision.tags {
+            out.push_str(&format!("revision-tag\t{}\t{}\n", revision.id, escape(tag)));
         }
     }
     out
@@ -144,14 +172,17 @@ fn parse_flag(s: &str) -> Result<bool> {
 
 pub fn deserialize_store(text: &str) -> Result<Store> {
     let mut lines = text.lines();
-    match lines.next() {
-        Some(HEADER) => {}
+    let version2 = match lines.next() {
+        // v1 files predate revision history; they load with an
+        // empty history and are rewritten as v2 on the next save.
+        Some(HEADER) => true,
+        Some(HEADER_V1) => false,
         other => {
             return Err(fmt_err(format!(
                 "expected {HEADER:?} header, got {other:?}"
             )))
         }
-    }
+    };
     let mut store = Store::new();
     let mut seen_ids: HashSet<Id> = HashSet::new();
     let mut claim_id = |id: Id| -> Result<()> {
@@ -192,12 +223,17 @@ pub fn deserialize_store(text: &str) -> Result<Store> {
                 } else {
                     Some(parse_u64(fields[2], "notebook ref")?)
                 };
-                let tags_raw = unescape(fields[8])?;
-                let mut tags: Vec<String> = tags_raw
-                    .split(',')
-                    .map(normalize_tag)
-                    .filter(|t| !t.is_empty())
-                    .collect();
+                // v1: comma-joined tags. v2: exact `note-tag`
+                // records follow; the joined field is ignored.
+                let mut tags: Vec<String> = if version2 {
+                    Vec::new()
+                } else {
+                    unescape(fields[8])?
+                        .split(',')
+                        .map(normalize_tag)
+                        .filter(|t| !t.is_empty())
+                        .collect()
+                };
                 tags.sort();
                 tags.dedup();
                 store.notes.push(Note {
@@ -243,6 +279,47 @@ pub fn deserialize_store(text: &str) -> Result<Store> {
                     .ok_or_else(|| at(format!("attachment for unknown note {note_id}")))?;
                 note.attachments.push(att);
             }
+            "note-tag" if fields.len() == 3 => {
+                let id = parse_u64(fields[1], "note-tag note id")?;
+                let tag = unescape(fields[2])?;
+                let note = store
+                    .notes
+                    .iter_mut()
+                    .find(|n| n.id == id)
+                    .ok_or_else(|| at(format!("note-tag for unknown note {id}")))?;
+                if !note.tags.contains(&tag) {
+                    note.tags.push(tag);
+                    note.tags.sort();
+                }
+            }
+            "revision" if fields.len() == 7 => {
+                let id = parse_u64(fields[1], "revision id")?;
+                claim_id(id)?;
+                let notebook_id = if fields[4] == "-" {
+                    None
+                } else {
+                    Some(parse_u64(fields[4], "revision notebook ref")?)
+                };
+                store.revisions.push(NoteRevision {
+                    id,
+                    note_id: parse_u64(fields[2], "revision note ref")?,
+                    saved_at: parse_i64(fields[3], "revision saved_at")?,
+                    notebook_id,
+                    title: unescape(fields[5])?,
+                    body: unescape(fields[6])?,
+                    tags: Vec::new(),
+                });
+            }
+            "revision-tag" if fields.len() == 3 => {
+                let id = parse_u64(fields[1], "revision-tag revision id")?;
+                let tag = unescape(fields[2])?;
+                let revision = store
+                    .revisions
+                    .iter_mut()
+                    .find(|r| r.id == id)
+                    .ok_or_else(|| at(format!("revision-tag for unknown revision {id}")))?;
+                revision.tags.push(tag);
+            }
             other => return Err(at(format!("unknown or malformed record {other:?}"))),
         }
     }
@@ -258,6 +335,25 @@ pub fn deserialize_store(text: &str) -> Result<Store> {
                 return Err(fmt_err(format!(
                     "note {} references missing notebook {nb}",
                     note.id
+                )));
+            }
+        }
+    }
+    // Revisions must belong to a real note (and notebook, if set),
+    // or history would point at content that no longer exists.
+    let note_ids: HashSet<Id> = store.notes.iter().map(|n| n.id).collect();
+    for revision in &store.revisions {
+        if !note_ids.contains(&revision.note_id) {
+            return Err(fmt_err(format!(
+                "revision {} references missing note {}",
+                revision.id, revision.note_id
+            )));
+        }
+        if let Some(nb) = revision.notebook_id {
+            if !notebook_ids.contains(&nb) {
+                return Err(fmt_err(format!(
+                    "revision {} references missing notebook {nb}",
+                    revision.id
                 )));
             }
         }
@@ -532,6 +628,35 @@ mod tests {
         let back = deserialize_store(&serialize_store(&s)).unwrap();
         assert_eq!(back.note(id).unwrap().title, "Tab\tand\\slash");
         assert_eq!(back.note(id).unwrap().body, "line1\nline2\t\\end");
+    }
+
+    #[test]
+    fn revisions_roundtrip_and_v1_files_still_load() {
+        let mut s = Store::new();
+        let nb = s.create_notebook("Work", 0x2f6fed);
+        let id = s.create_note("Draft", "alpha\n", Some(nb), 1_000);
+        s.add_tag(id, "deep,work", 1_000);
+        s.set_body(id, "beta\n", 2_000); // snapshots the original
+        assert_eq!(s.revisions_for(id).len(), 1);
+        let back = deserialize_store(&serialize_store(&s)).unwrap();
+        assert_eq!(back, s);
+        assert_eq!(
+            back.revisions_for(id)[0].tags,
+            vec!["deep,work".to_string()],
+            "comma tags round-trip via revision-tag records"
+        );
+
+        // A v1 file (no revision records) loads with empty history.
+        let v1 = "crabby-notes-store\tv1\nnext-id\t3\nnotebook\t1\t2f6fed\tWork\nnote\t2\t1\t0\t0\t0\t100\t100\t\tOld note\nbody\t2\tfrom v1\n";
+        let loaded = deserialize_store(v1).unwrap();
+        assert_eq!(loaded.notes.len(), 1);
+        assert!(loaded.revisions.is_empty());
+        // ...and reserializes as v2.
+        assert!(serialize_store(&loaded).starts_with(HEADER));
+
+        // Dangling revision references are corruption, not history.
+        let dangling = format!("{HEADER}\nnext-id\t9\nrevision\t5\t7\t100\t-\tT\tbody\n");
+        assert!(deserialize_store(&dangling).is_err());
     }
 
     #[test]

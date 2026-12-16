@@ -1,0 +1,498 @@
+//! Local persistence for the whole [`CalendarStore`].
+//!
+//! The store file is a small line-oriented text format
+//! (`crabby-calendar-store v1`), mirroring the notes store: one
+//! record per line, tab-separated fields, backslash escaping for
+//! tabs/newlines/backslashes inside text fields. It is
+//! dependency-free and loads strictly: unknown versions, malformed
+//! lines, duplicate calendar/event ids, sub-records for unknown
+//! events and events pointing at a missing calendar are errors,
+//! never silent data loss.
+//!
+//! Wall-clock times are stored as epoch seconds *treating the wall
+//! time as UTC* (the event's [`TimeZone`] is stored alongside, so
+//! floating, fixed-offset, UTC and named-unresolved zones all
+//! round-trip exactly; nothing is converted). Recurrence uses the
+//! same RRULE text as ICS export ([`crate::ics::format_rrule`]), so
+//! the two formats cannot drift apart.
+//!
+//! Saves are atomic: write `<path>.tmp`, fsync, rename over
+//! `<path>`. A crash mid-save leaves either the old or the new
+//! store, never a torn one.
+
+use std::collections::HashSet;
+use std::fmt;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use crate::datetime::{DateTime, TimeZone, TzKind};
+use crate::ics::{format_rrule, parse_rrule};
+use crate::model::{Calendar, CalendarStore, Event, EventStatus, Reminder, ReminderAction};
+
+#[derive(Debug)]
+pub enum StoreError {
+    Io(std::io::Error),
+    Format(String),
+}
+
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            StoreError::Io(e) => write!(f, "{e}"),
+            StoreError::Format(m) => write!(f, "invalid calendar store file: {m}"),
+        }
+    }
+}
+impl std::error::Error for StoreError {}
+impl From<std::io::Error> for StoreError {
+    fn from(e: std::io::Error) -> Self {
+        StoreError::Io(e)
+    }
+}
+
+type Result<T> = std::result::Result<T, StoreError>;
+
+fn fmt_err(msg: impl Into<String>) -> StoreError {
+    StoreError::Format(msg.into())
+}
+
+// ----- field escaping (same scheme as the notes store) -----
+fn escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn unescape(s: &str) -> Result<String> {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                other => return Err(fmt_err(format!("bad escape \\{:?}", other))),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Ok(out)
+}
+
+const HEADER: &str = "crabby-calendar-store\tv1";
+
+fn status_name(status: EventStatus) -> &'static str {
+    match status {
+        EventStatus::Confirmed => "CONFIRMED",
+        EventStatus::Tentative => "TENTATIVE",
+        EventStatus::Cancelled => "CANCELLED",
+    }
+}
+
+fn tz_kind_name(kind: TzKind) -> &'static str {
+    match kind {
+        TzKind::Utc => "utc",
+        TzKind::FixedOffset => "fixed",
+        TzKind::Floating => "floating",
+        TzKind::NamedUnresolved => "named",
+    }
+}
+
+pub fn serialize_store(store: &CalendarStore) -> String {
+    let mut out = String::new();
+    out.push_str(HEADER);
+    out.push('\n');
+    for cal in &store.calendars {
+        out.push_str(&format!(
+            "calendar\t{}\t{}\t{}\t{}\t{}\n",
+            escape(&cal.id),
+            cal.visible as u8,
+            cal.default_reminder_minutes
+                .map(|m| m.to_string())
+                .unwrap_or_else(|| "-".into()),
+            escape(&cal.color_hex),
+            escape(&cal.name),
+        ));
+    }
+    for event in &store.events {
+        out.push_str(&format!(
+            "event\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            escape(&event.id),
+            escape(&event.calendar_id),
+            event.all_day as u8,
+            status_name(event.status),
+            event.start.epoch_seconds_as_utc(),
+            event.end.epoch_seconds_as_utc(),
+            tz_kind_name(event.timezone.kind),
+            event.timezone.offset_minutes,
+            escape(&event.timezone.id),
+            escape(&event.title),
+            escape(&event.location),
+            escape(&event.description),
+        ));
+        if let Some(rule) = &event.recurrence {
+            out.push_str(&format!(
+                "rrule\t{}\t{}\n",
+                escape(&event.id),
+                format_rrule(rule)
+            ));
+        }
+        for ex in &event.exdates {
+            out.push_str(&format!(
+                "exdate\t{}\t{}\n",
+                escape(&event.id),
+                ex.epoch_seconds_as_utc()
+            ));
+        }
+        for r in &event.rdates {
+            out.push_str(&format!(
+                "rdate\t{}\t{}\n",
+                escape(&event.id),
+                r.epoch_seconds_as_utc()
+            ));
+        }
+        for reminder in &event.reminders {
+            out.push_str(&format!(
+                "reminder\t{}\t{}\t{}\n",
+                escape(&event.id),
+                reminder.minutes_before,
+                reminder.action.ics_name(),
+            ));
+        }
+        for attendee in &event.attendees {
+            out.push_str(&format!(
+                "attendee\t{}\t{}\n",
+                escape(&event.id),
+                escape(attendee)
+            ));
+        }
+    }
+    out
+}
+
+fn parse_i64(s: &str, what: &str) -> Result<i64> {
+    s.parse().map_err(|_| fmt_err(format!("bad {what}: {s:?}")))
+}
+fn parse_flag(s: &str) -> Result<bool> {
+    match s {
+        "0" => Ok(false),
+        "1" => Ok(true),
+        _ => Err(fmt_err(format!("bad flag: {s:?}"))),
+    }
+}
+fn parse_wall(s: &str, what: &str) -> Result<DateTime> {
+    Ok(DateTime::from_epoch_seconds_utc(parse_i64(s, what)?))
+}
+
+pub fn deserialize_store(text: &str) -> Result<CalendarStore> {
+    let mut lines = text.lines();
+    match lines.next() {
+        Some(HEADER) => {}
+        other => {
+            return Err(fmt_err(format!(
+                "expected {HEADER:?} header, got {other:?}"
+            )))
+        }
+    }
+    let mut store = CalendarStore::new();
+    let mut calendar_ids: HashSet<String> = HashSet::new();
+    let mut event_ids: HashSet<String> = HashSet::new();
+
+    for (index, line) in lines.enumerate() {
+        let lineno = index + 2;
+        if line.is_empty() {
+            continue;
+        }
+        let fields: Vec<&str> = line.split('\t').collect();
+        let at = |e: StoreError| fmt_err(format!("line {lineno}: {e}"));
+        // Sub-records attach to an already-seen event (the writer
+        // always emits them right after their event).
+        let event_mut = |store: &mut CalendarStore, raw_id: &str| -> Result<String> {
+            let id = unescape(raw_id).map_err(&at)?;
+            if store.event(&id).is_none() {
+                return Err(at(fmt_err(format!("record for unknown event {id:?}"))));
+            }
+            Ok(id)
+        };
+        match fields[0] {
+            "calendar" if fields.len() == 6 => {
+                let id = unescape(fields[1]).map_err(&at)?;
+                if id.is_empty() || !calendar_ids.insert(id.clone()) {
+                    return Err(at(fmt_err(format!(
+                        "duplicate or empty calendar id {id:?}"
+                    ))));
+                }
+                let default_reminder_minutes = if fields[3] == "-" {
+                    None
+                } else {
+                    Some(parse_i64(fields[3], "default reminder").map_err(&at)?)
+                };
+                store.calendars.push(Calendar {
+                    id,
+                    visible: parse_flag(fields[2]).map_err(&at)?,
+                    default_reminder_minutes,
+                    color_hex: unescape(fields[4]).map_err(&at)?,
+                    name: unescape(fields[5]).map_err(&at)?,
+                });
+            }
+            "event" if fields.len() == 13 => {
+                let id = unescape(fields[1]).map_err(&at)?;
+                if id.is_empty() || !event_ids.insert(id.clone()) {
+                    return Err(at(fmt_err(format!("duplicate or empty event id {id:?}"))));
+                }
+                let status = match fields[4] {
+                    "CONFIRMED" => EventStatus::Confirmed,
+                    "TENTATIVE" => EventStatus::Tentative,
+                    "CANCELLED" => EventStatus::Cancelled,
+                    other => return Err(at(fmt_err(format!("bad status {other:?}")))),
+                };
+                let kind = match fields[7] {
+                    "utc" => TzKind::Utc,
+                    "fixed" => TzKind::FixedOffset,
+                    "floating" => TzKind::Floating,
+                    "named" => TzKind::NamedUnresolved,
+                    other => return Err(at(fmt_err(format!("bad timezone kind {other:?}")))),
+                };
+                let offset_minutes = parse_i64(fields[8], "timezone offset").map_err(&at)?;
+                if !(-24 * 60..=24 * 60).contains(&offset_minutes) {
+                    return Err(at(fmt_err(format!(
+                        "timezone offset out of range: {offset_minutes}"
+                    ))));
+                }
+                store.events.push(Event {
+                    id,
+                    calendar_id: unescape(fields[2]).map_err(&at)?,
+                    all_day: parse_flag(fields[3]).map_err(&at)?,
+                    status,
+                    start: parse_wall(fields[5], "event start").map_err(&at)?,
+                    end: parse_wall(fields[6], "event end").map_err(&at)?,
+                    timezone: TimeZone {
+                        id: unescape(fields[9]).map_err(&at)?,
+                        offset_minutes: offset_minutes as i32,
+                        kind,
+                    },
+                    title: unescape(fields[10]).map_err(&at)?,
+                    location: unescape(fields[11]).map_err(&at)?,
+                    description: unescape(fields[12]).map_err(&at)?,
+                    recurrence: None,
+                    exdates: Vec::new(),
+                    rdates: Vec::new(),
+                    reminders: Vec::new(),
+                    attendees: Vec::new(),
+                });
+            }
+            "rrule" if fields.len() == 3 => {
+                let id = event_mut(&mut store, fields[1])?;
+                let rule =
+                    parse_rrule(fields[2], lineno).map_err(|e| at(fmt_err(e.to_string())))?;
+                let event = store.events.iter_mut().find(|e| e.id == id).unwrap();
+                if event.recurrence.is_some() {
+                    return Err(at(fmt_err(format!("duplicate rrule for event {id:?}"))));
+                }
+                event.recurrence = Some(rule);
+            }
+            "exdate" | "rdate" if fields.len() == 3 => {
+                let id = event_mut(&mut store, fields[1])?;
+                let when = parse_wall(fields[2], fields[0]).map_err(&at)?;
+                let event = store.events.iter_mut().find(|e| e.id == id).unwrap();
+                if fields[0] == "exdate" {
+                    event.exdates.push(when);
+                } else {
+                    event.rdates.push(when);
+                }
+            }
+            "reminder" if fields.len() == 4 => {
+                let id = event_mut(&mut store, fields[1])?;
+                let minutes_before = parse_i64(fields[2], "reminder minutes").map_err(&at)?;
+                let action = match fields[3] {
+                    "DISPLAY" | "EMAIL" | "AUDIO" => ReminderAction::from_ics_name(fields[3]),
+                    other => return Err(at(fmt_err(format!("bad reminder action {other:?}")))),
+                };
+                store
+                    .events
+                    .iter_mut()
+                    .find(|e| e.id == id)
+                    .unwrap()
+                    .reminders
+                    .push(Reminder {
+                        minutes_before,
+                        action,
+                    });
+            }
+            "attendee" if fields.len() == 3 => {
+                let id = event_mut(&mut store, fields[1])?;
+                let attendee = unescape(fields[2]).map_err(&at)?;
+                store
+                    .events
+                    .iter_mut()
+                    .find(|e| e.id == id)
+                    .unwrap()
+                    .attendees
+                    .push(attendee);
+            }
+            other => {
+                return Err(at(fmt_err(format!(
+                    "unknown or malformed record {other:?}"
+                ))))
+            }
+        }
+    }
+
+    // Referential integrity: every event must land in a real
+    // calendar, or it would silently vanish from the views.
+    for event in &store.events {
+        if !calendar_ids.contains(&event.calendar_id) {
+            return Err(fmt_err(format!(
+                "event {:?} references missing calendar {:?}",
+                event.id, event.calendar_id
+            )));
+        }
+    }
+    Ok(store)
+}
+
+/// Atomic save: write `<path>.tmp`, fsync, rename over `<path>`.
+pub fn save_store(store: &CalendarStore, path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    let mut tmp: PathBuf = path.to_path_buf();
+    tmp.as_mut_os_string().push(".tmp");
+    {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(serialize_store(store).as_bytes())?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+pub fn load_store(path: &Path) -> Result<CalendarStore> {
+    let text = std::fs::read_to_string(path)?;
+    deserialize_store(&text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::datetime::{Date, Weekday};
+    use crate::demo::demo_store;
+    use crate::model::{Frequency, RecurrenceRule, WeekdayRule};
+
+    fn dt(y: i32, m: u32, day: u32, h: u32, min: u32) -> DateTime {
+        DateTime::at(Date::new(y, m, day).unwrap(), h, min)
+    }
+
+    #[test]
+    fn demo_store_roundtrips_losslessly() {
+        let store = demo_store(Date::new(2026, 12, 15).unwrap());
+        let back = deserialize_store(&serialize_store(&store)).unwrap();
+        assert_eq!(back, store);
+    }
+
+    #[test]
+    fn every_field_survives() {
+        let mut store = CalendarStore::new();
+        let mut cal = Calendar::new("work\tid", "Work\nTeam", "#2563EB");
+        cal.visible = false;
+        cal.default_reminder_minutes = None;
+        store.add_calendar(cal);
+        let mut event = Event::new(
+            "ev\\1",
+            "work\tid",
+            "Review\t\"Q4\"\nplan",
+            dt(2026, 12, 15, 9, 30),
+            dt(2026, 12, 15, 10, 45),
+        );
+        event.description = "line1\r\nline2 \\ end".into();
+        event.location = "Room\t4".into();
+        event.timezone = TimeZone::named_unresolved("America/New_York");
+        event.status = EventStatus::Tentative;
+        let mut rule = RecurrenceRule::every(Frequency::Monthly, 2);
+        rule.count = Some(6);
+        rule.by_weekday = vec![WeekdayRule::nth(-1, Weekday::Fri)];
+        rule.by_month = vec![1, 7];
+        event.recurrence = Some(rule);
+        event.exdates = vec![dt(2027, 1, 29, 9, 30)];
+        event.rdates = vec![dt(2026, 12, 20, 9, 30)];
+        event.reminders = vec![
+            Reminder::display(15),
+            Reminder {
+                minutes_before: -5,
+                action: ReminderAction::Email,
+            },
+        ];
+        event.attendees = vec!["a@example.com".into(), "B\tC".into()];
+        store.add_event(event);
+        // All-day + fixed-offset + cancelled, second calendar.
+        store.add_calendar(Calendar::new("home", "Personal", "#F06423"));
+        let mut holiday =
+            Event::all_day("h1", "home", "Holiday", Date::new(2026, 12, 25).unwrap(), 2);
+        holiday.timezone = TimeZone::fixed(330);
+        holiday.status = EventStatus::Cancelled;
+        store.add_event(holiday);
+
+        let back = deserialize_store(&serialize_store(&store)).unwrap();
+        assert_eq!(back, store);
+        // The named zone is still honestly unresolved after reload.
+        let loaded = back.event("ev\\1").unwrap();
+        assert_eq!(loaded.timezone.kind, TzKind::NamedUnresolved);
+        assert!(!loaded.timezone.offset_is_known());
+    }
+
+    #[test]
+    fn rejects_corruption() {
+        assert!(deserialize_store("").is_err());
+        assert!(deserialize_store("crabby-calendar-store\tv99\n").is_err());
+        let dup_cal =
+            format!("{HEADER}\ncalendar\ta\t1\t15\t#111111\tA\ncalendar\ta\t1\t15\t#222222\tB\n");
+        assert!(deserialize_store(&dup_cal).is_err(), "duplicate calendar");
+        let dangling = format!(
+            "{HEADER}\nevent\te1\tmissing\t0\tCONFIRMED\t0\t3600\tfloating\t0\tFloating\tT\t\t\n"
+        );
+        assert!(deserialize_store(&dangling).is_err(), "missing calendar");
+        let orphan_sub = format!("{HEADER}\nreminder\tnope\t15\tDISPLAY\n");
+        assert!(deserialize_store(&orphan_sub).is_err(), "unknown event");
+        let bad_status = format!(
+            "{HEADER}\ncalendar\ta\t1\t-\t#111111\tA\nevent\te1\ta\t0\tMAYBE\t0\t3600\tfloating\t0\tFloating\tT\t\t\n"
+        );
+        assert!(deserialize_store(&bad_status).is_err(), "bad status");
+        let dup_rrule = format!(
+            "{HEADER}\ncalendar\ta\t1\t-\t#111111\tA\nevent\te1\ta\t0\tCONFIRMED\t0\t3600\tfloating\t0\tFloating\tT\t\t\nrrule\te1\tFREQ=DAILY\nrrule\te1\tFREQ=WEEKLY\n"
+        );
+        assert!(deserialize_store(&dup_rrule).is_err(), "duplicate rrule");
+        // Errors name the line so a hand-edited file is fixable.
+        let err = deserialize_store(&orphan_sub).unwrap_err().to_string();
+        assert!(err.contains("line 2"), "{err}");
+    }
+
+    #[test]
+    fn save_and_load_file_atomically() {
+        let dir = std::env::temp_dir().join(format!("crabby-calendar-test-{}", std::process::id()));
+        let path = dir.join("nested").join("store.crabby");
+        let store = demo_store(Date::new(2026, 12, 15).unwrap());
+        save_store(&store, &path).unwrap();
+        assert_eq!(load_store(&path).unwrap(), store);
+        let mut tmp = path.clone();
+        tmp.as_mut_os_string().push(".tmp");
+        assert!(!tmp.exists(), "temp file renamed away");
+        // Overwriting an existing store works too.
+        let empty = CalendarStore::new();
+        save_store(&empty, &path).unwrap();
+        assert_eq!(load_store(&path).unwrap(), empty);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
