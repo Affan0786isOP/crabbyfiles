@@ -1,0 +1,477 @@
+//! Linear-framebuffer text console (GOP).
+//!
+//! Deliberately minimal: a 5x7 bitmap font (uppercase only; lowercase
+//! is folded to uppercase), integer scaling, wrapping, and scrolling
+//! by copying pixel rows. This is a boot console, not a terminal: no
+//! ANSI escapes, no cursor addressing, no Unicode. The real text
+//! stack (shaping, fonts, the Crabby UI engine) is userspace work
+//! that sits on top of a GPU driver that does not exist yet; see
+//! `../../docs/DRIVERS.md`.
+//!
+//! The console operates on a `&mut [u32]` pixel slice supplied by the
+//! caller, which is what makes it host-testable: tests render into a
+//! heap-free stack array and assert on pixels. The boot crate builds
+//! that slice from the GOP framebuffer address (the one unsafe step,
+//! quarantined there).
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixelFormat {
+    /// GOP format 0: bytes R,G,B,X -> u32 0xXXBBGGRR on little-endian.
+    Rgbx,
+    /// GOP format 1: bytes B,G,R,X -> u32 0xXXRRGGBB on little-endian.
+    Bgrx,
+}
+
+impl PixelFormat {
+    pub fn from_gop(v: u32) -> Option<Self> {
+        match v {
+            0 => Some(PixelFormat::Rgbx),
+            1 => Some(PixelFormat::Bgrx),
+            _ => None, // bitmask / BltOnly: unsupported, serial-only boot
+        }
+    }
+
+    pub fn pack(&self, r: u8, g: u8, b: u8) -> u32 {
+        match self {
+            PixelFormat::Rgbx => (b as u32) << 16 | (g as u32) << 8 | r as u32,
+            PixelFormat::Bgrx => (r as u32) << 16 | (g as u32) << 8 | b as u32,
+        }
+    }
+}
+
+pub const GLYPH_W: usize = 5;
+pub const GLYPH_H: usize = 7;
+/// Character cell size in glyph units, including 1px spacing.
+pub const CELL_W: usize = GLYPH_W + 1;
+pub const CELL_H: usize = GLYPH_H + 2;
+
+pub struct FramebufferConsole<'a> {
+    pixels: &'a mut [u32],
+    width: usize,
+    height: usize,
+    stride: usize,
+    scale: usize,
+    fg: u32,
+    bg: u32,
+    col: usize,
+    row: usize,
+}
+
+impl<'a> FramebufferConsole<'a> {
+    /// `pixels.len()` must be at least `stride * height`; extra is
+    /// ignored. Returns `None` on impossible geometry instead of
+    /// panicking, because early boot has nowhere to panic *to*.
+    pub fn new(
+        pixels: &'a mut [u32],
+        width: usize,
+        height: usize,
+        stride: usize,
+        format: PixelFormat,
+    ) -> Option<Self> {
+        if width == 0 || height == 0 || stride < width {
+            return None;
+        }
+        if pixels.len() < stride.checked_mul(height)? {
+            return None;
+        }
+        // Pick a scale that keeps text readable on both 800x600 QEMU
+        // defaults and 4K panels: aim for ~100 columns.
+        let scale = (width / (CELL_W * 100)).clamp(1, 4);
+        let fg = format.pack(0xE8, 0xE8, 0xE8);
+        let bg = format.pack(0x10, 0x14, 0x1A);
+        let mut c = FramebufferConsole {
+            pixels,
+            width,
+            height,
+            stride,
+            scale,
+            fg,
+            bg,
+            col: 0,
+            row: 0,
+        };
+        c.clear();
+        Some(c)
+    }
+
+    pub fn cols(&self) -> usize {
+        self.width / (CELL_W * self.scale)
+    }
+    pub fn rows(&self) -> usize {
+        self.height / (CELL_H * self.scale)
+    }
+    pub fn scale(&self) -> usize {
+        self.scale
+    }
+
+    pub fn clear(&mut self) {
+        for y in 0..self.height {
+            let row = &mut self.pixels[y * self.stride..y * self.stride + self.width];
+            row.fill(self.bg);
+        }
+        self.col = 0;
+        self.row = 0;
+    }
+
+    fn put_pixel(&mut self, x: usize, y: usize, color: u32) {
+        if x < self.width && y < self.height {
+            self.pixels[y * self.stride + x] = color;
+        }
+    }
+
+    fn fill_rect(&mut self, x: usize, y: usize, w: usize, h: usize, color: u32) {
+        for dy in 0..h {
+            for dx in 0..w {
+                self.put_pixel(x + dx, y + dy, color);
+            }
+        }
+    }
+
+    fn draw_char_at(&mut self, ch: char, col: usize, row: usize) {
+        let glyph = glyph(ch);
+        let x0 = col * CELL_W * self.scale;
+        let y0 = row * CELL_H * self.scale;
+        // Paint the whole cell background first so overwriting (after
+        // scroll/wrap) never leaves ghost pixels.
+        self.fill_rect(x0, y0, CELL_W * self.scale, CELL_H * self.scale, self.bg);
+        for (gy, line) in glyph.iter().enumerate() {
+            for (gx, px) in line.bytes().enumerate() {
+                if px == b'#' {
+                    self.fill_rect(
+                        x0 + gx * self.scale,
+                        y0 + gy * self.scale,
+                        self.scale,
+                        self.scale,
+                        self.fg,
+                    );
+                }
+            }
+        }
+    }
+
+    fn scroll_up(&mut self) {
+        let cell_h = CELL_H * self.scale;
+        if self.height <= cell_h {
+            self.clear();
+            return;
+        }
+        let src = cell_h * self.stride;
+        let len = (self.height - cell_h) * self.stride;
+        self.pixels.copy_within(src..src + len, 0);
+        for y in (self.height - cell_h)..self.height {
+            let row = &mut self.pixels[y * self.stride..y * self.stride + self.width];
+            row.fill(self.bg);
+        }
+    }
+
+    fn newline(&mut self) {
+        self.col = 0;
+        if self.row + 1 >= self.rows().max(1) {
+            self.scroll_up();
+        } else {
+            self.row += 1;
+        }
+    }
+
+    pub fn write_char(&mut self, ch: char) {
+        match ch {
+            '\n' => self.newline(),
+            '\r' => self.col = 0,
+            '\t' => {
+                let next = (self.col / 8 + 1) * 8;
+                while self.col < next {
+                    self.write_char(' ');
+                }
+            }
+            c => {
+                if self.cols() == 0 || self.rows() == 0 {
+                    return;
+                }
+                if self.col >= self.cols() {
+                    self.newline();
+                }
+                self.draw_char_at(c, self.col, self.row);
+                self.col += 1;
+            }
+        }
+    }
+
+    pub fn write_str(&mut self, s: &str) {
+        for ch in s.chars() {
+            self.write_char(ch);
+        }
+    }
+}
+
+impl core::fmt::Write for FramebufferConsole<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        FramebufferConsole::write_str(self, s);
+        Ok(())
+    }
+}
+
+/// 5x7 glyphs, `#` = lit pixel. Lowercase folds to uppercase;
+/// anything unknown renders as `?`. Hand-drawn for this prototype
+/// (no font license encumbrance, no external asset).
+fn glyph(ch: char) -> [&'static str; GLYPH_H] {
+    match ch.to_ascii_uppercase() {
+        'A' => [
+            " ### ", "#   #", "#   #", "#####", "#   #", "#   #", "#   #",
+        ],
+        'B' => [
+            "#### ", "#   #", "#   #", "#### ", "#   #", "#   #", "#### ",
+        ],
+        'C' => [
+            " ####", "#    ", "#    ", "#    ", "#    ", "#    ", " ####",
+        ],
+        'D' => [
+            "###  ", "#  # ", "#   #", "#   #", "#   #", "#  # ", "###  ",
+        ],
+        'E' => [
+            "#####", "#    ", "#    ", "#### ", "#    ", "#    ", "#####",
+        ],
+        'F' => [
+            "#####", "#    ", "#    ", "#### ", "#    ", "#    ", "#    ",
+        ],
+        'G' => [
+            " ####", "#    ", "#    ", "#  ##", "#   #", "#   #", " ### ",
+        ],
+        'H' => [
+            "#   #", "#   #", "#   #", "#####", "#   #", "#   #", "#   #",
+        ],
+        'I' => [
+            "#####", "  #  ", "  #  ", "  #  ", "  #  ", "  #  ", "#####",
+        ],
+        'J' => [
+            "#####", "    #", "    #", "    #", "    #", "#   #", " ### ",
+        ],
+        'K' => [
+            "#   #", "#  # ", "# #  ", "##   ", "# #  ", "#  # ", "#   #",
+        ],
+        'L' => [
+            "#    ", "#    ", "#    ", "#    ", "#    ", "#    ", "#####",
+        ],
+        'M' => [
+            "#   #", "## ##", "# # #", "# # #", "#   #", "#   #", "#   #",
+        ],
+        'N' => [
+            "#   #", "##  #", "# # #", "#  ##", "#   #", "#   #", "#   #",
+        ],
+        'O' => [
+            " ### ", "#   #", "#   #", "#   #", "#   #", "#   #", " ### ",
+        ],
+        'P' => [
+            "#### ", "#   #", "#   #", "#### ", "#    ", "#    ", "#    ",
+        ],
+        'Q' => [
+            " ### ", "#   #", "#   #", "#   #", "# # #", "#  # ", " ## #",
+        ],
+        'R' => [
+            "#### ", "#   #", "#   #", "#### ", "# #  ", "#  # ", "#   #",
+        ],
+        'S' => [
+            " ####", "#    ", "#    ", " ### ", "    #", "    #", "#### ",
+        ],
+        'T' => [
+            "#####", "  #  ", "  #  ", "  #  ", "  #  ", "  #  ", "  #  ",
+        ],
+        'U' => [
+            "#   #", "#   #", "#   #", "#   #", "#   #", "#   #", " ### ",
+        ],
+        'V' => [
+            "#   #", "#   #", "#   #", "#   #", "#   #", " # # ", "  #  ",
+        ],
+        'W' => [
+            "#   #", "#   #", "#   #", "# # #", "# # #", "## ##", "#   #",
+        ],
+        'X' => [
+            "#   #", " # # ", "  #  ", "  #  ", "  #  ", " # # ", "#   #",
+        ],
+        'Y' => [
+            "#   #", "#   #", " # # ", "  #  ", "  #  ", "  #  ", "  #  ",
+        ],
+        'Z' => [
+            "#####", "    #", "   # ", "  #  ", " #   ", "#    ", "#####",
+        ],
+        '0' => [
+            " ### ", "#  ##", "# # #", "##  #", "#   #", "#   #", " ### ",
+        ],
+        '1' => [
+            "  #  ", " ##  ", "# #  ", "  #  ", "  #  ", "  #  ", "#####",
+        ],
+        '2' => [
+            " ### ", "#   #", "    #", "   # ", "  #  ", " #   ", "#####",
+        ],
+        '3' => [
+            "#####", "   # ", "  #  ", "   # ", "    #", "#   #", " ### ",
+        ],
+        '4' => [
+            "   # ", "  ## ", " # # ", "#  # ", "#####", "   # ", "   # ",
+        ],
+        '5' => [
+            "#####", "#    ", "#### ", "    #", "    #", "#   #", " ### ",
+        ],
+        '6' => [
+            " ### ", "#    ", "#    ", "#### ", "#   #", "#   #", " ### ",
+        ],
+        '7' => [
+            "#####", "    #", "   # ", "  #  ", "  #  ", "  #  ", "  #  ",
+        ],
+        '8' => [
+            " ### ", "#   #", "#   #", " ### ", "#   #", "#   #", " ### ",
+        ],
+        '9' => [
+            " ### ", "#   #", "#   #", " ####", "    #", "    #", " ### ",
+        ],
+        ' ' => [
+            "     ", "     ", "     ", "     ", "     ", "     ", "     ",
+        ],
+        '.' => [
+            "     ", "     ", "     ", "     ", "     ", " ##  ", " ##  ",
+        ],
+        ',' => [
+            "     ", "     ", "     ", "     ", " ##  ", " ##  ", "#    ",
+        ],
+        ':' => [
+            "     ", " ##  ", " ##  ", "     ", " ##  ", " ##  ", "     ",
+        ],
+        ';' => [
+            "     ", " ##  ", " ##  ", "     ", " ##  ", " ##  ", "#    ",
+        ],
+        '!' => [
+            "  #  ", "  #  ", "  #  ", "  #  ", "  #  ", "     ", "  #  ",
+        ],
+        '?' => [
+            " ### ", "#   #", "    #", "   # ", "  #  ", "     ", "  #  ",
+        ],
+        '-' => [
+            "     ", "     ", "     ", "#####", "     ", "     ", "     ",
+        ],
+        '_' => [
+            "     ", "     ", "     ", "     ", "     ", "     ", "#####",
+        ],
+        '/' => [
+            "    #", "   # ", "   # ", "  #  ", " #   ", " #   ", "#    ",
+        ],
+        '\\' => [
+            "#    ", " #   ", " #   ", "  #  ", "   # ", "   # ", "    #",
+        ],
+        '(' => [
+            "   # ", "  #  ", " #   ", " #   ", " #   ", "  #  ", "   # ",
+        ],
+        ')' => [
+            " #   ", "  #  ", "   # ", "   # ", "   # ", "  #  ", " #   ",
+        ],
+        '[' => [
+            "  ###", "  #  ", "  #  ", "  #  ", "  #  ", "  #  ", "  ###",
+        ],
+        ']' => [
+            "###  ", "  #  ", "  #  ", "  #  ", "  #  ", "  #  ", "###  ",
+        ],
+        '+' => [
+            "     ", "  #  ", "  #  ", "#####", "  #  ", "  #  ", "     ",
+        ],
+        '=' => [
+            "     ", "     ", "#####", "     ", "#####", "     ", "     ",
+        ],
+        '*' => [
+            "     ", "# # #", " ### ", "#####", " ### ", "# # #", "     ",
+        ],
+        '\'' => [
+            "  #  ", "  #  ", " #   ", "     ", "     ", "     ", "     ",
+        ],
+        '"' => [
+            " # # ", " # # ", " # # ", "     ", "     ", "     ", "     ",
+        ],
+        '#' => [
+            " # # ", " # # ", "#####", " # # ", "#####", " # # ", " # # ",
+        ],
+        '%' => [
+            "##  #", "## # ", "   # ", "  #  ", " #   ", "#  ##", "#  ##",
+        ],
+        '<' => [
+            "   # ", "  #  ", " #   ", "#    ", " #   ", "  #  ", "   # ",
+        ],
+        '>' => [
+            " #   ", "  #  ", "   # ", "    #", "   # ", "  #  ", " #   ",
+        ],
+        '|' => [
+            "  #  ", "  #  ", "  #  ", "  #  ", "  #  ", "  #  ", "  #  ",
+        ],
+        '@' => [
+            " ### ", "#   #", "# ###", "# # #", "# ###", "#    ", " ### ",
+        ],
+        _ => [
+            " ### ", "#   #", "    #", "   # ", "  #  ", "     ", "  #  ",
+        ],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // 60x27 pixels = 10 cols x 3 rows at scale 1.
+    fn console<'a>(buf: &'a mut [u32]) -> FramebufferConsole<'a> {
+        FramebufferConsole::new(buf, 60, 27, 60, PixelFormat::Bgrx).unwrap()
+    }
+
+    #[test]
+    fn pixel_format_packing() {
+        assert_eq!(PixelFormat::Bgrx.pack(0x11, 0x22, 0x33), 0x0011_2233);
+        assert_eq!(PixelFormat::Rgbx.pack(0x11, 0x22, 0x33), 0x0033_2211);
+        assert_eq!(PixelFormat::from_gop(3), None);
+    }
+
+    #[test]
+    fn rejects_impossible_geometry() {
+        let mut buf = [0u32; 16];
+        assert!(FramebufferConsole::new(&mut buf, 60, 27, 60, PixelFormat::Bgrx).is_none());
+        let mut buf = [0u32; 60 * 27];
+        assert!(FramebufferConsole::new(&mut buf, 60, 27, 59, PixelFormat::Bgrx).is_none());
+    }
+
+    #[test]
+    fn draws_glyph_pixels() {
+        let mut buf = [0u32; 60 * 27];
+        let fg;
+        let bg;
+        {
+            let mut c = console(&mut buf);
+            assert_eq!((c.cols(), c.rows(), c.scale()), (10, 3, 1));
+            fg = c.fg;
+            bg = c.bg;
+            c.write_char('A');
+        }
+        // 'A' top row is " ### ": x=0 bg, x=1..4 fg, x=4 bg.
+        assert_eq!(buf[0], bg);
+        assert_eq!(buf[1], fg);
+        assert_eq!(buf[3], fg);
+        assert_eq!(buf[4], bg);
+        // Lowercase folds to the same glyph.
+        let mut buf2 = [0u32; 60 * 27];
+        {
+            let mut c = console(&mut buf2);
+            c.write_char('a');
+        }
+        assert_eq!(buf, buf2);
+    }
+
+    #[test]
+    fn wraps_and_scrolls() {
+        let mut buf = [0u32; 60 * 27];
+        let mut c = console(&mut buf);
+        // Fill 3 rows of 'I' (10 cols each), then one more line:
+        // the console must scroll rather than write out of bounds.
+        for _ in 0..3 {
+            c.write_str("IIIIIIIIII\n");
+        }
+        c.write_str("A");
+        // After scrolling, 'A' is on the last row (row 2 -> y=18).
+        assert_eq!(c.row, 2);
+        drop(c);
+        // Top row of 'A' at y=18: x=1 lit.
+        let fg = PixelFormat::Bgrx.pack(0xE8, 0xE8, 0xE8);
+        assert_eq!(buf[18 * 60 + 1], fg);
+    }
+}

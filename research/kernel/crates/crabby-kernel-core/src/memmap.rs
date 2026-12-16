@@ -1,0 +1,301 @@
+//! UEFI memory-map classification, sanitization, and a first frame
+//! allocator.
+//!
+//! The UEFI memory map is the kernel's first source of truth about
+//! physical memory, and it is messier than it looks: entries are
+//! unsorted, adjacent entries of the same type are common, and types
+//! like BootServicesCode become usable only *after* ExitBootServices.
+//! This module turns raw descriptors into a sorted, merged region
+//! list and answers the two questions early boot actually asks:
+//! "how much RAM can I use?" and "give me a free 4 KiB frame".
+
+pub const PAGE_SIZE: u64 = 4096;
+/// Frames below 1 MiB are never handed out: real-mode trampolines,
+/// the IVT/BDA area, and firmware leftovers live there. (We have no
+/// AP trampoline yet; reserving the space now avoids painting
+/// ourselves into a corner later.)
+pub const LOW_MEMORY_RESERVE_END: u64 = 0x10_0000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum MemoryKind {
+    /// EfiConventionalMemory: free RAM.
+    Usable = 0,
+    /// Loader/BootServices code+data: reclaimable after
+    /// ExitBootServices, but our own image and the memory-map buffer
+    /// live in LoaderData, so the frame allocator must not hand these
+    /// out until the kernel has copied what it needs. Classified
+    /// separately so that decision is explicit, not accidental.
+    ReclaimableAfterBoot = 1,
+    /// ACPI reclaim memory: usable after parsing ACPI tables.
+    AcpiReclaimable = 2,
+    /// RuntimeServices code/data, ACPI NVS: must be preserved.
+    ReservedRuntime = 3,
+    /// MMIO / memory-mapped IO port space: not RAM at all.
+    Mmio = 4,
+    /// Reserved, unusable, persistent, or unknown type: hands off.
+    Reserved = 5,
+}
+
+impl MemoryKind {
+    /// Map a UEFI `EFI_MEMORY_TYPE` value to our classification.
+    /// Unknown/future types are treated as Reserved (fail closed).
+    pub fn from_uefi_type(t: u32) -> Self {
+        match t {
+            7 => MemoryKind::Usable,                           // EfiConventionalMemory
+            1 | 2 | 3 | 4 => MemoryKind::ReclaimableAfterBoot, // LoaderCode/Data, BootServicesCode/Data
+            9 => MemoryKind::AcpiReclaimable,                  // EfiACPIReclaimMemory
+            5 | 6 | 10 => MemoryKind::ReservedRuntime, // RuntimeServicesCode/Data, ACPIMemoryNVS
+            11 | 12 => MemoryKind::Mmio,               // MemoryMappedIO, MemoryMappedIOPortSpace
+            // 0 Reserved, 8 Unusable, 13 PalCode, 14 PersistentMemory,
+            // and anything a future spec adds:
+            _ => MemoryKind::Reserved,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryRegion {
+    pub start: u64,
+    pub len: u64,
+    pub kind: MemoryKind,
+}
+
+impl MemoryRegion {
+    pub fn end(&self) -> u64 {
+        self.start.saturating_add(self.len)
+    }
+    pub fn pages(&self) -> u64 {
+        self.len / PAGE_SIZE
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SanitizeError {
+    /// Two regions overlap with different kinds. Real firmware maps
+    /// should not do this; if one does, refusing to guess is safer
+    /// than allocating a frame that is also MMIO.
+    Overlap { a_start: u64, b_start: u64 },
+    /// A region's start+len overflows u64.
+    Overflow { start: u64 },
+}
+
+/// Sort `regions` by start, drop zero-length entries, and merge
+/// adjacent entries of the same kind, in place. Returns the number
+/// of live entries; entries past that index are unspecified.
+///
+/// Same-kind overlaps are merged (harmless); different-kind overlaps
+/// are an error.
+pub fn sanitize(regions: &mut [MemoryRegion]) -> Result<usize, SanitizeError> {
+    for r in regions.iter() {
+        if r.len > 0 && r.start.checked_add(r.len).is_none() {
+            return Err(SanitizeError::Overflow { start: r.start });
+        }
+    }
+    regions.sort_unstable_by_key(|r| (r.start, r.kind));
+    let mut out = 0usize;
+    for i in 0..regions.len() {
+        let r = regions[i];
+        if r.len == 0 {
+            continue;
+        }
+        if out > 0 {
+            let prev = regions[out - 1];
+            if r.start < prev.end() {
+                if r.kind == prev.kind {
+                    // Overlapping/adjacent same kind: extend.
+                    let new_end = prev.end().max(r.end());
+                    regions[out - 1].len = new_end - prev.start;
+                    continue;
+                }
+                return Err(SanitizeError::Overlap {
+                    a_start: prev.start,
+                    b_start: r.start,
+                });
+            }
+            if r.start == prev.end() && r.kind == prev.kind {
+                regions[out - 1].len += r.len;
+                continue;
+            }
+        }
+        regions[out] = r;
+        out += 1;
+    }
+    Ok(out)
+}
+
+pub fn usable_bytes(regions: &[MemoryRegion]) -> u64 {
+    regions
+        .iter()
+        .filter(|r| r.kind == MemoryKind::Usable)
+        .map(|r| r.len)
+        .sum()
+}
+
+pub fn largest_usable_region(regions: &[MemoryRegion]) -> Option<MemoryRegion> {
+    regions
+        .iter()
+        .filter(|r| r.kind == MemoryKind::Usable)
+        .max_by_key(|r| r.len)
+        .copied()
+}
+
+/// A bump frame allocator over the usable regions.
+///
+/// Honest limitations: no freeing, no contiguous multi-frame
+/// allocation, no NUMA awareness, no guard against allocating the
+/// frame the kernel image itself sits in (the kernel image is in
+/// LoaderCode/Data, not Usable, so it is excluded by construction
+/// for as long as we never reclaim ReclaimableAfterBoot regions).
+/// This is enough for early-boot page tables and stacks; a buddy
+/// allocator replaces it before userspace exists.
+#[derive(Debug)]
+pub struct FrameAllocator<'a> {
+    regions: &'a [MemoryRegion],
+    region_idx: usize,
+    next_frame: u64,
+    allocated: u64,
+}
+
+impl<'a> FrameAllocator<'a> {
+    /// `regions` must already be sanitized (sorted, merged).
+    pub fn new(regions: &'a [MemoryRegion]) -> Self {
+        let mut a = FrameAllocator {
+            regions,
+            region_idx: 0,
+            next_frame: 0,
+            allocated: 0,
+        };
+        a.advance_to_usable();
+        a
+    }
+
+    fn advance_to_usable(&mut self) {
+        while self.region_idx < self.regions.len() {
+            let r = self.regions[self.region_idx];
+            if r.kind == MemoryKind::Usable {
+                let start = align_up(r.start.max(LOW_MEMORY_RESERVE_END), PAGE_SIZE);
+                if start + PAGE_SIZE <= r.end() {
+                    self.next_frame = start;
+                    return;
+                }
+            }
+            self.region_idx += 1;
+        }
+        self.next_frame = 0;
+    }
+
+    /// Allocate one 4 KiB frame; returns its physical address.
+    pub fn allocate_frame(&mut self) -> Option<u64> {
+        loop {
+            if self.region_idx >= self.regions.len() {
+                return None;
+            }
+            let r = self.regions[self.region_idx];
+            if self.next_frame + PAGE_SIZE <= r.end() {
+                let frame = self.next_frame;
+                self.next_frame += PAGE_SIZE;
+                self.allocated += 1;
+                return Some(frame);
+            }
+            self.region_idx += 1;
+            self.advance_to_usable();
+        }
+    }
+
+    pub fn allocated_frames(&self) -> u64 {
+        self.allocated
+    }
+}
+
+pub fn align_up(v: u64, align: u64) -> u64 {
+    debug_assert!(align.is_power_of_two());
+    (v + align - 1) & !(align - 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn region(start: u64, len: u64, kind: MemoryKind) -> MemoryRegion {
+        MemoryRegion { start, len, kind }
+    }
+
+    #[test]
+    fn uefi_type_mapping_fails_closed() {
+        assert_eq!(MemoryKind::from_uefi_type(7), MemoryKind::Usable);
+        assert_eq!(
+            MemoryKind::from_uefi_type(4),
+            MemoryKind::ReclaimableAfterBoot
+        );
+        assert_eq!(MemoryKind::from_uefi_type(9), MemoryKind::AcpiReclaimable);
+        assert_eq!(MemoryKind::from_uefi_type(10), MemoryKind::ReservedRuntime);
+        assert_eq!(MemoryKind::from_uefi_type(11), MemoryKind::Mmio);
+        // Reserved, unusable, and a hypothetical future type:
+        assert_eq!(MemoryKind::from_uefi_type(0), MemoryKind::Reserved);
+        assert_eq!(MemoryKind::from_uefi_type(8), MemoryKind::Reserved);
+        assert_eq!(
+            MemoryKind::from_uefi_type(0x8000_0000),
+            MemoryKind::Reserved
+        );
+    }
+
+    #[test]
+    fn sanitize_sorts_merges_and_drops_empty() {
+        let mut regions = [
+            region(0x30_0000, 0x10_0000, MemoryKind::Usable),
+            region(0x10_0000, 0x20_0000, MemoryKind::Usable), // adjacent to above
+            region(0x0, 0x10_0000, MemoryKind::Reserved),
+            region(0x50_0000, 0, MemoryKind::Usable), // dropped
+        ];
+        let n = sanitize(&mut regions).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(regions[0], region(0, 0x10_0000, MemoryKind::Reserved));
+        assert_eq!(regions[1], region(0x10_0000, 0x30_0000, MemoryKind::Usable));
+        assert_eq!(usable_bytes(&regions[..n]), 0x30_0000);
+    }
+
+    #[test]
+    fn sanitize_rejects_different_kind_overlap() {
+        let mut regions = [
+            region(0x10_0000, 0x20_0000, MemoryKind::Usable),
+            region(0x20_0000, 0x10_0000, MemoryKind::Mmio),
+        ];
+        assert!(matches!(
+            sanitize(&mut regions),
+            Err(SanitizeError::Overlap { .. })
+        ));
+    }
+
+    #[test]
+    fn frame_allocator_skips_low_memory_and_reserved() {
+        let mut regions = [
+            region(0, 0x20_0000, MemoryKind::Usable), // half below 1MiB reserve
+            region(0x20_0000, 0x10_0000, MemoryKind::ReservedRuntime),
+            region(0x30_0000, 0x2000, MemoryKind::Usable), // 2 frames
+        ];
+        let n = sanitize(&mut regions).unwrap();
+        let mut alloc = FrameAllocator::new(&regions[..n]);
+        // First frame is at the 1 MiB line, not at 0.
+        assert_eq!(alloc.allocate_frame(), Some(0x10_0000));
+        // Exhaust region 1: (0x20_0000-0x10_0000)/4096 = 256 frames total.
+        for _ in 1..256 {
+            assert!(alloc.allocate_frame().is_some());
+        }
+        // Then the small region past the reserved block.
+        assert_eq!(alloc.allocate_frame(), Some(0x30_0000));
+        assert_eq!(alloc.allocate_frame(), Some(0x30_1000));
+        assert_eq!(alloc.allocate_frame(), None);
+        assert_eq!(alloc.allocated_frames(), 258);
+    }
+
+    #[test]
+    fn largest_usable_region_picks_biggest() {
+        let regions = [
+            region(0x10_0000, 0x10_0000, MemoryKind::Usable),
+            region(0x100_0000, 0x400_0000, MemoryKind::Usable),
+            region(0x500_0000, 0x800_0000, MemoryKind::Reserved),
+        ];
+        assert_eq!(largest_usable_region(&regions).unwrap().start, 0x100_0000);
+    }
+}

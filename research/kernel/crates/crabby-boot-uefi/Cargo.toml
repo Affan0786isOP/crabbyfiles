@@ -1,0 +1,10 @@
+[package]
+name = "crabby-boot-uefi"
+version = "0.1.0"
+edition = "2021"
+description = "UEFI bootloader + kernel-hello unified image for the Crabby kernel research prototype (x86_64-unknown-uefi)"
+license = "MIT"
+publish = false
+
+[dependencies]
+crabby-kernel-core = { path = "../crabby-kernel-core" }

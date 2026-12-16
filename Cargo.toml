@@ -55,7 +55,10 @@ members = [
 # aws-lc-rs/ring metadata would otherwise pollute the main
 # lockfile even though neither is ever built). CI builds/tests it
 # explicitly behind its non-default `prototype` feature.
-exclude = ["crates/tls-rustls"]
+# research/kernel is the quarantined UEFI kernel research prototype
+# (research/kernel/README.md): its own workspace, zero dependencies,
+# not built by the app build or CI. Excluded for the same reason.
+exclude = ["crates/tls-rustls", "research/kernel"]
 
 [profile.release]
 opt-level = 3
