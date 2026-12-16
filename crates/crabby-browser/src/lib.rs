@@ -51,6 +51,7 @@ pub mod gzip;
 pub mod js;
 pub mod library;
 pub mod netstate;
+pub mod print;
 pub mod profile;
 pub mod regex;
 pub use crabby_suite_ui::png;
@@ -81,15 +82,19 @@ pub use forms::{
 };
 pub use js::{run_document_scripts, ScriptReport};
 pub use library::{
-    filename_from_url, human_bytes, sanitize_filename, Bookmark, Bookmarks, Download,
-    DownloadState, Downloads, History, HistoryEntry,
+    filename_from_url, history_day_label, human_bytes, sanitize_filename, Bookmark, Bookmarks,
+    Download, DownloadState, Downloads, History, HistoryEntry,
 };
 pub use netstate::{CacheLookup, Cookie, CookieContext, CookieJar, HttpCache, NetState, SameSite};
 pub use png::encode_png_argb;
+pub use print::{
+    paginate, parse_page_range, render_pdf, wrap_text, Margins, Orientation, PageSize, PdfOutput,
+    PrintLine, PrintPage, PrintSettings,
+};
 pub use profile::{profile_dir, Profile, PROFILE_ENV, PROFILE_FILE};
-pub use session::{LoadState, NavEntry, Session, Tab};
+pub use session::{host_key, LoadState, NavEntry, Session, SiteZoom, Tab, ZOOM_LADDER};
 pub use tools::{
     apply_clear, extract_reader, suggestions, ClearReport, ClearSelection, DataStores, FindInPage,
-    PrivacySettings, ReaderDoc, Suggestion, TrackingProtection,
+    PrivacySettings, ReaderDoc, ReaderPrefs, ReaderTheme, Suggestion, TrackingProtection,
 };
 pub use url::{parse_absolute, parse_address, Address, InternalPage, ParsedUrl, SearchEngine};
