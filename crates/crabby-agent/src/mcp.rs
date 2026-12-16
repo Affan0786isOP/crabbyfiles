@@ -98,8 +98,10 @@ pub fn handle_message(
                          confirmation_token; it executes only after host approval, by \
                          re-calling the same tool with the same arguments plus \
                          _confirmation_token before it expires. There is no argument \
-                         that asserts approval, identity, or permissions. Mutations \
-                         return an undo_id usable with bus__undo (itself confirmation-\
+                         that asserts approval, identity, or permissions. Host-confirmation-only tools (terminal execute, kill, editor \
+                         save/open, viewer open) additionally need their host \
+                         capability flag; client _confirmed never approves them. \
+                         Mutations return an undo_id usable with bus__undo (itself confirmation-\
                          gated the same way).",
                     ),
                 ),
@@ -182,6 +184,12 @@ fn tools_list(host: &Host, session: &SessionId) -> Json {
                 // clients; strict MCP clients ignore them.
                 ("x-crabby-action", Json::s(&desc.id)),
                 ("x-crabby-allowed", Json::Bool(*allowed)),
+                ("x-crabby-available", Json::Bool(desc.available)),
+                ("x-crabby-sensitive", Json::Bool(desc.sensitive)),
+                (
+                    "x-crabby-host-confirmation-only",
+                    Json::Bool(desc.host_confirmation_only),
+                ),
             ])
         })
         .collect();

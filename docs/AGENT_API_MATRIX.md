@@ -95,3 +95,18 @@ redefinitions (recipe in `docs/AGENT_SECURITY_MODEL.md`).
    non-file facades; bind plugin grants to code hash + re-prompt.
 4. Real undo verbs where an inverse exists (services start↔stop,
    clock add↔delete, clipboard delete→restore, paint/text-editor).
+
+## Update: high-risk facades wired into the unified registry
+
+Terminal, Task Manager, Text Editor, and Image Viewer facades
+(now in main) are registered in `crabby-agent`
+(`src/ttev.rs`), bringing the unified registry/MCP tool list
+from 35 to **95 actions** (terminal 12 + task_manager 12 +
+text_editor 19 + image_viewer 17, unavailable verbs included
+and listed `available: false`, never grantable). Sensitive
+reads are excluded from `readonly` and need separate host
+capability flags (all default off); destructive verbs are
+host-confirmation-only (host-approved single-use tokens;
+client `_confirmed` never approves them); audit detail for those actions carries outcome codes
+only. See `docs/AGENT_BUS.md`. The summary counts above are
+the original 2026-12-15 snapshot and predate this wiring.

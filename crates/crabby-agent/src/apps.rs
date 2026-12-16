@@ -40,6 +40,9 @@ fn desc(
         description: description.to_string(),
         mutates,
         requires_confirmation,
+        available: true,
+        sensitive: false,
+        host_confirmation_only: false,
         input_schema,
     }
 }
@@ -1307,7 +1310,9 @@ impl SemanticApp for PaintApp {
 }
 
 /// Convenience: register every suite app with demo/empty state
-/// plus files bound to `policy`. Hosts that own real app state
+/// plus files bound to `policy` and the high-risk
+/// terminal/task-manager/editor/viewer adapters gated by
+/// `caps` (all capabilities default off). Hosts that own real app state
 /// should register adapters directly instead.
 pub fn register_suite(
     registry: &mut crate::bus::Registry,
@@ -1315,6 +1320,7 @@ pub fn register_suite(
     policy: AgentPolicy,
     trash_dir: PathBuf,
     export_root: Option<PathBuf>,
+    caps: &crate::ttev::SuiteCapabilities,
     now_unix: i64,
 ) -> Result<(), BusError> {
     registry.register(Box::new(FilesApp::new(actor, policy, trash_dir)?));
@@ -1330,6 +1336,7 @@ pub fn register_suite(
         crabby_paint::Canvas::new(800, 600, 0xFFFF_FFFF),
         export_root,
     )));
+    crate::ttev::register_ttev(registry, caps);
     let _ = now_unix;
     Ok(())
 }

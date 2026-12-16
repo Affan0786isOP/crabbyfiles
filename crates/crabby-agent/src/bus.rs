@@ -37,6 +37,14 @@
 //!   grant for the original action and, when the original
 //!   needed confirmation, confirmation again.
 //!
+//! Sensitive reads (terminal output, cmdlines, document
+//! bodies, EXIF) are excluded from `readonly`; unavailable
+//! verbs are listed but never grantable; destructive verbs
+//! (terminal execute/close, kill, editor save/open, viewer
+//! open) are host-confirmation-only — a client-asserted
+//! confirmation never approves them, and their audit detail
+//! is outcome codes only (no argv/text/EXIF contents).
+//!
 //! The per-app facades keep their own permission checks as
 //! defense in depth; adapters construct them permissively only
 //! where the bus gate above is the deciding layer, and pass the
@@ -60,6 +68,22 @@ pub struct ActionDescriptor {
     pub mutates: bool,
     /// True when a human confirmation is required before running.
     pub requires_confirmation: bool,
+    /// False for honest stubs (e.g. `terminal.send_input`):
+    /// listed so agents see the boundary, never grantable.
+    pub available: bool,
+    /// Sensitive read (screen text, cmdline, document body,
+    /// EXIF): excluded from the `readonly` grant and from
+    /// audit detail; needs an explicit grant plus the host
+    /// capability flag for the facade.
+    pub sensitive: bool,
+    /// Destructive/high-risk: confirmation must come from the
+    /// host prompt, never from a client-asserted
+    /// `confirmed`/`_confirmed`, even when the host trusts
+    /// client confirmation for ordinary mutations. This is
+    /// the seam a future host-token confirmation binds to:
+    /// the plan is issued first (dry-run / needs_confirmation
+    /// carries it), then the host approves that exact call.
+    pub host_confirmation_only: bool,
     /// JSON Schema (subset) for the arguments object.
     pub input_schema: Json,
 }
@@ -75,6 +99,12 @@ impl ActionDescriptor {
             (
                 "requires_confirmation",
                 Json::Bool(self.requires_confirmation),
+            ),
+            ("available", Json::Bool(self.available)),
+            ("sensitive", Json::Bool(self.sensitive)),
+            (
+                "host_confirmation_only",
+                Json::Bool(self.host_confirmation_only),
             ),
             ("allowed", Json::Bool(allowed)),
             ("reason", Json::s(reason)),
@@ -149,13 +179,32 @@ pub trait SemanticApp {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum BusError {
-    UnknownAction { id: String },
-    PermissionDenied { reason: String },
-    NeedsConfirmation { plan: Option<String> },
-    InvalidInput { reason: String },
-    NotFound { reason: String },
-    Conflict { reason: String },
-    Failed { reason: String },
+    UnknownAction {
+        id: String,
+    },
+    /// Listed verb that is never offered to agents.
+    Unavailable {
+        id: String,
+        reason: String,
+    },
+    PermissionDenied {
+        reason: String,
+    },
+    NeedsConfirmation {
+        plan: Option<String>,
+    },
+    InvalidInput {
+        reason: String,
+    },
+    NotFound {
+        reason: String,
+    },
+    Conflict {
+        reason: String,
+    },
+    Failed {
+        reason: String,
+    },
 }
 
 impl BusError {
@@ -163,6 +212,7 @@ impl BusError {
     pub fn code(&self) -> &'static str {
         match self {
             BusError::UnknownAction { .. } => "unknown_action",
+            BusError::Unavailable { .. } => "not_available",
             BusError::PermissionDenied { .. } => "permission_denied",
             BusError::NeedsConfirmation { .. } => "needs_confirmation",
             BusError::InvalidInput { .. } => "invalid_input",
@@ -174,7 +224,9 @@ impl BusError {
     pub fn is_denial(&self) -> bool {
         matches!(
             self,
-            BusError::PermissionDenied { .. } | BusError::NeedsConfirmation { .. }
+            BusError::PermissionDenied { .. }
+                | BusError::NeedsConfirmation { .. }
+                | BusError::Unavailable { .. }
         )
     }
     pub fn to_json(&self) -> Json {
@@ -193,6 +245,9 @@ impl std::fmt::Display for BusError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             BusError::UnknownAction { id } => write!(f, "unknown action: {id}"),
+            BusError::Unavailable { id, reason } => {
+                write!(f, "not available to agents: {id} ({reason})")
+            }
             BusError::PermissionDenied { reason } => write!(f, "permission denied: {reason}"),
             BusError::NeedsConfirmation { plan } => match plan {
                 Some(plan) => write!(f, "confirmation required: {plan}"),
@@ -213,6 +268,11 @@ pub fn classify(message: String) -> BusError {
     let lower = message.to_ascii_lowercase();
     if lower.contains("permission denied") || lower.contains("outside granted roots") {
         BusError::PermissionDenied { reason: message }
+    } else if lower.contains("not available to agents") {
+        BusError::Unavailable {
+            id: String::new(),
+            reason: message,
+        }
     } else if lower.contains("confirmation required") {
         BusError::NeedsConfirmation { plan: None }
     } else if lower.contains("not found")
@@ -446,10 +506,13 @@ impl Registry {
     }
 
     fn is_granted(&self, desc: &ActionDescriptor) -> bool {
+        if !desc.available {
+            return false;
+        }
         self.grants.iter().any(|g| {
             g == "*"
                 || g == &desc.id
-                || (g == "readonly" && !desc.mutates)
+                || (g == "readonly" && !desc.mutates && !desc.sensitive)
                 || g.strip_suffix(".*").is_some_and(|app| app == desc.app)
         })
     }
@@ -461,7 +524,9 @@ impl Registry {
         for app in &self.apps {
             for desc in app.descriptors() {
                 let allowed = self.is_granted(&desc);
-                let reason = if allowed {
+                let reason = if !desc.available {
+                    "not available to agents".to_string()
+                } else if allowed {
                     if desc.requires_confirmation {
                         "granted; confirmation required".to_string()
                     } else {
@@ -610,7 +675,9 @@ impl Registry {
         if !desc.requires_confirmation || host_approved {
             return Ok(true);
         }
-        if opts.confirmed && self.trust_client_confirmation {
+        // Host-confirmation-only actions ignore any
+        // client-asserted confirmation, trusted or not.
+        if opts.confirmed && self.trust_client_confirmation && !desc.host_confirmation_only {
             return Ok(true);
         }
         let plan = self.apps[app_idx].plan(&desc.name, args).ok();
@@ -652,12 +719,26 @@ impl Registry {
             self.audit_gate()?;
         }
         let planned = self.plan_inner(action_id, args);
+        // Sensitive/host-only plans may embed argv/body/query
+        // text: audit carries outcome codes only for them.
+        let redact = match &planned {
+            Ok(planned) => {
+                planned.descriptor.sensitive || planned.descriptor.host_confirmation_only
+            }
+            Err(_) => self
+                .find(action_id)
+                .is_some_and(|(_, d)| d.sensitive || d.host_confirmation_only),
+        };
         match &planned {
             Ok(planned) => self.record(
                 actor,
                 action_id,
                 AuditOutcome::DryRun,
-                planned.plan.clone(),
+                if redact {
+                    "plan issued (redacted)".into()
+                } else {
+                    planned.plan.clone()
+                },
                 None,
                 now_unix,
             ),
@@ -667,7 +748,18 @@ impl Registry {
                 } else {
                     AuditOutcome::Failed
                 };
-                self.record(actor, action_id, outcome, e.to_string(), None, now_unix);
+                self.record(
+                    actor,
+                    action_id,
+                    outcome,
+                    if redact {
+                        e.code().into()
+                    } else {
+                        e.to_string()
+                    },
+                    None,
+                    now_unix,
+                );
             }
         }
         planned
@@ -728,6 +820,12 @@ impl Registry {
                 id: action_id.to_string(),
             });
         };
+        if !desc.available {
+            return Err(BusError::Unavailable {
+                id: action_id.to_string(),
+                reason: "not available to agents".into(),
+            });
+        }
         if !self.is_granted(&desc) {
             return Err(BusError::PermissionDenied {
                 reason: format!("{action_id} is not granted to this caller"),
@@ -877,6 +975,48 @@ impl Registry {
             return Err(err);
         };
 
+        // Agent arguments never carry authority: actor,
+        // permissions and confirmation are host-side only.
+        if let Json::Obj(map) = args {
+            if let Some(key) = ["actor", "permissions", "confirmed", "_confirmed"]
+                .iter()
+                .find(|k| map.contains_key(**k))
+            {
+                let err = BusError::InvalidInput {
+                    reason: format!(
+                        "argument {key:?} is host-side only and must not be sent by agents"
+                    ),
+                };
+                self.record(
+                    actor,
+                    action_id,
+                    AuditOutcome::Denied,
+                    err.to_string(),
+                    None,
+                    now_unix,
+                );
+                return Err(err);
+            }
+        }
+        if !desc.available {
+            let err = BusError::Unavailable {
+                id: desc.id.clone(),
+                reason: desc.description.clone(),
+            };
+            self.record(
+                actor,
+                action_id,
+                AuditOutcome::Denied,
+                "not_available".into(),
+                None,
+                now_unix,
+            );
+            return Err(err);
+        }
+        // Audit detail for sensitive/host-only actions carries
+        // outcome codes only: never argv, document text,
+        // cmdlines, screen text or EXIF values.
+        let redact = desc.sensitive || desc.host_confirmation_only;
         if !self.is_granted(&desc) {
             let err = BusError::PermissionDenied {
                 reason: format!("{action_id} is not granted to this caller"),
@@ -899,7 +1039,11 @@ impl Registry {
                     actor,
                     action_id,
                     AuditOutcome::Denied,
-                    e.to_string(),
+                    if redact {
+                        e.code().into()
+                    } else {
+                        e.to_string()
+                    },
                     None,
                     now_unix,
                 );
@@ -937,7 +1081,11 @@ impl Registry {
                     actor,
                     action_id,
                     AuditOutcome::Completed,
-                    outcome.note.unwrap_or_else(|| "ok".into()),
+                    if redact {
+                        "ok".into()
+                    } else {
+                        outcome.note.unwrap_or_else(|| "ok".into())
+                    },
                     undo_id,
                     now_unix,
                 );
@@ -1113,6 +1261,9 @@ fn bus_descriptors() -> Vec<ActionDescriptor> {
             description: "List every semantic action with grant state".into(),
             mutates: false,
             requires_confirmation: false,
+            available: true,
+            sensitive: false,
+            host_confirmation_only: false,
             input_schema: empty.clone(),
         },
         ActionDescriptor {
@@ -1122,6 +1273,9 @@ fn bus_descriptors() -> Vec<ActionDescriptor> {
             description: "Recent audit entries (newest first)".into(),
             mutates: false,
             requires_confirmation: false,
+            available: true,
+            sensitive: false,
+            host_confirmation_only: false,
             input_schema: Json::obj(vec![
                 ("type", Json::s("object")),
                 (
@@ -1140,6 +1294,9 @@ fn bus_descriptors() -> Vec<ActionDescriptor> {
             description: "Undo one earlier mutation by undo_id".into(),
             mutates: true,
             requires_confirmation: true,
+            available: true,
+            sensitive: false,
+            host_confirmation_only: false,
             input_schema: Json::obj(vec![
                 ("type", Json::s("object")),
                 (

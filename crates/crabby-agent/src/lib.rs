@@ -1,7 +1,8 @@
 //! Crabby suite semantic action bus.
 //!
 //! One registry unifying every suite app's semantic actions
-//! (files, calculator, clock, clipboard, paint) behind
+//! (files, calculator, clock, clipboard, paint, terminal,
+//! task manager, text editor, image viewer) behind
 //! deny-by-default grants, confirmation prompts, dry-run
 //! plans, an audit log, and undo ids — exposed to agents via
 //! MCP over stdio ([`mcp`]) and to local processes via an
@@ -20,6 +21,7 @@ pub mod host;
 pub mod ipc;
 pub mod json;
 pub mod mcp;
+pub mod ttev;
 
 pub use bus::{
     ActionDescriptor, AuditEntry, AuditOutcome, BusError, CallOptions, PlannedAction, Prompt,
@@ -43,6 +45,16 @@ pub struct HostOptions {
     pub read_write_roots: Vec<PathBuf>,
     pub allow_trash: bool,
     pub allow_content_search: bool,
+    /// High-risk facade capabilities (see `ttev`); all
+    /// default off and are separate from bus grants.
+    pub allow_terminal_output: bool,
+    pub allow_terminal_execute: bool,
+    pub allow_task_cmdline: bool,
+    pub allow_task_kill: bool,
+    pub allow_editor_body: bool,
+    pub allow_editor_save: bool,
+    pub allow_viewer_exif: bool,
+    pub allow_viewer_location: bool,
     /// Grant patterns: `readonly`, `files.*`, `files.list`, `*`.
     pub grants: Vec<String>,
     /// Deprecated for agent transports: caller-asserted
@@ -93,6 +105,14 @@ impl HostOptions {
                 "--allow-all" => opts.grants.push("*".into()),
                 "--allow-trash" => opts.allow_trash = true,
                 "--allow-content-search" => opts.allow_content_search = true,
+                "--allow-terminal-output" => opts.allow_terminal_output = true,
+                "--allow-terminal-execute" => opts.allow_terminal_execute = true,
+                "--allow-task-cmdline" => opts.allow_task_cmdline = true,
+                "--allow-task-kill" => opts.allow_task_kill = true,
+                "--allow-editor-body" => opts.allow_editor_body = true,
+                "--allow-editor-save" => opts.allow_editor_save = true,
+                "--allow-viewer-exif" => opts.allow_viewer_exif = true,
+                "--allow-viewer-location" => opts.allow_viewer_location = true,
                 "--trust-client-confirmation" => opts.trust_client_confirmation = true,
                 "--preapprove-confirmations" => opts.preapprove_confirmations = true,
                 "--confirmation-ttl" => {
@@ -136,12 +156,27 @@ impl HostOptions {
             .clone()
             .or_else(|| self.read_write_roots.first().cloned());
         let mut registry = Registry::new();
+        let mut read_roots = self.read_only_roots.clone();
+        read_roots.extend(self.read_write_roots.iter().cloned());
+        let caps = ttev::SuiteCapabilities {
+            terminal_read_output: self.allow_terminal_output,
+            terminal_execute: self.allow_terminal_execute,
+            task_read_cmdline: self.allow_task_cmdline,
+            task_kill: self.allow_task_kill,
+            editor_read_body: self.allow_editor_body,
+            editor_save: self.allow_editor_save,
+            viewer_read_exif: self.allow_viewer_exif,
+            viewer_read_location: self.allow_viewer_location,
+            read_roots,
+            write_roots: self.read_write_roots.clone(),
+        };
         apps::register_suite(
             &mut registry,
             &self.actor,
             policy,
             trash_dir,
             export_root,
+            &caps,
             now_unix(),
         )?;
         for grant in &self.grants {
@@ -187,6 +222,14 @@ pub fn usage() -> &'static str {
      \x20 --allow-all          grant every action (confirmation still applies)\n\
      \x20 --allow-trash        enable files.trash (needs a read-write root)\n\
      \x20 --allow-content-search  enable content: search phrases\n\
+     \x20 --allow-terminal-output  terminal screen-text reads (sensitive)\n\
+     \x20 --allow-terminal-execute  terminal open_tab/run_argv (host confirmation only)\n\
+     \x20 --allow-task-cmdline  process command-line reads (sensitive)\n\
+     \x20 --allow-task-kill     task_manager.kill_process (host confirmation only)\n\
+     \x20 --allow-editor-body   editor document-body reads/search (sensitive)\n\
+     \x20 --allow-editor-save   editor save/save_as (host confirmation only)\n\
+     \x20 --allow-viewer-exif   image EXIF reads (sensitive)\n\
+     \x20 --allow-viewer-location  GPS field inside EXIF (needs --allow-viewer-exif)\n\
      \x20 --preapprove-confirmations  host approves every planned mutation (unattended; tokens stay single-use)\n\
      \x20 --confirmation-ttl SECS  confirmation token lifetime (default 120)\n\
      \x20 --trust-client-confirmation  deprecated: ignored by MCP/IPC host gate (in-process CLI only)\n\
