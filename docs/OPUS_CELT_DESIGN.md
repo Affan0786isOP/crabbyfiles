@@ -1,10 +1,21 @@
 # Opus CELT decoder design (crabby-media)
 
-Status: **design only — no CELT PCM synthesis exists yet.** Opus
-streams are demuxed/indexed today (OpusHead/OpusTags, TOC
-accounting, pre-skip, exact granule duration in
-`crates/crabby-media/src/ogg.rs`) and `read_frames` returns an
-honest `Unsupported`. This document is the implementation plan
+Status: **milestones 0–3 implemented, no CELT PCM synthesis
+yet.** Packet framing (`opus.rs`) and the CELT range decoder,
+header, coarse/fine energies, TF/spread and bit allocation
+(`celt.rs`) decode real CELT frames up to the PVQ residual.
+Opus streams are still demuxed/indexed for playback
+(OpusHead/OpusTags, TOC accounting, pre-skip, exact granule
+duration in `crates/crabby-media/src/ogg.rs`), `read_frames`
+returns an honest `Unsupported`, and `decodable()` stays
+false. Two verification debts remain before milestone 3's
+gate can be called passed: per-band allocation caps are a
+computed required-bits estimate rather than the reference
+cap table, and no reference-trace comparison of energies/
+allocations has been run yet (tests so far are hand-derived
+range-decoder vectors, allocation invariants, corrupt-input
+robustness, and energy-peak sanity on a real libopus CELT
+frame). This document is the implementation plan
 for the CELT half of Opus, written so the work can land in
 reviewable, individually-verified increments. Nothing here may
 be described to users as "Opus support" until the milestone
@@ -166,18 +177,25 @@ false for Opus, and is verified before the next starts:
    Tests: synthetic packets for every code (incl. code-3
    padding length > 254, VBR size encoding), fixture packets
    all split with sizes summing to packet length.
-1. **Range decoder** with RFC example tests; decode the
-   header fields (silence/post-filter/transient/intra) of
-   CELT-only fixture frames and assert they match the values
-   a reference decoder reports.
-2. **Energies**: coarse+fine+final energy decode; assert band
-   energies of fixture frames against reference traces within
-   fixed-point tolerance.
-3. **Allocation**: assert per-band bit allocations equal the
-   reference for a matrix of frame sizes/bandwidths/bitrates.
-   This is the go/no-go gate — if allocation cannot be made
-   bit-exact, stop and say so rather than shipping desyncing
-   audio.
+1. **Range decoder** — implemented (`celt.rs::RangeDecoder`,
+   incl. raw bits from the frame end and tell/tell_frac) with
+   hand-derived RFC §4.1 vectors; header fields (silence/
+   post-filter/transient/intra) decode. Reference-reported
+   header values not yet cross-checked.
+2. **Energies** — coarse+fine implemented with inter/intra
+   prediction; final refinement is implemented as
+   `finalise_energies` for the PVQ stage to call after the
+   residual (its raw bits are read after the residual's).
+   Reference-trace energy comparison still owed.
+3. **Allocation** — boosts/trim/reservations, static-vector
+   interpolation, band skipping, intensity/dual stereo and
+   the fine/shape split implemented, with invariant tests
+   across configs/channels/rates. This remains the go/no-go
+   gate: caps are estimated (see status) and per-band
+   allocations have not yet been asserted equal to the
+   reference, so bit-exactness is **not** claimed. If
+   allocation cannot be made bit-exact, stop and say so
+   rather than shipping desyncing audio.
 4. **PVQ + denormalise + IMDCT**: first PCM. Gate:
    `decodable()` becomes true **only** for CELT-config
    streams, and only after SNR vs FFmpeg decode is measured
