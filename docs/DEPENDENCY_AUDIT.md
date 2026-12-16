@@ -20,6 +20,7 @@ so there is no build that silently prefers hand-rolled crypto:
 | Primitive | Crate (exact pin) | Notes |
 |---|---|---|
 | SHA-256/384/512 | `sha2 =0.11.3` | `default-features = false` |
+| SHA-1 (legacy formats only) | `sha1 =0.11.0` | Added 2026-12-16 for WinZip AES ZIP decryption (PBKDF2-HMAC-SHA1 key derivation, HMAC-SHA1 authentication) behind `foundation::crypto::{sha1,hmac_sha1,pbkdf2_hmac_sha1}`. SHA-1 is collision-broken and is never used for signatures or new designs; HMAC/PBKDF2 use is not affected by the collision attacks. `default-features = false`; its transitive deps (`digest`/`block-buffer`/`crypto-common`/`cpufeatures`/`cfg-if`) were already in the tree, so `sha1` is the only new package. **Audit status, honestly: no formal audit statement found; adopted under ADR 0002's "audited or widely deployed" criterion as the RustCrypto implementation, same basis as `sha2`/`hmac` above.** Pure Rust, MIT/Apache-2.0, no `links`, no C. Verified against RFC 3174/2202/6070 vectors and pyzipper-generated WinZip AES fixtures |
 | HMAC-SHA256/384 | `hmac =0.13.0` | |
 | HKDF-SHA256 | `hkdf =0.13.0` | empty salt = zeros, as before |
 | AES-GCM 128/192/256 | `aes-gcm =0.11.1` | features `aes,alloc` only (no `getrandom`); AES-192 via the generic `AesGcm<Aes192, U12>` type |
@@ -42,7 +43,8 @@ so there is no build that silently prefers hand-rolled crypto:
   signature equality + rejection cases). The duplicate hand-rolled
   SHA-256 in `crabby-core` was removed; it delegates to
   `foundation::crypto` now.
-- Full tree: 61 external crates in `Cargo.lock` (56 before the
+- Full tree: 62 external crates in `Cargo.lock` (61 before the
+  2026-12-16 `sha1` addition for WinZip AES; 56 before the
   2026-12-16 Argon2id addition: `argon2` direct, `blake2`/
   `base64ct` built transitive, `password-hash`/`phc` lockfile
   metadata only), all
@@ -99,7 +101,8 @@ Full evaluation: `docs/RUSTLS_PROTOTYPE.md`. Summary:
   RSA/ECDSA × TLS 1.2/1.3 combinations. Real public servers not
   yet tested (dev VM egress is proxied); Windows/macOS feature
   builds untested.
-- Prototype lockfile: 96 external crates named at exact versions
+- Prototype lockfile: 97 external crates named at exact versions
+  (96 before the 2026-12-16 `sha1` addition via foundation)
   in the CI prototype allowlist (73 in the built Linux feature
   tree; the rest is never-built optional-feature metadata —
   ring/cc/serde class — and platform crates), CI tree check

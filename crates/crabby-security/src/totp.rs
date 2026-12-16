@@ -9,16 +9,16 @@
 //! the generator is verified against the RFC 6238 Appendix B
 //! SHA-256 and SHA-512 test vectors (8 digits).
 //!
-//! Honest limit: **HMAC-SHA-1 is not supported.** Most consumer
-//! services still issue SHA-1 TOTP secrets, but no audited SHA-1
-//! implementation exists in the dependency tree, and hand-rolling
-//! one to claim compatibility would break the project's crypto
-//! policy. `otpauth://` URIs naming SHA1 are refused with a clear
-//! error (never silently downgraded or miscomputed). Adding the
-//! RustCrypto `sha1` crate through the normal dependency-audit
-//! process is the recorded path to SHA-1 compatibility; SHA-1's
-//! collision weakness does not break HMAC, so this is a policy
-//! gate, not a claim that SHA-1 TOTP is insecure.
+//! Honest limit: **HMAC-SHA-1 TOTP is not supported yet.** Most
+//! consumer services still issue SHA-1 TOTP secrets.
+//! `otpauth://` URIs naming SHA1 are refused with a clear error
+//! (never silently downgraded or miscomputed). The RustCrypto
+//! `sha1` crate entered the tree on 2026-12-16 for WinZip AES
+//! decryption (`foundation::crypto::hmac_sha1`), so wiring
+//! SHA-1 TOTP over it is now a small follow-up, not a
+//! dependency decision; SHA-1's collision weakness does not
+//! break HMAC, so this is unfinished work, not a claim that
+//! SHA-1 TOTP is insecure.
 //!
 //! Verification uses constant-time comparison, a configurable
 //! ±window for clock drift, and a replay guard: a counter that
@@ -406,12 +406,10 @@ impl TotpAccount {
                         "SHA512" => TotpAlgorithm::Sha512,
                         "SHA1" => {
                             return Err(TotpError::UnsupportedAlgorithm(
-                                "SHA1 (no audited SHA-1 in the dependency tree yet; see docs/SECURITY_CENTER.md)".into(),
+                                "SHA1 (not yet wired; see docs/SECURITY_CENTER.md)".into(),
                             ))
                         }
-                        other => {
-                            return Err(TotpError::UnsupportedAlgorithm(other.to_string()))
-                        }
+                        other => return Err(TotpError::UnsupportedAlgorithm(other.to_string())),
                     }
                 }
                 "digits" => {

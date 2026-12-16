@@ -101,7 +101,8 @@ are C/assembly and out under ADR 0002. The pure-Rust options:
   machine with direct egress or a proxy-aware harness. Windows/
   macOS builds of the feature are also untested (CI feature check
   is Linux-only for now).
-- **Dependency tree:** prototype lockfile has 96 external crates;
+- **Dependency tree:** prototype lockfile has 97 external crates
+  (96 before the 2026-12-16 `sha1` addition via foundation);
   73 are in the built feature tree on Linux (the rest is
   optional-feature metadata — ring/cc/shlex/serde and friends,
   never built — plus platform crates for Windows/WASI). The

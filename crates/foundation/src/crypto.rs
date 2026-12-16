@@ -3,6 +3,11 @@
 //! docs/DEPENDENCY_AUDIT.md migration step 1):
 //!
 //! - SHA-256/384/512, HMAC, HKDF: RustCrypto `sha2` / `hmac` / `hkdf`
+//! - SHA-1 / HMAC-SHA1 / PBKDF2-HMAC-SHA1: RustCrypto `sha1` over
+//!   the same `hmac`, for legacy-format compatibility only (WinZip
+//!   AES key derivation/authentication). SHA-1 is collision-broken:
+//!   never for signatures or new designs; HMAC/PBKDF2 use is not
+//!   affected by the collision attacks.
 //! - ChaCha20-Poly1305 AEAD (RFC 8439): RustCrypto `chacha20poly1305`
 //!   (NCC Group audited)
 //! - X25519 (RFC 7748): `x25519-dalek`
@@ -145,6 +150,51 @@ pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
         .expect("HMAC accepts any key length");
     mac.update(data);
     mac.finalize().into_bytes().into()
+}
+
+/// One-shot SHA-1 (RustCrypto `sha1`). Legacy-format
+/// compatibility only — see the module docs. Prefer SHA-256
+/// for anything new.
+pub fn sha1(data: &[u8]) -> [u8; 20] {
+    <sha1::Sha1 as sha1::Digest>::digest(data).into()
+}
+
+/// HMAC-SHA1 (RFC 2104). Legacy-format compatibility only
+/// (WinZip AES authentication); see the module docs.
+pub fn hmac_sha1(key: &[u8], data: &[u8]) -> [u8; 20] {
+    use hmac::Mac as _;
+    let mut mac = <hmac::Hmac<sha1::Sha1> as hmac::KeyInit>::new_from_slice(key)
+        .expect("HMAC accepts any key length");
+    mac.update(data);
+    mac.finalize().into_bytes().into()
+}
+
+/// PBKDF2-HMAC-SHA1 (RFC 8018 §5.2) over the audited HMAC.
+/// Legacy-format compatibility only (WinZip AES derives its
+/// keys this way, 1000 iterations); new designs use Argon2id
+/// or PBKDF2-HMAC-SHA256. Verified against the RFC 6070 test
+/// vectors in this module's tests.
+pub fn pbkdf2_hmac_sha1(password: &[u8], salt: &[u8], iterations: u32, out_len: usize) -> Vec<u8> {
+    assert!(iterations >= 1, "PBKDF2 iterations must be >= 1");
+    let mut out = Vec::with_capacity(out_len);
+    let mut block_index: u32 = 1;
+    while out.len() < out_len {
+        let mut msg = Vec::with_capacity(salt.len() + 4);
+        msg.extend_from_slice(salt);
+        msg.extend_from_slice(&block_index.to_be_bytes());
+        let mut u = hmac_sha1(password, &msg);
+        let mut t = u;
+        for _ in 1..iterations {
+            u = hmac_sha1(password, &u);
+            for i in 0..20 {
+                t[i] ^= u[i];
+            }
+        }
+        let take = (out_len - out.len()).min(20);
+        out.extend_from_slice(&t[..take]);
+        block_index += 1;
+    }
+    out
 }
 
 /// HMAC-SHA384 (RFC 2104).
@@ -383,6 +433,54 @@ mod tests {
         assert_eq!(
             hex(&sha512(b"abc")),
             "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+        );
+    }
+
+    #[test]
+    fn sha1_hmac_pbkdf2_vectors() {
+        // FIPS 180-1 / RFC 3174 examples.
+        assert_eq!(hex(&sha1(b"")), "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+        assert_eq!(
+            hex(&sha1(b"abc")),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
+        assert_eq!(
+            hex(&sha1(
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"
+            )),
+            "84983e441c3bd26ebaae4aa1f95129e5e54670f1"
+        );
+        // RFC 2202 HMAC-SHA1 cases 1 and 2.
+        assert_eq!(
+            hex(&hmac_sha1(&[0x0b; 20], b"Hi There")),
+            "b617318655057264e28bc0b6fb378c8ef146be00"
+        );
+        assert_eq!(
+            hex(&hmac_sha1(b"Jefe", b"what do ya want for nothing?")),
+            "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79"
+        );
+        // RFC 6070 PBKDF2-HMAC-SHA1 vectors (dkLen 20 unless noted).
+        assert_eq!(
+            hex(&pbkdf2_hmac_sha1(b"password", b"salt", 1, 20)),
+            "0c60c80f961f0e71f3a9b524af6012062fe037a6"
+        );
+        assert_eq!(
+            hex(&pbkdf2_hmac_sha1(b"password", b"salt", 2, 20)),
+            "ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957"
+        );
+        assert_eq!(
+            hex(&pbkdf2_hmac_sha1(b"password", b"salt", 4096, 20)),
+            "4b007901b765489abead49d926f721d065a429c1"
+        );
+        // Multi-block output (dkLen 25 crosses the 20-byte block).
+        assert_eq!(
+            hex(&pbkdf2_hmac_sha1(
+                b"passwordPASSWORDpassword",
+                b"saltSALTsaltSALTsaltSALTsaltSALTsalt",
+                4096,
+                25
+            )),
+            "3d2eec4fe41c849b80c8d83662c0e44a8b291a964cf2f07038"
         );
     }
 

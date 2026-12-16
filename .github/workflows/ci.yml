@@ -60,7 +60,8 @@ jobs:
           # removing, or bumping a crate fails CI until this list,
           # Cargo.lock, and docs/DEPENDENCY_AUDIT.md are updated in
           # the same commit, with the justification ADR 0002 requires.
-          # Direct deps (crates/foundation/Cargo.toml): sha2, hmac,
+          # Direct deps (crates/foundation/Cargo.toml): sha2, sha1
+          # (legacy-format HMAC/PBKDF2 for WinZip AES only), hmac,
           # hkdf, aes-gcm, chacha20poly1305, x25519-dalek,
           # ed25519-dalek, curve25519-dalek (ristretto255 for the
           # nearby PAKE; already in the tree as the dalek backend,
@@ -136,6 +137,7 @@ jobs:
               ("rustc_version", "0.4.1"),
               ("sec1", "0.8.1"),
               ("semver", "1.0.28"),
+              ("sha1", "0.11.0"),
               ("sha2", "0.11.3"),
               ("signature", "3.0.0"),
               ("subtle", "2.6.1"),
@@ -268,6 +270,7 @@ jobs:
               ("serde_core", "1.0.230"),
               ("serde_derive", "1.0.230"),
               ("serdect", "0.4.3"),
+              ("sha1", "0.11.0"),
               ("sha2", "0.11.3"),
               ("shlex", "2.0.1"),
               ("signature", "3.0.0"),
