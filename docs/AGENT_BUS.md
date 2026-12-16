@@ -286,21 +286,31 @@ agent to re-call with the token. Without an approver or
 `--preapprove-confirmations`, gated mutations pend and expire
 unexecuted — grants alone never mutate unattended.
 
-## Local IPC (Unix socket, authenticated)
+## Local IPC (Unix socket / Windows named pipe, authenticated)
 
 There is deliberately **no TCP listener**, loopback or
 otherwise. `serve-ipc` binds `<dir>/crabby-agent.sock` (mode
-0600, directory forced 0700) and writes a fresh 256-bit token to
-`<dir>/crabby-agent.token` (0600). Each connection carries one
+0600, directory forced 0700) on Unix, or a named pipe
+`\\.\pipe\crabby-agent-<hash of canonical dir>` on Windows —
+created first-instance-only (a squatted name fails the bind)
+with a protected DACL for the current user only (the default
+pipe DACL would let Everyone read), remote clients rejected,
+and a spare instance kept open so the name is never free to
+squat between connections. It writes a fresh 256-bit token to
+`<dir>/crabby-agent.token` (0600 on Unix; on Windows the host
+must keep `<dir>` user-private, e.g. under `%LOCALAPPDATA%`). Each connection carries one
 bounded JSON line and must present the token (constant-time
 compare); unauthenticated requests are refused before dispatch
 and audited. Actor identity and grants come from the host
 session bound to the server; `actor`/`confirmed`/`permissions`
 envelope fields are ignored. With `--prompt`,
 confirmation-gated mutations ask on the server terminal at plan
-time, and the client executes the approved plan once by
-presenting its confirmation token — the client cannot
-self-approve.
+time, showing the actor, action, description, plan, and the
+exact arguments (escaped against terminal/bidi spoofing;
+arguments too large to display in full are denied, not approved
+from a truncated view), and the client executes the approved
+plan once by presenting its confirmation token — the client
+cannot self-approve.
 
 ```sh
 # server (grants are server-side; the token only authenticates)
@@ -322,9 +332,11 @@ Wire format (one line each way):
 {"ok":true,"result":{"id":1,"undo_id":"undo-1"}}
 ```
 
-Windows named pipes are not implemented yet; `serve-ipc` returns
-`Unsupported` there instead of falling back to a network socket.
-Use MCP stdio on Windows.
+On Windows the same commands work over the named pipe
+(`--dir` selects the pipe name and token location; use a
+user-private directory). The Windows transport is
+cross-compiled and covered by a CI Windows round-trip test,
+but has not yet been verified on real Windows hardware.
 
 ## CLI demo
 

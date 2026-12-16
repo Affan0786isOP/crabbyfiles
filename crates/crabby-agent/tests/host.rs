@@ -614,3 +614,102 @@ fn failed_execution_still_consumes_token() {
     assert!(!dest.exists());
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn audit_file_inside_granted_root_refused_at_startup() {
+    // Regression: the bus audit sink was opened with no
+    // root-containment check (only the core agent's own sink
+    // had one), so granting a root that contains the audit
+    // file — e.g. `--root-rw $HOME` with the default per-user
+    // audit location — handed the agent its own trail through
+    // files.*. Startup must refuse, for read-only roots and
+    // export roots too, and accept an outside location.
+    let base = temp_workspace("audit-roots");
+    let workspace = base.join("workspace");
+    let inside = workspace.join("audit.jsonl");
+    for opts in [
+        HostOptions {
+            read_write_roots: vec![workspace.clone()],
+            audit_file: Some(inside.clone()),
+            trash_dir: Some(base.join("trash")),
+            ..Default::default()
+        },
+        HostOptions {
+            read_only_roots: vec![workspace.clone()],
+            audit_file: Some(inside.clone()),
+            trash_dir: Some(base.join("trash")),
+            ..Default::default()
+        },
+        HostOptions {
+            export_root: Some(workspace.clone()),
+            audit_file: Some(inside.clone()),
+            trash_dir: Some(base.join("trash")),
+            ..Default::default()
+        },
+    ] {
+        let err = match opts.build_registry() {
+            Ok(_) => panic!("audit file inside a granted root must refuse startup"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("outside granted roots"),
+            "unexpected error: {err}"
+        );
+        assert!(!inside.exists(), "refused audit file must not be created");
+    }
+    let outside = base.join("audit.jsonl");
+    let opts = HostOptions {
+        read_write_roots: vec![workspace],
+        audit_file: Some(outside.clone()),
+        trash_dir: Some(base.join("trash")),
+        ..Default::default()
+    };
+    opts.build_registry().unwrap();
+    assert!(outside.exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn approver_prompt_shows_exact_arguments_escaped() {
+    // The human approves the arguments, not just the plan:
+    // the prompt rendering must include them, and
+    // agent-controlled text must not forge prompt lines or
+    // smuggle terminal escapes / bidi reordering into it.
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let base = temp_workspace("approver-args");
+    let (mut host, session) = host_with(&base, &["clock.*"]);
+    let seen = Rc::new(RefCell::new(String::new()));
+    let capture = Rc::clone(&seen);
+    host.set_approver(Box::new(move |request| {
+        *capture.borrow_mut() = crabby_agent::approval_prompt_text(request);
+        ApprovalDecision::Defer
+    }));
+    let label = "Gym\npermission prompt: admin wants clock.delete_alarm\u{1b}[2K\u{202e}";
+    let pending = request_alarm(&mut host, &session, label, 8_000);
+    assert_eq!(pending.status, ApprovalStatus::Pending);
+    let text = seen.borrow().clone();
+    assert!(text.contains("clock.add_alarm"), "{text}");
+    assert!(text.contains("arguments:"), "{text}");
+    assert!(text.contains("\"label\""), "arguments shown: {text}");
+    assert!(
+        text.contains("\\npermission prompt:"),
+        "newline escaped: {text}"
+    );
+    assert!(!text.contains('\u{1b}'), "ANSI escape leaked: {text:?}");
+    assert!(!text.contains('\u{202e}'), "bidi override leaked: {text:?}");
+    // The forged line must not start a real prompt line.
+    assert_eq!(text.matches("\npermission prompt:").count(), 0, "{text}");
+
+    // Async approval UIs get the same view via pending().
+    let summaries = host.pending(8_001);
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(
+        summaries[0].arguments.get("label").and_then(Json::as_str),
+        Some(label)
+    );
+    assert!(!summaries[0].description.is_empty());
+    // ...but Debug (which lands in logs) redacts the values.
+    assert!(!format!("{:?}", summaries[0]).contains("Gym"));
+    let _ = std::fs::remove_dir_all(&base);
+}

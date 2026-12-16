@@ -93,10 +93,17 @@ is anchored by the next segment's rotation entry).
   lock) all fail the open. Hosts therefore fail at startup, not on
   first append.
 - **Crash windows recover; tampering does not.** An anchor *behind*
-  a chain-valid log (crash between log fsync and anchor rename) is
-  re-anchored on open. A torn final line (crash mid-append) is
-  truncated on open only if the anchor does not cover it, and the
-  recovery is surfaced via `recovered_torn_tail()`. An anchor
+  a chain-valid log by **at most one entry**
+  (`MAX_ANCHOR_RECOVERY_LAG`) — the crash between log fsync and
+  anchor rename, after which the poisoned handle cannot append
+  further — is re-anchored on open. A larger lag is not a crash
+  window this writer can produce; it is entries appended without
+  anchoring (the chain hash has no secret, so they can be forged
+  chain-valid), and open refuses rather than laundering them into
+  the trusted anchor. A torn final line (crash mid-append) is
+  truncated on open only if the anchor does not cover it and it is
+  no larger than one stored line could be, and the recovery is
+  surfaced via `recovered_torn_tail()`. An anchor
   *ahead* of the log is truncation and is refused. Strict
   verification (`verify()` / `verify_file`) never discards bytes
   and requires the anchor to match the head exactly.
@@ -132,7 +139,14 @@ is anchored by the next segment's rotation entry).
   are kept as a 4096-entry ring for UI; `hash: None` marks the one
   entry that failed to persist.
 - Bus: `Registry::set_audit_file` opens/verifies immediately and
-  returns setup errors. A sink failure is sticky
+  returns setup errors. `HostOptions::build_registry` first
+  validates the audit file (and its `.head`/`.lock`/`.new`
+  sidecars) against every granted root — file roots plus export/
+  archive roots — with the core's
+  `validate_audit_file_outside_roots`, so a root containing the
+  trail (e.g. `--root-rw $HOME` with the default per-user audit
+  file) refuses startup instead of handing the agent its own
+  audit log through `files.*`. A sink failure is sticky
   (`Registry::audit_sink_error`) and gates `call`/`undo` (reading
   `bus.audit` still works). Same in-memory ring.
 - MCP host (`crabby-agent-mcp`): persistent by default at the
@@ -152,8 +166,12 @@ intact:
   sequence continuity).
 - Truncating the tail, or replacing the log with a shorter/older
   copy (anchor ahead of log).
-- Appending entries without anchoring, or deleting the anchor
-  (anchor/log disagreement; missing anchor refused).
+- Appending entries without anchoring (anchor behind by more
+  than the one-entry crash window is refused at open, not
+  re-anchored), or deleting the anchor (anchor/log disagreement;
+  missing anchor refused). One forged entry appended to the log
+  alone is indistinguishable from the crash window and is the
+  residual bound.
 - Planting a symlink to redirect the trail (refused; `O_NOFOLLOW`
   on Unix).
 - A second cooperating process writing concurrently (lock refusal)

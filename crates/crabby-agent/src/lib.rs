@@ -34,14 +34,15 @@ pub use bus::{
     Registry, SemanticApp,
 };
 pub use host::{
-    ApprovalDecision, ApprovalRequest, ApprovalStatus, ConfirmationToken, Host, HostError,
-    PendingPlan, PendingSummary, RequestOutcome, SessionId,
+    approval_prompt_text, ApprovalDecision, ApprovalRequest, ApprovalStatus, ConfirmationToken,
+    Host, HostError, PendingPlan, PendingSummary, RequestOutcome, SessionId,
+    APPROVAL_ARGUMENTS_DISPLAY_LIMIT,
 };
 pub use json::Json;
 
 use std::path::PathBuf;
 
-use crabby_core::{Access, AgentPolicy};
+use crabby_core::{validate_audit_file_outside_roots, Access, AgentPolicy};
 
 /// Host configuration shared by the MCP server and CLI.
 /// Everything defaults to denied; flags opt in explicitly.
@@ -165,6 +166,35 @@ impl HostOptions {
     /// host options; with no roots, every files action is
     /// denied by the core policy even if granted on the bus.
     pub fn build_registry(&self) -> Result<Registry, BusError> {
+        // The bus audit sink lives outside the core agent, so
+        // the core's audit-vs-roots enforcement does not cover
+        // it: run the same check here against every root the
+        // agent can reach (file roots, plus the paint export /
+        // archive roots other facades write under). Without
+        // this, `--root-rw $HOME` with the default per-user
+        // audit file would hand the agent its own trail to
+        // read, move, or trash through files.*. Fail at
+        // startup, before anything is registered or created.
+        if let Some(file) = &self.audit_file {
+            let mut roots: Vec<PathBuf> = self
+                .read_only_roots
+                .iter()
+                .chain(self.read_write_roots.iter())
+                .cloned()
+                .collect();
+            if let Some(export) = &self.export_root {
+                roots.push(export.clone());
+            }
+            if let Some(archive) = &self.p1.archive_root {
+                roots.push(archive.clone());
+            }
+            validate_audit_file_outside_roots(file, &roots).map_err(|e| BusError::Failed {
+                reason: format!(
+                    "{e}; move the audit file outside the granted roots, \
+                     narrow the roots, or pass --no-audit-file"
+                ),
+            })?;
+        }
         let mut policy = AgentPolicy::default()
             .with_trash(self.allow_trash)
             .with_content_search(self.allow_content_search);
