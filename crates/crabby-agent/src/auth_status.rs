@@ -237,9 +237,9 @@ pub fn unavailable_provider() -> SharedAuthStatusProvider {
     Arc::new(Mutex::new(UnavailableAuthStatusProvider))
 }
 
-fn lock_provider(
-    provider: &SharedAuthStatusProvider,
-) -> MutexGuard<'_, dyn AuthStatusProvider + Send + '_> {
+fn lock_provider<'a>(
+    provider: &'a SharedAuthStatusProvider,
+) -> MutexGuard<'a, dyn AuthStatusProvider + Send + 'a> {
     provider.lock().unwrap_or_else(|e| e.into_inner())
 }
 
