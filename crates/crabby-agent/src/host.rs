@@ -805,11 +805,13 @@ impl Host {
                     // Filtered discovery: listed only when the
                     // session actually has granted actions.
                     "bus.actions" => any_effective,
-                    // Own-session introspection only (own grants
-                    // + allowed list); safe for any live session.
-                    // bus.audit falls through to grants_allow:
-                    // sensitive, so `readonly` never covers it.
-                    "bus.session" => true,
+                    // Own-session introspection: callable by any
+                    // live session, listed only when the session
+                    // holds an effective grant or an explicit
+                    // bus.session grant (zero-grant listings stay
+                    // empty). bus.audit falls through to
+                    // grants_allow: sensitive, `readonly` excludes.
+                    "bus.session" => any_effective || grants_allow(&grants, &desc),
                     // Gated on the original action + ownership
                     // at request time; listed when usable.
                     "bus.undo" => {

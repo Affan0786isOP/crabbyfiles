@@ -632,12 +632,16 @@ impl Registry {
                         },
                     )
                 }
-                // Own-session introspection only: echoes this
-                // caller's grants and its allowed actions, so
-                // it is safe for any live caller (zero-grant
-                // callers see only bus.session as allowed;
-                // bus.audit stays explicit-grant above).
-                "bus.session" => (true, "own-session introspection only".to_string()),
+                // Own-session introspection: callable by any
+                // live caller (like bus.actions), but only
+                // *listed* as allowed when the caller holds a
+                // grant or an explicit bus.session grant, so a
+                // zero-grant caller's bus.actions/MCP listing
+                // stays empty. bus.audit stays explicit above.
+                "bus.session" => (
+                    any_granted || self.is_granted(&desc),
+                    "own-session introspection only".to_string(),
+                ),
                 _ => {
                     let allowed = any_granted_mutation
                         || self.grants.iter().any(|g| g == "*" || g == "bus.*");
