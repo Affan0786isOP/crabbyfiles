@@ -12,7 +12,8 @@
   CI stub build (-StubBinaries -SmokeTest): copies a small signed
   Windows system binary (where.exe) as every catalog exe + the
   shell DLL, compiles the installer, then silently installs
-  Compact, reinstalls with named components (proving the
+  Compact, uninstalls, fresh-installs the default (Full) type,
+  reinstalls with named components (proving the
   deselect-on-upgrade sweep), and silently uninstalls, asserting
   files at each step. This proves the .iss compiles and the
   component/silent switches work; it does NOT prove the real
@@ -142,6 +143,14 @@ if ($SmokeTest) {
     Assert-File "crabby_shell.dll" $true "compact"
     Assert-File "crabby-terminal.exe" $false "compact excludes suite apps"
     Assert-File "unins000.exe" $true "uninstaller written"
+
+    # Uninstall compact first: Inno remembers the previous
+    # setup type per AppId, so a no-/TYPE reinstall over it
+    # would (correctly) keep Compact instead of applying the
+    # Full default, which only governs a first install.
+    Invoke-Silent (Join-Path $Dir "unins000.exe") @(
+        "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART") "silent uninstall (compact)"
+    Assert-File "crabbyfiles.exe" $false "after uninstall (compact)"
 
     # 2. Default (no /TYPE) silent install = Full, the winget
     #    default: suite apps + tools land, shell layer does not.
