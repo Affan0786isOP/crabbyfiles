@@ -1,7 +1,7 @@
 //! Pure-Rust audio decoding: WAV/PCM, FLAC, and Ogg FLAC decode to
 //! interleaved f32 PCM; MP3 and Ogg Vorbis/Opus are parsed/indexed
-//! (duration + tags + seek map) but not synthesized yet — that
-//! limit is reported, never faked.
+//! (exact duration, seek map, tags) but not synthesized yet — that
+//! limit is reported precisely, never faked with silence.
 //!
 //! No external crates (ADR 0002): RIFF, FLAC (RFC 9639) and MPEG
 //! audio frame headers are parsed by hand. Decoders are streaming
@@ -84,17 +84,21 @@ pub trait Decoder: Send {
     fn position_frames(&self) -> u64;
     fn seek_frame(&mut self, frame: u64) -> DecodeResult<()>;
     fn read_frames(&mut self, out: &mut Vec<f32>, max_frames: usize) -> DecodeResult<usize>;
+    /// True when PCM synthesis is implemented for this stream.
+    /// Indexed-only codecs (MP3, Vorbis, Opus) return false and
+    /// name the missing stage in `unsupported_reason`.
+    fn decodable(&self) -> bool {
+        true
+    }
+    fn unsupported_reason(&self) -> Option<String> {
+        None
+    }
 
     fn duration_secs(&self) -> Option<f64> {
         self.total_frames().map(|f| self.format().frames_to_secs(f))
     }
     fn position_secs(&self) -> f64 {
         self.format().frames_to_secs(self.position_frames())
-    }
-    /// True when `read_frames` synthesizes PCM; false for
-    /// index-only decoders (MP3, Ogg Vorbis/Opus).
-    fn decodable(&self) -> bool {
-        true
     }
 }
 
@@ -166,6 +170,8 @@ pub struct AudioInfo {
     pub duration_secs: Option<f64>,
     /// True when PCM synthesis is implemented for this file.
     pub decodable: bool,
+    /// Why synthesis is unavailable, when `decodable` is false.
+    pub unsupported_reason: Option<String>,
 }
 
 pub fn probe_audio(path: &Path) -> DecodeResult<AudioInfo> {
@@ -176,6 +182,7 @@ pub fn probe_audio(path: &Path) -> DecodeResult<AudioInfo> {
         total_frames: dec.total_frames(),
         duration_secs: dec.duration_secs(),
         decodable: dec.decodable(),
+        unsupported_reason: dec.unsupported_reason(),
     })
 }
 

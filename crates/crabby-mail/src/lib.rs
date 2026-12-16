@@ -19,8 +19,8 @@
 //!
 //! Network: IMAP (login, folders, header/body fetch, search,
 //! flags, IDLE push events, APPEND for Sent/Drafts, EXPUNGE /
-//! UID EXPUNGE, CONDSTORE changed-since flag sync) and SMTP
-//! submission (EHLO/STARTTLS/AUTH/MAIL/RCPT/DATA)
+//! UID EXPUNGE, CONDSTORE changed-since flag sync, XOAUTH2) and
+//! SMTP submission (EHLO/STARTTLS/AUTH incl. XOAUTH2/MAIL/RCPT/DATA)
 //! live in [`protocol`], over the foundation TLS 1.3 client, with
 //! a persistent offline outbox queue. [`wiring`] connects the
 //! account-setup UI, the session/env credential source, multi-
@@ -35,16 +35,19 @@ pub mod protocol;
 pub use protocol::{
     apply_mailbox_events, drain_queue, format_imap_internal_date, parse_uid_set,
     parse_untagged_event, send_message, send_queued, sync_account, AppendResult, ConnectionState,
-    DrainReport, EventApplyReport, ImapClient, ImapSearch, MailError, MailResult, MailboxEvent,
-    OutgoingMessage, QueueState, QueuedMessage, RemoteFolder, RemoteMessage, Secret, SelectInfo,
-    SmtpClient, SmtpReceipt, SyncReport, Transport, IDLE_REISSUE_SECS,
+    DrainReport, EventApplyReport, IdleEvent, ImapClient, ImapSearch, MailError, MailResult,
+    MailboxEvent, OutgoingMessage, QueueState, QueuedMessage, RemoteFolder, RemoteMessage, Secret,
+    SelectInfo, SmtpClient, SmtpReceipt, SyncReport, Transport, IDLE_REISSUE_SECS,
 };
+
+pub mod oauth;
 
 pub mod wiring;
 pub use wiring::{
-    account_is_configured, is_valid_host, perform_cycle_with_clients, perform_live_cycle,
-    AccountSetupForm, CredentialSourceKind, CycleOutcome, QueueStatus, SessionVault, SyncPhase,
-    SyncSession, PASSWORD_ENV, SYNC_LIMIT_PER_FOLDER,
+    account_is_configured, append_sent_with_client, idle_round, is_valid_host,
+    perform_cycle_with_clients, perform_live_cycle, AccountSetupForm, CredentialSourceKind,
+    CycleOutcome, IdleAction, IdleState, IdleWatch, QueueStatus, SessionVault, SyncPhase,
+    SyncSession, IDLE_WATCH_REISSUE_SECS, PASSWORD_ENV, POLL_FALLBACK_SECS, SYNC_LIMIT_PER_FOLDER,
 };
 
 pub mod agent;
@@ -3258,8 +3261,11 @@ password is held for the session only, or read once from
 CRABBY_MAIL_PASSWORD at startup; it is never saved. Until an
 account is configured the window shows labeled demo data, and
 composed mail is never shown as sent before the server
-accepts it. Password/app-password auth only: no OAuth, IDLE,
-or APPEND yet.
+accepts it. The dialog offers password/app-password auth;
+XOAUTH2 SASL is implemented in the protocol layer and the
+OAuth2 flow is designed (docs/CRABBY_MAIL_OAUTH.md) but not
+offered until a client id is registered. IDLE push resync
+and APPEND to the server Sent folder are wired.
 
 In the window: click folders and messages, type in Search to
 filter, Up/Down to move, Delete moves to Trash, New mail opens

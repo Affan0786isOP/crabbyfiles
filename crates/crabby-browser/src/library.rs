@@ -114,6 +114,15 @@ impl History {
         self.entries.clear();
         n
     }
+
+    /// Replace contents from a loaded profile (most-recent-first).
+    pub fn restore(&mut self, entries: Vec<HistoryEntry>) {
+        if self.max_entries == 0 {
+            self.max_entries = 5_000;
+        }
+        self.entries = entries;
+        self.entries.truncate(self.max_entries);
+    }
 }
 
 // ---------------- bookmarks ----------------
@@ -222,6 +231,12 @@ impl Bookmarks {
                     || b.title.to_lowercase().contains(&q)
             })
             .collect()
+    }
+
+    /// Replace contents from a loaded profile.
+    pub fn restore(&mut self, items: Vec<Bookmark>) {
+        self.next_id = items.iter().map(|b| b.id).max().unwrap_or(0) + 1;
+        self.items = items;
     }
 
     /// Netscape bookmark-file export (the format every browser
@@ -549,6 +564,12 @@ impl Downloads {
         let n = self.items.len();
         self.items.clear();
         n
+    }
+
+    /// Replace contents from a loaded profile.
+    pub fn restore(&mut self, items: Vec<Download>) {
+        self.next_id = items.iter().map(|d| d.id).max().unwrap_or(0) + 1;
+        self.items = items;
     }
 }
 

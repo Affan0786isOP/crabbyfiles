@@ -1,0 +1,405 @@
+//! Browser profile persistence: history, bookmarks, downloads,
+//! privacy settings, session tabs and theme, in one versioned
+//! text file under the per-user data directory.
+//!
+//! Format (`profile.txt`, v1): one record per line, tab-separated,
+//! `\t`/`\n`/`\r`/`\\` escaped in string fields:
+//! `history<TAB>url<TAB>title<TAB>last_visited<TAB>visit_count`,
+//! `bookmark<TAB>title<TAB>url<TAB>folder<TAB>added`,
+//! `download<TAB>url<TAB>filename<TAB>total<TAB>received<TAB>state<TAB>started`,
+//! `privacy<TAB><PrivacySettings config string, escaped>`,
+//! `theme<TAB>light|dark|glass`, and the session block verbatim
+//! from [`Session::serialize`] between `session-begin`/`session-end`.
+//!
+//! Saves are atomic (write `profile.txt.tmp`, fsync, rename; the
+//! previous file becomes `profile.txt.bak`). Loads are tolerant:
+//! unknown/corrupt lines are skipped and counted, never fatal,
+//! and a missing file is a fresh profile. Active downloads are
+//! restored as Paused (nothing is actually downloading after a
+//! restart, and the UI must not claim otherwise). No cookies or
+//! credentials exist in this engine slice, so none are stored.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use crate::library::{
+    Bookmark, Bookmarks, Download, DownloadState, Downloads, History, HistoryEntry,
+};
+use crate::session::Session;
+use crate::tools::PrivacySettings;
+
+pub const PROFILE_FILE: &str = "profile.txt";
+/// Env override for the profile directory (tests, portable runs).
+pub const PROFILE_ENV: &str = "CRABBY_BROWSER_PROFILE";
+
+#[derive(Clone, Debug, Default)]
+pub struct Profile {
+    pub history: History,
+    pub bookmarks: Bookmarks,
+    pub downloads: Downloads,
+    pub privacy: PrivacySettings,
+    pub session: Option<Session>,
+    pub theme: Option<String>,
+    /// Lines skipped as corrupt/unknown during load.
+    pub skipped_lines: usize,
+}
+
+/// Per-user profile directory: `$CRABBY_BROWSER_PROFILE`, else
+/// `%APPDATA%\CrabbyBrowser` (Windows), `~/Library/Application
+/// Support/CrabbyBrowser` (macOS), `$XDG_DATA_HOME/crabby-browser`
+/// or `~/.local/share/crabby-browser` (Linux/other).
+pub fn profile_dir() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var(PROFILE_ENV) {
+        if !dir.trim().is_empty() {
+            return Some(PathBuf::from(dir));
+        }
+    }
+    #[cfg(windows)]
+    {
+        std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("CrabbyBrowser"))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os("HOME").map(|h| {
+            PathBuf::from(h)
+                .join("Library")
+                .join("Application Support")
+                .join("CrabbyBrowser")
+        })
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+            if !xdg.trim().is_empty() {
+                return Some(PathBuf::from(xdg).join("crabby-browser"));
+            }
+        }
+        std::env::var_os("HOME").map(|h| {
+            PathBuf::from(h)
+                .join(".local")
+                .join("share")
+                .join("crabby-browser")
+        })
+    }
+}
+
+fn escape(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('\t', "\\t")
+        .replace('\n', "\\n")
+        .replace('\r', "\\r")
+}
+
+fn unescape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn state_name(state: DownloadState) -> &'static str {
+    match state {
+        DownloadState::Queued => "queued",
+        DownloadState::Active => "paused", // never claim active after restart
+        DownloadState::Paused => "paused",
+        DownloadState::Complete => "complete",
+        DownloadState::Failed => "failed",
+        DownloadState::Cancelled => "cancelled",
+    }
+}
+
+fn state_from_name(name: &str) -> Option<DownloadState> {
+    Some(match name {
+        "queued" => DownloadState::Queued,
+        "active" | "paused" => DownloadState::Paused,
+        "complete" => DownloadState::Complete,
+        "failed" => DownloadState::Failed,
+        "cancelled" => DownloadState::Cancelled,
+        _ => return None,
+    })
+}
+
+impl Profile {
+    pub fn serialize(&self) -> String {
+        let mut out = String::from("# crabby-browser profile v1\n");
+        if let Some(theme) = &self.theme {
+            out.push_str(&format!("theme\t{}\n", escape(theme)));
+        }
+        out.push_str(&format!(
+            "privacy\t{}\n",
+            escape(&self.privacy.to_config_string())
+        ));
+        for e in self.history.entries() {
+            out.push_str(&format!(
+                "history\t{}\t{}\t{}\t{}\n",
+                escape(&e.url),
+                escape(&e.title),
+                e.last_visited,
+                e.visit_count
+            ));
+        }
+        for b in self.bookmarks.items() {
+            out.push_str(&format!(
+                "bookmark\t{}\t{}\t{}\t{}\n",
+                escape(&b.title),
+                escape(&b.url),
+                escape(&b.folder),
+                b.added
+            ));
+        }
+        for d in self.downloads.items() {
+            out.push_str(&format!(
+                "download\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                escape(&d.source_url),
+                escape(&d.filename),
+                d.total_bytes.map(|n| n.to_string()).unwrap_or_default(),
+                d.received_bytes,
+                state_name(d.state),
+                d.started
+            ));
+        }
+        if let Some(session) = &self.session {
+            out.push_str("session-begin\n");
+            out.push_str(&session.serialize());
+            out.push_str("session-end\n");
+        }
+        out
+    }
+
+    pub fn deserialize(text: &str) -> Profile {
+        let mut profile = Profile::default();
+        let mut history: Vec<HistoryEntry> = Vec::new();
+        let mut bookmarks: Vec<Bookmark> = Vec::new();
+        let mut downloads: Vec<Download> = Vec::new();
+        let mut session_block: Option<String> = None;
+        for line in text.lines() {
+            if let Some(block) = &mut session_block {
+                if line == "session-end" {
+                    profile.session = Session::deserialize(block);
+                    session_block = None;
+                } else {
+                    block.push_str(line);
+                    block.push('\n');
+                }
+                continue;
+            }
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let fields: Vec<&str> = line.split('\t').collect();
+            let ok = match fields[0] {
+                "theme" if fields.len() == 2 => {
+                    let theme = unescape(fields[1]);
+                    if matches!(theme.as_str(), "light" | "dark" | "glass") {
+                        profile.theme = Some(theme);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                "privacy" if fields.len() == 2 => {
+                    profile.privacy = PrivacySettings::from_config_string(&unescape(fields[1]));
+                    true
+                }
+                "history" if fields.len() == 5 => {
+                    let (Ok(last), Ok(count)) =
+                        (fields[3].parse::<u64>(), fields[4].parse::<u32>())
+                    else {
+                        profile.skipped_lines += 1;
+                        continue;
+                    };
+                    let url = unescape(fields[1]);
+                    if url.is_empty() || url.starts_with("crabby://") {
+                        false
+                    } else {
+                        history.push(HistoryEntry {
+                            url,
+                            title: unescape(fields[2]),
+                            last_visited: last,
+                            visit_count: count.max(1),
+                        });
+                        true
+                    }
+                }
+                "bookmark" if fields.len() == 5 => {
+                    let url = unescape(fields[2]);
+                    if url.is_empty() {
+                        false
+                    } else {
+                        bookmarks.push(Bookmark {
+                            id: (bookmarks.len() + 1) as u64,
+                            title: unescape(fields[1]),
+                            url,
+                            folder: unescape(fields[3]),
+                            added: fields[4].parse::<u64>().unwrap_or(0),
+                        });
+                        true
+                    }
+                }
+                "download" if fields.len() == 7 => {
+                    let Some(state) = state_from_name(fields[5]) else {
+                        profile.skipped_lines += 1;
+                        continue;
+                    };
+                    downloads.push(Download {
+                        id: (downloads.len() + 1) as u64,
+                        source_url: unescape(fields[1]),
+                        filename: unescape(fields[2]),
+                        total_bytes: fields[3].parse::<u64>().ok(),
+                        received_bytes: fields[4].parse::<u64>().unwrap_or(0),
+                        state,
+                        started: fields[6].parse::<u64>().unwrap_or(0),
+                        error: None,
+                    });
+                    true
+                }
+                "session-begin" => {
+                    session_block = Some(String::new());
+                    true
+                }
+                _ => false,
+            };
+            if !ok {
+                profile.skipped_lines += 1;
+            }
+        }
+        // History is most-recent-first; keep file order (serialize
+        // writes in that order) and dedupe by URL.
+        let mut seen = std::collections::HashSet::new();
+        history.retain(|e| seen.insert(e.url.clone()));
+        history.truncate(5_000);
+        profile.history.restore(history);
+        profile.bookmarks.restore(bookmarks);
+        profile.downloads.restore(downloads);
+        profile
+    }
+
+    /// Load from `dir/profile.txt`; missing file = fresh profile.
+    pub fn load_from(dir: &Path) -> std::io::Result<Profile> {
+        match std::fs::read_to_string(dir.join(PROFILE_FILE)) {
+            Ok(text) => Ok(Profile::deserialize(&text)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Profile::default()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Atomically save to `dir/profile.txt` (tmp + fsync + rename,
+    /// previous file kept as `.bak`).
+    pub fn save_to(&self, dir: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(dir)?;
+        let tmp = dir.join("profile.txt.tmp");
+        let target = dir.join(PROFILE_FILE);
+        {
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(self.serialize().as_bytes())?;
+            file.sync_all()?;
+        }
+        if target.exists() {
+            let _ = std::fs::rename(&target, dir.join("profile.txt.bak"));
+        }
+        std::fs::rename(&tmp, &target)?;
+        #[cfg(unix)]
+        {
+            // fsync the directory so the rename itself is durable.
+            if let Ok(d) = std::fs::File::open(dir) {
+                let _ = d.sync_all();
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::NavEntry;
+
+    fn sample_profile() -> Profile {
+        let mut history = History::new();
+        history.record("https://example.com/", "Example\tTitle\n", 100);
+        history.record("https://example.org/", "Org", 200);
+        let mut bookmarks = Bookmarks::new();
+        bookmarks.add("Docs", "https://example.com/docs", "Reading", 50);
+        let mut downloads = Downloads::new();
+        let id = downloads.start("https://example.com/f.zip", Some(1000), 10);
+        downloads.advance(id, 400);
+        let mut session = Session::new();
+        session.open_tab(NavEntry::new("https://example.com/", "Example"), true);
+        Profile {
+            history,
+            bookmarks,
+            downloads,
+            privacy: PrivacySettings::default(),
+            session: Some(session),
+            theme: Some("dark".into()),
+            skipped_lines: 0,
+        }
+    }
+
+    #[test]
+    fn profile_roundtrip() {
+        let profile = sample_profile();
+        let restored = Profile::deserialize(&profile.serialize());
+        assert_eq!(restored.history.len(), 2);
+        assert_eq!(restored.history.entries()[0].url, "https://example.org/");
+        assert_eq!(restored.bookmarks.len(), 1);
+        assert_eq!(restored.bookmarks.items()[0].folder, "Reading");
+        assert_eq!(restored.downloads.len(), 1);
+        // Active at save time restores as Paused, never Active.
+        assert_eq!(restored.downloads.items()[0].state, DownloadState::Paused);
+        assert_eq!(restored.downloads.items()[0].received_bytes, 400);
+        assert_eq!(restored.theme.as_deref(), Some("dark"));
+        let session = restored.session.expect("session restored");
+        assert_eq!(session.tabs().len(), 2);
+        assert_eq!(session.active().current.url, "https://example.com/");
+        assert_eq!(restored.skipped_lines, 0);
+    }
+
+    #[test]
+    fn corrupt_lines_are_skipped_not_fatal() {
+        let text = "# crabby-browser profile v1\n\
+                    history\thttps://ok.example/\tOK\t10\t1\n\
+                    history\tbroken\n\
+                    wat\tis\tthis\n\
+                    bookmark\tT\thttps://ok.example/\t\t5\n\
+                    theme\tpurple\n";
+        let profile = Profile::deserialize(text);
+        assert_eq!(profile.history.len(), 1);
+        assert_eq!(profile.bookmarks.len(), 1);
+        assert!(profile.theme.is_none());
+        assert_eq!(profile.skipped_lines, 3);
+    }
+
+    #[test]
+    fn save_load_atomic_with_backup() {
+        let dir = std::env::temp_dir().join(format!(
+            "crabby-browser-profile-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let profile = sample_profile();
+        profile.save_to(&dir).unwrap();
+        let loaded = Profile::load_from(&dir).unwrap();
+        assert_eq!(loaded.history.len(), 2);
+        // Second save leaves a .bak of the first.
+        profile.save_to(&dir).unwrap();
+        assert!(dir.join("profile.txt.bak").exists());
+        assert!(!dir.join("profile.txt.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        // Missing dir/file loads as fresh.
+        let fresh = Profile::load_from(&dir).unwrap();
+        assert!(fresh.history.is_empty());
+    }
+}

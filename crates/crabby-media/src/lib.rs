@@ -16,9 +16,9 @@
 //! - [`decoder`] / [`flac`] / [`mp3`] / [`ogg`]: pure-Rust
 //!   decoding. WAV/PCM, FLAC, and Ogg FLAC (RFC 5334 packets
 //!   reassembled into the FLAC decoder) decode to f32 PCM with
-//!   sample-accurate seek; MP3 and Ogg Vorbis/Opus are indexed
-//!   (exact duration/tags/seek map) but not synthesized yet, and
-//!   say so.
+//!   sample-accurate seek; MP3 and Ogg Vorbis/Opus are
+//!   demuxed/indexed (exact duration/seek map/tags) but not
+//!   synthesized yet, and say so precisely.
 //! - [`output`]: engine thread + PCM sinks — ALSA direct via
 //!   `/dev/snd` ioctls (no libasound), raw pipe to aplay/paplay/
 //!   pw-cat, or honest decode-only when no device exists.
@@ -51,7 +51,11 @@ pub mod track;
 pub use agent::{ActionInfo, AgentApi, AgentPermissions, AuditEntry};
 pub use decoder::{open_decoder, probe_audio, waveform_peaks, AudioFormat, AudioInfo, Decoder};
 pub use library::{Library, Query, ScanOptions, ScanReport, SortOrder};
-pub use ogg::{parse_ogg, probe_ogg_head, OggCodec, OggDecoder, OggFile, OggStreamInfo};
+pub use ogg::{
+    demux_ogg, opus_packet_samples, parse_ogg, parse_opus_toc, probe_ogg_head, OggCodec,
+    OggDecoder, OggDemux, OggDemuxInfo, OggFile, OggIndex, OggPacket, OggStreamInfo,
+    VorbisSetupSummary,
+};
 pub use output::{Engine, EngineOutput, NullSink, PcmSink, PipeSink, ResamplingSink};
 pub use player::{AudioOutput, OutputBackend, PlaybackState, Player, RepeatMode, StubOutput};
 pub use playlist::{Playlist, RecentlyPlayed};

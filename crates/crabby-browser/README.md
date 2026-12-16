@@ -38,8 +38,20 @@ Real today:
   (`<style>` + inline; tag/class/id/descendant selectors,
   specificity cascade, inherited text styles, box model),
   block + inline-flow layout with word wrap, lists, tables,
-  `pre`, headings, alt-text image placeholders, hit-testable
-  links with hover URL, scrolling (wheel/PageUp/PageDown), zoom.
+  `pre`, headings, hit-testable links with hover URL, scrolling
+  (wheel/PageUp/PageDown), zoom. Flex/grid subset: row/column
+  (+ reverses), wrap, `justify-content`, `align-items/self`,
+  `gap`, `flex` grow/shrink/basis (iterative shrink with
+  replaced-element floors), `order`; grid px/%/fr/auto tracks,
+  `repeat()`/`minmax()`, column/row spans. Images
+  (`<img>`/`<picture>`/`srcset`) are fetched (32 cap, 8 MiB
+  each) and decoded with the render crate's PNG/JPEG/GIF/WebP/
+  BMP/PPM decoders, aspect-preserved; failures keep an honest
+  alt placeholder. Form widgets (text/password/textarea/select/
+  checkbox/radio/range/progress/meter/color/file/buttons) are
+  real interactive controls: click to toggle/cycle/focus, type
+  into focused fields, GET forms submit with a built query
+  string, reset restores defaults.
   2 MiB body cap, 12 s fetch timeout, 5 redirects.
   External stylesheets load as subresources in document order,
   and `gzip`/`deflate` content-encoding is decoded by the own
@@ -92,17 +104,31 @@ Real today:
 
 **Engine limits, labeled in an in-page banner:** JavaScript is a
 subset, not a full engine (no classes/modules/regex/async; see
-`JS_ARCHITECTURE.md`); images/fonts are not fetched (images show
-as alt-text placeholders); no flex/grid/floats/positioning or
-pseudo/attribute selectors (such rules are dropped, content
-still flows as blocks); form controls are modeled and
-submittable through the backend but not yet rendered as editable
-widgets in the shell; same-site checks use the last two host
-labels (no Public Suffix List yet, stricter not looser); fetch
-and script execution are synchronous; charsets
-beyond UTF-8/windows-1252 decode lossy. Heavy JS sites may
-render partially -- use Reader view. This is a growing slice,
-not a general-purpose browser engine yet.
+`JS_ARCHITECTURE.md`); fonts are not fetched; SVG images are
+not decoded (alt placeholder); flex/grid are subsets (no
+baseline alignment, grid areas/named lines, or true min-content
+sizing -- shrink-to-fit is estimated); no floats/positioning/
+transforms or pseudo/attribute selectors (such rules are
+dropped, content still flows); the file/color pickers are not
+wired (labeled in the status bar, nothing is sent); form
+controls are interactive widgets and GET/POST (urlencoded)
+forms submit through the backend (cookies/cache apply);
+same-site checks use the last two host labels (no Public
+Suffix List yet, stricter not looser); fetch and script
+execution are synchronous; charsets beyond
+UTF-8/windows-1252 decode lossy. Heavy JS sites may render
+partially -- use Reader view. This is a growing slice, not a
+general-purpose browser engine yet.
+
+**Profile persistence** (`src/profile.rs`): real runs load/save
+history, bookmarks, downloads (active restores as paused),
+privacy settings, session tabs and theme in `profile.txt` under
+the per-user data dir (`CRABBY_BROWSER_PROFILE` overrides;
+`%APPDATA%\CrabbyBrowser`, `~/Library/Application
+Support/CrabbyBrowser`, `$XDG_DATA_HOME/crabby-browser`).
+Saves are atomic (tmp + fsync + rename, `.bak` kept); corrupt
+lines are skipped and counted. `--render`/`--demo` never touch
+the profile, so screenshot QA stays deterministic.
 
 ## Run
 
@@ -113,7 +139,9 @@ cargo run -p crabby-browser -- --once
 # --page web/engine/reader render the bundled fixture offline,
 # labeled as a demo -- real navigation fetches the typed URL):
 cargo run -p crabby-browser -- --render out.png --theme glass --page engine
-# --page: start|history|bookmarks|downloads|settings|web|engine|js|about|menu|find|clear|reader
+# --page: start|history|bookmarks|downloads|settings|web|engine|js|layout|about|menu|find|clear|reader
+# (--page layout renders the flex/grid/images/widgets fixture;
+#  CRABBY_BROWSER_SCROLL=520 renders it scrolled)
 # (--page js renders the JS fixture; its heading/list only exist after the script runs)
 ```
 
@@ -132,6 +160,7 @@ wheel / PageUp / PageDown / Home / End scroll the page.
 - `src/url.rs` -- address parsing/normalization, internal pages.
 - `src/session.rs` -- tabs and session restore format.
 - `src/library.rs` -- history, bookmarks, downloads.
+- `src/profile.rs` -- atomic profile persistence (see above).
 - `src/tools.rs` -- find-in-page, reader extraction, privacy,
   clear-data, suggestions.
 - PNG encoding for `--render` comes from `crabby-suite-ui`.
