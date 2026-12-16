@@ -652,6 +652,38 @@ pub fn validate_audit_file_outside_roots(audit_file: &Path, roots: &[PathBuf]) -
     }
     for root in roots {
         let root_resolved = resolve_lexical(root)?;
+        // Rotation archives (`<log>.<seq>.archive[.n]`) cannot be
+        // enumerated as fixed sidecars, but a granted root that
+        // *is* an archive path beside the log collides with the
+        // next rotation just as a `.head` root collides with the
+        // anchor; refuse the pattern in the log's directory.
+        if root_resolved.parent() == audit_resolved.parent() {
+            if let (Some(root_name), Some(log_name)) = (
+                root_resolved.file_name().map(|n| n.to_string_lossy()),
+                audit_resolved.file_name().map(|n| n.to_string_lossy()),
+            ) {
+                if let Some(rest) = root_name
+                    .strip_prefix(log_name.as_ref())
+                    .and_then(|r| r.strip_prefix('.'))
+                {
+                    let digits = |v: &str| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit());
+                    let parts: Vec<&str> = rest.split('.').collect();
+                    let is_archive = (parts.len() == 2 || parts.len() == 3)
+                        && digits(parts[0])
+                        && parts[1] == "archive"
+                        && parts.get(2).is_none_or(|n| digits(n));
+                    if is_archive {
+                        return Err(AgentError::InvalidInput {
+                            reason: format!(
+                                "audit file must be outside granted roots: {}                                  rotation archive overlaps root {}",
+                                audit_file.display(),
+                                root.display()
+                            ),
+                        });
+                    }
+                }
+            }
+        }
         for path in &guarded {
             if path.starts_with(&root_resolved) || root_resolved.starts_with(path) {
                 return Err(AgentError::InvalidInput {
@@ -3093,6 +3125,67 @@ mod tests {
         .is_err());
         let clean = f.outside.join("clean.jsonl");
         assert!(validate_audit_file_outside_roots(&clean, std::slice::from_ref(&f.root)).is_ok());
+        // Rotation archives are sidecars too: a root that is an
+        // archive path beside the log collides with rotation.
+        for name in ["audit.jsonl.5.archive", "audit.jsonl.5.archive.1"] {
+            let archive_dir = f.outside.join(name);
+            fs::create_dir(&archive_dir).unwrap();
+            assert!(
+                validate_audit_file_outside_roots(&audit_file, std::slice::from_ref(&archive_dir))
+                    .is_err(),
+                "{name} root must be refused"
+            );
+        }
+        let unrelated = f.outside.join("audit.jsonl.bak");
+        fs::create_dir(&unrelated).unwrap();
+        assert!(
+            validate_audit_file_outside_roots(&audit_file, std::slice::from_ref(&unrelated))
+                .is_ok()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_into_credential_dir_cannot_be_laundered() {
+        // The leaf name is benign (`config`); the credential
+        // directory component is what makes it sensitive.
+        use std::os::unix::fs::symlink;
+        let f = fixture("agent-sensitive-dir");
+        let ssh = f.root.join(".ssh");
+        fs::create_dir(&ssh).unwrap();
+        fs::write(ssh.join("config"), b"Host secret").unwrap();
+        let bundle = f.root.join("bundle");
+        fs::create_dir(&bundle).unwrap();
+        symlink("../.ssh/config", bundle.join("notes.txt")).unwrap();
+        let policy = AgentPolicy::read_write(&f.root).with_content_search(true);
+        let mut agent = Agent::new("a", policy, &f.trash).unwrap();
+        assert!(matches!(
+            agent.execute(AgentRequest::Copy {
+                src: bundle.clone(),
+                dest: f.root.join("clone"),
+                conflict: AgentConflict::Fail,
+            }),
+            Err(AgentError::PermissionDenied { .. })
+        ));
+        assert!(matches!(
+            agent.execute(AgentRequest::ReadText {
+                path: ssh.join("config"),
+                max_bytes: None,
+            }),
+            Err(AgentError::PermissionDenied { .. })
+        ));
+        let AgentResponse::SearchResults { entries, .. } = agent
+            .execute(AgentRequest::Search {
+                root: f.root.clone(),
+                query: "content:secret".into(),
+                include_hidden: true,
+                limit: None,
+            })
+            .unwrap()
+        else {
+            panic!("search");
+        };
+        assert!(entries.is_empty(), "content search probed .ssh/config");
     }
 
     #[test]

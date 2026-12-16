@@ -1149,6 +1149,25 @@ impl PersistentAuditLog {
                         });
                     }
                     let complete_seq = scan.entries.last().map(|e| e.seq).unwrap_or(0);
+                    if anchor.seq < complete_seq {
+                        // Torn tail *and* an unanchored complete
+                        // entry cannot both come from this writer:
+                        // an append either tears (anchor still at
+                        // the prior head, lag 0) or completes and
+                        // crashes before anchoring (lag 1, no torn
+                        // bytes); a failed anchor write poisons the
+                        // handle, so no later append can tear on
+                        // top. The combination is a foreign complete
+                        // append plus foreign torn bytes — recovering
+                        // would truncate one and re-anchor (legitimize)
+                        // the other. Refuse, leaving both untouched.
+                        return Err(AuditError::AnchorMismatch {
+                            reason: format!(
+                                "anchor is behind the log (anchor seq {}, log seq                                  {complete_seq}) and a torn tail follows; no single                                  crash produces both, so this is not a recoverable                                  crash window",
+                                anchor.seq
+                            ),
+                        });
+                    }
                     if anchor.seq > complete_seq {
                         return Err(AuditError::Corrupt {
                             seq: Some(complete_seq + 1),
@@ -1767,6 +1786,45 @@ mod tests {
             PersistentAuditLog::open(&path, AuditConfig::default()),
             Err(AuditError::AnchorMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn torn_tail_plus_anchor_behind_is_not_recovered() {
+        // Adversarial: a foreign writer appends one chain-valid
+        // entry (anchor now behind by one, inside the crash
+        // bound) and then torn bytes. Recovering would truncate
+        // the torn bytes *and* re-anchor the forged entry,
+        // legitimizing it. No single crash of this writer
+        // produces both, so open must refuse and touch neither
+        // the log nor the anchor.
+        let dir = TempDir::new("torn-behind");
+        let path = dir.log();
+        let first_head;
+        {
+            let mut log = open(&path);
+            first_head = log.append(record("a", "one")).unwrap().hash;
+            log.append(record("b", "forged")).unwrap();
+        }
+        write_anchor(
+            &anchor_path_for(&path),
+            &Anchor {
+                seq: 1,
+                head: first_head,
+            },
+            true,
+        )
+        .unwrap();
+        let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+        f.write_all(b"{\"v\":1,\"seq\":3,\"ts\":").unwrap();
+        drop(f);
+        let before = fs::read(&path).unwrap();
+        assert!(matches!(
+            PersistentAuditLog::open(&path, AuditConfig::default()),
+            Err(AuditError::AnchorMismatch { .. })
+        ));
+        assert_eq!(fs::read(&path).unwrap(), before, "log untouched");
+        let anchor = read_anchor(&anchor_path_for(&path)).unwrap().unwrap();
+        assert_eq!(anchor.seq, 1, "anchor must not legitimize the forged entry");
     }
 
     #[test]
