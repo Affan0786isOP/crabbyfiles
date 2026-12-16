@@ -85,7 +85,7 @@ Signing status and blockers: `docs/SIGNING.md`.
 
 The installer is a suite installer (CrabbyFiles core fixed +
 selectable suite apps/tools, Crabby Shell opt-in only; catalog in
-`../../suite-apps.tsv`: 39 rows = 1 core + 14 apps + 15 tools +
+`../../suite-apps.tsv`: 40 rows = 1 core + 15 apps + 15 tools +
 9 shell). No manifest values change identity: same
 `PackageIdentifier`, `AppId`/product code, per-user scope and
 output filename, so the manifest describes an in-place upgrade of

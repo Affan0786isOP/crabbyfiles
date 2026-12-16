@@ -7,7 +7,7 @@
 # Used by build-iso.sh (real binaries) and validate-distro.sh
 # (stub binaries, dry-run staging test) so both stage identically.
 # The catalog is packaging/suite-apps.tsv, the single list every
-# installer reads (39 binaries, incl. the headless crabby-agent /
+# installer reads (40 binaries, incl. the headless crabby-agent /
 # crabby-agent-mcp NoDisplay/Terminal rows). There is no
 # distro-local manifest.
 set -eu
