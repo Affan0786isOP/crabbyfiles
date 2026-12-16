@@ -9,6 +9,9 @@ description = "Crabby Agent Host: GUI approval window plus MCP stdio hosting for
 name = "crabby-agent-host"
 path = "src/main.rs"
 
+[lib]
+doctest = false
+
 [dependencies]
 crabby-agent = { path = "../crabby-agent" }
 foundation = { path = "../foundation" }

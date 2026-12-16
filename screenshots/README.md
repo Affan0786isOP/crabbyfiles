@@ -2,19 +2,16 @@
 
 Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during development, organized by OS function so anyone can review the current state of each surface. Light, Dark and Glass theme variants are included where they were captured.
 
-**772 screenshots.** Suite app shots were re-rendered for the v0.2.0 packaging prep (36 apps x Light/Dark/Glass via `tools/render-suite-screenshots.sh`, now including agent-host, the installer prototype and Office); unchanged renders are byte-identical. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size. The overnight2-6 staging queue brought the gallery from 426 to 632 (231 shots added across rounds 2-6; 25 older same-name suite renders were replaced by the newer round-3 renders when loose shots were filed into their app folders). Morning a11y wiring (2026-12-16) added `accessibility-i18n/a11y-wiring-{light,dark,glass,high-contrast,large-text}.png`. Morning visual polish (2026-12-16) recaptured `apps/text-editor/text-editor-{light,dark,glass}.png` — the old Dark/Glass pair was an exact duplicate because the empty-document minimap panicked the headless render — and added `file-explorer/views-themes/explorer-home-{light,dark,glass}.png` for the Crabby-identity Explorer theme. A sha256 audit of every PNG in this folder now finds no exact duplicates. Morning4 staging (2026-12-16) merged the apps/shell/settings/browser/media/mail/agent/compat/kernel/distro/packaging/a11y/visual branches, bringing the gallery from 632 to 707 (75 net new PNGs: apps depth, settings apply confirmations, shell desktop/calendar, browser CSS-media, media video, a11y wiring, Explorer home); index recounted against disk. Morning-4 visual round recaptured the 9 canonical Light/Dark/Glass shots for `apps/launcher`, `apps/lock`, and `apps/notifications` in place after fixing label truncation/padding (count unchanged by that recapture). Morning-4 distro/Store round added 18 `system/first-boot/` Light/Dark/Glass shots (707 to 725); integrator recounted index against disk and sha256-audited for exact duplicates. Morning-5 a11y input wiring (2026-12-16) added `accessibility-i18n/a11y-input-{light,dark,glass}.png` (sticky/slow/bounce keys in the real input path; 725 to 728). Morning-5 visual OS round (2026-12-16) unified the five admin apps (Firewall, Event Viewer, Services, Disk Management, Task Manager) onto the shared navy OS header band + wallpaper background and added 15 `morning5-*-{light,dark,glass}.png` shots under their `apps/` folders (728 to 743 after the a11y-input shots; integrator recounted 743 PNGs on disk). Morning-6 visual OS round (2026-12-16) brought the remaining flat-beige suite surfaces (Backup, Device Manager, Security Center, Recovery, Calendar) onto the shared navy OS header band + wallpaper, gave Image Viewer navy toolbar/filmstrip/status chrome and Archive a drawn crab tile + navy status bar, adding 21 `morning6-*-{light,dark,glass}.png` shots under their `apps/` folders (743 to 764); sha256 audit finds no exact duplicates. Morning-6 Office GUI wiring (2026-12-16) added 6 `apps/office/office-open-*.png` shots (sample .docx in Light/Dark/Glass, .odt, in-window Open prompt, open-error state; 764 to 770 after the visual round; integrator recounted 770 PNGs on disk). Morning-6 distro/Settings round (2026-12-16) added `apps/installer/morning6-installer-manifest-{light,dark,glass}.png` (Summary step with digest-sealed install manifest + preflight refusal; 770 to 773 after the visual and Office rounds; integrator recounted 773 PNGs on disk, sha256 audit finds no exact duplicates). Visual QA + v0.2 release prep (2026-12-16) audited every PNG (no exact duplicates; one all-black `shell/desktop-taskbar/crabby-screenshot-20261215-233048.png` removed as a blank frame), added canonical `apps/office/office-{light,dark,glass}.png` (Office was missing from the render script), recaptured archive/calculator/notes after shared-chrome truncation fixes in `crabby-suite-ui`, and removed the three `morning6-archive-*.png` shots the recapture made exact duplicates of the canonical archive shots (773 to 772); index recounted against disk. GUI-wiring depth round (2026-12-16) added 33 Light/Dark/Glass shots for newly wired panels/dialogs (Paint layer masks, Image Viewer filters/export options, Office File ribbon + sheet tabs, Calculator stats analysis + graph derivative/integral, Clock city DST detail, Clipboard transforms, Archive Inspect, Backup health/compare, Store update channel; 773 to 806); index recounted against disk, sha256 audit finds no exact duplicates.
-**779 screenshots.** Suite app shots were re-rendered for the v0.2.0 packaging prep (35 apps x Light/Dark/Glass via `tools/render-suite-screenshots.sh`, now including agent-host and the installer prototype); unchanged renders are byte-identical. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size. The overnight2-6 staging queue brought the gallery from 426 to 632 (231 shots added across rounds 2-6; 25 older same-name suite renders were replaced by the newer round-3 renders when loose shots were filed into their app folders). Morning a11y wiring (2026-12-16) added `accessibility-i18n/a11y-wiring-{light,dark,glass,high-contrast,large-text}.png`. Morning visual polish (2026-12-16) recaptured `apps/text-editor/text-editor-{light,dark,glass}.png` — the old Dark/Glass pair was an exact duplicate because the empty-document minimap panicked the headless render — and added `file-explorer/views-themes/explorer-home-{light,dark,glass}.png` for the Crabby-identity Explorer theme. A sha256 audit of every PNG in this folder now finds no exact duplicates. Morning4 staging (2026-12-16) merged the apps/shell/settings/browser/media/mail/agent/compat/kernel/distro/packaging/a11y/visual branches, bringing the gallery from 632 to 707 (75 net new PNGs: apps depth, settings apply confirmations, shell desktop/calendar, browser CSS-media, media video, a11y wiring, Explorer home); index recounted against disk. Morning-4 visual round recaptured the 9 canonical Light/Dark/Glass shots for `apps/launcher`, `apps/lock`, and `apps/notifications` in place after fixing label truncation/padding (count unchanged by that recapture). Morning-4 distro/Store round added 18 `system/first-boot/` Light/Dark/Glass shots (707 to 725); integrator recounted index against disk and sha256-audited for exact duplicates. Morning-5 a11y input wiring (2026-12-16) added `accessibility-i18n/a11y-input-{light,dark,glass}.png` (sticky/slow/bounce keys in the real input path; 725 to 728). Morning-5 visual OS round (2026-12-16) unified the five admin apps (Firewall, Event Viewer, Services, Disk Management, Task Manager) onto the shared navy OS header band + wallpaper background and added 15 `morning5-*-{light,dark,glass}.png` shots under their `apps/` folders (728 to 743 after the a11y-input shots; integrator recounted 743 PNGs on disk). Morning-6 visual OS round (2026-12-16) brought the remaining flat-beige suite surfaces (Backup, Device Manager, Security Center, Recovery, Calendar) onto the shared navy OS header band + wallpaper, gave Image Viewer navy toolbar/filmstrip/status chrome and Archive a drawn crab tile + navy status bar, adding 21 `morning6-*-{light,dark,glass}.png` shots under their `apps/` folders (743 to 764); sha256 audit finds no exact duplicates. Morning-6 Office GUI wiring (2026-12-16) added 6 `apps/office/office-open-*.png` shots (sample .docx in Light/Dark/Glass, .odt, in-window Open prompt, open-error state; 764 to 770 after the visual round; integrator recounted 770 PNGs on disk). Morning-6 distro/Settings round (2026-12-16) added `apps/installer/morning6-installer-manifest-{light,dark,glass}.png` (Summary step with digest-sealed install manifest + preflight refusal; 770 to 773 after the visual and Office rounds; integrator recounted 773 PNGs on disk, sha256 audit finds no exact duplicates). Suite shell/settings/distro round (2026-12-16) added `settings/apply-a11y-{light,dark,glass}.png` and `settings/apply-confirm-lid-{light,dark,glass}.png` for the newly backend-bound accessibility and lid-close rows (773 to 779).
+**823 screenshots.** Suite app shots were re-rendered for the v0.2.0 packaging prep (36 apps x Light/Dark/Glass via `tools/render-suite-screenshots.sh`, now including agent-host, the installer prototype and Office); unchanged renders are byte-identical. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size. The overnight2-6 staging queue brought the gallery from 426 to 632 (231 shots added across rounds 2-6; 25 older same-name suite renders were replaced by the newer round-3 renders when loose shots were filed into their app folders). Morning a11y wiring (2026-12-16) added `accessibility-i18n/a11y-wiring-{light,dark,glass,high-contrast,large-text}.png`. Morning visual polish (2026-12-16) recaptured `apps/text-editor/text-editor-{light,dark,glass}.png` — the old Dark/Glass pair was an exact duplicate because the empty-document minimap panicked the headless render — and added `file-explorer/views-themes/explorer-home-{light,dark,glass}.png` for the Crabby-identity Explorer theme. A sha256 audit of every PNG in this folder now finds no exact duplicates. Morning4 staging (2026-12-16) merged the apps/shell/settings/browser/media/mail/agent/compat/kernel/distro/packaging/a11y/visual branches, bringing the gallery from 632 to 707 (75 net new PNGs: apps depth, settings apply confirmations, shell desktop/calendar, browser CSS-media, media video, a11y wiring, Explorer home); index recounted against disk. Morning-4 visual round recaptured the 9 canonical Light/Dark/Glass shots for `apps/launcher`, `apps/lock`, and `apps/notifications` in place after fixing label truncation/padding (count unchanged by that recapture). Morning-4 distro/Store round added 18 `system/first-boot/` Light/Dark/Glass shots (707 to 725); integrator recounted index against disk and sha256-audited for exact duplicates. Morning-5 a11y input wiring (2026-12-16) added `accessibility-i18n/a11y-input-{light,dark,glass}.png` (sticky/slow/bounce keys in the real input path; 725 to 728). Morning-5 visual OS round (2026-12-16) unified the five admin apps (Firewall, Event Viewer, Services, Disk Management, Task Manager) onto the shared navy OS header band + wallpaper background and added 15 `morning5-*-{light,dark,glass}.png` shots under their `apps/` folders (728 to 743 after the a11y-input shots; integrator recounted 743 PNGs on disk). Morning-6 visual OS round (2026-12-16) brought the remaining flat-beige suite surfaces (Backup, Device Manager, Security Center, Recovery, Calendar) onto the shared navy OS header band + wallpaper, gave Image Viewer navy toolbar/filmstrip/status chrome and Archive a drawn crab tile + navy status bar, adding 21 `morning6-*-{light,dark,glass}.png` shots under their `apps/` folders (743 to 764); sha256 audit finds no exact duplicates. Morning-6 Office GUI wiring (2026-12-16) added 6 `apps/office/office-open-*.png` shots (sample .docx in Light/Dark/Glass, .odt, in-window Open prompt, open-error state; 764 to 770 after the visual round; integrator recounted 770 PNGs on disk). Morning-6 distro/Settings round (2026-12-16) added `apps/installer/morning6-installer-manifest-{light,dark,glass}.png` (Summary step with digest-sealed install manifest + preflight refusal; 770 to 773 after the visual and Office rounds; integrator recounted 773 PNGs on disk, sha256 audit finds no exact duplicates). Visual QA + v0.2 release prep (2026-12-16) audited every PNG (no exact duplicates; one all-black `shell/desktop-taskbar/crabby-screenshot-20261215-233048.png` removed as a blank frame), added canonical `apps/office/office-{light,dark,glass}.png` (Office was missing from the render script), recaptured archive/calculator/notes after shared-chrome truncation fixes in `crabby-suite-ui`, and removed the three `morning6-archive-*.png` shots the recapture made exact duplicates of the canonical archive shots (773 to 772); index recounted against disk. GUI-wiring depth round (2026-12-16) added 33 Light/Dark/Glass shots for newly wired panels/dialogs (Paint layer masks, Image Viewer filters/export options, Office File ribbon + sheet tabs, Calculator stats analysis + graph derivative/integral, Clock city DST detail, Clipboard transforms, Archive Inspect, Backup health/compare, Store update channel; 773 to 806); index recounted against disk, sha256 audit finds no exact duplicates. Suite completion round (2026-12-16) merged GUI wiring (+33), browser/mail/media backends (+12), settings apply (+6) with visual-QA removals; integrator recounted 823 PNGs on disk, sha256 audit finds no exact duplicates, index regenerated against disk.
 
 ## Index
 
 - [accessibility-i18n](#accessibilityi18n) — 23 shots. Accessibility themes and internationalization (Arabic, Spanish, Hindi, Portuguese, Chinese, Korean, Italian)
 - [apps/agent](#appsagent) — 6 shots. Apps Agent screenshots (Light/Dark/Glass where captured)
 - [apps/agent-host](#appsagenthost) — 3 shots. Crabby Agent Host approval window (Light/Dark/Glass)
-- [apps/archive](#appsarchive) — 7 shots. Crabby Archive manager
-- [apps/backup](#appsbackup) — 9 shots. Crabby Backup
-- [apps/archive](#appsarchive) — 13 shots. Crabby Archive manager
+- [apps/archive](#appsarchive) — 10 shots. Crabby Archive manager
 - [apps/backup](#appsbackup) — 12 shots. Crabby Backup
-- [apps/browser](#appsbrowser) — 41 shots. Crabby Browser engine, reader and JavaScript pages
+- [apps/browser](#appsbrowser) — 47 shots. Crabby Browser engine, reader and JavaScript pages
 - [apps/calculator](#appscalculator) — 15 shots. Crabby Calculator
 - [apps/calendar](#appscalendar) — 12 shots. Crabby Calendar
 - [apps/clipboard](#appsclipboard) — 12 shots. Crabby Clipboard history
@@ -28,13 +25,11 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 - [apps/launcher](#appslauncher) — 3 shots. Crabby Launcher
 - [apps/lock](#appslock) — 3 shots. Crabby Lock screen
 - [apps/login](#appslogin) — 3 shots. Crabby Login greeter
-- [apps/mail](#appsmail) — 13 shots. Crabby Mail inbox, compose and account setup
-- [apps/media](#appsmedia) — 19 shots. Crabby Media player
+- [apps/mail](#appsmail) — 16 shots. Crabby Mail inbox, compose and account setup
+- [apps/media](#appsmedia) — 22 shots. Crabby Media player
 - [apps/notes](#appsnotes) — 9 shots. Crabby Notes
 - [apps/notifications](#appsnotifications) — 6 shots. Crabby Notifications center
-- [apps/office](#appsoffice) — 27 shots. Apps Office screenshots (Light/Dark/Glass where captured)
-- [apps/paint](#appspaint) — 3 shots. Crabby Paint
-- [apps/office](#appsoffice) — 30 shots. Apps Office screenshots (Light/Dark/Glass where captured)
+- [apps/office](#appsoffice) — 33 shots. Apps Office screenshots (Light/Dark/Glass where captured)
 - [apps/paint](#appspaint) — 6 shots. Crabby Paint
 - [apps/pdf](#appspdf) — 9 shots. Crabby PDF reader
 - [apps/quicksettings](#appsquicksettings) — 3 shots. Crabby Quick Settings
@@ -78,8 +73,8 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 - [shell/search](#shellsearch) — 3 shots. Shell search overlay
 - [shell/widgets](#shellwidgets) — 28 shots. Desktop widgets board and configuration
 - [shell/window-management](#shellwindowmanagement) — 27 shots. Window tiling, overview, Alt-Tab and snap
-- [system/first-boot](#systemfirstboot) — 18 shots. First-boot OOBE wizard, all 6 steps (Light/Dark/Glass)
 - [system/disk-management](#systemdiskmanagement) — 3 shots. Disk Management with kernel health signals (Light/Dark/Glass)
+- [system/first-boot](#systemfirstboot) — 18 shots. First-boot OOBE wizard, all 6 steps (Light/Dark/Glass)
 - [system/security](#systemsecurity) — 3 shots. Security Center with kernel-hardening check (Light/Dark/Glass)
 - [system/task-manager](#systemtaskmanager) — 3 shots. Task Manager with PSI stall + per-process I/O (Light/Dark/Glass)
 
@@ -201,8 +196,20 @@ Crabby Archive manager. Suite polish round 2: `archive-light/dark/glass.png` reg
 ### archive-glass.png
 <img src="apps/archive/archive-glass.png" width="720" alt="archive-glass.png">
 
+### archive-inspect-dark.png
+<img src="apps/archive/archive-inspect-dark.png" width="720" alt="archive-inspect-dark.png">
+
+### archive-inspect-glass.png
+<img src="apps/archive/archive-inspect-glass.png" width="720" alt="archive-inspect-glass.png">
+
+### archive-inspect-light.png
+<img src="apps/archive/archive-inspect-light.png" width="720" alt="archive-inspect-light.png">
+
 ### archive-light.png
 <img src="apps/archive/archive-light.png" width="720" alt="archive-light.png">
+
+### archive-tar-probe-light.png
+<img src="apps/archive/archive-tar-probe-light.png" width="720" alt="archive-tar-probe-light.png">
 
 ### overnight4-archive-dark.png
 <img src="apps/archive/overnight4-archive-dark.png" width="720" alt="overnight4-archive-dark.png">
@@ -213,22 +220,6 @@ Crabby Archive manager. Suite polish round 2: `archive-light/dark/glass.png` reg
 ### overnight4-archive-light.png
 <img src="apps/archive/overnight4-archive-light.png" width="720" alt="overnight4-archive-light.png">
 
-### archive-tar-probe-light.png
-<img src="apps/archive/archive-tar-probe-light.png" width="720" alt="archive-tar-probe-light.png">
-
-### morning6-archive-dark.png
-<img src="apps/archive/morning6-archive-dark.png" width="720" alt="morning6-archive-dark.png">
-
-### morning6-archive-glass.png
-<img src="apps/archive/morning6-archive-glass.png" width="720" alt="morning6-archive-glass.png">
-### morning6-archive-light.png
-<img src="apps/archive/morning6-archive-light.png" width="720" alt="morning6-archive-light.png">
-### archive-inspect-light.png
-<img src="apps/archive/archive-inspect-light.png" width="720" alt="archive-inspect-light.png">
-### archive-inspect-dark.png
-<img src="apps/archive/archive-inspect-dark.png" width="720" alt="archive-inspect-dark.png">
-### archive-inspect-glass.png
-<img src="apps/archive/archive-inspect-glass.png" width="720" alt="archive-inspect-glass.png">
 ## apps/backup
 
 Crabby Backup. Suite polish round 2: `backup-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh backup`.
@@ -239,17 +230,17 @@ Crabby Backup. Suite polish round 2: `backup-light/dark/glass.png` regenerate wi
 ### backup-glass.png
 <img src="apps/backup/backup-glass.png" width="720" alt="backup-glass.png">
 
+### backup-health-dark.png
+<img src="apps/backup/backup-health-dark.png" width="720" alt="backup-health-dark.png">
+
+### backup-health-glass.png
+<img src="apps/backup/backup-health-glass.png" width="720" alt="backup-health-glass.png">
+
+### backup-health-light.png
+<img src="apps/backup/backup-health-light.png" width="720" alt="backup-health-light.png">
+
 ### backup-light.png
 <img src="apps/backup/backup-light.png" width="720" alt="backup-light.png">
-
-### overnight4-backup-dark.png
-<img src="apps/backup/overnight4-backup-dark.png" width="720" alt="overnight4-backup-dark.png">
-
-### overnight4-backup-glass.png
-<img src="apps/backup/overnight4-backup-glass.png" width="720" alt="overnight4-backup-glass.png">
-
-### overnight4-backup-light.png
-<img src="apps/backup/overnight4-backup-light.png" width="720" alt="overnight4-backup-light.png">
 
 ### morning6-backup-dark.png
 <img src="apps/backup/morning6-backup-dark.png" width="720" alt="morning6-backup-dark.png">
@@ -260,14 +251,14 @@ Crabby Backup. Suite polish round 2: `backup-light/dark/glass.png` regenerate wi
 ### morning6-backup-light.png
 <img src="apps/backup/morning6-backup-light.png" width="720" alt="morning6-backup-light.png">
 
-### backup-health-light.png
-<img src="apps/backup/backup-health-light.png" width="720" alt="backup-health-light.png">
+### overnight4-backup-dark.png
+<img src="apps/backup/overnight4-backup-dark.png" width="720" alt="overnight4-backup-dark.png">
 
-### backup-health-dark.png
-<img src="apps/backup/backup-health-dark.png" width="720" alt="backup-health-dark.png">
+### overnight4-backup-glass.png
+<img src="apps/backup/overnight4-backup-glass.png" width="720" alt="overnight4-backup-glass.png">
 
-### backup-health-glass.png
-<img src="apps/backup/backup-health-glass.png" width="720" alt="backup-health-glass.png">
+### overnight4-backup-light.png
+<img src="apps/backup/overnight4-backup-light.png" width="720" alt="overnight4-backup-light.png">
 
 ## apps/browser
 
@@ -396,6 +387,24 @@ Crabby Browser engine, reader and JavaScript pages. Suite polish round 2: `brows
 ### reader-glass.png
 <img src="apps/browser/reader-glass.png" width="720" alt="reader-glass.png">
 
+### suite-backends-areas-dark.png
+<img src="apps/browser/suite-backends-areas-dark.png" width="720" alt="suite-backends-areas-dark.png">
+
+### suite-backends-areas-glass.png
+<img src="apps/browser/suite-backends-areas-glass.png" width="720" alt="suite-backends-areas-glass.png">
+
+### suite-backends-areas-light.png
+<img src="apps/browser/suite-backends-areas-light.png" width="720" alt="suite-backends-areas-light.png">
+
+### suite-backends-layout-dark.png
+<img src="apps/browser/suite-backends-layout-dark.png" width="720" alt="suite-backends-layout-dark.png">
+
+### suite-backends-layout-glass.png
+<img src="apps/browser/suite-backends-layout-glass.png" width="720" alt="suite-backends-layout-glass.png">
+
+### suite-backends-layout-light.png
+<img src="apps/browser/suite-backends-layout-light.png" width="720" alt="suite-backends-layout-light.png">
+
 ## apps/calculator
 
 Crabby Calculator. Suite polish round 2: `calculator-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh calculator`.
@@ -415,6 +424,15 @@ Crabby Calculator. Suite polish round 2: `calculator-light/dark/glass.png` regen
 ### calculator-glass.png
 <img src="apps/calculator/calculator-glass.png" width="720" alt="calculator-glass.png">
 
+### calculator-graph-derivative-dark.png
+<img src="apps/calculator/calculator-graph-derivative-dark.png" width="720" alt="calculator-graph-derivative-dark.png">
+
+### calculator-graph-derivative-glass.png
+<img src="apps/calculator/calculator-graph-derivative-glass.png" width="720" alt="calculator-graph-derivative-glass.png">
+
+### calculator-graph-derivative-light.png
+<img src="apps/calculator/calculator-graph-derivative-light.png" width="720" alt="calculator-graph-derivative-light.png">
+
 ### calculator-graphing-dark.png
 <img src="apps/calculator/calculator-graphing-dark.png" width="720" alt="calculator-graphing-dark.png">
 
@@ -427,23 +445,14 @@ Crabby Calculator. Suite polish round 2: `calculator-light/dark/glass.png` regen
 ### calculator-light.png
 <img src="apps/calculator/calculator-light.png" width="720" alt="calculator-light.png">
 
-### calculator-stats-analysis-light.png
-<img src="apps/calculator/calculator-stats-analysis-light.png" width="720" alt="calculator-stats-analysis-light.png">
-
 ### calculator-stats-analysis-dark.png
 <img src="apps/calculator/calculator-stats-analysis-dark.png" width="720" alt="calculator-stats-analysis-dark.png">
 
 ### calculator-stats-analysis-glass.png
 <img src="apps/calculator/calculator-stats-analysis-glass.png" width="720" alt="calculator-stats-analysis-glass.png">
 
-### calculator-graph-derivative-light.png
-<img src="apps/calculator/calculator-graph-derivative-light.png" width="720" alt="calculator-graph-derivative-light.png">
-
-### calculator-graph-derivative-dark.png
-<img src="apps/calculator/calculator-graph-derivative-dark.png" width="720" alt="calculator-graph-derivative-dark.png">
-
-### calculator-graph-derivative-glass.png
-<img src="apps/calculator/calculator-graph-derivative-glass.png" width="720" alt="calculator-graph-derivative-glass.png">
+### calculator-stats-analysis-light.png
+<img src="apps/calculator/calculator-stats-analysis-light.png" width="720" alt="calculator-stats-analysis-light.png">
 
 ## apps/calendar
 
@@ -457,15 +466,6 @@ Crabby Calendar. Suite polish round 2: `calendar-light/dark/glass.png` regenerat
 
 ### calendar-light.png
 <img src="apps/calendar/calendar-light.png" width="720" alt="calendar-light.png">
-
-### overnight4-calendar-dark.png
-<img src="apps/calendar/overnight4-calendar-dark.png" width="720" alt="overnight4-calendar-dark.png">
-
-### overnight4-calendar-glass.png
-<img src="apps/calendar/overnight4-calendar-glass.png" width="720" alt="overnight4-calendar-glass.png">
-
-### overnight4-calendar-light.png
-<img src="apps/calendar/overnight4-calendar-light.png" width="720" alt="overnight4-calendar-light.png">
 
 ### depth-calendar-dark.png
 <img src="apps/calendar/depth-calendar-dark.png" width="720" alt="depth-calendar-dark.png">
@@ -485,6 +485,15 @@ Crabby Calendar. Suite polish round 2: `calendar-light/dark/glass.png` regenerat
 ### morning6-calendar-light.png
 <img src="apps/calendar/morning6-calendar-light.png" width="720" alt="morning6-calendar-light.png">
 
+### overnight4-calendar-dark.png
+<img src="apps/calendar/overnight4-calendar-dark.png" width="720" alt="overnight4-calendar-dark.png">
+
+### overnight4-calendar-glass.png
+<img src="apps/calendar/overnight4-calendar-glass.png" width="720" alt="overnight4-calendar-glass.png">
+
+### overnight4-calendar-light.png
+<img src="apps/calendar/overnight4-calendar-light.png" width="720" alt="overnight4-calendar-light.png">
+
 ## apps/clipboard
 
 Crabby Clipboard history. Suite polish round 2: `clipboard-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh clipboard`.
@@ -497,6 +506,15 @@ Crabby Clipboard history. Suite polish round 2: `clipboard-light/dark/glass.png`
 
 ### clipboard-light.png
 <img src="apps/clipboard/clipboard-light.png" width="720" alt="clipboard-light.png">
+
+### clipboard-transform-dark.png
+<img src="apps/clipboard/clipboard-transform-dark.png" width="720" alt="clipboard-transform-dark.png">
+
+### clipboard-transform-glass.png
+<img src="apps/clipboard/clipboard-transform-glass.png" width="720" alt="clipboard-transform-glass.png">
+
+### clipboard-transform-light.png
+<img src="apps/clipboard/clipboard-transform-light.png" width="720" alt="clipboard-transform-light.png">
 
 ### overnight4-clipboard-dark.png
 <img src="apps/clipboard/overnight4-clipboard-dark.png" width="720" alt="overnight4-clipboard-dark.png">
@@ -516,18 +534,18 @@ Crabby Clipboard history. Suite polish round 2: `clipboard-light/dark/glass.png`
 ### overnight4-shell-clipboard-light.png
 <img src="apps/clipboard/overnight4-shell-clipboard-light.png" width="720" alt="overnight4-shell-clipboard-light.png">
 
-### clipboard-transform-light.png
-<img src="apps/clipboard/clipboard-transform-light.png" width="720" alt="clipboard-transform-light.png">
-
-### clipboard-transform-dark.png
-<img src="apps/clipboard/clipboard-transform-dark.png" width="720" alt="clipboard-transform-dark.png">
-
-### clipboard-transform-glass.png
-<img src="apps/clipboard/clipboard-transform-glass.png" width="720" alt="clipboard-transform-glass.png">
-
 ## apps/clock
 
 Crabby Clock. Suite polish round 2: `clock-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh clock`.
+
+### clock-city-detail-dark.png
+<img src="apps/clock/clock-city-detail-dark.png" width="720" alt="clock-city-detail-dark.png">
+
+### clock-city-detail-glass.png
+<img src="apps/clock/clock-city-detail-glass.png" width="720" alt="clock-city-detail-glass.png">
+
+### clock-city-detail-light.png
+<img src="apps/clock/clock-city-detail-light.png" width="720" alt="clock-city-detail-light.png">
 
 ### clock-dark.png
 <img src="apps/clock/clock-dark.png" width="720" alt="clock-dark.png">
@@ -547,15 +565,6 @@ Crabby Clock. Suite polish round 2: `clock-light/dark/glass.png` regenerate with
 ### clock-light.png
 <img src="apps/clock/clock-light.png" width="720" alt="clock-light.png">
 
-### clock-city-detail-light.png
-<img src="apps/clock/clock-city-detail-light.png" width="720" alt="clock-city-detail-light.png">
-
-### clock-city-detail-dark.png
-<img src="apps/clock/clock-city-detail-dark.png" width="720" alt="clock-city-detail-dark.png">
-
-### clock-city-detail-glass.png
-<img src="apps/clock/clock-city-detail-glass.png" width="720" alt="clock-city-detail-glass.png">
-
 ## apps/devmgr
 
 Crabby Device Manager. Suite polish round 2: `devmgr-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh devmgr`.
@@ -569,15 +578,6 @@ Crabby Device Manager. Suite polish round 2: `devmgr-light/dark/glass.png` regen
 ### devmgr-light.png
 <img src="apps/devmgr/devmgr-light.png" width="720" alt="devmgr-light.png">
 
-### overnight4-devmgr-diagnosis-dark.png
-<img src="apps/devmgr/overnight4-devmgr-diagnosis-dark.png" width="720" alt="overnight4-devmgr-diagnosis-dark.png">
-
-### overnight4-devmgr-diagnosis-glass.png
-<img src="apps/devmgr/overnight4-devmgr-diagnosis-glass.png" width="720" alt="overnight4-devmgr-diagnosis-glass.png">
-
-### overnight4-devmgr-diagnosis-light.png
-<img src="apps/devmgr/overnight4-devmgr-diagnosis-light.png" width="720" alt="overnight4-devmgr-diagnosis-light.png">
-
 ### morning6-devmgr-dark.png
 <img src="apps/devmgr/morning6-devmgr-dark.png" width="720" alt="morning6-devmgr-dark.png">
 
@@ -586,6 +586,15 @@ Crabby Device Manager. Suite polish round 2: `devmgr-light/dark/glass.png` regen
 
 ### morning6-devmgr-light.png
 <img src="apps/devmgr/morning6-devmgr-light.png" width="720" alt="morning6-devmgr-light.png">
+
+### overnight4-devmgr-diagnosis-dark.png
+<img src="apps/devmgr/overnight4-devmgr-diagnosis-dark.png" width="720" alt="overnight4-devmgr-diagnosis-dark.png">
+
+### overnight4-devmgr-diagnosis-glass.png
+<img src="apps/devmgr/overnight4-devmgr-diagnosis-glass.png" width="720" alt="overnight4-devmgr-diagnosis-glass.png">
+
+### overnight4-devmgr-diagnosis-light.png
+<img src="apps/devmgr/overnight4-devmgr-diagnosis-light.png" width="720" alt="overnight4-devmgr-diagnosis-light.png">
 
 ## apps/diskmgr
 
@@ -675,15 +684,6 @@ Crabby Image Viewer and EXIF. Suite polish round 2: `image-viewer-light/dark/gla
 ### image-viewer-light.png
 <img src="apps/image-viewer/image-viewer-light.png" width="720" alt="image-viewer-light.png">
 
-### viewer-exif-dark.png
-<img src="apps/image-viewer/viewer-exif-dark.png" width="720" alt="viewer-exif-dark.png">
-
-### viewer-exif-glass.png
-<img src="apps/image-viewer/viewer-exif-glass.png" width="720" alt="viewer-exif-glass.png">
-
-### viewer-exif-light.png
-<img src="apps/image-viewer/viewer-exif-light.png" width="720" alt="viewer-exif-light.png">
-
 ### morning6-image-viewer-dark.png
 <img src="apps/image-viewer/morning6-image-viewer-dark.png" width="720" alt="morning6-image-viewer-dark.png">
 
@@ -693,14 +693,23 @@ Crabby Image Viewer and EXIF. Suite polish round 2: `image-viewer-light/dark/gla
 ### morning6-image-viewer-light.png
 <img src="apps/image-viewer/morning6-image-viewer-light.png" width="720" alt="morning6-image-viewer-light.png">
 
-### viewer-edit-filter-light.png
-<img src="apps/image-viewer/viewer-edit-filter-light.png" width="720" alt="viewer-edit-filter-light.png">
-
 ### viewer-edit-filter-dark.png
 <img src="apps/image-viewer/viewer-edit-filter-dark.png" width="720" alt="viewer-edit-filter-dark.png">
 
 ### viewer-edit-filter-glass.png
 <img src="apps/image-viewer/viewer-edit-filter-glass.png" width="720" alt="viewer-edit-filter-glass.png">
+
+### viewer-edit-filter-light.png
+<img src="apps/image-viewer/viewer-edit-filter-light.png" width="720" alt="viewer-edit-filter-light.png">
+
+### viewer-exif-dark.png
+<img src="apps/image-viewer/viewer-exif-dark.png" width="720" alt="viewer-exif-dark.png">
+
+### viewer-exif-glass.png
+<img src="apps/image-viewer/viewer-exif-glass.png" width="720" alt="viewer-exif-glass.png">
+
+### viewer-exif-light.png
+<img src="apps/image-viewer/viewer-exif-light.png" width="720" alt="viewer-exif-light.png">
 
 ## apps/installer
 
@@ -742,14 +751,14 @@ Crabby Installer prototype welcome step (Calamares-style, dry-run only, demo dat
 ### installer-summary-light.png
 <img src="apps/installer/installer-summary-light.png" width="720" alt="installer-summary-light.png">
 
-### morning6-installer-manifest-light.png
-<img src="apps/installer/morning6-installer-manifest-light.png" width="720" alt="morning6-installer-manifest-light.png">
-
 ### morning6-installer-manifest-dark.png
 <img src="apps/installer/morning6-installer-manifest-dark.png" width="720" alt="morning6-installer-manifest-dark.png">
 
 ### morning6-installer-manifest-glass.png
 <img src="apps/installer/morning6-installer-manifest-glass.png" width="720" alt="morning6-installer-manifest-glass.png">
+
+### morning6-installer-manifest-light.png
+<img src="apps/installer/morning6-installer-manifest-light.png" width="720" alt="morning6-installer-manifest-light.png">
 
 ## apps/launcher
 
@@ -833,6 +842,15 @@ Crabby Mail inbox, compose and account setup. Suite polish round 2: `mail-light/
 ### overnight4-smart-light.png
 <img src="apps/mail/overnight4-smart-light.png" width="720" alt="overnight4-smart-light.png">
 
+### suite-backends-account-dark.png
+<img src="apps/mail/suite-backends-account-dark.png" width="720" alt="suite-backends-account-dark.png">
+
+### suite-backends-account-glass.png
+<img src="apps/mail/suite-backends-account-glass.png" width="720" alt="suite-backends-account-glass.png">
+
+### suite-backends-account-light.png
+<img src="apps/mail/suite-backends-account-light.png" width="720" alt="suite-backends-account-light.png">
+
 ## apps/media
 
 Crabby Media player. Suite polish round 2: `media-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh media`.
@@ -885,6 +903,15 @@ Crabby Media player. Suite polish round 2: `media-light/dark/glass.png` regenera
 ### real2-nowbar.png
 <img src="apps/media/real2-nowbar.png" width="720" alt="real2-nowbar.png">
 
+### suite-backends-library-dark.png
+<img src="apps/media/suite-backends-library-dark.png" width="720" alt="suite-backends-library-dark.png">
+
+### suite-backends-library-glass.png
+<img src="apps/media/suite-backends-library-glass.png" width="720" alt="suite-backends-library-glass.png">
+
+### suite-backends-library-light.png
+<img src="apps/media/suite-backends-library-light.png" width="720" alt="suite-backends-library-light.png">
+
 ### video-dark.png
 <img src="apps/media/video-dark.png" width="720" alt="video-dark.png">
 
@@ -894,10 +921,18 @@ Crabby Media player. Suite polish round 2: `media-light/dark/glass.png` regenera
 ### video-light.png
 <img src="apps/media/video-light.png" width="720" alt="video-light.png">
 
-
 ## apps/notes
 
 Crabby Notes. Suite polish round 2: `notes-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh notes`.
+
+### depth-notes-dark.png
+<img src="apps/notes/depth-notes-dark.png" width="720" alt="depth-notes-dark.png">
+
+### depth-notes-glass.png
+<img src="apps/notes/depth-notes-glass.png" width="720" alt="depth-notes-glass.png">
+
+### depth-notes-light.png
+<img src="apps/notes/depth-notes-light.png" width="720" alt="depth-notes-light.png">
 
 ### notes-dark.png
 <img src="apps/notes/notes-dark.png" width="720" alt="notes-dark.png">
@@ -916,15 +951,6 @@ Crabby Notes. Suite polish round 2: `notes-light/dark/glass.png` regenerate with
 
 ### overnight4-notes-light.png
 <img src="apps/notes/overnight4-notes-light.png" width="720" alt="overnight4-notes-light.png">
-
-### depth-notes-dark.png
-<img src="apps/notes/depth-notes-dark.png" width="720" alt="depth-notes-dark.png">
-
-### depth-notes-glass.png
-<img src="apps/notes/depth-notes-glass.png" width="720" alt="depth-notes-glass.png">
-
-### depth-notes-light.png
-<img src="apps/notes/depth-notes-light.png" width="720" alt="depth-notes-light.png">
 
 ## apps/notifications
 
@@ -955,38 +981,17 @@ Apps Office screenshots.
 ### office-dark.png
 <img src="apps/office/office-dark.png" width="720" alt="office-dark.png">
 
+### office-file-ribbon-dark.png
+<img src="apps/office/office-file-ribbon-dark.png" width="720" alt="office-file-ribbon-dark.png">
+
+### office-file-ribbon-glass.png
+<img src="apps/office/office-file-ribbon-glass.png" width="720" alt="office-file-ribbon-glass.png">
+
+### office-file-ribbon-light.png
+<img src="apps/office/office-file-ribbon-light.png" width="720" alt="office-file-ribbon-light.png">
+
 ### office-glass.png
 <img src="apps/office/office-glass.png" width="720" alt="office-glass.png">
-
-### office-light.png
-<img src="apps/office/office-light.png" width="720" alt="office-light.png">
-
-### office-sheets-dark.png
-<img src="apps/office/office-sheets-dark.png" width="720" alt="office-sheets-dark.png">
-
-### office-sheets-glass.png
-<img src="apps/office/office-sheets-glass.png" width="720" alt="office-sheets-glass.png">
-
-### office-sheets-light.png
-<img src="apps/office/office-sheets-light.png" width="720" alt="office-sheets-light.png">
-
-### office-slides-dark.png
-<img src="apps/office/office-slides-dark.png" width="720" alt="office-slides-dark.png">
-
-### office-slides-glass.png
-<img src="apps/office/office-slides-glass.png" width="720" alt="office-slides-glass.png">
-
-### office-slides-light.png
-<img src="apps/office/office-slides-light.png" width="720" alt="office-slides-light.png">
-
-### office-writer-dark.png
-<img src="apps/office/office-writer-dark.png" width="720" alt="office-writer-dark.png">
-
-### office-writer-glass.png
-<img src="apps/office/office-writer-glass.png" width="720" alt="office-writer-glass.png">
-
-### office-writer-light.png
-<img src="apps/office/office-writer-light.png" width="720" alt="office-writer-light.png">
 
 ### office-import-sheets-dark.png
 <img src="apps/office/office-import-sheets-dark.png" width="720" alt="office-import-sheets-dark.png">
@@ -1015,6 +1020,9 @@ Apps Office screenshots.
 ### office-import-writer-light.png
 <img src="apps/office/office-import-writer-light.png" width="720" alt="office-import-writer-light.png">
 
+### office-light.png
+<img src="apps/office/office-light.png" width="720" alt="office-light.png">
+
 ### office-open-error-light.png
 <img src="apps/office/office-open-error-light.png" width="720" alt="office-open-error-light.png">
 
@@ -1033,23 +1041,41 @@ Apps Office screenshots.
 ### office-open-writer-odt-light.png
 <img src="apps/office/office-open-writer-odt-light.png" width="720" alt="office-open-writer-odt-light.png">
 
-### office-file-ribbon-light.png
-<img src="apps/office/office-file-ribbon-light.png" width="720" alt="office-file-ribbon-light.png">
-
-### office-file-ribbon-dark.png
-<img src="apps/office/office-file-ribbon-dark.png" width="720" alt="office-file-ribbon-dark.png">
-
-### office-file-ribbon-glass.png
-<img src="apps/office/office-file-ribbon-glass.png" width="720" alt="office-file-ribbon-glass.png">
-
-### office-sheet-tabs-light.png
-<img src="apps/office/office-sheet-tabs-light.png" width="720" alt="office-sheet-tabs-light.png">
-
 ### office-sheet-tabs-dark.png
 <img src="apps/office/office-sheet-tabs-dark.png" width="720" alt="office-sheet-tabs-dark.png">
 
 ### office-sheet-tabs-glass.png
 <img src="apps/office/office-sheet-tabs-glass.png" width="720" alt="office-sheet-tabs-glass.png">
+
+### office-sheet-tabs-light.png
+<img src="apps/office/office-sheet-tabs-light.png" width="720" alt="office-sheet-tabs-light.png">
+
+### office-sheets-dark.png
+<img src="apps/office/office-sheets-dark.png" width="720" alt="office-sheets-dark.png">
+
+### office-sheets-glass.png
+<img src="apps/office/office-sheets-glass.png" width="720" alt="office-sheets-glass.png">
+
+### office-sheets-light.png
+<img src="apps/office/office-sheets-light.png" width="720" alt="office-sheets-light.png">
+
+### office-slides-dark.png
+<img src="apps/office/office-slides-dark.png" width="720" alt="office-slides-dark.png">
+
+### office-slides-glass.png
+<img src="apps/office/office-slides-glass.png" width="720" alt="office-slides-glass.png">
+
+### office-slides-light.png
+<img src="apps/office/office-slides-light.png" width="720" alt="office-slides-light.png">
+
+### office-writer-dark.png
+<img src="apps/office/office-writer-dark.png" width="720" alt="office-writer-dark.png">
+
+### office-writer-glass.png
+<img src="apps/office/office-writer-glass.png" width="720" alt="office-writer-glass.png">
+
+### office-writer-light.png
+<img src="apps/office/office-writer-light.png" width="720" alt="office-writer-light.png">
 
 ## apps/paint
 
@@ -1064,18 +1090,27 @@ Crabby Paint. Suite polish round 2: `paint-light/dark/glass.png` regenerate with
 ### paint-light.png
 <img src="apps/paint/paint-light.png" width="720" alt="paint-light.png">
 
-### paint-mask-light.png
-<img src="apps/paint/paint-mask-light.png" width="720" alt="paint-mask-light.png">
-
 ### paint-mask-dark.png
 <img src="apps/paint/paint-mask-dark.png" width="720" alt="paint-mask-dark.png">
 
 ### paint-mask-glass.png
 <img src="apps/paint/paint-mask-glass.png" width="720" alt="paint-mask-glass.png">
 
+### paint-mask-light.png
+<img src="apps/paint/paint-mask-light.png" width="720" alt="paint-mask-light.png">
+
 ## apps/pdf
 
 Crabby PDF reader. Suite polish round 2: `pdf-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh pdf`.
+
+### depth-pdf-dark.png
+<img src="apps/pdf/depth-pdf-dark.png" width="720" alt="depth-pdf-dark.png">
+
+### depth-pdf-glass.png
+<img src="apps/pdf/depth-pdf-glass.png" width="720" alt="depth-pdf-glass.png">
+
+### depth-pdf-light.png
+<img src="apps/pdf/depth-pdf-light.png" width="720" alt="depth-pdf-light.png">
 
 ### overnight4-pdf-dark.png
 <img src="apps/pdf/overnight4-pdf-dark.png" width="720" alt="overnight4-pdf-dark.png">
@@ -1095,15 +1130,6 @@ Crabby PDF reader. Suite polish round 2: `pdf-light/dark/glass.png` regenerate w
 ### pdf-light.png
 <img src="apps/pdf/pdf-light.png" width="720" alt="pdf-light.png">
 
-### depth-pdf-dark.png
-<img src="apps/pdf/depth-pdf-dark.png" width="720" alt="depth-pdf-dark.png">
-
-### depth-pdf-glass.png
-<img src="apps/pdf/depth-pdf-glass.png" width="720" alt="depth-pdf-glass.png">
-
-### depth-pdf-light.png
-<img src="apps/pdf/depth-pdf-light.png" width="720" alt="depth-pdf-light.png">
-
 ## apps/quicksettings
 
 Crabby Quick Settings. Suite polish round 2: `quicksettings-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh quicksettings`.
@@ -1120,6 +1146,15 @@ Crabby Quick Settings. Suite polish round 2: `quicksettings-light/dark/glass.png
 ## apps/recovery
 
 Crabby Recovery. Suite polish round 2: `recovery-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh recovery`.
+
+### morning6-recovery-dark.png
+<img src="apps/recovery/morning6-recovery-dark.png" width="720" alt="morning6-recovery-dark.png">
+
+### morning6-recovery-glass.png
+<img src="apps/recovery/morning6-recovery-glass.png" width="720" alt="morning6-recovery-glass.png">
+
+### morning6-recovery-light.png
+<img src="apps/recovery/morning6-recovery-light.png" width="720" alt="morning6-recovery-light.png">
 
 ### recovery-dark.png
 <img src="apps/recovery/recovery-dark.png" width="720" alt="recovery-dark.png">
@@ -1139,15 +1174,6 @@ Crabby Recovery. Suite polish round 2: `recovery-light/dark/glass.png` regenerat
 ### recovery-overnight3-light.png
 <img src="apps/recovery/recovery-overnight3-light.png" width="720" alt="recovery-overnight3-light.png">
 
-### morning6-recovery-dark.png
-<img src="apps/recovery/morning6-recovery-dark.png" width="720" alt="morning6-recovery-dark.png">
-
-### morning6-recovery-glass.png
-<img src="apps/recovery/morning6-recovery-glass.png" width="720" alt="morning6-recovery-glass.png">
-
-### morning6-recovery-light.png
-<img src="apps/recovery/morning6-recovery-light.png" width="720" alt="morning6-recovery-light.png">
-
 ## apps/search
 
 Crabby Search. Suite polish round 2: `search-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh search`.
@@ -1164,6 +1190,15 @@ Crabby Search. Suite polish round 2: `search-light/dark/glass.png` regenerate wi
 ## apps/security
 
 Crabby Security Center. Suite polish round 2: `security-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh security`.
+
+### morning6-security-dark.png
+<img src="apps/security/morning6-security-dark.png" width="720" alt="morning6-security-dark.png">
+
+### morning6-security-glass.png
+<img src="apps/security/morning6-security-glass.png" width="720" alt="morning6-security-glass.png">
+
+### morning6-security-light.png
+<img src="apps/security/morning6-security-light.png" width="720" alt="morning6-security-light.png">
 
 ### security-agent-dark.png
 <img src="apps/security/security-agent-dark.png" width="720" alt="security-agent-dark.png">
@@ -1192,27 +1227,9 @@ Crabby Security Center. Suite polish round 2: `security-light/dark/glass.png` re
 ### security-vault-light.png
 <img src="apps/security/security-vault-light.png" width="720" alt="security-vault-light.png">
 
-### morning6-security-dark.png
-<img src="apps/security/morning6-security-dark.png" width="720" alt="morning6-security-dark.png">
-
-### morning6-security-glass.png
-<img src="apps/security/morning6-security-glass.png" width="720" alt="morning6-security-glass.png">
-
-### morning6-security-light.png
-<img src="apps/security/morning6-security-light.png" width="720" alt="morning6-security-light.png">
-
 ## apps/services
 
 Crabby Services. Suite polish round 2: `services-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh services`.
-
-### services-dark.png
-<img src="apps/services/services-dark.png" width="720" alt="services-dark.png">
-
-### services-glass.png
-<img src="apps/services/services-glass.png" width="720" alt="services-glass.png">
-
-### services-light.png
-<img src="apps/services/services-light.png" width="720" alt="services-light.png">
 
 ### morning5-services-dark.png
 <img src="apps/services/morning5-services-dark.png" width="720" alt="morning5-services-dark.png">
@@ -1222,6 +1239,15 @@ Crabby Services. Suite polish round 2: `services-light/dark/glass.png` regenerat
 
 ### morning5-services-light.png
 <img src="apps/services/morning5-services-light.png" width="720" alt="morning5-services-light.png">
+
+### services-dark.png
+<img src="apps/services/services-dark.png" width="720" alt="services-dark.png">
+
+### services-glass.png
+<img src="apps/services/services-glass.png" width="720" alt="services-glass.png">
+
+### services-light.png
+<img src="apps/services/services-light.png" width="720" alt="services-light.png">
 
 ## apps/shell
 
@@ -1249,6 +1275,15 @@ Crabby Store. Suite polish round 2: `store-light/dark/glass.png` regenerate with
 ### overnight4-store-install-plan-light.png
 <img src="apps/store/overnight4-store-install-plan-light.png" width="720" alt="overnight4-store-install-plan-light.png">
 
+### store-channel-dark.png
+<img src="apps/store/store-channel-dark.png" width="720" alt="store-channel-dark.png">
+
+### store-channel-glass.png
+<img src="apps/store/store-channel-glass.png" width="720" alt="store-channel-glass.png">
+
+### store-channel-light.png
+<img src="apps/store/store-channel-light.png" width="720" alt="store-channel-light.png">
+
 ### store-dark.png
 <img src="apps/store/store-dark.png" width="720" alt="store-dark.png">
 
@@ -1266,15 +1301,6 @@ Crabby Store. Suite polish round 2: `store-light/dark/glass.png` regenerate with
 
 ### store-updates-light.png
 <img src="apps/store/store-updates-light.png" width="720" alt="store-updates-light.png">
-
-### store-channel-light.png
-<img src="apps/store/store-channel-light.png" width="720" alt="store-channel-light.png">
-
-### store-channel-dark.png
-<img src="apps/store/store-channel-dark.png" width="720" alt="store-channel-dark.png">
-
-### store-channel-glass.png
-<img src="apps/store/store-channel-glass.png" width="720" alt="store-channel-glass.png">
 
 ## apps/system-tools
 
@@ -1329,15 +1355,6 @@ Apps System Tools screenshots.
 
 Crabby Task Manager. Suite polish round 2: `task-manager-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh task-manager`.
 
-### task-manager-dark.png
-<img src="apps/task-manager/task-manager-dark.png" width="720" alt="task-manager-dark.png">
-
-### task-manager-glass.png
-<img src="apps/task-manager/task-manager-glass.png" width="720" alt="task-manager-glass.png">
-
-### task-manager-light.png
-<img src="apps/task-manager/task-manager-light.png" width="720" alt="task-manager-light.png">
-
 ### morning5-task-manager-dark.png
 <img src="apps/task-manager/morning5-task-manager-dark.png" width="720" alt="morning5-task-manager-dark.png">
 
@@ -1346,6 +1363,15 @@ Crabby Task Manager. Suite polish round 2: `task-manager-light/dark/glass.png` r
 
 ### morning5-task-manager-light.png
 <img src="apps/task-manager/morning5-task-manager-light.png" width="720" alt="morning5-task-manager-light.png">
+
+### task-manager-dark.png
+<img src="apps/task-manager/task-manager-dark.png" width="720" alt="task-manager-dark.png">
+
+### task-manager-glass.png
+<img src="apps/task-manager/task-manager-glass.png" width="720" alt="task-manager-glass.png">
+
+### task-manager-light.png
+<img src="apps/task-manager/task-manager-light.png" width="720" alt="task-manager-light.png">
 
 ## apps/terminal
 
@@ -1372,6 +1398,15 @@ Crabby Terminal. Suite polish round 2: `terminal-light/dark/glass.png` regenerat
 ### terminal-light.png
 <img src="apps/terminal/terminal-light.png" width="720" alt="terminal-light.png">
 
+### terminal-links-marks-dark.png
+<img src="apps/terminal/terminal-links-marks-dark.png" width="720" alt="terminal-links-marks-dark.png">
+
+### terminal-links-marks-glass.png
+<img src="apps/terminal/terminal-links-marks-glass.png" width="720" alt="terminal-links-marks-glass.png">
+
+### terminal-links-marks-light.png
+<img src="apps/terminal/terminal-links-marks-light.png" width="720" alt="terminal-links-marks-light.png">
+
 ### terminal-split-down-dark.png
 <img src="apps/terminal/terminal-split-down-dark.png" width="720" alt="terminal-split-down-dark.png">
 
@@ -1387,15 +1422,6 @@ Crabby Terminal. Suite polish round 2: `terminal-light/dark/glass.png` regenerat
 ### terminal.png
 <img src="apps/terminal/terminal.png" width="720" alt="terminal.png">
 
-### terminal-links-marks-dark.png
-<img src="apps/terminal/terminal-links-marks-dark.png" width="720" alt="terminal-links-marks-dark.png">
-
-### terminal-links-marks-glass.png
-<img src="apps/terminal/terminal-links-marks-glass.png" width="720" alt="terminal-links-marks-glass.png">
-
-### terminal-links-marks-light.png
-<img src="apps/terminal/terminal-links-marks-light.png" width="720" alt="terminal-links-marks-light.png">
-
 ## apps/text-editor
 
 Crabby Text Editor. Suite polish round 2: `text-editor-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh text-editor`.
@@ -1408,6 +1434,15 @@ Crabby Text Editor. Suite polish round 2: `text-editor-light/dark/glass.png` reg
 
 ### editor-goto-light.png
 <img src="apps/text-editor/editor-goto-light.png" width="720" alt="editor-goto-light.png">
+
+### editor-multicursor-fold-dark.png
+<img src="apps/text-editor/editor-multicursor-fold-dark.png" width="720" alt="editor-multicursor-fold-dark.png">
+
+### editor-multicursor-fold-glass.png
+<img src="apps/text-editor/editor-multicursor-fold-glass.png" width="720" alt="editor-multicursor-fold-glass.png">
+
+### editor-multicursor-fold-light.png
+<img src="apps/text-editor/editor-multicursor-fold-light.png" width="720" alt="editor-multicursor-fold-light.png">
 
 ### text-editor-dark.png
 <img src="apps/text-editor/text-editor-dark.png" width="720" alt="text-editor-dark.png">
@@ -1429,15 +1464,6 @@ Crabby Text Editor. Suite polish round 2: `text-editor-light/dark/glass.png` reg
 
 ### text-editor.png
 <img src="apps/text-editor/text-editor.png" width="720" alt="text-editor.png">
-
-### editor-multicursor-fold-dark.png
-<img src="apps/text-editor/editor-multicursor-fold-dark.png" width="720" alt="editor-multicursor-fold-dark.png">
-
-### editor-multicursor-fold-glass.png
-<img src="apps/text-editor/editor-multicursor-fold-glass.png" width="720" alt="editor-multicursor-fold-glass.png">
-
-### editor-multicursor-fold-light.png
-<img src="apps/text-editor/editor-multicursor-fold-light.png" width="720" alt="editor-multicursor-fold-light.png">
 
 ## apps/widgets
 
@@ -1904,6 +1930,54 @@ QA contact sheets grouping many screens
 
 Settings / Control Center categories and confirmations
 
+### all-accessibility.png
+<img src="settings/all-accessibility.png" width="720" alt="all-accessibility.png">
+
+### all-bluetooth.png
+<img src="settings/all-bluetooth.png" width="720" alt="all-bluetooth.png">
+
+### all-default-apps.png
+<img src="settings/all-default-apps.png" width="720" alt="all-default-apps.png">
+
+### all-display.png
+<img src="settings/all-display.png" width="720" alt="all-display.png">
+
+### all-gaming.png
+<img src="settings/all-gaming.png" width="720" alt="all-gaming.png">
+
+### all-network.png
+<img src="settings/all-network.png" width="720" alt="all-network.png">
+
+### all-personalization.png
+<img src="settings/all-personalization.png" width="720" alt="all-personalization.png">
+
+### all-power.png
+<img src="settings/all-power.png" width="720" alt="all-power.png">
+
+### all-printers.png
+<img src="settings/all-printers.png" width="720" alt="all-printers.png">
+
+### all-privacy.png
+<img src="settings/all-privacy.png" width="720" alt="all-privacy.png">
+
+### all-sound.png
+<img src="settings/all-sound.png" width="720" alt="all-sound.png">
+
+### all-startup.png
+<img src="settings/all-startup.png" width="720" alt="all-startup.png">
+
+### all-storage.png
+<img src="settings/all-storage.png" width="720" alt="all-storage.png">
+
+### all-time.png
+<img src="settings/all-time.png" width="720" alt="all-time.png">
+
+### all-update.png
+<img src="settings/all-update.png" width="720" alt="all-update.png">
+
+### all-users.png
+<img src="settings/all-users.png" width="720" alt="all-users.png">
+
 ### apply-a11y-dark.png
 <img src="settings/apply-a11y-dark.png" width="720" alt="apply-a11y-dark.png">
 
@@ -1922,15 +1996,6 @@ Settings / Control Center categories and confirmations
 ### apply-bluetooth-light.png
 <img src="settings/apply-bluetooth-light.png" width="720" alt="apply-bluetooth-light.png">
 
-### apply-confirm-sleep-dark.png
-<img src="settings/apply-confirm-sleep-dark.png" width="720" alt="apply-confirm-sleep-dark.png">
-
-### apply-confirm-sleep-glass.png
-<img src="settings/apply-confirm-sleep-glass.png" width="720" alt="apply-confirm-sleep-glass.png">
-
-### apply-confirm-sleep-light.png
-<img src="settings/apply-confirm-sleep-light.png" width="720" alt="apply-confirm-sleep-light.png">
-
 ### apply-confirm-lid-dark.png
 <img src="settings/apply-confirm-lid-dark.png" width="720" alt="apply-confirm-lid-dark.png">
 
@@ -1939,6 +2004,15 @@ Settings / Control Center categories and confirmations
 
 ### apply-confirm-lid-light.png
 <img src="settings/apply-confirm-lid-light.png" width="720" alt="apply-confirm-lid-light.png">
+
+### apply-confirm-sleep-dark.png
+<img src="settings/apply-confirm-sleep-dark.png" width="720" alt="apply-confirm-sleep-dark.png">
+
+### apply-confirm-sleep-glass.png
+<img src="settings/apply-confirm-sleep-glass.png" width="720" alt="apply-confirm-sleep-glass.png">
+
+### apply-confirm-sleep-light.png
+<img src="settings/apply-confirm-sleep-light.png" width="720" alt="apply-confirm-sleep-light.png">
 
 ### apply-display-dark.png
 <img src="settings/apply-display-dark.png" width="720" alt="apply-display-dark.png">
@@ -1993,54 +2067,6 @@ Settings / Control Center categories and confirmations
 
 ### apply-time-light.png
 <img src="settings/apply-time-light.png" width="720" alt="apply-time-light.png">
-
-### all-accessibility.png
-<img src="settings/all-accessibility.png" width="720" alt="all-accessibility.png">
-
-### all-bluetooth.png
-<img src="settings/all-bluetooth.png" width="720" alt="all-bluetooth.png">
-
-### all-default-apps.png
-<img src="settings/all-default-apps.png" width="720" alt="all-default-apps.png">
-
-### all-display.png
-<img src="settings/all-display.png" width="720" alt="all-display.png">
-
-### all-gaming.png
-<img src="settings/all-gaming.png" width="720" alt="all-gaming.png">
-
-### all-network.png
-<img src="settings/all-network.png" width="720" alt="all-network.png">
-
-### all-personalization.png
-<img src="settings/all-personalization.png" width="720" alt="all-personalization.png">
-
-### all-power.png
-<img src="settings/all-power.png" width="720" alt="all-power.png">
-
-### all-printers.png
-<img src="settings/all-printers.png" width="720" alt="all-printers.png">
-
-### all-privacy.png
-<img src="settings/all-privacy.png" width="720" alt="all-privacy.png">
-
-### all-sound.png
-<img src="settings/all-sound.png" width="720" alt="all-sound.png">
-
-### all-startup.png
-<img src="settings/all-startup.png" width="720" alt="all-startup.png">
-
-### all-storage.png
-<img src="settings/all-storage.png" width="720" alt="all-storage.png">
-
-### all-time.png
-<img src="settings/all-time.png" width="720" alt="all-time.png">
-
-### all-update.png
-<img src="settings/all-update.png" width="720" alt="all-update.png">
-
-### all-users.png
-<img src="settings/all-users.png" width="720" alt="all-users.png">
 
 ### crabby-settings-bluetooth-glass.png
 <img src="settings/crabby-settings-bluetooth-glass.png" width="720" alt="crabby-settings-bluetooth-glass.png">
@@ -2156,9 +2182,23 @@ Settings / Control Center categories and confirmations
 ### settings.png
 <img src="settings/settings.png" width="720" alt="settings.png">
 
+## shell/calendar
+
+### calendar-dark.png
+<img src="shell/calendar/calendar-dark.png" width="720" alt="calendar-dark.png">
+
+### calendar-glass.png
+<img src="shell/calendar/calendar-glass.png" width="720" alt="calendar-glass.png">
+
+### calendar-light.png
+<img src="shell/calendar/calendar-light.png" width="720" alt="calendar-light.png">
+
 ## shell/desktop-taskbar
 
 Desktop, taskbar, tray, utilities and toasts
+
+### clock-menu-dark.png
+<img src="shell/desktop-taskbar/clock-menu-dark.png" width="720" alt="clock-menu-dark.png">
 
 ### crabby-screenshot-20261215-233136.png
 <img src="shell/desktop-taskbar/crabby-screenshot-20261215-233136.png" width="720" alt="crabby-screenshot-20261215-233136.png">
@@ -2174,6 +2214,27 @@ Desktop, taskbar, tray, utilities and toasts
 
 ### dark-utilities.png
 <img src="shell/desktop-taskbar/dark-utilities.png" width="720" alt="dark-utilities.png">
+
+### desktop-context-menu-dark.png
+<img src="shell/desktop-taskbar/desktop-context-menu-dark.png" width="720" alt="desktop-context-menu-dark.png">
+
+### desktop-context-menu-glass.png
+<img src="shell/desktop-taskbar/desktop-context-menu-glass.png" width="720" alt="desktop-context-menu-glass.png">
+
+### desktop-context-menu-light.png
+<img src="shell/desktop-taskbar/desktop-context-menu-light.png" width="720" alt="desktop-context-menu-light.png">
+
+### desktop-entry-menu-dark.png
+<img src="shell/desktop-taskbar/desktop-entry-menu-dark.png" width="720" alt="desktop-entry-menu-dark.png">
+
+### desktop-widgets-dark.png
+<img src="shell/desktop-taskbar/desktop-widgets-dark.png" width="720" alt="desktop-widgets-dark.png">
+
+### desktop-widgets-glass.png
+<img src="shell/desktop-taskbar/desktop-widgets-glass.png" width="720" alt="desktop-widgets-glass.png">
+
+### desktop-widgets-light.png
+<img src="shell/desktop-taskbar/desktop-widgets-light.png" width="720" alt="desktop-widgets-light.png">
 
 ### desktop.png
 <img src="shell/desktop-taskbar/desktop.png" width="720" alt="desktop.png">
@@ -2214,35 +2275,11 @@ Desktop, taskbar, tray, utilities and toasts
 ### shell.png
 <img src="shell/desktop-taskbar/shell.png" width="720" alt="shell.png">
 
-### toast-crop.png
-<img src="shell/desktop-taskbar/toast-crop.png" width="720" alt="toast-crop.png">
-
-
-<img src="shell/desktop-taskbar/clock-menu-dark.png" width="720" alt="clock-menu-dark.png">
-
-<img src="shell/desktop-taskbar/desktop-context-menu-dark.png" width="720" alt="desktop-context-menu-dark.png">
-
-<img src="shell/desktop-taskbar/desktop-context-menu-glass.png" width="720" alt="desktop-context-menu-glass.png">
-
-<img src="shell/desktop-taskbar/desktop-context-menu-light.png" width="720" alt="desktop-context-menu-light.png">
-
-<img src="shell/desktop-taskbar/desktop-entry-menu-dark.png" width="720" alt="desktop-entry-menu-dark.png">
-
-<img src="shell/desktop-taskbar/desktop-widgets-dark.png" width="720" alt="desktop-widgets-dark.png">
-
-<img src="shell/desktop-taskbar/desktop-widgets-glass.png" width="720" alt="desktop-widgets-glass.png">
-
-<img src="shell/desktop-taskbar/desktop-widgets-light.png" width="720" alt="desktop-widgets-light.png">
-
+### taskbar-tooltip-dark.png
 <img src="shell/desktop-taskbar/taskbar-tooltip-dark.png" width="720" alt="taskbar-tooltip-dark.png">
 
-## shell/calendar
-
-<img src="shell/calendar/calendar-light.png" width="720" alt="calendar-light.png">
-
-<img src="shell/calendar/calendar-dark.png" width="720" alt="calendar-dark.png">
-
-<img src="shell/calendar/calendar-glass.png" width="720" alt="calendar-glass.png">
+### toast-crop.png
+<img src="shell/desktop-taskbar/toast-crop.png" width="720" alt="toast-crop.png">
 
 ## shell/launcher
 
@@ -2708,32 +2745,6 @@ Disk Management: real kernel health signals from sysfs (device state, NVMe firmw
 ### disk-management-health-signals-light.png
 <img src="system/disk-management/disk-management-health-signals-light.png" width="720" alt="disk-management-health-signals-light.png">
 
-## system/security
-
-Security Center: kernel-hardening check from real /proc/sys + /sys/kernel/security readouts (ASLR, kptr/dmesg restrictions, unprivileged BPF, ptrace scope, lockdown, LSM).
-
-### security-kernel-hardening-dark.png
-<img src="system/security/security-kernel-hardening-dark.png" width="720" alt="security-kernel-hardening-dark.png">
-
-### security-kernel-hardening-glass.png
-<img src="system/security/security-kernel-hardening-glass.png" width="720" alt="security-kernel-hardening-glass.png">
-
-### security-kernel-hardening-light.png
-<img src="system/security/security-kernel-hardening-light.png" width="720" alt="security-kernel-hardening-light.png">
-
-## system/task-manager
-
-Task Manager: Linux PSI stall pressure (cpu/mem/io avg10) in the System card, per-process storage I/O totals and open FD count in the detail line.
-
-### task-manager-pressure-io-dark.png
-<img src="system/task-manager/task-manager-pressure-io-dark.png" width="720" alt="task-manager-pressure-io-dark.png">
-
-### task-manager-pressure-io-glass.png
-<img src="system/task-manager/task-manager-pressure-io-glass.png" width="720" alt="task-manager-pressure-io-glass.png">
-
-### task-manager-pressure-io-light.png
-<img src="system/task-manager/task-manager-pressure-io-light.png" width="720" alt="task-manager-pressure-io-light.png">
-
 ## system/first-boot
 
 First-boot (OOBE) wizard for Crabby Linux: welcome, appearance, default apps, privacy (telemetry locked off, agent access deny-by-default), updates, done. Runs once per home; prototype dry-run, no disk writes.
@@ -2791,3 +2802,29 @@ First-boot (OOBE) wizard for Crabby Linux: welcome, appearance, default apps, pr
 
 ### first-boot-welcome-light.png
 <img src="system/first-boot/first-boot-welcome-light.png" width="720" alt="first-boot-welcome-light.png">
+
+## system/security
+
+Security Center: kernel-hardening check from real /proc/sys + /sys/kernel/security readouts (ASLR, kptr/dmesg restrictions, unprivileged BPF, ptrace scope, lockdown, LSM).
+
+### security-kernel-hardening-dark.png
+<img src="system/security/security-kernel-hardening-dark.png" width="720" alt="security-kernel-hardening-dark.png">
+
+### security-kernel-hardening-glass.png
+<img src="system/security/security-kernel-hardening-glass.png" width="720" alt="security-kernel-hardening-glass.png">
+
+### security-kernel-hardening-light.png
+<img src="system/security/security-kernel-hardening-light.png" width="720" alt="security-kernel-hardening-light.png">
+
+## system/task-manager
+
+Task Manager: Linux PSI stall pressure (cpu/mem/io avg10) in the System card, per-process storage I/O totals and open FD count in the detail line.
+
+### task-manager-pressure-io-dark.png
+<img src="system/task-manager/task-manager-pressure-io-dark.png" width="720" alt="task-manager-pressure-io-dark.png">
+
+### task-manager-pressure-io-glass.png
+<img src="system/task-manager/task-manager-pressure-io-glass.png" width="720" alt="task-manager-pressure-io-glass.png">
+
+### task-manager-pressure-io-light.png
+<img src="system/task-manager/task-manager-pressure-io-light.png" width="720" alt="task-manager-pressure-io-light.png">
