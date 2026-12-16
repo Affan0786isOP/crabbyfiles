@@ -39,13 +39,16 @@ missing synthesis stage.
 
 ## What is stubbed (labeled in the UI)
 
-- **Decoding**: WAV/PCM and FLAC decode to f32 PCM. MP3 is
-  frame-indexed (Xing/VBRI, LAME trim, bitrate stats, TOC seek)
-  and Ogg Vorbis/Opus are demuxed/indexed (CRC-validated pages,
-  Vorbis headers/setup structure, Opus TOC/pre-skip, tags, exact
-  granule duration) — but MP3/Vorbis/Opus PCM synthesis is not
+- **Decoding**: WAV/PCM, FLAC, Ogg FLAC, Ogg Vorbis (floor 1;
+  setup/codebooks/floor/residue/IMDCT in `src/vorbis.rs`), and
+  MPEG Layers I/II decode to f32 PCM. MP3 (Layer III) is
+  frame-indexed and Ogg Opus is demuxed/indexed (CRC-validated
+  pages, Opus TOC/pre-skip, tags, exact granule duration, packet
+  framing in `src/opus.rs`) — but MP3/Opus PCM synthesis is not
   implemented yet and is labeled as such everywhere; no silence
-  is faked. Video has no codec yet.
+  is faked. Vorbis floor-0 streams stay indexed-only with the
+  reason named. The Opus CELT plan is `docs/OPUS_CELT_DESIGN.md`
+  at the repo root. Video has no codec yet.
 - **Embedded subtitle extraction** (MKV/MP4 streams) and **ASS cue
   parsing**: represented in the model, not parsed yet.
 - **Album art**: generated gradient tile, not embedded cover art.
