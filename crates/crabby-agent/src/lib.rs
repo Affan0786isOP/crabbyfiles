@@ -1,7 +1,8 @@
 //! Crabby suite semantic action bus.
 //!
 //! One registry unifying every suite app's semantic actions
-//! (files, calculator, clock, clipboard, paint) behind
+//! (files, calculator, clock, clipboard, paint, shell,
+//! settings, system tools and shell-adjacent apps) behind
 //! deny-by-default grants, confirmation prompts, dry-run
 //! plans, an audit log, and undo ids — exposed to agents via
 //! MCP over stdio ([`mcp`]) and to local processes via an
@@ -15,6 +16,7 @@ pub mod bus;
 pub mod ipc;
 pub mod json;
 pub mod mcp;
+pub mod shell_apps;
 
 pub use bus::{
     ActionDescriptor, AuditEntry, AuditOutcome, BusError, CallOptions, Prompt, Registry,

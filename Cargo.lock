@@ -115,7 +115,23 @@ dependencies = [
  "crabby-clipboard",
  "crabby-clock",
  "crabby-core",
+ "crabby-devmgr",
+ "crabby-diskmgr",
+ "crabby-eventviewer",
+ "crabby-firewall",
+ "crabby-launcher",
+ "crabby-lock",
+ "crabby-login",
+ "crabby-notifications",
  "crabby-paint",
+ "crabby-quicksettings",
+ "crabby-recovery",
+ "crabby-search",
+ "crabby-security",
+ "crabby-services",
+ "crabby-shell",
+ "crabby-widgets",
+ "crabby-wm",
 ]
 
 [[package]]

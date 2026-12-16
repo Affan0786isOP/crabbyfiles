@@ -7,7 +7,11 @@ agents over **MCP (stdio JSON-RPC)** and to local processes over an
 JSON codec is in-crate and size/depth bounded). The file actions
 are the typed API from [AGENT_API.md](AGENT_API.md); calculator,
 clock, clipboard, and paint actions wrap those apps' `agent`
-facades.
+facades; shell, settings, the seven system tools (devmgr,
+diskmgr, eventviewer, services, firewall, security, recovery)
+and notifications/search/quicksettings/launcher/widgets/wm wrap
+theirs in `src/shell_apps.rs`. Lock/login are deliberately not
+registered: no unlock/login verb exists in the registry.
 
 ```sh
 cargo run -p crabby-agent --bin crabby-agent -- demo   # guided tour
@@ -19,7 +23,10 @@ cargo run -p crabby-agent --bin crabby-agent-mcp -- --help
 - **Action ids** are `app.verb`: `files.list`, `files.copy`,
   `files.search`, `files.trash`, `calculator.evaluate`,
   `clock.add_alarm`, `clipboard.list`, `paint.clear`, plus meta
-  actions `bus.actions`, `bus.audit`, `bus.undo` (35 total).
+  actions `bus.actions`, `bus.audit`, `bus.undo` (134 total).
+  MCP `tools/list` mirrors descriptors 1:1. Agent arguments
+  never carry authority: `actor`/`permissions`/`confirmed` keys
+  inside arguments are rejected by the shell/system adapters.
   `bus.actions` returns every descriptor with description,
   mutation/confirmation flags, JSON input schema, and whether it
   is granted to this caller.
@@ -55,7 +62,13 @@ checks and audit; the core file policy (granted roots, no
 overwrite, no permanent delete, trash/content grants, caps)
 applies underneath bus grants. Clipboard sensitive reads stay off
 unless the host enables them in code; `paint.export` is confined
-to a host-chosen export root and never overwrites.
+to a host-chosen export root and never overwrites. Likewise shell
+sensitive-clipboard/screenshot, search clipboard, launcher
+discovered-app launch and wm close stay off in their adapters,
+Settings writes refuse while Privacy > Agent access is off
+(sensitive keys always need host confirmation), firewall and
+recovery plans execute nothing, and diskmgr destructive kinds
+keep refusing.
 
 ## Host options (both binaries)
 

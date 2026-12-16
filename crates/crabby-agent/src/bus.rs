@@ -569,6 +569,30 @@ impl Registry {
             return Err(err);
         };
 
+        // Agent arguments never carry authority: actor,
+        // permissions and confirmation are resolved by the host /
+        // transport, so those keys inside args are rejected (and
+        // audited) rather than ignored, for every app.
+        for key in ["actor", "permissions", "confirmed", "_confirmed", "_dry_run"] {
+            if args.get(key).is_some() {
+                let err = BusError::InvalidInput {
+                    reason: format!(
+                        "argument {key:?} is not accepted: actor, permissions and \
+                         confirmation are resolved by the host, never by the agent"
+                    ),
+                };
+                self.record(
+                    actor,
+                    action_id,
+                    AuditOutcome::Denied,
+                    err.to_string(),
+                    None,
+                    now_unix,
+                );
+                return Err(err);
+            }
+        }
+
         if !self.is_granted(&desc) {
             let err = BusError::PermissionDenied {
                 reason: format!("{action_id} is not granted to this caller"),

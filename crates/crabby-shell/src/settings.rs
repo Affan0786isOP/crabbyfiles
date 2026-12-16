@@ -22,19 +22,17 @@
 //! Telemetry is not a preference: Crabby collects none, so the row
 //! is locked off.
 //!
-//! Agent posture: there is deliberately **no** agent API / MCP
-//! surface here yet — no permissions model, no confirmation flow,
-//! and no audit log. [`apply`] is a human-GUI entry point only and
-//! must not be exposed to an agent or MCP tool as-is; rows flagged
-//! by [`is_sensitive`] (auto-login, location, microphone, camera)
-//! would additionally need per-action human confirmation and an
-//! audit entry before any such exposure. Preferences persist to
-//! `~/.config/crabby/settings.toml` (foundation Config TOML subset);
-//! `CRABBY_SETTINGS_FILE` overrides the path for tests/screenshots.
-//!
-//! Semantic agent API: [`AgentApi`] exposes get/set/reset over the
-//! same row ids the UI uses, gated by Privacy > Agent access, with
-//! per-action confirmation and an audit trail.
+//! Agent posture: [`apply`] is a human-GUI entry point only and
+//! must not be exposed to an agent or MCP tool as-is. The semantic
+//! agent API is [`AgentApi`]: list/get/plan/set/reset over the same
+//! row ids the UI uses, gated by Privacy > Agent access, with an
+//! audit trail. Rows flagged by [`is_sensitive`] (auto-login,
+//! location, microphone, camera) additionally require a plan plus
+//! explicit host confirmation on every set/reset, even when the
+//! host disabled confirmation for ordinary settings; secret-like
+//! values are never returned (see [`is_secret_id`]). Preferences
+//! persist to `~/.config/crabby/settings.toml` (foundation Config
+//! TOML subset); `CRABBY_SETTINGS_FILE` overrides the path.
 
 use std::path::{Path, PathBuf};
 
@@ -2777,6 +2775,20 @@ pub fn is_sensitive(id: &str) -> bool {
     )
 }
 
+/// Ids whose *value* is a secret and must never be returned to an
+/// agent. No current row stores a secret value (the only
+/// password-named row is a boolean), but classification is by id
+/// shape so a future secret row is masked by construction, not by
+/// remembering to add it here.
+pub fn is_secret_id(id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    ["password", "secret", "token", "credential", "api_key", "private_key"]
+        .iter()
+        .any(|needle| id.contains(needle))
+        // Boolean policy rows about passwords are not secrets.
+        && id != "accounts.require_password_on_wake"
+}
+
 /// Apply one interaction. Returns the effect + a status line.
 /// Locked/info rows are no-ops with an explanatory status. Button
 /// presses and dynamic choices are executed by the shell (IO), which
@@ -3269,8 +3281,10 @@ pub fn id_requires_confirmation(id: &str) -> bool {
             | "privacy.reset_all"
             | "bluetooth.enabled"
             | "privacy.agent_access"
+            | "accounts.require_password_on_wake"
             | "power.plan"
-    ) || (id.starts_with("default_apps.") && id != "default_apps.terminal")
+    ) || is_sensitive(id)
+        || (id.starts_with("default_apps.") && id != "default_apps.terminal")
         || id.starts_with("startup.entry:")
 }
 
@@ -3619,6 +3633,9 @@ pub struct SettingDescriptor {
     pub options: Vec<String>,
     pub writable: bool,
     pub requires_confirmation: bool,
+    /// Sensitive classification ([`is_sensitive`]): set/reset need
+    /// a plan plus explicit host confirmation, always.
+    pub sensitive: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -3675,13 +3692,23 @@ impl AgentApi {
             RowKind::Button { label, .. } => ("button", label.clone(), Vec::new(), false),
         };
         SettingDescriptor {
+            sensitive: is_sensitive(&row.id),
             id: row.id.clone(),
             category: cat.label(),
             label: row.label.clone(),
             description: row.desc.clone(),
             kind,
-            value,
-            options,
+            // Secret values never leave through the agent facade.
+            value: if is_secret_id(&row.id) {
+                "********".to_string()
+            } else {
+                value
+            },
+            options: if is_secret_id(&row.id) {
+                Vec::new()
+            } else {
+                options
+            },
             writable,
             requires_confirmation: id_requires_confirmation(&row.id),
         }
@@ -3742,6 +3769,74 @@ impl AgentApi {
         Ok(())
     }
 
+    /// Dry-run plan for [`AgentApi::set`]: validates the id and
+    /// writability and describes the change (including the
+    /// sensitive classification) without mutating anything. The
+    /// host shows this plan when asking for confirmation; a
+    /// sensitive set without that confirmation is refused.
+    pub fn plan_set(&self, id: &str, value: &str) -> Result<String, String> {
+        let desc = self.get(id)?;
+        if !desc.writable {
+            return Err(format!("{id} is not writable ({})", desc.kind));
+        }
+        Ok(format!(
+            "set {} ({}) from {:?} to {:?}{}",
+            desc.id,
+            desc.label,
+            desc.value,
+            value,
+            if desc.sensitive {
+                " [sensitive: host confirmation required]"
+            } else if desc.requires_confirmation {
+                " [confirmation required]"
+            } else {
+                ""
+            }
+        ))
+    }
+
+    /// Dry-run plan for [`AgentApi::reset`]; unknown ids are an
+    /// explicit error, never a silent no-op.
+    pub fn plan_reset(&self, target: Option<&str>) -> Result<String, String> {
+        match target {
+            None => Ok(
+                "reset ALL settings to defaults (agent access turns off) [confirmation required]"
+                    .into(),
+            ),
+            Some(t) if t.starts_with("category:") => {
+                let name = t.trim_start_matches("category:");
+                let cat =
+                    Category::from_name(name).ok_or_else(|| format!("no such category: {name}"))?;
+                Ok(format!(
+                    "reset {} {} setting(s) to defaults [confirmation required]",
+                    category_setting_ids(cat).len(),
+                    cat.label()
+                ))
+            }
+            Some(id) => {
+                let desc = self.get(id)?;
+                if !category_setting_ids(Category::ALL[0]).contains(&id)
+                    && !Category::ALL
+                        .iter()
+                        .any(|c| category_setting_ids(*c).contains(&id))
+                {
+                    return Err(format!("{id} is not a resettable preference"));
+                }
+                Ok(format!(
+                    "reset {} ({}) from {:?} to its default{}",
+                    desc.id,
+                    desc.label,
+                    desc.value,
+                    if desc.sensitive {
+                        " [sensitive: host confirmation required]"
+                    } else {
+                        ""
+                    }
+                ))
+            }
+        }
+    }
+
     /// Set one setting from a text value: `on`/`off` for toggles, an
     /// option label/value/index for choices, a percent for steppers.
     /// Consequential ids refuse until `confirmed` is true. Returns
@@ -3778,9 +3873,15 @@ impl AgentApi {
                 }
             ));
         }
-        if desc.requires_confirmation && self.permissions.require_confirmation && !confirmed {
+        // Sensitive keys need host confirmation unconditionally:
+        // a host that disabled confirmation for ordinary settings
+        // has not thereby consented to auto-login/sensor changes.
+        if (desc.sensitive || (desc.requires_confirmation && self.permissions.require_confirmation))
+            && !confirmed
+        {
             return Err(format!(
-                "confirmation required: set {id} to {value} (pass confirmed=true)"
+                "confirmation required: {} (host must confirm this exact change)",
+                self.plan_set(id, value)?
             ));
         }
         match desc.kind {
@@ -3958,6 +4059,15 @@ impl AgentApi {
                 Ok(format!("Reset {n} {} setting(s) to defaults", cat.label()))
             }
             Some(id) => {
+                // Unknown id is explicit; known-but-not-resettable
+                // and sensitive-without-confirmation are distinct.
+                let desc = self.get(id)?;
+                if desc.sensitive && !confirmed {
+                    return Err(format!(
+                        "confirmation required: {} (host must confirm this exact change)",
+                        self.plan_reset(Some(id))?
+                    ));
+                }
                 if reset_setting(&mut self.settings, id) {
                     Ok(format!("Reset {id} to its default"))
                 } else {
@@ -3975,7 +4085,7 @@ impl AgentApi {
             .iter()
             .map(|d| {
                 format!(
-                    "{{\"id\":{},\"category\":{},\"label\":{},\"kind\":{},\"value\":{},\"options\":[{}],\"writable\":{},\"requires_confirmation\":{}}}",
+                    "{{\"id\":{},\"category\":{},\"label\":{},\"kind\":{},\"value\":{},\"options\":[{}],\"writable\":{},\"requires_confirmation\":{},\"sensitive\":{}}}",
                     json_str(&d.id),
                     json_str(d.category),
                     json_str(&d.label),
@@ -3983,7 +4093,8 @@ impl AgentApi {
                     json_str(&d.value),
                     d.options.iter().map(|o| json_str(o)).collect::<Vec<_>>().join(","),
                     d.writable,
-                    d.requires_confirmation
+                    d.requires_confirmation,
+                    d.sensitive
                 )
             })
             .collect();
@@ -4376,7 +4487,7 @@ mod tests {
         assert!(status.contains("Dark"));
         assert_eq!(api.get("personalization.theme").unwrap().value, "Dark");
         // Toggle + stepper + choice by label.
-        api.set("privacy.location", "on", false).unwrap();
+        api.set("privacy.location", "on", true).unwrap(); // sensitive: confirmed
         assert!(api.settings.location);
         api.set("sound.volume", "35%", false).unwrap();
         assert_eq!(api.settings.volume_pct, 35);
@@ -4413,6 +4524,72 @@ mod tests {
         assert!(json.contains("\"agent_access\":false"));
         assert!(json.contains("\"id\":\"privacy.telemetry\""));
         assert!(json.contains("\"requires_confirmation\":true"));
+    }
+
+    #[test]
+    fn agent_sensitive_gate_plan_and_unknown_id() {
+        let mut api = AgentApi::new(
+            Settings::default(),
+            test_snapshot(),
+            AgentPermissions {
+                can_read: true,
+                can_write: true,
+                // Even with ordinary confirmation disabled by the
+                // host, sensitive keys still need confirmation.
+                require_confirmation: false,
+            },
+        );
+        api.apply_system_writes = false;
+        api.settings.agent_access = true;
+        // Classification is visible on descriptors.
+        for id in [
+            "accounts.auto_login",
+            "privacy.location",
+            "privacy.microphone",
+            "privacy.camera",
+        ] {
+            let d = api.get(id).unwrap();
+            assert!(d.sensitive && d.requires_confirmation, "{id}");
+            let plan = api.plan_set(id, "on").unwrap();
+            assert!(plan.contains("sensitive"), "{plan}");
+            let err = api.set(id, "on", false).unwrap_err();
+            assert!(err.contains("confirmation required"), "{id}: {err}");
+        }
+        assert!(!api.settings.auto_login && !api.settings.location);
+        assert!(!api.settings.microphone && !api.settings.camera);
+        // Confirmed sensitive set lands and is audited.
+        api.set("privacy.camera", "on", true).unwrap();
+        assert!(api.settings.camera);
+        assert!(api
+            .audit()
+            .iter()
+            .any(|a| a.action == "set" && a.id == "privacy.camera" && a.ok));
+        assert!(api.audit().iter().any(|a| !a.ok), "denials audited");
+        // Sensitive reset also needs confirmation.
+        assert!(api
+            .plan_reset(Some("privacy.camera"))
+            .unwrap()
+            .contains("sensitive"));
+        assert!(api.reset(Some("privacy.camera"), false).is_err());
+        assert!(api.settings.camera);
+        api.reset(Some("privacy.camera"), true).unwrap();
+        assert!(!api.settings.camera);
+        // Unknown ids are explicit errors everywhere.
+        for err in [
+            api.get("no.such.id").unwrap_err(),
+            api.plan_set("no.such.id", "on").unwrap_err(),
+            api.plan_reset(Some("no.such.id")).unwrap_err(),
+            api.set("no.such.id", "on", true).unwrap_err(),
+            api.reset(Some("no.such.id"), true).unwrap_err(),
+        ] {
+            assert!(err.contains("no such setting"), "{err}");
+        }
+        // Secret-shaped ids are classified for masking; the one
+        // password-named boolean policy row is not a secret value.
+        assert!(is_secret_id("wifi.password"));
+        assert!(is_secret_id("account.api_key"));
+        assert!(!is_secret_id("accounts.require_password_on_wake"));
+        assert!(api.to_json().contains("\"sensitive\":true"));
     }
 
     #[test]

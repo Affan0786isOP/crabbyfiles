@@ -1331,6 +1331,7 @@ pub fn register_suite(
         crabby_paint::Canvas::new(800, 600, 0xFFFF_FFFF),
         export_root,
     )));
+    crate::shell_apps::register_shell_suite(registry, actor);
     let _ = now_unix;
     Ok(())
 }
