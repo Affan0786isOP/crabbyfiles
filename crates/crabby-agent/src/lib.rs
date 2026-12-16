@@ -264,6 +264,7 @@ impl HostOptions {
             viewer_read_location: self.allow_viewer_location,
             read_roots,
             write_roots: self.read_write_roots.clone(),
+            ..Default::default()
         };
         let mut p1 = self.p1.clone();
         if p1.store_channel.is_empty() {

@@ -15,17 +15,25 @@
 //! is withheld unless the caller also holds the separate
 //! default-off `can_read_location` grant.
 //!
-//! Control (`can_control`) is navigation and view state only:
-//! next/previous/select, view rotation, scale, fit mode and
-//! the slideshow flag the host window applies. Rotation is
-//! view-only and never writes the file. Opening a gallery
-//! scans the filesystem, so it always confirms. There is no
-//! delete/trash, rename/move, edit/crop, clipboard, wallpaper
-//! or share verb, and no pixel/OCR read: the facade does not
-//! expose image contents.
+//! Control (`can_control`) is navigation and view state
+//! (next/previous/select, view rotation, scale, fit mode, the
+//! slideshow flag the host window applies), plus two
+//! always-confirm file verbs: `rename_image` (basename-only,
+//! never overwrites) and `edit_image`, which writes only the
+//! non-destructive `<photo>.crabbyedit` sidecar the GUI editor
+//! uses — the original pixels are never modified, and an
+//! identity edit removes the sidecar. `copy_to_clipboard`
+//! authorizes copying the image's path text; the host owns
+//! the clipboard history it lands in (image bytes are never
+//! copied). Rotation is view-only and never writes the file.
+//! Opening a gallery scans the filesystem, so it always
+//! confirms. There is no delete/trash, wallpaper or share
+//! verb, and no pixel/OCR read: the facade does not expose
+//! image contents.
 //!
 //! Library facade only, not a network service or MCP endpoint.
 
+use crate::edit::EditStack;
 use crate::exif::{format_name, parse_exif_fields, Fields};
 use crate::gallery::{scan_gallery, Gallery};
 use crate::view::{Rotation, ViewTransform, MAX_SCALE, MIN_SCALE};
@@ -118,6 +126,20 @@ pub struct ExifReport {
     pub fields: Fields,
     /// True when a GPS field existed but was withheld.
     pub location_withheld: bool,
+}
+
+/// Result of one `edit_image` call: the sidecar written (or
+/// removed, for an identity edit) and its previous contents,
+/// so the host can undo exactly.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EditOutcome {
+    pub path: std::path::PathBuf,
+    pub sidecar: std::path::PathBuf,
+    pub stack: EditStack,
+    /// Sidecar text before the edit; `None` = no sidecar.
+    pub previous_sidecar: Option<String>,
+    /// Sidecar text after the edit; `None` = removed (identity).
+    pub applied_sidecar: Option<String>,
 }
 
 pub struct AgentApi {
@@ -423,17 +445,25 @@ impl AgentApi {
             ),
             info(
                 "edit_image",
-                "Crop/filter/save a rotated copy",
-                false,
-                false,
-                "not available to agents: no image-editing machinery; rotation is view-only".into(),
+                "Apply a non-destructive edit (crop/turns/flips/adjustments) via the .crabbyedit sidecar; original never modified",
+                p.can_control,
+                true,
+                if p.can_control {
+                    "allowed with explicit confirmation on every call".into()
+                } else {
+                    control_reason.clone()
+                },
             ),
             info(
                 "copy_to_clipboard",
-                "Copy image/path to the clipboard",
-                false,
-                false,
-                "not available to agents: clipboard access is user-only here".into(),
+                "Copy the image path text to the host clipboard history",
+                p.can_control,
+                true,
+                if p.can_control {
+                    "allowed with explicit confirmation on every call".into()
+                } else {
+                    control_reason.clone()
+                },
             ),
             info(
                 "set_wallpaper",
@@ -758,6 +788,258 @@ impl AgentApi {
         );
         Ok((old, new))
     }
+    fn sidecar_path(path: &Path) -> std::path::PathBuf {
+        let mut os = path.as_os_str().to_os_string();
+        os.push(".crabbyedit");
+        std::path::PathBuf::from(os)
+    }
+
+    /// Current non-destructive edit stack for one image, parsed
+    /// from its sidecar (identity when absent or unparsable).
+    pub fn current_edit(&self, index: usize) -> Result<EditStack, String> {
+        self.read_gate()?;
+        let Some(path) = self.gallery.paths.get(index) else {
+            return Err(format!("no image with index {index}"));
+        };
+        let sidecar = Self::sidecar_path(path);
+        Ok(std::fs::read_to_string(&sidecar)
+            .ok()
+            .and_then(|text| EditStack::from_sidecar(&text))
+            .unwrap_or_default())
+    }
+
+    /// Apply a non-destructive edit: writes the clamped stack
+    /// to `<photo>.crabbyedit` (the same sidecar the GUI editor
+    /// reads), or removes the sidecar for an identity stack.
+    /// The original file is never touched. Always confirms.
+    /// Returns the previous/applied sidecar text for exact undo.
+    pub fn edit_image(
+        &mut self,
+        index: usize,
+        stack: EditStack,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<EditOutcome, String> {
+        let refuse = |api: &mut Self, detail: String, err: String| {
+            api.log(now, "edit_image", detail, false, "no state changed");
+            err
+        };
+        if !self.permissions.can_control {
+            return Err(refuse(
+                self,
+                format!("refused edit of image {index}: read-only"),
+                "permission denied: agent has read-only access".into(),
+            ));
+        }
+        if !confirmed {
+            return Err(refuse(
+                self,
+                format!("refused edit of image {index}: confirmation required"),
+                "confirmation required for this action".into(),
+            ));
+        }
+        let finite = [
+            stack.crop.x,
+            stack.crop.y,
+            stack.crop.w,
+            stack.crop.h,
+            stack.straighten_deg,
+            stack.adj.exposure_ev,
+            stack.adj.brightness,
+            stack.adj.contrast,
+            stack.adj.highlights,
+            stack.adj.shadows,
+            stack.adj.saturation,
+            stack.adj.temperature,
+            stack.adj.tint,
+            stack.adj.vignette,
+        ]
+        .iter()
+        .all(|v| v.is_finite());
+        if !finite {
+            return Err(refuse(
+                self,
+                format!("refused edit of image {index}: non-finite value"),
+                "edit values must be finite numbers".into(),
+            ));
+        }
+        let Some(path) = self.gallery.paths.get(index).cloned() else {
+            return Err(refuse(
+                self,
+                format!("no image {index}"),
+                format!("no image with index {index}"),
+            ));
+        };
+        let stack = stack.clamped();
+        let sidecar = Self::sidecar_path(&path);
+        let previous_sidecar = std::fs::read_to_string(&sidecar).ok();
+        let applied_sidecar = if stack.is_identity() {
+            match std::fs::remove_file(&sidecar) {
+                Ok(()) => None,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => {
+                    return Err(refuse(
+                        self,
+                        format!("edit of image {index} failed"),
+                        format!("remove sidecar {}: {e}", sidecar.display()),
+                    ))
+                }
+            }
+        } else {
+            let text = stack.to_sidecar();
+            if let Err(e) = std::fs::write(&sidecar, &text) {
+                return Err(refuse(
+                    self,
+                    format!("edit of image {index} failed"),
+                    format!("write sidecar {}: {e}", sidecar.display()),
+                ));
+            }
+            Some(text)
+        };
+        self.log(
+            now,
+            "edit_image",
+            format!(
+                "edited image {index} {:?} (sidecar {})",
+                path.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                if applied_sidecar.is_some() {
+                    "written"
+                } else {
+                    "removed (identity)"
+                }
+            ),
+            true,
+            "restore the previous sidecar to undo",
+        );
+        Ok(EditOutcome {
+            path,
+            sidecar,
+            stack,
+            previous_sidecar,
+            applied_sidecar,
+        })
+    }
+
+    /// Undo one `edit_image`: restore `previous_sidecar`, but
+    /// only if the sidecar still holds exactly `expected`
+    /// (the applied text) — if the user edited since, refuse
+    /// rather than clobber their edit. Not a catalog verb.
+    pub fn restore_edit(
+        &mut self,
+        index: usize,
+        expected: Option<&str>,
+        previous: Option<&str>,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<(), String> {
+        if !self.permissions.can_control {
+            self.log(
+                now,
+                "edit_image",
+                format!("refused edit undo of image {index}: read-only"),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent has read-only access".into());
+        }
+        if !confirmed {
+            self.log(
+                now,
+                "edit_image",
+                format!("refused edit undo of image {index}: confirmation required"),
+                false,
+                "no state changed",
+            );
+            return Err("confirmation required for this action".into());
+        }
+        let Some(path) = self.gallery.paths.get(index).cloned() else {
+            return Err(format!("no image with index {index}"));
+        };
+        let sidecar = Self::sidecar_path(&path);
+        let current = std::fs::read_to_string(&sidecar).ok();
+        if current.as_deref() != expected {
+            self.log(
+                now,
+                "edit_image",
+                format!("refused edit undo of image {index}: sidecar changed since"),
+                false,
+                "no state changed",
+            );
+            return Err(
+                "edit sidecar changed since the agent edit; refusing to overwrite it".into(),
+            );
+        }
+        match previous {
+            Some(text) => std::fs::write(&sidecar, text)
+                .map_err(|e| format!("restore sidecar {}: {e}", sidecar.display()))?,
+            None => match std::fs::remove_file(&sidecar) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("remove sidecar {}: {e}", sidecar.display())),
+            },
+        }
+        self.log(
+            now,
+            "edit_image",
+            format!("restored previous edit sidecar of image {index}"),
+            true,
+            "re-apply the edit to redo",
+        );
+        Ok(())
+    }
+
+    /// Authorize copying one image's path text to the host
+    /// clipboard history. The facade owns no clipboard; it
+    /// gates, audits (file name only, never the full path) and
+    /// returns the path text for the host to insert. Image
+    /// bytes are never copied. Always confirms.
+    pub fn copy_path_to_clipboard(
+        &mut self,
+        index: usize,
+        confirmed: bool,
+        now: i64,
+    ) -> Result<String, String> {
+        let refuse = |api: &mut Self, detail: String, err: String| {
+            api.log(now, "copy_to_clipboard", detail, false, "no state changed");
+            err
+        };
+        if !self.permissions.can_control {
+            return Err(refuse(
+                self,
+                format!("refused clipboard copy of image {index}: read-only"),
+                "permission denied: agent has read-only access".into(),
+            ));
+        }
+        if !confirmed {
+            return Err(refuse(
+                self,
+                format!("refused clipboard copy of image {index}: confirmation required"),
+                "confirmation required for this action".into(),
+            ));
+        }
+        let Some(path) = self.gallery.paths.get(index).cloned() else {
+            return Err(refuse(
+                self,
+                format!("no image {index}"),
+                format!("no image with index {index}"),
+            ));
+        };
+        self.log(
+            now,
+            "copy_to_clipboard",
+            format!(
+                "copied path of image {index} {:?} to clipboard history",
+                path.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            ),
+            true,
+            "delete the clipboard entry to undo",
+        );
+        Ok(path.display().to_string())
+    }
 }
 
 /// Plain-basename check for rename: non-empty, no separators
@@ -932,7 +1214,8 @@ mod tests {
         assert!(find("list_images").allowed);
         assert!(!find("read_exif").allowed);
         assert!(!find("delete_image").allowed);
-        assert!(!find("edit_image").allowed);
+        assert!(!find("edit_image").allowed && find("edit_image").requires_confirmation);
+        assert!(!find("copy_to_clipboard").allowed);
         assert!(!find("read_pixels").allowed);
     }
 
@@ -961,6 +1244,80 @@ mod tests {
         assert_eq!(to, dir.join("new.jpg"));
         assert!(!old.exists() && to.exists());
         assert_eq!(api.gallery.paths[0], to);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn edit_image_writes_sidecar_only_and_undo_restores() {
+        let dir = std::env::temp_dir().join(format!("crabby-viewer-edit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let photo = dir.join("img1.jpg");
+        std::fs::write(&photo, b"jpeg-bytes").unwrap();
+        let sidecar = dir.join("img1.jpg.crabbyedit");
+        let perms = AgentPermissions {
+            can_control: true,
+            require_confirmation: false, // edit must still confirm
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(Gallery::new(vec![photo.clone()], 0), perms);
+        let now = 1_700_000_100;
+        let mut stack = EditStack::default();
+        stack.adj.brightness = 0.25;
+        stack.quarter_turns = 1;
+        assert!(api.edit_image(0, stack, false, now).is_err());
+        assert!(api.edit_image(9, stack, true, now).is_err());
+        let mut bad = stack;
+        bad.adj.contrast = f32::NAN;
+        assert!(api.edit_image(0, bad, true, now).is_err());
+        assert!(!sidecar.exists());
+        let outcome = api.edit_image(0, stack, true, now).unwrap();
+        assert_eq!(outcome.previous_sidecar, None);
+        assert!(outcome.applied_sidecar.is_some());
+        // Original untouched; sidecar round-trips.
+        assert_eq!(std::fs::read(&photo).unwrap(), b"jpeg-bytes");
+        assert_eq!(api.current_edit(0).unwrap().adj.brightness, 0.25);
+        assert_eq!(api.current_edit(0).unwrap().quarter_turns, 1);
+        // Undo refuses if the sidecar changed since, then
+        // restores exactly (removing the created sidecar).
+        std::fs::write(&sidecar, "crabby-edit 1\nbrightness 0.5000\n").unwrap();
+        assert!(api
+            .restore_edit(
+                0,
+                outcome.applied_sidecar.as_deref(),
+                outcome.previous_sidecar.as_deref(),
+                true,
+                now
+            )
+            .is_err());
+        std::fs::write(&sidecar, outcome.applied_sidecar.as_ref().unwrap()).unwrap();
+        api.restore_edit(
+            0,
+            outcome.applied_sidecar.as_deref(),
+            outcome.previous_sidecar.as_deref(),
+            true,
+            now,
+        )
+        .unwrap();
+        assert!(!sidecar.exists());
+        // Identity edit removes an existing sidecar.
+        api.edit_image(0, stack, true, now).unwrap();
+        assert!(sidecar.exists());
+        let reset = api.edit_image(0, EditStack::default(), true, now).unwrap();
+        assert!(reset.previous_sidecar.is_some() && reset.applied_sidecar.is_none());
+        assert!(!sidecar.exists());
+        // Read-only facade refuses; copy path gates the same way.
+        let mut ro = AgentApi::new(
+            Gallery::new(vec![photo.clone()], 0),
+            AgentPermissions::default(),
+        );
+        assert!(ro.edit_image(0, stack, true, now).is_err());
+        assert!(ro.copy_path_to_clipboard(0, true, now).is_err());
+        assert!(api.copy_path_to_clipboard(0, false, now).is_err());
+        assert_eq!(
+            api.copy_path_to_clipboard(0, true, now).unwrap(),
+            photo.display().to_string()
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 }

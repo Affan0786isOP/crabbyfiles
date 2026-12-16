@@ -81,6 +81,9 @@ fn registry_lists_all_four_apps_with_honest_availability() {
         "text_editor.rename_file",
         "image_viewer.rename_image",
         "image_viewer.read_exif",
+        "task_manager.set_priority",
+        "image_viewer.edit_image",
+        "image_viewer.copy_to_clipboard",
     ] {
         assert_eq!(
             find(id).get("available").and_then(Json::as_bool),
@@ -131,6 +134,9 @@ fn registry_lists_all_four_apps_with_honest_availability() {
         "text_editor.save",
         "text_editor.rename_file",
         "image_viewer.rename_image",
+        "task_manager.set_priority",
+        "image_viewer.edit_image",
+        "image_viewer.copy_to_clipboard",
         "text_editor.save_as",
         "text_editor.open_path",
         "image_viewer.open_gallery",
@@ -726,5 +732,241 @@ fn newly_wired_verbs_flow_with_confirmation_and_undo() {
     )
     .unwrap();
     assert!(base.join("workspace/pic.jpg").exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn edit_copy_and_priority_flow_with_confirmation_and_undo() {
+    let base = temp_workspace("facades2");
+    std::fs::write(base.join("workspace/pic.jpg"), b"jpeg-bytes").unwrap();
+    let opts = HostOptions {
+        read_write_roots: vec![base.join("workspace")],
+        grants: vec![
+            "image_viewer.*".into(),
+            "clipboard.*".into(),
+            "task_manager.*".into(),
+            "bus.undo".into(),
+        ],
+        allow_task_kill: true,
+        trust_client_confirmation: true,
+        trash_dir: Some(base.join("trash")),
+        actor: "test".into(),
+        ..Default::default()
+    };
+    let mut reg = opts.build_registry().unwrap();
+    reg.set_prompt(Box::new(|_| true));
+    reg.call(
+        "test",
+        "image_viewer.open_gallery",
+        &args(vec![(
+            "path",
+            Json::s(base.join("workspace").to_string_lossy()),
+        )]),
+        CallOptions::default(),
+        200,
+    )
+    .unwrap();
+    let images = reg
+        .call(
+            "test",
+            "image_viewer.list_images",
+            &args(vec![]),
+            CallOptions::default(),
+            201,
+        )
+        .unwrap();
+    let index = images
+        .get("images")
+        .unwrap()
+        .as_arr()
+        .unwrap()
+        .iter()
+        .find(|i| i.get("name").and_then(Json::as_str) == Some("pic.jpg"))
+        .and_then(|i| i.get("index").and_then(Json::as_f64))
+        .unwrap();
+    let sidecar = base.join("workspace/pic.jpg.crabbyedit");
+
+    // Edit: sidecar written, original untouched, undo removes it.
+    let edited = reg
+        .call(
+            "test",
+            "image_viewer.edit_image",
+            &args(vec![
+                ("index", Json::Num(index)),
+                ("brightness", Json::Num(0.25)),
+                ("quarter_turns", Json::Num(1.0)),
+            ]),
+            CallOptions::default(),
+            202,
+        )
+        .unwrap();
+    assert!(sidecar.exists());
+    assert_eq!(
+        std::fs::read(base.join("workspace/pic.jpg")).unwrap(),
+        b"jpeg-bytes"
+    );
+    assert_eq!(edited.get("brightness").and_then(Json::as_f64), Some(0.25));
+    // Patch semantics: a second edit keeps brightness.
+    reg.call(
+        "test",
+        "image_viewer.edit_image",
+        &args(vec![
+            ("index", Json::Num(index)),
+            ("contrast", Json::Num(0.5)),
+        ]),
+        CallOptions::default(),
+        203,
+    )
+    .unwrap();
+    let text = std::fs::read_to_string(&sidecar).unwrap();
+    assert!(text.contains("brightness 0.2500"), "{text}");
+    assert!(text.contains("contrast 0.5000"), "{text}");
+    // Undo of the first edit now refuses: sidecar moved on.
+    let first_undo = edited.get("undo_id").unwrap().as_str().unwrap().to_string();
+    let err = reg
+        .call(
+            "test",
+            "bus.undo",
+            &args(vec![("undo_id", Json::s(&first_undo))]),
+            confirmed(),
+            204,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "failed");
+    // Reset removes the sidecar.
+    let reset = reg
+        .call(
+            "test",
+            "image_viewer.edit_image",
+            &args(vec![
+                ("index", Json::Num(index)),
+                ("reset", Json::Bool(true)),
+            ]),
+            CallOptions::default(),
+            205,
+        )
+        .unwrap();
+    assert_eq!(reset.get("identity").and_then(Json::as_bool), Some(true));
+    assert!(!sidecar.exists());
+
+    // Copy: path lands in the shared clipboard history, undo
+    // deletes exactly that entry.
+    let copied = reg
+        .call(
+            "test",
+            "image_viewer.copy_to_clipboard",
+            &args(vec![("index", Json::Num(index))]),
+            CallOptions::default(),
+            206,
+        )
+        .unwrap();
+    let entries = reg
+        .call(
+            "test",
+            "clipboard.list",
+            &args(vec![]),
+            CallOptions::default(),
+            207,
+        )
+        .unwrap();
+    let list = entries.get("entries").unwrap().as_arr().unwrap();
+    assert_eq!(list.len(), 1);
+    // Path entries are masked in list views by design; the id
+    // and kind prove the copy landed in the shared history.
+    assert_eq!(list[0].get("kind").and_then(Json::as_str), Some("Path"));
+    assert_eq!(
+        list[0].get("id").and_then(Json::as_f64),
+        copied.get("clipboard_id").and_then(Json::as_f64)
+    );
+    let undo_id = copied.get("undo_id").unwrap().as_str().unwrap().to_string();
+    reg.call(
+        "test",
+        "bus.undo",
+        &args(vec![("undo_id", Json::s(&undo_id))]),
+        confirmed(),
+        208,
+    )
+    .unwrap();
+    let entries = reg
+        .call(
+            "test",
+            "clipboard.list",
+            &args(vec![]),
+            CallOptions::default(),
+            209,
+        )
+        .unwrap();
+    assert!(entries.get("entries").unwrap().as_arr().unwrap().is_empty());
+
+    // Priority: host prompt denial stops it before the facade;
+    // wrong name and pid 1 refuse; a real child process renices.
+    reg.set_prompt(Box::new(|_| false));
+    let err = reg
+        .call(
+            "test",
+            "task_manager.set_priority",
+            &args(vec![
+                ("pid", Json::Num(1.0)),
+                ("expected_name", Json::s("init")),
+                ("nice", Json::Num(5.0)),
+            ]),
+            confirmed(),
+            210,
+        )
+        .unwrap_err();
+    assert_eq!(err.code(), "permission_denied");
+    reg.set_prompt(Box::new(|_| true));
+    let err = reg
+        .call(
+            "test",
+            "task_manager.set_priority",
+            &args(vec![
+                ("pid", Json::Num(1.0)),
+                ("expected_name", Json::s("init")),
+                ("nice", Json::Num(5.0)),
+            ]),
+            CallOptions::default(),
+            211,
+        )
+        .unwrap_err();
+    assert_ne!(err.code(), "not_available");
+    #[cfg(target_os = "linux")]
+    {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        // Refresh so the snapshot contains the child.
+        reg.call(
+            "test",
+            "task_manager.refresh",
+            &args(vec![]),
+            confirmed(),
+            212,
+        )
+        .unwrap();
+        let changed = reg
+            .call(
+                "test",
+                "task_manager.set_priority",
+                &args(vec![
+                    ("pid", Json::Num(pid as f64)),
+                    ("expected_name", Json::s("sleep")),
+                    ("nice", Json::Num(5.0)),
+                ]),
+                CallOptions::default(),
+                213,
+            )
+            .unwrap();
+        assert_eq!(changed.get("nice").and_then(Json::as_f64), Some(5.0));
+        assert_eq!(
+            changed.get("previous_nice").and_then(Json::as_f64),
+            Some(0.0)
+        );
+        assert!(changed.get("undo_id").is_some());
+        let _ = child.kill();
+        let _ = child.wait();
+    }
     let _ = std::fs::remove_dir_all(&base);
 }

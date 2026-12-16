@@ -219,15 +219,21 @@ pub fn register_live_suite(
             paths.clipboard.display()
         ),
     ));
+    let shared_clipboard = std::sync::Arc::new(std::sync::Mutex::new(history));
     registry.register(Box::new(
-        ClipboardApp::new(history, false).with_store(paths.clipboard.clone()),
+        ClipboardApp::new(crabby_clipboard::History::new(200), false)
+            .with_store(paths.clipboard.clone())
+            .with_shared(shared_clipboard.clone()),
     ));
 
     registry.register(Box::new(PaintApp::new(
         crabby_paint::Canvas::new(800, 600, 0xFFFF_FFFF),
         options.export_root,
     )));
-    crate::ttev::register_ttev(registry, &options.ttev);
+    let mut ttev = options.ttev.clone();
+    ttev.clipboard = Some(shared_clipboard);
+    ttev.clipboard_store = Some(paths.clipboard.clone());
+    crate::ttev::register_ttev(registry, &ttev);
 
     // P1 apps: browser/mail/calendar/notes live, the rest as
     // in register_p1 (no store exists for them yet).
