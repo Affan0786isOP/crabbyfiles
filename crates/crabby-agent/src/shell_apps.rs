@@ -70,17 +70,22 @@ fn is_unavailable(app: &str, name: &str) -> bool {
 }
 
 /// Sensitive reads: excluded from `readonly`, audit-redacted.
-/// (Notification listing stays readonly by design, as in the
-/// shell facade; clipboard/log/settings/audit contents do not.)
+/// Notification titles/bodies and window titles are personal
+/// content (lock-screen notification reading is unavailable
+/// and never grantable, so listing them cannot stay a
+/// `readonly` capability), and `settings.list` returns values,
+/// so it must not launder the sensitive `settings.get`.
 fn is_sensitive(app: &str, name: &str) -> bool {
     matches!(
         (app, name),
         (
             "shell",
-            "get_clipboard" | "list_clipboard" | "request_screenshot"
-        ) | ("search", "search")
+            "get_clipboard" | "list_clipboard" | "request_screenshot" | "list_notifications"
+        ) | ("notifications", "list" | "search")
+            | ("wm", "list_windows")
+            | ("search", "search")
             | ("eventviewer", "load" | "query" | "export")
-            | ("settings", "get" | "audit")
+            | ("settings", "get" | "audit" | "list")
             | ("security", "audit")
             | ("devmgr", "audit")
     )
@@ -3987,9 +3992,26 @@ mod tests {
         assert_eq!(err.code(), "permission_denied");
 
         let mut registry = registry_with("readonly");
+        // Sensitive metadata reads are NOT readonly (notification
+        // bodies, setting values): explicit grant required.
+        for action in [
+            "shell.list_notifications",
+            "settings.list",
+            "notifications.list",
+            "wm.list_windows",
+        ] {
+            let err = registry
+                .call(
+                    "agent",
+                    action,
+                    &Json::obj(vec![]),
+                    CallOptions::default(),
+                    1,
+                )
+                .unwrap_err();
+            assert_eq!(err.code(), "permission_denied", "{action}");
+        }
         for (action, args) in [
-            ("shell.list_notifications", Json::obj(vec![])),
-            ("settings.list", Json::obj(vec![])),
             ("notifications.summary", Json::obj(vec![])),
             ("search.providers", Json::obj(vec![])),
             ("quicksettings.get_state", Json::obj(vec![])),

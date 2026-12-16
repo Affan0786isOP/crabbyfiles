@@ -246,8 +246,19 @@ fn deny_by_default_and_readonly_limits() {
     // Readonly grant: plain reads pass, mutations and
     // sensitive reads (facade-gated) do not.
     registry.grant("readonly");
-    assert!(call(&mut registry, "browser.list_tabs", obj(vec![])).is_ok());
-    assert!(call(&mut registry, "notes.list_notes", obj(vec![])).is_ok());
+    assert!(call(&mut registry, "mail.list_folders", obj(vec![])).is_ok());
+    assert!(call(&mut registry, "store.search", obj(vec![])).is_ok());
+    // Metadata lists that would launder sensitive reads (tab
+    // URLs, note titles) are sensitive, not readonly.
+    for id in [
+        "browser.list_tabs",
+        "notes.list_notes",
+        "mail.list_messages",
+        "archive.list",
+    ] {
+        let err = call(&mut registry, id, obj(vec![])).unwrap_err();
+        assert_eq!(err.code(), "permission_denied", "{id}");
+    }
     for (id, args) in [
         (
             "browser.open_tab",

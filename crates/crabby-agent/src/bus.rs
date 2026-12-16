@@ -1417,6 +1417,15 @@ impl Registry {
         }
         // Undo needs the same grant as the original action.
         let original = self.undos[pos].action_id.clone();
+        // The undo token description / facade error for a
+        // sensitive or host-confirmation-only original may embed
+        // the very text those actions keep out of the audit log
+        // (argv, body, path): every audit detail below is an
+        // outcome code only for such originals, on the denied
+        // and failed paths as well as the completed one.
+        let redact_undo = self
+            .find(&original)
+            .is_some_and(|(_, d)| d.sensitive || d.host_confirmation_only);
         let granted = self
             .find(&original)
             .is_some_and(|(_, desc)| self.is_granted(&desc))
@@ -1459,7 +1468,11 @@ impl Registry {
                     actor,
                     "bus.undo",
                     AuditOutcome::Denied,
-                    err.to_string(),
+                    if redact_undo {
+                        err.code().into()
+                    } else {
+                        err.to_string()
+                    },
                     Some(undo_id.to_string()),
                     now_unix,
                 );
@@ -1491,12 +1504,7 @@ impl Registry {
                     map.insert("action".into(), Json::s(&original));
                 }
                 // Undo detail carries the original token
-                // description, which for a sensitive/host-only
-                // original may embed the very text those
-                // actions keep out of the audit log.
-                let redact_undo = self
-                    .find(&original)
-                    .is_some_and(|(_, d)| d.sensitive || d.host_confirmation_only);
+                // description unless redacted above.
                 self.record(
                     actor,
                     "bus.undo",
@@ -1521,7 +1529,11 @@ impl Registry {
                     actor,
                     "bus.undo",
                     outcome,
-                    e.to_string(),
+                    if redact_undo {
+                        e.code().into()
+                    } else {
+                        e.to_string()
+                    },
                     Some(undo_id.to_string()),
                     now_unix,
                 );

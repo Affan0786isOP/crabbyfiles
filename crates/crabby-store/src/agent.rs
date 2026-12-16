@@ -31,8 +31,9 @@
 use std::path::Path;
 
 use crate::{
-    apply_update_offers, builtin_catalog, check_updates, load_signed_manifest_file,
-    verify_artifact, Catalog, InstallState, Manifest, Store, StoreEvent, UpdateOffer,
+    apply_update_offers, assess_manifest_freshness, builtin_catalog, check_updates,
+    generated_at_epoch, load_signed_manifest_file, verify_artifact, Catalog, InstallState,
+    Manifest, ManifestFreshness, Store, StoreEvent, UpdateOffer,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -77,6 +78,14 @@ pub struct AppView {
     pub version: Option<String>,
     pub installable: bool,
     pub state: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManifestSummary {
+    pub channel: String,
+    pub generated_at: String,
+    pub entries: usize,
+    pub digest_hex: String,
 }
 
 pub struct AgentApi {
@@ -266,6 +275,97 @@ impl AgentApi {
         Ok(())
     }
 
+    /// Identity of a manifest this facade would accept (or has
+    /// accepted), for approver display: channel, generation
+    /// time, entry count, and a SHA-256 over the canonical
+    /// signed bytes. Two manifests with the same timestamp but
+    /// different contents have different digests, which is
+    /// what binds an approval to one exact manifest.
+    pub fn manifest_summary(manifest: &Manifest) -> ManifestSummary {
+        ManifestSummary {
+            channel: manifest.channel.clone(),
+            generated_at: manifest.generated_at.clone(),
+            entries: manifest.entries.len(),
+            digest_hex: crate::hex_encode(&foundation::crypto::sha256(&manifest.canonical_bytes())),
+        }
+    }
+
+    /// Summary of the currently accepted manifest, if any.
+    pub fn verified_manifest_summary(&self) -> Option<ManifestSummary> {
+        self.verified_manifest.as_ref().map(Self::manifest_summary)
+    }
+
+    /// The accepted manifest's entry for `app_id`, if any
+    /// (approver display for `install`, whose arguments carry
+    /// only the app id and artifact bytes).
+    pub fn verified_entry(&self, app_id: &str) -> Option<crate::ManifestEntry> {
+        self.verified_manifest
+            .as_ref()
+            .and_then(|m| m.entry(app_id).cloned())
+    }
+
+    /// Verify a manifest file exactly as [`Self::load_manifest`]
+    /// would — signature against the pinned key, channel,
+    /// anti-rollback, future-dating — without accepting it or
+    /// changing any state. The bus adapter plans
+    /// `store.load_manifest` with this, so the approver sees
+    /// the manifest identity (not just a path whose contents
+    /// could be swapped after approval) and the host's
+    /// execute-time re-plan detects such a swap.
+    pub fn preview_manifest(&self, path: &Path, now: i64) -> Result<ManifestSummary, String> {
+        let Some(key) = self.pinned_key else {
+            return Err("permission denied: no pinned signing key configured by host".into());
+        };
+        let manifest = load_signed_manifest_file(path, &key).map_err(|e| e.to_string())?;
+        self.check_manifest_acceptable(&manifest, now)?;
+        Ok(Self::manifest_summary(&manifest))
+    }
+
+    /// Channel + anti-rollback + future-dating gate shared by
+    /// preview and load. Equal `generated_at` is accepted only
+    /// for the identical manifest (same digest): a different
+    /// manifest stamped with the same second is a replay
+    /// variant, not a refresh. Future-dated manifests are
+    /// refused so one cannot poison the anti-rollback clock
+    /// and block every legitimate later manifest.
+    fn check_manifest_acceptable(&self, manifest: &Manifest, now: i64) -> Result<(), String> {
+        if manifest.channel != self.expected_channel {
+            return Err(format!(
+                "manifest channel {:?} is not the expected {:?}",
+                manifest.channel, self.expected_channel
+            ));
+        }
+        let last_seen = self
+            .last_manifest_at
+            .as_deref()
+            .and_then(generated_at_epoch);
+        match assess_manifest_freshness(manifest, now, last_seen, i64::MAX / 2) {
+            ManifestFreshness::FromFuture { .. } => {
+                return Err(
+                    "manifest is future-dated; refusing (anti-rollback clock protection)".into(),
+                );
+            }
+            ManifestFreshness::Rollback { .. } => {
+                return Err(
+                    "manifest is older than the last accepted manifest; refusing rollback".into(),
+                );
+            }
+            ManifestFreshness::Fresh { .. } | ManifestFreshness::Stale { .. } => {}
+        }
+        if let (Some(last), Some(accepted)) = (&self.last_manifest_at, &self.verified_manifest) {
+            if &manifest.generated_at == last
+                && Self::manifest_summary(manifest).digest_hex
+                    != Self::manifest_summary(accepted).digest_hex
+            {
+                return Err(
+                    "a different manifest with the same generated_at as the accepted                      manifest; refusing replay variant"
+                        .into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Load a signed manifest file and accept it only if the
     /// signature verifies against the pinned key, the channel
     /// matches, and it is not older than the last accepted
@@ -301,38 +401,15 @@ impl AgentApi {
                 return Err(e.to_string());
             }
         };
-        if manifest.channel != self.expected_channel {
+        if let Err(reason) = self.check_manifest_acceptable(&manifest, now) {
             self.log(
                 now,
                 "load_manifest",
-                format!(
-                    "refused: channel {:?} != expected {:?}",
-                    manifest.channel, self.expected_channel
-                ),
+                format!("refused: {reason}"),
                 false,
                 "no state changed",
             );
-            return Err(format!(
-                "manifest channel {:?} is not the expected {:?}",
-                manifest.channel, self.expected_channel
-            ));
-        }
-        if let Some(last) = &self.last_manifest_at {
-            if manifest.generated_at < *last {
-                self.log(
-                    now,
-                    "load_manifest",
-                    format!(
-                        "refused: manifest {} older than last accepted {last} (rollback)",
-                        manifest.generated_at
-                    ),
-                    false,
-                    "no state changed",
-                );
-                return Err(
-                    "manifest is older than the last accepted manifest; refusing rollback".into(),
-                );
-            }
+            return Err(reason);
         }
         let entries = manifest.entries.len();
         let installed: Vec<(String, crate::Version)> = self
@@ -542,21 +619,23 @@ mod tests {
         let mut api = AgentApi::new(Some(pubkey), "stable", perms);
         // Install before any manifest: refused.
         assert!(api
-            .install("com.crabbyfiles.files", ARTIFACT, true, 200)
+            .install("com.crabbyfiles.files", ARTIFACT, true, 1_797_379_200 + 200)
             .is_err());
         // Wrong channel: refused.
         let beta = manifest_file(&dir, "2026-12-15T00:00:00Z", "beta");
-        assert!(api.load_manifest(&beta, true, 201).is_err());
+        assert!(api.load_manifest(&beta, true, 1_797_379_200 + 201).is_err());
         let good = manifest_file(&dir, "2026-12-16T00:00:00Z", "stable");
-        assert!(api.load_manifest(&good, false, 202).is_err());
-        api.load_manifest(&good, true, 203).unwrap();
+        assert!(api
+            .load_manifest(&good, false, 1_797_379_200 + 202)
+            .is_err());
+        api.load_manifest(&good, true, 1_797_379_200 + 203).unwrap();
         // Tampered artifact: refused, state unchanged.
         assert!(api
             .install(
                 "com.crabbyfiles.files",
                 b"tampered-artifact-bytes!!!!!!",
                 true,
-                204
+                1_797_379_200 + 204
             )
             .is_err());
         assert_eq!(
@@ -565,7 +644,7 @@ mod tests {
         );
         // Verified artifact: installs.
         let state = api
-            .install("com.crabbyfiles.files", ARTIFACT, true, 205)
+            .install("com.crabbyfiles.files", ARTIFACT, true, 1_797_379_200 + 205)
             .unwrap();
         assert_eq!(
             state.installed_version().map(|v| v.to_string()),
@@ -573,14 +652,50 @@ mod tests {
         );
         // Same version again: refused (no reinstall/downgrade).
         assert!(api
-            .install("com.crabbyfiles.files", ARTIFACT, true, 206)
+            .install("com.crabbyfiles.files", ARTIFACT, true, 1_797_379_200 + 206)
             .is_err());
         // Older manifest replay: refused.
         let old = manifest_file(&dir, "2026-12-15T00:00:00Z", "stable");
-        assert!(api.load_manifest(&old, true, 207).is_err());
+        assert!(api.load_manifest(&old, true, 1_797_379_200 + 207).is_err());
+        // Future-dated manifest: refused, so it cannot poison
+        // the anti-rollback clock.
+        let future = manifest_file(&dir, "2027-06-01T00:00:00Z", "stable");
+        assert!(api
+            .load_manifest(&future, true, 1_797_379_200 + 210)
+            .is_err());
+        // Same generated_at, different contents: replay variant.
+        let variant = {
+            let manifest = Manifest {
+                channel: "stable".into(),
+                generated_at: "2026-12-16T00:00:00Z".into(),
+                entries: vec![ManifestEntry {
+                    app_id: "com.crabbyfiles.files".into(),
+                    version: Version::parse("0.1.3").unwrap(),
+                    size_bytes: ARTIFACT.len() as u64,
+                    sha256_hex: crate::hex_encode(&foundation::crypto::sha256(ARTIFACT)),
+                    url: "https://crabbyfiles.com/releases/crabbyfiles-0.1.3.zip".into(),
+                    release_notes: "Older build, same stamp".into(),
+                    deltas: Vec::new(),
+                }],
+            };
+            let signed = SignedManifest::sign(manifest, &SEED).unwrap();
+            let path = dir.join("manifest-variant.txt");
+            std::fs::write(&path, signed.to_text()).unwrap();
+            path
+        };
+        assert!(api
+            .load_manifest(&variant, true, 1_797_379_200 + 211)
+            .is_err());
+        // Preview verifies without accepting.
+        let preview = api.preview_manifest(&good, 1_797_379_200 + 212).unwrap();
+        assert_eq!(preview.channel, "stable");
+        assert_eq!(preview.entries, 1);
         // Uninstall needs confirmation.
-        assert!(api.uninstall("com.crabbyfiles.files", false, 208).is_err());
-        api.uninstall("com.crabbyfiles.files", true, 209).unwrap();
+        assert!(api
+            .uninstall("com.crabbyfiles.files", false, 1_797_379_200 + 208)
+            .is_err());
+        api.uninstall("com.crabbyfiles.files", true, 1_797_379_200 + 209)
+            .unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

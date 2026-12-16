@@ -1083,6 +1083,34 @@ fn main() {
         print_once();
         return;
     }
+    if let Some(jobs_path) = &args.daemon_once {
+        let jobs = match load_jobs_file(std::path::Path::new(jobs_path)) {
+            Ok(jobs) => jobs,
+            Err(e) => {
+                eprintln!("crabby-backup: cannot load jobs file {jobs_path}: {e}");
+                std::process::exit(2);
+            }
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let policy = if args.skip_missed {
+            CatchUpPolicy::SkipMissed
+        } else {
+            CatchUpPolicy::RunOnceNow
+        };
+        let reports = run_due_jobs(&jobs, now, policy);
+        let mut failed = false;
+        for report in &reports {
+            println!("{}", report.label());
+            failed |= matches!(report.outcome, JobOutcome::Failed { .. });
+        }
+        if failed {
+            std::process::exit(1);
+        }
+        return;
+    }
     let kind = match args
         .theme
         .or_else(|| {

@@ -26,7 +26,12 @@
 //! release-signing procedure.
 //!
 //! Staging: the verified artifact is written to
-//! `<data>/updates/staged.bin` with a `staged.json` marker. On the
+//! `<data>/updates/staged.bin` with a `staged.json` marker **and
+//! the signed manifest envelope** (`manifest.json`). The marker
+//! alone is never trusted: anyone who can write the stage
+//! directory could otherwise plant arbitrary executable bytes
+//! plus a marker carrying their hash, and the next start would
+//! install them. On the
 //! next start (or "Restart to update") [`apply_staged_update`]
 //! renames the running executable to `<exe>.old`, moves the staged
 //! file into place, and the caller re-executes. The `.old` file is
@@ -506,6 +511,13 @@ pub struct Manifest {
     /// ISO date string, informational.
     pub published: String,
     pub artifacts: Vec<Artifact>,
+    /// The exact signed envelope this manifest was parsed from,
+    /// when it came through [`parse_signed_manifest`]. Staging
+    /// persists it beside the artifact so apply-time can
+    /// re-verify the signature instead of trusting an unsigned
+    /// marker. `None` for locally constructed manifests, which
+    /// therefore cannot be staged.
+    pub signed_envelope: Option<String>,
 }
 
 impl Manifest {
@@ -600,6 +612,7 @@ impl Manifest {
             notes,
             published,
             artifacts,
+            signed_envelope: None,
         })
     }
 }
@@ -668,7 +681,9 @@ pub fn parse_signed_manifest(bytes: &[u8], public_key: &[u8; 32]) -> Result<Mani
     if !verify_ed25519(public_key, canonical.as_bytes(), &signature) {
         return Err(UpdateError::BadSignature);
     }
-    Manifest::from_json(manifest_json)
+    let mut manifest = Manifest::from_json(manifest_json)?;
+    manifest.signed_envelope = Some(String::from_utf8_lossy(bytes).into_owned());
+    Ok(manifest)
 }
 
 /// Build a signed manifest envelope (release tooling + tests). The
@@ -810,7 +825,16 @@ pub fn stage_bytes(
             actual,
         });
     }
+    let Some(envelope) = &manifest.signed_envelope else {
+        return invalid(
+            "refusing to stage a manifest without its signed envelope;              apply-time re-verification would have nothing to verify",
+        );
+    };
+    if manifest.artifact_for(&artifact.platform) != Some(artifact) {
+        return invalid("artifact is not an entry of the signed manifest");
+    }
     fs::create_dir_all(stage_dir)?;
+    fs::write(stage_dir.join("manifest.json"), envelope)?;
     let tmp = stage_dir.join("staged.bin.tmp");
     fs::write(&tmp, bytes)?;
     #[cfg(unix)]
@@ -821,6 +845,7 @@ pub fn stage_bytes(
     fs::rename(&tmp, staged_bin(stage_dir))?;
     let marker = Json::Object(vec![
         ("version".into(), Json::Str(manifest.version.raw.clone())),
+        ("platform".into(), Json::Str(artifact.platform.clone())),
         ("sha256".into(), Json::Str(artifact.sha256.clone())),
         ("size".into(), Json::Int(artifact.size as i64)),
     ])
@@ -834,28 +859,61 @@ pub fn stage_bytes(
     })
 }
 
-/// Read the staged-update marker, if a verified update is waiting.
-pub fn pending_staged(stage_dir: &Path) -> Option<StagedUpdate> {
-    let marker = fs::read(staged_marker(stage_dir)).ok()?;
-    let json = parse_json(&marker).ok()?;
-    let version = json.get("version")?.as_str()?.to_string();
-    let sha256 = json.get("sha256")?.as_str()?.to_string();
-    let size = json.get("size")?.as_int()? as u64;
-    let staged_path = staged_bin(stage_dir);
-    if !staged_path.is_file() {
+/// Read the staged update **only if it re-verifies**: the
+/// persisted signed envelope must verify against
+/// `public_key`, name a version newer than `current`
+/// (anti-downgrade at apply time, not just check time), carry
+/// an artifact for `platform`, and the unsigned marker must
+/// match that signed artifact exactly. A stage that fails any
+/// of this — including a legacy unsigned stage or a planted
+/// binary+marker pair — is discarded and reported as nothing
+/// pending, so it can never be applied by a later start.
+pub fn pending_staged(
+    stage_dir: &Path,
+    public_key: &[u8; 32],
+    current: &Version,
+    platform: &str,
+) -> Option<StagedUpdate> {
+    if !staged_marker(stage_dir).exists() {
         return None;
     }
-    Some(StagedUpdate {
-        version,
-        sha256,
-        size,
-        staged_path,
-    })
+    let verified = (|| -> Option<StagedUpdate> {
+        let envelope = fs::read(stage_dir.join("manifest.json")).ok()?;
+        let manifest = parse_signed_manifest(&envelope, public_key).ok()?;
+        if manifest.version <= *current {
+            return None;
+        }
+        let artifact = manifest.artifact_for(platform)?;
+        let marker = fs::read(staged_marker(stage_dir)).ok()?;
+        let json = parse_json(&marker).ok()?;
+        if json.get("version")?.as_str()? != manifest.version.raw
+            || json.get("platform")?.as_str()? != artifact.platform
+            || json.get("sha256")?.as_str()? != artifact.sha256
+            || json.get("size")?.as_int()? as u64 != artifact.size
+        {
+            return None;
+        }
+        let staged_path = staged_bin(stage_dir);
+        if !staged_path.is_file() {
+            return None;
+        }
+        Some(StagedUpdate {
+            version: manifest.version.raw.clone(),
+            sha256: artifact.sha256.clone(),
+            size: artifact.size,
+            staged_path,
+        })
+    })();
+    if verified.is_none() {
+        discard_staged(stage_dir);
+    }
+    verified
 }
 
 pub fn discard_staged(stage_dir: &Path) {
     let _ = fs::remove_file(staged_bin(stage_dir));
     let _ = fs::remove_file(staged_marker(stage_dir));
+    let _ = fs::remove_file(stage_dir.join("manifest.json"));
 }
 
 /// Replace `exe_path` with the staged update, if any. Returns the
@@ -866,8 +924,14 @@ pub fn discard_staged(stage_dir: &Path) {
 ///
 /// Callers should re-execute themselves after `Ok(Some(_))` so the
 /// new binary is what actually runs.
-pub fn apply_staged_update(stage_dir: &Path, exe_path: &Path) -> Result<Option<String>> {
-    let Some(staged) = pending_staged(stage_dir) else {
+pub fn apply_staged_update(
+    stage_dir: &Path,
+    exe_path: &Path,
+    public_key: &[u8; 32],
+    current: &Version,
+    platform: &str,
+) -> Result<Option<String>> {
+    let Some(staged) = pending_staged(stage_dir, public_key, current, platform) else {
         return Ok(None);
     };
     let bytes = fs::read(&staged.staged_path)?;
@@ -913,6 +977,7 @@ pub fn apply_staged_update(stage_dir: &Path, exe_path: &Path) -> Result<Option<S
         let _ = fs::set_permissions(exe_path, fs::Permissions::from_mode(0o755));
     }
     let _ = fs::remove_file(staged_marker(stage_dir));
+    let _ = fs::remove_file(stage_dir.join("manifest.json"));
     Ok(Some(staged.version))
 }
 
@@ -956,6 +1021,7 @@ mod tests {
                 sha256: sha256_hex(artifact_bytes),
                 size: artifact_bytes.len() as u64,
             }],
+            signed_envelope: None,
         }
     }
 
@@ -978,7 +1044,9 @@ mod tests {
         let manifest = sample_manifest("0.2.0", b"fake-binary-bytes");
         let envelope = build_signed_manifest(&manifest, &SEED);
         let parsed = parse_signed_manifest(envelope.as_bytes(), &public).unwrap();
-        assert_eq!(parsed, manifest);
+        assert_eq!(parsed.version, manifest.version);
+        assert_eq!(parsed.artifacts, manifest.artifacts);
+        assert_eq!(parsed.signed_envelope.as_deref(), Some(envelope.as_str()));
 
         // Tamper with the version after signing: signature must fail.
         let tampered = envelope.replace("0.2.0", "9.9.9");
@@ -1015,8 +1083,10 @@ mod tests {
             manifest.to_json().canonical()
         );
         assert_eq!(
-            parse_signed_manifest(reordered.as_bytes(), &public).unwrap(),
-            manifest
+            parse_signed_manifest(reordered.as_bytes(), &public)
+                .unwrap()
+                .version,
+            manifest.version
         );
     }
 
@@ -1068,37 +1138,90 @@ mod tests {
         let stage_dir = dir.join("updates");
         let exe = dir.join("crabbyfiles");
         fs::write(&exe, b"old-binary").unwrap();
+        let public = ed25519_public_key(&SEED);
+        let current = Version::parse("0.1.0").unwrap();
         let new_bytes = b"\x7fELFnew-binary-v2";
-        let manifest = sample_manifest("0.2.0", new_bytes);
+        // Stage only through a verified signed manifest.
+        let unsigned = sample_manifest("0.2.0", new_bytes);
+        let envelope = build_signed_manifest(&unsigned, &SEED);
+        let manifest = parse_signed_manifest(envelope.as_bytes(), &public).unwrap();
         let artifact = manifest.artifacts[0].clone();
 
+        // A locally constructed (unsigned) manifest cannot stage.
+        assert!(stage_bytes(&unsigned, &artifact, new_bytes, &stage_dir).is_err());
         // Wrong bytes never stage.
         assert!(matches!(
             stage_bytes(&manifest, &artifact, b"\x7fELFevil-bytes", &stage_dir),
             Err(UpdateError::HashMismatch { .. })
         ));
-        assert!(pending_staged(&stage_dir).is_none());
+        assert!(pending_staged(&stage_dir, &public, &current, "linux-x86_64").is_none());
 
         let staged = stage_bytes(&manifest, &artifact, new_bytes, &stage_dir).unwrap();
         assert_eq!(staged.version, "0.2.0");
-        assert_eq!(pending_staged(&stage_dir), Some(staged));
+        assert_eq!(
+            pending_staged(&stage_dir, &public, &current, "linux-x86_64"),
+            Some(staged)
+        );
+        // Wrong platform / downgrade current version: discarded.
+        assert!(pending_staged(&stage_dir, &public, &current, "windows-x86_64").is_none());
+        stage_bytes(&manifest, &artifact, new_bytes, &stage_dir).unwrap();
+        let newer = Version::parse("0.2.0").unwrap();
+        assert!(pending_staged(&stage_dir, &public, &newer, "linux-x86_64").is_none());
+        stage_bytes(&manifest, &artifact, new_bytes, &stage_dir).unwrap();
 
-        let applied = apply_staged_update(&stage_dir, &exe).unwrap();
+        let applied =
+            apply_staged_update(&stage_dir, &exe, &public, &current, "linux-x86_64").unwrap();
         assert_eq!(applied.as_deref(), Some("0.2.0"));
         assert_eq!(fs::read(&exe).unwrap(), new_bytes);
         assert_eq!(
             fs::read(dir.join("crabbyfiles.old")).unwrap(),
             b"old-binary"
         );
-        assert!(pending_staged(&stage_dir).is_none());
+        assert!(pending_staged(&stage_dir, &public, &current, "linux-x86_64").is_none());
         // Second apply is a no-op; cleanup removes the backup.
-        assert_eq!(apply_staged_update(&stage_dir, &exe).unwrap(), None);
+        assert_eq!(
+            apply_staged_update(&stage_dir, &exe, &public, &current, "linux-x86_64").unwrap(),
+            None
+        );
         cleanup_old_exe(&exe);
         assert!(!dir.join("crabbyfiles.old").exists());
 
+        // Adversarial: planted executable + forged unsigned
+        // marker (the pre-fix trust path) is discarded, never
+        // applied, even with a self-consistent hash.
+        let evil = b"\x7fELFplanted-evil-binary";
+        fs::create_dir_all(&stage_dir).unwrap();
+        fs::write(stage_dir.join("staged.bin"), evil).unwrap();
+        fs::write(
+            stage_dir.join("staged.json"),
+            format!(
+                "{{\"version\":\"9.9.9\",\"platform\":\"linux-x86_64\",\"sha256\":\"{}\",\"size\":{}}}",
+                sha256_hex(evil),
+                evil.len()
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            apply_staged_update(&stage_dir, &exe, &public, &current, "linux-x86_64").unwrap(),
+            None
+        );
+        assert_eq!(fs::read(&exe).unwrap(), new_bytes);
+        assert!(!stage_dir.join("staged.bin").exists());
+
+        // Tampered persisted envelope: discarded.
+        stage_bytes(&manifest, &artifact, new_bytes, &stage_dir).unwrap();
+        let env_path = stage_dir.join("manifest.json");
+        let tampered = fs::read_to_string(&env_path)
+            .unwrap()
+            .replace("0.2.0", "9.9.9");
+        fs::write(&env_path, tampered).unwrap();
+        assert!(pending_staged(&stage_dir, &public, &current, "linux-x86_64").is_none());
+
         // A hash-valid but non-executable payload is refused.
         let junk = b"not-an-executable";
-        let junk_manifest = sample_manifest("0.3.0", junk);
+        let junk_unsigned = sample_manifest("0.3.0", junk);
+        let junk_env = build_signed_manifest(&junk_unsigned, &SEED);
+        let junk_manifest = parse_signed_manifest(junk_env.as_bytes(), &public).unwrap();
         stage_bytes(
             &junk_manifest,
             &junk_manifest.artifacts[0].clone(),
@@ -1106,16 +1229,16 @@ mod tests {
             &stage_dir,
         )
         .unwrap();
-        assert!(apply_staged_update(&stage_dir, &exe).is_err());
+        assert!(apply_staged_update(&stage_dir, &exe, &public, &current, "linux-x86_64").is_err());
         assert_eq!(fs::read(&exe).unwrap(), new_bytes);
-        assert!(pending_staged(&stage_dir).is_none());
+        assert!(pending_staged(&stage_dir, &public, &current, "linux-x86_64").is_none());
 
         // Corrupted stage is discarded, exe untouched.
         stage_bytes(&manifest, &artifact, new_bytes, &stage_dir).unwrap();
         fs::write(stage_dir.join("staged.bin"), b"\x7fELFcorrupted!!").unwrap();
-        assert!(apply_staged_update(&stage_dir, &exe).is_err());
+        assert!(apply_staged_update(&stage_dir, &exe, &public, &current, "linux-x86_64").is_err());
         assert_eq!(fs::read(&exe).unwrap(), new_bytes);
-        assert!(pending_staged(&stage_dir).is_none());
+        assert!(pending_staged(&stage_dir, &public, &current, "linux-x86_64").is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -42,9 +42,11 @@
 //!   verification; this catches corruption and partial tampering,
 //!   not a fully privileged attacker.
 //!
-//! Scheduling here is a model ([`Schedule::next_after`]), not a
-//! daemon: nothing runs in the background yet. That integration
-//! (OS scheduler / Crabby Shell service) is deliberately out of P1.
+//! Scheduling decisions live in [`planning`]; [`daemon`] is the
+//! run-due-once tick a host scheduler (Crabby Shell service, OS
+//! scheduler, or `crabby-backup --daemon-once <jobs-file>`)
+//! invokes periodically. It is not an installed OS service by
+//! itself, and retention is never run implicitly.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -62,10 +64,12 @@ pub use encryption::{
     is_encrypted_file, EncryptedHeader,
 };
 pub mod compare;
+pub mod daemon;
 pub use compare::{
     compare_manifests, compare_snapshots, estimate_plan, plan_selective_restore, RestoreEstimate,
     RestoreSelection, SnapshotDiff,
 };
+pub use daemon::{load_jobs_file, parse_jobs_file, run_due_jobs, JobOutcome, JobTickReport};
 pub mod integrity;
 pub mod planning;
 pub use planning::{
@@ -1712,6 +1716,10 @@ pub struct Args {
     pub render: Option<String>,
     pub once: bool,
     pub help: bool,
+    /// `--daemon-once <jobs-file>`: run due jobs once, exit.
+    pub daemon_once: Option<String>,
+    /// `--skip-missed`: overdue jobs wait for next occurrence.
+    pub skip_missed: bool,
 }
 
 pub fn parse_theme(s: &str) -> Option<ThemeChoice> {
@@ -1729,6 +1737,12 @@ pub fn parse_args<I: Iterator<Item = String>>(mut it: I) -> Result<Args> {
         match arg.as_str() {
             "--help" | "-h" => a.help = true,
             "--once" => a.once = true,
+            "--skip-missed" => a.skip_missed = true,
+            "--daemon-once" => {
+                a.daemon_once = Some(it.next().ok_or_else(|| {
+                    BackupError::Invalid("--daemon-once needs a jobs file path".into())
+                })?);
+            }
             "--theme" => {
                 let v = it
                     .next()
@@ -1772,6 +1786,12 @@ Usage: crabby-backup [--theme light|dark|glass] [--render out.png] [--once]
   --render <path>  Render one frame headlessly to a PNG and exit
                    (env CRABBY_BACKUP_RENDER works too)
   --once           Print the demo job list to stdout and exit
+  --daemon-once <jobs-file>
+                   Run every due job from the jobs file once and
+                   exit (for OS scheduler / shell service ticks;
+                   retention is never run implicitly)
+  --skip-missed    With --daemon-once: overdue jobs wait for
+                   their next occurrence instead of catching up
   --help           This text
 
 The window shows clearly-labeled demo jobs. 'Run demo backup'

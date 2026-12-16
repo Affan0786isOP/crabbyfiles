@@ -551,15 +551,30 @@ pub fn discard_staged(stage_root: &Path, app_id: &str, version: &Version) -> Res
 
 /// Move a verified staged artifact into the install root,
 /// re-hashing before and after. Does not execute anything.
+///
+/// `entry` must come from a signature-verified manifest: the
+/// staged marker is unsigned, so trusting its hash alone
+/// would let anyone who can write the stage directory plant
+/// an arbitrary artifact plus a self-consistent marker and
+/// have it installed. The marker's app/version/SHA-256/size
+/// must match the signed entry exactly.
 pub fn install_staged(
     stage_root: &Path,
     install_root: &Path,
-    app_id: &str,
-    version: &Version,
+    entry: &ManifestEntry,
 ) -> Result<InstalledArtifact> {
+    let app_id = entry.app_id.as_str();
+    let version = &entry.version;
     let staged = pending_staged(stage_root, app_id, version)?.ok_or_else(|| {
         RemoteError::Invalid(format!("no staged install for {app_id} v{version}"))
     })?;
+    if staged.sha256_hex != entry.sha256_hex.to_ascii_lowercase()
+        || staged.size_bytes != entry.size_bytes
+    {
+        return invalid(
+            "staged artifact does not match the verified manifest entry; refusing install",
+        );
+    }
     let dest_dir = {
         safe_component(app_id)?;
         safe_component(&version.raw)?;
@@ -1080,8 +1095,49 @@ mod tests {
                 .unwrap(),
             staged
         );
-        let installed_artifact =
-            install_staged(&stage_root, &install_root, &staged.app_id, &staged.version).unwrap();
+        // Adversarial: a planted artifact + self-consistent
+        // unsigned marker must not install against the signed
+        // entry (marker hash alone is not trust).
+        {
+            let evil = b"\x7fELFplanted-store-artifact".to_vec();
+            fs::write(&staged.staged_path, &evil).unwrap();
+            fs::write(
+                staged.stage_dir.join("staged.txt"),
+                marker_text(
+                    &staged.app_id,
+                    &staged.version,
+                    &crate::hex_encode(&foundation::crypto::sha256(&evil)),
+                    evil.len() as u64,
+                    "planted",
+                ),
+            )
+            .unwrap();
+            assert!(install_staged(
+                &stage_root,
+                &install_root,
+                manifest.entry("com.crabbyfiles.files").unwrap()
+            )
+            .is_err());
+            // Restore the genuine stage for the install below.
+            fs::write(&staged.staged_path, &artifact).unwrap();
+            fs::write(
+                staged.stage_dir.join("staged.txt"),
+                marker_text(
+                    &staged.app_id,
+                    &staged.version,
+                    &staged.sha256_hex,
+                    staged.size_bytes,
+                    "fixture",
+                ),
+            )
+            .unwrap();
+        }
+        let installed_artifact = install_staged(
+            &stage_root,
+            &install_root,
+            manifest.entry("com.crabbyfiles.files").unwrap(),
+        )
+        .unwrap();
         assert_eq!(
             fs::read(&installed_artifact.installed_path).unwrap(),
             artifact

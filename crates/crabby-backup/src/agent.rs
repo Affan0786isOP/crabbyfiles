@@ -299,6 +299,25 @@ impl AgentApi {
         }
     }
 
+    /// Summary of the pending restore plan, if any. The bus
+    /// adapter uses this to (a) show the approver exactly what
+    /// `execute_restore` will run — that verb takes no
+    /// arguments, so without this the approval would be for an
+    /// empty argument object — and (b) refuse an Overwrite
+    /// plan presented through the non-overwrite verb.
+    pub fn pending_restore_summary(&self) -> Option<RestorePlanSummary> {
+        self.pending_restore
+            .as_ref()
+            .map(|plan| RestorePlanSummary {
+                snapshot_id: plan.snapshot_id.clone(),
+                target_root: plan.target_root.clone(),
+                policy: plan.policy,
+                summary: plan.summary(),
+                conflicts: plan.conflicts(),
+                writable_bytes: plan.writable_bytes(),
+            })
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let read_reason = if self.permissions.can_read {
             "allowed".to_string()

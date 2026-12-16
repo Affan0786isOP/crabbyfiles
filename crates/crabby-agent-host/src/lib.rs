@@ -18,6 +18,17 @@ use crabby_agent::Json;
 /// Matches the terminal approver limit in `crabby-agent`.
 pub const ARGUMENTS_DISPLAY_LIMIT: usize = 16 * 1024;
 
+/// Largest arguments rendering the approval panel can show
+/// *entirely* at once (conservative for the smallest window).
+/// Approval is refused beyond this: a human must never approve
+/// exact arguments they cannot fully inspect, and the panel
+/// has no argument scrolling/paging yet. Deny stays available;
+/// oversized requests need a host policy decision or smaller
+/// arguments (e.g. store.install's artifact hex — its plan
+/// names the signed entry hash, but the raw argument still
+/// cannot be eyeballed here).
+pub const ARGUMENTS_APPROVABLE_LIMIT: usize = 1200;
+
 /// Escape agent-influenced text for display: newlines, tabs and
 /// other controls become visible `\n`-style escapes; bidi and
 /// zero-width controls become `\u{...}`. Printable text passes
@@ -96,6 +107,12 @@ impl RequestView {
             arguments_truncated,
             expires_at: request.expires_at,
         }
+    }
+
+    /// Whether Approve may be offered: arguments neither
+    /// truncated nor longer than the fully-visible budget.
+    pub fn approvable(&self) -> bool {
+        !self.arguments_truncated && self.arguments.chars().count() <= ARGUMENTS_APPROVABLE_LIMIT
     }
 
     /// Seconds left before the token expires (never negative).
@@ -273,6 +290,17 @@ mod tests {
         assert!(!shown.contains('\u{1b}'), "{shown}");
         assert!(!shown.contains('\u{202e}'), "{shown}");
         assert!(shown.contains("\\n"), "{shown}");
+    }
+
+    #[test]
+    fn approval_requires_fully_visible_arguments() {
+        let mut view = demo_requests(0).remove(0);
+        assert!(view.approvable());
+        view.arguments = "x".repeat(ARGUMENTS_APPROVABLE_LIMIT + 1);
+        assert!(!view.approvable());
+        view.arguments = "{}".into();
+        view.arguments_truncated = true;
+        assert!(!view.approvable());
     }
 
     #[test]
