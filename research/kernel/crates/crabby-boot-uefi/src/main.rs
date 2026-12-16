@@ -16,17 +16,25 @@
 //!      our own page tables (identity map + high guarded stacks +
 //!      uncacheable APIC/IOAPIC pages), loads our own GDT/TSS/IDT,
 //!      and switches to our own stack.
-//!   7. `kernel_stage2` (own stack): exception self-tests (int3,
+//!   7. PCI enumeration (ECAM via MCFG, CF8/CFC fallback) with
+//!      BAR sizing, registry binding under probe policy, and
+//!      virtio/NVMe register probes — still in stage 1, under the
+//!      firmware identity map (see pci_hw for why).
+//!   8. `kernel_stage2` (own stack): exception self-tests (int3,
 //!      guard-page fault), legacy PIC masked, LAPIC timer calibrated
 //!      against the PIT and running periodic, PS/2 keyboard on IRQ1
-//!      via the IOAPIC, interrupts enabled; waits for timer ticks
-//!      plus a decoded key press, draws the summary to the
+//!      via the IOAPIC, interrupts enabled; heap arena self-test;
+//!      cooperative kernel tasks (real context switches, heap
+//!      stacks, sleep/yield) run to completion; waits for timer
+//!      ticks plus a decoded key press, draws the summary to the
 //!      framebuffer console, prints the smoke-test markers, halts.
 //!
 //! Honest limits (see ../../README.md for the full matrix): BSP
-//! only, no scheduler/heap/userspace, identity map is RW (no W^X
-//! yet), no PCI enumeration, no storage/network. We own the CPU
-//! state now; we are still not an operating system.
+//! only, cooperative scheduling subset (no preemption), heap
+//! subset (no GlobalAlloc, no locking), no userspace, identity
+//! map is RW (no W^X yet), PCI drivers probe but do not operate
+//! devices (no DMA/IRQ policy grant yet). We own the CPU state
+//! and can see the bus now; we are still not an operating system.
 //!
 //! UEFI bindings are hand-written raw structs (zero external
 //! dependencies, per the product dependency policy). The layouts
@@ -54,13 +62,15 @@ fn main() {
 mod uefi {
     mod apic_hw;
     mod cpu;
+    mod heap_hw;
+    mod pci_hw;
     mod ps2_hw;
+    mod sched_hw;
 
     use core::ffi::c_void;
     use core::fmt::Write as _;
     use crabby_kernel_core::bootinfo::{BootInfo, FramebufferInfo};
     use crabby_kernel_core::console::{FramebufferConsole, PixelFormat};
-    use crabby_kernel_core::driver::{builtin, Capabilities, Registry};
     use crabby_kernel_core::log::RingLog;
     use crabby_kernel_core::memmap::{
         sanitize, usable_bytes, FrameAllocator, MemoryKind, MemoryRegion,
@@ -486,8 +496,9 @@ mod uefi {
         truncated_regions: usize,
         usable_mib: u64,
         first_frame: u64,
-        driver_count: usize,
-        device_count: usize,
+        pci: pci_hw::PciSummary,
+        heap_base: u64,
+        heap_len: usize,
         identity_gib: u64,
         tables_used: u64,
         frames_allocated: u64,
@@ -557,15 +568,6 @@ mod uefi {
         let mut frames = FrameAllocator::new(&regions[..live]);
         let first_frame = frames.allocate_frame().unwrap_or(0);
 
-        // Driver registry: register the built-in descriptors.
-        // No bus enumeration exists yet, so zero devices are
-        // registered and nothing binds; that is reported, not hidden.
-        let mut registry: Registry<16, 16> = Registry::new();
-        for d in builtin::ALL {
-            let _ = registry.register_driver(*d);
-        }
-        let _ = Capabilities::NONE; // policy grants nothing pre-enumeration
-
         // ACPI MADT discovery (while firmware identity paging is
         // still active; our identity map preserves these addresses).
         let (madt, madt_found) = match apic_hw::discover_madt(boot_info.rsdp_addr) {
@@ -584,6 +586,20 @@ mod uefi {
             madt.lapic_enabled_count,
             madt.pcat_compat
         );
+
+        // ---- PCI enumeration + virtio/NVMe probe ----
+        // Stage 1, firmware identity map: BAR/ECAM MMIO mappings
+        // are firmware's (uncacheable device windows). See pci_hw.
+        let pci = pci_hw::enumerate_and_probe(boot_info.rsdp_addr, &mut serial);
+        if pci.devices > 0 {
+            let _ = writeln!(serial, "CRABBY-KERNEL-PCI-OK");
+        }
+        if pci.virtio_probed > 0 {
+            let _ = writeln!(serial, "CRABBY-KERNEL-VIRTIO-PROBE-OK");
+        }
+        if pci.nvme_probed {
+            let _ = writeln!(serial, "CRABBY-KERNEL-NVME-PROBE-OK");
+        }
 
         // ---- Own paging ----
         // Identity-map RAM + framebuffer + the MMIO window below
@@ -619,6 +635,14 @@ mod uefi {
                 let _ = writeln!(serial, "FATAL: NMI stack frames unavailable");
                 halt_forever();
             });
+
+        // Heap arena: 256 KiB of contiguous frames, identity-mapped
+        // like everything else; initialized in stage 2.
+        const HEAP_PAGES: u64 = 64;
+        let heap_base = cpu::alloc_contiguous(&mut frames, HEAP_PAGES).unwrap_or_else(|| {
+            let _ = writeln!(serial, "FATAL: heap arena frames unavailable");
+            halt_forever();
+        });
 
         let mut store = cpu::HwTableStore {
             frames: &mut frames,
@@ -775,8 +799,9 @@ mod uefi {
                 truncated_regions: truncated,
                 usable_mib,
                 first_frame,
-                driver_count: registry.driver_count(),
-                device_count: registry.device_count(),
+                pci,
+                heap_base,
+                heap_len: (HEAP_PAGES * 4096) as usize,
                 identity_gib,
                 tables_used: identity.tables_used,
                 frames_allocated,
@@ -929,6 +954,23 @@ mod uefi {
         }
         let _ = writeln!(serial, "apic timer ticking: ticks={}", cpu::ticks());
 
+        // ---- Heap + cooperative scheduler self-tests ----
+        // Timer is live, so task sleeps measure real ticks.
+        if !heap_hw::init(state.heap_base, state.heap_len, &mut serial)
+            || !heap_hw::self_test(&mut serial)
+        {
+            let _ = writeln!(serial, "CRABBY-KERNEL-FAIL heap self-test");
+            cpu::cli();
+            halt_forever();
+        }
+        let _ = writeln!(serial, "CRABBY-KERNEL-HEAP-OK");
+        if !sched_hw::run_self_test(&mut serial) {
+            let _ = writeln!(serial, "CRABBY-KERNEL-FAIL scheduler self-test");
+            cpu::cli();
+            halt_forever();
+        }
+        let _ = writeln!(serial, "CRABBY-KERNEL-SCHED-OK");
+
         // Phase B: wait for 50 ticks total (~0.5 s at 100 Hz) and a
         // decoded keyboard key press, bounded by TSC. The QEMU
         // smoke script injects a key via the monitor after seeing
@@ -1011,12 +1053,25 @@ mod uefi {
         );
         let _ = writeln!(
             log,
-            "drivers registered: {} (devices enumerated: {}, bound: 0 - no bus enumeration yet)",
-            state.driver_count, state.device_count
+            "pci: {} devices ({} bridges, {} truncated), {} buses, ecam_windows={}, bound={} denied={} unmatched={} (probe policy, no DMA)",
+            state.pci.devices, state.pci.bridges, state.pci.truncated, state.pci.buses, state.pci.ecam_windows,
+            state.pci.bound, state.pci.denied, state.pci.unmatched
         );
         let _ = writeln!(
             log,
-            "status: BSP only (madt_found={}); no scheduler/userspace/heap; identity RW (no W^X yet)",
+            "probe: virtio probed={} (net={} blk={} version1={}), nvme probed={} v{}.{} mqes={} ready={}",
+            state.pci.virtio_probed, state.pci.virtio_net, state.pci.virtio_blk,
+            state.pci.virtio_version1, state.pci.nvme_probed, state.pci.nvme_major,
+            state.pci.nvme_minor, state.pci.nvme_mqes, state.pci.nvme_ready
+        );
+        let _ = writeln!(
+            log,
+            "heap+sched: {} KiB arena self-test ok; cooperative tasks alpha/beta/gamma exited (see serial)",
+            state.heap_len / 1024
+        );
+        let _ = writeln!(
+            log,
+            "status: BSP only (madt_found={}); cooperative sched subset, no preemption/userspace; identity RW (no W^X yet)",
             state.madt_found
         );
 

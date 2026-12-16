@@ -26,6 +26,16 @@
 //! `wl_surface.set_buffer_scale`. Coordinates in this protocol are
 //! already logical, so only the buffer size changes.
 //!
+//! Layer-shell: `zwlr_layer_shell_v1` is bound live when the
+//! compositor advertises it (capped at v5; absence recorded for
+//! honest fallback, e.g. GNOME), and
+//! [`WaylandWindow::create_layer_surface`] creates/configures a
+//! real layer surface on a second `wl_surface` with
+//! configure/ack/closed driven through
+//! [`crate::layer_shell::LayerLifecycle`]. Presenting buffers to
+//! layer surfaces and routing their input are not wired yet, so
+//! no visible panel/greeter is claimed from the bind alone.
+//!
 //! Known limitations, honestly: no cursor
 //! theming (`set_cursor` is a no-op), no touch, and key translation
 //! uses a small xkb keymap parser with a US-evdev fallback rather
@@ -36,6 +46,7 @@
 
 use crate::dnd;
 use crate::ime::{ComposeOutcome, ComposeState, DeadKey, TextInputV3State};
+use crate::layer_shell::{self, LayerLifecycle, LayerState, LayerSurfaceConfig};
 use crate::wayland::{
     decode_handshake_event, decode_message, encode_bind, encode_get_registry, encode_sync,
     ArgReader, ArgWriter, Global, HandshakeEvent, IdAllocator, Message, WL_DISPLAY_ID,
@@ -812,6 +823,16 @@ struct PendingRead {
     finish_offer: Option<u32>,
 }
 
+/// One live `zwlr_layer_surface_v1` on its own `wl_surface`,
+/// created by [`WaylandWindow::create_layer_surface`]. Rendering
+/// to it and routing its input are not wired yet; this tracks
+/// the protocol lifecycle (configure/ack/closed) honestly.
+struct LiveLayerSurface {
+    wl_surface: u32,
+    config: LayerSurfaceConfig,
+    lifecycle: LayerLifecycle,
+}
+
 pub struct WaylandWindow {
     stream: UnixStream,
     inbuf: Vec<u8>,
@@ -883,6 +904,11 @@ pub struct WaylandWindow {
     ti_enabled: bool,
     ti_rect: Option<(f32, f32, f32, f32)>,
     compose: ComposeState,
+    // Layer-shell (shell surfaces): bound when advertised,
+    // absence is a fallback signal (e.g. GNOME/Mutter), never fatal.
+    layer_shell: Option<u32>,
+    layer_shell_version: u32,
+    layer_surfaces: HashMap<u32, LiveLayerSurface>,
 }
 
 impl WaylandWindow {
@@ -971,6 +997,9 @@ impl WaylandWindow {
             ti_enabled: false,
             ti_rect: None,
             compose: ComposeState::default(),
+            layer_shell: None,
+            layer_shell_version: 0,
+            layer_surfaces: HashMap::new(),
         };
 
         // Registry handshake: get_registry + sync, collect globals until
@@ -1021,6 +1050,16 @@ impl WaylandWindow {
         }
         if let Some(tim) = find("zwp_text_input_manager_v3") {
             win.text_input_manager = Some(win.bind(tim, 1)?);
+        }
+        // Layer-shell for shell surfaces (taskbar/notifications/
+        // launcher/greeter). Cap at the version the codec
+        // understands; a compositor not advertising it (GNOME)
+        // leaves this None and callers fall back honestly.
+        if let Some(ls) = find(layer_shell::INTERFACE) {
+            if ls.version >= 1 {
+                win.layer_shell_version = ls.version.min(layer_shell::MAX_VERSION);
+                win.layer_shell = Some(win.bind(ls, win.layer_shell_version)?);
+            }
         }
         // Data devices are per-seat.
         if let (Some(manager), Some(seat)) = (win.data_device_manager, win.seat) {
@@ -1148,6 +1187,104 @@ impl WaylandWindow {
             id,
         ))?;
         Ok(id)
+    }
+
+    /// Bound `zwlr_layer_shell_v1` version, or `None` when the
+    /// compositor does not advertise layer-shell (e.g.
+    /// GNOME/Mutter): shell surfaces must fall back to
+    /// `xdg_toplevel` and say so, never pretend to be layers.
+    pub fn layer_shell_version(&self) -> Option<u32> {
+        self.layer_shell.map(|_| self.layer_shell_version)
+    }
+
+    /// Human-readable layer-shell status for shell settings.
+    pub fn layer_shell_status(&self) -> String {
+        match self.layer_shell_version() {
+            Some(v) => format!(
+                "layer-shell available (zwlr_layer_shell_v1 v{v}); \
+                 surface rendering/input not wired yet"
+            ),
+            None => "layer-shell unavailable on this compositor \
+                     (GNOME?); shell surfaces fall back to ordinary windows"
+                .to_string(),
+        }
+    }
+
+    /// Create a real layer surface on a fresh `wl_surface`:
+    /// `get_layer_surface`, the ordered configure requests, then
+    /// the initial commit (no buffer — the compositor replies
+    /// with `configure`, which dispatch acks). Returns the
+    /// `zwlr_layer_surface_v1` object id. Presenting buffers to
+    /// it is the next slice; until then it is a configured,
+    /// unmapped layer surface, and callers must not claim a
+    /// visible panel/greeter from it.
+    pub fn create_layer_surface(
+        &mut self,
+        config: LayerSurfaceConfig,
+    ) -> Result<u32, PlatformError> {
+        let shell = self.layer_shell.ok_or_else(|| {
+            PlatformError::NoDisplay("compositor does not advertise zwlr_layer_shell_v1".into())
+        })?;
+        config
+            .validate(self.layer_shell_version)
+            .map_err(PlatformError::NoDisplay)?;
+        let wl_surface = self.ids.alloc();
+        let mut w = ArgWriter::new();
+        w.new_id(wl_surface);
+        self.send(&Message::new(
+            self.compositor,
+            op::COMPOSITOR_CREATE_SURFACE,
+            w.finish(),
+        ))?;
+        let layer_surface = self.ids.alloc();
+        self.send(&layer_shell::encode_get_layer_surface(
+            shell,
+            layer_surface,
+            wl_surface,
+            None,
+            config.layer,
+            &config.namespace,
+        ))?;
+        for req in layer_shell::encode_configure_requests(layer_surface, &config) {
+            self.send(&req)?;
+        }
+        self.send(&Message::new(wl_surface, op::SURFACE_COMMIT, Vec::new()))?;
+        self.layer_surfaces.insert(
+            layer_surface,
+            LiveLayerSurface {
+                wl_surface,
+                config,
+                lifecycle: LayerLifecycle::default(),
+            },
+        );
+        Ok(layer_surface)
+    }
+
+    pub fn layer_surface_state(&self, layer_surface: u32) -> Option<LayerState> {
+        self.layer_surfaces
+            .get(&layer_surface)
+            .map(|s| s.lifecycle.state)
+    }
+
+    pub fn layer_surface_config(&self, layer_surface: u32) -> Option<&LayerSurfaceConfig> {
+        self.layer_surfaces.get(&layer_surface).map(|s| &s.config)
+    }
+
+    /// Destroy a layer surface and its `wl_surface`. Ids are not
+    /// released locally: the compositor's `delete_id` does that.
+    pub fn destroy_layer_surface(&mut self, layer_surface: u32) -> bool {
+        let Some(surface) = self.layer_surfaces.remove(&layer_surface) else {
+            return false;
+        };
+        if !self.closed {
+            self.send_best_effort(&layer_shell::encode_destroy_surface(layer_surface));
+            self.send_best_effort(&Message::new(
+                surface.wl_surface,
+                op::SURFACE_DESTROY,
+                Vec::new(),
+            ));
+        }
+        true
     }
 
     fn collect_globals(&mut self, callback: u32) -> Result<Vec<Global>, PlatformError> {
@@ -1283,6 +1420,29 @@ impl WaylandWindow {
                 HandshakeEvent::DeleteId(id) => self.ids.release(id),
                 HandshakeEvent::DisplayError { .. } => self.mark_closed(),
                 _ => {}
+            }
+            return;
+        }
+        // Layer surfaces: configure -> ack immediately (the ack
+        // must precede the answering commit; buffer presentation
+        // is not wired yet), closed -> lifecycle only, caller
+        // destroys.
+        if self.layer_surfaces.contains_key(&msg.object_id) {
+            if let Some(event) = layer_shell::decode_event(&msg, msg.object_id) {
+                let ack = {
+                    let surface = self.layer_surfaces.get_mut(&msg.object_id).unwrap();
+                    surface.lifecycle.on_event(event);
+                    surface.lifecycle.ack_due()
+                };
+                if let Some(serial) = ack {
+                    self.send_best_effort(&layer_shell::encode_ack_configure(
+                        msg.object_id,
+                        serial,
+                    ));
+                    if let Some(surface) = self.layer_surfaces.get_mut(&msg.object_id) {
+                        surface.lifecycle.mark_acked(serial);
+                    }
+                }
             }
             return;
         }
@@ -2643,6 +2803,20 @@ impl Drop for WaylandWindow {
             if self.wm_base != 0 {
                 self.send_best_effort(&Message::new(self.wm_base, op::WM_BASE_DESTROY, Vec::new()));
             }
+            let layer_ids: Vec<u32> = self.layer_surfaces.keys().copied().collect();
+            for id in layer_ids {
+                self.destroy_layer_surface(id);
+            }
+            // zwlr_layer_shell_v1.destroy exists since v3.
+            if let Some(shell) = self.layer_shell.take() {
+                if self.layer_shell_version >= 3 {
+                    self.send_best_effort(&Message::new(
+                        shell,
+                        layer_shell::SHELL_DESTROY,
+                        Vec::new(),
+                    ));
+                }
+            }
         }
         while !self.buffers.is_empty() {
             let buf = self.buffers.remove(0);
@@ -2729,6 +2903,11 @@ mod tests {
         ti_enabled: bool,
         ti_cursor_rect: Option<(i32, i32, i32, i32)>,
         ti_commits: u32,
+        layer_namespace: String,
+        layer_anchor: u32,
+        layer_exclusive_zone: i32,
+        layer_acked_serial: u32,
+        layer_destroyed: bool,
     }
 
     struct Fake {
@@ -2749,6 +2928,10 @@ mod tests {
         events_sent: bool,
         viewport: u32,
         text_input: u32,
+        advertise_layer_shell: bool,
+        layer_surface: u32,
+        layer_wl_surface: u32,
+        layer_configured_sent: bool,
     }
 
     impl Fake {
@@ -2808,6 +2991,10 @@ mod tests {
                     self.global(6, "wp_fractional_scale_manager_v1", 1);
                     self.global(7, "wp_viewporter", 1);
                     self.global(8, "zwp_text_input_manager_v3", 1);
+                    if self.advertise_layer_shell {
+                        // Advertise past our cap to prove capping.
+                        self.global(9, "zwlr_layer_shell_v1", 99);
+                    }
                 }
                 (WL_DISPLAY_ID, 0) => {
                     let callback = r.new_id().unwrap();
@@ -2856,7 +3043,50 @@ mod tests {
                     self.state.lock().unwrap().got_keyboard = true;
                 }
                 (id, op::COMPOSITOR_CREATE_SURFACE) if id == id_of("wl_compositor") => {
-                    self.surface = r.new_id().unwrap();
+                    let surface = r.new_id().unwrap();
+                    if self.surface == 0 {
+                        self.surface = surface;
+                    } else {
+                        self.layer_wl_surface = surface;
+                    }
+                }
+                (id, layer_shell::SHELL_GET_LAYER_SURFACE)
+                    if id == id_of("zwlr_layer_shell_v1") && id != 0 =>
+                {
+                    self.layer_surface = r.new_id().unwrap();
+                    let _wl_surface = r.object().unwrap();
+                    let _output = r.object().unwrap();
+                    let _layer = r.uint().unwrap();
+                    let namespace = r.string().unwrap().unwrap();
+                    self.state.lock().unwrap().layer_namespace = namespace;
+                }
+                (id, layer_shell::SURFACE_SET_ANCHOR) if id == self.layer_surface && id != 0 => {
+                    self.state.lock().unwrap().layer_anchor = r.uint().unwrap();
+                }
+                (id, layer_shell::SURFACE_SET_EXCLUSIVE_ZONE)
+                    if id == self.layer_surface && id != 0 =>
+                {
+                    self.state.lock().unwrap().layer_exclusive_zone = r.int().unwrap();
+                }
+                (id, layer_shell::SURFACE_ACK_CONFIGURE) if id == self.layer_surface && id != 0 => {
+                    self.state.lock().unwrap().layer_acked_serial = r.uint().unwrap();
+                }
+                (id, layer_shell::SURFACE_DESTROY) if id == self.layer_surface && id != 0 => {
+                    self.state.lock().unwrap().layer_destroyed = true;
+                }
+                (id, op::SURFACE_COMMIT) if id == self.layer_wl_surface && id != 0 => {
+                    if !self.layer_configured_sent {
+                        self.layer_configured_sent = true;
+                        let mut w = ArgWriter::new();
+                        w.uint(77); // serial
+                        w.uint(1920);
+                        w.uint(48);
+                        self.send(&Message::new(
+                            self.layer_surface,
+                            layer_shell::SURFACE_EVENT_CONFIGURE,
+                            w.finish(),
+                        ));
+                    }
                 }
                 (id, op::WM_BASE_GET_XDG_SURFACE) if id == id_of("xdg_wm_base") => {
                     self.xdg_surface = r.new_id().unwrap();
@@ -3167,6 +3397,10 @@ mod tests {
             events_sent: false,
             viewport: 0,
             text_input: 0,
+            advertise_layer_shell: false,
+            layer_surface: 0,
+            layer_wl_surface: 0,
+            layer_configured_sent: false,
         };
         let server_thread = std::thread::spawn(move || fake.run());
 
@@ -3178,6 +3412,13 @@ mod tests {
         let mut win = WaylandWindow::from_stream(client, &config).unwrap();
         // Configure size wins over the requested size.
         assert_eq!(win.size(), (800, 600));
+        // No layer-shell global advertised: honest fallback,
+        // creating a layer surface is an error, not a fake.
+        assert_eq!(win.layer_shell_version(), None);
+        assert!(win.layer_shell_status().contains("unavailable"));
+        assert!(win
+            .create_layer_surface(LayerSurfaceConfig::taskbar(48))
+            .is_err());
 
         let frame = [0xFF112233u32, 0xFF445566, 0xFF778899, 0xFFAABBCC];
         win.present(&frame, 2, 2);
@@ -3246,6 +3487,88 @@ mod tests {
     }
 
     #[test]
+    fn mock_compositor_layer_shell_live_bind() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let state = Arc::new(Mutex::new(FakeState::default()));
+        let fake = Fake {
+            stream: server,
+            inbuf: Vec::new(),
+            fds: VecDeque::new(),
+            state: state.clone(),
+            registry: 0,
+            surface: 0,
+            xdg_surface: 0,
+            toplevel: 0,
+            seat: 0,
+            pointer: 0,
+            keyboard: 0,
+            pool_fd: None,
+            configured_sent: false,
+            attached: false,
+            events_sent: false,
+            viewport: 0,
+            text_input: 0,
+            advertise_layer_shell: true,
+            layer_surface: 0,
+            layer_wl_surface: 0,
+            layer_configured_sent: false,
+        };
+        let server_thread = std::thread::spawn(move || fake.run());
+        let mut win = WaylandWindow::from_stream(client, &WindowConfig::default()).unwrap();
+        // Advertised v99, bound capped at our MAX_VERSION.
+        assert_eq!(win.layer_shell_version(), Some(layer_shell::MAX_VERSION));
+        assert!(win.layer_shell_status().contains("available"));
+
+        let id = win
+            .create_layer_surface(LayerSurfaceConfig::taskbar(48))
+            .unwrap();
+        assert_eq!(
+            win.layer_surface_state(id),
+            Some(LayerState::AwaitingConfigure)
+        );
+        // Pump until the mock's configure is dispatched + acked.
+        for _ in 0..20 {
+            win.pump(Duration::from_millis(200)).unwrap();
+            if matches!(
+                win.layer_surface_state(id),
+                Some(LayerState::Configured { .. })
+            ) {
+                break;
+            }
+        }
+        assert_eq!(
+            win.layer_surface_state(id),
+            Some(LayerState::Configured {
+                width: 1920,
+                height: 48
+            })
+        );
+        assert_eq!(
+            win.layer_surface_config(id).unwrap().namespace,
+            "crabby-taskbar"
+        );
+        assert!(win.destroy_layer_surface(id));
+        assert!(!win.destroy_layer_surface(id), "second destroy is a no-op");
+        // Let the mock observe ack + destroy before dropping.
+        std::thread::sleep(Duration::from_millis(200));
+        drop(win);
+        server_thread.join().unwrap();
+        let state = state.lock().unwrap();
+        assert_eq!(
+            state.binds["zwlr_layer_shell_v1"].1,
+            layer_shell::MAX_VERSION
+        );
+        assert_eq!(state.layer_namespace, "crabby-taskbar");
+        assert_eq!(
+            state.layer_anchor,
+            layer_shell::Anchor::BOTTOM.bits() | 4 | 8
+        );
+        assert_eq!(state.layer_exclusive_zone, 48);
+        assert_eq!(state.layer_acked_serial, 77);
+        assert!(state.layer_destroyed);
+    }
+
+    #[test]
     fn mock_compositor_fractional_scale_and_text_input() {
         let (client, server) = UnixStream::pair().unwrap();
         let state = Arc::new(Mutex::new(FakeState::default()));
@@ -3267,6 +3590,10 @@ mod tests {
             events_sent: false,
             viewport: 0,
             text_input: 0,
+            advertise_layer_shell: false,
+            layer_surface: 0,
+            layer_wl_surface: 0,
+            layer_configured_sent: false,
         };
         let server_thread = std::thread::spawn(move || fake.run());
         let mut win = WaylandWindow::from_stream(client, &WindowConfig::default()).unwrap();

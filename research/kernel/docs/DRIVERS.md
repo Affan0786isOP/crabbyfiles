@@ -1,12 +1,16 @@
 # Driver model design (kernel research prototype)
 
-**Status: design + registry model implemented and host-tested; two
-drivers operate hardware today (serial, GOP framebuffer); everything
-else is design-only.** This document is the design record; the code
-that pins the model down is `crates/crabby-kernel-core/src/driver.rs`
-(registry, matching, capabilities) and `src/pci.rs` (ID/BAR/match
-decoding). If this doc and the code disagree, the code's tests are
-the truth and this doc is the bug.
+**Status: design + registry model implemented and host-tested;
+serial/GOP operate hardware; PCI enumeration runs at boot and
+virtio-blk/net + NVMe are probe-only (identified, registers read
+and decoded, never operated); everything else is design-only.**
+This document is the design record; the code that pins the model
+down is `crates/crabby-kernel-core/src/driver.rs` (registry,
+matching, capabilities), `src/pci.rs` (decode, enumeration,
+capability walk, virtio/NVMe probe decode), and the shell in
+`crates/crabby-boot-uefi/src/uefi/pci_hw.rs` (CF8/CFC + ECAM
+access, probe). If this doc and the code disagree, the code's
+tests are the truth and this doc is the bug.
 
 ## Principles
 
@@ -51,10 +55,10 @@ the truth and this doc is the bug.
 | Bus | Enumeration source | State |
 |---|---|---|
 | Platform | Known by construction (COM1, GOP, PS/2) | Serial + GOP bound by construction today; registry entries exist |
-| PCI/PCIe | ECAM from ACPI MCFG; legacy 0xCF8/0xCFC fallback | Decode logic done + tested; **enumeration not implemented** |
+| PCI/PCIe | ECAM from ACPI MCFG; legacy 0xCF8/0xCFC fallback | **Implemented + QEMU-verified**: bridge recursion, multi-function, BAR sizing (restored), capability walk; devices registered + bound under probe policy |
 | ACPI | DSDT/SSDT namespace walk (`_HID`/`_CID`, `_CRS`, `_PRT`) | RSDP discovery done; **AML interpreter not implemented** (see below) |
 | USB | xHCI root hub → device tree | Design only |
-| Virtio | PCI transport (modern) | Design only; first target under QEMU |
+| Virtio | PCI transport (modern) | **Probe-only**: vendor-cap walk, common-config features/queues/status read (virtio 1.x confirmed under QEMU); no virtqueues, DRIVER_OK never set |
 
 ## The AML problem, stated plainly
 
@@ -79,10 +83,10 @@ D5 multi-year or third-party-blocked.
 |---|---|---|---|---|
 | serial-16550 | **Prototype** (COM1, polled) | — | D1 | IRQ-driven RX later; MMIO UARTs for ARM64 much later |
 | gop-framebuffer | **Prototype** (console) | — | D1 | No mode setting, no acceleration; flicker-free handoff = keep firmware mode |
-| ps2-keyboard/mouse | DesignOnly | IDT + IOAPIC IRQ | D1 | First real interrupt consumer; trivial protocol |
-| PCI enumeration + ECAM | Decode only | ACPI MCFG walk | D2 | BAR assignment for unconfigured devices is the hard part; firmware usually pre-assigns |
-| virtio-blk / virtio-net | DesignOnly (net descriptor) | PCI enum, DMA/IOMMU policy, IRQ | D2 | Best first storage/net drivers: spec'd, QEMU-native, no firmware blobs |
-| NVMe | DesignOnly | PCI enum, MSI-X, DMA | D2–D3 | Clean spec; queue pairs + PRP/SGL; admin+IO queues |
+| ps2-keyboard/mouse | Prototype (keyboard IRQ decode) | mouse, LED/layouts | D1 | First real interrupt consumer; trivial protocol |
+| PCI enumeration + ECAM | **Implemented (probe rung)** | — | D2 | ECAM via MCFG + CF8 fallback, BAR sizing; BAR *assignment* for unconfigured devices still not done (firmware pre-assigns on q35); MSI/MSI-X not yet |
+| virtio-blk / virtio-net | **ProbeOnly** | DMA/IOMMU policy, IRQ (MSI-X), virtqueue + heap/sched (subsets landed) | D2 | Best first storage/net drivers: spec'd, QEMU-native, no firmware blobs. Probe reads features (VERSION_1 set, queues counted); operating needs DMA grant |
+| NVMe | **ProbeOnly** | MSI-X, DMA, admin queue | D2–D3 | Probe reads/decodes CAP/VS/CC/CSTS from BAR0 (QEMU: v1.4, MQES 2047, ready); controller not enabled by us. Clean spec; queue pairs + PRP/SGL next |
 | AHCI/SATA | DesignOnly | PCI enum, DMA | D2 | Legacy but ubiquitous; FIS/command-list model |
 | xHCI (USB host) | DesignOnly | PCI enum, MSI, DMA, timers | D3 | TRB rings, device contexts; then HID class driver for keyboards |
 | USB HID | DesignOnly | xHCI | D2 | Boot protocol first |
@@ -93,6 +97,29 @@ D5 multi-year or third-party-blocked.
 | ACPI AML / power (S3/S0ix) | Not started | AML decision (above) | D4 | Modern standby increasingly mandatory on laptops |
 | TPM 2.0 (measured boot) | Not started | CRB/MMIO or SPI | D2–D3 | Needed for sealed disk keys / attestation story |
 | Windows .sys / Linux .ko compat | **Never (by design)** | — | D5 | VM passthrough or dual-boot is the honest answer; see dual-personality research |
+
+## Probe policy (implemented)
+
+Enumeration runs in stage 1 under the firmware identity map
+(BAR/ECAM windows are firmware-mapped uncacheable; our own
+identity map is cached RW, so device MMIO after the CR3 switch
+needs UC page splits first — that mapping rung gates operating
+drivers, not just DMA policy). Binding policy at probe time
+grants `MMIO|PORT_IO` only: virtio/NVMe match their descriptors
+and are recorded **Denied** (missing IRQ+DMA), which is the
+correct outcome until IOMMU + MSI-X land. Probing itself never
+enables bus-master, never sets virtio DRIVER_OK, and never
+enables the NVMe controller; the only writes are BAR-size
+probes (restored), virtio feature-bank selects, and memory
+decode enable where firmware left it off (logged).
+
+QEMU evidence (2026-12-16, q35, virtio-blk + virtio-net + NVMe
+attached): ECAM window from MCFG at 0xE0000000, 8 devices,
+virtio caps [PCI, notify, device, ISR, common] on BAR4,
+features VERSION_1, NVMe BAR0 16 KiB at 0xC000008000, CAP
+MQES=2047, VS 1.4.0, CSTS ready. Markers
+`CRABBY-KERNEL-PCI-OK` / `-VIRTIO-PROBE-OK` / `-NVME-PROBE-OK`
+gate the smoke script.
 
 ## Interrupt and DMA model (design)
 

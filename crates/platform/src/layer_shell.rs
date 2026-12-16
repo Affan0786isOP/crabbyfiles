@@ -10,12 +10,15 @@
 //! desktop layer: anchored to output edges, optionally reserving
 //! an exclusive zone other windows avoid, in a defined z-layer.
 //!
-//! What this is **not** yet: a live surface. [`crate::wayland_client`]
-//! still creates exactly one `xdg_toplevel`; binding the
-//! `zwlr_layer_shell_v1` global, giving a second `wl_surface` the
-//! layer role, and driving the configure/ack/commit loop from the
-//! shell binary is the next slice (see `docs/SHELL_WM_CONTROL.md`).
-//! Nothing here opens a socket, so every byte is unit-testable
+//! Live bind: [`crate::wayland_client`] now binds the
+//! `zwlr_layer_shell_v1` global when advertised (capped at
+//! [`MAX_VERSION`], absence recorded for honest fallback) and can
+//! create/configure/ack/destroy a real layer surface on a second
+//! `wl_surface` (`WaylandWindow::create_layer_surface`). What is
+//! **not** done yet: presenting buffers to, or routing input
+//! from, that surface, and driving it from the shell binary as
+//! the taskbar — see `docs/SHELL_WM_CONTROL.md`. Nothing in this
+//! module opens a socket, so every byte stays unit-testable
 //! without a compositor — the same split as [`crate::wayland`].
 //!
 //! Protocol facts (wlr-layer-shell-unstable-v1.xml, interface
@@ -250,6 +253,27 @@ impl LayerSurfaceConfig {
             anchor: Anchor::NONE,
             width,
             height,
+            exclusive_zone: -1,
+            margin: Margin::default(),
+            keyboard: KeyboardInteractivity::Exclusive,
+        }
+    }
+
+    /// Full-output greeter surface: overlay, all-edge stretch,
+    /// zone -1, exclusive keyboard. For a greetd greeter running
+    /// on a minimal compositor (e.g. cage) or a layer-shell
+    /// greeter session. **Not a session lock**: layer-shell alone
+    /// gives no lock guarantee — real locking is
+    /// `ext-session-lock-v1` (see `crabby_auth::session_lock`),
+    /// and login security comes from greetd/PAM owning the VT,
+    /// not from this surface being on the overlay layer.
+    pub fn greeter() -> Self {
+        LayerSurfaceConfig {
+            layer: Layer::Overlay,
+            namespace: "crabby-greeter".into(),
+            anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+            width: 0,
+            height: 0,
             exclusive_zone: -1,
             margin: Margin::default(),
             keyboard: KeyboardInteractivity::Exclusive,
@@ -532,6 +556,11 @@ mod tests {
         assert!(LayerSurfaceConfig::notifications(360, 600)
             .validate(1)
             .is_ok());
+        let greeter = LayerSurfaceConfig::greeter();
+        assert!(greeter.validate(1).is_ok());
+        assert_eq!(greeter.layer, Layer::Overlay);
+        assert_eq!(greeter.keyboard, KeyboardInteractivity::Exclusive);
+        assert_eq!(greeter.exclusive_zone, -1);
         // Corner-anchored stack with height 0 would be a protocol
         // error; the validator says so instead of the compositor
         // disconnecting us.

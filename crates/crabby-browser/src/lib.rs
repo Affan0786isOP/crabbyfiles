@@ -22,16 +22,24 @@
 //! Last-Modified revalidation, LRU caps, opt-in disk storage with
 //! containment); [`forms`] models HTML forms and submits real
 //! GET/POST requests through the engine fetch. Layout covers
-//! block/inline plus a flex/grid subset, and form controls are
-//! real interactive widgets with caller-held state. [`profile`]
+//! block/inline plus a flex/grid subset, floats with clear and
+//! BFC containment, and relative/absolute/fixed/sticky
+//! positioning with z-index paint order; form controls are
+//! real interactive widgets with caller-held state. Webfonts
+//! (`@font-face` WOFF/TTF/OTF) fetch as subresources, decode
+//! (own WOFF unwrap), and measure/rasterize as the serving
+//! face. [`profile`]
 //! persists history, bookmarks, downloads, privacy settings,
 //! session and theme atomically.
 //!
 //! Honest limits (labeled in the UI): JS is a subset, not a full
-//! engine (see `js` module docs); webfonts are parsed but not
-//! fetched yet (`webfonts`, WEBFONTS.md), SVG images decode in
-//! the render crate's subset, no floats/positioning/transforms,
-//! flex/grid are subsets, synchronous fetch.
+//! engine (see `js` module docs); WOFF2 webfonts need Brotli
+//! and `local()` faces are not resolved (`webfonts`,
+//! WEBFONTS.md), SVG images decode in the render crate's
+//! subset, no transforms, flex/grid/float/positioning are
+//! subsets (see `engine` docs), synchronous fetch. Service
+//! workers are designed but not wired (`service_worker`,
+//! SERVICE_WORKER.md).
 //! See README.md and `engine` module docs. `agent` adds the
 //! semantic agent facade (permissions, confirmation, audit;
 //! history behind its own grant).
@@ -46,6 +54,7 @@ pub mod netstate;
 pub mod profile;
 pub mod regex;
 pub use crabby_suite_ui::png;
+pub mod service_worker;
 pub mod session;
 pub mod tools;
 pub mod url;
@@ -59,10 +68,11 @@ pub use engine::{
     approx_measure, cache_bytes, clear_cache, clear_cookies, cookie_count, decode_entities,
     document_cookie, fetch, fetch_binary, fetch_binary_from, fetch_from, fetch_request,
     fetch_subresource, fetch_subresource_from, image_url_for, is_blocked_link, layout_document,
-    layout_document_with_state, open_net_state, parse_css, parse_html, parse_tracks, pick_srcset,
-    resolve_url, set_block_third_party_cookies, set_document_cookie, AlignItems, ControlHit,
-    ControlKind, CssColor, Display, Document, FetchError, Fetched, FlexDirection, FormInfo,
-    FormState, HttpRequest, Justify, Layout, LinkHit, Paint, TrackSize, MAX_IMAGE_BYTES,
+    layout_document_viewport, layout_document_with_state, open_net_state, parse_css, parse_html,
+    parse_tracks, pick_srcset, resolve_url, set_block_third_party_cookies, set_document_cookie,
+    AlignItems, Clear, ControlHit, ControlKind, CssColor, Display, Document, FetchError, Fetched,
+    FlexDirection, FloatSide, FormInfo, FormState, HttpRequest, Justify, Layout, LinkHit, Offset,
+    Paint, Position, TrackSize, MAX_IMAGE_BYTES,
 };
 pub use forms::{
     encode_multipart, encode_text_plain, encode_urlencoded, submit_form,

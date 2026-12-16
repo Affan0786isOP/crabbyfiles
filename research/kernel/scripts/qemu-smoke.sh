@@ -2,10 +2,14 @@
 # QEMU/OVMF boot smoke test for the Crabby kernel prototype.
 #
 # Builds BOOTX64.EFI, stages it on a FAT ESP directory, boots it
-# under QEMU with OVMF firmware, captures the serial log, and
-# passes only if the kernel reaches CRABBY-KERNEL-CPU-IRQ-OK:
-# own GDT/IDT/TSS, own paging + guarded stack, exception
-# self-tests, APIC timer ticking, and a PS/2 keyboard IRQ decoded.
+# under QEMU with OVMF firmware (q35 + virtio-blk + virtio-net +
+# NVMe devices attached), captures the serial log, and passes
+# only if the kernel reaches every marker: PCI-OK (enumeration),
+# VIRTIO-PROBE-OK, NVME-PROBE-OK, HEAP-OK, SCHED-OK (cooperative
+# tasks), CPU-IRQ-OK (own GDT/IDT/TSS, paging + guarded stack,
+# exception self-tests, APIC timer, PS/2 keyboard IRQ decoded),
+# and HELLO-OK. The virtio/NVMe devices are probe targets only;
+# the kernel does not operate them (no DMA policy grant).
 # The key press is injected through the QEMU monitor (sendkey)
 # after the kernel prints CRABBY-KERNEL-IRQ-READY. The kernel halts
 # forever by design, so QEMU is killed once the verdict marker is
@@ -51,6 +55,7 @@ echo "== building BOOTX64.EFI =="
 cargo build --release -p crabby-boot-uefi --target x86_64-unknown-uefi || exit 1
 
 ESP_DIR="$(mktemp -d)"
+IMG_DIR="$(mktemp -d)"
 LOG="$(mktemp)"
 MON="$ESP_DIR/monitor.sock"
 QEMU_PID=""
@@ -59,7 +64,7 @@ cleanup() {
         kill "$QEMU_PID" 2>/dev/null || true
         wait "$QEMU_PID" 2>/dev/null || true
     fi
-    rm -rf "$ESP_DIR" "$LOG" "$LOG.debugcon"
+    rm -rf "$ESP_DIR" "$IMG_DIR" "$LOG" "$LOG.debugcon"
 }
 trap cleanup EXIT
 mkdir -p "$ESP_DIR/EFI/BOOT"
@@ -73,10 +78,20 @@ echo "== booting under QEMU/OVMF (serial log follows) =="
 # how the smoke test presses a key on the emulated PS/2 keyboard.
 OVMF_VARS_SRC="${OVMF_VARS:-$(dirname "$OVMF_CODE")/$(basename "$OVMF_CODE" | sed 's/CODE/VARS/')}"
 cp "$OVMF_VARS_SRC" "$ESP_DIR/OVMF_VARS.fd" || exit 1
+# Probe-target device images (contents never read by the kernel;
+# probe is register-level only). Kept outside the ESP so firmware
+# does not see them as filesystems.
+truncate -s 16M "$IMG_DIR/virtio-blk.img" || exit 1
+truncate -s 16M "$IMG_DIR/nvme.img" || exit 1
 qemu-system-x86_64 \
     -machine q35 \
     -m 256M \
-    -nic none \
+    -drive "file=$IMG_DIR/virtio-blk.img,format=raw,if=none,id=vd0" \
+    -device virtio-blk-pci,drive=vd0 \
+    -netdev user,id=net0 \
+    -device virtio-net-pci,netdev=net0 \
+    -drive "file=$IMG_DIR/nvme.img,format=raw,if=none,id=nv0" \
+    -device nvme,drive=nv0,serial=crabby-nvme0 \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" \
     -drive "if=pflash,format=raw,file=$ESP_DIR/OVMF_VARS.fd" \
     -drive "format=raw,file=fat:rw:$ESP_DIR" \
@@ -136,9 +151,16 @@ wait "$QEMU_PID" 2>/dev/null || true
 QEMU_PID=""
 cat "$LOG"
 
-if grep -q "CRABBY-KERNEL-CPU-IRQ-OK" "$LOG" && grep -q "CRABBY-KERNEL-HELLO-OK" "$LOG"; then
-    echo "PASS: own GDT/IDT/paging/stack + APIC timer + PS/2 IRQ verified (CRABBY-KERNEL-CPU-IRQ-OK)"
+MISSING=""
+for marker in CRABBY-KERNEL-PCI-OK CRABBY-KERNEL-VIRTIO-PROBE-OK \
+              CRABBY-KERNEL-NVME-PROBE-OK CRABBY-KERNEL-HEAP-OK \
+              CRABBY-KERNEL-SCHED-OK CRABBY-KERNEL-CPU-IRQ-OK \
+              CRABBY-KERNEL-HELLO-OK; do
+    grep -q "$marker" "$LOG" || MISSING="$MISSING $marker"
+done
+if [ -z "$MISSING" ]; then
+    echo "PASS: PCI enum + virtio/NVMe probe + heap + sched + GDT/IDT/paging/stack + APIC timer + PS/2 IRQ verified"
     exit 0
 fi
-echo "FAIL: CRABBY-KERNEL-CPU-IRQ-OK not seen in serial log (injector status $INJECT_STATUS)" >&2
+echo "FAIL: missing markers:$MISSING (injector status $INJECT_STATUS)" >&2
 exit 1

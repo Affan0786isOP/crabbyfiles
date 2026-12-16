@@ -75,13 +75,11 @@ pub struct LapicInfo {
     pub mmio_base: u64,
 }
 
-/// Discover the MADT by walking RSDP -> XSDT (or RSDT) -> "APIC"
-/// table. Tables are read through the identity map; lengths come
-/// from the table headers and are capped before slicing, and every
-/// table is checksum-verified by the core parsers. Returns `None`
-/// (caller falls back to architectural defaults and says so) if
-/// anything in the chain is missing or corrupt.
-pub fn discover_madt(rsdp_addr: u64) -> Option<MadtInfo> {
+/// Find an ACPI table by signature, walking RSDP -> XSDT (or
+/// RSDT). Returns (address, length); the caller parses with the
+/// checksum-verifying core parsers. Lengths are capped before
+/// slicing. Shared by MADT (here) and MCFG (pci_hw).
+pub fn find_table(rsdp_addr: u64, signature: &[u8; 4]) -> Option<(u64, usize)> {
     if rsdp_addr == 0 {
         return None;
     }
@@ -130,17 +128,28 @@ pub fn discover_madt(rsdp_addr: u64) -> Option<MadtInfo> {
             continue;
         }
         let header = unsafe { core::slice::from_raw_parts(addr as *const u8, 36) };
-        if &header[0..4] != b"APIC" {
+        if &header[0..4] != signature {
             continue;
         }
         let len = u32::from_le_bytes(header[4..8].try_into().unwrap()) as usize;
-        if !(44..=64 * 1024).contains(&len) {
+        if !(36..=64 * 1024).contains(&len) {
             return None;
         }
-        let bytes = unsafe { core::slice::from_raw_parts(addr as *const u8, len) };
-        return parse_madt(bytes).ok();
+        return Some((addr, len));
     }
     None
+}
+
+/// Discover the MADT. Returns `None` (caller falls back to
+/// architectural defaults and says so) if anything in the chain
+/// is missing or corrupt.
+pub fn discover_madt(rsdp_addr: u64) -> Option<MadtInfo> {
+    let (addr, len) = find_table(rsdp_addr, b"APIC")?;
+    if len < 44 {
+        return None;
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(addr as *const u8, len) };
+    parse_madt(bytes).ok()
 }
 
 /// Remap the legacy 8259 PIC pair to vectors 0x20/0x28 and mask

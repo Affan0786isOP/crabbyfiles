@@ -1,10 +1,12 @@
 # Crabby Login + Lock: integration state and production design
 
 Status: **previews integrated into the suite; still not a login
-screen and not a session lock.** Nothing here logs anyone in,
+screen and not a session lock.** Nothing shipped logs anyone in,
 locks a session, or handles a real credential. This document is
-the design record for the production path; no credential code may
-be written from it without a dedicated security design review.
+the design record for the production path. The one credential-
+adjacent code that now exists is the default-off greetd IPC
+subset below (no binary enables it); enabling it in a greeter
+still requires the dedicated security design review.
 
 ## What exists after the integration slice (2026-12-15)
 
@@ -53,6 +55,37 @@ be written from it without a dedicated security design review.
   demo attempt, below the lockout threshold) alongside the
   existing pin/password/lockout states, for screenshot QA in
   Light/Dark/Glass.
+
+## Design-implementation subset (branch `feat/shell-login-lock-greetd-layer-live`)
+
+- `crabby_auth::greetd` behind the **default-off** `greetd-ipc`
+  cargo feature (no shipped binary enables it): greetd-ipc(7)
+  framing (native-u32 length + JSON), request encoder, flat-
+  object response decoder (escapes/surrogates, duplicate/
+  trailing/oversize rejection), the PAM conversation state
+  machine (create → visible/secret/info/error prompts → success
+  → start; answer-kind must match prompt kind, `start_session`
+  only after PAM success, auth_error vs general error, cancel,
+  out-of-sequence fails closed), a zeroizing non-printable
+  `SecretAnswer`, and a blocking transport over any stream plus
+  `connect_env()` (`$GREETD_SOCK` must be absolute). Frames
+  carrying a secret are wiped after writing. Scripted-peer and
+  Unix-socketpair tested. **Not wired into `crabby-login`**: the
+  preview entry is length-only, so there is no secure buffer to
+  feed it yet, and the entry-buffer/`mlock`/greeter-session/
+  recovery gates below still stand.
+- `crabby_auth::session_lock`: the fail-closed ext-session-lock
+  policy machine — never claim locked before compositor
+  confirmation, unlock only after fresh verification with the
+  current generation token and every output covered, hotplug
+  invalidates verification, request-only/unavailable backends
+  can never claim locked. No protocol or credential code; the
+  ext-session-lock wire client + PAM helper are still to build.
+- Wayland layer-shell is now live-bound in
+  `platform::wayland_client` (see `docs/SHELL_WM_CONTROL.md`),
+  including a `greeter()` overlay preset. Layer-shell alone is
+  not a lock and not login security; it is only the surface a
+  greetd greeter (under cage/a minimal compositor) would draw.
 
 ## Security boundary (unchanged, load-bearing)
 
@@ -152,10 +185,13 @@ ever wired).
 1. Security design review of the credential path (buffer
    handling, PAM/greetd conversation, helper privilege split,
    failure modes) — before any credential code.
-2. greetd greeter behind a default-off feature; demo stub
-   compiled out of production builds.
-3. ext-session-lock client + PAM helper on one compositor
-   (wlroots), crash/hotplug/VT tests on real hardware.
+2. greetd greeter behind a default-off feature (IPC/conversation
+   subset landed, default-off, unwired); demo stub compiled out
+   of production builds; secure entry buffer + greeter session
+   wiring after review.
+3. ext-session-lock wire client + PAM helper on one compositor
+   (wlroots) driving `crabby_auth::session_lock`,
+   crash/hotplug/VT tests on real hardware.
 4. AccountsService/logind integration (users, sessions, power).
 5. Windows credential-provider spike and macOS plug-in spike,
    each with its own review; X11 decision documented in-product.

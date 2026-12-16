@@ -123,6 +123,124 @@ pub fn xsdt_entry(bytes: &[u8], i: usize) -> Option<u64> {
         .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
 }
 
+// ---- MCFG: PCI Express ECAM windows ----
+
+/// One ECAM window from the ACPI MCFG table: config space for
+/// `segment`, buses `start_bus..=end_bus`, memory-mapped at `base`
+/// (1 MiB per bus; see `pci::PciAddress::ecam_offset`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct McfgEntry {
+    pub base: u64,
+    pub segment: u16,
+    pub start_bus: u8,
+    pub end_bus: u8,
+}
+
+impl McfgEntry {
+    pub fn contains(&self, segment: u16, bus: u8) -> bool {
+        self.segment == segment && bus >= self.start_bus && bus <= self.end_bus
+    }
+    /// ECAM window size in bytes.
+    pub fn window_bytes(&self) -> u64 {
+        ((self.end_bus as u64 - self.start_bus as u64) + 1) << 20
+    }
+}
+
+/// Parse an MCFG table into `out`; returns the entry count stored
+/// (extra entries beyond capacity are counted in the second tuple
+/// element as truncated, never silently dropped). The 8 reserved
+/// bytes after the 36-byte SDT header precede 16-byte entries:
+/// base u64, segment u16, start bus u8, end bus u8, reserved u32.
+pub fn parse_mcfg(bytes: &[u8], out: &mut [McfgEntry]) -> Result<(usize, usize), AcpiError> {
+    let header = parse_sdt(bytes)?;
+    if &header.signature != b"MCFG" {
+        return Err(AcpiError::BadSignature);
+    }
+    let len = header.length as usize;
+    if len < 44 {
+        return Err(AcpiError::BadLength);
+    }
+    let entries = (len - 44) / 16;
+    let mut stored = 0usize;
+    for i in 0..entries {
+        let off = 44 + i * 16;
+        let entry = McfgEntry {
+            base: u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap()),
+            segment: u16::from_le_bytes(bytes[off + 8..off + 10].try_into().unwrap()),
+            start_bus: bytes[off + 10],
+            end_bus: bytes[off + 11],
+        };
+        if entry.end_bus < entry.start_bus || entry.base == 0 {
+            continue; // bogus entry: skip, do not trust the window
+        }
+        if stored < out.len() {
+            out[stored] = entry;
+            stored += 1;
+        }
+    }
+    Ok((stored, entries.saturating_sub(stored)))
+}
+
+#[cfg(test)]
+mod mcfg_tests {
+    use super::*;
+
+    fn make_mcfg() -> [u8; 44 + 32] {
+        let mut b = [0u8; 44 + 32];
+        b[0..4].copy_from_slice(b"MCFG");
+        b[4..8].copy_from_slice(&((44 + 32) as u32).to_le_bytes());
+        b[8] = 1;
+        b[10..16].copy_from_slice(b"CRABBY");
+        // Entry 0: segment 0, buses 0..=255 at 0xB000_0000 (q35-like).
+        b[44..52].copy_from_slice(&0xB000_0000u64.to_le_bytes());
+        b[52..54].copy_from_slice(&0u16.to_le_bytes());
+        b[54] = 0;
+        b[55] = 255;
+        // Entry 1: bogus (end < start), must be skipped.
+        b[60..68].copy_from_slice(&0xC000_0000u64.to_le_bytes());
+        b[70] = 10;
+        b[71] = 5;
+        let sum: u8 = b.iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        b[9] = 0u8.wrapping_sub(sum);
+        b
+    }
+
+    #[test]
+    fn parses_mcfg_and_skips_bogus() {
+        let b = make_mcfg();
+        let mut out = [McfgEntry {
+            base: 0,
+            segment: 0,
+            start_bus: 0,
+            end_bus: 0,
+        }; 4];
+        let (n, truncated) = parse_mcfg(&b, &mut out).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(truncated, 1); // bogus entry counted, not stored
+        assert_eq!(out[0].base, 0xB000_0000);
+        assert!(out[0].contains(0, 200));
+        assert!(!out[0].contains(1, 0));
+        assert_eq!(out[0].window_bytes(), 256 << 20);
+    }
+
+    #[test]
+    fn rejects_wrong_signature() {
+        let mut b = make_mcfg();
+        b[0] = b'X';
+        // Fix checksum so signature is the failing check.
+        b[9] = 0;
+        let sum: u8 = b.iter().fold(0u8, |a, &x| a.wrapping_add(x));
+        b[9] = 0u8.wrapping_sub(sum);
+        let mut out = [McfgEntry {
+            base: 0,
+            segment: 0,
+            start_bus: 0,
+            end_bus: 0,
+        }; 1];
+        assert_eq!(parse_mcfg(&b, &mut out), Err(AcpiError::BadSignature));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,14 +1,21 @@
-//! `@font-face` parsing and font matching model -- the design
-//! slice for webfonts. See `WEBFONTS.md` for the full design
-//! (fetch, decoding, layout/paint plumbing, security).
+//! `@font-face` parsing, matching, fetching and decoding.
+//! See `WEBFONTS.md` for the full design and honest limits.
 //!
 //! What is real today: `@font-face` rules are parsed out of
-//! inline and external stylesheets into [`FontFace`] records on
-//! the stylesheet, `font-family` stacks are carried through
-//! computed style into `Paint::Text`, and a page that declares
-//! webfonts gets an honest banner note. What is *not* done yet:
-//! fonts are not fetched or decoded, so text renders in the
-//! fallback stack. Nothing here pretends otherwise.
+//! inline and external stylesheets into [`FontFace`] records,
+//! `Document::load_webfonts` fetches WOFF/TTF/OTF sources as
+//! subresources (caps, cookies/cache via the engine fetch),
+//! [`decode_to_sfnt`] unwraps WOFF (zlib tables via the own
+//! inflate in [`crate::gzip`]) and passes TTF/OTF/TTC through,
+//! and the decoded face is handed to `crabby-text`. Layout
+//! measures with the loaded face and `Paint::Text` carries its
+//! index so the shell rasterizes the same face it measured.
+//! What is *not* done yet: WOFF2 (needs Brotli -- see
+//! WEBFONTS.md), `local(...)` resolution, and CORS enforcement
+//! for cross-origin fonts. Those fail honestly into the
+//! fallback stack with a page note; nothing pretends otherwise.
+
+use std::sync::Arc;
 
 /// One `@font-face` rule.
 #[derive(Clone, Debug, PartialEq)]
@@ -82,32 +89,278 @@ impl FontFace {
     /// list WOFF/TTF fallbacks after WOFF2, and using them is
     /// strictly better than no webfont at all.
     pub fn preferred_source(&self) -> Option<&FontSource> {
-        let rank = |source: &FontSource| -> u8 {
-            if source.local.is_some() {
-                return 0; // already on the system: free
-            }
-            match source.format.as_deref() {
-                Some("truetype") | Some("opentype") => 1,
-                Some("woff") => 2,
-                Some("woff2") => 4,
-                Some(_) => 5,
-                // No hint: guess from the extension.
-                None => match source
-                    .url
-                    .as_deref()
-                    .and_then(|url| url.rsplit('.').next())
-                    .map(|ext| ext.to_ascii_lowercase())
-                    .as_deref()
-                {
-                    Some("ttf") | Some("otf") => 1,
-                    Some("woff") => 2,
-                    Some("woff2") => 4,
-                    _ => 3,
-                },
-            }
-        };
-        self.sources.iter().min_by_key(|source| rank(source))
+        self.sources.iter().min_by_key(|source| source_rank(source))
     }
+
+    /// All sources in loader try-order (stable within a rank, so
+    /// authored order breaks ties). The loader walks this list
+    /// until one source fetches and decodes.
+    pub fn sources_by_preference(&self) -> Vec<&FontSource> {
+        let mut sources: Vec<&FontSource> = self.sources.iter().collect();
+        sources.sort_by_key(|source| source_rank(source));
+        sources
+    }
+}
+
+fn source_rank(source: &FontSource) -> u8 {
+    if source.local.is_some() {
+        return 0; // already on the system: free (not resolved yet)
+    }
+    match source.format.as_deref() {
+        Some("truetype") | Some("opentype") => 1,
+        Some("woff") => 2,
+        Some("woff2") => 4,
+        Some(_) => 5,
+        // No hint: guess from the extension (query/fragment cut).
+        None => match source
+            .url
+            .as_deref()
+            .map(|url| url.split(['?', '#']).next().unwrap_or(url))
+            .and_then(|url| url.rsplit('.').next())
+            .map(|ext| ext.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("ttf") | Some("otf") => 1,
+            Some("woff") => 2,
+            Some("woff2") => 4,
+            _ => 3,
+        },
+    }
+}
+
+/// Caps for the fetch/decode slice (see WEBFONTS.md security
+/// rules). Encoded bytes per face, faces per document, and the
+/// decoded SFNT size a WOFF may expand to.
+pub const MAX_WEBFONT_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_WEBFONTS: usize = 16;
+pub const MAX_SFNT_BYTES: usize = 8 * 1024 * 1024;
+
+/// A fetched, decoded webfont ready for layout/paint. Document
+/// scoped: dropped with the tab's document, never installed or
+/// persisted.
+#[derive(Clone)]
+pub struct LoadedFace {
+    /// The `@font-face` rule this came from.
+    pub face: FontFace,
+    /// Decoded font (shared; paint carries an index into the
+    /// document's `webfonts` vec, the shell resolves it here).
+    pub font: Arc<crabby_text::Font>,
+    /// Resolved URL the bytes came from (`data:` truncated).
+    pub source_url: String,
+    /// Container actually decoded: `woff`, `truetype`,
+    /// `opentype` or `collection`, sniffed from magic bytes --
+    /// never trusted from the `format()` hint or content type.
+    pub format: &'static str,
+}
+
+impl std::fmt::Debug for LoadedFace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LoadedFace")
+            .field("family", &self.face.family)
+            .field("weight", &self.face.weight)
+            .field("italic", &self.face.italic)
+            .field("source_url", &self.source_url)
+            .field("format", &self.format)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Sniff + decode font bytes to SFNT bytes `crabby_text::Font`
+/// can load. WOFF is unwrapped (zlib tables inflated with the
+/// own DEFLATE, directory rebuilt, `head` checksum adjustment
+/// recomputed); TTF/OTF/TTC pass through unchanged; WOFF2 is an
+/// honest error until a Brotli decoder lands. The `format()`
+/// hint is deliberately not an input: magic bytes decide, so a
+/// mislabeled or hostile payload cannot steer the decoder.
+pub fn decode_to_sfnt(bytes: &[u8]) -> Result<(Vec<u8>, &'static str), String> {
+    if bytes.len() > MAX_SFNT_BYTES {
+        return Err(format!(
+            "font is {} bytes, over the {MAX_SFNT_BYTES}-byte decoded cap",
+            bytes.len()
+        ));
+    }
+    let magic = bytes.get(..4).ok_or("font payload too short")?;
+    match magic {
+        b"wOFF" => Ok((decode_woff(bytes)?, "woff")),
+        b"wOF2" => Err(
+            "WOFF2 needs a Brotli decoder, which the engine does not have yet (WEBFONTS.md)".into(),
+        ),
+        [0x00, 0x01, 0x00, 0x00] | b"true" | b"typ1" => Ok((bytes.to_vec(), "truetype")),
+        b"OTTO" => Ok((bytes.to_vec(), "opentype")),
+        b"ttcf" => Ok((bytes.to_vec(), "collection")),
+        _ => Err("unrecognized font container (not WOFF/TTF/OTF/TTC)".into()),
+    }
+}
+
+fn be_u16(bytes: &[u8], off: usize) -> Result<u16, String> {
+    bytes
+        .get(off..off + 2)
+        .map(|b| u16::from_be_bytes([b[0], b[1]]))
+        .ok_or_else(|| "truncated WOFF".to_string())
+}
+
+fn be_u32(bytes: &[u8], off: usize) -> Result<u32, String> {
+    bytes
+        .get(off..off + 4)
+        .map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+        .ok_or_else(|| "truncated WOFF".to_string())
+}
+
+/// SFNT table checksum: sum of big-endian u32 words, table
+/// zero-padded to a multiple of four.
+fn sfnt_checksum(data: &[u8]) -> u32 {
+    let mut sum = 0u32;
+    for chunk in data.chunks(4) {
+        let mut word = [0u8; 4];
+        word[..chunk.len()].copy_from_slice(chunk);
+        sum = sum.wrapping_add(u32::from_be_bytes(word));
+    }
+    sum
+}
+
+/// WOFF 1.0 (W3C REC): 44-byte header, 20-byte table directory
+/// entries, each table zlib-compressed or stored. Reassembles
+/// the SFNT the tables came from. Metadata/private blocks are
+/// ignored (never interpreted). All lengths are bounds-checked
+/// against the payload and the decoded-size cap before any
+/// allocation sized by them.
+fn decode_woff(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    if bytes.len() < 44 {
+        return Err("truncated WOFF header".into());
+    }
+    let flavor = &bytes[4..8];
+    let declared_len = be_u32(bytes, 8)? as usize;
+    if declared_len != bytes.len() {
+        return Err(format!(
+            "WOFF length field {declared_len} != payload {}",
+            bytes.len()
+        ));
+    }
+    let num_tables = be_u16(bytes, 12)? as usize;
+    if num_tables == 0 || num_tables > 256 {
+        return Err(format!("implausible WOFF table count {num_tables}"));
+    }
+    let total_sfnt = be_u32(bytes, 16)? as usize;
+    if total_sfnt > MAX_SFNT_BYTES {
+        return Err(format!(
+            "WOFF expands to {total_sfnt} bytes, over the {MAX_SFNT_BYTES}-byte cap"
+        ));
+    }
+    let dir_end = 44usize
+        .checked_add(num_tables * 20)
+        .ok_or("WOFF directory overflow")?;
+    if dir_end > bytes.len() {
+        return Err("truncated WOFF table directory".into());
+    }
+    struct Table {
+        tag: [u8; 4],
+        data: Vec<u8>,
+        checksum: u32,
+    }
+    let mut tables: Vec<Table> = Vec::with_capacity(num_tables);
+    let mut decoded_total = 12 + num_tables * 16;
+    for i in 0..num_tables {
+        let entry = 44 + i * 20;
+        let mut tag = [0u8; 4];
+        tag.copy_from_slice(&bytes[entry..entry + 4]);
+        let offset = be_u32(bytes, entry + 4)? as usize;
+        let comp_len = be_u32(bytes, entry + 8)? as usize;
+        let orig_len = be_u32(bytes, entry + 12)? as usize;
+        let orig_checksum = be_u32(bytes, entry + 16)?;
+        if comp_len > orig_len {
+            return Err("WOFF table compressed length exceeds original".into());
+        }
+        decoded_total = decoded_total
+            .checked_add(orig_len.div_ceil(4) * 4)
+            .ok_or("WOFF decoded size overflow")?;
+        if decoded_total > MAX_SFNT_BYTES {
+            return Err("WOFF tables expand past the decoded cap".into());
+        }
+        let raw = bytes
+            .get(offset..offset.checked_add(comp_len).ok_or("WOFF table overflow")?)
+            .ok_or("WOFF table points past end of payload")?;
+        let data = if comp_len == orig_len {
+            raw.to_vec()
+        } else {
+            let inflated = crate::gzip::unzlib(raw, orig_len)
+                .map_err(|e| format!("WOFF table {} inflate: {e}", tag_text(&tag)))?;
+            if inflated.len() != orig_len {
+                return Err(format!(
+                    "WOFF table {} inflated to {} bytes, directory says {orig_len}",
+                    tag_text(&tag),
+                    inflated.len()
+                ));
+            }
+            inflated
+        };
+        // The directory checksum is over the *original* table
+        // (with head's checkSumAdjustment zeroed, per spec).
+        let mut check_data = data.clone();
+        if &tag == b"head" && check_data.len() >= 12 {
+            check_data[8..12].copy_from_slice(&[0, 0, 0, 0]);
+        }
+        if sfnt_checksum(&check_data) != orig_checksum {
+            return Err(format!("WOFF table {} checksum mismatch", tag_text(&tag)));
+        }
+        tables.push(Table {
+            tag,
+            data,
+            checksum: orig_checksum,
+        });
+    }
+    // Rebuild the SFNT: offset table + directory + 4-aligned
+    // tables. searchRange/entrySelector/rangeShift follow the
+    // OpenType spec formulas.
+    let max_pow2 = (usize::BITS - 1 - num_tables.leading_zeros()) as usize;
+    let search_range = (1usize << max_pow2) * 16;
+    let mut out: Vec<u8> = Vec::with_capacity(decoded_total);
+    out.extend_from_slice(flavor);
+    out.extend_from_slice(&(num_tables as u16).to_be_bytes());
+    out.extend_from_slice(&(search_range as u16).to_be_bytes());
+    out.extend_from_slice(&(max_pow2 as u16).to_be_bytes());
+    out.extend_from_slice(&((num_tables * 16 - search_range) as u16).to_be_bytes());
+    let mut table_offset = 12 + num_tables * 16;
+    let mut head_offset: Option<usize> = None;
+    for table in &tables {
+        out.extend_from_slice(&table.tag);
+        out.extend_from_slice(&table.checksum.to_be_bytes());
+        out.extend_from_slice(&(table_offset as u32).to_be_bytes());
+        out.extend_from_slice(&(table.data.len() as u32).to_be_bytes());
+        if &table.tag == b"head" {
+            head_offset = Some(table_offset);
+        }
+        table_offset += table.data.len().div_ceil(4) * 4;
+    }
+    for table in &tables {
+        let mut data = table.data.clone();
+        if &table.tag == b"head" && data.len() >= 12 {
+            // Zeroed for the whole-font checksum, set below.
+            data[8..12].copy_from_slice(&[0, 0, 0, 0]);
+        }
+        out.extend_from_slice(&data);
+        while !out.len().is_multiple_of(4) {
+            out.push(0);
+        }
+    }
+    if let Some(head) = head_offset {
+        if head + 12 <= out.len() {
+            let adjustment = 0xB1B0_AFBAu32.wrapping_sub(sfnt_checksum(&out));
+            out[head + 8..head + 12].copy_from_slice(&adjustment.to_be_bytes());
+        }
+    }
+    Ok(out)
+}
+
+fn tag_text(tag: &[u8; 4]) -> String {
+    tag.iter()
+        .map(|b| {
+            if b.is_ascii_graphic() || *b == b' ' {
+                *b as char
+            } else {
+                '?'
+            }
+        })
+        .collect()
 }
 
 /// Pick the best face for a family stack: first family with any
@@ -351,6 +604,14 @@ fn unquote(text: &str) -> String {
     unquoted.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// WOFF fixture: the embedded OFL fallback TTF
+/// (`crates/text/assets/`, see its LICENSE.txt) with each table
+/// zlib-compressed into a WOFF container.
+#[cfg(test)]
+pub(crate) const TEST_WOFF: &[u8] = include_bytes!("../tests/fixtures/crabby-fallback-sans.woff");
+#[cfg(test)]
+pub(crate) const TEST_TTF: &[u8] = include_bytes!("../../text/assets/crabby-fallback-sans.ttf");
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -429,5 +690,52 @@ mod tests {
     fn incomplete_rules_are_dropped() {
         assert!(font_face_from_declarations(&decls("src: url(a.woff);")).is_none());
         assert!(font_face_from_declarations(&decls("font-family: Crab;")).is_none());
+    }
+
+    #[test]
+    fn woff_decodes_to_loadable_sfnt() {
+        let (sfnt, format) = decode_to_sfnt(TEST_WOFF).unwrap();
+        assert_eq!(format, "woff");
+        // Whole-font checksum magic holds after adjustment.
+        assert_eq!(sfnt_checksum(&sfnt), 0xB1B0_AFBA);
+        let font = crabby_text::Font::load(sfnt).unwrap();
+        let reference = crabby_text::Font::load(TEST_TTF.to_vec()).unwrap();
+        assert_eq!(font.family_name(), reference.family_name());
+        assert!(font.has_glyph('A'));
+        assert_eq!(
+            font.measure("Crabby", 16.0),
+            reference.measure("Crabby", 16.0)
+        );
+    }
+
+    #[test]
+    fn ttf_passthrough_and_woff2_honest_error() {
+        let (sfnt, format) = decode_to_sfnt(TEST_TTF).unwrap();
+        assert_eq!(format, "truetype");
+        assert_eq!(sfnt, TEST_TTF);
+        let mut woff2 = TEST_WOFF.to_vec();
+        woff2[..4].copy_from_slice(b"wOF2");
+        let err = decode_to_sfnt(&woff2).unwrap_err();
+        assert!(err.contains("Brotli"), "{err}");
+        assert!(decode_to_sfnt(b"not a font at all").is_err());
+        assert!(decode_to_sfnt(b"wO").is_err());
+    }
+
+    #[test]
+    fn corrupt_woff_is_rejected_not_panicking() {
+        // Truncations at every structural boundary.
+        for cut in [10, 43, 44, 100, TEST_WOFF.len() / 2, TEST_WOFF.len() - 1] {
+            assert!(decode_to_sfnt(&TEST_WOFF[..cut]).is_err(), "cut {cut}");
+        }
+        // Corrupt a table payload byte: inflate or checksum
+        // must catch it.
+        let mut bad = TEST_WOFF.to_vec();
+        let mid = bad.len() / 2;
+        bad[mid] ^= 0xFF;
+        assert!(decode_to_sfnt(&bad).is_err());
+        // Implausible table count.
+        let mut bad = TEST_WOFF.to_vec();
+        bad[12..14].copy_from_slice(&0xFFFFu16.to_be_bytes());
+        assert!(decode_to_sfnt(&bad).is_err());
     }
 }

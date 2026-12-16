@@ -1,0 +1,445 @@
+//! Scheduler, subset implementation: fixed-capacity task table,
+//! priority + round-robin + aging, sleep/block/wake, tick
+//! accounting. Pure decision logic — no context switching, no
+//! stacks, no asm here; the hardware shell owns those and asks
+//! this module *who runs next*.
+//!
+//! Design (full rationale in `../../docs/SCHED_HEAP.md`):
+//!
+//! * Priorities 0 (highest) ..= 7 (idle). Within a priority,
+//!   round-robin with a per-task quantum; a higher-priority ready
+//!   task always wins at the next scheduling point. This is the
+//!   classic, predictable starting point — not CFS/vruntime, which
+//!   needs per-task load tracking and a fairness policy decision
+//!   we have not made yet, and not EDF, which needs admission
+//!   control. The interface (`tick`, `pick_next`, `need_resched`)
+//!   is shaped so the policy can be replaced without touching the
+//!   context-switch shell.
+//! * Aging prevents starvation: a ready task that waits
+//!   [`AGING_INTERVAL_TICKS`] is boosted one effective priority
+//!   level (reset when it runs). A low-priority task under a
+//!   busy high-priority load therefore still runs, bounded by
+//!   7 intervals.
+//! * Scheduling points are explicit: timer tick sets
+//!   `need_resched`, and the shell reschedules at yield / sleep /
+//!   block / exit and (once preemption lands) on IRQ return. This
+//!   subset is cooperative at the switch level — the timer drives
+//!   accounting and wakeups, tasks yield — because preemptive
+//!   switching from the interrupt frame needs the IRQ stack and
+//!   FPU/SSE state story finished first. Stated plainly: a task
+//!   that never yields starves the machine in this subset, which
+//!   is why it only runs kernel self-test tasks today.
+//! * Fixed capacity, no allocation: the task table exists before
+//!   the heap does, and spawn failure is an error, not a realloc.
+//! * One CPU. SMP runqueues, affinity, and load balancing are a
+//!   later rung; nothing here pretends otherwise.
+
+pub const PRIORITY_LEVELS: u8 = 8;
+pub const PRIORITY_IDLE: u8 = PRIORITY_LEVELS - 1;
+/// Ready-wait ticks per aging boost.
+pub const AGING_INTERVAL_TICKS: u64 = 50;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskState {
+    Ready,
+    Running,
+    /// Waiting for an explicit wake (I/O completion, lock, IPC).
+    Blocked,
+    /// Waiting until a tick deadline.
+    Sleeping,
+    Exited,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Task {
+    pub name: &'static str,
+    pub state: TaskState,
+    pub base_priority: u8,
+    /// Base priority minus aging boosts (lower = more urgent).
+    pub effective_priority: u8,
+    pub slice_remaining: u32,
+    pub sleep_until_tick: u64,
+    pub runtime_ticks: u64,
+    pub wait_ticks: u64,
+    pub switches_in: u64,
+}
+
+impl Task {
+    const EMPTY: Self = Task {
+        name: "",
+        state: TaskState::Exited,
+        base_priority: PRIORITY_IDLE,
+        effective_priority: PRIORITY_IDLE,
+        slice_remaining: 0,
+        sleep_until_tick: 0,
+        runtime_ticks: 0,
+        wait_ticks: 0,
+        switches_in: 0,
+    };
+
+    /// Quantum in ticks by priority: urgent tasks get shorter
+    /// slices (latency), background tasks longer (throughput).
+    pub fn quantum(priority: u8) -> u32 {
+        match priority {
+            0..=1 => 2,
+            2..=4 => 5,
+            _ => 10,
+        }
+    }
+}
+
+pub type TaskId = usize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchedError {
+    TableFull,
+    InvalidPriority,
+    NoCurrentTask,
+    InvalidTask,
+}
+
+pub struct Scheduler<const N: usize> {
+    tasks: [Option<Task>; N],
+    current: Option<TaskId>,
+    last_picked: Option<TaskId>,
+    ticks: u64,
+    total_switches: u64,
+}
+
+impl<const N: usize> Scheduler<N> {
+    pub const fn new() -> Self {
+        Scheduler {
+            tasks: [None; N],
+            current: None,
+            last_picked: None,
+            ticks: 0,
+            total_switches: 0,
+        }
+    }
+
+    pub fn ticks(&self) -> u64 {
+        self.ticks
+    }
+    pub fn current(&self) -> Option<TaskId> {
+        self.current
+    }
+    pub fn total_switches(&self) -> u64 {
+        self.total_switches
+    }
+    pub fn task(&self, id: TaskId) -> Option<&Task> {
+        self.tasks.get(id).and_then(|t| t.as_ref())
+    }
+    pub fn task_count(&self) -> usize {
+        self.tasks.iter().flatten().count()
+    }
+
+    pub fn spawn(&mut self, name: &'static str, priority: u8) -> Result<TaskId, SchedError> {
+        if priority >= PRIORITY_LEVELS {
+            return Err(SchedError::InvalidPriority);
+        }
+        for (i, slot) in self.tasks.iter_mut().enumerate() {
+            if slot.is_none() {
+                *slot = Some(Task {
+                    name,
+                    state: TaskState::Ready,
+                    base_priority: priority,
+                    effective_priority: priority,
+                    slice_remaining: Task::quantum(priority),
+                    ..Task::EMPTY
+                });
+                return Ok(i);
+            }
+        }
+        Err(SchedError::TableFull)
+    }
+
+    /// Bootstrap: declare `id` the currently running task (the
+    /// idle/boot context that exists before the first pick).
+    pub fn set_current(&mut self, id: TaskId) -> Result<(), SchedError> {
+        let t = self
+            .tasks
+            .get_mut(id)
+            .and_then(|t| t.as_mut())
+            .ok_or(SchedError::InvalidTask)?;
+        t.state = TaskState::Running;
+        self.current = Some(id);
+        self.last_picked = Some(id);
+        Ok(())
+    }
+
+    /// Advance time by one tick: charge the running task, wake
+    /// expired sleepers, age ready tasks. Called from the timer
+    /// path (shell) or the idle loop; must stay O(N) and
+    /// allocation-free so it is IRQ-context safe in principle.
+    pub fn tick(&mut self) {
+        self.ticks += 1;
+        if let Some(cur) = self.current {
+            if let Some(t) = self.tasks[cur].as_mut() {
+                if t.state == TaskState::Running {
+                    t.runtime_ticks += 1;
+                    t.slice_remaining = t.slice_remaining.saturating_sub(1);
+                }
+            }
+        }
+        for slot in self.tasks.iter_mut().flatten() {
+            match slot.state {
+                TaskState::Sleeping if slot.sleep_until_tick <= self.ticks => {
+                    slot.state = TaskState::Ready;
+                    slot.wait_ticks = 0;
+                }
+                TaskState::Ready => {
+                    slot.wait_ticks += 1;
+                    if slot.wait_ticks % AGING_INTERVAL_TICKS == 0 && slot.effective_priority > 0 {
+                        slot.effective_priority -= 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Should the shell reschedule at the next safe point? True
+    /// when the current slice expired or a strictly more urgent
+    /// task is ready.
+    pub fn need_resched(&self) -> bool {
+        let Some(cur) = self.current else {
+            return self
+                .tasks
+                .iter()
+                .flatten()
+                .any(|t| t.state == TaskState::Ready);
+        };
+        let Some(cur_task) = self.task(cur) else {
+            return true;
+        };
+        if cur_task.state != TaskState::Running || cur_task.slice_remaining == 0 {
+            return true;
+        }
+        self.tasks.iter().flatten().any(|t| {
+            t.state == TaskState::Ready && t.effective_priority < cur_task.effective_priority
+        })
+    }
+
+    /// Choose the next task to run and make it current. The
+    /// previous running task (if still runnable) returns to Ready.
+    /// Round-robin within the winning priority: the search starts
+    /// after the last picked task, so equal-priority tasks rotate
+    /// instead of the first slot winning forever.
+    pub fn pick_next(&mut self) -> Option<TaskId> {
+        // Best (lowest) effective priority among Ready + Running.
+        let mut best: Option<u8> = None;
+        for t in self.tasks.iter().flatten() {
+            if matches!(t.state, TaskState::Ready | TaskState::Running) {
+                best = Some(match best {
+                    None => t.effective_priority,
+                    Some(b) => b.min(t.effective_priority),
+                });
+            }
+        }
+        let best = best?;
+        let start = self.last_picked.map(|id| id + 1).unwrap_or(0);
+        let mut chosen = None;
+        for k in 0..N {
+            let i = (start + k) % N;
+            if let Some(t) = &self.tasks[i] {
+                if matches!(t.state, TaskState::Ready | TaskState::Running)
+                    && t.effective_priority == best
+                {
+                    chosen = Some(i);
+                    break;
+                }
+            }
+        }
+        let chosen = chosen?;
+        if let Some(cur) = self.current {
+            if cur != chosen {
+                if let Some(t) = self.tasks[cur].as_mut() {
+                    if t.state == TaskState::Running {
+                        t.state = TaskState::Ready;
+                        t.wait_ticks = 0;
+                    }
+                }
+            }
+        }
+        let t = self.tasks[chosen].as_mut().unwrap();
+        if t.slice_remaining == 0 || self.current != Some(chosen) {
+            t.slice_remaining = Task::quantum(t.base_priority);
+        }
+        t.state = TaskState::Running;
+        t.effective_priority = t.base_priority;
+        t.wait_ticks = 0;
+        t.switches_in += 1;
+        if self.current != Some(chosen) {
+            self.total_switches += 1;
+        }
+        self.current = Some(chosen);
+        self.last_picked = Some(chosen);
+        Some(chosen)
+    }
+
+    /// Current task voluntarily gives up the CPU.
+    pub fn yield_current(&mut self) -> Option<TaskId> {
+        if let Some(cur) = self.current {
+            if let Some(t) = self.tasks[cur].as_mut() {
+                t.slice_remaining = 0;
+            }
+        }
+        self.pick_next()
+    }
+
+    /// Current task sleeps for `ticks` ticks (at least 1).
+    pub fn sleep_current(&mut self, ticks: u64) -> Result<Option<TaskId>, SchedError> {
+        let cur = self.current.ok_or(SchedError::NoCurrentTask)?;
+        let until = self.ticks + ticks.max(1);
+        let t = self.tasks[cur].as_mut().ok_or(SchedError::InvalidTask)?;
+        t.state = TaskState::Sleeping;
+        t.sleep_until_tick = until;
+        Ok(self.pick_next())
+    }
+
+    pub fn block_current(&mut self) -> Result<Option<TaskId>, SchedError> {
+        let cur = self.current.ok_or(SchedError::NoCurrentTask)?;
+        let t = self.tasks[cur].as_mut().ok_or(SchedError::InvalidTask)?;
+        t.state = TaskState::Blocked;
+        Ok(self.pick_next())
+    }
+
+    pub fn wake(&mut self, id: TaskId) -> Result<(), SchedError> {
+        let t = self
+            .tasks
+            .get_mut(id)
+            .and_then(|t| t.as_mut())
+            .ok_or(SchedError::InvalidTask)?;
+        if matches!(t.state, TaskState::Blocked | TaskState::Sleeping) {
+            t.state = TaskState::Ready;
+            t.wait_ticks = 0;
+        }
+        Ok(())
+    }
+
+    pub fn exit_current(&mut self) -> Result<Option<TaskId>, SchedError> {
+        let cur = self.current.ok_or(SchedError::NoCurrentTask)?;
+        let t = self.tasks[cur].as_mut().ok_or(SchedError::InvalidTask)?;
+        t.state = TaskState::Exited;
+        Ok(self.pick_next())
+    }
+
+    /// True when every spawned task except `except` (typically the
+    /// idle task) has exited.
+    pub fn all_exited_except(&self, except: TaskId) -> bool {
+        self.tasks
+            .iter()
+            .enumerate()
+            .all(|(i, t)| i == except || t.as_ref().is_none_or(|t| t.state == TaskState::Exited))
+    }
+
+    pub fn runnable_count(&self) -> usize {
+        self.tasks
+            .iter()
+            .flatten()
+            .filter(|t| matches!(t.state, TaskState::Ready | TaskState::Running))
+            .count()
+    }
+}
+
+impl<const N: usize> Default for Scheduler<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_robin_same_priority() {
+        let mut s = Scheduler::<8>::new();
+        let a = s.spawn("a", 3).unwrap();
+        let b = s.spawn("b", 3).unwrap();
+        let c = s.spawn("c", 3).unwrap();
+        assert_eq!(s.pick_next(), Some(a));
+        assert_eq!(s.yield_current(), Some(b));
+        assert_eq!(s.yield_current(), Some(c));
+        assert_eq!(s.yield_current(), Some(a));
+        assert_eq!(s.task(a).unwrap().switches_in, 2);
+    }
+
+    #[test]
+    fn higher_priority_wins_and_idle_is_last() {
+        let mut s = Scheduler::<8>::new();
+        let idle = s.spawn("idle", PRIORITY_IDLE).unwrap();
+        let low = s.spawn("low", 5).unwrap();
+        let high = s.spawn("high", 1).unwrap();
+        assert_eq!(s.pick_next(), Some(high));
+        // High blocks: low runs; low sleeps: idle runs.
+        assert_eq!(s.block_current().unwrap(), Some(low));
+        assert_eq!(s.sleep_current(10).unwrap(), Some(idle));
+        // Wake high: need_resched (more urgent than idle).
+        s.wake(high).unwrap();
+        assert!(s.need_resched());
+        assert_eq!(s.pick_next(), Some(high));
+    }
+
+    #[test]
+    fn sleep_wakes_on_deadline() {
+        let mut s = Scheduler::<4>::new();
+        let idle = s.spawn("idle", PRIORITY_IDLE).unwrap();
+        let a = s.spawn("a", 2).unwrap();
+        assert_eq!(s.pick_next(), Some(a));
+        assert_eq!(s.sleep_current(5).unwrap(), Some(idle));
+        for _ in 0..4 {
+            s.tick();
+            assert_eq!(s.task(a).unwrap().state, TaskState::Sleeping);
+        }
+        s.tick();
+        assert_eq!(s.task(a).unwrap().state, TaskState::Ready);
+        assert_eq!(s.pick_next(), Some(a));
+    }
+
+    #[test]
+    fn slice_expiry_requests_resched() {
+        let mut s = Scheduler::<4>::new();
+        let a = s.spawn("a", 0).unwrap(); // quantum 2
+        let _b = s.spawn("b", 0).unwrap();
+        assert_eq!(s.pick_next(), Some(a));
+        assert!(!s.need_resched());
+        s.tick();
+        s.tick();
+        assert!(s.need_resched());
+        assert_eq!(s.task(a).unwrap().runtime_ticks, 2);
+    }
+
+    #[test]
+    fn aging_prevents_starvation() {
+        let mut s = Scheduler::<4>::new();
+        let high = s.spawn("high", 0).unwrap();
+        let low = s.spawn("low", 7).unwrap();
+        assert_eq!(s.pick_next(), Some(high));
+        // High keeps the CPU; low ages one level per interval.
+        for _ in 0..(AGING_INTERVAL_TICKS * 7) {
+            s.tick();
+            // Simulate high yielding and immediately winning again
+            // while it is strictly more urgent.
+            if s.task(low).unwrap().effective_priority > 0 {
+                assert_eq!(s.yield_current(), Some(high));
+            }
+        }
+        assert_eq!(s.task(low).unwrap().effective_priority, 0);
+        // Now equal urgency: round-robin gives low its turn.
+        assert_eq!(s.yield_current(), Some(low));
+    }
+
+    #[test]
+    fn exit_and_table_limits() {
+        let mut s = Scheduler::<2>::new();
+        let idle = s.spawn("idle", PRIORITY_IDLE).unwrap();
+        let a = s.spawn("a", 2).unwrap();
+        assert_eq!(s.spawn("x", 2), Err(SchedError::TableFull));
+        assert_eq!(s.spawn("x", 99), Err(SchedError::InvalidPriority));
+        assert_eq!(s.pick_next(), Some(a));
+        assert_eq!(s.exit_current().unwrap(), Some(idle));
+        assert!(s.all_exited_except(idle));
+        assert_eq!(s.runnable_count(), 1);
+    }
+}

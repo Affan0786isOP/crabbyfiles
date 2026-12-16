@@ -19,7 +19,7 @@
 //! The full design rationale, per-driver roadmap, and honest
 //! difficulty assessment live in `../../docs/DRIVERS.md`.
 
-use crate::pci::{MatchRule, PciId};
+use crate::pci::{MatchRule, PciAddress, PciId};
 
 /// Capabilities a driver may require. Granted by policy, never
 /// assumed: a driver that asks for DMA on a system whose IOMMU is
@@ -90,6 +90,8 @@ pub struct DeviceDescriptor {
     pub bus: Bus,
     /// PCI identity when `bus == Bus::Pci`.
     pub pci_id: Option<PciId>,
+    /// PCI address when `bus == Bus::Pci` (from enumeration).
+    pub pci_address: Option<PciAddress>,
     /// ACPI _HID or platform name otherwise.
     pub named_id: &'static str,
     /// Human label for logs, e.g. "0000:00:1f.2".
@@ -265,6 +267,11 @@ pub mod builtin {
     };
 
     static NVME_RULES: &[MatchRule] = &[MatchRule::class(0x01, 0x08, 0x02)];
+    /// Probe-only: enumeration reads CAP/VS/CSTS from BAR0 and
+    /// decodes them; the controller is not enabled and no queue
+    /// exists. Operating it requires IRQ+DMA, hence the full
+    /// capability set — binding is denied until IOMMU policy
+    /// grants DMA, exactly as the registry test pins down.
     pub const NVME: DriverDescriptor = DriverDescriptor {
         name: "nvme",
         bus: Bus::Pci,
@@ -273,7 +280,7 @@ pub mod builtin {
         requires: Capabilities::MMIO
             .union(Capabilities::IRQ)
             .union(Capabilities::DMA),
-        stage: DriverStage::DesignOnly,
+        stage: DriverStage::ProbeOnly,
     };
 
     static XHCI_RULES: &[MatchRule] = &[MatchRule::class(0x0C, 0x03, 0x30)];
@@ -288,7 +295,13 @@ pub mod builtin {
         stage: DriverStage::DesignOnly,
     };
 
-    static VIRTIO_NET_RULES: &[MatchRule] = &[MatchRule::exact(0x1AF4, 0x1000)];
+    // Transitional (0x1000) and modern (0x1041) ids.
+    static VIRTIO_NET_RULES: &[MatchRule] = &[
+        MatchRule::exact(0x1AF4, 0x1000),
+        MatchRule::exact(0x1AF4, 0x1041),
+    ];
+    /// Probe-only: vendor-capability walk + common-config feature
+    /// read; no virtqueue is set up and DRIVER_OK is never set.
     pub const VIRTIO_NET: DriverDescriptor = DriverDescriptor {
         name: "virtio-net",
         bus: Bus::Pci,
@@ -297,7 +310,22 @@ pub mod builtin {
         requires: Capabilities::MMIO
             .union(Capabilities::IRQ)
             .union(Capabilities::DMA),
-        stage: DriverStage::DesignOnly,
+        stage: DriverStage::ProbeOnly,
+    };
+
+    static VIRTIO_BLK_RULES: &[MatchRule] = &[
+        MatchRule::exact(0x1AF4, 0x1001),
+        MatchRule::exact(0x1AF4, 0x1042),
+    ];
+    pub const VIRTIO_BLK: DriverDescriptor = DriverDescriptor {
+        name: "virtio-blk",
+        bus: Bus::Pci,
+        pci_rules: VIRTIO_BLK_RULES,
+        named_id: "",
+        requires: Capabilities::MMIO
+            .union(Capabilities::IRQ)
+            .union(Capabilities::DMA),
+        stage: DriverStage::ProbeOnly,
     };
 
     pub const PS2_KEYBOARD: DriverDescriptor = DriverDescriptor {
@@ -315,6 +343,7 @@ pub mod builtin {
         NVME,
         XHCI,
         VIRTIO_NET,
+        VIRTIO_BLK,
         PS2_KEYBOARD,
     ];
 }
@@ -335,6 +364,7 @@ mod tests {
         DeviceDescriptor {
             bus: Bus::Pci,
             pci_id: PciId::from_config_dwords(d0, d8),
+            pci_address: Some(PciAddress::new(0, 0, 0, 0)),
             named_id: "",
             label,
         }
@@ -347,6 +377,7 @@ mod tests {
             .register_device(DeviceDescriptor {
                 bus: Bus::Platform,
                 pci_id: None,
+                pci_address: None,
                 named_id: "COM1",
                 label: "com1",
             })

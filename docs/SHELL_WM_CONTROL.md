@@ -1,6 +1,7 @@
 # Shell WM control: EWMH writes, Wayland layer-shell, notification actions, screenshot portal
 
-Status: isolated branch `feat/shell-wm-control-ewmh-layer-notify-portal`.
+Status: isolated branch `feat/shell-wm-control-ewmh-layer-notify-portal`;
+layer-shell live bind added on `feat/shell-login-lock-greetd-layer-live`.
 Pure Rust, no new dependencies. Everything below is labelled
 **wired**, **subset**, or **research**; nothing here claims a
 live compositor surface that does not exist.
@@ -8,7 +9,7 @@ live compositor surface that does not exist.
 | Piece | State | Where |
 |---|---|---|
 | X11/EWMH control writes, gated | **wired** (library + CLI; GUI not driving it yet) | `crates/crabby-wm/src/ewmh_control.rs` |
-| Wayland layer-shell | **subset** (typed config, validation, wire codec, lifecycle; no live surface yet) + research below | `crates/platform/src/layer_shell.rs` |
+| Wayland layer-shell | **subset, live-bound** (codec/lifecycle + global bind capped v5, create/configure/ack/destroy a real layer surface; buffer presentation + input routing + shell-binary driving not wired) + research below | `crates/platform/src/layer_shell.rs`, `crates/platform/src/wayland_client.rs` |
 | Notifications D-Bus server + actions | **wired** headless (`--serve-dbus`); GUI/server centers not merged | `crates/crabby-notifications/src/dbus_server.rs` |
 | Screenshot portal | **wired earlier**, hardened here (response parser + image gate) | `crates/crabby-shell/src/capture.rs` |
 
@@ -128,18 +129,33 @@ decide whether to expose the global at all.
   enforcing no-buffer-before-configure and ack-before-commit,
   acking only the last serial.
 
-### Next slice (not in this branch)
+### Live bind (landed on `feat/shell-login-lock-greetd-layer-live`)
 
-Bind `zwlr_layer_shell_v1` in `platform::wayland_client` when
-advertised (cap version at 5, record absence for fallback),
-create the shell taskbar as a second `wl_surface` with the
-layer role instead of a toplevel, drive configure/ack/commit
-through `LayerLifecycle`, and surface "layer-shell unavailable
-on this compositor (GNOME?)" honestly in shell settings.
-Notification banners and the launcher follow the same path.
-No compositor was available in the dev VM (no sway/weston), so
-the codec is verified against the protocol XML layouts, not a
-live compositor — that check is still owed.
+`platform::wayland_client` binds `zwlr_layer_shell_v1` during
+the registry handshake when advertised (capped at v5; absence
+recorded, `layer_shell_version()`/`layer_shell_status()` expose
+it for honest fallback labelling, e.g. GNOME).
+`WaylandWindow::create_layer_surface(config)` allocates a second
+`wl_surface`, sends `get_layer_surface` + the ordered configure
+requests + the initial commit, and dispatch drives
+configure/ack/closed through `LayerLifecycle` (ack sent on
+configure, before any answering commit).
+`destroy_layer_surface` tears both objects down; Drop destroys
+remaining layer surfaces and the shell object (v3+). Verified
+against the in-tree mock compositor (advertises v99, bound v5;
+taskbar surface configured 1920×48, ack serial observed,
+destroy observed; absence case errors instead of faking).
+
+### Next slice (not done)
+
+Present `wl_shm` buffers to layer surfaces and route their
+pointer/keyboard input, then drive the shell taskbar (and
+notification banners/launcher/greeter) as layer surfaces from
+the shell binary instead of toplevels, surfacing
+`layer_shell_status()` in shell settings. No real compositor
+was available in the dev VM (no sway/weston), so the live bind
+is mock-verified, not live-compositor-verified — that check is
+still owed.
 
 ## 3. Notifications D-Bus actions
 
