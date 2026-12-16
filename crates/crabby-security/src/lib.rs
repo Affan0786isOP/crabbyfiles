@@ -1144,6 +1144,37 @@ pub fn quarantine_guard(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Result of [`QuarantineStore::verify_held`]: entry ids by outcome.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct QuarantineVerifyReport {
+    /// Stored bytes still match the recorded hash and size.
+    pub ok: Vec<u64>,
+    /// Stored file is gone.
+    pub missing: Vec<u64>,
+    /// Stored file exists but its bytes (or type: symlink/non-file)
+    /// no longer match what was quarantined.
+    pub tampered: Vec<u64>,
+    /// Model-only entries with no stored bytes to check.
+    pub unverifiable: Vec<u64>,
+}
+
+impl QuarantineVerifyReport {
+    /// True only when every held entry was actually checked and
+    /// matched. Unverifiable entries make this false on purpose.
+    pub fn is_fully_verified(&self) -> bool {
+        self.missing.is_empty() && self.tampered.is_empty() && self.unverifiable.is_empty()
+    }
+    pub fn summary(&self) -> String {
+        format!(
+            "{} ok, {} missing, {} tampered, {} unverifiable",
+            self.ok.len(),
+            self.missing.len(),
+            self.tampered.len(),
+            self.unverifiable.len()
+        )
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct QuarantineStore {
     pub entries: Vec<QuarantineEntry>,
@@ -1235,6 +1266,34 @@ impl QuarantineStore {
             return Err(format!("entry {id} is {}, not held", e.state.label()));
         }
         if let Some(stored) = &e.stored_path {
+            // Never restore bytes that no longer match the hash
+            // recorded at quarantine time: a tampered or rotted
+            // quarantine file must stay held and be reported, not
+            // silently put back where the user will run/open it.
+            match std::fs::symlink_metadata(stored) {
+                Ok(md) if md.file_type().is_symlink() || !md.is_file() => {
+                    return Err(format!(
+                        "quarantined file {} is not a regular file; refusing to restore",
+                        stored.display()
+                    ));
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    return Err(format!(
+                        "quarantined file {} is missing ({err}); entry stays held",
+                        stored.display()
+                    ));
+                }
+            }
+            let check = hash_file(stored)?;
+            if check.sha256 != e.sha256 || check.size != e.size {
+                return Err(format!(
+                    "quarantined file {} no longer matches its recorded hash                      (recorded {}, now {}); refusing to restore, entry stays held",
+                    stored.display(),
+                    short_hash(&e.sha256),
+                    short_hash(&check.sha256)
+                ));
+            }
             if e.original_path.exists() {
                 return Err(format!(
                     "{} already exists; not overwriting it",
@@ -1270,6 +1329,36 @@ impl QuarantineStore {
         }
         e.state = QuarantineState::Deleted;
         Ok(())
+    }
+
+    /// Re-hash every held file and compare with the hash recorded
+    /// at quarantine time. Model-only entries (no stored path) are
+    /// reported `unverifiable`, never counted as ok: nobody can
+    /// vouch for bytes this store does not hold.
+    pub fn verify_held(&self) -> QuarantineVerifyReport {
+        let mut report = QuarantineVerifyReport::default();
+        for e in self
+            .entries
+            .iter()
+            .filter(|e| e.state == QuarantineState::Held)
+        {
+            let Some(stored) = &e.stored_path else {
+                report.unverifiable.push(e.id);
+                continue;
+            };
+            match std::fs::symlink_metadata(stored) {
+                Ok(md) if md.file_type().is_symlink() || !md.is_file() => {
+                    report.tampered.push(e.id)
+                }
+                Ok(_) => match hash_file(stored) {
+                    Ok(h) if h.sha256 == e.sha256 && h.size == e.size => report.ok.push(e.id),
+                    Ok(_) => report.tampered.push(e.id),
+                    Err(_) => report.missing.push(e.id),
+                },
+                Err(_) => report.missing.push(e.id),
+            }
+        }
+        report
     }
 
     /// Tab-separated, escaped persistence (no serde dependency).
@@ -1313,13 +1402,23 @@ impl QuarantineStore {
                 "Deleted" => QuarantineState::Deleted,
                 other => return Err(format!("line {}: bad state {other}", i + 1)),
             };
+            if store.entries.iter().any(|e| e.id == id) {
+                return Err(format!("line {}: duplicate quarantine id {id}", i + 1));
+            }
+            if f[4].len() != 64 || !f[4].bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!("line {}: sha256 is not 64 hex digits", i + 1));
+            }
             store.next_id = store.next_id.max(id + 1);
             store.entries.push(QuarantineEntry {
                 id,
                 state,
-                quarantined_unix: f[2].parse().unwrap_or(0),
-                size: f[3].parse().unwrap_or(0),
-                sha256: f[4].to_string(),
+                quarantined_unix: f[2]
+                    .parse()
+                    .map_err(|_| format!("line {}: bad quarantined time", i + 1))?,
+                size: f[3]
+                    .parse()
+                    .map_err(|_| format!("line {}: bad size", i + 1))?,
+                sha256: f[4].to_ascii_lowercase(),
                 original_path: PathBuf::from(unesc(f[5])),
                 stored_path: {
                     let s = unesc(f[6]);
@@ -1856,7 +1955,9 @@ impl AuditLog {
                 seq: f[0]
                     .parse()
                     .map_err(|_| format!("line {}: bad seq", i + 1))?,
-                unix: f[1].parse().unwrap_or(0),
+                unix: f[1]
+                    .parse()
+                    .map_err(|_| format!("line {}: bad unix time", i + 1))?,
                 actor: unesc(f[2]),
                 action: unesc(f[3]),
                 target: unesc(f[4]),
@@ -2321,6 +2422,56 @@ mod tests {
         let id2 = store.quarantine_file(&f, &qdir, "again").unwrap();
         store.delete(id2).unwrap();
         assert_eq!(store.held().len(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn quarantine_verify_and_tampered_restore_refused() {
+        let dir = std::env::temp_dir().join(format!("crabby-sec-qv-{}", std::process::id()));
+        let qdir = dir.join("quarantine");
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("suspect.bin");
+        std::fs::write(&f, b"payload").unwrap();
+
+        let mut store = QuarantineStore::new();
+        let id = store.quarantine_file(&f, &qdir, "test").unwrap();
+        // Model-only entry: unverifiable, never counted ok.
+        let model_id = store.record(
+            &FileHash {
+                path: dir.join("model-only.bin"),
+                size: 3,
+                sha256: "ab".repeat(32),
+            },
+            None,
+            "model",
+        );
+        let report = store.verify_held();
+        assert_eq!(report.ok, vec![id]);
+        assert_eq!(report.unverifiable, vec![model_id]);
+        assert!(!report.is_fully_verified());
+
+        // Tamper with the held bytes: verify flags it and restore
+        // refuses, leaving the entry held and nothing put back.
+        let stored = store.entries[0].stored_path.clone().unwrap();
+        std::fs::write(&stored, b"tampered!").unwrap();
+        let report = store.verify_held();
+        assert_eq!(report.tampered, vec![id], "{}", report.summary());
+        assert!(store.restore(id).is_err());
+        assert!(!f.exists(), "tampered bytes not restored");
+        assert_eq!(store.entries[0].state, QuarantineState::Held);
+
+        // Missing stored file is its own outcome, restore also refuses.
+        std::fs::remove_file(&stored).unwrap();
+        assert_eq!(store.verify_held().missing, vec![id]);
+        assert!(store.restore(id).is_err());
+
+        // Parse hardening: duplicate ids and bad hashes are rejected
+        // instead of silently coerced.
+        let good = store.serialize();
+        let line = good.lines().nth(1).unwrap().to_string();
+        assert!(QuarantineStore::parse(&format!("{good}{line}\n")).is_err());
+        let bad_hash = good.replacen(&store.entries[0].sha256, "xyz", 1);
+        assert!(QuarantineStore::parse(&bad_hash).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
