@@ -80,7 +80,9 @@ pub fn handle_message(
                     Json::s(
                         "Crabby suite semantic actions. Deny-by-default: ungranted tools \
                          return permission_denied. Pass _dry_run:true to plan a mutation, \
-                         _confirmed:true only after human approval. Mutations return an \
+                         _confirmed:true only after human approval (never accepted for \
+                         host-confirmation-only tools: terminal execute, kill, editor \
+                         save/open, viewer open). Mutations return an \
                          undo_id usable with bus__undo.",
                     ),
                 ),
@@ -126,13 +128,18 @@ fn tools_list(registry: &Registry) -> Json {
                             ("description", Json::s("Plan only; do not execute")),
                         ]),
                     );
-                    props.insert(
-                        "_confirmed".into(),
-                        Json::obj(vec![
-                            ("type", Json::s("boolean")),
-                            ("description", Json::s("A human approved this exact call")),
-                        ]),
-                    );
+                    // Host-confirmation-only tools do not
+                    // accept client confirmation at all, so it
+                    // is not advertised in their schema.
+                    if !desc.host_confirmation_only {
+                        props.insert(
+                            "_confirmed".into(),
+                            Json::obj(vec![
+                                ("type", Json::s("boolean")),
+                                ("description", Json::s("A human approved this exact call")),
+                            ]),
+                        );
+                    }
                 }
             }
             Json::obj(vec![
@@ -158,6 +165,12 @@ fn tools_list(registry: &Registry) -> Json {
                 // clients; strict MCP clients ignore them.
                 ("x-crabby-action", Json::s(&desc.id)),
                 ("x-crabby-allowed", Json::Bool(*allowed)),
+                ("x-crabby-available", Json::Bool(desc.available)),
+                ("x-crabby-sensitive", Json::Bool(desc.sensitive)),
+                (
+                    "x-crabby-host-confirmation-only",
+                    Json::Bool(desc.host_confirmation_only),
+                ),
             ])
         })
         .collect();

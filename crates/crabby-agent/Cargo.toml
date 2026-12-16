@@ -19,3 +19,7 @@ crabby-calculator = { path = "../crabby-calculator" }
 crabby-clock = { path = "../crabby-clock" }
 crabby-clipboard = { path = "../crabby-clipboard" }
 crabby-paint = { path = "../crabby-paint" }
+crabby-terminal = { path = "../crabby-terminal" }
+crabby-task-manager = { path = "../crabby-task-manager" }
+crabby-text-editor = { path = "../crabby-text-editor" }
+crabby-image-viewer = { path = "../crabby-image-viewer" }

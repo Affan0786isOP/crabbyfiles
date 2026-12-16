@@ -48,7 +48,7 @@ capability · — none · n/a engine crate (no agent surface expected).
 | `crabby-diskmgr` (bin+lib) | ● `ActionKind` ×9 (Refresh…ResizePartition), `actions_for`/`plan`/`execute`, dry-run | ● `Permission::{Allowed, RequiresConfirmation, Denied, NotImplemented}` + typed confirmation; destructive kinds gated/disabled | ● `AuditLog` (JSON) incl. refusals | — (by design: destructive ops never execute) | — | 2/11 |
 | `crabby-eventviewer` (bin+lib) | ● `AgentApi` methods: list_sources/load/query/export/clear_view/clear_system_logs (no `actions()` catalog) | ● `Permission::{ReadLogs, ExportLogs, ClearView, ClearSystemLogs}`; system-log clear grantable in name, always refuses | ● incl. denials | — | — | 1/15 |
 | `crabby-firewall` (bin+lib) | ● `AgentSession::actions()` ×6 `firewall.*`; `request_create/delete/set_enabled` are **plan-only**, agent layer executes nothing | ● `Permission::{Read, CreateRule, DeleteRule, ToggleFirewall}` + confirmation | ● actor/action/target/outcome | — | — | 1/14 |
-| `crabby-image-viewer` (bin+lib) | ◐ UI `Action` only | — | — | — | — | 0/15 |
+| `crabby-image-viewer` (bin+lib) | ● `actions()` ×17: list_images/view_state/read_exif + navigation/view/open_gallery; delete/rename/edit/clipboard/wallpaper/read_pixels listed unavailable | ● read / **separate `can_read_exif` + `can_read_location` (GPS)** / control / confirmation; EXIF+GPS default-off | ● every control attempt + EXIF read (name/field-count only) | ◐ `undo_note` only (view state) | ● via `crabby-agent` registry/MCP (`image_viewer.*`, open_gallery host-confirmation-only, confined to read roots) | 5 agent tests in `src/agent.rs` |
 | `crabby-mail` (bin+lib) | ◐ mail `RuleAction` only | — | — | — | — | 0/18 |
 | `crabby-media` (bin+lib) | — | — | — | — | — | 0/20 |
 | `crabby-notes` (bin+lib) | — | — | — | — | — | 0/25 |
@@ -59,9 +59,9 @@ capability · — none · n/a engine crate (no agent surface expected).
 | `crabby-services` (bin+lib) — origin of the suite pattern | ● `AgentApi::list/get/actions_for/request_action`, `Action` ×5: Start/Stop/Restart/Enable/Disable | ● `AgentPermissions{can_read, can_control, require_confirmation}` + `ConfirmationGate` shared with GUI | ● via gate, every attempt | ◐ `undo_note` in `ActionDescriptor` only | — | 2/13 |
 | `crabby-shell` (bin+lib) | ◐ UI `Action` only; settings/launcher/notifications are shell-internal | ◐ app-permission model in settings, not agent grants | — | — | — | 0/14 |
 | `crabby-store` (bin+lib) | — (install/update state machine exists, not agent-gated) | — | — | — | — | 0/13 |
-| `crabby-task-manager` (bin+lib) | — (kill-process exists in GUI, ungated for agents) | — | — | — | — | 0/10 |
-| `crabby-terminal` (bin+lib) | — | — | — | — | — | 0/9 |
-| `crabby-text-editor` (bin+lib) | ◐ UI `Action` only | — | — | ◐ real editor undo/redo history, not agent-exposed | — | 0/16 |
+| `crabby-task-manager` (bin+lib) | ● `actions()` ×12: system_summary/list_processes/process_detail/read_cmdline/refresh/kill_process; kill_by_name/kill_all/suspend/set_priority/start_process/read_process_memory listed unavailable | ● read / **separate `can_read_cmdline`** / control / **separate `can_kill`** (default-off, always confirms, exact pid+name, protected-pid refusal) | ● every control/kill attempt + cmdline read (no cmdline contents) | — (kill is not undoable, stated) | ● via `crabby-agent` registry/MCP (`task_manager.*`, kill host-confirmation-only) | 4 agent tests in `src/agent.rs` |
+| `crabby-terminal` (bin+lib) | ● `actions()` ×12: list_profiles/list_tabs/read_output/activate/scroll/close/open_tab/run_argv; execute_shell_string/send_input/read_scrollback/change_settings listed unavailable | ● read / **separate `can_read_output`** / control / **separate `can_execute`** (default-off, always confirms, argv-only, shell interpreters refused) | ● every control/execute attempt + output read (counts/basename only, no argv values) | ◐ `undo_note` only (close tab) | ● via `crabby-agent` registry/MCP (`terminal.*`, open/run/close host-confirmation-only, cwd confined to write roots) | 6 agent tests in `src/agent.rs` |
+| `crabby-text-editor` (bin+lib) | ● `actions()` ×19: list_tabs/read_document/read_lines/search/new/activate/insert/replace_all/undo/redo/close/open_path/save/save_as; delete/rename/run/format/change_settings listed unavailable | ● read / **separate `can_read_body`** / control / **separate `can_save`** (default-off, always confirms, save-as never overwrites) | ● every control/save attempt + body read/search (counts only, no text/query) | ● real editor undo/redo verbs (`text_editor.undo`/`redo`); no bus undo token | ● via `crabby-agent` registry/MCP (`text_editor.*`, open/save/close host-confirmation-only, paths confined to host roots) | 5 agent tests in `src/agent.rs` |
 | `foundation` (lib) — geometry/color/crypto | n/a | n/a | n/a (`audited` = ADR 0002 crypto wording) | n/a | — | 0/84 |
 | `platform` (lib) — OS layer | n/a | n/a | n/a | n/a | — | 0/88 |
 | `render` (lib) — software renderer | n/a | n/a | n/a | n/a | — | 0/73 |
@@ -151,3 +151,18 @@ crate and a shared **agent-types** crate (see above).
    delete→restore).
 4. Cover the ungated high-risk apps (terminal, task-manager, store,
    backup) with plan/confirmation/audit before the read-mostly ones.
+
+## Update: high-risk facades wired into the unified registry
+
+Terminal, Task Manager, Text Editor, and Image Viewer facades
+(now in main) are registered in `crabby-agent`
+(`src/ttev.rs`), bringing the unified registry/MCP tool list
+from 35 to **95 actions** (terminal 12 + task_manager 12 +
+text_editor 19 + image_viewer 17, unavailable verbs included
+and listed `available: false`, never grantable). Sensitive
+reads are excluded from `readonly` and need separate host
+capability flags (all default off); destructive verbs are
+host-confirmation-only (client `_confirmed` never approves
+them); audit detail for those actions carries outcome codes
+only. See `docs/AGENT_BUS.md`. The summary counts above are
+the original 2026-12-15 snapshot and predate this wiring.

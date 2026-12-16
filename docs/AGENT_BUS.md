@@ -6,8 +6,9 @@ agents over **MCP (stdio JSON-RPC)** and to local processes over an
 `crates/crabby-agent` (pure Rust, no external dependencies; the
 JSON codec is in-crate and size/depth bounded). The file actions
 are the typed API from [AGENT_API.md](AGENT_API.md); calculator,
-clock, clipboard, and paint actions wrap those apps' `agent`
-facades.
+clock, clipboard, paint, terminal, task-manager, text-editor,
+and image-viewer actions wrap those apps' `agent` facades
+(the high-risk four via `crates/crabby-agent/src/ttev.rs`).
 
 ```sh
 cargo run -p crabby-agent --bin crabby-agent -- demo   # guided tour
@@ -19,13 +20,21 @@ cargo run -p crabby-agent --bin crabby-agent-mcp -- --help
 - **Action ids** are `app.verb`: `files.list`, `files.copy`,
   `files.search`, `files.trash`, `calculator.evaluate`,
   `clock.add_alarm`, `clipboard.list`, `paint.clear`, plus meta
-  actions `bus.actions`, `bus.audit`, `bus.undo` (35 total).
+  actions `bus.actions`, `bus.audit`, `bus.undo` (**95 total**:
+  files 9, calculator 6, clock 7, clipboard 5, paint 5,
+  terminal 12, task_manager 12, text_editor 19, image_viewer
+  17, bus 3 — including unavailable verbs, see below).
   `bus.actions` returns every descriptor with description,
   mutation/confirmation flags, JSON input schema, and whether it
   is granted to this caller.
 - **Deny by default.** A fresh registry grants nothing. The host
   grants patterns: an action id (`files.copy`), an app wildcard
-  (`clock.*`), `readonly` (every non-mutating action), or `*`.
+  (`clock.*`), `readonly` (every non-mutating, non-sensitive
+  action), or `*`. Verbs a facade never offers agents (shell
+  strings, keystroke injection, kill-by-name, editor/viewer
+  delete, ...) are listed with `available: false` and are never
+  grantable, not even by `*`; calling one returns
+  `not_available` and is audited.
   Ungranted calls return `permission_denied` and are audited.
   Listing tools is not authorization; every call re-checks.
 - **Confirmation.** Mutations flagged `requires_confirmation`
@@ -35,6 +44,27 @@ cargo run -p crabby-agent --bin crabby-agent-mcp -- --help
   A client sending `_confirmed: true` cannot self-approve
   otherwise. Refusals return `needs_confirmation` with the plan
   text when the app can produce one (files always can).
+- **Host-confirmation-only (destructive).** Terminal
+  open/run/close, `task_manager.kill_process`, editor
+  open/save/save-as/close, and viewer open-gallery ignore
+  client-asserted confirmation entirely — `--trust-client-
+  confirmation` does not apply, and their MCP schemas do not
+  advertise `_confirmed`. Only the host prompt approves them
+  (the plan is issued first via dry-run / `needs_confirmation`;
+  a future host-issued confirmation token binds to that plan).
+  Agent arguments never carry `actor`/`permissions`/`confirmed`;
+  the bus rejects those keys. In the MCP stdio binary there is
+  no prompt, so these verbs plan but never execute there; use
+  `serve-ipc --prompt` or an embedding host.
+- **Sensitive reads.** Terminal screen text, process cmdlines,
+  editor document bodies/search, and image EXIF are excluded
+  from `readonly` and additionally need a host capability flag
+  (below, all default off) — a bus grant alone cannot enable
+  them. GPS inside EXIF needs its own flag on top. Audit detail
+  for sensitive/host-only actions is outcome codes only: never
+  argv values, document/screen/cmdline text, or EXIF values.
+  Editor-open/viewer-gallery are confined to host read roots,
+  editor save-as/terminal cwd to host write roots.
 - **Dry-run.** `_dry_run: true` (MCP) / `"dry_run": true` (IPC) /
   `--dry-run` (CLI) validates and describes without executing.
 - **Audit.** Every attempt — completed, denied, dry-run, failed,
@@ -66,6 +96,14 @@ to a host-chosen export root and never overwrites.
 --allow-all                     grant everything (confirmation still applies)
 --allow-trash                   enable files.trash
 --allow-content-search          enable content: search phrases
+--allow-terminal-output         terminal screen-text reads (sensitive)
+--allow-terminal-execute        terminal open_tab/run_argv (host confirmation only)
+--allow-task-cmdline            process command-line reads (sensitive)
+--allow-task-kill               task_manager.kill_process (host confirmation only)
+--allow-editor-body             editor body reads/search (sensitive)
+--allow-editor-save             editor save/save_as (host confirmation only)
+--allow-viewer-exif             image EXIF reads (sensitive)
+--allow-viewer-location         GPS field in EXIF (needs --allow-viewer-exif)
 --trust-client-confirmation     honor client _confirmed:true
 --audit-file FILE               append audit JSON lines
 --trash-dir DIR                 agent trash directory
@@ -115,7 +153,7 @@ Example session (one JSON object per line):
 
 Denials are tool results with `isError: true` and
 `structuredContent: {"code": "permission_denied", "message": …}`
-(stable codes: `permission_denied`, `needs_confirmation`,
+(stable codes: `permission_denied`, `needs_confirmation`, `not_available`,
 `unknown_action`, `invalid_input`, `not_found`, `conflict`,
 `failed`), so the calling agent can re-plan instead of retrying.
 
@@ -169,7 +207,8 @@ registry with grant state; `crabby-agent call <action> '<json>'
   these actions. Same-user processes that can read the token
   file are trusted to *ask*; grants and prompts still decide.
 - Suite app state in the standalone binaries is session-local
-  (empty clock/clipboard, fresh canvas): the bus is ready to be
+  (empty clock/clipboard/terminal/editor/viewer, fresh canvas,
+  live process snapshot): the bus is ready to be
   hosted inside the running suite apps, which own real state.
   Files actions operate on real granted roots today.
 - One registry, serialized calls: audit sequence and undo order

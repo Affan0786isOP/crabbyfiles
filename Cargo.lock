@@ -115,7 +115,11 @@ dependencies = [
  "crabby-clipboard",
  "crabby-clock",
  "crabby-core",
+ "crabby-image-viewer",
  "crabby-paint",
+ "crabby-task-manager",
+ "crabby-terminal",
+ "crabby-text-editor",
 ]
 
 [[package]]
