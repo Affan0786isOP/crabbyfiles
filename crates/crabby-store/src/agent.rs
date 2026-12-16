@@ -509,7 +509,9 @@ mod tests {
             }],
         };
         let signed = SignedManifest::sign(manifest, &SEED).unwrap();
-        let path = dir.join(format!("manifest-{generated_at}-{channel}.txt"));
+        // ':' in the timestamp is an invalid Windows filename.
+        let stamp = generated_at.replace(':', "-");
+        let path = dir.join(format!("manifest-{stamp}-{channel}.txt"));
         std::fs::write(&path, signed.to_text()).unwrap();
         path
     }
