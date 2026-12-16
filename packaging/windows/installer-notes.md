@@ -179,7 +179,7 @@ crabbyfiles-<version>-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 crabbyfiles-<version>-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TYPE=compact
 :: Exactly these components (include parent groups; core is fixed).
 :: Add "shell" for the opt-in Crabby Shell layer.
-crabbyfiles-<version>-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /COMPONENTS="core,apps,apps\terminal,tools,tools\task-manager"
+crabbyfiles-<version>-setup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /COMPONENTS="core,apps,apps\terminal,tools,tools\task_manager"
 "%LocalAppData%\Programs\CrabbyFiles\unins000.exe" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
 ```
 
