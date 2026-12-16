@@ -232,6 +232,7 @@ Light/Dark/Glass for partitions and Light for every step:
 ## Tests
 
 - `cargo test -p crabby-installer` — 48 tests (plus 5 end-to-end in tests/dry_run_e2e.rs): app-install staged copy/rollback/uninstall manifest, manifest determinism/digest-sealing/tamper refusal, ignored-option refusal, preflight gate enumeration (incl. all-gates-claimed still refuses), step validation
+- `cargo test -p crabby-installer` — 48 tests (plus 5 end-to-end in tests/dry_run_e2e.rs): manifest determinism/digest-sealing/tamper refusal, ignored-option refusal, preflight gate enumeration (incl. all-gates-claimed still refuses), step validation
   and install lock, boot-medium/small-disk refusal, layout sums,
   alongside/manual rules, user/password rules, erase
   acknowledgement, Calamares-shaped plan + password non-leak,
