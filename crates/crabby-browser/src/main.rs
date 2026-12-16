@@ -9,9 +9,11 @@
 //! data:text/html|plain, http:// and https:// (foundation TLS)
 //! fetch, own HTML DOM, basic CSS box/inline layout, clickable
 //! links, reader fallback, a JavaScript subset interpreter
-//! (inline + external scripts, DOM hooks), external stylesheets
-//! and gzip decoding. No flex/grid or form submission yet;
-//! limits are labeled in-page.
+//! (inline + external scripts, DOM hooks), external stylesheets,
+//! gzip decoding, a real cookie jar + HTTP cache, and a form
+//! model with GET/POST submission. No flex/grid yet and form
+//! controls are not rendered as editable widgets; limits are
+//! labeled in-page.
 //!
 //!   crabby-browser [--theme light|dark|glass] [URL]
 //!   crabby-browser --render out.png [--page start|history|
@@ -475,6 +477,7 @@ struct App {
     page: Option<LoadedPage>,
     page_error: Option<String>,
     page_scroll: f32,
+    pending_initiator: Option<String>,
     hover: Point,
     status: String,
     hits: Vec<(Rect, Action)>,
@@ -541,6 +544,7 @@ impl App {
             page: None,
             page_error: None,
             page_scroll: 0.0,
+            pending_initiator: None,
             hover: Point::new(-100.0, -100.0),
             status: "Ready".into(),
             hits: Vec::new(),
@@ -592,10 +596,7 @@ impl App {
         );
         self.downloads.advance(paused, 7_340_032);
         self.downloads.pause(paused);
-        self.stores = DataStores {
-            cookie_count: 128,
-            cache_bytes: 46 * 1024 * 1024,
-        };
+        self.sync_stores();
         // A second tab so the tab strip reads like a real session.
         self.session.open_tab(
             NavEntry::new("https://crabbyfiles.com/", "CrabbyFiles"),
@@ -603,6 +604,15 @@ impl App {
         );
         self.session.activate(0);
         self.sync_address();
+    }
+
+    /// Refresh the displayed cookie/cache counts from the real
+    /// engine stores (they are no longer modeled counters).
+    fn sync_stores(&mut self) {
+        self.stores = DataStores {
+            cookie_count: cookie_count(),
+            cache_bytes: cache_bytes(),
+        };
     }
 
     fn current_internal(&self) -> Option<InternalPage> {
@@ -644,7 +654,11 @@ impl App {
         self.page = None;
         self.page_error = None;
         self.page_scroll = 0.0;
-        match fetch(url) {
+        let fetched = match self.pending_initiator.take() {
+            Some(initiator) => fetch_from(url, &initiator),
+            None => fetch(url),
+        };
+        match fetched {
             Ok(fetched) => {
                 let mut doc = if fetched.is_html {
                     parse_html(&fetched.body, &fetched.final_url)
@@ -674,9 +688,12 @@ impl App {
                         "Loaded {} (truncated at 2 MiB engine limit)",
                         fetched.final_url
                     )
+                } else if fetched.from_cache {
+                    format!("Loaded {} (from cache)", fetched.final_url)
                 } else {
                     format!("Loaded {}", fetched.final_url)
                 };
+                self.sync_stores();
                 let final_url = fetched.final_url.clone();
                 self.page = Some(LoadedPage {
                     url: fetched.final_url,
@@ -793,7 +810,9 @@ impl App {
             self.status = format!("Fragment {} (anchor scrolling not yet)", url);
             return;
         }
+        self.pending_initiator = Some(self.session.active().current.url.clone());
         self.navigate_input(url);
+        self.pending_initiator = None;
     }
 
     fn go(&mut self, delta: isize) {
@@ -811,7 +830,7 @@ impl App {
                 self.page_error = None;
                 self.status = url;
             } else {
-                // No page cache yet: back/forward refetches.
+                // Back/forward reloads through the HTTP cache.
                 let fallback = self.session.active().title().to_string();
                 let (_final, _title) = self.load_url(&url, &fallback);
                 self.finish_load();
@@ -1001,14 +1020,15 @@ impl App {
                 match name {
                     "cookies" => {
                         self.privacy.block_third_party_cookies =
-                            !self.privacy.block_third_party_cookies
+                            !self.privacy.block_third_party_cookies;
+                        set_block_third_party_cookies(self.privacy.block_third_party_cookies);
                     }
                     "dnt" => self.privacy.do_not_track = !self.privacy.do_not_track,
                     "https" => self.privacy.https_only = !self.privacy.https_only,
                     "exit" => self.privacy.clear_on_exit = !self.privacy.clear_on_exit,
                     _ => {}
                 }
-                self.status = "Privacy setting saved (model; applies when engine lands)".into();
+                self.status = "Privacy setting saved".into();
             }
             Action::Tracking(level) => {
                 self.privacy.tracking_protection = level;
@@ -1018,7 +1038,10 @@ impl App {
                 self.privacy.search_engine = engine;
                 self.status = format!("Search engine: {}", engine.label());
             }
-            Action::ClearOpen => self.clear_dialog = Some(ClearSelection::default()),
+            Action::ClearOpen => {
+                self.sync_stores();
+                self.clear_dialog = Some(ClearSelection::default());
+            }
             Action::ClearToggle(name) => {
                 if let Some(sel) = &mut self.clear_dialog {
                     match name {
@@ -1032,6 +1055,13 @@ impl App {
             }
             Action::ClearConfirm => {
                 if let Some(sel) = self.clear_dialog.take() {
+                    self.sync_stores();
+                    if sel.cookies {
+                        clear_cookies();
+                    }
+                    if sel.cache {
+                        clear_cache();
+                    }
                     let report = apply_clear(
                         sel,
                         &mut self.history,
@@ -1045,6 +1075,7 @@ impl App {
                         report.cookies_removed,
                         human_bytes(report.cache_bytes_removed)
                     );
+                    self.sync_stores();
                     self.refresh_find();
                 }
             }
@@ -2102,6 +2133,7 @@ fn segmented<T: Copy + PartialEq>(
 }
 
 fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
+    app.sync_stores();
     let t = app.theme;
     let col = column(content, 920.0);
     let mut y = page_title(
@@ -2110,7 +2142,7 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         p,
         col,
         "Settings",
-        "Privacy controls are modeled now and enforced by the engine when it lands. No telemetry.",
+        "Third-party cookie blocking is enforced by the engine. No telemetry.",
     );
     // Tracking protection card.
     let card1 = Rect::new(col.x(), y, col.width(), 118.0);
@@ -2244,7 +2276,7 @@ fn draw_settings(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         Action::ClearOpen,
     );
     let stores = format!(
-        "Modeled stores: {} cookies, {} cache (engine-owned later)",
+        "Engine stores: {} cookies, {} cache",
         app.stores.cookie_count,
         human_bytes(app.stores.cache_bytes)
     );
@@ -2812,13 +2844,13 @@ fn draw_clear_dialog(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f32
         ),
         (
             "Cookies",
-            format!("{} modeled cookies", app.stores.cookie_count),
+            format!("{} cookies in the jar", app.stores.cookie_count),
             sel.cookies,
             "cookies",
         ),
         (
             "Cached files",
-            format!("{} modeled cache", human_bytes(app.stores.cache_bytes)),
+            format!("{} in the HTTP cache", human_bytes(app.stores.cache_bytes)),
             sel.cache,
             "cache",
         ),
