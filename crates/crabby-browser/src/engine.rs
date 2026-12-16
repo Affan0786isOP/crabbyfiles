@@ -23,7 +23,7 @@
 //!   `minmax()` upper bound) with `grid-column` spans.
 //! * Images: `<img>`/`<picture>`/`srcset` fetched as subresources
 //!   (file/data/http/https, capped) and decoded with the render
-//!   crate's own PNG/JPEG/GIF/WebP/BMP/PPM decoders; intrinsic
+//!   crate's own PNG/JPEG/GIF/WebP/BMP/PPM/SVG decoders; intrinsic
 //!   aspect ratio is preserved unless CSS/attributes say otherwise.
 //!   Unloaded/failed images keep an honest alt-text placeholder.
 //! * Form widgets: text-like inputs, textarea, select, checkbox,
@@ -48,10 +48,12 @@
 //! GET/POST requests through the same path.
 //!
 //! Honest limits (surfaced in `Document::notes`, shown in the UI):
-//! fonts are not fetched, no floats/positioning/transforms, flex
+//! webfonts are parsed (`@font-face`) but not fetched yet
+//! (WEBFONTS.md), no floats/positioning/transforms, flex
 //! and grid are the subset above (no baseline alignment, no grid
-//! areas/named lines, shrink-to-fit is estimated from text), SVG
-//! images are not decoded, synchronous fetch. Form widgets are
+//! areas/named lines, shrink-to-fit is estimated from text),
+//! synchronous fetch. SVG images decode via the render crate's
+//! SVG subset (shapes/paths/gradients/use; no text/filters). Form widgets are
 //! interactive and GET/POST (urlencoded) submission is wired in
 //! the shell; cookies/cache are real (see above).
 //! Nothing here uses a webview, C library, or external crate.
@@ -292,6 +294,28 @@ pub struct Document {
 }
 
 impl Document {
+    /// All `@font-face` rules from inline + external sheets.
+    pub fn font_faces(&self) -> Vec<crate::webfonts::FontFace> {
+        self.stylesheets
+            .iter()
+            .flat_map(|sheet| sheet.font_faces.iter().cloned())
+            .collect()
+    }
+
+    fn refresh_font_note(&mut self) {
+        self.notes.retain(|note| !note.contains("@font-face"));
+        let count: usize = self
+            .stylesheets
+            .iter()
+            .map(|sheet| sheet.font_faces.len())
+            .sum();
+        if count > 0 {
+            self.notes.push(format!(
+                "{count} @font-face webfont(s) declared: parsed, not fetched yet (fallback font stack used)"
+            ));
+        }
+    }
+
     pub fn body(&self) -> &Element {
         self.root.find_first("body").unwrap_or(&self.root)
     }
@@ -376,6 +400,7 @@ impl Document {
             }
         }
         self.stylesheets = sheets;
+        self.refresh_font_note();
         self.notes
             .retain(|note| !note.contains("external stylesheet"));
         if loaded > 0 {
@@ -822,6 +847,12 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
             "{image_count} image(s) present: fetched and decoded on load (alt placeholder until then)"
         ));
     }
+    let font_face_count: usize = stylesheets.iter().map(|sheet| sheet.font_faces.len()).sum();
+    if font_face_count > 0 {
+        notes.push(format!(
+            "{font_face_count} @font-face webfont(s) declared: parsed, not fetched yet (fallback font stack used)"
+        ));
+    }
     if root.count_tag("form") > 0 {
         notes.push(
             "form controls are interactive widgets; GET and POST (urlencoded) forms submit".into(),
@@ -1091,6 +1122,9 @@ impl Selector {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StyleSheet {
     pub rules: Vec<(Selector, Vec<(String, String)>)>,
+    /// `@font-face` rules declared in this sheet (parsed, not
+    /// fetched yet -- see `crate::webfonts` / WEBFONTS.md).
+    pub font_faces: Vec<crate::webfonts::FontFace>,
 }
 
 pub fn parse_css(css: &str) -> StyleSheet {
@@ -1114,9 +1148,19 @@ pub fn parse_css(css: &str) -> StyleSheet {
         };
         let decl_text = &rest[open + 1..open + close_rel];
         rest = &rest[open + close_rel + 1..];
-        // At-rules (@media/@font-face/...) are skipped whole: the
-        // inner rules of a media block are not applied (labeled
-        // limit). Nested braces make this approximate by design.
+        // @font-face is parsed into the sheet's font list (not
+        // fetched yet; labeled in the page notes). Other at-rules
+        // (@media/...) are skipped whole: the inner rules of a
+        // media block are not applied (labeled limit). Nested
+        // braces make this approximate by design.
+        if selector_text == "@font-face" {
+            if let Some(face) =
+                crate::webfonts::font_face_from_declarations(&parse_declarations(decl_text))
+            {
+                sheet.font_faces.push(face);
+            }
+            continue;
+        }
         if selector_text.starts_with('@') || selector_text.is_empty() {
             continue;
         }
@@ -1266,6 +1310,8 @@ pub struct ComputedStyle {
     pub color: CssColor,
     pub background: Option<CssColor>,
     pub font_size: f32,
+    /// `font-family` stack (inherited); empty = default UI font.
+    pub font_family: Vec<String>,
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
@@ -1312,6 +1358,7 @@ impl Default for ComputedStyle {
             color: CssColor::BLACK,
             background: None,
             font_size: 16.0,
+            font_family: Vec::new(),
             bold: false,
             italic: false,
             underline: false,
@@ -1400,6 +1447,7 @@ fn ua_style(el: &Element, parent: &ComputedStyle) -> ComputedStyle {
     let mut s = ComputedStyle {
         color: parent.color,
         font_size: parent.font_size,
+        font_family: parent.font_family.clone(),
         bold: parent.bold,
         italic: parent.italic,
         align: parent.align,
@@ -1577,6 +1625,7 @@ fn apply_declarations(style: &mut ComputedStyle, decls: &[(String, String)]) {
                 style.monospace = lower.contains("mono")
                     || lower.contains("courier")
                     || lower.contains("consolas");
+                style.font_family = crate::webfonts::parse_font_family_list(v);
             }
             "text-align" => {
                 if let Some(a) = parse_align(v) {
@@ -2162,6 +2211,10 @@ pub enum Paint {
         italic: bool,
         underline: bool,
         monospace: bool,
+        /// Authored `font-family` stack for this run (webfont
+        /// matching input; rendering still uses the fallback
+        /// stack until fonts are fetched -- WEBFONTS.md).
+        font_family: Vec<String>,
         link: Option<String>,
     },
     /// Decoded image (or alt placeholder when `image` is None).
@@ -4107,6 +4160,7 @@ impl Ctx<'_> {
             italic: style.italic,
             underline: style.underline,
             monospace: style.monospace,
+            font_family: style.font_family.clone(),
             link,
         });
     }
@@ -5085,7 +5139,7 @@ fn fetch_http_via_ctx(
     let accept = match kind {
         FetchKind::Document => "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1",
         FetchKind::Subresource => "text/css,text/javascript,application/javascript,application/json,text/plain;q=0.9,*/*;q=0.1",
-        FetchKind::Image => "image/png,image/jpeg,image/gif,image/webp,image/bmp,*/*;q=0.1",
+        FetchKind::Image => "image/png,image/jpeg,image/gif,image/webp,image/bmp,image/svg+xml,*/*;q=0.1",
     };
     let cookie_header = {
         let state = lock_net();
@@ -5971,6 +6025,57 @@ mod tests {
         assert_eq!(
             parse_tracks("minmax(120px, 2fr) 25%", 16.0),
             vec![TrackSize::Fr(2.0), TrackSize::Pct(25.0)]
+        );
+    }
+
+    #[test]
+    fn svg_images_decode_and_font_face_is_parsed_labeled() {
+        let html = r#"<html><head><style>
+            @font-face { font-family: "Crab Sans"; src: url(crab.woff2) format("woff2"); font-weight: 400 700; }
+            body { font-family: "Crab Sans", Arial, sans-serif; }
+            </style></head><body>
+            <p>Webfont text</p>
+            <img width="60" height="30" alt="mark"
+                 src="data:image/svg+xml;utf8,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 60 30'%3E%3Crect width='60' height='30' fill='%23f06423'/%3E%3Ccircle cx='30' cy='15' r='8' fill='white'/%3E%3C/svg%3E">
+            </body></html>"#;
+        let mut doc = parse_html(html, "https://example.com/page.html");
+        let faces = doc.font_faces();
+        assert_eq!(faces.len(), 1);
+        assert_eq!(faces[0].family, "Crab Sans");
+        assert_eq!(faces[0].weight, (400, 700));
+        assert!(
+            doc.notes
+                .iter()
+                .any(|n| n.contains("@font-face") && n.contains("not fetched yet")),
+            "{:?}",
+            doc.notes
+        );
+        assert_eq!(doc.load_images(), (1, 0), "errors {:?}", doc.image_errors);
+        let layout = layout_document(&doc, 900.0, 1.0, &approx_measure);
+        let decoded = layout
+            .items
+            .iter()
+            .find_map(|p| match p {
+                Paint::Image { image, .. } => image.clone(),
+                _ => None,
+            })
+            .expect("decoded SVG image paint");
+        assert_eq!((decoded.width, decoded.height), (60, 30));
+        assert_eq!(decoded.pixel(2, 2) >> 16 & 0xff, 0xf0);
+        // font-family stack is carried into paint runs.
+        let families = layout.items.iter().find_map(|p| match p {
+            Paint::Text {
+                text, font_family, ..
+            } if text.contains("Webfont") => Some(font_family.clone()),
+            _ => None,
+        });
+        assert_eq!(
+            families,
+            Some(vec![
+                "Crab Sans".to_string(),
+                "Arial".to_string(),
+                "sans-serif".to_string()
+            ])
         );
     }
 

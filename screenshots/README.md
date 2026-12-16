@@ -2,12 +2,12 @@
 
 Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during development, organized by OS function so anyone can review the current state of each surface. Light, Dark and Glass theme variants are included where they were captured.
 
-**301 screenshots.** Exact duplicates were removed by content hash. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size.
+**304 screenshots.** Exact duplicates were removed by content hash. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size.
 
 ## Index
 
 - [accessibility-i18n](#accessibility-i18n) — 6 shots. Accessibility themes and internationalization (Arabic, Spanish)
-- [apps/browser](#appsbrowser) — 11 shots. Crabby Browser engine, reader and JavaScript pages
+- [apps/browser](#appsbrowser) — 14 shots. Crabby Browser engine, reader and JavaScript pages
 - [apps/image-viewer](#appsimage-viewer) — 3 shots. Crabby Image Viewer and EXIF
 - [apps/mail](#appsmail) — 10 shots. Crabby Mail inbox, compose and account setup
 - [apps/media](#appsmedia) — 6 shots. Crabby Media player
@@ -72,6 +72,15 @@ Crabby Browser engine, reader and JavaScript pages
 
 ### browser-js-light.png
 <img src="apps/browser/browser-js-light.png" width="720" alt="browser-js-light.png">
+
+### browser-js2-dark.png
+<img src="apps/browser/browser-js2-dark.png" width="720" alt="browser-js2-dark.png">
+
+### browser-js2-glass.png
+<img src="apps/browser/browser-js2-glass.png" width="720" alt="browser-js2-glass.png">
+
+### browser-js2-light.png
+<img src="apps/browser/browser-js2-light.png" width="720" alt="browser-js2-light.png">
 
 ### browser-js-shots-engine-light.png
 <img src="apps/browser/browser-js-shots-engine-light.png" width="720" alt="browser-js-shots-engine-light.png">
