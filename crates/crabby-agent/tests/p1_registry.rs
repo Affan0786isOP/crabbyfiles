@@ -461,9 +461,9 @@ fn unavailable_and_gated_verbs_refuse_even_when_granted() {
         ("mail.send_message", obj(vec![("draft_id", Json::s("d1"))])),
         // Queueing needs the separate host opt-in.
         ("mail.queue_draft", obj(vec![("draft_id", Json::s("d1"))])),
-        ("calendar.import_ics", obj(vec![])),
         ("calendar.send_invitation", obj(vec![])),
         ("notes.purge_note", obj(vec![("id", Json::Num(1.0))])),
+        // Export needs the notes-body host opt-in (off here).
         ("notes.export_notes", obj(vec![])),
         // No pinned key: no manifest load, no install.
         (
@@ -504,10 +504,8 @@ fn unavailable_and_gated_verbs_refuse_even_when_granted() {
                 | "browser.set_privacy_settings"
                 | "mail.delete_permanently"
                 | "mail.sync_account"
-                | "calendar.import_ics"
                 | "calendar.send_invitation"
                 | "notes.purge_note"
-                | "notes.export_notes"
                 | "mail.send_message"
         ) {
             "not_available"
@@ -615,4 +613,102 @@ fn mcp_tools_granted_one_to_one_and_authority_args_stripped() {
         .audit_log()
         .iter()
         .all(|e| e.actor == "test-agent"));
+}
+
+#[test]
+fn import_ics_and_export_notes_flow_with_undo_and_gates() {
+    // Without the notes-body opt-in, export refuses even granted.
+    let opts = P1Options::new();
+    let mut registry = registry_with_demo_state(&opts);
+    registry.grant("*");
+    registry.set_trust_client_confirmation(true);
+    let err = call(&mut registry, "notes.export_notes", obj(vec![])).unwrap_err();
+    assert_eq!(err.code(), "permission_denied");
+
+    let opts = P1Options {
+        allow_notes_body: true,
+        ..P1Options::new()
+    };
+    let mut registry = registry_with_demo_state(&opts);
+    registry.grant("*");
+    registry.set_trust_client_confirmation(true);
+
+    // Export is a sensitive in-band read with bodies.
+    let exported = call(&mut registry, "notes.export_notes", obj(vec![])).unwrap();
+    let notes = exported.get("notes").unwrap().as_arr().unwrap();
+    assert!(!notes.is_empty());
+    assert!(notes
+        .iter()
+        .all(|n| n.get("body").and_then(Json::as_str).is_some()));
+    assert_eq!(
+        exported.get("truncated").and_then(Json::as_bool),
+        Some(false)
+    );
+    // Sensitive: readonly must not include it.
+    let mut readonly = registry_with_demo_state(&opts);
+    readonly.grant("readonly");
+    let err = call(&mut readonly, "notes.export_notes", obj(vec![])).unwrap_err();
+    assert_eq!(err.code(), "permission_denied");
+
+    // Import is additive, confirmation-gated, and undoable.
+    let calendars = call(&mut registry, "calendar.list_calendars", obj(vec![])).unwrap();
+    let calendar_id = calendars.get("calendars").unwrap().as_arr().unwrap()[0]
+        .get("id")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:bus-import-1@example\r\nDTSTART:20261220T090000Z\r\nDTEND:20261220T100000Z\r\nSUMMARY:Bus imported\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    let imported = call(
+        &mut registry,
+        "calendar.import_ics",
+        obj(vec![
+            ("calendar_id", Json::s(&calendar_id)),
+            ("ics", Json::s(ics)),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(imported.get("imported").and_then(Json::as_f64), Some(1.0));
+    let found = call(
+        &mut registry,
+        "calendar.search_events",
+        obj(vec![("query", Json::s("Bus imported"))]),
+    )
+    .unwrap();
+    assert!(!found.get("events").unwrap().as_arr().unwrap().is_empty());
+    // Re-import skips the duplicate.
+    let again = call(
+        &mut registry,
+        "calendar.import_ics",
+        obj(vec![
+            ("calendar_id", Json::s(&calendar_id)),
+            ("ics", Json::s(ics)),
+        ]),
+    )
+    .unwrap();
+    assert_eq!(again.get("imported").and_then(Json::as_f64), Some(0.0));
+    assert_eq!(
+        again.get("skipped_duplicates").and_then(Json::as_f64),
+        Some(1.0)
+    );
+    // Undo deletes exactly the imported event.
+    let undo_id = imported
+        .get("undo_id")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    call(
+        &mut registry,
+        "bus.undo",
+        obj(vec![("undo_id", Json::s(&undo_id))]),
+    )
+    .unwrap();
+    let found = call(
+        &mut registry,
+        "calendar.search_events",
+        obj(vec![("query", Json::s("Bus imported"))]),
+    )
+    .unwrap();
+    assert!(found.get("events").unwrap().as_arr().unwrap().is_empty());
 }

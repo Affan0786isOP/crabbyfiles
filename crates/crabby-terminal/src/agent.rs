@@ -275,6 +275,67 @@ impl AgentApi {
         Ok(lines)
     }
 
+    /// Read one bounded page of a tab's scrollback (oldest line
+    /// first; the live screen follows the scrollback). Same
+    /// sensitive gate and audit discipline as
+    /// [`Self::read_output`]: needs `can_read_output`, returns
+    /// at most [`MAX_OUTPUT_LINES`] lines / [`MAX_OUTPUT_CHARS`]
+    /// chars per call, and the audit carries counts only.
+    /// Returns `(lines, total_lines)` so callers can page with
+    /// `offset` instead of dumping the whole history at once.
+    pub fn read_scrollback(
+        &mut self,
+        index: usize,
+        offset: usize,
+        max_lines: usize,
+        now: i64,
+    ) -> Result<(Vec<String>, usize), String> {
+        if !self.permissions.can_read_output {
+            self.log(
+                now,
+                "read_scrollback",
+                format!("refused scrollback read of tab {index}: no output permission"),
+                false,
+                "no state changed",
+            );
+            return Err("permission denied: agent may not read terminal output".into());
+        }
+        let Some(tab) = self.tabs.iter().nth(index) else {
+            self.log(
+                now,
+                "read_scrollback",
+                format!("no tab {index}"),
+                false,
+                "no state changed",
+            );
+            return Err(format!("no tab with index {index}"));
+        };
+        let all = tab.search_lines();
+        let total = all.len();
+        let want = max_lines.clamp(1, MAX_OUTPUT_LINES);
+        let mut lines: Vec<String> = Vec::new();
+        let mut chars = 0usize;
+        for line in all.into_iter().skip(offset).take(want) {
+            chars += line.chars().count();
+            if chars > MAX_OUTPUT_CHARS && !lines.is_empty() {
+                break;
+            }
+            lines.push(line);
+        }
+        let total_chars: usize = lines.iter().map(|l| l.chars().count()).sum();
+        self.log(
+            now,
+            "read_scrollback",
+            format!(
+                "read scrollback of tab {index} at offset {offset} ({} of {total} lines, {total_chars} chars)",
+                lines.len()
+            ),
+            true,
+            "read-only",
+        );
+        Ok((lines, total))
+    }
+
     pub fn actions(&self) -> Vec<ActionInfo> {
         let p = self.permissions;
         let read_reason = if p.can_read {
@@ -309,7 +370,7 @@ impl AgentApi {
         vec![
             info("list_profiles", "List shell profiles and install state", p.can_read, false, read_reason.clone()),
             info("list_tabs", "List tab metadata (titles/cwd need output grant)", p.can_read, false, read_reason),
-            info("read_output", "Read visible screen text of a tab (audited)", p.can_read_output, false, output_reason),
+            info("read_output", "Read visible screen text of a tab (audited)", p.can_read_output, false, output_reason.clone()),
             info("activate_tab", "Make a tab active", p.can_control, p.require_confirmation, control_reason.clone()),
             info("scroll_tab", "Scroll a tab's scrollback view", p.can_control, p.require_confirmation, control_reason.clone()),
             info("close_tab", "Close a tab (ends its shell/session)", p.can_control, true, if p.can_control { "allowed with explicit confirmation on every call".into() } else { control_reason }),
@@ -319,8 +380,7 @@ impl AgentApi {
                 "not available to agents: shell-string execution is never offered; use run_argv with an argv array".into()),
             info("send_input", "Type text or keys into a tab", false, false,
                 "not available to agents: keystroke injection into a shell is user-only".into()),
-            info("read_scrollback", "Read full scrollback history", false, false,
-                "not available to agents: only the visible screen, with the output grant".into()),
+            info("read_scrollback", "Read a bounded page of scrollback history (audited)", p.can_read_output, false, output_reason),
             info("change_settings", "Change terminal settings or profiles", false, false,
                 "not available to agents: settings are user-only".into()),
         ]
@@ -881,5 +941,29 @@ mod tests {
         assert!(!find("run_argv").allowed && find("run_argv").requires_confirmation);
         assert!(!find("execute_shell_string").allowed);
         assert!(!find("send_input").allowed);
+    }
+
+    #[test]
+    fn scrollback_read_is_bounded_paged_and_gated() {
+        let now = 1_700_000_100;
+        let mut denied = AgentApi::new(missing_profile_tab(), AgentPermissions::default());
+        assert!(denied.read_scrollback(0, 0, 10, now).is_err());
+        let perms = AgentPermissions {
+            can_read_output: true,
+            ..Default::default()
+        };
+        let mut api = AgentApi::new(missing_profile_tab(), perms);
+        let (page, total) = api.read_scrollback(0, 0, 2, now).unwrap();
+        assert_eq!(page.len(), 2);
+        assert!(total >= page.len());
+        let (rest, total2) = api.read_scrollback(0, 2, usize::MAX, now).unwrap();
+        assert_eq!(total, total2);
+        assert!(rest.len() <= MAX_OUTPUT_LINES);
+        assert!(api.read_scrollback(9, 0, 10, now).is_err());
+        // Audit carries counts, never scrollback text.
+        assert!(api
+            .audit()
+            .iter()
+            .all(|e| !e.detail.contains("not installed")));
     }
 }
