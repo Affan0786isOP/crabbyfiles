@@ -10,6 +10,8 @@
 //! - [`scan`] — outline/bookmarks, Info metadata and page-text
 //!   extraction for uncompressed-object PDFs (honest scope in
 //!   the module docs; rendering itself handles far more)
+//! - [`cmap`] — ToUnicode CMap parsing so CID-keyed subset
+//!   fonts extract/search as real Unicode
 //! - [`view`] — page navigation, zoom/fit ladder, rotation
 //! - [`search`] — find-all / next / prev over extracted text
 //! - [`annotations`] — highlights + notes (page + rect in
@@ -23,6 +25,7 @@
 
 pub mod agent;
 pub mod annotations;
+pub mod cmap;
 pub mod document;
 pub mod json;
 pub mod print;
