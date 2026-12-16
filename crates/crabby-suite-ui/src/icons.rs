@@ -964,7 +964,21 @@ pub fn draw_app_tile_icon(
     size: f32,
 ) {
     let r = Rect::new(center.x - size / 2.0, center.y - size / 2.0, size, size);
-    p.rounded_rect(r, size * 0.24, chrome::hex(tint));
+    let bg = chrome::hex(tint);
+    p.shadow(
+        r,
+        size * 0.24,
+        Point::new(0.0, 2.0),
+        6.0,
+        Color::BLACK.with_alpha(50),
+    );
+    p.rounded_rect_gradient(
+        r,
+        size * 0.24,
+        bg.lerp(Color::WHITE, 0.22),
+        bg.lerp(Color::BLACK, 0.12),
+    );
+    p.border(r, size * 0.24, 1.0, Color::WHITE.with_alpha(70));
     match initial {
         Some(c) => {
             let s = c.to_uppercase().to_string();
