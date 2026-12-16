@@ -41,6 +41,10 @@
 //! - [`smb`]: SMB2/3 client + NTLMSSP/NTLMv2, message signing
 //!   (HMAC-SHA256 / AES-CMAC / AES-GMAC, 3.1.1 preauth integrity)
 //!   and SMB 3.x encryption (AES-128-CCM/GCM transform header)
+//! - [`viewport`]: O(1) virtualized list/grid window math for
+//!   100k-item folders (paint bound independent of folder size)
+//! - [`thumb_cache`]: byte-bounded LRU thumbnail cache, keyed by
+//!   path+size+mtime+target box (no stale thumbnails, no clear-all)
 //! - [`update`]: signed release manifest (Ed25519), verified download,
 //!   staged replace-on-restart; no server/key configured yet
 
@@ -68,8 +72,10 @@ pub mod sha256;
 pub mod smb;
 pub mod speedtest;
 pub mod tar;
+pub mod thumb_cache;
 pub mod trash;
 pub mod update;
+pub mod viewport;
 pub mod watch;
 pub mod xz;
 pub mod zstd;
@@ -185,3 +191,9 @@ pub use update::{
     Artifact, Manifest, StagedUpdate, UpdateCheck, UpdateError, Version, UPDATE_MANIFEST_URL,
     UPDATE_PUBLIC_KEY,
 };
+
+pub use thumb_cache::{
+    ThumbCache, ThumbCacheStats, ThumbKey, DEFAULT_THUMB_BUDGET_BYTES, DEFAULT_THUMB_MAX_ENTRIES,
+    NEGATIVE_ENTRY_BYTES,
+};
+pub use viewport::{Viewport, VisibleWindow};
