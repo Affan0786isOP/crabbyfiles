@@ -1,8 +1,11 @@
 //! Subtitle track model: sidecar discovery, SRT/WebVTT/ASS cue
-//! parsing, and track selection. Embedded-stream extraction
-//! (MKV/MP4) is not implemented yet — embedded tracks can be
-//! represented in the model, but only sidecar files are
-//! discovered and parsed today.
+//! parsing, and track selection. Embedded Matroska/WebM
+//! subtitle tracks are listed from the container probe
+//! ([`crate::matroska`]) with language/forced/HI flags, but
+//! their cues are not extracted from clusters yet, so an
+//! embedded track has no cue sheet; only sidecar files are
+//! parsed into cues today. Embedded MP4 subtitle listing is
+//! not implemented yet.
 
 use std::path::{Path, PathBuf};
 
@@ -162,6 +165,57 @@ pub fn discover_sidecars(media_path: &Path) -> Vec<SubtitleTrack> {
         ))
     });
     out
+}
+
+/// Embedded subtitle tracks declared by a Matroska/WebM
+/// container probe, in track order. Listing only: cue
+/// extraction from clusters is not implemented yet, so these
+/// tracks have `path: None` and yield no cue sheet.
+pub fn embedded_from_matroska(info: &crate::matroska::MatroskaInfo) -> Vec<SubtitleTrack> {
+    info.subtitle_tracks()
+        .map(|track| {
+            let language = track
+                .language_bcp47
+                .clone()
+                .filter(|l| !l.is_empty())
+                .unwrap_or_else(|| track.language.clone());
+            let base = match track.name.as_deref().filter(|n| !n.is_empty()) {
+                Some(name) => name.to_string(),
+                None if !language.is_empty() => language_name(&language),
+                None => "Subtitles".to_string(),
+            };
+            SubtitleTrack {
+                language,
+                label: format!("{base} (embedded, {})", track.codec_label()),
+                format: SubtitleFormat::Embedded,
+                path: None,
+                forced: track.forced,
+                hearing_impaired: track.hearing_impaired,
+            }
+        })
+        .collect()
+}
+
+/// Discover embedded Matroska/WebM subtitle tracks for a media
+/// file by probing its head window (metadata sits before the
+/// first Cluster). Non-EBML files yield an empty list.
+pub fn discover_embedded(media_path: &Path) -> Vec<SubtitleTrack> {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(media_path) else {
+        return Vec::new();
+    };
+    let mut head = vec![0u8; 4 * 1024 * 1024];
+    let Ok(n) = file.read(&mut head) else {
+        return Vec::new();
+    };
+    head.truncate(n);
+    if !crate::matroska::looks_like_ebml(&head) {
+        return Vec::new();
+    }
+    match crate::matroska::parse_matroska(&head) {
+        Ok(info) => embedded_from_matroska(&info),
+        Err(_) => Vec::new(),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -533,5 +587,38 @@ mod tests {
         assert_eq!(sel.active, Some(1));
         sel.cycle(2);
         assert_eq!(sel.active, None);
+    }
+    #[test]
+    fn embedded_matroska_subtitles_are_listed_not_extracted() {
+        let info =
+            crate::matroska::parse_matroska(&crate::matroska::test_fixtures::sample_mkv()).unwrap();
+        let tracks = embedded_from_matroska(&info);
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].language, "eng");
+        assert!(tracks[0].forced);
+        assert_eq!(tracks[0].format, SubtitleFormat::Embedded);
+        assert!(tracks[0].path.is_none());
+        assert!(
+            tracks[0].label.contains("English forced"),
+            "{}",
+            tracks[0].label
+        );
+        assert!(tracks[0].label.contains("embedded"), "{}", tracks[0].label);
+        assert_eq!(tracks[1].language, "ja");
+        assert!(tracks[1].hearing_impaired);
+        // Listed, but no cue extraction yet.
+        assert!(CueSheet::load(&tracks[0]).is_none());
+
+        // discover_embedded reads the container head from disk.
+        let dir =
+            std::env::temp_dir().join(format!("crabby-media-embedded-subs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let movie = dir.join("harbor.mkv");
+        std::fs::write(&movie, crate::matroska::test_fixtures::sample_mkv()).unwrap();
+        assert_eq!(discover_embedded(&movie).len(), 2);
+        let not_mkv = dir.join("song.mp3");
+        std::fs::write(&not_mkv, b"ID3 not matroska").unwrap();
+        assert!(discover_embedded(&not_mkv).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

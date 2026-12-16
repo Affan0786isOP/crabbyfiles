@@ -10,6 +10,9 @@
 //! frames render in the video panel at the transport position
 //! while a decodable audio track plays through the engine, and
 //! inter-frame codecs (H.264 etc.) are labeled indexed-only.
+//! Matroska/WebM files demux at probe level: the video panel
+//! lists their real container/track/chapter/duration info and
+//! says plainly that decoding is not implemented yet.
 //! The transport label always says which path is active. With no
 //! folder arguments the catalog is built-in demo data (stub
 //! output) and the title bar labels it "Demo data".
@@ -660,10 +663,23 @@ impl App {
         }
         let (_, dec) = cache.as_ref()?;
         if dec.info().decodable {
-            None
-        } else {
-            dec.info().unsupported_reason.clone()
+            return None;
         }
+        // Matroska/WebM: show the real demuxed track list and
+        // duration above the honest decode-status line.
+        if let Some(mkv) = &dec.info().matroska {
+            let mut lines = mkv.summary_lines();
+            if lines.len() > 9 {
+                let hidden = lines.len() - 9;
+                lines.truncate(9);
+                lines.push(format!("... and {hidden} more line(s)"));
+            }
+            if let Some(reason) = &dec.info().unsupported_reason {
+                lines.push(reason.clone());
+            }
+            return Some(lines.join("\n"));
+        }
+        dec.info().unsupported_reason.clone()
     }
 
     /// Active subtitle cue text at the transport position.
@@ -1664,15 +1680,65 @@ fn draw_video_panel(
                 Color::WHITE,
             );
             if let Some(gap) = gap {
-                text.draw_fit(
-                    p,
-                    &gap,
-                    panel.x() + 24.0,
-                    panel.y() + 72.0,
-                    13.0,
-                    panel.width() - 48.0,
-                    Color::WHITE.with_alpha(205),
-                );
+                // One line for indexed-only codecs; Matroska/
+                // WebM passes a multi-line demux summary. Long
+                // lines wrap instead of truncating mid-word.
+                let max_w = panel.width() - 48.0;
+                let mut line_y = panel.y() + 72.0;
+                'lines: for line in gap.lines() {
+                    let mut rest = line;
+                    loop {
+                        if line_y > panel.bottom() - 14.0 {
+                            break 'lines;
+                        }
+                        if text.width(rest, 13.0) <= max_w {
+                            text.draw(
+                                p,
+                                rest,
+                                panel.x() + 24.0,
+                                line_y,
+                                13.0,
+                                Color::WHITE.with_alpha(205),
+                            );
+                            line_y += 21.0;
+                            break;
+                        }
+                        // Wrap at the last space that fits.
+                        let mut cut = None;
+                        for (i, ch) in rest.char_indices() {
+                            if ch == ' ' && text.width(&rest[..i], 13.0) <= max_w {
+                                cut = Some(i);
+                            }
+                        }
+                        match cut {
+                            Some(i) if i > 0 => {
+                                text.draw(
+                                    p,
+                                    &rest[..i],
+                                    panel.x() + 24.0,
+                                    line_y,
+                                    13.0,
+                                    Color::WHITE.with_alpha(205),
+                                );
+                                line_y += 21.0;
+                                rest = rest[i + 1..].trim_start();
+                            }
+                            _ => {
+                                text.draw_fit(
+                                    p,
+                                    rest,
+                                    panel.x() + 24.0,
+                                    line_y,
+                                    13.0,
+                                    max_w,
+                                    Color::WHITE.with_alpha(205),
+                                );
+                                line_y += 21.0;
+                                break;
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -2608,6 +2674,20 @@ fn probe(
         if crabby_media::looks_like_video_container(&head) {
             if let Ok(dec) = open_video(path) {
                 let info = dec.info();
+                if let Some(mkv) = &info.matroska {
+                    // Probe-level demux: real container/track/
+                    // chapter/duration info, no frame index.
+                    for line in mkv.summary_lines() {
+                        println!("{}: {line}", path.display());
+                    }
+                    println!(
+                        "indexed only: {}",
+                        info.unsupported_reason
+                            .as_deref()
+                            .unwrap_or("frame decoding not implemented")
+                    );
+                    return 0;
+                }
                 println!(
                     "{}: {} {} ({}), {}x{}, {:.2} fps, {} frames, duration {}",
                     path.display(),

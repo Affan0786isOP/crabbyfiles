@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::subtitles::discover_sidecars;
+use crate::subtitles::{discover_embedded, discover_sidecars};
 use crate::track::{classify_path, MediaKind, Track};
 
 #[derive(Clone, Debug)]
@@ -124,7 +124,11 @@ impl Library {
                 continue;
             };
             if options.attach_subtitles && track.kind == MediaKind::Video {
+                // Sidecars first (their cues actually parse),
+                // then embedded Matroska/WebM tracks (listed
+                // with flags; cue extraction not implemented).
                 track.subtitles = discover_sidecars(&track.path);
+                track.subtitles.extend(discover_embedded(&track.path));
             }
             match track.kind {
                 MediaKind::Audio => report.audio += 1,
@@ -371,6 +375,29 @@ mod tests {
         let report = lib.scan(&[dir.clone()], &ScanOptions::default());
         assert_eq!(report.duplicates, 2);
         assert_eq!(lib.len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_attaches_embedded_matroska_subtitles_and_duration() {
+        let dir = temp_dir("mkv");
+        fs::write(
+            dir.join("harbor.mkv"),
+            crate::matroska::test_fixtures::sample_mkv(),
+        )
+        .unwrap();
+        let mut lib = Library::new();
+        let report = lib.scan(&[dir.clone()], &ScanOptions::default());
+        assert_eq!(report.video, 1);
+        let movie = lib.tracks()[0].clone();
+        assert_eq!(movie.title, "The Quiet Harbor");
+        assert_eq!(movie.duration_secs, Some(5400.0));
+        assert_eq!(movie.subtitles.len(), 2);
+        assert!(movie.subtitles[0].forced);
+        assert_eq!(
+            movie.subtitles[0].format,
+            crate::subtitles::SubtitleFormat::Embedded
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
