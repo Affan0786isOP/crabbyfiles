@@ -15,6 +15,7 @@ pub mod model;
 pub mod persist;
 pub use crabby_suite_ui::png;
 pub mod search;
+pub mod sync;
 
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
@@ -32,6 +33,10 @@ pub use persist::{
 };
 pub use png::encode_png_argb;
 pub use search::{Hit, SearchIndex};
+pub use sync::{
+    build_manifest, parse_manifest, plan_merge, serialize_manifest, MergeAction, SyncManifest,
+    SyncRecord,
+};
 
 /// Wall-clock Unix seconds for the GUI (core APIs take `now`).
 pub fn now_unix() -> i64 {

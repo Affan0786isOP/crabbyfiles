@@ -32,6 +32,15 @@ temp directories:
   is written; identical target files always skip. `execute_restore`
   refuses a plan containing conflicts under the fail policy and never
   deletes anything.
+- **Encrypted exports** (`src/encryption.rs`) — seal any file (e.g. a
+  snapshot archive) as `.crabenc`: PBKDF2-HMAC-SHA256 (600k iterations)
+  + HKDF, chunked ChaCha20-Poly1305 AEAD with authenticated header,
+  chunk counters and final flag (reorder/truncate/tamper all fail).
+  Decryption renames into place only after full authentication, so a
+  wrong password never leaves partial plaintext. Snapshot folders
+  themselves stay plain (hard-link incrementals); encryption is the
+  export layer. No recovery key; PBKDF2 is not memory-hard (Argon2
+  needs the ADR 0002 dependency process first).
 - **History log** — append-only `history.log` per job (backup /
   failed / verified / restored / pruned).
 - **Retention pruning** — pure decision function plus an apply step
@@ -70,7 +79,7 @@ cargo test --manifest-path crates/crabby-backup/Cargo.toml
   Integration = drop that table, add to root members.
 - Scheduling is a model only — no daemon, no OS scheduler registration,
   times are UTC (no timezone conversion yet).
-- No job editor / folder picker, no persisted job list, no encryption,
+- No job editor / folder picker, no persisted job list,
   compression, deduplication beyond hard-links, network destinations,
   or progress/cancel UI. Backups run synchronously.
 - Hard-links need source snapshots on one filesystem; cross-device

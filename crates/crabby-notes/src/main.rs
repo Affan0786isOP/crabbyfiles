@@ -604,7 +604,7 @@ impl App {
             status: if demo {
                 "Demo data — edits are not saved. Use --store PATH for a real notebook.".into()
             } else {
-                "Ready".into()
+                "Ready · local-first · sync manifest ready".into()
             },
             store_path,
             demo,

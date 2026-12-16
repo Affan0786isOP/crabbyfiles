@@ -639,9 +639,9 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         app.store.calendars.len(),
         app.store.events.len(),
         if app.demo {
-            "  ·  sample events, not your data"
+            "  ·  sample events, not your data  ·  CalDAV-ready"
         } else {
-            ""
+            "  ·  CalDAV-ready"
         }
     );
     text.draw(

@@ -56,6 +56,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use foundation::crypto::Sha256;
 
 pub mod agent;
+pub mod encryption;
+pub use encryption::{
+    decrypt_file as decrypt_backup_file, encrypt_file as encrypt_backup_file, inspect_encrypted,
+    is_encrypted_file, EncryptedHeader,
+};
 pub mod integrity;
 
 pub const MANIFEST_VERSION: u32 = 1;

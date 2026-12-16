@@ -456,7 +456,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
         CRAB,
     );
     text.draw(&mut p, "Crabby Backup", 76.0, 37.0, 23.0, pal.text);
-    let sub = "Local snapshots - incremental, verified, restorable";
+    let sub = "Local snapshots - incremental, verified, restorable, encrypted exports";
     text.draw(&mut p, sub, 77.0, 60.0, 13.0, pal.muted);
     pill(
         app,
@@ -538,7 +538,7 @@ fn draw(app: &App, text: &Text, fb: &mut Framebuffer, w: f32, h: f32, scale: f32
     );
     text.draw_right(
         &mut p,
-        "Snapshots are plain folders + manifest.txt",
+        "Exports seal as .crabenc (ChaCha20-Poly1305)",
         w - 24.0,
         h - 18.0,
         12.5,

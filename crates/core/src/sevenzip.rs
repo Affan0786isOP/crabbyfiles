@@ -76,6 +76,23 @@ pub struct SevenZipEntry {
     /// Windows attributes; high 16 bits may hold a Unix mode.
     pub attrib: Option<u32>,
     pub has_stream: bool,
+    /// Coder chain for this entry's folder, e.g. `LZMA2`,
+    /// `Delta+LZMA`, `AES-256+LZMA2`; `Stored (empty)` for
+    /// empty-stream entries. Listing-depth: what a user sees in
+    /// the Method column, never a bare format name.
+    pub method: String,
+    /// Exact packed size when the folder holds only this entry;
+    /// `None` for solid folders, where per-entry packed size does
+    /// not exist (see `folder_packed_size`) — never apportioned
+    /// or invented.
+    pub packed_size: Option<u64>,
+    /// Packed size of the whole folder this entry lives in.
+    pub folder_packed_size: Option<u64>,
+    /// Folder holds more than one file (solid archive).
+    pub solid: bool,
+    /// Folder's coder chain includes AES-256: the entry lists,
+    /// but reading it needs a password (unsupported today).
+    pub encrypted: bool,
     folder_index: Option<usize>,
     offset_in_folder: u64,
 }
@@ -431,6 +448,27 @@ fn coder_name(id: &[u8]) -> &'static str {
         [0x03, 0x03, 0x01, 0x1B] => "BCJ2 filter in 7z",
         [0x06, 0xF1, 0x07, 0x01] => "AES-256 encrypted 7z",
         _ => "7z coder",
+    }
+}
+
+/// Human label for one coder id, for listings.
+fn coder_label(id: &[u8]) -> String {
+    match id {
+        [0x00] => "Copy".into(),
+        [0x03, 0x01, 0x01] => "LZMA".into(),
+        [0x21] => "LZMA2".into(),
+        [0x04, 0x01, 0x08] => "Deflate".into(),
+        [0x04, 0x01, 0x09] => "Deflate64".into(),
+        [0x04, 0x02, 0x02] => "bzip2".into(),
+        [0x03] => "Delta".into(),
+        [0x03, 0x04, 0x01] => "PPMD".into(),
+        [0x03, 0x03, 0x01, 0x03] => "BCJ".into(),
+        [0x03, 0x03, 0x01, 0x1B] => "BCJ2".into(),
+        [0x06, 0xF1, 0x07, 0x01] => "AES-256".into(),
+        other => format!(
+            "coder {}",
+            other.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        ),
     }
 }
 
@@ -808,6 +846,29 @@ fn parse_archive(data: &[u8]) -> Result<Parsed> {
         }
     }
 
+    // Packed size per folder (folders consume pack streams in order).
+    let folder_packed: Vec<Option<u64>> = match &streams {
+        Some(info) => {
+            let mut pack_index = 0usize;
+            info.folders
+                .iter()
+                .map(|folder| {
+                    let mut size = 0u64;
+                    let mut ok = true;
+                    for _ in 0..folder.packed_in.len() {
+                        match info.pack_sizes.get(pack_index) {
+                            Some(n) => size += n,
+                            None => ok = false,
+                        }
+                        pack_index += 1;
+                    }
+                    ok.then_some(size)
+                })
+                .collect()
+        }
+        None => Vec::new(),
+    };
+
     let mut entries = Vec::with_capacity(files.names.len());
     for i in 0..files.names.len() {
         let has_stream = !files.empty_stream[i];
@@ -822,6 +883,31 @@ fn parse_archive(data: &[u8]) -> Result<Parsed> {
         let is_dir = attrib.map(|a| a & 0x10 != 0).unwrap_or(false)
             || files.names[i].ends_with('/')
             || (files.empty_stream[i] && !files.empty_file[i] && !files.anti[i]);
+        let (method, packed_size, folder_packed_size, solid, encrypted) =
+            match (folder_index, &streams) {
+                (Some(f), Some(info)) => {
+                    let folder = &info.folders[f];
+                    let method = folder
+                        .coders
+                        .iter()
+                        .map(|c| coder_label(&c.id))
+                        .collect::<Vec<_>>()
+                        .join("+");
+                    let solid = info.sub_num.get(f).copied().unwrap_or(1) > 1;
+                    let folder_packed_size = folder_packed.get(f).copied().flatten();
+                    (
+                        method,
+                        if solid { None } else { folder_packed_size },
+                        folder_packed_size,
+                        solid,
+                        folder
+                            .coders
+                            .iter()
+                            .any(|c| c.id == [0x06, 0xF1, 0x07, 0x01]),
+                    )
+                }
+                _ => ("Stored (empty)".into(), Some(0), None, false, false),
+            };
         entries.push(SevenZipEntry {
             name: files.names[i].clone(),
             size,
@@ -831,6 +917,11 @@ fn parse_archive(data: &[u8]) -> Result<Parsed> {
             crc32: digest,
             attrib,
             has_stream,
+            method,
+            packed_size,
+            folder_packed_size,
+            solid,
+            encrypted,
             folder_index,
             offset_in_folder,
         });
@@ -1142,6 +1233,28 @@ mod tests {
             read_7z_entry(&data, &entries[0]).unwrap(),
             b"LZMA1 coder inside 7z! ".repeat(40)
         );
+    }
+
+    #[test]
+    fn listing_depth_method_packed_solid() {
+        // Stored fixture: Copy folders, exact packed sizes.
+        let data = fixture(include_str!("sevenzip_fixture_stored.hex"));
+        let entries = list_7z(&data).unwrap();
+        assert_eq!(entries[0].method, "Copy");
+        assert_eq!(entries[0].packed_size, Some(230));
+        assert!(!entries[0].solid && !entries[0].encrypted);
+        assert_eq!(entries[3].method, "Stored (empty)");
+        // Solid LZMA2 fixture: method named, per-entry packed size
+        // honestly None, folder packed size present.
+        let data = fixture(include_str!("sevenzip_fixture_lzma2_stored.hex"));
+        let entries = list_7z(&data).unwrap();
+        assert!(entries.iter().all(|e| e.method == "LZMA2"));
+        assert!(entries.iter().all(|e| e.solid));
+        assert!(entries.iter().all(|e| e.packed_size.is_none()));
+        assert!(entries
+            .iter()
+            .all(|e| e.folder_packed_size.is_some_and(|n| n > 0)));
+        assert!(entries.iter().all(|e| e.crc32.is_some()));
     }
 
     #[test]

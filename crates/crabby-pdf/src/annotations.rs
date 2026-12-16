@@ -3,10 +3,10 @@
 //! zoom and rotation), persisted in a sidecar JSON file next
 //! to the PDF (`report.pdf` -> `report.pdf.crabby.json`).
 //!
-//! Editor-lite honesty: P1 does not rewrite the PDF itself.
-//! The sidecar is the source of truth, is human-readable, and
-//! is designed so a later phase can bake annotations into the
-//! PDF as real /Annots objects from the same model.
+//! The sidecar is the working source of truth and is
+//! human-readable; [`crate::bake`] writes the same model into
+//! the PDF as real /Annots objects (incremental update) and
+//! reads existing /Annots back for editing.
 
 use std::path::{Path, PathBuf};
 
@@ -358,6 +358,115 @@ impl AnnotationStore {
             Err(e) => Err(e.to_string()),
         }
     }
+
+    // ----- editing (move / recolor / duplicate / undo) -----
+
+    /// Move a note, or every rect of a highlight, by (dx, dy)
+    /// points. Positions clamp at the page origin; the caller
+    /// clamps to page bounds when it knows them.
+    pub fn move_annotation(&mut self, id: u64, dx: f32, dy: f32) -> bool {
+        let Some(item) = self.items.iter_mut().find(|a| a.id == id) else {
+            return false;
+        };
+        match &mut item.kind {
+            AnnotationKind::Note { at, .. } => {
+                at.0 = (at.0 + dx).max(0.0);
+                at.1 = (at.1 + dy).max(0.0);
+            }
+            AnnotationKind::Highlight { rects, .. } => {
+                for r in rects {
+                    r.x = (r.x + dx).max(0.0);
+                    r.y = (r.y + dy).max(0.0);
+                }
+            }
+        }
+        true
+    }
+
+    pub fn set_highlight_color(&mut self, id: u64, color: HighlightColor) -> bool {
+        let Some(item) = self.items.iter_mut().find(|a| a.id == id) else {
+            return false;
+        };
+        match &mut item.kind {
+            AnnotationKind::Highlight { color: c, .. } => {
+                *c = color;
+                true
+            }
+            AnnotationKind::Note { .. } => false,
+        }
+    }
+
+    pub fn set_quote(&mut self, id: u64, quote: Option<String>) -> bool {
+        let Some(item) = self.items.iter_mut().find(|a| a.id == id) else {
+            return false;
+        };
+        item.quote = quote.filter(|q| !q.trim().is_empty());
+        true
+    }
+
+    /// Duplicate offset by (12, 12) so the copy is visible.
+    pub fn duplicate(&mut self, id: u64, created_unix: u64) -> Option<u64> {
+        let mut copy = self.items.iter().find(|a| a.id == id)?.clone();
+        copy.id = self.alloc_id();
+        copy.created_unix = created_unix;
+        match &mut copy.kind {
+            AnnotationKind::Note { at, .. } => {
+                at.0 += 12.0;
+                at.1 += 12.0;
+            }
+            AnnotationKind::Highlight { rects, .. } => {
+                for r in rects {
+                    r.x += 12.0;
+                    r.y += 12.0;
+                }
+            }
+        }
+        let new_id = copy.id;
+        self.items.push(copy);
+        Some(new_id)
+    }
+}
+
+/// Undo/redo over whole-store snapshots. Annotation sets are small
+/// (hundreds at most), so snapshot undo is exact and simple where
+/// inverse-operation undo would be a bug farm. Cap keeps memory
+/// bounded; the oldest state drops first.
+#[derive(Clone, Debug, Default)]
+pub struct EditHistory {
+    undo: Vec<AnnotationStore>,
+    redo: Vec<AnnotationStore>,
+}
+
+pub const MAX_UNDO_STEPS: usize = 100;
+
+impl EditHistory {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Record the state *before* an edit. Clears redo.
+    pub fn checkpoint(&mut self, before: &AnnotationStore) {
+        self.undo.push(before.clone());
+        if self.undo.len() > MAX_UNDO_STEPS {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+    pub fn undo(&mut self, current: &AnnotationStore) -> Option<AnnotationStore> {
+        let prev = self.undo.pop()?;
+        self.redo.push(current.clone());
+        Some(prev)
+    }
+    pub fn redo(&mut self, current: &AnnotationStore) -> Option<AnnotationStore> {
+        let next = self.redo.pop()?;
+        self.undo.push(current.clone());
+        Some(next)
+    }
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
 }
 
 /// `report.pdf` -> `report.pdf.crabby.json` (keeps the PDF name
@@ -448,5 +557,32 @@ mod tests {
         assert_eq!(r, PageRect::new(40.0, 20.0, 60.0, 60.0));
         assert!(r.contains(50.0, 50.0));
         assert!(!r.contains(10.0, 50.0));
+    }
+    #[test]
+    fn edit_ops_and_undo_redo() {
+        let mut store = AnnotationStore::new();
+        let h = store.add_highlight(
+            0,
+            vec![PageRect::new(10.0, 10.0, 100.0, 12.0)],
+            HighlightColor::Yellow,
+            None,
+            1,
+        );
+        let mut history = EditHistory::new();
+        history.checkpoint(&store);
+        assert!(store.move_annotation(h, 5.0, -20.0));
+        assert!(store.set_highlight_color(h, HighlightColor::Pink));
+        assert!(store.set_quote(h, Some("quoted".into())));
+        let copy = store.duplicate(h, 2).unwrap();
+        assert_ne!(copy, h);
+        assert_eq!(store.items.len(), 2);
+        // Undo returns the exact pre-edit store; redo reapplies.
+        let undone = history.undo(&store).unwrap();
+        assert_eq!(undone.items.len(), 1);
+        assert!(history.can_redo());
+        let redone = history.redo(&undone).unwrap();
+        assert_eq!(redone.items.len(), 2);
+        assert!(!store.move_annotation(9999, 1.0, 1.0));
+        assert!(!store.set_highlight_color(9999, HighlightColor::Blue));
     }
 }
