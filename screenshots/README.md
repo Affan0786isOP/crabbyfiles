@@ -2,7 +2,7 @@
 
 Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during development, organized by OS function so anyone can review the current state of each surface. Light, Dark and Glass theme variants are included where they were captured.
 
-**632 screenshots.** Suite app shots were re-rendered for the v0.2.0 packaging prep (35 apps x Light/Dark/Glass via `tools/render-suite-screenshots.sh`, now including agent-host and the installer prototype); unchanged renders are byte-identical. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size. The overnight2-6 staging queue brought the gallery from 426 to 632 (231 shots added across rounds 2-6; 25 older same-name suite renders were replaced by the newer round-3 renders when loose shots were filed into their app folders). One pre-existing exact duplicate remains (`apps/text-editor/text-editor-dark.png` == `text-editor-glass.png`, identical since before the queue — the Glass render needs a recapture).
+**635 screenshots.** Suite app shots were re-rendered for the v0.2.0 packaging prep (35 apps x Light/Dark/Glass via `tools/render-suite-screenshots.sh`, now including agent-host and the installer prototype); unchanged renders are byte-identical. Oversized uncompressed framebuffer dumps were palette-quantized to keep the repository lean, with no visible change at review size. The overnight2-6 staging queue brought the gallery from 426 to 632 (231 shots added across rounds 2-6; 25 older same-name suite renders were replaced by the newer round-3 renders when loose shots were filed into their app folders). One pre-existing exact duplicate remains (`apps/text-editor/text-editor-dark.png` == `text-editor-glass.png`, identical since before the queue — the Glass render needs a recapture).
 
 ## Index
 
@@ -11,7 +11,7 @@ Every CrabbyFiles / Crabby suite / Crabby shell screenshot captured during devel
 - [apps/agent-host](#appsagenthost) — 3 shots. Crabby Agent Host approval window (Light/Dark/Glass)
 - [apps/archive](#appsarchive) — 6 shots. Crabby Archive manager
 - [apps/backup](#appsbackup) — 6 shots. Crabby Backup
-- [apps/browser](#appsbrowser) — 38 shots. Crabby Browser engine, reader and JavaScript pages
+- [apps/browser](#appsbrowser) — 41 shots. Crabby Browser engine, reader and JavaScript pages
 - [apps/calculator](#appscalculator) — 9 shots. Crabby Calculator
 - [apps/calendar](#appscalendar) — 6 shots. Crabby Calendar
 - [apps/clipboard](#appsclipboard) — 9 shots. Crabby Clipboard history
@@ -207,6 +207,15 @@ Crabby Backup. Suite polish round 2: `backup-light/dark/glass.png` regenerate wi
 ## apps/browser
 
 Crabby Browser engine, reader and JavaScript pages. Suite polish round 2: `browser-light/dark/glass.png` regenerate with `tools/render-suite-screenshots.sh browser`.
+
+### browser-cssmedia-dark.png
+<img src="apps/browser/browser-cssmedia-dark.png" width="720" alt="browser-cssmedia-dark.png">
+
+### browser-cssmedia-glass.png
+<img src="apps/browser/browser-cssmedia-glass.png" width="720" alt="browser-cssmedia-glass.png">
+
+### browser-cssmedia-light.png
+<img src="apps/browser/browser-cssmedia-light.png" width="720" alt="browser-cssmedia-light.png">
 
 ### browser-dark.png
 <img src="apps/browser/browser-dark.png" width="720" alt="browser-dark.png">

@@ -25,7 +25,13 @@
 //! block/inline plus a flex/grid subset, floats with clear and
 //! BFC containment, and relative/absolute/fixed/sticky
 //! positioning with z-index paint order; form controls are
-//! real interactive widgets with caller-held state. Webfonts
+//! real interactive widgets with caller-held state. Selectors
+//! cover combinators (descendant/child/adjacent/general
+//! sibling), attribute operators and structural pseudo-classes
+//! (`:nth-child`, `:not`/`:is`/`:where`, ...); `@media` /
+//! `@supports` / `@layer` / `@import` are evaluated (media
+//! against the shell canvas + theme), and `#fragment` links
+//! scroll to the anchor. Webfonts
 //! (`@font-face` WOFF/TTF/OTF) fetch as subresources, decode
 //! (own WOFF unwrap), and measure/rasterize as the serving
 //! face. [`profile`]
@@ -62,23 +68,25 @@ pub mod tools;
 pub mod url;
 pub mod webfonts;
 
-pub use autofill::{
-    classify as classify_field, origin_allows_autofill, plan_fill, AutofillProfile, FieldInfo,
-    FieldKind, FillDecision, PlannedFill,
-};
 pub use agent::{
     ActionInfo as AgentActionInfo, AgentApi, AgentPermissions, AuditEntry as AgentAuditEntry,
     TabView,
+};
+pub use autofill::{
+    classify as classify_field, origin_allows_autofill, plan_fill, AutofillProfile, FieldInfo,
+    FieldKind, FillDecision, PlannedFill,
 };
 pub use engine::{
     approx_measure, cache_bytes, clear_cache, clear_cookies, cookie_count, decode_entities,
     document_cookie, fetch, fetch_binary, fetch_binary_from, fetch_from, fetch_request,
     fetch_subresource, fetch_subresource_from, image_url_for, is_blocked_link, layout_document,
     layout_document_viewport, layout_document_with_state, open_net_state, parse_css, parse_html,
-    parse_tracks, pick_srcset, resolve_url, set_block_third_party_cookies, set_document_cookie,
-    AlignItems, Clear, ControlHit, ControlKind, CssColor, Display, Document, FetchError, Fetched,
-    FlexDirection, FloatSide, FormInfo, FormState, HttpRequest, Justify, Layout, LinkHit, Offset,
-    Paint, Position, TrackSize, MAX_IMAGE_BYTES,
+    parse_media_query_list, parse_tracks, pick_srcset, resolve_url, set_block_third_party_cookies,
+    set_document_cookie, AlignItems, AttrOp, AttrSelector, Clear, Combinator, ControlHit,
+    ControlKind, CssColor, Display, Document, FetchError, Fetched, FlexDirection, FloatSide,
+    FormInfo, FormState, HttpRequest, Justify, Layout, LinkHit, MediaEnv, MediaQuery,
+    MediaQueryList, Offset, Paint, Position, PseudoClass, Selector, SimpleSelector, StyleRule,
+    StyleSheet, TrackSize, MAX_IMAGE_BYTES,
 };
 pub use forms::{
     encode_multipart, encode_text_plain, encode_urlencoded, submit_form,

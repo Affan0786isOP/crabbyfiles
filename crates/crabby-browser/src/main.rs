@@ -18,7 +18,7 @@
 //!
 //!   crabby-browser [--theme light|dark|glass] [URL]
 //!   crabby-browser --render out.png [--page start|history|
-//!       bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|about|menu|find|clear|reader|autofill|print|historysearch]
+//!       bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|about|menu|find|clear|reader|autofill|print|historysearch]
 //!       (--page web/engine renders the bundled fixture offline)
 //!   crabby-browser --once   (text summary, then exit)
 //! Env equivalents: CRABBY_BROWSER_THEME / _RENDER / _PAGE.
@@ -565,6 +565,11 @@ struct App {
     page: Option<LoadedPage>,
     page_error: Option<String>,
     page_scroll: f32,
+    /// `#fragment` waiting for the next page layout to scroll to.
+    pending_anchor: Option<String>,
+    /// Last page canvas size (CSS px), for `@media`/`matchMedia`
+    /// before the first draw of a freshly loaded page.
+    viewport: (f32, f32),
     pending_initiator: Option<String>,
     hover: Point,
     status: String,
@@ -595,6 +600,8 @@ const JS2_DEMO_URL: &str = "https://example.com/js2-demo.html";
 const LAYOUT_DEMO_HTML: &str = include_str!("../tests/fixtures/layout.html");
 const LAYOUT_DEMO_URL: &str = "https://example.com/layout.html";
 const POSFLOAT_DEMO_HTML: &str = include_str!("../tests/fixtures/posfloat.html");
+const CSSMEDIA_DEMO_HTML: &str = include_str!("../tests/fixtures/cssmedia.html");
+const CSSMEDIA_DEMO_URL: &str = "https://example.com/cssmedia.html";
 const POSFLOAT_DEMO_URL: &str = "https://example.com/posfloat.html";
 const JS_DEMO_URL: &str = "https://example.com/js-demo.html";
 
@@ -654,6 +661,8 @@ impl App {
             page: None,
             page_error: None,
             page_scroll: 0.0,
+            pending_anchor: None,
+            viewport: (1180.0, 600.0),
             pending_initiator: None,
             hover: Point::new(-100.0, -100.0),
             status: "Ready".into(),
@@ -812,6 +821,7 @@ impl App {
                     Document::from_plain_text(&fetched.body, &fetched.final_url)
                 };
                 let mut script_navigation = None;
+                self.apply_media_env(&mut doc);
                 if fetched.is_html {
                     // External CSS first (document order), then
                     // webfonts, scripts, then images.
@@ -842,6 +852,11 @@ impl App {
                     format!("Loaded {}", fetched.final_url)
                 };
                 self.sync_stores();
+                if let Some(fragment) = fetched.final_url.split('#').nth(1) {
+                    if !fragment.is_empty() {
+                        self.pending_anchor = Some(fragment.to_string());
+                    }
+                }
                 let final_url = fetched.final_url.clone();
                 self.page = Some(LoadedPage {
                     url: fetched.final_url,
@@ -884,10 +899,29 @@ impl App {
         self.load_fixture_page(POSFLOAT_DEMO_HTML, POSFLOAT_DEMO_URL);
     }
 
+    /// Selectors/@media/destructuring fixture for screenshot QA.
+    fn load_cssmedia_demo_page(&mut self) {
+        self.load_fixture_page(CSSMEDIA_DEMO_HTML, CSSMEDIA_DEMO_URL);
+    }
+
+    /// Point a document's `@media`/`matchMedia` environment at
+    /// the current canvas size and shell theme. Called before
+    /// scripts run and again at draw time (resize/theme change
+    /// re-evaluates CSS; already-run scripts keep the env they
+    /// saw, and matchMedia listeners are not fired yet).
+    fn apply_media_env(&self, doc: &mut Document) {
+        doc.set_media_env(
+            self.viewport.0,
+            self.viewport.1,
+            matches!(self.theme.kind, ThemeKind::Dark | ThemeKind::Glass),
+        );
+    }
+
     fn load_fixture_page(&mut self, html: &str, url: &str) {
         self.page_error = None;
         self.page_scroll = 0.0;
         let mut doc = parse_html(html, url);
+        self.apply_media_env(&mut doc);
         doc.load_external_stylesheets();
         doc.load_webfonts();
         run_document_scripts(&mut doc);
@@ -921,6 +955,20 @@ impl App {
                 self.navigate_entry(NavEntry::new(page.url(), page.title()));
             }
             Address::Web(mut url) => {
+                // Typing the current page URL with a #fragment
+                // scrolls instead of reloading.
+                let typed = url.display();
+                let current = self.session.active().current.url.clone();
+                let strip_frag = |u: &str| u.split('#').next().unwrap_or(u).to_string();
+                if self.page_for_current().is_some()
+                    && typed.contains('#')
+                    && strip_frag(&typed) == strip_frag(&current)
+                {
+                    self.navigate_link(&typed);
+                    self.address_focused = false;
+                    self.sync_address();
+                    return;
+                }
                 let mut note = String::new();
                 if self
                     .privacy
@@ -968,11 +1016,17 @@ impl App {
             self.navigate_input(url);
             return;
         }
-        // Fragment-only navigation stays on the loaded page.
+        // Fragment-only navigation stays on the loaded page and
+        // scrolls to the anchor (applied on next layout, when
+        // anchor positions are known).
         let current = self.session.active().current.url.clone();
         let strip_frag = |u: &str| u.split('#').next().unwrap_or(u).to_string();
         if strip_frag(url) == strip_frag(&current) && url.contains('#') {
-            self.status = format!("Fragment {} (anchor scrolling not yet)", url);
+            let fragment = url.split('#').nth(1).unwrap_or("").to_string();
+            let title = self.session.active().title().to_string();
+            self.navigate_entry(NavEntry::new(url, title));
+            self.pending_anchor = Some(fragment);
+            self.sync_address();
             return;
         }
         self.pending_initiator = Some(self.session.active().current.url.clone());
@@ -1179,6 +1233,14 @@ impl App {
         let Some(dir) = self.profile_dir.clone() else {
             return;
         };
+        if self.privacy.clear_on_exit {
+            // Privacy setting was previously stored but never
+            // applied: clear cookies/cache (persisted copies
+            // included) before saving the rest of the profile.
+            clear_cookies();
+            clear_cache();
+            self.sync_stores();
+        }
         let profile = Profile {
             history: self.history.clone(),
             bookmarks: self.bookmarks.clone(),
@@ -1205,6 +1267,14 @@ impl App {
     /// Load a saved profile into this app. Returns a status note.
     fn load_profile(&mut self, dir: std::path::PathBuf) -> String {
         self.profile_dir = Some(dir.clone());
+        // Persistent cookies + HTTP cache live under the profile
+        // directory. This is the only path that writes them to
+        // disk; demo/render runs never reach here, so screenshot
+        // QA stays deterministic and profile-free.
+        let net_note = match open_net_state(&dir) {
+            Ok(()) => None,
+            Err(e) => Some(format!("Cookie/cache storage unavailable: {e}")),
+        };
         match Profile::load_from(&dir) {
             Ok(profile) => {
                 let restored = !profile.history.is_empty()
@@ -1228,8 +1298,12 @@ impl App {
                         self.theme = theme_for(kind);
                     }
                 }
+                set_block_third_party_cookies(self.privacy.block_third_party_cookies);
+                self.sync_stores();
                 self.sync_address();
-                if profile.skipped_lines > 0 {
+                if let Some(note) = net_note {
+                    note
+                } else if profile.skipped_lines > 0 {
                     format!(
                         "Profile restored ({} corrupt line(s) skipped)",
                         profile.skipped_lines
@@ -3575,6 +3649,14 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         content.height() - banner_h,
     );
     let zoom = app.session.active().zoom;
+    // @media evaluates against the real canvas (CSS px) and the
+    // shell theme (Glass counts as dark for color-scheme).
+    app.viewport = (canvas.width() / zoom, canvas.height() / zoom);
+    if let Some(page) = &mut app.page {
+        let viewport = app.viewport;
+        let dark = matches!(app.theme.kind, ThemeKind::Dark | ThemeKind::Glass);
+        page.doc.set_media_env(viewport.0, viewport.1, dark);
+    }
     let (layout, webfonts) = {
         let page = app.page_for_current().unwrap();
         let layout = layout_document_viewport(
@@ -3592,6 +3674,16 @@ fn draw_page(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
     };
     let bg = layout.background.map(css_color).unwrap_or(Color::WHITE);
     p.fill_rect(canvas, bg);
+    if let Some(fragment) = app.pending_anchor.take() {
+        if fragment.is_empty() {
+            app.page_scroll = 0.0;
+        } else if let Some(y) = layout.anchor_y(&fragment) {
+            app.page_scroll = y;
+            app.status = format!("Jumped to #{fragment}");
+        } else {
+            app.status = format!("Anchor #{fragment} not found on this page");
+        }
+    }
     let max_scroll = (layout.height - canvas.height()).max(0.0);
     app.page_scroll = app.page_scroll.clamp(0.0, max_scroll);
     let scroll = app.page_scroll;
@@ -3779,8 +3871,8 @@ fn draw_about(app: &mut App, text: &Text, p: &mut Painter, content: Rect) {
         "pages render with clickable links, external CSS, gzip decoding,",
         "images (incl. SVG) and a JS subset with classes/modules/regex/async;",
         "",
-        "Not yet: a full JavaScript engine, webfont fetching, floats or",
-        "positioning, and heavy JS sites may render partially.",
+        "Not yet: a full JavaScript engine or transforms, and heavy",
+        "JS sites may render partially. Limits are labeled in-page.",
     ];
     let mut ly = rect.y() + 232.0;
     for line in lines {
@@ -4127,23 +4219,69 @@ fn draw_autofill_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f
     // Dim the page so the panel reads as a modal sheet; the card
     // itself is opaque in every theme, Glass included.
     p.fill_rect(Rect::new(0.0, 0.0, w, h), Color::rgba(8, 14, 26, 110));
-    let rect = Rect::new(w - 462.0, chrome_h() + 18.0, 430.0, (h - chrome_h() - 64.0).min(584.0));
-    p.shadow(rect, 16.0, Point::new(0.0, 6.0), 22.0, Color::rgba(5, 10, 20, 110));
+    let rect = Rect::new(
+        w - 462.0,
+        chrome_h() + 18.0,
+        430.0,
+        (h - chrome_h() - 64.0).min(584.0),
+    );
+    p.shadow(
+        rect,
+        16.0,
+        Point::new(0.0, 6.0),
+        22.0,
+        Color::rgba(5, 10, 20, 110),
+    );
     p.rounded_rect(rect, 16.0, t.dialog_surface());
     p.border(rect, 16.0, 1.0, t.border);
     // Navy identity band (suite chrome), clipped to the card top.
     p.push_clip(Rect::new(rect.x(), rect.y(), rect.width(), 84.0));
-    p.rounded_rect(Rect::new(rect.x(), rect.y(), rect.width(), 100.0), 16.0, NAVY);
+    p.rounded_rect(
+        Rect::new(rect.x(), rect.y(), rect.width(), 100.0),
+        16.0,
+        NAVY,
+    );
     p.pop_clip();
-    p.fill_rect(Rect::new(rect.x(), rect.y() + 84.0, rect.width(), 3.0), CRAB);
+    p.fill_rect(
+        Rect::new(rect.x(), rect.y() + 84.0, rect.width(), 3.0),
+        CRAB,
+    );
     draw_crab(p, rect.x() + 38.0, rect.y() + 40.0, 14.0, CRAB);
-    text.draw(p, "Autofill profile", rect.x() + 66.0, rect.y() + 38.0, 19.0, Color::rgb(0xe8, 0xef, 0xf7));
+    text.draw(
+        p,
+        "Autofill profile",
+        rect.x() + 66.0,
+        rect.y() + 38.0,
+        19.0,
+        Color::rgb(0xe8, 0xef, 0xf7),
+    );
     let preview = text.fit(&app.autofill.masked_preview(), 12.5, rect.width() - 96.0);
-    text.draw(p, &preview, rect.x() + 66.0, rect.y() + 60.0, 12.5, Color::rgb(0xa8, 0xbd, 0xd6));
-    text.draw(p, "FILLED ONLY WHEN YOU CONFIRM", rect.x() + 28.0, rect.y() + 116.0, 11.0, CRAB);
+    text.draw(
+        p,
+        &preview,
+        rect.x() + 66.0,
+        rect.y() + 60.0,
+        12.5,
+        Color::rgb(0xa8, 0xbd, 0xd6),
+    );
+    text.draw(
+        p,
+        "FILLED ONLY WHEN YOU CONFIRM",
+        rect.x() + 28.0,
+        rect.y() + 116.0,
+        11.0,
+        CRAB,
+    );
     let a = &app.autofill;
     let rows: [(&str, &str); 6] = [
-        ("Name", if a.full_name().is_empty() { "Not saved" } else { "" }),
+        (
+            "Name",
+            if a.full_name().is_empty() {
+                "Not saved"
+            } else {
+                ""
+            },
+        ),
         ("Email", &a.email),
         ("Phone", &a.phone),
         ("Street", &a.street),
@@ -4151,23 +4289,64 @@ fn draw_autofill_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f
         ("Country", &a.country),
     ];
     let name = a.full_name();
-    let city_postal = if a.city.is_empty() { String::new() } else { format!("{} {}", a.city, a.postal_code).trim().to_string() };
-    let values: [&str; 6] = [&name, &a.email, &a.phone, &a.street, &city_postal, &a.country];
+    let city_postal = if a.city.is_empty() {
+        String::new()
+    } else {
+        format!("{} {}", a.city, a.postal_code).trim().to_string()
+    };
+    let values: [&str; 6] = [
+        &name,
+        &a.email,
+        &a.phone,
+        &a.street,
+        &city_postal,
+        &a.country,
+    ];
     for (i, (label, _)) in rows.iter().enumerate() {
-        let row = Rect::new(rect.x() + 20.0, rect.y() + 128.0 + i as f32 * 44.0, rect.width() - 40.0, 44.0);
+        let row = Rect::new(
+            rect.x() + 20.0,
+            rect.y() + 128.0 + i as f32 * 44.0,
+            rect.width() - 40.0,
+            44.0,
+        );
         if i % 2 == 0 {
             p.rounded_rect(row, 9.0, t.surface_hover);
         }
         // Status dot: green when a value is saved, faint otherwise.
         let saved = !values[i].trim().is_empty();
-        p.circle(Point::new(row.x() + 16.0, row.center().y), 4.5, if saved { GREEN } else { t.text_faint });
-        text.draw(p, label, row.x() + 32.0, row.center().y + 4.5, 13.0, t.text_muted);
+        p.circle(
+            Point::new(row.x() + 16.0, row.center().y),
+            4.5,
+            if saved { GREEN } else { t.text_faint },
+        );
+        text.draw(
+            p,
+            label,
+            row.x() + 32.0,
+            row.center().y + 4.5,
+            13.0,
+            t.text_muted,
+        );
         let shown = if saved { values[i] } else { "Not saved" };
         let shown = text.fit(shown, 13.5, 210.0);
-        text.draw_right(p, &shown, row.right() - 14.0, row.center().y + 4.5, 13.5, if saved { t.text } else { t.text_faint });
+        text.draw_right(
+            p,
+            &shown,
+            row.right() - 14.0,
+            row.center().y + 4.5,
+            13.5,
+            if saved { t.text } else { t.text_faint },
+        );
     }
     let never_y = rect.y() + 128.0 + 6.0 * 44.0 + 16.0;
-    text.draw(p, "NEVER STORED OR FILLED", rect.x() + 28.0, never_y, 11.0, CRAB);
+    text.draw(
+        p,
+        "NEVER STORED OR FILLED",
+        rect.x() + 28.0,
+        never_y,
+        11.0,
+        CRAB,
+    );
     let never = ["Passwords", "One-time codes", "Payment cards"];
     for (i, label) in never.iter().enumerate() {
         let x = rect.x() + 28.0 + i as f32 * 132.0;
@@ -4176,11 +4355,32 @@ fn draw_autofill_panel(app: &mut App, text: &Text, p: &mut Painter, w: f32, h: f
         p.border(chip, 17.0, 1.0, t.border);
         icon_shield(p, Point::new(chip.x() + 18.0, chip.center().y), 7.0, CRAB);
         let label = text.fit(label, 11.5, 88.0);
-        text.draw(p, &label, chip.x() + 30.0, chip.center().y + 4.0, 11.5, t.text);
+        text.draw(
+            p,
+            &label,
+            chip.x() + 30.0,
+            chip.center().y + 4.0,
+            11.5,
+            t.text,
+        );
     }
     let note_y = never_y + 64.0;
-    text.draw(p, "No credential vault yet, so Crabby cannot fill secrets.", rect.x() + 28.0, note_y, 12.5, t.text_muted);
-    text.draw(p, "Nothing is filled on plaintext http pages or hidden fields.", rect.x() + 28.0, note_y + 19.0, 12.5, t.text_muted);
+    text.draw(
+        p,
+        "No credential vault yet, so Crabby cannot fill secrets.",
+        rect.x() + 28.0,
+        note_y,
+        12.5,
+        t.text_muted,
+    );
+    text.draw(
+        p,
+        "Nothing is filled on plaintext http pages or hidden fields.",
+        rect.x() + 28.0,
+        note_y + 19.0,
+        12.5,
+        t.text_muted,
+    );
     let done = Rect::new(rect.right() - 140.0, rect.bottom() - 56.0, 112.0, 38.0);
     button(app, text, p, done, "Done", true, Action::AutofillClose);
 }
@@ -4309,7 +4509,7 @@ struct Args {
 
 const HELP: &str = "Crabby Browser - browser on the Crabby UI engine (minimal HTML/CSS engine slice + JS subset)\n\
 Usage: crabby-browser [--theme light|dark|glass] [URL]\n\
-       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|about|menu|find|clear|reader|autofill|print|historysearch]\n\
+       crabby-browser --render out.png [--theme T] [--page start|history|bookmarks|downloads|settings|web|engine|js|js2|layout|posfloat|cssmedia|about|menu|find|clear|reader|autofill|print|historysearch]\n\
        crabby-browser --once\n\
 Keys: Ctrl+T new tab, Ctrl+W close, Ctrl+L address, Ctrl+F find, Ctrl+D bookmark,\n\
       Ctrl+H history, Ctrl+J downloads, Ctrl+Tab cycle, Ctrl+Shift+T restore,\n\
@@ -4371,6 +4571,7 @@ fn apply_page(app: &mut App, page: &str) {
         "js2" => app.load_js2_demo_page(),
         "layout" => app.load_layout_demo_page(),
         "posfloat" => app.load_posfloat_demo_page(),
+        "cssmedia" => app.load_cssmedia_demo_page(),
         "menu" => app.menu_open = true,
         "find" => {
             app.find_open = true;

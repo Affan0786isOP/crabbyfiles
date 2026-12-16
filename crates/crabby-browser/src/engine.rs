@@ -10,8 +10,17 @@
 //!   raw-text elements, implied end tags (`p`/`li`/`tr`/`td`...),
 //!   and mismatched-tag recovery. Not the full HTML5 tree
 //!   construction algorithm.
-//! * CSS: `<style>` + inline `style=`, selectors `tag`, `.class`,
-//!   `#id`, `tag.class`, descendant and comma groups; cascade by
+//! * CSS: `<style>` + inline `style=` + external sheets and
+//!   `@import`; selectors with descendant/child/adjacent/general
+//!   sibling combinators, attribute operators (`= ~= |= ^= $= *=`,
+//!   case-insensitive flag), structural pseudo-classes
+//!   (`:first/last/nth-child`, of-type variants, `:root`,
+//!   `:empty`, `:checked`/`:disabled`/`:enabled`, `:not`/`:is`/
+//!   `:where`); `@media` (width/height/orientation/color-scheme/
+//!   reduced-motion, range syntax, `not`/`only`, comma lists)
+//!   evaluated against [`Document::media_env`], `@supports`
+//!   against the applied property set, `@layer` flattened, and
+//!   `@container` approximated against the viewport; cascade by
 //!   specificity then order; inherited text properties; box model
 //!   (margin/padding/width/height/max-width/border/background),
 //!   block layout and inline flow with word wrap, lists, tables
@@ -55,7 +64,10 @@
 //!   z-index paint order.
 //!
 //! Honest limits (surfaced in `Document::notes`, shown in the UI):
-//! WOFF2 webfonts need Brotli and `local()` faces are
+//! dynamic pseudo-classes (`:hover`/`:focus`/`:target`) never
+//! match a static render and pseudo-elements generate no boxes;
+//! `@media` unknown features fail the query; WOFF2 webfonts
+//! need Brotli and `local()` faces are
 //! unresolved (WEBFONTS.md); service workers are designed but
 //! not wired (SERVICE_WORKER.md); no transforms; flex
 //! and grid are the subset above (no baseline alignment, no grid
@@ -307,9 +319,23 @@ pub struct Document {
     /// short reason), so the page note can say why text fell
     /// back. WOFF2-only and `local()`-only faces land here.
     pub webfont_errors: Vec<(String, String)>,
+    /// Environment `@media` rules evaluate against. The shell
+    /// updates this from the real canvas size + theme before
+    /// layout (`set_media_env`); headless callers get the
+    /// desktop-light default.
+    pub media_env: MediaEnv,
 }
 
 impl Document {
+    /// Set the `@media` environment (viewport CSS px + color
+    /// scheme). Call before layout when the canvas or theme
+    /// changes; media-guarded rules re-evaluate on next layout.
+    pub fn set_media_env(&mut self, width: f32, height: f32, dark: bool) {
+        self.media_env.width = width.max(1.0);
+        self.media_env.height = height.max(1.0);
+        self.media_env.dark = dark;
+    }
+
     /// All `@font-face` rules from inline + external sheets.
     pub fn font_faces(&self) -> Vec<crate::webfonts::FontFace> {
         self.stylesheets
@@ -412,12 +438,15 @@ impl Document {
     /// Returns (loaded, failed). Call before running scripts.
     pub fn load_external_stylesheets(&mut self) -> (usize, usize) {
         enum SheetSource {
-            Inline(String),
-            External(String),
+            Inline(String, Option<String>),
+            External(String, Option<String>),
         }
         fn walk(el: &Element, base: &str, out: &mut Vec<SheetSource>) {
             if el.tag == "style" {
-                out.push(SheetSource::Inline(el.text_content()));
+                out.push(SheetSource::Inline(
+                    el.text_content(),
+                    el.attr("media").map(|m| m.to_string()),
+                ));
             } else if el.tag == "link"
                 && el
                     .attr("rel")
@@ -426,7 +455,10 @@ impl Document {
             {
                 if let Some(href) = el.attr("href") {
                     if let Some(url) = resolve_url(base, href) {
-                        out.push(SheetSource::External(url));
+                        out.push(SheetSource::External(
+                            url,
+                            el.attr("media").map(|m| m.to_string()),
+                        ));
                     }
                 }
             }
@@ -436,20 +468,90 @@ impl Document {
                 }
             }
         }
+        // Expand one parsed sheet: its `@import`s are fetched and
+        // placed before it (imported rules come first in the
+        // cascade), recursively, with a depth cap and a visited
+        // set so import cycles terminate.
+        #[allow(clippy::too_many_arguments)]
+        fn expand(
+            mut sheet: StyleSheet,
+            base: &str,
+            source_url: &str,
+            depth: usize,
+            visited: &mut Vec<String>,
+            sheets: &mut Vec<StyleSheet>,
+            loaded: &mut usize,
+            failed: &mut usize,
+        ) {
+            let imports = std::mem::take(&mut sheet.imports);
+            if depth < 4 {
+                for import in imports {
+                    let Some(url) = resolve_url(base, &import) else {
+                        *failed += 1;
+                        continue;
+                    };
+                    if visited.contains(&url) || sheets.len() >= 32 {
+                        continue;
+                    }
+                    visited.push(url.clone());
+                    match fetch_subresource_from(&url, source_url) {
+                        Ok(fetched) if fetched.body.len() <= 512 * 1024 => {
+                            let mut imported = parse_css(&fetched.body);
+                            imported.base_url = Some(fetched.final_url.clone());
+                            *loaded += 1;
+                            expand(
+                                imported,
+                                &fetched.final_url.clone(),
+                                source_url,
+                                depth + 1,
+                                visited,
+                                sheets,
+                                loaded,
+                                failed,
+                            );
+                        }
+                        _ => *failed += 1,
+                    }
+                }
+            }
+            sheets.push(sheet);
+        }
         let mut sources = Vec::new();
         walk(&self.root.clone(), &self.base_url.clone(), &mut sources);
-        if !sources
+        let has_external = sources
             .iter()
-            .any(|s| matches!(s, SheetSource::External(_)))
-        {
+            .any(|s| matches!(s, SheetSource::External(..)));
+        let has_imports = sources.iter().any(|s| match s {
+            SheetSource::Inline(css, _) => css.to_ascii_lowercase().contains("@import"),
+            SheetSource::External(..) => false,
+        });
+        if !has_external && !has_imports {
             return (0, 0);
         }
         let mut sheets = Vec::new();
         let (mut loaded, mut failed) = (0usize, 0usize);
+        let mut visited: Vec<String> = Vec::new();
         for source in sources {
             match source {
-                SheetSource::Inline(css) => sheets.push(parse_css(&css)),
-                SheetSource::External(url) => {
+                SheetSource::Inline(css, media) => {
+                    let mut sheet = parse_css(&css);
+                    if let Some(media) = &media {
+                        sheet.apply_media(&parse_media_query_list(media));
+                    }
+                    let base = self.base_url.clone();
+                    let source_url = self.source_url.clone();
+                    expand(
+                        sheet,
+                        &base,
+                        &source_url,
+                        0,
+                        &mut visited,
+                        &mut sheets,
+                        &mut loaded,
+                        &mut failed,
+                    );
+                }
+                SheetSource::External(url, media) => {
                     if loaded + failed >= 16 {
                         failed += 1;
                         continue;
@@ -461,8 +563,21 @@ impl Document {
                             // against the sheet URL (final URL
                             // after redirects), not the document.
                             sheet.base_url = Some(fetched.final_url.clone());
-                            sheets.push(sheet);
+                            if let Some(media) = &media {
+                                sheet.apply_media(&parse_media_query_list(media));
+                            }
                             loaded += 1;
+                            let source_url = self.source_url.clone();
+                            expand(
+                                sheet,
+                                &fetched.final_url.clone(),
+                                &source_url,
+                                0,
+                                &mut visited,
+                                &mut sheets,
+                                &mut loaded,
+                                &mut failed,
+                            );
                         }
                         _ => failed += 1,
                     }
@@ -1064,12 +1179,17 @@ pub fn parse_html(html: &str, source_url: &str) -> Document {
         image_errors: HashMap::new(),
         webfonts: Vec::new(),
         webfont_errors: Vec::new(),
+        media_env: MediaEnv::default(),
     }
 }
 
 pub(crate) fn collect_styles(el: &Element, out: &mut Vec<StyleSheet>) {
     if el.tag == "style" {
-        out.push(parse_css(&el.text_content()));
+        let mut sheet = parse_css(&el.text_content());
+        if let Some(media) = el.attr("media") {
+            sheet.apply_media(&parse_media_query_list(media));
+        }
+        out.push(sheet);
     }
     for child in &el.children {
         if let Node::Element(e) = child {
@@ -1254,11 +1374,22 @@ fn parse_tag(inside: &str) -> (String, Vec<(String, String)>) {
 
 // ------------------------------------------------------------------ CSS
 
+/// Combinator joining `parts[i]` to `parts[i + 1]` in a selector.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Combinator {
+    Descendant,
+    Child,
+    AdjacentSibling,
+    GeneralSibling,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Selector {
-    /// Descendant chain, outermost first. Each part may carry a
-    /// tag, classes and/or an id.
+    /// Compound selectors, outermost first.
     pub parts: Vec<SimpleSelector>,
+    /// `combinators[i]` joins `parts[i]` to `parts[i + 1]`;
+    /// empty for a single compound.
+    pub combinators: Vec<Combinator>,
     pub specificity: (u32, u32, u32),
 }
 
@@ -1267,10 +1398,122 @@ pub struct SimpleSelector {
     pub tag: Option<String>,
     pub classes: Vec<String>,
     pub id: Option<String>,
+    pub attrs: Vec<AttrSelector>,
+    pub pseudos: Vec<PseudoClass>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttrOp {
+    Exists,
+    Equals,
+    Includes,  // ~=
+    DashMatch, // |=
+    Prefix,    // ^=
+    Suffix,    // $=
+    Substring, // *=
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AttrSelector {
+    pub name: String,
+    pub op: AttrOp,
+    pub value: String,
+    pub insensitive: bool,
+}
+
+/// Structural / state pseudo-classes this engine can evaluate
+/// statically. Dynamic ones (`:hover`, `:focus`, ...) parse as
+/// [`PseudoClass::Never`] so `a:hover` simply does not apply to a
+/// static render while `:not(:hover)` still works; unknown
+/// pseudo-classes drop the whole selector (honest, no guessing).
+#[derive(Clone, Debug, PartialEq)]
+pub enum PseudoClass {
+    Root,
+    Empty,
+    FirstChild,
+    LastChild,
+    OnlyChild,
+    FirstOfType,
+    LastOfType,
+    OnlyOfType,
+    /// `an + b` against the 1-based index among element siblings.
+    NthChild(i32, i32),
+    NthLastChild(i32, i32),
+    NthOfType(i32, i32),
+    NthLastOfType(i32, i32),
+    Checked,
+    Disabled,
+    Enabled,
+    Required,
+    Optional,
+    ReadOnly,
+    Link,
+    Not(Vec<Selector>),
+    Is(Vec<Selector>),
+    Where(Vec<Selector>),
+    Never,
+}
+
+fn nth_matches(a: i32, b: i32, pos: i32) -> bool {
+    if a == 0 {
+        return pos == b;
+    }
+    let diff = pos - b;
+    diff % a == 0 && diff / a >= 0
+}
+
+/// Sibling context for one element in an ancestor path, derived
+/// from the parent element's children (the path alone is enough:
+/// `path[len - 2]` is the parent).
+struct SiblingCtx<'a> {
+    siblings: Vec<&'a Element>,
+    index: usize, // 0-based among element siblings
+}
+
+fn sibling_ctx<'a>(path: &[&'a Element]) -> SiblingCtx<'a> {
+    let el = path[path.len() - 1];
+    if path.len() < 2 {
+        return SiblingCtx {
+            siblings: vec![el],
+            index: 0,
+        };
+    }
+    let parent = path[path.len() - 2];
+    let siblings: Vec<&Element> = parent
+        .children
+        .iter()
+        .filter_map(|n| match n {
+            Node::Element(e) => Some(e),
+            Node::Text(_) => None,
+        })
+        .collect();
+    let index = siblings
+        .iter()
+        .position(|e| std::ptr::eq(*e, el))
+        .unwrap_or(0);
+    if siblings.is_empty() {
+        return SiblingCtx {
+            siblings: vec![el],
+            index: 0,
+        };
+    }
+    SiblingCtx { siblings, index }
 }
 
 impl SimpleSelector {
+    #[allow(dead_code)]
     pub(crate) fn matches(&self, el: &Element) -> bool {
+        // Context-free check (tag/class/id/attr + state pseudos);
+        // structural pseudos need the path and are checked in
+        // `matches_in_path`. Kept for simple callers/tests.
+        self.matches_basic(el)
+            && self
+                .pseudos
+                .iter()
+                .all(|p| !matches!(p, PseudoClass::Never))
+    }
+
+    fn matches_basic(&self, el: &Element) -> bool {
         if let Some(tag) = &self.tag {
             if tag != "*" && *tag != el.tag {
                 return false;
@@ -1281,155 +1524,1200 @@ impl SimpleSelector {
                 return false;
             }
         }
-        self.classes.iter().all(|c| el.has_class(c))
+        if !self.classes.iter().all(|c| el.has_class(c)) {
+            return false;
+        }
+        self.attrs.iter().all(|a| a.matches(el))
+    }
+
+    fn matches_in_path(&self, path: &[&Element]) -> bool {
+        let el = path[path.len() - 1];
+        if !self.matches_basic(el) {
+            return false;
+        }
+        if self.pseudos.is_empty() {
+            return true;
+        }
+        let ctx = sibling_ctx(path);
+        let pos = ctx.index as i32 + 1;
+        let count = ctx.siblings.len() as i32;
+        let type_pos = ctx.siblings[..=ctx.index]
+            .iter()
+            .filter(|e| e.tag == el.tag)
+            .count() as i32;
+        let type_count = ctx.siblings.iter().filter(|e| e.tag == el.tag).count() as i32;
+        self.pseudos.iter().all(|pseudo| match pseudo {
+            PseudoClass::Never => false,
+            PseudoClass::Root => path.len() == 1,
+            PseudoClass::Empty => el.children.iter().all(|n| match n {
+                Node::Element(_) => false,
+                Node::Text(t) => t.trim().is_empty(),
+            }),
+            PseudoClass::FirstChild => pos == 1,
+            PseudoClass::LastChild => pos == count,
+            PseudoClass::OnlyChild => count == 1,
+            PseudoClass::FirstOfType => type_pos == 1,
+            PseudoClass::LastOfType => type_pos == type_count,
+            PseudoClass::OnlyOfType => type_count == 1,
+            PseudoClass::NthChild(a, b) => nth_matches(*a, *b, pos),
+            PseudoClass::NthLastChild(a, b) => nth_matches(*a, *b, count - pos + 1),
+            PseudoClass::NthOfType(a, b) => nth_matches(*a, *b, type_pos),
+            PseudoClass::NthLastOfType(a, b) => nth_matches(*a, *b, type_count - type_pos + 1),
+            PseudoClass::Checked => el.attr("checked").is_some() || el.attr("selected").is_some(),
+            PseudoClass::Disabled => el.attr("disabled").is_some(),
+            PseudoClass::Enabled => {
+                matches!(
+                    el.tag.as_str(),
+                    "input" | "button" | "select" | "textarea" | "option" | "fieldset"
+                ) && el.attr("disabled").is_none()
+            }
+            PseudoClass::Required => el.attr("required").is_some(),
+            PseudoClass::Optional => {
+                matches!(el.tag.as_str(), "input" | "select" | "textarea")
+                    && el.attr("required").is_none()
+            }
+            PseudoClass::ReadOnly => el.attr("readonly").is_some(),
+            PseudoClass::Link => el.tag == "a" && el.attr("href").is_some(),
+            PseudoClass::Not(inner) => !inner.iter().any(|s| s.matches(path)),
+            PseudoClass::Is(inner) | PseudoClass::Where(inner) => {
+                inner.iter().any(|s| s.matches(path))
+            }
+        })
+    }
+}
+
+impl AttrSelector {
+    fn matches(&self, el: &Element) -> bool {
+        let Some(actual) = el.attr(&self.name) else {
+            return false;
+        };
+        if self.op == AttrOp::Exists {
+            return true;
+        }
+        let (actual, value) = if self.insensitive {
+            (actual.to_ascii_lowercase(), self.value.to_ascii_lowercase())
+        } else {
+            (actual.to_string(), self.value.clone())
+        };
+        match self.op {
+            AttrOp::Exists => true,
+            AttrOp::Equals => actual == value,
+            AttrOp::Includes => !value.is_empty() && actual.split_whitespace().any(|w| w == value),
+            AttrOp::DashMatch => actual == value || actual.starts_with(&format!("{value}-")),
+            AttrOp::Prefix => !value.is_empty() && actual.starts_with(&value),
+            AttrOp::Suffix => !value.is_empty() && actual.ends_with(&value),
+            AttrOp::Substring => !value.is_empty() && actual.contains(&value),
+        }
     }
 }
 
 impl Selector {
     pub(crate) fn matches(&self, path: &[&Element]) -> bool {
-        // Last part must match the element itself; earlier parts
-        // must match ancestors in order (descendant combinator).
-        let Some((last, ancestors)) = self.parts.split_last() else {
-            return false;
-        };
-        let Some(el) = path.last() else { return false };
-        if !last.matches(el) {
+        if path.is_empty() || self.parts.is_empty() {
             return false;
         }
-        let mut idx = 0;
-        for part in ancestors {
-            let mut found = false;
-            while idx + 1 < path.len() {
-                idx += 1;
-                if part.matches(path[idx - 1]) {
-                    found = true;
-                    break;
+        self.matches_from(self.parts.len() - 1, path)
+    }
+
+    fn matches_from(&self, part: usize, path: &[&Element]) -> bool {
+        if !self.parts[part].matches_in_path(path) {
+            return false;
+        }
+        if part == 0 {
+            return true;
+        }
+        let combinator = self
+            .combinators
+            .get(part - 1)
+            .copied()
+            .unwrap_or(Combinator::Descendant);
+        match combinator {
+            Combinator::Child => {
+                path.len() >= 2 && self.matches_from(part - 1, &path[..path.len() - 1])
+            }
+            Combinator::Descendant => (1..path.len())
+                .rev()
+                .any(|end| self.matches_from(part - 1, &path[..end])),
+            Combinator::AdjacentSibling | Combinator::GeneralSibling => {
+                let ctx = sibling_ctx(path);
+                if ctx.index == 0 {
+                    return false;
+                }
+                let candidates: Vec<usize> = if combinator == Combinator::AdjacentSibling {
+                    vec![ctx.index - 1]
+                } else {
+                    (0..ctx.index).rev().collect()
+                };
+                candidates.into_iter().any(|i| {
+                    let mut sibling_path: Vec<&Element> = path[..path.len() - 1].to_vec();
+                    sibling_path.push(ctx.siblings[i]);
+                    self.matches_from(part - 1, &sibling_path)
+                })
+            }
+        }
+    }
+}
+
+/// Environment `@media` queries evaluate against. The shell sets
+/// this from the real canvas size and theme before layout; the
+/// default is a desktop-light viewport for headless callers.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MediaEnv {
+    pub width: f32,
+    pub height: f32,
+    pub dark: bool,
+    pub reduced_motion: bool,
+}
+
+impl Default for MediaEnv {
+    fn default() -> Self {
+        MediaEnv {
+            width: 1280.0,
+            height: 800.0,
+            dark: false,
+            reduced_motion: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MediaQuery {
+    pub negate: bool,
+    pub media_type: Option<String>,
+    /// `(feature, value)` pairs; value empty for boolean features.
+    pub features: Vec<(String, String)>,
+}
+
+/// Comma-separated media query list: matches when any query does.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MediaQueryList(pub Vec<MediaQuery>);
+
+fn media_length_px(value: &str) -> Option<f32> {
+    let v = value.trim().to_ascii_lowercase();
+    for (suffix, scale) in [
+        ("px", 1.0),
+        ("em", 16.0),
+        ("rem", 16.0),
+        ("vw", 0.0),
+        ("vh", 0.0),
+    ] {
+        if let Some(num) = v.strip_suffix(suffix) {
+            if scale == 0.0 {
+                return None; // viewport units in queries: unsupported
+            }
+            return num.trim().parse::<f32>().ok().map(|n| n * scale);
+        }
+    }
+    v.parse::<f32>().ok()
+}
+
+impl MediaQuery {
+    pub fn matches(&self, env: &MediaEnv) -> bool {
+        let type_ok = match self.media_type.as_deref() {
+            None | Some("all") | Some("screen") => true,
+            // print/speech and unknown types never match a screen render.
+            Some(_) => false,
+        };
+        let features_ok = self.features.iter().all(|(name, value)| {
+            let v = value.trim().to_ascii_lowercase();
+            match name.as_str() {
+                "min-width" => media_length_px(&v).is_some_and(|n| env.width >= n),
+                "max-width" => media_length_px(&v).is_some_and(|n| env.width <= n),
+                "width" => media_length_px(&v).is_some_and(|n| (env.width - n).abs() < 0.5),
+                "min-height" => media_length_px(&v).is_some_and(|n| env.height >= n),
+                "max-height" => media_length_px(&v).is_some_and(|n| env.height <= n),
+                "height" => media_length_px(&v).is_some_and(|n| (env.height - n).abs() < 0.5),
+                "orientation" => {
+                    if v == "portrait" {
+                        env.height >= env.width
+                    } else if v == "landscape" {
+                        env.width > env.height
+                    } else {
+                        false
+                    }
+                }
+                "prefers-color-scheme" => match v.as_str() {
+                    "dark" => env.dark,
+                    "light" => !env.dark,
+                    _ => false,
+                },
+                "prefers-reduced-motion" => match v.as_str() {
+                    "reduce" => env.reduced_motion,
+                    "no-preference" => !env.reduced_motion,
+                    _ => false,
+                },
+                "hover" => v == "hover",
+                "pointer" => v == "fine",
+                "min-aspect-ratio" | "max-aspect-ratio" | "aspect-ratio" => {
+                    let Some((a, b)) = v.split_once('/') else {
+                        return false;
+                    };
+                    let (Ok(a), Ok(b)) = (a.trim().parse::<f32>(), b.trim().parse::<f32>()) else {
+                        return false;
+                    };
+                    if b == 0.0 || env.height == 0.0 {
+                        return false;
+                    }
+                    let want = a / b;
+                    let have = env.width / env.height;
+                    match name.as_str() {
+                        "min-aspect-ratio" => have >= want,
+                        "max-aspect-ratio" => have <= want,
+                        _ => (have - want).abs() < 0.01,
+                    }
+                }
+                // Unknown feature: the query does not match (spec
+                // behavior), rather than guessing.
+                _ => false,
+            }
+        });
+        let matched = type_ok && features_ok;
+        if self.negate {
+            !matched
+        } else {
+            matched
+        }
+    }
+}
+
+impl MediaQueryList {
+    pub fn matches(&self, env: &MediaEnv) -> bool {
+        self.0.iter().any(|q| q.matches(env))
+    }
+
+    /// AND-combine two lists (nested `@media`, `media=` attribute
+    /// plus an inner `@media`). Negated queries cannot merge by
+    /// feature union; those combinations drop (return None).
+    fn and(&self, other: &MediaQueryList) -> Option<MediaQueryList> {
+        let mut out = Vec::new();
+        for a in &self.0 {
+            for b in &other.0 {
+                if a.negate || b.negate {
+                    return None;
+                }
+                let media_type = match (&a.media_type, &b.media_type) {
+                    (Some(x), Some(y)) if x != y && x != "all" && y != "all" => {
+                        continue; // e.g. screen and print: never
+                    }
+                    (Some(x), _) if x != "all" => Some(x.clone()),
+                    (_, Some(y)) => Some(y.clone()),
+                    _ => None,
+                };
+                let mut features = a.features.clone();
+                features.extend(b.features.iter().cloned());
+                out.push(MediaQuery {
+                    negate: false,
+                    media_type,
+                    features,
+                });
+            }
+        }
+        Some(MediaQueryList(out))
+    }
+}
+
+/// Parse a media query list: `screen and (min-width: 600px),
+/// (prefers-color-scheme: dark)`, `not print`, `only screen ...`.
+pub fn parse_media_query_list(text: &str) -> MediaQueryList {
+    let mut queries = Vec::new();
+    for part in split_top_level(text, ',') {
+        let part = part.trim().to_ascii_lowercase();
+        if part.is_empty() {
+            continue;
+        }
+        let mut query = MediaQuery {
+            negate: false,
+            media_type: None,
+            features: Vec::new(),
+        };
+        // Features are parenthesized; the rest is type/keywords.
+        let mut rest = String::new();
+        let mut chars = part.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '(' {
+                let mut depth = 1;
+                let mut inner = String::new();
+                for c in chars.by_ref() {
+                    if c == '(' {
+                        depth += 1;
+                    } else if c == ')' {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    inner.push(c);
+                }
+                let inner = inner.trim();
+                // Range syntax `(width >= 600px)` / `(600px <= width)`.
+                if let Some(feature) = parse_media_range(inner) {
+                    query.features.push(feature);
+                } else if let Some((name, value)) = inner.split_once(':') {
+                    query
+                        .features
+                        .push((name.trim().to_string(), value.trim().to_string()));
+                } else if !inner.is_empty() {
+                    query.features.push((inner.to_string(), String::new()));
+                }
+            } else {
+                rest.push(ch);
+            }
+        }
+        for word in rest.split_whitespace() {
+            match word {
+                "not" => query.negate = true,
+                "only" | "and" => {}
+                other => query.media_type = Some(other.to_string()),
+            }
+        }
+        queries.push(query);
+    }
+    if queries.is_empty() {
+        queries.push(MediaQuery {
+            negate: false,
+            media_type: None,
+            features: Vec::new(),
+        });
+    }
+    MediaQueryList(queries)
+}
+
+/// `(width >= 600px)` -> `("min-width", "600px")` etc.
+fn parse_media_range(inner: &str) -> Option<(String, String)> {
+    for op in [">=", "<=", ">", "<"] {
+        if let Some((lhs, rhs)) = inner.split_once(op) {
+            let (lhs, rhs) = (lhs.trim(), rhs.trim());
+            let dim = |s: &str| matches!(s, "width" | "height");
+            let (name, value, flipped) = if dim(lhs) {
+                (lhs, rhs, false)
+            } else if dim(rhs) {
+                (rhs, lhs, true)
+            } else {
+                return None;
+            };
+            let min = matches!((op, flipped), (">=", false) | ("<=", true));
+            // Strict > / < approximate to the inclusive bound at
+            // CSS-pixel granularity (labeled subset).
+            return Some((
+                format!("{}-{name}", if min { "min" } else { "max" }),
+                value.to_string(),
+            ));
+        }
+    }
+    None
+}
+
+/// Split on `sep` at paren/bracket depth 0 outside quotes.
+pub(crate) fn split_top_level(text: &str, sep: char) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut depth_paren = 0i32;
+    let mut depth_bracket = 0i32;
+    let mut quote: Option<char> = None;
+    let mut start = 0usize;
+    for (i, ch) in text.char_indices() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
                 }
             }
-            if !found {
-                return false;
-            }
+            None => match ch {
+                '"' | '\'' => quote = Some(ch),
+                '(' => depth_paren += 1,
+                ')' => depth_paren -= 1,
+                '[' => depth_bracket += 1,
+                ']' => depth_bracket -= 1,
+                c if c == sep && depth_paren <= 0 && depth_bracket <= 0 => {
+                    out.push(&text[start..i]);
+                    start = i + ch.len_utf8();
+                }
+                _ => {}
+            },
         }
-        true
     }
+    out.push(&text[start..]);
+    out
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StyleRule {
+    pub selector: Selector,
+    pub declarations: Vec<(String, String)>,
+    /// `@media` condition guarding this rule, if any.
+    pub media: Option<MediaQueryList>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StyleSheet {
-    pub rules: Vec<(Selector, Vec<(String, String)>)>,
+    pub rules: Vec<StyleRule>,
     /// `@font-face` rules declared in this sheet (fetched by
     /// `Document::load_webfonts` -- see `crate::webfonts`).
     pub font_faces: Vec<crate::webfonts::FontFace>,
+    /// `@import` targets in source order (raw hrefs), expanded by
+    /// `Document::load_external_stylesheets`.
+    pub imports: Vec<String>,
     /// URL this sheet was fetched from, for resolving relative
     /// `@font-face` sources against the sheet (not the
     /// document). `None` for inline `<style>` (document base).
     pub base_url: Option<String>,
 }
 
+impl StyleSheet {
+    /// Guard every rule with an extra media condition (the
+    /// `media=` attribute on `<link>`/`<style>`).
+    pub fn apply_media(&mut self, media: &MediaQueryList) {
+        self.rules.retain_mut(|rule| match &rule.media {
+            None => {
+                rule.media = Some(media.clone());
+                true
+            }
+            Some(existing) => match media.and(existing) {
+                Some(combined) => {
+                    rule.media = Some(combined);
+                    true
+                }
+                None => false,
+            },
+        });
+    }
+}
+
 pub fn parse_css(css: &str) -> StyleSheet {
-    // Strip comments, then read `selectors { declarations }`.
+    // Strip comments (string-aware, so url("/*") survives).
     let mut cleaned = String::with_capacity(css.len());
-    let mut rest = css;
-    while let Some(start) = rest.find("/*") {
-        cleaned.push_str(&rest[..start]);
-        rest = match rest[start..].find("*/") {
-            Some(end) => &rest[start + end + 2..],
-            None => "",
-        };
+    let bytes: Vec<char> = css.chars().collect();
+    let mut i = 0;
+    let mut quote: Option<char> = None;
+    while i < bytes.len() {
+        match quote {
+            Some(q) => {
+                cleaned.push(bytes[i]);
+                if bytes[i] == q {
+                    quote = None;
+                }
+                i += 1;
+            }
+            None => {
+                if bytes[i] == '"' || bytes[i] == '\'' {
+                    quote = Some(bytes[i]);
+                    cleaned.push(bytes[i]);
+                    i += 1;
+                } else if bytes[i] == '/' && bytes.get(i + 1) == Some(&'*') {
+                    i += 2;
+                    while i < bytes.len() && !(bytes[i] == '*' && bytes.get(i + 1) == Some(&'/')) {
+                        i += 1;
+                    }
+                    i = (i + 2).min(bytes.len());
+                    cleaned.push(' ');
+                } else {
+                    cleaned.push(bytes[i]);
+                    i += 1;
+                }
+            }
+        }
     }
-    cleaned.push_str(rest);
     let mut sheet = StyleSheet::default();
-    let mut rest = cleaned.as_str();
-    while let Some(open) = rest.find('{') {
-        let selector_text = rest[..open].trim();
-        let Some(close_rel) = rest[open..].find('}') else {
-            break;
-        };
-        let decl_text = &rest[open + 1..open + close_rel];
-        rest = &rest[open + close_rel + 1..];
-        // @font-face is parsed into the sheet's font list (not
-        // fetched yet; labeled in the page notes). Other at-rules
-        // (@media/...) are skipped whole: the inner rules of a
-        // media block are not applied (labeled limit). Nested
-        // braces make this approximate by design.
-        if selector_text == "@font-face" {
-            if let Some(face) =
-                crate::webfonts::font_face_from_declarations(&parse_declarations(decl_text))
-            {
-                sheet.font_faces.push(face);
-            }
-            continue;
-        }
-        if selector_text.starts_with('@') || selector_text.is_empty() {
-            continue;
-        }
-        let decls = parse_declarations(decl_text);
-        if decls.is_empty() {
-            continue;
-        }
-        for one in selector_text.split(',') {
-            if let Some(selector) = parse_selector(one.trim()) {
-                sheet.rules.push((selector, decls.clone()));
-            }
-        }
-    }
+    parse_css_block(&cleaned, None, &mut sheet, 0);
     sheet
 }
 
+/// Recursive rule-block parser: style rules, `@media` /
+/// `@supports` / `@layer` / `@container` nesting, `@font-face`,
+/// `@import` statements; other at-rules (`@keyframes`, `@page`,
+/// unknown) are skipped whole.
+fn parse_css_block(css: &str, media: Option<MediaQueryList>, sheet: &mut StyleSheet, depth: usize) {
+    if depth > 8 {
+        return;
+    }
+    let mut rest = css;
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            return;
+        }
+        // Prelude ends at '{' (block) or ';' (statement).
+        let mut quote: Option<char> = None;
+        let mut paren = 0i32;
+        let mut bracket = 0i32;
+        let mut end: Option<(usize, char)> = None;
+        for (i, ch) in rest.char_indices() {
+            match quote {
+                Some(q) => {
+                    if ch == q {
+                        quote = None;
+                    }
+                }
+                None => match ch {
+                    '"' | '\'' => quote = Some(ch),
+                    '(' => paren += 1,
+                    ')' => paren -= 1,
+                    '[' => bracket += 1,
+                    ']' => bracket -= 1,
+                    '{' | ';' if paren <= 0 && bracket <= 0 => {
+                        end = Some((i, ch));
+                        break;
+                    }
+                    _ => {}
+                },
+            }
+        }
+        let Some((idx, kind)) = end else { return };
+        let prelude = rest[..idx].trim();
+        if kind == ';' {
+            if let Some(import) = parse_import(prelude) {
+                sheet.imports.push(import);
+            }
+            rest = &rest[idx + 1..];
+            continue;
+        }
+        // Find the matching close brace (quote-aware).
+        let body_start = idx + 1;
+        let mut brace = 1i32;
+        let mut quote: Option<char> = None;
+        let mut close: Option<usize> = None;
+        for (i, ch) in rest[body_start..].char_indices() {
+            match quote {
+                Some(q) => {
+                    if ch == q {
+                        quote = None;
+                    }
+                }
+                None => match ch {
+                    '"' | '\'' => quote = Some(ch),
+                    '{' => brace += 1,
+                    '}' => {
+                        brace -= 1;
+                        if brace == 0 {
+                            close = Some(body_start + i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                },
+            }
+        }
+        let Some(close) = close else { return };
+        let body = &rest[body_start..close];
+        rest = &rest[close + 1..];
+
+        let lower = prelude.to_ascii_lowercase();
+        if lower == "@font-face" {
+            if let Some(face) =
+                crate::webfonts::font_face_from_declarations(&parse_declarations(body))
+            {
+                sheet.font_faces.push(face);
+            }
+        } else if let Some(query) = lower.strip_prefix("@media") {
+            let inner = parse_media_query_list(query.trim());
+            let combined = match &media {
+                None => Some(inner),
+                Some(outer) => outer.and(&inner),
+            };
+            if let Some(combined) = combined {
+                parse_css_block(body, Some(combined), sheet, depth + 1);
+            }
+        } else if let Some(cond) = lower.strip_prefix("@supports") {
+            if supports_condition(cond.trim()) {
+                parse_css_block(body, media.clone(), sheet, depth + 1);
+            }
+        } else if lower.starts_with("@layer") {
+            // Layer order is not modeled; inner rules apply in
+            // source order (labeled subset).
+            parse_css_block(body, media.clone(), sheet, depth + 1);
+        } else if let Some(cond) = lower.strip_prefix("@container") {
+            // Container queries are approximated against the
+            // viewport (no per-element container size yet).
+            let features: Vec<String> = cond
+                .split('(')
+                .skip(1)
+                .filter_map(|s| s.split(')').next())
+                .map(|f| format!("({})", f.trim()))
+                .collect();
+            if features.is_empty() {
+                parse_css_block(body, media.clone(), sheet, depth + 1);
+            } else {
+                let inner = parse_media_query_list(&features.join(" and "));
+                let combined = match &media {
+                    None => Some(inner),
+                    Some(outer) => outer.and(&inner),
+                };
+                if let Some(combined) = combined {
+                    parse_css_block(body, Some(combined), sheet, depth + 1);
+                }
+            }
+        } else if prelude.starts_with('@') || prelude.is_empty() {
+            // @keyframes/@page/unknown: skipped whole.
+            continue;
+        } else {
+            let decls = parse_declarations(body);
+            if decls.is_empty() {
+                continue;
+            }
+            for one in split_top_level(prelude, ',') {
+                if let Some(selector) = parse_selector(one.trim()) {
+                    sheet.rules.push(StyleRule {
+                        selector,
+                        declarations: decls.clone(),
+                        media: media.clone(),
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// `@import "x.css"`, `@import url(x.css) screen;` -> href.
+/// A trailing media query on the import is not modeled (the
+/// imported sheet applies unconditionally -- labeled subset).
+fn parse_import(prelude: &str) -> Option<String> {
+    let rest = prelude
+        .to_ascii_lowercase()
+        .strip_prefix("@import")
+        .map(|_| &prelude["@import".len()..])?
+        .trim();
+    if let Some(url) = rest.strip_prefix("url(") {
+        let inner = url.split(')').next()?.trim();
+        let inner = inner.trim_matches(['"', '\'']);
+        return (!inner.is_empty()).then(|| inner.to_string());
+    }
+    let quote = rest.chars().next()?;
+    if quote == '"' || quote == '\'' {
+        let inner: String = rest[1..].chars().take_while(|c| *c != quote).collect();
+        return (!inner.is_empty()).then_some(inner);
+    }
+    None
+}
+
+/// `@supports` condition evaluation against the properties this
+/// engine actually applies. Supports `not`/`and`/`or` and
+/// parenthesized `(property: value)` / `(property)` tests;
+/// `selector(...)` tests parse the selector.
+fn supports_condition(cond: &str) -> bool {
+    let cond = cond.trim();
+    if let Some(inner) = cond.strip_prefix("not ") {
+        return !supports_condition(inner.trim());
+    }
+    // Top-level `or` / `and` (word-boundary, depth 0).
+    for (word, is_or) in [(" or ", true), (" and ", false)] {
+        let mut depth = 0i32;
+        let bytes = cond.as_bytes();
+        let mut i = 0;
+        while i + word.len() <= cond.len() {
+            match bytes[i] {
+                b'(' => depth += 1,
+                b')' => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 && cond[i..].starts_with(word) {
+                let left = supports_condition(&cond[..i]);
+                let right = supports_condition(&cond[i + word.len()..]);
+                return if is_or { left || right } else { left && right };
+            }
+            i += 1;
+        }
+    }
+    if let Some(inner) = cond
+        .strip_prefix("selector(")
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        return parse_selector(inner.trim()).is_some();
+    }
+    let inner = cond
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(cond)
+        .trim();
+    if inner.starts_with('(') && inner.ends_with(')') {
+        // Fully parenthesized sub-condition: ((display: flex)).
+        // A value containing parens, e.g. (transform: rotate(1deg)),
+        // falls through to the property test below.
+        return supports_condition(inner);
+    }
+    let property = inner
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    // Properties apply_declarations understands (keep in sync).
+    const KNOWN: &[&str] = &[
+        "color",
+        "background",
+        "background-color",
+        "font-size",
+        "font-weight",
+        "font-style",
+        "font-family",
+        "text-align",
+        "text-decoration",
+        "line-height",
+        "display",
+        "visibility",
+        "width",
+        "height",
+        "min-width",
+        "max-width",
+        "min-height",
+        "max-height",
+        "margin",
+        "margin-top",
+        "margin-right",
+        "margin-bottom",
+        "margin-left",
+        "padding",
+        "padding-top",
+        "padding-right",
+        "padding-bottom",
+        "padding-left",
+        "border",
+        "border-width",
+        "border-color",
+        "flex-direction",
+        "flex-wrap",
+        "justify-content",
+        "align-items",
+        "align-self",
+        "align-content",
+        "gap",
+        "row-gap",
+        "column-gap",
+        "flex",
+        "flex-grow",
+        "flex-shrink",
+        "flex-basis",
+        "order",
+        "grid-template-columns",
+        "grid-template-rows",
+        "grid-column",
+        "grid-row",
+        "float",
+        "clear",
+        "position",
+        "top",
+        "right",
+        "bottom",
+        "left",
+        "inset",
+        "z-index",
+        "overflow",
+        "overflow-x",
+        "overflow-y",
+        "flex-flow",
+        "grid-area",
+        "grid-column-end",
+        "grid-row-end",
+        "border-top",
+        "border-bottom",
+    ];
+    KNOWN.contains(&property.as_str())
+}
+
 pub(crate) fn parse_selector(text: &str) -> Option<Selector> {
-    // Pseudo-classes/elements and attribute/child/sibling
-    // combinators are unsupported: such selectors simply do not
-    // match (the rule is dropped, page still renders).
-    if text.is_empty() || text.contains([':', '[', '>', '+', '~']) {
+    let text = text.trim();
+    if text.is_empty() {
         return None;
     }
-    let mut parts = Vec::new();
-    let mut specificity = (0u32, 0u32, 0u32);
-    for part in text.split_whitespace() {
-        let mut simple = SimpleSelector {
-            tag: None,
-            classes: Vec::new(),
-            id: None,
-        };
-        let mut rest = part;
-        if !rest.starts_with(['.', '#']) {
-            let end = rest.find(['.', '#']).unwrap_or(rest.len());
-            let tag = rest[..end].to_ascii_lowercase();
-            if !tag.is_empty() && tag != "*" {
-                specificity.2 += 1;
-            }
-            simple.tag = Some(tag);
-            rest = &rest[end..];
-        }
-        while !rest.is_empty() {
-            let kind = rest.as_bytes()[0];
-            let end = rest[1..]
-                .find(['.', '#'])
-                .map(|p| p + 1)
-                .unwrap_or(rest.len());
-            let name = &rest[1..end];
-            if name.is_empty() {
-                return None;
-            }
-            match kind {
-                b'.' => {
-                    specificity.1 += 1;
-                    simple.classes.push(name.to_string());
-                }
-                b'#' => {
-                    specificity.0 += 1;
-                    simple.id = Some(name.to_string());
-                }
-                _ => return None,
-            }
-            rest = &rest[end..];
-        }
-        parts.push(simple);
+    // Tokenize into compounds and combinators at depth 0.
+    #[derive(Debug)]
+    enum Tok {
+        Compound(String),
+        Combinator(Combinator),
     }
-    if parts.is_empty() {
+    let mut toks: Vec<Tok> = Vec::new();
+    let mut current = String::new();
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut quote: Option<char> = None;
+    let mut chars = text.chars().peekable();
+    let flush = |current: &mut String, toks: &mut Vec<Tok>| {
+        if !current.trim().is_empty() {
+            toks.push(Tok::Compound(current.trim().to_string()));
+        }
+        current.clear();
+    };
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some(q) => {
+                current.push(ch);
+                if ch == q {
+                    quote = None;
+                }
+                continue;
+            }
+            None => {}
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                current.push(ch);
+            }
+            '(' => {
+                paren += 1;
+                current.push(ch);
+            }
+            ')' => {
+                paren -= 1;
+                current.push(ch);
+            }
+            '[' => {
+                bracket += 1;
+                current.push(ch);
+            }
+            ']' => {
+                bracket -= 1;
+                current.push(ch);
+            }
+            '>' | '+' | '~' if paren == 0 && bracket == 0 => {
+                flush(&mut current, &mut toks);
+                // Replace a pending descendant combinator.
+                if matches!(toks.last(), Some(Tok::Combinator(Combinator::Descendant))) {
+                    toks.pop();
+                }
+                toks.push(Tok::Combinator(match ch {
+                    '>' => Combinator::Child,
+                    '+' => Combinator::AdjacentSibling,
+                    _ => Combinator::GeneralSibling,
+                }));
+            }
+            c if c.is_whitespace() && paren == 0 && bracket == 0 => {
+                let had_compound = !current.trim().is_empty();
+                flush(&mut current, &mut toks);
+                if had_compound && !matches!(toks.last(), Some(Tok::Combinator(_))) {
+                    toks.push(Tok::Combinator(Combinator::Descendant));
+                }
+            }
+            _ => current.push(ch),
+        }
+    }
+    flush(&mut current, &mut toks);
+    if matches!(toks.last(), Some(Tok::Combinator(Combinator::Descendant))) {
+        toks.pop();
+    }
+    // Validate alternation compound (combinator compound)*.
+    let mut parts = Vec::new();
+    let mut combinators = Vec::new();
+    let mut specificity = (0u32, 0u32, 0u32);
+    let mut expect_compound = true;
+    for tok in toks {
+        match tok {
+            Tok::Compound(text) => {
+                if !expect_compound {
+                    return None;
+                }
+                let (simple, spec) = parse_compound(&text)?;
+                specificity.0 += spec.0;
+                specificity.1 += spec.1;
+                specificity.2 += spec.2;
+                parts.push(simple);
+                expect_compound = false;
+            }
+            Tok::Combinator(c) => {
+                if expect_compound {
+                    return None;
+                }
+                combinators.push(c);
+                expect_compound = true;
+            }
+        }
+    }
+    if parts.is_empty() || expect_compound {
+        return None;
+    }
+    Some(Selector {
+        parts,
+        combinators,
+        specificity,
+    })
+}
+
+fn read_css_ident(text: &str) -> Option<(String, &str)> {
+    let mut name = String::new();
+    let mut chars = text.char_indices();
+    let mut end = 0;
+    while let Some((i, ch)) = chars.next() {
+        if ch == '\\' {
+            // Simple escape: the next char is literal (hex escapes
+            // are not decoded -- labeled subset).
+            match chars.next() {
+                Some((j, escaped)) => {
+                    name.push(escaped);
+                    end = j + escaped.len_utf8();
+                }
+                None => return None,
+            }
+        } else if ch.is_alphanumeric() || ch == '-' || ch == '_' || (ch as u32) >= 0x80 {
+            name.push(ch);
+            end = i + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if name.is_empty() {
         None
     } else {
-        Some(Selector { parts, specificity })
+        Some((name, &text[end..]))
+    }
+}
+
+fn parse_compound(text: &str) -> Option<(SimpleSelector, (u32, u32, u32))> {
+    let mut simple = SimpleSelector {
+        tag: None,
+        classes: Vec::new(),
+        id: None,
+        attrs: Vec::new(),
+        pseudos: Vec::new(),
+    };
+    let mut spec = (0u32, 0u32, 0u32);
+    let mut rest = text;
+    if let Some(stripped) = rest.strip_prefix('*') {
+        simple.tag = Some("*".into());
+        rest = stripped;
+    } else if !rest.starts_with(['.', '#', '[', ':']) {
+        let (tag, after) = read_css_ident(rest)?;
+        spec.2 += 1;
+        simple.tag = Some(tag.to_ascii_lowercase());
+        rest = after;
+    }
+    while !rest.is_empty() {
+        match rest.chars().next()? {
+            '.' => {
+                let (name, after) = read_css_ident(&rest[1..])?;
+                spec.1 += 1;
+                simple.classes.push(name);
+                rest = after;
+            }
+            '#' => {
+                let (name, after) = read_css_ident(&rest[1..])?;
+                spec.0 += 1;
+                simple.id = Some(name);
+                rest = after;
+            }
+            '[' => {
+                let close = find_attr_close(rest)?;
+                let attr = parse_attr_selector(&rest[1..close])?;
+                spec.1 += 1;
+                simple.attrs.push(attr);
+                rest = &rest[close + 1..];
+            }
+            ':' => {
+                let pseudo_element = rest.starts_with("::");
+                let start = if pseudo_element { 2 } else { 1 };
+                let (name, after) = read_css_ident(&rest[start..])?;
+                let name = name.to_ascii_lowercase();
+                let (arg, after) = if after.starts_with('(') {
+                    let close = find_paren_close(after)?;
+                    (Some(&after[1..close]), &after[close + 1..])
+                } else {
+                    (None, after)
+                };
+                if pseudo_element {
+                    // ::before/::after/first-line etc. generate
+                    // boxes this engine does not create; the rule
+                    // does not apply to the element itself.
+                    spec.2 += 1;
+                    simple.pseudos.push(PseudoClass::Never);
+                } else {
+                    let (pseudo, pseudo_spec) = parse_pseudo(&name, arg)?;
+                    spec.0 += pseudo_spec.0;
+                    spec.1 += pseudo_spec.1;
+                    spec.2 += pseudo_spec.2;
+                    simple.pseudos.push(pseudo);
+                }
+                rest = after;
+            }
+            _ => return None,
+        }
+    }
+    Some((simple, spec))
+}
+
+fn find_attr_close(text: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    for (i, ch) in text.char_indices().skip(1) {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '"' | '\'' => quote = Some(ch),
+                ']' => return Some(i),
+                _ => {}
+            },
+        }
+    }
+    None
+}
+
+fn find_paren_close(text: &str) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    for (i, ch) in text.char_indices() {
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
+                }
+            }
+            None => match ch {
+                '"' | '\'' => quote = Some(ch),
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    None
+}
+
+fn parse_attr_selector(inner: &str) -> Option<AttrSelector> {
+    let inner = inner.trim();
+    let (name, rest) = read_css_ident(inner)?;
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return Some(AttrSelector {
+            name: name.to_ascii_lowercase(),
+            op: AttrOp::Exists,
+            value: String::new(),
+            insensitive: false,
+        });
+    }
+    let (op, rest) = if let Some(r) = rest.strip_prefix("~=") {
+        (AttrOp::Includes, r)
+    } else if let Some(r) = rest.strip_prefix("|=") {
+        (AttrOp::DashMatch, r)
+    } else if let Some(r) = rest.strip_prefix("^=") {
+        (AttrOp::Prefix, r)
+    } else if let Some(r) = rest.strip_prefix("$=") {
+        (AttrOp::Suffix, r)
+    } else if let Some(r) = rest.strip_prefix("*=") {
+        (AttrOp::Substring, r)
+    } else if let Some(r) = rest.strip_prefix('=') {
+        (AttrOp::Equals, r)
+    } else {
+        return None;
+    };
+    let rest = rest.trim();
+    let (value, rest) = if rest.starts_with(['"', '\'']) {
+        let quote = rest.chars().next()?;
+        let end = rest[1..].find(quote)? + 1;
+        (rest[1..end].to_string(), rest[end + 1..].trim())
+    } else {
+        let (value, after) = read_css_ident(rest)?;
+        (value, after.trim())
+    };
+    let insensitive = match rest {
+        "" => false,
+        "i" | "I" => true,
+        "s" | "S" => false,
+        _ => return None,
+    };
+    Some(AttrSelector {
+        name: name.to_ascii_lowercase(),
+        op,
+        value,
+        insensitive,
+    })
+}
+
+fn parse_nth(arg: &str) -> Option<(i32, i32)> {
+    let arg = arg.trim().to_ascii_lowercase().replace(' ', "");
+    // `:nth-child(2n of .item)` selector-filtered form is not
+    // modeled; drop rather than mis-match.
+    if arg.contains("of") {
+        return None;
+    }
+    match arg.as_str() {
+        "odd" => return Some((2, 1)),
+        "even" => return Some((2, 0)),
+        _ => {}
+    }
+    if let Ok(b) = arg.parse::<i32>() {
+        return Some((0, b));
+    }
+    let (a_part, b_part) = arg.split_once('n')?;
+    let a = match a_part {
+        "" | "+" => 1,
+        "-" => -1,
+        other => other.parse::<i32>().ok()?,
+    };
+    let b = if b_part.is_empty() {
+        0
+    } else {
+        b_part.parse::<i32>().ok()?
+    };
+    Some((a, b))
+}
+
+fn parse_pseudo(name: &str, arg: Option<&str>) -> Option<(PseudoClass, (u32, u32, u32))> {
+    let class_spec = (0, 1, 0);
+    let simple = |p: PseudoClass| Some((p, class_spec));
+    match name {
+        "root" => simple(PseudoClass::Root),
+        "empty" => simple(PseudoClass::Empty),
+        "first-child" => simple(PseudoClass::FirstChild),
+        "last-child" => simple(PseudoClass::LastChild),
+        "only-child" => simple(PseudoClass::OnlyChild),
+        "first-of-type" => simple(PseudoClass::FirstOfType),
+        "last-of-type" => simple(PseudoClass::LastOfType),
+        "only-of-type" => simple(PseudoClass::OnlyOfType),
+        "checked" => simple(PseudoClass::Checked),
+        "disabled" => simple(PseudoClass::Disabled),
+        "enabled" => simple(PseudoClass::Enabled),
+        "required" => simple(PseudoClass::Required),
+        "optional" => simple(PseudoClass::Optional),
+        "read-only" => simple(PseudoClass::ReadOnly),
+        "link" | "any-link" => simple(PseudoClass::Link),
+        // Dynamic / interaction state: parse, never match statically.
+        "hover" | "focus" | "active" | "visited" | "target" | "focus-within" | "focus-visible"
+        | "placeholder-shown" | "valid" | "invalid" | "in-range" | "out-of-range" | "default"
+        | "indeterminate" | "autofill" | "user-valid" | "user-invalid" => {
+            simple(PseudoClass::Never)
+        }
+        "nth-child" => {
+            let (a, b) = parse_nth(arg?)?;
+            simple(PseudoClass::NthChild(a, b))
+        }
+        "nth-last-child" => {
+            let (a, b) = parse_nth(arg?)?;
+            simple(PseudoClass::NthLastChild(a, b))
+        }
+        "nth-of-type" => {
+            let (a, b) = parse_nth(arg?)?;
+            simple(PseudoClass::NthOfType(a, b))
+        }
+        "nth-last-of-type" => {
+            let (a, b) = parse_nth(arg?)?;
+            simple(PseudoClass::NthLastOfType(a, b))
+        }
+        "not" | "is" | "where" | "matches" => {
+            let arg = arg?;
+            let mut inner = Vec::new();
+            for one in split_top_level(arg, ',') {
+                inner.push(parse_selector(one.trim())?);
+            }
+            if inner.is_empty() {
+                return None;
+            }
+            let max_spec = inner
+                .iter()
+                .map(|s| s.specificity)
+                .max()
+                .unwrap_or((0, 0, 0));
+            match name {
+                "not" => Some((PseudoClass::Not(inner), max_spec)),
+                "where" => Some((PseudoClass::Where(inner), (0, 0, 0))),
+                _ => Some((PseudoClass::Is(inner), max_spec)),
+            }
+        }
+        // Unknown pseudo-class: drop the selector honestly.
+        _ => None,
     }
 }
 
@@ -2440,9 +3728,13 @@ fn computed_style(doc: &Document, path: &[&Element], parent: &ComputedStyle) -> 
     let mut matched: Vec<((u32, u32, u32), usize, &Vec<(String, String)>)> = Vec::new();
     let mut order = 0usize;
     for sheet in &doc.stylesheets {
-        for (selector, decls) in &sheet.rules {
-            if selector.matches(path) {
-                matched.push((selector.specificity, order, decls));
+        for rule in &sheet.rules {
+            let media_ok = rule
+                .media
+                .as_ref()
+                .is_none_or(|media| media.matches(&doc.media_env));
+            if media_ok && rule.selector.matches(path) {
+                matched.push((rule.selector.specificity, order, &rule.declarations));
             }
             order += 1;
         }
@@ -2666,6 +3958,10 @@ pub struct Layout {
     pub height: f32,
     /// Body background if the page set one.
     pub background: Option<CssColor>,
+    /// Fragment targets: element `id` (and `<a name>`) to its
+    /// zoomed y offset, first in document order wins. The shell
+    /// scrolls here for `#fragment` navigation.
+    pub anchors: Vec<(String, f32)>,
 }
 
 impl Layout {
@@ -2678,6 +3974,15 @@ impl Layout {
             .rev()
             .find(|l| l.contains(x, y))
             .map(|l| l.url.as_str())
+    }
+    /// Zoomed y offset for a `#fragment` target (the fragment
+    /// may be percent-encoded), if the page has that anchor.
+    pub fn anchor_y(&self, fragment: &str) -> Option<f32> {
+        let decoded = String::from_utf8_lossy(&percent_decode_bytes(fragment)).into_owned();
+        self.anchors
+            .iter()
+            .find(|(name, _)| *name == decoded || *name == fragment)
+            .map(|(_, y)| *y)
     }
     pub fn text_runs(&self) -> Vec<&str> {
         self.items
@@ -2796,6 +4101,8 @@ struct Ctx<'a> {
     z_stack: Vec<i32>,
     viewport_w: f32,
     viewport_h: f32,
+    /// Fragment anchors (unzoomed y), first occurrence wins.
+    anchors: Vec<(String, f32)>,
 }
 
 /// Lay the document out at `viewport_width` CSS px. Coordinates in
@@ -2874,17 +4181,23 @@ pub fn layout_document_viewport(
         z_stack: vec![0],
         viewport_w: width,
         viewport_h: height_vp,
+        anchors: Vec::new(),
     };
     let body = doc.body();
     let root_style = ComputedStyle::default();
-    let path: Vec<&Element> = vec![body];
-    let body_style = computed_style(doc, &path, &root_style);
-    let background = body_style.background.or_else(|| {
-        doc.root
-            .find_first("html")
-            .and_then(|html| computed_style(doc, &[html], &root_style).background)
-    });
-    let height = ctx.layout_block(body, &path, &root_style, 0.0, 0.0, width, None);
+    // Include <html> in the ancestor path so `html ...` selectors
+    // and `:root` match, and body inherits from the root style.
+    let html = doc.root.find_first("html");
+    let (path, parent_style): (Vec<&Element>, ComputedStyle) = match html {
+        Some(html) if !std::ptr::eq(html, body) => {
+            let html_style = computed_style(doc, &[html], &root_style);
+            (vec![html, body], html_style)
+        }
+        _ => (vec![body], root_style.clone()),
+    };
+    let body_style = computed_style(doc, &path, &parent_style);
+    let background = body_style.background.or(parent_style.background);
+    let height = ctx.layout_block(body, &path, &parent_style, 0.0, 0.0, width, None);
     // Root abspos/fixed boxes deferred to the initial
     // containing block, whose height is the viewport height.
     let root_frame = ctx.cb_stack.pop().expect("root cb frame");
@@ -2913,10 +4226,32 @@ pub fn layout_document_viewport(
         controls: ctx.controls,
         height: height * zoom,
         background,
+        anchors: ctx
+            .anchors
+            .into_iter()
+            .map(|(name, y)| (name, y * zoom))
+            .collect(),
     }
 }
 
 impl Ctx<'_> {
+    /// Record a fragment target (`id`, or `<a name>`) at an
+    /// unzoomed y. First in document order wins, as in browsers.
+    fn record_anchor(&mut self, el: &Element, y: f32) {
+        let name = el.attr("id").filter(|id| !id.is_empty()).or_else(|| {
+            if el.tag == "a" {
+                el.attr("name").filter(|n| !n.is_empty())
+            } else {
+                None
+            }
+        });
+        if let Some(name) = name {
+            if !self.anchors.iter().any(|(existing, _)| existing == name) {
+                self.anchors.push((name.to_string(), y.max(0.0)));
+            }
+        }
+    }
+
     /// Current stacking key plus a paint-kind offset
     /// (fill 0, image/control 1, text 2).
     fn z_key(&self, kind_offset: i32) -> i32 {
@@ -3262,6 +4597,7 @@ impl Ctx<'_> {
         let style = style.clone();
         let _ = parent;
         if el.tag == "hr" {
+            self.record_anchor(el, y + style.margin[0]);
             let line_y = y + style.margin[0] + 1.0;
             self.fill(x, line_y, avail_w, 1.5, CssColor::rgb(0xbb, 0xbb, 0xbb));
             return style.margin[0] + style.margin[2] + 3.0;
@@ -3305,6 +4641,7 @@ impl Ctx<'_> {
             x + style.margin[3]
         };
         let box_y = y + style.margin[0];
+        self.record_anchor(el, box_y);
         let content_x = box_x + style.border_width + style.padding[3];
         let content_y = box_y + style.border_width + style.padding[0];
 
@@ -3666,6 +5003,7 @@ impl Ctx<'_> {
                         }
                         cursor += h;
                     } else {
+                        self.record_anchor(child_el, cursor);
                         self.collect_inline_element(
                             child_el,
                             &child_path,
@@ -7764,5 +9102,162 @@ mod tests {
             </div></body></html>";
         let (_doc, layout) = laid_out(html, "https://example.com/");
         assert_eq!(fill_paint(&layout, CssColor::rgb(255, 0, 0)).1, 10.0);
+    }
+    fn text_color(layout: &Layout, needle: &str) -> CssColor {
+        layout
+            .items
+            .iter()
+            .find_map(|p| match p {
+                Paint::Text { text, color, .. } if text.contains(needle) => Some(*color),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no text run containing {needle:?}"))
+    }
+
+    #[test]
+    fn selector_combinators_attributes_and_pseudos() {
+        let html = r#"<html><head><style>
+            body{margin:0}
+            div > p { color: rgb(1,0,0) }
+            h2 + p { color: rgb(2,0,0) }
+            h2 ~ span { color: rgb(3,0,0) }
+            [data-kind="News" i] { color: rgb(4,0,0) }
+            [lang|="en"] { color: rgb(5,0,0) }
+            a[href^="https"] { color: rgb(6,0,0) }
+            a[href$=".pdf"] { color: rgb(7,0,0) }
+            [class~="hot"] { color: rgb(8,0,0) }
+            li:first-child { color: rgb(9,0,0) }
+            li:last-child { color: rgb(10,0,0) }
+            li:nth-child(2n) { background: rgb(11,0,0) }
+            li:nth-of-type(3) { color: rgb(12,0,0) }
+            p:not(.skip) { font-weight: bold }
+            :is(h2, h3) { color: rgb(13,0,0) }
+            :where(#wrap) p { color: rgb(14,0,0) }
+            input:checked { background: rgb(15,0,0) }
+            :root { color: rgb(16,0,0) }
+            html body p.deep { color: rgb(17,0,0) }
+            </style></head><body>
+            <div id="wrap"><p>ChildPara</p><section><p class="deep">DeepPara</p></section></div>
+            <h2>HeadTwo</h2><p>AdjacentPara</p><span>GeneralSpan</span>
+            <p data-kind="news">AttrPara</p>
+            <p lang="en-US">LangPara</p>
+            <p><a href="https://example.com/x">SecureLink</a>
+               <a href="/doc.pdf">PdfLink</a></p>
+            <p class="warm hot">HotPara</p>
+            <ul><li>ItemOne</li><li>ItemTwo</li><li>ItemThree</li><li>ItemFour</li></ul>
+            <input type="checkbox" checked>
+            </body></html>"#;
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        // Child combinator, but :where(#wrap) p has lower
+        // specificity than div > p, so ChildPara stays rgb(1..).
+        assert_eq!(text_color(&layout, "ChildPara"), CssColor::rgb(1, 0, 0));
+        assert_eq!(text_color(&layout, "DeepPara"), CssColor::rgb(17, 0, 0));
+        assert_eq!(text_color(&layout, "AdjacentPara"), CssColor::rgb(2, 0, 0));
+        assert_eq!(text_color(&layout, "GeneralSpan"), CssColor::rgb(3, 0, 0));
+        assert_eq!(text_color(&layout, "AttrPara"), CssColor::rgb(4, 0, 0));
+        assert_eq!(text_color(&layout, "LangPara"), CssColor::rgb(5, 0, 0));
+        assert_eq!(text_color(&layout, "SecureLink"), CssColor::rgb(6, 0, 0));
+        assert_eq!(text_color(&layout, "PdfLink"), CssColor::rgb(7, 0, 0));
+        assert_eq!(text_color(&layout, "HotPara"), CssColor::rgb(8, 0, 0));
+        assert_eq!(text_color(&layout, "ItemOne"), CssColor::rgb(9, 0, 0));
+        assert_eq!(text_color(&layout, "ItemThree"), CssColor::rgb(12, 0, 0));
+        // nth-child(2n) background on even items; last-child color
+        // wins over nth-of-type(4) absence for ItemFour.
+        assert_eq!(text_color(&layout, "ItemFour"), CssColor::rgb(10, 0, 0));
+        assert!(
+            layout.items.iter().any(|p| matches!(
+                p,
+                Paint::Fill { color, .. } if *color == CssColor::rgb(11, 0, 0)
+            )),
+            "nth-child(2n) background missing"
+        );
+        assert_eq!(text_color(&layout, "HeadTwo"), CssColor::rgb(13, 0, 0));
+    }
+
+    #[test]
+    fn media_supports_layer_and_style_media_attr() {
+        let html = r#"<html><head><style>
+            body{margin:0} p{color:rgb(1,0,0)}
+            @media (max-width: 700px) { p { color: rgb(2,0,0) } }
+            @media screen and (min-width: 701px) { p { background: rgb(3,0,0) } }
+            @media print { p { color: rgb(4,0,0) } }
+            @media (prefers-color-scheme: dark) { span { color: rgb(5,0,0) } }
+            @media (width >= 1000px) { em { color: rgb(6,0,0) } }
+            @media not screen { strong { color: rgb(7,0,0) } }
+            @supports (display: flex) { b { color: rgb(8,0,0) } }
+            @supports (transform: rotate(1deg)) { i { color: rgb(9,0,0) } }
+            @supports not (display: flex) { u { color: rgb(10,0,0) } }
+            @layer base { small { color: rgb(11,0,0) } }
+            @media (max-width: 700px) {
+              @media (prefers-color-scheme: dark) { q { color: rgb(12,0,0) } }
+            }
+            </style>
+            <style media="(max-width: 700px)">cite{color:rgb(13,0,0)}</style>
+            </head><body><p>MediaPara</p><span>SchemeSpan</span><em>RangeEm</em>
+            <strong>NotStrong</strong><b>SupportsB</b><i>SupportsI</i>
+            <u>SupportsU</u><small>LayerSmall</small><q>NestedQ</q>
+            <cite>AttrCite</cite></body></html>"#;
+        // Wide + light (defaults are 1280x800 light).
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        assert_eq!(text_color(&layout, "MediaPara"), CssColor::rgb(1, 0, 0));
+        assert_eq!(text_color(&layout, "RangeEm"), CssColor::rgb(6, 0, 0));
+        assert_eq!(text_color(&layout, "SupportsB"), CssColor::rgb(8, 0, 0));
+        assert_ne!(text_color(&layout, "SupportsI"), CssColor::rgb(9, 0, 0));
+        assert_ne!(text_color(&layout, "SupportsU"), CssColor::rgb(10, 0, 0));
+        assert_eq!(text_color(&layout, "LayerSmall"), CssColor::rgb(11, 0, 0));
+        assert_ne!(text_color(&layout, "SchemeSpan"), CssColor::rgb(5, 0, 0));
+        assert_ne!(text_color(&layout, "NotStrong"), CssColor::rgb(7, 0, 0));
+        assert_ne!(text_color(&layout, "AttrCite"), CssColor::rgb(13, 0, 0));
+
+        // Narrow + dark: media rules flip.
+        let mut doc = parse_html(html, "https://example.com/");
+        doc.set_media_env(600.0, 800.0, true);
+        let layout = layout_document(&doc, 600.0, 1.0, &approx_measure);
+        assert_eq!(text_color(&layout, "MediaPara"), CssColor::rgb(2, 0, 0));
+        assert_eq!(text_color(&layout, "SchemeSpan"), CssColor::rgb(5, 0, 0));
+        assert_eq!(text_color(&layout, "NestedQ"), CssColor::rgb(12, 0, 0));
+        assert_eq!(text_color(&layout, "AttrCite"), CssColor::rgb(13, 0, 0));
+        assert_ne!(text_color(&layout, "RangeEm"), CssColor::rgb(6, 0, 0));
+    }
+
+    #[test]
+    fn css_import_expands_relative_to_sheet() {
+        let dir =
+            std::env::temp_dir().join(format!("crabby-browser-import-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("extra.css"),
+            "@import \"nested.css\"; p { color: rgb(21,0,0) }",
+        )
+        .unwrap();
+        std::fs::write(dir.join("nested.css"), "span { color: rgb(22,0,0) }").unwrap();
+        let base = format!("file://{}/page.html", dir.display());
+        let html = "<html><head><style>@import \"extra.css\";\
+                    p{background:rgb(23,0,0)}</style></head>\
+                    <body><p>ImportPara</p><span>ImportSpan</span></body></html>";
+        let mut doc = parse_html(html, &base);
+        let (loaded, failed) = doc.load_external_stylesheets();
+        assert_eq!((loaded, failed), (2, 0));
+        let layout = layout_document(&doc, 900.0, 1.0, &approx_measure);
+        assert_eq!(text_color(&layout, "ImportPara"), CssColor::rgb(21, 0, 0));
+        assert_eq!(text_color(&layout, "ImportSpan"), CssColor::rgb(22, 0, 0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fragment_anchors_recorded_for_scroll() {
+        let html = r#"<html><head><style>body{margin:0} .tall{height:400px}</style></head>
+            <body><p id="top">TopPara</p><div class="tall"></div>
+            <h2 id="section-two">SectionTwo</h2>
+            <p><a name="legacy">LegacyAnchor</a></p>
+            <p id="with space">SpacedId</p>
+            <h2 id="section-two">DuplicateId</h2></body></html>"#;
+        let (_doc, layout) = laid_out(html, "https://example.com/");
+        assert_eq!(layout.anchor_y("top"), Some(0.0));
+        let section = layout.anchor_y("section-two").expect("section anchor");
+        assert!(section > 380.0, "section y {section}");
+        assert!(layout.anchor_y("legacy").is_some());
+        assert!(layout.anchor_y("with%20space").is_some());
+        assert!(layout.anchor_y("missing").is_none());
     }
 }
